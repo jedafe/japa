@@ -119,6 +119,7 @@ services:
       TU_SECRETS_KEY: ${TU_SECRETS_KEY:?required — vault sealing}
       TU_LOCAL_TARGET_MODE: nsenter
       TU_HOST_USER: ${TU_HOST_USER:-japa}
+      TU_DEFAULT_SHELL: /bin/bash
       TU_PUBLIC_URL: https://shell.japa.to
       TZ: UTC
     volumes:
