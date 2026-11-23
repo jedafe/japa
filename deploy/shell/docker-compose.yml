@@ -20,24 +20,29 @@
 #   target, so Coolify start/stop makes the Traefik route appear/disappear.
 #
 # Traefik TLS-passthrough: HostSNI(`shell.japa.to`) on :443 forwards raw TCP
-# to ttyd:8443, which terminates TLS itself with a Let's Encrypt cert issued
-# by the `acme` sidecar via DNS-01 + the Cloudflare API — required because
+# to caddy:8443, which terminates TLS with the Let's Encrypt cert issued by
+# the `acme` sidecar via DNS-01 + the Cloudflare API — required because
 # CFLOCK4 blocks inbound HTTP-01/TLS-ALPN-01 validation for non-proxied
 # hostnames.
 #
-# THE SHELL IS THE REAL HOST. ttyd runs privileged with the host PID
-# namespace; each browser session nsenter's into PID 1's namespaces, landing
-# in a login shell as `japa` on the VPS itself — the dev user that owns
-# /home/japa and carries docker group membership. Commands run under
-# `tmux new -A -s main` executed on the host, so the tmux server outlives
-# the connection: closing the browser or losing mobile signal detaches the
-# client but never kills the session — reconnecting resumes it. Root access
-# is one `sudo -i` away (japa carries a NOPASSWD sudoers entry at
+# BACKEND — Terminu (github.com/jedafe/terminu), replacing ttyd:
+# sessions are SERVER-OWNED PTYs — the browser attaches as a view over a
+# sequenced output ring; disconnect never reaches the process and reconnect
+# replays missed frames from last_seq. tmux/zellij persistence is no longer
+# needed here: Terminu IS the persistence layer.
+#
+# THE SHELL IS THE REAL HOST. Terminu runs privileged with the host PID
+# namespace; each session spawns via
+#   nsenter -t 1 -m -u -i -n -p su - japa -c 'exec <shell> -l'
+# landing in a login shell as `japa` on the VPS itself — the dev user that
+# owns /home/japa and carries docker group membership (Terminu's
+# TU_LOCAL_TARGET_MODE=nsenter host-access path). Root access is one
+# `sudo -i` away (japa carries a NOPASSWD sudoers entry at
 # /etc/sudoers.d/japa, provisioned alongside the user).
 #
-# AUTH LAYER: HTTP basic auth (TTYD_USER/TTYD_PASS) — the only credential
-# between an allow-listed visitor and a root shell. Keep the gate off when
-# not in use.
+# AUTH LAYER: Terminu cookie login (argon2id) — the only credential between
+# an allow-listed visitor and a root shell. Keep the gate off when not in
+# use.
 #
 # Coolify env to set before first start:
 #   CF_API_KEY + CF_EMAIL — Cloudflare Global API Key pair (the .env pair
@@ -45,26 +50,26 @@
 #   CF_DNS_API_TOKEN   — a scoped token with Zone.DNS:Edit on japa.to
 #   CF_ACCOUNT_ID      — optional; lets dns_cf pick the token/zone pair
 #   ACME_EMAIL         — optional; Let's Encrypt account contact
-#   TTYD_USER / TTYD_PASS — required; the basic-auth gate
+#   TU_ADMIN_USER / TU_ADMIN_PASSWORD — required; the login gate
+#   TU_SESSION_SECRET / TU_SECRETS_KEY — required; random 32+ byte strings
 #
 # JC_ACCESS_GATES entry to register (uuid = this Coolify service):
-#   {"key":"terminal","label":"Host Terminal (ttyd)","kind":"service",
+#   {"key":"terminal","label":"Host Terminal (terminu)","kind":"service",
 #    "uuid":"…","domain":"shell.japa.to","probe_url":"https://shell.japa.to/"}
 #
 # Cert renewal: acme.sh renews ~60 days in and the install-cert reloadcmd
-# keeps key perms readable. ttyd does not reload cert files — toggle the
-# gate to pick up a renewed cert.
+# keeps key perms readable. Caddy picks up renewed cert files on its own —
+# no gate toggle needed.
 
 services:
-  # TLS terminator in front of ttyd — ttyd's bundled libwebsockets is
-  # mbedTLS-based and sends only the leaf cert; Caddy serves the full
-  # chain and proxies the terminal's websocket upstream natively.
+  # TLS terminator in front of terminu — Caddy serves the full chain and
+  # proxies the Go backend (websocket upgrades are native to Caddy).
   caddy:
     image: caddy:2.9-alpine
     restart: unless-stopped
     depends_on:
       - acme
-      - ttyd
+      - terminu
     expose:
       - "8443"
     entrypoint:
@@ -74,7 +79,7 @@ services:
         printf '%s\n' \
           ':8443 {' \
           '  tls /certs/shell.japa.to/fullchain.cer /certs/shell.japa.to/shell.japa.to.key' \
-          '  reverse_proxy ttyd:7681' \
+          '  reverse_proxy terminu:7700' \
           '}' > /etc/caddy/Caddyfile
         exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     volumes:
@@ -96,48 +101,28 @@ services:
       - coolify
       - shell
 
-  ttyd:
-    image: tsl0922/ttyd:1.7.7-alpine
+  terminu:
+    # Build straight from the repo — no registry round-trip.
+    build: https://github.com/jedafe/terminu.git#main
+    image: terminu:local
     restart: unless-stopped
     # privileged + host PID ns: `nsenter -t 1` joins the host namespaces so
     # the terminal is a real host login shell, not a container shell.
     privileged: true
     pid: host
     expose:
-      - "7681"
+      - "7700"
     environment:
-      TTYD_USER: ${TTYD_USER:?required — basic-auth gate}
-      TTYD_PASS: ${TTYD_PASS:?required — basic-auth gate}
+      TU_ADMIN_USER: ${TU_ADMIN_USER:?required — login gate}
+      TU_ADMIN_PASSWORD: ${TU_ADMIN_PASSWORD:?required — login gate}
+      TU_SESSION_SECRET: ${TU_SESSION_SECRET:?required — cookie signing}
+      TU_SECRETS_KEY: ${TU_SECRETS_KEY:?required — vault sealing}
+      TU_LOCAL_TARGET_MODE: nsenter
+      TU_HOST_USER: ${TU_HOST_USER:-japa}
+      TU_PUBLIC_URL: https://shell.japa.to
       TZ: UTC
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        set -e
-        # util-linux provides nsenter (not in the ttyd image).
-        apk add --no-cache util-linux >/dev/null
-        # One-time host prep: zellij must exist on the VPS — the session
-        # lives server-side so disconnects never kill running work.
-        nsenter -t 1 -m -u -i -n -p sh -c \
-          'command -v zellij >/dev/null 2>&1 || { \
-            cd /tmp && \
-            curl -sSfLO https://github.com/zellij-org/zellij/releases/download/v0.46.0/zellij-x86_64-unknown-linux-musl.tar.gz && \
-            curl -sSfLO https://github.com/zellij-org/zellij/releases/download/v0.46.0/zellij-x86_64-unknown-linux-musl.sha256sum && \
-            tar -xzf zellij-x86_64-unknown-linux-musl.tar.gz -C /usr/local/bin && \
-            read H F < zellij-x86_64-unknown-linux-musl.sha256sum && \
-            echo "$H  /usr/local/bin/zellij" | sha256sum -c - && \
-            rm -f zellij-x86_64-unknown-linux-musl.*; }' || true
-        exec ttyd \
-          --port 7681 \
-          --credential "$${TTYD_USER}:$${TTYD_PASS}" \
-          --writable \
-          --index /frontend/index.html \
-          -t titleFixed='japa-vps' \
-          nsenter -t 1 -m -u -i -n -p su - japa -c 'exec zellij attach -c main'
-    # Custom frontend built from ttyd master: xterm.js 5.5 + ClipboardAddon
-    # (OSC52 → device clipboard) — 1.7.7's bundled xterm predates OSC52.
     volumes:
-      - /opt/japa/shell-frontend:/frontend:ro
+      - terminu-data:/data
     networks:
       - shell
 
@@ -145,7 +130,7 @@ services:
     image: neilpang/acme.sh:3.1.7
     restart: unless-stopped
     # Self-contained bootstrap: issue (or reuse) the cert via DNS-01, install
-    # it into the shared cert dir with ttyd-readable perms, then hand off to
+    # it into the shared cert dir with caddy-readable perms, then hand off to
     # the image's `daemon` entrypoint for cron renewal. DNS-01 is required —
     # CFLOCK4 drops inbound HTTP-01/TLS-ALPN-01 validation for DNS-only
     # hostnames; api.cloudflare.com is outbound only.
@@ -184,13 +169,14 @@ services:
       AUTO_UPGRADE: "0" # pinned tag — renewal must not pull a newer acme.sh
     volumes:
       - shell-acme:/acme.sh   # LE account + domain confs (private to acme)
-      - shell-certs:/certs    # install target — shared with ttyd
+      - shell-certs:/certs    # install target — shared with caddy
     networks:
       - coolify
 
 volumes:
   shell-certs:
   shell-acme:
+  terminu-data:
 
 networks:
   # Shared network every container on the Coolify host joins — Traefik
@@ -198,6 +184,6 @@ networks:
   coolify:
     external: true
     name: coolify
-  # Isolated net for the ttyd upstream — only caddy can reach the plain-HTTP
+  # Isolated net for the terminu upstream — only caddy can reach the plain-HTTP
   # terminal port.
   shell:
