@@ -105,7 +105,7 @@ services:
     # Build straight from the repo — no registry round-trip. Pin the commit:
     # a new sha forces docker compose to rebuild (plain `up` won't rebuild a
     # git context), which makes each deploy immutable and auditable.
-    build: https://github.com/jedafe/terminu.git#26eb076d5caffa6439d041f5acd2d80da6e3c9d8
+    build: https://github.com/jedafe/terminu.git#bcbe67870f28ee2cb129e88b8f7d416575a853d0
     image: terminu:local
     restart: unless-stopped
     # privileged + host PID ns: `nsenter -t 1` joins the host namespaces so
