@@ -31,14 +31,26 @@
 # replays missed frames from last_seq. tmux/zellij persistence is no longer
 # needed here: Terminu IS the persistence layer.
 #
-# THE SHELL IS THE REAL HOST. Terminu runs privileged with the host PID
-# namespace; each session spawns via
-#   nsenter -t 1 -m -u -i -n -p su - japa -c 'exec <shell> -l'
-# landing in a login shell as `japa` on the VPS itself — the dev user that
-# owns /home/japa and carries docker group membership (Terminu's
-# TU_LOCAL_TARGET_MODE=nsenter host-access path). Root access is one
-# `sudo -i` away (japa carries a NOPASSWD sudoers entry at
-# /etc/sudoers.d/japa, provisioned alongside the user).
+# THE SHELL IS THE REAL HOST — HOST INSTALL. Terminu runs natively on the
+# VPS as a systemd unit under its own user: `terminu` (uid 1001, home
+# /home/terminu — the Terminu dev environment, mirroring /home/japa with
+# docker group + NOPASSWD sudoers at /etc/sudoers.d/terminu). The unit is
+# `User=terminu` with TU_LOCAL_TARGET_MODE=host, so each session spawns a
+# login shell as `terminu` directly — no privileged container, no nsenter
+# relay, no devpts mismatch; the PTY lives on the host's own devpts so job
+# control is native. Root is one `sudo -i` away; japa access via `su japa`.
+#
+#   unit:  /etc/systemd/system/terminu.service  (Restart=always, enabled)
+#   env:   /home/terminu/terminu.env            (root-owned 600)
+#   data:  /home/terminu/data                   (SQLite, WAL)
+#   repo:  /home/terminu/repo                   (git checkout for upgrades)
+#   bind:  10.0.25.1:7701 — the `shell` docker-net gateway IP: reachable by
+#          caddy on that net, absent from every public interface. (7700 was
+#          taken by japaconnect meilisearch's docker-proxy binding.)
+#
+# Upgrade: `docker build https://github.com/jedafe/terminu.git#<sha>` on the
+# host, `docker cp` the binary over /home/terminu/bin/terminu-server,
+# `systemctl restart terminu` — no container rebuild needed here.
 #
 # AUTH LAYER: Terminu cookie login (argon2id) — the only credential between
 # an allow-listed visitor and a root shell. Keep the gate off when not in
@@ -69,7 +81,6 @@ services:
     restart: unless-stopped
     depends_on:
       - acme
-      - terminu
     expose:
       - "8443"
     entrypoint:
@@ -79,7 +90,7 @@ services:
         printf '%s\n' \
           ':8443 {' \
           '  tls /certs/shell.japa.to/fullchain.cer /certs/shell.japa.to/shell.japa.to.key' \
-          '  reverse_proxy terminu:7700' \
+          '  reverse_proxy 10.0.25.1:7701' \
           '}' > /etc/caddy/Caddyfile
         exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     volumes:
@@ -99,34 +110,6 @@ services:
       - traefik.tcp.services.shell-gate.loadbalancer.server.port=8443
     networks:
       - coolify
-      - shell
-
-  terminu:
-    # Build straight from the repo — no registry round-trip. Pin the commit:
-    # a new sha forces docker compose to rebuild (plain `up` won't rebuild a
-    # git context), which makes each deploy immutable and auditable.
-    build: https://github.com/jedafe/terminu.git#bcbe67870f28ee2cb129e88b8f7d416575a853d0
-    image: terminu:local
-    restart: unless-stopped
-    # privileged + host PID ns: `nsenter -t 1` joins the host namespaces so
-    # the terminal is a real host login shell, not a container shell.
-    privileged: true
-    pid: host
-    expose:
-      - "7700"
-    environment:
-      TU_ADMIN_USER: ${TU_ADMIN_USER:?required — login gate}
-      TU_ADMIN_PASSWORD: ${TU_ADMIN_PASSWORD:?required — login gate}
-      TU_SESSION_SECRET: ${TU_SESSION_SECRET:?required — cookie signing}
-      TU_SECRETS_KEY: ${TU_SECRETS_KEY:?required — vault sealing}
-      TU_LOCAL_TARGET_MODE: nsenter
-      TU_HOST_USER: ${TU_HOST_USER:-japa}
-      TU_DEFAULT_SHELL: /bin/bash
-      TU_PUBLIC_URL: https://shell.japa.to
-      TZ: UTC
-    volumes:
-      - terminu-data:/data
-    networks:
       - shell
 
   acme:
@@ -179,7 +162,6 @@ services:
 volumes:
   shell-certs:
   shell-acme:
-  terminu-data:
 
 networks:
   # Shared network every container on the Coolify host joins — Traefik
