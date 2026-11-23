@@ -102,6 +102,12 @@ services:
       PASSWORD: ${CODE_PASSWORD:?required — the web login}
       SUDO_PASSWORD: ${SUDO_PASSWORD:-}
       DOCKER_MODS: linuxserver/mods:universal-docker
+      # Terminals get japa's real env: HOME=/home/japa puts ~/.local/bin on
+      # PATH and resolves XDG state to the real home — devin CLI (static
+      # binary at /home/japa/.local/bin/devin) shares its auth, sessions,
+      # and trusted-workspaces with the host install.
+      HOME: /home/japa
+      PATH: /home/japa/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     volumes:
       - code-config:/config            # settings, extensions, state
       - /home:/home                    # the real host homes — the whole point
