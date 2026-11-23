@@ -35,15 +35,18 @@
 # VPS as a systemd unit under its own user: `terminu` (uid 1001, home
 # /home/terminu — the Terminu dev environment, mirroring /home/japa with
 # docker group + NOPASSWD sudoers at /etc/sudoers.d/terminu). The unit is
-# `User=terminu` with TU_LOCAL_TARGET_MODE=host, so each session spawns a
-# login shell as `terminu` directly — no privileged container, no nsenter
-# relay, no devpts mismatch; the PTY lives on the host's own devpts so job
-# control is native. Root is one `sudo -i` away; japa access via `su japa`.
+# `User=terminu` with TU_LOCAL_TARGET_MODE=host + TU_HOST_USER=japa, so
+# each session spawns `sudo -n -iu japa -- bash -l` — a login shell as
+# `japa` (the operator's dev user — cd into any project, run devin, all
+# the usual). sudo keeps the host-devpts ctty so job control stays
+# native — no privileged container, no nsenter relay. Root is one
+# `sudo -i` away from either account.
 #
 #   unit:  /etc/systemd/system/terminu.service  (Restart=always, enabled)
 #   env:   /home/terminu/terminu.env            (root-owned 600)
 #   data:  /home/terminu/data                   (SQLite, WAL)
-#   repo:  /home/terminu/repo                   (git checkout for upgrades)
+#   repo:  /home/terminu/repo                   (full git checkout + Go
+#          1.26.4 toolchain at ~/.local/go — build on the box itself)
 #   bind:  10.0.25.1:7701 — the `shell` docker-net gateway IP: reachable by
 #          caddy on that net, absent from every public interface. (7700 was
 #          taken by japaconnect meilisearch's docker-proxy binding.)
