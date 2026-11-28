@@ -82,6 +82,12 @@ type StoryDTO struct {
 	AuthorUsername    string `json:"author_username,omitempty"`
 	AuthorDisplayName string `json:"author_display_name,omitempty"`
 	AuthorAvatar      string `json:"author_avatar,omitempty"`
+	// §79 inheritance — engagement counts for wall cards and the author
+	// verification badge (§07), matching the feed card contract.
+	ReactionCount          int32  `json:"reaction_count"`
+	BookmarkCount          int32  `json:"bookmark_count"`
+	AuthorVerified         bool   `json:"author_verified"`
+	AuthorVerificationType string `json:"author_verification_type,omitempty"`
 	// Series membership (shared blog_series model — the story single renders
 	// the same series navigation card as the blog single).
 	SeriesID    string `json:"series_id,omitempty"`
@@ -854,6 +860,13 @@ func rowToDTO(r StoryRow) StoryDTO {
 		CreatedAt:    formatTs(r.CreatedAt),
 		UpdatedAt:    formatTs(r.UpdatedAt),
 		Verified:     r.Verified,
+
+		ReactionCount:  r.ReactionCount,
+		BookmarkCount:  r.BookmarkCount,
+		AuthorVerified: r.AuthorVerified,
+	}
+	if r.AuthorVerificationType != nil {
+		dto.AuthorVerificationType = *r.AuthorVerificationType
 	}
 	if r.DeletedAt.Valid {
 		dto.DeletedAt = formatTs(r.DeletedAt)
