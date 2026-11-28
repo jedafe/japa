@@ -191,6 +191,30 @@ func (s *stubAgentSessions) SetUserAIExempt(_ context.Context, arg gen.SetUserAI
 	return gen.SetUserAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
 }
 
+// trackingPrivacyWrites records which privacy-write surface the handler used.
+// It guards the split-pool wiring regression where mutations were sent to the
+// reader pool (read-only replicas reject UPDATE).
+type trackingPrivacyWrites struct {
+	userCalls    int
+	contentCalls int
+	cfvCalls     int
+}
+
+func (s *trackingPrivacyWrites) SetContentAIExempt(_ context.Context, arg gen.SetContentAIExemptParams) (gen.SetContentAIExemptRow, error) {
+	s.contentCalls++
+	return gen.SetContentAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
+}
+
+func (s *trackingPrivacyWrites) SetCustomFieldValueAIExempt(_ context.Context, arg gen.SetCustomFieldValueAIExemptParams) (gen.SetCustomFieldValueAIExemptRow, error) {
+	s.cfvCalls++
+	return gen.SetCustomFieldValueAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
+}
+
+func (s *trackingPrivacyWrites) SetUserAIExempt(_ context.Context, arg gen.SetUserAIExemptParams) (gen.SetUserAIExemptRow, error) {
+	s.userCalls++
+	return gen.SetUserAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
+}
+
 // stubContentStore implements ContentAuthorQueries for handler tests.
 type stubContentStore struct {
 	contents map[string]gen.GetContentByIDRow
@@ -955,6 +979,31 @@ func TestHandleSetAIPrivacy_Profile(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+}
+
+func TestHandleSetAIPrivacy_UsesInjectedWriteQueries(t *testing.T) {
+	t.Parallel()
+
+	provider := &mockAgentProvider{name: "mock"}
+	agent := newTestAgentHandler(t, provider)
+	sessions := newStubAgentSessions()
+	writes := &trackingPrivacyWrites{}
+	h := NewAgentHTTPHandlers(agent, sessions, WithAgentSessionWrites(writes))
+	user, tn := testUserAndPlatform()
+
+	body := bytes.NewBufferString(`{"entity_type":"profile","entity_id":"` + user.UserID.String() + `","ai_exempt":true}`)
+	req := httptest.NewRequest(http.MethodPut, "/me/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleSetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	if writes.userCalls != 1 {
+		t.Fatalf("injected writer calls = %d, want 1", writes.userCalls)
 	}
 }
 

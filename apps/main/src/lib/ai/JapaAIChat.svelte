@@ -46,7 +46,8 @@
 		ChevronDown,
 		ChevronRight,
 		History,
-		PanelRight
+		PanelRight,
+		Settings
 	} from 'lucide-svelte';
 	import { api } from '#lib/api/client.js';
 	import { AgentRequestError } from './agentTypes';
@@ -716,8 +717,8 @@
 			disabled_categories: disabledCats,
 			disabled_tools: disabledTools,
 			enabled_tools: enabledTools,
-			// Carry the template list through every prefs PUT — the endpoint
-			// replaces the whole ai_prefs blob, so omitting it would wipe them.
+			// Carry the template list as defense-in-depth; the endpoint now
+			// merges sparse patches, but older API versions replace the blob.
 			chat_templates: templates
 		};
 		const res = await api.put('/me/ai-preferences', body);
@@ -771,9 +772,9 @@
 	// Persist the full template list inside ai_prefs. Returns an error
 	// message or null — the panel renders the error inline.
 	async function persistTemplates(next: ChatTemplate[]): Promise<string | null> {
-		// PUT replaces the whole ai_prefs blob. If the snapshot never
-		// loaded (initial GET failed), refetch before writing — sending
-		// empty fields here would silently wipe default_mode + tool prefs.
+		// If the snapshot never loaded (initial GET failed), refetch before
+		// writing. The endpoint merges sparse patches now, but carrying the
+		// current snapshot keeps older API versions from wiping sibling fields.
 		if (!savedPrefs) {
 			const res = await api.get<AIPrefs>('/me/ai-preferences');
 			if (res.error || !res.data) {
@@ -1764,6 +1765,15 @@
 						<span class="max-w-32 truncate">{activeProject.name}</span>
 					</span>
 				{/if}
+				<a
+					href="/settings/ai"
+					class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors"
+					style="border-color: var(--color-border); color: var(--color-muted)"
+					title={t('ai.page.settings', 'AI settings')}
+				>
+					<Settings size={13} />
+					<span class="hidden sm:inline">{t('ai.page.settings', 'AI settings')}</span>
+				</a>
 				{#if toolsAvailable}
 					<!-- §103: every tool-enabled turn writes an ai_agent_sessions
 					     audit row — the history list lives at /ai/sessions. Hidden for

@@ -203,3 +203,14 @@ INSERT INTO user_preferences (user_id, ai_prefs) VALUES (@user_id, @ai_prefs)
 ON CONFLICT (user_id) DO UPDATE SET
     ai_prefs = EXCLUDED.ai_prefs,
     updated_at = now();
+
+-- Top-level JSONB merge for independent AI preference writers. The patch
+-- contains only keys the caller supplied; jsonb concatenation preserves all
+-- omitted keys. Being one upsert statement makes concurrent PATCH-like PUTs
+-- atomic instead of read-merge-write lost updates.
+-- name: MergeAIPreferences :one
+INSERT INTO user_preferences (user_id, ai_prefs) VALUES (@user_id, @ai_prefs)
+ON CONFLICT (user_id) DO UPDATE SET
+    ai_prefs = COALESCE(user_preferences.ai_prefs, '{}'::jsonb) || EXCLUDED.ai_prefs,
+    updated_at = now()
+RETURNING ai_prefs;

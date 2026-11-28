@@ -1,6 +1,6 @@
 import { apiGet, apiList, ApiError, type ApiContext } from '#lib/server/api.js';
 import type { MeProfile, PrivacySettings, AffiliateEarnings, GeoCountry, NotificationPreference, MentorProfile, Payment, DeviceInfo } from '#lib/types/index.js';
-import type { AIPrivacyStatus } from '#lib/ai/agentTypes.js';
+import type { AgentCapabilities, AIPrefs, AIPrivacyStatus } from '#lib/ai/agentTypes.js';
 
 /**
  * Server-only loader registry — one entry per settings section that needs
@@ -83,6 +83,11 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 		keys: {
 			providers: await apiGet<unknown>(ctx, '/ai/byok/providers').catch(() => []),
 			keys: await apiGet<unknown>(ctx, '/me/ai-keys').catch(() => [])
+		},
+		preferences: {
+			prefs: await apiGet<AIPrefs>(ctx, '/me/ai-preferences').catch(() => ({})),
+			capabilities: await apiGet<AgentCapabilities>(ctx, '/ai/agent/capabilities')
+				.catch(() => ({ tools: [], categories: [], geo_context: null }))
 		}
 	}),
 	// Section 77 / ADR-074 — registered mobile push devices (Devices settings section).

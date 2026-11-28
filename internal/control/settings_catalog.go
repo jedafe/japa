@@ -182,6 +182,8 @@ var settingsCatalog = map[string]settingMeta{
 	"ai.byok.daily_query_cap.staff":               {Type: "int", DefaultValue: "2000", Description: "Max BYOK AI queries per day for staff-tier users.", Panel: "admin"},
 	"ai.byok.daily_query_cap.admin":               {Type: "int", DefaultValue: "5000", Description: "Max BYOK AI queries per day for admin-tier users.", Panel: "admin"},
 	"ai.byok.daily_query_cap.super_admin":         {Type: "int", DefaultValue: "-1", Description: "Max BYOK AI queries per day for super_admin-tier users (-1 = unlimited).", Panel: "admin"},
+	"ai.byok.max_keys_per_user":                    {Type: "int", DefaultValue: "10", Description: "Max BYOK provider keys a single user may attach.", Panel: "control"},
+	"ai.byok.max_reject_attempts":                  {Type: "int", DefaultValue: "5", Description: "Provider-rejected BYOK key submissions per user per hour before key creation is temporarily blocked.", Panel: "control"},
 	"japa_stage.max_journeys.regular":             {Type: "int", DefaultValue: "10", Description: "Max live journeys for regular-tier users.", Panel: "admin"},
 	"japa_stage.max_journeys.pro":                 {Type: "int", DefaultValue: "25", Description: "Max live journeys for pro-tier users.", Panel: "admin"},
 	"japa_stage.max_journeys.business":            {Type: "int", DefaultValue: "50", Description: "Max live journeys for business-tier users.", Panel: "admin"},

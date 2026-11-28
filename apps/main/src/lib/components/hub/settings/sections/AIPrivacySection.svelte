@@ -73,7 +73,7 @@
 						{t('settings.ai_privacy.profile_exempt_title', 'Exempt my profile from AI agent access')}
 					</p>
 					<p class="mt-1 text-xs" style="color: var(--color-muted)">
-						{t('settings.ai_privacy.profile_exempt_desc', 'When enabled, the AI agent cannot read your profile data or use it as context for tool calls. Your content and custom field values are not affected — manage those from their respective edit pages.')}
+						{t('settings.ai_privacy.profile_exempt_desc', 'When enabled, the AI agent cannot read your profile data or use it as context for tool calls. This toggle applies to your profile only; individual content and custom field values have separate exemption flags.')}
 					</p>
 				</div>
 			</div>
@@ -81,6 +81,7 @@
 				<input
 					type="checkbox"
 					class="peer sr-only"
+					aria-label={t('settings.ai_privacy.profile_exempt_title', 'Exempt my profile from AI agent access')}
 					checked={form.values.profile_ai_exempt}
 					disabled={form.saving}
 					onchange={(e) => toggle(e.currentTarget.checked)}
@@ -103,8 +104,8 @@
 		</p>
 		<ul class="mt-2 space-y-1.5" style="color: var(--color-muted)">
 			<li>• {t('settings.ai_privacy.exempt_profile', 'Blocks the agent from reading your profile (users.ai_exempt)')}</li>
-			<li>• {t('settings.ai_privacy.exempt_content', 'Per-content exemption is set from each content item\'s edit menu')}</li>
-			<li>• {t('settings.ai_privacy.exempt_cfv', 'Per-custom-field-value exemption is set from the field value editor')}</li>
+			<li>• {t('settings.ai_privacy.exempt_content', 'Content items can carry their own AI exemption flags')}</li>
+			<li>• {t('settings.ai_privacy.exempt_cfv', 'Custom field values can carry their own AI exemption flags')}</li>
 			<li>• {t('settings.ai_privacy.exempt_not_block', 'Exemption does not hide your content from normal site visitors — only from the AI agent\'s tools')}</li>
 		</ul>
 	</div>

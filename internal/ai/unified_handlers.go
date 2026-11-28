@@ -647,13 +647,16 @@ func (h *Handlers) HandleDeleteConversation(w http.ResponseWriter, r *http.Reque
 // ---------------------------------------------------------------------------
 
 // aiPrefsInput mirrors AIPrefs for the PUT body; kept separate so request
-// validation can reject malformed shapes before touching the store.
+// validation can reject malformed shapes before touching the store. Every
+// field is a pointer so an omitted key preserves the stored value while an
+// explicit empty value ("" or []) clears it — PUT is a sparse top-level
+// merge, not accidental whole-blob replacement (BUG-003 pattern).
 type aiPrefsInput struct {
-	DefaultMode        string         `json:"default_mode"`
-	DisabledCategories []string       `json:"disabled_categories"`
-	DisabledTools      []string       `json:"disabled_tools"`
-	EnabledTools       []string       `json:"enabled_tools"`
-	ChatTemplates      []ChatTemplate `json:"chat_templates"`
+	DefaultMode        *string         `json:"default_mode"`
+	DisabledCategories *[]string       `json:"disabled_categories"`
+	DisabledTools      *[]string       `json:"disabled_tools"`
+	EnabledTools       *[]string       `json:"enabled_tools"`
+	ChatTemplates      *[]ChatTemplate `json:"chat_templates"`
 }
 
 // HandleGetAIPrefs handles GET /me/ai-preferences.
@@ -700,7 +703,7 @@ func (h *Handlers) HandlePutAIPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if input.DefaultMode != "" && input.DefaultMode != "chat" && input.DefaultMode != "agent" {
+	if input.DefaultMode != nil && *input.DefaultMode != "" && *input.DefaultMode != "chat" && *input.DefaultMode != "agent" {
 		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "default_mode must be \"chat\" or \"agent\"")
 		return
 	}
@@ -709,10 +712,15 @@ func (h *Handlers) HandlePutAIPrefs(w http.ResponseWriter, r *http.Request) {
 	// bloat user_preferences.ai_prefs (names never match real tools anyway).
 	const maxPrefEntries, maxPrefLen = 512, 128
 
-	lists := map[string][]string{
-		"disabled_categories": input.DisabledCategories,
-		"disabled_tools":      input.DisabledTools,
-		"enabled_tools":       input.EnabledTools,
+	lists := map[string][]string{}
+	if input.DisabledCategories != nil {
+		lists["disabled_categories"] = *input.DisabledCategories
+	}
+	if input.DisabledTools != nil {
+		lists["disabled_tools"] = *input.DisabledTools
+	}
+	if input.EnabledTools != nil {
+		lists["enabled_tools"] = *input.EnabledTools
 	}
 	for field, xs := range lists {
 		if len(xs) > maxPrefEntries {
@@ -731,14 +739,18 @@ func (h *Handlers) HandlePutAIPrefs(w http.ResponseWriter, r *http.Request) {
 	// Bound saved chat templates the same way — Values is an opaque client
 	// blob, so cap count and per-template size rather than inspecting it.
 	const maxChatTemplates, maxTemplateValuesBytes = 32, 16384
-	if len(input.ChatTemplates) > maxChatTemplates {
+	var templates []ChatTemplate
+	if input.ChatTemplates != nil {
+		templates = *input.ChatTemplates
+	}
+	if len(templates) > maxChatTemplates {
 		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "chat_templates has too many entries")
 		return
 	}
 
-	seenTemplateIDs := make(map[string]bool, len(input.ChatTemplates))
+	seenTemplateIDs := make(map[string]bool, len(templates))
 
-	for _, ct := range input.ChatTemplates {
+	for _, ct := range templates {
 		if ct.ID == "" || ct.Name == "" {
 			errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "chat_templates entries require id and name")
 			return
@@ -763,17 +775,38 @@ func (h *Handlers) HandlePutAIPrefs(w http.ResponseWriter, r *http.Request) {
 		// Values must be a JSON object when present (or absent entirely).
 		if len(ct.Values) > 0 {
 			var obj map[string]any
-			if err := json.Unmarshal(ct.Values, &obj); err != nil {
+			if err := json.Unmarshal(ct.Values, &obj); err != nil || obj == nil {
 				errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "chat_templates values must be a JSON object")
 				return
 			}
 		}
 	}
 
-	prefs := AIPrefs(input)
+	// Sparse top-level merge: omitted keys keep their stored values. This
+	// matters because independent surfaces write different parts of the same
+	// blob — the composer owns chat_templates while settings owns mode/tool
+	// defaults. The store applies the patch in a single upsert so concurrent
+	// writes do not lose each other's disjoint fields.
+	patch := make(map[string]any, 5)
+	if input.DefaultMode != nil {
+		patch["default_mode"] = *input.DefaultMode
+	}
+	if input.DisabledCategories != nil {
+		patch["disabled_categories"] = *input.DisabledCategories
+	}
+	if input.DisabledTools != nil {
+		patch["disabled_tools"] = *input.DisabledTools
+	}
+	if input.EnabledTools != nil {
+		patch["enabled_tools"] = *input.EnabledTools
+	}
+	if input.ChatTemplates != nil {
+		patch["chat_templates"] = *input.ChatTemplates
+	}
 
-	if err := h.Convos.SavePrefs(r.Context(), user.UserID, prefs); err != nil {
-		slog.Warn("ai: saving ai prefs", "error", err)
+	prefs, err := h.Convos.MergePrefs(r.Context(), user.UserID, patch)
+	if err != nil {
+		slog.Warn("ai: merging ai prefs", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to save AI preferences")
 
 		return

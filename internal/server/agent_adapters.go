@@ -88,6 +88,23 @@ func (a *agentCacheAdapter) Set(ctx context.Context, key, value string, ttlSecon
 	return a.rdb.Set(ctx, key, value, time.Duration(ttlSeconds)*time.Second).Err()
 }
 
+// SetNX atomically claims a key when it does not already exist. The ai
+// package consumes it through a narrow optional interface for abuse-control
+// dedupe keys (GET-then-SET is racy under concurrent requests).
+func (a *agentCacheAdapter) SetNX(ctx context.Context, key, value string, ttlSeconds int) (bool, error) {
+	return a.rdb.SetNX(ctx, key, value, time.Duration(ttlSeconds)*time.Second).Result()
+}
+
+// Incr atomically increments a numeric counter.
+func (a *agentCacheAdapter) Incr(ctx context.Context, key string) (int64, error) {
+	return a.rdb.Incr(ctx, key).Result()
+}
+
+// Expire applies a TTL to an existing key.
+func (a *agentCacheAdapter) Expire(ctx context.Context, key string, ttlSeconds int) error {
+	return a.rdb.Expire(ctx, key, time.Duration(ttlSeconds)*time.Second).Err()
+}
+
 // agentRAGAdapter adapts rag.Service to the ai.RAGService interface. The
 // ai package defines its own RAGChunk mirror type to avoid importing
 // internal/rag (which imports internal/ai for the embedder adapter).

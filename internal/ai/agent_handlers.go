@@ -70,8 +70,14 @@ type AgentSessionQueries interface {
 	GetCustomFieldValueAIExempt(ctx context.Context, id pgtype.UUID) (bool, error)
 	GetCustomFieldValueEntity(ctx context.Context, id pgtype.UUID) (gen.GetCustomFieldValueEntityRow, error)
 	GetUserAIExempt(ctx context.Context, id pgtype.UUID) (bool, error)
+}
 
-	// Privacy exemption writes (PUT /me/ai-privacy).
+// AgentSessionWriteQueries is the write side of the agent session store.
+// It is separate from AgentSessionQueries so read-heavy HTTP handlers can
+// keep session reads on the replica while privacy-exemption mutations are
+// guaranteed to hit the primary database (read replicas reject UPDATE).
+// *gen.Queries satisfies this.
+type AgentSessionWriteQueries interface {
 	SetContentAIExempt(ctx context.Context, arg gen.SetContentAIExemptParams) (gen.SetContentAIExemptRow, error)
 	SetCustomFieldValueAIExempt(ctx context.Context, arg gen.SetCustomFieldValueAIExemptParams) (gen.SetCustomFieldValueAIExemptRow, error)
 	SetUserAIExempt(ctx context.Context, arg gen.SetUserAIExemptParams) (gen.SetUserAIExemptRow, error)
@@ -96,6 +102,7 @@ type AgentHTTPHandlers struct {
 	registry  *ToolHandlerRegistry
 	perms     PermissionChecker
 	sessions  AgentSessionQueries
+	writes    AgentSessionWriteQueries
 	content   ContentAuthorQueries
 	cache     CacheClient // for jc:agent:session:{id} cancel flag
 	engine    *ComparisonEngine
@@ -110,6 +117,13 @@ type AgentHTTPOption func(*AgentHTTPHandlers)
 // store, and cache are optional but should be provided by the wiring layer.
 func NewAgentHTTPHandlers(agent *AgentHandler, sessions AgentSessionQueries, opts ...AgentHTTPOption) *AgentHTTPHandlers {
 	h := &AgentHTTPHandlers{agent: agent, sessions: sessions}
+	// Backward-compatible default for tests and single-pool wiring: when the
+	// read dependency also implements the write surface, use it until an
+	// explicit writer is injected. Production wiring injects the primary pool
+	// explicitly so a read replica is never asked to execute UPDATEs.
+	if writes, ok := sessions.(AgentSessionWriteQueries); ok {
+		h.writes = writes
+	}
 
 	for _, opt := range opts {
 		if opt != nil {
@@ -128,6 +142,13 @@ func WithAgentRegistry(r *ToolHandlerRegistry) AgentHTTPOption {
 // WithAgentHTTPPerms injects the RBAC permission checker (for capabilities).
 func WithAgentHTTPPerms(p PermissionChecker) AgentHTTPOption {
 	return func(h *AgentHTTPHandlers) { h.perms = p }
+}
+
+// WithAgentSessionWrites injects the primary-pool query surface used by
+// PUT /me/ai-privacy mutations. Keep session reads on the reader pool and
+// pass gen.New(database.Writer) here in split-pool deployments.
+func WithAgentSessionWrites(q AgentSessionWriteQueries) AgentHTTPOption {
+	return func(h *AgentHTTPHandlers) { h.writes = q }
 }
 
 // WithAgentContentStore injects the content queries (for reassign-author).
@@ -673,6 +694,14 @@ func (h *AgentHTTPHandlers) HandleGetAIPrivacy(w http.ResponseWriter, r *http.Re
 	})
 }
 
+func (h *AgentHTTPHandlers) privacyWritesAvailable(w http.ResponseWriter) bool {
+	if h.writes != nil {
+		return true
+	}
+	errpkg.WriteError(w, http.StatusServiceUnavailable, "privacy_store_unavailable", "Privacy store not configured")
+	return false
+}
+
 // HandleSetAIPrivacy sets the ai_exempt flag on the user's own data. Per
 // §103, a user may only set the flag on their OWN data:
 // - entity_type "profile" → users.ai_exempt (entity_id must be own user ID)
@@ -709,6 +738,10 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if !h.privacyWritesAvailable(w) {
+		return
+	}
+
 	switch input.EntityType {
 	case "profile":
 		// A user may only set the profile exemption on their own user row.
@@ -717,7 +750,7 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 			return
 		}
 
-		row, err := h.sessions.SetUserAIExempt(r.Context(), gen.SetUserAIExemptParams{
+		row, err := h.writes.SetUserAIExempt(r.Context(), gen.SetUserAIExemptParams{
 			AiExempt: input.AIExempt,
 			ID:       entityID,
 		})
@@ -764,7 +797,7 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 			return
 		}
 
-		row, err := h.sessions.SetContentAIExempt(r.Context(), gen.SetContentAIExemptParams{
+		row, err := h.writes.SetContentAIExempt(r.Context(), gen.SetContentAIExemptParams{
 			AiExempt: input.AIExempt,
 			ID:       entityID,
 		})
@@ -814,7 +847,7 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 			return
 		}
 
-		row, err := h.sessions.SetCustomFieldValueAIExempt(r.Context(), gen.SetCustomFieldValueAIExemptParams{
+		row, err := h.writes.SetCustomFieldValueAIExempt(r.Context(), gen.SetCustomFieldValueAIExemptParams{
 			AiExempt: input.AIExempt,
 			ID:       entityID,
 		})

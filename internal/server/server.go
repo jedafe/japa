@@ -3087,6 +3087,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	agentHTTPHandlers := ai.NewAgentHTTPHandlers(
 		agentHandler, gen.New(database.Reader),
+		ai.WithAgentSessionWrites(gen.New(database.Writer)),
 		ai.WithAgentRegistry(agentRegistry),
 		ai.WithAgentHTTPPerms(rbacResolver),
 		ai.WithAgentContentStore(gen.New(database.Writer)),

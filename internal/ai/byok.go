@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -293,7 +294,12 @@ func (s *ByokProviderStore) Update(ctx context.Context, input UpdateByokProvider
 
 	bp, err := scanByokProvider(row)
 	if err != nil {
-		return ByokProvider{}, ErrByokProviderNotFound
+		// Preserve constraint/scan errors so control-plane handlers can map
+		// duplicate provider_type to 409 instead of a misleading 404/500.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ByokProvider{}, ErrByokProviderNotFound
+		}
+		return ByokProvider{}, fmt.Errorf("updating ai_byok_provider: %w", err)
 	}
 
 	return bp, nil
@@ -435,10 +441,8 @@ func (s *UserAIKeyStore) ListForUser(ctx context.Context, userID pgtype.UUID) ([
 	return out, rows.Err()
 }
 
-// GetForUser returns one key scoped to the caller — a foreign id is a 404,
-// never a permission leak about the row's existence.
-func (s *UserAIKeyStore) GetForUser(ctx context.Context, userID, keyID pgtype.UUID) (UserAIKey, error) {
-	row := s.read.QueryRow(ctx, `
+func (s *UserAIKeyStore) getForUser(ctx context.Context, pool *pgxpool.Pool, userID, keyID pgtype.UUID) (UserAIKey, error) {
+	row := pool.QueryRow(ctx, `
 		SELECT `+userAIKeyCols+`
 		`+userAIKeyJoin+`
 		WHERE k.id = $1 AND k.user_id = $2
@@ -450,6 +454,19 @@ func (s *UserAIKeyStore) GetForUser(ctx context.Context, userID, keyID pgtype.UU
 	}
 
 	return k, nil
+}
+
+// GetForUser returns one key scoped to the caller — a foreign id is a 404,
+// never a permission leak about the row's existence.
+func (s *UserAIKeyStore) GetForUser(ctx context.Context, userID, keyID pgtype.UUID) (UserAIKey, error) {
+	return s.getForUser(ctx, s.read, userID, keyID)
+}
+
+// getForUserWrite reads through the primary pool. Mutation responses use it
+// so create/update never depend on read-replica replication having caught up
+// before the API returns the row the caller just wrote.
+func (s *UserAIKeyStore) getForUserWrite(ctx context.Context, userID, keyID pgtype.UUID) (UserAIKey, error) {
+	return s.getForUser(ctx, s.write, userID, keyID)
 }
 
 // Create inserts a key for the caller, encrypting the plaintext API key.
@@ -512,7 +529,7 @@ func (s *UserAIKeyStore) Create(ctx context.Context, userID, providerID pgtype.U
 	s.auditByok(ctx, "ai.byok.key_created", userID, id,
 		fmt.Sprintf(`{"byok_provider_id":%q}`, providerID.String()))
 
-	return s.GetForUser(ctx, userID, id)
+	return s.getForUserWrite(ctx, userID, id)
 }
 
 // Update renames the label and/or rotates the key. Rotating resets
@@ -581,7 +598,7 @@ func (s *UserAIKeyStore) Update(ctx context.Context, userID, keyID pgtype.UUID, 
 	s.auditByok(ctx, "ai.byok.key_updated", userID, keyID,
 		fmt.Sprintf(`{"rotated":%t}`, rotated))
 
-	return s.GetForUser(ctx, userID, keyID)
+	return s.getForUserWrite(ctx, userID, keyID)
 }
 
 // Delete removes the caller's key.
