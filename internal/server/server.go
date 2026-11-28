@@ -4975,11 +4975,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// §42: ScopeMiddleware attaches the caller scope so gated content
 			// types are unreachable per-caller on the publish/schedule/view
 			// interaction paths, not just globally disabled.
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequirePermission(rbacResolver, "content.publish")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequireAnyPermission(rbacResolver, "content.publish", "story.verify")).
 				Post("/content/{id}/publish", contentHandlers.PublishContent)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "content.publish")).
 				Post("/content/{id}/archive", contentHandlers.ArchiveContent)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequirePermission(rbacResolver, "content.schedule")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequireAnyPermission(rbacResolver, "content.schedule", "story.verify")).
 				Post("/content/{id}/schedule", contentHandlers.ScheduleContent)
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), mw.RateLimit(vkClient.Redis(), "loose")).Post("/content/{id}/view", contentHandlers.RecordContentView)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker)).Get("/content/{id}/share-count", contentHandlers.GetContentShareCount)

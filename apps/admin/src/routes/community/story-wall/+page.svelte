@@ -7,7 +7,7 @@
 	import { useCountries } from '#lib/utils/countries.svelte.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
-	import { Eye, CheckCircle, Trash2 } from 'lucide-svelte';
+	import { Eye, CheckCircle, Send, Trash2 } from 'lucide-svelte';
 	import type { ActionItem, FilterDef } from '#lib/components/ui/data-table/index.js';
 
 	type StoryItem = {
@@ -16,7 +16,7 @@
 		author_name: string;
 		author_id: string;
 		status: string;
-		is_verified?: boolean;
+		verified?: boolean;
 		deleted_at?: string;
 		created_at: string;
 		body?: string;
@@ -50,7 +50,7 @@
 
 	let storyWallStatusOptions = $state<CatalogOption[]>([
 		{ value: 'draft', label: t('app.story.status_draft', 'Draft') },
-		{ value: 'pending', label: t('app.story.status_pending', 'Pending') },
+		{ value: 'in_review', label: t('app.story.status_in_review', 'In review') },
 		{ value: 'published', label: t('app.story.status_published', 'Published') }
 	]);
 
@@ -151,6 +151,30 @@
 		}
 	}
 
+	async function publishStory(item: StoryItem) {
+		acting = true;
+		pageError = '';
+		try {
+			// Moderation approval is the generic content publish transition:
+			// story.verify holders bypass the author-facing in_review clamp in
+			// POST /content/{id}/publish (§79). Verify is a separate badge and
+			// must not be conflated with publication approval.
+			const result = await apiRaw<{ data?: unknown }>(`/content/${item.id}/publish`, {
+				method: 'POST',
+				body: {}
+			});
+			if (result.ok) {
+				entityController?.reload();
+			} else {
+				pageError = result.error ?? t('common.error', 'An error occurred');
+			}
+		} catch {
+			pageError = t('common.error', 'An error occurred');
+		} finally {
+			acting = false;
+		}
+	}
+
 	// ── Row actions ─────────────────────────────────────────────────────────
 	const rowActions = $derived.by<ActionItem[]>(() => {
 		const acts: ActionItem[] = [
@@ -158,16 +182,22 @@
 		];
 		if (canManage) {
 			acts.push({
+				label: t('app.story.publish', 'Approve & publish'),
+				icon: Send,
+				onclick: publishStory,
+				show: (row: StoryItem) => row.status === 'in_review' && !row.deleted_at
+			});
+			acts.push({
 				label: t('app.story.verify', 'Verify'),
 				icon: CheckCircle,
 				onclick: verifyStory,
-				show: (row: StoryItem) => row.is_verified !== true && !row.deleted_at
+				show: (row: StoryItem) => row.verified !== true && !row.deleted_at
 			});
 			acts.push({
 				label: t('app.story.unverify', 'Unverify'),
 				icon: CheckCircle,
 				onclick: unverifyStory,
-				show: (row: StoryItem) => row.is_verified === true && !row.deleted_at
+				show: (row: StoryItem) => row.verified === true && !row.deleted_at
 			});
 			acts.push({
 				label: t('common.delete', 'Delete'),

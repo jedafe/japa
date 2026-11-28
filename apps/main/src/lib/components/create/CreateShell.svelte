@@ -6,7 +6,7 @@
 	import { contentHref } from '#lib/utils/contentLink.js';
 	import { t } from '#lib/i18n/index.js';
 	import { ComposerState, type ComposerDeps } from './composerState.svelte';
-	import { evaluatePublish } from './gate';
+	import { evaluatePublish, hasRequiredValue } from './gate';
 	import { resolveType } from './contentTypeRegistry';
 	import * as createApi from '#lib/api/create.js';
 	import { classifyError } from '#lib/api/create.js';
@@ -386,7 +386,7 @@
 	const requiredFieldsFilled = $derived(
 		allFieldGroups
 			.flatMap((g) => g.fields)
-			.every((f) => !f.is_required || fieldValues[f.key] != null)
+			.every((f) => !f.is_required || hasRequiredValue(fieldValues[f.key]))
 	);
 
 	const gate = $derived(

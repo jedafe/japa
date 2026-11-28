@@ -5249,5 +5249,7 @@
   "analytics.all_types": "All types",
   "analytics.spent_credits": "Spent (credits)",
   "analytics.subscribers": "Subscribers",
-  "analytics.name": "Name"
+  "analytics.name": "Name",
+  "app.story.status_in_review": "In review",
+  "app.story.publish": "Approve & publish"
 }

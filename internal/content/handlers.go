@@ -344,6 +344,11 @@ func canModifyContent(r *http.Request, userID, authorID, createdByID pgtype.UUID
 	return false
 }
 
+func hasContentPermission(r *http.Request, userID pgtype.UUID, perm string) bool {
+	resolver := rbac.FromContext(r.Context())
+	return resolver != nil && resolver.HasPermission(r.Context(), userID, perm)
+}
+
 // resolveBotAuthor validates an author_id override supplied on create/update
 // requests. Returns the resolved bot user ID, or writes the error response
 // and returns ok=false. The override is bots-only: authorship as a real
@@ -2630,11 +2635,41 @@ func (h *Handlers) PublishContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The route accepts either content.publish or story.verify so story
+	// moderators can approve stories. Keep non-story publishes scoped to
+	// content.publish — story.verify must not become a generic publish grant.
+	if prevContent.ContentType != TypeStory && !hasContentPermission(r, user.UserID, "content.publish") {
+		errpkg.WriteError(w, http.StatusForbidden, "forbidden", "You do not have permission to publish content")
+		return
+	}
+
 	// BUG-003: only the author, super-admins, or content.edit_any holders
-	// may publish this content.
-	if !canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any") {
+	// may publish this content. §79 adds story.verify as a publication
+	// approval node for stories — otherwise the story review queue could
+	// verify a submission but never approve it live.
+	canPublish := canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any")
+	if !canPublish && prevContent.ContentType == TypeStory {
+		canPublish = isStoryModerator(r, user.UserID)
+	}
+	if !canPublish {
 		errpkg.WriteError(w, http.StatusForbidden, "not_author", "You can only publish your own content")
 		return
+	}
+
+	// §79: a story's destination country is structural — without it the
+	// story_meta row cannot exist and the post would vanish from the wall.
+	// Drafts may be incomplete, but a publish/review transition must reject
+	// the row instead of clamping it into an unrecoverable queue state.
+	if prevContent.ContentType == TypeStory {
+		_, fieldTarget := contentGeoFromFieldValues(prevContent.FieldValues)
+		target := fieldTarget
+		if prevContent.TargetCountry != nil && *prevContent.TargetCountry != "" {
+			target = *prevContent.TargetCountry
+		}
+		if target == "" {
+			errpkg.WriteError(w, http.StatusBadRequest, "missing_destination", "Destination country is required before publishing a story")
+			return
+		}
 	}
 
 	// §79: author-facing publish of a story lands in in_review (moderation
@@ -2808,7 +2843,18 @@ func (h *Handlers) ScheduleContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any") {
+	// Same route widening rule as publish: story.verify may schedule stories,
+	// but non-story scheduling still requires content.schedule.
+	if prevContent.ContentType != TypeStory && !hasContentPermission(r, user.UserID, "content.schedule") {
+		errpkg.WriteError(w, http.StatusForbidden, "forbidden", "You do not have permission to schedule content")
+		return
+	}
+
+	canSchedule := canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any")
+	if !canSchedule && prevContent.ContentType == TypeStory {
+		canSchedule = isStoryModerator(r, user.UserID)
+	}
+	if !canSchedule {
 		errpkg.WriteError(w, http.StatusForbidden, "not_author", "You can only schedule your own content")
 		return
 	}

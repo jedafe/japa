@@ -1,5 +1,23 @@
 import { describe, it, expect } from 'vitest';
-import { evaluatePublish, statusLabel, isExceptionRoute } from './gate';
+import { evaluatePublish, hasRequiredValue, statusLabel, isExceptionRoute } from './gate';
+
+
+describe('hasRequiredValue', () => {
+	it('rejects absent, blank, and empty compound values', () => {
+		expect(hasRequiredValue(null)).toBe(false);
+		expect(hasRequiredValue(undefined)).toBe(false);
+		expect(hasRequiredValue('   ')).toBe(false);
+		expect(hasRequiredValue([])).toBe(false);
+		expect(hasRequiredValue({ min: '', max: '' })).toBe(false);
+	});
+	it('accepts scalar and nested values', () => {
+		expect(hasRequiredValue('FI')).toBe(true);
+		expect(hasRequiredValue(0)).toBe(true);
+		expect(hasRequiredValue(false)).toBe(true);
+		expect(hasRequiredValue([{ name: 'Resource' }])).toBe(true);
+		expect(hasRequiredValue({ min: '', max: 20 })).toBe(true);
+	});
+});
 
 describe('evaluatePublish', () => {
 	const base = { title: 'Hi', primarySpaceId: 's1', requiredFieldsFilled: true, formKind: 'standard' as const, itemCount: 0, dimensionCount: 0 };

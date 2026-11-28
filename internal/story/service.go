@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -181,9 +182,133 @@ func (s *Service) Enabled(ctx context.Context) bool {
 // moderation queue immediately per §79 ("Submission requires moderation
 // approval before publication").
 // Auth required (story.create permission checked at route level).
+func validRelocationYear(year int16) bool {
+	return year >= 1900 && year <= int16(time.Now().Year())
+}
+
+// storyResourceItems converts the legacy free-text resource field into the
+// composer's repeater shape. The standalone API stores one semicolon-joined
+// string in story_meta; field_values keeps the editable item form so a story
+// opened in /studio/create does not lose the field (§79 convergence).
+func storyResourceItems(value string) []map[string]string {
+	parts := strings.Split(value, "; ")
+	items := make([]map[string]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if name, link, ok := strings.Cut(part, " — "); ok {
+			items = append(items, map[string]string{"name": strings.TrimSpace(name), "link": strings.TrimSpace(link)})
+		} else if strings.HasPrefix(part, "http://") || strings.HasPrefix(part, "https://") {
+			items = append(items, map[string]string{"link": part})
+		} else {
+			items = append(items, map[string]string{"name": part})
+		}
+	}
+	return items
+}
+
+func setStringField(values map[string]any, key, value string) {
+	if strings.TrimSpace(value) == "" {
+		delete(values, key)
+		return
+	}
+	values[key] = value
+}
+
+func marshalStoryFieldValues(values map[string]any) []byte {
+	b, err := json.Marshal(values)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
+}
+
+// submitFieldValues mirrors the standalone story payload into the generic
+// contents.field_values object. The composer and the publish-time required
+// field gate read field_values; story_meta remains the indexed wall projection.
+func submitFieldValues(input SubmitStoryInput, sourceCountry, targetCountry *string) []byte {
+	values := map[string]any{}
+	if sourceCountry != nil && *sourceCountry != "" {
+		values["origin_country"] = *sourceCountry
+	}
+	if targetCountry != nil && *targetCountry != "" {
+		values["destination_country"] = *targetCountry
+	}
+	if input.RelocationYear > 0 {
+		values["relocation_year"] = input.RelocationYear
+	}
+	setStringField(values, "visa_category", input.VisaCategory)
+	setStringField(values, "profession", input.Profession)
+	setStringField(values, "biggest_challenge", input.BiggestChallenge)
+	setStringField(values, "best_advice", input.BestAdvice)
+	if strings.TrimSpace(input.MostUsefulResource) != "" {
+		values["most_useful_resource"] = storyResourceItems(input.MostUsefulResource)
+	}
+	return marshalStoryFieldValues(values)
+}
+
+// editFieldValues applies a standalone story PATCH to the composer's
+// field_values projection. Nil input keys preserve the stored value; explicit
+// empty strings clear optional keys. This keeps the legacy endpoint and the
+// unified composer editing the same structured data (§79).
+func editFieldValues(existing []byte, input EditStoryInput, newOriginCode, newDestCode string, originProvided bool) []byte {
+	values := map[string]any{}
+	if len(existing) > 0 {
+		_ = json.Unmarshal(existing, &values)
+	}
+	if input.DestinationSpaceID != nil && newDestCode != "" {
+		values["destination_country"] = newDestCode
+	}
+	if originProvided {
+		if newOriginCode != "" {
+			values["origin_country"] = newOriginCode
+		} else {
+			delete(values, "origin_country")
+		}
+	}
+	if input.RelocationYear != nil {
+		if *input.RelocationYear == 0 {
+			delete(values, "relocation_year")
+		} else {
+			values["relocation_year"] = *input.RelocationYear
+		}
+	}
+	for _, f := range []struct {
+		in  *string
+		key string
+	}{
+		{input.VisaCategory, "visa_category"},
+		{input.Profession, "profession"},
+		{input.BiggestChallenge, "biggest_challenge"},
+		{input.BestAdvice, "best_advice"},
+	} {
+		if f.in != nil {
+			setStringField(values, f.key, *f.in)
+		}
+	}
+	if input.MostUsefulResource != nil {
+		if strings.TrimSpace(*input.MostUsefulResource) == "" {
+			delete(values, "most_useful_resource")
+		} else {
+			values["most_useful_resource"] = storyResourceItems(*input.MostUsefulResource)
+		}
+	}
+	return marshalStoryFieldValues(values)
+}
+
 func (s *Service) Submit(ctx context.Context, authorID pgtype.UUID, input SubmitStoryInput) (StoryDTO, error) {
 	if input.Title == "" || input.DestinationSpaceID == "" {
 		return StoryDTO{}, fmt.Errorf("%w: title and destination_space_id are required", ErrValidation)
+	}
+
+	if strings.TrimSpace(input.Body) == "" {
+		return StoryDTO{}, fmt.Errorf("%w: body is required", ErrValidation)
+	}
+
+	if input.RelocationYear != 0 && !validRelocationYear(input.RelocationYear) {
+		return StoryDTO{}, fmt.Errorf("%w: invalid relocation_year", ErrValidation)
 	}
 
 	var destSpaceID pgtype.UUID
@@ -251,6 +376,7 @@ func (s *Service) Submit(ctx context.Context, authorID pgtype.UUID, input Submit
 		ContentType:   content.TypeStory,
 		Title:         input.Title,
 		Body:          input.Body,
+		FieldValues:   submitFieldValues(input, sourceCountry, targetCountry),
 		Status:        content.StatusInReview, // submit directly into moderation queue per §79
 		Visibility:    vis,
 		GeoSpaceID:    destSpaceID, // file story in destination country space
@@ -395,6 +521,10 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 		return StoryDTO{}, ErrNotOwner
 	}
 
+	if input.RelocationYear != nil && *input.RelocationYear != 0 && !validRelocationYear(*input.RelocationYear) {
+		return StoryDTO{}, fmt.Errorf("%w: invalid relocation_year", ErrValidation)
+	}
+
 	// Resolve geo-space changes up front so the contents row's journey
 	// metadata (target_country / source_country) stays in sync with
 	// story_meta — otherwise a destination change would leave the content
@@ -450,8 +580,9 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 	// overwrites with empty strings, so preserve existing values when
 	// the input field is nil.
 	updateInput := content.UpdateContentInput{
-		Title: existing.Title,
-		Body:  existing.Body,
+		Title:       existing.Title,
+		Body:        existing.Body,
+		FieldValues: editFieldValues(existing.FieldValues, input, newOriginCode, newDestCode, originProvided),
 	}
 	if input.Title != nil {
 		updateInput.Title = *input.Title
@@ -521,7 +652,7 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 	}
 
 	if input.RelocationYear != nil {
-		if *input.RelocationYear <= 0 {
+		if *input.RelocationYear == 0 {
 			meta.RelocationYear = pgtype.Int2{}
 		} else {
 			meta.RelocationYear = pgtype.Int2{Int16: *input.RelocationYear, Valid: true}

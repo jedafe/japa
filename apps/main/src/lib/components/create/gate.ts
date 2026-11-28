@@ -14,6 +14,21 @@ export interface PublishInput {
 	personaIncomplete?: boolean;
 }
 
+
+/** A required custom field is filled only when it carries a non-empty leaf
+ * value. The composer writes "" when an autocomplete is cleared, repeaters
+ * emit arrays/objects, and null means absent — a bare != null check lets all
+ * three through. */
+export function hasRequiredValue(value: unknown): boolean {
+	if (value == null) return false;
+	if (typeof value === 'string') return value.trim().length > 0;
+	if (Array.isArray(value)) return value.length > 0;
+	if (typeof value === 'object') {
+		return Object.values(value as Record<string, unknown>).some((v) => hasRequiredValue(v));
+	}
+	return true;
+}
+
 export function evaluatePublish(i: PublishInput): { ok: boolean; reason: string | null } {
 	if (i.title.trim().length === 0) return { ok: false, reason: 'create.gate.title' };
 	if (!i.primarySpaceId) return { ok: false, reason: 'create.gate.space' };

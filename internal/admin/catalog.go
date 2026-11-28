@@ -157,8 +157,10 @@ var adminCatalogs = map[string][]CatalogOption{
 	},
 	"community.story_wall.status": {
 		{Value: "draft", Label: "Draft"},
-		{Value: "pending", Label: "Pending"},
+		{Value: "in_review", Label: "In review"},
+		{Value: "scheduled", Label: "Scheduled"},
 		{Value: "published", Label: "Published"},
+		{Value: "archived", Label: "Archived"},
 	},
 	"community.achievements.status": {
 		{Value: "active", Label: "Active"},

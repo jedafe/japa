@@ -5241,5 +5241,7 @@
   "vreq.col.reviewed_by": "Examinée par",
   "vreq.badge_granted": "Vérifié",
   "vreq.loading_evidence": "Chargement des preuves…",
-  "vreq.no_evidence": "Aucune preuve jointe à la soumission"
+  "vreq.no_evidence": "Aucune preuve jointe à la soumission",
+  "app.story.status_in_review": "En révision",
+  "app.story.publish": "Approuver et publier"
 }
