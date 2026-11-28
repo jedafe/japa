@@ -3729,7 +3729,6 @@ export interface Story {
 	author_id?: string;
 	author_verified?: boolean;
 	author_verification_type?: string | null;
-	verification_type?: string | null;
 	title: string;
 	slug: string;
 	body: string;

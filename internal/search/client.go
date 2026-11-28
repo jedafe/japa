@@ -58,7 +58,7 @@ var allIndexes = []string{
 // filterableAttributesByIndex declares which attributes each index exposes
 // for filtering.
 var filterableAttributesByIndex = map[string][]string{
-	IndexPosts:              {"content_type", "status", "relevant_countries", "space_id", "tag_slugs"},
+	IndexPosts:              {"content_type", "status", "relevant_countries", "space_id", "tag_slugs", "origin_space_id", "destination_space_id"},
 	IndexForumThreads:       {"space_id", "solved"},
 	IndexSpaces:             {"level", "status", "verified"},
 	IndexUsers:              {"status"},

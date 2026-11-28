@@ -81,7 +81,12 @@ type contentDocument struct {
 	SpaceID           string   `json:"space_id"`
 	TagSlugs          []string `json:"tag_slugs"`
 	RelevantCountries []string `json:"relevant_countries"`
-	AuthorID          string   `json:"author_user_id"`   // §41 mutual-block filter (never serialized)
+	// §79 — story origin/destination axes, populated only for
+	// content_type=story rows so the axes are exposed for Meilisearch
+	// faceting (empty for every other content type).
+	OriginSpaceID      string `json:"origin_space_id,omitempty"`
+	DestinationSpaceID string `json:"destination_space_id,omitempty"`
+	AuthorID           string `json:"author_user_id"` // §41 mutual-block filter (never serialized)
 	CreatedAt         int64    `json:"created_at"`       // unix timestamp for §54 ?sort=latest
 	EngagementScore   int64    `json:"engagement_score"` // weighted engagement for §54 ?sort=top
 }
@@ -165,6 +170,16 @@ func (ix *Indexer) IndexContent(ctx context.Context, contentID [16]byte) error {
 		EngagementScore:   int64(row.ViewCount) + int64(row.CommentCount)*3 + int64(row.ShareCount)*5 + int64(row.ReshareCount)*2,
 	}
 
+	// §79: story rows carry their canonical origin/destination axes from
+	// story_meta so filtered search can facet on them. Best-effort like the
+	// tag-slug resolution — a story whose meta row is missing still indexes,
+	// just without the facet attributes.
+	if row.ContentType == "story" {
+		origin, dest := ix.resolveStoryAxes(ctx, row.ID)
+		doc.OriginSpaceID = origin
+		doc.DestinationSpaceID = dest
+	}
+
 	if err := ix.engine.UpsertDocuments(ctx, IndexPosts, []contentDocument{doc}); err != nil {
 		return fmt.Errorf("indexing content %s: %w", doc.ID, err)
 	}
@@ -206,6 +221,30 @@ func (ix *Indexer) resolveRelevantCountries(ctx context.Context, geoSpaceID pgty
 	}
 
 	return []string{}
+}
+
+// resolveStoryAxes reads the canonical origin/destination space axes for a
+// story from story_meta (§79) through the sqlc query set — the same path as
+// resolveContentTagSlugs, so it works in both event-driven indexing and the
+// cmd/reindex bulk sweep (which never injects a pool). Best-effort: any error
+// or missing row resolves to empty strings so indexing never fails over
+// facet data.
+func (ix *Indexer) resolveStoryAxes(ctx context.Context, contentID pgtype.UUID) (string, string) {
+	meta, err := ix.latest.GetStoryMetaByContent(ctx, contentID)
+	if err != nil {
+		return "", ""
+	}
+
+	originStr, destStr := "", ""
+	if meta.OriginSpaceID.Valid {
+		originStr = meta.OriginSpaceID.String()
+	}
+
+	if meta.DestinationSpaceID.Valid {
+		destStr = meta.DestinationSpaceID.String()
+	}
+
+	return originStr, destStr
 }
 
 // resolveContentTagSlugs returns the slugs of all tags attached to the given
