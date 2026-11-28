@@ -70,6 +70,7 @@ type StoryDTO struct {
 	DestSpaceID       string `json:"destination_space_id"`
 	DestSpaceName     string `json:"destination_space_name"`
 	DestSpaceCode     string `json:"destination_space_code,omitempty"`
+	DestSpaceSlug     string `json:"destination_space_slug,omitempty"`
 	RelocationYear    int16  `json:"relocation_year,omitempty"`
 	VisaCategory      string `json:"visa_category,omitempty"`
 	Profession        string `json:"profession,omitempty"`
@@ -894,6 +895,10 @@ func rowToDTO(r StoryRow) StoryDTO {
 
 	if r.DestSpaceCode != nil {
 		dto.DestSpaceCode = *r.DestSpaceCode
+	}
+
+	if r.DestSpaceSlug != nil {
+		dto.DestSpaceSlug = *r.DestSpaceSlug
 	}
 
 	if r.RelocationYear.Valid {

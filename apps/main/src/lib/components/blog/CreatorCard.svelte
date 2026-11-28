@@ -17,7 +17,6 @@
 		/** Override for the "Writing in" label — e.g. stories use the
 		 * destination-space semantics ("Destination"), since the author is
 		 * not writing *from* the country the story is about. */
-		spaceLabel?: string | null;
 		/** Author's user ID — required for the follow button to call the API.
 		 * When absent, the follow button is hidden (e.g. anonymous author). */
 		authorId?: string | null;
@@ -37,7 +36,6 @@
 		authorVerificationType = null,
 		spaceName,
 		spaceSlug = null,
-		spaceLabel = null,
 		authorId = null,
 		initiallyFollowing = false,
 		authed = false,
@@ -76,10 +74,10 @@
 		{#if spaceName}
 			{#if spaceSlug}
 				<a href="/spaces/{spaceSlug}" class="mt-1 block text-sm text-[var(--color-primary-text)] hover:underline">
-					{spaceLabel ?? t('blog.writing_in', 'Writing in')} {spaceName}
+					{t('blog.writing_in', 'Writing in')} {spaceName}
 				</a>
 			{:else}
-				<p class="mt-1 text-sm text-[var(--color-text-subtle)]">{spaceLabel ?? t('blog.writing_in', 'Writing in')} {spaceName}</p>
+				<p class="mt-1 text-sm text-[var(--color-text-subtle)]">{t('blog.writing_in', 'Writing in')} {spaceName}</p>
 			{/if}
 		{/if}
 	</div>

@@ -3746,6 +3746,7 @@ export interface Story {
 	destination_space_id: string;
 	destination_space_name: string;
 	destination_space_code?: string;
+	destination_space_slug?: string;
 	relocation_year?: number;
 	visa_category?: string;
 	profession?: string;

@@ -240,7 +240,7 @@
 				authorVerified={story.author_verified}
 				authorVerificationType={story.author_verification_type}
 				spaceName={story.destination_space_name}
-				spaceLabel={t('stories.destination', 'To')}
+				spaceSlug={story.destination_space_slug}
 				authorId={story.author_id}
 				initiallyFollowing={data.initiallyFollowing}
 				authed={data.authed}
