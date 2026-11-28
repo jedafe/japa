@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { evaluatePublish, hasRequiredValue, statusLabel, isExceptionRoute } from './gate';
+import { evaluatePublish, hasRequiredFieldValue, hasRequiredValue, statusLabel, isExceptionRoute } from './gate';
 
 
 describe('hasRequiredValue', () => {
@@ -9,6 +9,8 @@ describe('hasRequiredValue', () => {
 		expect(hasRequiredValue('   ')).toBe(false);
 		expect(hasRequiredValue([])).toBe(false);
 		expect(hasRequiredValue({ min: '', max: '' })).toBe(false);
+		expect(hasRequiredValue([{ name: '', link: '' }])).toBe(false);
+		expect(hasRequiredValue(Number.NaN)).toBe(false);
 	});
 	it('accepts scalar and nested values', () => {
 		expect(hasRequiredValue('FI')).toBe(true);
@@ -16,6 +18,15 @@ describe('hasRequiredValue', () => {
 		expect(hasRequiredValue(false)).toBe(true);
 		expect(hasRequiredValue([{ name: 'Resource' }])).toBe(true);
 		expect(hasRequiredValue({ min: '', max: 20 })).toBe(true);
+	});
+});
+
+describe('hasRequiredFieldValue', () => {
+	it('lets the Journey target satisfy story destination_country', () => {
+		expect(hasRequiredFieldValue('destination_country', '', { story: true, journeyTarget: 'FI' })).toBe(true);
+		expect(hasRequiredFieldValue('destination_country', '', { story: true, journeyTarget: null })).toBe(false);
+		expect(hasRequiredFieldValue('destination_country', '', { story: false, journeyTarget: 'FI' })).toBe(false);
+		expect(hasRequiredFieldValue('origin_country', '', { story: true, journeyTarget: 'FI' })).toBe(false);
 	});
 });
 

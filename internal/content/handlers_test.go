@@ -362,7 +362,7 @@ type captureUpdateDBTX struct {
 func (d *captureUpdateDBTX) Exec(_ context.Context, query string, _ ...interface{}) (pgconn.CommandTag, error) {
 	// The media-field sync deletes + reinserts tracking rows — succeed so
 	// the stubbed update reaches completion.
-	if strings.Contains(query, "content_media_fields") {
+	if strings.Contains(query, "content_media_fields") || strings.Contains(query, "story_meta") || strings.Contains(query, "content_spaces") {
 		return pgconn.CommandTag{}, nil
 	}
 	return pgconn.CommandTag{}, errors.New("unexpected Exec in test")
@@ -371,7 +371,7 @@ func (d *captureUpdateDBTX) Exec(_ context.Context, query string, _ ...interface
 func (d *captureUpdateDBTX) Query(_ context.Context, query string, _ ...interface{}) (pgx.Rows, error) {
 	// Storage-path and media-field-key lookups run on the write querier —
 	// empty sets keep the stubbed update flowing.
-	if strings.Contains(query, "media") || strings.Contains(query, "custom_field") {
+	if strings.Contains(query, "media") || strings.Contains(query, "custom_field") || strings.Contains(query, "content_spaces") {
 		return emptyRows{}, nil
 	}
 	return nil, errors.New("unexpected Query in test")
@@ -384,6 +384,10 @@ func (d *captureUpdateDBTX) QueryRow(_ context.Context, query string, args ...in
 		return structRow{src: d.updateRow}
 	case strings.Contains(query, "-- name: CreateContentRevision"):
 		return structRow{src: &gen.ContentRevision{}}
+	case strings.Contains(query, "-- name: GetCountrySpaceIDByGeoCode"):
+		return uuidRow{Bytes: [16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, Valid: true}
+	case strings.Contains(query, "-- name: GetStoryMetaByContent"):
+		return errRow{err: pgx.ErrNoRows}
 	case strings.Contains(query, "-- name: GetContentByID"):
 		return structRow{src: d.prev}
 	default:
@@ -682,6 +686,17 @@ func (r boolRow) Scan(dest ...any) error {
 	return nil
 }
 
+type uuidRow pgtype.UUID
+
+func (r uuidRow) Scan(dest ...any) error {
+	id, ok := dest[0].(*pgtype.UUID)
+	if !ok {
+		return fmt.Errorf("uuidRow dest is %T, want *pgtype.UUID", dest[0])
+	}
+	*id = pgtype.UUID(r)
+	return nil
+}
+
 // PATCH /content/{id} {author_id} — the override requires
 // content.assign_author and a bot persona target (users.is_bot). Absent or
 // equal-to-stored values are no-ops; real users are rejected outright.
@@ -831,6 +846,10 @@ func TestUpdateContentBotAuthorSkipsReviewQueue(t *testing.T) {
 			// Publishing requires a primary space — a stored one skips the
 			// content_spaces membership probe in the stubbed read layer.
 			SpaceID: newUUID(t),
+			// §79: live stories also require a resolvable destination. Bot
+			// authorship bypasses moderation queueing, not structural metadata.
+			FieldValues:   []byte(`{"destination_country":"FI"}`),
+			TargetCountry: strPtr("FI"),
 		}
 	}
 	updated := &gen.UpdateContentRow{ID: contentID, ContentType: TypeStory, Title: "x", Slug: "s"}

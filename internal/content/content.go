@@ -79,6 +79,11 @@ var ErrMissingRequiredFields = errors.New("missing required custom fields")
 // live content may not.
 var ErrBodyTooShort = errors.New("content body below minimum length")
 
+// ErrInvalidStoryMetadata is returned when structured story metadata is
+// present but outside the §79 contract (currently relocation_year). Drafts
+// may be incomplete; malformed values may not be projected or published.
+var ErrInvalidStoryMetadata = errors.New("invalid story metadata")
+
 // ErrInvalidGuideCategory is returned when a create or update carries a
 // guide_category that either does not exist in the admin-configured set
 // (custom_field_entity_types 'guide_category:*') or is applied to a

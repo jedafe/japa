@@ -22,11 +22,24 @@ export interface PublishInput {
 export function hasRequiredValue(value: unknown): boolean {
 	if (value == null) return false;
 	if (typeof value === 'string') return value.trim().length > 0;
-	if (Array.isArray(value)) return value.length > 0;
+	if (typeof value === 'number') return Number.isFinite(value);
+	if (Array.isArray(value)) return value.some((v) => hasRequiredValue(v));
 	if (typeof value === 'object') {
 		return Object.values(value as Record<string, unknown>).some((v) => hasRequiredValue(v));
 	}
 	return true;
+}
+
+/** Required custom-field check with §79's duplicate destination inputs
+ * canonicalized: the Journey target satisfies destination_country even when
+ * the story_fields autocomplete itself was not filled. */
+export function hasRequiredFieldValue(
+	key: string,
+	value: unknown,
+	opts: { story?: boolean; journeyTarget?: string | null } = {}
+): boolean {
+	if (opts.story && key === 'destination_country' && hasRequiredValue(opts.journeyTarget)) return true;
+	return hasRequiredValue(value);
 }
 
 export function evaluatePublish(i: PublishInput): { ok: boolean; reason: string | null } {

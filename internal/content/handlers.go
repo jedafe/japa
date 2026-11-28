@@ -413,6 +413,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
 			"One or more space IDs do not belong to this platform")
 	case errors.Is(err, ErrMissingRequiredFields):
 		errpkg.WriteError(w, http.StatusBadRequest, "missing_required_fields", err.Error())
+	case errors.Is(err, ErrInvalidStoryMetadata):
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_story_metadata", err.Error())
 	case errors.Is(err, ErrInvalidGuideCategory):
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_guide_category", err.Error())
 	case errors.Is(err, ErrInvalidMediaReference):
@@ -2661,12 +2663,8 @@ func (h *Handlers) PublishContent(w http.ResponseWriter, r *http.Request) {
 	// Drafts may be incomplete, but a publish/review transition must reject
 	// the row instead of clamping it into an unrecoverable queue state.
 	if prevContent.ContentType == TypeStory {
-		_, fieldTarget := contentGeoFromFieldValues(prevContent.FieldValues)
-		target := fieldTarget
-		if prevContent.TargetCountry != nil && *prevContent.TargetCountry != "" {
-			target = *prevContent.TargetCountry
-		}
-		if target == "" {
+		_, target := effectiveStoryJourney(prevContent.FieldValues, prevContent.SourceCountry, prevContent.TargetCountry)
+		if target == nil || *target == "" {
 			errpkg.WriteError(w, http.StatusBadRequest, "missing_destination", "Destination country is required before publishing a story")
 			return
 		}

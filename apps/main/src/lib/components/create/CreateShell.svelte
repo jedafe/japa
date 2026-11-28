@@ -6,7 +6,7 @@
 	import { contentHref } from '#lib/utils/contentLink.js';
 	import { t } from '#lib/i18n/index.js';
 	import { ComposerState, type ComposerDeps } from './composerState.svelte';
-	import { evaluatePublish, hasRequiredValue } from './gate';
+	import { evaluatePublish, hasRequiredFieldValue } from './gate';
 	import { resolveType } from './contentTypeRegistry';
 	import * as createApi from '#lib/api/create.js';
 	import { classifyError } from '#lib/api/create.js';
@@ -317,6 +317,7 @@
 	});
 
 	const isGuide = $derived(selectedType.value === 'guide');
+	const isStory = $derived(selectedType.value === 'story');
 	const isVideo = $derived(selectedType.value === 'video');
 	const isList = $derived(selectedType.value === 'list');
 	const isReview = $derived(selectedType.value === 'review');
@@ -386,7 +387,7 @@
 	const requiredFieldsFilled = $derived(
 		allFieldGroups
 			.flatMap((g) => g.fields)
-			.every((f) => !f.is_required || hasRequiredValue(fieldValues[f.key]))
+			.every((f) => !f.is_required || hasRequiredFieldValue(f.key, fieldValues[f.key], { story: isStory, journeyTarget: targetCountry }))
 	);
 
 	const gate = $derived(
