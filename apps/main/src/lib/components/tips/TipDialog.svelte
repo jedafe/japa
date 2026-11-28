@@ -233,11 +233,11 @@
 
 		{#if internal.length > 0}
 			<p class="mb-1 text-xs font-semibold uppercase text-muted-foreground">{t('tips.with_wallet')}</p>
-			<div class="mb-4 grid grid-cols-2 gap-2">
+			<div class="mb-4 grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
 				{#each internal as m}
 					<button type="button" onclick={() => (method = m)}
 						class="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium transition {method === m ? 'border-primary bg-primary/5' : 'border-border hover:bg-muted'}">
-						<Coins class="size-4" />{m === 'stablecoin' ? t('tips.stablecoin', 'Stablecoin (onchain)') : t('tips.credits')}
+						<Coins class="size-4 shrink-0" /><span class="min-w-0 truncate">{m === 'stablecoin' ? t('tips.stablecoin', 'Stablecoin (onchain)') : t('tips.credits')}</span>
 					</button>
 				{/each}
 			</div>
@@ -245,11 +245,11 @@
 
 		{#if fiat.length > 0}
 			<p class="mb-1 text-xs font-semibold uppercase text-muted-foreground">{t('tips.with_card')}</p>
-			<div class="mb-4 grid grid-cols-2 gap-2">
+			<div class="mb-4 grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
 				{#each fiat as m}
 					<button type="button" onclick={() => (method = m)}
 						class="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium capitalize transition {method === m ? 'border-primary bg-primary/5' : 'border-border hover:bg-muted'}">
-						<CreditCard class="size-4" />{m === 'manual_transfer' ? t('tips.bank_transfer') : (providerLabels[m] ?? m)}
+						<CreditCard class="size-4 shrink-0" /><span class="min-w-0 truncate">{m === 'manual_transfer' ? t('tips.bank_transfer') : (providerLabels[m] ?? m)}</span>
 					</button>
 				{/each}
 			</div>

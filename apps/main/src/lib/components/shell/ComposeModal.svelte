@@ -73,7 +73,7 @@
 	     --current-nav-width / --sidebar-width vars (inherited from .shell).
 	     Falls back to full width on tablet/mobile where the nav/sidebar drop. -->
 	<div
-		class="composer-sheet fixed bottom-0 start-[var(--current-nav-width)] end-[var(--sidebar-width)] z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-[var(--color-border)] bg-[var(--color-surface)] shadow-2xl"
+		class="composer-sheet fixed bottom-0 start-[var(--current-nav-width)] end-[var(--sidebar-width)] z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-[var(--color-border)] bg-[var(--color-surface)] shadow-2xl supports-[height:100dvh]:max-h-[85dvh]"
 		transition:slide={{ duration: 250, axis: 'y' }}
 	>
 		<!-- Drag handle -->
