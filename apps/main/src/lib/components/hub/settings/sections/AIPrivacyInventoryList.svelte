@@ -136,8 +136,8 @@
 							aria-label={toggleLabel(item)}
 							onchange={() => ontoggle(item)}
 						/>
-						<div class="h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50" style="background-color: var(--color-muted)"></div>
-						<div class="absolute start-0.5 h-5 w-5 rounded-full bg-white transition-transform peer-checked:translate-x-5"></div>
+						<div class="pointer-events-none h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50" style="background-color: var(--color-muted)"></div>
+						<div class="pointer-events-none absolute start-0.5 h-5 w-5 rounded-full bg-white transition-transform peer-checked:translate-x-5"></div>
 					</label>
 				</div>
 			{/each}

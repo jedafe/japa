@@ -78,6 +78,7 @@ const adminRoutes: string[] = [
 	'/ads/new',
 	'/affiliate',
 	'/ai',
+	'/ai/privacy',
 	'/ai/tools',
 	'/analytics',
 	'/blog',

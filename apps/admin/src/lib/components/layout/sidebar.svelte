@@ -258,6 +258,7 @@
 			label: t("nav.section.automation", "Automation"),
 			items: [
 				{ path: "/ai", label: t("nav.ai", "AI Tools"), icon: Bot, permission: "admin.ai.view" },
+				{ path: "/ai/privacy", label: t("nav.ai_privacy", "AI Privacy"), icon: Shield, permission: "agent.privacy.manage" },
 				{ path: "/personas", label: t("nav.personas", "AI Personas"), icon: Bot, permission: "persona.view" },
 			{ path: "/persona-voices", label: t("nav.persona_voices", "Persona Voices"), icon: Bot, permission: "persona.view" },
 				{ path: "/studio", label: t("nav.studio", "Content Studio"), icon: Wand, permission: "studio.view" },
