@@ -104,15 +104,16 @@ type ContentAuthorQueries interface {
 // with HTTP concerns (auth context, SSE streaming, JSON responses, RBAC
 // already enforced by router middleware).
 type AgentHTTPHandlers struct {
-	agent     *AgentHandler
-	registry  *ToolHandlerRegistry
-	perms     PermissionChecker
-	sessions  AgentSessionQueries
-	writes    AgentSessionWriteQueries
-	content   ContentAuthorQueries
-	cache     CacheClient // for jc:agent:session:{id} cancel flag
-	engine    *ComparisonEngine
-	preSearch *PreSearcher
+	agent        *AgentHandler
+	registry     *ToolHandlerRegistry
+	perms        PermissionChecker
+	sessions     AgentSessionQueries
+	privacyReads AgentSessionQueries
+	writes       AgentSessionWriteQueries
+	content      ContentAuthorQueries
+	cache        CacheClient // for jc:agent:session:{id} cancel flag
+	engine       *ComparisonEngine
+	preSearch    *PreSearcher
 }
 
 // AgentHTTPOption configures an AgentHTTPHandlers.
@@ -122,7 +123,7 @@ type AgentHTTPOption func(*AgentHTTPHandlers)
 // handler and session queries are required; the registry, perms, content
 // store, and cache are optional but should be provided by the wiring layer.
 func NewAgentHTTPHandlers(agent *AgentHandler, sessions AgentSessionQueries, opts ...AgentHTTPOption) *AgentHTTPHandlers {
-	h := &AgentHTTPHandlers{agent: agent, sessions: sessions}
+	h := &AgentHTTPHandlers{agent: agent, sessions: sessions, privacyReads: sessions}
 	// Backward-compatible default for tests and single-pool wiring: when the
 	// read dependency also implements the write surface, use it until an
 	// explicit writer is injected. Production wiring injects the primary pool
@@ -155,6 +156,14 @@ func WithAgentHTTPPerms(p PermissionChecker) AgentHTTPOption {
 // pass gen.New(database.Writer) here in split-pool deployments.
 func WithAgentSessionWrites(q AgentSessionWriteQueries) AgentHTTPOption {
 	return func(h *AgentHTTPHandlers) { h.writes = q }
+}
+
+// WithAgentPrivacyReads injects the primary-pool query surface used by the
+// low-volume privacy settings reads. Settings users expect read-your-write
+// consistency immediately after toggling an exemption; replica lag must not
+// make a successful write appear lost.
+func WithAgentPrivacyReads(q AgentSessionQueries) AgentHTTPOption {
+	return func(h *AgentHTTPHandlers) { h.privacyReads = q }
 }
 
 // WithAgentContentStore injects the content queries (for reassign-author).
@@ -639,7 +648,7 @@ func mergeAuthorProvenance(fieldValues []byte, assignedBy pgtype.UUID, reason st
 // user_profile values attach to user_profiles.id (not users.id) and content
 // values attach to contents.id. Unknown entity types resolve to no owner and
 // are conservatively denied.
-func cfvEntityOwnedByUser(entity gen.GetCustomFieldValueEntityRow, userID pgtype.UUID, _ ContentAuthorQueries, _ context.Context) bool {
+func cfvEntityOwnedByUser(entity gen.GetCustomFieldValueEntityRow, userID pgtype.UUID) bool {
 	return entity.OwnerUserID.Valid && entity.OwnerUserID == userID
 }
 
@@ -647,41 +656,74 @@ func cfvEntityOwnedByUser(entity gen.GetCustomFieldValueEntityRow, userID pgtype
 // Task 6.07 — GET/PUT /api/v1/me/ai-privacy
 // ---------------------------------------------------------------------------
 
-func parseAIPrivacyFilters(r *http.Request) (*bool, *string, bool) {
-	var exempt *bool
-	if raw := r.URL.Query().Get("exempt"); raw != "" {
-		if raw != "true" && raw != "false" {
-			return nil, nil, false
-		}
-		v := raw == "true"
-		exempt = &v
-	}
+const maxAIPrivacySearchLength = 200
 
-	var q *string
-	if raw := strings.TrimSpace(r.URL.Query().Get("q")); raw != "" {
-		q = &raw
-	}
-
-	return exempt, q, true
+type aiPrivacyListParams struct {
+	Exempt *bool
+	Q      *string
+	Limit  int32
+	Offset int32
 }
 
-func (h *AgentHTTPHandlers) listAIPrivacyContent(r *http.Request, userID pgtype.UUID) ([]gen.ListAIPrivacyContentForUserRow, int64, bool) {
-	exempt, q, valid := parseAIPrivacyFilters(r)
-	if !valid {
-		return nil, 0, false
+func parseAIPrivacyFilters(r *http.Request) (aiPrivacyListParams, bool) {
+	params := aiPrivacyListParams{
+		Limit:  parsePageSize(r),
+		Offset: parsePageOffset(r),
 	}
-	limit := parsePageSize(r)
-	offset := parsePageOffset(r)
 
-	items, err := h.sessions.ListAIPrivacyContentForUser(r.Context(), gen.ListAIPrivacyContentForUserParams{
-		UserID: userID, Exempt: exempt, Q: q, PageOffset: offset, PageLimit: limit,
+	if raw := r.URL.Query().Get("exempt"); raw != "" {
+		if raw != "true" && raw != "false" {
+			return params, false
+		}
+		v := raw == "true"
+		params.Exempt = &v
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("q")); raw != "" {
+		if len(raw) > maxAIPrivacySearchLength {
+			return params, false
+		}
+		params.Q = &raw
+	}
+
+	return params, true
+}
+
+func defaultAIPrivacyInventoryParams(r *http.Request) aiPrivacyListParams {
+	exempt := true
+	return aiPrivacyListParams{
+		Exempt: &exempt,
+		Limit:  parsePageSize(r),
+		Offset: parsePageOffset(r),
+	}
+}
+
+func (h *AgentHTTPHandlers) privacyStore() AgentSessionQueries {
+	if h.privacyReads != nil {
+		return h.privacyReads
+	}
+	return h.sessions
+}
+
+func (h *AgentHTTPHandlers) canViewAllFields(ctx context.Context, userID pgtype.UUID) bool {
+	type superAdminChecker interface {
+		IsSuperAdmin(context.Context, pgtype.UUID) bool
+	}
+	checker, ok := h.perms.(superAdminChecker)
+	return ok && checker.IsSuperAdmin(ctx, userID)
+}
+
+func (h *AgentHTTPHandlers) listAIPrivacyContent(ctx context.Context, userID pgtype.UUID, params aiPrivacyListParams) ([]gen.ListAIPrivacyContentForUserRow, int64, bool) {
+	store := h.privacyStore()
+	items, err := store.ListAIPrivacyContentForUser(ctx, gen.ListAIPrivacyContentForUserParams{
+		UserID: userID, Exempt: params.Exempt, Q: params.Q, PageOffset: params.Offset, PageLimit: params.Limit,
 	})
 	if err != nil {
 		slog.Warn("ai: listing privacy content inventory", "error", err)
 		return nil, 0, false
 	}
-	total, err := h.sessions.CountAIPrivacyContentForUser(r.Context(), gen.CountAIPrivacyContentForUserParams{
-		UserID: userID, Exempt: exempt, Q: q,
+	total, err := store.CountAIPrivacyContentForUser(ctx, gen.CountAIPrivacyContentForUserParams{
+		UserID: userID, Exempt: params.Exempt, Q: params.Q,
 	})
 	if err != nil {
 		slog.Warn("ai: counting privacy content inventory", "error", err)
@@ -690,23 +732,18 @@ func (h *AgentHTTPHandlers) listAIPrivacyContent(r *http.Request, userID pgtype.
 	return items, total, true
 }
 
-func (h *AgentHTTPHandlers) listAIPrivacyCFVs(r *http.Request, userID pgtype.UUID) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, int64, bool) {
-	exempt, q, valid := parseAIPrivacyFilters(r)
-	if !valid {
-		return nil, 0, false
-	}
-	limit := parsePageSize(r)
-	offset := parsePageOffset(r)
-
-	items, err := h.sessions.ListAIPrivacyCustomFieldValuesForUser(r.Context(), gen.ListAIPrivacyCustomFieldValuesForUserParams{
-		UserID: userID, Exempt: exempt, Q: q, PageOffset: offset, PageLimit: limit,
+func (h *AgentHTTPHandlers) listAIPrivacyCFVs(ctx context.Context, userID pgtype.UUID, params aiPrivacyListParams) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, int64, bool) {
+	store := h.privacyStore()
+	canViewAll := h.canViewAllFields(ctx, userID)
+	items, err := store.ListAIPrivacyCustomFieldValuesForUser(ctx, gen.ListAIPrivacyCustomFieldValuesForUserParams{
+		UserID: userID, Exempt: params.Exempt, Q: params.Q, PageOffset: params.Offset, PageLimit: params.Limit, CanViewAll: canViewAll,
 	})
 	if err != nil {
 		slog.Warn("ai: listing privacy custom-field inventory", "error", err)
 		return nil, 0, false
 	}
-	total, err := h.sessions.CountAIPrivacyCustomFieldValuesForUser(r.Context(), gen.CountAIPrivacyCustomFieldValuesForUserParams{
-		UserID: userID, Exempt: exempt, Q: q,
+	total, err := store.CountAIPrivacyCustomFieldValuesForUser(ctx, gen.CountAIPrivacyCustomFieldValuesForUserParams{
+		UserID: userID, Exempt: params.Exempt, Q: params.Q,
 	})
 	if err != nil {
 		slog.Warn("ai: counting privacy custom-field inventory", "error", err)
@@ -733,6 +770,7 @@ func privacyContentItemsToJSON(rows []gen.ListAIPrivacyContentForUserRow) []map[
 func privacyCFVItemsToJSON(rows []gen.ListAIPrivacyCustomFieldValuesForUserRow) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
+		canView := row.CanView != nil && *row.CanView
 		out = append(out, map[string]any{
 			"id":                 row.ID.String(),
 			"parent_entity_type": row.ParentEntityType,
@@ -741,6 +779,7 @@ func privacyCFVItemsToJSON(rows []gen.ListAIPrivacyCustomFieldValuesForUserRow) 
 			"field_key":          row.FieldKey,
 			"parent_title":       row.ParentTitle,
 			"value_preview":      row.ValuePreview,
+			"can_view":           canView,
 			"ai_exempt":          row.AiExempt,
 			"updated_at":         tsToISO(row.UpdatedAt),
 		})
@@ -748,11 +787,11 @@ func privacyCFVItemsToJSON(rows []gen.ListAIPrivacyCustomFieldValuesForUserRow) 
 	return out
 }
 
-func privacyListMeta(total int64, r *http.Request) map[string]any {
+func privacyListMeta(total int64, params aiPrivacyListParams) map[string]any {
 	return map[string]any{
 		"total":       total,
-		"page_size":   parsePageSize(r),
-		"page_offset": parsePageOffset(r),
+		"page_size":   params.Limit,
+		"page_offset": params.Offset,
 	}
 }
 
@@ -766,27 +805,24 @@ func (h *AgentHTTPHandlers) HandleGetAIPrivacy(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	profileExempt, err := h.sessions.GetUserAIExempt(r.Context(), user.UserID)
+	profileExempt, err := h.privacyStore().GetUserAIExempt(r.Context(), user.UserID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		slog.Warn("ai: reading user ai_exempt", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read privacy status")
 		return
 	}
 
-	// The base privacy response is an inventory of current exemptions, so
-	// force exempt=true regardless of any query-string filters.
-	if r.URL.Query().Get("exempt") != "true" {
-		qv := r.URL.Query()
-		qv.Set("exempt", "true")
-		r.URL.RawQuery = qv.Encode()
-	}
+	// The base privacy response is an inventory of current exemptions. It
+	// accepts pagination sizing for the embedded first pages, but search and
+	// exempt filtering belong to the dedicated management endpoints.
+	params := defaultAIPrivacyInventoryParams(r)
 
-	contentRows, contentTotal, ok := h.listAIPrivacyContent(r, user.UserID)
+	contentRows, contentTotal, ok := h.listAIPrivacyContent(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read content privacy inventory")
 		return
 	}
-	cfvRows, cfvTotal, ok := h.listAIPrivacyCFVs(r, user.UserID)
+	cfvRows, cfvTotal, ok := h.listAIPrivacyCFVs(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read custom-field privacy inventory")
 		return
@@ -797,11 +833,11 @@ func (h *AgentHTTPHandlers) HandleGetAIPrivacy(w http.ResponseWriter, r *http.Re
 			"profile_ai_exempt": profileExempt,
 			"content_exemptions": map[string]any{
 				"items": privacyContentItemsToJSON(contentRows),
-				"meta":  privacyListMeta(contentTotal, r),
+				"meta":  privacyListMeta(contentTotal, params),
 			},
 			"custom_field_value_exemptions": map[string]any{
 				"items": privacyCFVItemsToJSON(cfvRows),
-				"meta":  privacyListMeta(cfvTotal, r),
+				"meta":  privacyListMeta(cfvTotal, params),
 			},
 		},
 	})
@@ -814,18 +850,19 @@ func (h *AgentHTTPHandlers) HandleListAIPrivacyContent(w http.ResponseWriter, r 
 	if !ok {
 		return
 	}
-	if _, _, valid := parseAIPrivacyFilters(r); !valid {
-		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "exempt must be true or false")
+	params, valid := parseAIPrivacyFilters(r)
+	if !valid {
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "invalid privacy inventory filters")
 		return
 	}
-	items, total, ok := h.listAIPrivacyContent(r, user.UserID)
+	items, total, ok := h.listAIPrivacyContent(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list content privacy inventory")
 		return
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": privacyContentItemsToJSON(items),
-		"meta": privacyListMeta(total, r),
+		"meta": privacyListMeta(total, params),
 	})
 }
 
@@ -836,18 +873,19 @@ func (h *AgentHTTPHandlers) HandleListAIPrivacyCustomFieldValues(w http.Response
 	if !ok {
 		return
 	}
-	if _, _, valid := parseAIPrivacyFilters(r); !valid {
-		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "exempt must be true or false")
+	params, valid := parseAIPrivacyFilters(r)
+	if !valid {
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "invalid privacy inventory filters")
 		return
 	}
-	items, total, ok := h.listAIPrivacyCFVs(r, user.UserID)
+	items, total, ok := h.listAIPrivacyCFVs(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list custom-field privacy inventory")
 		return
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": privacyCFVItemsToJSON(items),
-		"meta": privacyListMeta(total, r),
+		"meta": privacyListMeta(total, params),
 	})
 }
 
@@ -868,6 +906,17 @@ func (h *AgentHTTPHandlers) privacyWritesAvailable(w http.ResponseWriter) bool {
 // that the content's author_id matches the user (for content) — the SQL
 // queries are platform-scoped for defense-in-depth.
 func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Request) {
+	h.handleSetAIPrivacy(w, r, false)
+}
+
+// HandleAdminSetAIPrivacy sets the ai_exempt flag on any entity. The route is
+// gated by agent.privacy.manage; ownership checks are intentionally bypassed
+// here because this is the §103 administrative override path.
+func (h *AgentHTTPHandlers) HandleAdminSetAIPrivacy(w http.ResponseWriter, r *http.Request) {
+	h.handleSetAIPrivacy(w, r, true)
+}
+
+func (h *AgentHTTPHandlers) handleSetAIPrivacy(w http.ResponseWriter, r *http.Request, adminBypass bool) {
 	user, ok := requireUser(w, r)
 	if !ok {
 		return
@@ -902,7 +951,7 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 	switch input.EntityType {
 	case "profile":
 		// A user may only set the profile exemption on their own user row.
-		if entityID != user.UserID {
+		if !adminBypass && entityID != user.UserID {
 			errpkg.WriteError(w, http.StatusForbidden, "not_owner", "You can only set AI privacy on your own profile")
 			return
 		}
@@ -930,28 +979,31 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 		}})
 
 	case "content":
-		// Verify ownership: the content's author_id must match the user.
-		if h.content == nil {
-			errpkg.WriteError(w, http.StatusServiceUnavailable, "content_store_unavailable", "Content store not configured")
-			return
-		}
-
-		current, err := h.content.GetContentByID(r.Context(), entityID)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				errpkg.WriteError(w, http.StatusNotFound, "content_not_found", "Content not found")
+		// Verify ownership on the user-facing path. The admin override skips
+		// this lookup and relies on the UPDATE's not-found result.
+		if !adminBypass {
+			if h.content == nil {
+				errpkg.WriteError(w, http.StatusServiceUnavailable, "content_store_unavailable", "Content store not configured")
 				return
 			}
 
-			slog.Warn("ai: reading content for privacy", "error", err)
-			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read content")
+			current, err := h.content.GetContentByID(r.Context(), entityID)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					errpkg.WriteError(w, http.StatusNotFound, "content_not_found", "Content not found")
+					return
+				}
 
-			return
-		}
+				slog.Warn("ai: reading content for privacy", "error", err)
+				errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read content")
 
-		if current.AuthorID != user.UserID {
-			errpkg.WriteError(w, http.StatusForbidden, "not_owner", "You can only set AI privacy on your own content")
-			return
+				return
+			}
+
+			if current.AuthorID != user.UserID {
+				errpkg.WriteError(w, http.StatusForbidden, "not_owner", "You can only set AI privacy on your own content")
+				return
+			}
 		}
 
 		row, err := h.writes.SetContentAIExempt(r.Context(), gen.SetContentAIExemptParams{
@@ -984,23 +1036,25 @@ func (h *AgentHTTPHandlers) HandleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 		// - entity_type "user" → entity_id is the user id
 		// - entity_type "user_profile" → user_profiles.user_id matches user
 		// - other entity types → deny (conservative default).
-		entity, err := h.sessions.GetCustomFieldValueEntity(r.Context(), entityID)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				errpkg.WriteError(w, http.StatusNotFound, "field_value_not_found", "Custom field value not found")
+		if !adminBypass {
+			entity, err := h.privacyStore().GetCustomFieldValueEntity(r.Context(), entityID)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					errpkg.WriteError(w, http.StatusNotFound, "field_value_not_found", "Custom field value not found")
+					return
+				}
+
+				slog.Warn("ai: reading cfv entity for ownership check", "error", err)
+				errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to verify ownership")
+
 				return
 			}
 
-			slog.Warn("ai: reading cfv entity for ownership check", "error", err)
-			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to verify ownership")
-
-			return
-		}
-
-		if !cfvEntityOwnedByUser(entity, user.UserID, h.content, r.Context()) {
-			errpkg.WriteError(w, http.StatusForbidden, "not_owner",
-				"You can only set AI privacy on your own data")
-			return
+			if !cfvEntityOwnedByUser(entity, user.UserID) {
+				errpkg.WriteError(w, http.StatusForbidden, "not_owner",
+					"You can only set AI privacy on your own data")
+				return
+			}
 		}
 
 		row, err := h.writes.SetCustomFieldValueAIExempt(r.Context(), gen.SetCustomFieldValueAIExemptParams{

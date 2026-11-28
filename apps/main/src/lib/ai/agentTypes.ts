@@ -143,6 +143,7 @@ export interface AIPrivacyCustomFieldValueItem {
 	field_key: string;
 	parent_title: string;
 	value_preview: string;
+	can_view?: boolean;
 	ai_exempt: boolean;
 	updated_at?: string;
 }

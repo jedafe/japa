@@ -1194,6 +1194,10 @@ func (a *agentUsersAdapter) GetProfile(ctx context.Context, userID pgtype.UUID) 
 	}, nil
 }
 
+func (a *agentUsersAdapter) GetProfileID(ctx context.Context, userID pgtype.UUID) (pgtype.UUID, error) {
+	return a.svc.GetProfileID(ctx, userID)
+}
+
 func (a *agentUsersAdapter) UpdateProfile(ctx context.Context, userID pgtype.UUID, req *ai.UserProfileUpdateRequest) error {
 	var uReq *users.UpdateProfileRequest
 	if req != nil {

@@ -29,8 +29,8 @@
 	type LoaderData = {
 		privacy?: AIPrivacyStatus;
 		profile?: { id?: string };
-		contentInventory?: { items: AIPrivacyContentItem[]; meta?: ListMeta };
-		cfvInventory?: { items: AIPrivacyCustomFieldValueItem[]; meta?: ListMeta };
+		contentInventory?: { items: AIPrivacyContentItem[]; meta?: ListMeta; error?: boolean };
+		cfvInventory?: { items: AIPrivacyCustomFieldValueItem[]; meta?: ListMeta; error?: boolean };
 	};
 
 	let { data, embedded = false }: { data: unknown; embedded?: boolean } = $props();
@@ -72,7 +72,8 @@
 	let contentLoading = $state(false);
 	let contentLoadingMore = $state(false);
 	let contentBusyId = $state('');
-	let contentError = $state('');
+	let contentError = $state(loaded?.contentInventory?.error ? t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.') : '');
+	let contentRequestSeq = 0;
 
 	let cfvItems = $state<AIPrivacyCustomFieldValueItem[]>([...(loaded?.cfvInventory?.items ?? [])]);
 	let cfvTotal = $state(loaded?.cfvInventory?.meta?.total ?? loaded?.cfvInventory?.items?.length ?? 0);
@@ -81,7 +82,8 @@
 	let cfvLoading = $state(false);
 	let cfvLoadingMore = $state(false);
 	let cfvBusyId = $state('');
-	let cfvError = $state('');
+	let cfvError = $state(loaded?.cfvInventory?.error ? t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.') : '');
+	let cfvRequestSeq = 0;
 
 	function metaTotal(meta: unknown, fallback: number): number {
 		const total = (meta as AIPrivacyInventoryMeta | undefined)?.total;
@@ -93,12 +95,14 @@
 	}
 
 	async function loadContent(offset = 0, append = false) {
+		const seq = ++contentRequestSeq;
 		if (append) contentLoadingMore = true;
 		else contentLoading = true;
 		contentError = '';
 		const params = new URLSearchParams({ page_size: String(pageSize), page_offset: String(offset) });
 		if (contentQuery.trim()) params.set('q', contentQuery.trim());
 		const res = await api.getEnvelope<AIPrivacyContentItem[]>(`/me/ai-privacy/content?${params.toString()}`);
+		if (seq !== contentRequestSeq) return;
 		if (res.error) {
 			contentError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.'));
 		} else {
@@ -113,12 +117,14 @@
 	}
 
 	async function loadCFVs(offset = 0, append = false) {
+		const seq = ++cfvRequestSeq;
 		if (append) cfvLoadingMore = true;
 		else cfvLoading = true;
 		cfvError = '';
 		const params = new URLSearchParams({ page_size: String(pageSize), page_offset: String(offset) });
 		if (cfvQuery.trim()) params.set('q', cfvQuery.trim());
 		const res = await api.getEnvelope<AIPrivacyCustomFieldValueItem[]>(`/me/ai-privacy/custom-field-values?${params.toString()}`);
+		if (seq !== cfvRequestSeq) return;
 		if (res.error) {
 			cfvError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.'));
 		} else {
@@ -218,6 +224,7 @@
 		error={contentError}
 		onsearch={searchContent}
 		onloadmore={() => loadContent(contentOffset, true)}
+		onretry={() => loadContent(0, false)}
 		ontoggle={(item) => toggleContent(item as AIPrivacyContentItem)}
 	/>
 
@@ -231,6 +238,7 @@
 		error={cfvError}
 		onsearch={searchCFVs}
 		onloadmore={() => loadCFVs(cfvOffset, true)}
+		onretry={() => loadCFVs(0, false)}
 		ontoggle={(item) => toggleCFV(item as AIPrivacyCustomFieldValueItem)}
 	/>
 

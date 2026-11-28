@@ -158,13 +158,14 @@ WHERE cfv.id = @id;
 -- Returns the entity_type/entity_id for a custom_field_values row plus the
 -- resolved owner user id. user_profile values attach to user_profiles.id,
 -- not users.id, so ownership must be resolved through the profile/content
--- rows rather than comparing entity_id directly.
+-- rows rather than comparing entity_id directly. Content attached to a
+-- soft-deleted row is not manageable through the privacy inventory.
 -- Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Privacy Exemption)
 SELECT cfv.entity_type, cfv.entity_id,
 CASE
     WHEN cfv.entity_type = 'user' THEN cfv.entity_id
     WHEN cfv.entity_type = 'user_profile' THEN up.user_id
-    WHEN cfv.entity_type = 'content' THEN c.author_id
+    WHEN cfv.entity_type = 'content' AND c.deleted_at IS NULL THEN c.author_id
     ELSE NULL::uuid
 END::uuid AS owner_user_id
 FROM custom_field_values cfv
@@ -192,10 +193,11 @@ WHERE id = @id AND deleted_at IS NULL
 RETURNING id, author_id, ai_exempt;
 
 -- name: SetCustomFieldValueAIExempt :one
--- custom_field_values has no the id column; JOIN custom_fields to
--- enforce platform scoping transitively (same pattern as GetCustomFieldValueAIExempt).
+-- JOIN custom_fields to enforce platform scoping transitively (same pattern
+-- as GetCustomFieldValueAIExempt). updated_at records the exemption mutation
+-- for settings audit display.
 UPDATE custom_field_values cfv
-SET ai_exempt = @ai_exempt
+SET ai_exempt = @ai_exempt, updated_at = now()
 FROM custom_fields cf
 WHERE cfv.field_id = cf.id
  AND cfv.id = @id
@@ -213,13 +215,16 @@ RETURNING id, ai_exempt;
 -- =====================================================================
 
 -- name: ListAIPrivacyContentForUser :many
+-- Stable created_at ordering: ai_exempt mutations update updated_at, so a
+-- mutable updated_at sort key would shift rows between offset pages.
 SELECT id, title, content_type, status, ai_exempt, updated_at
 FROM contents
 WHERE author_id = @user_id
   AND deleted_at IS NULL
   AND (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
-  AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || sqlc.narg(q) || '%' OR content_type ILIKE '%' || sqlc.narg(q) || '%')
-ORDER BY updated_at DESC, id DESC
+  AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR content_type ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: CountAIPrivacyContentForUser :one
@@ -228,46 +233,77 @@ FROM contents
 WHERE author_id = @user_id
   AND deleted_at IS NULL
   AND (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
-  AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || sqlc.narg(q) || '%' OR content_type ILIKE '%' || sqlc.narg(q) || '%');
+  AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR content_type ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92));
 
 -- name: ListAIPrivacyCustomFieldValuesForUser :many
-SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
-       cf.label AS field_label, cf.key AS field_key,
-       COALESCE(c.title, 'Profile') AS parent_title,
-       left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
-                     cfv.value_date::text, cfv.value_json::text, ''), 160) AS value_preview,
-       cfv.ai_exempt, cfv.updated_at
-FROM custom_field_values cfv
-JOIN custom_fields cf ON cf.id = cfv.field_id
-LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
-LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
-WHERE (
-    (cfv.entity_type = 'content' AND c.author_id = @user_id AND c.deleted_at IS NULL)
-    OR (cfv.entity_type = 'user' AND cfv.entity_id = @user_id)
-    OR (cfv.entity_type = 'user_profile' AND up.user_id = @user_id)
-  )
-  AND (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::bool)
-  AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || sqlc.narg(q) || '%'
-       OR cf.key ILIKE '%' || sqlc.narg(q) || '%'
-       OR COALESCE(c.title, '') ILIKE '%' || sqlc.narg(q) || '%')
-ORDER BY cfv.updated_at DESC, cfv.id DESC
+-- Ownership-first shape: resolve the caller's small owned entity set first,
+-- then use idx_cfv_entity(entity_type, entity_id) for each CFV lookup. This
+-- avoids scanning unrelated wiki/JCE/visa-route custom field values. Rows
+-- remain visible for privacy management when field-level can_view is false,
+-- but value_preview is redacted in that case (§103 confidentiality amendment).
+WITH owned_entities AS (
+    SELECT 'content'::text AS entity_type, c.id AS entity_id, c.title AS parent_title
+    FROM contents c
+    WHERE c.author_id = @user_id
+      AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT 'user'::text, @user_id::uuid, 'Profile'::text
+    UNION ALL
+    SELECT 'user_profile'::text, up.id, 'Profile'::text
+    FROM user_profiles up
+    WHERE up.user_id = @user_id
+), visible_values AS (
+    SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
+           cf.label AS field_label, cf.key AS field_key,
+           oe.parent_title,
+           left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
+                         cfv.value_date::text, cfv.value_json::text, ''), 160) AS raw_value_preview,
+           (@can_view_all::bool OR EXISTS (
+               SELECT 1
+               FROM custom_field_permissions cfp
+               JOIN user_group_memberships ugm ON ugm.group_id = cfp.user_group_id
+               WHERE cfp.field_id = cfv.field_id
+                 AND ugm.user_id = @user_id
+                 AND cfp.can_view = true
+           )) AS can_view,
+           cfv.ai_exempt, cfv.created_at, cfv.updated_at
+    FROM owned_entities oe
+    JOIN custom_field_values cfv ON cfv.entity_type = oe.entity_type AND cfv.entity_id = oe.entity_id
+    JOIN custom_fields cf ON cf.id = cfv.field_id
+)
+SELECT id, parent_entity_type, parent_entity_id, field_label, field_key, parent_title,
+       CASE WHEN can_view THEN raw_value_preview ELSE '' END AS value_preview,
+       can_view, ai_exempt, updated_at
+FROM visible_values
+WHERE (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR field_label ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR field_key ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR parent_title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: CountAIPrivacyCustomFieldValuesForUser :one
+WITH owned_entities AS (
+    SELECT 'content'::text AS entity_type, c.id AS entity_id, c.title AS parent_title
+    FROM contents c
+    WHERE c.author_id = @user_id
+      AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT 'user'::text, @user_id::uuid, 'Profile'::text
+    UNION ALL
+    SELECT 'user_profile'::text, up.id, 'Profile'::text
+    FROM user_profiles up
+    WHERE up.user_id = @user_id
+)
 SELECT count(*)
-FROM custom_field_values cfv
+FROM owned_entities oe
+JOIN custom_field_values cfv ON cfv.entity_type = oe.entity_type AND cfv.entity_id = oe.entity_id
 JOIN custom_fields cf ON cf.id = cfv.field_id
-LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
-LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
-WHERE (
-    (cfv.entity_type = 'content' AND c.author_id = @user_id AND c.deleted_at IS NULL)
-    OR (cfv.entity_type = 'user' AND cfv.entity_id = @user_id)
-    OR (cfv.entity_type = 'user_profile' AND up.user_id = @user_id)
-  )
-  AND (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::bool)
-  AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || sqlc.narg(q) || '%'
-       OR cf.key ILIKE '%' || sqlc.narg(q) || '%'
-       OR COALESCE(c.title, '') ILIKE '%' || sqlc.narg(q) || '%');
+WHERE (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR cf.key ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR oe.parent_title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92));
 
 -- =====================================================================
 -- Admin aggregates (Phase 6 — GET /admin/agent/tool-stats, cost-report).

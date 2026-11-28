@@ -12,6 +12,15 @@ import type { AgentCapabilities, AIPrefs, AIPrivacyContentItem, AIPrivacyCustomF
  *
  * Ref: japaconnect-engineering/sections/23-main-site-frontend.md (Settings hub)
  */
+async function privacyInventory<T>(ctx: ApiContext, path: string): Promise<{ items: T[]; meta?: import('#lib/types/index.js').ListMeta; error: boolean }> {
+	try {
+		const result = await apiList<T>(ctx, path);
+		return { ...result, error: false };
+	} catch {
+		return { items: [], meta: undefined, error: true };
+	}
+}
+
 export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unknown>> = {
 	profile: (ctx) => apiGet<MeProfile>(ctx, '/me').catch(() => null),
 	account: (ctx) => apiGet<MeProfile>(ctx, '/me').catch(() => null),
@@ -79,10 +88,8 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 		privacy: {
 			privacy: await apiGet<AIPrivacyStatus>(ctx, '/me/ai-privacy').catch(() => ({ profile_ai_exempt: false })),
 			profile: await apiGet<MeProfile>(ctx, '/me').catch(() => ({ id: '' })),
-			contentInventory: await apiList<AIPrivacyContentItem>(ctx, '/me/ai-privacy/content?page_size=10')
-				.catch(() => ({ items: [] as AIPrivacyContentItem[], meta: undefined })),
-			cfvInventory: await apiList<AIPrivacyCustomFieldValueItem>(ctx, '/me/ai-privacy/custom-field-values?page_size=10')
-				.catch(() => ({ items: [] as AIPrivacyCustomFieldValueItem[], meta: undefined }))
+			contentInventory: await privacyInventory<AIPrivacyContentItem>(ctx, '/me/ai-privacy/content?page_size=10'),
+			cfvInventory: await privacyInventory<AIPrivacyCustomFieldValueItem>(ctx, '/me/ai-privacy/custom-field-values?page_size=10')
 		},
 		keys: {
 			providers: await apiGet<unknown>(ctx, '/ai/byok/providers').catch(() => []),

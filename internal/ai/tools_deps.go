@@ -617,6 +617,7 @@ type MenusUpdateMenuItemInput struct {
 // // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (User tools).
 type UsersService interface {
 	GetProfile(ctx context.Context, userID pgtype.UUID) (*UserProfile, error)
+	GetProfileID(ctx context.Context, userID pgtype.UUID) (pgtype.UUID, error)
 	UpdateProfile(ctx context.Context, userID pgtype.UUID, req *UserProfileUpdateRequest) error
 }
 

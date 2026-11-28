@@ -22,6 +22,7 @@
 		error = '',
 		onsearch,
 		onloadmore,
+		onretry,
 		ontoggle
 	}: {
 		kind: 'content' | 'cfv';
@@ -33,6 +34,7 @@
 		error?: string;
 		onsearch: (q: string) => void;
 		onloadmore: () => void;
+		onretry: () => void;
 		ontoggle: (item: Item) => void;
 	} = $props();
 
@@ -50,8 +52,14 @@
 		if (isContent(item)) {
 			return `${item.content_type} · ${item.status}`;
 		}
-		const preview = item.value_preview ? ` — ${item.value_preview}` : '';
+		const preview = item.can_view === false
+			? ` — ${t('settings.ai_privacy.hidden_value', 'Value hidden by field permissions')}`
+			: item.value_preview ? ` — ${item.value_preview}` : '';
 		return `${item.parent_title} · ${item.field_key}${preview}`;
+	}
+
+	function toggleLabel(item: Item): string {
+		return t('settings.ai_privacy.toggle_row_for', 'Toggle AI exemption for {item}').replace('{item}', primaryLabel(item));
 	}
 </script>
 
@@ -92,8 +100,15 @@
 		</form>
 	</div>
 
+	<p class="mt-2 text-xs" style="color: var(--color-muted)">
+		{t('settings.ai_privacy.inventory_immediate', 'Row changes apply immediately; the profile toggle above uses the Save button.')}
+	</p>
+
 	{#if error}
-		<p class="mt-3 rounded-md border px-3 py-2 text-xs" style="border-color: var(--color-danger, #dc2626); color: var(--color-danger, #dc2626)">{error}</p>
+		<div class="mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-xs" style="border-color: var(--color-danger, #dc2626); color: var(--color-danger, #dc2626)">
+			<p>{error}</p>
+			<button type="button" class="font-medium underline" onclick={onretry}>{t('common.retry', 'Retry')}</button>
+		</div>
 	{/if}
 
 	<div class="mt-3 divide-y" style="border-color: var(--color-border)">
@@ -118,7 +133,7 @@
 							class="peer sr-only"
 							checked={item.ai_exempt}
 							disabled={busyId === item.id}
-							aria-label={t('settings.ai_privacy.toggle_row', 'Toggle AI exemption')}
+							aria-label={toggleLabel(item)}
 							onchange={() => ontoggle(item)}
 						/>
 						<div class="h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50" style="background-color: var(--color-muted)"></div>
@@ -134,7 +149,7 @@
 			type="button"
 			class="mt-3 rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50"
 			style="border-color: var(--color-border); color: var(--color-text)"
-			disabled={loadingMore}
+			disabled={loadingMore || loading}
 			onclick={onloadmore}
 		>
 			{loadingMore ? t('common.loading', 'Loading…') : t('settings.ai_privacy.load_more', 'Load more')}

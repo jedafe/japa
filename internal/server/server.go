@@ -3088,6 +3088,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	agentHTTPHandlers := ai.NewAgentHTTPHandlers(
 		agentHandler, gen.New(database.Reader),
 		ai.WithAgentSessionWrites(gen.New(database.Writer)),
+		ai.WithAgentPrivacyReads(gen.New(database.Writer)),
 		ai.WithAgentRegistry(agentRegistry),
 		ai.WithAgentHTTPPerms(rbacResolver),
 		ai.WithAgentContentStore(gen.New(database.Writer)),
@@ -7356,7 +7357,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/me/ai-keys", aiHandlers.HandleListMyAIKeys)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok"), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Post("/me/ai-keys", aiHandlers.HandleCreateMyAIKey)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok"), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Patch("/me/ai-keys/{id}", aiHandlers.HandleUpdateMyAIKey)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok")).
 				Delete("/me/ai-keys/{id}", aiHandlers.HandleDeleteMyAIKey)
@@ -7441,6 +7442,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/me/ai-privacy/content", agentHTTPHandlers.HandleListAIPrivacyContent)
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/me/ai-privacy/custom-field-values", agentHTTPHandlers.HandleListAIPrivacyCustomFieldValues)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Put("/admin/ai-privacy", agentHTTPHandlers.HandleAdminSetAIPrivacy)
 
 			// AI Agent admin routes (Section 103 — Admin Observability).
 			// Session audit trail, tool usage statistics, and cost reporting.

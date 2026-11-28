@@ -247,6 +247,17 @@ func NewService(database *db.DB) *Service {
 	}
 }
 
+// GetProfileID resolves the user_profiles.id for a user (ADR-064a). AI and
+// custom-field integrations need this because user_profile custom field
+// values key entity_id to the profile row, not the users row.
+func (s *Service) GetProfileID(ctx context.Context, userID pgtype.UUID) (pgtype.UUID, error) {
+	profileID, err := s.store.read.GetUserProfileID(ctx, userID)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("getting user profile id: %w", err)
+	}
+	return profileID, nil
+}
+
 // GetProfile returns the user profile for the given user within a platform.
 func (s *Service) GetProfile(ctx context.Context, userID pgtype.UUID) (*UserProfileResponse, error) {
 	p, err := s.store.getProfile(ctx, userID)

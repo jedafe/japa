@@ -105,7 +105,8 @@ FROM contents
 WHERE author_id = $1
   AND deleted_at IS NULL
   AND ($2::bool IS NULL OR ai_exempt = $2::bool)
-  AND ($3::text IS NULL OR title ILIKE '%' || $3 || '%' OR content_type ILIKE '%' || $3 || '%')
+  AND ($3::text IS NULL OR title ILIKE '%' || replace(replace(replace($3::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR content_type ILIKE '%' || replace(replace(replace($3::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
 `
 
 type CountAIPrivacyContentForUserParams struct {
@@ -122,30 +123,36 @@ func (q *Queries) CountAIPrivacyContentForUser(ctx context.Context, arg CountAIP
 }
 
 const countAIPrivacyCustomFieldValuesForUser = `-- name: CountAIPrivacyCustomFieldValuesForUser :one
+WITH owned_entities AS (
+    SELECT 'content'::text AS entity_type, c.id AS entity_id, c.title AS parent_title
+    FROM contents c
+    WHERE c.author_id = $3
+      AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT 'user'::text, $3::uuid, 'Profile'::text
+    UNION ALL
+    SELECT 'user_profile'::text, up.id, 'Profile'::text
+    FROM user_profiles up
+    WHERE up.user_id = $3
+)
 SELECT count(*)
-FROM custom_field_values cfv
+FROM owned_entities oe
+JOIN custom_field_values cfv ON cfv.entity_type = oe.entity_type AND cfv.entity_id = oe.entity_id
 JOIN custom_fields cf ON cf.id = cfv.field_id
-LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
-LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
-WHERE (
-    (cfv.entity_type = 'content' AND c.author_id = $1 AND c.deleted_at IS NULL)
-    OR (cfv.entity_type = 'user' AND cfv.entity_id = $1)
-    OR (cfv.entity_type = 'user_profile' AND up.user_id = $1)
-  )
-  AND ($2::bool IS NULL OR cfv.ai_exempt = $2::bool)
-  AND ($3::text IS NULL OR cf.label ILIKE '%' || $3 || '%'
-       OR cf.key ILIKE '%' || $3 || '%'
-       OR COALESCE(c.title, '') ILIKE '%' || $3 || '%')
+WHERE ($1::bool IS NULL OR cfv.ai_exempt = $1::bool)
+  AND ($2::text IS NULL OR cf.label ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR cf.key ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR oe.parent_title ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
 `
 
 type CountAIPrivacyCustomFieldValuesForUserParams struct {
-	UserID pgtype.UUID `json:"user_id"`
 	Exempt *bool       `json:"exempt"`
 	Q      *string     `json:"q"`
+	UserID pgtype.UUID `json:"user_id"`
 }
 
 func (q *Queries) CountAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg CountAIPrivacyCustomFieldValuesForUserParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countAIPrivacyCustomFieldValuesForUser, arg.UserID, arg.Exempt, arg.Q)
+	row := q.db.QueryRow(ctx, countAIPrivacyCustomFieldValuesForUser, arg.Exempt, arg.Q, arg.UserID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -632,7 +639,7 @@ SELECT cfv.entity_type, cfv.entity_id,
 CASE
     WHEN cfv.entity_type = 'user' THEN cfv.entity_id
     WHEN cfv.entity_type = 'user_profile' THEN up.user_id
-    WHEN cfv.entity_type = 'content' THEN c.author_id
+    WHEN cfv.entity_type = 'content' AND c.deleted_at IS NULL THEN c.author_id
     ELSE NULL::uuid
 END::uuid AS owner_user_id
 FROM custom_field_values cfv
@@ -651,7 +658,8 @@ type GetCustomFieldValueEntityRow struct {
 // Returns the entity_type/entity_id for a custom_field_values row plus the
 // resolved owner user id. user_profile values attach to user_profiles.id,
 // not users.id, so ownership must be resolved through the profile/content
-// rows rather than comparing entity_id directly.
+// rows rather than comparing entity_id directly. Content attached to a
+// soft-deleted row is not manageable through the privacy inventory.
 // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Privacy Exemption)
 func (q *Queries) GetCustomFieldValueEntity(ctx context.Context, id pgtype.UUID) (GetCustomFieldValueEntityRow, error) {
 	row := q.db.QueryRow(ctx, getCustomFieldValueEntity, id)
@@ -679,8 +687,9 @@ FROM contents
 WHERE author_id = $1
   AND deleted_at IS NULL
   AND ($2::bool IS NULL OR ai_exempt = $2::bool)
-  AND ($3::text IS NULL OR title ILIKE '%' || $3 || '%' OR content_type ILIKE '%' || $3 || '%')
-ORDER BY updated_at DESC, id DESC
+  AND ($3::text IS NULL OR title ILIKE '%' || replace(replace(replace($3::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR content_type ILIKE '%' || replace(replace(replace($3::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+ORDER BY created_at DESC, id DESC
 LIMIT $5 OFFSET $4
 `
 
@@ -706,6 +715,8 @@ type ListAIPrivacyContentForUserRow struct {
 // Content rows are directly owned through author_id. Custom field values
 // are owned transitively when attached to the caller's profile or content.
 // =====================================================================
+// Stable created_at ordering: ai_exempt mutations update updated_at, so a
+// mutable updated_at sort key would shift rows between offset pages.
 func (q *Queries) ListAIPrivacyContentForUser(ctx context.Context, arg ListAIPrivacyContentForUserParams) ([]ListAIPrivacyContentForUserRow, error) {
 	rows, err := q.db.Query(ctx, listAIPrivacyContentForUser,
 		arg.UserID,
@@ -740,35 +751,55 @@ func (q *Queries) ListAIPrivacyContentForUser(ctx context.Context, arg ListAIPri
 }
 
 const listAIPrivacyCustomFieldValuesForUser = `-- name: ListAIPrivacyCustomFieldValuesForUser :many
-SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
-       cf.label AS field_label, cf.key AS field_key,
-       COALESCE(c.title, 'Profile') AS parent_title,
-       left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
-                     cfv.value_date::text, cfv.value_json::text, ''), 160) AS value_preview,
-       cfv.ai_exempt, cfv.updated_at
-FROM custom_field_values cfv
-JOIN custom_fields cf ON cf.id = cfv.field_id
-LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
-LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
-WHERE (
-    (cfv.entity_type = 'content' AND c.author_id = $1 AND c.deleted_at IS NULL)
-    OR (cfv.entity_type = 'user' AND cfv.entity_id = $1)
-    OR (cfv.entity_type = 'user_profile' AND up.user_id = $1)
-  )
-  AND ($2::bool IS NULL OR cfv.ai_exempt = $2::bool)
-  AND ($3::text IS NULL OR cf.label ILIKE '%' || $3 || '%'
-       OR cf.key ILIKE '%' || $3 || '%'
-       OR COALESCE(c.title, '') ILIKE '%' || $3 || '%')
-ORDER BY cfv.updated_at DESC, cfv.id DESC
-LIMIT $5 OFFSET $4
+WITH owned_entities AS (
+    SELECT 'content'::text AS entity_type, c.id AS entity_id, c.title AS parent_title
+    FROM contents c
+    WHERE c.author_id = $5
+      AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT 'user'::text, $5::uuid, 'Profile'::text
+    UNION ALL
+    SELECT 'user_profile'::text, up.id, 'Profile'::text
+    FROM user_profiles up
+    WHERE up.user_id = $5
+), visible_values AS (
+    SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
+           cf.label AS field_label, cf.key AS field_key,
+           oe.parent_title,
+           left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
+                         cfv.value_date::text, cfv.value_json::text, ''), 160) AS raw_value_preview,
+           ($6::bool OR EXISTS (
+               SELECT 1
+               FROM custom_field_permissions cfp
+               JOIN user_group_memberships ugm ON ugm.group_id = cfp.user_group_id
+               WHERE cfp.field_id = cfv.field_id
+                 AND ugm.user_id = $5
+                 AND cfp.can_view = true
+           )) AS can_view,
+           cfv.ai_exempt, cfv.created_at, cfv.updated_at
+    FROM owned_entities oe
+    JOIN custom_field_values cfv ON cfv.entity_type = oe.entity_type AND cfv.entity_id = oe.entity_id
+    JOIN custom_fields cf ON cf.id = cfv.field_id
+)
+SELECT id, parent_entity_type, parent_entity_id, field_label, field_key, parent_title,
+       CASE WHEN can_view THEN raw_value_preview ELSE '' END AS value_preview,
+       can_view, ai_exempt, updated_at
+FROM visible_values
+WHERE ($1::bool IS NULL OR ai_exempt = $1::bool)
+  AND ($2::text IS NULL OR field_label ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR field_key ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR parent_title ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+ORDER BY created_at DESC, id DESC
+LIMIT $4 OFFSET $3
 `
 
 type ListAIPrivacyCustomFieldValuesForUserParams struct {
-	UserID     pgtype.UUID `json:"user_id"`
 	Exempt     *bool       `json:"exempt"`
 	Q          *string     `json:"q"`
 	PageOffset int32       `json:"page_offset"`
 	PageLimit  int32       `json:"page_limit"`
+	UserID     pgtype.UUID `json:"user_id"`
+	CanViewAll bool        `json:"can_view_all"`
 }
 
 type ListAIPrivacyCustomFieldValuesForUserRow struct {
@@ -779,17 +810,24 @@ type ListAIPrivacyCustomFieldValuesForUserRow struct {
 	FieldKey         string             `json:"field_key"`
 	ParentTitle      string             `json:"parent_title"`
 	ValuePreview     string             `json:"value_preview"`
+	CanView          *bool              `json:"can_view"`
 	AiExempt         bool               `json:"ai_exempt"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
+// Ownership-first shape: resolve the caller's small owned entity set first,
+// then use idx_cfv_entity(entity_type, entity_id) for each CFV lookup. This
+// avoids scanning unrelated wiki/JCE/visa-route custom field values. Rows
+// remain visible for privacy management when field-level can_view is false,
+// but value_preview is redacted in that case (§103 confidentiality amendment).
 func (q *Queries) ListAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg ListAIPrivacyCustomFieldValuesForUserParams) ([]ListAIPrivacyCustomFieldValuesForUserRow, error) {
 	rows, err := q.db.Query(ctx, listAIPrivacyCustomFieldValuesForUser,
-		arg.UserID,
 		arg.Exempt,
 		arg.Q,
 		arg.PageOffset,
 		arg.PageLimit,
+		arg.UserID,
+		arg.CanViewAll,
 	)
 	if err != nil {
 		return nil, err
@@ -806,6 +844,7 @@ func (q *Queries) ListAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg
 			&i.FieldKey,
 			&i.ParentTitle,
 			&i.ValuePreview,
+			&i.CanView,
 			&i.AiExempt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -999,7 +1038,7 @@ func (q *Queries) SetContentAIExempt(ctx context.Context, arg SetContentAIExempt
 
 const setCustomFieldValueAIExempt = `-- name: SetCustomFieldValueAIExempt :one
 UPDATE custom_field_values cfv
-SET ai_exempt = $1
+SET ai_exempt = $1, updated_at = now()
 FROM custom_fields cf
 WHERE cfv.field_id = cf.id
  AND cfv.id = $2
@@ -1017,8 +1056,9 @@ type SetCustomFieldValueAIExemptRow struct {
 	AiExempt bool        `json:"ai_exempt"`
 }
 
-// custom_field_values has no the id column; JOIN custom_fields to
-// enforce platform scoping transitively (same pattern as GetCustomFieldValueAIExempt).
+// JOIN custom_fields to enforce platform scoping transitively (same pattern
+// as GetCustomFieldValueAIExempt). updated_at records the exemption mutation
+// for settings audit display.
 func (q *Queries) SetCustomFieldValueAIExempt(ctx context.Context, arg SetCustomFieldValueAIExemptParams) (SetCustomFieldValueAIExemptRow, error) {
 	row := q.db.QueryRow(ctx, setCustomFieldValueAIExempt, arg.AiExempt, arg.ID)
 	var i SetCustomFieldValueAIExemptRow

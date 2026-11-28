@@ -344,23 +344,11 @@ func (h *Handlers) HandleCreateMyAIKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Reject throttle: repeated 401s look like key-probing/laundering
-	// (trying lists of credentials until one sticks). After
-	// ai.byok.max_reject_attempts within the hour the create endpoint is
-	// temporarily blocked for this user.
-	if h.cache != nil {
-		rejectKey := fmt.Sprintf("jc:ai:byok:rejects:%s", user.UserID.String())
-
-		if raw, gerr := h.cache.Get(r.Context(), rejectKey); gerr == nil && raw != "" {
-			maxRejects := 5
-			if h.Settings != nil {
-				maxRejects = h.Settings.GetIntOr(r.Context(), "ai.byok.max_reject_attempts", 5)
-			}
-
-			if n, perr := strconv.Atoi(raw); perr == nil && n >= maxRejects {
-				errpkg.WriteError(w, http.StatusTooManyRequests, "too_many_rejected_keys", "Too many rejected keys — try again later")
-				return
-			}
-		}
+	// (trying lists of credentials until one sticks). The same throttle is
+	// enforced before key rotation so PATCH cannot bypass it.
+	if h.byokRejectThrottleExceeded(r.Context(), user.UserID) {
+		errpkg.WriteError(w, http.StatusTooManyRequests, "too_many_rejected_keys", "Too many rejected keys — try again later")
+		return
 	}
 
 	// Verify-before-save: dead credentials are rejected instead of stored.
@@ -442,8 +430,13 @@ func (h *Handlers) HandleUpdateMyAIKey(w http.ResponseWriter, r *http.Request) {
 
 	// Rotating to a dead credential would silently flag 'active' again —
 	// re-verify before persisting, same as create. The probe throttle is
-	// shared so probing via rotate is covered too.
+	// enforced here too so PATCH cannot become an unthrottled probing oracle.
 	if input.APIKey != nil && *input.APIKey != "" {
+		if h.byokRejectThrottleExceeded(r.Context(), user.UserID) {
+			errpkg.WriteError(w, http.StatusTooManyRequests, "too_many_rejected_keys", "Too many rejected keys — try again later")
+			return
+		}
+
 		existing, gerr := h.userKeys.GetForUser(r.Context(), user.UserID, keyID)
 		if gerr != nil {
 			byokErrorStatus(w, gerr)
@@ -461,6 +454,10 @@ func (h *Handlers) HandleUpdateMyAIKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		byokErrorStatus(w, err)
 		return
+	}
+
+	if input.APIKey != nil && *input.APIKey != "" {
+		h.clearByokRejects(r.Context(), user.UserID)
 	}
 
 	slog.Info("ai: user api key updated", "user_id", user.UserID, "key_id", keyID)
@@ -522,6 +519,36 @@ func (h *Handlers) byokKeyRejected(ctx context.Context, providerID pgtype.UUID, 
 	_, verr := p.FetchModels(vctx)
 
 	return IsProviderKeyRejected(verr)
+}
+
+// byokRejectThrottleExceeded reports whether the user has hit the shared
+// create/rotate rejected-credential ceiling for the current one-hour window.
+func (h *Handlers) byokRejectThrottleExceeded(ctx context.Context, userID pgtype.UUID) bool {
+	if h.cache == nil {
+		return false
+	}
+
+	rejectKey := fmt.Sprintf("jc:ai:byok:rejects:%s", userID.String())
+	raw, err := h.cache.Get(ctx, rejectKey)
+	if err != nil || raw == "" {
+		return false
+	}
+
+	maxRejects := 5
+	if h.Settings != nil {
+		maxRejects = h.Settings.GetIntOr(ctx, "ai.byok.max_reject_attempts", 5)
+	}
+
+	n, perr := strconv.Atoi(raw)
+	return perr == nil && n >= maxRejects
+}
+
+// clearByokRejects resets the probe counter after a verified credential is
+// successfully persisted. The fixed-window key keeps its original expiry.
+func (h *Handlers) clearByokRejects(ctx context.Context, userID pgtype.UUID) {
+	if h.cache != nil {
+		_ = h.cache.Set(ctx, fmt.Sprintf("jc:ai:byok:rejects:%s", userID.String()), "0", 3600)
+	}
 }
 
 // bumpByokRejects increments the probe-throttle counter for a user.
