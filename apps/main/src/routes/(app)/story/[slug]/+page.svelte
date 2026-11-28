@@ -237,7 +237,10 @@
 				authorName={story.author_display_name ?? story.author_name}
 				authorUsername={story.author_username}
 				authorAvatarUrl={story.author_avatar}
+				authorVerified={story.author_verified}
+				authorVerificationType={story.author_verification_type}
 				spaceName={story.destination_space_name}
+				spaceLabel={t('stories.destination', 'To')}
 				authorId={story.author_id}
 				initiallyFollowing={data.initiallyFollowing}
 				authed={data.authed}
