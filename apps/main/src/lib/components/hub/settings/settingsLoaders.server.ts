@@ -1,6 +1,6 @@
 import { apiGet, apiList, ApiError, type ApiContext } from '#lib/server/api.js';
 import type { MeProfile, PrivacySettings, AffiliateEarnings, GeoCountry, NotificationPreference, MentorProfile, Payment, DeviceInfo } from '#lib/types/index.js';
-import type { AgentCapabilities, AIPrefs, AIPrivacyStatus } from '#lib/ai/agentTypes.js';
+import type { AgentCapabilities, AIPrefs, AIPrivacyContentItem, AIPrivacyCustomFieldValueItem, AIPrivacyStatus } from '#lib/ai/agentTypes.js';
 
 /**
  * Server-only loader registry — one entry per settings section that needs
@@ -78,7 +78,11 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 	ai: async (ctx) => ({
 		privacy: {
 			privacy: await apiGet<AIPrivacyStatus>(ctx, '/me/ai-privacy').catch(() => ({ profile_ai_exempt: false })),
-			profile: await apiGet<MeProfile>(ctx, '/me').catch(() => ({ id: '' }))
+			profile: await apiGet<MeProfile>(ctx, '/me').catch(() => ({ id: '' })),
+			contentInventory: await apiList<AIPrivacyContentItem>(ctx, '/me/ai-privacy/content?page_size=10')
+				.catch(() => ({ items: [] as AIPrivacyContentItem[], meta: undefined })),
+			cfvInventory: await apiList<AIPrivacyCustomFieldValueItem>(ctx, '/me/ai-privacy/custom-field-values?page_size=10')
+				.catch(() => ({ items: [] as AIPrivacyCustomFieldValueItem[], meta: undefined }))
 		},
 		keys: {
 			providers: await apiGet<unknown>(ctx, '/ai/byok/providers').catch(() => []),

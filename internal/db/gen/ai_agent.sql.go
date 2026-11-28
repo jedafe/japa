@@ -99,6 +99,58 @@ func (q *Queries) CompleteAgentSession(ctx context.Context, arg CompleteAgentSes
 	return i, err
 }
 
+const countAIPrivacyContentForUser = `-- name: CountAIPrivacyContentForUser :one
+SELECT count(*)
+FROM contents
+WHERE author_id = $1
+  AND deleted_at IS NULL
+  AND ($2::bool IS NULL OR ai_exempt = $2::bool)
+  AND ($3::text IS NULL OR title ILIKE '%' || $3 || '%' OR content_type ILIKE '%' || $3 || '%')
+`
+
+type CountAIPrivacyContentForUserParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Exempt *bool       `json:"exempt"`
+	Q      *string     `json:"q"`
+}
+
+func (q *Queries) CountAIPrivacyContentForUser(ctx context.Context, arg CountAIPrivacyContentForUserParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countAIPrivacyContentForUser, arg.UserID, arg.Exempt, arg.Q)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countAIPrivacyCustomFieldValuesForUser = `-- name: CountAIPrivacyCustomFieldValuesForUser :one
+SELECT count(*)
+FROM custom_field_values cfv
+JOIN custom_fields cf ON cf.id = cfv.field_id
+LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
+LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
+WHERE (
+    (cfv.entity_type = 'content' AND c.author_id = $1 AND c.deleted_at IS NULL)
+    OR (cfv.entity_type = 'user' AND cfv.entity_id = $1)
+    OR (cfv.entity_type = 'user_profile' AND up.user_id = $1)
+  )
+  AND ($2::bool IS NULL OR cfv.ai_exempt = $2::bool)
+  AND ($3::text IS NULL OR cf.label ILIKE '%' || $3 || '%'
+       OR cf.key ILIKE '%' || $3 || '%'
+       OR COALESCE(c.title, '') ILIKE '%' || $3 || '%')
+`
+
+type CountAIPrivacyCustomFieldValuesForUserParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Exempt *bool       `json:"exempt"`
+	Q      *string     `json:"q"`
+}
+
+func (q *Queries) CountAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg CountAIPrivacyCustomFieldValuesForUserParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countAIPrivacyCustomFieldValuesForUser, arg.UserID, arg.Exempt, arg.Q)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countAgentSessionsByUser = `-- name: CountAgentSessionsByUser :one
 SELECT COUNT(*) FROM ai_agent_sessions
 WHERE user_id = $1
@@ -576,26 +628,35 @@ func (q *Queries) GetCustomFieldValueAIExempt(ctx context.Context, id pgtype.UUI
 }
 
 const getCustomFieldValueEntity = `-- name: GetCustomFieldValueEntity :one
-SELECT cfv.entity_type, cfv.entity_id
+SELECT cfv.entity_type, cfv.entity_id,
+CASE
+    WHEN cfv.entity_type = 'user' THEN cfv.entity_id
+    WHEN cfv.entity_type = 'user_profile' THEN up.user_id
+    WHEN cfv.entity_type = 'content' THEN c.author_id
+    ELSE NULL::uuid
+END::uuid AS owner_user_id
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
+LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
+LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
 WHERE cfv.id = $1
 `
 
 type GetCustomFieldValueEntityRow struct {
-	EntityType string      `json:"entity_type"`
-	EntityID   pgtype.UUID `json:"entity_id"`
+	EntityType  string      `json:"entity_type"`
+	EntityID    pgtype.UUID `json:"entity_id"`
+	OwnerUserID pgtype.UUID `json:"owner_user_id"`
 }
 
-// Returns the entity_type and entity_id for a custom_field_values row,
-// platform-scoped via the custom_fields JOIN. Used by the PUT /me/ai-privacy
-// handler to verify that the calling user owns the entity the field value
-// is attached to before allowing them to set ai_exempt.
+// Returns the entity_type/entity_id for a custom_field_values row plus the
+// resolved owner user id. user_profile values attach to user_profiles.id,
+// not users.id, so ownership must be resolved through the profile/content
+// rows rather than comparing entity_id directly.
 // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Privacy Exemption)
 func (q *Queries) GetCustomFieldValueEntity(ctx context.Context, id pgtype.UUID) (GetCustomFieldValueEntityRow, error) {
 	row := q.db.QueryRow(ctx, getCustomFieldValueEntity, id)
 	var i GetCustomFieldValueEntityRow
-	err := row.Scan(&i.EntityType, &i.EntityID)
+	err := row.Scan(&i.EntityType, &i.EntityID, &i.OwnerUserID)
 	return i, err
 }
 
@@ -609,6 +670,153 @@ func (q *Queries) GetUserAIExempt(ctx context.Context, id pgtype.UUID) (bool, er
 	var ai_exempt bool
 	err := row.Scan(&ai_exempt)
 	return ai_exempt, err
+}
+
+const listAIPrivacyContentForUser = `-- name: ListAIPrivacyContentForUser :many
+
+SELECT id, title, content_type, status, ai_exempt, updated_at
+FROM contents
+WHERE author_id = $1
+  AND deleted_at IS NULL
+  AND ($2::bool IS NULL OR ai_exempt = $2::bool)
+  AND ($3::text IS NULL OR title ILIKE '%' || $3 || '%' OR content_type ILIKE '%' || $3 || '%')
+ORDER BY updated_at DESC, id DESC
+LIMIT $5 OFFSET $4
+`
+
+type ListAIPrivacyContentForUserParams struct {
+	UserID     pgtype.UUID `json:"user_id"`
+	Exempt     *bool       `json:"exempt"`
+	Q          *string     `json:"q"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
+}
+
+type ListAIPrivacyContentForUserRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	Title       string             `json:"title"`
+	ContentType string             `json:"content_type"`
+	Status      string             `json:"status"`
+	AiExempt    bool               `json:"ai_exempt"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
+// =====================================================================
+// Privacy exemption inventory (GET /me/ai-privacy and management lists).
+// Content rows are directly owned through author_id. Custom field values
+// are owned transitively when attached to the caller's profile or content.
+// =====================================================================
+func (q *Queries) ListAIPrivacyContentForUser(ctx context.Context, arg ListAIPrivacyContentForUserParams) ([]ListAIPrivacyContentForUserRow, error) {
+	rows, err := q.db.Query(ctx, listAIPrivacyContentForUser,
+		arg.UserID,
+		arg.Exempt,
+		arg.Q,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAIPrivacyContentForUserRow
+	for rows.Next() {
+		var i ListAIPrivacyContentForUserRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.ContentType,
+			&i.Status,
+			&i.AiExempt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAIPrivacyCustomFieldValuesForUser = `-- name: ListAIPrivacyCustomFieldValuesForUser :many
+SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
+       cf.label AS field_label, cf.key AS field_key,
+       COALESCE(c.title, 'Profile') AS parent_title,
+       left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
+                     cfv.value_date::text, cfv.value_json::text, ''), 160) AS value_preview,
+       cfv.ai_exempt, cfv.updated_at
+FROM custom_field_values cfv
+JOIN custom_fields cf ON cf.id = cfv.field_id
+LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
+LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
+WHERE (
+    (cfv.entity_type = 'content' AND c.author_id = $1 AND c.deleted_at IS NULL)
+    OR (cfv.entity_type = 'user' AND cfv.entity_id = $1)
+    OR (cfv.entity_type = 'user_profile' AND up.user_id = $1)
+  )
+  AND ($2::bool IS NULL OR cfv.ai_exempt = $2::bool)
+  AND ($3::text IS NULL OR cf.label ILIKE '%' || $3 || '%'
+       OR cf.key ILIKE '%' || $3 || '%'
+       OR COALESCE(c.title, '') ILIKE '%' || $3 || '%')
+ORDER BY cfv.updated_at DESC, cfv.id DESC
+LIMIT $5 OFFSET $4
+`
+
+type ListAIPrivacyCustomFieldValuesForUserParams struct {
+	UserID     pgtype.UUID `json:"user_id"`
+	Exempt     *bool       `json:"exempt"`
+	Q          *string     `json:"q"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
+}
+
+type ListAIPrivacyCustomFieldValuesForUserRow struct {
+	ID               pgtype.UUID        `json:"id"`
+	ParentEntityType string             `json:"parent_entity_type"`
+	ParentEntityID   pgtype.UUID        `json:"parent_entity_id"`
+	FieldLabel       string             `json:"field_label"`
+	FieldKey         string             `json:"field_key"`
+	ParentTitle      string             `json:"parent_title"`
+	ValuePreview     string             `json:"value_preview"`
+	AiExempt         bool               `json:"ai_exempt"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg ListAIPrivacyCustomFieldValuesForUserParams) ([]ListAIPrivacyCustomFieldValuesForUserRow, error) {
+	rows, err := q.db.Query(ctx, listAIPrivacyCustomFieldValuesForUser,
+		arg.UserID,
+		arg.Exempt,
+		arg.Q,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAIPrivacyCustomFieldValuesForUserRow
+	for rows.Next() {
+		var i ListAIPrivacyCustomFieldValuesForUserRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ParentEntityType,
+			&i.ParentEntityID,
+			&i.FieldLabel,
+			&i.FieldKey,
+			&i.ParentTitle,
+			&i.ValuePreview,
+			&i.AiExempt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listAgentSessionsByUser = `-- name: ListAgentSessionsByUser :many

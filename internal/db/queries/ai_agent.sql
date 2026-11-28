@@ -155,14 +155,22 @@ JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.id = @id;
 
 -- name: GetCustomFieldValueEntity :one
--- Returns the entity_type and entity_id for a custom_field_values row,
--- platform-scoped via the custom_fields JOIN. Used by the PUT /me/ai-privacy
--- handler to verify that the calling user owns the entity the field value
--- is attached to before allowing them to set ai_exempt.
+-- Returns the entity_type/entity_id for a custom_field_values row plus the
+-- resolved owner user id. user_profile values attach to user_profiles.id,
+-- not users.id, so ownership must be resolved through the profile/content
+-- rows rather than comparing entity_id directly.
 -- Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Privacy Exemption)
-SELECT cfv.entity_type, cfv.entity_id
+SELECT cfv.entity_type, cfv.entity_id,
+CASE
+    WHEN cfv.entity_type = 'user' THEN cfv.entity_id
+    WHEN cfv.entity_type = 'user_profile' THEN up.user_id
+    WHEN cfv.entity_type = 'content' THEN c.author_id
+    ELSE NULL::uuid
+END::uuid AS owner_user_id
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
+LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
+LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
 WHERE cfv.id = @id;
 
 -- name: GetUserAIExempt :one
@@ -197,6 +205,69 @@ RETURNING cfv.id, cfv.field_id, cfv.ai_exempt;
 UPDATE users SET ai_exempt = @ai_exempt
 WHERE id = @id
 RETURNING id, ai_exempt;
+
+-- =====================================================================
+-- Privacy exemption inventory (GET /me/ai-privacy and management lists).
+-- Content rows are directly owned through author_id. Custom field values
+-- are owned transitively when attached to the caller's profile or content.
+-- =====================================================================
+
+-- name: ListAIPrivacyContentForUser :many
+SELECT id, title, content_type, status, ai_exempt, updated_at
+FROM contents
+WHERE author_id = @user_id
+  AND deleted_at IS NULL
+  AND (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || sqlc.narg(q) || '%' OR content_type ILIKE '%' || sqlc.narg(q) || '%')
+ORDER BY updated_at DESC, id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountAIPrivacyContentForUser :one
+SELECT count(*)
+FROM contents
+WHERE author_id = @user_id
+  AND deleted_at IS NULL
+  AND (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || sqlc.narg(q) || '%' OR content_type ILIKE '%' || sqlc.narg(q) || '%');
+
+-- name: ListAIPrivacyCustomFieldValuesForUser :many
+SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
+       cf.label AS field_label, cf.key AS field_key,
+       COALESCE(c.title, 'Profile') AS parent_title,
+       left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
+                     cfv.value_date::text, cfv.value_json::text, ''), 160) AS value_preview,
+       cfv.ai_exempt, cfv.updated_at
+FROM custom_field_values cfv
+JOIN custom_fields cf ON cf.id = cfv.field_id
+LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
+LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
+WHERE (
+    (cfv.entity_type = 'content' AND c.author_id = @user_id AND c.deleted_at IS NULL)
+    OR (cfv.entity_type = 'user' AND cfv.entity_id = @user_id)
+    OR (cfv.entity_type = 'user_profile' AND up.user_id = @user_id)
+  )
+  AND (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || sqlc.narg(q) || '%'
+       OR cf.key ILIKE '%' || sqlc.narg(q) || '%'
+       OR COALESCE(c.title, '') ILIKE '%' || sqlc.narg(q) || '%')
+ORDER BY cfv.updated_at DESC, cfv.id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountAIPrivacyCustomFieldValuesForUser :one
+SELECT count(*)
+FROM custom_field_values cfv
+JOIN custom_fields cf ON cf.id = cfv.field_id
+LEFT JOIN contents c ON cfv.entity_type = 'content' AND c.id = cfv.entity_id
+LEFT JOIN user_profiles up ON cfv.entity_type = 'user_profile' AND up.id = cfv.entity_id
+WHERE (
+    (cfv.entity_type = 'content' AND c.author_id = @user_id AND c.deleted_at IS NULL)
+    OR (cfv.entity_type = 'user' AND cfv.entity_id = @user_id)
+    OR (cfv.entity_type = 'user_profile' AND up.user_id = @user_id)
+  )
+  AND (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || sqlc.narg(q) || '%'
+       OR cf.key ILIKE '%' || sqlc.narg(q) || '%'
+       OR COALESCE(c.title, '') ILIKE '%' || sqlc.narg(q) || '%');
 
 -- =====================================================================
 -- Admin aggregates (Phase 6 — GET /admin/agent/tool-stats, cost-report).

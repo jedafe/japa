@@ -1,14 +1,11 @@
 <script lang="ts">
 	/**
-	 * AI Privacy settings — manages the user's `ai_exempt` flag.
+	 * AI Privacy settings — profile-level exemption plus ownership-scoped
+	 * content/custom-field inventory management.
 	 *
-	 * GET /api/v1/me/ai-privacy → { profile_ai_exempt: boolean }
-	 * PUT /api/v1/me/ai-privacy { entity_type: "profile", entity_id: <self>, ai_exempt: bool }
-	 *
-	 * When `profile_ai_exempt` is true, the AI agent's privacy layer blocks
-	 * the user's profile data from being read by agent tools. The user can
-	 * also exempt individual content rows and custom field values from the
-	 * content edit pages (future: per-item toggles on dashboard content list).
+	 * GET /api/v1/me/ai-privacy → profile flag + current exemption summary
+	 * GET /api/v1/me/ai-privacy/content|custom-field-values → management inventory
+	 * PUT /api/v1/me/ai-privacy { entity_type, entity_id, ai_exempt }
 	 *
 	 * Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Privacy Exemption)
 	 * Ref: japaconnect-engineering/roadmaps/ROADMAP-AI-AGENT.md (Phase 10, task 10.05)
@@ -17,27 +14,36 @@
 	import { t } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
 	import SettingsSection from '#lib/components/hub/SettingsSection.svelte';
+	import AIPrivacyInventoryList from './AIPrivacyInventoryList.svelte';
 	import { DirtyForm } from '#lib/components/hub/useDirtyForm.svelte.js';
 	import { Shield, ShieldCheck } from 'lucide-svelte';
-	import type { AIPrivacyStatus, AIPrivacyUpdateResult } from '#lib/ai/agentTypes.js';
+	import type {
+		AIPrivacyContentItem,
+		AIPrivacyCustomFieldValueItem,
+		AIPrivacyInventoryMeta,
+		AIPrivacyStatus,
+		AIPrivacyUpdateResult
+	} from '#lib/ai/agentTypes.js';
+	import type { ListMeta } from '#lib/types/index.js';
+
+	type LoaderData = {
+		privacy?: AIPrivacyStatus;
+		profile?: { id?: string };
+		contentInventory?: { items: AIPrivacyContentItem[]; meta?: ListMeta };
+		cfvInventory?: { items: AIPrivacyCustomFieldValueItem[]; meta?: ListMeta };
+	};
 
 	let { data, embedded = false }: { data: unknown; embedded?: boolean } = $props();
 
-	// The loader returns { privacy: { profile_ai_exempt }, profile: { id } }.
-	// Degrade to safe defaults when either fetch failed.
-	const loaded = $derived(data as { privacy?: AIPrivacyStatus; profile?: { id?: string } } | null);
-	const initial = $derived(loaded?.privacy ?? { profile_ai_exempt: false });
-	const userId = $derived(loaded?.profile?.id ?? '');
+	const loaded = untrack(() => data as LoaderData | null);
+	const initial = loaded?.privacy ?? { profile_ai_exempt: false };
+	const userId = loaded?.profile?.id ?? '';
+	const pageSize = 10;
 
-	// Single-boolean form — DirtyForm provides saving/error/saved state via
-	// form.saving and form.error; SettingsSection renders the save bar.
+	// Profile-level exemption form — DirtyForm provides saving/error/saved state.
 	const form = new DirtyForm(
 		untrack(() => ({ profile_ai_exempt: initial.profile_ai_exempt ?? false })),
 		async (v) => {
-			// entity_id is the user's own ID — the backend rejects any other
-			// value with 403 `not_owner`. The id comes from the /me fetch in
-			// the settings loader. If it is missing (the /me fetch failed),
-			// we cannot update — surface an error rather than sending a bad id.
 			if (!userId) {
 				const msg = t('settings.ai_privacy.no_user_id', 'Could not resolve your user ID. Please reload the page.');
 				return { data: null, error: { message: msg, status: 400 }, status: 400 };
@@ -47,15 +53,125 @@
 				entity_id: userId,
 				ai_exempt: v.profile_ai_exempt
 			});
-			if (res.error) {
-				return { data: null, error: res.error, status: res.status };
-			}
+			if (res.error) return { data: null, error: res.error, status: res.status };
 			return { data: res.data, error: null, status: res.status };
 		}
 	);
 
-	function toggle(next: boolean) {
+	function toggleProfile(next: boolean) {
 		form.set({ profile_ai_exempt: next });
+	}
+
+	// Per-item inventory is independent of the profile form: each toggle calls
+	// PUT /me/ai-privacy immediately, matching the backend's ownership-safe
+	// entity_type/entity_id contract.
+	let contentItems = $state<AIPrivacyContentItem[]>([...(loaded?.contentInventory?.items ?? [])]);
+	let contentTotal = $state(loaded?.contentInventory?.meta?.total ?? loaded?.contentInventory?.items?.length ?? 0);
+	let contentOffset = $state(loaded?.contentInventory?.items?.length ?? 0);
+	let contentQuery = $state('');
+	let contentLoading = $state(false);
+	let contentLoadingMore = $state(false);
+	let contentBusyId = $state('');
+	let contentError = $state('');
+
+	let cfvItems = $state<AIPrivacyCustomFieldValueItem[]>([...(loaded?.cfvInventory?.items ?? [])]);
+	let cfvTotal = $state(loaded?.cfvInventory?.meta?.total ?? loaded?.cfvInventory?.items?.length ?? 0);
+	let cfvOffset = $state(loaded?.cfvInventory?.items?.length ?? 0);
+	let cfvQuery = $state('');
+	let cfvLoading = $state(false);
+	let cfvLoadingMore = $state(false);
+	let cfvBusyId = $state('');
+	let cfvError = $state('');
+
+	function metaTotal(meta: unknown, fallback: number): number {
+		const total = (meta as AIPrivacyInventoryMeta | undefined)?.total;
+		return typeof total === 'number' ? total : fallback;
+	}
+
+	function inventoryErrorMessage(err: { message?: string } | null, fallback: string): string {
+		return err?.message || fallback;
+	}
+
+	async function loadContent(offset = 0, append = false) {
+		if (append) contentLoadingMore = true;
+		else contentLoading = true;
+		contentError = '';
+		const params = new URLSearchParams({ page_size: String(pageSize), page_offset: String(offset) });
+		if (contentQuery.trim()) params.set('q', contentQuery.trim());
+		const res = await api.getEnvelope<AIPrivacyContentItem[]>(`/me/ai-privacy/content?${params.toString()}`);
+		if (res.error) {
+			contentError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.'));
+		} else {
+			const next = res.data ?? [];
+			const existing = new Set(append ? contentItems.map((item) => item.id) : []);
+			contentItems = append ? [...contentItems, ...next.filter((item) => !existing.has(item.id))] : next;
+			contentOffset = offset + next.length;
+			contentTotal = metaTotal(res.envelope?.meta, contentItems.length);
+		}
+		contentLoading = false;
+		contentLoadingMore = false;
+	}
+
+	async function loadCFVs(offset = 0, append = false) {
+		if (append) cfvLoadingMore = true;
+		else cfvLoading = true;
+		cfvError = '';
+		const params = new URLSearchParams({ page_size: String(pageSize), page_offset: String(offset) });
+		if (cfvQuery.trim()) params.set('q', cfvQuery.trim());
+		const res = await api.getEnvelope<AIPrivacyCustomFieldValueItem[]>(`/me/ai-privacy/custom-field-values?${params.toString()}`);
+		if (res.error) {
+			cfvError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.'));
+		} else {
+			const next = res.data ?? [];
+			const existing = new Set(append ? cfvItems.map((item) => item.id) : []);
+			cfvItems = append ? [...cfvItems, ...next.filter((item) => !existing.has(item.id))] : next;
+			cfvOffset = offset + next.length;
+			cfvTotal = metaTotal(res.envelope?.meta, cfvItems.length);
+		}
+		cfvLoading = false;
+		cfvLoadingMore = false;
+	}
+
+	function searchContent(q: string) {
+		contentQuery = q;
+		loadContent(0, false);
+	}
+
+	function searchCFVs(q: string) {
+		cfvQuery = q;
+		loadCFVs(0, false);
+	}
+
+	async function toggleContent(item: AIPrivacyContentItem) {
+		contentBusyId = item.id;
+		contentError = '';
+		const res = await api.put<AIPrivacyUpdateResult>('/me/ai-privacy', {
+			entity_type: 'content',
+			entity_id: item.id,
+			ai_exempt: !item.ai_exempt
+		});
+		if (res.error) {
+			contentError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.'));
+		} else {
+			contentItems = contentItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: !item.ai_exempt } : row));
+		}
+		contentBusyId = '';
+	}
+
+	async function toggleCFV(item: AIPrivacyCustomFieldValueItem) {
+		cfvBusyId = item.id;
+		cfvError = '';
+		const res = await api.put<AIPrivacyUpdateResult>('/me/ai-privacy', {
+			entity_type: 'custom_field_value',
+			entity_id: item.id,
+			ai_exempt: !item.ai_exempt
+		});
+		if (res.error) {
+			cfvError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.'));
+		} else {
+			cfvItems = cfvItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: !item.ai_exempt } : row));
+		}
+		cfvBusyId = '';
 	}
 </script>
 
@@ -84,20 +200,40 @@
 					aria-label={t('settings.ai_privacy.profile_exempt_title', 'Exempt my profile from AI agent access')}
 					checked={form.values.profile_ai_exempt}
 					disabled={form.saving}
-					onchange={(e) => toggle(e.currentTarget.checked)}
+					onchange={(e) => toggleProfile(e.currentTarget.checked)}
 				/>
-				<div
-					class="h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50"
-					style="background-color: var(--color-muted)"
-				></div>
-				<div
-					class="absolute start-0.5 h-5 w-5 rounded-full bg-white transition-transform peer-checked:translate-x-5"
-				></div>
+				<div class="h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50" style="background-color: var(--color-muted)"></div>
+				<div class="absolute start-0.5 h-5 w-5 rounded-full bg-white transition-transform peer-checked:translate-x-5"></div>
 			</label>
 		</div>
 	</div>
 
-	<!-- Info box: what is exempted -->
+	<AIPrivacyInventoryList
+		kind="content"
+		items={contentItems}
+		total={contentTotal}
+		loading={contentLoading}
+		loadingMore={contentLoadingMore}
+		busyId={contentBusyId}
+		error={contentError}
+		onsearch={searchContent}
+		onloadmore={() => loadContent(contentOffset, true)}
+		ontoggle={(item) => toggleContent(item as AIPrivacyContentItem)}
+	/>
+
+	<AIPrivacyInventoryList
+		kind="cfv"
+		items={cfvItems}
+		total={cfvTotal}
+		loading={cfvLoading}
+		loadingMore={cfvLoadingMore}
+		busyId={cfvBusyId}
+		error={cfvError}
+		onsearch={searchCFVs}
+		onloadmore={() => loadCFVs(cfvOffset, true)}
+		ontoggle={(item) => toggleCFV(item as AIPrivacyCustomFieldValueItem)}
+	/>
+
 	<div class="mt-4 rounded-md border p-3 text-xs" style="border-color: var(--color-border); background-color: var(--color-background)">
 		<p class="font-medium" style="color: var(--color-text)">
 			{t('settings.ai_privacy.what_is_exempted', 'What does AI exemption do?')}

@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -47,6 +48,9 @@ type stubAgentSessions struct {
 	cfvExempt     bool
 	// CFV entity ownership lookup (keyed by CFV ID).
 	cfvEntities map[string]gen.GetCustomFieldValueEntityRow
+	// Privacy inventory rows returned by the ownership-scoped queries.
+	privacyContent []gen.ListAIPrivacyContentForUserRow
+	privacyCFVs    []gen.ListAIPrivacyCustomFieldValuesForUserRow
 	// Admin aggregates.
 	toolStats  []gen.GetAgentToolStatsRow
 	costReport []gen.GetAgentCostReportRow
@@ -177,6 +181,64 @@ func (s *stubAgentSessions) GetCustomFieldValueEntity(_ context.Context, id pgty
 func (s *stubAgentSessions) GetUserAIExempt(_ context.Context, id pgtype.UUID) (bool, error) {
 	_ = id
 	return s.userExempt, nil
+}
+
+func privacyFilterMatches(exemptFilter *bool, exempt bool, q *string, haystacks ...string) bool {
+	if exemptFilter != nil && exempt != *exemptFilter {
+		return false
+	}
+	if q != nil {
+		needle := strings.ToLower(*q)
+		matched := false
+		for _, value := range haystacks {
+			if strings.Contains(strings.ToLower(value), needle) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *stubAgentSessions) filteredPrivacyContent(arg gen.ListAIPrivacyContentForUserParams) []gen.ListAIPrivacyContentForUserRow {
+	out := make([]gen.ListAIPrivacyContentForUserRow, 0, len(s.privacyContent))
+	for _, row := range s.privacyContent {
+		if privacyFilterMatches(arg.Exempt, row.AiExempt, arg.Q, row.Title, row.ContentType) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (s *stubAgentSessions) ListAIPrivacyContentForUser(_ context.Context, arg gen.ListAIPrivacyContentForUserParams) ([]gen.ListAIPrivacyContentForUserRow, error) {
+	return s.filteredPrivacyContent(arg), nil
+}
+
+func (s *stubAgentSessions) CountAIPrivacyContentForUser(_ context.Context, arg gen.CountAIPrivacyContentForUserParams) (int64, error) {
+	rows := s.filteredPrivacyContent(gen.ListAIPrivacyContentForUserParams{Exempt: arg.Exempt, Q: arg.Q})
+	return int64(len(rows)), nil
+}
+
+func (s *stubAgentSessions) filteredPrivacyCFVs(arg gen.ListAIPrivacyCustomFieldValuesForUserParams) []gen.ListAIPrivacyCustomFieldValuesForUserRow {
+	out := make([]gen.ListAIPrivacyCustomFieldValuesForUserRow, 0, len(s.privacyCFVs))
+	for _, row := range s.privacyCFVs {
+		if privacyFilterMatches(arg.Exempt, row.AiExempt, arg.Q, row.FieldLabel, row.FieldKey, row.ParentTitle) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (s *stubAgentSessions) ListAIPrivacyCustomFieldValuesForUser(_ context.Context, arg gen.ListAIPrivacyCustomFieldValuesForUserParams) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, error) {
+	return s.filteredPrivacyCFVs(arg), nil
+}
+
+func (s *stubAgentSessions) CountAIPrivacyCustomFieldValuesForUser(_ context.Context, arg gen.CountAIPrivacyCustomFieldValuesForUserParams) (int64, error) {
+	rows := s.filteredPrivacyCFVs(gen.ListAIPrivacyCustomFieldValuesForUserParams{Exempt: arg.Exempt, Q: arg.Q})
+	return int64(len(rows)), nil
 }
 
 func (s *stubAgentSessions) SetContentAIExempt(_ context.Context, arg gen.SetContentAIExemptParams) (gen.SetContentAIExemptRow, error) {
@@ -966,6 +1028,194 @@ func TestHandleGetAIPrivacy_Success(t *testing.T) {
 	}
 }
 
+func TestHandleGetAIPrivacy_IncludesExemptInventory(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	sessions.userExempt = true
+
+	exemptContentID := randomUUID()
+	visibleContentID := randomUUID()
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: exemptContentID, Title: "Private visa notes", ContentType: "post", Status: "published", AiExempt: true},
+		{ID: visibleContentID, Title: "Public guide", ContentType: "guide", Status: "published", AiExempt: false},
+	}
+	exemptCFVID := randomUUID()
+	sessions.privacyCFVs = []gen.ListAIPrivacyCustomFieldValuesForUserRow{
+		{
+			ID:               exemptCFVID,
+			ParentEntityType: "user_profile",
+			ParentEntityID:   randomUUID(),
+			FieldLabel:       "Medical notes",
+			FieldKey:         "medical_notes",
+			ParentTitle:      "Profile",
+			ValuePreview:     "private",
+			AiExempt:         true,
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleGetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	var resp struct {
+		Data struct {
+			ProfileAIExempt bool `json:"profile_ai_exempt"`
+			Content         struct {
+				Items []struct {
+					ID       string `json:"id"`
+					Title    string `json:"title"`
+					AIExempt bool   `json:"ai_exempt"`
+				} `json:"items"`
+				Meta struct {
+					Total int64 `json:"total"`
+				} `json:"meta"`
+			} `json:"content_exemptions"`
+			CFVs struct {
+				Items []struct {
+					ID          string `json:"id"`
+					FieldLabel  string `json:"field_label"`
+					ParentTitle string `json:"parent_title"`
+				} `json:"items"`
+				Meta struct {
+					Total int64 `json:"total"`
+				} `json:"meta"`
+			} `json:"custom_field_value_exemptions"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if !resp.Data.ProfileAIExempt {
+		t.Error("profile_ai_exempt = false, want true")
+	}
+	if resp.Data.Content.Meta.Total != 1 || len(resp.Data.Content.Items) != 1 {
+		t.Fatalf("content inventory total/items = %d/%d, want 1/1", resp.Data.Content.Meta.Total, len(resp.Data.Content.Items))
+	}
+	if got := resp.Data.Content.Items[0].ID; got != exemptContentID.String() {
+		t.Errorf("exempt content id = %q, want %q", got, exemptContentID.String())
+	}
+	if resp.Data.CFVs.Meta.Total != 1 || len(resp.Data.CFVs.Items) != 1 {
+		t.Fatalf("cfv inventory total/items = %d/%d, want 1/1", resp.Data.CFVs.Meta.Total, len(resp.Data.CFVs.Items))
+	}
+	if got := resp.Data.CFVs.Items[0].ID; got != exemptCFVID.String() {
+		t.Errorf("exempt cfv id = %q, want %q", got, exemptCFVID.String())
+	}
+}
+
+func TestHandleListAIPrivacyContent_Filters(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	matchID := randomUUID()
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: matchID, Title: "Family sponsorship notes", ContentType: "post", AiExempt: true},
+		{ID: randomUUID(), Title: "Public housing guide", ContentType: "guide", AiExempt: false},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?exempt=true&q=sponsorship&page_size=10", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	var resp struct {
+		Data []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Meta.Total != 1 || len(resp.Data) != 1 || resp.Data[0].ID != matchID.String() {
+		t.Fatalf("filtered content inventory = %+v total %d, want only %s", resp.Data, resp.Meta.Total, matchID.String())
+	}
+}
+
+func TestHandleListAIPrivacyContent_InvalidExempt(t *testing.T) {
+	t.Parallel()
+	h, _, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?exempt=maybe", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	if got := decodeError(t, w.Body)["code"]; got != "validation_error" {
+		t.Errorf("error code = %q, want validation_error", got)
+	}
+}
+
+func TestHandleListAIPrivacyCustomFieldValues_Filters(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	matchID := randomUUID()
+	sessions.privacyCFVs = []gen.ListAIPrivacyCustomFieldValuesForUserRow{
+		{
+			ID:               matchID,
+			ParentEntityType: "content",
+			ParentEntityID:   randomUUID(),
+			FieldLabel:       "Case number",
+			FieldKey:         "case_number",
+			ParentTitle:      "Visa application",
+			ValuePreview:     "RC123",
+			AiExempt:         false,
+		},
+		{
+			ID:               randomUUID(),
+			ParentEntityType: "user_profile",
+			ParentEntityID:   randomUUID(),
+			FieldLabel:       "Medical notes",
+			FieldKey:         "medical_notes",
+			ParentTitle:      "Profile",
+			ValuePreview:     "private",
+			AiExempt:         true,
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/custom-field-values?exempt=false&q=case", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyCustomFieldValues(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	var resp struct {
+		Data []struct {
+			ID               string `json:"id"`
+			ParentEntityType string `json:"parent_entity_type"`
+			FieldLabel       string `json:"field_label"`
+		} `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Meta.Total != 1 || len(resp.Data) != 1 || resp.Data[0].ID != matchID.String() {
+		t.Fatalf("filtered cfv inventory = %+v total %d, want only %s", resp.Data, resp.Meta.Total, matchID.String())
+	}
+}
+
 func TestHandleSetAIPrivacy_Profile(t *testing.T) {
 	t.Parallel()
 	h, _, _, _ := newTestAgentHTTPHandlers(t)
@@ -1060,8 +1310,9 @@ func TestHandleSetAIPrivacy_CFV_UserEntityOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "user",
-		EntityID:   user.UserID, // owned by the user
+		EntityType:  "user",
+		EntityID:    user.UserID, // owned by the user
+		OwnerUserID: user.UserID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1083,8 +1334,9 @@ func TestHandleSetAIPrivacy_CFV_UserEntityNotOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "user",
-		EntityID:   otherUID, // owned by someone else
+		EntityType:  "user",
+		EntityID:    otherUID, // owned by someone else
+		OwnerUserID: otherUID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1117,8 +1369,9 @@ func TestHandleSetAIPrivacy_CFV_ContentEntityOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "content",
-		EntityID:   contentID,
+		EntityType:  "content",
+		EntityID:    contentID,
+		OwnerUserID: user.UserID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1147,8 +1400,9 @@ func TestHandleSetAIPrivacy_CFV_ContentEntityNotOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "content",
-		EntityID:   contentID,
+		EntityType:  "content",
+		EntityID:    contentID,
+		OwnerUserID: otherUID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1159,6 +1413,33 @@ func TestHandleSetAIPrivacy_CFV_ContentEntityNotOwner(t *testing.T) {
 
 	if w.Code != http.StatusForbidden {
 		t.Errorf("status = %d, want %d (not owner)", w.Code, http.StatusForbidden)
+	}
+}
+
+func TestHandleSetAIPrivacy_CFV_UserProfileEntityOwner(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	// Regression coverage for ADR-064a: profile custom-field values attach to
+	// user_profiles.id, so entity_id intentionally differs from users.id. The
+	// SQL ownership lookup resolves the profile owner through user_profiles.
+	profileID := randomUUID()
+	cfvID := randomUUID()
+	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
+		EntityType:  "user_profile",
+		EntityID:    profileID,
+		OwnerUserID: user.UserID,
+	}
+
+	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
+	req := httptest.NewRequest(http.MethodPut, "/me/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleSetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
 	}
 }
 
