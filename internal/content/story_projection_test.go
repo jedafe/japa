@@ -121,3 +121,48 @@ func TestEffectiveStoryJourneyForUpdateStoredColumnWinsOverStoredField(t *testin
 		t.Fatalf("target = %v, want FI", target)
 	}
 }
+
+func TestEffectiveStoryJourneyForUpdateExplicitEmptyClears(t *testing.T) {
+	storedSource := "NG"
+	storedFields := []byte(`{"origin_country":"NG","destination_country":"FI"}`)
+	empty := ""
+
+	source, _ := effectiveStoryJourneyForUpdate(nil, storedFields, &empty, nil, &storedSource, nil)
+	if source == nil || *source != "" {
+		t.Fatalf("explicit empty source = %v, want non-nil empty (clear signal)", source)
+	}
+
+	merged := mergeStoryJourneyFieldValues(storedFields, source, nil)
+	var values map[string]any
+	if err := json.Unmarshal(merged, &values); err != nil {
+		t.Fatalf("merged field values invalid: %v", err)
+	}
+	if _, ok := values["origin_country"]; ok {
+		t.Fatalf("origin_country survived explicit clear: %#v", values)
+	}
+	if values["destination_country"] != "FI" {
+		t.Fatalf("destination_country lost during origin clear: %#v", values)
+	}
+}
+
+func TestMergeStoryJourneyFieldValuesDeletesOnExplicitEmptyTarget(t *testing.T) {
+	empty := ""
+	merged := mergeStoryJourneyFieldValues([]byte(`{"destination_country":"FI","profession":"Engineer"}`), nil, &empty)
+	var values map[string]any
+	if err := json.Unmarshal(merged, &values); err != nil {
+		t.Fatalf("merged field values invalid: %v", err)
+	}
+	if _, ok := values["destination_country"]; ok {
+		t.Fatalf("destination_country survived explicit clear: %#v", values)
+	}
+	if values["profession"] != "Engineer" {
+		t.Fatalf("unrelated field lost: %#v", values)
+	}
+}
+
+func TestStoryPublicationProjectionRejectsExplicitlyClearedDestination(t *testing.T) {
+	empty := ""
+	if _, _, _, err := storyPublicationProjection(TypeStory, []byte(`{}`), nil, &empty); !errors.Is(err, ErrMissingRequiredFields) {
+		t.Fatalf("error = %v, want ErrMissingRequiredFields", err)
+	}
+}

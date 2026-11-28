@@ -637,7 +637,14 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 	meta, err := s.store.GetStoryMeta(ctx, contentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return StoryDTO{}, pgx.ErrNoRows
+			// The content update above already committed. A missing meta row
+			// here means the story has no resolvable destination — drafts may
+			// be incomplete — so there is no wall projection to update.
+			// Returning 404 after a successful edit would misreport the
+			// outcome; when a destination is later set, the contents pipeline
+			// sync creates the row.
+			slog.Info("story: edit: no story_meta to update (no destination yet)", "content_id", contentID)
+			return s.getStoryDTOByID(ctx, contentID)
 		}
 
 		return StoryDTO{}, fmt.Errorf("story: edit: get story_meta: %w", err)

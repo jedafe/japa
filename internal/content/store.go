@@ -218,7 +218,13 @@ func effectiveStoryJourneyForUpdate(inputFieldValues, effectiveFieldValues []byt
 	effectiveFieldSource, effectiveFieldTarget := contentGeoFromFieldValues(effectiveFieldValues)
 
 	resolve := func(inputField, effectiveField string, inputColumn, storedColumn *string) *string {
-		if inputColumn != nil && strings.TrimSpace(*inputColumn) != "" {
+		if inputColumn != nil {
+			if strings.TrimSpace(*inputColumn) == "" {
+				// Explicit clear — the empty pointer must survive as a signal;
+				// collapsing it into "absent" would resurrect the stored value
+				// and silently revert the user's deletion (§79 regression).
+				return inputColumn
+			}
 			if code := literals.ToCountryCode(*inputColumn); code != "" {
 				return &code
 			}
@@ -268,14 +274,24 @@ func mergeStoryJourneyFieldValues(fieldValues []byte, source, target *string) []
 
 	changed := false
 	if target != nil {
-		if code := literals.ToCountryCode(*target); code != "" &&
+		if strings.TrimSpace(*target) == "" {
+			if _, ok := copyValues["destination_country"]; ok {
+				delete(copyValues, "destination_country")
+				changed = true
+			}
+		} else if code := literals.ToCountryCode(*target); code != "" &&
 			literals.ToCountryCode(literals.GeoFieldValue(copyValues, "target_country", "destination_country", "country")) != code {
 			copyValues["destination_country"] = code
 			changed = true
 		}
 	}
 	if source != nil {
-		if code := literals.ToCountryCode(*source); code != "" &&
+		if strings.TrimSpace(*source) == "" {
+			if _, ok := copyValues["origin_country"]; ok {
+				delete(copyValues, "origin_country")
+				changed = true
+			}
+		} else if code := literals.ToCountryCode(*source); code != "" &&
 			literals.ToCountryCode(literals.GeoFieldValue(copyValues, "source_country", "origin_country")) != code {
 			copyValues["origin_country"] = code
 			changed = true
@@ -492,7 +508,11 @@ func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID p
 	// Origin is optional: when no source country is provided at all, keep the
 	// stored origin space instead of wiping it (contents.source_country is
 	// only populated for content that carries journey metadata).
-	if metaErr == nil && !originResolved {
+	// A nil source carries no information (legacy rows, partial callers) —
+	// preserve the existing origin. A non-nil empty source is an explicit
+	// clear (§79): the origin must leave the wall projection too.
+	sourceCleared := source != nil && strings.TrimSpace(*source) == ""
+	if metaErr == nil && !originResolved && !sourceCleared {
 		origin = existingMeta.OriginSpaceID
 	}
 
@@ -646,7 +666,7 @@ func (s *Service) inferJourneyMetadataForCreate(ctx context.Context, q *gen.Quer
 		primarySpaceID = input.SpaceID
 	}
 
-	if (input.TargetCountry == nil || *input.TargetCountry == "") && primarySpaceID.Valid {
+	if input.TargetCountry == nil && primarySpaceID.Valid {
 		code, err := resolveSpaceCountryCode(ctx, q, primarySpaceID)
 		if err == nil && code != "" {
 			input.TargetCountry = &code
@@ -1573,11 +1593,14 @@ func (s *Service) inferJourneyMetadataForUpdate(ctx context.Context, q *gen.Quer
 	}
 
 	src, dst := contentGeoFromFieldValues(fieldValues)
-	if (input.SourceCountry == nil || *input.SourceCountry == "") && src != "" {
+	// Only a nil pointer means "absent" — a non-nil empty string is an
+	// explicit clear (§79 standalone edit contract) and must not be
+	// re-filled from the stored projection.
+	if input.SourceCountry == nil && src != "" {
 		input.SourceCountry = &src
 	}
 
-	if (input.TargetCountry == nil || *input.TargetCountry == "") && dst != "" {
+	if input.TargetCountry == nil && dst != "" {
 		input.TargetCountry = &dst
 	}
 
@@ -1892,6 +1915,14 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	// on the stored ones.
 	transitionedToLive := (input.Status == StatusPublished || input.Status == StatusScheduled) &&
 		existing.Status != input.Status
+	if liveStoryUpdate {
+		// §79: the wall-projection invariant applies to every update that
+		// leaves the story live, not only transitions — a PATCH must not
+		// clear the destination of an already-published story either.
+		if _, _, _, err := storyPublicationProjection(existing.ContentType, params.FieldValues, storySource, storyTarget); err != nil {
+			return gen.UpdateContentRow{}, err
+		}
+	}
 	if transitionedToLive {
 		// The resolved primarySpaceID already reflects this update's
 		// space_id input or the stored primary — only fall back to the
