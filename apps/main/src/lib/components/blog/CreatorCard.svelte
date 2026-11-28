@@ -14,9 +14,6 @@
 		spaceName?: string | null;
 		/** Slug of the primary space so the "Writing in" text can link to it. */
 		spaceSlug?: string | null;
-		/** Override for the "Writing in" label — e.g. stories use the
-		 * destination-space semantics ("Destination"), since the author is
-		 * not writing *from* the country the story is about. */
 		/** Author's user ID — required for the follow button to call the API.
 		 * When absent, the follow button is hidden (e.g. anonymous author). */
 		authorId?: string | null;
