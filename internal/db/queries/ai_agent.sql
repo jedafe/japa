@@ -217,13 +217,17 @@ RETURNING id, ai_exempt;
 -- name: ListAIPrivacyContentForUser :many
 -- Stable created_at ordering: ai_exempt mutations update updated_at, so a
 -- mutable updated_at sort key would shift rows between offset pages.
-SELECT id, title, content_type, status, ai_exempt, updated_at
+-- Keyset cursor on (created_at, id): new rows insert at the front of the
+-- ordering, so offset pagination can still skip rows under concurrent inserts.
+SELECT id, title, content_type, status, ai_exempt, updated_at, created_at
 FROM contents
 WHERE author_id = @user_id
   AND deleted_at IS NULL
   AND (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
   AND (sqlc.narg(q)::text IS NULL OR title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
        OR content_type ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+  AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
+       OR (created_at, id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::uuid))
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
@@ -274,12 +278,14 @@ WITH owned_entities AS (
 )
 SELECT id, parent_entity_type, parent_entity_id, field_label, field_key, parent_title,
        CASE WHEN can_view THEN raw_value_preview ELSE '' END AS value_preview,
-       can_view, ai_exempt, updated_at
+       can_view, ai_exempt, updated_at, created_at
 FROM visible_values
 WHERE (sqlc.narg(exempt)::bool IS NULL OR ai_exempt = sqlc.narg(exempt)::bool)
   AND (sqlc.narg(q)::text IS NULL OR field_label ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
        OR field_key ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
        OR parent_title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+  AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
+       OR (created_at, id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::uuid))
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
@@ -304,6 +310,131 @@ WHERE (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::boo
   AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
        OR cf.key ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
        OR oe.parent_title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92));
+
+-- =====================================================================
+-- Admin privacy inventory (GET /admin/ai-privacy/*, §103 admin override).
+-- Platform-wide, no ownership scoping — gated by agent.privacy.manage at
+-- the router. Same keyset cursor pagination as the user-facing inventory.
+-- =====================================================================
+
+-- name: AdminListAIPrivacyContent :many
+SELECT c.id, c.title, c.content_type, c.status, c.ai_exempt, c.updated_at, c.created_at,
+       c.author_id AS owner_user_id, u.username AS owner_username,
+       COALESCE(up.display_name, '') AS owner_display_name
+FROM contents c
+JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+WHERE c.deleted_at IS NULL
+  AND (sqlc.narg(exempt)::bool IS NULL OR c.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR c.title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR c.content_type ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR u.username ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+  AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
+       OR (c.created_at, c.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::uuid))
+ORDER BY c.created_at DESC, c.id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: AdminCountAIPrivacyContent :one
+SELECT count(*)
+FROM contents c
+JOIN users u ON u.id = c.author_id
+WHERE c.deleted_at IS NULL
+  AND (sqlc.narg(exempt)::bool IS NULL OR c.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR c.title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR c.content_type ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR u.username ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92));
+
+-- name: AdminListAIPrivacyCustomFieldValues :many
+-- Owner resolution mirrors GetCustomFieldValueEntity: content → author,
+-- user → the user row itself, user_profile → the profile's user. The manage
+-- node implies super-admin-equivalent visibility, so value_preview is not
+-- redacted here; can_view is computed for the OWNER (not the admin caller)
+-- so the UI can show when a value is hidden from its own owner.
+WITH resolved AS (
+    SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
+           cf.label AS field_label, cf.key AS field_key,
+           CASE
+               WHEN cfv.entity_type = 'content' THEN COALESCE(pc.title, '')
+               WHEN cfv.entity_type IN ('user', 'user_profile') THEN 'Profile'::text
+               ELSE ''::text
+           END AS parent_title,
+           left(COALESCE(cfv.value_text, cfv.value_number::text, cfv.value_bool::text,
+                         cfv.value_date::text, cfv.value_json::text, ''), 160) AS value_preview,
+           CASE
+               WHEN cfv.entity_type = 'user' THEN cfv.entity_id
+               WHEN cfv.entity_type = 'user_profile' THEN eup.user_id
+               WHEN cfv.entity_type = 'content' AND pc.deleted_at IS NULL THEN pc.author_id
+               ELSE NULL::uuid
+           END::uuid AS owner_user_id,
+           cfv.ai_exempt, cfv.created_at, cfv.updated_at, cfv.field_id
+    FROM custom_field_values cfv
+    JOIN custom_fields cf ON cf.id = cfv.field_id
+    LEFT JOIN contents pc ON cfv.entity_type = 'content' AND pc.id = cfv.entity_id
+    LEFT JOIN user_profiles eup ON cfv.entity_type = 'user_profile' AND eup.id = cfv.entity_id
+)
+SELECT r.id, r.parent_entity_type, r.parent_entity_id, r.field_label, r.field_key, r.parent_title,
+       r.value_preview,
+       EXISTS (
+           SELECT 1
+           FROM custom_field_permissions cfp
+           JOIN user_group_memberships ugm ON ugm.group_id = cfp.user_group_id
+           WHERE cfp.field_id = r.field_id
+             AND ugm.user_id = r.owner_user_id
+             AND cfp.can_view = true
+       ) AS can_view,
+       r.ai_exempt, r.updated_at, r.created_at,
+       r.owner_user_id, COALESCE(ou.username, '') AS owner_username,
+       COALESCE(oup.display_name, '') AS owner_display_name
+FROM resolved r
+LEFT JOIN users ou ON ou.id = r.owner_user_id
+LEFT JOIN user_profiles oup ON oup.user_id = r.owner_user_id
+WHERE (sqlc.narg(exempt)::bool IS NULL OR r.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR r.field_label ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR r.field_key ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR r.parent_title ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR ou.username ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+  AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
+       OR (r.created_at, r.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::uuid))
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: AdminCountAIPrivacyCustomFieldValues :one
+SELECT count(*)
+FROM custom_field_values cfv
+JOIN custom_fields cf ON cf.id = cfv.field_id
+LEFT JOIN contents pc ON cfv.entity_type = 'content' AND pc.id = cfv.entity_id
+LEFT JOIN user_profiles eup ON cfv.entity_type = 'user_profile' AND eup.id = cfv.entity_id
+LEFT JOIN users ou ON ou.id = CASE
+    WHEN cfv.entity_type = 'user' THEN cfv.entity_id
+    WHEN cfv.entity_type = 'user_profile' THEN eup.user_id
+    WHEN cfv.entity_type = 'content' THEN pc.author_id
+    ELSE NULL::uuid
+END
+WHERE (sqlc.narg(exempt)::bool IS NULL OR cfv.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR cf.label ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR cf.key ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR ou.username ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92));
+
+-- name: AdminListAIPrivacyUsers :many
+SELECT u.id, u.username, COALESCE(up.display_name, '') AS display_name,
+       u.ai_exempt, u.created_at, u.updated_at
+FROM users u
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE (sqlc.narg(exempt)::bool IS NULL OR u.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR u.username ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR up.display_name ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
+  AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
+       OR (u.created_at, u.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::uuid))
+ORDER BY u.created_at DESC, u.id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: AdminCountAIPrivacyUsers :one
+SELECT count(*)
+FROM users u
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE (sqlc.narg(exempt)::bool IS NULL OR u.ai_exempt = sqlc.narg(exempt)::bool)
+  AND (sqlc.narg(q)::text IS NULL OR u.username ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR up.display_name ILIKE '%' || replace(replace(replace(sqlc.narg(q)::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92));
 
 -- =====================================================================
 -- Admin aggregates (Phase 6 — GET /admin/agent/tool-stats, cost-report).

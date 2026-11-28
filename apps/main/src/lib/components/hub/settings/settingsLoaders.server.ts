@@ -86,7 +86,10 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 	// PUT /me/ai-privacy).
 	ai: async (ctx) => ({
 		privacy: {
-			privacy: await apiGet<AIPrivacyStatus>(ctx, '/me/ai-privacy').catch(() => ({ profile_ai_exempt: false })),
+			// include_inventories=false: the embedded first pages are exempt-only
+			// while the management UI needs all rows via the dedicated routes —
+			// skipping them avoids four duplicate inventory queries per load.
+			privacy: await apiGet<AIPrivacyStatus>(ctx, '/me/ai-privacy?include_inventories=false').catch(() => ({ profile_ai_exempt: false })),
 			profile: await apiGet<MeProfile>(ctx, '/me').catch(() => ({ id: '' })),
 			contentInventory: await privacyInventory<AIPrivacyContentItem>(ctx, '/me/ai-privacy/content?page_size=10'),
 			cfvInventory: await privacyInventory<AIPrivacyCustomFieldValueItem>(ctx, '/me/ai-privacy/custom-field-values?page_size=10')

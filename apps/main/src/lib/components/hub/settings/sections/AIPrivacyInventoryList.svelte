@@ -15,7 +15,7 @@
 	let {
 		kind,
 		items,
-		total,
+		hasMore,
 		loading = false,
 		loadingMore = false,
 		busyId = '',
@@ -27,7 +27,7 @@
 	}: {
 		kind: 'content' | 'cfv';
 		items: Item[];
-		total: number;
+		hasMore: boolean;
 		loading?: boolean;
 		loadingMore?: boolean;
 		busyId?: string;
@@ -144,7 +144,7 @@
 		{/if}
 	</div>
 
-	{#if items.length < total}
+	{#if hasMore}
 		<button
 			type="button"
 			class="mt-3 rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50"

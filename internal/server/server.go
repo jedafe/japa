@@ -7444,6 +7444,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/me/ai-privacy/custom-field-values", agentHTTPHandlers.HandleListAIPrivacyCustomFieldValues)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
 				Put("/admin/ai-privacy", agentHTTPHandlers.HandleAdminSetAIPrivacy)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Get("/admin/ai-privacy/content", agentHTTPHandlers.HandleAdminListAIPrivacyContent)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Get("/admin/ai-privacy/custom-field-values", agentHTTPHandlers.HandleAdminListAIPrivacyCustomFieldValues)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Get("/admin/ai-privacy/users", agentHTTPHandlers.HandleAdminListAIPrivacyUsers)
 
 			// AI Agent admin routes (Section 103 — Admin Observability).
 			// Session audit trail, tool usage statistics, and cost reporting.

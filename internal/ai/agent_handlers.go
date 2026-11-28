@@ -23,6 +23,7 @@ package ai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,6 +77,14 @@ type AgentSessionQueries interface {
 	CountAIPrivacyContentForUser(ctx context.Context, arg gen.CountAIPrivacyContentForUserParams) (int64, error)
 	ListAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg gen.ListAIPrivacyCustomFieldValuesForUserParams) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, error)
 	CountAIPrivacyCustomFieldValuesForUser(ctx context.Context, arg gen.CountAIPrivacyCustomFieldValuesForUserParams) (int64, error)
+
+	// Admin privacy inventory (platform-wide, agent.privacy.manage).
+	AdminListAIPrivacyContent(ctx context.Context, arg gen.AdminListAIPrivacyContentParams) ([]gen.AdminListAIPrivacyContentRow, error)
+	AdminCountAIPrivacyContent(ctx context.Context, arg gen.AdminCountAIPrivacyContentParams) (int64, error)
+	AdminListAIPrivacyCustomFieldValues(ctx context.Context, arg gen.AdminListAIPrivacyCustomFieldValuesParams) ([]gen.AdminListAIPrivacyCustomFieldValuesRow, error)
+	AdminCountAIPrivacyCustomFieldValues(ctx context.Context, arg gen.AdminCountAIPrivacyCustomFieldValuesParams) (int64, error)
+	AdminListAIPrivacyUsers(ctx context.Context, arg gen.AdminListAIPrivacyUsersParams) ([]gen.AdminListAIPrivacyUsersRow, error)
+	AdminCountAIPrivacyUsers(ctx context.Context, arg gen.AdminCountAIPrivacyUsersParams) (int64, error)
 }
 
 // AgentSessionWriteQueries is the write side of the agent session store.
@@ -659,10 +668,50 @@ func cfvEntityOwnedByUser(entity gen.GetCustomFieldValueEntityRow, userID pgtype
 const maxAIPrivacySearchLength = 200
 
 type aiPrivacyListParams struct {
-	Exempt *bool
-	Q      *string
-	Limit  int32
-	Offset int32
+	Exempt          *bool
+	Q               *string
+	Limit           int32
+	Offset          int32
+	CursorCreatedAt pgtype.Timestamptz
+	CursorID        pgtype.UUID
+	HasCursor       bool
+}
+
+// AI privacy inventory keyset cursors are opaque base64url strings encoding
+// the last row's (created_at, id) pair as "<unixnano>|<uuid>". Keyset
+// pagination is required because rows ordered by created_at DESC shift under
+// concurrent inserts even though the ordering itself is stable (§103).
+func encodeAIPrivacyCursor(createdAt pgtype.Timestamptz, id pgtype.UUID) string {
+	if !createdAt.Valid || !id.Valid {
+		return ""
+	}
+	raw := strconv.FormatInt(createdAt.Time.UnixNano(), 10) + "|" + id.String()
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeAIPrivacyCursor(raw string) (pgtype.Timestamptz, pgtype.UUID, bool) {
+	var ts pgtype.Timestamptz
+	var id pgtype.UUID
+
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return ts, id, false
+	}
+	parts := strings.SplitN(string(decoded), "|", 2)
+	if len(parts) != 2 {
+		return ts, id, false
+	}
+	nanos, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return ts, id, false
+	}
+	if err := id.Scan(parts[1]); err != nil || !id.Valid {
+		return ts, id, false
+	}
+	if err := ts.Scan(time.Unix(0, nanos).UTC()); err != nil {
+		return ts, id, false
+	}
+	return ts, id, true
 }
 
 func parseAIPrivacyFilters(r *http.Request) (aiPrivacyListParams, bool) {
@@ -684,6 +733,18 @@ func parseAIPrivacyFilters(r *http.Request) (aiPrivacyListParams, bool) {
 			return params, false
 		}
 		params.Q = &raw
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("cursor")); raw != "" {
+		ts, id, ok := decodeAIPrivacyCursor(raw)
+		if !ok {
+			return params, false
+		}
+		params.CursorCreatedAt = ts
+		params.CursorID = id
+		params.HasCursor = true
+		// Cursor position supersedes offset — mixing them would double-skip.
+		params.Offset = 0
 	}
 
 	return params, true
@@ -713,43 +774,62 @@ func (h *AgentHTTPHandlers) canViewAllFields(ctx context.Context, userID pgtype.
 	return ok && checker.IsSuperAdmin(ctx, userID)
 }
 
-func (h *AgentHTTPHandlers) listAIPrivacyContent(ctx context.Context, userID pgtype.UUID, params aiPrivacyListParams) ([]gen.ListAIPrivacyContentForUserRow, int64, bool) {
+func (h *AgentHTTPHandlers) listAIPrivacyContent(ctx context.Context, userID pgtype.UUID, params aiPrivacyListParams) ([]gen.ListAIPrivacyContentForUserRow, int64, string, bool) {
 	store := h.privacyStore()
+	// Fetch one extra row so next_cursor is only emitted when more rows exist.
 	items, err := store.ListAIPrivacyContentForUser(ctx, gen.ListAIPrivacyContentForUserParams{
-		UserID: userID, Exempt: params.Exempt, Q: params.Q, PageOffset: params.Offset, PageLimit: params.Limit,
+		UserID: userID, Exempt: params.Exempt, Q: params.Q,
+		CursorCreatedAt: params.CursorCreatedAt, CursorID: params.CursorID,
+		PageOffset: params.Offset, PageLimit: params.Limit + 1,
 	})
 	if err != nil {
 		slog.Warn("ai: listing privacy content inventory", "error", err)
-		return nil, 0, false
+		return nil, 0, "", false
 	}
 	total, err := store.CountAIPrivacyContentForUser(ctx, gen.CountAIPrivacyContentForUserParams{
 		UserID: userID, Exempt: params.Exempt, Q: params.Q,
 	})
 	if err != nil {
 		slog.Warn("ai: counting privacy content inventory", "error", err)
-		return nil, 0, false
+		return nil, 0, "", false
 	}
-	return items, total, true
+
+	nextCursor := ""
+	if int32(len(items)) > params.Limit {
+		items = items[:params.Limit]
+		last := items[len(items)-1]
+		nextCursor = encodeAIPrivacyCursor(last.CreatedAt, last.ID)
+	}
+	return items, total, nextCursor, true
 }
 
-func (h *AgentHTTPHandlers) listAIPrivacyCFVs(ctx context.Context, userID pgtype.UUID, params aiPrivacyListParams) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, int64, bool) {
+func (h *AgentHTTPHandlers) listAIPrivacyCFVs(ctx context.Context, userID pgtype.UUID, params aiPrivacyListParams) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, int64, string, bool) {
 	store := h.privacyStore()
 	canViewAll := h.canViewAllFields(ctx, userID)
 	items, err := store.ListAIPrivacyCustomFieldValuesForUser(ctx, gen.ListAIPrivacyCustomFieldValuesForUserParams{
-		UserID: userID, Exempt: params.Exempt, Q: params.Q, PageOffset: params.Offset, PageLimit: params.Limit, CanViewAll: canViewAll,
+		UserID: userID, Exempt: params.Exempt, Q: params.Q,
+		CursorCreatedAt: params.CursorCreatedAt, CursorID: params.CursorID,
+		PageOffset: params.Offset, PageLimit: params.Limit + 1, CanViewAll: canViewAll,
 	})
 	if err != nil {
 		slog.Warn("ai: listing privacy custom-field inventory", "error", err)
-		return nil, 0, false
+		return nil, 0, "", false
 	}
 	total, err := store.CountAIPrivacyCustomFieldValuesForUser(ctx, gen.CountAIPrivacyCustomFieldValuesForUserParams{
 		UserID: userID, Exempt: params.Exempt, Q: params.Q,
 	})
 	if err != nil {
 		slog.Warn("ai: counting privacy custom-field inventory", "error", err)
-		return nil, 0, false
+		return nil, 0, "", false
 	}
-	return items, total, true
+
+	nextCursor := ""
+	if int32(len(items)) > params.Limit {
+		items = items[:params.Limit]
+		last := items[len(items)-1]
+		nextCursor = encodeAIPrivacyCursor(last.CreatedAt, last.ID)
+	}
+	return items, total, nextCursor, true
 }
 
 func privacyContentItemsToJSON(rows []gen.ListAIPrivacyContentForUserRow) []map[string]any {
@@ -787,12 +867,17 @@ func privacyCFVItemsToJSON(rows []gen.ListAIPrivacyCustomFieldValuesForUserRow) 
 	return out
 }
 
-func privacyListMeta(total int64, params aiPrivacyListParams) map[string]any {
-	return map[string]any{
+func privacyListMeta(total int64, params aiPrivacyListParams, nextCursor string) map[string]any {
+	meta := map[string]any{
 		"total":       total,
 		"page_size":   params.Limit,
 		"page_offset": params.Offset,
+		"next_cursor": nil,
 	}
+	if nextCursor != "" {
+		meta["next_cursor"] = nextCursor
+	}
+	return meta
 }
 
 // HandleGetAIPrivacy returns the profile flag plus the first page of the
@@ -812,17 +897,28 @@ func (h *AgentHTTPHandlers) HandleGetAIPrivacy(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Clients that only need the profile flag (and fetch inventory through the
+	// dedicated management routes) can skip the embedded inventory queries.
+	if r.URL.Query().Get("include_inventories") == "false" {
+		errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"profile_ai_exempt": profileExempt,
+			},
+		})
+		return
+	}
+
 	// The base privacy response is an inventory of current exemptions. It
 	// accepts pagination sizing for the embedded first pages, but search and
 	// exempt filtering belong to the dedicated management endpoints.
 	params := defaultAIPrivacyInventoryParams(r)
 
-	contentRows, contentTotal, ok := h.listAIPrivacyContent(r.Context(), user.UserID, params)
+	contentRows, contentTotal, contentCursor, ok := h.listAIPrivacyContent(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read content privacy inventory")
 		return
 	}
-	cfvRows, cfvTotal, ok := h.listAIPrivacyCFVs(r.Context(), user.UserID, params)
+	cfvRows, cfvTotal, cfvCursor, ok := h.listAIPrivacyCFVs(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to read custom-field privacy inventory")
 		return
@@ -833,11 +929,11 @@ func (h *AgentHTTPHandlers) HandleGetAIPrivacy(w http.ResponseWriter, r *http.Re
 			"profile_ai_exempt": profileExempt,
 			"content_exemptions": map[string]any{
 				"items": privacyContentItemsToJSON(contentRows),
-				"meta":  privacyListMeta(contentTotal, params),
+				"meta":  privacyListMeta(contentTotal, params, contentCursor),
 			},
 			"custom_field_value_exemptions": map[string]any{
 				"items": privacyCFVItemsToJSON(cfvRows),
-				"meta":  privacyListMeta(cfvTotal, params),
+				"meta":  privacyListMeta(cfvTotal, params, cfvCursor),
 			},
 		},
 	})
@@ -855,14 +951,14 @@ func (h *AgentHTTPHandlers) HandleListAIPrivacyContent(w http.ResponseWriter, r 
 		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "invalid privacy inventory filters")
 		return
 	}
-	items, total, ok := h.listAIPrivacyContent(r.Context(), user.UserID, params)
+	items, total, nextCursor, ok := h.listAIPrivacyContent(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list content privacy inventory")
 		return
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": privacyContentItemsToJSON(items),
-		"meta": privacyListMeta(total, params),
+		"meta": privacyListMeta(total, params, nextCursor),
 	})
 }
 
@@ -878,14 +974,14 @@ func (h *AgentHTTPHandlers) HandleListAIPrivacyCustomFieldValues(w http.Response
 		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "invalid privacy inventory filters")
 		return
 	}
-	items, total, ok := h.listAIPrivacyCFVs(r.Context(), user.UserID, params)
+	items, total, nextCursor, ok := h.listAIPrivacyCFVs(r.Context(), user.UserID, params)
 	if !ok {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list custom-field privacy inventory")
 		return
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": privacyCFVItemsToJSON(items),
-		"meta": privacyListMeta(total, params),
+		"meta": privacyListMeta(total, params, nextCursor),
 	})
 }
 
@@ -1083,6 +1179,199 @@ func (h *AgentHTTPHandlers) handleSetAIPrivacy(w http.ResponseWriter, r *http.Re
 		errpkg.WriteError(w, http.StatusBadRequest, "validation_error",
 			"entity_type must be 'profile', 'content', or 'custom_field_value'")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Admin privacy inventory (§103 — GET /admin/ai-privacy/*, agent.privacy.manage)
+// ---------------------------------------------------------------------------
+
+// adminPrivacyStore returns the query surface for admin privacy inventory.
+// Unlike the user-facing settings reads these are operability surfaces, but
+// they use the same primary read-your-write pool so an admin toggle is
+// immediately visible on the next list request.
+func (h *AgentHTTPHandlers) adminListParams(w http.ResponseWriter, r *http.Request) (aiPrivacyListParams, bool) {
+	params, valid := parseAIPrivacyFilters(r)
+	if !valid {
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "invalid privacy inventory filters")
+		return params, false
+	}
+	return params, true
+}
+
+// HandleAdminListAIPrivacyContent handles GET /admin/ai-privacy/content —
+// platform-wide content exemption inventory with owner identity per row.
+func (h *AgentHTTPHandlers) HandleAdminListAIPrivacyContent(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireUser(w, r); !ok {
+		return
+	}
+	params, ok := h.adminListParams(w, r)
+	if !ok {
+		return
+	}
+
+	items, err := h.privacyStore().AdminListAIPrivacyContent(r.Context(), gen.AdminListAIPrivacyContentParams{
+		Exempt: params.Exempt, Q: params.Q,
+		CursorCreatedAt: params.CursorCreatedAt, CursorID: params.CursorID,
+		PageOffset: params.Offset, PageLimit: params.Limit + 1,
+	})
+	if err != nil {
+		slog.Warn("ai: admin listing privacy content inventory", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list content privacy inventory")
+		return
+	}
+	total, err := h.privacyStore().AdminCountAIPrivacyContent(r.Context(), gen.AdminCountAIPrivacyContentParams{
+		Exempt: params.Exempt, Q: params.Q,
+	})
+	if err != nil {
+		slog.Warn("ai: admin counting privacy content inventory", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to count content privacy inventory")
+		return
+	}
+
+	nextCursor := ""
+	if int32(len(items)) > params.Limit {
+		items = items[:params.Limit]
+		last := items[len(items)-1]
+		nextCursor = encodeAIPrivacyCursor(last.CreatedAt, last.ID)
+	}
+
+	out := make([]map[string]any, 0, len(items))
+	for _, row := range items {
+		out = append(out, map[string]any{
+			"id":                 row.ID.String(),
+			"title":              row.Title,
+			"content_type":       row.ContentType,
+			"status":             row.Status,
+			"ai_exempt":          row.AiExempt,
+			"updated_at":         tsToISO(row.UpdatedAt),
+			"owner_user_id":      row.OwnerUserID.String(),
+			"owner_username":     row.OwnerUsername,
+			"owner_display_name": row.OwnerDisplayName,
+		})
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+		"data": out,
+		"meta": privacyListMeta(total, params, nextCursor),
+	})
+}
+
+// HandleAdminListAIPrivacyCustomFieldValues handles
+// GET /admin/ai-privacy/custom-field-values — platform-wide CFV inventory.
+// The manage node implies super-admin-equivalent visibility, so previews are
+// unredacted; can_view reflects the OWNER's field-level visibility.
+func (h *AgentHTTPHandlers) HandleAdminListAIPrivacyCustomFieldValues(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireUser(w, r); !ok {
+		return
+	}
+	params, ok := h.adminListParams(w, r)
+	if !ok {
+		return
+	}
+
+	items, err := h.privacyStore().AdminListAIPrivacyCustomFieldValues(r.Context(), gen.AdminListAIPrivacyCustomFieldValuesParams{
+		Exempt: params.Exempt, Q: params.Q,
+		CursorCreatedAt: params.CursorCreatedAt, CursorID: params.CursorID,
+		PageOffset: params.Offset, PageLimit: params.Limit + 1,
+	})
+	if err != nil {
+		slog.Warn("ai: admin listing privacy cfv inventory", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list custom-field privacy inventory")
+		return
+	}
+	total, err := h.privacyStore().AdminCountAIPrivacyCustomFieldValues(r.Context(), gen.AdminCountAIPrivacyCustomFieldValuesParams{
+		Exempt: params.Exempt, Q: params.Q,
+	})
+	if err != nil {
+		slog.Warn("ai: admin counting privacy cfv inventory", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to count custom-field privacy inventory")
+		return
+	}
+
+	nextCursor := ""
+	if int32(len(items)) > params.Limit {
+		items = items[:params.Limit]
+		last := items[len(items)-1]
+		nextCursor = encodeAIPrivacyCursor(last.CreatedAt, last.ID)
+	}
+
+	out := make([]map[string]any, 0, len(items))
+	for _, row := range items {
+		out = append(out, map[string]any{
+			"id":                 row.ID.String(),
+			"parent_entity_type": row.ParentEntityType,
+			"parent_entity_id":   row.ParentEntityID.String(),
+			"field_label":        row.FieldLabel,
+			"field_key":          row.FieldKey,
+			"parent_title":       row.ParentTitle,
+			"value_preview":      row.ValuePreview,
+			"can_view":           row.CanView,
+			"ai_exempt":          row.AiExempt,
+			"updated_at":         tsToISO(row.UpdatedAt),
+			"owner_user_id":      row.OwnerUserID.String(),
+			"owner_username":     row.OwnerUsername,
+			"owner_display_name": row.OwnerDisplayName,
+		})
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+		"data": out,
+		"meta": privacyListMeta(total, params, nextCursor),
+	})
+}
+
+// HandleAdminListAIPrivacyUsers handles GET /admin/ai-privacy/users — users
+// with their profile-level ai_exempt state.
+func (h *AgentHTTPHandlers) HandleAdminListAIPrivacyUsers(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireUser(w, r); !ok {
+		return
+	}
+	params, ok := h.adminListParams(w, r)
+	if !ok {
+		return
+	}
+
+	items, err := h.privacyStore().AdminListAIPrivacyUsers(r.Context(), gen.AdminListAIPrivacyUsersParams{
+		Exempt: params.Exempt, Q: params.Q,
+		CursorCreatedAt: params.CursorCreatedAt, CursorID: params.CursorID,
+		PageOffset: params.Offset, PageLimit: params.Limit + 1,
+	})
+	if err != nil {
+		slog.Warn("ai: admin listing privacy user inventory", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list user privacy inventory")
+		return
+	}
+	total, err := h.privacyStore().AdminCountAIPrivacyUsers(r.Context(), gen.AdminCountAIPrivacyUsersParams{
+		Exempt: params.Exempt, Q: params.Q,
+	})
+	if err != nil {
+		slog.Warn("ai: admin counting privacy user inventory", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to count user privacy inventory")
+		return
+	}
+
+	nextCursor := ""
+	if int32(len(items)) > params.Limit {
+		items = items[:params.Limit]
+		last := items[len(items)-1]
+		nextCursor = encodeAIPrivacyCursor(last.CreatedAt, last.ID)
+	}
+
+	out := make([]map[string]any, 0, len(items))
+	for _, row := range items {
+		out = append(out, map[string]any{
+			"id":           row.ID.String(),
+			"username":     row.Username,
+			"display_name": row.DisplayName,
+			"ai_exempt":    row.AiExempt,
+			"updated_at":   tsToISO(row.UpdatedAt),
+		})
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+		"data": out,
+		"meta": privacyListMeta(total, params, nextCursor),
+	})
 }
 
 // ---------------------------------------------------------------------------

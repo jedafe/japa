@@ -65,24 +65,36 @@
 	// Per-item inventory is independent of the profile form: each toggle calls
 	// PUT /me/ai-privacy immediately, matching the backend's ownership-safe
 	// entity_type/entity_id contract.
+	// Initial-load failures are stored as translation keys so the message
+	// re-translates if the user switches language; runtime API errors keep
+	// the server's message text.
+	type InventoryError = { kind: 'key'; key: string } | { kind: 'text'; text: string } | null;
+	const initialLoadError = (failed?: boolean): InventoryError =>
+		failed ? { kind: 'key', key: 'settings.ai_privacy.inventory_load_error' } : null;
+
+	function errorText(err: InventoryError): string {
+		if (!err) return '';
+		return err.kind === 'key' ? t(err.key, 'Could not load AI privacy inventory.') : err.text;
+	}
+
 	let contentItems = $state<AIPrivacyContentItem[]>([...(loaded?.contentInventory?.items ?? [])]);
 	let contentTotal = $state(loaded?.contentInventory?.meta?.total ?? loaded?.contentInventory?.items?.length ?? 0);
-	let contentOffset = $state(loaded?.contentInventory?.items?.length ?? 0);
+	let contentCursor = $state(loaded?.contentInventory?.meta?.next_cursor ?? '');
 	let contentQuery = $state('');
 	let contentLoading = $state(false);
 	let contentLoadingMore = $state(false);
 	let contentBusyId = $state('');
-	let contentError = $state(loaded?.contentInventory?.error ? t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.') : '');
+	let contentError = $state<InventoryError>(initialLoadError(loaded?.contentInventory?.error));
 	let contentRequestSeq = 0;
 
 	let cfvItems = $state<AIPrivacyCustomFieldValueItem[]>([...(loaded?.cfvInventory?.items ?? [])]);
 	let cfvTotal = $state(loaded?.cfvInventory?.meta?.total ?? loaded?.cfvInventory?.items?.length ?? 0);
-	let cfvOffset = $state(loaded?.cfvInventory?.items?.length ?? 0);
+	let cfvCursor = $state(loaded?.cfvInventory?.meta?.next_cursor ?? '');
 	let cfvQuery = $state('');
 	let cfvLoading = $state(false);
 	let cfvLoadingMore = $state(false);
 	let cfvBusyId = $state('');
-	let cfvError = $state(loaded?.cfvInventory?.error ? t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.') : '');
+	let cfvError = $state<InventoryError>(initialLoadError(loaded?.cfvInventory?.error));
 	let cfvRequestSeq = 0;
 
 	function metaTotal(meta: unknown, fallback: number): number {
@@ -94,44 +106,46 @@
 		return err?.message || fallback;
 	}
 
-	async function loadContent(offset = 0, append = false) {
+	async function loadContent(cursor = '', append = false) {
 		const seq = ++contentRequestSeq;
 		if (append) contentLoadingMore = true;
 		else contentLoading = true;
-		contentError = '';
-		const params = new URLSearchParams({ page_size: String(pageSize), page_offset: String(offset) });
+		contentError = null;
+		const params = new URLSearchParams({ page_size: String(pageSize) });
+		if (cursor) params.set('cursor', cursor);
 		if (contentQuery.trim()) params.set('q', contentQuery.trim());
 		const res = await api.getEnvelope<AIPrivacyContentItem[]>(`/me/ai-privacy/content?${params.toString()}`);
 		if (seq !== contentRequestSeq) return;
 		if (res.error) {
-			contentError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.'));
+			contentError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.')) };
 		} else {
 			const next = res.data ?? [];
 			const existing = new Set(append ? contentItems.map((item) => item.id) : []);
 			contentItems = append ? [...contentItems, ...next.filter((item) => !existing.has(item.id))] : next;
-			contentOffset = offset + next.length;
+			contentCursor = (res.envelope?.meta as AIPrivacyInventoryMeta | undefined)?.next_cursor ?? '';
 			contentTotal = metaTotal(res.envelope?.meta, contentItems.length);
 		}
 		contentLoading = false;
 		contentLoadingMore = false;
 	}
 
-	async function loadCFVs(offset = 0, append = false) {
+	async function loadCFVs(cursor = '', append = false) {
 		const seq = ++cfvRequestSeq;
 		if (append) cfvLoadingMore = true;
 		else cfvLoading = true;
-		cfvError = '';
-		const params = new URLSearchParams({ page_size: String(pageSize), page_offset: String(offset) });
+		cfvError = null;
+		const params = new URLSearchParams({ page_size: String(pageSize) });
+		if (cursor) params.set('cursor', cursor);
 		if (cfvQuery.trim()) params.set('q', cfvQuery.trim());
 		const res = await api.getEnvelope<AIPrivacyCustomFieldValueItem[]>(`/me/ai-privacy/custom-field-values?${params.toString()}`);
 		if (seq !== cfvRequestSeq) return;
 		if (res.error) {
-			cfvError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.'));
+			cfvError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.')) };
 		} else {
 			const next = res.data ?? [];
 			const existing = new Set(append ? cfvItems.map((item) => item.id) : []);
 			cfvItems = append ? [...cfvItems, ...next.filter((item) => !existing.has(item.id))] : next;
-			cfvOffset = offset + next.length;
+			cfvCursor = (res.envelope?.meta as AIPrivacyInventoryMeta | undefined)?.next_cursor ?? '';
 			cfvTotal = metaTotal(res.envelope?.meta, cfvItems.length);
 		}
 		cfvLoading = false;
@@ -140,24 +154,24 @@
 
 	function searchContent(q: string) {
 		contentQuery = q;
-		loadContent(0, false);
+		loadContent('', false);
 	}
 
 	function searchCFVs(q: string) {
 		cfvQuery = q;
-		loadCFVs(0, false);
+		loadCFVs('', false);
 	}
 
 	async function toggleContent(item: AIPrivacyContentItem) {
 		contentBusyId = item.id;
-		contentError = '';
+		contentError = null;
 		const res = await api.put<AIPrivacyUpdateResult>('/me/ai-privacy', {
 			entity_type: 'content',
 			entity_id: item.id,
 			ai_exempt: !item.ai_exempt
 		});
 		if (res.error) {
-			contentError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.'));
+			contentError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.')) };
 		} else {
 			contentItems = contentItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: !item.ai_exempt } : row));
 		}
@@ -166,14 +180,14 @@
 
 	async function toggleCFV(item: AIPrivacyCustomFieldValueItem) {
 		cfvBusyId = item.id;
-		cfvError = '';
+		cfvError = null;
 		const res = await api.put<AIPrivacyUpdateResult>('/me/ai-privacy', {
 			entity_type: 'custom_field_value',
 			entity_id: item.id,
 			ai_exempt: !item.ai_exempt
 		});
 		if (res.error) {
-			cfvError = inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.'));
+			cfvError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.')) };
 		} else {
 			cfvItems = cfvItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: !item.ai_exempt } : row));
 		}
@@ -217,28 +231,28 @@
 	<AIPrivacyInventoryList
 		kind="content"
 		items={contentItems}
-		total={contentTotal}
+		hasMore={contentCursor !== ''}
 		loading={contentLoading}
 		loadingMore={contentLoadingMore}
 		busyId={contentBusyId}
-		error={contentError}
+		error={errorText(contentError)}
 		onsearch={searchContent}
-		onloadmore={() => loadContent(contentOffset, true)}
-		onretry={() => loadContent(0, false)}
+		onloadmore={() => loadContent(contentCursor, true)}
+		onretry={() => loadContent('', false)}
 		ontoggle={(item) => toggleContent(item as AIPrivacyContentItem)}
 	/>
 
 	<AIPrivacyInventoryList
 		kind="cfv"
 		items={cfvItems}
-		total={cfvTotal}
+		hasMore={cfvCursor !== ''}
 		loading={cfvLoading}
 		loadingMore={cfvLoadingMore}
 		busyId={cfvBusyId}
-		error={cfvError}
+		error={errorText(cfvError)}
 		onsearch={searchCFVs}
-		onloadmore={() => loadCFVs(cfvOffset, true)}
-		onretry={() => loadCFVs(0, false)}
+		onloadmore={() => loadCFVs(cfvCursor, true)}
+		onretry={() => loadCFVs('', false)}
 		ontoggle={(item) => toggleCFV(item as AIPrivacyCustomFieldValueItem)}
 	/>
 

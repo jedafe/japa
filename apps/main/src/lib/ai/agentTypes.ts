@@ -152,6 +152,7 @@ export interface AIPrivacyInventoryMeta {
 	total: number;
 	page_size: number;
 	page_offset: number;
+	next_cursor?: string | null;
 }
 
 export interface AIPrivacyInventory<T> {
