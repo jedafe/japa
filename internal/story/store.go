@@ -380,8 +380,11 @@ func (s *Store) ListStories(ctx context.Context, f ListStoriesFilter) ([]StoryRo
 	}
 
 	if f.Profession != "" {
-		conditions = append(conditions, fmt.Sprintf("sm.profession ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Profession+"%")
+		// Escape LIKE metacharacters — user input must match literally,
+		// not act as a wildcard pattern.
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Profession)
+		conditions = append(conditions, fmt.Sprintf("sm.profession ILIKE $%d ESCAPE '\\'", argIdx))
+		args = append(args, "%"+escaped+"%")
 		argIdx++
 	}
 
@@ -431,7 +434,7 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
+       COALESCE(sm.verified, false) AS verified,
        u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar
 FROM contents c
 JOIN story_meta sm ON sm.content_id = c.id
@@ -507,7 +510,7 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
+       COALESCE(sm.verified, false) AS verified,
        u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
        bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
        bsp.position AS series_part,
@@ -516,9 +519,9 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
        c.seo_indexable
 FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
@@ -570,7 +573,7 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
+       COALESCE(sm.verified, false) AS verified,
        u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
        bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
        bsp.position AS series_part,
@@ -579,9 +582,9 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
        c.seo_indexable
 FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
@@ -715,13 +718,13 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
+       COALESCE(sm.verified, false) AS verified,
        c.deleted_at,
        u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar
 FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 WHERE %s
