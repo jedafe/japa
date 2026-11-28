@@ -5,7 +5,7 @@
 //
 //   - user.read_profile    — read a user's public profile + public custom fields
 //   - user.update_profile  — update own profile fields (self only)
-//   - user.read_own_fields — read own private fields (self only)
+//   - user.read_own_fields — read own non-exempt fields (self only)
 //
 // Privacy: user.read_profile targets a user entity, so it registers a
 // PrivacyTargetFunc that extracts the user_id. The executor's privacy gate
@@ -215,8 +215,14 @@ func UserReadOwnFieldsHandler(deps *ToolDeps) ToolHandler {
 		if err != nil {
 			return errorToolResult("own_fields_read_failed", err.Error()), nil
 		}
+		// Include values attached directly to the users row as well as the
+		// normal ADR-064a profile-row attachment shape.
+		direct, err := deps.CustomFields.ListFieldValuesByEntity(ctx, "user", userID)
+		if err != nil {
+			return errorToolResult("own_fields_read_failed", err.Error()), nil
+		}
 
-		filtered := filterNonExemptFieldValues(cfvs)
+		filtered := filterNonExemptFieldValues(append(cfvs, direct...))
 
 		return successToolResult(map[string]any{
 			"user_id":      uuidString(userID),

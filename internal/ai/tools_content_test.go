@@ -77,7 +77,16 @@ func (s *stubCustomFieldsService) ListFieldsByGroup(ctx context.Context, groupID
 }
 
 func (s *stubCustomFieldsService) ListFieldValuesByEntity(ctx context.Context, entityType string, entityID pgtype.UUID) ([]gen.CustomFieldValue, error) {
-	return s.cfvs, s.cfvsErr
+	if s.cfvsErr != nil {
+		return nil, s.cfvsErr
+	}
+	out := make([]gen.CustomFieldValue, 0, len(s.cfvs))
+	for _, cfv := range s.cfvs {
+		if cfv.EntityType == entityType && cfv.EntityID == entityID {
+			out = append(out, cfv)
+		}
+	}
+	return out, nil
 }
 
 func (s *stubGuideCategoryService) ListGuideCategories(ctx context.Context) ([]GuideCategory, error) {

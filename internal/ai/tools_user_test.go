@@ -37,6 +37,7 @@ func TestUserReadOwnFieldsResolvesProfileAndFiltersExempt(t *testing.T) {
 	cfvs := &stubCustomFieldsService{cfvs: []gen.CustomFieldValue{
 		{FieldID: pgtype.UUID{Bytes: [16]byte{3}, Valid: true}, EntityType: "user_profile", EntityID: profileID, ValueText: &visibleValue},
 		{FieldID: pgtype.UUID{Bytes: [16]byte{4}, Valid: true}, EntityType: "user_profile", EntityID: profileID, ValueText: &exemptValue, AiExempt: true},
+		{FieldID: pgtype.UUID{Bytes: [16]byte{5}, Valid: true}, EntityType: "user", EntityID: userID, ValueText: &visibleValue},
 	}}
 	deps := &ToolDeps{
 		Users:        &stubUsersService{profileID: profileID},
@@ -61,8 +62,8 @@ func TestUserReadOwnFieldsResolvesProfileAndFiltersExempt(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Content), &payload); err != nil {
 		t.Fatalf("unmarshal result: %v", err)
 	}
-	if payload.Total != 1 || len(payload.FieldValues) != 1 {
-		t.Fatalf("exempt value was not filtered: %+v", payload)
+	if payload.Total != 2 || len(payload.FieldValues) != 2 {
+		t.Fatalf("unexpected visible field count: %+v", payload)
 	}
 	if payload.FieldValues[0].EntityID != profileID.String() {
 		t.Errorf("entity_id = %q, want profile id %q", payload.FieldValues[0].EntityID, profileID.String())
