@@ -5,8 +5,9 @@
 	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
 	import { page } from '$app/state';
 	import { enhance } from '$app/forms';
+	import { untrack } from 'svelte';
 	import { Briefcase, Lock, ArrowRight, Plus, GitCompare, Loader2, Building2, Globe, BadgeCheck, CircleDollarSign, Users, ChevronRight, Search, Filter } from 'lucide-svelte';
-	import { EmptyState, EntityHero, GuideSlideOver, LoadingSkeleton, PaginationControls, SearchInput, ListPageBar, Modal, UrlTabs, type GuideContent, type SearchSuggestion, type UrlTab } from '#lib/components/ui/index.js';
+	import { EmptyState, EntityHero, GuideSlideOver, LoadingSkeleton, SearchInput, ListPageBar, Modal, UrlTabs, type GuideContent, type SearchSuggestion, type UrlTab } from '#lib/components/ui/index.js';
 	import HeroArtJobs from '#lib/components/heroes/HeroArtJobs.svelte';
 	import { formatMetric } from '#lib/components/hub/charts/format.js';
 	import BookmarkButton from '#lib/components/jobs/BookmarkButton.svelte';
@@ -33,7 +34,47 @@
 		t('jobs.description', 'Find jobs relevant to the Nigerian diaspora community.')
 	);
 
-	const jobs = $derived<JobListing[]>(data.jobs);
+	// Accumulated listings for offset-based "load more" pagination (same
+	// pattern as /blog, /stories, /guides). total is authoritative.
+	const computeHasMore = (count: number, total: number): boolean => count < total;
+
+	let jobs = $state<JobListing[]>(untrack(() => data.jobs));
+	let loadingMore = $state(false);
+	let hasMore = $state(untrack(() => computeHasMore(data.jobs.length, data.total)));
+
+	// Reset accumulation when navigation re-runs load (filter/sort changes).
+	$effect(() => {
+		jobs = data.jobs;
+		hasMore = computeHasMore(data.jobs.length, data.total);
+	});
+
+	async function loadMore() {
+		if (loadingMore || !hasMore) return;
+		loadingMore = true;
+		// The jobs API paginates page-based, not offset — derive the next page
+		// from the accumulated count (pages are always full except the last).
+		const nextPage = Math.floor(jobs.length / data.pageSize) + 1;
+		const params = new URLSearchParams();
+		if (q) params.set('q', q);
+		if (country) params.set('country', country);
+		if (jobType) params.set('job_type', jobType);
+		if (remote) params.set('remote', remote);
+		if (visaSponsorship) params.set('visa_sponsorship', 'true');
+		if (sort) params.set('sort', sort);
+		if (includeExpired) params.set('include_expired', 'true');
+		params.set('page', String(nextPage));
+		params.set('limit', String(data.pageSize));
+		const res = await api.getEnvelope<JobListing[]>(`/jobs?${params.toString()}`);
+		loadingMore = false;
+		if (res.data) {
+			jobs = [...jobs, ...res.data];
+			// Envelope shape varies by endpoint era — accept both pagination
+			// and meta, falling back to the SSR-provided total.
+			const env = res.envelope as { pagination?: { total?: number }; meta?: { total?: number } } | undefined;
+			const total = env?.pagination?.total ?? env?.meta?.total ?? data.total;
+			hasMore = computeHasMore(jobs.length, total);
+		}
+	}
 	const disabled = $derived(data.disabled);
 	const authed = $derived(data.authed);
 
@@ -152,8 +193,9 @@
 	let filtersModalOpen = $state(false);
 	let searchModalOpen = $state(false);
 
-	const showingStart = $derived((data.currentPage - 1) * data.pageSize + 1);
-	const showingEnd = $derived(Math.min(data.currentPage * data.pageSize, data.total));
+	// With load-more the visible window is always 1…jobs.length.
+	const showingStart = $derived(jobs.length > 0 ? 1 : 0);
+	const showingEnd = $derived(Math.min(jobs.length, data.total));
 
 	// JCE comparison state.
 	let selectedJobSlugs = $state<Set<string>>(new Set());
@@ -708,17 +750,21 @@
 					</div>
 				</form>
 
-				{#if data.total > data.pageSize}
-					<div class="mt-4">
-						<PaginationControls
-							page={data.currentPage}
-							totalPages={Math.ceil(data.total / data.pageSize)}
-							onPageChange={(p) => {
-						const params = new URLSearchParams(page.url.search);
-						params.set('page', String(p));
-						goto(`/jobs?${params.toString()}`);
-					}}
-						/>
+				{#if hasMore}
+					<div class="mt-4 flex items-center justify-center">
+						<button
+							type="button"
+							onclick={loadMore}
+							disabled={loadingMore}
+							class="inline-flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+						>
+							{#if loadingMore}
+								<Loader2 size={16} class="animate-spin" />
+								{t('common.loading', 'Loading…')}
+							{:else}
+								{t('jobs.load_more', 'Load more')}
+							{/if}
+						</button>
 					</div>
 				{/if}
 			{/if}

@@ -16,7 +16,6 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
-	import PaginationControls from '#lib/components/ui/PaginationControls.svelte';
 	import RelativeTime from '#lib/components/ui/RelativeTime.svelte';
 	import { requireAuthOrRedirect } from '#lib/auth/guest.js';
 	import { getViewerState, updateViewerState } from '#lib/api/viewerState.js';
@@ -25,8 +24,7 @@
 		MapPin, MessageCircle, MessagesSquare, Bookmark,
 		ClipboardList, BookOpen, Send, CheckCircle2, Home,
 		Luggage, RotateCcw, CircleQuestionMark, Camera, ArrowRight,
-		SlidersHorizontal, Lightbulb, CirclePlay, Eye, Earth
-	} from 'lucide-svelte';
+		SlidersHorizontal, Lightbulb, CirclePlay, Eye, Earth, Loader2 } from 'lucide-svelte';
 	import {
 		FollowButton,
 		GuideSlideOver,
@@ -46,6 +44,45 @@
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 	let { data }: { data: PageData } = $props();
+
+	// Accumulated members for "load more" pagination (page-based API — the
+	// next page derives from the accumulated count; pages are always full
+	// except the last). Same pattern as /blog, /jobs, /stories, /guides.
+	let members = $state(untrack(() => data.members));
+	let loadingMore = $state(false);
+	let hasMore = $state(untrack(() => data.members.length < data.total));
+
+	$effect(() => {
+		members = data.members;
+		hasMore = data.members.length < data.total;
+	});
+
+	async function loadMore() {
+		if (loadingMore || !hasMore) return;
+		loadingMore = true;
+		const nextPage = Math.floor(members.length / data.pageSize) + 1;
+		const params = new URLSearchParams({ page_size: String(data.pageSize), page: String(nextPage) });
+		const stage = page.url.searchParams.get('stage');
+		const intent = page.url.searchParams.get('intent');
+		const dest = page.url.searchParams.get('dest');
+		const gender = page.url.searchParams.get('gender');
+		const q = page.url.searchParams.get('q');
+		const sort = page.url.searchParams.get('sort');
+		if (stage) params.set('stage', stage);
+		if (intent) params.set('intent', intent);
+		if (dest) params.set('dest', dest);
+		if (gender) params.set('gender', gender);
+		if (q) params.set('q', q);
+		if (sort && sort !== 'recent') params.set('sort', sort);
+		const res = await api.getEnvelope<MemberStage[]>(`/members/by-stage?${params.toString()}`);
+		loadingMore = false;
+		if (res.data) {
+			members = [...members, ...res.data];
+			const env = res.envelope as { pagination?: { total?: number }; meta?: { total?: number } } | undefined;
+			const total = env?.pagination?.total ?? env?.meta?.total ?? data.total;
+			hasMore = members.length < total;
+		}
+	}
 
 	const intentOpts = $derived(japaIntentOptions(t, data.intents));
 
@@ -90,12 +127,6 @@
 	function selectStage(v: string) {
 		goWith(buildParams({ stage: v === 'all' ? '' : v, intent: data.filters.intent, dest: data.filters.dest, gender: data.filters.gender }));
 	}
-	function changePage(p: number) {
-		const params = buildParams({ intent: data.filters.intent, dest: data.filters.dest, gender: data.filters.gender });
-		params.set('page', String(p));
-		goWith(params);
-	}
-
 	const title = $derived(t('japa_stage.directory_title', 'Japa Stage — Find Members by Stage'));
 	const description = $derived(
 		t('japa_stage.directory_description', 'Discover diaspora members by where they are in their japa journey.')
@@ -618,18 +649,26 @@
 		</div>
 
 		<ul class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-			{#each data.members as m (m.user_id)}
+			{#each members as m (m.user_id)}
 				{@render memberCard(m)}
 			{/each}
 		</ul>
 
-		{#if data.totalPages > 1}
+		{#if hasMore}
 			<div class="mt-6 flex justify-center">
-				<PaginationControls
-					page={data.currentPage}
-					totalPages={data.totalPages}
-					onPageChange={changePage}
-				/>
+				<button
+					type="button"
+					onclick={loadMore}
+					disabled={loadingMore}
+					class="inline-flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+				>
+					{#if loadingMore}
+						<Loader2 size={16} class="animate-spin" />
+						{t('common.loading', 'Loading…')}
+					{:else}
+						{t('japa_stage.load_more', 'Load more')}
+					{/if}
+				</button>
 			</div>
 		{/if}
 

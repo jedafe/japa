@@ -18,10 +18,11 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	const ctx = apiContext(event);
-	// Clamp junk page values (?page=abc / 0 / -3) to page 1 instead of
-	// forwarding NaN/negative offsets that 400 the backend request.
-	const rawPage = Number(event.url.searchParams.get('page') ?? '1');
-	const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+	// Load-more pagination: the server always renders the first page;
+	// subsequent pages are appended client-side via the API (same pattern as
+	// /stories and /guides). The page param is kept in the return shape for
+	// type compatibility but is always 1.
+	const page = 1;
 	const pageSize = 12;
 	const sortParam = event.url.searchParams.get('sort') ?? '';
 	const tabParam = event.url.searchParams.get('tab');

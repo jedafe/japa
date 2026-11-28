@@ -27,8 +27,9 @@ import { wikiDestinationChain } from '#lib/utils/wikiTypeChain.js';
 export const load: PageServerLoad = async (event) => {
 	const ctx = apiContext(event);
 
-	const rawPage = parseInt(event.url.searchParams.get('page') ?? '1', 10);
-	const pageNo = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+	// Load-more pagination: SSR renders the first page; the client appends
+	// subsequent pages via /wiki/destinations (same pattern as /blog et al).
+	const pageNo = 1;
 	const sort = event.url.searchParams.get('sort') === 'page_count' ? 'page_count' : 'name';
 	// §wiki-seo — ?region={name} filters the country gallery to one UN M49
 	// region; the region hubs remain reachable as pages via breadcrumbs and
@@ -132,6 +133,7 @@ export const load: PageServerLoad = async (event) => {
 		page: pageNo,
 		limit,
 		sort,
+		hasContent,
 		types,
 		chain,
 		builderBlocks,

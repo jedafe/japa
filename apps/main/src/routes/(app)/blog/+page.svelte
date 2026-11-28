@@ -2,7 +2,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t } from '#lib/i18n/index.js';
-	import { BookOpen, ArrowRight, Filter } from 'lucide-svelte';
+	import { BookOpen, ArrowRight, Filter, Loader2 } from 'lucide-svelte';
 	import { EmptyState, ListPageBar, Modal, UrlTabs, type UrlTab } from '#lib/components/ui/index.js';
 	import type { FeedItem, BlogSeries } from '#lib/types/index.js';
 	import ContentGridCard from '#lib/components/feed/ContentGridCard.svelte';
@@ -10,6 +10,8 @@
 	import { api } from '#lib/api/client.js';
 	import type { PageData } from './$types';
 
+	import { untrack } from 'svelte';
+	import type { ContentArticle } from '#lib/types/content.js';
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 	let { data }: { data: PageData } = $props();
@@ -126,6 +128,73 @@
 		return toSeriesItems(data);
 	};
 
+	// Accumulated items for offset-based "load more" pagination (same pattern
+	// as /stories and /guides). pagination.total is authoritative when present.
+	const computeHasMore = (count: number, total: number | undefined): boolean =>
+		total !== undefined ? count < total : count >= data.pageSize;
+
+	let items = $state<ContentArticle[]>(untrack(() => data.items));
+	let seriesItems = $state<BlogSeries[]>(untrack(() => data.series));
+	let loadingMore = $state(false);
+	let hasMoreItems = $state(untrack(() => computeHasMore(data.items.length, data.meta?.total ?? undefined)));
+	let hasMoreSeries = $state(untrack(() => computeHasMore(data.series.length, data.meta?.total ?? undefined)));
+
+	// Reset accumulators when navigation re-runs load (tab/filter changes).
+	$effect(() => {
+		items = data.items;
+		seriesItems = data.series;
+		hasMoreItems = computeHasMore(data.items.length, data.meta?.total ?? undefined);
+		hasMoreSeries = computeHasMore(data.series.length, data.meta?.total ?? undefined);
+	});
+
+	interface ListEnvelope<T> {
+		data?: T;
+		envelope?: { pagination?: { total?: number } };
+	}
+
+	async function loadMore() {
+		if (loadingMore || !hasMoreItems) return;
+		loadingMore = true;
+		const params = new URLSearchParams();
+		params.set('page_size', String(data.pageSize));
+		params.set('page_offset', String(items.length));
+		params.set('sort', data.sort);
+		let path: string;
+		if (data.tab === 'featured') {
+			path = `/blog/featured?${params.toString()}`;
+		} else {
+			if (data.tag) params.set('tag', data.tag);
+			if (data.spaceId) params.set('space_id', data.spaceId);
+			if (data.authorId) params.set('author_id', data.authorId);
+			if (data.seriesId) params.set('series_id', data.seriesId);
+			path = `/blog?${params.toString()}`;
+		}
+		const res = (await api.getEnvelope(path)) as ListEnvelope<ContentArticle[]>;
+		loadingMore = false;
+		if (res.data) {
+			items = [...items, ...res.data];
+			const total = res.envelope?.pagination?.total;
+			hasMoreItems = computeHasMore(items.length, total ?? data.meta?.total ?? undefined);
+		}
+	}
+
+	async function loadMoreSeries() {
+		if (loadingMore || !hasMoreSeries) return;
+		loadingMore = true;
+		const params = new URLSearchParams();
+		if (data.q) params.set('q', data.q);
+		params.set('content_type', 'blog_post');
+		params.set('page_size', String(data.pageSize));
+		params.set('page_offset', String(seriesItems.length));
+		const res = (await api.getEnvelope(`/series?${params.toString()}`)) as ListEnvelope<BlogSeries[]>;
+		loadingMore = false;
+		if (res.data) {
+			seriesItems = [...seriesItems, ...res.data];
+			const total = res.envelope?.pagination?.total;
+			hasMoreSeries = computeHasMore(seriesItems.length, total ?? data.meta?.total ?? undefined);
+		}
+	}
+
 	function toFeedItem(post: (typeof data.items)[number]): FeedItem {
 		return {
 			id: post.id,
@@ -155,7 +224,7 @@
 		};
 	}
 
-	const feedItems = $derived(data.items.map(toFeedItem));
+	const feedItems = $derived(items.map(toFeedItem));
 
 	// Labels for the currently selected filters, looked up from the suggestion
 	// lists (which are back-filled by the live search fetchers) or the feed.
@@ -189,12 +258,6 @@
 		t('blog.list_description', 'Stories, guides, and insights from the diaspora community.')
 	);
 
-	const hasNext = $derived(
-		data.meta?.total != null
-			? data.page * data.pageSize < data.meta.total
-			: data.items.length >= data.pageSize
-	);
-
 	const activeFilters = $derived(
 		[filterTag, filterSpaceId, filterAuthorId, filterSeriesId].some((v) => v !== '')
 	);
@@ -203,13 +266,13 @@
 		// Filters only apply to the main blog list; clear them for
 		// featured and series to avoid misleading URLs.
 		if (tab === 'latest' || tab === 'top') {
-			goto(buildUrl({ tab, page: 1 }));
+			goto(buildUrl({ tab }));
 		} else {
 			filterTag = '';
 			filterSpaceId = '';
 			filterAuthorId = '';
 			filterSeriesId = '';
-			goto(buildUrl({ tab, page: 1, tag: '', space_id: '', author_id: '', series_id: '' }));
+			goto(buildUrl({ tab, tag: '', space_id: '', author_id: '', series_id: '' }));
 		}
 	}
 
@@ -242,7 +305,7 @@
 	}
 
 	function applyFilters() {
-		goto(buildUrl({ page: 1, tag: filterTag, space_id: filterSpaceId, author_id: filterAuthorId, series_id: filterSeriesId }));
+		goto(buildUrl({ tag: filterTag, space_id: filterSpaceId, author_id: filterAuthorId, series_id: filterSeriesId }));
 	}
 
 	function clearFilters() {
@@ -250,7 +313,7 @@
 		filterSpaceId = '';
 		filterAuthorId = '';
 		filterSeriesId = '';
-		goto(buildUrl({ page: 1, tag: '', space_id: '', author_id: '', series_id: '' }));
+		goto(buildUrl({ tag: '', space_id: '', author_id: '', series_id: '' }));
 	}
 
 	const seoOgImage = $derived(
@@ -271,14 +334,6 @@
 	<meta name="twitter:title" content={title} />
 	<meta name="twitter:description" content={description} />
 	<meta name="twitter:image" content={seoOgImage} />
-	{#if data.page > 1}
-		{@const blogPrevUrl = (() => { const u = new URL(page.url.href); if (data.page - 1 <= 1) u.searchParams.delete('page'); else u.searchParams.set('page', String(data.page - 1)); return u.toString(); })()}
-		<link rel="prev" href={blogPrevUrl} />
-	{/if}
-	{#if hasNext}
-		{@const blogNextUrl = (() => { const u = new URL(page.url.href); u.searchParams.set('page', String(data.page + 1)); return u.toString(); })()}
-		<link rel="next" href={blogNextUrl} />
-	{/if}
 </svelte:head>
 
 <div class="mx-auto w-full max-w-full" style="--page-gutter: max(1rem, calc((100% - 48rem)/2))">
@@ -381,7 +436,7 @@
 				<EmptyState icon={BookOpen} title={t('blog_series.empty', 'No series yet')} />
 			{:else}
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-					{#each data.series as series (series.id)}
+					{#each seriesItems as series (series.id)}
 						<a
 							href="/series/{series.slug}"
 							class="group flex flex-col rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 transition-colors hover:bg-[var(--color-surface-subtle)]"
@@ -425,22 +480,21 @@
 					{/each}
 				</div>
 
-				{#if data.meta?.total != null && data.meta.total > data.pageSize}
-					<div class="mt-4 flex items-center justify-center gap-4">
-						<a
-							href="?tab=series&page={Math.max(1, data.page - 1)}{data.q ? '&q=' + encodeURIComponent(data.q) : ''}"
-							class="rounded-lg border border-[var(--color-border)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/40 disabled:pointer-events-none {data.page <= 1 ? 'pointer-events-none opacity-40' : ''}"
-							aria-disabled={data.page <= 1}
+				{#if hasMoreSeries}
+					<div class="mt-4 flex items-center justify-center">
+						<button
+							type="button"
+							onclick={loadMoreSeries}
+							disabled={loadingMore}
+							class="inline-flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
 						>
-							{t('blog.prev_page', 'Previous')}
-						</a>
-						<span class="text-sm text-[var(--color-text-subtle)]">{data.page}</span>
-						<a
-							href="?tab=series&page={data.page + 1}{data.q ? '&q=' + encodeURIComponent(data.q) : ''}"
-							class="rounded-lg border border-[var(--color-border)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/40 {data.page * data.pageSize >= (data.meta?.total ?? 0) ? 'pointer-events-none opacity-40' : ''}"
-						>
-							{t('blog.next_page', 'Next')}
-						</a>
+							{#if loadingMore}
+								<Loader2 size={16} class="animate-spin" />
+								{t('common.loading', 'Loading…')}
+							{:else}
+								{t('blog.load_more', 'Load more')}
+							{/if}
+						</button>
 					</div>
 				{/if}
 			{/if}
@@ -459,28 +513,28 @@
 				{#if data.meta?.total != null && data.meta.total > 0}
 					<p class="mt-6 text-center text-xs text-[var(--color-muted)]">
 						{t('common.showing', 'Showing {start}-{end} of {total}')
-							.replace('{start}', String((data.page - 1) * data.pageSize + 1))
-							.replace('{end}', String(Math.min(data.page * data.pageSize, data.meta.total)))
+							.replace('{start}', '1')
+							.replace('{end}', String(Math.min(items.length, data.meta.total)))
 							.replace('{total}', String(data.meta.total))}
 					</p>
 				{/if}
-				<div class="mt-2 flex items-center justify-center gap-4">
-					<a
-						href={buildUrl({ page: Math.max(1, data.page - 1) })}
-						class="rounded-lg border border-[var(--color-border)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/40 disabled:pointer-events-none {data.page <= 1 ? 'pointer-events-none opacity-40' : ''}"
-						aria-disabled={data.page <= 1}
-					>
-						{t('blog.prev_page', 'Previous')}
-					</a>
-					<span class="text-sm text-[var(--color-text-subtle)]">{data.page}</span>
-					<a
-						href={buildUrl({ page: data.page + 1 })}
-						class="rounded-lg border border-[var(--color-border)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/40 {!hasNext ? 'pointer-events-none opacity-40' : ''}"
-						aria-disabled={!hasNext}
-					>
-						{t('blog.next_page', 'Next')}
-					</a>
-				</div>
+				{#if hasMoreItems}
+					<div class="mt-2 flex items-center justify-center">
+						<button
+							type="button"
+							onclick={loadMore}
+							disabled={loadingMore}
+							class="inline-flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+						>
+							{#if loadingMore}
+								<Loader2 size={16} class="animate-spin" />
+								{t('common.loading', 'Loading…')}
+							{:else}
+								{t('blog.load_more', 'Load more')}
+							{/if}
+						</button>
+					</div>
+				{/if}
 			{/if}
 		{/if}
 	</div>
