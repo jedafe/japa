@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/guideprop"
 )
 
 // Profession categories (§94).
@@ -731,6 +732,19 @@ WHERE id = $%d
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Write convergence (guide-tool-binding.md rule 4): pre-update scalars
+	// are read inside the tx so provenance mirrors only flip for values
+	// this write actually changed.
+	var prev struct {
+		regBody, ptype, timeline, cost, officialURL *string
+	}
+	if err := tx.QueryRow(ctx,
+		"SELECT regulatory_body, pathway_type, timeline_estimate, cost_estimate_usd, official_application_url FROM credential_pathways WHERE id = $1",
+		id,
+	).Scan(&prev.regBody, &prev.ptype, &prev.timeline, &prev.cost, &prev.officialURL); err != nil {
+		return fmt.Errorf("credentialchecker: update pathway: pre-read: %w", err)
+	}
+
 	cmd, err := tx.Exec(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("credentialchecker: update pathway: %w", err)
@@ -750,11 +764,40 @@ WHERE id = $%d
 		}
 	}
 
+	// Scalar provenance mirrors — only for values this write changed.
+	mirrors := []struct {
+		key  string
+		in   *string
+		prev *string
+	}{
+		{"regulatory_body", input.RegulatoryBody, prev.regBody},
+		{"pathway_type", input.PathwayType, prev.ptype},
+		{"timeline_estimate", input.TimelineEstimate, prev.timeline},
+		{"cost_estimate", input.CostEstimateUSD, prev.cost},
+		{"official_application_url", input.OfficialApplicationURL, prev.officialURL},
+	}
+	for _, m := range mirrors {
+		if m.in == nil || !strPtrDiff(m.prev, m.in) {
+			continue
+		}
+		if err := guideprop.MirrorScalar(ctx, tx, propagationSpec, id, m.key, *m.in, "admin"); err != nil {
+			return fmt.Errorf("credentialchecker: update pathway: mirror %s: %w", m.key, err)
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("credentialchecker: update pathway: commit: %w", err)
 	}
 
 	return nil
+}
+
+// strPtrDiff reports whether two nullable strings differ.
+func strPtrDiff(a, b *string) bool {
+	if a == nil || b == nil {
+		return (a == nil) != (b == nil)
+	}
+	return *a != *b
 }
 
 // pathwayStepsFieldID resolves the shared guide_credential_fields schema

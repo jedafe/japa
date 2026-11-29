@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/guideprop"
 	"github.com/jedafe/japa/internal/repeater"
 )
 
@@ -461,6 +462,21 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, g GuideRow) err
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Write convergence (guide-tool-binding.md rule 4): pre-update scalar
+	// values are read inside the tx so provenance mirrors only flip for
+	// values the admin actually changed — a form echoing an unchanged field
+	// must not steal provenance from the true last writer.
+	var prev struct {
+		fee, currency, timeline, officialURL *string
+		docs, acceptedFor                    []byte
+	}
+	if err := tx.QueryRow(ctx,
+		"SELECT fee_estimate, currency, timeline_estimate, official_url, documents_required, accepted_for FROM eca_guides WHERE id = $1",
+		id,
+	).Scan(&prev.fee, &prev.currency, &prev.timeline, &prev.officialURL, &prev.docs, &prev.acceptedFor); err != nil {
+		return fmt.Errorf("ecaguide: update guide: pre-read: %w", err)
+	}
+
 	res, err := tx.Exec(ctx, `
 		UPDATE eca_guides SET
 		  purpose = COALESCE(NULLIF($2,''), purpose),
@@ -492,11 +508,64 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, g GuideRow) err
 		}
 	}
 
+	// Scalar provenance mirrors — only for values this write changed.
+	mirrors := []struct {
+		key     string
+		changed bool
+		value   any
+	}{
+		{"fee_estimate", g.FeeEstimate != nil && strPtrDiff(prev.fee, g.FeeEstimate), strPtrVal(g.FeeEstimate)},
+		{"currency", g.Currency != nil && strPtrDiff(prev.currency, g.Currency), strPtrVal(g.Currency)},
+		{"timeline_estimate", g.TimelineEstimate != nil && strPtrDiff(prev.timeline, g.TimelineEstimate), strPtrVal(g.TimelineEstimate)},
+		{"official_url", g.OfficialURL != nil && strPtrDiff(prev.officialURL, g.OfficialURL), strPtrVal(g.OfficialURL)},
+		{"documents_required", g.DocumentsRequired != nil && jsonbDiff(prev.docs, g.DocumentsRequired), any(g.DocumentsRequired)},
+		{"accepted_for", g.AcceptedFor != nil && jsonbDiff(prev.acceptedFor, g.AcceptedFor), any(g.AcceptedFor)},
+	}
+	for _, m := range mirrors {
+		if !m.changed {
+			continue
+		}
+		if err := guideprop.MirrorScalar(ctx, tx, propagationSpec, id, m.key, m.value, "admin"); err != nil {
+			return fmt.Errorf("ecaguide: update guide: mirror %s: %w", m.key, err)
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("ecaguide: update guide: commit: %w", err)
 	}
 
 	return nil
+}
+
+// strPtrDiff reports whether two nullable strings differ.
+func strPtrDiff(a, b *string) bool {
+	if a == nil || b == nil {
+		return (a == nil) != (b == nil)
+	}
+	return *a != *b
+}
+
+// strPtrVal unwraps a nullable string for the mirror value union.
+func strPtrVal(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return *s
+}
+
+// jsonbDiff compares nullable jsonb byte slices semantically — key order
+// and whitespace must not read as a change.
+func jsonbDiff(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) != len(b)
+	}
+	var va, vb any
+	if json.Unmarshal(a, &va) != nil || json.Unmarshal(b, &vb) != nil {
+		return string(a) != string(b)
+	}
+	ba, _ := json.Marshal(va)
+	bb, _ := json.Marshal(vb)
+	return string(ba) != string(bb)
 }
 
 // ApproveGuide publishes a guide (HITL).
