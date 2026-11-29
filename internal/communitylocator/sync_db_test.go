@@ -48,6 +48,16 @@ LIMIT 1`).Scan(&destID); err != nil {
 	}
 
 	store := NewStore(d)
+	// Hermetic sweep: prior failed runs leave collision seeds and synced rows
+	// whose residue changes slug-derivation behavior across runs.
+	for _, stmt := range []string{
+		`DELETE FROM community_organisations WHERE oga9_slug IN ('test-association') OR slug LIKE 'test-association%' OR slug LIKE 'collision%' OR name IN ('Native Coincidence', 'Collision Test')`,
+	} {
+		if _, err := d.Writer.Exec(ctx, stmt); err != nil {
+			t.Fatalf("hermetic sweep: %v", err)
+		}
+	}
+
 	oga9ID := parseUUID("11111111-2222-3333-4444-555555555555")
 	write := syncedOrgWrite{
 		Oga9OrgID: oga9ID,
@@ -199,6 +209,80 @@ SELECT pairing_verified_at::text FROM community_organisations WHERE id = $1`, ro
 	}
 	if verifiedAt == nil {
 		t.Error("first verified push must stamp pairing_verified_at — round-trip proof")
+	}
+
+	// 4b. Scan wiring: GetBySlug must populate federation provenance fields —
+	// a column-order mistake compiles fine but corrupts every scan. The
+	// reconcile section archived the row, so republish first — the scan test
+	// is about column wiring, not lifecycle.
+	if _, err := d.Writer.Exec(ctx, `
+UPDATE community_organisations SET status = 'published' WHERE id = $1`, rowID); err != nil {
+		t.Fatalf("republish for scan test: %v", err)
+	}
+	scanRow, err := store.GetBySlug(ctx, "test-association-oga9", pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("GetBySlug scan: %v", err)
+	}
+	if scanRow.SyncSource == nil || *scanRow.SyncSource != SyncSourceOGA9 {
+		t.Errorf("scanned sync_source = %v, want oga9", scanRow.SyncSource)
+	}
+	if scanRow.Name != "Test Association Renamed" {
+		t.Errorf("scanned name %q — column order suspect", scanRow.Name)
+	}
+
+	// 5a. Slug-collision self-healing (F5): a native row coincidentally holding
+	// the derived slug must not block the sync — the upsert falls back to a
+	// deterministic id-suffixed slug and converges across sweeps. A separate
+	// OGA9 org exercises this — the first org legitimately owns its own slug.
+	nativeSlug := "collision-target-oga9" // exactly what the second sync would derive
+	if _, err := d.Writer.Exec(ctx, `
+INSERT INTO community_organisations (name, slug, org_type, origin_community, destination_space_id, status, sync_source)
+VALUES ('Native Coincidence', $1, 'other', 'native-test', $2, 'published', 'native')`, nativeSlug, destID); err != nil {
+		t.Fatalf("native collision seed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM community_organisations WHERE slug = $1 AND sync_source = 'native'`, nativeSlug)
+	})
+	oga9ID2 := parseUUID("22222222-3333-4444-5555-666666666666")
+	collWrite := syncedOrgWrite{
+		Oga9OrgID: oga9ID2,
+		Name:      "Collision Test",
+		Slug:      nativeSlug,
+		OrgType:   OrgTypeCulturalAssociation,
+		DestID:    destID,
+		Oga9Slug:  "collision-target",
+		SyncMeta:  []byte(`{}`),
+	}
+	t.Cleanup(func() {
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM community_organisations WHERE oga9_org_id = $1`, oga9ID2)
+	})
+	if err := store.upsertSyncedOrg(ctx, collWrite); err != nil {
+		t.Fatalf("collided upsert must self-heal: %v", err)
+	}
+	var healedSlug string
+	if err := d.Writer.QueryRow(ctx, `SELECT slug FROM community_organisations WHERE oga9_org_id = $1`, oga9ID2).Scan(&healedSlug); err != nil {
+		t.Fatalf("healed read: %v", err)
+	}
+	if healedSlug == nativeSlug {
+		t.Error("collision resolution failed — synced row took the native row's slug")
+	}
+	if len(healedSlug) <= len(nativeSlug) {
+		t.Errorf("fallback slug %q missing id suffix", healedSlug)
+	}
+	// Convergence: a second sweep must land the same fallback — never error,
+	// never accumulate suffixes.
+	if err := store.upsertSyncedOrg(ctx, collWrite); err != nil {
+		t.Fatalf("second sweep must converge: %v", err)
+	}
+	var again string
+	_ = d.Writer.QueryRow(ctx, `SELECT slug FROM community_organisations WHERE oga9_org_id = $1`, oga9ID2).Scan(&again)
+	if again != healedSlug {
+		t.Errorf("non-convergent fallback: %q then %q", healedSlug, again)
+	}
+	var nativeStillThere bool
+	_ = d.Writer.QueryRow(ctx, `SELECT true FROM community_organisations WHERE slug = $1 AND sync_source = 'native'`, nativeSlug).Scan(&nativeStillThere)
+	if !nativeStillThere {
+		t.Error("self-healing must never touch the native row")
 	}
 
 	// 5b. City resolution (review finding F3 — regression coverage): the

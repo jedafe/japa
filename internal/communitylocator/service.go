@@ -775,15 +775,24 @@ func (s *Service) ResolveClaim(ctx context.Context, id pgtype.UUID, approve bool
 }
 
 // rowToDTO converts an OrgRow (joined query result) to an OrgDTO.
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 func rowToDTO(r OrgRow) OrgDTO {
 	dto := OrgDTO{
 		ID:                   r.ID.String(),
 		Name:                 r.Name,
 		Slug:                 r.Slug,
 		OrgType:              r.OrgType,
-		OriginCommunity:      r.OriginCommunity,
+		OriginCommunity:      derefStr(r.OriginCommunity),
 		ClaimStatus:          r.ClaimStatus,
 		IsVerified:           r.IsVerified,
+		PairingVerified:      r.PairingVerifiedAt.Valid,
+		SyncSource:           derefStr(r.SyncSource),
 		IsActive:             r.IsActive,
 		IsCommunitySubmitted: r.IsCommunitySubmitted,
 		Status:               r.Status,

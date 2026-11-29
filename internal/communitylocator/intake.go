@@ -17,14 +17,21 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/auth"
+
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
 // IntakeHandlers exposes the machine-facing integration endpoints. Kept
 // separate from Handlers — different auth model, different audience.
 type IntakeHandlers struct {
-	sync *SyncService
+	sync        *SyncService
+	oauthLookup OAuthAccountLookup // nil disables identity-proven joins
 }
+
+// SetOAuthLookup wires the oauth_accounts resolution used for identity-proven
+// join links (ADR-141 §4).
+func (h *IntakeHandlers) SetOAuthLookup(l OAuthAccountLookup) { h.oauthLookup = l }
 
 // NewIntakeHandlers wires the intake surface. sync may be nil only in tests.
 func NewIntakeHandlers(sync *SyncService) *IntakeHandlers {
@@ -92,4 +99,44 @@ func (h *IntakeHandlers) HandleGeneratePairing(w http.ResponseWriter, r *http.Re
 		"pairing_credential": credential,
 		"display_once":       true,
 	}})
+}
+
+// HandleJoinLink — GET /api/v1/community-locator/{id}/join-link (auth optional).
+// Builds the member's join deep link for an OGA9-synced org: identity-proven
+// when the member carries an OGA9 account link and the org is paired, plain
+// otherwise (ADR-141 §4 — a plain application is normal, never a failure).
+func (h *IntakeHandlers) HandleJoinLink(w http.ResponseWriter, r *http.Request) {
+	if h.sync == nil {
+		errpkg.WriteError(w, http.StatusServiceUnavailable, "sync_unavailable", "OGA9 sync is not configured")
+		return
+	}
+	var orgID pgtype.UUID
+	if err := orgID.Scan(chi.URLParam(r, "id")); err != nil || !orgID.Valid {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Organisation id is invalid")
+		return
+	}
+	org, err := h.sync.store.syncedOrgByID(r.Context(), orgID)
+	if err != nil || !org.ID.Valid {
+		errpkg.WriteError(w, http.StatusNotFound, "org_not_found", "Organisation not found or not OGA9-synced")
+		return
+	}
+
+	// Identity resolution: only members with an OGA9 account link can carry a
+	// proven identity — everything else lands a plain join by design.
+	oga9Sub := ""
+	if user := auth.FromContext(r.Context()); user != nil && h.oauthLookup != nil {
+		if sub, err := h.oauthLookup(r.Context(), user.UserID, "oga9"); err == nil {
+			oga9Sub = sub
+		}
+	}
+
+	base, _ := h.sync.setting(r.Context(), "oga9.directory_base_url")
+	result, err := h.sync.MintJoinLink(r.Context(), org, oga9Sub, base)
+	if err != nil {
+		errpkg.WriteError(w, http.StatusInternalServerError, "join_link_failed", "Join link could not be built")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
 }

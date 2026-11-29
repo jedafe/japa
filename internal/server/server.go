@@ -451,6 +451,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		ApplePrivateKeyPEM: applePrivateKeyPEM,
 		FacebookAppID:      cfg.OAuthFacebookAppID,
 		FacebookAppSecret:  cfg.OAuthFacebookAppSecret,
+		OGA9ClientID:     cfg.OAuthOGA9ClientID,
+		OGA9ClientSecret: cfg.OAuthOGA9ClientSecret,
+		OGA9BaseURL:      cfg.OAuthOGA9BaseURL,
 		RedirectBase:       cfg.OAuthRedirectBase,
 	}
 	oauthStore := auth.NewOAuthStore(database)
@@ -2293,6 +2296,16 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		slog.Default())
 	worker.SetOGA9Syncer(oga9SyncAdapter{sync: communityLocatorSync})
 	communityLocatorIntake := communitylocator.NewIntakeHandlers(communityLocatorSync)
+	communityLocatorIntake.SetOAuthLookup(func(ctx context.Context, userID pgtype.UUID, provider string) (string, error) {
+		var sub string
+		err := database.Reader.QueryRow(ctx,
+			`SELECT provider_user_id FROM oauth_accounts WHERE user_id = $1 AND provider = $2`,
+			userID, provider).Scan(&sub)
+		if err != nil {
+			return "", err
+		}
+		return sub, nil
+	})
 
 	crsCalculatorStore := crscalculator.NewStore(database)
 	crsCalculatorService := crscalculator.NewService(crsCalculatorStore, settingsService)
@@ -10249,6 +10262,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.Get("/community-locator/{slug}", communityLocatorHandlers.HandleGet)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.submit")).
 					Post("/community-locator", communityLocatorHandlers.HandleSubmit)
+				r.With(auth.OptionalAuth(kr, vkClient.Redis())).
+					Get("/community-locator/{id}/join-link", communityLocatorIntake.HandleJoinLink)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.claim")).
 					Post("/community-locator/{id}/claim", communityLocatorHandlers.HandleClaim)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.review")).

@@ -7,7 +7,11 @@ package communitylocator
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -27,6 +31,7 @@ type syncedOrgWrite struct {
 type syncedOrgRow struct {
 	ID                   pgtype.UUID
 	Oga9OrgID            pgtype.UUID
+	Oga9Slug             string
 	Status               string
 	SyncMissingCount     int
 	PairingCredentialRef string
@@ -73,6 +78,10 @@ func (s *Store) citySpaceByName(ctx context.Context, destID pgtype.UUID, cityNam
 }
 
 // upsertSyncedOrg inserts or refreshes a synced row keyed on oga9_org_id.
+// Slug collisions (F5): a native row coincidentally holding the derived slug
+// blocks the plain insert — the retry suffixes a deterministic fragment of the
+// OGA9 org id, so every sweep converges on the same fallback slug instead of
+// erroring forever.
 // Sync writes only the federation-owned columns — never meeting_frequency,
 // contact_info, website_url, or address: the org's OGA9 portal is the
 // authority for those and copying them breeds stale divergence (§101
@@ -101,7 +110,46 @@ func (s *Store) upsertSyncedOrg(ctx context.Context, w syncedOrgWrite) error {
 			sync_missing_count = 0,
 			updated_at        = now()`,
 		w.Oga9OrgID, w.Name, w.Slug, w.OrgType, w.DestID, w.CityID, w.Oga9Slug, w.SyncMeta)
+	if err != nil && isSlugUniqueViolation(err) {
+		w.Slug = slugWithIDSuffix(w.Slug, w.Oga9OrgID)
+		_, err = s.pool.Writer.Exec(ctx, `
+		INSERT INTO community_organisations (
+			name, slug, org_type, origin_community, destination_space_id, city_space_id,
+			claim_status, is_verified, is_active, is_community_submitted, status,
+			sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count
+		) VALUES (
+			$2, $3, $4, NULL, $5, $6,
+			'unclaimed', false, true, false, 'published',
+			'oga9', $1, $7, $8, now(), 0
+		)
+		ON CONFLICT (oga9_org_id) WHERE oga9_org_id IS NOT NULL DO UPDATE SET
+			name              = EXCLUDED.name,
+			slug              = EXCLUDED.slug,
+			org_type          = EXCLUDED.org_type,
+			destination_space_id = EXCLUDED.destination_space_id,
+			city_space_id     = EXCLUDED.city_space_id,
+			oga9_slug         = EXCLUDED.oga9_slug,
+			sync_meta         = EXCLUDED.sync_meta,
+			last_synced_at    = now(),
+			sync_missing_count = 0,
+			updated_at        = now()`,
+			w.Oga9OrgID, w.Name, w.Slug, w.OrgType, w.DestID, w.CityID, w.Oga9Slug, w.SyncMeta)
+	}
 	return err
+}
+
+// isSlugUniqueViolation reports the slug unique-index violation specifically —
+// an oga9_org_id conflict is the upsert path and never reaches here as an error.
+func isSlugUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) &&
+		pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "slug")
+}
+
+// slugWithIDSuffix derives the deterministic fallback slug — first 8 hex chars
+// of the org id keep it unique-per-org and stable across sweeps.
+func slugWithIDSuffix(slug string, id pgtype.UUID) string {
+	return fmt.Sprintf("%s-%x", slug, id.Bytes[:4])
 }
 
 // listSyncedOrgs returns every live synced row for the reconcile sweep.
@@ -159,10 +207,22 @@ func (s *Store) archiveSyncedOrg(ctx context.Context, id pgtype.UUID) error {
 func (s *Store) syncedOrgByOga9ID(ctx context.Context, oga9OrgID pgtype.UUID) (syncedOrgRow, error) {
 	var r syncedOrgRow
 	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, oga9_org_id, status, sync_missing_count, COALESCE(pairing_credential_ref, '')
+		SELECT id, oga9_org_id, COALESCE(oga9_slug, ''), status, sync_missing_count, COALESCE(pairing_credential_ref, '')
 		FROM community_organisations
 		WHERE oga9_org_id = $1 AND deleted_at IS NULL`, oga9OrgID).
-		Scan(&r.ID, &r.Oga9OrgID, &r.Status, &r.SyncMissingCount, &r.PairingCredentialRef)
+		Scan(&r.ID, &r.Oga9OrgID, &r.Oga9Slug, &r.Status, &r.SyncMissingCount, &r.PairingCredentialRef)
+	return r, err
+}
+
+// syncedOrgByID reads the same sync shape keyed on the locator row id — the
+// join-link endpoint's lookup path (ADR-141 §4).
+func (s *Store) syncedOrgByID(ctx context.Context, id pgtype.UUID) (syncedOrgRow, error) {
+	var r syncedOrgRow
+	err := s.pool.Reader.QueryRow(ctx, `
+		SELECT id, oga9_org_id, COALESCE(oga9_slug, ''), status, sync_missing_count, COALESCE(pairing_credential_ref, '')
+		FROM community_organisations
+		WHERE id = $1 AND sync_source = 'oga9' AND deleted_at IS NULL`, id).
+		Scan(&r.ID, &r.Oga9OrgID, &r.Oga9Slug, &r.Status, &r.SyncMissingCount, &r.PairingCredentialRef)
 	return r, err
 }
 
