@@ -1,0 +1,169 @@
+// Package communitylocator — sync_store.go is the data-access half of the
+// OGA9 federation sync (ADR-141 phase 1). Direct pgx, same as store.go —
+// no business logic here.
+//
+// Ref: japaconnect-engineering/adr/ADR-141-oga9-community-locator-integration.md
+package communitylocator
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// syncedOrgWrite is one upsert unit for a directory-synced org.
+type syncedOrgWrite struct {
+	Oga9OrgID pgtype.UUID
+	Name      string
+	Slug      string
+	OrgType   string
+	DestID    pgtype.UUID
+	CityID    pgtype.UUID
+	Oga9Slug  string
+	SyncMeta  []byte
+}
+
+// syncedOrgRow is the reconcile/intake read shape.
+type syncedOrgRow struct {
+	ID                   pgtype.UUID
+	Oga9OrgID            pgtype.UUID
+	Status               string
+	SyncMissingCount     int
+	PairingCredentialRef string
+}
+
+// spaceIDByGeoCode resolves a destination country space by ISO geo code.
+func (s *Store) spaceIDByGeoCode(ctx context.Context, geoCode string) (pgtype.UUID, error) {
+	var id pgtype.UUID
+	err := s.pool.Reader.QueryRow(ctx, `
+		SELECT s.id FROM spaces s
+		JOIN space_types st ON st.id = s.space_type_id AND st.slug = 'country'
+		WHERE upper(s.geo_code) = $1 AND s.deleted_at IS NULL
+		LIMIT 1`, geoCode).Scan(&id)
+	if err != nil {
+		if err.Error() == "no rows in result set" {
+			return pgtype.UUID{}, nil
+		}
+		return pgtype.UUID{}, err
+	}
+	return id, nil
+}
+
+// citySpaceByName best-effort resolves a city space within a destination
+// country by name (case-insensitive). Ambiguity or absence yields an invalid
+// UUID — the sync never guesses.
+func (s *Store) citySpaceByName(ctx context.Context, destID pgtype.UUID, cityName string) (pgtype.UUID, error) {
+	var id pgtype.UUID
+	err := s.pool.Reader.QueryRow(ctx, `
+		SELECT s.id FROM spaces s
+		JOIN space_types st ON st.id = s.space_type_id AND st.slug = 'city'
+		WHERE s.parent_space_id = $1 AND lower(s.name) = lower($2) AND s.deleted_at IS NULL
+		LIMIT 1`, destID, cityName).Scan(&id)
+	if err != nil {
+		return pgtype.UUID{}, nil // best-effort — absence is not an error
+	}
+	return id, nil
+}
+
+// upsertSyncedOrg inserts or refreshes a synced row keyed on oga9_org_id.
+// Sync writes only the federation-owned columns — never meeting_frequency,
+// contact_info, website_url, or address: the org's OGA9 portal is the
+// authority for those and copying them breeds stale divergence (§101
+// contract). Claim/verification state is never touched — a claimed org keeps
+// its claim across refreshes.
+func (s *Store) upsertSyncedOrg(ctx context.Context, w syncedOrgWrite) error {
+	_, err := s.pool.Writer.Exec(ctx, `
+		INSERT INTO community_organisations (
+			name, slug, org_type, origin_community, destination_space_id, city_space_id,
+			claim_status, is_verified, is_active, is_community_submitted, status,
+			sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count
+		) VALUES (
+			$2, $3, $4, NULL, $5, $6,
+			'unclaimed', false, true, false, 'published',
+			'oga9', $1, $7, $8, now(), 0
+		)
+		ON CONFLICT (oga9_org_id) WHERE oga9_org_id IS NOT NULL DO UPDATE SET
+			name              = EXCLUDED.name,
+			slug              = EXCLUDED.slug,
+			org_type          = EXCLUDED.org_type,
+			destination_space_id = EXCLUDED.destination_space_id,
+			city_space_id     = EXCLUDED.city_space_id,
+			oga9_slug         = EXCLUDED.oga9_slug,
+			sync_meta         = EXCLUDED.sync_meta,
+			last_synced_at    = now(),
+			sync_missing_count = 0,
+			updated_at        = now()`,
+		w.Oga9OrgID, w.Name, w.Slug, w.OrgType, w.DestID, w.CityID, w.Oga9Slug, w.SyncMeta)
+	return err
+}
+
+// listSyncedOrgs returns every live synced row for the reconcile sweep.
+func (s *Store) listSyncedOrgs(ctx context.Context) ([]syncedOrgRow, error) {
+	rows, err := s.pool.Reader.Query(ctx, `
+		SELECT id, oga9_org_id, status, sync_missing_count
+		FROM community_organisations
+		WHERE sync_source = 'oga9' AND deleted_at IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []syncedOrgRow
+	for rows.Next() {
+		var r syncedOrgRow
+		if err := rows.Scan(&r.ID, &r.Oga9OrgID, &r.Status, &r.SyncMissingCount); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// incrementMissingCount bumps the sweep-miss counter, returning the new value.
+func (s *Store) incrementMissingCount(ctx context.Context, id pgtype.UUID) (int, error) {
+	var n int
+	err := s.pool.Writer.QueryRow(ctx, `
+		UPDATE community_organisations
+		SET sync_missing_count = sync_missing_count + 1, updated_at = now()
+		WHERE id = $1
+		RETURNING sync_missing_count`, id).Scan(&n)
+	return n, err
+}
+
+// resetMissingCount clears the counter when an org reappears in the directory.
+func (s *Store) resetMissingCount(ctx context.Context, id pgtype.UUID) error {
+	_, err := s.pool.Writer.Exec(ctx, `
+		UPDATE community_organisations
+		SET sync_missing_count = 0, updated_at = now()
+		WHERE id = $1`, id)
+	return err
+}
+
+// archiveSyncedOrg retires a vanished org — never delete (§101 contract).
+func (s *Store) archiveSyncedOrg(ctx context.Context, id pgtype.UUID) error {
+	_, err := s.pool.Writer.Exec(ctx, `
+		UPDATE community_organisations
+		SET status = 'archived', updated_at = now()
+		WHERE id = $1`, id)
+	return err
+}
+
+// syncedOrgByOga9ID reads the intake lookup row — the ping payload carries
+// the OGA9 org id, never the locator row id.
+func (s *Store) syncedOrgByOga9ID(ctx context.Context, oga9OrgID pgtype.UUID) (syncedOrgRow, error) {
+	var r syncedOrgRow
+	err := s.pool.Reader.QueryRow(ctx, `
+		SELECT id, oga9_org_id, status, sync_missing_count, COALESCE(pairing_credential_ref, '')
+		FROM community_organisations
+		WHERE oga9_org_id = $1 AND deleted_at IS NULL`, oga9OrgID).
+		Scan(&r.ID, &r.Oga9OrgID, &r.Status, &r.SyncMissingCount, &r.PairingCredentialRef)
+	return r, err
+}
+
+// insertReceipt persists one push receipt — verification outcome included,
+// even for rejections (probing is visible, never silent).
+func (s *Store) insertReceipt(ctx context.Context, claimed, paired pgtype.UUID, raw []byte, bearerOK bool) error {
+	_, err := s.pool.Writer.Exec(ctx, `
+		INSERT INTO oga9_sync_receipts (oga9_org_id, paired_org_id, raw, bearer_ok)
+		VALUES ($1, $2, $3, $4)`, claimed, paired, raw, bearerOK)
+	return err
+}

@@ -239,6 +239,10 @@ const (
 	TypeFederationProcessInbound  = "federation:process_inbound"  // default (§126 M2: verified inbox activity → dispatch)
 	TypeFederationResolveActor    = "federation:resolve_actor"    // low (§126 M2: fetch + upsert a remote_actors row)
 	TypeFederationPruneDeliveries = "federation:prune_deliveries" // low (§126 M2: daily delivered/dead sweep, 30d)
+
+	// ADR-141 — OGA9 federation (§101). Catalogued in §11 before use (Rule 7).
+	TypeOGA9LocatorPull = "integrations:oga9_locator_pull" // low (ADR-141: scheduled directory pull + reconcile)
+	TypeOGA9ProcessPing = "integrations:oga9_process_ping" // default (ADR-141: verified push triggers refresh)
 )
 
 // RegisterHandlers wires every task type constant to its handler function.
@@ -490,6 +494,8 @@ var handlerRegistry = []struct {
 	{TypeFederationProcessInbound, HandleFederationProcessInbound},
 	{TypeFederationResolveActor, HandleFederationResolveActor},
 	{TypeFederationPruneDeliveries, HandleFederationPruneDeliveries},
+	{TypeOGA9LocatorPull, HandleOGA9LocatorPull},
+	{TypeOGA9ProcessPing, HandleOGA9ProcessPing},
 	// §128 stablecoin wallets
 	{TypeStablecoinProvisionWallet, handleStablecoinProvisionWallet},
 	{TypeStablecoinSyncActivity, handleStablecoinSyncActivity},

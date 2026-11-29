@@ -514,6 +514,9 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// PTS-024: re-enqueue stranded unprocessed activity_events (offset 7 to
 	// spread cron load away from the :00/:15/:30/:45 cluster).
 	schedule("7-59/10 * * * *", TypeWalletReprocessEvents, 10*time.Minute)
+	// ADR-141: OGA9 directory pull + reconcile — 6h default
+	// (oga9.sync.cadence_minutes=360), offset :13 off the cron cluster.
+	schedule("13 */6 * * *", TypeOGA9LocatorPull, 6*time.Hour)
 
 	return scheduler
 }

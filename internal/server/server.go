@@ -196,6 +196,19 @@ var closers []func()
 var shutdownOnce sync.Once
 
 // Shutdown is an exported function.
+// oga9SyncAdapter adapts the sync service's result-returning PullSync to the
+// worker package's primitive interface (ADR-141) — worker must not import
+// feature packages, so the adaptation lives at the wiring site.
+type oga9SyncAdapter struct {
+	sync *communitylocator.SyncService
+}
+
+func (a oga9SyncAdapter) PullSync(ctx context.Context) error {
+	_, err := a.sync.PullSync(ctx)
+	return err
+}
+
+
 func Shutdown() {
 	shutdownOnce.Do(func() {
 		for _, fn := range closers {
@@ -2269,6 +2282,17 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	communityLocatorService.SetFeatureChecker(featureChecker)
 	communityLocatorHandlers := communitylocator.NewHandlers(communityLocatorService, settingsService)
 	communityLocatorHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in communitylocator responses
+
+	// ADR-141 phase 1 — OGA9 federation sync: pull is canonical, push intake
+	// verifies against per-org pairing credentials resolved through env-backed
+	// references (never the database). The worker adapter drops the result
+	// struct — worker must not import feature packages (import-cycle rule).
+	communityLocatorSync := communitylocator.NewSyncService(communityLocatorStore, settingsService,
+		communitylocator.EnvSecretResolver(),
+		func(taskType string, payload []byte) error { return taskEnqueuer.Enqueue(taskType, payload) },
+		slog.Default())
+	worker.SetOGA9Syncer(oga9SyncAdapter{sync: communityLocatorSync})
+	communityLocatorIntake := communitylocator.NewIntakeHandlers(communityLocatorSync)
 
 	crsCalculatorStore := crscalculator.NewStore(database)
 	crsCalculatorService := crscalculator.NewService(crsCalculatorStore, settingsService)
@@ -10209,6 +10233,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "tax_calculator.manage")).
 					Post("/admin/tax-calculator/treaties", taxCalculatorHandlers.HandleUpsertTreaty)
 			})
+
+			// ADR-141 — OGA9 push intake (machine route, no session auth;
+			// Bearer verified per-org inside the service). Outside the feature
+			// gate: federation infrastructure must accept receipts even while
+			// the user-facing locator is toggled off.
+			r.Post("/integrations/oga9/locator-sync", communityLocatorIntake.HandleLocatorSync)
 
 			// §101 — Diaspora Community Locator (ADR-109)
 			r.With(features.Gate(featureChecker, "community_locator.enabled")).Group(func(r chi.Router) {
