@@ -70,7 +70,6 @@ func (r *ecaGuideResolver) Search(ctx context.Context, query string, filters map
 		return nil, fmt.Errorf("searching eca guides: %w", err)
 	}
 
-
 	// The service DTOs already carry the merged CFV projection — overlaying a
 	// second read of the same source would only duplicate the query.
 	out := make([]ResolvedItem, 0, len(guides))
