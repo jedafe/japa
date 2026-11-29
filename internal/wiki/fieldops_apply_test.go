@@ -287,6 +287,7 @@ func TestApplyOps_ExecutesOpsInOrder(t *testing.T) {
 		{"queryrow", "INSERT INTO custom_fields ("},                // propose_field field insert
 		{"exec", "INSERT INTO custom_field_permissions"},           // propose_field §8.1a permission seed
 		{"queryrow", "INSERT INTO custom_field_values"},            // set_value cfv upsert (schema-registered key — no lookup)
+		{"exec", "UPDATE custom_field_values SET source"},          // set_value provenance annotation
 		{"exec", "UPDATE organizations SET field_values"},          // set_value denorm merge
 		{"queryrow", "FROM custom_field_groups"},                   // assign_group group lookup
 		{"queryrow", "INSERT INTO custom_field_group_assignments"}, // assign_group assignment
@@ -304,7 +305,7 @@ func TestApplyOps_ExecutesOpsInOrder(t *testing.T) {
 	}
 
 	// The denorm merge passes field_key, raw JSON value, entity UUID.
-	merge := tx.calls[4]
+	merge := tx.calls[5]
 	if merge.args[0] != "headcount" || merge.args[1] != "42" {
 		t.Fatalf("denorm merge args: %#v", merge.args)
 	}
@@ -352,12 +353,15 @@ func TestApplyOps_SetValueNormalizesEntityType(t *testing.T) {
 		t.Fatalf("applyOps: %v", err)
 	}
 
-	if len(tx.calls) != 1 {
-		t.Fatalf("expected 1 call (upsert only — no lookup, no denorm), got %d: %#v", len(tx.calls), tx.calls)
+	if len(tx.calls) != 2 {
+		t.Fatalf("expected 2 calls (upsert + provenance annotation — no lookup, no denorm), got %d: %#v", len(tx.calls), tx.calls)
 	}
 
 	for _, c := range tx.calls {
-		if c.kind == "exec" {
+		// The provenance annotation exec is expected — the assertion targets
+		// denorm merges into an entity table, which university must never
+		// trigger (spaces has no field_values column).
+		if c.kind == "exec" && !strings.Contains(c.sql, "UPDATE custom_field_values SET source") {
 			t.Fatalf("university entity type must not trigger a denorm merge: %#v", c)
 		}
 	}

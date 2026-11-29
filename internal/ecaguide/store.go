@@ -423,7 +423,7 @@ func (s *Store) CreateGuide(ctx context.Context, g GuideRow) (pgtype.UUID, error
 	// Seed the canonical CFV row in the same transaction (§109 CFV/surface
 	// integration) so the community-editable value never diverges from the
 	// admin-authored base at creation time.
-	if err := syncGuideStepsCFV(ctx, tx, id, steps); err != nil {
+	if err := syncGuideStepsCFV(ctx, tx, id, steps, "seed"); err != nil {
 		return pgtype.UUID{}, fmt.Errorf("ecaguide: create guide: seed pathway_steps cfv: %w", err)
 	}
 
@@ -487,7 +487,7 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, g GuideRow) err
 	}
 
 	if g.PathwaySteps != nil {
-		if err := syncGuideStepsCFV(ctx, tx, id, g.PathwaySteps); err != nil {
+		if err := syncGuideStepsCFV(ctx, tx, id, g.PathwaySteps, "admin"); err != nil {
 			return fmt.Errorf("ecaguide: update guide: sync pathway_steps cfv: %w", err)
 		}
 	}
@@ -630,7 +630,7 @@ LIMIT 1
 // is installed. A missing field definition means the custom-field surface is
 // not configured; the typed base write still succeeds rather than making
 // tool administration depend on removable seed data.
-func syncGuideStepsCFV(ctx context.Context, tx pgx.Tx, guideID pgtype.UUID, steps []byte) error {
+func syncGuideStepsCFV(ctx context.Context, tx pgx.Tx, guideID pgtype.UUID, steps []byte, source string) error {
 	fieldID, err := guideStepsFieldID(ctx, tx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -639,28 +639,29 @@ func syncGuideStepsCFV(ctx context.Context, tx pgx.Tx, guideID pgtype.UUID, step
 		return err
 	}
 
-	return upsertGuideStepsCFV(ctx, tx, fieldID, guideID, steps)
+	return upsertGuideStepsCFV(ctx, tx, fieldID, guideID, steps, source)
 }
 
 // upsertGuideStepsCFV writes the canonical tool-entity custom field value in
 // the same transaction as the compatibility projection update. The insert
 // leaves the typed value columns NULL; conflict updates clear them so a
 // repeater value can never split across storage slots.
-func upsertGuideStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, guideID pgtype.UUID, steps []byte) error {
+func upsertGuideStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, guideID pgtype.UUID, steps []byte, source string) error {
 	const q = `
 INSERT INTO custom_field_values (
-    field_id, entity_type, entity_id, value_json, created_at, updated_at
-) VALUES ($1, 'eca_guide', $2, $3, now(), now())
+    field_id, entity_type, entity_id, value_json, source, created_at, updated_at
+) VALUES ($1, 'eca_guide', $2, $3, NULLIF($4, ''), now(), now())
 ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
 SET value_text = NULL,
     value_number = NULL,
     value_bool = NULL,
     value_date = NULL,
     value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
     updated_at = now()
 `
 
-	if _, err := tx.Exec(ctx, q, fieldID, guideID, steps); err != nil {
+	if _, err := tx.Exec(ctx, q, fieldID, guideID, steps, source); err != nil {
 		return fmt.Errorf("ecaguide: upsert pathway_steps cfv: %w", err)
 	}
 
@@ -791,7 +792,7 @@ WHERE id = $1`
 	}
 
 	if fieldID.Valid {
-		if err := upsertGuideStepsCFV(ctx, tx, fieldID, guideID, steps); err != nil {
+		if err := upsertGuideStepsCFV(ctx, tx, fieldID, guideID, steps, "community"); err != nil {
 			return err
 		}
 	}

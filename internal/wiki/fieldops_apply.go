@@ -137,6 +137,17 @@ func applySetValue(ctx context.Context, q *gen.Queries, tx pgx.Tx, op FieldOp, s
 		return fmt.Errorf("upsert value for %q: %w", op.FieldKey, err)
 	}
 
+	// Provenance annotation (guide-tool-binding.md — every CFV writer
+	// annotates source). Tx-local so it commits or rolls back with the
+	// upsert; kept out of the sqlc query to avoid regenerating for a
+	// single-constant write.
+	if _, err := tx.Exec(ctx,
+		"UPDATE custom_field_values SET source = 'wiki' WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3",
+		params.FieldID, customfields.ValueEntityType(op.EntityType), entityID,
+	); err != nil {
+		return fmt.Errorf("annotate cfv source for %q: %w", op.FieldKey, err)
+	}
+
 	// Denormalized merge into the entity's field_values jsonb column. The
 	// column is NOT NULL DEFAULT '{}' on every whitelisted table, so plain
 	// jsonb concatenation is safe (last write wins per key, matching cfv's

@@ -626,7 +626,7 @@ RETURNING id
 	// Seed the canonical CFV row in the same transaction (§94 CFV/surface
 	// integration) so the editable value never diverges from the
 	// admin-authored base at creation time.
-	if err := syncPathwayStepsCFV(ctx, tx, id, steps); err != nil {
+	if err := syncPathwayStepsCFV(ctx, tx, id, steps, "seed"); err != nil {
 		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: seed pathway_steps cfv: %w", err)
 	}
 
@@ -745,7 +745,7 @@ WHERE id = $%d
 	// a lifecycle/scalar patch that must not overwrite CFV with the older
 	// typed base.
 	if input.PathwaySteps != nil {
-		if err := syncPathwayStepsCFV(ctx, tx, id, *input.PathwaySteps); err != nil {
+		if err := syncPathwayStepsCFV(ctx, tx, id, *input.PathwaySteps, "admin"); err != nil {
 			return fmt.Errorf("credentialchecker: update pathway: sync pathway_steps cfv: %w", err)
 		}
 	}
@@ -781,7 +781,7 @@ LIMIT 1
 // schema is installed. A missing field definition means the custom-field
 // surface is not configured; the typed base write still succeeds rather
 // than making tool administration depend on removable seed data.
-func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, steps []byte) error {
+func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, steps []byte, source string) error {
 	fieldID, err := pathwayStepsFieldID(ctx, tx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -790,28 +790,29 @@ func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, 
 		return err
 	}
 
-	return upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps)
+	return upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps, source)
 }
 
 // upsertPathwayStepsCFV writes the canonical tool-entity custom field value
 // in the same transaction as the compatibility projection update. The insert
 // leaves the typed value columns NULL; conflict updates clear them so a
 // repeater value can never split across storage slots.
-func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte) error {
+func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte, source string) error {
 	const q = `
 INSERT INTO custom_field_values (
-    field_id, entity_type, entity_id, value_json, created_at, updated_at
-) VALUES ($1, 'credential_pathway', $2, $3, now(), now())
+    field_id, entity_type, entity_id, value_json, source, created_at, updated_at
+) VALUES ($1, 'credential_pathway', $2, $3, NULLIF($4, ''), now(), now())
 ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
 SET value_text = NULL,
     value_number = NULL,
     value_bool = NULL,
     value_date = NULL,
     value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
     updated_at = now()
 `
 
-	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps); err != nil {
+	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps, source); err != nil {
 		return fmt.Errorf("credentialchecker: upsert pathway_steps cfv: %w", err)
 	}
 
