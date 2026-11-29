@@ -4,6 +4,12 @@
 -- random locators even though CFV is the canonical public projection. Choose
 -- the CFV locator when present (falling back to the typed locator, then one
 -- freshly generated locator) and write the same locator to both copies.
+--
+-- Every UPDATE is guarded by a real mismatch check: rows whose locators
+-- already agree (everything written after the converged-write integration)
+-- are not rewritten and keep their original updated_at — byte-identical
+-- rewrites would churn row versions on large JSONB columns and falsify
+-- updated_at freshness for no effect.
 
 BEGIN;
 
@@ -69,8 +75,16 @@ SET pathway_steps = (
 ),
     updated_at = now()
 WHERE EXISTS (
-    SELECT 1 FROM step_identity_map m
-    WHERE m.entity_type = 'attestation_guide' AND m.entity_id = p.id
+    -- Rewrite only when at least one step locator actually differs from the
+    -- canonical choice. Missing/empty locators normalize to '' and therefore
+    -- always mismatch the non-empty canonical id, so they are backfilled.
+    SELECT 1
+    FROM jsonb_array_elements(p.pathway_steps) WITH ORDINALITY AS e(elem, ord)
+    JOIN step_identity_map m
+      ON m.entity_type = 'attestation_guide'
+     AND m.entity_id = p.id
+     AND m.ord = e.ord
+    WHERE COALESCE(NULLIF(e.elem ->> 'step_id', ''), '') <> m.step_id
 );
 
 UPDATE public.eca_guides p
@@ -91,8 +105,13 @@ SET pathway_steps = (
 ),
     updated_at = now()
 WHERE EXISTS (
-    SELECT 1 FROM step_identity_map m
-    WHERE m.entity_type = 'eca_guide' AND m.entity_id = p.id
+    SELECT 1
+    FROM jsonb_array_elements(p.pathway_steps) WITH ORDINALITY AS e(elem, ord)
+    JOIN step_identity_map m
+      ON m.entity_type = 'eca_guide'
+     AND m.entity_id = p.id
+     AND m.ord = e.ord
+    WHERE COALESCE(NULLIF(e.elem ->> 'step_id', ''), '') <> m.step_id
 );
 
 UPDATE public.custom_field_values cfv
@@ -120,8 +139,14 @@ WHERE cfv.field_id = f.id
     OR (g.slug = 'guide_eca_fields' AND cfv.entity_type = 'eca_guide'))
   AND jsonb_typeof(cfv.value_json) = 'array'
   AND EXISTS (
-    SELECT 1 FROM step_identity_map m
-    WHERE m.entity_type = cfv.entity_type AND m.entity_id = cfv.entity_id
+    SELECT 1
+    FROM jsonb_array_elements(cfv.value_json) WITH ORDINALITY AS e(elem, ord)
+    JOIN step_identity_map m
+      ON m.entity_type = cfv.entity_type
+     AND m.entity_id = cfv.entity_id
+     AND m.ord = e.ord
+    WHERE jsonb_typeof(e.elem) = 'object'
+      AND COALESCE(NULLIF(e.elem ->> 'step_id', ''), '') <> m.step_id
   );
 
 DROP TABLE step_identity_map;

@@ -129,3 +129,95 @@ WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2`, f
 		t.Fatalf("schema-keyed field_values missing: %#v", dto.FieldValues)
 	}
 }
+
+// Regression coverage for the 001248-era locator mismatch: the typed
+// compatibility column and the CFV copy carried different random step_ids for
+// the same logical step, while the public page renders the CFV copy.
+// Submission validation must accept the CFV locator the user actually saw
+// (and must not resolve the shadowed typed-only locator). Simulates the
+// pre-reconciliation state by diverging the typed column after creation.
+func TestCommunityUpdateValidation_LegacyStepIDMismatch(t *testing.T) {
+	d := attestationTestDB(t)
+	ctx := context.Background()
+
+	var issuingID, destID pgtype.UUID
+	if err := d.Writer.QueryRow(ctx, `
+SELECT a.id, b.id
+FROM spaces a
+JOIN spaces b ON b.level = 'country' AND b.id <> a.id AND b.deleted_at IS NULL
+WHERE a.level = 'country' AND a.deleted_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM attestation_pathways p
+      WHERE p.document_type = 'other'
+        AND p.issuing_space_id = a.id
+        AND p.destination_space_id = b.id
+  )
+LIMIT 1`).Scan(&issuingID, &destID); err != nil {
+		t.Skipf("no unused country pair available: %v", err)
+	}
+
+	var userID pgtype.UUID
+	if err := d.Writer.QueryRow(ctx, `SELECT id FROM users WHERE status != 'deleted' LIMIT 1`).Scan(&userID); err != nil {
+		t.Skipf("no user row available: %v", err)
+	}
+
+	store := NewStore(d)
+	pathway, err := store.CreatePathway(ctx, Pathway{
+		DocumentType:       "other",
+		IssuingSpaceID:     issuingID,
+		DestinationSpaceID: destID,
+		ApostilleRequired:  false,
+		PathwaySteps:       []byte(`[{"step":"Base step","step_id":"cfv-visible-id"}]`),
+		Status:             PathwayStatusPublished,
+		IsActive:           true,
+	})
+	if err != nil {
+		t.Fatalf("CreatePathway: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM attestation_community_updates WHERE pathway_id = $1`, pathway.ID)
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM custom_field_values WHERE entity_type = 'attestation_guide' AND entity_id = $1`, pathway.ID)
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM attestation_pathways WHERE id = $1`, pathway.ID)
+	})
+
+	// Diverge the typed column: the CFV copy keeps the converged id written at
+	// creation while the typed projection now carries a different legacy id —
+	// exactly the mismatch 001248 produced and 001254 reconciles.
+	if _, err := d.Writer.Exec(ctx, `
+UPDATE attestation_pathways SET pathway_steps = '[{"step":"Base step","step_id":"legacy-typed-id"}]'::jsonb
+WHERE id = $1`, pathway.ID); err != nil {
+		t.Fatalf("diverging typed steps: %v", err)
+	}
+
+	// The public read must show the CFV copy — the id the user will submit.
+	svc := NewService(store, nil)
+	dto, err := svc.GetByID(ctx, pathway.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	var publicSteps []map[string]any
+	if err := json.Unmarshal(dto.PathwaySteps, &publicSteps); err != nil || len(publicSteps) != 1 {
+		t.Fatalf("public steps malformed: %s (%v)", dto.PathwaySteps, err)
+	}
+	visibleID, _ := publicSteps[0]["step_id"].(string)
+	if visibleID == "" || visibleID == "legacy-typed-id" {
+		t.Fatalf("public read did not render the CFV copy: %#v", publicSteps[0])
+	}
+
+	// Submitting the user-visible CFV locator must pass validation.
+	if _, err := svc.SubmitCommunityUpdate(ctx, pathway.ID, userID, CreateCommunityUpdateInput{
+		StepID:      visibleID,
+		FeeEstimate: "CAD 40",
+	}); err != nil {
+		t.Fatalf("CFV-visible step_id rejected: %v", err)
+	}
+
+	// The shadowed typed-only locator must NOT resolve — it is invisible to
+	// users, so accepting it would mean validating against the raw column.
+	if _, err := svc.SubmitCommunityUpdate(ctx, pathway.ID, userID, CreateCommunityUpdateInput{
+		StepID:      "legacy-typed-id",
+		FeeEstimate: "CAD 40",
+	}); err == nil {
+		t.Fatal("shadowed typed-only step_id must not validate")
+	}
+}

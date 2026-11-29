@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/jedafe/japa/internal/ai"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 func TestIsJSONArray(t *testing.T) {
@@ -127,5 +128,41 @@ func TestMergePathwayCFVRejectsNonArraySteps(t *testing.T) {
 
 	if string(dto.PathwaySteps) != string(base) {
 		t.Fatalf("non-array CFV replaced base steps: %s", dto.PathwaySteps)
+	}
+}
+
+func TestEffectivePathwaySteps_LegacyMismatchUsesCFVLocator(t *testing.T) {
+	// The 001248-era legacy state: the typed compatibility column and the CFV
+	// copy carry different random step_ids for the same logical step. The
+	// public page renders the CFV copy, so a user submits the CFV locator —
+	// validation must resolve it, which only happens when the effective
+	// projection is CFV-first.
+	typed := json.RawMessage(`[{"step":"a","step_id":"typed-id-1"}]`)
+	cfv := map[string]any{
+		"pathway_steps": []any{
+			map[string]any{"step": "a", "step_id": "cfv-id-1"},
+		},
+	}
+
+	effective := effectivePathwaySteps(typed, cfv)
+
+	if idx := repeater.IndexOfID(effective, "cfv-id-1"); idx != 0 {
+		t.Fatalf("CFV locator must resolve in effective steps, got index %d", idx)
+	}
+	if idx := repeater.IndexOfID(effective, "typed-id-1"); idx != -1 {
+		t.Fatalf("shadowed typed locator must not resolve once CFV wins, got index %d", idx)
+	}
+}
+
+func TestEffectivePathwaySteps_Fallbacks(t *testing.T) {
+	typed := json.RawMessage(`[{"step":"a","step_id":"typed-id-1"}]`)
+
+	if got := effectivePathwaySteps(typed, nil); repeater.IndexOfID(got, "typed-id-1") != 0 {
+		t.Fatalf("typed locator must resolve without CFV")
+	}
+
+	malformed := map[string]any{"pathway_steps": map[string]any{"not": "an array"}}
+	if got := effectivePathwaySteps(typed, malformed); repeater.IndexOfID(got, "typed-id-1") != 0 {
+		t.Fatalf("typed locator must resolve when CFV is malformed")
 	}
 }

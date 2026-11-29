@@ -42,6 +42,21 @@ func isJSONArray(b []byte) bool {
 	return len(t) > 0 && t[0] == '[' && json.Valid(t)
 }
 
+// effectivePathwaySteps resolves the steps array a public reader — and
+// therefore a submitting user — actually sees: the CFV repeater value when
+// it marshals back to a valid array, the typed compatibility projection
+// otherwise. Submission validation must run against this projection, never
+// the raw typed column: legacy rows carried mismatched step locators across
+// the two copies (reconciled in 001254), and CFV is canonical on reads.
+func effectivePathwaySteps(typed json.RawMessage, cfv map[string]any) json.RawMessage {
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			return raw
+		}
+	}
+	return typed
+}
+
 // isValidDocumentType reports whether v is a §97 canonical document type.
 func isValidDocumentType(v string) bool {
 	switch v {
@@ -1072,12 +1087,7 @@ func (s *Service) SubmitCommunityUpdate(ctx context.Context, pathwayID, userID p
 	// locator when present — it must resolve in the effective public steps
 	// (CFV wins over the typed compatibility projection), and the index
 	// bounds check is skipped (the index is display context only).
-	effectiveSteps := pathway.PathwaySteps
-	if steps, ok := s.pathwayCFV(ctx, []pgtype.UUID{pathwayID})[pathwayID]["pathway_steps"]; ok {
-		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
-			effectiveSteps = raw
-		}
-	}
+	effectiveSteps := effectivePathwaySteps(pathway.PathwaySteps, s.pathwayCFV(ctx, []pgtype.UUID{pathwayID})[pathwayID])
 
 	stepID := strings.TrimSpace(input.StepID)
 	if stepID != "" {

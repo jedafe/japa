@@ -43,9 +43,11 @@ import (
 )
 
 // SuperAdminChecker reports whether a user is a super-admin (bypasses
-// field-level RBAC). Implemented by *rbac.RBAC.
+// field-level RBAC) and whether they hold any admin-level capability.
+// Implemented by *rbac.RBAC.
 type SuperAdminChecker interface {
 	IsSuperAdmin(ctx context.Context, userID pgtype.UUID) bool
+	HasAdminCapability(ctx context.Context, userID pgtype.UUID) bool
 }
 
 // Handlers holds dependencies for custom field HTTP handlers. The Service
@@ -1645,6 +1647,23 @@ func (h *Handlers) SetFieldValue(w http.ResponseWriter, r *http.Request) {
 		req.ValueText = &sanitized
 	}
 
+	// Provenance follows the actor, not the channel: this endpoint serves any
+	// permissioned writer, so admin-capable actors record 'admin' and everyone
+	// else records 'community' — both propagation-protected, but the audit
+	// trail must not falsify who wrote. An absent/unauthenticated context
+	// (impossible in practice — the route requires auth) keeps the service
+	// default.
+	provenance := ""
+	if h.rbac != nil {
+		if user := auth.FromContext(r.Context()); user != nil && user.UserID.Valid {
+			if h.rbac.HasAdminCapability(r.Context(), user.UserID) {
+				provenance = "admin"
+			} else {
+				provenance = "community"
+			}
+		}
+	}
+
 	value, err := h.Service.UpsertFieldValue(r.Context(), gen.UpsertCustomFieldValueParams{
 		FieldID:     fieldID,
 		EntityType:  req.EntityType,
@@ -1654,6 +1673,7 @@ func (h *Handlers) SetFieldValue(w http.ResponseWriter, r *http.Request) {
 		ValueBool:   req.ValueBool,
 		ValueDate:   date,
 		ValueJson:   jsonBytes,
+		Source:      provenance,
 	})
 	if err != nil {
 		handleServiceError(w, err)

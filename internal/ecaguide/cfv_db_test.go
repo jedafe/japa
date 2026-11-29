@@ -128,3 +128,94 @@ WHERE field_id = $1 AND entity_type = 'eca_guide' AND entity_id = $2`, fieldID, 
 		t.Fatalf("schema-keyed field_values missing: %#v", dto.Guide.FieldValues)
 	}
 }
+
+// Regression coverage for the 001248-era locator mismatch: the typed
+// compatibility column and the CFV copy carried different random step_ids for
+// the same logical step, while the public page renders the CFV copy.
+// Submission validation must accept the CFV locator the user actually saw
+// (and must not resolve the shadowed typed-only locator). Simulates the
+// pre-reconciliation state by diverging the typed column after creation.
+func TestCommunityUpdateValidation_LegacyStepIDMismatch(t *testing.T) {
+	d := ecaTestDB(t)
+	ctx := context.Background()
+
+	var destID, providerID pgtype.UUID
+	if err := d.Writer.QueryRow(ctx, `
+SELECT s.id, p.id
+FROM spaces s
+CROSS JOIN eca_providers p
+WHERE s.level = 'country' AND s.deleted_at IS NULL
+  AND p.slug = 'wes'
+  AND NOT EXISTS (
+      SELECT 1 FROM eca_guides g
+      WHERE g.destination_space_id = s.id
+        AND g.provider_id = p.id
+        AND g.purpose = 'immigration'
+  )
+LIMIT 1`).Scan(&destID, &providerID); err != nil {
+		t.Skipf("no unused destination/provider pair available: %v", err)
+	}
+
+	var userID pgtype.UUID
+	if err := d.Writer.QueryRow(ctx, `SELECT id FROM users WHERE status != 'deleted' LIMIT 1`).Scan(&userID); err != nil {
+		t.Skipf("no user row available: %v", err)
+	}
+
+	store := NewStore(d)
+	guideID, err := store.CreateGuide(ctx, GuideRow{
+		DestinationSpaceID: destID,
+		ProviderID:         providerID,
+		Purpose:            "immigration",
+		PathwaySteps:       []byte(`[{"step":"Base step","step_id":"cfv-visible-id"}]`),
+		Status:             StatusPublished,
+	})
+	if err != nil {
+		t.Fatalf("CreateGuide: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM eca_community_updates WHERE guide_id = $1`, guideID)
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM custom_field_values WHERE entity_type = 'eca_guide' AND entity_id = $1`, guideID)
+		_, _ = d.Writer.Exec(context.Background(), `DELETE FROM eca_guides WHERE id = $1`, guideID)
+	})
+
+	// Diverge the typed column: the CFV copy keeps the converged id written at
+	// creation while the typed projection now carries a different legacy id —
+	// exactly the mismatch 001248 produced and 001254 reconciles.
+	if _, err := d.Writer.Exec(ctx, `
+UPDATE eca_guides SET pathway_steps = '[{"step":"Base step","step_id":"legacy-typed-id"}]'::jsonb
+WHERE id = $1`, guideID); err != nil {
+		t.Fatalf("diverging typed steps: %v", err)
+	}
+
+	// The public read must show the CFV copy — the id the user will submit.
+	svc := NewService(store, nil)
+	dto, err := svc.GetGuide(ctx, guideID)
+	if err != nil {
+		t.Fatalf("GetGuide: %v", err)
+	}
+	var publicSteps []map[string]any
+	if err := json.Unmarshal(dto.Guide.PathwaySteps, &publicSteps); err != nil || len(publicSteps) != 1 {
+		t.Fatalf("public steps malformed: %s (%v)", dto.Guide.PathwaySteps, err)
+	}
+	visibleID, _ := publicSteps[0]["step_id"].(string)
+	if visibleID == "" || visibleID == "legacy-typed-id" {
+		t.Fatalf("public read did not render the CFV copy: %#v", publicSteps[0])
+	}
+
+	// Submitting the user-visible CFV locator must pass validation.
+	if _, err := svc.CreateCommunityUpdate(ctx, guideID, userID, UpdateRequest{
+		StepID:      visibleID,
+		FeeEstimate: "CAD 310",
+	}); err != nil {
+		t.Fatalf("CFV-visible step_id rejected: %v", err)
+	}
+
+	// The shadowed typed-only locator must NOT resolve — it is invisible to
+	// users, so accepting it would mean validating against the raw column.
+	if _, err := svc.CreateCommunityUpdate(ctx, guideID, userID, UpdateRequest{
+		StepID:      "legacy-typed-id",
+		FeeEstimate: "CAD 310",
+	}); err == nil {
+		t.Fatal("shadowed typed-only step_id must not validate")
+	}
+}

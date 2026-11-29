@@ -63,6 +63,24 @@ var protectedSources = map[string]bool{
 	"wiki":      true,
 }
 
+// cfvSourceVocabulary is the full provenance vocabulary — the same list the
+// custom_field_values_source_check constraint enforces (001255).
+var cfvSourceVocabulary = []string{"seed", "editorial", "admin", "community", "wiki"}
+
+// overwritableSourceSQL is the SQL literal list of provenance values
+// propagation may overwrite — the vocabulary complement of protectedSources,
+// derived here so the map stays the single definition of the contract. The
+// values are compile-time constants, not user input.
+var overwritableSourceSQL = func() string {
+	var out []string
+	for _, v := range cfvSourceVocabulary {
+		if !protectedSources[v] {
+			out = append(out, "'"+v+"'")
+		}
+	}
+	return strings.Join(out, ", ")
+}()
+
 // Propagate writes editorial scalar values into the bound tool entity inside
 // tx, per the protection rule. fieldValues is the guide's raw field_values
 // jsonb. Returns the keys actually written. Identity keys, malformed values,
@@ -143,57 +161,69 @@ type scalarValue struct {
 	boolean *bool
 }
 
-// writeScalar performs the protection check, the typed column write, and
-// the provenance mirror for one key. Reports whether the value changed.
+// writeScalar performs protection enforcement, the provenance mirror, and
+// the typed column write for one key. Reports whether the value changed.
+//
+// Ordering is deliberate and load-bearing:
+//
+//  1. The typed row is read FOR UPDATE first — this serializes against
+//     concurrent tool-side writes, which acquire the same row lock via
+//     their own UPDATE before mirror-upserting (typed → cfv lock order
+//     everywhere, so no inversion deadlock).
+//  2. Value-equality short-circuits before any write so form echoes
+//     neither churn rows nor flip provenance.
+//  3. Protection is enforced ATOMICALLY by the mirror upsert itself
+//     (ON CONFLICT ... WHERE source is overwritable), not by a separate
+//     pre-check SELECT: a pre-check is stale the instant it returns, and
+//     an admin correction committing between check and write would be
+//     silently overwritten. When the clause blocks the write, zero rows
+//     are affected — the exact protected signal — and the typed write is
+//     skipped too. In READ COMMITTED an upsert that waited on a
+//     concurrent write re-evaluates the WHERE against the newest row
+//     version, so a race resolves in favor of whoever committed first.
+//  4. The typed write lands last. Both writes share the transaction, so
+//     ordering within it carries no atomicity risk — only the lock order
+//     and the enforcement point matter.
 func writeScalar(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID, km KeyMap, val scalarValue, source string) (bool, error) {
 	fieldID, found, err := fieldIDForKey(ctx, tx, spec.GroupSlug, km.Key)
 	if err != nil {
 		return false, fmt.Errorf("guideprop: field id for %q: %w", km.Key, err)
 	}
 
-	// Protection check — a missing schema row means the key can't carry
-	// provenance, so it can't be protected either; propagation proceeds.
-	if found {
-		var existing *string
-		err := tx.QueryRow(ctx,
-			"SELECT source FROM custom_field_values WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3",
-			fieldID, spec.EntityType, entityID,
-		).Scan(&existing)
-		if err != nil && err != pgx.ErrNoRows {
-			return false, fmt.Errorf("guideprop: provenance check for %q: %w", km.Key, err)
-		}
-		if existing != nil && protectedSources[*existing] {
-			return false, nil
-		}
-	}
-
-	// Value-equality short-circuit: compare against the current typed value.
-	changed, err := writeTypedColumn(ctx, tx, spec, entityID, km, val)
+	differs, err := typedValueDiffers(ctx, tx, spec, entityID, km, val)
 	if err != nil {
 		return false, err
 	}
-	if !changed {
+	if !differs {
 		return false, nil
 	}
 
+	// A missing schema row means the key can't carry provenance, so it
+	// can't be protected either; propagation proceeds without a mirror.
 	if found {
-		if err := upsertMirror(ctx, tx, spec.EntityType, entityID, fieldID, val, source); err != nil {
+		written, err := upsertMirrorProtected(ctx, tx, spec.EntityType, entityID, fieldID, val, source)
+		if err != nil {
 			return false, err
 		}
+		if !written {
+			return false, nil // protected provenance — atomically enforced
+		}
+	}
+
+	if err := writeTypedValue(ctx, tx, spec, entityID, km, val); err != nil {
+		return false, err
 	}
 
 	return true, nil
 }
 
-// writeTypedColumn writes the typed entity column only when the value
-// actually differs — reads the current value in the same tx and reports
-// whether a write happened. Empty/absent never reaches here for
-// propagation; tool-side clears come through MirrorScalar instead.
-func writeTypedColumn(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID, km KeyMap, val scalarValue) (bool, error) {
+// typedValueDiffers reads the typed entity column FOR UPDATE — serializing
+// against concurrent tool-side writes — and reports whether the current
+// value differs from the candidate. No write happens here.
+func typedValueDiffers(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID, km KeyMap, val scalarValue) (bool, error) {
 	// Table/column are compile-time constants from the tool's Spec — the
 	// interpolation is not injectable.
 	readQ := fmt.Sprintf("SELECT %s FROM %s WHERE id = $1 FOR UPDATE", km.Column, spec.Table)
-	writeQ := fmt.Sprintf("UPDATE %s SET %s = $2, updated_at = now() WHERE id = $1", spec.Table, km.Column)
 
 	switch km.Kind {
 	case KindMultiline:
@@ -201,13 +231,7 @@ func writeTypedColumn(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype
 		if err := tx.QueryRow(ctx, readQ, entityID).Scan(&current); err != nil {
 			return false, fmt.Errorf("guideprop: read %s.%s: %w", spec.Table, km.Column, err)
 		}
-		if jsonEqual(current, val.jsonb) {
-			return false, nil
-		}
-		if _, err := tx.Exec(ctx, writeQ, entityID, val.jsonb); err != nil {
-			return false, fmt.Errorf("guideprop: write %s.%s: %w", spec.Table, km.Column, err)
-		}
-		return true, nil
+		return !jsonEqual(current, val.jsonb), nil
 
 	case KindBool:
 		var current *bool
@@ -217,8 +241,8 @@ func writeTypedColumn(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype
 		if current != nil && val.boolean != nil && *current == *val.boolean {
 			return false, nil
 		}
-		if _, err := tx.Exec(ctx, writeQ, entityID, val.boolean); err != nil {
-			return false, fmt.Errorf("guideprop: write %s.%s: %w", spec.Table, km.Column, err)
+		if current == nil && val.boolean == nil {
+			return false, nil
 		}
 		return true, nil
 
@@ -233,11 +257,32 @@ func writeTypedColumn(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype
 		if val.text != nil && current != nil && *val.text == *current {
 			return false, nil
 		}
-		if _, err := tx.Exec(ctx, writeQ, entityID, val.text); err != nil {
-			return false, fmt.Errorf("guideprop: write %s.%s: %w", spec.Table, km.Column, err)
-		}
 		return true, nil
 	}
+}
+
+// writeTypedValue writes the typed entity column. The caller has already
+// established — under the row lock — that the value differs and that
+// protection permits the write.
+func writeTypedValue(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID, km KeyMap, val scalarValue) error {
+	// Table/column are compile-time constants from the tool's Spec — the
+	// interpolation is not injectable.
+	writeQ := fmt.Sprintf("UPDATE %s SET %s = $2, updated_at = now() WHERE id = $1", spec.Table, km.Column)
+
+	var arg any
+	switch km.Kind {
+	case KindMultiline:
+		arg = val.jsonb
+	case KindBool:
+		arg = val.boolean
+	default:
+		arg = val.text
+	}
+
+	if _, err := tx.Exec(ctx, writeQ, entityID, arg); err != nil {
+		return fmt.Errorf("guideprop: write %s.%s: %w", spec.Table, km.Column, err)
+	}
+	return nil
 }
 
 // upsertMirror writes the schema-keyed cfv provenance mirror. Text scalars
@@ -259,6 +304,41 @@ SET value_text = EXCLUDED.value_text,
 		return fmt.Errorf("guideprop: cfv mirror: %w", err)
 	}
 	return nil
+}
+
+// upsertMirrorProtected is the propagation mirror write with protection
+// enforced atomically by the database: the conflict update only lands when
+// the existing row's provenance is overwritable (NULL plus the vocabulary
+// complement of protectedSources, derived into the query). When protection blocks the write the
+// statement affects zero rows, which is the exact protected signal; the
+// caller must then skip the typed write too. Reports whether the write
+// landed. INSERT always lands — a row that does not exist cannot be
+// protected.
+//
+// Unlike a SELECT-then-write check this cannot go stale: in READ COMMITTED
+// an upsert that waits on a concurrent transaction re-evaluates the WHERE
+// against the newest committed row version before deciding, so a
+// protection flip committing first always wins.
+func upsertMirrorProtected(ctx context.Context, tx pgx.Tx, entityType string, entityID, fieldID pgtype.UUID, val scalarValue, source string) (bool, error) {
+	q := `INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_text, value_bool, value_json, source, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = EXCLUDED.value_text,
+    value_number = NULL,
+    value_bool = EXCLUDED.value_bool,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
+    updated_at = now()
+WHERE custom_field_values.source IS NULL
+   OR custom_field_values.source IN (` + overwritableSourceSQL + `)`
+
+	tag, err := tx.Exec(ctx, q, fieldID, entityType, entityID, val.text, val.boolean, val.jsonb, source)
+	if err != nil {
+		return false, fmt.Errorf("guideprop: protected cfv mirror: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // fieldIDForKey resolves the custom_fields row for (group slug, key).

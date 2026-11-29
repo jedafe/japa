@@ -409,12 +409,7 @@ func (s *Service) CreateCommunityUpdate(ctx context.Context, guideID, userID pgt
 		// Validate against the effective public steps — CFV wins over the typed
 		// compatibility projection, so a user-submitted step_id always comes
 		// from the CFV-overlaid array.
-		effectiveSteps := guide.PathwaySteps
-		if steps, ok := s.guideCFV(ctx, []pgtype.UUID{guideID})[guideID]["pathway_steps"]; ok {
-			if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
-				effectiveSteps = raw
-			}
-		}
+		effectiveSteps := effectivePathwaySteps(guide.PathwaySteps, s.guideCFV(ctx, []pgtype.UUID{guideID})[guideID])
 
 		if stepID != "" {
 			if repeater.IndexOfID(effectiveSteps, stepID) < 0 {
@@ -870,6 +865,21 @@ func purposeList() string {
 func isJSONArray(raw json.RawMessage) bool {
 	var arr []json.RawMessage
 	return json.Unmarshal(raw, &arr) == nil
+}
+
+// effectivePathwaySteps resolves the steps array a public reader — and
+// therefore a submitting user — actually sees: the CFV repeater value when
+// it marshals back to a valid array, the typed compatibility projection
+// otherwise. Submission validation must run against this projection, never
+// the raw typed column: legacy rows carried mismatched step locators across
+// the two copies (reconciled in 001254), and CFV is canonical on reads.
+func effectivePathwaySteps(typed json.RawMessage, cfv map[string]any) json.RawMessage {
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			return raw
+		}
+	}
+	return typed
 }
 
 func orDefault(v, def string) string {

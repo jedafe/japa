@@ -5,10 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/jackc/pgx/v5/pgtype"
-
 	"github.com/jedafe/japa/internal/credentialchecker"
-	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db/gen"
 )
 
@@ -84,24 +81,13 @@ func (r *credentialPathwayResolver) Search(ctx context.Context, query string, fi
 		return nil, fmt.Errorf("searching credential pathways: %w", err)
 	}
 
-	var cfvByID map[pgtype.UUID]map[string]any
-	if r.queries != nil && len(pathways) > 0 {
-		ids := make([]pgtype.UUID, 0, len(pathways))
-		for _, p := range pathways {
-			if id, perr := ParseUUID(p.ID); perr == nil {
-				ids = append(ids, id)
-			}
-		}
-		cfvByID = customfields.EntityFieldValuesForEntities(ctx, r.queries, "credential_pathway", ids)
-	}
-
+	// The service DTOs already carry the merged CFV projection via
+	// mergePathwayCFV on both Get and List paths — a second batched read
+	// re-derives identical values from the same source, doubling the query
+	// cost of every comparison search (ECA resolver precedent).
 	out := make([]ResolvedItem, 0, len(pathways))
 	for _, p := range pathways {
-		var cfv map[string]any
-		if id, perr := ParseUUID(p.ID); perr == nil {
-			cfv = cfvByID[id]
-		}
-		item := credentialPathwayToResolvedItem(p, cfv)
+		item := credentialPathwayToResolvedItem(p, nil)
 		if resolvedMatchesQuery(item, query) {
 			out = append(out, item)
 		}
