@@ -71,6 +71,7 @@ export const load: PageServerLoad = async (event) => {
 
 	let geoCountries: GeoCountry[] = [];
 	let attestationToolHref: string | null = null;
+	let attestationPathway: AttestationPathwayWithAi | null = null;
 	let ecaToolHref: string | null = null;
 	let credentialToolHref: string | null = null;
 	let housingToolHref: string | null = null;
@@ -100,7 +101,7 @@ export const load: PageServerLoad = async (event) => {
 			let linked = false;
 			if (uuidRe.test(pid)) {
 				try {
-					await apiGet(ctx, `/attestation/${pid}`);
+					attestationPathway = await apiGet<AttestationPathwayWithAi>(ctx, `/attestation/${pid}`);
 					attestationToolHref = `/tools/attestation-guide/${pid}`;
 					linked = true;
 				} catch {
@@ -135,6 +136,7 @@ export const load: PageServerLoad = async (event) => {
 							`/attestation?${qs}`
 						);
 						if (res.items.length === 1) {
+							attestationPathway = res.items[0];
 							attestationToolHref = `/tools/attestation-guide/${res.items[0].id}`;
 							linked = true;
 						}
@@ -253,5 +255,42 @@ export const load: PageServerLoad = async (event) => {
 		}
 	}
 
-	return { ...data, scholarship, geoCountries, attestationToolHref, ecaToolHref, credentialToolHref, housingToolHref };
+	// The guide is the editorial projection of the same logical item. When a
+	// single pathway resolved, project its effective CFV-overlaid field values
+	// into the article copy used for rendering. The article row itself is not
+	// mutated; the interactive tool remains the write/lifecycle surface.
+	let article = data.article;
+	if (attestationPathway) {
+		const projectedFieldValues: Record<string, unknown> = {
+			...fv,
+			...((attestationPathway.field_values ?? {}) as Record<string, unknown>)
+		};
+		if (Array.isArray(attestationPathway.pathway_steps)) {
+			projectedFieldValues.pathway_steps = attestationPathway.pathway_steps;
+		}
+		// Typed identity/lifecycle values remain authoritative even if a CFV row
+		// carries the same schema keys. Keep the editorially resolved corridor and
+		// link values intact, and project typed operational values under the
+		// editorial schema keys used by the details card.
+		for (const key of ['document_type', 'issuing_country', 'destination_country', 'pathway_id'] as const) {
+			if (fv[key] != null) projectedFieldValues[key] = fv[key];
+		}
+		projectedFieldValues.apostille_required = attestationPathway.apostille_required;
+		if (attestationPathway.community_last_verified) {
+			projectedFieldValues.last_verified = attestationPathway.community_last_verified;
+		}
+		article = { ...article, field_values: projectedFieldValues };
+	}
+
+	return {
+		...data,
+		article,
+		scholarship,
+		geoCountries,
+		attestationPathway,
+		attestationToolHref,
+		ecaToolHref,
+		credentialToolHref,
+		housingToolHref
+	};
 };

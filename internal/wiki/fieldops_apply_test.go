@@ -564,3 +564,41 @@ func TestApplyOps_ProposeGroup(t *testing.T) {
 		t.Fatalf("assignment entity_class: %v", assign.args[1])
 	}
 }
+
+// TestApplyOps_AttestationPathwayStepsProjectsCFV verifies the §97 tool
+// projection: wiki ops write canonical CFV first, then update the typed
+// pathway_steps compatibility column for consumers still reading the tool row.
+func TestApplyOps_AttestationPathwayStepsProjectsCFV(t *testing.T) {
+	t.Parallel()
+
+	fieldID := mustUUID(t, "00000000-0000-0000-0000-0000000000a2")
+	entityID := "00000000-0000-0000-0000-0000000000bb"
+	steps := json.RawMessage(`[{"step":"Wiki corrected step","turnaround_days":2}]`)
+
+	tx := &fakeTx{responses: []func(dest ...any) error{
+		scanNoop(), // UpsertCustomFieldValue RETURNING — ignored by applySetValue
+	}}
+	schema := map[string]schemaField{
+		"pathway_steps": {id: fieldID, key: "pathway_steps", fieldType: customfields.FieldTypeRepeater},
+	}
+	ops := []FieldOp{{
+		Op:         OpSetValue,
+		EntityType: "attestation_guide",
+		EntityID:   entityID,
+		FieldKey:   "pathway_steps",
+		Value:      steps,
+	}}
+
+	if err := (&Service{}).applyOps(t.Context(), tx, ops, schema); err != nil {
+		t.Fatalf("applyOps: %v", err)
+	}
+	if len(tx.calls) != 2 {
+		t.Fatalf("expected cfv upsert + pathway projection, got %#v", tx.calls)
+	}
+	if tx.calls[1].kind != "exec" || !strings.Contains(tx.calls[1].sql, "UPDATE attestation_pathways SET pathway_steps") {
+		t.Fatalf("missing pathway_steps projection: %#v", tx.calls[1])
+	}
+	if tx.calls[1].args[1] != string(steps) {
+		t.Fatalf("projection args: %#v", tx.calls[1].args)
+	}
+}

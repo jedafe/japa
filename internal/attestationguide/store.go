@@ -164,6 +164,29 @@ func (s *Store) GuideSlugForPathway(ctx context.Context, p PathwayRow) (string, 
 		return "", nil
 	}
 
+	// Canonical editorial link first (§97 CFV/four-surface integration).
+	// Legacy mirror/natural-key matching below is fallback resolution only.
+	const canonicalQ = `
+SELECT c.slug
+FROM attestation_pathways p
+JOIN contents c ON c.id = p.guide_content_id
+WHERE p.id = $1
+  AND c.content_type = 'guide'
+  AND c.guide_category = 'attestation'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+LIMIT 1
+`
+
+	var canonicalSlug string
+	err := s.pool.Reader.QueryRow(ctx, canonicalQ, p.ID).Scan(&canonicalSlug)
+	if err == nil {
+		return canonicalSlug, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("attestationguide: canonical guide slug for pathway: %w", err)
+	}
+
 	var issGeo, destGeo *string
 	if p.IssuingSpaceCode != nil && *p.IssuingSpaceCode != "" {
 		issGeo = p.IssuingSpaceCode
@@ -195,7 +218,7 @@ LIMIT 1
 `
 
 	var slug string
-	err := s.pool.Reader.QueryRow(ctx, q, p.ID.String(), p.DocumentType, issGeo, destGeo).Scan(&slug)
+	err = s.pool.Reader.QueryRow(ctx, q, p.ID.String(), p.DocumentType, issGeo, destGeo).Scan(&slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
@@ -253,12 +276,18 @@ LIMIT 1
 	return id, nil
 }
 
-// BackfillGuidePathwayID stamps field_values.pathway_id onto an editorial
-// guide so an auto-resolved link becomes explicit (§97). field_values is
-// JSONB-merged, not rewritten — concurrent edits to other keys are
-// preserved. content_hash is untouched (Rule 12 covers body only).
+// BackfillGuidePathwayID links an editorial guide to a pathway. The
+// first-class attestation_pathways.guide_content_id column is canonical;
+// field_values.pathway_id is still JSONB-merged as a compatibility mirror for
+// older readers. content_hash is untouched (Rule 12 covers body only).
 func (s *Store) BackfillGuidePathwayID(ctx context.Context, contentID, pathwayID pgtype.UUID) error {
-	const q = `
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("attestationguide: backfill guide link: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const mirrorQ = `
 UPDATE contents
 SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('pathway_id', $2::text),
     updated_at = now()
@@ -268,8 +297,30 @@ WHERE id = $1
   AND deleted_at IS NULL
 `
 
-	if _, err := s.pool.Writer.Exec(ctx, q, contentID, pathwayID.String()); err != nil {
-		return fmt.Errorf("attestationguide: backfill guide pathway_id: %w", err)
+	if _, err := tx.Exec(ctx, mirrorQ, contentID, pathwayID.String()); err != nil {
+		return fmt.Errorf("attestationguide: backfill guide pathway_id mirror: %w", err)
+	}
+
+	// Do not steal a pathway already canonically linked to another guide.
+	// COALESCE makes repeated publication idempotent while preserving the
+	// oldest claimed editorial relationship.
+	const linkQ = `
+UPDATE attestation_pathways
+SET guide_content_id = COALESCE(guide_content_id, $2),
+    updated_at = now()
+WHERE id = $1
+`
+
+	cmd, err := tx.Exec(ctx, linkQ, pathwayID, contentID)
+	if err != nil {
+		return fmt.Errorf("attestationguide: backfill canonical guide link: %w", err)
+	}
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("attestationguide: backfill guide link: commit: %w", err)
 	}
 
 	return nil
@@ -581,9 +632,15 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 		status = PathwayStatusPublished
 	}
 
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return Pathway{}, fmt.Errorf("attestationguide: create pathway: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var out Pathway
 
-	err := s.pool.Writer.QueryRow(
+	err = tx.QueryRow(
 		ctx, q,
 		p.DocumentType, p.IssuingSpaceID, p.DestinationSpaceID,
 		p.ApostilleRequired, steps, p.CommunityLastVerified, status,
@@ -598,6 +655,17 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 	)
 	if err != nil {
 		return Pathway{}, fmt.Errorf("attestationguide: create pathway: %w", err)
+	}
+
+	// New tool rows seed the CFV copy in the same transaction. Thereafter CFV
+	// can win on public reads without risking a stale backfill shadowing later
+	// admin edits — MutatePathway keeps the two write paths convergent.
+	if err := syncPathwayStepsCFV(ctx, tx, out.ID, steps); err != nil {
+		return Pathway{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Pathway{}, fmt.Errorf("attestationguide: create pathway: commit: %w", err)
 	}
 
 	return out, nil
@@ -697,8 +765,10 @@ WHERE id = $1
 // MutatePathway locks a pathway row FOR UPDATE, applies fn to it, writes
 // it back, and commits — one atomic read-modify-write. fn mutates the
 // locked row in place; a fn error rolls the transaction back untouched.
-// pgx.ErrNoRows propagates for a missing id.
-func (s *Store) MutatePathway(ctx context.Context, id pgtype.UUID, fn func(*Pathway) error) error {
+// syncStepsToCFV must be true only when the caller intentionally edited
+// pathway_steps; lifecycle-only patches must not overwrite community CFV
+// with the stale admin-authored base. pgx.ErrNoRows propagates for a missing id.
+func (s *Store) MutatePathway(ctx context.Context, id pgtype.UUID, syncStepsToCFV bool, fn func(*Pathway) error) error {
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("attestationguide: mutate pathway: begin tx: %w", err)
@@ -721,6 +791,16 @@ func (s *Store) MutatePathway(ctx context.Context, id pgtype.UUID, fn func(*Path
 
 	if err := s.UpdatePathwayInTx(ctx, tx, id, p); err != nil {
 		return err
+	}
+
+	if syncStepsToCFV {
+		steps := p.PathwaySteps
+		if steps == nil {
+			steps = []byte("[]")
+		}
+		if err := syncPathwayStepsCFV(ctx, tx, id, steps); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -821,6 +901,67 @@ WHERE u.id = $1
 	return nil
 }
 
+// pathwayStepsFieldID resolves the shared guide_attestation_fields schema
+// field used for the tool entity's pathway_steps CFV row.
+func pathwayStepsFieldID(ctx context.Context, tx pgx.Tx) (pgtype.UUID, error) {
+	const q = `
+SELECT f.id
+FROM custom_fields f
+JOIN custom_field_groups g ON g.id = f.group_id
+WHERE g.slug = 'guide_attestation_fields'
+  AND f.key = 'pathway_steps'
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := tx.QueryRow(ctx, q).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
+// syncPathwayStepsCFV mirrors the pathway steps into CFV when the shared
+// schema is installed. A missing field definition means the wiki/custom-field
+// surface is not configured; the typed base write still succeeds rather than
+// making tool administration depend on removable seed data.
+func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, steps []byte) error {
+	fieldID, err := pathwayStepsFieldID(ctx, tx)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+
+	return upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps)
+}
+
+// upsertPathwayStepsCFV writes the canonical tool-entity custom field value
+// in the same transaction as the compatibility projection update. The insert
+// leaves the typed value columns NULL; conflict updates clear them so a
+// repeater value can never split across storage slots.
+func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte) error {
+	const q = `
+INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_json, created_at, updated_at
+) VALUES ($1, 'attestation_guide', $2, $3, now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = NULL,
+    value_number = NULL,
+    value_bool = NULL,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    updated_at = now()
+`
+
+	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps); err != nil {
+		return fmt.Errorf("attestationguide: upsert pathway_steps cfv: %w", err)
+	}
+
+	return nil
+}
+
 // ApplyApprovedUpdateToPathway patches the parent pathway's pathway_steps
 // JSONB with the approved community update values (fee_estimate /
 // turnaround_days at the given step_index) and bumps community_last_verified
@@ -843,6 +984,30 @@ func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgty
 	var steps []byte
 	if err := tx.QueryRow(ctx, loadQ, pathwayID).Scan(&steps); err != nil {
 		return fmt.Errorf("attestationguide: apply update: load steps: %w", err)
+	}
+
+	fieldID, err := pathwayStepsFieldID(ctx, tx)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("attestationguide: apply update: pathway_steps field lookup: %w", err)
+	}
+
+	// CFV is canonical for community-editable pathway steps. Use it as the
+	// patch base when present so a wiki/field-ops change is not overwritten by
+	// a stale compatibility projection.
+	var cfvSteps []byte
+	const cfvLoadQ = `
+SELECT value_json
+FROM custom_field_values
+WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2
+`
+	if fieldID.Valid {
+		if err := tx.QueryRow(ctx, cfvLoadQ, fieldID, pathwayID).Scan(&cfvSteps); err == nil {
+			if isJSONArray(cfvSteps) {
+				steps = cfvSteps
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("attestationguide: apply update: load pathway_steps cfv: %w", err)
+		}
 	}
 
 	if stepIndex != nil {
@@ -896,6 +1061,12 @@ WHERE id = $1`
 
 	if cmd.RowsAffected() == 0 {
 		return pgx.ErrNoRows
+	}
+
+	if fieldID.Valid {
+		if err := upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

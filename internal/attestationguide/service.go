@@ -25,6 +25,8 @@ import (
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/customfields"
+	"github.com/jedafe/japa/internal/db"
 )
 
 // ErrInvalidInput marks request-validation failures so handlers can map them
@@ -90,6 +92,7 @@ type PathwayDTO struct {
 	HITLReviewNotes       string          `json:"hitl_review_notes,omitempty"`
 	IsJapabotIndexed      bool            `json:"is_japabot_indexed"`
 	GuideSlug             string          `json:"guide_slug,omitempty"`
+	FieldValues           map[string]any  `json:"field_values,omitempty"`
 	CreatedAt             string          `json:"created_at"`
 	UpdatedAt             string          `json:"updated_at"`
 }
@@ -102,6 +105,39 @@ func (d *PathwayDTO) scrubInternal() {
 	d.HITLReviewedAt = ""
 	d.HITLReviewNotes = ""
 	d.AIPromptHash = ""
+}
+
+// pathwayCFV returns batched display-ready custom field values for tool
+// entities. The read is best-effort: a CFV lookup failure never fails the
+// underlying pathway read (§80 Tool Surface Hydration).
+func (s *Service) pathwayCFV(ctx context.Context, ids []pgtype.UUID) map[pgtype.UUID]map[string]any {
+	if s == nil || s.store == nil || s.store.pool == nil || s.store.pool.Reader == nil || len(ids) == 0 {
+		return nil
+	}
+
+	return customfields.EntityFieldValuesForEntities(ctx, db.NewQueries(s.store.pool.Reader), "attestation_guide", ids)
+}
+
+// mergePathwayCFV projects CFV onto the public pathway DTO. pathway_steps is
+// field-shaped JSONB, so a valid CFV repeater value overlays the stored base;
+// typed identity/lifecycle columns are never shadowed. The full CFV map is
+// also exposed for wiki/JCE consumers that need schema-keyed values.
+func mergePathwayCFV(dto *PathwayDTO, cfv map[string]any) {
+	if dto == nil || len(cfv) == 0 {
+		return
+	}
+
+	values := make(map[string]any, len(cfv))
+	for k, v := range cfv {
+		values[k] = v
+	}
+	dto.FieldValues = values
+
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			dto.PathwaySteps = json.RawMessage(raw)
+		}
+	}
 }
 
 // CommunityUpdateDTO is the API response shape for a community update.
@@ -423,9 +459,16 @@ func (s *Service) List(ctx context.Context, destSpaceID, issuingSpaceID pgtype.U
 		return nil, 0, fmt.Errorf("attestationguide: list: %w", err)
 	}
 
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	cfvByID := s.pathwayCFV(ctx, ids)
+
 	dtos := make([]PathwayDTO, 0, len(rows))
 	for _, r := range rows {
 		d := pathwayRowToDTO(r)
+		mergePathwayCFV(&d, cfvByID[r.ID])
 		d.scrubInternal()
 		dtos = append(dtos, d)
 	}
@@ -447,6 +490,7 @@ func (s *Service) GetByID(ctx context.Context, id pgtype.UUID) (PathwayDTO, erro
 	}
 
 	dto := pathwayRowToDTO(row)
+	mergePathwayCFV(&dto, s.pathwayCFV(ctx, []pgtype.UUID{row.ID})[row.ID])
 	dto.scrubInternal()
 
 	// Enrich with the linked editorial guide slug — matched by explicit
@@ -840,7 +884,7 @@ func (s *Service) AdminUpdatePathway(ctx context.Context, id pgtype.UUID, input 
 	// The merge runs inside MutatePathway's FOR UPDATE transaction — two
 	// concurrent PATCHes serialize instead of silently losing one set of
 	// changes (UpdatePathway writes the full row).
-	err := s.store.MutatePathway(ctx, id, func(p *Pathway) error {
+	err := s.store.MutatePathway(ctx, id, input.PathwaySteps != nil, func(p *Pathway) error {
 		return s.mergePathwayPatch(ctx, p, input)
 	})
 	if err != nil {

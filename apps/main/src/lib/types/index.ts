@@ -5365,6 +5365,8 @@ export interface AttestationPathway {
 	status: string;
 	is_active: boolean;
 	guide_slug?: string;
+	/** Schema-keyed custom field values projected from CFV on public reads. */
+	field_values?: Record<string, unknown> | null;
 	created_at: string;
 	updated_at: string;
 }
