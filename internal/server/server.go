@@ -161,6 +161,7 @@ import (
 	"github.com/jedafe/japa/internal/tickets"
 	"github.com/jedafe/japa/internal/tiers"
 	"github.com/jedafe/japa/internal/tips"
+	"github.com/jedafe/japa/internal/toollink"
 	"github.com/jedafe/japa/internal/travel"
 	"github.com/jedafe/japa/internal/trending"
 	"github.com/jedafe/japa/internal/umami"
@@ -2385,6 +2386,17 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// single attestation hook; each service early-returns on foreign
 	// categories and no-ops when its feature flag is off.
 	contentService.SetGuidePublishHook(guidePublishFanout{hooks: []content.GuidePublishHook{
+		attestationGuideService,
+		ecaGuideService,
+		credentialCheckerService,
+		housingGuideService,
+	}})
+
+	// Guide↔tool reverse binding (conventions/guide-tool-binding.md):
+	// the same four services implement toollink.Binder — the read-time
+	// reverse of the publish hook — so guide detail responses carry the
+	// tool_links payload every surface consumes generically.
+	contentHandlers.SetToolLinker(toollink.Fanout{Binders: []toollink.Binder{
 		attestationGuideService,
 		ecaGuideService,
 		credentialCheckerService,

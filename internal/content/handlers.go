@@ -39,6 +39,7 @@ import (
 	rssmodel "github.com/jedafe/japa/internal/rss/model"
 	"github.com/jedafe/japa/internal/spam"
 	"github.com/jedafe/japa/internal/timeparse"
+	"github.com/jedafe/japa/internal/toollink"
 	"github.com/jedafe/japa/internal/visitor"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -93,6 +94,7 @@ type Handlers struct {
 	tagResolver         TagSlugResolver      // nil disables bulk tag_slugs resolution (BUG-006)
 	mentionCheckers     *mentions.DBCheckers // nil disables privacy filtering (BUG-004)
 	guideCategoryLister GuideCategoryLister  // nil disables guide category listing
+	toolLinker          toollink.Binder      // nil disables guide tool_links emission
 }
 
 // TagSlugResolver resolves tag slugs to tag IDs within a platform (Section 14).
@@ -261,6 +263,13 @@ type GuideCategoryLister interface {
 // can dynamically return admin-configured guide categories.
 func (h *Handlers) SetGuideCategoryLister(l GuideCategoryLister) {
 	h.guideCategoryLister = l
+}
+
+// SetToolLinker injects the guide↔tool reverse binder (fan-out over the
+// per-tool implementations, wired in server.go —
+// conventions/guide-tool-binding.md). Nil disables tool_links emission.
+func (h *Handlers) SetToolLinker(b toollink.Binder) {
+	h.toolLinker = b
 }
 
 // NewHandlers creates Handlers with the given Service.
@@ -1729,6 +1738,22 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 
 	if len(erasedIDs) > 0 {
 		resp["deleted_user_ids"] = erasedIDs
+	}
+
+	// Guide↔tool reverse binding (conventions/guide-tool-binding.md):
+	// tool-category guides carry the bound tool entities plus their
+	// effective projection values so every surface resolves the link
+	// identically instead of re-implementing per-category lookups.
+	// Best-effort — a binder failure degrades to no tool_links rather
+	// than failing the content read.
+	if content.ContentType == TypeGuide && content.GuideCategory != nil && h.toolLinker != nil {
+		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, *content.GuideCategory, content.FieldValues); lErr == nil {
+			if len(links) > 0 {
+				resp["tool_links"] = links
+			}
+		} else {
+			slog.Warn("content: tool link resolution failed", "slug", slug, "guide_category", *content.GuideCategory, "error", lErr)
+		}
 	}
 
 	// JSON-LD structured data (Section 14 / Section 26). Resolve the

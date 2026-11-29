@@ -38,7 +38,7 @@
 	import { docTypeLabel, isStepObject, safeUrl, stepFields, stepHeadline, stepValueText } from '#lib/attestation/steps.js';
 	import { housingTypeLabel } from '#lib/utils/housing.js';
 	import type { ContentArticle, ContentAnalytics, SeriesPost } from '#lib/types/content.js';
-	import type { SessionUser, TrendingTag, SpaceSuggestion, VideoSource } from '#lib/types/index.js';
+	import type { SessionUser, TrendingTag, SpaceSuggestion, VideoSource, GuideToolLink } from '#lib/types/index.js';
 
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
@@ -66,17 +66,14 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		/** §73 scholarship integration — set by /guide/[slug] when the guide
 		 *  is also a scholarship in the finder. */
 		scholarship?: { guide_id: string; slug: string; title: string } | null;
-		/** §97 attestation integration — set by /guide/[slug] for
-		 *  guide_category 'attestation': geo countries resolve geo-countries
-		 *  field values into names, and attestationToolHref is the validated
-		 *  deep link into the interactive tool (null when the feature is
-		 *  off or the pathway can't be reached). §109/§94 carry the same
-		 *  href pair for eca/credential guides. */
+		/** Tool-bound guide integration (conventions/guide-tool-binding.md):
+		 *  geo countries resolve geo-countries field values into names, and
+		 *  toolLinks carries the backend-resolved bindings — each entry's
+		 *  tool_path is the validated deep link or pre-filtered landing into
+		 *  the interactive tool. Generic for every tool category: adding a
+		 *  new binding never touches this component. */
 		geoCountries?: { geo_code: string | null; name: string }[];
-		attestationToolHref?: string | null;
-		ecaToolHref?: string | null;
-		credentialToolHref?: string | null;
-		housingToolHref?: string | null;
+		toolLinks?: GuideToolLink[];
 	}
 
 	type PageData = ContentArticlePageData;
@@ -175,10 +172,29 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	// arrays), and a CTA deep-links into the interactive tool. The href is
 	// resolved server-side (pathway_id validated, feature-gated). §109/§94
 	// eca + credential categories reuse the same repeater/CTA treatment.
-	const attestationToolHref = $derived(data.attestationToolHref ?? null);
-	const ecaToolHref = $derived(data.ecaToolHref ?? null);
-	const credentialToolHref = $derived(data.credentialToolHref ?? null);
-	const housingToolHref = $derived(data.housingToolHref ?? null);
+	const toolLinks = $derived(data.toolLinks ?? []);
+	// Per-tool CTA presentation — display-only knowledge keyed by the
+	// binding's `tool` stem (icon choice + English fallback copy when the
+	// locale file lacks the `<tool>.open_tool` keys). Unknown tools render
+	// with the generic fallback, so new bindings need no component change.
+	const toolCtaCopy: Record<string, { title: string; desc: string }> = {
+		attestation_guide: {
+			title: 'Open the interactive attestation tool',
+			desc: 'Check live fees, turnaround times, and community-verified updates for your corridor.'
+		},
+		eca_guide: {
+			title: 'Open the interactive ECA guide',
+			desc: 'Compare provider fees, timelines, and community-verified reports for your destination.'
+		},
+		credential_checker: {
+			title: 'Open the interactive credential checker',
+			desc: 'Check the regulator, licensing steps, costs, and community notes for your corridor.'
+		},
+		housing_guide: {
+			title: 'Open the interactive housing guide',
+			desc: 'See search platforms, landlord requirements, rent ranges, and scam warnings for this destination.'
+		}
+	};
 	const attestationSteps = $derived.by((): unknown[] => {
 		if (!isToolGuide) return [];
 		const raw = article.field_values?.pathway_steps;
@@ -665,69 +681,29 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			</div>
 		{/if}
 
-		<!-- §97 editorial→tool cross-link: attestation guides carry a CTA into
-		     the interactive pathway tool, deep-linked via pathway_id or the
-		     corridor fields. It sits after the body, leading into the
-		     pathway steps card below. -->
-		{#if attestationToolHref}
+		<!-- Editorial→tool cross-link (conventions/guide-tool-binding.md):
+		     tool-category guides carry a CTA into the interactive tool,
+		     deep-linked to the bound entity or the pre-filtered landing.
+		     One generic block for every tool — the backend owns resolution. -->
+		{#each toolLinks as link (link.tool)}
+			{@const copy = toolCtaCopy[link.tool]}
 			<div class="mt-8">
 				<a
-					href={attestationToolHref}
+					href={link.tool_path}
 					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
 				>
-					<Stamp size={18} />
-					{t('attestation_guide.open_tool', 'Open the interactive attestation tool')}
+					{#if link.tool === 'housing_guide'}
+						<House size={18} />
+					{:else}
+						<Stamp size={18} />
+					{/if}
+					{t(`${link.tool}.open_tool`, copy?.title ?? 'Open the interactive tool')}
 				</a>
 				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('attestation_guide.open_tool_desc', 'Check live fees, turnaround times, and community-verified updates for your corridor.')}
+					{t(`${link.tool}.open_tool_desc`, copy?.desc ?? '')}
 				</p>
 			</div>
-		{/if}
-
-		{#if ecaToolHref}
-			<div class="mt-8">
-				<a
-					href={ecaToolHref}
-					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
-				>
-					<Stamp size={18} />
-					{t('eca_guide.open_tool', 'Open the interactive ECA guide')}
-				</a>
-				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('eca_guide.open_tool_desc', 'Compare provider fees, timelines, and community-verified reports for your destination.')}
-				</p>
-			</div>
-		{/if}
-
-		{#if credentialToolHref}
-			<div class="mt-8">
-				<a
-					href={credentialToolHref}
-					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
-				>
-					<Stamp size={18} />
-					{t('credential_checker.open_tool', 'Open the interactive credential checker')}
-				</a>
-				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('credential_checker.open_tool_desc', 'Check the regulator, licensing steps, costs, and community notes for your corridor.')}
-				</p>
-			</div>
-		{/if}
-
-		{#if housingToolHref}
-			<div class="mt-8">
-				<a
-					href={housingToolHref}
-					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
-				>
-					<House size={18} />
-					{t('housing_guide.open_tool', 'Open the interactive housing guide')}
-				</a>
-				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('housing_guide.open_tool_desc', 'See search platforms, landlord requirements, rent ranges, and scam warnings for this destination.')}
-				</p>
-			</div>
-		{/if}
+		{/each}
 
 		<!-- §97 attestation guides — the pathway_steps repeater renders as an
 		     ordered card using the same step helpers as the interactive tool.

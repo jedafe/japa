@@ -230,6 +230,28 @@ LIMIT 1
 	return slug, nil
 }
 
+// PublishedPathwayIDForContent resolves the canonical editorial reverse
+// link — the published, active pathway whose guide_content_id points at
+// this content row (conventions/guide-tool-binding.md precedence step 1).
+// Returns pgx.ErrNoRows when nothing is canonically bound.
+func (s *Store) PublishedPathwayIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
+	const q = `
+SELECT id FROM attestation_pathways
+WHERE guide_content_id = $1
+  AND status = 'published'
+  AND is_active = true
+ORDER BY created_at, id
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
 // SpaceIDByCountryGeoCode resolves a country-level geo space by its
 // geo_code (case-insensitive) — the reverse of the /geo/countries list
 // the editorial guide fields are sourced from. Returns pgx.ErrNoRows

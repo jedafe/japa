@@ -1177,6 +1177,28 @@ LIMIT 1
 	return id, nil
 }
 
+// PublishedPathwayIDForContent resolves the canonical editorial reverse
+// link — the published, active pathway whose guide_id points at this
+// content row (conventions/guide-tool-binding.md precedence step 1).
+// Returns pgx.ErrNoRows when nothing is canonically bound.
+func (s *Store) PublishedPathwayIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
+	const q = `
+SELECT id FROM credential_pathways
+WHERE guide_id = $1
+  AND status = 'published'
+  AND is_active = true
+ORDER BY created_at, id
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
 // ProfessionIDBySlug resolves a credential_professions row by slug
 // (case-insensitive) — the profession field in editorial guides stores
 // the slug, matching the ?profession= public filter convention.

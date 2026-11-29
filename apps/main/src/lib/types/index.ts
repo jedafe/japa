@@ -24,6 +24,9 @@ export interface ApiOk<T> {
 	has_more?: boolean;
 	/** Optional JSON-LD structured data emitted by some GET endpoints (e.g. forum thread detail). */
 	json_ld?: unknown;
+	/** Guide↔tool reverse bindings emitted on guide detail responses
+	 * (conventions/guide-tool-binding.md). */
+	tool_links?: GuideToolLink[];
 	/** Optional capability flag emitted by some GET endpoints (e.g. forum can_solve). */
 	can_solve?: boolean;
 	/** §43 indexability flags emitted as envelope siblings on the forum thread
@@ -3167,6 +3170,23 @@ export interface SourceAttribution {
 }
 
 // --- Section 73: Scholarship Finder ---
+/**
+ * Guide↔tool reverse binding entry (conventions/guide-tool-binding.md) —
+ * emitted as the `tool_links` envelope sibling on guide detail responses.
+ * `entity_id` absent means the link is the pre-filtered tool landing;
+ * `field_values` is the entity's effective CFV-overlaid projection overlay
+ * keyed to the editorial schema; `identity_keys` are the editorial keys
+ * that stay editorially authoritative over the overlay.
+ */
+export interface GuideToolLink {
+	tool: string;
+	entity_type: string;
+	entity_id?: string;
+	tool_path: string;
+	field_values?: Record<string, unknown>;
+	identity_keys?: string[];
+}
+
 export interface Scholarship {
 	guide_id: string;
 	id: string;

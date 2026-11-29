@@ -243,6 +243,19 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 		resp["deleted_user_ids"] = erasedIDs
 	}
 
+	// Guide↔tool reverse binding — same contract as GET /content/{slug}
+	// (conventions/guide-tool-binding.md). Best-effort: a binder failure
+	// degrades to no tool_links rather than failing the read.
+	if content.ContentType == TypeGuide && content.GuideCategory != nil && h.toolLinker != nil {
+		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, *content.GuideCategory, content.FieldValues); lErr == nil {
+			if len(links) > 0 {
+				resp["tool_links"] = links
+			}
+		} else {
+			slog.Warn("content: tool link resolution failed", "slug", slug, "guide_category", *content.GuideCategory, "error", lErr)
+		}
+	}
+
 	// JSON-LD structured data using the same template interpolation as the
 	// canonical single-type page.
 	if jsonLd, jErr := h.Service.ResolveJSONLD(r.Context(), jsonldTemplateKey(content.ContentType), postContentJSONLDFields(content)); jErr == nil {
