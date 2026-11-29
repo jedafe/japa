@@ -11,6 +11,7 @@ package ecaguide
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -388,8 +389,15 @@ func (s *Store) CreateGuide(ctx context.Context, g GuideRow) (pgtype.UUID, error
 		steps = []byte("[]")
 	}
 
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("ecaguide: create guide: begin tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var id pgtype.UUID
-	err := s.pool.Writer.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
 		INSERT INTO eca_guides
 		  (destination_space_id, provider_id, purpose, pathway_steps,
 		   fee_estimate, currency, timeline_estimate, documents_required,
@@ -400,9 +408,22 @@ func (s *Store) CreateGuide(ctx context.Context, g GuideRow) (pgtype.UUID, error
 		g.DestinationSpaceID, g.ProviderID, g.Purpose, steps,
 		g.FeeEstimate, g.Currency, g.TimelineEstimate, g.DocumentsRequired,
 		g.AcceptedFor, strOrEmpty(g.OfficialURL), g.Status, g.AIGenerated,
-		g.AIModel, g.AIPromptHash, uuidOrEmpty(g.GuideID)).Scan(&id)
+		g.AIModel, g.AIPromptHash, uuidOrEmpty(g.GuideID)).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
 
-	return id, err
+	// Seed the canonical CFV row in the same transaction (§109 CFV/surface
+	// integration) so the community-editable value never diverges from the
+	// admin-authored base at creation time.
+	if err := syncGuideStepsCFV(ctx, tx, id, steps); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("ecaguide: create guide: seed pathway_steps cfv: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("ecaguide: create guide: commit: %w", err)
+	}
+
+	return id, nil
 }
 
 // uuidOrEmpty renders a pgtype.UUID for NULLIF inserts — an invalid UUID
@@ -415,9 +436,19 @@ func uuidOrEmpty(id pgtype.UUID) string {
 	return id.String()
 }
 
-// UpdateGuide applies a partial update (admin).
+// UpdateGuide applies a partial update (admin). A non-nil g.PathwaySteps is
+// an intentional steps edit and replaces the CFV row transactionally (§109
+// CFV/surface integration); a nil PathwaySteps is a lifecycle/scalar patch
+// that must not overwrite community CFV with the older typed base.
 func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, g GuideRow) error {
-	res, err := s.pool.Writer.Exec(ctx, `
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("ecaguide: update guide: begin tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	res, err := tx.Exec(ctx, `
 		UPDATE eca_guides SET
 		  purpose = COALESCE(NULLIF($2,''), purpose),
 		  pathway_steps = COALESCE($3, pathway_steps),
@@ -440,6 +471,16 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, g GuideRow) err
 
 	if res.RowsAffected() == 0 {
 		return pgx.ErrNoRows
+	}
+
+	if g.PathwaySteps != nil {
+		if err := syncGuideStepsCFV(ctx, tx, id, g.PathwaySteps); err != nil {
+			return fmt.Errorf("ecaguide: update guide: sync pathway_steps cfv: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("ecaguide: update guide: commit: %w", err)
 	}
 
 	return nil
@@ -540,7 +581,7 @@ func (s *Store) ModerateUpdate(ctx context.Context, id, reviewerID pgtype.UUID, 
 	res, err := s.pool.Writer.Exec(ctx, `
 		UPDATE eca_community_updates
 		SET status = $2, reviewed_by = $3
-		WHERE id = $1 AND deleted_at IS NULL`, id, status, reviewerID)
+		WHERE id = $1 AND status = 'pending' AND deleted_at IS NULL`, id, status, reviewerID)
 	if err != nil {
 		return err
 	}
@@ -550,6 +591,195 @@ func (s *Store) ModerateUpdate(ctx context.Context, id, reviewerID pgtype.UUID, 
 	}
 
 	return nil
+}
+
+// guideStepsFieldID resolves the shared guide_eca_fields schema field used
+// for the tool entity's pathway_steps CFV row.
+func guideStepsFieldID(ctx context.Context, tx pgx.Tx) (pgtype.UUID, error) {
+	const q = `
+SELECT f.id
+FROM custom_fields f
+JOIN custom_field_groups g ON g.id = f.group_id
+WHERE g.slug = 'guide_eca_fields'
+  AND f.key = 'pathway_steps'
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := tx.QueryRow(ctx, q).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
+// syncGuideStepsCFV mirrors the guide steps into CFV when the shared schema
+// is installed. A missing field definition means the custom-field surface is
+// not configured; the typed base write still succeeds rather than making
+// tool administration depend on removable seed data.
+func syncGuideStepsCFV(ctx context.Context, tx pgx.Tx, guideID pgtype.UUID, steps []byte) error {
+	fieldID, err := guideStepsFieldID(ctx, tx)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+
+	return upsertGuideStepsCFV(ctx, tx, fieldID, guideID, steps)
+}
+
+// upsertGuideStepsCFV writes the canonical tool-entity custom field value in
+// the same transaction as the compatibility projection update. The insert
+// leaves the typed value columns NULL; conflict updates clear them so a
+// repeater value can never split across storage slots.
+func upsertGuideStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, guideID pgtype.UUID, steps []byte) error {
+	const q = `
+INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_json, created_at, updated_at
+) VALUES ($1, 'eca_guide', $2, $3, now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = NULL,
+    value_number = NULL,
+    value_bool = NULL,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    updated_at = now()
+`
+
+	if _, err := tx.Exec(ctx, q, fieldID, guideID, steps); err != nil {
+		return fmt.Errorf("ecaguide: upsert pathway_steps cfv: %w", err)
+	}
+
+	return nil
+}
+
+// GetUpdateByID loads a single community update row (any status).
+func (s *Store) GetUpdateByID(ctx context.Context, id pgtype.UUID) (UpdateRow, error) {
+	var r UpdateRow
+	err := s.pool.Reader.QueryRow(ctx, `
+		SELECT id, guide_id, user_id, step_index, fee_estimate,
+		       turnaround_days, note, status, created_at
+		FROM eca_community_updates
+		WHERE id = $1 AND deleted_at IS NULL`, id).Scan(
+		&r.ID, &r.GuideID, &r.UserID, &r.StepIndex, &r.FeeEstimate,
+		&r.TurnaroundDays, &r.Note, &r.Status, &r.CreatedAt)
+
+	return r, err
+}
+
+// ApplyApprovedUpdateToGuide patches the parent guide's pathway_steps JSONB
+// with the approved community update values (fee_estimate / turnaround_days
+// at the given step_index). If stepIndex is nil the steps are not patched
+// (general note update). Read-modify-write inside one transaction: CFV is
+// canonical, so a present valid CFV array is the patch base; the typed
+// projection and the CFV row commit or roll back together.
+func (s *Store) ApplyApprovedUpdateToGuide(ctx context.Context, guideID pgtype.UUID, stepIndex pgtype.Int4, feeEstimate *string, turnaroundDays pgtype.Int4) error {
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("ecaguide: apply update: begin tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const loadQ = `SELECT pathway_steps FROM eca_guides WHERE id = $1 FOR UPDATE`
+
+	var steps []byte
+	if err := tx.QueryRow(ctx, loadQ, guideID).Scan(&steps); err != nil {
+		return fmt.Errorf("ecaguide: apply update: load steps: %w", err)
+	}
+
+	fieldID, err := guideStepsFieldID(ctx, tx)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("ecaguide: apply update: pathway_steps field lookup: %w", err)
+	}
+
+	// CFV is canonical for community-editable pathway steps. Use it as the
+	// patch base when present so an intervening change is not overwritten by
+	// a stale compatibility projection.
+	var cfvSteps []byte
+	const cfvLoadQ = `
+SELECT value_json
+FROM custom_field_values
+WHERE field_id = $1 AND entity_type = 'eca_guide' AND entity_id = $2
+`
+	if fieldID.Valid {
+		if err := tx.QueryRow(ctx, cfvLoadQ, fieldID, guideID).Scan(&cfvSteps); err == nil {
+			if isJSONArrayBytes(cfvSteps) {
+				steps = cfvSteps
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("ecaguide: apply update: load pathway_steps cfv: %w", err)
+		}
+	}
+
+	if stepIndex.Valid {
+		var arr []map[string]any
+		if err := json.Unmarshal(steps, &arr); err != nil {
+			return fmt.Errorf("ecaguide: apply update: decode steps: %w", err)
+		}
+
+		idx := int(stepIndex.Int32)
+		if idx < 0 || idx >= len(arr) {
+			return fmt.Errorf("ecaguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+		}
+
+		if arr[idx] == nil {
+			return fmt.Errorf("ecaguide: apply update: step_index %d is not a step object", idx)
+		}
+
+		if feeEstimate != nil {
+			arr[idx]["fee_estimate"] = *feeEstimate
+		}
+
+		if turnaroundDays.Valid {
+			arr[idx]["turnaround_days"] = turnaroundDays.Int32
+		}
+
+		patched, err := json.Marshal(arr)
+		if err != nil {
+			return fmt.Errorf("ecaguide: apply update: encode steps: %w", err)
+		}
+
+		steps = patched
+	}
+
+	const q = `
+UPDATE eca_guides
+SET pathway_steps = $2,
+    updated_at    = now()
+WHERE id = $1`
+
+	cmd, err := tx.Exec(ctx, q, guideID, steps)
+	if err != nil {
+		return fmt.Errorf("ecaguide: apply update: %w", err)
+	}
+
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	if fieldID.Valid {
+		if err := upsertGuideStepsCFV(ctx, tx, fieldID, guideID, steps); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("ecaguide: apply update: commit: %w", err)
+	}
+
+	return nil
+}
+
+// isJSONArrayBytes reports whether raw decodes as a JSON array.
+func isJSONArrayBytes(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+
+	var arr []json.RawMessage
+	return json.Unmarshal(raw, &arr) == nil
 }
 
 // helpers

@@ -4,7 +4,7 @@ import { loadContentArticle } from '#lib/server/content-article.js';
 import { contentHref } from '#lib/utils/contentLink.js';
 import { apiContext, apiGet, apiList, ApiError } from '#lib/server/api.js';
 import { DOC_TYPES } from '#lib/attestation/steps.js';
-import type { AttestationPathwayWithAi, GeoCountry, Scholarship } from '#lib/types/index.js';
+import type { AttestationPathwayWithAi, EcaGuide, GeoCountry, Scholarship } from '#lib/types/index.js';
 
 /**
  * Guide single page at /guide/{slug} — the canonical detail route for
@@ -73,6 +73,7 @@ export const load: PageServerLoad = async (event) => {
 	let attestationToolHref: string | null = null;
 	let attestationPathway: AttestationPathwayWithAi | null = null;
 	let ecaToolHref: string | null = null;
+	let ecaGuideItem: EcaGuide | null = null;
 	let credentialToolHref: string | null = null;
 	let housingToolHref: string | null = null;
 	const guideCategory = data.article.guide_category;
@@ -176,6 +177,41 @@ export const load: PageServerLoad = async (event) => {
 		}
 		const s = q.toString();
 		if (s) ecaToolHref = `/tools/eca-guide${s ? `?${s}` : ''}`;
+
+		// Resolve the tool item itself so the editorial page can project its
+		// effective CFV-overlaid values (§109 CFV/surface integration — the
+		// same projection contract as the attestation branch). An explicit
+		// guide_id wins; otherwise the provider × destination × purpose
+		// natural key resolves a single unambiguous published row.
+		const gid = typeof fv.guide_id === 'string' ? fv.guide_id.trim() : '';
+		if (uuidRe.test(gid)) {
+			try {
+				const detail = await apiGet<{ guide: EcaGuide }>(ctx, `/eca/guides/${gid}`);
+				ecaGuideItem = detail.guide;
+			} catch {
+				// Stale/unpublished guide id — fall through to resolution.
+			}
+		}
+		if (!ecaGuideItem) {
+			const destId2 = spaceIdOf(fv.destination_country);
+			const provider =
+				typeof fv.provider === 'string' && fv.provider.trim()
+					? fv.provider.trim().toLowerCase()
+					: '';
+			const purpose = typeof fv.purpose === 'string' ? fv.purpose : '';
+			if (destId2 && provider && purpose) {
+				try {
+					const qs = new URLSearchParams({ dest: destId2, provider, purpose });
+					const res = await apiList<EcaGuide>(ctx, `/eca/guides?${qs}`);
+					if (res.items.length === 1) {
+						ecaGuideItem = res.items[0];
+					}
+				} catch {
+					// Lookup failure — the editorial page renders without the projection.
+				}
+			}
+		}
+		if (ecaGuideItem) ecaToolHref = `/tools/eca-guide/${ecaGuideItem.id}`;
 	}
 
 	// §94 — credential-category guides deep-link into the credential checker
@@ -278,6 +314,27 @@ export const load: PageServerLoad = async (event) => {
 		projectedFieldValues.apostille_required = attestationPathway.apostille_required;
 		if (attestationPathway.community_last_verified) {
 			projectedFieldValues.last_verified = attestationPathway.community_last_verified;
+		}
+		article = { ...article, field_values: projectedFieldValues };
+	}
+
+	if (ecaGuideItem) {
+		const projectedFieldValues: Record<string, unknown> = {
+			...fv,
+			...((ecaGuideItem.field_values ?? {}) as Record<string, unknown>)
+		};
+		if (Array.isArray(ecaGuideItem.pathway_steps)) {
+			projectedFieldValues.pathway_steps = ecaGuideItem.pathway_steps;
+		}
+		// Typed identity/lifecycle values remain authoritative even if a CFV row
+		// carries the same schema keys — keep the editorially resolved natural-key
+		// and link values intact.
+		for (const key of ['provider', 'destination_country', 'purpose', 'guide_id'] as const) {
+			if (fv[key] != null) projectedFieldValues[key] = fv[key];
+		}
+		if (ecaGuideItem.fee_estimate) projectedFieldValues.fee_estimate = ecaGuideItem.fee_estimate;
+		if (ecaGuideItem.timeline_estimate) {
+			projectedFieldValues.timeline_estimate = ecaGuideItem.timeline_estimate;
 		}
 		article = { ...article, field_values: projectedFieldValues };
 	}

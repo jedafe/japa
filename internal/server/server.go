@@ -2585,6 +2585,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// and JCE comparisons can target housing_guides rows.
 	jceResolver.Register("housing_guide", resolver.NewHousingGuideResolver(housingGuideService, resolver.WithQueries(jceReadQueries)))
 	jceResolver.Register("attestation_guide", resolver.NewAttestationGuideResolver(attestationGuideService, resolver.WithQueries(jceReadQueries)))
+	jceResolver.Register("eca_guide", resolver.NewECAGuideResolver(ecaGuideService, resolver.WithQueries(jceReadQueries)))
 	jceResolver.Register("remittance", resolver.NewDBResolver(database.Reader, resolver.DBConfig{
 		Entity: "remittance", Table: "remittance_providers", IDColumn: "id", TitleColumn: "name", SlugColumn: "slug",
 		DescColumn: "website_url", PlatformColumn: "", ActiveWhere: "t.is_active = true",

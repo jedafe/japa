@@ -5832,6 +5832,8 @@ export interface EcaGuide {
 	provider_name?: string;
 	purpose: string;
 	pathway_steps: EcaPathwayStep[];
+	/** Schema-keyed CFV map with the effective CFV-overlaid values (§109 CFV/surface integration). */
+	field_values?: Record<string, unknown>;
 	fee_estimate?: string;
 	currency?: string;
 	timeline_estimate?: string;

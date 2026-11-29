@@ -22,6 +22,8 @@ import (
 
 	"github.com/jedafe/japa/internal/brand"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/customfields"
+	"github.com/jedafe/japa/internal/db"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -44,6 +46,9 @@ type GuideDTO struct {
 	ProviderName         string          `json:"provider_name,omitempty"`
 	Purpose              string          `json:"purpose"`
 	PathwaySteps         json.RawMessage `json:"pathway_steps"`
+	// FieldValues carries the schema-keyed CFV map for comparison/edition
+	// surfaces; pathway_steps inside it is the effective CFV-overlaid value.
+	FieldValues          map[string]any  `json:"field_values,omitempty"`
 	FeeEstimate          string          `json:"fee_estimate,omitempty"`
 	Currency             string          `json:"currency,omitempty"`
 	TimelineEstimate     string          `json:"timeline_estimate,omitempty"`
@@ -248,13 +253,64 @@ func providerDTOAdmin(p ProviderRow) ProviderDTO {
 }
 
 // ListGuides returns published guides.
+// guideCFV returns batched display-ready custom field values for tool
+// entities. The read is best-effort: a CFV lookup failure never fails the
+// underlying guide read (§80 Tool Surface Hydration).
+func (s *Service) guideCFV(ctx context.Context, ids []pgtype.UUID) map[pgtype.UUID]map[string]any {
+	if s == nil || s.store == nil || s.store.pool == nil || s.store.pool.Reader == nil || len(ids) == 0 {
+		return nil
+	}
+
+	return customfields.EntityFieldValuesForEntities(ctx, db.NewQueries(s.store.pool.Reader), "eca_guide", ids)
+}
+
+// mergeGuideCFV projects CFV onto the public guide DTO. pathway_steps is
+// field-shaped JSONB, so a valid CFV repeater value overlays the stored base;
+// typed identity/lifecycle columns are never shadowed. The full CFV map is
+// also exposed for comparison consumers that need schema-keyed values.
+func mergeGuideCFV(dto *GuideDTO, cfv map[string]any) {
+	if dto == nil || len(cfv) == 0 {
+		return
+	}
+
+	values := make(map[string]any, len(cfv))
+	for k, v := range cfv {
+		values[k] = v
+	}
+	dto.FieldValues = values
+
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			dto.PathwaySteps = json.RawMessage(raw)
+		}
+	}
+}
+
+// guideIDs extracts row ids for batched CFV reads.
+func guideIDs(rows []GuideRow) []pgtype.UUID {
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+
+	return ids
+}
+
 func (s *Service) ListGuides(ctx context.Context, destSpaceID pgtype.UUID, purpose, provider string) ([]GuideDTO, error) {
 	rows, err := s.store.ListGuides(ctx, destSpaceID, purpose, provider)
 	if err != nil {
 		return nil, err
 	}
 
-	return guideDTOs(rows), nil
+	cfvByID := s.guideCFV(ctx, guideIDs(rows))
+	out := make([]GuideDTO, 0, len(rows))
+	for _, r := range rows {
+		d := guideDTO(r)
+		mergeGuideCFV(&d, cfvByID[r.ID])
+		out = append(out, d)
+	}
+
+	return out, nil
 }
 
 // GetGuide returns a guide detail plus approved community updates. The
@@ -272,6 +328,7 @@ func (s *Service) GetGuide(ctx context.Context, id pgtype.UUID) (*GuideDetailDTO
 	}
 
 	dto := guideDTO(g)
+	mergeGuideCFV(&dto, s.guideCFV(ctx, []pgtype.UUID{g.ID})[g.ID])
 	// Slug resolution is best-effort — a lookup failure must not sink the
 	// detail payload the way a missing slug silently skips the back-link.
 	if slug, serr := s.store.GuideSlugForGuide(ctx, g); serr == nil {
@@ -298,7 +355,15 @@ func (s *Service) CompareGuides(ctx context.Context, destSpaceID pgtype.UUID, pr
 		return nil, err
 	}
 
-	return guideDTOs(rows), nil
+	cfvByID := s.guideCFV(ctx, guideIDs(rows))
+	out := make([]GuideDTO, 0, len(rows))
+	for _, r := range rows {
+		d := guideDTO(r)
+		mergeGuideCFV(&d, cfvByID[r.ID])
+		out = append(out, d)
+	}
+
+	return out, nil
 }
 
 // CreateCommunityUpdate queues a member-submitted fee/timeline report.
@@ -529,7 +594,63 @@ func (s *Service) ModerateUpdate(ctx context.Context, id, reviewerID pgtype.UUID
 		return fmt.Errorf("%w: status must be approved or rejected", errpkg.ErrInvalid)
 	}
 
-	return s.store.ModerateUpdate(ctx, id, reviewerID, status)
+	// Load the row first: only a pending update may transition — re-approving
+	// would re-apply the patch, and rejecting an already-approved update
+	// would mark it rejected while the patch stays applied to the guide.
+	pending, err := s.store.GetUpdateByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+
+		return fmt.Errorf("ecaguide: moderate update: preload: %w", err)
+	}
+
+	if pending.Status != StatusPending {
+		return fmt.Errorf("%w: update is already %s", errpkg.ErrInvalid, pending.Status)
+	}
+
+	if status == StatusApproved {
+		// Validate the step index is still in range BEFORE the apply — a
+		// stale index must fail here or the guide gets a patch against the
+		// wrong step list shape.
+		if pending.StepIndex.Valid {
+			g, err := s.store.GetGuideAnyStatus(ctx, pending.GuideID)
+			if err != nil {
+				return fmt.Errorf("ecaguide: moderate update: guide lookup: %w", err)
+			}
+
+			var steps []json.RawMessage
+			if len(g.PathwaySteps) > 0 {
+				_ = json.Unmarshal(g.PathwaySteps, &steps)
+			}
+
+			if pending.StepIndex.Int32 < 0 || int(pending.StepIndex.Int32) >= len(steps) {
+				return fmt.Errorf("%w: step_index out of range (guide has %d steps)", errpkg.ErrInvalid, len(steps))
+			}
+		}
+
+		// Apply BEFORE flipping the row to approved: if the apply fails the
+		// row stays pending and the review can be retried. A status-write
+		// failure instead leaves an applied-but-pending update that a retry
+		// simply re-applies (the patch writes absolute values, so it is
+		// idempotent).
+		if err := s.store.ApplyApprovedUpdateToGuide(ctx, pending.GuideID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
+			return fmt.Errorf("ecaguide: moderate update: apply: %w", err)
+		}
+	}
+
+	if err := s.store.ModerateUpdate(ctx, id, reviewerID, status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// The WHERE's status='pending' predicate lost a concurrent
+			// review race — the row exists but was already decided.
+			return fmt.Errorf("%w: update was already reviewed", errpkg.ErrInvalid)
+		}
+
+		return err
+	}
+
+	return nil
 }
 
 // ---------------------------------------------------------------------
