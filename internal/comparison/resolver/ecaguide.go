@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/jackc/pgx/v5/pgtype"
-
-	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/ecaguide"
 )
@@ -73,24 +70,12 @@ func (r *ecaGuideResolver) Search(ctx context.Context, query string, filters map
 		return nil, fmt.Errorf("searching eca guides: %w", err)
 	}
 
-	var cfvByID map[pgtype.UUID]map[string]any
-	if r.queries != nil && len(guides) > 0 {
-		ids := make([]pgtype.UUID, 0, len(guides))
-		for _, g := range guides {
-			if id, perr := ParseUUID(g.ID); perr == nil {
-				ids = append(ids, id)
-			}
-		}
-		cfvByID = customfields.EntityFieldValuesForEntities(ctx, r.queries, "eca_guide", ids)
-	}
 
+	// The service DTOs already carry the merged CFV projection — overlaying a
+	// second read of the same source would only duplicate the query.
 	out := make([]ResolvedItem, 0, len(guides))
 	for _, g := range guides {
-		var cfv map[string]any
-		if id, perr := ParseUUID(g.ID); perr == nil {
-			cfv = cfvByID[id]
-		}
-		out = append(out, ecaGuideToResolvedItem(g, cfv))
+		out = append(out, ecaGuideToResolvedItem(g, nil))
 	}
 
 	if offset > 0 && int(offset) < len(out) {
