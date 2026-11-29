@@ -1395,6 +1395,7 @@ func (s *Service) setDestinationCountry(ctx context.Context, userID pgtype.UUID,
 		EntityType: "user_profile",
 		EntityID:   profileID,
 		ValueText:  &code,
+		Source:     "community",
 	}); err != nil {
 		return fmt.Errorf("upserting destination_country custom field value: %w", err)
 	}

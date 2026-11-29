@@ -180,6 +180,7 @@ func (s *Store) setGeoCustomField(ctx context.Context, userID pgtype.UUID, field
 		EntityType: "user_profile",
 		EntityID:   profileID,
 		ValueText:  valueText,
+		Source:     "community",
 	})
 	if err != nil {
 		return fmt.Errorf("upserting custom field value for %q: %w", fieldKey, err)
@@ -323,6 +324,7 @@ func (s *Store) setGeoCustomFieldTx(ctx context.Context, q *gen.Queries, userID 
 		EntityType: "user_profile",
 		EntityID:   profileID,
 		ValueText:  valueText,
+		Source:     "community",
 	}); err != nil {
 		return fmt.Errorf("upserting custom field value for %q: %w", fieldKey, err)
 	}

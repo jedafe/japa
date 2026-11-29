@@ -96,7 +96,7 @@ func (s *Service) GuideToolLinks(ctx context.Context, contentID pgtype.UUID, gui
 			EntityType:   "eca_guide",
 			EntityID:     dto.ID,
 			ToolPath:     "/tools/eca-guide/" + dto.ID,
-			FieldValues:  ecaProjection(dto),
+			FieldValues:  Projection(dto),
 			IdentityKeys: ecaIdentityKeys,
 		}}, nil
 	}
@@ -130,19 +130,41 @@ func (s *Service) GuideToolLinks(ctx context.Context, contentID pgtype.UUID, gui
 // schema-keyed value set and dto.PathwaySteps the effective steps
 // (mergeGuideCFV) — the binder adds the typed scalars the editorial
 // details card renders under schema keys.
-func ecaProjection(dto GuideDTO) map[string]any {
-	out := make(map[string]any, len(dto.FieldValues)+4)
-	for k, v := range dto.FieldValues {
-		out[k] = v
-	}
+func Projection(dto GuideDTO) map[string]any {
+	out := make(map[string]any, len(dto.FieldValues)+7)
 	if len(dto.PathwaySteps) > 0 && json.Valid(dto.PathwaySteps) {
-		out["pathway_steps"] = dto.PathwaySteps
+		out["pathway_steps"] = jsonValue(dto.PathwaySteps)
 	}
 	if dto.FeeEstimate != "" {
 		out["fee_estimate"] = dto.FeeEstimate
 	}
+	if dto.Currency != "" {
+		out["currency"] = dto.Currency
+	}
 	if dto.TimelineEstimate != "" {
 		out["timeline_estimate"] = dto.TimelineEstimate
 	}
+	if len(dto.DocumentsRequired) > 0 && json.Valid(dto.DocumentsRequired) {
+		out["documents_required"] = jsonValue(dto.DocumentsRequired)
+	}
+	if len(dto.AcceptedFor) > 0 && json.Valid(dto.AcceptedFor) {
+		out["accepted_for"] = jsonValue(dto.AcceptedFor)
+	}
+	if dto.OfficialURL != "" {
+		out["official_url"] = dto.OfficialURL
+	}
+	// CFV is the canonical field-shaped overlay. Copy it last so propagated
+	// scalar mirrors and community-corrected values win over the typed base.
+	for k, v := range dto.FieldValues {
+		out[k] = v
+	}
 	return out
+}
+
+func jsonValue(raw json.RawMessage) any {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	return v
 }

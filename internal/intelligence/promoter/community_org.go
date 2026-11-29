@@ -256,7 +256,7 @@ func buildCommunityOrgCreateParams(record gen.IntelRecord, source gen.IntelSourc
 		Name:               name,
 		Slug:               slug,
 		OrgType:            orgType,
-		OriginCommunity:    stringField(ext, "origin_community"),
+		OriginCommunity:    stringPtrField(ext, "origin_community"),
 		DestinationSpaceID: pgtype.UUID{}, // resolved by communityOrgCreatePath
 		Address:            stringPtrField(ext, "address"),
 		Latitude:           numericField(ext, "latitude"),
@@ -317,7 +317,7 @@ func buildCommunityOrgUpdateParams(existing gen.CommunityOrganisation, ext extra
 	// org_type
 	applyStrField(overrides, ext, "org_type", &params.OrgType, existing.OrgType, &changed)
 	// origin_community
-	applyStrField(overrides, ext, "origin_community", &params.OriginCommunity, existing.OriginCommunity, &changed)
+	applyStrPtrField(overrides, ext, "origin_community", &params.OriginCommunity, existing.OriginCommunity, &changed)
 	// address
 	applyStrPtrField(overrides, ext, "address", &params.Address, existing.Address, &changed)
 	// latitude

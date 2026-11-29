@@ -120,14 +120,14 @@ func (q *Queries) CountIntelRadarByType(ctx context.Context, dollar_1 pgtype.UUI
 
 const createCommunityOrganisationIntel = `-- name: CreateCommunityOrganisationIntel :one
 
-INSERT INTO community_organisations (name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, status, is_active, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at
+INSERT INTO community_organisations (name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, status, is_active, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at, sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count, pairing_credential_ref, pairing_verified_at
 `
 
 type CreateCommunityOrganisationIntelParams struct {
 	Name               string         `json:"name"`
 	Slug               string         `json:"slug"`
 	OrgType            string         `json:"org_type"`
-	OriginCommunity    string         `json:"origin_community"`
+	OriginCommunity    *string        `json:"origin_community"`
 	DestinationSpaceID pgtype.UUID    `json:"destination_space_id"`
 	CitySpaceID        pgtype.UUID    `json:"city_space_id"`
 	Address            *string        `json:"address"`
@@ -218,6 +218,14 @@ func (q *Queries) CreateCommunityOrganisationIntel(ctx context.Context, arg Crea
 		&i.EditorialOverrides,
 		&i.ClaimedByUserID,
 		&i.ClaimRejectedAt,
+		&i.SyncSource,
+		&i.Oga9OrgID,
+		&i.Oga9Slug,
+		&i.SyncMeta,
+		&i.LastSyncedAt,
+		&i.SyncMissingCount,
+		&i.PairingCredentialRef,
+		&i.PairingVerifiedAt,
 	)
 	return i, err
 }
@@ -996,7 +1004,7 @@ func (q *Queries) CreateWikiPageIntel(ctx context.Context, arg CreateWikiPageInt
 }
 
 const getCommunityOrganisationByIntelRecord = `-- name: GetCommunityOrganisationByIntelRecord :one
-SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at FROM community_organisations WHERE intel_record_id = $1
+SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at, sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count, pairing_credential_ref, pairing_verified_at FROM community_organisations WHERE intel_record_id = $1
 `
 
 func (q *Queries) GetCommunityOrganisationByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (CommunityOrganisation, error) {
@@ -1045,6 +1053,14 @@ func (q *Queries) GetCommunityOrganisationByIntelRecord(ctx context.Context, int
 		&i.EditorialOverrides,
 		&i.ClaimedByUserID,
 		&i.ClaimRejectedAt,
+		&i.SyncSource,
+		&i.Oga9OrgID,
+		&i.Oga9Slug,
+		&i.SyncMeta,
+		&i.LastSyncedAt,
+		&i.SyncMissingCount,
+		&i.PairingCredentialRef,
+		&i.PairingVerifiedAt,
 	)
 	return i, err
 }
@@ -1769,7 +1785,7 @@ func (q *Queries) GetWikiPageByIntelRecordWithSpace(ctx context.Context, intelRe
 }
 
 const listCommunityOrganisationsIntelKeyset = `-- name: ListCommunityOrganisationsIntelKeyset :many
-SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at FROM community_organisations
+SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at, sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count, pairing_credential_ref, pairing_verified_at FROM community_organisations
 WHERE intel_record_id IS NOT NULL
  AND ($1::timestamptz IS NULL
  OR created_at < $1
@@ -1836,6 +1852,14 @@ func (q *Queries) ListCommunityOrganisationsIntelKeyset(ctx context.Context, arg
 			&i.EditorialOverrides,
 			&i.ClaimedByUserID,
 			&i.ClaimRejectedAt,
+			&i.SyncSource,
+			&i.Oga9OrgID,
+			&i.Oga9Slug,
+			&i.SyncMeta,
+			&i.LastSyncedAt,
+			&i.SyncMissingCount,
+			&i.PairingCredentialRef,
+			&i.PairingVerifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2810,7 +2834,7 @@ type UpdateCommunityOrganisationIntelParams struct {
 	ID                 pgtype.UUID    `json:"id"`
 	Name               string         `json:"name"`
 	OrgType            string         `json:"org_type"`
-	OriginCommunity    string         `json:"origin_community"`
+	OriginCommunity    *string        `json:"origin_community"`
 	Address            *string        `json:"address"`
 	Latitude           pgtype.Numeric `json:"latitude"`
 	Longitude          pgtype.Numeric `json:"longitude"`

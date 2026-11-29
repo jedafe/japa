@@ -192,7 +192,7 @@ func writeScalar(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID
 func writeTypedColumn(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID, km KeyMap, val scalarValue) (bool, error) {
 	// Table/column are compile-time constants from the tool's Spec — the
 	// interpolation is not injectable.
-	readQ := fmt.Sprintf("SELECT %s FROM %s WHERE id = $1", km.Column, spec.Table)
+	readQ := fmt.Sprintf("SELECT %s FROM %s WHERE id = $1 FOR UPDATE", km.Column, spec.Table)
 	writeQ := fmt.Sprintf("UPDATE %s SET %s = $2, updated_at = now() WHERE id = $1", spec.Table, km.Column)
 
 	switch km.Kind {

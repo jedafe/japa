@@ -49,4 +49,17 @@ func TestECAGuideToResolvedItem(t *testing.T) {
 	if arr[0].(map[string]any)["step"] != "Community step" {
 		t.Fatalf("CFV pathway_steps did not win: %#v", arr[0])
 	}
+	if fields["fee_estimate"] != "CAD 258" || fields["currency"] != "CAD" || fields["timeline_estimate"] != "7-20 business days" {
+		t.Fatalf("schema-keyed scalar projection missing: %#v", fields)
+	}
+}
+
+func TestPaginateResolved_OutOfRangeOffsetIsEmpty(t *testing.T) {
+	items := []ResolvedItem{{ID: "1"}, {ID: "2"}}
+	if got := paginateResolved(items, 1, 2); len(got) != 0 {
+		t.Fatalf("out-of-range page len = %d", len(got))
+	}
+	if got := paginateResolved(items, 1, 1); len(got) != 1 || got[0].ID != "2" {
+		t.Fatalf("second page = %#v", got)
+	}
 }

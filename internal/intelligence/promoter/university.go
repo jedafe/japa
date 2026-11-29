@@ -227,6 +227,7 @@ func cfvWriteFor(def universityFieldDef, ext extractor.Extraction, entityID pgty
 		FieldID:    def.id,
 		EntityType: cfvEntityType,
 		EntityID:   entityID,
+		Source:     "editorial",
 	}
 
 	switch def.fieldType {
@@ -984,6 +985,7 @@ func backfillInitials(ctx context.Context, tx UniversityTxStore, defs map[string
 		EntityType: cfvEntityType,
 		EntityID:   spaceID,
 		ValueText:  &initials,
+		Source:     "seed",
 	}); err != nil {
 		return fmt.Errorf("promoter: backfill initials: %w", err)
 	}

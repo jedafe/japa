@@ -535,6 +535,7 @@ func valueToUpsertParams(field schemaField, entityType string, entityID pgtype.U
 		FieldID:    field.id,
 		EntityType: entityType,
 		EntityID:   entityID,
+		Source:     "wiki",
 	}
 
 	column, ok := customfields.FieldTypeValueColumn(field.fieldType)

@@ -537,7 +537,7 @@ const getCustomFieldValue = `-- name: GetCustomFieldValue :one
 
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.field_id = $1 AND cfv.entity_type = $2 AND cfv.entity_id = $3
@@ -571,6 +571,7 @@ func (q *Queries) GetCustomFieldValue(ctx context.Context, arg GetCustomFieldVal
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AiExempt,
+		&i.Source,
 	)
 	return i, err
 }
@@ -838,7 +839,7 @@ func (q *Queries) ListCustomFieldGroupsAndEntityClass(ctx context.Context, entit
 const listCustomFieldValuesByEntity = `-- name: ListCustomFieldValuesByEntity :many
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.entity_type = $1 AND cfv.entity_id = $2
@@ -872,6 +873,7 @@ func (q *Queries) ListCustomFieldValuesByEntity(ctx context.Context, arg ListCus
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AiExempt,
+			&i.Source,
 		); err != nil {
 			return nil, err
 		}
@@ -886,7 +888,7 @@ func (q *Queries) ListCustomFieldValuesByEntity(ctx context.Context, arg ListCus
 const listCustomFieldValuesByEntityForUser = `-- name: ListCustomFieldValuesByEntityForUser :many
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.entity_type = $1 AND cfv.entity_id = $2
@@ -925,6 +927,7 @@ func (q *Queries) ListCustomFieldValuesByEntityForUser(ctx context.Context, arg 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AiExempt,
+			&i.Source,
 		); err != nil {
 			return nil, err
 		}
@@ -1513,7 +1516,7 @@ func (q *Queries) UpdateCustomFieldPosition(ctx context.Context, arg UpdateCusto
 }
 
 const upsertCustomFieldValue = `-- name: UpsertCustomFieldValue :one
-INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, value_number, value_bool, value_date, value_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, value_number, value_bool, value_date, value_json, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9::text, ''))
 
 ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
 SET value_text = EXCLUDED.value_text,
@@ -1521,9 +1524,10 @@ SET value_text = EXCLUDED.value_text,
  value_bool = EXCLUDED.value_bool,
  value_date = EXCLUDED.value_date,
  value_json = EXCLUDED.value_json,
+ source = COALESCE(EXCLUDED.source, custom_field_values.source),
  updated_at = now()
 RETURNING id, field_id, entity_type, entity_id, value_text, value_number,
- value_bool, value_date, value_json, created_at, updated_at, ai_exempt
+ value_bool, value_date, value_json, created_at, updated_at, ai_exempt, source
 `
 
 type UpsertCustomFieldValueParams struct {
@@ -1535,6 +1539,7 @@ type UpsertCustomFieldValueParams struct {
 	ValueBool   *bool              `json:"value_bool"`
 	ValueDate   pgtype.Timestamptz `json:"value_date"`
 	ValueJson   []byte             `json:"value_json"`
+	Source      string             `json:"source"`
 }
 
 // Scoping for upsert is enforced at the handler layer via a GetField
@@ -1551,6 +1556,7 @@ func (q *Queries) UpsertCustomFieldValue(ctx context.Context, arg UpsertCustomFi
 		arg.ValueBool,
 		arg.ValueDate,
 		arg.ValueJson,
+		arg.Source,
 	)
 	var i CustomFieldValue
 	err := row.Scan(
@@ -1566,6 +1572,7 @@ func (q *Queries) UpsertCustomFieldValue(ctx context.Context, arg UpsertCustomFi
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AiExempt,
+		&i.Source,
 	)
 	return i, err
 }

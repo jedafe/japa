@@ -16,13 +16,13 @@ func TestGuideToolLinks_ForeignCategoryReturnsNil(t *testing.T) {
 }
 
 func TestEcaProjection(t *testing.T) {
-	out := ecaProjection(GuideDTO{
+	out := Projection(GuideDTO{
 		PathwaySteps:     []byte(`[{"step":1}]`),
 		FeeEstimate:      "200 CAD",
 		TimelineEstimate: "8 weeks",
-		FieldValues:      map[string]any{"documents_required": "transcript"},
+		FieldValues:      map[string]any{"documents_required": "transcript", "fee_estimate": "225 CAD"},
 	})
-	if out["fee_estimate"] != "200 CAD" {
+	if out["fee_estimate"] != "225 CAD" {
 		t.Fatalf("fee_estimate = %#v", out["fee_estimate"])
 	}
 	if out["timeline_estimate"] != "8 weeks" {
@@ -37,7 +37,7 @@ func TestEcaProjection(t *testing.T) {
 }
 
 func TestEcaProjection_EmptyScalarsOmitted(t *testing.T) {
-	out := ecaProjection(GuideDTO{})
+	out := Projection(GuideDTO{})
 	if _, present := out["fee_estimate"]; present {
 		t.Fatal("empty fee_estimate must be omitted")
 	}

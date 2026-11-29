@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/jedafe/japa/internal/pofcalculator"
@@ -15,6 +16,8 @@ func TestPOFRequirementToResolvedItem(t *testing.T) {
 		VisaType:             "express_entry",
 		ProgramLabel:         "Express Entry",
 		Currency:             "CAD",
+		AmountSchedule:       json.RawMessage(`[{"household":1,"amount":15285}]`),
+		AcceptedProof:        json.RawMessage(`["bank_statement"]`),
 		FundsMustBeLiquid:    true,
 		EffectiveDate:        "2025-07-01",
 		Status:               "published",
@@ -34,5 +37,9 @@ func TestPOFRequirementToResolvedItem(t *testing.T) {
 	}
 	if item.Title != "Express Entry — Canada" {
 		t.Fatalf("title = %q", item.Title)
+	}
+	fields, ok := item.Metadata["field_values"].(map[string]any)
+	if !ok || fields["amount_schedule"] == nil || fields["accepted_proof"] == nil {
+		t.Fatalf("comparison field_values incomplete: %#v", item.Metadata["field_values"])
 	}
 }

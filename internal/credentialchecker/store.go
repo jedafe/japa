@@ -1291,13 +1291,13 @@ LIMIT 1
 // explicit rather than computed (§97 precedent). field_values is
 // JSONB-merged, not rewritten — concurrent edits to other keys survive.
 func (s *Store) LinkPathwayToContent(ctx context.Context, pathwayID, contentID pgtype.UUID) error {
-	if _, err := s.pool.Writer.Exec(ctx, `
-		UPDATE credential_pathways SET guide_id = $2, updated_at = now()
-		WHERE id = $1`, pathwayID, contentID); err != nil {
-		return fmt.Errorf("credentialchecker: link pathway to content: %w", err)
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("credentialchecker: link pathway to content: begin tx: %w", err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := s.pool.Writer.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE contents
 		SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('pathway_id', $2::text),
 		    updated_at = now()
@@ -1308,6 +1308,24 @@ func (s *Store) LinkPathwayToContent(ctx context.Context, pathwayID, contentID p
 		return fmt.Errorf("credentialchecker: backfill guide pathway_id: %w", err)
 	}
 
+	// Do not steal a pathway already canonically linked to another editorial
+	// guide. COALESCE keeps repeated publication idempotent and preserves the
+	// oldest claimed relationship; the new content still carries its explicit
+	// mirror for fallback resolution.
+	cmd, err := tx.Exec(ctx, `
+		UPDATE credential_pathways
+		SET guide_id = COALESCE(guide_id, $2), updated_at = now()
+		WHERE id = $1`, pathwayID, contentID)
+	if err != nil {
+		return fmt.Errorf("credentialchecker: link pathway to content: %w", err)
+	}
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("credentialchecker: link pathway to content: commit: %w", err)
+	}
 	return nil
 }
 

@@ -1240,13 +1240,13 @@ LIMIT 1
 // explicit rather than computed (§97 precedent). field_values is
 // JSONB-merged, not rewritten — concurrent edits to other keys survive.
 func (s *Store) LinkGuideToContent(ctx context.Context, guideID, contentID pgtype.UUID) error {
-	if _, err := s.pool.Writer.Exec(ctx, `
-		UPDATE eca_guides SET guide_id = $2, updated_at = now()
-		WHERE id = $1`, guideID, contentID); err != nil {
-		return fmt.Errorf("ecaguide: link guide to content: %w", err)
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("ecaguide: link guide to content: begin tx: %w", err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := s.pool.Writer.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE contents
 		SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('guide_id', $2::text),
 		    updated_at = now()
@@ -1257,6 +1257,24 @@ func (s *Store) LinkGuideToContent(ctx context.Context, guideID, contentID pgtyp
 		return fmt.Errorf("ecaguide: backfill guide guide_id: %w", err)
 	}
 
+	// Do not steal a guide row already canonically linked to another editorial
+	// guide. COALESCE keeps repeated publication idempotent and preserves the
+	// oldest claimed relationship; the new content still carries its explicit
+	// mirror for fallback resolution.
+	cmd, err := tx.Exec(ctx, `
+		UPDATE eca_guides
+		SET guide_id = COALESCE(guide_id, $2), updated_at = now()
+		WHERE id = $1`, guideID, contentID)
+	if err != nil {
+		return fmt.Errorf("ecaguide: link guide to content: %w", err)
+	}
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("ecaguide: link guide to content: commit: %w", err)
+	}
 	return nil
 }
 

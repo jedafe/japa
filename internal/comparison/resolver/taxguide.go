@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -55,6 +56,11 @@ func (r *taxGuideResolver) Search(ctx context.Context, query string, filters map
 	}
 
 	page := offset/limit + 1
+	fetchLimit := limit
+	if query != "" {
+		page = 1
+		fetchLimit = MaxSearchLimit
+	}
 	destSpaceID := parseUUIDFilter(filters, "country_id")
 	if !destSpaceID.Valid {
 		destSpaceID = parseUUIDFilter(filters, "dest_space_id")
@@ -65,14 +71,20 @@ func (r *taxGuideResolver) Search(ctx context.Context, query string, filters map
 	}
 	employmentStatus, _ := filters["employment_status"].(string)
 
-	guides, _, err := r.svc.List(ctx, destSpaceID, originSpaceID, employmentStatus, page, limit)
+	guides, _, err := r.svc.List(ctx, destSpaceID, originSpaceID, employmentStatus, page, fetchLimit)
 	if err != nil {
 		return nil, fmt.Errorf("searching tax guides: %w", err)
 	}
 
 	out := make([]ResolvedItem, 0, len(guides))
 	for _, g := range guides {
-		out = append(out, taxGuideToResolvedItem(g))
+		item := taxGuideToResolvedItem(g)
+		if resolvedMatchesQuery(item, query) {
+			out = append(out, item)
+		}
+	}
+	if query != "" {
+		out = paginateResolved(out, limit, offset)
 	}
 
 	return out, nil
@@ -101,6 +113,25 @@ func taxGuideToResolvedItem(g taxcalculator.GuideDTO) ResolvedItem {
 	}
 	if g.ResidencyTrigger != "" {
 		meta["residency_trigger"] = g.ResidencyTrigger
+	}
+	fields := make(map[string]any, 5)
+	if g.ResidencyTrigger != "" {
+		fields["residency_trigger"] = g.ResidencyTrigger
+	}
+	if g.WorldwideIncomeTaxed != nil {
+		fields["worldwide_income_taxed"] = *g.WorldwideIncomeTaxed
+	}
+	if g.FirstYearObligations != "" {
+		fields["first_year_obligations"] = g.FirstYearObligations
+	}
+	if len(g.ActionChecklist) > 0 {
+		var v any
+		if err := json.Unmarshal(g.ActionChecklist, &v); err == nil {
+			fields["action_checklist"] = v
+		}
+	}
+	if len(fields) > 0 {
+		meta["field_values"] = fields
 	}
 
 	description := "International tax obligation guide"

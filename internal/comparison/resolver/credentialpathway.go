@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -66,6 +65,13 @@ func (r *credentialPathwayResolver) Search(ctx context.Context, query string, fi
 	}
 
 	page := offset/limit + 1
+	fetchLimit := limit
+	if query != "" {
+		// Public list pagination happens in SQL, so a query search must first
+		// fetch the filtered corpus and then paginate the matched subset.
+		page = 1
+		fetchLimit = MaxSearchLimit
+	}
 	destSpaceID := parseUUIDFilter(filters, "country_id")
 	if !destSpaceID.Valid {
 		destSpaceID = parseUUIDFilter(filters, "dest_space_id")
@@ -73,7 +79,7 @@ func (r *credentialPathwayResolver) Search(ctx context.Context, query string, fi
 	issuingSpaceID := parseUUIDFilter(filters, "issuing_space_id")
 	professionID := parseUUIDFilter(filters, "profession_id")
 
-	pathways, _, err := r.svc.ListPathways(ctx, destSpaceID, issuingSpaceID, professionID, page, limit)
+	pathways, _, err := r.svc.ListPathways(ctx, destSpaceID, issuingSpaceID, professionID, page, fetchLimit)
 	if err != nil {
 		return nil, fmt.Errorf("searching credential pathways: %w", err)
 	}
@@ -95,7 +101,13 @@ func (r *credentialPathwayResolver) Search(ctx context.Context, query string, fi
 		if id, perr := ParseUUID(p.ID); perr == nil {
 			cfv = cfvByID[id]
 		}
-		out = append(out, credentialPathwayToResolvedItem(p, cfv))
+		item := credentialPathwayToResolvedItem(p, cfv)
+		if resolvedMatchesQuery(item, query) {
+			out = append(out, item)
+		}
+	}
+	if query != "" {
+		out = paginateResolved(out, limit, offset)
 	}
 
 	return out, nil
@@ -110,19 +122,9 @@ func credentialPathwayToResolvedItem(p credentialchecker.PathwayDTO, cfv map[str
 		title += " — " + p.IssuingSpaceName + " → " + p.DestinationSpaceName
 	}
 
-	fields := make(map[string]any, len(cfv)+len(p.FieldValues)+1)
-	// Start with the tool row's field-shaped JSONB, overlay the service's
-	// effective projection, then overlay the resolver's batched CFV read. This
-	// keeps CFV winning on both the single-item and search paths.
-	if len(p.PathwaySteps) > 0 {
-		var steps any
-		if err := json.Unmarshal(p.PathwaySteps, &steps); err == nil {
-			fields["pathway_steps"] = steps
-		}
-	}
-	for k, v := range p.FieldValues {
-		fields[k] = v
-	}
+	fields := credentialchecker.Projection(p)
+	// The projection starts with schema-keyed typed scalars; CFV overlays them
+	// last so community/propagated values win on both single-item and search paths.
 	for k, v := range cfv {
 		fields[k] = v
 	}
@@ -155,6 +157,14 @@ func credentialPathwayToResolvedItem(p credentialchecker.PathwayDTO, cfv map[str
 	}
 	if p.CostEstimateUSD != "" {
 		meta["cost_estimate_usd"] = p.CostEstimateUSD
+	}
+	// Top-level convenience metadata reflects the same effective scalar values
+	// as field_values; CFV/propagated corrections must not split the read model.
+	if v, ok := fields["timeline_estimate"].(string); ok && v != "" {
+		meta["timeline_estimate"] = v
+	}
+	if v, ok := fields["cost_estimate"].(string); ok && v != "" {
+		meta["cost_estimate_usd"] = v
 	}
 
 	description := "Professional credential recognition pathway"

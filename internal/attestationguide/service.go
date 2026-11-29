@@ -1069,17 +1069,25 @@ func (s *Service) SubmitCommunityUpdate(ctx context.Context, pathwayID, userID p
 
 	// step_index is 0-based into pathway_steps; validate it is in range so a
 	// later approval can always apply it. step_id is the authoritative
-	// locator when present — it must resolve in the current steps, and the
-	// index bounds check is skipped (the index is display context only).
+	// locator when present — it must resolve in the effective public steps
+	// (CFV wins over the typed compatibility projection), and the index
+	// bounds check is skipped (the index is display context only).
+	effectiveSteps := pathway.PathwaySteps
+	if steps, ok := s.pathwayCFV(ctx, []pgtype.UUID{pathwayID})[pathwayID]["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			effectiveSteps = raw
+		}
+	}
+
 	stepID := strings.TrimSpace(input.StepID)
 	if stepID != "" {
-		if repeater.IndexOfID(pathway.PathwaySteps, stepID) < 0 {
+		if repeater.IndexOfID(effectiveSteps, stepID) < 0 {
 			return CommunityUpdateDTO{}, fmt.Errorf("%w: step_id does not match any step in this pathway", ErrInvalidInput)
 		}
 	} else if input.StepIndex != nil {
 		var steps []json.RawMessage
-		if len(pathway.PathwaySteps) > 0 {
-			_ = json.Unmarshal(pathway.PathwaySteps, &steps)
+		if len(effectiveSteps) > 0 {
+			_ = json.Unmarshal(effectiveSteps, &steps)
 		}
 
 		if *input.StepIndex < 0 || int(*input.StepIndex) >= len(steps) {

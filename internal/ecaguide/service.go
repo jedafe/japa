@@ -406,14 +406,24 @@ func (s *Service) CreateCommunityUpdate(ctx context.Context, guideID, userID pgt
 			return "", err
 		}
 
+		// Validate against the effective public steps — CFV wins over the typed
+		// compatibility projection, so a user-submitted step_id always comes
+		// from the CFV-overlaid array.
+		effectiveSteps := guide.PathwaySteps
+		if steps, ok := s.guideCFV(ctx, []pgtype.UUID{guideID})[guideID]["pathway_steps"]; ok {
+			if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+				effectiveSteps = raw
+			}
+		}
+
 		if stepID != "" {
-			if repeater.IndexOfID(guide.PathwaySteps, stepID) < 0 {
+			if repeater.IndexOfID(effectiveSteps, stepID) < 0 {
 				return "", fmt.Errorf("%w: step_id does not match any step in this guide", errpkg.ErrInvalid)
 			}
 		} else {
 			var steps []json.RawMessage
-			if len(guide.PathwaySteps) > 0 {
-				_ = json.Unmarshal(guide.PathwaySteps, &steps)
+			if len(effectiveSteps) > 0 {
+				_ = json.Unmarshal(effectiveSteps, &steps)
 			}
 
 			if int(*in.StepIndex) >= len(steps) {

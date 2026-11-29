@@ -224,6 +224,7 @@ func CFVSetHandler(deps *ToolDeps) ToolHandler {
 			EntityID:   entityID,
 			ValueText:  a.ValueText,
 			ValueBool:  a.ValueBool,
+			Source:     "editorial",
 		}
 
 		if a.ValueNumber != nil {
@@ -380,6 +381,7 @@ func CFVBulkSetHandler(deps *ToolDeps) ToolHandler {
 				EntityID:   entityID,
 				ValueText:  v.ValueText,
 				ValueBool:  v.ValueBool,
+				Source:     "editorial",
 			}
 
 			if v.ValueNumber != nil {

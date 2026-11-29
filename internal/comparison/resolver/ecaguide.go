@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -74,17 +73,13 @@ func (r *ecaGuideResolver) Search(ctx context.Context, query string, filters map
 	// second read of the same source would only duplicate the query.
 	out := make([]ResolvedItem, 0, len(guides))
 	for _, g := range guides {
-		out = append(out, ecaGuideToResolvedItem(g, nil))
+		item := ecaGuideToResolvedItem(g, nil)
+		if resolvedMatchesQuery(item, query) {
+			out = append(out, item)
+		}
 	}
 
-	if offset > 0 && int(offset) < len(out) {
-		out = out[offset:]
-	}
-	if int(limit) < len(out) {
-		out = out[:limit]
-	}
-
-	return out, nil
+	return paginateResolved(out, limit, offset), nil
 }
 
 func ecaGuideToResolvedItem(g ecaguide.GuideDTO, cfv map[string]any) ResolvedItem {
@@ -99,19 +94,9 @@ func ecaGuideToResolvedItem(g ecaguide.GuideDTO, cfv map[string]any) ResolvedIte
 		title += " — " + g.DestinationSpaceName
 	}
 
-	fields := make(map[string]any, len(cfv)+len(g.FieldValues)+1)
-	// Start with the tool row's field-shaped JSONB, overlay the service's
-	// effective projection, then overlay the resolver's batched CFV read. This
-	// keeps CFV winning on both the single-item and search paths.
-	if len(g.PathwaySteps) > 0 {
-		var steps any
-		if err := json.Unmarshal(g.PathwaySteps, &steps); err == nil {
-			fields["pathway_steps"] = steps
-		}
-	}
-	for k, v := range g.FieldValues {
-		fields[k] = v
-	}
+	fields := ecaguide.Projection(g)
+	// The projection starts with schema-keyed typed scalars; CFV overlays them
+	// last so community/propagated values win on both single-item and search paths.
 	for k, v := range cfv {
 		fields[k] = v
 	}
@@ -137,6 +122,13 @@ func ecaGuideToResolvedItem(g ecaguide.GuideDTO, cfv map[string]any) ResolvedIte
 	}
 	if g.TimelineEstimate != "" {
 		meta["timeline_estimate"] = g.TimelineEstimate
+	}
+	// Top-level convenience metadata reflects the same effective scalar values
+	// as field_values; CFV/propagated corrections must not split the read model.
+	for _, key := range []string{"fee_estimate", "currency", "timeline_estimate"} {
+		if v, ok := fields[key].(string); ok && v != "" {
+			meta[key] = v
+		}
 	}
 
 	description := "Educational credential assessment pathway"

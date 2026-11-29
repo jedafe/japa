@@ -459,6 +459,7 @@ func (a *ProcessorAdapter) upsertAttractionTextField(ctx context.Context, spaceI
 		EntityType: "space",
 		EntityID:   spaceID,
 		ValueText:  &value,
+		Source:     "seed",
 	}); err != nil {
 		slog.Warn("spaces: attraction field upsert failed", "space_id", spaceID.String(), "field", fieldUUID, "error", err)
 	}

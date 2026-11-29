@@ -1829,8 +1829,8 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 	case fieldTypeBoolean:
 		b := parseJobBool(value)
 		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool)
-			SELECT cf.id, 'content', $1, $3
+			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool, source)
+			SELECT cf.id, 'content', $1, $3, 'community'
 			FROM custom_fields cf
 			WHERE cf.key = $2
 			  AND EXISTS (
@@ -1838,15 +1838,15 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 				WHERE c.id = $1 AND c.content_type = 'job_listing'
 			  )
 			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_bool = $3, updated_at = now()`,
+			DO UPDATE SET value_bool = $3, source = EXCLUDED.source, updated_at = now()`,
 			contentID, key, b); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
 	case fieldTypeNumber:
 		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_number)
-			SELECT cf.id, 'content', $1, $3::numeric
+			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_number, source)
+			SELECT cf.id, 'content', $1, $3::numeric, 'community'
 			FROM custom_fields cf
 			WHERE cf.key = $2
 			  AND EXISTS (
@@ -1854,15 +1854,15 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 				WHERE c.id = $1 AND c.content_type = 'job_listing'
 			  )
 			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_number = $3::numeric, updated_at = now()`,
+			DO UPDATE SET value_number = $3::numeric, source = EXCLUDED.source, updated_at = now()`,
 			contentID, key, value); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
 	default:
 		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text)
-			SELECT cf.id, 'content', $1, $3
+			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, source)
+			SELECT cf.id, 'content', $1, $3, 'community'
 			FROM custom_fields cf
 			WHERE cf.key = $2
 			  AND EXISTS (
@@ -1870,7 +1870,7 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 				WHERE c.id = $1 AND c.content_type = 'job_listing'
 			  )
 			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_text = $3, updated_at = now()`,
+			DO UPDATE SET value_text = $3, source = EXCLUDED.source, updated_at = now()`,
 			contentID, key, value); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
@@ -2480,14 +2480,14 @@ func (s *Service) ToggleFeature(ctx context.Context, jobID pgtype.UUID) (bool, e
 	}
 
 	_, err = s.store.pool.Writer.Exec(ctx, `
-		INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool)
-		SELECT $1, 'content', $2, $3
+		INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool, source)
+		SELECT $1, 'content', $2, $3, 'admin'
 		WHERE EXISTS (
 			SELECT 1 FROM contents c
 			WHERE c.id = $2 AND c.content_type = 'job_listing'
 		)
 		ON CONFLICT (field_id, entity_type, entity_id)
-		DO UPDATE SET value_bool = $3`,
+		DO UPDATE SET value_bool = $3, source = EXCLUDED.source, updated_at = now()`,
 		fieldID, jobID, newVal)
 	if err != nil {
 		return false, fmt.Errorf("jobs: toggle feature: upsert: %w", err)

@@ -582,6 +582,7 @@ func (a *ProcessorAdapter) enrichWebsiteFromWikipedia(ctx context.Context, space
 		EntityType: "space",
 		EntityID:   space.ID,
 		ValueText:  &contentURL,
+		Source:     "seed",
 	}); err != nil {
 		slog.Warn("space:auto_populate — failed to upsert official_website_url from Wikipedia", "space_id", space.ID.String(), "error", err)
 	}
@@ -623,6 +624,7 @@ func (a *ProcessorAdapter) enrichUniversityFields(ctx context.Context, space *ge
 			EntityType: "space",
 			EntityID:   space.ID,
 			ValueText:  &sn,
+			Source:     "seed",
 		}); err != nil {
 			slog.Warn("space:auto_populate — failed to upsert initials", "space_id", space.ID.String(), "error", err)
 		}
@@ -639,6 +641,7 @@ func (a *ProcessorAdapter) enrichUniversityFields(ctx context.Context, space *ge
 			EntityType: "space",
 			EntityID:   space.ID,
 			ValueText:  &website,
+			Source:     "seed",
 		}); err != nil {
 			slog.Warn("space:auto_populate — failed to upsert official_website_url", "space_id", space.ID.String(), "error", err)
 		}
@@ -656,6 +659,7 @@ func (a *ProcessorAdapter) enrichUniversityFields(ctx context.Context, space *ge
 			EntityType:  "space",
 			EntityID:    space.ID,
 			ValueNumber: yearNum,
+			Source:      "seed",
 		}); err != nil {
 			slog.Warn("space:auto_populate — failed to upsert founded_year", "space_id", space.ID.String(), "error", err)
 		}
@@ -673,6 +677,7 @@ func (a *ProcessorAdapter) enrichUniversityFields(ctx context.Context, space *ge
 			EntityType:  "space",
 			EntityID:    space.ID,
 			ValueNumber: popNum,
+			Source:      "seed",
 		}); err != nil {
 			slog.Warn("space:auto_populate — failed to upsert student_population", "space_id", space.ID.String(), "error", err)
 		}

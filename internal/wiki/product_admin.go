@@ -285,7 +285,7 @@ func (s *Service) writeProductFieldValues(ctx context.Context, q *gen.Queries, p
 		if _, err := q.UpsertCustomFieldValue(ctx, gen.UpsertCustomFieldValueParams{
 			FieldID: fid, EntityType: "product", EntityID: productID,
 			ValueText: f.ValueText, ValueNumber: num, ValueBool: f.ValueBool,
-			ValueDate: dt, ValueJson: vj,
+			ValueDate: dt, ValueJson: vj, Source: "admin",
 		}); err != nil {
 			return fmt.Errorf("set field value: %w", err)
 		}

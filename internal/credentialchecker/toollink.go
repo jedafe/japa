@@ -106,7 +106,7 @@ func (s *Service) GuideToolLinks(ctx context.Context, contentID pgtype.UUID, gui
 			EntityType:   "credential_pathway",
 			EntityID:     dto.ID,
 			ToolPath:     "/tools/credential-checker/" + dto.ID,
-			FieldValues:  credentialProjection(dto),
+			FieldValues:  Projection(dto),
 			IdentityKeys: credentialIdentityKeys,
 		}}, nil
 	}
@@ -139,19 +139,40 @@ func (s *Service) GuideToolLinks(ctx context.Context, contentID pgtype.UUID, gui
 // CFV-overlaid schema-keyed value set and dto.PathwaySteps the effective
 // steps (mergePathwayCFV) — the binder adds the typed scalars the
 // editorial details card renders under schema keys.
-func credentialProjection(dto PathwayDTO) map[string]any {
-	out := make(map[string]any, len(dto.FieldValues)+4)
-	for k, v := range dto.FieldValues {
-		out[k] = v
-	}
+func Projection(dto PathwayDTO) map[string]any {
+	out := make(map[string]any, len(dto.FieldValues)+7)
 	if len(dto.PathwaySteps) > 0 && json.Valid(dto.PathwaySteps) {
-		out["pathway_steps"] = dto.PathwaySteps
+		out["pathway_steps"] = jsonValue(dto.PathwaySteps)
+	}
+	if dto.RegulatoryBody != "" {
+		out["regulatory_body"] = dto.RegulatoryBody
+	}
+	if dto.PathwayType != "" {
+		out["pathway_type"] = dto.PathwayType
 	}
 	if dto.TimelineEstimate != "" {
 		out["timeline_estimate"] = dto.TimelineEstimate
 	}
 	if dto.CostEstimateUSD != "" {
-		out["cost_estimate_usd"] = dto.CostEstimateUSD
+		// cost_estimate is the shared editorial schema key; cost_estimate_usd is
+		// merely the typed storage column name.
+		out["cost_estimate"] = dto.CostEstimateUSD
+	}
+	if dto.OfficialApplicationURL != "" {
+		out["official_application_url"] = dto.OfficialApplicationURL
+	}
+	// CFV is the canonical field-shaped overlay. Copy it last so propagated
+	// scalar mirrors win over the typed base.
+	for k, v := range dto.FieldValues {
+		out[k] = v
 	}
 	return out
+}
+
+func jsonValue(raw json.RawMessage) any {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	return v
 }

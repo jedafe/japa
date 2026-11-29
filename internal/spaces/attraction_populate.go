@@ -469,6 +469,7 @@ func (a *ProcessorAdapter) enrichAttractionFields(ctx context.Context, space *ge
 			EntityType: "space",
 			EntityID:   space.ID,
 			ValueText:  &value,
+			Source:     "seed",
 		}); err != nil {
 			slog.Warn("space:auto_populate — attraction field upsert failed",
 				"space_id", space.ID.String(), "field", fieldUUID, "error", err)
@@ -495,6 +496,7 @@ func (a *ProcessorAdapter) enrichAttractionFields(ctx context.Context, space *ge
 			EntityType: "space",
 			EntityID:   space.ID,
 			ValueJson:  vj,
+			Source:     "seed",
 		}); err != nil {
 			slog.Warn("space:auto_populate — attraction kind upsert failed",
 				"space_id", space.ID.String(), "error", err)

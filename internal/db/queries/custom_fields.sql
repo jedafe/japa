@@ -215,7 +215,7 @@ WHERE field_id = @field_id AND user_group_id = @user_group_id;
 -- platform scoping is enforced transitively via field_id → custom_fields.the id.
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.field_id = @field_id AND cfv.entity_type = @entity_type AND cfv.entity_id = @entity_id;
@@ -224,7 +224,7 @@ WHERE cfv.field_id = @field_id AND cfv.entity_type = @entity_type AND cfv.entity
 -- BUG-014: JOIN custom_fields to enforce platform scoping at the SQL layer.
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.entity_type = @entity_type AND cfv.entity_id = @entity_id;
@@ -236,7 +236,7 @@ WHERE cfv.entity_type = @entity_type AND cfv.entity_id = @entity_id;
 -- Also BUG-014: platform-scoped via JOIN to custom_fields.
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.entity_type = @entity_type AND cfv.entity_id = @entity_id
@@ -284,7 +284,7 @@ ORDER BY cf.position ASC, cf.created_at ASC;
 -- pre-check (the handler rejects 404 before reaching this query). The
 -- custom_field_values table has no the id column, so the INSERT itself
 -- cannot be scoped at the SQL level.
-INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, value_number, value_bool, value_date, value_json) VALUES (@field_id, @entity_type, @entity_id, sqlc.narg(value_text), sqlc.narg(value_number), sqlc.narg(value_bool), sqlc.narg(value_date), sqlc.narg(value_json))
+INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, value_number, value_bool, value_date, value_json, source) VALUES (@field_id, @entity_type, @entity_id, sqlc.narg(value_text), sqlc.narg(value_number), sqlc.narg(value_bool), sqlc.narg(value_date), sqlc.narg(value_json), NULLIF(@source::text, ''))
 
 ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
 SET value_text = EXCLUDED.value_text,
@@ -292,9 +292,10 @@ SET value_text = EXCLUDED.value_text,
  value_bool = EXCLUDED.value_bool,
  value_date = EXCLUDED.value_date,
  value_json = EXCLUDED.value_json,
+ source = COALESCE(EXCLUDED.source, custom_field_values.source),
  updated_at = now()
 RETURNING id, field_id, entity_type, entity_id, value_text, value_number,
- value_bool, value_date, value_json, created_at, updated_at, ai_exempt;
+ value_bool, value_date, value_json, created_at, updated_at, ai_exempt, source;
 
 -- name: DeleteCustomFieldValue :exec
 -- BUG-014: platform scoping via a subquery check on custom_fields.the id.

@@ -890,6 +890,7 @@ type AttestationCommunityUpdate struct {
 	ReviewedBy     pgtype.UUID        `json:"reviewed_by"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+	StepID         *string            `json:"step_id"`
 }
 
 type AttestationPathway struct {
@@ -911,6 +912,7 @@ type AttestationPathway struct {
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 	IsJapabotIndexed      *bool              `json:"is_japabot_indexed"`
+	GuideContentID        pgtype.UUID        `json:"guide_content_id"`
 }
 
 type AuditLog struct {
@@ -1193,7 +1195,7 @@ type CommunityOrganisation struct {
 	Name                 string             `json:"name"`
 	Slug                 string             `json:"slug"`
 	OrgType              string             `json:"org_type"`
-	OriginCommunity      string             `json:"origin_community"`
+	OriginCommunity      *string            `json:"origin_community"`
 	DestinationSpaceID   pgtype.UUID        `json:"destination_space_id"`
 	CitySpaceID          pgtype.UUID        `json:"city_space_id"`
 	Address              *string            `json:"address"`
@@ -1231,6 +1233,14 @@ type CommunityOrganisation struct {
 	EditorialOverrides   []byte             `json:"editorial_overrides"`
 	ClaimedByUserID      pgtype.UUID        `json:"claimed_by_user_id"`
 	ClaimRejectedAt      pgtype.Timestamptz `json:"claim_rejected_at"`
+	SyncSource           string             `json:"sync_source"`
+	Oga9OrgID            pgtype.UUID        `json:"oga9_org_id"`
+	Oga9Slug             *string            `json:"oga9_slug"`
+	SyncMeta             []byte             `json:"sync_meta"`
+	LastSyncedAt         pgtype.Timestamptz `json:"last_synced_at"`
+	SyncMissingCount     int32              `json:"sync_missing_count"`
+	PairingCredentialRef *string            `json:"pairing_credential_ref"`
+	PairingVerifiedAt    pgtype.Timestamptz `json:"pairing_verified_at"`
 }
 
 type ComparisonContentMetadatum struct {
@@ -1942,6 +1952,7 @@ type CustomFieldValue struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
 	AiExempt    bool               `json:"ai_exempt"`
+	Source      *string            `json:"source"`
 }
 
 type CvFormatSession struct {
@@ -2156,6 +2167,7 @@ type EcaCommunityUpdate struct {
 	ReviewedBy     pgtype.UUID        `json:"reviewed_by"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+	StepID         *string            `json:"step_id"`
 }
 
 type EcaGuide struct {
@@ -3352,6 +3364,16 @@ type OauthToken struct {
 	RevokedAt  pgtype.Timestamptz `json:"revoked_at"`
 	ReplacedBy pgtype.UUID        `json:"replaced_by"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+type Oga9SyncReceipt struct {
+	ID          pgtype.UUID        `json:"id"`
+	Oga9OrgID   pgtype.UUID        `json:"oga9_org_id"`
+	PairedOrgID pgtype.UUID        `json:"paired_org_id"`
+	Raw         []byte             `json:"raw"`
+	BearerOk    bool               `json:"bearer_ok"`
+	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
 type OnboardingState struct {

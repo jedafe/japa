@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -755,6 +756,13 @@ func (s *Service) ValidateFieldValueWriteForUser(ctx context.Context, fieldID, u
 // UpsertFieldValue inserts or updates the stored value for a field on a given
 // entity. The conflict target is (field_id, entity_type, entity_id).
 func (s *Service) UpsertFieldValue(ctx context.Context, params gen.UpsertCustomFieldValueParams) (gen.CustomFieldValue, error) {
+	// The generic write API is an administrative/write-trust path. Callers with
+	// more specific provenance (wiki, seed, community) set Source explicitly;
+	// otherwise admin is the safest protection grade because editorial
+	// propagation must not overwrite a deliberate correction.
+	if strings.TrimSpace(params.Source) == "" {
+		params.Source = "admin"
+	}
 	value, err := s.write.UpsertCustomFieldValue(ctx, params)
 	if err != nil {
 		return gen.CustomFieldValue{}, fmt.Errorf("upserting custom field value: %w", err)

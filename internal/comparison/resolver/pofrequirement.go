@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -64,17 +65,13 @@ func (r *pofRequirementResolver) Search(ctx context.Context, query string, filte
 
 	out := make([]ResolvedItem, 0, len(reqs))
 	for _, req := range reqs {
-		out = append(out, pofRequirementToResolvedItem(req))
+		item := pofRequirementToResolvedItem(req)
+		if resolvedMatchesQuery(item, query) {
+			out = append(out, item)
+		}
 	}
 
-	if offset > 0 && int(offset) < len(out) {
-		out = out[offset:]
-	}
-	if int(limit) < len(out) {
-		out = out[:limit]
-	}
-
-	return out, nil
+	return paginateResolved(out, limit, offset), nil
 }
 
 func pofRequirementToResolvedItem(req pofcalculator.RequirementDTO) ResolvedItem {
@@ -101,6 +98,25 @@ func pofRequirementToResolvedItem(req pofcalculator.RequirementDTO) ResolvedItem
 	}
 	if req.DestinationSpaceCode != "" {
 		meta["country"] = req.DestinationSpaceCode
+	}
+	fields := make(map[string]any, 5)
+	if len(req.AmountSchedule) > 0 {
+		var v any
+		if err := json.Unmarshal(req.AmountSchedule, &v); err == nil {
+			fields["amount_schedule"] = v
+		}
+	}
+	if len(req.AcceptedProof) > 0 {
+		var v any
+		if err := json.Unmarshal(req.AcceptedProof, &v); err == nil {
+			fields["accepted_proof"] = v
+		}
+	}
+	fields["currency"] = req.Currency
+	fields["funds_must_be_liquid"] = req.FundsMustBeLiquid
+	fields["effective_date"] = req.EffectiveDate
+	if len(fields) > 0 {
+		meta["field_values"] = fields
 	}
 
 	description := "Settlement funds requirement"

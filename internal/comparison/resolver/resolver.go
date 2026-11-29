@@ -77,6 +77,30 @@ func (r *Registry) Register(entityType string, resolver Resolver) {
 	r.resolvers[entityType] = resolver
 }
 
+// paginateResolved applies offset/limit to an in-memory result set. An
+// out-of-range offset is an empty page, not a repeat of page one.
+func paginateResolved(out []ResolvedItem, limit, offset int32) []ResolvedItem {
+	if offset < 0 {
+		offset = 0
+	}
+	if int(offset) >= len(out) {
+		return out[:0]
+	}
+	if offset > 0 {
+		out = out[offset:]
+	}
+	if limit > 0 && int(limit) < len(out) {
+		out = out[:limit]
+	}
+	return out
+}
+
+// resolvedMatchesQuery applies the same free-text title/description matching
+// used by the content resolvers to tool entity projections.
+func resolvedMatchesQuery(item ResolvedItem, query string) bool {
+	return query == "" || containsQuery(item.Title, "", item.Description, query)
+}
+
 // Resolve resolves an item_ref for the type declared in ref["type"].
 func (r *Registry) Resolve(ctx context.Context, ref map[string]any) (ResolvedItem, error) {
 	if r == nil || r.resolvers == nil {
