@@ -460,3 +460,80 @@ func TestIntegration_AdminPrivacyInventory_CrossUser(t *testing.T) {
 		t.Errorf("user inventory rows = %+v, want fixture user", userRows)
 	}
 }
+
+// Regression: the admin CFV count query must mirror the list query's search
+// predicates exactly. An earlier version omitted parent_title, so totals
+// under-counted rows matched only by parent title — drifting the admin UI's
+// pagination math. This searches by the parent content title (a string that
+// matches no label/key/username) and asserts list rows == count total.
+func TestIntegration_AdminCFVCountMatchesListByParentTitle(t *testing.T) {
+	d := privacyTestDB(t)
+	ctx := context.Background()
+	f := newPrivacyFixture(t, ctx, d)
+
+	// Parent title unique to this fixture so it cannot match other rows.
+	parentTitle := "privtest-parent-" + f.suffix
+	contentID := insertPrivacyContent(t, ctx, d, f, parentTitle)
+	insertPrivacyCFV(t, ctx, d, f, "content", contentID, "count-drift-probe")
+
+	q := gen.New(d.Writer)
+
+	rows, err := q.AdminListAIPrivacyCustomFieldValues(ctx, gen.AdminListAIPrivacyCustomFieldValuesParams{
+		Q: &parentTitle, PageLimit: 50,
+	})
+	if err != nil {
+		t.Fatalf("admin cfv list: %v", err)
+	}
+	total, err := q.AdminCountAIPrivacyCustomFieldValues(ctx, gen.AdminCountAIPrivacyCustomFieldValuesParams{
+		Q: &parentTitle,
+	})
+	if err != nil {
+		t.Fatalf("admin cfv count: %v", err)
+	}
+	if int64(len(rows)) != total {
+		t.Errorf("count/list divergence for parent-title search: list=%d count=%d", len(rows), total)
+	}
+	if len(rows) == 0 {
+		t.Error("parent-title search returned no rows — predicate missing entirely")
+	}
+}
+
+// Regression: CFVs attached to soft-deleted content resolve a NULL owner in
+// both list and count — searching by the author's username must not match
+// them through divergent owner resolution.
+func TestIntegration_AdminCFVCountConsistencySoftDeletedParent(t *testing.T) {
+	d := privacyTestDB(t)
+	ctx := context.Background()
+	f := newPrivacyFixture(t, ctx, d)
+
+	contentID := insertPrivacyContent(t, ctx, d, f, "privtest-doomed-"+f.suffix)
+	insertPrivacyCFV(t, ctx, d, f, "content", contentID, "orphaned-value")
+	if _, err := d.Writer.Exec(ctx, `UPDATE contents SET deleted_at = now() WHERE id = $1`, contentID); err != nil {
+		t.Fatalf("soft-deleting content: %v", err)
+	}
+
+	q := gen.New(d.Writer)
+	username := "privtest_" + f.suffix
+
+	rows, err := q.AdminListAIPrivacyCustomFieldValues(ctx, gen.AdminListAIPrivacyCustomFieldValuesParams{
+		Q: &username, PageLimit: 100,
+	})
+	if err != nil {
+		t.Fatalf("admin cfv list: %v", err)
+	}
+	total, err := q.AdminCountAIPrivacyCustomFieldValues(ctx, gen.AdminCountAIPrivacyCustomFieldValuesParams{
+		Q: &username,
+	})
+	if err != nil {
+		t.Fatalf("admin cfv count: %v", err)
+	}
+	if int64(len(rows)) != total {
+		t.Errorf("count/list divergence for username search: list=%d count=%d", len(rows), total)
+	}
+	// The orphaned CFV (soft-deleted parent) must resolve owner NULL in the list.
+	for _, row := range rows {
+		if row.ValuePreview == "orphaned-value" && row.OwnerUserID.Valid {
+			t.Error("orphaned CFV resolved a non-null owner — soft-delete guard missing")
+		}
+	}
+}

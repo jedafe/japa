@@ -74,11 +74,10 @@
 
 	function errorText(err: InventoryError): string {
 		if (!err) return '';
-		return err.kind === 'key' ? t(err.key, 'Could not load AI privacy inventory.') : err.text;
+		return err.kind === 'key' ? t(err.key, 'Something went wrong.') : err.text;
 	}
 
 	let contentItems = $state<AIPrivacyContentItem[]>([...(loaded?.contentInventory?.items ?? [])]);
-	let contentTotal = $state(loaded?.contentInventory?.meta?.total ?? loaded?.contentInventory?.items?.length ?? 0);
 	let contentCursor = $state(loaded?.contentInventory?.meta?.next_cursor ?? '');
 	let contentQuery = $state('');
 	let contentLoading = $state(false);
@@ -88,7 +87,6 @@
 	let contentRequestSeq = 0;
 
 	let cfvItems = $state<AIPrivacyCustomFieldValueItem[]>([...(loaded?.cfvInventory?.items ?? [])]);
-	let cfvTotal = $state(loaded?.cfvInventory?.meta?.total ?? loaded?.cfvInventory?.items?.length ?? 0);
 	let cfvCursor = $state(loaded?.cfvInventory?.meta?.next_cursor ?? '');
 	let cfvQuery = $state('');
 	let cfvLoading = $state(false);
@@ -97,13 +95,12 @@
 	let cfvError = $state<InventoryError>(initialLoadError(loaded?.cfvInventory?.error));
 	let cfvRequestSeq = 0;
 
-	function metaTotal(meta: unknown, fallback: number): number {
-		const total = (meta as AIPrivacyInventoryMeta | undefined)?.total;
-		return typeof total === 'number' ? total : fallback;
-	}
-
-	function inventoryErrorMessage(err: { message?: string } | null, fallback: string): string {
-		return err?.message || fallback;
+	// Runtime errors keep the server's message when one exists; when it does
+	// not, store the fallback as a translation key so the message re-translates
+	// on locale switch instead of freezing in the locale active at error time.
+	function toInventoryError(err: { message?: string } | null, key: string): InventoryError {
+		if (err?.message) return { kind: 'text', text: err.message };
+		return { kind: 'key', key };
 	}
 
 	async function loadContent(cursor = '', append = false) {
@@ -117,13 +114,12 @@
 		const res = await api.getEnvelope<AIPrivacyContentItem[]>(`/me/ai-privacy/content?${params.toString()}`);
 		if (seq !== contentRequestSeq) return;
 		if (res.error) {
-			contentError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.')) };
+			contentError = toInventoryError(res.error, 'settings.ai_privacy.inventory_load_error');
 		} else {
 			const next = res.data ?? [];
 			const existing = new Set(append ? contentItems.map((item) => item.id) : []);
 			contentItems = append ? [...contentItems, ...next.filter((item) => !existing.has(item.id))] : next;
 			contentCursor = (res.envelope?.meta as AIPrivacyInventoryMeta | undefined)?.next_cursor ?? '';
-			contentTotal = metaTotal(res.envelope?.meta, contentItems.length);
 		}
 		contentLoading = false;
 		contentLoadingMore = false;
@@ -140,13 +136,12 @@
 		const res = await api.getEnvelope<AIPrivacyCustomFieldValueItem[]>(`/me/ai-privacy/custom-field-values?${params.toString()}`);
 		if (seq !== cfvRequestSeq) return;
 		if (res.error) {
-			cfvError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_load_error', 'Could not load AI privacy inventory.')) };
+			cfvError = toInventoryError(res.error, 'settings.ai_privacy.inventory_load_error');
 		} else {
 			const next = res.data ?? [];
 			const existing = new Set(append ? cfvItems.map((item) => item.id) : []);
 			cfvItems = append ? [...cfvItems, ...next.filter((item) => !existing.has(item.id))] : next;
 			cfvCursor = (res.envelope?.meta as AIPrivacyInventoryMeta | undefined)?.next_cursor ?? '';
-			cfvTotal = metaTotal(res.envelope?.meta, cfvItems.length);
 		}
 		cfvLoading = false;
 		cfvLoadingMore = false;
@@ -171,9 +166,11 @@
 			ai_exempt: !item.ai_exempt
 		});
 		if (res.error) {
-			contentError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.')) };
-		} else {
-			contentItems = contentItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: !item.ai_exempt } : row));
+			contentError = toInventoryError(res.error, 'settings.ai_privacy.inventory_save_error');
+		} else if (res.data) {
+			// Adopt the server-authoritative flag rather than negating local state.
+			const serverExempt = res.data.ai_exempt;
+			contentItems = contentItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: serverExempt } : row));
 		}
 		contentBusyId = '';
 	}
@@ -187,9 +184,10 @@
 			ai_exempt: !item.ai_exempt
 		});
 		if (res.error) {
-			cfvError = { kind: 'text', text: inventoryErrorMessage(res.error, t('settings.ai_privacy.inventory_save_error', 'Could not update the AI exemption.')) };
-		} else {
-			cfvItems = cfvItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: !item.ai_exempt } : row));
+			cfvError = toInventoryError(res.error, 'settings.ai_privacy.inventory_save_error');
+		} else if (res.data) {
+			const serverExempt = res.data.ai_exempt;
+			cfvItems = cfvItems.map((row) => (row.id === item.id ? { ...row, ai_exempt: serverExempt } : row));
 		}
 		cfvBusyId = '';
 	}
@@ -222,8 +220,8 @@
 					disabled={form.saving}
 					onchange={(e) => toggleProfile(e.currentTarget.checked)}
 				/>
-				<div class="h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50" style="background-color: var(--color-muted)"></div>
-				<div class="absolute start-0.5 h-5 w-5 rounded-full bg-white transition-transform peer-checked:translate-x-5"></div>
+				<div class="pointer-events-none h-6 w-11 rounded-full transition-colors peer-checked:bg-[var(--color-primary)] peer-disabled:opacity-50" style="background-color: var(--color-muted)"></div>
+				<div class="pointer-events-none absolute start-0.5 h-5 w-5 rounded-full bg-white transition-transform peer-checked:translate-x-5"></div>
 			</label>
 		</div>
 	</div>

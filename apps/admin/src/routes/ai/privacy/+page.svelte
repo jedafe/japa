@@ -30,7 +30,7 @@
 		content_type: string;
 		status: string;
 		ai_exempt: boolean;
-		owner_user_id: string;
+		owner_user_id: string | null;
 		owner_username: string;
 		owner_display_name: string;
 		updated_at?: string;
@@ -45,7 +45,7 @@
 		value_preview: string;
 		can_view: boolean;
 		ai_exempt: boolean;
-		owner_user_id: string;
+		owner_user_id: string | null;
 		owner_username: string;
 		owner_display_name: string;
 		updated_at?: string;
@@ -63,12 +63,14 @@
 		exempt: '' | 'true' | 'false';
 		loading: boolean;
 		error: string;
-		busyId: string;
+		// Set of row ids with an in-flight toggle — concurrent toggles on
+		// different rows each keep their own pending state.
+		busyIds: Set<string>;
 		loaded: boolean;
 	}
 
 	function newListState<T>(): ListState<T> {
-		return { rows: [], total: 0, page: 1, pageSize: 25, q: '', exempt: '', loading: false, error: '', busyId: '', loaded: false };
+		return { rows: [], total: 0, page: 1, pageSize: 25, q: '', exempt: '', loading: false, error: '', busyIds: new Set<string>(), loaded: false };
 	}
 
 	// ─── State ────────────────────────────────────────────────────────
@@ -134,7 +136,7 @@
 	// ─── Exemption toggles ────────────────────────────────────────────
 	async function toggle(tab: Tab, row: PrivacyRow) {
 		const st = tabState(tab);
-		st.busyId = row.id;
+		st.busyIds = new Set(st.busyIds).add(row.id);
 		st.error = '';
 		const entityType = tab === 'users' ? 'profile' : tab === 'content' ? 'content' : 'custom_field_value';
 		const res = await apiFetch<{ ai_exempt: boolean }>(`/admin/ai-privacy`, {
@@ -143,10 +145,14 @@
 		});
 		if (res.error) {
 			st.error = res.error.message;
-		} else {
-			row.ai_exempt = !row.ai_exempt;
+		} else if (res.data) {
+			// Adopt the server-authoritative flag rather than negating local
+			// state — the row may have drifted since it was rendered.
+			row.ai_exempt = res.data.ai_exempt;
 		}
-		st.busyId = '';
+		const nextBusy = new Set(st.busyIds);
+		nextBusy.delete(row.id);
+		st.busyIds = nextBusy;
 	}
 
 	function totalPages(st: { total: number; pageSize: number }): number {
@@ -156,6 +162,28 @@
 	function ownerLabel(row: { owner_username?: string; owner_display_name?: string }): string {
 		if (!row.owner_username) return '—';
 		return row.owner_display_name ? `${row.owner_display_name} (@${row.owner_username})` : `@${row.owner_username}`;
+	}
+
+	// Row-specific accessible name so screen-reader users can tell which row
+	// each switch controls.
+	function rowLabel(tab: Tab, row: PrivacyRow): string {
+		if (tab === 'users') {
+			const u = row as PrivacyUserRow;
+			return u.display_name ? `${u.display_name} (@${u.username})` : `@${u.username}`;
+		}
+		if (tab === 'content') {
+			return (row as PrivacyContentRow).title || t('ai_privacy.untitled', 'Untitled');
+		}
+		return (row as PrivacyCFVRow).field_label;
+	}
+
+	function toggleAriaLabel(tab: Tab, row: PrivacyRow): string {
+		return t('ai_privacy.toggle_row_for', 'Toggle AI exemption for {item}').replace('{item}', rowLabel(tab, row));
+	}
+
+	function hasOwner(row: PrivacyRow): boolean {
+		const r = row as PrivacyCFVRow;
+		return !!r.owner_user_id && r.owner_user_id !== '00000000-0000-0000-0000-000000000000';
 	}
 </script>
 
@@ -295,7 +323,7 @@
 											</td>
 											<td class="px-4 py-3 text-muted">
 												{v.parent_title || v.parent_entity_type}
-												{#if !v.can_view}
+												{#if !v.can_view && hasOwner(v)}
 													<span class="ms-1 inline-flex items-center gap-0.5 text-xs text-warning" title={t('ai_privacy.hidden_from_owner', 'Hidden from the owner by field permissions')}>
 														<EyeOff class="inline h-3 w-3" />
 													</span>
@@ -309,8 +337,8 @@
 													type="checkbox"
 													class="peer sr-only"
 													checked={row.ai_exempt}
-													disabled={st.busyId === row.id}
-													aria-label={t('ai_privacy.toggle_row', 'Toggle AI exemption')}
+													disabled={st.busyIds.has(row.id)}
+													aria-label={toggleAriaLabel(tab, row)}
 													onchange={() => toggle(tab, row)}
 												/>
 												<div class="pointer-events-none h-6 w-11 rounded-full bg-muted transition-colors peer-checked:bg-primary peer-disabled:opacity-50"></div>

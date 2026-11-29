@@ -1297,6 +1297,13 @@ func (h *AgentHTTPHandlers) HandleAdminListAIPrivacyCustomFieldValues(w http.Res
 
 	out := make([]map[string]any, 0, len(items))
 	for _, row := range items {
+		// Ownerless rows (shared reference parents such as visa_route, or CFVs
+		// on soft-deleted content) must serialize owner_user_id as null — the
+		// zero UUID is a valid-looking but meaningless identifier.
+		var ownerUserID any
+		if row.OwnerUserID.Valid {
+			ownerUserID = row.OwnerUserID.String()
+		}
 		out = append(out, map[string]any{
 			"id":                 row.ID.String(),
 			"parent_entity_type": row.ParentEntityType,
@@ -1308,7 +1315,7 @@ func (h *AgentHTTPHandlers) HandleAdminListAIPrivacyCustomFieldValues(w http.Res
 			"can_view":           row.CanView,
 			"ai_exempt":          row.AiExempt,
 			"updated_at":         tsToISO(row.UpdatedAt),
-			"owner_user_id":      row.OwnerUserID.String(),
+			"owner_user_id":      ownerUserID,
 			"owner_username":     row.OwnerUsername,
 			"owner_display_name": row.OwnerDisplayName,
 		})

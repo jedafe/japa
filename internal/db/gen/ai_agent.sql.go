@@ -35,20 +35,33 @@ func (q *Queries) AdminCountAIPrivacyContent(ctx context.Context, arg AdminCount
 }
 
 const adminCountAIPrivacyCustomFieldValues = `-- name: AdminCountAIPrivacyCustomFieldValues :one
+WITH resolved AS (
+    SELECT cfv.id, cfv.entity_type AS parent_entity_type, cfv.entity_id AS parent_entity_id,
+           cf.label AS field_label, cf.key AS field_key,
+           CASE
+               WHEN cfv.entity_type = 'content' THEN COALESCE(pc.title, '')
+               WHEN cfv.entity_type IN ('user', 'user_profile') THEN 'Profile'::text
+               ELSE ''::text
+           END AS parent_title,
+           CASE
+               WHEN cfv.entity_type = 'user' THEN cfv.entity_id
+               WHEN cfv.entity_type = 'user_profile' THEN eup.user_id
+               WHEN cfv.entity_type = 'content' AND pc.deleted_at IS NULL THEN pc.author_id
+               ELSE NULL::uuid
+           END::uuid AS owner_user_id,
+           cfv.ai_exempt
+    FROM custom_field_values cfv
+    JOIN custom_fields cf ON cf.id = cfv.field_id
+    LEFT JOIN contents pc ON cfv.entity_type = 'content' AND pc.id = cfv.entity_id
+    LEFT JOIN user_profiles eup ON cfv.entity_type = 'user_profile' AND eup.id = cfv.entity_id
+)
 SELECT count(*)
-FROM custom_field_values cfv
-JOIN custom_fields cf ON cf.id = cfv.field_id
-LEFT JOIN contents pc ON cfv.entity_type = 'content' AND pc.id = cfv.entity_id
-LEFT JOIN user_profiles eup ON cfv.entity_type = 'user_profile' AND eup.id = cfv.entity_id
-LEFT JOIN users ou ON ou.id = CASE
-    WHEN cfv.entity_type = 'user' THEN cfv.entity_id
-    WHEN cfv.entity_type = 'user_profile' THEN eup.user_id
-    WHEN cfv.entity_type = 'content' THEN pc.author_id
-    ELSE NULL::uuid
-END
-WHERE ($1::bool IS NULL OR cfv.ai_exempt = $1::bool)
-  AND ($2::text IS NULL OR cf.label ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
-       OR cf.key ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+FROM resolved r
+LEFT JOIN users ou ON ou.id = r.owner_user_id
+WHERE ($1::bool IS NULL OR r.ai_exempt = $1::bool)
+  AND ($2::text IS NULL OR r.field_label ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR r.field_key ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
+       OR r.parent_title ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92)
        OR ou.username ILIKE '%' || replace(replace(replace($2::text, chr(92), chr(92) || chr(92)), '%', chr(92) || '%'), '_', chr(92) || '_') || '%' ESCAPE chr(92))
 `
 
@@ -57,6 +70,9 @@ type AdminCountAIPrivacyCustomFieldValuesParams struct {
 	Q      *string `json:"q"`
 }
 
+// Mirrors AdminListAIPrivacyCustomFieldValues exactly — same resolved-CTE
+// ownership shape (including the soft-deleted-content guard) and the same
+// four search predicates — so list rows and total can never drift apart.
 func (q *Queries) AdminCountAIPrivacyCustomFieldValues(ctx context.Context, arg AdminCountAIPrivacyCustomFieldValuesParams) (int64, error) {
 	row := q.db.QueryRow(ctx, adminCountAIPrivacyCustomFieldValues, arg.Exempt, arg.Q)
 	var count int64
@@ -1432,7 +1448,7 @@ func (q *Queries) SetCustomFieldValueAIExempt(ctx context.Context, arg SetCustom
 }
 
 const setUserAIExempt = `-- name: SetUserAIExempt :one
-UPDATE users SET ai_exempt = $1
+UPDATE users SET ai_exempt = $1, updated_at = now()
 WHERE id = $2
 RETURNING id, ai_exempt
 `
