@@ -167,3 +167,23 @@ func (s *Store) insertReceipt(ctx context.Context, claimed, paired pgtype.UUID, 
 		VALUES ($1, $2, $3, $4)`, claimed, paired, raw, bearerOK)
 	return err
 }
+
+// setPairingCredential stores the encrypted credential and resets the
+// round-trip verification — a fresh credential must re-prove itself.
+func (s *Store) setPairingCredential(ctx context.Context, orgID pgtype.UUID, ciphertextRef string) error {
+	_, err := s.pool.Writer.Exec(ctx, `
+		UPDATE community_organisations
+		SET pairing_credential_ref = $2, pairing_verified_at = NULL, updated_at = now()
+		WHERE id = $1`, orgID, ciphertextRef)
+	return err
+}
+
+// stampPairingVerified records the first successful round-trip — the admin
+// completed the OGA9-side connector configuration.
+func (s *Store) stampPairingVerified(ctx context.Context, orgID pgtype.UUID) error {
+	_, err := s.pool.Writer.Exec(ctx, `
+		UPDATE community_organisations
+		SET pairing_verified_at = now()
+		WHERE id = $1 AND pairing_verified_at IS NULL`, orgID)
+	return err
+}

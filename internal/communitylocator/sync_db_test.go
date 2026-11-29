@@ -161,4 +161,55 @@ SELECT count(*), count(*) FILTER (WHERE bearer_ok) FROM oga9_sync_receipts WHERE
 	if receipts < 2 || okReceipts != 1 {
 		t.Errorf("receipts: total=%d ok=%d, want >=2 total, 1 ok", receipts, okReceipts)
 	}
+
+	// 5. Pairing ceremony (ADR-141 phase 2): generation stores ciphertext,
+	// never plaintext; the generated credential verifies; the first verified
+	// push stamps the round-trip proof.
+	// The platform crypto idiom requires JC_ENCRYPTION_KEY; the dev fallback
+	// is explicitly sanctioned for test env.
+	t.Setenv("JC_ENV", "test")
+	ceremonySvc := NewSyncService(store, nil, PairingSecretResolver(), nil, nil)
+	credential, err := ceremonySvc.GeneratePairing(ctx, rowID)
+	if err != nil {
+		t.Fatalf("GeneratePairing: %v", err)
+	}
+	if credential == "" {
+		t.Fatal("empty credential")
+	}
+	var storedRef string
+	if err := d.Writer.QueryRow(ctx, `
+SELECT pairing_credential_ref FROM community_organisations WHERE id = $1`, rowID).Scan(&storedRef); err != nil {
+		t.Fatalf("ref read: %v", err)
+	}
+	if storedRef == credential {
+		t.Error("database must never hold the raw credential")
+	}
+	if len(storedRef) < 3 || storedRef[:3] != "v1:" {
+		t.Errorf("stored ref %q is not platform-crypto ciphertext", storedRef)
+	}
+	verified := ceremonySvc.HandlePush(ctx, credential, []byte(`{"org_id":"11111111-2222-3333-4444-555555555555","trigger":"test"}`))
+	if !verified.Accepted {
+		t.Errorf("ceremony credential must verify, got %q", verified.Reason)
+	}
+	var verifiedAt *string
+	if err := d.Writer.QueryRow(ctx, `
+SELECT pairing_verified_at::text FROM community_organisations WHERE id = $1`, rowID).Scan(&verifiedAt); err != nil {
+		t.Fatalf("verified read: %v", err)
+	}
+	if verifiedAt == nil {
+		t.Error("first verified push must stamp pairing_verified_at — round-trip proof")
+	}
+
+	// 6. Re-pairing resets the round-trip proof — a fresh credential must
+	// re-prove itself.
+	if _, err := ceremonySvc.GeneratePairing(ctx, rowID); err != nil {
+		t.Fatalf("re-pair: %v", err)
+	}
+	if err := d.Writer.QueryRow(ctx, `
+SELECT pairing_verified_at::text FROM community_organisations WHERE id = $1`, rowID).Scan(&verifiedAt); err != nil {
+		t.Fatalf("re-pair read: %v", err)
+	}
+	if verifiedAt != nil {
+		t.Error("re-pairing must clear pairing_verified_at")
+	}
 }

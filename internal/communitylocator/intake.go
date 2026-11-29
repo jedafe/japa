@@ -14,6 +14,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -55,4 +58,33 @@ func (h *IntakeHandlers) HandleLocatorSync(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"accepted": true}})
+}
+
+// HandleGeneratePairing — POST /api/v1/admin/community-locator/{id}/pairing
+// (admin, community_locator.manage). Generates the pairing credential and
+// returns it exactly once — it is never retrievable afterwards. The admin
+// pastes it into the org's OGA9 japaconnect connector configuration; the
+// round-trip completes when the first push verifies (pairing_verified_at).
+func (h *IntakeHandlers) HandleGeneratePairing(w http.ResponseWriter, r *http.Request) {
+	if h.sync == nil {
+		errpkg.WriteError(w, http.StatusServiceUnavailable, "sync_unavailable", "OGA9 sync is not configured")
+		return
+	}
+	idParam := chi.URLParam(r, "id")
+	var orgID pgtype.UUID
+	if err := orgID.Scan(idParam); err != nil || !orgID.Valid {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Organisation id is invalid")
+		return
+	}
+	credential, err := h.sync.GeneratePairing(r.Context(), orgID)
+	if err != nil {
+		errpkg.WriteError(w, http.StatusInternalServerError, "pairing_failed", "Pairing credential could not be generated")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+		"pairing_credential": credential,
+		"display_once":       true,
+	}})
 }

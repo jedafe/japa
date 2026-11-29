@@ -325,6 +325,11 @@ func (s *SyncService) HandlePush(ctx context.Context, bearerToken string, raw []
 	if !ok {
 		return IntakeOutcome{Reason: "unauthorized"}
 	}
+	// Round-trip proof (ADR-141 §3): the first verified push demonstrates the
+	// admin completed the OGA9-side connector configuration.
+	if err := s.store.stampPairingVerified(ctx, row.ID); err != nil {
+		s.logger.Warn("oga9 push: pairing verification stamp failed", "error", err)
+	}
 
 	if s.enqueue != nil {
 		payload, _ := json.Marshal(map[string]string{"org_id": ping.OrgID, "trigger": ping.Trigger})

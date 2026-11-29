@@ -2288,7 +2288,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// references (never the database). The worker adapter drops the result
 	// struct — worker must not import feature packages (import-cycle rule).
 	communityLocatorSync := communitylocator.NewSyncService(communityLocatorStore, settingsService,
-		communitylocator.EnvSecretResolver(),
+		communitylocator.PairingSecretResolver(),
 		func(taskType string, payload []byte) error { return taskEnqueuer.Enqueue(taskType, payload) },
 		slog.Default())
 	worker.SetOGA9Syncer(oga9SyncAdapter{sync: communityLocatorSync})
@@ -10257,6 +10257,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					Patch("/admin/community-locator/{id}/approve", communityLocatorHandlers.HandleAdminApprove)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
 					Patch("/admin/community-locator/{id}/verify", communityLocatorHandlers.HandleAdminVerify)
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
+					Post("/admin/community-locator/{id}/pairing", communityLocatorIntake.HandleGeneratePairing)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
 					Patch("/admin/community-locator/{id}/claim/{claim_id}", communityLocatorHandlers.HandleAdminResolveClaim)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
