@@ -85,7 +85,7 @@ WHERE field_id = $1 AND entity_type = 'eca_guide' AND entity_id = $2`, fieldID, 
 	idx := pgtype.Int4{Int32: 0, Valid: true}
 	fee := "community fee"
 	turnaround := pgtype.Int4{Int32: 12, Valid: true}
-	if err := store.ApplyApprovedUpdateToGuide(ctx, guideID, idx, &fee, turnaround); err != nil {
+	if err := store.ApplyApprovedUpdateToGuide(ctx, guideID, "", idx, &fee, turnaround); err != nil {
 		t.Fatalf("ApplyApprovedUpdateToGuide: %v", err)
 	}
 

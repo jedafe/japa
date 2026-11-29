@@ -27,6 +27,7 @@ import (
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // ErrInvalidInput marks request-validation failures so handlers can map them
@@ -153,6 +154,7 @@ type CommunityUpdateDTO struct {
 	SubmitterName        string `json:"submitter_name,omitempty"`
 	ReviewerName         string `json:"reviewer_name,omitempty"`
 	StepIndex            *int32 `json:"step_index,omitempty"`
+	StepID               string `json:"step_id,omitempty"`
 	FeeEstimate          string `json:"fee_estimate,omitempty"`
 	TurnaroundDays       *int32 `json:"turnaround_days,omitempty"`
 	Note                 string `json:"note,omitempty"`
@@ -180,7 +182,11 @@ type CreatePathwayInput struct {
 // CreateCommunityUpdateInput is the request body for
 // POST /attestation/:id/updates.
 type CreateCommunityUpdateInput struct {
-	StepIndex      *int32 `json:"step_index"`
+	StepIndex *int32 `json:"step_index"`
+	// StepID is the authoritative step locator (guide-tool-binding.md —
+	// stable step identity). When present it wins over StepIndex, which
+	// survives as display context for the moderation queue.
+	StepID         string `json:"step_id"`
 	FeeEstimate    string `json:"fee_estimate"`
 	TurnaroundDays *int32 `json:"turnaround_days"`
 	Note           string `json:"note"`
@@ -1062,8 +1068,15 @@ func (s *Service) SubmitCommunityUpdate(ctx context.Context, pathwayID, userID p
 	}
 
 	// step_index is 0-based into pathway_steps; validate it is in range so a
-	// later approval can always apply it.
-	if input.StepIndex != nil {
+	// later approval can always apply it. step_id is the authoritative
+	// locator when present — it must resolve in the current steps, and the
+	// index bounds check is skipped (the index is display context only).
+	stepID := strings.TrimSpace(input.StepID)
+	if stepID != "" {
+		if repeater.IndexOfID(pathway.PathwaySteps, stepID) < 0 {
+			return CommunityUpdateDTO{}, fmt.Errorf("%w: step_id does not match any step in this pathway", ErrInvalidInput)
+		}
+	} else if input.StepIndex != nil {
 		var steps []json.RawMessage
 		if len(pathway.PathwaySteps) > 0 {
 			_ = json.Unmarshal(pathway.PathwaySteps, &steps)
@@ -1080,6 +1093,9 @@ func (s *Service) SubmitCommunityUpdate(ctx context.Context, pathwayID, userID p
 		StepIndex:      input.StepIndex,
 		TurnaroundDays: input.TurnaroundDays,
 		Status:         UpdateStatusPending,
+	}
+	if stepID != "" {
+		u.StepID = &stepID
 	}
 	if fee != "" {
 		u.FeeEstimate = &fee
@@ -1127,9 +1143,12 @@ func (s *Service) ReviewCommunityUpdate(ctx context.Context, updateID, reviewerI
 
 	// On approval, validate the step index is still in range BEFORE the
 	// apply — a stale index must fail here or the pathway gets a verified
-	// bump on a patch that never landed.
+	// bump on a patch that never landed. Submissions carrying a step_id
+	// skip this check: the id is the authoritative locator and the store
+	// re-resolves it against the locked patch base at apply time, so the
+	// display-context index being stale cannot block a valid patch.
 	if approve {
-		if pending.StepIndex != nil && pending.PathwayID.Valid {
+		if pending.StepIndex != nil && pending.StepID == nil && pending.PathwayID.Valid {
 			pw, err := s.store.GetPathwayByID(ctx, pending.PathwayID)
 			if err != nil {
 				return CommunityUpdateDTO{}, fmt.Errorf("attestationguide: review update: pathway lookup: %w", err)
@@ -1151,7 +1170,11 @@ func (s *Service) ReviewCommunityUpdate(ctx context.Context, updateID, reviewerI
 		// simply re-applies (the patch writes absolute values, so it is
 		// idempotent).
 		if pending.PathwayID.Valid {
-			if err := s.store.ApplyApprovedUpdateToPathway(ctx, pending.PathwayID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
+			stepID := ""
+			if pending.StepID != nil {
+				stepID = *pending.StepID
+			}
+			if err := s.store.ApplyApprovedUpdateToPathway(ctx, pending.PathwayID, stepID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
 				return CommunityUpdateDTO{}, fmt.Errorf("attestationguide: review update: apply: %w", err)
 			}
 		}
@@ -1353,6 +1376,9 @@ func communityUpdateToDTO(u CommunityUpdate) CommunityUpdateDTO {
 	}
 
 	dto.StepIndex = u.StepIndex
+	if u.StepID != nil {
+		dto.StepID = *u.StepID
+	}
 	if u.FeeEstimate != nil {
 		dto.FeeEstimate = *u.FeeEstimate
 	}

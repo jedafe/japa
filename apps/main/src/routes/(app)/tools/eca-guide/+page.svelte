@@ -243,11 +243,18 @@
 		if (!expandedId || !authed) return;
 		submittingUpdate = true;
 		updateError = '';
+		// Stable step identity (guide-tool-binding.md) — the id is the
+		// authoritative locator; the index stays as display context.
+		const stepId =
+			updateStep === ''
+				? undefined
+				: (detail?.guide?.pathway_steps?.[updateStep] as { step_id?: unknown } | undefined)?.step_id;
 		const res = await api.post<{ id: string; status: string }>(`/eca/guides/${expandedId}/updates`, {
 			fee_estimate: updateFee || undefined,
 			turnaround_days: updateDays === '' ? undefined : updateDays,
 			note: updateNote || undefined,
-			step_index: updateStep === '' ? undefined : updateStep
+			step_index: updateStep === '' ? undefined : updateStep,
+			step_id: typeof stepId === 'string' && stepId ? stepId : undefined
 		});
 		submittingUpdate = false;
 		if (!res.error) {

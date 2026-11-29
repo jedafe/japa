@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // Document types (§97) — kept in sync with the
@@ -386,10 +387,14 @@ type PathwayRow struct {
 // ListCommunityUpdates (the admin moderation queue needs pathway context to
 // review a submission without a second lookup).
 type CommunityUpdate struct {
-	ID             pgtype.UUID
-	PathwayID      pgtype.UUID
-	UserID         pgtype.UUID
-	StepIndex      *int32
+	ID        pgtype.UUID
+	PathwayID pgtype.UUID
+	UserID    pgtype.UUID
+	StepIndex *int32
+	// StepID is the authoritative locator for step-targeted submissions
+	// (guide-tool-binding.md — stable step identity); StepIndex is display
+	// context only. NULL on legacy rows, which fall back to index patching.
+	StepID         *string
 	FeeEstimate    *string
 	TurnaroundDays *int32
 	Note           *string
@@ -648,6 +653,9 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 	if steps == nil {
 		steps = []byte("[]")
 	}
+	// Stable step identity (guide-tool-binding.md) — creation is a write
+	// chokepoint for every pipeline (admin, generation, provisioning).
+	steps, _ = repeater.EnsureIDs(steps)
 
 	status := p.Status
 	if status == "" {
@@ -746,6 +754,9 @@ func updatePathwayExec(ctx context.Context, ex pgxExec, id pgtype.UUID, p Pathwa
 	if steps == nil {
 		steps = []byte("[]")
 	}
+	// Stable step identity — new steps introduced by an admin replacement
+	// gain ids here; existing ids are never rewritten.
+	steps, _ = repeater.EnsureIDs(steps)
 
 	const q = `
 UPDATE attestation_pathways
@@ -871,9 +882,9 @@ WHERE id = $1 AND status != 'published'
 func (s *Store) CreateCommunityUpdate(ctx context.Context, u CommunityUpdate) (CommunityUpdate, error) {
 	const q = `
 INSERT INTO attestation_community_updates (
-    pathway_id, user_id, step_index, fee_estimate, turnaround_days, note, status
-) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, 'pending'))
-RETURNING id, pathway_id, user_id, step_index, fee_estimate, turnaround_days,
+    pathway_id, user_id, step_index, step_id, fee_estimate, turnaround_days, note, status
+) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, 'pending'))
+RETURNING id, pathway_id, user_id, step_index, step_id, fee_estimate, turnaround_days,
           note, status, reviewed_by, created_at
 `
 
@@ -881,9 +892,9 @@ RETURNING id, pathway_id, user_id, step_index, fee_estimate, turnaround_days,
 
 	err := s.pool.Writer.QueryRow(
 		ctx, q,
-		u.PathwayID, u.UserID, u.StepIndex, u.FeeEstimate, u.TurnaroundDays, u.Note, u.Status,
+		u.PathwayID, u.UserID, u.StepIndex, u.StepID, u.FeeEstimate, u.TurnaroundDays, u.Note, u.Status,
 	).Scan(
-		&out.ID, &out.PathwayID, &out.UserID, &out.StepIndex, &out.FeeEstimate,
+		&out.ID, &out.PathwayID, &out.UserID, &out.StepIndex, &out.StepID, &out.FeeEstimate,
 		&out.TurnaroundDays, &out.Note, &out.Status, &out.ReviewedBy, &out.CreatedAt,
 	)
 	if err != nil {
@@ -986,10 +997,18 @@ SET value_text = NULL,
 
 // ApplyApprovedUpdateToPathway patches the parent pathway's pathway_steps
 // JSONB with the approved community update values (fee_estimate /
-// turnaround_days at the given step_index) and bumps community_last_verified
-// to today (BUG-003 + BUG-004). If stepIndex is nil the steps are not patched
-// (general note update) but community_last_verified is still bumped.
-func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgtype.UUID, stepIndex *int32, feeEstimate *string, turnaroundDays *int32) error {
+// turnaround_days at the given step) and bumps community_last_verified
+// to today (BUG-003 + BUG-004). If both locators are absent the steps are
+// not patched (general note update) but community_last_verified is still
+// bumped.
+//
+// stepID is the authoritative locator (guide-tool-binding.md — stable step
+// identity): it is resolved to an array position HERE, under the row lock
+// on the effective patch base, so an admin reorder anywhere in the pipeline
+// cannot redirect the patch to the wrong step. An id that no longer
+// resolves is a visible error. stepIndex is the legacy fallback for rows
+// recorded before ids existed.
+func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgtype.UUID, stepID string, stepIndex *int32, feeEstimate *string, turnaroundDays *int32) error {
 	// Read-modify-write inside a writer transaction with FOR UPDATE so a
 	// concurrent approval cannot clobber an in-flight steps patch.
 	tx, err := s.pool.Writer.Begin(ctx)
@@ -1032,18 +1051,29 @@ WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2
 		}
 	}
 
-	if stepIndex != nil {
+	if stepID != "" || stepIndex != nil {
 		var arr []map[string]any
 		if err := json.Unmarshal(steps, &arr); err != nil {
 			return fmt.Errorf("attestationguide: apply update: decode steps: %w", err)
 		}
 
-		idx := int(*stepIndex)
-		if idx < 0 || idx >= len(arr) {
-			// Submit-side validation covers this, but a step list can shrink
-			// between submission and review — fail visibly rather than bump
-			// community_last_verified on a no-op patch.
-			return fmt.Errorf("attestationguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+		idx := -1
+		if stepID != "" {
+			// Resolve against the effective patch base inside this tx — the
+			// array may have been reordered or edited since submission.
+			raw, _ := json.Marshal(arr)
+			idx = repeater.IndexOfID(raw, stepID)
+			if idx < 0 {
+				return fmt.Errorf("attestationguide: apply update: step_id %q no longer exists in this pathway", stepID)
+			}
+		} else {
+			idx = int(*stepIndex)
+			if idx < 0 || idx >= len(arr) {
+				// Submit-side validation covers this, but a step list can shrink
+				// between submission and review — fail visibly rather than bump
+				// community_last_verified on a no-op patch.
+				return fmt.Errorf("attestationguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+			}
 		}
 
 		// A JSON null element decodes as a nil map — assigning into it would
@@ -1102,7 +1132,7 @@ WHERE id = $1`
 // row by its id, scoped through the parent pathway's platform.
 func (s *Store) GetCommunityUpdateByID(ctx context.Context, id pgtype.UUID) (CommunityUpdate, error) {
 	const q = `
-SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.fee_estimate,
+SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.step_id, u.fee_estimate,
        u.turnaround_days, u.note, u.status, u.reviewed_by, u.created_at,
        p.document_type, iss.name, ds.name,
        COALESCE(up.display_name, usr.username) AS submitter_name,
@@ -1122,7 +1152,7 @@ LIMIT 1
 	var u CommunityUpdate
 
 	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.FeeEstimate,
+		&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.StepID, &u.FeeEstimate,
 		&u.TurnaroundDays, &u.Note, &u.Status, &u.ReviewedBy, &u.CreatedAt,
 		&u.PathwayDocumentType, &u.IssuingSpaceName, &u.DestinationSpaceName,
 		&u.SubmitterName, &u.ReviewerName,
@@ -1182,7 +1212,7 @@ func (s *Store) ListCommunityUpdates(ctx context.Context, f ListCommunityUpdates
 	}
 
 	listQuery := fmt.Sprintf(`
-SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.fee_estimate,
+SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.step_id, u.fee_estimate,
        u.turnaround_days, u.note, u.status, u.reviewed_by, u.created_at,
        p.document_type, iss.name, ds.name,
        COALESCE(up.display_name, usr.username) AS submitter_name,
@@ -1213,7 +1243,7 @@ LIMIT $%d OFFSET $%d
 	for rows.Next() {
 		var u CommunityUpdate
 		if err := rows.Scan(
-			&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.FeeEstimate,
+			&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.StepID, &u.FeeEstimate,
 			&u.TurnaroundDays, &u.Note, &u.Status, &u.ReviewedBy, &u.CreatedAt,
 			&u.PathwayDocumentType, &u.IssuingSpaceName, &u.DestinationSpaceName,
 			&u.SubmitterName, &u.ReviewerName,

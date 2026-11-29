@@ -25,6 +25,7 @@ import (
 	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // ProviderDTO is the API shape for an ECA provider.
@@ -78,6 +79,7 @@ type UpdateDTO struct {
 	UserVerified         bool   `json:"user_verified,omitempty"`
 	UserVerificationType string `json:"user_verification_type,omitempty"`
 	StepIndex            *int32 `json:"step_index,omitempty"`
+	StepID               string `json:"step_id,omitempty"`
 	FeeEstimate          string `json:"fee_estimate,omitempty"`
 	TurnaroundDays       *int32 `json:"turnaround_days,omitempty"`
 	Note                 string `json:"note,omitempty"`
@@ -113,7 +115,11 @@ type GuideRequest struct {
 
 // UpdateRequest is the community-update submission body.
 type UpdateRequest struct {
-	StepIndex      *int32 `json:"step_index"`
+	StepIndex *int32 `json:"step_index"`
+	// StepID is the authoritative step locator (guide-tool-binding.md —
+	// stable step identity). When present it wins over StepIndex, which
+	// survives as display context for the moderation queue.
+	StepID         string `json:"step_id"`
 	FeeEstimate    string `json:"fee_estimate"`
 	TurnaroundDays *int32 `json:"turnaround_days"`
 	Note           string `json:"note"`
@@ -389,24 +395,34 @@ func (s *Service) CreateCommunityUpdate(ctx context.Context, guideID, userID pgt
 	}
 
 	// step_index must reference a real step in the target guide — bound it
-	// against the published guide's pathway_steps length.
-	if in.StepIndex != nil {
+	// against the published guide's pathway_steps length. step_id is the
+	// authoritative locator when present — it must resolve in the current
+	// steps, and the index bounds check is skipped (the index is display
+	// context only).
+	stepID := strings.TrimSpace(in.StepID)
+	if stepID != "" || in.StepIndex != nil {
 		guide, err := s.store.GetGuide(ctx, guideID)
 		if err != nil {
 			return "", err
 		}
 
-		var steps []json.RawMessage
-		if len(guide.PathwaySteps) > 0 {
-			_ = json.Unmarshal(guide.PathwaySteps, &steps)
-		}
+		if stepID != "" {
+			if repeater.IndexOfID(guide.PathwaySteps, stepID) < 0 {
+				return "", fmt.Errorf("%w: step_id does not match any step in this guide", errpkg.ErrInvalid)
+			}
+		} else {
+			var steps []json.RawMessage
+			if len(guide.PathwaySteps) > 0 {
+				_ = json.Unmarshal(guide.PathwaySteps, &steps)
+			}
 
-		if int(*in.StepIndex) >= len(steps) {
-			return "", fmt.Errorf("%w: step_index out of range for this guide", errpkg.ErrInvalid)
+			if int(*in.StepIndex) >= len(steps) {
+				return "", fmt.Errorf("%w: step_index out of range for this guide", errpkg.ErrInvalid)
+			}
 		}
 	}
 
-	id, err := s.store.CreateCommunityUpdate(ctx, guideID, userID, in.StepIndex, in.FeeEstimate, in.TurnaroundDays, in.Note)
+	id, err := s.store.CreateCommunityUpdate(ctx, guideID, userID, in.StepIndex, stepID, in.FeeEstimate, in.TurnaroundDays, in.Note)
 	if err != nil {
 		return "", err
 	}
@@ -613,8 +629,11 @@ func (s *Service) ModerateUpdate(ctx context.Context, id, reviewerID pgtype.UUID
 	if status == StatusApproved {
 		// Validate the step index is still in range BEFORE the apply — a
 		// stale index must fail here or the guide gets a patch against the
-		// wrong step list shape.
-		if pending.StepIndex.Valid {
+		// wrong step list shape. Submissions carrying a step_id skip this
+		// check: the store re-resolves the id against the locked patch base
+		// at apply time, so a stale display-context index cannot block a
+		// valid patch.
+		if pending.StepIndex.Valid && !pending.StepID.Valid {
 			g, err := s.store.GetGuideAnyStatus(ctx, pending.GuideID)
 			if err != nil {
 				return fmt.Errorf("ecaguide: moderate update: guide lookup: %w", err)
@@ -635,7 +654,11 @@ func (s *Service) ModerateUpdate(ctx context.Context, id, reviewerID pgtype.UUID
 		// failure instead leaves an applied-but-pending update that a retry
 		// simply re-applies (the patch writes absolute values, so it is
 		// idempotent).
-		if err := s.store.ApplyApprovedUpdateToGuide(ctx, pending.GuideID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
+		stepID := ""
+		if pending.StepID.Valid {
+			stepID = pending.StepID.String
+		}
+		if err := s.store.ApplyApprovedUpdateToGuide(ctx, pending.GuideID, stepID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
 			return fmt.Errorf("ecaguide: moderate update: apply: %w", err)
 		}
 	}
@@ -753,6 +776,9 @@ func updateDTOs(rows []UpdateRow) []UpdateDTO {
 		if u.StepIndex.Valid {
 			v := u.StepIndex.Int32
 			d.StepIndex = &v
+		}
+		if u.StepID.Valid {
+			d.StepID = u.StepID.String
 		}
 
 		if u.FeeEstimate != nil {

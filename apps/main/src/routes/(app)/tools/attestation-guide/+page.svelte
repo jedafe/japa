@@ -219,7 +219,16 @@
 		submittingUpdate = true;
 		updateError = null;
 		const body: Record<string, unknown> = {};
-		if (updateStepIndex !== '') body.step_index = parseInt(updateStepIndex, 10);
+		if (updateStepIndex !== '') {
+			const idx = parseInt(updateStepIndex, 10);
+			body.step_index = idx;
+			// Stable step identity (guide-tool-binding.md) — the id is the
+			// authoritative locator; the index stays as display context.
+			const pw = pathways.find((p) => p.id === updatePathwayId);
+			const steps = pw && Array.isArray(pw.pathway_steps) ? pw.pathway_steps : [];
+			const sid = (steps[idx] as { step_id?: unknown } | undefined)?.step_id;
+			if (typeof sid === 'string' && sid) body.step_id = sid;
+		}
 		if (updateFeeEstimate.trim()) body.fee_estimate = updateFeeEstimate.trim();
 		if (updateTurnaroundDays !== '') body.turnaround_days = parseInt(updateTurnaroundDays, 10);
 		if (updateNote.trim()) body.note = updateNote.trim();

@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // Guide/update statuses.
@@ -93,6 +94,10 @@ type UpdateRow struct {
 	UserVerified         *bool
 	UserVerificationType *string
 	StepIndex            pgtype.Int4
+	// StepID is the authoritative locator for step-targeted submissions
+	// (guide-tool-binding.md — stable step identity); StepIndex is display
+	// context only. NULL on legacy rows, which fall back to index patching.
+	StepID               pgtype.Text
 	DestinationSpaceName *string
 	ProviderName         *string
 	GuidePurpose         *string
@@ -279,7 +284,7 @@ func (s *Store) ListApprovedUpdates(ctx context.Context, guideID pgtype.UUID) ([
 	rows, err := s.pool.Reader.Query(ctx, `
 		SELECT u.id, u.guide_id, u.user_id, up.display_name,
 		       usr.verified, usr.verification_type,
-		       u.step_index, u.fee_estimate, u.turnaround_days, u.note, u.status, u.created_at
+		       u.step_index, u.step_id, u.fee_estimate, u.turnaround_days, u.note, u.status, u.created_at
 		FROM eca_community_updates u
 		LEFT JOIN user_profiles up ON up.user_id = u.user_id
 		LEFT JOIN users usr ON usr.id = u.user_id
@@ -302,7 +307,7 @@ func scanUpdates(rows pgx.Rows) ([]UpdateRow, error) {
 		var u UpdateRow
 		if err := rows.Scan(&u.ID, &u.GuideID, &u.UserID, &u.UserName,
 			&u.UserVerified, &u.UserVerificationType,
-			&u.StepIndex, &u.FeeEstimate, &u.TurnaroundDays, &u.Note, &u.Status, &u.CreatedAt); err != nil {
+			&u.StepIndex, &u.StepID, &u.FeeEstimate, &u.TurnaroundDays, &u.Note, &u.Status, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 
@@ -314,16 +319,16 @@ func scanUpdates(rows pgx.Rows) ([]UpdateRow, error) {
 
 // CreateCommunityUpdate inserts a pending community update (auth member).
 // The guide must be published — otherwise pgx.ErrNoRows.
-func (s *Store) CreateCommunityUpdate(ctx context.Context, guideID, userID pgtype.UUID, stepIndex *int32, feeEstimate string, turnaroundDays *int32, note string) (pgtype.UUID, error) {
+func (s *Store) CreateCommunityUpdate(ctx context.Context, guideID, userID pgtype.UUID, stepIndex *int32, stepID string, feeEstimate string, turnaroundDays *int32, note string) (pgtype.UUID, error) {
 	var id pgtype.UUID
 	err := s.pool.Writer.QueryRow(ctx, `
 		INSERT INTO eca_community_updates
-		  (guide_id, user_id, step_index, fee_estimate, turnaround_days, note)
-		SELECT $1, $2, $3, NULLIF($4,''), $5, NULLIF($6,'')
+		  (guide_id, user_id, step_index, step_id, fee_estimate, turnaround_days, note)
+		SELECT $1, $2, $3, NULLIF($4,''), NULLIF($5,''), $6, NULLIF($7,'')
 		WHERE EXISTS (
 			SELECT 1 FROM eca_guides g
 			WHERE g.id = $1 AND g.status = 'published' AND g.is_active)
-		RETURNING id`, guideID, userID, stepIndex, feeEstimate, turnaroundDays, note).Scan(&id)
+		RETURNING id`, guideID, userID, stepIndex, stepID, feeEstimate, turnaroundDays, note).Scan(&id)
 
 	return id, err
 }
@@ -388,6 +393,9 @@ func (s *Store) CreateGuide(ctx context.Context, g GuideRow) (pgtype.UUID, error
 	if len(steps) == 0 {
 		steps = []byte("[]")
 	}
+	// Stable step identity (guide-tool-binding.md) — creation is a write
+	// chokepoint for every pipeline (admin, generation, provisioning).
+	steps, _ = repeater.EnsureIDs(steps)
 
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
@@ -441,6 +449,11 @@ func uuidOrEmpty(id pgtype.UUID) string {
 // CFV/surface integration); a nil PathwaySteps is a lifecycle/scalar patch
 // that must not overwrite community CFV with the older typed base.
 func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, g GuideRow) error {
+	// Stable step identity — new steps introduced by an admin replacement
+	// gain ids here; existing ids are never rewritten. Normalizing before
+	// the tx keeps the typed write and the CFV sync byte-identical.
+	g.PathwaySteps, _ = repeater.EnsureIDs(g.PathwaySteps)
+
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("ecaguide: update guide: begin tx: %w", err)
@@ -546,7 +559,7 @@ func (s *Store) AdminListUpdates(ctx context.Context, status, sort, q string, pa
 	rows, err := s.pool.Reader.Query(ctx, `
 		SELECT u.id, u.guide_id, u.user_id, up.display_name,
 		       usr.verified, usr.verification_type,
-		       u.step_index, u.fee_estimate, u.turnaround_days, u.note, u.status, u.created_at,
+		       u.step_index, u.step_id, u.fee_estimate, u.turnaround_days, u.note, u.status, u.created_at,
 		       s.name AS destination_space_name, p.name AS provider_name, g.purpose`+
 		from+where+orderBy+` LIMIT $`+itoa(len(args)-1)+` OFFSET $`+itoa(len(args)), args...)
 	if err != nil {
@@ -561,7 +574,7 @@ func (s *Store) AdminListUpdates(ctx context.Context, status, sort, q string, pa
 		var u UpdateRow
 		if err := rows.Scan(&u.ID, &u.GuideID, &u.UserID, &u.UserName,
 			&u.UserVerified, &u.UserVerificationType,
-			&u.StepIndex, &u.FeeEstimate, &u.TurnaroundDays, &u.Note, &u.Status, &u.CreatedAt,
+			&u.StepIndex, &u.StepID, &u.FeeEstimate, &u.TurnaroundDays, &u.Note, &u.Status, &u.CreatedAt,
 			&u.DestinationSpaceName, &u.ProviderName, &u.GuidePurpose); err != nil {
 			return nil, 0, err
 		}
@@ -658,11 +671,11 @@ SET value_text = NULL,
 func (s *Store) GetUpdateByID(ctx context.Context, id pgtype.UUID) (UpdateRow, error) {
 	var r UpdateRow
 	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, guide_id, user_id, step_index, fee_estimate,
+		SELECT id, guide_id, user_id, step_index, step_id, fee_estimate,
 		       turnaround_days, note, status, created_at
 		FROM eca_community_updates
 		WHERE id = $1 AND deleted_at IS NULL`, id).Scan(
-		&r.ID, &r.GuideID, &r.UserID, &r.StepIndex, &r.FeeEstimate,
+		&r.ID, &r.GuideID, &r.UserID, &r.StepIndex, &r.StepID, &r.FeeEstimate,
 		&r.TurnaroundDays, &r.Note, &r.Status, &r.CreatedAt)
 
 	return r, err
@@ -670,11 +683,18 @@ func (s *Store) GetUpdateByID(ctx context.Context, id pgtype.UUID) (UpdateRow, e
 
 // ApplyApprovedUpdateToGuide patches the parent guide's pathway_steps JSONB
 // with the approved community update values (fee_estimate / turnaround_days
-// at the given step_index). If stepIndex is nil the steps are not patched
+// at the given step). If both locators are absent the steps are not patched
 // (general note update). Read-modify-write inside one transaction: CFV is
 // canonical, so a present valid CFV array is the patch base; the typed
 // projection and the CFV row commit or roll back together.
-func (s *Store) ApplyApprovedUpdateToGuide(ctx context.Context, guideID pgtype.UUID, stepIndex pgtype.Int4, feeEstimate *string, turnaroundDays pgtype.Int4) error {
+//
+// stepID is the authoritative locator (guide-tool-binding.md — stable step
+// identity): it is resolved to an array position HERE, under the row lock
+// on the effective patch base, so an admin reorder anywhere in the pipeline
+// cannot redirect the patch to the wrong step. An id that no longer
+// resolves is a visible error. stepIndex is the legacy fallback for rows
+// recorded before ids existed.
+func (s *Store) ApplyApprovedUpdateToGuide(ctx context.Context, guideID pgtype.UUID, stepID string, stepIndex pgtype.Int4, feeEstimate *string, turnaroundDays pgtype.Int4) error {
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("ecaguide: apply update: begin tx: %w", err)
@@ -713,15 +733,26 @@ WHERE field_id = $1 AND entity_type = 'eca_guide' AND entity_id = $2
 		}
 	}
 
-	if stepIndex.Valid {
+	if stepID != "" || stepIndex.Valid {
 		var arr []map[string]any
 		if err := json.Unmarshal(steps, &arr); err != nil {
 			return fmt.Errorf("ecaguide: apply update: decode steps: %w", err)
 		}
 
-		idx := int(stepIndex.Int32)
-		if idx < 0 || idx >= len(arr) {
-			return fmt.Errorf("ecaguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+		idx := -1
+		if stepID != "" {
+			// Resolve against the effective patch base inside this tx — the
+			// array may have been reordered or edited since submission.
+			raw, _ := json.Marshal(arr)
+			idx = repeater.IndexOfID(raw, stepID)
+			if idx < 0 {
+				return fmt.Errorf("ecaguide: apply update: step_id %q no longer exists in this guide", stepID)
+			}
+		} else {
+			idx = int(stepIndex.Int32)
+			if idx < 0 || idx >= len(arr) {
+				return fmt.Errorf("ecaguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+			}
 		}
 
 		if arr[idx] == nil {

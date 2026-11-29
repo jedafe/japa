@@ -86,7 +86,7 @@ WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2`, f
 	idx := int32(0)
 	fee := "community fee"
 	turnaround := int32(4)
-	if err := store.ApplyApprovedUpdateToPathway(ctx, pathway.ID, &idx, &fee, &turnaround); err != nil {
+	if err := store.ApplyApprovedUpdateToPathway(ctx, pathway.ID, "", &idx, &fee, &turnaround); err != nil {
 		t.Fatalf("ApplyApprovedUpdateToPathway: %v", err)
 	}
 
