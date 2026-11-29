@@ -159,30 +159,6 @@ func applySetValue(ctx context.Context, q *gen.Queries, tx pgx.Tx, op FieldOp, s
 		}
 	}
 
-	// §97: attestation_pathways stores its field-shaped steps in a typed
-	// array column rather than a field_values object. Project canonical CFV
-	// bytes into that compatibility column so admin/tool consumers that have
-	// not moved to the effective read path still see the approved community
-	// value. Identity columns are deliberately not writable through this path.
-	if op.EntityType == "attestation_guide" && op.FieldKey == "pathway_steps" {
-		denorm := denormValueJSON(params, op.Value)
-		trimmed := bytes.TrimSpace(denorm)
-		if len(trimmed) == 0 || trimmed[0] != '[' {
-			return fmt.Errorf("attestation_guide pathway_steps must be a JSON array")
-		}
-
-		cmd, err := tx.Exec(ctx,
-			"UPDATE attestation_pathways SET pathway_steps = $2::jsonb, updated_at = now() WHERE id = $1",
-			entityID, string(denorm),
-		)
-		if err != nil {
-			return fmt.Errorf("project pathway_steps into attestation_pathways: %w", err)
-		}
-		if cmd.RowsAffected() == 0 {
-			return fmt.Errorf("attestation_guide entity %s not found", entityID.String())
-		}
-	}
-
 	return nil
 }
 
