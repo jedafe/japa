@@ -123,10 +123,10 @@ func mapOrgType(oga9Type string) string {
 
 // PullResult summarises one pull-sync run for logs and operator visibility.
 type PullResult struct {
-	Fetched   int `json:"fetched"`
-	Upserted  int `json:"upserted"`
-	Skipped   int `json:"skipped"`
-	Archived  int `json:"archived"`
+	Fetched    int `json:"fetched"`
+	Upserted   int `json:"upserted"`
+	Skipped    int `json:"skipped"`
+	Archived   int `json:"archived"`
 	Reappeared int `json:"reappeared"`
 }
 
@@ -288,14 +288,14 @@ func (s *SyncService) upsertSyncedOrg(ctx context.Context, o DirectoryOrg) (bool
 		"member_count":  o.MemberCount,
 	})
 	return true, s.store.upsertSyncedOrg(ctx, syncedOrgWrite{
-		Oga9OrgID:  orgUUID,
-		Name:       o.Name,
-		Slug:       o.Slug + "-oga9",
-		OrgType:    mapOrgType(o.OrgType),
-		DestID:     destID,
-		CityID:     cityID,
-		Oga9Slug:   o.Slug,
-		SyncMeta:   meta,
+		Oga9OrgID: orgUUID,
+		Name:      o.Name,
+		Slug:      o.Slug + "-oga9",
+		OrgType:   mapOrgType(o.OrgType),
+		DestID:    destID,
+		CityID:    cityID,
+		Oga9Slug:  o.Slug,
+		SyncMeta:  meta,
 	})
 }
 
