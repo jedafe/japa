@@ -50,6 +50,8 @@ type OrgDTO struct {
 	JapaconnectSpaceSlug string  `json:"japaconnect_space_slug,omitempty"`
 	JapaconnectOrgID     string  `json:"japaconnect_org_id,omitempty"`
 	ClaimStatus          string  `json:"claim_status"`
+	SyncSource           string  `json:"sync_source,omitempty"`
+	PairingVerified      bool    `json:"pairing_verified,omitempty"`
 	IsVerified           bool    `json:"is_verified"`
 	IsActive             bool    `json:"is_active"`
 	IsCommunitySubmitted bool    `json:"is_community_submitted"`
