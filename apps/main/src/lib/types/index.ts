@@ -5523,6 +5523,10 @@ export interface CommunityOrg {
 	claim_status: string;
 	is_verified: boolean;
 	verification_type?: string | null;
+	/** ADR-141 federation provenance — 'oga9' for directory-synced orgs, absent/empty for native rows. */
+	sync_source?: string;
+	/** True once the org's pairing credential has proven itself via a verified push. */
+	pairing_verified?: boolean;
 	is_active: boolean;
 	is_community_submitted: boolean;
 	status: string;

@@ -2693,6 +2693,10 @@ export const communityLocatorAdminApi = {
 		api<unknown>(`/admin/community-locator/generate`, { method: 'POST', body }),
 	archive: (id: string) =>
 		api<unknown>(`/admin/community-locator/${id}/archive`, { method: 'PATCH', body: {} }),
+	// ADR-141 phase 2 — generates the OGA9 pairing credential. The response
+	// carries the raw credential exactly once; it is never retrievable again.
+	generatePairing: (id: string) =>
+		api<{ pairing_credential: string; display_once: boolean }>(`/admin/community-locator/${id}/pairing`, { method: 'POST', body: {} }),
 	delete: (id: string) =>
 		api<unknown>(`/admin/community-locator/${id}`, { method: 'DELETE' }),
 };

@@ -43,6 +43,26 @@
 		return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lng}#map=16/${lat}/${lng}`;
 	}
 
+	// ADR-141 §4 — join flow for OGA9-synced orgs: the backend mints a
+	// short-lived referral token when the member carries an OGA9 identity
+	// link; everyone else receives the plain link (a plain application is
+	// normal, never degraded).
+	let joining = $state(false);
+	let joinError = $state<string | null>(null);
+
+	async function joinOrg() {
+		if (joining) return;
+		joining = true;
+		joinError = null;
+		const res = await api.get<{ url: string; identity_proven: boolean }>(`/community-locator/${org.id}/join-link`);
+		joining = false;
+		if (res.error || !res.data?.url) {
+			joinError = res.error?.message ?? t('community_locator.join_error', 'Could not build the join link right now.');
+			return;
+		}
+		window.location.assign(res.data.url);
+	}
+
 	async function claimOrg() {
 		if (!authed) {
 			showRegisterPrompt = true;
@@ -93,6 +113,11 @@
 					</div>
 					<div class="mt-1 flex flex-wrap gap-2 text-xs text-[var(--color-muted)]">
 						<span class="rounded-full bg-[var(--color-surface-subtle)] px-2 py-0.5 capitalize">{orgTypeLabel(org.org_type)}</span>
+						{#if org.sync_source === 'oga9'}
+							<span class="rounded-full bg-[var(--color-info-surface,var(--color-surface-subtle))] px-2 py-0.5 text-[var(--color-info-text,var(--color-text))]" title={t('community_locator.oga9_synced_hint', 'This organisation administers itself on OGA9 — details stay current automatically.')}>
+								{t('community_locator.oga9_synced', 'OGA9-synced')}
+							</span>
+						{/if}
 						<span class="rounded-full bg-[var(--color-surface-subtle)] px-2 py-0.5">{org.origin_community}</span>
 						<span class="rounded-full bg-[var(--color-surface-subtle)] px-2 py-0.5">
 							{t('community_locator.claim_status', 'Claim status:')} {claimStatusLabel(org.claim_status)}
@@ -152,6 +177,27 @@
 			<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
 				<h2 class="mb-2 text-sm font-semibold text-[var(--color-text)]">{t('community_locator.contact_info', 'Contact info')}</h2>
 				<p class="text-sm text-[var(--color-text-subtle)] whitespace-pre-line">{org.contact_info}</p>
+			</div>
+		{/if}
+
+		{#if org.sync_source === 'oga9'}
+			<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+				<h2 class="mb-2 text-sm font-semibold text-[var(--color-text)]">{t('community_locator.join_title', 'Join this organisation')}</h2>
+				<p class="mb-3 text-sm text-[var(--color-text-subtle)]">
+					{t('community_locator.join_body', 'Membership applications are handled on the organisation\'s own OGA9 portal.')}
+				</p>
+				<button
+					type="button"
+					onclick={joinOrg}
+					disabled={joining}
+					class="inline-flex items-center gap-1.5 rounded-[var(--radius)] bg-[var(--color-primary)] px-3 py-2 text-sm font-medium text-[var(--color-primary-contrast,white)] transition hover:opacity-90 disabled:opacity-50"
+				>
+					{#if joining}<Loader2 size={14} class="animate-spin" />{/if}
+					{t('community_locator.join_cta', 'Join on OGA9')}
+				</button>
+				{#if joinError}
+					<p class="mt-2 text-sm text-[var(--color-danger)]" role="alert">{joinError}</p>
+				{/if}
 			</div>
 		{/if}
 
