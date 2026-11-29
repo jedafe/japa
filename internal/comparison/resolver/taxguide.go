@@ -1,0 +1,118 @@
+package resolver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jedafe/japa/internal/taxcalculator"
+)
+
+// taxGuideResolver resolves tax obligation guides for JCE comparisons (§100 —
+// comparing tax obligations across destinations informs destination choice).
+// Guides are admin-curated with mandatory disclosure provenance — there is no
+// community/CFV overlay.
+type taxGuideResolver struct {
+	svc *taxcalculator.Service
+}
+
+// NewTaxGuideResolver creates a resolver for tax obligation guides.
+func NewTaxGuideResolver(svc *taxcalculator.Service, opts ...Option) Resolver {
+	return &taxGuideResolver{svc: svc}
+}
+
+func (r *taxGuideResolver) Resolve(ctx context.Context, ref map[string]any) (ResolvedItem, bool, error) {
+	idStr, ok := ref["id"].(string)
+	if !ok || idStr == "" {
+		return ResolvedItem{}, false, errors.New("tax_guide item_ref missing id")
+	}
+
+	id, err := ParseUUID(idStr)
+	if err != nil {
+		return ResolvedItem{}, false, err
+	}
+
+	guide, err := r.svc.GetGuide(ctx, id)
+	if err != nil {
+		if IsNotFound(err) {
+			return ResolvedItem{}, false, nil
+		}
+		return ResolvedItem{}, false, fmt.Errorf("fetching tax guide by id: %w", err)
+	}
+
+	return taxGuideToResolvedItem(guide), true, nil
+}
+
+func (r *taxGuideResolver) Search(ctx context.Context, query string, filters map[string]any, limit, offset int32) ([]ResolvedItem, error) {
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > MaxSearchLimit {
+		limit = MaxSearchLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	page := offset/limit + 1
+	destSpaceID := parseUUIDFilter(filters, "country_id")
+	if !destSpaceID.Valid {
+		destSpaceID = parseUUIDFilter(filters, "dest_space_id")
+	}
+	originSpaceID := parseUUIDFilter(filters, "issuing_space_id")
+	if !originSpaceID.Valid {
+		originSpaceID = parseUUIDFilter(filters, "origin_space_id")
+	}
+	employmentStatus, _ := filters["employment_status"].(string)
+
+	guides, _, err := r.svc.List(ctx, destSpaceID, originSpaceID, employmentStatus, page, limit)
+	if err != nil {
+		return nil, fmt.Errorf("searching tax guides: %w", err)
+	}
+
+	out := make([]ResolvedItem, 0, len(guides))
+	for _, g := range guides {
+		out = append(out, taxGuideToResolvedItem(g))
+	}
+
+	return out, nil
+}
+
+func taxGuideToResolvedItem(g taxcalculator.GuideDTO) ResolvedItem {
+	title := "Tax obligations"
+	if g.OriginSpaceName != "" || g.DestinationSpaceName != "" {
+		title += " — " + g.OriginSpaceName + " → " + g.DestinationSpaceName
+	}
+	if g.EmploymentStatus != "" {
+		title += " (" + g.EmploymentStatus + ")"
+	}
+
+	meta := map[string]any{
+		"origin_space_id":      g.OriginSpaceID,
+		"destination_space_id": g.DestinationSpaceID,
+		"employment_status":    g.EmploymentStatus,
+		"status":               g.Status,
+	}
+	if g.WorldwideIncomeTaxed != nil {
+		meta["worldwide_income_taxed"] = *g.WorldwideIncomeTaxed
+	}
+	if g.DestinationSpaceID != "" {
+		meta["geo_space_id"] = g.DestinationSpaceID
+	}
+	if g.ResidencyTrigger != "" {
+		meta["residency_trigger"] = g.ResidencyTrigger
+	}
+
+	description := "International tax obligation guide"
+	if g.ResidencyTrigger != "" {
+		description += " — residency: " + g.ResidencyTrigger
+	}
+
+	return ResolvedItem{
+		Type:        "tax_guide",
+		ID:          g.ID,
+		Title:       title,
+		Description: description,
+		Metadata:    meta,
+	}
+}

@@ -195,6 +195,26 @@ func (s *Service) List(ctx context.Context, destSpaceID, originSpaceID pgtype.UU
 	return dtos, total, nil
 }
 
+// GetGuide returns a single published, active obligation guide by id.
+// Anonymous-accessible. Returns pgx.ErrNoRows when the guide does not exist
+// or is not publicly visible (ADR-088: non-published rows never leak).
+func (s *Service) GetGuide(ctx context.Context, id pgtype.UUID) (GuideDTO, error) {
+	row, err := s.store.GetGuideByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return GuideDTO{}, pgx.ErrNoRows
+		}
+
+		return GuideDTO{}, fmt.Errorf("taxcalculator: get guide: %w", err)
+	}
+
+	if row.Status != GuideStatusPublished || !row.IsActive {
+		return GuideDTO{}, pgx.ErrNoRows
+	}
+
+	return guideRowToDTO(row), nil
+}
+
 // GetTreaty returns the treaty status for an origin/destination pair.
 // Anonymous-accessible. Returns pgx.ErrNoRows when no treaty record exists.
 func (s *Service) GetTreaty(ctx context.Context, originSpaceID, destSpaceID pgtype.UUID) (TreatyDTO, error) {
