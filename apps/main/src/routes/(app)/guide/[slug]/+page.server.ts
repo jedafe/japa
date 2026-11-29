@@ -4,7 +4,7 @@ import { loadContentArticle } from '#lib/server/content-article.js';
 import { contentHref } from '#lib/utils/contentLink.js';
 import { apiContext, apiGet, apiList, ApiError } from '#lib/server/api.js';
 import { DOC_TYPES } from '#lib/attestation/steps.js';
-import type { AttestationPathwayWithAi, EcaGuide, GeoCountry, Scholarship } from '#lib/types/index.js';
+import type { AttestationPathwayWithAi, CredentialPathway, EcaGuide, GeoCountry, Scholarship } from '#lib/types/index.js';
 
 /**
  * Guide single page at /guide/{slug} — the canonical detail route for
@@ -74,6 +74,7 @@ export const load: PageServerLoad = async (event) => {
 	let attestationPathway: AttestationPathwayWithAi | null = null;
 	let ecaToolHref: string | null = null;
 	let ecaGuideItem: EcaGuide | null = null;
+	let credentialPathwayItem: CredentialPathway | null = null;
 	let credentialToolHref: string | null = null;
 	let housingToolHref: string | null = null;
 	const guideCategory = data.article.guide_category;
@@ -239,6 +240,53 @@ export const load: PageServerLoad = async (event) => {
 		}
 		const s = q.toString();
 		if (s) credentialToolHref = `/tools/credential-checker${s ? `?${s}` : ''}`;
+
+		// Resolve the tool item itself so the editorial page can project its
+		// effective CFV-overlaid values (§94 CFV/surface integration — the
+		// same projection contract as the attestation/eca branches). An
+		// explicit pathway_id wins; otherwise the profession × issuing ×
+		// destination natural key resolves a single unambiguous published row.
+		const cpid = typeof fv.pathway_id === 'string' ? fv.pathway_id.trim() : '';
+		if (uuidRe.test(cpid)) {
+			try {
+				const detail = await apiGet<{ pathway: CredentialPathway }>(
+					ctx,
+					`/credentials/${cpid}`
+				);
+				credentialPathwayItem = detail.pathway;
+			} catch {
+				// Stale/unpublished pathway id — fall through to resolution.
+			}
+		}
+		if (!credentialPathwayItem) {
+			const destId2 = spaceIdOf(fv.destination_country);
+			const issId2 = spaceIdOf(fv.issuing_country);
+			const profSlug2 = typeof fv.profession === 'string' ? fv.profession.trim().toLowerCase() : '';
+			if (destId2 && issId2 && profSlug2) {
+				try {
+					const { items: professions } = await apiList<{ id: string; slug: string }>(
+						ctx,
+						'/credentials/professions'
+					);
+					const prof = professions.find((p) => p.slug?.toLowerCase() === profSlug2);
+					if (prof) {
+						const qs = new URLSearchParams({
+							dest: destId2,
+							issuing: issId2,
+							profession: prof.id,
+							page_size: '2'
+						});
+						const res = await apiList<CredentialPathway>(ctx, `/credentials?${qs}`);
+						if (res.items.length === 1) {
+							credentialPathwayItem = res.items[0];
+						}
+					}
+				} catch {
+					// Lookup failure — the editorial page renders without the projection.
+				}
+			}
+		}
+		if (credentialPathwayItem) credentialToolHref = `/tools/credential-checker/${credentialPathwayItem.id}`;
 	}
 
 	// §96 — accommodation-category guides deep-link into the housing tool on
@@ -339,6 +387,29 @@ export const load: PageServerLoad = async (event) => {
 		article = { ...article, field_values: projectedFieldValues };
 	}
 
+	if (credentialPathwayItem) {
+		const projectedFieldValues: Record<string, unknown> = {
+			...fv,
+			...((credentialPathwayItem.field_values ?? {}) as Record<string, unknown>)
+		};
+		if (Array.isArray(credentialPathwayItem.pathway_steps)) {
+			projectedFieldValues.pathway_steps = credentialPathwayItem.pathway_steps;
+		}
+		// Typed identity/lifecycle values remain authoritative even if a CFV row
+		// carries the same schema keys — keep the editorially resolved natural-key
+		// and link values intact.
+		for (const key of ['profession', 'issuing_country', 'destination_country', 'pathway_id'] as const) {
+			if (fv[key] != null) projectedFieldValues[key] = fv[key];
+		}
+		if (credentialPathwayItem.timeline_estimate) {
+			projectedFieldValues.timeline_estimate = credentialPathwayItem.timeline_estimate;
+		}
+		if (credentialPathwayItem.cost_estimate_usd) {
+			projectedFieldValues.cost_estimate_usd = credentialPathwayItem.cost_estimate_usd;
+		}
+		article = { ...article, field_values: projectedFieldValues };
+	}
+
 	return {
 		...data,
 		article,
@@ -348,6 +419,8 @@ export const load: PageServerLoad = async (event) => {
 		attestationToolHref,
 		ecaToolHref,
 		credentialToolHref,
-		housingToolHref
+		housingToolHref,
+		ecaGuideItem,
+		credentialPathwayItem
 	};
 };

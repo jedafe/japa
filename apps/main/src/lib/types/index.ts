@@ -5256,6 +5256,8 @@ export interface CredentialPathway {
 	cost_estimate_usd?: string | null;
 	pathway_description: string;
 	pathway_steps?: EcaPathwayStep[];
+	/** Schema-keyed CFV map with the effective CFV-overlaid values (§94 CFV/surface integration). */
+	field_values?: Record<string, unknown>;
 	official_application_url?: string | null;
 	source_url_last_checked?: string | null;
 	status: string;
