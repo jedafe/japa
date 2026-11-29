@@ -188,25 +188,24 @@ func (s *SyncService) PullSync(ctx context.Context) (*PullResult, error) {
 	return res, nil
 }
 
-// fetchDirectory reads the public directory endpoint. The endpoint is public
-// and rate-limited by design (OGA9-OS §23) — no auth header is sent.
-//
-// DEFENSIVE PAGINATION (review finding F1): the OGA9 endpoint currently
-// accepts no pagination parameters — ListPublicOrgs is ORDER BY name LIMIT
-// 100 hardcoded — so every page returns the same rows. Treating len(page) ==
-// pageSize as "more pages exist" would loop forever against a 30 req/min
-// rate-limited endpoint. The termination rule is therefore id-based: a page
-// contributing zero NEW org ids ends the read, dedupe is applied regardless,
-// and a hard page cap bounds the worst case. complete=false signals the read
-// may be truncated — the caller must never reconcile against it.
+// fetchDirectory pages the public directory with keyset cursors — the real
+// pagination contract implemented OGA9-side (§23). Response shape:
+// {"data":{"items":[...],"next_cursor":"…"}}; an empty next_cursor marks the
+// final page. complete=false signals truncation — the caller must never
+// reconcile against it. Defenses retained against older/misbehaving
+// deployments: id dedupe, zero-new-id termination, and a hard page cap.
 func (s *SyncService) fetchDirectory(ctx context.Context, base string) (orgs []DirectoryOrg, complete bool, err error) {
 	const pageSize = 100
-	const maxPages = 50 // 5000 orgs — far beyond any realistic federation size
+	const maxPages = 200 // 20k orgs — far beyond any realistic federation size
 	seen := make(map[string]bool)
 	var all []DirectoryOrg
+	cursor := ""
 
 	for page := 0; page < maxPages; page++ {
-		url := fmt.Sprintf("%s/api/v1/directory/organizations?limit=%d&offset=%d", base, pageSize, page*pageSize)
+		url := fmt.Sprintf("%s/api/v1/directory/organizations?limit=%d", base, pageSize)
+		if cursor != "" {
+			url += "&cursor=" + cursor
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, false, err
@@ -223,17 +222,10 @@ func (s *SyncService) fetchDirectory(ctx context.Context, base string) (orgs []D
 		if resp.StatusCode != http.StatusOK {
 			return nil, false, fmt.Errorf("directory read: status %d", resp.StatusCode)
 		}
-		// The envelope shape is OGA9's standard list response — tolerate both
-		// a bare array and the {data:[...]} envelope.
-		var rows []DirectoryOrg
-		if err := json.Unmarshal(body, &rows); err != nil {
-			var env struct {
-				Data []DirectoryOrg `json:"data"`
-			}
-			if err2 := json.Unmarshal(body, &env); err2 != nil || env.Data == nil {
-				return nil, false, fmt.Errorf("directory read: undecodable page %d", page)
-			}
-			rows = env.Data
+
+		rows, next, cursored, ok := parseDirectoryPage(body)
+		if !ok {
+			return nil, false, fmt.Errorf("directory read: undecodable page %d", page)
 		}
 
 		newInPage := 0
@@ -246,22 +238,49 @@ func (s *SyncService) fetchDirectory(ctx context.Context, base string) (orgs []D
 			newInPage++
 		}
 
-		if len(rows) == 0 {
-			return all, true, nil // explicit end-of-data
+		if next == "" {
+			// No further cursor. A cursored-shape page is authoritative —
+			// including a legitimately empty final page when the total is an
+			// exact multiple of the page size. Legacy shapes end data only on
+			// a short page; a full legacy page is ambiguous — truncated.
+			return all, cursored || len(rows) < pageSize, nil
 		}
-		if newInPage == 0 {
-			// The endpoint ignores pagination (current OGA9 reality) or the
-			// ordering repeated — either way there is nothing more to read.
-			// Complete only when the data fits in a single page; a full page
-			// of duplicates means truncation is possible.
-			return all, len(rows) < pageSize, nil
+		if newInPage == 0 && cursor != "" {
+			// The cursor advanced nothing — misbehaving deployment. Stop
+			// rather than spin; data is suspect.
+			return all, false, nil
 		}
-		if len(rows) < pageSize {
-			return all, true, nil
+		cursor = next
+	}
+	return all, false, nil
+}
+
+// parseDirectoryPage tolerates the current cursored shape plus the legacy
+// shapes of pre-pagination deployments, so a mixed-version rollout never
+// hard-breaks the sweep. cursored reports the authoritative keyset shape;
+// ok=false means undecodable.
+func parseDirectoryPage(body []byte) (rows []DirectoryOrg, nextCursor string, cursored, ok bool) {
+	var env struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &env); err == nil && len(env.Data) > 0 {
+		var shaped struct {
+			Items      []DirectoryOrg `json:"items"`
+			NextCursor string         `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(env.Data, &shaped); err == nil && shaped.Items != nil {
+			return shaped.Items, shaped.NextCursor, true, true
+		}
+		var legacy []DirectoryOrg
+		if err := json.Unmarshal(env.Data, &legacy); err == nil {
+			return legacy, "", false, true
 		}
 	}
-	// Hit the page cap — treat as truncated, never reconcile.
-	return all, false, nil
+	var bare []DirectoryOrg
+	if err := json.Unmarshal(body, &bare); err == nil {
+		return bare, "", false, true
+	}
+	return nil, "", false, false
 }
 
 // upsertSyncedOrg maps and upserts one directory org. Returns false when the
