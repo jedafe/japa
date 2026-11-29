@@ -44,7 +44,12 @@ func (h *IntakeHandlers) HandleLocatorSync(w http.ResponseWriter, r *http.Reques
 		errpkg.WriteError(w, http.StatusBadRequest, "unreadable_body", "Request body could not be read")
 		return
 	}
-	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	// RFC 6750: the auth scheme is case-insensitive.
+	authz := r.Header.Get("Authorization")
+	token := ""
+	if len(authz) >= 7 && strings.EqualFold(authz[:7], "bearer ") {
+		token = strings.TrimSpace(authz[7:])
+	}
 
 	outcome := h.sync.HandlePush(r.Context(), token, raw)
 	if !outcome.Accepted {

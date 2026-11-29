@@ -3,6 +3,7 @@ package communitylocator
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -198,6 +199,34 @@ SELECT pairing_verified_at::text FROM community_organisations WHERE id = $1`, ro
 	}
 	if verifiedAt == nil {
 		t.Error("first verified push must stamp pairing_verified_at — round-trip proof")
+	}
+
+	// 5b. City resolution (review finding F3 — regression coverage): the
+	// closure-table join must actually resolve a city nested under the
+	// destination country. Skips cleanly where no city space exists under it.
+	// Resolve against whichever country actually parents a city — picking an
+	// arbitrary country makes coverage seed-dependent.
+	var cityID, cityParentID pgtype.UUID
+	var cityName string
+	err2 := d.Writer.QueryRow(ctx, `
+SELECT s.id, spp.parent_space_id, s.name FROM spaces s
+JOIN space_types st ON st.id = s.space_type_id AND st.slug = 'city'
+JOIN space_parent_spaces spp ON spp.space_id = s.id
+WHERE s.deleted_at IS NULL LIMIT 1`).Scan(&cityID, &cityParentID, &cityName)
+	if err2 == nil && cityID.Valid {
+		got, err := store.citySpaceByName(ctx, cityParentID, cityName)
+		if err != nil {
+			t.Fatalf("citySpaceByName returned error — best-effort must not propagate: %v", err)
+		}
+		if !got.Valid || got != cityID {
+			t.Errorf("city resolution broken: got %v want %v", got, cityID)
+		}
+		// Case-insensitivity is part of the contract.
+		if lower, _ := store.citySpaceByName(ctx, cityParentID, strings.ToLower(cityName)); !lower.Valid {
+			t.Error("case-insensitive city match failed")
+		}
+	} else {
+		t.Log("no city space under destination — closure-join coverage skipped")
 	}
 
 	// 6. Re-pairing resets the round-trip proof — a fresh credential must

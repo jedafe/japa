@@ -52,12 +52,19 @@ func (s *Store) spaceIDByGeoCode(ctx context.Context, geoCode string) (pgtype.UU
 // citySpaceByName best-effort resolves a city space within a destination
 // country by name (case-insensitive). Ambiguity or absence yields an invalid
 // UUID — the sync never guesses.
+//
+// Review finding F3: hierarchy on spaces resolves through the closure table
+// space_parent_spaces (spaces has no parent_space_id column — parent_id is
+// the direct parent only, and cities may nest under states). The closure
+// table matches the directory's own within-filter pattern and correctly
+// reaches cities at any depth under the country.
 func (s *Store) citySpaceByName(ctx context.Context, destID pgtype.UUID, cityName string) (pgtype.UUID, error) {
 	var id pgtype.UUID
 	err := s.pool.Reader.QueryRow(ctx, `
 		SELECT s.id FROM spaces s
 		JOIN space_types st ON st.id = s.space_type_id AND st.slug = 'city'
-		WHERE s.parent_space_id = $1 AND lower(s.name) = lower($2) AND s.deleted_at IS NULL
+		JOIN space_parent_spaces spp ON spp.space_id = s.id AND spp.parent_space_id = $1
+		WHERE lower(s.name) = lower($2) AND s.deleted_at IS NULL
 		LIMIT 1`, destID, cityName).Scan(&id)
 	if err != nil {
 		return pgtype.UUID{}, nil // best-effort — absence is not an error

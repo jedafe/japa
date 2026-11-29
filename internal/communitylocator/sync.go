@@ -150,7 +150,7 @@ func (s *SyncService) PullSync(ctx context.Context) (*PullResult, error) {
 		}
 	}
 
-	orgs, err := s.fetchDirectory(ctx, base)
+	orgs, complete, err := s.fetchDirectory(ctx, base)
 	if err != nil {
 		return nil, fmt.Errorf("oga9 pull: %w", err)
 	}
@@ -172,6 +172,14 @@ func (s *SyncService) PullSync(ctx context.Context) (*PullResult, error) {
 		}
 	}
 
+	if !complete {
+		// Review finding F2: truncated directory data must NEVER drive the
+		// reconcile sweep — orgs missing only because the read was incomplete
+		// would accumulate misses and archive despite existing in OGA9.
+		s.logger.Warn("oga9 pull: directory read truncated — skipping reconcile this sweep",
+			"fetched", res.Fetched)
+		return res, nil
+	}
 	arch, reapp, err := s.reconcile(ctx, seen, threshold)
 	if err != nil {
 		return res, fmt.Errorf("oga9 reconcile: %w", err)
@@ -180,46 +188,80 @@ func (s *SyncService) PullSync(ctx context.Context) (*PullResult, error) {
 	return res, nil
 }
 
-// fetchDirectory pages through the public directory endpoint. The endpoint is
-// public and rate-limited by design (OGA9-OS §23) — no auth header is sent.
-func (s *SyncService) fetchDirectory(ctx context.Context, base string) ([]DirectoryOrg, error) {
-	var all []DirectoryOrg
+// fetchDirectory reads the public directory endpoint. The endpoint is public
+// and rate-limited by design (OGA9-OS §23) — no auth header is sent.
+//
+// DEFENSIVE PAGINATION (review finding F1): the OGA9 endpoint currently
+// accepts no pagination parameters — ListPublicOrgs is ORDER BY name LIMIT
+// 100 hardcoded — so every page returns the same rows. Treating len(page) ==
+// pageSize as "more pages exist" would loop forever against a 30 req/min
+// rate-limited endpoint. The termination rule is therefore id-based: a page
+// contributing zero NEW org ids ends the read, dedupe is applied regardless,
+// and a hard page cap bounds the worst case. complete=false signals the read
+// may be truncated — the caller must never reconcile against it.
+func (s *SyncService) fetchDirectory(ctx context.Context, base string) (orgs []DirectoryOrg, complete bool, err error) {
 	const pageSize = 100
-	for offset := 0; ; offset += pageSize {
-		url := fmt.Sprintf("%s/api/v1/directory/organizations?limit=%d&offset=%d", base, pageSize, offset)
+	const maxPages = 50 // 5000 orgs — far beyond any realistic federation size
+	seen := make(map[string]bool)
+	var all []DirectoryOrg
+
+	for page := 0; page < maxPages; page++ {
+		url := fmt.Sprintf("%s/api/v1/directory/organizations?limit=%d&offset=%d", base, pageSize, page*pageSize)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			resp.Body.Close()
+		resp.Body.Close()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("directory read: status %d", resp.StatusCode)
+			return nil, false, fmt.Errorf("directory read: status %d", resp.StatusCode)
 		}
 		// The envelope shape is OGA9's standard list response — tolerate both
 		// a bare array and the {data:[...]} envelope.
-		var page []DirectoryOrg
-		if err := json.Unmarshal(body, &page); err != nil {
+		var rows []DirectoryOrg
+		if err := json.Unmarshal(body, &rows); err != nil {
 			var env struct {
 				Data []DirectoryOrg `json:"data"`
 			}
 			if err2 := json.Unmarshal(body, &env); err2 != nil || env.Data == nil {
-				return nil, fmt.Errorf("directory read: undecodable page at offset %d", offset)
+				return nil, false, fmt.Errorf("directory read: undecodable page %d", page)
 			}
-			page = env.Data
+			rows = env.Data
 		}
-		all = append(all, page...)
-		if len(page) < pageSize {
-			return all, nil
+
+		newInPage := 0
+		for _, o := range rows {
+			if o.ID == "" || seen[o.ID] {
+				continue
+			}
+			seen[o.ID] = true
+			all = append(all, o)
+			newInPage++
+		}
+
+		if len(rows) == 0 {
+			return all, true, nil // explicit end-of-data
+		}
+		if newInPage == 0 {
+			// The endpoint ignores pagination (current OGA9 reality) or the
+			// ordering repeated — either way there is nothing more to read.
+			// Complete only when the data fits in a single page; a full page
+			// of duplicates means truncation is possible.
+			return all, len(rows) < pageSize, nil
+		}
+		if len(rows) < pageSize {
+			return all, true, nil
 		}
 	}
+	// Hit the page cap — treat as truncated, never reconcile.
+	return all, false, nil
 }
 
 // upsertSyncedOrg maps and upserts one directory org. Returns false when the
