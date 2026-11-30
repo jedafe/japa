@@ -104,10 +104,10 @@ RETURNING id, form_id, title, position, config
 `
 
 type CreateFormStepParams struct {
-	FormID   pgtype.UUID `json:"form_id"`
-	Title    string      `json:"title"`
-	Position int32       `json:"position"`
-	Config   []byte      `json:"config"`
+	FormID   pgtype.UUID     `json:"form_id"`
+	Title    string          `json:"title"`
+	Position int32           `json:"position"`
+	Config   json.RawMessage `json:"config"`
 }
 
 func (q *Queries) CreateFormStep(ctx context.Context, arg CreateFormStepParams) (FormStep, error) {
@@ -184,10 +184,10 @@ RETURNING id, form_id, trigger_type, config, position
 `
 
 type CreateFormSubmissionTriggerParams struct {
-	FormID      pgtype.UUID `json:"form_id"`
-	TriggerType string      `json:"trigger_type"`
-	Config      []byte      `json:"config"`
-	Position    int32       `json:"position"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	TriggerType string          `json:"trigger_type"`
+	Config      json.RawMessage `json:"config"`
+	Position    int32           `json:"position"`
 }
 
 func (q *Queries) CreateFormSubmissionTrigger(ctx context.Context, arg CreateFormSubmissionTriggerParams) (FormSubmissionTrigger, error) {
@@ -279,7 +279,7 @@ type GetFormByIDRow struct {
 	IsSystem             bool               `json:"is_system"`
 	FormType             string             `json:"form_type"`
 	SubmissionFeeCredits int32              `json:"submission_fee_credits"`
-	ScoringConfig        []byte             `json:"scoring_config"`
+	ScoringConfig        json.RawMessage    `json:"scoring_config"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -763,12 +763,12 @@ RETURNING id, form_id, title, position, config
 `
 
 type UpdateFormStepParams struct {
-	Title        string      `json:"title"`
-	Position     int32       `json:"position"`
-	UpdateConfig bool        `json:"update_config"`
-	Config       []byte      `json:"config"`
-	ID           pgtype.UUID `json:"id"`
-	FormID       pgtype.UUID `json:"form_id"`
+	Title        string          `json:"title"`
+	Position     int32           `json:"position"`
+	UpdateConfig bool            `json:"update_config"`
+	Config       json.RawMessage `json:"config"`
+	ID           pgtype.UUID     `json:"id"`
+	FormID       pgtype.UUID     `json:"form_id"`
 }
 
 func (q *Queries) UpdateFormStep(ctx context.Context, arg UpdateFormStepParams) (FormStep, error) {
@@ -850,11 +850,11 @@ RETURNING id, form_id, trigger_type, config, position
 `
 
 type UpdateFormSubmissionTriggerParams struct {
-	TriggerType string      `json:"trigger_type"`
-	Config      []byte      `json:"config"`
-	Position    int32       `json:"position"`
-	ID          pgtype.UUID `json:"id"`
-	FormID      pgtype.UUID `json:"form_id"`
+	TriggerType string          `json:"trigger_type"`
+	Config      json.RawMessage `json:"config"`
+	Position    int32           `json:"position"`
+	ID          pgtype.UUID     `json:"id"`
+	FormID      pgtype.UUID     `json:"form_id"`
 }
 
 func (q *Queries) UpdateFormSubmissionTrigger(ctx context.Context, arg UpdateFormSubmissionTriggerParams) (FormSubmissionTrigger, error) {

@@ -267,7 +267,7 @@ func (s *stubConvoStore) UnlinkAgentSessionsForConversation(_ context.Context, c
 	return nil
 }
 
-func (s *stubConvoStore) GetAIPreferences(_ context.Context, userID pgtype.UUID) ([]byte, error) {
+func (s *stubConvoStore) GetAIPreferences(_ context.Context, userID pgtype.UUID) (json.RawMessage, error) {
 	raw, ok := s.prefs[uuidStr(userID)]
 	if !ok {
 		return nil, pgx.ErrNoRows
@@ -281,7 +281,7 @@ func (s *stubConvoStore) UpsertAIPreferences(_ context.Context, arg gen.UpsertAI
 	return nil
 }
 
-func (s *stubConvoStore) MergeAIPreferences(_ context.Context, arg gen.MergeAIPreferencesParams) ([]byte, error) {
+func (s *stubConvoStore) MergeAIPreferences(_ context.Context, arg gen.MergeAIPreferencesParams) (json.RawMessage, error) {
 	key := uuidStr(arg.UserID)
 	base := map[string]any{}
 	if raw := s.prefs[key]; len(raw) > 0 {

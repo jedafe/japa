@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -176,19 +177,19 @@ RETURNING id, user_id, provider, provider_ref, purpose_type, purpose_id, amount,
 `
 
 type CreatePaymentParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	Provider       string      `json:"provider"`
-	ProviderRef    *string     `json:"provider_ref"`
-	PurposeType    string      `json:"purpose_type"`
-	PurposeID      pgtype.UUID `json:"purpose_id"`
-	Amount         int64       `json:"amount"`
-	Currency       string      `json:"currency"`
-	Status         string      `json:"status"`
-	Metadata       []byte      `json:"metadata"`
-	SubscriptionID pgtype.UUID `json:"subscription_id"`
-	DiscountCodeID pgtype.UUID `json:"discount_code_id"`
-	DiscountAmount int64       `json:"discount_amount"`
-	IdempotencyKey *string     `json:"idempotency_key"`
+	UserID         pgtype.UUID     `json:"user_id"`
+	Provider       string          `json:"provider"`
+	ProviderRef    *string         `json:"provider_ref"`
+	PurposeType    string          `json:"purpose_type"`
+	PurposeID      pgtype.UUID     `json:"purpose_id"`
+	Amount         int64           `json:"amount"`
+	Currency       string          `json:"currency"`
+	Status         string          `json:"status"`
+	Metadata       json.RawMessage `json:"metadata"`
+	SubscriptionID pgtype.UUID     `json:"subscription_id"`
+	DiscountCodeID pgtype.UUID     `json:"discount_code_id"`
+	DiscountAmount int64           `json:"discount_amount"`
+	IdempotencyKey *string         `json:"idempotency_key"`
 }
 
 // Payment Core — payments, subscriptions, discount codes, refunds.
@@ -725,10 +726,10 @@ RETURNING id, provider, event_id, raw_payload, processed_at, created_at, event_t
 `
 
 type InsertWebhookEventParams struct {
-	Provider   string `json:"provider"`
-	EventID    string `json:"event_id"`
-	EventType  string `json:"event_type"`
-	RawPayload []byte `json:"raw_payload"`
+	Provider   string          `json:"provider"`
+	EventID    string          `json:"event_id"`
+	EventType  string          `json:"event_type"`
+	RawPayload json.RawMessage `json:"raw_payload"`
 }
 
 // =====================

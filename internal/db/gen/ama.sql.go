@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -79,14 +80,14 @@ RETURNING id, content_id, space_id, author_user_id, parent_reply_id,
 `
 
 type CreateAMAParams struct {
-	SpaceID           pgtype.UUID `json:"space_id"`
-	AuthorUserID      pgtype.UUID `json:"author_user_id"`
-	Title             string      `json:"title"`
-	Slug              string      `json:"slug"`
-	Body              []byte      `json:"body"`
-	IsAnonymous       bool        `json:"is_anonymous"`
-	EditWindowMinutes int32       `json:"edit_window_minutes"`
-	AmaConfig         []byte      `json:"ama_config"`
+	SpaceID           pgtype.UUID     `json:"space_id"`
+	AuthorUserID      pgtype.UUID     `json:"author_user_id"`
+	Title             string          `json:"title"`
+	Slug              string          `json:"slug"`
+	Body              json.RawMessage `json:"body"`
+	IsAnonymous       bool            `json:"is_anonymous"`
+	EditWindowMinutes int32           `json:"edit_window_minutes"`
+	AmaConfig         json.RawMessage `json:"ama_config"`
 }
 
 type CreateAMARow struct {
@@ -97,7 +98,7 @@ type CreateAMARow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              []byte             `json:"body"`
+	Body              json.RawMessage    `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -111,7 +112,7 @@ type CreateAMARow struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig         []byte             `json:"ama_config"`
+	AmaConfig         json.RawMessage    `json:"ama_config"`
 }
 
 // Ask an Expat (§88, ADR-096) — AMA queries on forum_threads.
@@ -202,7 +203,7 @@ type GetAMAByIDRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   []byte             `json:"body"`
+	Body                   json.RawMessage    `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -216,7 +217,7 @@ type GetAMAByIDRow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
@@ -364,7 +365,7 @@ type ListActiveAMAsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   []byte             `json:"body"`
+	Body                   json.RawMessage    `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -378,7 +379,7 @@ type ListActiveAMAsRow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
@@ -483,7 +484,7 @@ type ListClosedAMAsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   []byte             `json:"body"`
+	Body                   json.RawMessage    `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -497,7 +498,7 @@ type ListClosedAMAsRow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
@@ -600,10 +601,10 @@ RETURNING ft.id, ft.content_id, ft.space_id, ft.author_user_id,
 `
 
 type UpdateAMAParams struct {
-	Title       string      `json:"title"`
-	Body        []byte      `json:"body"`
-	IsAnonymous bool        `json:"is_anonymous"`
-	ID          pgtype.UUID `json:"id"`
+	Title       string          `json:"title"`
+	Body        json.RawMessage `json:"body"`
+	IsAnonymous bool            `json:"is_anonymous"`
+	ID          pgtype.UUID     `json:"id"`
 }
 
 type UpdateAMARow struct {
@@ -614,7 +615,7 @@ type UpdateAMARow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   []byte             `json:"body"`
+	Body                   json.RawMessage    `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -628,7 +629,7 @@ type UpdateAMARow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`

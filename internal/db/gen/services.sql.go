@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/pgvector/pgvector-go"
@@ -181,7 +182,7 @@ type AdminListServiceBookingsRow struct {
 	OrgID                    pgtype.UUID        `json:"org_id"`
 	Intent                   string             `json:"intent"`
 	PartySize                int32              `json:"party_size"`
-	PreferredDates           []byte             `json:"preferred_dates"`
+	PreferredDates           json.RawMessage    `json:"preferred_dates"`
 	Note                     *string            `json:"note"`
 	Status                   string             `json:"status"`
 	PurchaseMode             string             `json:"purchase_mode"`
@@ -209,7 +210,7 @@ type AdminListServiceBookingsRow struct {
 	TierPriceAmount          *int64             `json:"tier_price_amount"`
 	ProviderUserID           pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID       pgtype.UUID        `json:"destination_space_id"`
-	Meta                     []byte             `json:"meta"`
+	Meta                     json.RawMessage    `json:"meta"`
 	ListingContentID         pgtype.UUID        `json:"listing_content_id"`
 	ListingTitle             string             `json:"listing_title"`
 	ListingSlug              string             `json:"listing_slug"`
@@ -447,8 +448,8 @@ type AdminListServiceListingsRow struct {
 	Capacity               *int32             `json:"capacity"`
 	AvailableFrom          pgtype.Date        `json:"available_from"`
 	AvailableUntil         pgtype.Date        `json:"available_until"`
-	Faqs                   []byte             `json:"faqs"`
-	Steps                  []byte             `json:"steps"`
+	Faqs                   json.RawMessage    `json:"faqs"`
+	Steps                  json.RawMessage    `json:"steps"`
 	AuthorName             *string            `json:"author_name"`
 	AuthorAvatar           *string            `json:"author_avatar"`
 	AuthorCover            *string            `json:"author_cover"`
@@ -1357,7 +1358,7 @@ type CreateServiceBookingParams struct {
 	OrgID              pgtype.UUID        `json:"org_id"`
 	Intent             string             `json:"intent"`
 	PartySize          *int32             `json:"party_size"`
-	PreferredDates     []byte             `json:"preferred_dates"`
+	PreferredDates     json.RawMessage    `json:"preferred_dates"`
 	Note               *string            `json:"note"`
 	Status             *string            `json:"status"`
 	PurchaseMode       string             `json:"purchase_mode"`
@@ -1375,7 +1376,7 @@ type CreateServiceBookingParams struct {
 	TierPriceAmount    *int64             `json:"tier_price_amount"`
 	ProviderUserID     pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
-	Meta               []byte             `json:"meta"`
+	Meta               json.RawMessage    `json:"meta"`
 }
 
 // ---------------------------------------------------------------------
@@ -2162,7 +2163,7 @@ type GetListingCouponByCodeRow struct {
 	FirstTimeOnly  bool               `json:"first_time_only"`
 	OrganizationID pgtype.UUID        `json:"organization_id"`
 	Position       int32              `json:"position"`
-	Overrides      []byte             `json:"overrides"`
+	Overrides      json.RawMessage    `json:"overrides"`
 }
 
 func (q *Queries) GetListingCouponByCode(ctx context.Context, arg GetListingCouponByCodeParams) (GetListingCouponByCodeRow, error) {
@@ -2349,13 +2350,13 @@ type GetMentorshipListingByAuthorRow struct {
 	Capacity               *int32             `json:"capacity"`
 	AvailableFrom          pgtype.Date        `json:"available_from"`
 	AvailableUntil         pgtype.Date        `json:"available_until"`
-	Faqs                   []byte             `json:"faqs"`
-	Steps                  []byte             `json:"steps"`
-	SellingPoints          []byte             `json:"selling_points"`
-	Facts                  []byte             `json:"facts"`
-	Highlights             []byte             `json:"highlights"`
-	Included               []byte             `json:"included"`
-	Audience               []byte             `json:"audience"`
+	Faqs                   json.RawMessage    `json:"faqs"`
+	Steps                  json.RawMessage    `json:"steps"`
+	SellingPoints          json.RawMessage    `json:"selling_points"`
+	Facts                  json.RawMessage    `json:"facts"`
+	Highlights             json.RawMessage    `json:"highlights"`
+	Included               json.RawMessage    `json:"included"`
+	Audience               json.RawMessage    `json:"audience"`
 	AuthorName             string             `json:"author_name"`
 	AuthorAvatar           *string            `json:"author_avatar"`
 	AuthorCover            *string            `json:"author_cover"`
@@ -2671,7 +2672,7 @@ type GetServiceBookingDetailRow struct {
 	OrgID                      pgtype.UUID        `json:"org_id"`
 	Intent                     string             `json:"intent"`
 	PartySize                  int32              `json:"party_size"`
-	PreferredDates             []byte             `json:"preferred_dates"`
+	PreferredDates             json.RawMessage    `json:"preferred_dates"`
 	Note                       *string            `json:"note"`
 	Status                     string             `json:"status"`
 	PurchaseMode               string             `json:"purchase_mode"`
@@ -2699,7 +2700,7 @@ type GetServiceBookingDetailRow struct {
 	TierPriceAmount            *int64             `json:"tier_price_amount"`
 	ProviderUserID             pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID         pgtype.UUID        `json:"destination_space_id"`
-	Meta                       []byte             `json:"meta"`
+	Meta                       json.RawMessage    `json:"meta"`
 	ListingContentID           pgtype.UUID        `json:"listing_content_id"`
 	ListingTitle               string             `json:"listing_title"`
 	ListingSlug                string             `json:"listing_slug"`
@@ -2935,13 +2936,13 @@ type GetServiceListingByContentIDRow struct {
 	Capacity               *int32             `json:"capacity"`
 	AvailableFrom          pgtype.Date        `json:"available_from"`
 	AvailableUntil         pgtype.Date        `json:"available_until"`
-	Faqs                   []byte             `json:"faqs"`
-	Steps                  []byte             `json:"steps"`
-	SellingPoints          []byte             `json:"selling_points"`
-	Facts                  []byte             `json:"facts"`
-	Highlights             []byte             `json:"highlights"`
-	Included               []byte             `json:"included"`
-	Audience               []byte             `json:"audience"`
+	Faqs                   json.RawMessage    `json:"faqs"`
+	Steps                  json.RawMessage    `json:"steps"`
+	SellingPoints          json.RawMessage    `json:"selling_points"`
+	Facts                  json.RawMessage    `json:"facts"`
+	Highlights             json.RawMessage    `json:"highlights"`
+	Included               json.RawMessage    `json:"included"`
+	Audience               json.RawMessage    `json:"audience"`
 	AuthorName             string             `json:"author_name"`
 	AuthorAvatar           *string            `json:"author_avatar"`
 	AuthorCover            *string            `json:"author_cover"`
@@ -3167,13 +3168,13 @@ type GetServiceListingBySlugRow struct {
 	Capacity               *int32             `json:"capacity"`
 	AvailableFrom          pgtype.Date        `json:"available_from"`
 	AvailableUntil         pgtype.Date        `json:"available_until"`
-	Faqs                   []byte             `json:"faqs"`
-	Steps                  []byte             `json:"steps"`
-	SellingPoints          []byte             `json:"selling_points"`
-	Facts                  []byte             `json:"facts"`
-	Highlights             []byte             `json:"highlights"`
-	Included               []byte             `json:"included"`
-	Audience               []byte             `json:"audience"`
+	Faqs                   json.RawMessage    `json:"faqs"`
+	Steps                  json.RawMessage    `json:"steps"`
+	SellingPoints          json.RawMessage    `json:"selling_points"`
+	Facts                  json.RawMessage    `json:"facts"`
+	Highlights             json.RawMessage    `json:"highlights"`
+	Included               json.RawMessage    `json:"included"`
+	Audience               json.RawMessage    `json:"audience"`
 	AuthorName             string             `json:"author_name"`
 	AuthorAvatar           *string            `json:"author_avatar"`
 	AuthorCover            *string            `json:"author_cover"`
@@ -3612,7 +3613,7 @@ type ListActiveServiceListingCouponsRow struct {
 	FirstTimeOnly  bool               `json:"first_time_only"`
 	OrganizationID pgtype.UUID        `json:"organization_id"`
 	Position       int32              `json:"position"`
-	Overrides      []byte             `json:"overrides"`
+	Overrides      json.RawMessage    `json:"overrides"`
 }
 
 func (q *Queries) ListActiveServiceListingCoupons(ctx context.Context, listingMetaID pgtype.UUID) ([]ListActiveServiceListingCouponsRow, error) {
@@ -3853,7 +3854,7 @@ type ListPendingBookingsDueReminderRow struct {
 	OrgID              pgtype.UUID        `json:"org_id"`
 	Intent             string             `json:"intent"`
 	PartySize          int32              `json:"party_size"`
-	PreferredDates     []byte             `json:"preferred_dates"`
+	PreferredDates     json.RawMessage    `json:"preferred_dates"`
 	Note               *string            `json:"note"`
 	Status             string             `json:"status"`
 	PurchaseMode       string             `json:"purchase_mode"`
@@ -3881,7 +3882,7 @@ type ListPendingBookingsDueReminderRow struct {
 	TierPriceAmount    *int64             `json:"tier_price_amount"`
 	ProviderUserID     pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
-	Meta               []byte             `json:"meta"`
+	Meta               json.RawMessage    `json:"meta"`
 	ListingContentID   pgtype.UUID        `json:"listing_content_id"`
 	ListingTitle       string             `json:"listing_title"`
 	ListingSlug        string             `json:"listing_slug"`
@@ -4009,7 +4010,7 @@ type ListServiceBookingsByOrgRow struct {
 	OrgID                      pgtype.UUID        `json:"org_id"`
 	Intent                     string             `json:"intent"`
 	PartySize                  int32              `json:"party_size"`
-	PreferredDates             []byte             `json:"preferred_dates"`
+	PreferredDates             json.RawMessage    `json:"preferred_dates"`
 	Note                       *string            `json:"note"`
 	Status                     string             `json:"status"`
 	PurchaseMode               string             `json:"purchase_mode"`
@@ -4037,7 +4038,7 @@ type ListServiceBookingsByOrgRow struct {
 	TierPriceAmount            *int64             `json:"tier_price_amount"`
 	ProviderUserID             pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID         pgtype.UUID        `json:"destination_space_id"`
-	Meta                       []byte             `json:"meta"`
+	Meta                       json.RawMessage    `json:"meta"`
 	ListingContentID           pgtype.UUID        `json:"listing_content_id"`
 	ListingTitle               string             `json:"listing_title"`
 	ListingSlug                string             `json:"listing_slug"`
@@ -4209,7 +4210,7 @@ type ListServiceBookingsByProviderUserRow struct {
 	OrgID                      pgtype.UUID        `json:"org_id"`
 	Intent                     string             `json:"intent"`
 	PartySize                  int32              `json:"party_size"`
-	PreferredDates             []byte             `json:"preferred_dates"`
+	PreferredDates             json.RawMessage    `json:"preferred_dates"`
 	Note                       *string            `json:"note"`
 	Status                     string             `json:"status"`
 	PurchaseMode               string             `json:"purchase_mode"`
@@ -4237,7 +4238,7 @@ type ListServiceBookingsByProviderUserRow struct {
 	TierPriceAmount            *int64             `json:"tier_price_amount"`
 	ProviderUserID             pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID         pgtype.UUID        `json:"destination_space_id"`
-	Meta                       []byte             `json:"meta"`
+	Meta                       json.RawMessage    `json:"meta"`
 	ListingContentID           pgtype.UUID        `json:"listing_content_id"`
 	ListingTitle               string             `json:"listing_title"`
 	ListingSlug                string             `json:"listing_slug"`
@@ -4406,7 +4407,7 @@ type ListServiceBookingsByUserRow struct {
 	OrgID                    pgtype.UUID        `json:"org_id"`
 	Intent                   string             `json:"intent"`
 	PartySize                int32              `json:"party_size"`
-	PreferredDates           []byte             `json:"preferred_dates"`
+	PreferredDates           json.RawMessage    `json:"preferred_dates"`
 	Note                     *string            `json:"note"`
 	Status                   string             `json:"status"`
 	PurchaseMode             string             `json:"purchase_mode"`
@@ -4434,7 +4435,7 @@ type ListServiceBookingsByUserRow struct {
 	TierPriceAmount          *int64             `json:"tier_price_amount"`
 	ProviderUserID           pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID       pgtype.UUID        `json:"destination_space_id"`
-	Meta                     []byte             `json:"meta"`
+	Meta                     json.RawMessage    `json:"meta"`
 	ListingContentID         pgtype.UUID        `json:"listing_content_id"`
 	ListingTitle             string             `json:"listing_title"`
 	ListingSlug              string             `json:"listing_slug"`
@@ -4616,7 +4617,7 @@ type ListServiceListingCouponsRow struct {
 	FirstTimeOnly  bool               `json:"first_time_only"`
 	OrganizationID pgtype.UUID        `json:"organization_id"`
 	Position       int32              `json:"position"`
-	Overrides      []byte             `json:"overrides"`
+	Overrides      json.RawMessage    `json:"overrides"`
 }
 
 // ---------------------------------------------------------------------
@@ -4868,8 +4869,8 @@ type ListServiceListingsRow struct {
 	Capacity               *int32             `json:"capacity"`
 	AvailableFrom          pgtype.Date        `json:"available_from"`
 	AvailableUntil         pgtype.Date        `json:"available_until"`
-	Faqs                   []byte             `json:"faqs"`
-	Steps                  []byte             `json:"steps"`
+	Faqs                   json.RawMessage    `json:"faqs"`
+	Steps                  json.RawMessage    `json:"steps"`
 	AuthorName             string             `json:"author_name"`
 	AuthorAvatar           *string            `json:"author_avatar"`
 	AuthorCover            *string            `json:"author_cover"`
@@ -5111,8 +5112,8 @@ type ListServiceListingsByOrgRow struct {
 	Capacity               *int32             `json:"capacity"`
 	AvailableFrom          pgtype.Date        `json:"available_from"`
 	AvailableUntil         pgtype.Date        `json:"available_until"`
-	Faqs                   []byte             `json:"faqs"`
-	Steps                  []byte             `json:"steps"`
+	Faqs                   json.RawMessage    `json:"faqs"`
+	Steps                  json.RawMessage    `json:"steps"`
 	AuthorName             string             `json:"author_name"`
 	AuthorAvatar           *string            `json:"author_avatar"`
 	AuthorCover            *string            `json:"author_cover"`
@@ -5394,7 +5395,7 @@ type LockCouponForRedemptionRow struct {
 	FirstTimeOnly  bool               `json:"first_time_only"`
 	OrganizationID pgtype.UUID        `json:"organization_id"`
 	Position       int32              `json:"position"`
-	Overrides      []byte             `json:"overrides"`
+	Overrides      json.RawMessage    `json:"overrides"`
 }
 
 // Lock the coupon row for a redemption commit — the booking create path
@@ -5693,14 +5694,14 @@ WHERE content_id = $8
 `
 
 type UpdateMentorShadowMetaContentParams struct {
-	SellingPoints []byte      `json:"selling_points"`
-	Facts         []byte      `json:"facts"`
-	Highlights    []byte      `json:"highlights"`
-	Audience      []byte      `json:"audience"`
-	Included      []byte      `json:"included"`
-	Faqs          []byte      `json:"faqs"`
-	Steps         []byte      `json:"steps"`
-	ContentID     pgtype.UUID `json:"content_id"`
+	SellingPoints json.RawMessage `json:"selling_points"`
+	Facts         json.RawMessage `json:"facts"`
+	Highlights    json.RawMessage `json:"highlights"`
+	Audience      json.RawMessage `json:"audience"`
+	Included      json.RawMessage `json:"included"`
+	Faqs          json.RawMessage `json:"faqs"`
+	Steps         json.RawMessage `json:"steps"`
+	ContentID     pgtype.UUID     `json:"content_id"`
 }
 
 // §114 2026-10-10: mentor-profile PATCH syncs the shadow listing's page
@@ -5887,31 +5888,31 @@ RETURNING id, content_id, org_id, service_category, destination_space_id, city_s
 `
 
 type UpdateServiceListingMetaParams struct {
-	OrgID              pgtype.UUID `json:"org_id"`
-	ServiceCategory    *string     `json:"service_category"`
-	DestinationSpaceID pgtype.UUID `json:"destination_space_id"`
-	CitySpaceID        pgtype.UUID `json:"city_space_id"`
-	OriginCommunities  []string    `json:"origin_communities"`
-	IsRemote           *bool       `json:"is_remote"`
-	WebsiteUrl         *string     `json:"website_url"`
-	BookingUrl         *string     `json:"booking_url"`
-	PriceRange         *string     `json:"price_range"`
-	ListingKind        *string     `json:"listing_kind"`
-	PriceAmount        *int64      `json:"price_amount"`
-	PriceCurrency      *string     `json:"price_currency"`
-	PricePer           *string     `json:"price_per"`
-	PurchaseMode       *string     `json:"purchase_mode"`
-	Capacity           *int32      `json:"capacity"`
-	AvailableFrom      pgtype.Date `json:"available_from"`
-	AvailableUntil     pgtype.Date `json:"available_until"`
-	Faqs               []byte      `json:"faqs"`
-	Steps              []byte      `json:"steps"`
-	SellingPoints      []byte      `json:"selling_points"`
-	Facts              []byte      `json:"facts"`
-	Highlights         []byte      `json:"highlights"`
-	Audience           []byte      `json:"audience"`
-	Included           []byte      `json:"included"`
-	ContentID          pgtype.UUID `json:"content_id"`
+	OrgID              pgtype.UUID     `json:"org_id"`
+	ServiceCategory    *string         `json:"service_category"`
+	DestinationSpaceID pgtype.UUID     `json:"destination_space_id"`
+	CitySpaceID        pgtype.UUID     `json:"city_space_id"`
+	OriginCommunities  []string        `json:"origin_communities"`
+	IsRemote           *bool           `json:"is_remote"`
+	WebsiteUrl         *string         `json:"website_url"`
+	BookingUrl         *string         `json:"booking_url"`
+	PriceRange         *string         `json:"price_range"`
+	ListingKind        *string         `json:"listing_kind"`
+	PriceAmount        *int64          `json:"price_amount"`
+	PriceCurrency      *string         `json:"price_currency"`
+	PricePer           *string         `json:"price_per"`
+	PurchaseMode       *string         `json:"purchase_mode"`
+	Capacity           *int32          `json:"capacity"`
+	AvailableFrom      pgtype.Date     `json:"available_from"`
+	AvailableUntil     pgtype.Date     `json:"available_until"`
+	Faqs               json.RawMessage `json:"faqs"`
+	Steps              json.RawMessage `json:"steps"`
+	SellingPoints      json.RawMessage `json:"selling_points"`
+	Facts              json.RawMessage `json:"facts"`
+	Highlights         json.RawMessage `json:"highlights"`
+	Audience           json.RawMessage `json:"audience"`
+	Included           json.RawMessage `json:"included"`
+	ContentID          pgtype.UUID     `json:"content_id"`
 }
 
 // Full-row update of the mutable §98/§111 fields. Verification and claim

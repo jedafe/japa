@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -529,11 +530,11 @@ RETURNING id, actor, did, checks, passed, run_by, created_at
 `
 
 type InsertAtprotoConformanceRunParams struct {
-	Actor  string      `json:"actor"`
-	Did    string      `json:"did"`
-	Checks []byte      `json:"checks"`
-	Passed bool        `json:"passed"`
-	RunBy  pgtype.UUID `json:"run_by"`
+	Actor  string          `json:"actor"`
+	Did    string          `json:"did"`
+	Checks json.RawMessage `json:"checks"`
+	Passed bool            `json:"passed"`
+	RunBy  pgtype.UUID     `json:"run_by"`
 }
 
 // §127 admin: persist a conformance run result (checks as jsonb array).

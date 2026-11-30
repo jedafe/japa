@@ -354,7 +354,7 @@ func redactAnonymousComments[T any](
 // soft-deleted comment row so it can be returned as a "[deleted]" tombstone
 // without leaking the original content (Section 49, C-009). Author identity
 // is retained — it was public information when the comment was live.
-func scrubDeletedComment(deletedAt pgtype.Timestamptz, body *[]byte, isEdited *bool, userVote *int16) {
+func scrubDeletedComment(deletedAt pgtype.Timestamptz, body *json.RawMessage, isEdited *bool, userVote *int16) {
 	if !deletedAt.Valid {
 		return
 	}

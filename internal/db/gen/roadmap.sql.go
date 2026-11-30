@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -371,9 +372,9 @@ SELECT key, enabled, config FROM feature_flags WHERE key = $1
 `
 
 type GetFeatureFlagRowByKeyRow struct {
-	Key     string `json:"key"`
-	Enabled bool   `json:"enabled"`
-	Config  []byte `json:"config"`
+	Key     string          `json:"key"`
+	Enabled bool            `json:"enabled"`
+	Config  json.RawMessage `json:"config"`
 }
 
 // Flag row existence + config read for link validation, delete detection,

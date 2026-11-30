@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -498,15 +499,15 @@ RETURNING id, user_id, provider, label, account, currency_code, is_verified, is_
 `
 
 type InsertWithdrawalMethodParams struct {
-	UserID       pgtype.UUID `json:"user_id"`
-	Provider     string      `json:"provider"`
-	Label        *string     `json:"label"`
-	Account      string      `json:"account"`
-	CurrencyCode *string     `json:"currency_code"`
-	IsVerified   bool        `json:"is_verified"`
-	IsDefault    bool        `json:"is_default"`
-	IsActive     bool        `json:"is_active"`
-	Metadata     []byte      `json:"metadata"`
+	UserID       pgtype.UUID     `json:"user_id"`
+	Provider     string          `json:"provider"`
+	Label        *string         `json:"label"`
+	Account      string          `json:"account"`
+	CurrencyCode *string         `json:"currency_code"`
+	IsVerified   bool            `json:"is_verified"`
+	IsDefault    bool            `json:"is_default"`
+	IsActive     bool            `json:"is_active"`
+	Metadata     json.RawMessage `json:"metadata"`
 }
 
 func (q *Queries) InsertWithdrawalMethod(ctx context.Context, arg InsertWithdrawalMethodParams) (WalletWithdrawalMethod, error) {
@@ -960,8 +961,8 @@ WHERE id = $2
 `
 
 type UpdateWithdrawalMethodMetadataParams struct {
-	Metadata []byte      `json:"metadata"`
-	ID       pgtype.UUID `json:"id"`
+	Metadata json.RawMessage `json:"metadata"`
+	ID       pgtype.UUID     `json:"id"`
 }
 
 // Cache provider-side artifacts on the method (e.g. Paystack
@@ -1040,12 +1041,12 @@ RETURNING id, type, name, is_active, is_default, config, supported_currencies, c
 `
 
 type UpsertPayoutProviderParams struct {
-	Type                string   `json:"type"`
-	Name                string   `json:"name"`
-	IsActive            bool     `json:"is_active"`
-	IsDefault           bool     `json:"is_default"`
-	Config              []byte   `json:"config"`
-	SupportedCurrencies []string `json:"supported_currencies"`
+	Type                string          `json:"type"`
+	Name                string          `json:"name"`
+	IsActive            bool            `json:"is_active"`
+	IsDefault           bool            `json:"is_default"`
+	Config              json.RawMessage `json:"config"`
+	SupportedCurrencies []string        `json:"supported_currencies"`
 }
 
 func (q *Queries) UpsertPayoutProvider(ctx context.Context, arg UpsertPayoutProviderParams) (PayoutProvider, error) {

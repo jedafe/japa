@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -32,7 +33,7 @@ type ConfirmStablecoinActivityParams struct {
 	TxSignature        *string            `json:"tx_signature"`
 	Slot               *int64             `json:"slot"`
 	OccurredAt         pgtype.Timestamptz `json:"occurred_at"`
-	Raw                []byte             `json:"raw"`
+	Raw                json.RawMessage    `json:"raw"`
 	ID                 pgtype.UUID        `json:"id"`
 }
 
@@ -602,7 +603,7 @@ type InsertStablecoinActivityParams struct {
 	Slot               *int64             `json:"slot"`
 	Status             string             `json:"status"`
 	OccurredAt         pgtype.Timestamptz `json:"occurred_at"`
-	Raw                []byte             `json:"raw"`
+	Raw                json.RawMessage    `json:"raw"`
 }
 
 // =====================
@@ -654,11 +655,11 @@ RETURNING id, user_id, chain, address, locator, status, recovery_methods, delega
 `
 
 type InsertStablecoinWalletParams struct {
-	UserID          pgtype.UUID `json:"user_id"`
-	Chain           string      `json:"chain"`
-	Address         string      `json:"address"`
-	Locator         string      `json:"locator"`
-	RecoveryMethods []byte      `json:"recovery_methods"`
+	UserID          pgtype.UUID     `json:"user_id"`
+	Chain           string          `json:"chain"`
+	Address         string          `json:"address"`
+	Locator         string          `json:"locator"`
+	RecoveryMethods json.RawMessage `json:"recovery_methods"`
 }
 
 // Stablecoin Wallets (Section 128)
@@ -1285,7 +1286,7 @@ type SetServiceEscrowStateParams struct {
 	State                string             `json:"state"`
 	FundedSig            *string            `json:"funded_sig"`
 	ReleaseSig           *string            `json:"release_sig"`
-	ArbiterDecision      []byte             `json:"arbiter_decision"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
 	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
 	ID                   pgtype.UUID        `json:"id"`
 }
@@ -1380,8 +1381,8 @@ WHERE id = $2
 `
 
 type SetStablecoinWalletDelegatedSignerParams struct {
-	DelegatedSigner []byte      `json:"delegated_signer"`
-	ID              pgtype.UUID `json:"id"`
+	DelegatedSigner json.RawMessage `json:"delegated_signer"`
+	ID              pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) SetStablecoinWalletDelegatedSigner(ctx context.Context, arg SetStablecoinWalletDelegatedSignerParams) error {
@@ -1396,8 +1397,8 @@ WHERE id = $2
 `
 
 type SetStablecoinWalletRecoveryMethodsParams struct {
-	RecoveryMethods []byte      `json:"recovery_methods"`
-	ID              pgtype.UUID `json:"id"`
+	RecoveryMethods json.RawMessage `json:"recovery_methods"`
+	ID              pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) SetStablecoinWalletRecoveryMethods(ctx context.Context, arg SetStablecoinWalletRecoveryMethodsParams) error {

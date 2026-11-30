@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -102,23 +103,23 @@ RETURNING id, group_id, label, key, field_type, options, embed_platforms,
 `
 
 type CreateCustomFieldParams struct {
-	GroupID        pgtype.UUID `json:"group_id"`
-	Label          string      `json:"label"`
-	Key            string      `json:"key"`
-	FieldType      string      `json:"field_type"`
-	Options        []byte      `json:"options"`
-	EmbedPlatforms []string    `json:"embed_platforms"`
-	Placeholder    *string     `json:"placeholder"`
-	DefaultValue   *string     `json:"default_value"`
-	IsRequired     bool        `json:"is_required"`
-	IsSystem       bool        `json:"is_system"`
-	ShowInFrontend bool        `json:"show_in_frontend"`
-	Filterable     bool        `json:"filterable"`
-	Sortable       bool        `json:"sortable"`
-	Searchable     bool        `json:"searchable"`
-	Position       int32       `json:"position"`
-	Section        *string     `json:"section"`
-	Config         interface{} `json:"config"`
+	GroupID        pgtype.UUID     `json:"group_id"`
+	Label          string          `json:"label"`
+	Key            string          `json:"key"`
+	FieldType      string          `json:"field_type"`
+	Options        json.RawMessage `json:"options"`
+	EmbedPlatforms []string        `json:"embed_platforms"`
+	Placeholder    *string         `json:"placeholder"`
+	DefaultValue   *string         `json:"default_value"`
+	IsRequired     bool            `json:"is_required"`
+	IsSystem       bool            `json:"is_system"`
+	ShowInFrontend bool            `json:"show_in_frontend"`
+	Filterable     bool            `json:"filterable"`
+	Sortable       bool            `json:"sortable"`
+	Searchable     bool            `json:"searchable"`
+	Position       int32           `json:"position"`
+	Section        *string         `json:"section"`
+	Config         interface{}     `json:"config"`
 }
 
 type CreateCustomFieldRow struct {
@@ -127,7 +128,7 @@ type CreateCustomFieldRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -139,7 +140,7 @@ type CreateCustomFieldRow struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	Section        *string            `json:"section"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -336,7 +337,7 @@ type GetCustomFieldByGroupAndKeyRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -394,7 +395,7 @@ type GetCustomFieldByIDRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -449,7 +450,7 @@ type GetCustomFieldByKeyRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -591,7 +592,7 @@ type ListAllCustomFieldsRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -729,11 +730,11 @@ WHERE options ? 'computed'
 `
 
 type ListComputedFieldDefsRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Key       string      `json:"key"`
-	FieldType string      `json:"field_type"`
-	Options   []byte      `json:"options"`
-	GroupID   pgtype.UUID `json:"group_id"`
+	ID        pgtype.UUID     `json:"id"`
+	Key       string          `json:"key"`
+	FieldType string          `json:"field_type"`
+	Options   json.RawMessage `json:"options"`
+	GroupID   pgtype.UUID     `json:"group_id"`
 }
 
 // Returns every field whose options declare a computed spec (§80 page
@@ -967,13 +968,13 @@ type ListCustomFieldValuesWithDefsByEntityRow struct {
 	ValueNumber   pgtype.Numeric     `json:"value_number"`
 	ValueBool     *bool              `json:"value_bool"`
 	ValueDate     pgtype.Timestamptz `json:"value_date"`
-	ValueJson     []byte             `json:"value_json"`
+	ValueJson     json.RawMessage    `json:"value_json"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	FieldLabel    string             `json:"field_label"`
 	FieldKey      string             `json:"field_key"`
 	FieldType     string             `json:"field_type"`
-	FieldOptions  []byte             `json:"field_options"`
+	FieldOptions  json.RawMessage    `json:"field_options"`
 	FieldPosition int32              `json:"field_position"`
 	FieldGroupID  pgtype.UUID        `json:"field_group_id"`
 	FieldSection  *string            `json:"field_section"`
@@ -1053,13 +1054,13 @@ type ListCustomFieldValuesWithDefsForEntitiesRow struct {
 	ValueNumber   pgtype.Numeric     `json:"value_number"`
 	ValueBool     *bool              `json:"value_bool"`
 	ValueDate     pgtype.Timestamptz `json:"value_date"`
-	ValueJson     []byte             `json:"value_json"`
+	ValueJson     json.RawMessage    `json:"value_json"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	FieldLabel    string             `json:"field_label"`
 	FieldKey      string             `json:"field_key"`
 	FieldType     string             `json:"field_type"`
-	FieldOptions  []byte             `json:"field_options"`
+	FieldOptions  json.RawMessage    `json:"field_options"`
 	FieldPosition int32              `json:"field_position"`
 	FieldGroupID  pgtype.UUID        `json:"field_group_id"`
 	FieldSection  *string            `json:"field_section"`
@@ -1124,7 +1125,7 @@ type ListCustomFieldsByGroupRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -1136,7 +1137,7 @@ type ListCustomFieldsByGroupRow struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	Section        *string            `json:"section"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1365,33 +1366,33 @@ RETURNING id, group_id, label, key, field_type, options, embed_platforms,
 `
 
 type UpdateCustomFieldParams struct {
-	Label                string      `json:"label"`
-	FieldType            string      `json:"field_type"`
-	UpdateOptions        bool        `json:"update_options"`
-	Options              []byte      `json:"options"`
-	UpdateEmbedPlatforms bool        `json:"update_embed_platforms"`
-	EmbedPlatforms       []string    `json:"embed_platforms"`
-	UpdatePlaceholder    bool        `json:"update_placeholder"`
-	Placeholder          *string     `json:"placeholder"`
-	UpdateDefaultValue   bool        `json:"update_default_value"`
-	DefaultValue         *string     `json:"default_value"`
-	UpdateIsRequired     bool        `json:"update_is_required"`
-	IsRequired           bool        `json:"is_required"`
-	UpdateShowInFrontend bool        `json:"update_show_in_frontend"`
-	ShowInFrontend       bool        `json:"show_in_frontend"`
-	UpdateFilterable     bool        `json:"update_filterable"`
-	Filterable           bool        `json:"filterable"`
-	UpdateSortable       bool        `json:"update_sortable"`
-	Sortable             bool        `json:"sortable"`
-	UpdateSearchable     bool        `json:"update_searchable"`
-	Searchable           bool        `json:"searchable"`
-	UpdatePosition       bool        `json:"update_position"`
-	Position             int32       `json:"position"`
-	UpdateSection        bool        `json:"update_section"`
-	Section              string      `json:"section"`
-	UpdateConfig         bool        `json:"update_config"`
-	Config               []byte      `json:"config"`
-	ID                   pgtype.UUID `json:"id"`
+	Label                string          `json:"label"`
+	FieldType            string          `json:"field_type"`
+	UpdateOptions        bool            `json:"update_options"`
+	Options              json.RawMessage `json:"options"`
+	UpdateEmbedPlatforms bool            `json:"update_embed_platforms"`
+	EmbedPlatforms       []string        `json:"embed_platforms"`
+	UpdatePlaceholder    bool            `json:"update_placeholder"`
+	Placeholder          *string         `json:"placeholder"`
+	UpdateDefaultValue   bool            `json:"update_default_value"`
+	DefaultValue         *string         `json:"default_value"`
+	UpdateIsRequired     bool            `json:"update_is_required"`
+	IsRequired           bool            `json:"is_required"`
+	UpdateShowInFrontend bool            `json:"update_show_in_frontend"`
+	ShowInFrontend       bool            `json:"show_in_frontend"`
+	UpdateFilterable     bool            `json:"update_filterable"`
+	Filterable           bool            `json:"filterable"`
+	UpdateSortable       bool            `json:"update_sortable"`
+	Sortable             bool            `json:"sortable"`
+	UpdateSearchable     bool            `json:"update_searchable"`
+	Searchable           bool            `json:"searchable"`
+	UpdatePosition       bool            `json:"update_position"`
+	Position             int32           `json:"position"`
+	UpdateSection        bool            `json:"update_section"`
+	Section              string          `json:"section"`
+	UpdateConfig         bool            `json:"update_config"`
+	Config               json.RawMessage `json:"config"`
+	ID                   pgtype.UUID     `json:"id"`
 }
 
 type UpdateCustomFieldRow struct {
@@ -1400,7 +1401,7 @@ type UpdateCustomFieldRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -1412,7 +1413,7 @@ type UpdateCustomFieldRow struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	Section        *string            `json:"section"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1538,7 +1539,7 @@ type UpsertCustomFieldValueParams struct {
 	ValueNumber pgtype.Numeric     `json:"value_number"`
 	ValueBool   *bool              `json:"value_bool"`
 	ValueDate   pgtype.Timestamptz `json:"value_date"`
-	ValueJson   []byte             `json:"value_json"`
+	ValueJson   json.RawMessage    `json:"value_json"`
 	Source      string             `json:"source"`
 }
 

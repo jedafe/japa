@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -243,12 +244,12 @@ type CreateNextActionRuleParams struct {
 	Enabled          bool               `json:"enabled"`
 	Priority         int32              `json:"priority"`
 	Upsell           bool               `json:"upsell"`
-	Audience         []byte             `json:"audience"`
-	Conditions       []byte             `json:"conditions"`
-	Payload          []byte             `json:"payload"`
-	Channels         []byte             `json:"channels"`
-	CompletionSignal []byte             `json:"completion_signal"`
-	Frequency        []byte             `json:"frequency"`
+	Audience         json.RawMessage    `json:"audience"`
+	Conditions       json.RawMessage    `json:"conditions"`
+	Payload          json.RawMessage    `json:"payload"`
+	Channels         json.RawMessage    `json:"channels"`
+	CompletionSignal json.RawMessage    `json:"completion_signal"`
+	Frequency        json.RawMessage    `json:"frequency"`
 	ValidFrom        pgtype.Timestamptz `json:"valid_from"`
 	ValidUntil       pgtype.Timestamptz `json:"valid_until"`
 	CreatedBy        pgtype.UUID        `json:"created_by"`
@@ -882,12 +883,12 @@ type UpdateNextActionRuleParams struct {
 	Enabled          bool               `json:"enabled"`
 	Priority         int32              `json:"priority"`
 	Upsell           bool               `json:"upsell"`
-	Audience         []byte             `json:"audience"`
-	Conditions       []byte             `json:"conditions"`
-	Payload          []byte             `json:"payload"`
-	Channels         []byte             `json:"channels"`
-	CompletionSignal []byte             `json:"completion_signal"`
-	Frequency        []byte             `json:"frequency"`
+	Audience         json.RawMessage    `json:"audience"`
+	Conditions       json.RawMessage    `json:"conditions"`
+	Payload          json.RawMessage    `json:"payload"`
+	Channels         json.RawMessage    `json:"channels"`
+	CompletionSignal json.RawMessage    `json:"completion_signal"`
+	Frequency        json.RawMessage    `json:"frequency"`
 	ValidFrom        pgtype.Timestamptz `json:"valid_from"`
 	ValidUntil       pgtype.Timestamptz `json:"valid_until"`
 	ID               pgtype.UUID        `json:"id"`

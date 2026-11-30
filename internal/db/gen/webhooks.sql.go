@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -89,10 +90,10 @@ RETURNING id
 `
 
 type CreateWebhookDeliveryParams struct {
-	EndpointID pgtype.UUID `json:"endpoint_id"`
-	EventID    pgtype.UUID `json:"event_id"`
-	EventType  string      `json:"event_type"`
-	Payload    []byte      `json:"payload"`
+	EndpointID pgtype.UUID     `json:"endpoint_id"`
+	EventID    pgtype.UUID     `json:"event_id"`
+	EventType  string          `json:"event_type"`
+	Payload    json.RawMessage `json:"payload"`
 }
 
 func (q *Queries) CreateWebhookDelivery(ctx context.Context, arg CreateWebhookDeliveryParams) (pgtype.UUID, error) {
@@ -254,7 +255,7 @@ type GetWebhookDeliveryRow struct {
 	EndpointID       pgtype.UUID        `json:"endpoint_id"`
 	EventID          pgtype.UUID        `json:"event_id"`
 	EventType        string             `json:"event_type"`
-	Payload          []byte             `json:"payload"`
+	Payload          json.RawMessage    `json:"payload"`
 	Status           string             `json:"status"`
 	Attempts         int32              `json:"attempts"`
 	LastError        *string            `json:"last_error"`
@@ -299,7 +300,7 @@ type GetWebhookDeliveryForPlatformRow struct {
 	EndpointID       pgtype.UUID        `json:"endpoint_id"`
 	EventID          pgtype.UUID        `json:"event_id"`
 	EventType        string             `json:"event_type"`
-	Payload          []byte             `json:"payload"`
+	Payload          json.RawMessage    `json:"payload"`
 	Status           string             `json:"status"`
 	Attempts         int32              `json:"attempts"`
 	LastError        *string            `json:"last_error"`
@@ -471,7 +472,7 @@ type ListWebhookDeliveriesRow struct {
 	EndpointID       pgtype.UUID        `json:"endpoint_id"`
 	EventID          pgtype.UUID        `json:"event_id"`
 	EventType        string             `json:"event_type"`
-	Payload          []byte             `json:"payload"`
+	Payload          json.RawMessage    `json:"payload"`
 	Status           string             `json:"status"`
 	Attempts         int32              `json:"attempts"`
 	LastError        *string            `json:"last_error"`

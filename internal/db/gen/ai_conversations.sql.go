@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -253,9 +254,9 @@ WHERE user_id = $1
 // =====================================================================
 // Per-user AI preferences (user_preferences.ai_prefs jsonb)
 // =====================================================================
-func (q *Queries) GetAIPreferences(ctx context.Context, userID pgtype.UUID) ([]byte, error) {
+func (q *Queries) GetAIPreferences(ctx context.Context, userID pgtype.UUID) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, getAIPreferences, userID)
-	var ai_prefs []byte
+	var ai_prefs json.RawMessage
 	err := row.Scan(&ai_prefs)
 	return ai_prefs, err
 }
@@ -624,17 +625,17 @@ RETURNING ai_prefs
 `
 
 type MergeAIPreferencesParams struct {
-	UserID  pgtype.UUID `json:"user_id"`
-	AiPrefs []byte      `json:"ai_prefs"`
+	UserID  pgtype.UUID     `json:"user_id"`
+	AiPrefs json.RawMessage `json:"ai_prefs"`
 }
 
 // Top-level JSONB merge for independent AI preference writers. The patch
 // contains only keys the caller supplied; jsonb concatenation preserves all
 // omitted keys. Being one upsert statement makes concurrent PATCH-like PUTs
 // atomic instead of read-merge-write lost updates.
-func (q *Queries) MergeAIPreferences(ctx context.Context, arg MergeAIPreferencesParams) ([]byte, error) {
+func (q *Queries) MergeAIPreferences(ctx context.Context, arg MergeAIPreferencesParams) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, mergeAIPreferences, arg.UserID, arg.AiPrefs)
-	var ai_prefs []byte
+	var ai_prefs json.RawMessage
 	err := row.Scan(&ai_prefs)
 	return ai_prefs, err
 }
@@ -706,8 +707,8 @@ ON CONFLICT (user_id) DO UPDATE SET
 `
 
 type UpsertAIPreferencesParams struct {
-	UserID  pgtype.UUID `json:"user_id"`
-	AiPrefs []byte      `json:"ai_prefs"`
+	UserID  pgtype.UUID     `json:"user_id"`
+	AiPrefs json.RawMessage `json:"ai_prefs"`
 }
 
 // Standalone upsert — does not touch dark_mode/language. INSERT supplies

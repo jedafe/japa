@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -703,10 +704,10 @@ RETURNING id, user_id, activity_key, reference, payload, processed, processed_at
 `
 
 type InsertActivityEventParams struct {
-	UserID      pgtype.UUID `json:"user_id"`
-	ActivityKey string      `json:"activity_key"`
-	Reference   string      `json:"reference"`
-	Payload     []byte      `json:"payload"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	ActivityKey string          `json:"activity_key"`
+	Reference   string          `json:"reference"`
+	Payload     json.RawMessage `json:"payload"`
 }
 
 // =====================
@@ -853,11 +854,11 @@ VALUES ($1, $2, $3, $4, $5::jsonb)
 `
 
 type InsertWalletAuditLogParams struct {
-	ActorUserID pgtype.UUID `json:"actor_user_id"`
-	ActionType  string      `json:"action_type"`
-	TargetType  *string     `json:"target_type"`
-	TargetID    pgtype.UUID `json:"target_id"`
-	Metadata    []byte      `json:"metadata"`
+	ActorUserID pgtype.UUID     `json:"actor_user_id"`
+	ActionType  string          `json:"action_type"`
+	TargetType  *string         `json:"target_type"`
+	TargetID    pgtype.UUID     `json:"target_id"`
+	Metadata    json.RawMessage `json:"metadata"`
 }
 
 // Canonical admin-action trail for monetary wallet mutations.

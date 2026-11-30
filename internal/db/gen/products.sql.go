@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -145,7 +146,7 @@ type AdminListProductTypesRow struct {
 	Label        string             `json:"label"`
 	Icon         *string            `json:"icon"`
 	IsEnabled    bool               `json:"is_enabled"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 	ProductCount int64              `json:"product_count"`
@@ -583,20 +584,20 @@ ORDER BY cfga.position, g.created_at, f.position, f.created_at
 `
 
 type ListProductTypeGroupsWithFieldsRow struct {
-	GroupID       pgtype.UUID `json:"group_id"`
-	GroupSlug     string      `json:"group_slug"`
-	GroupName     string      `json:"group_name"`
-	GroupPosition int32       `json:"group_position"`
-	FieldID       pgtype.UUID `json:"field_id"`
-	Key           *string     `json:"key"`
-	Label         *string     `json:"label"`
-	FieldType     *string     `json:"field_type"`
-	Options       []byte      `json:"options"`
-	Placeholder   *string     `json:"placeholder"`
-	DefaultValue  *string     `json:"default_value"`
-	IsRequired    *bool       `json:"is_required"`
-	FieldPosition *int32      `json:"field_position"`
-	Section       *string     `json:"section"`
+	GroupID       pgtype.UUID     `json:"group_id"`
+	GroupSlug     string          `json:"group_slug"`
+	GroupName     string          `json:"group_name"`
+	GroupPosition int32           `json:"group_position"`
+	FieldID       pgtype.UUID     `json:"field_id"`
+	Key           *string         `json:"key"`
+	Label         *string         `json:"label"`
+	FieldType     *string         `json:"field_type"`
+	Options       json.RawMessage `json:"options"`
+	Placeholder   *string         `json:"placeholder"`
+	DefaultValue  *string         `json:"default_value"`
+	IsRequired    *bool           `json:"is_required"`
+	FieldPosition *int32          `json:"field_position"`
+	Section       *string         `json:"section"`
 }
 
 // Field schema for a product type: groups bound via
@@ -717,21 +718,21 @@ RETURNING id, slug, label, icon, is_enabled, config
 `
 
 type UpdateProductTypeParams struct {
-	Label       *string  `json:"label"`
-	ClearFields []string `json:"clear_fields"`
-	Icon        *string  `json:"icon"`
-	IsEnabled   *bool    `json:"is_enabled"`
-	Config      []byte   `json:"config"`
-	Slug        string   `json:"slug"`
+	Label       *string         `json:"label"`
+	ClearFields []string        `json:"clear_fields"`
+	Icon        *string         `json:"icon"`
+	IsEnabled   *bool           `json:"is_enabled"`
+	Config      json.RawMessage `json:"config"`
+	Slug        string          `json:"slug"`
 }
 
 type UpdateProductTypeRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Slug      string      `json:"slug"`
-	Label     string      `json:"label"`
-	Icon      *string     `json:"icon"`
-	IsEnabled bool        `json:"is_enabled"`
-	Config    []byte      `json:"config"`
+	ID        pgtype.UUID     `json:"id"`
+	Slug      string          `json:"slug"`
+	Label     string          `json:"label"`
+	Icon      *string         `json:"icon"`
+	IsEnabled bool            `json:"is_enabled"`
+	Config    json.RawMessage `json:"config"`
 }
 
 func (q *Queries) UpdateProductType(ctx context.Context, arg UpdateProductTypeParams) (UpdateProductTypeRow, error) {

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -1977,12 +1978,12 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type InsertAPRemoteCommentParams struct {
-	ContentID       pgtype.UUID `json:"content_id"`
-	ParentID        pgtype.UUID `json:"parent_id"`
-	Body            []byte      `json:"body"`
-	Depth           int32       `json:"depth"`
-	RemoteApActorID pgtype.UUID `json:"remote_ap_actor_id"`
-	RemoteUri       *string     `json:"remote_uri"`
+	ContentID       pgtype.UUID     `json:"content_id"`
+	ParentID        pgtype.UUID     `json:"parent_id"`
+	Body            json.RawMessage `json:"body"`
+	Depth           int32           `json:"depth"`
+	RemoteApActorID pgtype.UUID     `json:"remote_ap_actor_id"`
+	RemoteUri       *string         `json:"remote_uri"`
 }
 
 // Remote AP reply (§126 Create{inReplyTo}): author_user_id stays NULL —
@@ -2041,12 +2042,12 @@ RETURNING id, activity_ap_id, activity_type, activity_json, local_actor_id, inbo
 `
 
 type InsertFederationDeliveryParams struct {
-	ActivityApID  string      `json:"activity_ap_id"`
-	ActivityType  string      `json:"activity_type"`
-	ActivityJson  []byte      `json:"activity_json"`
-	LocalActorID  pgtype.UUID `json:"local_actor_id"`
-	InboxUrl      string      `json:"inbox_url"`
-	RemoteActorID pgtype.UUID `json:"remote_actor_id"`
+	ActivityApID  string          `json:"activity_ap_id"`
+	ActivityType  string          `json:"activity_type"`
+	ActivityJson  json.RawMessage `json:"activity_json"`
+	LocalActorID  pgtype.UUID     `json:"local_actor_id"`
+	InboxUrl      string          `json:"inbox_url"`
+	RemoteActorID pgtype.UUID     `json:"remote_actor_id"`
 }
 
 // (activity_ap_id, inbox_url) unique — fanout replays dedup at the
@@ -2091,13 +2092,13 @@ RETURNING id, activity_ap_id, activity_type, actor_url, key_id, signature_valid,
 `
 
 type InsertFederationInboundParams struct {
-	ActivityApID   *string     `json:"activity_ap_id"`
-	ActivityType   string      `json:"activity_type"`
-	ActorUrl       *string     `json:"actor_url"`
-	KeyID          *string     `json:"key_id"`
-	SignatureValid bool        `json:"signature_valid"`
-	Payload        []byte      `json:"payload"`
-	Status         interface{} `json:"status"`
+	ActivityApID   *string         `json:"activity_ap_id"`
+	ActivityType   string          `json:"activity_type"`
+	ActorUrl       *string         `json:"actor_url"`
+	KeyID          *string         `json:"key_id"`
+	SignatureValid bool            `json:"signature_valid"`
+	Payload        json.RawMessage `json:"payload"`
+	Status         interface{}     `json:"status"`
 }
 
 // The partial unique on activity_ap_id is the DB-level dedup backstop

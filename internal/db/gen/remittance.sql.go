@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -75,15 +76,15 @@ RETURNING id, name, slug, logo_media_id, website_url, data_source, api_config, i
 `
 
 type CreateRemittanceProviderParams struct {
-	Name         string      `json:"name"`
-	Slug         string      `json:"slug"`
-	LogoMediaID  pgtype.UUID `json:"logo_media_id"`
-	WebsiteUrl   *string     `json:"website_url"`
-	DataSource   string      `json:"data_source"`
-	ApiConfig    []byte      `json:"api_config"`
-	IsActive     bool        `json:"is_active"`
-	IsBenchmark  *bool       `json:"is_benchmark"`
-	DisplayOrder int32       `json:"display_order"`
+	Name         string          `json:"name"`
+	Slug         string          `json:"slug"`
+	LogoMediaID  pgtype.UUID     `json:"logo_media_id"`
+	WebsiteUrl   *string         `json:"website_url"`
+	DataSource   string          `json:"data_source"`
+	ApiConfig    json.RawMessage `json:"api_config"`
+	IsActive     bool            `json:"is_active"`
+	IsBenchmark  *bool           `json:"is_benchmark"`
+	DisplayOrder int32           `json:"display_order"`
 }
 
 // remittance.sql — Remittance Rate Tracker queries (Section 74, ADR-075).
@@ -211,7 +212,7 @@ type GetLatestRatesForCorridorRow struct {
 	VerificationStatus  string             `json:"verification_status"`
 	FreshnessScore      int32              `json:"freshness_score"`
 	OverrideSource      string             `json:"override_source"`
-	EditorialOverrides  []byte             `json:"editorial_overrides"`
+	EditorialOverrides  json.RawMessage    `json:"editorial_overrides"`
 	ProviderName        string             `json:"provider_name"`
 	ProviderSlug        string             `json:"provider_slug"`
 	ProviderWebsite     *string            `json:"provider_website"`
@@ -713,13 +714,13 @@ RETURNING id, name, slug, logo_media_id, website_url, data_source, api_config, i
 `
 
 type UpdateRemittanceProviderParams struct {
-	Name         *string     `json:"name"`
-	WebsiteUrl   *string     `json:"website_url"`
-	ApiConfig    []byte      `json:"api_config"`
-	IsActive     *bool       `json:"is_active"`
-	IsBenchmark  *bool       `json:"is_benchmark"`
-	DisplayOrder *int32      `json:"display_order"`
-	ID           pgtype.UUID `json:"id"`
+	Name         *string         `json:"name"`
+	WebsiteUrl   *string         `json:"website_url"`
+	ApiConfig    json.RawMessage `json:"api_config"`
+	IsActive     *bool           `json:"is_active"`
+	IsBenchmark  *bool           `json:"is_benchmark"`
+	DisplayOrder *int32          `json:"display_order"`
+	ID           pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateRemittanceProvider(ctx context.Context, arg UpdateRemittanceProviderParams) (RemittanceProvider, error) {

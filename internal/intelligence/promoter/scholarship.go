@@ -805,13 +805,13 @@ func applyStrSliceFieldFn(overrides map[string]struct{}, key string, get func() 
 }
 
 // applyJSONField applies a JSONB extraction field.
-func applyJSONField(overrides map[string]struct{}, ext extractor.Extraction, key string, dst *[]byte, current []byte, changed *[]string) {
-	applyJSONFieldFn(overrides, key, func() []byte { return jsonbField(ext, key) }, dst, current, changed)
+func applyJSONField(overrides map[string]struct{}, ext extractor.Extraction, key string, dst *json.RawMessage, current json.RawMessage, changed *[]string) {
+	applyJSONFieldFn(overrides, key, func() json.RawMessage { return jsonbField(ext, key) }, dst, current, changed)
 }
 
 // applyJSONFieldFn applies a JSONB extraction via a custom getter, used when
 // the extraction key differs from the override/column key.
-func applyJSONFieldFn(overrides map[string]struct{}, key string, get func() []byte, dst *[]byte, current []byte, changed *[]string) {
+func applyJSONFieldFn(overrides map[string]struct{}, key string, get func() json.RawMessage, dst *json.RawMessage, current json.RawMessage, changed *[]string) {
 	if _, ov := overrides[key]; ov {
 		return
 	}

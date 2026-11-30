@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -189,14 +190,14 @@ RETURNING id, event_type, user_id, entity_type, entity_id, meta, country_code, s
 `
 
 type CreatePlatformEventParams struct {
-	EventType   string      `json:"event_type"`
-	UserID      pgtype.UUID `json:"user_id"`
-	EntityType  *string     `json:"entity_type"`
-	EntityID    pgtype.UUID `json:"entity_id"`
-	Meta        []byte      `json:"meta"`
-	CountryCode *string     `json:"country_code"`
-	SessionID   *string     `json:"session_id"`
-	IsSynthetic bool        `json:"is_synthetic"`
+	EventType   string          `json:"event_type"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	EntityType  *string         `json:"entity_type"`
+	EntityID    pgtype.UUID     `json:"entity_id"`
+	Meta        json.RawMessage `json:"meta"`
+	CountryCode *string         `json:"country_code"`
+	SessionID   *string         `json:"session_id"`
+	IsSynthetic bool            `json:"is_synthetic"`
 }
 
 type CreatePlatformEventRow struct {
@@ -205,7 +206,7 @@ type CreatePlatformEventRow struct {
 	UserID      pgtype.UUID        `json:"user_id"`
 	EntityType  *string            `json:"entity_type"`
 	EntityID    pgtype.UUID        `json:"entity_id"`
-	Meta        []byte             `json:"meta"`
+	Meta        json.RawMessage    `json:"meta"`
 	CountryCode *string            `json:"country_code"`
 	SessionID   *string            `json:"session_id"`
 	IsSynthetic bool               `json:"is_synthetic"`
@@ -273,10 +274,10 @@ SELECT i.id, i.scan_type, i.severity, i.finding, i.meta, i.resolved_at, i.create
 `
 
 type CreateSecurityScanResultParams struct {
-	ScanType string `json:"scan_type"`
-	Severity string `json:"severity"`
-	Finding  string `json:"finding"`
-	Meta     []byte `json:"meta"`
+	ScanType string          `json:"scan_type"`
+	Severity string          `json:"severity"`
+	Finding  string          `json:"finding"`
+	Meta     json.RawMessage `json:"meta"`
 }
 
 type CreateSecurityScanResultRow struct {
@@ -284,7 +285,7 @@ type CreateSecurityScanResultRow struct {
 	ScanType   string             `json:"scan_type"`
 	Severity   string             `json:"severity"`
 	Finding    string             `json:"finding"`
-	Meta       []byte             `json:"meta"`
+	Meta       json.RawMessage    `json:"meta"`
 	ResolvedAt pgtype.Timestamptz `json:"resolved_at"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
@@ -1143,7 +1144,7 @@ type GetUnresolvedCriticalFindingsRow struct {
 	ScanType  string             `json:"scan_type"`
 	Severity  string             `json:"severity"`
 	Finding   string             `json:"finding"`
-	Meta      []byte             `json:"meta"`
+	Meta      json.RawMessage    `json:"meta"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1496,7 +1497,7 @@ type ListPlatformEventsRow struct {
 	UserID      pgtype.UUID        `json:"user_id"`
 	EntityType  *string            `json:"entity_type"`
 	EntityID    pgtype.UUID        `json:"entity_id"`
-	Meta        []byte             `json:"meta"`
+	Meta        json.RawMessage    `json:"meta"`
 	CountryCode *string            `json:"country_code"`
 	SessionID   *string            `json:"session_id"`
 	IsSynthetic bool               `json:"is_synthetic"`

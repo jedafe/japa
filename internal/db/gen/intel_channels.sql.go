@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -34,11 +35,11 @@ VALUES ($1,$2,$3,$4,$5) RETURNING id, channel_id, payload, headers, content_type
 `
 
 type CreateIntelInboundEventParams struct {
-	ChannelID   pgtype.UUID `json:"channel_id"`
-	Payload     []byte      `json:"payload"`
-	Headers     []byte      `json:"headers"`
-	ContentType *string     `json:"content_type"`
-	ContentHash string      `json:"content_hash"`
+	ChannelID   pgtype.UUID     `json:"channel_id"`
+	Payload     []byte          `json:"payload"`
+	Headers     json.RawMessage `json:"headers"`
+	ContentType *string         `json:"content_type"`
+	ContentHash string          `json:"content_hash"`
 }
 
 func (q *Queries) CreateIntelInboundEvent(ctx context.Context, arg CreateIntelInboundEventParams) (IntelInboundEvent, error) {
@@ -76,19 +77,19 @@ RETURNING id, source_id, label, entry_url, crawl_method, entity_types, pipeline,
 `
 
 type CreateIntelSourceChannelParams struct {
-	SourceID             pgtype.UUID `json:"source_id"`
-	Label                string      `json:"label"`
-	EntryUrl             string      `json:"entry_url"`
-	CrawlMethod          string      `json:"crawl_method"`
-	EntityTypes          []string    `json:"entity_types"`
-	Pipeline             string      `json:"pipeline"`
-	ProviderConfig       []byte      `json:"provider_config"`
-	CrawlFrequencyMins   int32       `json:"crawl_frequency_mins"`
-	Enabled              bool        `json:"enabled"`
-	Origin               string      `json:"origin"`
-	RelevanceMode        string      `json:"relevance_mode"`
-	RelevanceTopics      []string    `json:"relevance_topics"`
-	RelevanceUrlPatterns []string    `json:"relevance_url_patterns"`
+	SourceID             pgtype.UUID     `json:"source_id"`
+	Label                string          `json:"label"`
+	EntryUrl             string          `json:"entry_url"`
+	CrawlMethod          string          `json:"crawl_method"`
+	EntityTypes          []string        `json:"entity_types"`
+	Pipeline             string          `json:"pipeline"`
+	ProviderConfig       json.RawMessage `json:"provider_config"`
+	CrawlFrequencyMins   int32           `json:"crawl_frequency_mins"`
+	Enabled              bool            `json:"enabled"`
+	Origin               string          `json:"origin"`
+	RelevanceMode        string          `json:"relevance_mode"`
+	RelevanceTopics      []string        `json:"relevance_topics"`
+	RelevanceUrlPatterns []string        `json:"relevance_url_patterns"`
 }
 
 // intel_channels.sql — queries for intel_source_channels and
@@ -368,9 +369,9 @@ ORDER BY retrieved_at DESC LIMIT 1
 // previous top-level capture — intelFetchChannel forwards
 // ETag/Last-Modified as If-None-Match/If-Modified-Since so an unchanged
 // upstream answers 304 (no body) instead of re-shipping the page.
-func (q *Queries) GetLatestIntelRawDocHTTPHeadersByChannel(ctx context.Context, channelID pgtype.UUID) ([]byte, error) {
+func (q *Queries) GetLatestIntelRawDocHTTPHeadersByChannel(ctx context.Context, channelID pgtype.UUID) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, getLatestIntelRawDocHTTPHeadersByChannel, channelID)
-	var http_headers []byte
+	var http_headers json.RawMessage
 	err := row.Scan(&http_headers)
 	return http_headers, err
 }
@@ -948,14 +949,14 @@ WHERE id = $1 RETURNING id, source_id, label, entry_url, crawl_method, entity_ty
 `
 
 type UpdateIntelSourceChannelParams struct {
-	ID                 pgtype.UUID `json:"id"`
-	Label              *string     `json:"label"`
-	EntryUrl           *string     `json:"entry_url"`
-	CrawlMethod        *string     `json:"crawl_method"`
-	Pipeline           *string     `json:"pipeline"`
-	ProviderConfig     []byte      `json:"provider_config"`
-	CrawlFrequencyMins *int32      `json:"crawl_frequency_mins"`
-	Enabled            *bool       `json:"enabled"`
+	ID                 pgtype.UUID     `json:"id"`
+	Label              *string         `json:"label"`
+	EntryUrl           *string         `json:"entry_url"`
+	CrawlMethod        *string         `json:"crawl_method"`
+	Pipeline           *string         `json:"pipeline"`
+	ProviderConfig     json.RawMessage `json:"provider_config"`
+	CrawlFrequencyMins *int32          `json:"crawl_frequency_mins"`
+	Enabled            *bool           `json:"enabled"`
 }
 
 // NOTE: array columns are NOT here — COALESCE can't distinguish "don't
@@ -1011,9 +1012,9 @@ WHERE id = $1
 `
 
 type UpdateIntelSourceProbeParams struct {
-	ID              pgtype.UUID `json:"id"`
-	ProbeReport     []byte      `json:"probe_report"`
-	DetectedMethods []string    `json:"detected_methods"`
+	ID              pgtype.UUID     `json:"id"`
+	ProbeReport     json.RawMessage `json:"probe_report"`
+	DetectedMethods []string        `json:"detected_methods"`
 }
 
 func (q *Queries) UpdateIntelSourceProbe(ctx context.Context, arg UpdateIntelSourceProbeParams) error {

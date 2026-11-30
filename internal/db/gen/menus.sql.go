@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -93,20 +94,20 @@ RETURNING id, menu_id, parent_id, label, url, icon, sort_order,
 `
 
 type CreateMenuItemParams struct {
-	MenuID           pgtype.UUID `json:"menu_id"`
-	ParentID         pgtype.UUID `json:"parent_id"`
-	Label            string      `json:"label"`
-	Url              string      `json:"url"`
-	Icon             *string     `json:"icon"`
-	SortOrder        int32       `json:"sort_order"`
-	PermissionNode   *string     `json:"permission_node"`
-	Visibility       string      `json:"visibility"`
-	Target           string      `json:"target"`
-	IsAdSlot         bool        `json:"is_ad_slot"`
-	AdSlotConfig     []byte      `json:"ad_slot_config"`
-	RequiredGroupIds []byte      `json:"required_group_ids"`
-	FeatureFlag      *string     `json:"feature_flag"`
-	Status           string      `json:"status"`
+	MenuID           pgtype.UUID     `json:"menu_id"`
+	ParentID         pgtype.UUID     `json:"parent_id"`
+	Label            string          `json:"label"`
+	Url              string          `json:"url"`
+	Icon             *string         `json:"icon"`
+	SortOrder        int32           `json:"sort_order"`
+	PermissionNode   *string         `json:"permission_node"`
+	Visibility       string          `json:"visibility"`
+	Target           string          `json:"target"`
+	IsAdSlot         bool            `json:"is_ad_slot"`
+	AdSlotConfig     json.RawMessage `json:"ad_slot_config"`
+	RequiredGroupIds json.RawMessage `json:"required_group_ids"`
+	FeatureFlag      *string         `json:"feature_flag"`
+	Status           string          `json:"status"`
 }
 
 type CreateMenuItemRow struct {
@@ -121,9 +122,9 @@ type CreateMenuItemRow struct {
 	Visibility       string             `json:"visibility"`
 	Target           string             `json:"target"`
 	IsAdSlot         bool               `json:"is_ad_slot"`
-	AdSlotConfig     []byte             `json:"ad_slot_config"`
+	AdSlotConfig     json.RawMessage    `json:"ad_slot_config"`
 	Status           string             `json:"status"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	FeatureFlag      *string            `json:"feature_flag"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
@@ -276,9 +277,9 @@ type GetMenuItemRow struct {
 	Visibility       string             `json:"visibility"`
 	Target           string             `json:"target"`
 	IsAdSlot         bool               `json:"is_ad_slot"`
-	AdSlotConfig     []byte             `json:"ad_slot_config"`
+	AdSlotConfig     json.RawMessage    `json:"ad_slot_config"`
 	Status           string             `json:"status"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	FeatureFlag      *string            `json:"feature_flag"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
@@ -358,9 +359,9 @@ type ListMenuItemsRow struct {
 	Visibility       string             `json:"visibility"`
 	Target           string             `json:"target"`
 	IsAdSlot         bool               `json:"is_ad_slot"`
-	AdSlotConfig     []byte             `json:"ad_slot_config"`
+	AdSlotConfig     json.RawMessage    `json:"ad_slot_config"`
 	Status           string             `json:"status"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	FeatureFlag      *string            `json:"feature_flag"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
@@ -544,20 +545,20 @@ RETURNING id, menu_id, parent_id, label, url, icon, sort_order,
 `
 
 type UpdateMenuItemParams struct {
-	Label            string      `json:"label"`
-	Url              string      `json:"url"`
-	Icon             *string     `json:"icon"`
-	ParentID         pgtype.UUID `json:"parent_id"`
-	SortOrder        int32       `json:"sort_order"`
-	PermissionNode   *string     `json:"permission_node"`
-	Visibility       string      `json:"visibility"`
-	Target           string      `json:"target"`
-	IsAdSlot         bool        `json:"is_ad_slot"`
-	AdSlotConfig     []byte      `json:"ad_slot_config"`
-	Status           string      `json:"status"`
-	RequiredGroupIds []byte      `json:"required_group_ids"`
-	FeatureFlag      *string     `json:"feature_flag"`
-	ID               pgtype.UUID `json:"id"`
+	Label            string          `json:"label"`
+	Url              string          `json:"url"`
+	Icon             *string         `json:"icon"`
+	ParentID         pgtype.UUID     `json:"parent_id"`
+	SortOrder        int32           `json:"sort_order"`
+	PermissionNode   *string         `json:"permission_node"`
+	Visibility       string          `json:"visibility"`
+	Target           string          `json:"target"`
+	IsAdSlot         bool            `json:"is_ad_slot"`
+	AdSlotConfig     json.RawMessage `json:"ad_slot_config"`
+	Status           string          `json:"status"`
+	RequiredGroupIds json.RawMessage `json:"required_group_ids"`
+	FeatureFlag      *string         `json:"feature_flag"`
+	ID               pgtype.UUID     `json:"id"`
 }
 
 type UpdateMenuItemRow struct {
@@ -572,9 +573,9 @@ type UpdateMenuItemRow struct {
 	Visibility       string             `json:"visibility"`
 	Target           string             `json:"target"`
 	IsAdSlot         bool               `json:"is_ad_slot"`
-	AdSlotConfig     []byte             `json:"ad_slot_config"`
+	AdSlotConfig     json.RawMessage    `json:"ad_slot_config"`
 	Status           string             `json:"status"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	FeatureFlag      *string            `json:"feature_flag"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`

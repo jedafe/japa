@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -80,15 +81,15 @@ RETURNING id, user_id, profile_id, disclosure_mode, autonomy_mode, voice_prompt,
 `
 
 type CreateAIPersonaParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	ProfileID      pgtype.UUID `json:"profile_id"`
-	DisclosureMode string      `json:"disclosure_mode"`
-	AutonomyMode   string      `json:"autonomy_mode"`
-	VoiceID        pgtype.UUID `json:"voice_id"`
-	VoicePrompt    *string     `json:"voice_prompt"`
-	ActivityPolicy []byte      `json:"activity_policy"`
-	Status         string      `json:"status"`
-	CreatedBy      pgtype.UUID `json:"created_by"`
+	UserID         pgtype.UUID     `json:"user_id"`
+	ProfileID      pgtype.UUID     `json:"profile_id"`
+	DisclosureMode string          `json:"disclosure_mode"`
+	AutonomyMode   string          `json:"autonomy_mode"`
+	VoiceID        pgtype.UUID     `json:"voice_id"`
+	VoicePrompt    *string         `json:"voice_prompt"`
+	ActivityPolicy json.RawMessage `json:"activity_policy"`
+	Status         string          `json:"status"`
+	CreatedBy      pgtype.UUID     `json:"created_by"`
 }
 
 // =====================================================================
@@ -296,7 +297,7 @@ type GetAIPersonaByIDRow struct {
 	VoiceID             pgtype.UUID        `json:"voice_id"`
 	VoicePromptOverride *string            `json:"voice_prompt_override"`
 	VoicePrompt         string             `json:"voice_prompt"`
-	ActivityPolicy      []byte             `json:"activity_policy"`
+	ActivityPolicy      json.RawMessage    `json:"activity_policy"`
 	Status              string             `json:"status"`
 	CreatedBy           pgtype.UUID        `json:"created_by"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
@@ -403,7 +404,7 @@ type GetAIPersonaByUserIDRow struct {
 	VoiceID             pgtype.UUID        `json:"voice_id"`
 	VoicePromptOverride *string            `json:"voice_prompt_override"`
 	VoicePrompt         string             `json:"voice_prompt"`
-	ActivityPolicy      []byte             `json:"activity_policy"`
+	ActivityPolicy      json.RawMessage    `json:"activity_policy"`
 	Status              string             `json:"status"`
 	CreatedBy           pgtype.UUID        `json:"created_by"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
@@ -561,7 +562,7 @@ type ListAIPersonasRow struct {
 	VoiceID             pgtype.UUID        `json:"voice_id"`
 	VoicePromptOverride *string            `json:"voice_prompt_override"`
 	VoicePrompt         string             `json:"voice_prompt"`
-	ActivityPolicy      []byte             `json:"activity_policy"`
+	ActivityPolicy      json.RawMessage    `json:"activity_policy"`
 	Status              string             `json:"status"`
 	CreatedBy           pgtype.UUID        `json:"created_by"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
@@ -742,7 +743,7 @@ type ListPersonaActivityRow struct {
 	EventType   string             `json:"event_type"`
 	EntityType  *string            `json:"entity_type"`
 	EntityID    pgtype.UUID        `json:"entity_id"`
-	Meta        []byte             `json:"meta"`
+	Meta        json.RawMessage    `json:"meta"`
 	IsSynthetic bool               `json:"is_synthetic"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
@@ -967,13 +968,13 @@ RETURNING id, user_id, profile_id, disclosure_mode, autonomy_mode, voice_prompt,
 `
 
 type UpdateAIPersonaParams struct {
-	DisclosureMode *string     `json:"disclosure_mode"`
-	AutonomyMode   *string     `json:"autonomy_mode"`
-	VoiceID        pgtype.UUID `json:"voice_id"`
-	VoicePrompt    *string     `json:"voice_prompt"`
-	ActivityPolicy []byte      `json:"activity_policy"`
-	Status         *string     `json:"status"`
-	ID             pgtype.UUID `json:"id"`
+	DisclosureMode *string         `json:"disclosure_mode"`
+	AutonomyMode   *string         `json:"autonomy_mode"`
+	VoiceID        pgtype.UUID     `json:"voice_id"`
+	VoicePrompt    *string         `json:"voice_prompt"`
+	ActivityPolicy json.RawMessage `json:"activity_policy"`
+	Status         *string         `json:"status"`
+	ID             pgtype.UUID     `json:"id"`
 }
 
 // =====================================================================

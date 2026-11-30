@@ -44,9 +44,9 @@ type ConversationStore interface {
 	AIConversationExistsIncludingDeleted(ctx context.Context, arg gen.AIConversationExistsIncludingDeletedParams) (bool, error)
 	GetAIConversationByLegacyRef(ctx context.Context, arg gen.GetAIConversationByLegacyRefParams) (gen.AiConversation, error)
 	ListAIConversationLegacyRefsForUser(ctx context.Context, userID pgtype.UUID) ([]string, error)
-	GetAIPreferences(ctx context.Context, userID pgtype.UUID) ([]byte, error)
+	GetAIPreferences(ctx context.Context, userID pgtype.UUID) (json.RawMessage, error)
 	UpsertAIPreferences(ctx context.Context, arg gen.UpsertAIPreferencesParams) error
-	MergeAIPreferences(ctx context.Context, arg gen.MergeAIPreferencesParams) ([]byte, error)
+	MergeAIPreferences(ctx context.Context, arg gen.MergeAIPreferencesParams) (json.RawMessage, error)
 }
 
 // ErrConversationNotFound is returned by owner-scoped lookups/deletes when

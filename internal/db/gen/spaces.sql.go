@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -158,7 +159,7 @@ type AdminListSpacesRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -824,24 +825,24 @@ RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
 `
 
 type CreateSpaceParams struct {
-	ParentID         pgtype.UUID `json:"parent_id"`
-	SpaceTypeID      pgtype.UUID `json:"space_type_id"`
-	Name             string      `json:"name"`
-	Slug             string      `json:"slug"`
-	Description      *string     `json:"description"`
-	WikiContent      []byte      `json:"wiki_content"`
-	GeoCode          *string     `json:"geo_code"`
-	Level            string      `json:"level"`
-	Visibility       string      `json:"visibility"`
-	PostingPerm      string      `json:"posting_perm"`
-	ReplyingPerm     string      `json:"replying_perm"`
-	CommentingPerm   string      `json:"commenting_perm"`
-	JoiningPerm      string      `json:"joining_perm"`
-	Status           string      `json:"status"`
-	CreatorUserID    pgtype.UUID `json:"creator_user_id"`
-	FederateOptOut   interface{} `json:"federate_opt_out"`
-	Verified         interface{} `json:"verified"`
-	VerificationType interface{} `json:"verification_type"`
+	ParentID         pgtype.UUID     `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID     `json:"space_type_id"`
+	Name             string          `json:"name"`
+	Slug             string          `json:"slug"`
+	Description      *string         `json:"description"`
+	WikiContent      json.RawMessage `json:"wiki_content"`
+	GeoCode          *string         `json:"geo_code"`
+	Level            string          `json:"level"`
+	Visibility       string          `json:"visibility"`
+	PostingPerm      string          `json:"posting_perm"`
+	ReplyingPerm     string          `json:"replying_perm"`
+	CommentingPerm   string          `json:"commenting_perm"`
+	JoiningPerm      string          `json:"joining_perm"`
+	Status           string          `json:"status"`
+	CreatorUserID    pgtype.UUID     `json:"creator_user_id"`
+	FederateOptOut   interface{}     `json:"federate_opt_out"`
+	Verified         interface{}     `json:"verified"`
+	VerificationType interface{}     `json:"verification_type"`
 }
 
 type CreateSpaceRow struct {
@@ -851,7 +852,7 @@ type CreateSpaceRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1130,7 +1131,7 @@ type FindCitySpaceByNameRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1335,7 +1336,7 @@ type FindStateSpaceByNameRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1416,7 +1417,7 @@ type GetChildSpacesByParentIDRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1523,7 +1524,7 @@ type GetParentSpacesBySpaceIDRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1668,7 +1669,7 @@ type GetPublicSpaceByGeoCodeRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1750,7 +1751,7 @@ type GetPublicSpaceBySlugRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1831,7 +1832,7 @@ type GetSpaceByGeoCodeRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1907,7 +1908,7 @@ type GetSpaceByIDRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -1992,7 +1993,7 @@ type GetSpaceBySlugRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -2675,7 +2676,7 @@ type ListChildSpacesRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -2768,7 +2769,7 @@ type ListCitiesByStateIDRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -2972,7 +2973,7 @@ type ListPublicSpacesByMemberUserRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -3950,7 +3951,7 @@ type ListSpacesRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -4083,7 +4084,7 @@ type ListSpacesByAncestorAndTypeRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -4201,7 +4202,7 @@ type ListSpacesByLevelRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -4511,7 +4512,7 @@ type ListSpacesByParentAndLevelRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -4664,7 +4665,7 @@ type ListSpacesByParentPaginatedRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -4787,7 +4788,7 @@ type ListSpacesByTypeRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -4935,7 +4936,7 @@ type ListSpacesByTypePaginatedRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -5128,7 +5129,7 @@ type ListSpacesPaginatedRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -5255,7 +5256,7 @@ type ListStatesByCountryGeoCodeRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -5815,18 +5816,18 @@ RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
 `
 
 type UpdateSpaceParams struct {
-	Name           string      `json:"name"`
-	Description    *string     `json:"description"`
-	WikiContent    []byte      `json:"wiki_content"`
-	GeoCode        *string     `json:"geo_code"`
-	Visibility     string      `json:"visibility"`
-	PostingPerm    string      `json:"posting_perm"`
-	ReplyingPerm   string      `json:"replying_perm"`
-	CommentingPerm string      `json:"commenting_perm"`
-	JoiningPerm    string      `json:"joining_perm"`
-	Status         string      `json:"status"`
-	FederateOptOut *bool       `json:"federate_opt_out"`
-	ID             pgtype.UUID `json:"id"`
+	Name           string          `json:"name"`
+	Description    *string         `json:"description"`
+	WikiContent    json.RawMessage `json:"wiki_content"`
+	GeoCode        *string         `json:"geo_code"`
+	Visibility     string          `json:"visibility"`
+	PostingPerm    string          `json:"posting_perm"`
+	ReplyingPerm   string          `json:"replying_perm"`
+	CommentingPerm string          `json:"commenting_perm"`
+	JoiningPerm    string          `json:"joining_perm"`
+	Status         string          `json:"status"`
+	FederateOptOut *bool           `json:"federate_opt_out"`
+	ID             pgtype.UUID     `json:"id"`
 }
 
 type UpdateSpaceRow struct {
@@ -5836,7 +5837,7 @@ type UpdateSpaceRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -5929,7 +5930,7 @@ type UpdateSpaceHeaderImageIDRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -6047,7 +6048,7 @@ type UpdateSpaceLogoMediaIDRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`
@@ -6200,7 +6201,7 @@ type UpdateSpaceSlugRow struct {
 	Name             string             `json:"name"`
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
-	WikiContent      []byte             `json:"wiki_content"`
+	WikiContent      json.RawMessage    `json:"wiki_content"`
 	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
 	GeoCode          *string            `json:"geo_code"`

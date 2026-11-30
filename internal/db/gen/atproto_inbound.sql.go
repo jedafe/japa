@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -207,12 +208,12 @@ RETURNING id
 `
 
 type InsertAtprotoInboundParams struct {
-	EventUri   string `json:"event_uri"`
-	EventSeq   int64  `json:"event_seq"`
-	Did        string `json:"did"`
-	Collection string `json:"collection"`
-	Operation  string `json:"operation"`
-	Payload    []byte `json:"payload"`
+	EventUri   string          `json:"event_uri"`
+	EventSeq   int64           `json:"event_seq"`
+	Did        string          `json:"did"`
+	Collection string          `json:"collection"`
+	Operation  string          `json:"operation"`
+	Payload    json.RawMessage `json:"payload"`
 }
 
 // Audit ledger insert doubles as the DB-level dedupe: the (event_uri,
@@ -248,12 +249,12 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type InsertAtprotoRemoteCommentParams struct {
-	ContentID            pgtype.UUID `json:"content_id"`
-	ParentID             pgtype.UUID `json:"parent_id"`
-	Body                 []byte      `json:"body"`
-	Depth                int32       `json:"depth"`
-	RemoteAtprotoActorID pgtype.UUID `json:"remote_atproto_actor_id"`
-	RemoteUri            *string     `json:"remote_uri"`
+	ContentID            pgtype.UUID     `json:"content_id"`
+	ParentID             pgtype.UUID     `json:"parent_id"`
+	Body                 json.RawMessage `json:"body"`
+	Depth                int32           `json:"depth"`
+	RemoteAtprotoActorID pgtype.UUID     `json:"remote_atproto_actor_id"`
+	RemoteUri            *string         `json:"remote_uri"`
 }
 
 // Remote reply: author_user_id stays NULL; provenance lives on
@@ -471,8 +472,8 @@ WHERE remote_uri = $2 AND deleted_at IS NULL
 `
 
 type UpdateAtprotoRemoteCommentBodyParams struct {
-	Body      []byte  `json:"body"`
-	RemoteUri *string `json:"remote_uri"`
+	Body      json.RawMessage `json:"body"`
+	RemoteUri *string         `json:"remote_uri"`
 }
 
 // Remote edit ops carry the full updated record — refresh the local copy

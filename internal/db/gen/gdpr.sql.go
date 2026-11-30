@@ -548,13 +548,13 @@ RETURNING id, actor_user_id, impersonated_user_id, action_type,
 `
 
 type CreateAuditLogParams struct {
-	ActorUserID        pgtype.UUID   `json:"actor_user_id"`
-	ImpersonatedUserID pgtype.UUID   `json:"impersonated_user_id"`
-	ActionType         string        `json:"action_type"`
-	TargetType         *string       `json:"target_type"`
-	TargetID           pgtype.UUID   `json:"target_id"`
-	Metadata           []byte        `json:"metadata"`
-	IpAddress          *netip.Prefix `json:"ip_address"`
+	ActorUserID        pgtype.UUID     `json:"actor_user_id"`
+	ImpersonatedUserID pgtype.UUID     `json:"impersonated_user_id"`
+	ActionType         string          `json:"action_type"`
+	TargetType         *string         `json:"target_type"`
+	TargetID           pgtype.UUID     `json:"target_id"`
+	Metadata           json.RawMessage `json:"metadata"`
+	IpAddress          *netip.Prefix   `json:"ip_address"`
 }
 
 // =====================
@@ -1870,7 +1870,7 @@ ORDER BY created_at DESC
 type GdprExportUserCommentsRow struct {
 	ID        pgtype.UUID        `json:"id"`
 	ContentID pgtype.UUID        `json:"content_id"`
-	Body      []byte             `json:"body"`
+	Body      json.RawMessage    `json:"body"`
 	ParentID  pgtype.UUID        `json:"parent_id"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }

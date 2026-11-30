@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -336,10 +337,10 @@ type AdminListWikiRevisionsParams struct {
 type AdminListWikiRevisionsRow struct {
 	ID               pgtype.UUID        `json:"id"`
 	WikiPageID       pgtype.UUID        `json:"wiki_page_id"`
-	Content          []byte             `json:"content"`
+	Content          json.RawMessage    `json:"content"`
 	Summary          *string            `json:"summary"`
 	Kind             string             `json:"kind"`
-	Ops              []byte             `json:"ops"`
+	Ops              json.RawMessage    `json:"ops"`
 	TargetEntityType *string            `json:"target_entity_type"`
 	TargetEntityID   pgtype.UUID        `json:"target_entity_id"`
 	Status           string             `json:"status"`
@@ -432,9 +433,9 @@ type ApproveWikiRevisionParams struct {
 // Page-scoped approve (legacy route): flips a pending revision, stamps the
 // reviewer, returns the content for RAG indexing. The page's updated_at is
 // bumped by UpdateWikiPageTouched in the same tx.
-func (q *Queries) ApproveWikiRevision(ctx context.Context, arg ApproveWikiRevisionParams) ([]byte, error) {
+func (q *Queries) ApproveWikiRevision(ctx context.Context, arg ApproveWikiRevisionParams) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, approveWikiRevision, arg.ReviewedBy, arg.HitlReviewNotes, arg.ID)
-	var content []byte
+	var content json.RawMessage
 	err := row.Scan(&content)
 	return content, err
 }
@@ -464,10 +465,10 @@ type ApproveWikiRevisionByIDParams struct {
 type ApproveWikiRevisionByIDRow struct {
 	ID               pgtype.UUID        `json:"id"`
 	WikiPageID       pgtype.UUID        `json:"wiki_page_id"`
-	Content          []byte             `json:"content"`
+	Content          json.RawMessage    `json:"content"`
 	Summary          *string            `json:"summary"`
 	Kind             string             `json:"kind"`
-	Ops              []byte             `json:"ops"`
+	Ops              json.RawMessage    `json:"ops"`
 	TargetEntityType *string            `json:"target_entity_type"`
 	TargetEntityID   pgtype.UUID        `json:"target_entity_id"`
 	Status           string             `json:"status"`
@@ -853,19 +854,19 @@ RETURNING id, slug, label, icon, is_enabled, config
 `
 
 type CreateProductTypeParams struct {
-	Slug   string  `json:"slug"`
-	Label  string  `json:"label"`
-	Icon   *string `json:"icon"`
-	Config []byte  `json:"config"`
+	Slug   string          `json:"slug"`
+	Label  string          `json:"label"`
+	Icon   *string         `json:"icon"`
+	Config json.RawMessage `json:"config"`
 }
 
 type CreateProductTypeRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Slug      string      `json:"slug"`
-	Label     string      `json:"label"`
-	Icon      *string     `json:"icon"`
-	IsEnabled bool        `json:"is_enabled"`
-	Config    []byte      `json:"config"`
+	ID        pgtype.UUID     `json:"id"`
+	Slug      string          `json:"slug"`
+	Label     string          `json:"label"`
+	Icon      *string         `json:"icon"`
+	IsEnabled bool            `json:"is_enabled"`
+	Config    json.RawMessage `json:"config"`
 }
 
 func (q *Queries) CreateProductType(ctx context.Context, arg CreateProductTypeParams) (CreateProductTypeRow, error) {
@@ -1158,10 +1159,10 @@ LIMIT 1
 type GetApprovedWikiRevisionRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -1596,12 +1597,12 @@ WHERE slug = $1
 `
 
 type GetProductTypeBySlugRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Slug      string      `json:"slug"`
-	Label     string      `json:"label"`
-	Icon      *string     `json:"icon"`
-	IsEnabled bool        `json:"is_enabled"`
-	Config    []byte      `json:"config"`
+	ID        pgtype.UUID     `json:"id"`
+	Slug      string          `json:"slug"`
+	Label     string          `json:"label"`
+	Icon      *string         `json:"icon"`
+	IsEnabled bool            `json:"is_enabled"`
+	Config    json.RawMessage `json:"config"`
 }
 
 func (q *Queries) GetProductTypeBySlug(ctx context.Context, slug string) (GetProductTypeBySlugRow, error) {
@@ -2008,10 +2009,10 @@ WHERE wr.id = $1
 type GetWikiRevisionRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -2122,13 +2123,13 @@ WHERE st.slug = $1 AND wtc.enabled = true
 `
 
 type GetWikiTypeConfigForKindRow struct {
-	SpaceTypeID         pgtype.UUID `json:"space_type_id"`
-	Enabled             bool        `json:"enabled"`
-	Label               *string     `json:"label"`
-	EntityKind          *string     `json:"entity_kind"`
-	EntityDiscriminator []byte      `json:"entity_discriminator"`
-	TypeSlug            string      `json:"type_slug"`
-	TypeName            string      `json:"type_name"`
+	SpaceTypeID         pgtype.UUID     `json:"space_type_id"`
+	Enabled             bool            `json:"enabled"`
+	Label               *string         `json:"label"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	TypeSlug            string          `json:"type_slug"`
+	TypeName            string          `json:"type_name"`
 }
 
 // Resolve the wiki type config backing an entity-bound type key slug
@@ -2240,11 +2241,11 @@ RETURNING id
 `
 
 type InsertInitialWikiRevisionParams struct {
-	WikiPageID  pgtype.UUID `json:"wiki_page_id"`
-	Content     []byte      `json:"content"`
-	Summary     *string     `json:"summary"`
-	SubmittedBy pgtype.UUID `json:"submitted_by"`
-	ContentHash *string     `json:"content_hash"`
+	WikiPageID  pgtype.UUID     `json:"wiki_page_id"`
+	Content     json.RawMessage `json:"content"`
+	Summary     *string         `json:"summary"`
+	SubmittedBy pgtype.UUID     `json:"submitted_by"`
+	ContentHash *string         `json:"content_hash"`
 }
 
 // Initial pending revision for a page created with content
@@ -2301,18 +2302,18 @@ RETURNING id
 `
 
 type InsertWikiRevisionParams struct {
-	WikiPageID       pgtype.UUID `json:"wiki_page_id"`
-	Kind             string      `json:"kind"`
-	Content          []byte      `json:"content"`
-	Ops              []byte      `json:"ops"`
-	Summary          *string     `json:"summary"`
-	TargetEntityType *string     `json:"target_entity_type"`
-	TargetEntityID   pgtype.UUID `json:"target_entity_id"`
-	SubmittedBy      pgtype.UUID `json:"submitted_by"`
-	AiGenerated      bool        `json:"ai_generated"`
-	AiModel          *string     `json:"ai_model"`
-	AiPromptHash     *string     `json:"ai_prompt_hash"`
-	ContentHash      *string     `json:"content_hash"`
+	WikiPageID       pgtype.UUID     `json:"wiki_page_id"`
+	Kind             string          `json:"kind"`
+	Content          json.RawMessage `json:"content"`
+	Ops              json.RawMessage `json:"ops"`
+	Summary          *string         `json:"summary"`
+	TargetEntityType *string         `json:"target_entity_type"`
+	TargetEntityID   pgtype.UUID     `json:"target_entity_id"`
+	SubmittedBy      pgtype.UUID     `json:"submitted_by"`
+	AiGenerated      bool            `json:"ai_generated"`
+	AiModel          *string         `json:"ai_model"`
+	AiPromptHash     *string         `json:"ai_prompt_hash"`
+	ContentHash      *string         `json:"content_hash"`
 }
 
 // Shared INSERT for SubmitRevision/SubmitAIRevision. content_hash is
@@ -2577,10 +2578,10 @@ ORDER BY wtc.position, st.slug
 `
 
 type ListEntityWikiTypesByKindRow struct {
-	Slug                string `json:"slug"`
-	TypeName            string `json:"type_name"`
-	EntityDiscriminator []byte `json:"entity_discriminator"`
-	Position            int32  `json:"position"`
+	Slug                string          `json:"slug"`
+	TypeName            string          `json:"type_name"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	Position            int32           `json:"position"`
 }
 
 // All enabled entity-bound wiki types of a kind — used to resolve the
@@ -3392,10 +3393,10 @@ type ListWikiRevisionsParams struct {
 type ListWikiRevisionsRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -3492,10 +3493,10 @@ type ListWikiRevisionsByTargetParams struct {
 type ListWikiRevisionsByTargetRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -4015,12 +4016,12 @@ RETURNING space_type_id, entity_kind
 `
 
 type UpsertWikiEntityTypeConfigParams struct {
-	SpaceTypeID         pgtype.UUID `json:"space_type_id"`
-	Label               *string     `json:"label"`
-	Icon                *string     `json:"icon"`
-	EntityKind          *string     `json:"entity_kind"`
-	EntityDiscriminator []byte      `json:"entity_discriminator"`
-	Position            int32       `json:"position"`
+	SpaceTypeID         pgtype.UUID     `json:"space_type_id"`
+	Label               *string         `json:"label"`
+	Icon                *string         `json:"icon"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	Position            int32           `json:"position"`
 }
 
 type UpsertWikiEntityTypeConfigRow struct {

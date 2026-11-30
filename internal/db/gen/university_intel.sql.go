@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -19,8 +20,8 @@ WHERE space_id = $2
 `
 
 type AddUniversityIntelOverridesParams struct {
-	Overrides []byte      `json:"overrides"`
-	SpaceID   pgtype.UUID `json:"space_id"`
+	Overrides json.RawMessage `json:"overrides"`
+	SpaceID   pgtype.UUID     `json:"space_id"`
 }
 
 // Merge field keys into the override set (admin-edit marking).
@@ -130,22 +131,22 @@ LIMIT 1
 `
 
 type GetUniversitySpaceBySlugRow struct {
-	ID             pgtype.UUID `json:"id"`
-	ParentID       pgtype.UUID `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID `json:"space_type_id"`
-	Name           string      `json:"name"`
-	Slug           string      `json:"slug"`
-	Description    *string     `json:"description"`
-	WikiContent    []byte      `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID `json:"logo_media_id"`
-	GeoCode        *string     `json:"geo_code"`
-	Level          string      `json:"level"`
-	Visibility     string      `json:"visibility"`
-	PostingPerm    string      `json:"posting_perm"`
-	ReplyingPerm   string      `json:"replying_perm"`
-	CommentingPerm string      `json:"commenting_perm"`
-	JoiningPerm    string      `json:"joining_perm"`
-	Status         string      `json:"status"`
+	ID             pgtype.UUID     `json:"id"`
+	ParentID       pgtype.UUID     `json:"parent_id"`
+	SpaceTypeID    pgtype.UUID     `json:"space_type_id"`
+	Name           string          `json:"name"`
+	Slug           string          `json:"slug"`
+	Description    *string         `json:"description"`
+	WikiContent    json.RawMessage `json:"wiki_content"`
+	LogoMediaID    pgtype.UUID     `json:"logo_media_id"`
+	GeoCode        *string         `json:"geo_code"`
+	Level          string          `json:"level"`
+	Visibility     string          `json:"visibility"`
+	PostingPerm    string          `json:"posting_perm"`
+	ReplyingPerm   string          `json:"replying_perm"`
+	CommentingPerm string          `json:"commenting_perm"`
+	JoiningPerm    string          `json:"joining_perm"`
+	Status         string          `json:"status"`
 }
 
 // University = spaces row on the 'education' space type with level='university'

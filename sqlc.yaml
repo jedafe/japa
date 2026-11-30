@@ -26,6 +26,23 @@ sql:
             go_type:
               type: "Prefix"
               import: "net/netip"
+          # jsonb columns embed as raw JSON in API responses instead of the
+          # base64 blob Go produces for []byte — the client contract for
+          # editorial/structured payloads is the object itself. RawMessage is
+          # mutually assignable with []byte so call sites compile unchanged,
+          # and pgx v5.12 encodes nil RawMessage as SQL NULL identically to
+          # nil []byte (verified empirically), so write semantics — including
+          # COALESCE fallbacks — are unchanged for nullable and NOT NULL
+          # columns alike.
+          - db_type: "jsonb"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - db_type: "jsonb"
+            nullable: true
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
           # pgvector: always emit *pgvector.Vector (params and columns).
           # Columns are declared public.vector(1536) in the baseline schema;
           # without this override sqlc maps the type to interface{}.

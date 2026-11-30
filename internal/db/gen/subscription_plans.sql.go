@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -47,17 +48,17 @@ RETURNING id, slug, name, description, features, monthly_amount, yearly_amount, 
 `
 
 type CreateSubscriptionPlanParams struct {
-	Slug          string      `json:"slug"`
-	Name          string      `json:"name"`
-	Description   string      `json:"description"`
-	Features      []byte      `json:"features"`
-	MonthlyAmount int64       `json:"monthly_amount"`
-	YearlyAmount  int64       `json:"yearly_amount"`
-	Currency      string      `json:"currency"`
-	Highlighted   bool        `json:"highlighted"`
-	SortOrder     int32       `json:"sort_order"`
-	Status        string      `json:"status"`
-	Tier          interface{} `json:"tier"`
+	Slug          string          `json:"slug"`
+	Name          string          `json:"name"`
+	Description   string          `json:"description"`
+	Features      json.RawMessage `json:"features"`
+	MonthlyAmount int64           `json:"monthly_amount"`
+	YearlyAmount  int64           `json:"yearly_amount"`
+	Currency      string          `json:"currency"`
+	Highlighted   bool            `json:"highlighted"`
+	SortOrder     int32           `json:"sort_order"`
+	Status        string          `json:"status"`
+	Tier          interface{}     `json:"tier"`
 }
 
 func (q *Queries) CreateSubscriptionPlan(ctx context.Context, arg CreateSubscriptionPlanParams) (SubscriptionPlan, error) {
@@ -329,18 +330,18 @@ RETURNING id, slug, name, description, features, monthly_amount, yearly_amount, 
 `
 
 type UpdateSubscriptionPlanParams struct {
-	Slug          interface{} `json:"slug"`
-	Name          interface{} `json:"name"`
-	Description   string      `json:"description"`
-	Features      []byte      `json:"features"`
-	MonthlyAmount int64       `json:"monthly_amount"`
-	YearlyAmount  int64       `json:"yearly_amount"`
-	Currency      interface{} `json:"currency"`
-	Highlighted   bool        `json:"highlighted"`
-	SortOrder     int32       `json:"sort_order"`
-	Status        interface{} `json:"status"`
-	Tier          interface{} `json:"tier"`
-	ID            pgtype.UUID `json:"id"`
+	Slug          interface{}     `json:"slug"`
+	Name          interface{}     `json:"name"`
+	Description   string          `json:"description"`
+	Features      json.RawMessage `json:"features"`
+	MonthlyAmount int64           `json:"monthly_amount"`
+	YearlyAmount  int64           `json:"yearly_amount"`
+	Currency      interface{}     `json:"currency"`
+	Highlighted   bool            `json:"highlighted"`
+	SortOrder     int32           `json:"sort_order"`
+	Status        interface{}     `json:"status"`
+	Tier          interface{}     `json:"tier"`
+	ID            pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateSubscriptionPlan(ctx context.Context, arg UpdateSubscriptionPlanParams) (SubscriptionPlan, error) {

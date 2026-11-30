@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -46,7 +47,7 @@ type GetEmailTemplateRow struct {
 	HtmlBody      string             `json:"html_body"`
 	PlainTextBody string             `json:"plain_text_body"`
 	IsActive      bool               `json:"is_active"`
-	Variables     []byte             `json:"variables"`
+	Variables     json.RawMessage    `json:"variables"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
@@ -86,7 +87,7 @@ type GetEmailTemplateBySlugRow struct {
 	HtmlBody      string             `json:"html_body"`
 	PlainTextBody string             `json:"plain_text_body"`
 	IsActive      bool               `json:"is_active"`
-	Variables     []byte             `json:"variables"`
+	Variables     json.RawMessage    `json:"variables"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
@@ -126,7 +127,7 @@ type GetEmailTemplateByTypeRow struct {
 	HtmlBody      string             `json:"html_body"`
 	PlainTextBody string             `json:"plain_text_body"`
 	IsActive      bool               `json:"is_active"`
-	Variables     []byte             `json:"variables"`
+	Variables     json.RawMessage    `json:"variables"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
@@ -177,7 +178,7 @@ type ListEmailTemplatesRow struct {
 	HtmlBody      string             `json:"html_body"`
 	PlainTextBody string             `json:"plain_text_body"`
 	IsActive      bool               `json:"is_active"`
-	Variables     []byte             `json:"variables"`
+	Variables     json.RawMessage    `json:"variables"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
@@ -261,7 +262,7 @@ type UpdateEmailTemplateRow struct {
 	HtmlBody      string             `json:"html_body"`
 	PlainTextBody string             `json:"plain_text_body"`
 	IsActive      bool               `json:"is_active"`
-	Variables     []byte             `json:"variables"`
+	Variables     json.RawMessage    `json:"variables"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }

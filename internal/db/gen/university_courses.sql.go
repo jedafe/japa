@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -534,7 +535,7 @@ type GetCourseOfferingByCourseUniversityRow struct {
 	Accreditation      *string            `json:"accreditation"`
 	IsPublished        bool               `json:"is_published"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -616,12 +617,12 @@ RETURNING id, session_id, tool_name, arguments, result, status, error_message, l
 `
 
 type CreateAgentToolCallParams struct {
-	SessionID      pgtype.UUID `json:"session_id"`
-	ToolName       string      `json:"tool_name"`
-	Arguments      []byte      `json:"arguments"`
-	Status         string      `json:"status"`
-	RbacChecked    bool        `json:"rbac_checked"`
-	PrivacyChecked bool        `json:"privacy_checked"`
+	SessionID      pgtype.UUID     `json:"session_id"`
+	ToolName       string          `json:"tool_name"`
+	Arguments      json.RawMessage `json:"arguments"`
+	Status         string          `json:"status"`
+	RbacChecked    bool            `json:"rbac_checked"`
+	PrivacyChecked bool            `json:"privacy_checked"`
 }
 
 // =====================================================================
@@ -1482,12 +1483,12 @@ RETURNING id, session_id, tool_name, arguments, result, status, error_message, l
 `
 
 type UpdateAgentToolCallResultParams struct {
-	Result       []byte      `json:"result"`
-	Status       string      `json:"status"`
-	ErrorMessage *string     `json:"error_message"`
-	LatencyMs    *int32      `json:"latency_ms"`
-	HitlReviewID pgtype.UUID `json:"hitl_review_id"`
-	ID           pgtype.UUID `json:"id"`
+	Result       json.RawMessage `json:"result"`
+	Status       string          `json:"status"`
+	ErrorMessage *string         `json:"error_message"`
+	LatencyMs    *int32          `json:"latency_ms"`
+	HitlReviewID pgtype.UUID     `json:"hitl_review_id"`
+	ID           pgtype.UUID     `json:"id"`
 }
 
 // Record the outcome of a tool call. result is nullable jsonb (an error

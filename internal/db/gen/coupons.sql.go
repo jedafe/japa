@@ -1570,7 +1570,7 @@ type ListCouponFeedSourcesRow struct {
 	LastSyncedAt      pgtype.Timestamptz `json:"last_synced_at"`
 	LastStatus        *string            `json:"last_status"`
 	LastError         *string            `json:"last_error"`
-	Stats             []byte             `json:"stats"`
+	Stats             json.RawMessage    `json:"stats"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	CouponCount       int64              `json:"coupon_count"`
@@ -2292,10 +2292,10 @@ WHERE id = $4
 `
 
 type UpdateCouponFeedSourceSyncStatusParams struct {
-	LastStatus *string     `json:"last_status"`
-	LastError  *string     `json:"last_error"`
-	Stats      []byte      `json:"stats"`
-	ID         pgtype.UUID `json:"id"`
+	LastStatus *string         `json:"last_status"`
+	LastError  *string         `json:"last_error"`
+	Stats      json.RawMessage `json:"stats"`
+	ID         pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateCouponFeedSourceSyncStatus(ctx context.Context, arg UpdateCouponFeedSourceSyncStatusParams) error {

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -77,12 +78,12 @@ RETURNING id, name, slug, provider_type, api_config, affiliate_config, is_active
 `
 
 type CreateTravelProviderParams struct {
-	Name            string `json:"name"`
-	Slug            string `json:"slug"`
-	ProviderType    string `json:"provider_type"`
-	ApiConfig       []byte `json:"api_config"`
-	AffiliateConfig []byte `json:"affiliate_config"`
-	IsActive        bool   `json:"is_active"`
+	Name            string          `json:"name"`
+	Slug            string          `json:"slug"`
+	ProviderType    string          `json:"provider_type"`
+	ApiConfig       json.RawMessage `json:"api_config"`
+	AffiliateConfig json.RawMessage `json:"affiliate_config"`
+	IsActive        bool            `json:"is_active"`
 }
 
 // travel.sql — Travel Search & Compare queries (Section 67, ADR-085).
@@ -788,12 +789,12 @@ RETURNING id, name, slug, provider_type, api_config, affiliate_config, is_active
 `
 
 type UpdateTravelProviderParams struct {
-	Name            *string     `json:"name"`
-	ProviderType    *string     `json:"provider_type"`
-	ApiConfig       []byte      `json:"api_config"`
-	AffiliateConfig []byte      `json:"affiliate_config"`
-	IsActive        *bool       `json:"is_active"`
-	ID              pgtype.UUID `json:"id"`
+	Name            *string         `json:"name"`
+	ProviderType    *string         `json:"provider_type"`
+	ApiConfig       json.RawMessage `json:"api_config"`
+	AffiliateConfig json.RawMessage `json:"affiliate_config"`
+	IsActive        *bool           `json:"is_active"`
+	ID              pgtype.UUID     `json:"id"`
 }
 
 // =====================================================================
@@ -869,7 +870,7 @@ type UpsertFlightOfferParams struct {
 	ArriveTs     pgtype.Timestamptz `json:"arrive_ts"`
 	Duration     *string            `json:"duration"`
 	BookingUrl   string             `json:"booking_url"`
-	Raw          []byte             `json:"raw"`
+	Raw          json.RawMessage    `json:"raw"`
 	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
 	AirlineKey   *string            `json:"airline_key"`
 }
@@ -943,7 +944,7 @@ type UpsertHotelOfferParams struct {
 	Address    *string            `json:"address"`
 	ImageUrl   *string            `json:"image_url"`
 	BookingUrl string             `json:"booking_url"`
-	Raw        []byte             `json:"raw"`
+	Raw        json.RawMessage    `json:"raw"`
 	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
 }
 
@@ -1119,8 +1120,8 @@ RETURNING id, search_type, query_hash, params, results, provider_id, fetched_at,
 type UpsertTravelSearchResultParams struct {
 	SearchType string             `json:"search_type"`
 	QueryHash  string             `json:"query_hash"`
-	Params     []byte             `json:"params"`
-	Results    []byte             `json:"results"`
+	Params     json.RawMessage    `json:"params"`
+	Results    json.RawMessage    `json:"results"`
 	ProviderID pgtype.UUID        `json:"provider_id"`
 	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
 }

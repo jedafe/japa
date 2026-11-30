@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -922,7 +923,7 @@ type GetPublicInstructorProfileRow struct {
 	DisplayName string             `json:"display_name"`
 	Headline    *string            `json:"headline"`
 	Bio         *string            `json:"bio"`
-	SocialLinks []byte             `json:"social_links"`
+	SocialLinks json.RawMessage    `json:"social_links"`
 	Tier        string             `json:"tier"`
 	Status      string             `json:"status"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -2971,12 +2972,12 @@ RETURNING id, user_id, display_name, headline, bio, social_links, tier, status, 
 `
 
 type UpdateInstructorProfileSelfParams struct {
-	DisplayName  string      `json:"display_name"`
-	Headline     *string     `json:"headline"`
-	Bio          *string     `json:"bio"`
-	SocialLinks  []byte      `json:"social_links"`
-	PayoutMethod []byte      `json:"payout_method"`
-	UserID       pgtype.UUID `json:"user_id"`
+	DisplayName  string          `json:"display_name"`
+	Headline     *string         `json:"headline"`
+	Bio          *string         `json:"bio"`
+	SocialLinks  json.RawMessage `json:"social_links"`
+	PayoutMethod json.RawMessage `json:"payout_method"`
+	UserID       pgtype.UUID     `json:"user_id"`
 }
 
 // Creator-editable fields only. tier/status/commission override are admin-only.
@@ -3225,12 +3226,12 @@ RETURNING id, user_id, display_name, headline, bio, social_links, tier, status, 
 `
 
 type UpsertInstructorApplicationParams struct {
-	UserID          pgtype.UUID `json:"user_id"`
-	DisplayName     string      `json:"display_name"`
-	Headline        *string     `json:"headline"`
-	Bio             *string     `json:"bio"`
-	SocialLinks     []byte      `json:"social_links"`
-	ApplicationNote *string     `json:"application_note"`
+	UserID          pgtype.UUID     `json:"user_id"`
+	DisplayName     string          `json:"display_name"`
+	Headline        *string         `json:"headline"`
+	Bio             *string         `json:"bio"`
+	SocialLinks     json.RawMessage `json:"social_links"`
+	ApplicationNote *string         `json:"application_note"`
 }
 
 // A user may re-submit while pending/rejected; approved/suspended are frozen

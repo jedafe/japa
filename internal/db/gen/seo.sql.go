@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -28,20 +29,20 @@ WHERE c.id = $1
 `
 
 type GetContentSEOByIDRow struct {
-	ID              pgtype.UUID `json:"id"`
-	Title           string      `json:"title"`
-	Slug            string      `json:"slug"`
-	ContentType     string      `json:"content_type"`
-	Body            string      `json:"body"`
-	Visibility      string      `json:"visibility"`
-	SeoIndexable    bool        `json:"seo_indexable"`
-	MetaTitle       string      `json:"meta_title"`
-	MetaDescription string      `json:"meta_description"`
-	OgImageUrl      string      `json:"og_image_url"`
-	CanonicalUrl    string      `json:"canonical_url"`
-	OgTitle         string      `json:"og_title"`
-	OgDescription   string      `json:"og_description"`
-	JsonldTemplate  []byte      `json:"jsonld_template"`
+	ID              pgtype.UUID     `json:"id"`
+	Title           string          `json:"title"`
+	Slug            string          `json:"slug"`
+	ContentType     string          `json:"content_type"`
+	Body            string          `json:"body"`
+	Visibility      string          `json:"visibility"`
+	SeoIndexable    bool            `json:"seo_indexable"`
+	MetaTitle       string          `json:"meta_title"`
+	MetaDescription string          `json:"meta_description"`
+	OgImageUrl      string          `json:"og_image_url"`
+	CanonicalUrl    string          `json:"canonical_url"`
+	OgTitle         string          `json:"og_title"`
+	OgDescription   string          `json:"og_description"`
+	JsonldTemplate  json.RawMessage `json:"jsonld_template"`
 }
 
 // Admin SEO validation (Section 26): fetches a single content row by id with

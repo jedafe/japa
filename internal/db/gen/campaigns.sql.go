@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -31,18 +32,18 @@ RETURNING id, name, prompt, status, content_type, requested_count, persona_pool,
 `
 
 type CreateContentCampaignParams struct {
-	Name                  string        `json:"name"`
-	Prompt                string        `json:"prompt"`
-	Status                string        `json:"status"`
-	ContentType           *string       `json:"content_type"`
-	RequestedCount        int32         `json:"requested_count"`
-	PersonaPool           []pgtype.UUID `json:"persona_pool"`
-	AutoProvisionPersonas bool          `json:"auto_provision_personas"`
-	AutoAssign            bool          `json:"auto_assign"`
-	TargetSpaceID         pgtype.UUID   `json:"target_space_id"`
-	TargetTags            []string      `json:"target_tags"`
-	PlanJson              []byte        `json:"plan_json"`
-	CreatedBy             pgtype.UUID   `json:"created_by"`
+	Name                  string          `json:"name"`
+	Prompt                string          `json:"prompt"`
+	Status                string          `json:"status"`
+	ContentType           *string         `json:"content_type"`
+	RequestedCount        int32           `json:"requested_count"`
+	PersonaPool           []pgtype.UUID   `json:"persona_pool"`
+	AutoProvisionPersonas bool            `json:"auto_provision_personas"`
+	AutoAssign            bool            `json:"auto_assign"`
+	TargetSpaceID         pgtype.UUID     `json:"target_space_id"`
+	TargetTags            []string        `json:"target_tags"`
+	PlanJson              json.RawMessage `json:"plan_json"`
+	CreatedBy             pgtype.UUID     `json:"created_by"`
 }
 
 // campaigns.sql — Content Campaign queries (Section 104, ADR-104).
@@ -480,9 +481,9 @@ RETURNING id, name, prompt, status, content_type, requested_count, persona_pool,
 `
 
 type UpdateContentCampaignStatusParams struct {
-	Status   string      `json:"status"`
-	PlanJson []byte      `json:"plan_json"`
-	ID       pgtype.UUID `json:"id"`
+	Status   string          `json:"status"`
+	PlanJson json.RawMessage `json:"plan_json"`
+	ID       pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateContentCampaignStatus(ctx context.Context, arg UpdateContentCampaignStatusParams) (ContentCampaign, error) {

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -149,13 +150,13 @@ type GetCOLBaselineCityRow struct {
 	IsBaseline         bool               `json:"is_baseline"`
 	LastUpdatedAt      pgtype.Timestamptz `json:"last_updated_at"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	IntelCostData      []byte             `json:"intel_cost_data"`
+	IntelCostData      json.RawMessage    `json:"intel_cost_data"`
 	ConfidenceOverall  float32            `json:"confidence_overall"`
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
-	ItemRef            []byte             `json:"item_ref"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
+	ItemRef            json.RawMessage    `json:"item_ref"`
 	GeoSpaceName       *string            `json:"geo_space_name"`
 	GeoSpaceSlug       *string            `json:"geo_space_slug"`
 	CurrencyCode       *string            `json:"currency_code"`
@@ -226,13 +227,13 @@ type GetCOLByGeoSpaceIDRow struct {
 	IsBaseline         bool               `json:"is_baseline"`
 	LastUpdatedAt      pgtype.Timestamptz `json:"last_updated_at"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	IntelCostData      []byte             `json:"intel_cost_data"`
+	IntelCostData      json.RawMessage    `json:"intel_cost_data"`
 	ConfidenceOverall  float32            `json:"confidence_overall"`
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
-	ItemRef            []byte             `json:"item_ref"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
+	ItemRef            json.RawMessage    `json:"item_ref"`
 	GeoSpaceName       *string            `json:"geo_space_name"`
 	GeoSpaceSlug       *string            `json:"geo_space_slug"`
 }
@@ -372,13 +373,13 @@ type GetCOLCityByIDRow struct {
 	IsBaseline         bool               `json:"is_baseline"`
 	LastUpdatedAt      pgtype.Timestamptz `json:"last_updated_at"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	IntelCostData      []byte             `json:"intel_cost_data"`
+	IntelCostData      json.RawMessage    `json:"intel_cost_data"`
 	ConfidenceOverall  float32            `json:"confidence_overall"`
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
-	ItemRef            []byte             `json:"item_ref"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
+	ItemRef            json.RawMessage    `json:"item_ref"`
 	GeoSpaceName       *string            `json:"geo_space_name"`
 	GeoSpaceSlug       *string            `json:"geo_space_slug"`
 	CurrencyCode       *string            `json:"currency_code"`
@@ -597,7 +598,7 @@ type ListCOLCitiesRow struct {
 	IsBaseline    bool               `json:"is_baseline"`
 	LastUpdatedAt pgtype.Timestamptz `json:"last_updated_at"`
 	Position      int32              `json:"position"`
-	IntelCostData []byte             `json:"intel_cost_data"`
+	IntelCostData json.RawMessage    `json:"intel_cost_data"`
 	GeoSpaceName  *string            `json:"geo_space_name"`
 	GeoSpaceSlug  *string            `json:"geo_space_slug"`
 	CurrencyCode  *string            `json:"currency_code"`

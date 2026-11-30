@@ -6346,9 +6346,9 @@ RETURNING id, content_type, template, is_active, created_at, updated_at
 `
 
 type UpsertJSONLDTemplateParams struct {
-	ContentType string `json:"content_type"`
-	Template    []byte `json:"template"`
-	IsActive    bool   `json:"is_active"`
+	ContentType string          `json:"content_type"`
+	Template    json.RawMessage `json:"template"`
+	IsActive    bool            `json:"is_active"`
 }
 
 func (q *Queries) UpsertJSONLDTemplate(ctx context.Context, arg UpsertJSONLDTemplateParams) (ContentTypeJsonldTemplate, error) {

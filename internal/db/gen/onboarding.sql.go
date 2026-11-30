@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -43,11 +44,11 @@ RETURNING id, name, description, steps, is_active, is_system, created_at, update
 `
 
 type CreateOnboardingTemplateParams struct {
-	Name        string  `json:"name"`
-	Description *string `json:"description"`
-	Steps       []byte  `json:"steps"`
-	IsActive    bool    `json:"is_active"`
-	IsSystem    bool    `json:"is_system"`
+	Name        string          `json:"name"`
+	Description *string         `json:"description"`
+	Steps       json.RawMessage `json:"steps"`
+	IsActive    bool            `json:"is_active"`
+	IsSystem    bool            `json:"is_system"`
 }
 
 func (q *Queries) CreateOnboardingTemplate(ctx context.Context, arg CreateOnboardingTemplateParams) (OnboardingTemplate, error) {
@@ -92,9 +93,9 @@ ON CONFLICT (user_id) DO UPDATE SET
 `
 
 type DismissTourParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	TourDismissed  bool        `json:"tour_dismissed"`
-	TourDismissals []byte      `json:"tour_dismissals"`
+	UserID         pgtype.UUID     `json:"user_id"`
+	TourDismissed  bool            `json:"tour_dismissed"`
+	TourDismissals json.RawMessage `json:"tour_dismissals"`
 }
 
 // Upserts so tour dismissal also works on surfaces (docs, academy) where the
@@ -117,9 +118,9 @@ type GetOnboardingStateRow struct {
 	UserID         pgtype.UUID        `json:"user_id"`
 	CurrentStep    int32              `json:"current_step"`
 	Completed      bool               `json:"completed"`
-	StepData       []byte             `json:"step_data"`
+	StepData       json.RawMessage    `json:"step_data"`
 	TourDismissed  bool               `json:"tour_dismissed"`
-	TourDismissals []byte             `json:"tour_dismissals"`
+	TourDismissals json.RawMessage    `json:"tour_dismissals"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 }
@@ -332,11 +333,11 @@ WHERE id = $5
 `
 
 type UpdateOnboardingTemplateParams struct {
-	Name        string      `json:"name"`
-	Description *string     `json:"description"`
-	Steps       []byte      `json:"steps"`
-	IsActive    bool        `json:"is_active"`
-	ID          pgtype.UUID `json:"id"`
+	Name        string          `json:"name"`
+	Description *string         `json:"description"`
+	Steps       json.RawMessage `json:"steps"`
+	IsActive    bool            `json:"is_active"`
+	ID          pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateOnboardingTemplate(ctx context.Context, arg UpdateOnboardingTemplateParams) error {
@@ -363,12 +364,12 @@ ON CONFLICT (user_id) DO UPDATE SET
 `
 
 type UpsertOnboardingStateParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	CurrentStep    int32       `json:"current_step"`
-	Completed      bool        `json:"completed"`
-	StepData       []byte      `json:"step_data"`
-	TourDismissed  bool        `json:"tour_dismissed"`
-	TourDismissals []byte      `json:"tour_dismissals"`
+	UserID         pgtype.UUID     `json:"user_id"`
+	CurrentStep    int32           `json:"current_step"`
+	Completed      bool            `json:"completed"`
+	StepData       json.RawMessage `json:"step_data"`
+	TourDismissed  bool            `json:"tour_dismissed"`
+	TourDismissals json.RawMessage `json:"tour_dismissals"`
 }
 
 func (q *Queries) UpsertOnboardingState(ctx context.Context, arg UpsertOnboardingStateParams) error {
