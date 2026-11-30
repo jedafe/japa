@@ -218,7 +218,7 @@
 		load: async ({ page, pageSize, filter }) => {
 			const params = new URLSearchParams({
 				page_size: String(pageSize),
-				page_offset: String(page * pageSize),
+				page_offset: String((page - 1) * pageSize),
 			});
 			if (filter.is_active) params.set('is_active', filter.is_active);
 			const result = await emailTemplatesAdminApi.list(params.toString());
@@ -227,7 +227,7 @@
 					| { items: EmailTemplate[]; total?: number; total_pages: number }
 					| EmailTemplate[];
 				if (Array.isArray(d)) {
-					const start = page * pageSize;
+					const start = (page - 1) * pageSize;
 					const total = d.length;
 					return { data: d.slice(start, start + pageSize), total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
 				}

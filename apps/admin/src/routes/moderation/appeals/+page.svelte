@@ -203,7 +203,7 @@
 			if (result.ok) {
 				const data = result.data as Appeal[] | { items: Appeal[]; total: number; total_pages: number };
 				if (Array.isArray(data)) {
-					const start = page * pageSize;
+					const start = (page - 1) * pageSize;
 					const total = data.length;
 					return { data: data.slice(start, start + pageSize), total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
 				}

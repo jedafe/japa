@@ -283,17 +283,11 @@
 			if (q) params.set('q', q);
 			const result = await moderationAdminApi.listReports(params.toString() || undefined);
 			if (result.ok) {
-				const d = result.data as 
-					{ items: Report[]; total?: number; total_pages?: number } |
-					Report[];
-
-				const items = Array.isArray(d) ? d : d.items ?? [];
-				const total = Array.isArray(d) ? items.length : d.total ?? items.length;
-
-				const totalPages = Array.isArray(d)
-					? 1
-					: d.total_pages ?? Math.max(1, Math.ceil(total / pageSize));
-
+				// Unified envelope: data is the bare array, meta the sibling.
+				const payload = result.data as { data?: Report[]; meta?: { total?: number; total_pages?: number } };
+				const items = payload.data ?? [];
+				const total = payload.meta?.total ?? items.length;
+				const totalPages = payload.meta?.total_pages ?? Math.max(1, Math.ceil(total / pageSize));
 				return { data: items, total, totalPages };
 			}
 			throw new Error(result.error ?? t('common.error', 'Failed to load reports'));

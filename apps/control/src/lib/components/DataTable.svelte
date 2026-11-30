@@ -21,7 +21,7 @@
 		columns = [],
 		rows = [],
 		totalRows = 0,
-		page = $bindable(0),
+		page = $bindable(1),
 		pageSize = $bindable(10),
 		sortKey = $bindable(''),
 		sortDirection = $bindable<'asc' | 'desc'>('asc'),
@@ -85,14 +85,14 @@
 	let paginatedRows = $derived(
 		totalRows > rows.length
 			? sortedRows
-			: sortedRows.slice(page * pageSize, (page + 1) * pageSize)
+			: sortedRows.slice((page - 1) * pageSize, page * pageSize)
 	);
 
 	// Reset to first page when the page size changes or data shrinks.
 	$effect(() => {
 		void pageSize;
 		void totalRows;
-		if (page > 0 && page >= totalPages) page = 0;
+		if (page > 1 && page > totalPages) page = 1;
 	});
 
 	let visibleIds = $derived(paginatedRows.map((r) => getRowId(r as Record<string, unknown>)));
@@ -140,7 +140,7 @@
 	}
 
 	function goTo(p: number) {
-		page = Math.max(0, Math.min(p, totalPages - 1));
+		page = Math.max(1, Math.min(p, totalPages));
 		if (tableRef) {
 			tableRef.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		}
@@ -360,26 +360,26 @@
 			<div class="flex items-center gap-1">
 				<button
 					class="text-foreground hover:bg-dark-04 flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-30"
-					disabled={page === 0}
-					onclick={() => goTo(0)}
+					disabled={page <= 1}
+					onclick={() => goTo(1)}
 					aria-label={t('lib.components.DataTable.first_page', 'First page')}
 				>
 					<ChevronsLeft class="size-4 rtl:-scale-x-100" />
 				</button>
 				<button
 					class="text-foreground hover:bg-dark-04 flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-30"
-					disabled={page === 0}
+					disabled={page <= 1}
 					onclick={() => goTo(page - 1)}
 					aria-label={t('lib.components.DataTable.prev_page', 'Previous page')}
 				>
 					<ChevronLeft class="size-4 rtl:-scale-x-100" />
 				</button>
 				<span class="text-foreground px-2 text-xs font-medium">
-					{t('lib.components.DataTable.page_of', 'Page {p} of {t}').replace('{p}', String(page + 1)).replace('{t}', String(totalPages))}
+					{t('lib.components.DataTable.page_of', 'Page {p} of {t}').replace('{p}', String(page)).replace('{t}', String(totalPages))}
 				</span>
 				<button
 					class="text-foreground hover:bg-dark-04 flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-30"
-					disabled={page >= totalPages - 1}
+					disabled={page >= totalPages}
 					onclick={() => goTo(page + 1)}
 					aria-label={t('lib.components.DataTable.next_page', 'Next page')}
 				>
@@ -387,7 +387,7 @@
 				</button>
 				<button
 					class="text-foreground hover:bg-dark-04 flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-30"
-					disabled={page >= totalPages - 1}
+					disabled={page >= totalPages}
 					onclick={() => goTo(totalPages - 1)}
 					aria-label={t('lib.components.DataTable.last_page', 'Last page')}
 				>

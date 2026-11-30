@@ -1395,7 +1395,10 @@ export interface ModerationOptions {
 }
 
 export const moderationAdminApi = {
-	getQueue: (params?: string) => api<unknown>(`/admin/moderation-queue${params ? `?${params}` : ''}`),
+	getQueue: (params?: string) =>
+		apiRaw<{ data?: unknown[]; meta?: { total?: number; total_pages?: number } }>(
+			`/admin/moderation-queue${params ? `?${params}` : ''}`
+		),
 	// Rule 16: moderation filter options loaded from the backend.
 	getOptions: () => api<ModerationOptions>('/admin/moderation/options'),
 	getAlerts: (params?: string) => api<unknown>(`/admin/moderation/alerts${params ? `?${params}` : ''}`),
@@ -1409,7 +1412,10 @@ export const moderationAdminApi = {
 	acknowledgeAlert: (id: string) => api<unknown>(`/admin/moderation/alerts/${id}/acknowledge`, { method: 'POST', body: {} }),
 	resolveAlert: (id: string, body: { resolution: string }) =>
 		api<unknown>(`/admin/moderation/alerts/${id}/resolve`, { method: 'POST', body }),
-	listReports: (params?: string) => api<unknown>(`/admin/reports${params ? `?${params}` : ''}`),
+	listReports: (params?: string) =>
+		apiRaw<{ data: unknown[]; meta?: { total?: number; total_pages?: number } }>(
+			`/admin/reports${params ? `?${params}` : ''}`
+		),
 	getReport: (id: string) => api<unknown>(`/admin/reports/${id}`),
 	updateReport: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/reports/${id}`, { method: 'PATCH', body }),

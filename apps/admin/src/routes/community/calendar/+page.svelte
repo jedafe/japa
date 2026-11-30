@@ -395,7 +395,7 @@
 		load: async (params) => {
 			// BUG-020: pass pagination params to the API for server-side paging.
 			const queryParts: string[] = [];
-			queryParts.push(`page=${params.page + 1}`);
+			queryParts.push(`page=${params.page}`);
 			if (params.pageSize) queryParts.push(`page_size=${params.pageSize}`);
 			if (params.q) queryParts.push(`q=${encodeURIComponent(params.q)}`);
 			if (params.sort) {
@@ -440,7 +440,7 @@
 					return { data, total: meta.total, totalPages: meta.total_pages };
 				}
 				const pageSize = params.pageSize || 10;
-				const start = params.page * pageSize;
+				const start = (params.page - 1) * pageSize;
 				const total = data.length;
 				return { data: data.slice(start, start + pageSize), total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
 			}

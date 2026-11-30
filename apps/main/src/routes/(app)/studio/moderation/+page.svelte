@@ -702,18 +702,18 @@
 				<button
 					type="button"
 					class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-text)] disabled:opacity-50"
-					disabled={currentPage <= 0}
+					disabled={currentPage <= 1}
 					onclick={() => goPage(currentPage - 1)}
 				>
 					{t('common.previous', 'Previous')}
 				</button>
 				<span class="text-xs text-[var(--color-muted)]">
-					{currentPage + 1} / {totalPages}
+					{currentPage} / {totalPages}
 				</span>
 				<button
 					type="button"
 					class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-text)] disabled:opacity-50"
-					disabled={currentPage >= totalPages - 1}
+					disabled={currentPage >= totalPages}
 					onclick={() => goPage(currentPage + 1)}
 				>
 					{t('common.next', 'Next')}

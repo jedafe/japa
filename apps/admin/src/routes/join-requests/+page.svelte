@@ -135,7 +135,7 @@
 				}
 				const total = data.length;
 				const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(total / pageSize)) : 1;
-				const start = page * pageSize;
+				const start = (page - 1) * pageSize;
 				return { data: data.slice(start, start + pageSize), total, totalPages };
 			}
 			throw new Error(result.error ?? t('common.error', 'Failed to load join requests'));

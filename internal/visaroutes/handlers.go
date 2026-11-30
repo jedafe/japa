@@ -34,6 +34,7 @@ import (
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/config"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/literals"
 )
 
@@ -101,30 +102,11 @@ func scanUUIDParam(w http.ResponseWriter, r *http.Request, name string) (pgtype.
 	return id, true
 }
 
+// parsePageParams reads the unified dialect (conventions/api-response-
+// format.md): 1-indexed ?page=, size via ?page_size=/?limit=/?per_page=.
 func parsePageParams(r *http.Request) (page, limit int32) {
-	page = 1
-	limit = 20
-
-	if v := r.URL.Query().Get("page"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 32); err == nil && n > 0 {
-			page = int32(n)
-		}
-	}
-
-	// ?per_page= is the canonical list param (geo-aware pattern);
-	// ?limit= stays accepted for back-compat.
-	perPage := r.URL.Query().Get("per_page")
-	if perPage == "" {
-		perPage = r.URL.Query().Get("limit")
-	}
-
-	if perPage != "" {
-		if n, err := strconv.ParseInt(perPage, 10, 32); err == nil && n > 0 {
-			limit = min(int32(n), 100)
-		}
-	}
-
-	return page, limit
+	pg := pagination.Parse(r, 20, 100)
+	return pg.Page, pg.PageSize
 }
 
 // resolveSpaceParam resolves a ?dest=/?origin=-style query value to a

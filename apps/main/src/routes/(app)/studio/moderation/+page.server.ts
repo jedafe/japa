@@ -4,7 +4,7 @@
 // items. Non-moderators get a 403.
 import { redirect, error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import { apiContext, apiGet, apiList, ApiError } from '#lib/server/api.js';
+import { apiContext, apiGet, apiGetEnvelope, apiList, ApiError } from '#lib/server/api.js';
 
 export interface ScopedEntity {
 	id: string;
@@ -102,10 +102,24 @@ export const load: PageServerLoad = async (event) => {
 	if (!statusParam) qs.set('status', 'pending');
 	else if (statusParam !== 'all') qs.set('status', statusParam);
 
-	let queue: QueuePage = { items: [], page: 0, total: 0, total_pages: 0 };
+	let queue: QueuePage = { items: [], page: 1, total: 0, total_pages: 0 };
 	try {
-		const res = await apiGet<QueuePage>(ctx, `/me/moderation/queue?${qs.toString()}`);
-		if (res) queue = { ...res, items: res.items ?? [] };
+		// Unified envelope (api-response-format.md): data is the bare array,
+		// pagination lives in the meta sibling — reassembled into the page's
+		// QueuePage contract here.
+		const res = await apiGetEnvelope<{ data?: unknown; meta?: { page?: number; total?: number; total_pages?: number } }>(
+			ctx,
+			`/me/moderation/queue?${qs.toString()}`
+		);
+		if (res) {
+			const body = res as unknown as { data?: ModerationQueueItem[]; meta?: { page?: number; total?: number; total_pages?: number } };
+			queue = {
+				items: body.data ?? [],
+				page: body.meta?.page ?? 1,
+				total: body.meta?.total ?? 0,
+				total_pages: body.meta?.total_pages ?? 1
+			};
+		}
 	} catch {
 		// Degrade to an empty queue rather than 500ing the tab when the
 		// endpoint is unhealthy.

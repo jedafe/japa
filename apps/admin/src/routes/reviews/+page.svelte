@@ -238,7 +238,7 @@
 		load: async ({ page, pageSize, q, filter }) => {
 			const params = new URLSearchParams({
 				page_size: String(pageSize),
-				page_offset: String(page * pageSize)
+				page_offset: String((page - 1) * pageSize)
 			});
 			if (filter.status) params.set('status', filter.status);
 			if (filter.entity_type) params.set('entity_type', filter.entity_type);

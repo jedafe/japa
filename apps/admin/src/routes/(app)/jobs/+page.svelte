@@ -332,7 +332,7 @@
 				if (sortKey) params.set('sort', sortKey);
 				if (sortDir) params.set('sort_dir', sortDir);
 			}
-			params.set('page', String(page + 1));
+			params.set('page', String(page));
 			if (pageSize) params.set('limit', String(pageSize));
 			const result = await jobsAdminApi.list(params.toString());
 			if (result.ok) {

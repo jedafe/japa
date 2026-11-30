@@ -302,7 +302,7 @@
 			// infinite scroll). The backend HandleAdminList supports
 			// ?page=&limit=&status=&type=&dest=&city=&q=&active=.
 			const qs = new URLSearchParams();
-			qs.set('page', String(params.page + 1)); // backend is 1-based
+			qs.set('page', String(params.page));
 			qs.set('limit', String(params.pageSize));
 			if (params.q) qs.set('q', params.q);
 			if (params.sort) {

@@ -220,7 +220,7 @@
 		fields,
 		load: async ({ page, pageSize, q, sort, filter }) => {
 			const params = new URLSearchParams();
-			params.set('page', String(page + 1));
+			params.set('page', String(page));
 			params.set('pageSize', String(pageSize));
 			if (q) params.set('q', q);
 			if (filter.is_active) params.set('is_active', filter.is_active);

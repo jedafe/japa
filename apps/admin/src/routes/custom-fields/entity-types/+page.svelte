@@ -114,7 +114,7 @@
 			const params = new URLSearchParams();
 			if (q) params.set('q', q);
 			// page is 0-based from EntityPage; backend expects 1-based.
-			params.set('page', String(page + 1));
+			params.set('page', String(page));
 			params.set('page_size', String(pageSize));
 			if (sort) params.set('sort', sort);
 			const result = await entityTypesAdminApi.list(params.toString() || undefined);

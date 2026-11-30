@@ -188,7 +188,7 @@
 		fields,
 		load: async ({ page, pageSize, q, filter, sort }) => {
 			const params = new URLSearchParams();
-			params.set('page', String(page + 1));
+			params.set('page', String(page));
 			params.set('limit', String(pageSize));
 			if (filter.degree_type) params.set('degree_type', filter.degree_type);
 			if (filter.is_published) params.set('is_published', filter.is_published);

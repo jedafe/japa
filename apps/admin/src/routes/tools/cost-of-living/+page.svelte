@@ -21,7 +21,7 @@
 		loading = true;
 		pageError = '';
 		try {
-			const result = await costOfLivingAdminApi.stats(`page=${page + 1}&limit=${pageSize}`);
+			const result = await costOfLivingAdminApi.stats(`page=${page}&limit=${pageSize}`);
 			if (result.ok) {
 				const data = result.data as { cities?: ColAdminStatsItem[]; total?: number };
 				cities = data.cities ?? [];

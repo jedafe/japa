@@ -347,7 +347,7 @@
 		fields,
 		load: async (params) => {
 			// EntityPage passes a 0-based page; the backend expects 1-based.
-			const queryParts: string[] = [`page=${params.page + 1}`, `limit=${params.pageSize}`];
+			const queryParts: string[] = [`page=${params.page}`, `limit=${params.pageSize}`];
 			if (params.q) queryParts.push(`q=${encodeURIComponent(params.q)}`);
 			if (params.sort) {
 				// EntityPage passes sort as "key:dir" (e.g. "created_at:desc").

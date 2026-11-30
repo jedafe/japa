@@ -130,7 +130,7 @@
 			// this endpoint; search is `q`, sort keywords are recent|votes|title.
 			const params = new URLSearchParams({
 				page_size: String(pageSize),
-				page_offset: String(page * pageSize)
+				page_offset: String((page - 1) * pageSize)
 			});
 			if (q) params.set('q', q);
 			if (sort) {

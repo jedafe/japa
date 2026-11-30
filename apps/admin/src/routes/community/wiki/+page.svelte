@@ -1004,7 +1004,7 @@
 		load: async (params) => {
 			const qs = new URLSearchParams();
 			// EntityPage's params.page is 0-based; the backend page param is 1-based.
-			qs.set('page', String(params.page + 1));
+			qs.set('page', String(params.page));
 			if (params.pageSize) qs.set('limit', String(params.pageSize));
 			if (params.q) qs.set('q', params.q);
 			if (params.sort) qs.set('sort', params.sort);
@@ -1223,7 +1223,7 @@
 		load: async (params) => {
 			const qs = new URLSearchParams();
 			// EntityPage's params.page is 0-based; the backend page param is 1-based.
-			qs.set('page', String(params.page + 1));
+			qs.set('page', String(params.page));
 			if (params.pageSize) qs.set('limit', String(params.pageSize));
 			if (params.q) qs.set('q', params.q);
 			if (params.sort) qs.set('sort', params.sort);

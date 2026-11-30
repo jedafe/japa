@@ -219,7 +219,7 @@
 		try {
 			const result = await aiApi.listPendingHitlReviews({
 				limit: pageSize,
-				offset: page * pageSize
+				offset: (page - 1) * pageSize
 			});
 			if (result.ok) {
 				reviews = result.data.reviews;

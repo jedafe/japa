@@ -278,7 +278,7 @@
 			// page/limit/q/sort/dir and returns {data, meta}.
 			const params = new URLSearchParams();
 			params.set("status", filter.status || "pending");
-			params.set("page", String(page + 1));
+			params.set("page", String(page));
 			params.set("limit", String(pageSize));
 			if (q) params.set("q", q);
 			if (sort) {

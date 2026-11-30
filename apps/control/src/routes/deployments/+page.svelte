@@ -12,7 +12,7 @@
 	let apiAvailable = $state(true);
 	let lastUpdated = $state<Date | null>(null);
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -71,7 +71,7 @@
 	let totalRows = $derived(deployments.length);
 
 	let paginatedDeployments = $derived.by(() => {
-		const start = page * pageSize;
+		const start = (page - 1) * pageSize;
 		return sorted.slice(start, start + pageSize);
 	});
 

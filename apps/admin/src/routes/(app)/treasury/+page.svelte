@@ -93,7 +93,7 @@
 				sweeps = res.data ?? [];
 				// The list endpoint returns { data: [...] } without a count —
 				// a short page signals the end of the result set.
-				totalRows = page * pageSize + sweeps.length + (sweeps.length === pageSize ? 1 : 0);
+				totalRows = (page - 1) * pageSize + sweeps.length + (sweeps.length === pageSize ? 1 : 0);
 				totalPages = Math.max(page + (sweeps.length === pageSize ? 2 : 1), 1);
 			} else {
 				errorMessage = res.error ?? t('app.treasury.error_load_sweeps', 'Failed to load sweeps');

@@ -287,7 +287,7 @@
 				const pageRows = Array.isArray(d) ? d : (d.items ?? []);
 				for (const r of pageRows) spaceRowMap.set(r.id, r);
 				if (Array.isArray(d)) {
-					const start = page * pageSize;
+					const start = (page - 1) * pageSize;
 					const total = d.length;
 					return { data: d.slice(start, start + pageSize), total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
 				}

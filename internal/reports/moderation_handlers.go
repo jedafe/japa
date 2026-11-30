@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/pagination"
 )
 
 // ModerationScope handles GET /api/v1/me/moderation/scope — the caller's
@@ -89,19 +89,12 @@ func (h *Handlers) ListModerationQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Unified pagination (conventions/api-response-format.md): 1-indexed
+	// ?page= + ?page_size=, meta envelope as a data sibling.
+	pg := pagination.Parse(r, defaultPageSize, 100)
 	filter := parseModerationFilter(r)
-	limit := parsePageSize(r)
-	page := int32(0)
 
-	if p := r.URL.Query().Get("page"); p != "" {
-		if v, err := strconv.ParseInt(p, 10, 32); err == nil && v >= 0 {
-			page = int32(v)
-		}
-	}
-
-	offset := page * limit
-
-	items, err := h.service.ListModerationQueue(r.Context(), scope, user.UserID, filter, limit, offset)
+	items, err := h.service.ListModerationQueue(r.Context(), scope, user.UserID, filter, pg.PageSize, pg.Offset)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list moderation queue")
 		return
@@ -113,18 +106,9 @@ func (h *Handlers) ListModerationQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	totalPages := int32(0)
-	if limit > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       items,
-			"page":        page,
-			"total":       total,
-			"total_pages": totalPages,
-		},
+		"data": items,
+		"meta": pg.Meta(int64(total)),
 	})
 }
 

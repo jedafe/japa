@@ -289,7 +289,7 @@
 		fields,
 		load: async ({ page, pageSize, q, filter, sort }) => {
 			const params = new URLSearchParams();
-			params.set('page', String(page + 1));
+			params.set('page', String(page));
 			params.set('limit', String(pageSize));
 			if (filter.university_id) params.set('university_id', filter.university_id);
 			if (filter.course_id) params.set('course_id', filter.course_id);

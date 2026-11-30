@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/organizations"
 	"github.com/jedafe/japa/internal/rbac"
 	"github.com/jedafe/japa/internal/verification"
@@ -58,24 +59,10 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse pagination params.
-	limit := int32(20)
-	offset := int32(0)
-
-	if s := r.URL.Query().Get("page_size"); s != "" {
-		if n, err := strconv.ParseInt(s, 10, 32); err == nil && n > 0 {
-			limit = int32(n)
-			if limit > 100 {
-				limit = 100
-			}
-		}
-	}
-
-	if s := r.URL.Query().Get("page_offset"); s != "" {
-		if n, err := strconv.ParseInt(s, 10, 32); err == nil && n >= 0 {
-			offset = int32(n)
-		}
-	}
+	// Unified pagination (conventions/api-response-format.md) — accepts
+	// 1-indexed ?page= + ?page_size= as well as explicit ?page_offset=.
+	pg := pagination.Parse(r, 20, 100)
+	limit, offset := pg.PageSize, pg.Offset
 
 	// Parse filter params.
 	filterStatus := r.URL.Query().Get("status")
@@ -90,7 +77,7 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 	// campaigns cannot live there; the pending_review status IS the
 	// review-queue entry.
 	if filterContentType == "ad_campaign" {
-		h.listAdCampaignModeration(w, r, ctx, limit, offset, filterStatus, filterSearch)
+		h.listAdCampaignModeration(w, r, ctx, pg, filterStatus, filterSearch)
 		return
 	}
 
@@ -303,11 +290,6 @@ SELECT COALESCE(SUM(cnt), 0)::int FROM (
 		slog.Warn("moderation: counting unified queue", "error", err)
 	}
 
-	totalPages := int32(0)
-	if limit > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
 	items := make([]ModerationItem, 0, len(rawRows))
 
 	for _, row := range rawRows {
@@ -337,12 +319,8 @@ SELECT COALESCE(SUM(cnt), 0)::int FROM (
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       items,
-			"total":       total,
-			"page":        offset / limit,
-			"total_pages": totalPages,
-		},
+		"data": items,
+		"meta": pg.Meta(int64(total)),
 	})
 }
 
@@ -456,8 +434,9 @@ func (h *Handlers) GetModerationOptions(w http.ResponseWriter, r *http.Request) 
 func (h *Handlers) listAdCampaignModeration(
 	w http.ResponseWriter, r *http.Request,
 	ctx context.Context,
-	limit, offset int32, filterStatus, filterSearch string,
+	pg pagination.Params, filterStatus, filterSearch string,
 ) {
+	limit, offset := pg.PageSize, pg.Offset
 	where := "ac.organization_id IS NOT NULL"
 	args := []interface{}{}
 	argIdx := 1
@@ -537,11 +516,6 @@ func (h *Handlers) listAdCampaignModeration(
 		slog.Warn("moderation: counting ad_campaigns", "error", err)
 	}
 
-	totalPages := int32(0)
-	if limit > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
 	items := make([]ModerationItem, 0, len(rawRows))
 
 	for _, row := range rawRows {
@@ -573,12 +547,8 @@ func (h *Handlers) listAdCampaignModeration(
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       items,
-			"total":       total,
-			"page":        offset / limit,
-			"total_pages": totalPages,
-		},
+		"data": items,
+		"meta": pg.Meta(int64(total)),
 	})
 }
 

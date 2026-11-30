@@ -28,7 +28,7 @@
 	let message = $state('');
 	let messageType = $state<'success' | 'error' | 'info'>('info');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');

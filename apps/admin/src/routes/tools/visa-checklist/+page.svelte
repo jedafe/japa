@@ -54,7 +54,7 @@
 		statsLoading = true;
 		statsError = '';
 		visaChecklistAdminApi
-			.completionStats(`page=${page + 1}&limit=${statsPageSize}`)
+			.completionStats(`page=${page}&limit=${statsPageSize}`)
 			.then((resp: unknown) => {
 				const r = resp as { data?: CompletionStat[]; pagination?: { total?: number } };
 				stats = r.data ?? [];
@@ -150,7 +150,7 @@
 			// the backend. EntityPage encodes sort as "column:dir".
 			// Ref: geo-aware-tool-pattern.md (admin list must filter+sort+paginate).
 			const queryParts: string[] = [];
-			queryParts.push(`page=${params.page + 1}`);
+			queryParts.push(`page=${params.page}`);
 			if (params.pageSize) queryParts.push(`limit=${params.pageSize}`);
 			if (params.q) queryParts.push(`q=${encodeURIComponent(params.q)}`);
 			if (params.sort) {

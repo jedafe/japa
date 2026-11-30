@@ -78,7 +78,7 @@
 	let confirmOpen = $state(false);
 	let confirmAction = $state<{ type: 'revoke' | 'suspend' | 'unsuspend' | 'unrevoke' | 'delete'; key: AdminApiKey } | null>(null);
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -465,7 +465,7 @@
 
 	function handleTabChange(value: string) {
 		activeTab = value;
-		page = 0;
+		page = 1;
 		selectedIds = new Set();
 		if (value === 'analytics' && !analytics) {
 			loadAnalytics();
@@ -474,7 +474,7 @@
 
 	function handleTierChange(value: string) {
 		filterTier = value;
-		page = 0;
+		page = 1;
 		selectedIds = new Set();
 	}
 
