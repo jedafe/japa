@@ -4441,7 +4441,15 @@ func (h *Handlers) UpdateContentSpaces(w http.ResponseWriter, r *http.Request) {
 		AdditionalSpaceIDs []string `json:"additional_space_ids"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	// This decoder is deliberately strict — the only endpoint in the
+	// platform where DisallowUnknownFields applies. The empty-decode state
+	// (no primary, no additionals) IS the destructive clear-all contract
+	// below, so a wrong-shaped body (e.g. {"spaces":[...]}) would otherwise
+	// decode to all-empty fields and silently unbind every space with a
+	// 200. Unknown keys must reject, never clear.
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
 		return
 	}
