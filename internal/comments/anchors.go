@@ -193,13 +193,22 @@ func contentEntityURL(contentType, slug string) string {
 // to itself; every other content type resolves through its anchored
 // discussion row (minted on publish or on first "Start a conversation").
 func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey string) (AnchorSummary, error) {
+	return s.resolveAnchorWithQueries(ctx, s.read, entityType, entityKey)
+}
+
+// resolveAnchorWithQueries is the query-scoped resolver. The public GET
+// path passes the replica; CreateAnchor passes the writer so a "Start a
+// conversation" click (or a mint-hook re-entry) inside the replication
+// window sees the just-minted anchor instead of minting a duplicate thread
+// row that then has to be soft-deleted as the race loser.
+func (s *Service) resolveAnchorWithQueries(ctx context.Context, q *gen.Queries, entityType, entityKey string) (AnchorSummary, error) {
 	if entityType == "content" {
 		var contentID pgtype.UUID
 		if err := contentID.Scan(entityKey); err != nil {
 			return AnchorSummary{}, fmt.Errorf("content key must be a content UUID: %w", errpkg.ErrInvalid)
 		}
 
-		row, err := s.read.GetContentByID(ctx, contentID)
+		row, err := q.GetContentByID(ctx, contentID)
 		if err != nil {
 			return AnchorSummary{}, err
 		}
@@ -231,11 +240,11 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 		// re-filed into a private/inactive space (UpdateContentSpaces)
 		// stops resolving on the same gate that blocks minting, even
 		// before the sweeper drops the backing row.
-		if _, ok := s.anchorSpaceForContent(ctx, row); !ok {
+		if _, ok := s.anchorSpaceForContentWithQueries(ctx, q, row); !ok {
 			return AnchorSummary{}, pgx.ErrNoRows
 		}
 
-		anchor, err := s.read.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
+		anchor, err := q.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
 			EntityType: entityType,
 			EntityKey:  entityKey,
 		})
@@ -246,7 +255,7 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 		return anchorSummaryFromRow(anchor), nil
 	}
 
-	row, err := s.read.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
+	row, err := q.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
 		EntityType: entityType,
 		EntityKey:  entityKey,
 	})
@@ -273,7 +282,7 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 		if err := pageID.Scan(entityKey); err != nil {
 			return AnchorSummary{}, pgx.ErrNoRows
 		}
-		if _, err := s.read.GetWikiPageAnchorInfo(ctx, pageID); err != nil {
+		if _, err := q.GetWikiPageAnchorInfo(ctx, pageID); err != nil {
 			return AnchorSummary{}, pgx.ErrNoRows
 		}
 	}
@@ -514,7 +523,7 @@ func isGeneratedAnchorTitle(title string) bool {
 // under the platform anchor space so comments aren't gated by a wiki-only
 // or member-restricted space.
 func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityType, entityKey string) (AnchorSummary, error) {
-	existing, err := s.ResolveAnchor(ctx, entityType, entityKey)
+	existing, err := s.resolveAnchorWithQueries(ctx, s.write, entityType, entityKey)
 	// Any successful resolve is get-or-create "get": existing anchors return
 	// their thread, and content `discussion` rows resolve to themselves —
 	// they are their own thread, so "start a conversation" is a no-op link.
@@ -537,7 +546,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 		// upsert refreshes display fields in place; the live-binding CASE
 		// keeps content_id. Best-effort: a describe failure never blocks
 		// the get.
-		if desc, dErr := s.describeEntity(ctx, entityType, entityKey); dErr == nil {
+		if desc, dErr := s.describeEntityWithQueries(ctx, s.write, entityType, entityKey); dErr == nil {
 			if !selfResolving && (existing.EntityURL != desc.URL || existing.EntityTitle != desc.Title ||
 				!summaryEqual(existing.EntitySummary, desc.Summary)) {
 				if _, uErr := s.write.CreateThreadAnchor(ctx, gen.CreateThreadAnchorParams{
@@ -563,7 +572,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 			//   - space: the thread files under the parent's primary
 			//     space — a public→public re-file (UpdateContentSpaces)
 			//     leaves it under the stale space until this re-homes it.
-			if tRow, tErr := s.read.GetContentByID(ctx, existing.ContentID); !selfResolving && tErr == nil {
+			if tRow, tErr := s.write.GetContentByID(ctx, existing.ContentID); !selfResolving && tErr == nil {
 				healed := false
 				expectedTitle := anchorThreadTitle(entityType, desc.Title)
 				if tRow.Title != expectedTitle && isGeneratedAnchorTitle(tRow.Title) {
@@ -627,7 +636,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 	// URL instead of starting an empty thread on a new slug. Re-entering
 	// CreateAnchor then runs the full "get" path: entity-field upsert,
 	// title/space heals and the comment reparent.
-	if raw, aErr := s.read.GetThreadAnchorRow(ctx, gen.GetThreadAnchorRowParams{
+	if raw, aErr := s.write.GetThreadAnchorRow(ctx, gen.GetThreadAnchorRowParams{
 		EntityType: entityType,
 		EntityKey:  entityKey,
 	}); aErr == nil {
@@ -754,7 +763,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 					"content_id", row.ID.String(), "error", delErr)
 			}
 		}
-		return s.ResolveAnchor(ctx, entityType, entityKey)
+		return s.resolveAnchorWithQueries(ctx, s.write, entityType, entityKey)
 	}
 
 	// Comments posted on the article before its thread existed — guest
