@@ -226,7 +226,7 @@
 	}
 	interface BookmarkFolderItem { id: string; name: string; bookmark_count?: number; }
 	interface LeaderboardUser { id: string; username: string; display_name?: string; avatar_url?: string; score: number; }
-	interface EventItem { id: string; title: string; starts_at?: string; url?: string; status?: string; }
+	interface EventItem { id: string; title: string; starts_at?: string; url?: string; status?: string; timezone?: string; }
 	// GET /tags item — a subset of TagDetail; the tag_cloud widget only needs
 	// id/name/slug for its links.
 	interface PopularTagItem { id: string; name: string; slug: string; follower_count?: number; }
@@ -799,7 +799,11 @@
 				return;
 			}
 			interface CalendarEntryLite { id: string; title: string; occurs_at?: string; status?: string; }
-			const from = new Date().toISOString();
+			// Floating wall time (ADR-094): "upcoming" means wall-today-or-later,
+			// so same-day entries stay visible all day instead of vanishing the
+			// instant their wall time passes.
+			const nowD = new Date();
+			const from = new Date(Date.UTC(nowD.getUTCFullYear(), nowD.getUTCMonth(), nowD.getUTCDate())).toISOString();
 			// `dest` is overloaded across the app: geo-aware pages (/radar,
 			// /scam-alerts) use it as a country code, but /calendar expects a
 			// space UUID and 400s on anything else — forward the param only when
@@ -1496,7 +1500,7 @@
 							<span class="block truncate">{event.title}</span>
 							<span class="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-muted)]">
 								{#if event.starts_at}
-									{new Date(event.starts_at).toLocaleDateString(i18n.locale)}
+									{new Date(event.starts_at).toLocaleDateString(i18n.locale, { timeZone: event.timezone || 'UTC' })}
 								{/if}
 								{#if event.status === 'unverified'}
 									<span class="inline-flex items-center gap-0.5 text-amber-600" title={t('calendar.unverified_warning', 'Unverified — confirm with the official source.')}>

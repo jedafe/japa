@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	pgvector_go "github.com/pgvector/pgvector-go"
@@ -555,7 +556,7 @@ type GetRelatedContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`

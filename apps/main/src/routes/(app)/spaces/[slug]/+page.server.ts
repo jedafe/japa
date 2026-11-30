@@ -225,7 +225,7 @@ export const load: PageServerLoad = async (event) => {
 		features['calendar.enabled'] && (isGeo || isUniversity)
 			? apiList<CalendarEntry>(
 					ctx,
-					`/calendar?dest=${encodeURIComponent(spaceId)}&view=list&from=${encodeURIComponent(new Date().toISOString())}&page_size=5`
+					`/calendar?dest=${encodeURIComponent(spaceId)}&view=list&from=${encodeURIComponent(new Date(new Date().setUTCHours(0, 0, 0, 0)).toISOString())}&page_size=5`
 				)
 					.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
 					.catch(() => ({ items: [] as CalendarEntry[], total: null }))

@@ -15,6 +15,9 @@
 		title: string;
 		occurs_at: string;
 		ends_at?: string;
+		timezone?: string;
+		occurs_at_raw?: string;
+		ends_at_raw?: string;
 		status: string;
 		description?: string;
 		category?: string;
@@ -235,17 +238,31 @@
 		return acts;
 	});
 
-	// Convert an ISO timestamp to the YYYY-MM-DDTHH:mm format datetime-local
-	// inputs require, in the browser's local timezone. The transform preserves
-	// the instant: untouched values round-trip exactly through
-	// new Date(v).toISOString() in the update handler, and every display
-	// consumer (columns, view modal) renders the same wall time as before.
-	// Without this the inputs rendered blank for every seeded row.
-	function isoToLocalInput(iso: string): string {
+	// §86/ADR-094 destination-tz modeling: the entry's wall time lives in the
+	// destination's timezone (row.timezone, resolved server-side from the
+	// destination space's country). Seeding renders the stored instant back
+	// into that zone so the input shows the destination-local wall time;
+	// submits send the raw wall value verbatim and the API re-interprets it
+	// in the destination zone authoritatively — an untouched value therefore
+	// round-trips to the identical instant for every row.
+	function isoToLocalInput(iso: string, tz?: string): string {
 		const d = new Date(iso);
 		if (Number.isNaN(d.getTime())) return iso;
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+		try {
+			const parts = new Intl.DateTimeFormat('en-US', {
+				timeZone: tz || 'UTC',
+				year: 'numeric',
+				month: '2-digit',
+				day: '2-digit',
+				hour: '2-digit',
+				minute: '2-digit',
+				hourCycle: 'h23'
+			}).formatToParts(d);
+			const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+			return `${get('year')}-${get('month')}-${get('day')}T${get('hour') === '24' ? '00' : get('hour')}:${get('minute')}`;
+		} catch {
+			return iso;
+		}
 	}
 
 	// Recurrence allow-list mirrors the backend validation enum — fixed values,
@@ -310,13 +327,19 @@
 				key: 'occurs_at',
 				label: t('app.calendar.col_start_date', 'Start Date'),
 				sortable: true,
-				render: (value: string) => (value ? new Date(value).toLocaleDateString() : '—')
+				render: (_value: string, row: any) =>
+					row.occurs_at_raw
+						? new Date(row.occurs_at_raw).toLocaleDateString(undefined, { timeZone: row.timezone || 'UTC' })
+						: '—'
 			},
 			{
 				key: 'ends_at',
 				label: t('app.calendar.col_end_date', 'End Date'),
 				sortable: true,
-				render: (value: string) => (value ? new Date(value).toLocaleDateString() : '—')
+				render: (_value: string, row: any) =>
+					row.ends_at_raw
+						? new Date(row.ends_at_raw).toLocaleDateString(undefined, { timeZone: row.timezone || 'UTC' })
+						: '—'
 			},
 			{
 				key: 'status',
@@ -349,8 +372,8 @@
 				source_url: body.source_url ?? '',
 				description: body.description ?? '',
 				is_recurring: !!body.is_recurring,
-				occurs_at: body.occurs_at ? new Date(body.occurs_at).toISOString() : '',
-				ends_at: body.ends_at ? new Date(body.ends_at).toISOString() : ''
+				occurs_at: body.occurs_at ? body.occurs_at : '',
+				ends_at: body.ends_at ? body.ends_at : ''
 			};
 			if (body.recurrence_pattern) payload.recurrence_pattern = body.recurrence_pattern;
 			const res = await calendarAdminApi.update(String(id), payload);
@@ -393,8 +416,14 @@
 				// Seed datetime-local-editability: convert ISO instants to the
 				// input format in local time (instant-preserving — see helper).
 				for (const row of data) {
-					if (row.occurs_at) row.occurs_at = isoToLocalInput(row.occurs_at);
-					if (row.ends_at) row.ends_at = isoToLocalInput(row.ends_at);
+					// Preserve the raw instants for display columns/modals —
+					// the mutated occurs_at/ends_at are destination-local wall
+					// input values, not ISO timestamps, so Date-rendering them
+					// would double-convert.
+					row.occurs_at_raw = row.occurs_at;
+					row.ends_at_raw = row.ends_at;
+					if (row.occurs_at) row.occurs_at = isoToLocalInput(row.occurs_at, row.timezone);
+					if (row.ends_at) row.ends_at = isoToLocalInput(row.ends_at, row.timezone);
 				}
 				const meta = body?.meta;
 				if (meta) {
@@ -517,7 +546,7 @@
 		</div>
 		<div>
 			<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('app.calendar.col_start_date', 'Start Date')}</p>
-			<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.occurs_at ? new Date(row.occurs_at).toLocaleString() : '—'}</p>
+			<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.occurs_at_raw ? new Date(row.occurs_at_raw).toLocaleString(undefined, { timeZone: row.timezone || 'UTC' }) : '—'}</p>
 		</div>
 		<div>
 			<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('app.calendar.col_end_date', 'End Date')}</p>

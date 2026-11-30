@@ -1214,14 +1214,14 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						<li class="flex items-center gap-3 p-3">
 							<span class="grid h-12 w-12 shrink-0 place-items-center rounded-[var(--radius)] bg-[var(--color-primary)]/10 text-[var(--color-primary-text)]">
 								<span class="text-center leading-tight">
-									<span class="block text-[10px] font-semibold uppercase">{dt.toLocaleDateString(undefined, { month: 'short' })}</span>
-									<span class="block text-lg font-bold">{dt.getDate()}</span>
+									<span class="block text-[10px] font-semibold uppercase">{dt.toLocaleDateString(undefined, { month: 'short', timeZone: ev.timezone || 'UTC' })}</span>
+									<span class="block text-lg font-bold">{dt.toLocaleDateString(undefined, { day: 'numeric', timeZone: ev.timezone || 'UTC' })}</span>
 								</span>
 							</span>
 							<span class="min-w-0 flex-1">
 								<span class="block truncate text-sm font-medium text-[var(--color-text)]">{ev.title}</span>
 								<span class="block truncate text-xs text-[var(--color-muted)]">
-									{dt.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}
+									{dt.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit', timeZone: ev.timezone || 'UTC' })}
 									{#if ev.category} · {ev.category.replace(/_/g, ' ')}{/if}
 								</span>
 							</span>

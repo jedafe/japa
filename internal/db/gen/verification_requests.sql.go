@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -283,7 +284,7 @@ type GetVerificationRequestSubmissionRow struct {
 	ID          pgtype.UUID        `json:"id"`
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }

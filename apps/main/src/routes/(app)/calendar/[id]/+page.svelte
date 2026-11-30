@@ -56,14 +56,16 @@
 		return 'bg-amber-500/10 text-amber-600';
 	}
 
-	function fmtDate(iso: string): string {
+	function fmtDate(iso: string, tz?: string): string {
 		try {
+			// §86/ADR-094 destination-tz modeling: render in the entry's zone.
 			return new Date(iso).toLocaleString(i18n.locale, {
 				year: 'numeric',
 				month: 'short',
 				day: 'numeric',
 				hour: '2-digit',
-				minute: '2-digit'
+				minute: '2-digit',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
@@ -202,7 +204,7 @@
 					<CalendarDays size={16} class="shrink-0 text-[var(--color-muted)]" />
 					<div class="min-w-0">
 						<dt class="text-xs text-[var(--color-muted)]">{t('calendar.occurs_at', 'Starts')}</dt>
-						<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.occurs_at)}</dd>
+						<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.occurs_at, entry.timezone)}</dd>
 					</div>
 				</div>
 				{#if entry.destination_space_name}
@@ -221,7 +223,7 @@
 						<CalendarDays size={16} class="shrink-0 text-[var(--color-muted)]" />
 						<div class="min-w-0">
 							<dt class="text-xs text-[var(--color-muted)]">{t('calendar.ends_at', 'Ends')}</dt>
-							<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.ends_at)}</dd>
+							<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.ends_at, entry.timezone)}</dd>
 						</div>
 					</div>
 				{/if}

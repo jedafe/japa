@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -134,12 +135,12 @@ RETURNING id, form_id, user_id, ip_address, field_values, status, payment_id, cr
 `
 
 type CreateFormSubmissionParams struct {
-	FormID      pgtype.UUID   `json:"form_id"`
-	UserID      pgtype.UUID   `json:"user_id"`
-	IpAddress   *netip.Prefix `json:"ip_address"`
-	FieldValues []byte        `json:"field_values"`
-	Status      string        `json:"status"`
-	PaymentID   pgtype.UUID   `json:"payment_id"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	IpAddress   *netip.Prefix   `json:"ip_address"`
+	FieldValues json.RawMessage `json:"field_values"`
+	Status      string          `json:"status"`
+	PaymentID   pgtype.UUID     `json:"payment_id"`
 }
 
 type CreateFormSubmissionRow struct {
@@ -147,7 +148,7 @@ type CreateFormSubmissionRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -360,7 +361,7 @@ type GetFormSubmissionByIDRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -393,7 +394,7 @@ type GetFormSubmissionByPaymentIDRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -514,7 +515,7 @@ type ListFormSubmissionsByFormRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`

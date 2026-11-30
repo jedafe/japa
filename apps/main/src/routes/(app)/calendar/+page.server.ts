@@ -109,7 +109,11 @@ export const load: PageServerLoad = async (event) => {
 		// List view defaults to upcoming entries from today; preserve explicit
 		// URL filters. The raw user-supplied `from` (not the default) is what
 		// gets echoed back in filters so hasActiveFilters stays honest.
-		apiFrom = from || today.toISOString();
+		// Entries are destination-local wall times (ADR-094), so "upcoming"
+		// means today-or-later — anchoring to the current instant would hide
+		// same-day entries once their wall time has passed. The backend
+		// interprets the range per-entry-timezone; this is a broad anchor.
+		apiFrom = from || new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())).toISOString();
 		apiTo = to;
 	}
 

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -3286,9 +3287,9 @@ WHERE c.author_id = $1
 `
 
 type ListMentorshipShadowMediaFieldsRow struct {
-	ID          pgtype.UUID `json:"id"`
-	FieldValues []byte      `json:"field_values"`
-	OgImageUrl  *string     `json:"og_image_url"`
+	ID          pgtype.UUID     `json:"id"`
+	FieldValues json.RawMessage `json:"field_values"`
+	OgImageUrl  *string         `json:"og_image_url"`
 }
 
 // Companion to AnonymizeMentorshipShadowListings: returns the id and

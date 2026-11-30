@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -977,7 +978,7 @@ type ListOrganizationsRow struct {
 	FollowerCount    int32              `json:"follower_count"`
 	MemberCount      int32              `json:"member_count"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
@@ -1074,7 +1075,7 @@ type ListOrganizationsByMemberRow struct {
 	FollowerCount    int32              `json:"follower_count"`
 	MemberCount      int32              `json:"member_count"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`

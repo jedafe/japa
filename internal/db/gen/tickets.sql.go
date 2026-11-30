@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -194,7 +195,7 @@ type CreateTicketParams struct {
 	SubmitterEmail  *string            `json:"submitter_email"`
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 }
 
@@ -504,7 +505,7 @@ type GetTicketByIDRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -566,7 +567,7 @@ type GetTicketByNumberRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -958,7 +959,7 @@ type ListTicketsRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -1051,7 +1052,7 @@ type ListTicketsBySubmitterRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`

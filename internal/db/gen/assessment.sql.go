@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -212,9 +213,9 @@ RETURNING id, form_id, user_id, ip_address, field_values, status, created_at, pa
 `
 
 type CreateAssessmentSubmissionParams struct {
-	FormID      pgtype.UUID `json:"form_id"`
-	UserID      pgtype.UUID `json:"user_id"`
-	FieldValues []byte      `json:"field_values"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	FieldValues json.RawMessage `json:"field_values"`
 }
 
 // =====================================================================
@@ -452,7 +453,7 @@ type GetLatestAssessmentJourneyContextRow struct {
 	DimensionScores  []byte             `json:"dimension_scores"`
 	ThresholdLabel   string             `json:"threshold_label"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	SubmissionValues []byte             `json:"submission_values"`
+	SubmissionValues json.RawMessage    `json:"submission_values"`
 }
 
 // =====================================================================

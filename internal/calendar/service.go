@@ -49,6 +49,10 @@ type CalendarEntryDTO struct {
 	OriginSpaceName      string `json:"origin_space_name,omitempty"`
 	OccursAt             string `json:"occurs_at"`
 	EndsAt               string `json:"ends_at,omitempty"`
+	// Timezone is the IANA zone the wall time was entered against — render
+	// occurs_at/ends_at in this zone so every viewer sees the destination-
+	// local wall time (§86/ADR-094 destination-tz modeling).
+	Timezone             string `json:"timezone,omitempty"`
 	IsRecurring          bool   `json:"is_recurring"`
 	RecurrencePattern    string `json:"recurrence_pattern,omitempty"`
 	SourceURL            string `json:"source_url,omitempty"`
@@ -540,6 +544,46 @@ func isValidRecurrencePattern(pattern string) bool {
 	return validRecurrencePatterns[strings.ToLower(strings.TrimSpace(pattern))]
 }
 
+// parseEntryTimestamp parses a datetime write value under the §86/ADR-094
+// destination-tz contract: a full RFC3339 timestamp with an offset is an
+// instant and used as-is (backward compatible with API clients that convert
+// themselves), while a wall time without offset ("2006-01-02T15:04" or a
+// bare date) is interpreted in the destination's timezone — the user means
+// "9am in the destination", not 9am UTC or 9am in their own timezone.
+func parseEntryTimestamp(v string, loc *time.Location) (pgtype.Timestamptz, error) {
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return pgtype.Timestamptz{Time: t, Valid: true}, nil
+	}
+
+	if loc == nil {
+		loc = time.UTC
+	}
+
+	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02T15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, v, loc); err == nil {
+			return pgtype.Timestamptz{Time: t.UTC(), Valid: true}, nil
+		}
+	}
+
+	return pgtype.Timestamptz{}, fmt.Errorf("invalid timestamp: %s", v)
+}
+
+// resolveEntryTimezone loads the IANA location for a timezone name, falling
+// back to UTC when the name is empty or unknown — resolution data comes from
+// migration 001261 country seeds and a bad value must never reject a write.
+func resolveEntryLocation(tz string) *time.Location {
+	if tz == "" {
+		return time.UTC
+	}
+
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return time.UTC
+	}
+
+	return loc
+}
+
 // buildEntry validates a submit/update input and converts it into a
 // CalendarEntry value. The caller is responsible for setting Status,
 // SubmittedBy and ID (for update) as appropriate.
@@ -572,25 +616,10 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 		return CalendarEntry{}, validationErr("source_url must be a valid http or https URL")
 	}
 
-	occursAt, err := parseTimestamp(input.OccursAt)
-	if err != nil {
-		return CalendarEntry{}, validationErr("invalid occurs_at: %v", err)
-	}
-
-	var endsAt pgtype.Timestamptz
-	if input.EndsAt != "" {
-		endsAt, err = parseTimestamp(input.EndsAt)
-		if err != nil {
-			return CalendarEntry{}, validationErr("invalid ends_at: %v", err)
-		}
-		// An end date before the start date is always a data-entry error.
-		if endsAt.Valid && endsAt.Time.Before(occursAt.Time) {
-			return CalendarEntry{}, validationErr("ends_at must not be before occurs_at")
-		}
-	}
-
 	// §86 Geo Awareness: destination country is the primary data axis —
-	// every entry requires a destination (spec column is NOT NULL).
+	// every entry requires a destination (spec column is NOT NULL). The
+	// destination must be resolved before the temporal fields because wall
+	// times are interpreted in the destination's timezone.
 	var destSpaceID pgtype.UUID
 
 	if input.DestinationSpaceID == "" {
@@ -599,6 +628,31 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 
 	if err := destSpaceID.Scan(input.DestinationSpaceID); err != nil {
 		return CalendarEntry{}, validationErr("invalid destination_space_id: %v", err)
+	}
+
+	// §86/ADR-094 destination-tz modeling: resolve the destination's IANA
+	// timezone by walking its parent chain to the country ancestor. Wall
+	// times without an offset are interpreted in this zone; the zone is
+	// stored on the entry so rendering converts the instant back into the
+	// destination-local wall time for every viewer.
+	tzName := s.store.ResolveSpaceTimezone(ctx, destSpaceID)
+	loc := resolveEntryLocation(tzName)
+
+	occursAt, err := parseEntryTimestamp(input.OccursAt, loc)
+	if err != nil {
+		return CalendarEntry{}, validationErr("invalid occurs_at: %v", err)
+	}
+
+	var endsAt pgtype.Timestamptz
+	if input.EndsAt != "" {
+		endsAt, err = parseEntryTimestamp(input.EndsAt, loc)
+		if err != nil {
+			return CalendarEntry{}, validationErr("invalid ends_at: %v", err)
+		}
+		// An end date before the start date is always a data-entry error.
+		if endsAt.Valid && endsAt.Time.Before(occursAt.Time) {
+			return CalendarEntry{}, validationErr("ends_at must not be before occurs_at")
+		}
 	}
 
 	var originSpaceID pgtype.UUID
@@ -616,6 +670,7 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 		OccursAt:           occursAt,
 		EndsAt:             endsAt,
 		IsRecurring:        input.IsRecurring,
+		Timezone:           tzName,
 		SourceURL:          input.SourceURL,
 	}
 
@@ -999,15 +1054,15 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 
 	for _, e := range entries {
 		// Calculate whole CALENDAR days until the event for the notification
-		// body. An hours/24 truncation undercounts by one for the common
-		// case (task fires 08:00 UTC, date-only entries sit at midnight) —
-		// "in 6 days" was sent for an event exactly 7 calendar days out.
-		// Calendar-day math also makes daysUntil the exact day-mark that
-		// matched, which keys the idempotency marker below.
-		now := time.Now().UTC()
-		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-		occursUTC := e.OccursAt.Time.UTC()
-		occursDay := time.Date(occursUTC.Year(), occursUTC.Month(), occursUTC.Day(), 0, 0, 0, 0, time.UTC)
+		// body in the ENTRY's timezone — the same zone the SQL window matched
+		// against, so daysUntil is always the exact day-mark that fired (and
+		// keys the idempotency marker below). UTC-anchored math would
+		// undercount by a day for destinations ahead of Greenwich.
+		loc := resolveEntryLocation(e.Timezone)
+		now := time.Now().In(loc)
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+		occursLocal := e.OccursAt.Time.In(loc)
+		occursDay := time.Date(occursLocal.Year(), occursLocal.Month(), occursLocal.Day(), 0, 0, 0, 0, loc)
 
 		daysUntil := int(occursDay.Sub(today).Hours() / 24)
 		if daysUntil < 0 {
@@ -1095,6 +1150,7 @@ func entryToDTO(e CalendarEntry) CalendarEntryDTO {
 		IsRecurring: e.IsRecurring,
 		Status:      e.Status,
 		OccursAt:    formatTs(e.OccursAt),
+		Timezone:    e.Timezone,
 		CreatedAt:   formatTs(e.CreatedAt),
 		// ADR-088 AI generation columns.
 		AiGenerated: e.AiGenerated,

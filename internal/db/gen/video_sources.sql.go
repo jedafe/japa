@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -612,7 +613,7 @@ type ListVideoSourcesForAdminRow struct {
 	ThumbnailMediaID pgtype.UUID        `json:"thumbnail_media_id"`
 	DurationSecs     *int32             `json:"duration_secs"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	SourceID         pgtype.UUID        `json:"source_id"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`

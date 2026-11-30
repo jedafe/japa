@@ -53,11 +53,13 @@
 	const inputClass =
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] outline-none transition focus:border-[var(--color-primary)] focus:ring-2 focus:ring-[var(--color-primary)]/20';
 
+	// §86/ADR-094 destination-tz modeling: the datetime-local value is wall
+	// time in the DESTINATION's timezone ("9am" means 9am there). It is sent
+	// verbatim — the API resolves the destination's IANA zone and converts
+	// authoritatively; the client must not interpret it in any local zone.
 	function toIso(value: string): string | null {
 		if (!value) return null;
-		// datetime-local values are already ISO-ish (no timezone); send as-is.
-		const d = new Date(value);
-		return isNaN(d.getTime()) ? null : d.toISOString();
+		return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) ? value : null;
 	}
 
 	const canSubmit = $derived(

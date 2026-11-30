@@ -19,14 +19,16 @@
 		return calendarCategoryLabel(t, cat);
 	}
 
-	function fmtDate(iso: string): string {
+	function fmtDate(iso: string, tz?: string): string {
 		try {
+			// Floating wall time (ADR-094): render the stored UTC wall clock.
 			return new Date(iso).toLocaleString(i18n.locale, {
 				year: 'numeric',
 				month: 'short',
 				day: 'numeric',
 				hour: '2-digit',
-				minute: '2-digit'
+				minute: '2-digit',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
@@ -101,7 +103,7 @@
 							<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--color-muted)]">
 								<span class="inline-flex items-center gap-1">
 									<CalendarDays size={12} />
-									{fmtDate(entry.occurs_at)}
+									{fmtDate(entry.occurs_at, entry.timezone)}
 								</span>
 							</div>
 							{#if isStale(entry)}

@@ -60,3 +60,42 @@ sql:
           - column: "wallet_withdrawals.credits_per_unit"
             go_type:
               type: "float64"
+
+          # field_values columns are NOT NULL DEFAULT '{}' jsonb editorial
+          # payloads. RawMessage so API responses embed the object instead of
+          # the base64 blob Go produces for []byte — the frontend contract is
+          # Record<string, unknown>. Non-pointer: pgx v5.12 encodes a nil
+          # RawMessage as SQL NULL exactly like a nil []byte (verified
+          # empirically), so write semantics are unchanged.
+          - column: "banks.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "contents.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "content_revisions.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "form_submissions.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "organizations.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "tags.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "tickets.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "video_sources.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"

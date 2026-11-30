@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { zonedDayKey } from '#lib/utils/datetime.js';
 	// Ref: japaconnect-engineering/sections/86-community-calendar.md
 	import { untrack } from 'svelte';
 	import { t, i18n } from '#lib/i18n/index.js';
@@ -255,27 +256,31 @@
 		return entry.status === 'pending' || isStale(entry);
 	}
 
-	function fmtDate(iso: string): string {
+	function fmtDate(iso: string, tz?: string): string {
 		try {
+			// §86/ADR-094 destination-tz modeling: render in the entry's own
+			// zone so every viewer sees the destination-local wall time.
 			return new Date(iso).toLocaleString(i18n.locale, {
 				year: 'numeric',
 				month: 'short',
 				day: 'numeric',
 				hour: '2-digit',
-				minute: '2-digit'
+				minute: '2-digit',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
 		}
 	}
 
-	function fmtDay(iso: string): string {
+	function fmtDay(iso: string, tz?: string): string {
 		try {
 			return new Date(iso).toLocaleDateString(i18n.locale, {
 				weekday: 'short',
 				year: 'numeric',
 				month: 'short',
-				day: 'numeric'
+				day: 'numeric',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
@@ -283,12 +288,6 @@
 	}
 
 	// ── Date helpers for month/week views ───────────────────────────────────
-	function dayKey(iso: string): string {
-		const d = new Date(iso);
-		if (isNaN(d.getTime())) return '';
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-	}
 
 	// Entries indexed by local calendar day. Multi-day entries appear on every
 	// covered day (span capped at 62 days to bound rendering).
@@ -303,9 +302,10 @@
 				Math.max(1, Math.round((end.getTime() - start.getTime()) / 86400000) + 1)
 			);
 			for (let i = 0; i < days; i++) {
+				// The entry indexes under the wall day IN ITS OWN destination
+				// zone — every viewer sees it on the same calendar day.
 				const d = new Date(start.getTime() + i * 86400000);
-				const pad = (n: number) => String(n).padStart(2, '0');
-				const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+				const key = zonedDayKey(d, e.timezone || 'UTC');
 				const arr = map.get(key) ?? [];
 				arr.push(e);
 				map.set(key, arr);
@@ -318,6 +318,24 @@
 	const dayGroups = $derived(
 		Array.from(entriesByDay.entries()).sort((a, b) => a[0].localeCompare(b[0]))
 	);
+
+	// localTodayKey is the viewer's current local calendar day as YYYY-MM-DD.
+	// Grid cells are pure wall-calendar strings, so "today" must be built from
+	// local components — never round-tripped through toISOString, which would
+	// shift the day for non-UTC timezones.
+	function localTodayKey(): string {
+		const now = new Date();
+		const pad = (n: number) => String(n).padStart(2, '0');
+		return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+	}
+
+	// cellKey builds a grid key from a Date constructed with local-component
+	// arithmetic — extracting the same local components round-trips exactly
+	// in any timezone.
+	function cellKey(d: Date): string {
+		const pad = (n: number) => String(n).padStart(2, '0');
+		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+	}
 
 	// ── Month grid model ────────────────────────────────────────────────────
 	const monthLabel = $derived(
@@ -336,10 +354,10 @@
 		const daysInMonth = new Date(y, m, 0).getDate();
 		const lead = (first.getDay() + 6) % 7; // Monday-first offset
 		const cells: { key: string; day: number; inMonth: boolean; isToday: boolean }[] = [];
-		const todayKey = dayKey(new Date().toISOString());
+		const todayKey = localTodayKey();
 		for (let i = 0; i < lead; i++) {
 			const d = new Date(y, m - 1, 1 - (lead - i));
-			cells.push({ key: dayKey(d.toISOString()), day: d.getDate(), inMonth: false, isToday: dayKey(d.toISOString()) === todayKey });
+			cells.push({ key: cellKey(d), day: d.getDate(), inMonth: false, isToday: cellKey(d) === todayKey });
 		}
 		for (let d = 1; d <= daysInMonth; d++) {
 			const key = `${focus}-${String(d).padStart(2, '0')}`;
@@ -348,7 +366,7 @@
 		const trailing = (7 - (cells.length % 7)) % 7;
 		for (let i = 1; i <= trailing; i++) {
 			const d = new Date(y, m, i);
-			cells.push({ key: dayKey(d.toISOString()), day: d.getDate(), inMonth: false, isToday: dayKey(d.toISOString()) === todayKey });
+			cells.push({ key: cellKey(d), day: d.getDate(), inMonth: false, isToday: cellKey(d) === todayKey });
 		}
 		const weeks: typeof cells[] = [];
 		for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
@@ -360,16 +378,17 @@
 		if (currentView !== 'week' || !focus) return [];
 		const start = new Date(`${focus}T00:00:00`);
 		if (isNaN(start.getTime())) return [];
-		const todayKey = dayKey(new Date().toISOString());
+		const todayKey = localTodayKey();
 		return Array.from({ length: 7 }, (_, i) => {
-			const d = new Date(start.getTime() + i * 86400000);
-			const pad = (n: number) => String(n).padStart(2, '0');
-			const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+			// Calendar-day arithmetic on components, not start+i*86400000 —
+			// fixed-millisecond addition lands on the wrong day across DST
+			// transitions (fall-back days are 25h, spring-forward 23h).
+			const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
 			return {
-				key,
+				key: cellKey(d),
 				day: d.getDate(),
 				name: d.toLocaleDateString(i18n.locale, { weekday: 'short' }),
-				isToday: key === todayKey
+				isToday: cellKey(d) === todayKey
 			};
 		});
 	});
@@ -795,11 +814,11 @@
 			<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--color-muted)]">
 				<span class="inline-flex items-center gap-1">
 					<CalendarDays size={12} />
-					{fmtDate(entry.occurs_at)}
+					{fmtDate(entry.occurs_at, entry.timezone)}
 				</span>
 				{#if entry.ends_at}
 					<span class="inline-flex items-center gap-1">
-						→ {fmtDate(entry.ends_at)}
+						→ {fmtDate(entry.ends_at, entry.timezone)}
 					</span>
 				{/if}
 				{#if entry.destination_space_name}

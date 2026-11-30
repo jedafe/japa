@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -296,7 +297,7 @@ type CreateContentParams struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -338,7 +339,7 @@ type CreateContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -478,12 +479,12 @@ RETURNING id, content_id, field_values, title, body, body_html, edited_by, creat
 `
 
 type CreateContentRevisionParams struct {
-	ContentID   pgtype.UUID `json:"content_id"`
-	FieldValues []byte      `json:"field_values"`
-	Title       string      `json:"title"`
-	Body        string      `json:"body"`
-	BodyHtml    string      `json:"body_html"`
-	EditedBy    pgtype.UUID `json:"edited_by"`
+	ContentID   pgtype.UUID     `json:"content_id"`
+	FieldValues json.RawMessage `json:"field_values"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	BodyHtml    string          `json:"body_html"`
+	EditedBy    pgtype.UUID     `json:"edited_by"`
 }
 
 // =====================
@@ -723,14 +724,14 @@ LIMIT $8 OFFSET $7
 `
 
 type FindRoadmapContentByDimensionParams struct {
-	Dimension          []byte `json:"dimension"`
-	DestinationCountry string `json:"destination_country"`
-	JourneyStage       string `json:"journey_stage"`
-	VisaRoute          string `json:"visa_route"`
-	OriginCountry      string `json:"origin_country"`
-	Purpose            string `json:"purpose"`
-	PageOffset         int32  `json:"page_offset"`
-	PageLimit          int32  `json:"page_limit"`
+	Dimension          json.RawMessage `json:"dimension"`
+	DestinationCountry string          `json:"destination_country"`
+	JourneyStage       string          `json:"journey_stage"`
+	VisaRoute          string          `json:"visa_route"`
+	OriginCountry      string          `json:"origin_country"`
+	Purpose            string          `json:"purpose"`
+	PageOffset         int32           `json:"page_offset"`
+	PageLimit          int32           `json:"page_limit"`
 }
 
 type FindRoadmapContentByDimensionRow struct {
@@ -842,7 +843,7 @@ type GetContentByIDRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1026,7 +1027,7 @@ type GetContentBySlugRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1224,7 +1225,7 @@ type GetContentDetailBySlugRow struct {
 	Slug                          string             `json:"slug"`
 	Body                          string             `json:"body"`
 	BodyHtml                      string             `json:"body_html"`
-	FieldValues                   []byte             `json:"field_values"`
+	FieldValues                   json.RawMessage    `json:"field_values"`
 	ContentHash                   *string            `json:"content_hash"`
 	GeoSpaceID                    pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID                 pgtype.UUID        `json:"header_image_id"`
@@ -1505,7 +1506,7 @@ type GetContentDetailBySlugAndTypeRow struct {
 	Slug                          string             `json:"slug"`
 	Body                          string             `json:"body"`
 	BodyHtml                      string             `json:"body_html"`
-	FieldValues                   []byte             `json:"field_values"`
+	FieldValues                   json.RawMessage    `json:"field_values"`
 	ContentHash                   *string            `json:"content_hash"`
 	GeoSpaceID                    pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID                 pgtype.UUID        `json:"header_image_id"`
@@ -1911,7 +1912,7 @@ type GetPublishedContentByIDRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -2562,7 +2563,7 @@ type ListContentByTagRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -2895,7 +2896,7 @@ type ListContentsRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -3063,7 +3064,7 @@ type ListContentsByIDsRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -3247,7 +3248,7 @@ type ListContentsBySlugsRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -3486,7 +3487,7 @@ type ListContentsBySpaceRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -3740,7 +3741,7 @@ type ListContentsByTypeRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -4014,7 +4015,7 @@ type ListFeaturedContentsByTypeRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -4287,7 +4288,7 @@ type ListPinnedContentBySpaceRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -4521,7 +4522,7 @@ type ListPublishedContentByAuthorRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -4741,7 +4742,7 @@ type ListPublishedContentByOrganizationRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -5205,9 +5206,9 @@ RETURNING id, author_id, space_id, content_type, title, slug, body, body_html,
 `
 
 type ReassignSingleContentAuthorParams struct {
-	AuthorID    pgtype.UUID `json:"author_id"`
-	FieldValues []byte      `json:"field_values"`
-	ID          pgtype.UUID `json:"id"`
+	AuthorID    pgtype.UUID     `json:"author_id"`
+	FieldValues json.RawMessage `json:"field_values"`
+	ID          pgtype.UUID     `json:"id"`
 }
 
 type ReassignSingleContentAuthorRow struct {
@@ -5219,7 +5220,7 @@ type ReassignSingleContentAuthorRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5377,7 +5378,7 @@ type ScheduleContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5554,7 +5555,7 @@ type SearchContentsBySpaceRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -5763,7 +5764,7 @@ type SearchContentsByTypeAndSpaceRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5990,7 +5991,7 @@ type UpdateContentParams struct {
 	Slug               string             `json:"slug"`
 	Body               string             `json:"body"`
 	BodyHtml           string             `json:"body_html"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	ContentHash        *string            `json:"content_hash"`
 	GeoSpaceID         pgtype.UUID        `json:"geo_space_id"`
 	CanonicalUrl       *string            `json:"canonical_url"`
@@ -6033,7 +6034,7 @@ type UpdateContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -6201,7 +6202,7 @@ type UpdateContentStatusRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`

@@ -1003,7 +1003,7 @@ type Bank struct {
 	Website     *string            `json:"website"`
 	GeoSpaceID  pgtype.UUID        `json:"geo_space_id"`
 	CountryCode *string            `json:"country_code"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	IsActive    bool               `json:"is_active"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
@@ -1094,6 +1094,7 @@ type CalendarEntry struct {
 	AiPromptHash       *string            `json:"ai_prompt_hash"`
 	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
 	HitlReviewNotes    *string            `json:"hitl_review_notes"`
+	Timezone           *string            `json:"timezone"`
 }
 
 type CalendarSafe struct {
@@ -1383,7 +1384,7 @@ type Content struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1573,7 +1574,7 @@ type ContentReview struct {
 type ContentRevision struct {
 	ID          pgtype.UUID        `json:"id"`
 	ContentID   pgtype.UUID        `json:"content_id"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Title       string             `json:"title"`
 	Body        string             `json:"body"`
 	BodyHtml    string             `json:"body_html"`
@@ -2479,7 +2480,7 @@ type FormSubmission struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
@@ -3419,7 +3420,7 @@ type Organization struct {
 	FollowerCount    int32              `json:"follower_count"`
 	MemberCount      int32              `json:"member_count"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
@@ -4582,6 +4583,7 @@ type Space struct {
 	Verified       bool               `json:"verified"`
 	// official|community|organization — set via POST /admin/spaces/{id}/verify; primary (geo/university/global) spaces default to official
 	VerificationType *string `json:"verification_type"`
+	Timezone         *string `json:"timezone"`
 }
 
 type SpaceInvite struct {
@@ -4825,7 +4827,7 @@ type Tag struct {
 	CoverMediaID  pgtype.UUID        `json:"cover_media_id"`
 	ContentCount  int32              `json:"content_count"`
 	IsSystem      bool               `json:"is_system"`
-	FieldValues   []byte             `json:"field_values"`
+	FieldValues   json.RawMessage    `json:"field_values"`
 }
 
 type TagModerator struct {
@@ -4915,7 +4917,7 @@ type Ticket struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -5643,7 +5645,7 @@ type VideoSource struct {
 	ThumbnailMediaID pgtype.UUID        `json:"thumbnail_media_id"`
 	DurationSecs     *int32             `json:"duration_secs"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	SourceID         pgtype.UUID        `json:"source_id"`

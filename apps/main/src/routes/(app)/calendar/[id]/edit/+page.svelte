@@ -12,6 +12,7 @@
 	import { api } from '#lib/api/client.js';
 	import type { CalendarCategory, CalendarEntry } from '#lib/types/index.js';
 	import { destinationMarkets, originMarkets, pinMarketsFirst } from '#lib/utils/geoMarkets.js';
+	import { isoToZonedDateTime } from '#lib/utils/datetime.js';
 	import type { PageData } from './$types';
 	import BodyField from '#lib/components/ui/BodyField.svelte';
 
@@ -49,25 +50,19 @@
 	const inputClass =
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] outline-none transition focus:border-[var(--color-primary)] focus:ring-2 focus:ring-[var(--color-primary)]/20';
 
+	// §86/ADR-094 destination-tz modeling: the entry's wall time lives in the
+	// destination's timezone (entry.timezone). Seeding renders the stored
+	// instant back into that zone so the input shows the destination-local
+	// wall time; submits send the raw wall value and the API re-interprets it
+	// in the destination zone authoritatively.
 	function toLocalInput(iso: string | undefined): string {
 		if (!iso) return '';
-		try {
-			const d = new Date(iso);
-			// Convert to a YYYY-MM-DDTHH:mm string in the local browser timezone.
-			const pad = (n: number) => String(n).padStart(2, '0');
-			return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-		} catch {
-			return '';
-		}
+		return isoToZonedDateTime(iso, entry.timezone || 'UTC');
 	}
 
 	function fromLocalInput(value: string): string | undefined {
 		if (!value) return undefined;
-		try {
-			return new Date(value).toISOString();
-		} catch {
-			return undefined;
-		}
+		return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) ? value : undefined;
 	}
 
 	function validate(): boolean {

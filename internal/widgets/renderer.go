@@ -466,10 +466,14 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 	// warning but stays public per ADR-094); 'approved' died in migration
 	// 000378. Key names mirror the client-side fetch in
 	// SidebarWidgetRenderer (starts_at) so SSR and CSR render the same shape.
+	// The upcoming window is anchored to CURRENT_DATE, not now(): entries are
+	// floating wall times (ADR-094), so a same-day entry stays "upcoming" all
+	// day rather than vanishing the instant its wall time passes.
 	rows, err := r.reader.Query(ctx, `
-		SELECT id, title, occurs_at, ends_at, status
+		SELECT id, title, occurs_at, ends_at, status, COALESCE(timezone, 'UTC')
 		FROM calendar_entries
-		WHERE status IN ('published', 'unverified') AND occurs_at >= now()
+		WHERE status IN ('published', 'unverified')
+		  AND (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (now() AT TIME ZONE COALESCE(timezone, 'UTC'))::date
 		  AND deleted_at IS NULL
 		ORDER BY occurs_at ASC
 		LIMIT $1
@@ -490,7 +494,10 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 		var occursAt, endsAt interface{}
 
 		var status string
-		if err := rows.Scan(&id, &title, &occursAt, &endsAt, &status); err != nil {
+
+		var timezone string
+
+		if err := rows.Scan(&id, &title, &occursAt, &endsAt, &status, &timezone); err != nil {
 			return nil, fmt.Errorf("scanning upcoming_events: %w", err)
 		}
 
@@ -500,6 +507,7 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 			"url":       "/calendar/" + id.String(),
 			"starts_at": occursAt,
 			"ends_at":   endsAt,
+			"timezone":  timezone,
 			// ADR-094: unverified entries stay visible but must carry the
 			// warning affordance — the widget badge keys off this field.
 			"status": status,

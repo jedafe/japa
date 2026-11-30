@@ -4399,6 +4399,9 @@ export interface CalendarEntry {
 	origin_space_name?: string;
 	occurs_at: string;
 	ends_at?: string;
+	/** IANA zone the wall time was entered against — render occurs_at/ends_at
+	    in this zone (§86/ADR-094 destination-tz modeling). */
+	timezone?: string;
 	is_recurring: boolean;
 	recurrence_pattern?: string;
 	source_url?: string;

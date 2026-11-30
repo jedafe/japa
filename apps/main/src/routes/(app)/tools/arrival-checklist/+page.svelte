@@ -254,7 +254,9 @@
 			return;
 		}
 		let cancelled = false;
-		const from = new Date().toISOString();
+		// Floating wall time (ADR-094): wall-today-or-later, not this-instant.
+		const nowD = new Date();
+		const from = new Date(Date.UTC(nowD.getUTCFullYear(), nowD.getUTCMonth(), nowD.getUTCDate())).toISOString();
 		api
 			.get<CalendarEntryLite[]>(
 				`/calendar?view=list&dest=${encodeURIComponent(destId)}&from=${encodeURIComponent(from)}&page_size=5`
@@ -267,9 +269,9 @@
 		};
 	});
 
-	function formatEventDate(iso: string): string {
+	function formatEventDate(iso: string, tz?: string): string {
 		try {
-			return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+			return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: tz || 'UTC' });
 		} catch {
 			return '';
 		}
@@ -379,7 +381,7 @@
 						<ul class="mt-1.5 space-y-1">
 							{#each upcomingEvents as ev (ev.id)}
 								<li class="flex items-baseline gap-2 text-sm">
-									<span class="shrink-0 text-xs text-[var(--color-muted)]">{formatEventDate(ev.occurs_at)}</span>
+									<span class="shrink-0 text-xs text-[var(--color-muted)]">{formatEventDate(ev.occurs_at, ev.timezone)}</span>
 									<a href="/calendar/{ev.id}" class="min-w-0 truncate font-medium text-[var(--color-primary)] hover:underline">{ev.title}</a>
 									{#if ev.status === 'unverified'}
 										<span class="inline-flex shrink-0 items-center gap-0.5 text-xs text-amber-600" title={t('calendar.unverified_warning', 'Unverified — confirm with the official source.')}>

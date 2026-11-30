@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -114,7 +115,7 @@ type AdminListTagsRow struct {
 	FollowerCount      int32              `json:"follower_count"`
 	ContentCount       int32              `json:"content_count"`
 	IsSystem           bool               `json:"is_system"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	LogoStoragePath    *string            `json:"logo_storage_path"`
@@ -279,15 +280,15 @@ RETURNING id, name, slug, description, rules, cover_media_id, logo_media_id, col
 `
 
 type CreateTagParams struct {
-	Name         string      `json:"name"`
-	Slug         string      `json:"slug"`
-	Description  *string     `json:"description"`
-	Rules        *string     `json:"rules"`
-	CoverMediaID pgtype.UUID `json:"cover_media_id"`
-	Color        *string     `json:"color"`
-	IsSystem     bool        `json:"is_system"`
-	LogoMediaID  pgtype.UUID `json:"logo_media_id"`
-	FieldValues  []byte      `json:"field_values"`
+	Name         string          `json:"name"`
+	Slug         string          `json:"slug"`
+	Description  *string         `json:"description"`
+	Rules        *string         `json:"rules"`
+	CoverMediaID pgtype.UUID     `json:"cover_media_id"`
+	Color        *string         `json:"color"`
+	IsSystem     bool            `json:"is_system"`
+	LogoMediaID  pgtype.UUID     `json:"logo_media_id"`
+	FieldValues  json.RawMessage `json:"field_values"`
 }
 
 type CreateTagRow struct {
@@ -302,7 +303,7 @@ type CreateTagRow struct {
 	FollowerCount int32              `json:"follower_count"`
 	ContentCount  int32              `json:"content_count"`
 	IsSystem      bool               `json:"is_system"`
-	FieldValues   []byte             `json:"field_values"`
+	FieldValues   json.RawMessage    `json:"field_values"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
@@ -373,7 +374,7 @@ type GetTagByIDRow struct {
 	FollowerCount      int32              `json:"follower_count"`
 	ContentCount       int32              `json:"content_count"`
 	IsSystem           bool               `json:"is_system"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	LogoStoragePath    *string            `json:"logo_storage_path"`
@@ -435,7 +436,7 @@ type GetTagBySlugRow struct {
 	FollowerCount      int32              `json:"follower_count"`
 	ContentCount       int32              `json:"content_count"`
 	IsSystem           bool               `json:"is_system"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	LogoStoragePath    *string            `json:"logo_storage_path"`
@@ -624,7 +625,7 @@ type ListTagsRow struct {
 	FollowerCount      int32              `json:"follower_count"`
 	ContentCount       int32              `json:"content_count"`
 	IsSystem           bool               `json:"is_system"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	LogoStoragePath    *string            `json:"logo_storage_path"`
@@ -707,7 +708,7 @@ type ListTagsPaginatedRow struct {
 	FollowerCount      int32              `json:"follower_count"`
 	ContentCount       int32              `json:"content_count"`
 	IsSystem           bool               `json:"is_system"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	LogoStoragePath    *string            `json:"logo_storage_path"`
@@ -821,16 +822,16 @@ RETURNING id, name, slug, description, rules, cover_media_id, logo_media_id, col
 `
 
 type UpdateTagParams struct {
-	Name         string      `json:"name"`
-	Slug         string      `json:"slug"`
-	Description  *string     `json:"description"`
-	Rules        *string     `json:"rules"`
-	CoverMediaID pgtype.UUID `json:"cover_media_id"`
-	Color        *string     `json:"color"`
-	LogoMediaID  pgtype.UUID `json:"logo_media_id"`
-	IsSystem     bool        `json:"is_system"`
-	FieldValues  []byte      `json:"field_values"`
-	ID           pgtype.UUID `json:"id"`
+	Name         string          `json:"name"`
+	Slug         string          `json:"slug"`
+	Description  *string         `json:"description"`
+	Rules        *string         `json:"rules"`
+	CoverMediaID pgtype.UUID     `json:"cover_media_id"`
+	Color        *string         `json:"color"`
+	LogoMediaID  pgtype.UUID     `json:"logo_media_id"`
+	IsSystem     bool            `json:"is_system"`
+	FieldValues  json.RawMessage `json:"field_values"`
+	ID           pgtype.UUID     `json:"id"`
 }
 
 type UpdateTagRow struct {
@@ -845,7 +846,7 @@ type UpdateTagRow struct {
 	FollowerCount int32              `json:"follower_count"`
 	ContentCount  int32              `json:"content_count"`
 	IsSystem      bool               `json:"is_system"`
-	FieldValues   []byte             `json:"field_values"`
+	FieldValues   json.RawMessage    `json:"field_values"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
