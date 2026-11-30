@@ -39,8 +39,6 @@ func TestGetGPTActionsSpec(t *testing.T) {
 		"/public/content",
 		"/public/content/{id}",
 		"/public/content/{id}/comments",
-		"/public/users",
-		"/public/users/{id}",
 		"/public/tags",
 		"/public/tags/{slug}",
 		"/public/search",
@@ -60,6 +58,21 @@ func TestGetGPTActionsSpec(t *testing.T) {
 		if _, ok := paths[p]; !ok {
 			t.Errorf("missing path %q", p)
 		}
+	}
+
+	// §120 caps the curated GPT Actions surface at 20 operations.
+	operationCount := 0
+	for _, item := range paths {
+		if ops, ok := item.(map[string]any); ok {
+			for _, method := range []string{"get", "post", "put", "patch", "delete"} {
+				if _, ok := ops[method]; ok {
+					operationCount++
+				}
+			}
+		}
+	}
+	if operationCount > 20 {
+		t.Fatalf("operation count = %d, want <= 20", operationCount)
 	}
 
 	// Read-only: no write operations anywhere in the document.

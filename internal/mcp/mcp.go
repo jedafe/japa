@@ -296,7 +296,7 @@ type jsonRPCRequest struct {
 // jsonRPCResponse is the envelope for every MCP reply.
 type jsonRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
@@ -400,10 +400,19 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, user *auth.
 	var out []*jsonRPCResponse
 
 	for i := range raw {
+		// JSON-RPC batch members must be request objects. null, scalars, and
+		// arrays are malformed members — not notifications — and each gets an
+		// Invalid Request response with a null id.
+		trimmed := bytes.TrimSpace(raw[i])
+		if bytes.Equal(trimmed, []byte("null")) || len(trimmed) == 0 || trimmed[0] != '{' {
+			out = append(out, s.errorResp(nil, -32600, "Invalid Request", "element is not a valid JSON-RPC request"))
+			continue
+		}
+
 		var req jsonRPCRequest
 		if err := json.Unmarshal(raw[i], &req); err != nil {
-			// A malformed element (number, string, broken object) is an
-			// Invalid Request, not a notification — the id is unknowable.
+			// A malformed object is an Invalid Request, not a notification —
+			// the id is unknowable.
 			out = append(out, s.errorResp(nil, -32600, "Invalid Request", "element is not a valid JSON-RPC request"))
 			continue
 		}

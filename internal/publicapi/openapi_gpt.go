@@ -15,8 +15,6 @@ func GetGPTActionsSpec(siteURL, siteName string) map[string]any {
 		"/public/content":                   contentListPath(),
 		"/public/content/{id}":              contentByIDPath(),
 		"/public/content/{id}/comments":     contentCommentsPath(),
-		"/public/users":                     usersListPath(),
-		"/public/users/{id}":                userByIDPath(),
 		"/public/tags":                      tagsPath(),
 		"/public/tags/{slug}":               tagBySlugPath(),
 		"/public/search":                    searchPath(),
