@@ -554,13 +554,28 @@ func TestMCP_BatchRequests(t *testing.T) {
 	}
 }
 
-func TestMCP_ToolAnnotationsDeriveFromWritesUserData(t *testing.T) {
+func TestMCP_ToolAnnotationsDefaultsAndOverrides(t *testing.T) {
 	srv, deps := newTestMCP(t)
 	deps.registry.RegisterConfig("test.write", ai.ToolConfig{
 		FunctionName:   "test.write",
 		Description:    "write fixture",
 		Parameters:     map[string]any{"type": "object"},
 		WritesUserData: true,
+	}, "", pgtype.UUID{})
+
+	trueValue := true
+	falseValue := false
+	deps.registry.RegisterConfig("test.external", ai.ToolConfig{
+		FunctionName:   "test.external",
+		Description:    "external read fixture",
+		Parameters:     map[string]any{"type": "object"},
+		WritesUserData: false,
+		MCPAnnotations: &ai.ToolMCPAnnotations{
+			ReadOnlyHint:    &trueValue,
+			DestructiveHint: &falseValue,
+			IdempotentHint:  &trueValue,
+			OpenWorldHint:   &trueValue,
+		},
 	}, "", pgtype.UUID{})
 
 	ctx := withUser(t.Context(), testUserID)
@@ -578,8 +593,13 @@ func TestMCP_ToolAnnotationsDeriveFromWritesUserData(t *testing.T) {
 	}
 
 	writeAnnotations := byName["test.write"]["annotations"].(map[string]any)
-	if writeAnnotations["readOnlyHint"] != false || writeAnnotations["idempotentHint"] != false || writeAnnotations["destructiveHint"] != true || writeAnnotations["openWorldHint"] != true {
+	if writeAnnotations["readOnlyHint"] != false || writeAnnotations["idempotentHint"] != false || writeAnnotations["destructiveHint"] != true || writeAnnotations["openWorldHint"] != false {
 		t.Fatalf("write tool annotations = %v", writeAnnotations)
+	}
+
+	externalAnnotations := byName["test.external"]["annotations"].(map[string]any)
+	if externalAnnotations["readOnlyHint"] != true || externalAnnotations["idempotentHint"] != true || externalAnnotations["destructiveHint"] != false || externalAnnotations["openWorldHint"] != true {
+		t.Fatalf("external tool annotations = %v", externalAnnotations)
 	}
 }
 

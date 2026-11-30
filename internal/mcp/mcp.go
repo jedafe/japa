@@ -610,15 +610,51 @@ type mcpTool struct {
 }
 
 // toolAnnotations carries the MCP tool hints both connector directories
-// (Anthropic, OpenAI) require at review time. Derived from the catalog's
-// WritesUserData flag: writers are destructive + open-world, readers are
-// read-only + idempotent.
+// (Anthropic, OpenAI) require at review time. Explicit mcp_annotations in the
+// ai_tools catalog are authoritative per field; absent fields use the §119
+// compatibility defaults resolved by annotationsForTool.
 type toolAnnotations struct {
 	Title           string `json:"title,omitempty"`
 	ReadOnlyHint    bool   `json:"readOnlyHint"`
 	DestructiveHint bool   `json:"destructiveHint"`
 	IdempotentHint  bool   `json:"idempotentHint"`
 	OpenWorldHint   bool   `json:"openWorldHint"`
+}
+
+// annotationsForTool resolves MCP safety hints for a catalog tool. The
+// defaults preserve backward compatibility for legacy rows without metadata
+// while no longer treating open-world access as a synonym for writing user
+// data: JapaConnect tools are closed-world unless their catalog row says
+// otherwise. Writes remain conservatively destructive/non-idempotent by
+// default until the catalog carries exact overrides.
+func annotationsForTool(tc ai.ToolConfig, title string) *toolAnnotations {
+	readOnly := !tc.WritesUserData
+	destructive := tc.WritesUserData
+	idempotent := !tc.WritesUserData
+	openWorld := false
+
+	if overrides := tc.MCPAnnotations; overrides != nil {
+		if overrides.ReadOnlyHint != nil {
+			readOnly = *overrides.ReadOnlyHint
+		}
+		if overrides.DestructiveHint != nil {
+			destructive = *overrides.DestructiveHint
+		}
+		if overrides.IdempotentHint != nil {
+			idempotent = *overrides.IdempotentHint
+		}
+		if overrides.OpenWorldHint != nil {
+			openWorld = *overrides.OpenWorldHint
+		}
+	}
+
+	return &toolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    readOnly,
+		DestructiveHint: destructive,
+		IdempotentHint:  idempotent,
+		OpenWorldHint:   openWorld,
+	}
 }
 
 // humanizeToolName turns "content.search"/"persona_voices.list" into the
@@ -658,13 +694,7 @@ func (s *Server) handleToolsList(ctx context.Context, user *auth.AuthenticatedUs
 			Title:       title,
 			Description: tc.Description,
 			InputSchema: schema,
-			Annotations: &toolAnnotations{
-				Title:           title,
-				ReadOnlyHint:    !tc.WritesUserData,
-				DestructiveHint: tc.WritesUserData,
-				IdempotentHint:  !tc.WritesUserData,
-				OpenWorldHint:   tc.WritesUserData,
-			},
+			Annotations: annotationsForTool(tc, title),
 		})
 	}
 

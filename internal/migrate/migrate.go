@@ -73,6 +73,342 @@ func GetAppliedMigrations(ctx context.Context, pool *pgxpool.Pool) (map[string]b
 	return applied, nil
 }
 
+type sqlStatementSpan struct {
+	start int
+	end   int
+	text  string
+}
+
+// stripTransactionControlStatements removes top-level BEGIN/START
+// TRANSACTION/COMMIT/END statements from migration SQL. The runner owns the
+// transaction boundary; leaving these statements in place would let a legacy
+// file commit early and split the migration body from its schema_migrations
+// row. The splitter understands SQL strings, quoted identifiers, comments,
+// and dollar-quoted function bodies, so a PL/pgSQL BEGIN inside a function is
+// not mistaken for transaction control.
+func stripTransactionControlStatements(sql string) string {
+	statements := splitSQLStatements(sql)
+	if len(statements) == 0 {
+		return sql
+	}
+
+	var out strings.Builder
+	last := 0
+	changed := false
+
+	for _, stmt := range statements {
+		if !isTransactionControlStatement(stmt.text) {
+			continue
+		}
+		out.WriteString(sql[last:stmt.start])
+		last = stmt.end
+		changed = true
+	}
+
+	if !changed {
+		return sql
+	}
+
+	out.WriteString(sql[last:])
+	return out.String()
+}
+
+// splitSQLStatements returns byte spans for semicolon-terminated SQL
+// statements plus any trailing unterminated statement. It is a lexer, not a
+// full parser; its purpose is only to avoid treating semicolons inside
+// strings/comments/dollar-quoted bodies as statement boundaries.
+func splitSQLStatements(sql string) []sqlStatementSpan {
+	const (
+		stateNormal = iota
+		stateSingleQuote
+		stateDoubleQuote
+		stateLineComment
+		stateBlockComment
+		stateDollarQuote
+	)
+
+	var statements []sqlStatementSpan
+	state := stateNormal
+	blockDepth := 0
+	dollarTag := ""
+	escapeString := false
+	stmtStart := 0
+
+	for i := 0; i < len(sql); i++ {
+		switch state {
+		case stateNormal:
+			switch {
+			case sql[i] == '\'':
+				state = stateSingleQuote
+				escapeString = isEscapeStringStart(sql, i)
+			case sql[i] == '"':
+				state = stateDoubleQuote
+			case sql[i] == '-' && i+1 < len(sql) && sql[i+1] == '-':
+				state = stateLineComment
+				i++
+			case sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*':
+				state = stateBlockComment
+				blockDepth = 1
+				i++
+			case sql[i] == '$':
+				if tag, ok := readDollarQuoteTag(sql, i); ok {
+					state = stateDollarQuote
+					dollarTag = tag
+					i += len(tag) - 1
+				}
+			case sql[i] == ';':
+				statements = append(statements, sqlStatementSpan{start: stmtStart, end: i + 1, text: sql[stmtStart : i+1]})
+				stmtStart = i + 1
+			}
+
+		case stateSingleQuote:
+			if escapeString && sql[i] == '\\' && i+1 < len(sql) {
+				i++ // backslash escape inside PostgreSQL E'...' strings
+			} else if sql[i] == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++ // escaped SQL string quote ('')
+				} else {
+					state = stateNormal
+					escapeString = false
+				}
+			}
+
+		case stateDoubleQuote:
+			if sql[i] == '"' {
+				if i+1 < len(sql) && sql[i+1] == '"' {
+					i++ // escaped quoted-identifier quote ("")
+				} else {
+					state = stateNormal
+				}
+			}
+
+		case stateLineComment:
+			if sql[i] == '\n' {
+				state = stateNormal
+			}
+
+		case stateBlockComment:
+			if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+				blockDepth++
+				i++
+			} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+				blockDepth--
+				i++
+				if blockDepth == 0 {
+					state = stateNormal
+				}
+			}
+
+		case stateDollarQuote:
+			if strings.HasPrefix(sql[i:], dollarTag) {
+				i += len(dollarTag) - 1
+				state = stateNormal
+				dollarTag = ""
+			}
+		}
+	}
+
+	if stmtStart < len(sql) {
+		statements = append(statements, sqlStatementSpan{start: stmtStart, end: len(sql), text: sql[stmtStart:]})
+	}
+
+	return statements
+}
+
+// isEscapeStringStart reports whether the quote at pos opens a PostgreSQL
+// escape string literal (E'...'), where backslash escapes the following byte.
+func isEscapeStringStart(sql string, pos int) bool {
+	if pos == 0 || (sql[pos-1] != 'E' && sql[pos-1] != 'e') {
+		return false
+	}
+	if pos == 1 {
+		return true
+	}
+	c := sql[pos-2]
+	return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+}
+
+// readDollarQuoteTag reads a PostgreSQL dollar-quote delimiter such as $$ or
+// $function$ at pos. The second return value is false when the dollar sign is
+// ordinary SQL text (for example a parameter placeholder).
+func readDollarQuoteTag(sql string, pos int) (string, bool) {
+	if pos >= len(sql) || sql[pos] != '$' {
+		return "", false
+	}
+
+	end := pos + 1
+	for end < len(sql) {
+		c := sql[end]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			end++
+			continue
+		}
+		break
+	}
+
+	if end < len(sql) && sql[end] == '$' {
+		return sql[pos : end+1], true
+	}
+
+	return "", false
+}
+
+// isTransactionControlStatement reports whether a complete SQL statement is
+// only BEGIN, START TRANSACTION, COMMIT, or END, with optional WORK /
+// TRANSACTION noise words. Comments are masked before comparison. Strings and
+// dollar-quoted content remain present, so statements containing them cannot
+// match accidentally.
+func isTransactionControlStatement(stmt string) bool {
+	code := strings.TrimSpace(maskSQLComments(stmt))
+	if !strings.HasSuffix(code, ";") {
+		return false
+	}
+
+	code = strings.TrimSpace(strings.TrimSuffix(code, ";"))
+	fields := strings.Fields(strings.ToUpper(code))
+	if len(fields) == 0 {
+		return false
+	}
+
+	switch fields[0] {
+	case "BEGIN":
+		return len(fields) == 1 || (len(fields) == 2 && (fields[1] == "WORK" || fields[1] == "TRANSACTION"))
+	case "START":
+		return len(fields) == 2 && fields[1] == "TRANSACTION"
+	case "COMMIT", "END":
+		return len(fields) == 1 || (len(fields) == 2 && (fields[1] == "WORK" || fields[1] == "TRANSACTION"))
+	default:
+		return false
+	}
+}
+
+// maskSQLComments replaces SQL line/block comment characters with spaces
+// while preserving newlines, strings, quoted identifiers, and dollar-quoted
+// bodies. Keeping newlines makes diagnostics easier to map back to the
+// original file.
+func maskSQLComments(sql string) string {
+	const (
+		stateNormal = iota
+		stateSingleQuote
+		stateDoubleQuote
+		stateLineComment
+		stateBlockComment
+		stateDollarQuote
+	)
+
+	var out strings.Builder
+	out.Grow(len(sql))
+	state := stateNormal
+	blockDepth := 0
+	dollarTag := ""
+	escapeString := false
+
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+
+		switch state {
+		case stateNormal:
+			switch {
+			case c == '\'':
+				state = stateSingleQuote
+				escapeString = isEscapeStringStart(sql, i)
+				out.WriteByte(c)
+			case c == '"':
+				state = stateDoubleQuote
+				out.WriteByte(c)
+			case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+				state = stateLineComment
+				out.WriteByte(' ')
+				out.WriteByte(' ')
+				i++
+			case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+				state = stateBlockComment
+				blockDepth = 1
+				out.WriteByte(' ')
+				out.WriteByte(' ')
+				i++
+			case c == '$':
+				if tag, ok := readDollarQuoteTag(sql, i); ok {
+					state = stateDollarQuote
+					dollarTag = tag
+					out.WriteString(tag)
+					i += len(tag) - 1
+				} else {
+					out.WriteByte(c)
+				}
+			default:
+				out.WriteByte(c)
+			}
+
+		case stateSingleQuote:
+			out.WriteByte(c)
+			if escapeString && c == '\\' && i+1 < len(sql) {
+				out.WriteByte(sql[i+1])
+				i++
+			} else if c == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					out.WriteByte(sql[i+1])
+					i++
+				} else {
+					state = stateNormal
+					escapeString = false
+				}
+			}
+
+		case stateDoubleQuote:
+			out.WriteByte(c)
+			if c == '"' {
+				if i+1 < len(sql) && sql[i+1] == '"' {
+					out.WriteByte(sql[i+1])
+					i++
+				} else {
+					state = stateNormal
+				}
+			}
+
+		case stateLineComment:
+			if c == '\n' {
+				state = stateNormal
+				out.WriteByte(c)
+			} else {
+				out.WriteByte(' ')
+			}
+
+		case stateBlockComment:
+			if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+				blockDepth++
+				out.WriteByte(' ')
+				out.WriteByte(' ')
+				i++
+			} else if c == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+				blockDepth--
+				out.WriteByte(' ')
+				out.WriteByte(' ')
+				i++
+				if blockDepth == 0 {
+					state = stateNormal
+				}
+			} else if c == '\n' {
+				out.WriteByte(c)
+			} else {
+				out.WriteByte(' ')
+			}
+
+		case stateDollarQuote:
+			if strings.HasPrefix(sql[i:], dollarTag) {
+				out.WriteString(dollarTag)
+				i += len(dollarTag) - 1
+				state = stateNormal
+				dollarTag = ""
+			} else {
+				out.WriteByte(c)
+			}
+		}
+	}
+
+	return out.String()
+}
+
 // ApplyMigration executes a single migration's SQL in a transaction and
 // records it as applied. If the SQL fails, the transaction rolls back and
 // the filename is not recorded, so a retry will apply it again.
@@ -98,6 +434,15 @@ func ApplyMigration(ctx context.Context, pool *pgxpool.Pool, filename, sql strin
 	if alreadyApplied {
 		return nil
 	}
+
+	// Many legacy migration files wrap their bodies in BEGIN/COMMIT because
+	// they were authored for psql. ApplyMigration already supplies the
+	// transaction; if those control statements execute inside it, COMMIT
+	// finalizes the migration body before schema_migrations is recorded.
+	// Strip top-level transaction-control statements so the body and its
+	// tracking row commit atomically. Function bodies and string literals are
+	// preserved by the SQL-aware splitter.
+	sql = stripTransactionControlStatements(sql)
 
 	if _, err := tx.Exec(ctx, sql); err != nil {
 		return fmt.Errorf("executing SQL: %w", err)

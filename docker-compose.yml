@@ -254,6 +254,10 @@ services:
       # when this stack is served on a real domain (e.g. dev.japa.to behind
       # Traefik). Leave unset for pure localhost development.
       JC_CORS_ORIGINS: ${JC_CORS_ORIGINS:-https://dev.japa.to}
+      # §120 discovery must advertise the browser-reachable API issuer, not
+      # the container-internal listener. The default follows the published
+      # host port; deployed environments override it with the HTTPS origin.
+      JC_MCP_PUBLIC_URL: ${JC_MCP_PUBLIC_URL:-http://localhost:${JC_API_HOST_PORT:-8080}}
       JC_PORT: "8080"
     ports:
       - "127.0.0.1:${JC_API_HOST_PORT:-8080}:8080"
@@ -313,6 +317,7 @@ services:
       - "127.0.0.1:3000:3000"
     environment:
       - PRIVATE_API_BASE_URL=http://go-api:8080
+      - PRIVATE_API_PUBLIC_ORIGIN=${PRIVATE_API_PUBLIC_ORIGIN:-http://localhost:${JC_API_HOST_PORT:-8080}}
     restart: unless-stopped
 
   # Admin Panel — SvelteKit, port 3001.
