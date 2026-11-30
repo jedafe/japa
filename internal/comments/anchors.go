@@ -383,7 +383,7 @@ func (s *Service) describeEntityWithQueries(ctx context.Context, q *gen.Queries,
 				// entity page is the item route, which the content slug
 				// can't reconstruct. Unresolved items keep the generic
 				// /content fallback rather than fail the describe.
-				if itemSlug, err := s.read.GetRoadmapItemSlugByContentID(ctx, row.ID); err == nil {
+				if itemSlug, err := q.GetRoadmapItemSlugByContentID(ctx, row.ID); err == nil {
 					entityURL = "/roadmap/" + itemSlug
 				}
 			}
@@ -434,7 +434,7 @@ func (s *Service) describeEntityWithQueries(ctx context.Context, q *gen.Queries,
 			return entityDescriptor{}, fmt.Errorf("wiki is disabled: %w", errpkg.ErrInvalid)
 		}
 
-		page, err := s.read.GetWikiPageAnchorInfo(ctx, pageID)
+		page, err := q.GetWikiPageAnchorInfo(ctx, pageID)
 		if err != nil {
 			return entityDescriptor{}, err
 		}

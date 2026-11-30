@@ -143,6 +143,11 @@ export class ComposerState {
 
 	/** Validate, wait for any in-flight save, persist the latest snapshot,
 	 *  then publish or schedule. Returns success (BUG-CE-007). */
+	/** The status string returned by the last successful publish/schedule
+	 *  response — the server is authoritative (story submissions clamp to
+	 *  in_review). Null until the first publish attempt succeeds. */
+	lastPublishStatus: string | null = null;
+
 	async publish(): Promise<boolean> {
 		if (!this.#opts.canPublish()) return false;
 		// Bounded: flush() awaits the in-flight save; edits that arrive
@@ -153,6 +158,7 @@ export class ComposerState {
 			if (this.status === 'error') break; // don't retry doomed payloads
 		}
 		if (!this.contentId || this.status === 'error') return false;
+		this.lastPublishStatus = null;
 		const at = this.#opts.getPublishAt();
 		const res = at
 			? await this.#deps.schedule(this.contentId, at)
@@ -163,7 +169,8 @@ export class ComposerState {
 		}
 		// The server is authoritative: story submissions clamp publish/schedule
 		// to in_review. Reflect that instead of claiming the post is live.
-		const serverStatus = (res.data as { status?: string } | null)?.status;
+		const serverStatus = (res.data as { status?: string } | null)?.status ?? null;
+		this.lastPublishStatus = serverStatus;
 		this.status = serverStatus === 'in_review' ? 'saved' : at ? 'scheduled' : 'published';
 		return serverStatus !== 'in_review';
 	}

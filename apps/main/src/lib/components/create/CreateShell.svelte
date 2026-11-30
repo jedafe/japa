@@ -611,6 +611,11 @@
 		// route yet, and a missing slug means the href can't be trusted.
 			if (ok && composer?.status === 'published' && slug) {
 				await goto(contentHref({ slug, content_type: selectedType.value }));
+			} else if (composer?.lastPublishStatus === 'in_review') {
+				// §79: story submissions clamp publish/schedule to in_review —
+				// the canonical route would 404, so land on the content
+				// manager's In Review tab where the row is visible.
+				await goto('/studio/contents?status=in_review');
 			}
 		} finally {
 			publishing = false;

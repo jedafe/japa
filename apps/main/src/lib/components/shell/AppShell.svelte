@@ -126,8 +126,10 @@
 	// Column width follows the PINNED state only: pinning the nav open grows
 	// the column and reflows the page (classic behavior), while hover-expand
 	// renders as an overlay so the center column never jitters on a peek.
+	// hideLeftNav collapses the column entirely so exception surfaces
+	// (/studio) keep no dead gutter where the rail would sit.
 	const columnNavWidth = $derived(
-		collapsed ? 'var(--nav-width-collapsed)' : 'var(--nav-width-expanded)'
+		hideLeftNav ? '0px' : collapsed ? 'var(--nav-width-collapsed)' : 'var(--nav-width-expanded)'
 	);
 
 	// Left rail (Section 59, ADR-066): an ad-only 160px column between the
