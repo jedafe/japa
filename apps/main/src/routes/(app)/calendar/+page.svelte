@@ -205,12 +205,29 @@
 	);
 	let loadingMore = $state(false);
 
+	// Month/week views render straight from allEntries with no load-more
+	// control — drain the remaining pages automatically so entries past the
+	// first page are not invisible in the grid/strip. Terminates because
+	// hasMore flips false once allEntries reaches the reported total, and
+	// loadMore's loadingMore guard prevents reentry mid-flight.
+	// drainExhausted stops the auto-load loop if a page ever comes back empty
+	// while hasMore is still true (e.g. rows deleted mid-pagination) — without
+	// it the effect would re-fire forever.
+	let drainExhausted = $state(false);
+
+	$effect(() => {
+		if ((currentView === 'month' || currentView === 'week') && hasMore && !loadingMore && !drainExhausted) {
+			loadMore();
+		}
+	});
+
 	async function loadMore() {
 		if (loadingMore || !hasMore) return;
 		loadingMore = true;
 		const params = new URLSearchParams({ page_size: String(data.pageSize) });
 		params.set('page_offset', String(allEntries.length));
 		if (data.filters.dest) params.set('dest', data.filters.dest);
+		if (data.filters.origin) params.set('origin', data.filters.origin);
 		if (data.filters.category) params.set('category', data.filters.category);
 		if (data.rangeFrom) params.set('from', data.rangeFrom);
 		if (data.rangeTo) params.set('to', data.rangeTo);
@@ -218,6 +235,8 @@
 		loadingMore = false;
 		if (res.data?.length) {
 			extraEntries = [...extraEntries, ...res.data];
+		} else {
+			drainExhausted = true;
 		}
 	}
 

@@ -318,6 +318,15 @@
 				<p class="mt-1 text-xs text-[var(--color-muted)]">{t('calendar.new.source_help', 'Must link to a verifiable official source.')}</p>
 			</div>
 
+			<!-- Live entries return to the moderation queue on save — the backend
+			     resets published/unverified entries to pending on owner edits so
+			     verified content cannot be rewritten without re-moderation (ADR-094). -->
+			{#if entry.status === 'published' || entry.status === 'unverified'}
+				<p class="rounded-[var(--radius)] bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-400">
+					{t('calendar.edit_returns_to_review', 'This entry is live. Saving your changes will return it to the moderation queue for re-review before it is visible again.')}
+				</p>
+			{/if}
+
 			<!-- Error -->
 			{#if errorMsg}
 				<p class="rounded-[var(--radius)] bg-red-500/10 px-3 py-2 text-sm text-red-500" role="alert">{errorMsg}</p>

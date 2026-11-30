@@ -185,6 +185,32 @@ import (
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
+// calendarProcessorAdapter adapts calendar.Service to the
+// worker.CalendarProcessor interface, converting the staleness sweep's
+// entry shape between the two packages (identical structs kept separate
+// because the calendar package transitively imports the worker package).
+type calendarProcessorAdapter struct {
+	svc *calendar.Service
+}
+
+func (a calendarProcessorAdapter) FlagStaleEntries(ctx context.Context) ([]worker.CalendarStaleEntry, error) {
+	stale, err := a.svc.FlagStaleEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]worker.CalendarStaleEntry, 0, len(stale))
+	for _, se := range stale {
+		out = append(out, worker.CalendarStaleEntry{ID: se.ID, Title: se.Title})
+	}
+
+	return out, nil
+}
+
+func (a calendarProcessorAdapter) SendReminders(ctx context.Context) (int, error) {
+	return a.svc.SendReminders(ctx)
+}
+
 // closers holds cleanup functions registered during NewServer that must be
 // invoked during application shutdown to release background goroutines
 // (e.g. the settings cache cleanup loop). Shutdown() drains them once.
@@ -2157,8 +2183,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	calendarHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in event titles/descriptions
 	// Register the service as the calendar processor so the
 	// calendar:staleness_check / calendar:send_reminders Asynq tasks are
-	// handled (§86, ADR-094).
-	worker.RegisterCalendarProcessor(calendarService)
+	// handled (§86, ADR-094). The adapter converts calendar.StaleEntry to
+	// worker.CalendarStaleEntry — identical shapes in different packages,
+	// kept separate because calendar transitively imports worker.
+	worker.RegisterCalendarProcessor(calendarProcessorAdapter{svc: calendarService})
 
 	// Register the mutual aid service as the mutual_aid:expire processor
 	// so the nightly Asynq task is handled (§85, ADR-093).

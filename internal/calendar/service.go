@@ -507,6 +507,21 @@ func (s *Service) Update(ctx context.Context, id, callerID pgtype.UUID, input Up
 		return CalendarEntryDTO{}, fmt.Errorf("calendar: update: %w", err)
 	}
 
+	// ADR-094: publication is moderator-verified. An owner edit to a live
+	// (published/unverified) entry rewrites exactly the verified content —
+	// dates, source URL, category — so leaving the status untouched would
+	// let anyone bypass moderation by submitting a benign entry, getting it
+	// published, then editing it into something else. Owner edits reset the
+	// entry to pending for re-moderation; edit_any callers are moderators
+	// themselves, so their edits keep the current status.
+	if !editAny && (existing.Status == "published" || existing.Status == "unverified") {
+		if err := s.store.ResetStatusToPending(ctx, id); err != nil {
+			slog.Warn("calendar: update: failed to reset status to pending", "entry_id", id, "error", err)
+		} else {
+			updated.Status = "pending"
+		}
+	}
+
 	return entryToDTO(updated), nil
 }
 
@@ -613,7 +628,12 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 			return CalendarEntry{}, validationErr("recurrence_pattern must be one of: daily, weekly, monthly, yearly")
 		}
 
-		entry.RecurrencePattern = &input.RecurrencePattern
+		// A pattern on a non-recurring entry is contradictory data — it
+		// implies recurrence treatment the staleness logic will never apply
+		// (that keys off is_recurring). Store it only when recurring.
+		if input.IsRecurring {
+			entry.RecurrencePattern = &input.RecurrencePattern
+		}
 	}
 
 	// BUG-002: compute staleness_check_due BEFORE the write. For recurring
@@ -946,13 +966,16 @@ func (s *Service) AdminHardDelete(ctx context.Context, id pgtype.UUID) error {
 }
 
 // FlagStaleEntries is called by the calendar:staleness_check Asynq task.
-func (s *Service) FlagStaleEntries(ctx context.Context) (int64, error) {
-	n, err := s.store.FlagStaleEntries(ctx)
+// Returns the entries flipped to 'unverified' so the worker can fan
+// re-verification notifications out to calendar.review holders (§86
+// Staleness Management: "admin notified to re-verify").
+func (s *Service) FlagStaleEntries(ctx context.Context) ([]StaleEntry, error) {
+	out, err := s.store.FlagStaleEntries(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("calendar: flag stale: %w", err)
+		return nil, fmt.Errorf("calendar: flag stale: %w", err)
 	}
 
-	return n, nil
+	return out, nil
 }
 
 // SendReminders is called by the calendar:send_reminders Asynq task.

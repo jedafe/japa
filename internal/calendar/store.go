@@ -180,13 +180,50 @@ func (s *Store) SetStalenessCheckDue(ctx context.Context, id pgtype.UUID) error 
 // FlagStaleEntries marks entries as 'unverified' when their
 // staleness_check_due date has passed. Returns the count of flagged entries.
 // Ref: §86 Staleness Management — nightly Asynq task calendar:staleness_check.
-func (s *Store) FlagStaleEntries(ctx context.Context) (int64, error) {
-	n, err := s.write.CalendarFlagStaleEntries(ctx)
+// StaleEntry is one entry flipped to 'unverified' by the nightly staleness
+// sweep — the worker fans a re-verification notification out to
+// calendar.review holders per entry (§86 Staleness Management: "admin
+// notified to re-verify").
+type StaleEntry struct {
+	ID    pgtype.UUID
+	Title string
+}
+
+func (s *Store) FlagStaleEntries(ctx context.Context) ([]StaleEntry, error) {
+	// RETURNING in the same statement as the UPDATE is the only race-free way
+	// to know exactly which rows this sweep flipped — a follow-up SELECT could
+	// pick up rows flipped by a concurrent run or miss rows re-published in
+	// between.
+	rows, err := s.pool.Writer.Query(ctx, `
+UPDATE calendar_entries
+SET status = 'unverified', updated_at = now()
+WHERE staleness_check_due IS NOT NULL
+  AND staleness_check_due <= now()
+  AND status = 'published'
+  AND deleted_at IS NULL
+RETURNING id, title
+`)
 	if err != nil {
-		return 0, fmt.Errorf("calendar: flag stale entries: %w", err)
+		return nil, fmt.Errorf("calendar: flag stale entries: %w", err)
+	}
+	defer rows.Close()
+
+	var out []StaleEntry
+
+	for rows.Next() {
+		var se StaleEntry
+		if err := rows.Scan(&se.ID, &se.Title); err != nil {
+			return nil, fmt.Errorf("calendar: scan stale entry: %w", err)
+		}
+
+		out = append(out, se)
 	}
 
-	return n, nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("calendar: iterate stale entries: %w", err)
+	}
+
+	return out, nil
 }
 
 // UpcomingEntriesForReminders returns published entries occurring at the
@@ -476,6 +513,27 @@ WHERE id = $1 AND deleted_at IS NULL
 
 	// Re-fetch from the writer connection to avoid read-replica lag.
 	return s.GetEntryForUpdate(ctx, id)
+}
+
+// ResetStatusToPending returns an entry to the moderation queue after an
+// owner edit of live content, clearing the review attribution so the
+// re-moderation decision is fresh (ADR-094: publication is
+// moderator-verified — owner edits must not carry the prior verification).
+func (s *Store) ResetStatusToPending(ctx context.Context, id pgtype.UUID) error {
+	cmd, err := s.pool.Writer.Exec(ctx, `
+UPDATE calendar_entries
+SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL, updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL
+`, id)
+	if err != nil {
+		return fmt.Errorf("calendar: reset status to pending: %w", err)
+	}
+
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	return nil
 }
 
 // ListEntriesFilter holds filter parameters for the public entry list.

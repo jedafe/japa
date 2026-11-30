@@ -1045,6 +1045,7 @@
 	"calendar.edit": "Modifier",
 	"calendar.edit_description": "Mettre à jour cet événement du calendrier communautaire.",
 	"calendar.edit_heading": "Modifier l'événement du calendrier",
+	"calendar.edit_returns_to_review": "Cette entrée est en ligne. Enregistrer vos modifications la renverra dans la file de modération pour un nouvel examen avant qu'elle ne soit à nouveau visible.",
 	"calendar.edit_title": "Modifier l'événement du calendrier — {site}",
 	"calendar.empty": "Aucune entrée de calendrier",
 	"calendar.empty_body": "Aucune date à venir ne correspond à vos filtres.",

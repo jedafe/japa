@@ -1066,6 +1066,7 @@
 	"calendar.edit": "Edit",
 	"calendar.edit_description": "Update this community calendar event.",
 	"calendar.edit_heading": "Edit Calendar Entry",
+	"calendar.edit_returns_to_review": "This entry is live. Saving your changes will return it to the moderation queue for re-review before it is visible again.",
 	"calendar.edit_title": "Edit Calendar Entry — {site}",
 	"calendar.empty": "No calendar entries",
 	"calendar.empty_body": "No upcoming dates match your filters.",

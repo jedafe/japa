@@ -193,8 +193,17 @@ type EmbassyAlerterProcessor interface {
 // staleness_check_due date has passed (nightly). SendReminders dispatches
 // notifications to subscribers at 90/30/7-day marks before each entry (daily).
 // Ref: japaconnect-engineering/sections/86-community-calendar.md.
+// CalendarStaleEntry is one entry flipped to 'unverified' by the staleness
+// sweep. Declared here rather than reusing calendar.StaleEntry because the
+// calendar package transitively imports this one (calendar → ai → worker),
+// so the registration site adapts between the two identical shapes.
+type CalendarStaleEntry struct {
+	ID    pgtype.UUID
+	Title string
+}
+
 type CalendarProcessor interface {
-	FlagStaleEntries(ctx context.Context) (int64, error)
+	FlagStaleEntries(ctx context.Context) ([]CalendarStaleEntry, error)
 	SendReminders(ctx context.Context) (int, error)
 }
 
@@ -1022,10 +1031,87 @@ func HandleEmbassySchedulePolls(ctx context.Context, _ *asynq.Task) error {
 
 // HandleCalendarStalenessCheck marks recurring calendar entries as
 // 'unverified' when their staleness_check_due date has passed (§86, ADR-094).
-// Nightly sweep on the low queue.
+// Nightly sweep on the low queue. §86 Staleness Management: "admin notified
+// to re-verify" — each flipped entry fans a calendar_stale_review
+// notification out to every calendar.review holder, deduped per entry for
+// 30 days so a stuck entry reminds monthly rather than nightly.
 func HandleCalendarStalenessCheck(ctx context.Context, _ *asynq.Task) error {
-	return countTask(ctx, "calendar:staleness_check", "flagged stale entries", calendarProcessor != nil,
-		func(ctx context.Context) (int64, error) { return calendarProcessor.FlagStaleEntries(ctx) })
+	if calendarProcessor == nil {
+		slog.Warn("task:calendar:staleness_check: no processor registered, skipping")
+		return nil
+	}
+
+	stale, err := calendarProcessor.FlagStaleEntries(ctx)
+	if err != nil {
+		return fmt.Errorf("task:calendar:staleness_check: %w", err)
+	}
+
+	slog.Info("task:calendar:staleness_check: flagged stale entries", "count", len(stale))
+
+	if len(stale) > 0 {
+		notifyStaleCalendarEntries(ctx, stale)
+	}
+
+	return nil
+}
+
+// notifyStaleCalendarEntries fans the re-verification alert out to every
+// holder of calendar.review. Best-effort per recipient, mirroring
+// notifyBrokenLinks: failures are logged and never fail the sweep.
+func notifyStaleCalendarEntries(ctx context.Context, stale []CalendarStaleEntry) {
+	if notificationCreator == nil {
+		slog.Warn("task:calendar:staleness_check: no notification creator registered, skipping admin alerts")
+		return
+	}
+
+	q := gen.New(dbPool.Reader)
+
+	recipients, err := q.ListUserIDsByPermissionKey(ctx, "calendar.review")
+	if err != nil {
+		slog.Error("task:calendar:staleness_check: list notify recipients failed", "error", err)
+		return
+	}
+
+	if len(recipients) == 0 {
+		slog.Info("task:calendar:staleness_check: no calendar.review holders to notify")
+		return
+	}
+
+	const staleReminderDays = int32(30)
+	subjectType := "calendar_entry"
+
+	for _, se := range stale {
+		title := "Calendar entry needs re-verification"
+		body := fmt.Sprintf("Recurring entry %q has passed its staleness check date and is now showing as unverified. Re-verify it against the official source.", se.Title)
+
+		for _, recipientID := range recipients {
+			notified, err := q.ExistsRecentNotificationBySubject(ctx, gen.ExistsRecentNotificationBySubjectParams{
+				RecipientID:      recipientID,
+				NotificationType: "calendar_stale_review",
+				SubjectType:      &subjectType,
+				SubjectID:        se.ID,
+				Days:             staleReminderDays,
+			})
+			if err != nil {
+				slog.Error("task:calendar:staleness_check: notification dedup check failed", "error", err)
+			} else if notified {
+				continue
+			}
+
+			// The notification centre only navigates in-app paths (starts
+			// with '/'), and the admin panel is a separate app/domain — an
+			// admin-prefixed path would be a dead link in the main app.
+			// Following the visa-routes broken-link precedent, link to the
+			// public surface where the unverified entry displays its
+			// warning; moderators reach the review queue from there.
+			if err := notificationCreator.CreateNotification(ctx, recipientID,
+				"calendar_stale_review", "system", pgtype.UUID{},
+				subjectType, se.ID, title, body, "/calendar"); err != nil {
+				slog.Error("task:calendar:staleness_check: stale-entry notification insert failed", "error", err, "recipient_id", recipientID.String())
+				continue
+			}
+		}
+	}
 }
 
 // HandleCalendarSendReminders dispatches notifications to subscribers at
