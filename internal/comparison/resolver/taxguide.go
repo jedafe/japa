@@ -55,12 +55,6 @@ func (r *taxGuideResolver) Search(ctx context.Context, query string, filters map
 		offset = 0
 	}
 
-	page := offset/limit + 1
-	fetchLimit := limit
-	if query != "" {
-		page = 1
-		fetchLimit = MaxSearchLimit
-	}
 	destSpaceID := parseUUIDFilter(filters, "country_id")
 	if !destSpaceID.Valid {
 		destSpaceID = parseUUIDFilter(filters, "dest_space_id")
@@ -71,7 +65,19 @@ func (r *taxGuideResolver) Search(ctx context.Context, query string, filters map
 	}
 	employmentStatus, _ := filters["employment_status"].(string)
 
-	guides, _, err := r.svc.List(ctx, destSpaceID, originSpaceID, employmentStatus, page, fetchLimit)
+	var guides []taxcalculator.GuideDTO
+	var err error
+	if query != "" {
+		// Public list pagination happens in SQL, so a query search must first
+		// fetch the entire filtered corpus — not just the first capped page,
+		// or matches ranked beyond it stay invisible — and then paginate the
+		// matched subset in memory.
+		guides, err = fetchAllPagesForQuery(func(page, limit int32) ([]taxcalculator.GuideDTO, int64, error) {
+			return r.svc.List(ctx, destSpaceID, originSpaceID, employmentStatus, page, limit)
+		})
+	} else {
+		guides, _, err = r.svc.List(ctx, destSpaceID, originSpaceID, employmentStatus, offset/limit+1, limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("searching tax guides: %w", err)
 	}

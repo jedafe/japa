@@ -195,6 +195,25 @@ func writeScalar(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.UUID
 		return false, err
 	}
 	if !differs {
+		// The typed value already agrees with the editorial value, so no
+		// typed write is due — but the provenance mirror may still need
+		// healing: a mirror row that is missing (schema installed after the
+		// fact, or the write path that created the entity predates write
+		// convergence) or divergent (a stale propagation remnant) otherwise
+		// never materializes, because value-equality short-circuits every
+		// later propagation. The mirror is the comparison-schema projection
+		// per the binding convention, so its absence/staleness is visible
+		// there even when tool reads are correct. Healing flows through the
+		// same atomically-protected upsert — a protected divergent mirror is
+		// intentional tool-side truth and blocks the heal exactly as it
+		// blocks propagation. Agreement costs one row read per key and only
+		// on propagation, which is rare. Never counts as a written key: the
+		// value every reader sees does not change.
+		if found {
+			if err := healMirror(ctx, tx, spec.EntityType, entityID, fieldID, val, source); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
 
@@ -304,6 +323,52 @@ SET value_text = EXCLUDED.value_text,
 		return fmt.Errorf("guideprop: cfv mirror: %w", err)
 	}
 	return nil
+}
+
+// healMirror repairs a missing or value-divergent provenance mirror for a
+// key whose typed value already agrees with the editorial value. Protected
+// divergence is intentional and left untouched (the protected upsert blocks
+// it); overwritable divergence is staleness — reads are typed-canonical, so
+// no tool-side writer can depend on a stale scalar mirror for the entity's
+// own value, while comparisons project the mirror per the convention.
+func healMirror(ctx context.Context, tx pgx.Tx, entityType string, entityID, fieldID pgtype.UUID, val scalarValue, source string) error {
+	var text *string
+	var boolean *bool
+	var jsonb []byte
+	err := tx.QueryRow(ctx,
+		`SELECT value_text, value_bool, value_json FROM custom_field_values
+         WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3`,
+		fieldID, entityType, entityID,
+	).Scan(&text, &boolean, &jsonb)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			// Missing entirely — insert via the same protected upsert.
+			_, err := upsertMirrorProtected(ctx, tx, entityType, entityID, fieldID, val, source)
+			return err
+		}
+		return fmt.Errorf("guideprop: mirror heal read: %w", err)
+	}
+
+	if mirrorAgrees(text, boolean, jsonb, val) {
+		return nil
+	}
+	_, err = upsertMirrorProtected(ctx, tx, entityType, entityID, fieldID, val, source)
+	return err
+}
+
+// mirrorAgrees reports whether the mirror row's storage slots carry the
+// same value as the candidate — jsonb compared semantically, scalars
+// nil-aware. A mirror written for a different kind never agrees.
+func mirrorAgrees(text *string, boolean *bool, jsonb []byte, val scalarValue) bool {
+	switch {
+	case val.text != nil:
+		return text != nil && *text == *val.text
+	case val.boolean != nil:
+		return boolean != nil && *boolean == *val.boolean
+	case val.jsonb != nil:
+		return jsonEqual(jsonb, val.jsonb)
+	}
+	return false
 }
 
 // upsertMirrorProtected is the propagation mirror write with protection

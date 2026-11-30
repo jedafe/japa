@@ -59,3 +59,40 @@ func TestJSONEqual(t *testing.T) {
 		t.Fatal("null must differ from populated")
 	}
 }
+
+// mirrorAgrees is the heal guard: a mirror carrying the same value must
+// never be rewritten (row churn + false provenance flips), a divergent or
+// missing one must be.
+func TestMirrorAgrees(t *testing.T) {
+	t.Parallel()
+
+	txt := "hello"
+	tru := true
+	if !mirrorAgrees(&txt, nil, nil, scalarValue{text: &txt}) {
+		t.Fatal("equal text must agree")
+	}
+	other := "other"
+	if mirrorAgrees(&other, nil, nil, scalarValue{text: &txt}) {
+		t.Fatal("divergent text must not agree")
+	}
+	if mirrorAgrees(nil, nil, nil, scalarValue{text: &txt}) {
+		t.Fatal("missing text slot must not agree")
+	}
+	if !mirrorAgrees(nil, &tru, nil, scalarValue{boolean: &tru}) {
+		t.Fatal("equal bool must agree")
+	}
+	fals := false
+	if mirrorAgrees(nil, &fals, nil, scalarValue{boolean: &tru}) {
+		t.Fatal("divergent bool must not agree")
+	}
+	if !mirrorAgrees(nil, nil, []byte(`["a","b"]`), scalarValue{jsonb: []byte(`[ "a" , "b" ]`)}) {
+		t.Fatal("semantically equal jsonb must agree")
+	}
+	if mirrorAgrees(nil, nil, []byte(`["a"]`), scalarValue{jsonb: []byte(`["a","b"]`)}) {
+		t.Fatal("divergent jsonb must not agree")
+	}
+	// A mirror stored in the wrong slot never agrees.
+	if mirrorAgrees(&txt, nil, nil, scalarValue{jsonb: []byte(`"hello"`)}) {
+		t.Fatal("cross-kind slots must not agree")
+	}
+}

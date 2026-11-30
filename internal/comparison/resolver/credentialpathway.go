@@ -61,14 +61,6 @@ func (r *credentialPathwayResolver) Search(ctx context.Context, query string, fi
 		offset = 0
 	}
 
-	page := offset/limit + 1
-	fetchLimit := limit
-	if query != "" {
-		// Public list pagination happens in SQL, so a query search must first
-		// fetch the filtered corpus and then paginate the matched subset.
-		page = 1
-		fetchLimit = MaxSearchLimit
-	}
 	destSpaceID := parseUUIDFilter(filters, "country_id")
 	if !destSpaceID.Valid {
 		destSpaceID = parseUUIDFilter(filters, "dest_space_id")
@@ -76,7 +68,19 @@ func (r *credentialPathwayResolver) Search(ctx context.Context, query string, fi
 	issuingSpaceID := parseUUIDFilter(filters, "issuing_space_id")
 	professionID := parseUUIDFilter(filters, "profession_id")
 
-	pathways, _, err := r.svc.ListPathways(ctx, destSpaceID, issuingSpaceID, professionID, page, fetchLimit)
+	var pathways []credentialchecker.PathwayDTO
+	var err error
+	if query != "" {
+		// Public list pagination happens in SQL, so a query search must first
+		// fetch the entire filtered corpus — not just the first capped page,
+		// or matches ranked beyond it stay invisible — and then paginate the
+		// matched subset in memory.
+		pathways, err = fetchAllPagesForQuery(func(page, limit int32) ([]credentialchecker.PathwayDTO, int64, error) {
+			return r.svc.ListPathways(ctx, destSpaceID, issuingSpaceID, professionID, page, limit)
+		})
+	} else {
+		pathways, _, err = r.svc.ListPathways(ctx, destSpaceID, issuingSpaceID, professionID, offset/limit+1, limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("searching credential pathways: %w", err)
 	}

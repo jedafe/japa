@@ -164,11 +164,14 @@ func TestOnGuidePublished_ProvisionsDraftOnNaturalKey(t *testing.T) {
 	}
 }
 
-// Re-claim: a second guide claiming a row must own the link — the row's
-// guide_id repoints, the new guide's field_values is backfilled, the old
-// guide's stale field-side claim is stripped, and the slug resolver
-// prefers the row's own column.
-func TestOnGuidePublished_ReclaimClearsStaleClaim(t *testing.T) {
+// Contested claim, first-wins (conventions/guide-tool-binding.md): a second
+// guide claiming an already-linked row must NOT steal the canonical link —
+// the row's guide_id keeps pointing at the first claimant, the new guide's
+// field_values is still backfilled with its explicit mirror (so it resolves
+// and deep-links exactly like the first claimant), the first claimant's
+// mirror is left untouched, and the slug resolver prefers the row's own
+// column — the stable, non-flipping binding.
+func TestOnGuidePublished_ReclaimIsFirstWins(t *testing.T) {
 	d := testDB(t)
 	ctx := context.Background()
 	svc := NewService(NewStore(d), nil)
@@ -203,8 +206,8 @@ func TestOnGuidePublished_ReclaimClearsStaleClaim(t *testing.T) {
 		`SELECT guide_id::text FROM housing_guides WHERE id = $1`, rowID).Scan(&rowGuide); err != nil {
 		t.Fatalf("reading row guide_id: %v", err)
 	}
-	if rowGuide == nil || *rowGuide != guideB.String() {
-		t.Errorf("row guide_id = %v, want %s", rowGuide, guideB)
+	if rowGuide == nil || *rowGuide != guideA.String() {
+		t.Errorf("row guide_id = %v, want %s (first claimant wins, not stolen)", rowGuide, guideA)
 	}
 
 	var claimA, claimB *string
@@ -212,8 +215,8 @@ func TestOnGuidePublished_ReclaimClearsStaleClaim(t *testing.T) {
 		`SELECT field_values->>'guide_id' FROM contents WHERE id = $1`, guideA).Scan(&claimA); err != nil {
 		t.Fatalf("reading A claim: %v", err)
 	}
-	if claimA != nil {
-		t.Errorf("guide A stale claim = %q, want stripped (NULL)", *claimA)
+	if claimA == nil || *claimA != rowID.String() {
+		t.Errorf("guide A mirror = %v, want %s (first claimant's mirror is never stripped)", claimA, rowID)
 	}
 	if err := d.Reader.QueryRow(ctx,
 		`SELECT field_values->>'guide_id' FROM contents WHERE id = $1`, guideB).Scan(&claimB); err != nil {
@@ -223,7 +226,7 @@ func TestOnGuidePublished_ReclaimClearsStaleClaim(t *testing.T) {
 		t.Errorf("guide B claim = %v, want %s", claimB, rowID)
 	}
 
-	// The row's own column wins the slug even before the strip mattered.
+	// The row's own column — the first claimant — wins the slug.
 	row, err := svc.store.GetGuideByID(ctx, rowID)
 	if err != nil {
 		t.Fatalf("GetGuideByID: %v", err)
@@ -233,8 +236,8 @@ func TestOnGuidePublished_ReclaimClearsStaleClaim(t *testing.T) {
 		t.Fatalf("GuideSlugForGuide: %v", err)
 	}
 	var wantSlug string
-	if err := d.Reader.QueryRow(ctx, `SELECT slug FROM contents WHERE id = $1`, guideB).Scan(&wantSlug); err != nil {
-		t.Fatalf("reading B slug: %v", err)
+	if err := d.Reader.QueryRow(ctx, `SELECT slug FROM contents WHERE id = $1`, guideA).Scan(&wantSlug); err != nil {
+		t.Fatalf("reading A slug: %v", err)
 	}
 	if slug != wantSlug {
 		t.Errorf("guide_slug = %q, want %q (row-side claim wins)", slug, wantSlug)

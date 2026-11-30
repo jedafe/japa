@@ -77,6 +77,28 @@ func (r *Registry) Register(entityType string, resolver Resolver) {
 	r.resolvers[entityType] = resolver
 }
 
+// fetchAllPagesForQuery pages through a SQL-paginated service list so a
+// free-text query filters the entire filter-narrowed corpus rather than
+// only the first capped page — items ranked beyond one page would
+// otherwise be invisible to search. The service's total count bounds the
+// loop exactly; a short or empty page ends it regardless of total drift,
+// so the loop cannot run away. Entity corpora for the tool types are
+// small (dozens to low hundreds per filter combination), so this is
+// typically one or two fetches.
+func fetchAllPagesForQuery[T any](fetch func(page, limit int32) ([]T, int64, error)) ([]T, error) {
+	var out []T
+	for page := int32(1); ; page++ {
+		rows, total, err := fetch(page, MaxSearchLimit)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+		if int64(len(out)) >= total || len(rows) < int(MaxSearchLimit) {
+			return out, nil
+		}
+	}
+}
+
 // paginateResolved applies offset/limit to an in-memory result set. An
 // out-of-range offset is an empty page, not a repeat of page one.
 func paginateResolved(out []ResolvedItem, limit, offset int32) []ResolvedItem {
