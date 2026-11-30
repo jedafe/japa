@@ -376,7 +376,9 @@ func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]Pathw
 		whereClause = "TRUE"
 	}
 
-	orderBy := "p.updated_at DESC"
+	// id tiebreak keeps pagination stable: seed writes share one
+	// transaction timestamp, and scan-style consumers page the whole corpus.
+	orderBy := "p.updated_at DESC, p.id"
 	if col, dir, ok := parsePathwaySort(f.Sort); ok {
 		orderBy = col + " " + dir
 	}

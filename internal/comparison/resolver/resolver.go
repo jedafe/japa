@@ -77,23 +77,30 @@ func (r *Registry) Register(entityType string, resolver Resolver) {
 	r.resolvers[entityType] = resolver
 }
 
+// searchScanPageSize is the per-fetch page size for corpus scans. It must
+// stay within what the backing stores honor — several clamp oversized
+// limits to 100 — because a fetch that returns fewer rows than requested
+// is how the scan detects the final partial page.
+const searchScanPageSize int32 = 100
+
 // fetchAllPagesForQuery pages through a SQL-paginated service list so a
 // free-text query filters the entire filter-narrowed corpus rather than
-// only the first capped page — items ranked beyond one page would
-// otherwise be invisible to search. The service's total count bounds the
-// loop exactly; a short or empty page ends it regardless of total drift,
-// so the loop cannot run away. Entity corpora for the tool types are
-// small (dozens to low hundreds per filter combination), so this is
-// typically one or two fetches.
+// only the first page — items ranked beyond it would otherwise be
+// invisible to search. Termination is driven by the service's exact total
+// count plus the empty-page guard, never by comparing page length against
+// the requested size: stores may clamp oversized limits, which would make
+// a short-page check against the nominal size fire on every page. Entity
+// corpora for the tool types are small (dozens to low hundreds per filter
+// combination), so this is typically one or two fetches.
 func fetchAllPagesForQuery[T any](fetch func(page, limit int32) ([]T, int64, error)) ([]T, error) {
 	var out []T
 	for page := int32(1); ; page++ {
-		rows, total, err := fetch(page, MaxSearchLimit)
+		rows, total, err := fetch(page, searchScanPageSize)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, rows...)
-		if int64(len(out)) >= total || len(rows) < int(MaxSearchLimit) {
+		if len(rows) == 0 || int64(len(out)) >= total {
 			return out, nil
 		}
 	}
