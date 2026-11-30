@@ -74,3 +74,47 @@ func TestIndexOfID(t *testing.T) {
 		t.Fatalf("invalid = %d", got)
 	}
 }
+
+// Within-array duplicate ids defeat the locator contract — a community
+// update targeting the id could not tell the steps apart. The earliest
+// occurrence keeps the id (every pre-existing patch target survives);
+// later duplicates are re-minted.
+func TestEnsureIDs_RemintsWithinArrayDuplicates(t *testing.T) {
+	t.Parallel()
+
+	in := []byte(`[
+        {"title": "a", "step_id": "11111111-1111-1111-1111-111111111111"},
+        {"title": "b", "step_id": "11111111-1111-1111-1111-111111111111"},
+        {"title": "c", "step_id": "11111111-1111-1111-1111-111111111111"}
+    ]`)
+	out, changed := EnsureIDs(in)
+	if !changed {
+		t.Fatal("duplicates must be re-minted")
+	}
+
+	var arr []map[string]any
+	if err := json.Unmarshal(out, &arr); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if arr[0]["step_id"] != "11111111-1111-1111-1111-111111111111" {
+		t.Errorf("first occurrence must keep the id, got %v", arr[0]["step_id"])
+	}
+	ids := map[string]bool{}
+	for _, elem := range arr {
+		id, _ := elem["step_id"].(string)
+		if ids[id] {
+			t.Errorf("id %s still duplicated after re-minting", id)
+		}
+		ids[id] = true
+	}
+
+	// Cross-run stability: ids unique across the array are untouched —
+	// changed must be false so callers skip the write.
+	unique := []byte(`[
+        {"title": "a", "step_id": "11111111-1111-1111-1111-111111111111"},
+        {"title": "b", "step_id": "22222222-2222-2222-2222-222222222222"}
+    ]`)
+	if _, changed := EnsureIDs(unique); changed {
+		t.Error("unique ids must pass through unchanged")
+	}
+}
