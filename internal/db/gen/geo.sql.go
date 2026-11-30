@@ -7,7 +7,6 @@ package gen
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -197,7 +196,7 @@ type ListCountriesRow struct {
 	Name           string             `json:"name"`
 	Slug           string             `json:"slug"`
 	Description    *string            `json:"description"`
-	WikiContent    json.RawMessage    `json:"wiki_content"`
+	WikiContent    []byte             `json:"wiki_content"`
 	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
 	GeoCode        *string            `json:"geo_code"`
@@ -284,7 +283,7 @@ type ListStatesByCountryRow struct {
 	Name           string             `json:"name"`
 	Slug           string             `json:"slug"`
 	Description    *string            `json:"description"`
-	WikiContent    json.RawMessage    `json:"wiki_content"`
+	WikiContent    []byte             `json:"wiki_content"`
 	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
 	GeoCode        *string            `json:"geo_code"`
@@ -400,7 +399,7 @@ type SearchGeoSpacesRow struct {
 	Name           string             `json:"name"`
 	Slug           string             `json:"slug"`
 	Description    *string            `json:"description"`
-	WikiContent    json.RawMessage    `json:"wiki_content"`
+	WikiContent    []byte             `json:"wiki_content"`
 	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
 	GeoCode        *string            `json:"geo_code"`

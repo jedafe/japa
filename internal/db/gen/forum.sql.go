@@ -7,7 +7,6 @@ package gen
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -170,12 +169,12 @@ RETURNING id, thread_id, parent_reply_id, author_user_id,
 `
 
 type CreateForumReplyParams struct {
-	ThreadID        pgtype.UUID     `json:"thread_id"`
-	ParentReplyID   pgtype.UUID     `json:"parent_reply_id"`
-	AuthorUserID    pgtype.UUID     `json:"author_user_id"`
-	Body            json.RawMessage `json:"body"`
-	IsAnonymous     bool            `json:"is_anonymous"`
-	CreatedByUserID pgtype.UUID     `json:"created_by_user_id"`
+	ThreadID        pgtype.UUID `json:"thread_id"`
+	ParentReplyID   pgtype.UUID `json:"parent_reply_id"`
+	AuthorUserID    pgtype.UUID `json:"author_user_id"`
+	Body            []byte      `json:"body"`
+	IsAnonymous     bool        `json:"is_anonymous"`
+	CreatedByUserID pgtype.UUID `json:"created_by_user_id"`
 }
 
 // =====================
@@ -222,16 +221,16 @@ RETURNING id, content_id, space_id, author_user_id, parent_reply_id,
 `
 
 type CreateForumThreadParams struct {
-	ContentID         pgtype.UUID     `json:"content_id"`
-	SpaceID           pgtype.UUID     `json:"space_id"`
-	AuthorUserID      pgtype.UUID     `json:"author_user_id"`
-	ParentReplyID     pgtype.UUID     `json:"parent_reply_id"`
-	Title             string          `json:"title"`
-	Slug              string          `json:"slug"`
-	Body              json.RawMessage `json:"body"`
-	IsAnonymous       bool            `json:"is_anonymous"`
-	EditWindowMinutes int32           `json:"edit_window_minutes"`
-	CreatedByUserID   pgtype.UUID     `json:"created_by_user_id"`
+	ContentID         pgtype.UUID `json:"content_id"`
+	SpaceID           pgtype.UUID `json:"space_id"`
+	AuthorUserID      pgtype.UUID `json:"author_user_id"`
+	ParentReplyID     pgtype.UUID `json:"parent_reply_id"`
+	Title             string      `json:"title"`
+	Slug              string      `json:"slug"`
+	Body              []byte      `json:"body"`
+	IsAnonymous       bool        `json:"is_anonymous"`
+	EditWindowMinutes int32       `json:"edit_window_minutes"`
+	CreatedByUserID   pgtype.UUID `json:"created_by_user_id"`
 }
 
 type CreateForumThreadRow struct {
@@ -242,7 +241,7 @@ type CreateForumThreadRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -613,7 +612,7 @@ type GetForumReplyByIDWithAuthorRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ViewerCanManage        bool               `json:"viewer_can_manage"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	VoteScore              int32              `json:"vote_score"`
 	ViewCount              int32              `json:"view_count"`
 	IsAnonymous            bool               `json:"is_anonymous"`
@@ -688,7 +687,7 @@ type GetForumThreadByIDRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -752,7 +751,7 @@ type GetForumThreadBySlugRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -840,7 +839,7 @@ type GetForumThreadBySlugWithDetailsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -1081,7 +1080,7 @@ type GetTopReplyForThreadRow struct {
 	ThreadID               pgtype.UUID        `json:"thread_id"`
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	VoteScore              int32              `json:"vote_score"`
 	ViewCount              int32              `json:"view_count"`
 	IsAnonymous            bool               `json:"is_anonymous"`
@@ -1389,7 +1388,7 @@ type ListForumRepliesByThreadWithAuthorRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ViewerCanManage        bool               `json:"viewer_can_manage"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	VoteScore              int32              `json:"vote_score"`
 	ViewCount              int32              `json:"view_count"`
 	IsAnonymous            bool               `json:"is_anonymous"`
@@ -1458,8 +1457,8 @@ WHERE content_id = ANY($1::uuid[])
 `
 
 type ListForumThreadBodiesByContentIDsRow struct {
-	ContentID pgtype.UUID     `json:"content_id"`
-	Body      json.RawMessage `json:"body"`
+	ContentID pgtype.UUID `json:"content_id"`
+	Body      []byte      `json:"body"`
 }
 
 // =====================
@@ -1611,7 +1610,7 @@ type ListForumThreadsRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -1701,7 +1700,7 @@ type ListForumThreadsByAuthorRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -1838,7 +1837,7 @@ type ListForumThreadsByAuthorWithDetailsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -1957,7 +1956,7 @@ type ListForumThreadsBySpaceRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -2081,7 +2080,7 @@ type ListForumThreadsBySpaceWithDetailsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -2197,7 +2196,7 @@ type ListForumThreadsByTagRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -2335,7 +2334,7 @@ type ListForumThreadsByTagWithDetailsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -2497,7 +2496,7 @@ type ListForumThreadsWithDetailsRow struct {
 	ParentReplyID          pgtype.UUID        `json:"parent_reply_id"`
 	Title                  string             `json:"title"`
 	Slug                   string             `json:"slug"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	IsAnonymous            bool               `json:"is_anonymous"`
 	Solved                 bool               `json:"solved"`
 	SolvedAt               pgtype.Timestamptz `json:"solved_at"`
@@ -2748,8 +2747,8 @@ RETURNING fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
 `
 
 type UpdateForumReplyParams struct {
-	Body json.RawMessage `json:"body"`
-	ID   pgtype.UUID     `json:"id"`
+	Body []byte      `json:"body"`
+	ID   pgtype.UUID `json:"id"`
 }
 
 func (q *Queries) UpdateForumReply(ctx context.Context, arg UpdateForumReplyParams) (ForumReply, error) {
@@ -2792,10 +2791,10 @@ RETURNING id, content_id, space_id, author_user_id, parent_reply_id,
 `
 
 type UpdateForumThreadParams struct {
-	Title       string          `json:"title"`
-	Body        json.RawMessage `json:"body"`
-	IsAnonymous bool            `json:"is_anonymous"`
-	ID          pgtype.UUID     `json:"id"`
+	Title       string      `json:"title"`
+	Body        []byte      `json:"body"`
+	IsAnonymous bool        `json:"is_anonymous"`
+	ID          pgtype.UUID `json:"id"`
 }
 
 type UpdateForumThreadRow struct {
@@ -2806,7 +2805,7 @@ type UpdateForumThreadRow struct {
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`

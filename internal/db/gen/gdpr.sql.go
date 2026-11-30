@@ -1870,7 +1870,7 @@ ORDER BY created_at DESC
 type GdprExportUserCommentsRow struct {
 	ID        pgtype.UUID        `json:"id"`
 	ContentID pgtype.UUID        `json:"content_id"`
-	Body      json.RawMessage    `json:"body"`
+	Body      []byte             `json:"body"`
 	ParentID  pgtype.UUID        `json:"parent_id"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }

@@ -57,6 +57,24 @@ sql:
               type: "Vector"
               import: "github.com/pgvector/pgvector-go"
               pointer: true
+          # comments.body and spaces.wiki_content are deliberate symmetric
+          # base64 transport contracts: clients post TipTap documents
+          # base64-encoded and expect the same shape back (the editor seeds
+          # from it, thread views decode it). Reverting the sweep for these
+          # two columns — embedded objects would break the comment/wiki
+          # rendering pipeline end-to-end.
+          - column: "comments.body"
+            go_type:
+              type: "[]byte"
+          - column: "spaces.wiki_content"
+            go_type:
+              type: "[]byte"
+          - column: "forum_threads.body"
+            go_type:
+              type: "[]byte"
+          - column: "forum_replies.body"
+            go_type:
+              type: "[]byte"
           # coupons.details is editorial JSON for the deal page; RawMessage so
           # API responses embed the object instead of base64 (§55). Pointer so
           # an unset param writes SQL NULL — a bare nil RawMessage would write
@@ -78,16 +96,6 @@ sql:
             go_type:
               type: "float64"
 
-          # field_values columns are NOT NULL DEFAULT '{}' jsonb editorial
-          # payloads. RawMessage so API responses embed the object instead of
-          # the base64 blob Go produces for []byte — the frontend contract is
-          # Record<string, unknown>. Non-pointer: pgx v5.12 encodes a nil
-          # RawMessage as SQL NULL exactly like a nil []byte (verified
-          # empirically), so write semantics are unchanged.
-          - column: "banks.field_values"
-            go_type:
-              type: "RawMessage"
-              import: "encoding/json"
           - column: "contents.field_values"
             go_type:
               type: "RawMessage"

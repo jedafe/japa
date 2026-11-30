@@ -193,13 +193,13 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type CreateCommentParams struct {
-	ContentID       pgtype.UUID     `json:"content_id"`
-	AuthorUserID    pgtype.UUID     `json:"author_user_id"`
-	ParentID        pgtype.UUID     `json:"parent_id"`
-	Body            json.RawMessage `json:"body"`
-	Depth           int32           `json:"depth"`
-	IsAnonymous     bool            `json:"is_anonymous"`
-	CreatedByUserID pgtype.UUID     `json:"created_by_user_id"`
+	ContentID       pgtype.UUID `json:"content_id"`
+	AuthorUserID    pgtype.UUID `json:"author_user_id"`
+	ParentID        pgtype.UUID `json:"parent_id"`
+	Body            []byte      `json:"body"`
+	Depth           int32       `json:"depth"`
+	IsAnonymous     bool        `json:"is_anonymous"`
+	CreatedByUserID pgtype.UUID `json:"created_by_user_id"`
 }
 
 func (q *Queries) CreateComment(ctx context.Context, arg CreateCommentParams) (Comment, error) {
@@ -378,7 +378,7 @@ type GetCommentRow struct {
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	CreatedByUserID        pgtype.UUID        `json:"created_by_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	ViewerCanManage        bool               `json:"viewer_can_manage"`
 	VoteScore              int32              `json:"vote_score"`
@@ -784,7 +784,7 @@ type ListCommentsByAuthorRow struct {
 	ID           pgtype.UUID        `json:"id"`
 	ContentID    pgtype.UUID        `json:"content_id"`
 	ParentID     pgtype.UUID        `json:"parent_id"`
-	Body         json.RawMessage    `json:"body"`
+	Body         []byte             `json:"body"`
 	VoteScore    int32              `json:"vote_score"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	ContentTitle string             `json:"content_title"`
@@ -884,7 +884,7 @@ type ListCommentsByContentRow struct {
 	ContentID              pgtype.UUID        `json:"content_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	VoteScore              int32              `json:"vote_score"`
 	UpvoteCount            int32              `json:"upvote_count"`
@@ -1013,7 +1013,7 @@ type ListCommentsByContentNewRow struct {
 	ContentID              pgtype.UUID        `json:"content_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	VoteScore              int32              `json:"vote_score"`
 	UpvoteCount            int32              `json:"upvote_count"`
@@ -1140,7 +1140,7 @@ type ListCommentsByContentOldestRow struct {
 	ContentID              pgtype.UUID        `json:"content_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	VoteScore              int32              `json:"vote_score"`
 	UpvoteCount            int32              `json:"upvote_count"`
@@ -1394,7 +1394,7 @@ type ListPublicCommentsByContentRow struct {
 	ContentID              pgtype.UUID        `json:"content_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	VoteScore              int32              `json:"vote_score"`
 	UpvoteCount            int32              `json:"upvote_count"`
@@ -1514,7 +1514,7 @@ type ListPublicRepliesByParentRow struct {
 	ContentID              pgtype.UUID        `json:"content_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	VoteScore              int32              `json:"vote_score"`
 	UpvoteCount            int32              `json:"upvote_count"`
@@ -1641,7 +1641,7 @@ type ListRepliesByParentRow struct {
 	ContentID              pgtype.UUID        `json:"content_id"`
 	AuthorUserID           pgtype.UUID        `json:"author_user_id"`
 	ParentID               pgtype.UUID        `json:"parent_id"`
-	Body                   json.RawMessage    `json:"body"`
+	Body                   []byte             `json:"body"`
 	Depth                  int32              `json:"depth"`
 	VoteScore              int32              `json:"vote_score"`
 	UpvoteCount            int32              `json:"upvote_count"`
@@ -1918,9 +1918,9 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type UpdateCommentParams struct {
-	Body         json.RawMessage `json:"body"`
-	ID           pgtype.UUID     `json:"id"`
-	AuthorUserID pgtype.UUID     `json:"author_user_id"`
+	Body         []byte      `json:"body"`
+	ID           pgtype.UUID `json:"id"`
+	AuthorUserID pgtype.UUID `json:"author_user_id"`
 }
 
 // Section 49 — edit after the edit window: marks is_edited = true and stamps
@@ -1969,8 +1969,8 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type UpdateCommentByIDParams struct {
-	Body json.RawMessage `json:"body"`
-	ID   pgtype.UUID     `json:"id"`
+	Body []byte      `json:"body"`
+	ID   pgtype.UUID `json:"id"`
 }
 
 // Moderator edit (comments.edit_any) — no author filter; moderators bypass
@@ -2017,9 +2017,9 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type UpdateCommentUnmarkedParams struct {
-	Body         json.RawMessage `json:"body"`
-	ID           pgtype.UUID     `json:"id"`
-	AuthorUserID pgtype.UUID     `json:"author_user_id"`
+	Body         []byte      `json:"body"`
+	ID           pgtype.UUID `json:"id"`
+	AuthorUserID pgtype.UUID `json:"author_user_id"`
 }
 
 // Section 49 — edit within the edit window (grace period): does NOT set

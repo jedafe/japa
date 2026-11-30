@@ -1154,7 +1154,7 @@ type Comment struct {
 	ContentID            pgtype.UUID        `json:"content_id"`
 	AuthorUserID         pgtype.UUID        `json:"author_user_id"`
 	ParentID             pgtype.UUID        `json:"parent_id"`
-	Body                 json.RawMessage    `json:"body"`
+	Body                 []byte             `json:"body"`
 	Depth                int32              `json:"depth"`
 	VoteScore            int32              `json:"vote_score"`
 	IsPinned             bool               `json:"is_pinned"`
@@ -2532,7 +2532,7 @@ type ForumReply struct {
 	ThreadID        pgtype.UUID        `json:"thread_id"`
 	ParentReplyID   pgtype.UUID        `json:"parent_reply_id"`
 	AuthorUserID    pgtype.UUID        `json:"author_user_id"`
-	Body            json.RawMessage    `json:"body"`
+	Body            []byte             `json:"body"`
 	VoteScore       int32              `json:"vote_score"`
 	ViewCount       int32              `json:"view_count"`
 	IsAnonymous     bool               `json:"is_anonymous"`
@@ -2565,7 +2565,7 @@ type ForumThread struct {
 	AuthorUserID      pgtype.UUID        `json:"author_user_id"`
 	Title             string             `json:"title"`
 	Slug              string             `json:"slug"`
-	Body              json.RawMessage    `json:"body"`
+	Body              []byte             `json:"body"`
 	IsAnonymous       bool               `json:"is_anonymous"`
 	Solved            bool               `json:"solved"`
 	SolvedAt          pgtype.Timestamptz `json:"solved_at"`
@@ -4556,7 +4556,7 @@ type Space struct {
 	Name           string             `json:"name"`
 	Slug           string             `json:"slug"`
 	Description    *string            `json:"description"`
-	WikiContent    json.RawMessage    `json:"wiki_content"`
+	WikiContent    []byte             `json:"wiki_content"`
 	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
 	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
 	GeoCode        *string            `json:"geo_code"`

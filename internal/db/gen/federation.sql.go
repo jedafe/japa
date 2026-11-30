@@ -1978,12 +1978,12 @@ RETURNING id, content_id, author_user_id, parent_id, body, depth, vote_score, is
 `
 
 type InsertAPRemoteCommentParams struct {
-	ContentID       pgtype.UUID     `json:"content_id"`
-	ParentID        pgtype.UUID     `json:"parent_id"`
-	Body            json.RawMessage `json:"body"`
-	Depth           int32           `json:"depth"`
-	RemoteApActorID pgtype.UUID     `json:"remote_ap_actor_id"`
-	RemoteUri       *string         `json:"remote_uri"`
+	ContentID       pgtype.UUID `json:"content_id"`
+	ParentID        pgtype.UUID `json:"parent_id"`
+	Body            []byte      `json:"body"`
+	Depth           int32       `json:"depth"`
+	RemoteApActorID pgtype.UUID `json:"remote_ap_actor_id"`
+	RemoteUri       *string     `json:"remote_uri"`
 }
 
 // Remote AP reply (§126 Create{inReplyTo}): author_user_id stays NULL —
