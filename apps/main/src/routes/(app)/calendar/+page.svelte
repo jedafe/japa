@@ -664,7 +664,7 @@
 									{/each}
 									{#if dayEntries.length > 3}
 										<a
-											href="/calendar?view=list&from={cell.key}&to={cell.key}{data.filters.dest ? `&dest=${data.filters.dest}` : ''}{data.filters.category ? `&category=${data.filters.category}` : ''}"
+											href="/calendar?view=list&from={cell.key}&to={cell.key}{data.filters.dest ? `&dest=${data.filters.dest}` : ''}{data.filters.origin ? `&origin=${data.filters.origin}` : ''}{data.filters.category ? `&category=${data.filters.category}` : ''}"
 											class="block px-1 text-[11px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
 										>
 											+{dayEntries.length - 3} {t('calendar.more', 'more')}

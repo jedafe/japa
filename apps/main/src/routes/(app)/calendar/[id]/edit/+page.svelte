@@ -37,9 +37,6 @@
 	let endsAt = $state(untrack(() => (entry.ends_at ? toLocalInput(entry.ends_at) : '')));
 	let isRecurring = $state(untrack(() => entry.is_recurring));
 	let recurrencePattern = $state(untrack(() => entry.recurrence_pattern ?? ''));
-$effect(() => {
-	if (isRecurring && !recurrencePattern) recurrencePattern = 'yearly';
-});
 	let sourceURL = $state(untrack(() => entry.source_url ?? ''));
 
 	let submitting = $state(false);
@@ -279,7 +276,10 @@ $effect(() => {
 				<input
 					type="checkbox"
 					checked={isRecurring}
-					onchange={(e) => (isRecurring = e.currentTarget.checked)}
+					onchange={(e) => {
+						isRecurring = e.currentTarget.checked;
+						if (isRecurring && !recurrencePattern) recurrencePattern = 'yearly';
+					}}
 					class="h-4 w-4 rounded border-[var(--color-border)]"
 				/>
 				{t('calendar.new.label_recurring', 'Recurring event')}

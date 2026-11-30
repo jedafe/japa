@@ -23,6 +23,8 @@ import (
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/valkey"
+
+	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
 // Notifier is the interface used by the calendar service to dispatch
@@ -210,6 +212,16 @@ func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
 // markers (jc:calendar:reminded:{entry}:{user}:{mark}, catalog-conventions).
 // Optional: when nil (or degraded), reminder dispatch proceeds best-effort.
 func (s *Service) SetValkey(vk *valkey.Client) { s.vk = vk }
+
+// valkeyCompat returns the go-redis-compatible adapter or nil when Valkey
+// is absent/degraded — reminder idempotency is best-effort either way.
+func (s *Service) valkeyCompat() valkeycompat.Cmdable {
+	if s.vk == nil {
+		return nil
+	}
+
+	return s.vk.Redis()
+}
 
 // SetRBAC injects the permission resolver used for edit authorization
 // (calendar.edit_own / calendar.edit_any).
@@ -1001,17 +1013,22 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 			}
 
 			// Guide §10 idempotency: a same-day retry or manual re-run of the
-			// task must not re-notify. SET NX EX per (entry, user, day-mark) —
-			// the mark can only match on one calendar day ever, so a 48h TTL
-			// is ample. Best-effort: a Valkey outage logs and dispatches anyway
-			// rather than dropping reminders (the failure mode without the
-			// marker is a duplicate, not a loss).
-			if s.vk != nil && s.vk.Redis() != nil {
-				markKey := valkey.MustKey("calendar:reminded:%s:%s:%d", e.ID.String(), userID.String(), daysUntil)
-				set, serr := s.vk.Redis().SetNX(ctx, markKey, "1", 48*time.Hour).Result()
-				if serr != nil {
-					slog.Warn("calendar: reminder idempotency check failed, dispatching anyway", "entry_id", e.ID.String(), "user_id", userID.String(), "error", serr)
-				} else if !set {
+			// task must not re-notify. Check-then-dispatch-then-mark per
+			// (entry, user, day-mark) — the mark can only match on one
+			// calendar day ever, so a 48h TTL is ample. The marker must be
+			// written AFTER a successful dispatch, never before: reserving
+			// it up front would convert a transient CreateNotification
+			// failure into a permanently lost reminder (the retry would skip
+			// the user). The check-then-set race between concurrent runs is
+			// benign by comparison — its failure mode is a duplicate, the
+			// same behaviour as having no marker at all.
+			rdb := s.valkeyCompat()
+			markKey := valkey.MustKey("calendar:reminded:%s:%s:%d", e.ID.String(), userID.String(), daysUntil)
+			if rdb != nil {
+				exists, gerr := rdb.Exists(ctx, markKey).Result()
+				if gerr != nil {
+					slog.Warn("calendar: reminder idempotency check failed, dispatching anyway", "entry_id", e.ID.String(), "user_id", userID.String(), "error", gerr)
+				} else if exists > 0 {
 					continue
 				}
 			}
@@ -1031,6 +1048,12 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 			); err != nil {
 				slog.Warn("calendar: failed to dispatch reminder notification", "entry_id", e.ID.String(), "user_id", userID.String(), "error", err)
 				continue
+			}
+
+			if rdb != nil {
+				if _, serr := rdb.SetNX(ctx, markKey, "1", 48*time.Hour).Result(); serr != nil {
+					slog.Warn("calendar: reminder idempotency marker write failed", "entry_id", e.ID.String(), "user_id", userID.String(), "error", serr)
+				}
 			}
 
 			dispatched++
