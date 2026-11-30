@@ -29,9 +29,10 @@ type SpamCheckRequest struct { //nolint:revive // stuttering type name preserved
 	// IsEdit marks an update-path check — the creation-rate window gates
 	// NEW posts, not edits of existing ones, so it is skipped here.
 	IsEdit bool
-	// EntityID is the row being edited. On edits the Layer-4 hash check
-	// excludes it so an unchanged text body doesn't self-collide when the
-	// markup alone changed (content_hash is computed from plain text).
+	// EntityID is the existing row being scanned. Whenever it is set the
+	// Layer-4 hash check excludes it so the row can't self-collide with its
+	// own stored hash — on edits (unchanged text, markup-only change) and on
+	// post-insert async moderation scans alike.
 	EntityID pgtype.UUID
 }
 
@@ -352,7 +353,11 @@ func (p *SpamPipeline) checkContentHash(ctx context.Context, req SpamCheckReques
 
 	var duplicate bool
 	var err error
-	if req.IsEdit && req.EntityID.Valid {
+	// Exclusion keys off EntityID alone, not IsEdit: post-insert async scans
+	// (content:scan_moderation) read the body from an already-committed row,
+	// so without exclusion every scanned row self-matches its own stored
+	// hash and hard-blocks — IsEdit only governs the rate-limit layer.
+	if req.EntityID.Valid {
 		duplicate, err = p.store.CheckDuplicateHashExcluding(ctx, hash, req.EntityID)
 	} else {
 		duplicate, err = p.store.CheckDuplicateHash(ctx, hash)
