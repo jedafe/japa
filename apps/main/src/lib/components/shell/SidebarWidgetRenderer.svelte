@@ -22,7 +22,7 @@
 	// suggested_spaces) receive their data from the parent RightSidebar via
 	// props, since the data is already fetched SSR in +layout.server.ts.
 
-	import { Sun, Moon, Languages, Check, Bell, Mail, Share2, Calendar, Trophy, Hash, Star, Bookmark, BarChart3, MousePointerClick, UserCircle, FolderTree, MessageSquare, PlayCircle, GraduationCap, BookOpen, AtSign, Globe, Link, Rss, Users, TrendingUp, Activity, Newspaper, Sparkles, Compass, Puzzle, Target } from 'lucide-svelte';
+	import { Sun, Moon, Languages, Check, Bell, Mail, Share2, Calendar, Trophy, Hash, Star, Bookmark, BarChart3, MousePointerClick, UserCircle, FolderTree, MessageSquare, PlayCircle, GraduationCap, BookOpen, AtSign, Globe, Link, Rss, Users, TrendingUp, Activity, Newspaper, Sparkles, Compass, Puzzle, Target, TriangleAlert } from 'lucide-svelte';
 	import { theme } from '#lib/stores/theme.svelte.js';
 	import { t, i18n } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
@@ -226,7 +226,7 @@
 	}
 	interface BookmarkFolderItem { id: string; name: string; bookmark_count?: number; }
 	interface LeaderboardUser { id: string; username: string; display_name?: string; avatar_url?: string; score: number; }
-	interface EventItem { id: string; title: string; starts_at?: string; url?: string; }
+	interface EventItem { id: string; title: string; starts_at?: string; url?: string; status?: string; }
 	// GET /tags item — a subset of TagDetail; the tag_cloud widget only needs
 	// id/name/slug for its links.
 	interface PopularTagItem { id: string; name: string; slug: string; follower_count?: number; }
@@ -798,7 +798,7 @@
 				dataLoaded = { ...dataLoaded, upcoming_events: true };
 				return;
 			}
-			interface CalendarEntryLite { id: string; title: string; occurs_at?: string; }
+			interface CalendarEntryLite { id: string; title: string; occurs_at?: string; status?: string; }
 			const from = new Date().toISOString();
 			// `dest` is overloaded across the app: geo-aware pages (/radar,
 			// /scam-alerts) use it as a country code, but /calendar expects a
@@ -818,7 +818,8 @@
 				id: e.id,
 				title: e.title,
 				starts_at: e.occurs_at,
-				url: `/calendar/${e.id}`
+				url: `/calendar/${e.id}`,
+				status: e.status
 			}));
 			dataLoaded = { ...dataLoaded, upcoming_events: true };
 		}
@@ -1493,9 +1494,16 @@
 					<li>
 						<a href={safeHref(event.url) || '#'} class="block text-sm text-[var(--color-text)] hover:text-[var(--color-primary-text)]">
 							<span class="block truncate">{event.title}</span>
-							{#if event.starts_at}
-								<span class="mt-0.5 block text-xs text-[var(--color-muted)]">{new Date(event.starts_at).toLocaleDateString(i18n.locale)}</span>
-							{/if}
+							<span class="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-muted)]">
+								{#if event.starts_at}
+									{new Date(event.starts_at).toLocaleDateString(i18n.locale)}
+								{/if}
+								{#if event.status === 'unverified'}
+									<span class="inline-flex items-center gap-0.5 text-amber-600" title={t('calendar.unverified_warning', 'Unverified — confirm with the official source.')}>
+										<TriangleAlert size={11} /> {t('calendar.status_unverified', 'Unverified')}
+									</span>
+								{/if}
+							</span>
 						</a>
 					</li>
 				{/each}

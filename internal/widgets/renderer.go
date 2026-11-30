@@ -467,7 +467,7 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 	// 000378. Key names mirror the client-side fetch in
 	// SidebarWidgetRenderer (starts_at) so SSR and CSR render the same shape.
 	rows, err := r.reader.Query(ctx, `
-		SELECT id, title, occurs_at, ends_at
+		SELECT id, title, occurs_at, ends_at, status
 		FROM calendar_entries
 		WHERE status IN ('published', 'unverified') AND occurs_at >= now()
 		  AND deleted_at IS NULL
@@ -488,7 +488,9 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 		var title string
 
 		var occursAt, endsAt interface{}
-		if err := rows.Scan(&id, &title, &occursAt, &endsAt); err != nil {
+
+		var status string
+		if err := rows.Scan(&id, &title, &occursAt, &endsAt, &status); err != nil {
 			return nil, fmt.Errorf("scanning upcoming_events: %w", err)
 		}
 
@@ -498,6 +500,9 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 			"url":       "/calendar/" + id.String(),
 			"starts_at": occursAt,
 			"ends_at":   endsAt,
+			// ADR-094: unverified entries stay visible but must carry the
+			// warning affordance — the widget badge keys off this field.
+			"status": status,
 		})
 	}
 

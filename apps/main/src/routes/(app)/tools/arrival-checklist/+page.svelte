@@ -243,7 +243,7 @@
 	// contract as the upcoming_events sidebar widget). Re-fetches whenever
 	// the destination changes — the shallow dest navigation never re-runs
 	// the server load, so this must be client-side.
-	interface CalendarEntryLite { id: string; title: string; occurs_at: string; }
+	interface CalendarEntryLite { id: string; title: string; occurs_at: string; status?: string; }
 	let upcomingEvents = $state<CalendarEntryLite[]>([]);
 	const calendarEnabled = $derived(!!page.data.features?.['calendar.enabled']);
 
@@ -381,6 +381,11 @@
 								<li class="flex items-baseline gap-2 text-sm">
 									<span class="shrink-0 text-xs text-[var(--color-muted)]">{formatEventDate(ev.occurs_at)}</span>
 									<a href="/calendar/{ev.id}" class="min-w-0 truncate font-medium text-[var(--color-primary)] hover:underline">{ev.title}</a>
+									{#if ev.status === 'unverified'}
+										<span class="inline-flex shrink-0 items-center gap-0.5 text-xs text-amber-600" title={t('calendar.unverified_warning', 'Unverified — confirm with the official source.')}>
+											<TriangleAlert size={12} />
+										</span>
+									{/if}
 								</li>
 							{/each}
 						</ul>

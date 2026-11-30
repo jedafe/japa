@@ -21,6 +21,8 @@
 		destination_space_id?: string;
 		origin_space_id?: string;
 		source_url?: string;
+		is_recurring?: boolean;
+		recurrence_pattern?: string;
 		deleted_at?: string;
 		// ADR-088 AI generation columns
 		ai_generated?: boolean;
@@ -233,13 +235,38 @@
 		return acts;
 	});
 
-	const fields: FieldDef[] = [
+	// Convert an ISO timestamp to the YYYY-MM-DDTHH:mm format datetime-local
+	// inputs require, in the browser's local timezone. The transform preserves
+	// the instant: untouched values round-trip exactly through
+	// new Date(v).toISOString() in the update handler, and every display
+	// consumer (columns, view modal) renders the same wall time as before.
+	// Without this the inputs rendered blank for every seeded row.
+	function isoToLocalInput(iso: string): string {
+		const d = new Date(iso);
+		if (Number.isNaN(d.getTime())) return iso;
+		const pad = (n: number) => String(n).padStart(2, '0');
+		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+	}
+
+	// Recurrence allow-list mirrors the backend validation enum — fixed values,
+	// not API data (same options the public submit form uses).
+	const recurrenceOptions = $derived([
+		{ value: '', label: t('common.none', 'None') },
+		{ value: 'daily', label: t('app.calendar.recurrence_daily', 'Daily') },
+		{ value: 'weekly', label: t('app.calendar.recurrence_weekly', 'Weekly') },
+		{ value: 'monthly', label: t('app.calendar.recurrence_monthly', 'Monthly') },
+		{ value: 'yearly', label: t('app.calendar.recurrence_yearly', 'Yearly') }
+	]);
+
+		const fields: FieldDef[] = [
 		{ key: 'title', label: t('app.calendar.col_title', 'Title'), type: 'text' },
 		{ key: 'occurs_at', label: t('app.calendar.col_start_date', 'Start Date'), type: 'datetime-local' },
 		{ key: 'ends_at', label: t('app.calendar.col_end_date', 'End Date'), type: 'datetime-local' },
 		{ key: 'category', label: t('app.calendar.col_category', 'Category'), type: 'text' },
 		{ key: 'source_url', label: t('app.calendar.col_source', 'Source URL'), type: 'url' },
-		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' }
+		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' },
+		{ key: 'is_recurring', label: t('app.calendar.col_recurring', 'Recurring'), type: 'checkbox' },
+		{ key: 'recurrence_pattern', label: t('app.calendar.col_recurrence_pattern', 'Recurrence pattern'), type: 'select', options: recurrenceOptions }
 	];
 
 	const filters = $derived.by<FilterDef[]>(() => {
@@ -310,17 +337,22 @@
 		actions: rowActions,
 		update: async (id, body) => {
 			// Content-only PATCH (no status) — the backend overlays provided
-			// fields onto the existing row. datetime-local inputs cannot render
-			// the seeded ISO strings, so untouched date fields come back blank;
-			// blanks are omitted here so the backend keeps the existing values.
+			// fields onto the existing row. Rows seed the date inputs in valid
+			// datetime-local format (see load), so a blank ends_at here is a
+			// deliberate clear — sent as an explicit empty string, which the
+			// backend merge treats as "remove the end date". occurs_at is
+			// required; if it comes back blank the backend 400s loudly rather
+			// than silently keeping stale data.
 			const payload: Record<string, unknown> = {
 				title: body.title,
 				category: body.category ?? '',
 				source_url: body.source_url ?? '',
-				description: body.description ?? ''
+				description: body.description ?? '',
+				is_recurring: !!body.is_recurring,
+				occurs_at: body.occurs_at ? new Date(body.occurs_at).toISOString() : '',
+				ends_at: body.ends_at ? new Date(body.ends_at).toISOString() : ''
 			};
-			if (body.occurs_at) payload.occurs_at = new Date(body.occurs_at).toISOString();
-			if (body.ends_at) payload.ends_at = new Date(body.ends_at).toISOString();
+			if (body.recurrence_pattern) payload.recurrence_pattern = body.recurrence_pattern;
 			const res = await calendarAdminApi.update(String(id), payload);
 			if ((res as any).ok) return { ok: true };
 			const err = (res as any).error;
@@ -358,6 +390,12 @@
 				// Backend returns { data, meta: { page, per_page, total, total_pages } }
 				const body = result.data as any;
 				const data = (body?.data ?? body) as CalendarItem[];
+				// Seed datetime-local-editability: convert ISO instants to the
+				// input format in local time (instant-preserving — see helper).
+				for (const row of data) {
+					if (row.occurs_at) row.occurs_at = isoToLocalInput(row.occurs_at);
+					if (row.ends_at) row.ends_at = isoToLocalInput(row.ends_at);
+				}
 				const meta = body?.meta;
 				if (meta) {
 					return { data, total: meta.total, totalPages: meta.total_pages };
