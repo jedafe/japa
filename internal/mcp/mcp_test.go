@@ -554,6 +554,35 @@ func TestMCP_BatchRequests(t *testing.T) {
 	}
 }
 
+func TestMCP_ToolAnnotationsDeriveFromWritesUserData(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	deps.registry.RegisterConfig("test.write", ai.ToolConfig{
+		FunctionName:   "test.write",
+		Description:    "write fixture",
+		Parameters:     map[string]any{"type": "object"},
+		WritesUserData: true,
+	}, "", pgtype.UUID{})
+
+	ctx := withUser(t.Context(), testUserID)
+	_, out := postJSON(t, srv, ctx, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	tools := out["result"].(map[string]any)["tools"].([]any)
+	byName := map[string]map[string]any{}
+	for _, raw := range tools {
+		tool := raw.(map[string]any)
+		byName[tool["name"].(string)] = tool
+	}
+
+	readAnnotations := byName["test.echo"]["annotations"].(map[string]any)
+	if readAnnotations["readOnlyHint"] != true || readAnnotations["idempotentHint"] != true || readAnnotations["destructiveHint"] != false || readAnnotations["openWorldHint"] != false {
+		t.Fatalf("read tool annotations = %v", readAnnotations)
+	}
+
+	writeAnnotations := byName["test.write"]["annotations"].(map[string]any)
+	if writeAnnotations["readOnlyHint"] != false || writeAnnotations["idempotentHint"] != false || writeAnnotations["destructiveHint"] != true || writeAnnotations["openWorldHint"] != true {
+		t.Fatalf("write tool annotations = %v", writeAnnotations)
+	}
+}
+
 func TestMCP_ParseErrorIncludesNullID(t *testing.T) {
 	srv, _ := newTestMCP(t)
 	ctx := withUser(t.Context(), testUserID)

@@ -45,6 +45,10 @@ func SlidingWindowRateLimit(rdb valkeycompat.Cmdable) func(http.Handler) http.Ha
 // is wired, and caps the API key's tier against the key owner's resolved user
 // tier. Falls back to compiled-in defaults otherwise (SEC-012 / Rule 3).
 func SlidingWindowRateLimitWithSettings(rdb valkeycompat.Cmdable, sr rateLimitSettingsReader, tr TierResolver) func(http.Handler) http.Handler {
+	return slidingWindowRateLimitWithClock(rdb, sr, tr, time.Now)
+}
+
+func slidingWindowRateLimitWithClock(rdb valkeycompat.Cmdable, sr rateLimitSettingsReader, tr TierResolver, nowFn func() time.Time) func(http.Handler) http.Handler {
 	const windowSize = time.Minute
 
 	return func(next http.Handler) http.Handler {
@@ -71,7 +75,7 @@ func SlidingWindowRateLimitWithSettings(rdb valkeycompat.Cmdable, sr rateLimitSe
 			}
 
 			limit := resolveTierLimit(r.Context(), effectiveTier, sr)
-			now := time.Now()
+			now := nowFn()
 			windowStart := now.Add(-windowSize)
 
 			// Unique ID for this request: nanosecond timestamp + 8 random bytes
@@ -81,19 +85,28 @@ func SlidingWindowRateLimitWithSettings(rdb valkeycompat.Cmdable, sr rateLimitSe
 			randBytes := make([]byte, 8)
 			_, _ = rand.Read(randBytes)
 			uniqueID := fmt.Sprintf("%d.%s", now.UnixNano(), hex.EncodeToString(randBytes))
-			setKey := valkey.MustKey("api_rate:%s:%d", key.KeyPrefix, now.Unix()/60)
+			bucket := now.Unix() / 60
+			setKey := valkey.MustKey("api_rate:%s:%d", key.KeyPrefix, bucket)
+			previousSetKey := valkey.MustKey("api_rate:%s:%d", key.KeyPrefix, bucket-1)
 
 			ctx := r.Context()
 
-			// Execute the sliding-window logic atomically via MULTI.
+			// Minute-bucketed keys are retained for the catalogued key shape,
+			// but a true sliding window must count the tail of the previous
+			// bucket too. Otherwise the counter resets at every minute boundary
+			// and permits a 2N burst across that boundary. Entries in the
+			// current bucket are always inside the last minute; entries in the
+			// previous bucket are pruned to the exact window before counting; its
+			// original expiry already covers the only period in which it can contribute.
 			pipe := rdb.Pipeline()
-			pipe.ZRemRangeByScore(ctx, setKey, "0", strconv.FormatInt(windowStart.UnixNano(), 10))
+			pipe.ZRemRangeByScore(ctx, previousSetKey, "0", strconv.FormatInt(windowStart.UnixNano(), 10))
 			pipe.ZAdd(ctx, setKey, valkeycompat.Z{
 				Score:  float64(now.UnixNano()),
 				Member: uniqueID,
 			})
 			pipe.Expire(ctx, setKey, windowSize+time.Second)
-			zCardCmd := pipe.ZCard(ctx, setKey)
+			currentCardCmd := pipe.ZCard(ctx, setKey)
+			previousCardCmd := pipe.ZCard(ctx, previousSetKey)
 
 			if _, err := pipe.Exec(ctx); err != nil {
 				slog.Warn("api sliding rate limiter: valkey error, allowing request", "error", err)
@@ -102,7 +115,7 @@ func SlidingWindowRateLimitWithSettings(rdb valkeycompat.Cmdable, sr rateLimitSe
 				return
 			}
 
-			count := zCardCmd.Val()
+			count := currentCardCmd.Val() + previousCardCmd.Val()
 
 			remaining := int64(limit) - count
 			if remaining < 0 {

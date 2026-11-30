@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/clientip"
+	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/publicapi"
 	"github.com/jedafe/japa/internal/rbac"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -79,7 +80,7 @@ func AuthMiddleware(kr *auth.KeyRotation, vkClient valkeycompat.Cmdable, publicA
 				}
 
 				w.Header().Set("WWW-Authenticate", challenge)
-				http.Error(w, `{"error":{"code":"unauthenticated","message":"Authentication required"}}`, http.StatusUnauthorized)
+				errpkg.WriteError(w, http.StatusUnauthorized, "unauthenticated", "Authentication required")
 
 				return
 			}
@@ -88,7 +89,7 @@ func AuthMiddleware(kr *auth.KeyRotation, vkClient valkeycompat.Cmdable, publicA
 
 			if apiKey != nil {
 				if !publicapi.HasScope(apiKey.Scopes, agentUsePermission) {
-					http.Error(w, `{"error":{"code":"forbidden","message":"API key lacks required scope: agent.use"}}`, http.StatusForbidden)
+					errpkg.WriteError(w, http.StatusForbidden, "forbidden", "API key lacks required scope: agent.use")
 					return
 				}
 				// Expose the key to the public API rate limiter and mark the
@@ -99,7 +100,7 @@ func AuthMiddleware(kr *auth.KeyRotation, vkClient valkeycompat.Cmdable, publicA
 				ctx = context.WithValue(ctx, apiKeyCallerKey, true)
 			} else {
 				if !resolver.HasPermission(r.Context(), user.UserID, agentUsePermission) {
-					http.Error(w, `{"error":{"code":"forbidden","message":"Your account doesn't have permission to use the agent — contact an administrator"}}`, http.StatusForbidden)
+					errpkg.WriteError(w, http.StatusForbidden, "forbidden", "Your account doesn't have permission to use the agent — contact an administrator")
 					return
 				}
 			}
