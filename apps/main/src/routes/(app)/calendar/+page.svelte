@@ -60,12 +60,14 @@
 
 	// Local filter inputs seeded from URL params.
 	let destInput = $state(untrack(() => data.filters.dest));
+	let originInput = $state(untrack(() => data.filters.origin));
 	let categoryInput = $state(untrack(() => data.filters.category));
 	let fromInput = $state(untrack(() => data.filters.from));
 	let toInput = $state(untrack(() => data.filters.to));
 
 	$effect(() => {
 		destInput = data.filters.dest;
+		originInput = data.filters.origin;
 		categoryInput = data.filters.category;
 		fromInput = data.filters.from;
 		toInput = data.filters.to;
@@ -119,12 +121,14 @@
 		const params = new URLSearchParams();
 		const view = overrides.view ?? currentView;
 		const dest = overrides.dest ?? destInput;
+		const origin = overrides.origin ?? originInput;
 		const category = overrides.category ?? categoryInput;
 		const from = overrides.from ?? fromInput;
 		const to = overrides.to ?? toInput;
 		const focusV = overrides.focus ?? focus;
 		if (view) params.set('view', view);
 		if (dest) params.set('dest', dest);
+		if (origin) params.set('origin', origin);
 		if (category) params.set('category', category);
 		if (from && view === 'list') params.set('from', from);
 		if (to && view === 'list') params.set('to', to);
@@ -147,6 +151,7 @@
 
 	function clearFilters() {
 		destInput = '';
+		originInput = '';
 		categoryInput = '';
 		fromInput = '';
 		toInput = '';
@@ -154,7 +159,7 @@
 	}
 
 	const hasActiveFilters = $derived(
-		!!data.filters.dest || !!data.filters.category || !!data.filters.from || !!data.filters.to
+		!!data.filters.dest || !!data.filters.origin || !!data.filters.category || !!data.filters.from || !!data.filters.to
 	);
 
 	async function toggleSave(entry: CalendarEntry) {
@@ -417,6 +422,30 @@
 		destInput ? (data.countries ?? []).find((c) => c.id === destInput)?.name ?? null : null
 	);
 
+	// §86 geo awareness: origin filter — entries can target a specific origin
+	// country (e.g. a visa window for Nigerian applicants). The API has always
+	// accepted ?origin=; this wires it into the filter UI.
+	function fetchOriginCountries(q: string): Promise<AutocompleteItem[]> {
+		const allLabel = t('calendar.filter_origin_all', 'All origin countries');
+		const query = q.toLowerCase().trim();
+		const allItem: AutocompleteItem = { id: '', label: allLabel };
+		if (query === '') {
+			return Promise.resolve([allItem, ...(data.countries ?? []).map((c) => ({ id: c.id, label: c.name, sublabel: c.geo_code }))]);
+		}
+		const matchesAll = allLabel.toLowerCase().includes(query);
+		const filtered = (data.countries ?? []).filter(
+			(c) => c.name.toLowerCase().includes(query) || c.geo_code.toLowerCase().includes(query)
+		);
+		const items = filtered.map((c) => ({ id: c.id, label: c.name, sublabel: c.geo_code }));
+		return Promise.resolve(matchesAll ? [allItem, ...items] : items);
+	}
+	function fetchOriginCountriesInitial(): Promise<AutocompleteItem[]> {
+		return fetchOriginCountries('');
+	}
+	const selectedOriginLabel = $derived(
+		originInput ? (data.countries ?? []).find((c) => c.id === originInput)?.name ?? null : null
+	);
+
 	const dayNames = $derived(
 		Array.from({ length: 7 }, (_, i) =>
 			new Date(Date.UTC(2024, 0, 1 + i)).toLocaleDateString(i18n.locale, { weekday: 'short' })
@@ -516,6 +545,17 @@
 				selectedLabel={selectedDestinationLabel}
 				onSelect={(item) => { destInput = item.id; applyFilters(); }}
 				onClear={() => { destInput = ''; applyFilters(); }}
+			/>
+			<Autocomplete
+				placeholder={t('calendar.filter_origin_all', 'All origin countries')}
+				ariaLabel={t('calendar.filter_origin_all', 'All origin countries')}
+				emptyMessage={t('common.no_results', 'No results found')}
+				fetcher={fetchOriginCountries}
+				initialFetcher={fetchOriginCountriesInitial}
+				selectedId={originInput || null}
+				selectedLabel={selectedOriginLabel}
+				onSelect={(item) => { originInput = item.id; applyFilters(); }}
+				onClear={() => { originInput = ''; applyFilters(); }}
 			/>
 			<Autocomplete
 				placeholder={t('calendar.filter_category', 'All categories')}

@@ -2152,6 +2152,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	calendarService.SetFeatureChecker(featureChecker) // calendar.enabled reads feature_flags
 	calendarService.SetRBAC(rbacResolver)
 	calendarService.SetNotifier(notificationService)
+	calendarService.SetValkey(vkClient) // reminder idempotency markers (jc:calendar:reminded:*)
 	calendarHandlers := calendar.NewHandlers(calendarService, settingsService)
 	calendarHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in event titles/descriptions
 	// Register the service as the calendar processor so the

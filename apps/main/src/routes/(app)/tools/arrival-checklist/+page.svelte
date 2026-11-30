@@ -237,6 +237,44 @@
 		);
 	}
 
+	// ── §86 integration: upcoming community-calendar dates for the selected
+	// destination. Links the arrival timeline to institutional dates (visa
+	// windows, draws, deadlines). Feature-gated; hidden while empty (same
+	// contract as the upcoming_events sidebar widget). Re-fetches whenever
+	// the destination changes — the shallow dest navigation never re-runs
+	// the server load, so this must be client-side.
+	interface CalendarEntryLite { id: string; title: string; occurs_at: string; }
+	let upcomingEvents = $state<CalendarEntryLite[]>([]);
+	const calendarEnabled = $derived(!!page.data.features?.['calendar.enabled']);
+
+	$effect(() => {
+		const destId = selectedDestId;
+		if (!calendarEnabled || !destId) {
+			upcomingEvents = [];
+			return;
+		}
+		let cancelled = false;
+		const from = new Date().toISOString();
+		api
+			.get<CalendarEntryLite[]>(
+				`/calendar?view=list&dest=${encodeURIComponent(destId)}&from=${encodeURIComponent(from)}&page_size=5`
+			)
+			.then((res) => {
+				if (!cancelled) upcomingEvents = res.data ?? [];
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	function formatEventDate(iso: string): string {
+		try {
+			return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+		} catch {
+			return '';
+		}
+	}
+
 	function onDestChange(id: string) {
 		selectedDestId = id;
 		selectedVisaCategory = '';
@@ -329,6 +367,25 @@
 						<TriangleAlert size={15} class="shrink-0 text-amber-600" />
 						<a href="/scam-alerts?dest={selectedDestId}" class="font-medium text-amber-700 hover:underline">
 							{t('scam_alerts.checklist_link', 'Check confirmed scam alerts for this destination')}
+						</a>
+					</div>
+				{/if}
+
+				{#if calendarEnabled && selectedDestId && upcomingEvents.length > 0}
+					<div class="mb-4 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2">
+						<h2 class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-[var(--color-muted)]">
+							<CalendarDays size={14} /> {t('arrival_checklist.upcoming_dates', 'Upcoming dates')}
+						</h2>
+						<ul class="mt-1.5 space-y-1">
+							{#each upcomingEvents as ev (ev.id)}
+								<li class="flex items-baseline gap-2 text-sm">
+									<span class="shrink-0 text-xs text-[var(--color-muted)]">{formatEventDate(ev.occurs_at)}</span>
+									<a href="/calendar/{ev.id}" class="min-w-0 truncate font-medium text-[var(--color-primary)] hover:underline">{ev.title}</a>
+								</li>
+							{/each}
+						</ul>
+						<a href="/calendar?dest={selectedDestId}" class="mt-1.5 inline-block text-xs font-medium text-[var(--color-primary)] hover:underline">
+							{t('arrival_checklist.view_calendar', 'View full calendar')} →
 						</a>
 					</div>
 				{/if}

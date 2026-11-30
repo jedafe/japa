@@ -53,6 +53,7 @@ export const load: PageServerLoad = async (event) => {
 	const authed = !!event.locals.user;
 
 	const dest = event.url.searchParams.get('dest') ?? '';
+	const origin = event.url.searchParams.get('origin') ?? '';
 	const categoryRaw = event.url.searchParams.get('category') ?? '';
 	const from = event.url.searchParams.get('from') ?? '';
 	const to = event.url.searchParams.get('to') ?? '';
@@ -114,6 +115,7 @@ export const load: PageServerLoad = async (event) => {
 
 	const params = new URLSearchParams({ view, page_size: String(PAGE_SIZE) });
 	if (dest) params.set('dest', dest);
+	if (origin) params.set('origin', origin);
 	if (category) params.set('category', category);
 	if (apiFrom) params.set('from', apiFrom);
 	if (apiTo) params.set('to', apiTo);
@@ -132,7 +134,7 @@ export const load: PageServerLoad = async (event) => {
 			loadError: false,
 			rangeFrom: apiFrom,
 			rangeTo: apiTo,
-			filters: { dest, category, from, to, view, focus }
+			filters: { dest, origin, category, from, to, view, focus }
 		};
 	} catch {
 		return {
@@ -146,7 +148,7 @@ export const load: PageServerLoad = async (event) => {
 			loadError: true,
 			rangeFrom: apiFrom,
 			rangeTo: apiTo,
-			filters: { dest, category, from, to, view, focus }
+			filters: { dest, origin, category, from, to, view, focus }
 		};
 	}
 };

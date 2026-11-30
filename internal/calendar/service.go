@@ -22,6 +22,7 @@ import (
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/valkey"
 )
 
 // Notifier is the interface used by the calendar service to dispatch
@@ -187,6 +188,7 @@ type Service struct {
 	notifier   Notifier
 	dispatcher AIDispatcher
 	rbac       permissionChecker
+	vk         *valkey.Client
 }
 
 // NewService creates a calendar service.
@@ -203,6 +205,11 @@ func (s *Service) SetNotifier(n Notifier) {
 
 // SetDispatcher injects the AI Gateway dispatcher for draft generation.
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// SetValkey injects the Valkey client used for reminder idempotency
+// markers (jc:calendar:reminded:{entry}:{user}:{mark}, catalog-conventions).
+// Optional: when nil (or degraded), reminder dispatch proceeds best-effort.
+func (s *Service) SetValkey(vk *valkey.Client) { s.vk = vk }
 
 // SetRBAC injects the permission resolver used for edit authorization
 // (calendar.edit_own / calendar.edit_any).
@@ -956,10 +963,18 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 	dispatched := 0
 
 	for _, e := range entries {
-		// Calculate whole days until the event for the notification body.
+		// Calculate whole CALENDAR days until the event for the notification
+		// body. An hours/24 truncation undercounts by one for the common
+		// case (task fires 08:00 UTC, date-only entries sit at midnight) —
+		// "in 6 days" was sent for an event exactly 7 calendar days out.
+		// Calendar-day math also makes daysUntil the exact day-mark that
+		// matched, which keys the idempotency marker below.
 		now := time.Now().UTC()
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		occursUTC := e.OccursAt.Time.UTC()
+		occursDay := time.Date(occursUTC.Year(), occursUTC.Month(), occursUTC.Day(), 0, 0, 0, 0, time.UTC)
 
-		daysUntil := int(e.OccursAt.Time.UTC().Sub(now).Hours() / 24)
+		daysUntil := int(occursDay.Sub(today).Hours() / 24)
 		if daysUntil < 0 {
 			daysUntil = 0
 		}
@@ -983,6 +998,22 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 		for _, userID := range subscribers {
 			if s.notifier == nil {
 				break
+			}
+
+			// Guide §10 idempotency: a same-day retry or manual re-run of the
+			// task must not re-notify. SET NX EX per (entry, user, day-mark) —
+			// the mark can only match on one calendar day ever, so a 48h TTL
+			// is ample. Best-effort: a Valkey outage logs and dispatches anyway
+			// rather than dropping reminders (the failure mode without the
+			// marker is a duplicate, not a loss).
+			if s.vk != nil && s.vk.Redis() != nil {
+				markKey := valkey.MustKey("calendar:reminded:%s:%s:%d", e.ID.String(), userID.String(), daysUntil)
+				set, serr := s.vk.Redis().SetNX(ctx, markKey, "1", 48*time.Hour).Result()
+				if serr != nil {
+					slog.Warn("calendar: reminder idempotency check failed, dispatching anyway", "entry_id", e.ID.String(), "user_id", userID.String(), "error", serr)
+				} else if !set {
+					continue
+				}
 			}
 
 			if err := s.notifier.CreateNotification(
