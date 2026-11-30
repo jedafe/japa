@@ -243,7 +243,7 @@
 	// contract as the upcoming_events sidebar widget). Re-fetches whenever
 	// the destination changes — the shallow dest navigation never re-runs
 	// the server load, so this must be client-side.
-	interface CalendarEntryLite { id: string; title: string; occurs_at: string; status?: string; }
+	interface CalendarEntryLite { id: string; title: string; occurs_at: string; status?: string; timezone?: string; }
 	let upcomingEvents = $state<CalendarEntryLite[]>([]);
 	const calendarEnabled = $derived(!!page.data.features?.['calendar.enabled']);
 

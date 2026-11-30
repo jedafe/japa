@@ -798,7 +798,7 @@
 				dataLoaded = { ...dataLoaded, upcoming_events: true };
 				return;
 			}
-			interface CalendarEntryLite { id: string; title: string; occurs_at?: string; status?: string; }
+			interface CalendarEntryLite { id: string; title: string; occurs_at?: string; status?: string; timezone?: string; }
 			// Floating wall time (ADR-094): "upcoming" means wall-today-or-later,
 			// so same-day entries stay visible all day instead of vanishing the
 			// instant their wall time passes.
