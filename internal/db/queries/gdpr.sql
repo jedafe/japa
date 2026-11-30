@@ -1496,7 +1496,7 @@ SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (
  SELECT e.id, e.title, e.description, e.category,
  e.destination_space_id, e.origin_space_id,
- e.occurs_at, e.ends_at, e.is_recurring, e.recurrence_pattern,
+ e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
  e.source_url, e.status, e.created_at
  FROM calendar_entries e
  WHERE e.submitted_by = @user_id AND e.deleted_at IS NULL
