@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { zonedDayKey } from '#lib/utils/datetime.js';
+	import { zonedDayKey, zonedWallParts } from '#lib/utils/datetime.js';
 	// Ref: japaconnect-engineering/sections/86-community-calendar.md
 	import { untrack } from 'svelte';
 	import { t, i18n } from '#lib/i18n/index.js';
@@ -297,15 +297,20 @@
 			const start = new Date(e.occurs_at);
 			if (isNaN(start.getTime())) continue;
 			const end = e.ends_at ? new Date(e.ends_at) : start;
-			const days = Math.min(
-				62,
-				Math.max(1, Math.round((end.getTime() - start.getTime()) / 86400000) + 1)
-			);
+			const tz = e.timezone || 'UTC';
+			// Iterate WALL days in the entry's zone as pure calendar arithmetic.
+			// Instant+24h stepping breaks across DST: on fall-back a 00:30 entry
+			// lands at 23:30 the prior wall day, repeating one key and skipping
+			// the next. Civil-date component stepping is exact regardless.
+			const sp = zonedWallParts(start, tz);
+			const ep = zonedWallParts(end, tz);
+			if (!sp || !ep) continue;
+			const startUtcDay = Date.UTC(sp.year, sp.month - 1, sp.day) / 86400000;
+			const endUtcDay = Date.UTC(ep.year, ep.month - 1, ep.day) / 86400000;
+			const days = Math.min(62, Math.max(1, endUtcDay - startUtcDay + 1));
 			for (let i = 0; i < days; i++) {
-				// The entry indexes under the wall day IN ITS OWN destination
-				// zone — every viewer sees it on the same calendar day.
-				const d = new Date(start.getTime() + i * 86400000);
-				const key = zonedDayKey(d, e.timezone || 'UTC');
+				const dd = new Date((startUtcDay + i) * 86400000);
+				const key = `${dd.getUTCFullYear()}-${String(dd.getUTCMonth() + 1).padStart(2, '0')}-${String(dd.getUTCDate()).padStart(2, '0')}`;
 				const arr = map.get(key) ?? [];
 				arr.push(e);
 				map.set(key, arr);

@@ -823,7 +823,8 @@
 				title: e.title,
 				starts_at: e.occurs_at,
 				url: `/calendar/${e.id}`,
-				status: e.status
+				status: e.status,
+				timezone: e.timezone
 			}));
 			dataLoaded = { ...dataLoaded, upcoming_events: true };
 		}

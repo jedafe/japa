@@ -285,6 +285,9 @@
 						{t('calendar.new.label_occurs_at', 'Starts')} <span class="text-red-500" aria-hidden="true">*</span>
 					</label>
 					<input id="occurs_at" type="datetime-local" bind:value={occursAt} class={inputClass} />
+					<p class="mt-1 text-xs text-[var(--color-muted)]">
+						{t('calendar.new.hint_timezone', 'Times are in the destination country’s local timezone.')}
+					</p>
 				</div>
 				<div>
 					<label for="ends_at" class="mb-1.5 block text-sm font-medium text-[var(--color-text)]">

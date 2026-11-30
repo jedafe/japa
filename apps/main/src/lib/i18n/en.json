@@ -1087,6 +1087,7 @@
 	"calendar.new.error_failed": "Failed to submit event. Please try again.",
 	"calendar.new.error_invalid_url": "Please enter a valid source URL.",
 	"calendar.new.error_required": "Title, start time, and a verifiable source URL are required.",
+	"calendar.new.hint_timezone": "Times are in the destination country’s local timezone.",
 	"calendar.new.label_category": "Category",
 	"calendar.new.label_description": "Description",
 	"calendar.new.label_destination": "Destination country",

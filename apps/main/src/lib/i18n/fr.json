@@ -1066,6 +1066,7 @@
 	"calendar.new.error_failed": "Échec de la soumission de l'événement",
 	"calendar.new.error_invalid_url": "Veuillez saisir une URL http ou https valide",
 	"calendar.new.error_required": "Veuillez remplir tous les champs obligatoires",
+	"calendar.new.hint_timezone": "Les heures sont dans le fuseau horaire local du pays de destination.",
 	"calendar.new.label_category": "Catégorie",
 	"calendar.new.label_description": "Description",
 	"calendar.new.label_destination": "Pays de destination",

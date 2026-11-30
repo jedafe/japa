@@ -277,8 +277,18 @@
 
 		const fields: FieldDef[] = [
 		{ key: 'title', label: t('app.calendar.col_title', 'Title'), type: 'text' },
-		{ key: 'occurs_at', label: t('app.calendar.col_start_date', 'Start Date'), type: 'datetime-local' },
-		{ key: 'ends_at', label: t('app.calendar.col_end_date', 'End Date'), type: 'datetime-local' },
+		{
+			key: 'occurs_at',
+			label: t('app.calendar.col_start_date', 'Start Date'),
+			type: 'datetime-local',
+			help: t('app.calendar.hint_timezone', 'Wall time in the entry’s destination timezone — the API re-interprets it there on save.')
+		},
+		{
+			key: 'ends_at',
+			label: t('app.calendar.col_end_date', 'End Date'),
+			type: 'datetime-local',
+			help: t('app.calendar.hint_timezone', 'Wall time in the entry’s destination timezone — the API re-interprets it there on save.')
+		},
 		{ key: 'category', label: t('app.calendar.col_category', 'Category'), type: 'text' },
 		{ key: 'source_url', label: t('app.calendar.col_source', 'Source URL'), type: 'url' },
 		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' },
