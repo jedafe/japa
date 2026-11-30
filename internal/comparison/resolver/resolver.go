@@ -83,15 +83,22 @@ func (r *Registry) Register(entityType string, resolver Resolver) {
 // is how the scan detects the final partial page.
 const searchScanPageSize int32 = 100
 
+// maxScanRows bounds the total rows one query search will scan. Curated
+// tool corpora are inherently small (dozens to low hundreds per filter
+// combination), so 2000 rows — twenty paginated fetches — is far beyond
+// any realistic catalog while capping worst-case cost per search. Beyond
+// the budget, matches degrade gracefully to the scanned prefix rather
+// than amplifying cost with corpus growth.
+const maxScanRows = 2000
+
 // fetchAllPagesForQuery pages through a SQL-paginated service list so a
 // free-text query filters the entire filter-narrowed corpus rather than
 // only the first page — items ranked beyond it would otherwise be
 // invisible to search. Termination is driven by the service's exact total
 // count plus the empty-page guard, never by comparing page length against
 // the requested size: stores may clamp oversized limits, which would make
-// a short-page check against the nominal size fire on every page. Entity
-// corpora for the tool types are small (dozens to low hundreds per filter
-// combination), so this is typically one or two fetches.
+// a short-page check against the nominal size fire on every page. The
+// scan budget is the outer bound regardless of what the total claims.
 func fetchAllPagesForQuery[T any](fetch func(page, limit int32) ([]T, int64, error)) ([]T, error) {
 	var out []T
 	for page := int32(1); ; page++ {
@@ -100,7 +107,7 @@ func fetchAllPagesForQuery[T any](fetch func(page, limit int32) ([]T, int64, err
 			return nil, err
 		}
 		out = append(out, rows...)
-		if len(rows) == 0 || int64(len(out)) >= total {
+		if len(rows) == 0 || int64(len(out)) >= total || len(out) >= maxScanRows {
 			return out, nil
 		}
 	}

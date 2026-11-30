@@ -83,6 +83,17 @@ func TestFetchAllPagesForQuery_ClampsAndBoundaries(t *testing.T) {
 		t.Errorf("drifted total: scanned %d rows, want at least the 150 the total accounts for", len(rows))
 	}
 
+	// Scan budget: a corpus far beyond realistic size stops at maxScanRows
+	// exactly — cost stays bounded no matter what the total claims.
+	big := fakeStore(100000)
+	rows, err = fetchAllPagesForQuery(big)
+	if err != nil {
+		t.Fatalf("big: %v", err)
+	}
+	if len(rows) != maxScanRows {
+		t.Errorf("budget: scanned %d rows, want exactly maxScanRows %d", len(rows), maxScanRows)
+	}
+
 	// Errors propagate.
 	failFetch := func(page, limit int32) ([]int, int64, error) {
 		return nil, 0, errors.New("boom")
