@@ -642,13 +642,58 @@ func (h *Handlers) AdminGetUserLedger(w http.ResponseWriter, r *http.Request) {
 		ledgerType = &lt
 	}
 
-	entries, err := h.Service.ListLedgerEntries(r.Context(), userID, ledgerType, parsePageSize(r), parsePageSizeOffset(r))
+	pageSize := parsePageSize(r)
+
+	// Pagination dialect bridge: the canonical list params are
+	// page_size/page_offset (2026-07-12 convention), but admin DataTables
+	// drive off 1-indexed ?page=. Either may be supplied; an explicit
+	// page_offset still wins when both are present so offset-based
+	// consumers are unaffected.
+	offset := parsePageSizeOffset(r)
+	page := int32(1)
+	if p := r.URL.Query().Get("page"); p != "" {
+		if n, perr := strconv.Atoi(p); perr == nil && n > 0 {
+			page = int32(min(n, 1<<20)) // #nosec G109,G115 -- bounded above
+		}
+	}
+	if offset == 0 && page > 1 {
+		offset = (page - 1) * pageSize
+	} else if offset > 0 {
+		page = offset/pageSize + 1
+	}
+
+	entries, err := h.Service.ListLedgerEntries(r.Context(), userID, ledgerType, pageSize, offset)
 	if err != nil {
 		handleServiceError(w, err)
 		return
 	}
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": orEmpty(entries)})
+	total, err := h.Service.CountLedgerEntries(r.Context(), userID, ledgerType)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	// Meta envelope matches the admin DataTable contract
+	// (page/page_size/total/total_pages) used by the newer entity list
+	// endpoints; data stays the bare array for existing consumers.
+	totalPages := int32(1)
+	if pageSize > 0 {
+		totalPages = int32((total + int64(pageSize) - 1) / int64(pageSize)) // #nosec G115 -- total is a row count
+		if totalPages < 1 {
+			totalPages = 1
+		}
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+		"data": orEmpty(entries),
+		"meta": map[string]any{
+			"page":        page,
+			"page_size":   pageSize,
+			"total":       total,
+			"total_pages": totalPages,
+		},
+	})
 }
 
 // AdminRefundCreditEntry handles POST /api/v1/admin/wallet/credits/{entryId}/refund.

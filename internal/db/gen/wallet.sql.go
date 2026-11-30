@@ -123,6 +123,35 @@ func (q *Queries) CountDivergentCreditsLedgers(ctx context.Context) (int32, erro
 	return column_1, err
 }
 
+const countMergedLedgerEntriesByUser = `-- name: CountMergedLedgerEntriesByUser :one
+SELECT (
+ (SELECT count(*) FROM wallet_ledger w
+  WHERE w.user_id = $1
+    AND (w.ledger_type = 'points'
+         OR NOT EXISTS (SELECT 1 FROM credits_ledger m WHERE m.id = w.id))
+    AND ($2 = '' OR w.ledger_type = $2))
+ +
+ (SELECT count(*) FROM credits_ledger c
+  WHERE c.user_id = $1
+    AND ($2 = '' OR 'credits' = $2))
+)::bigint
+`
+
+type CountMergedLedgerEntriesByUserParams struct {
+	UserID     pgtype.UUID `json:"user_id"`
+	LedgerType interface{} `json:"ledger_type"`
+}
+
+// Total row count for the merged-history contract above — same union
+// semantics, no LIMIT/OFFSET. Drives the admin ledger endpoint's meta
+// envelope (total / total_pages) for DataTable pagination.
+func (q *Queries) CountMergedLedgerEntriesByUser(ctx context.Context, arg CountMergedLedgerEntriesByUserParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countMergedLedgerEntriesByUser, arg.UserID, arg.LedgerType)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countSourcelessCreditGrants = `-- name: CountSourcelessCreditGrants :one
 SELECT COUNT(*)::int AS row_count, COALESCE(SUM(cl.amount), 0)::bigint AS credit_total
 FROM credits_ledger cl

@@ -45,6 +45,22 @@ WHERE c.user_id = @user_id
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
+-- name: CountMergedLedgerEntriesByUser :one
+-- Total row count for the merged-history contract above — same union
+-- semantics, no LIMIT/OFFSET. Drives the admin ledger endpoint's meta
+-- envelope (total / total_pages) for DataTable pagination.
+SELECT (
+ (SELECT count(*) FROM wallet_ledger w
+  WHERE w.user_id = @user_id
+    AND (w.ledger_type = 'points'
+         OR NOT EXISTS (SELECT 1 FROM credits_ledger m WHERE m.id = w.id))
+    AND (@ledger_type = '' OR w.ledger_type = @ledger_type))
+ +
+ (SELECT count(*) FROM credits_ledger c
+  WHERE c.user_id = @user_id
+    AND (@ledger_type = '' OR 'credits' = @ledger_type))
+)::bigint;
+
 -- name: GetMergedLedgerEntryByID :one
 -- Finds a ledger row across both streams (admin tooling / error
 -- semantics). Mirrored wallet_ledger credits rows are hidden once their
