@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/repeater"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/guideprop"
 )
@@ -600,6 +601,9 @@ RETURNING id
 	if len(steps) == 0 {
 		steps = json.RawMessage("[]")
 	}
+	// Stable step identity (guide-tool-binding.md) — creation is a write
+	// chokepoint for every pipeline (admin, generation, provisioning).
+	steps, _ = repeater.EnsureIDs(steps)
 
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
@@ -642,6 +646,14 @@ RETURNING id
 // Only non-nil pointers in the input are applied. Returns pgx.ErrNoRows
 // if the row does not exist for the given platform.
 func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdatePathwayInput) error {
+	// Stable step identity — new steps introduced by an admin replacement
+	// gain ids here; existing ids are never rewritten. Normalizing before
+	// the tx keeps the typed write and the CFV sync byte-identical.
+	if input.PathwaySteps != nil {
+		normalized, _ := repeater.EnsureIDs(*input.PathwaySteps)
+		*input.PathwaySteps = normalized
+	}
+
 	var (
 		sets   []string
 		args   []any

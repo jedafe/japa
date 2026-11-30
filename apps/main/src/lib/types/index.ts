@@ -5853,6 +5853,7 @@ export interface EcaProvider {
 export interface EcaGuide {
 	id: string;
 	destination_space_id: string;
+	destination_space_name?: string;
 	provider_id: string;
 	provider_slug?: string;
 	provider_name?: string;
