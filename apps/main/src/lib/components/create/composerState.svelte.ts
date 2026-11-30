@@ -161,8 +161,11 @@ export class ComposerState {
 			this.#fail(res.status, res.error.message);
 			return false;
 		}
-		this.status = at ? 'scheduled' : 'published';
-		return true;
+		// The server is authoritative: story submissions clamp publish/schedule
+		// to in_review. Reflect that instead of claiming the post is live.
+		const serverStatus = (res.data as { status?: string } | null)?.status;
+		this.status = serverStatus === 'in_review' ? 'saved' : at ? 'scheduled' : 'published';
+		return serverStatus !== 'in_review';
 	}
 
 	#markSaved(rev: number): void {

@@ -346,6 +346,7 @@
 		hideRightSidebar={exception || aiRailOpen || !data.rightSidebarEnabled || noRightSidebar}
 		shellHideNav={data.shellHideNav ?? false}
 		shellHideSidebar={data.shellHideSidebar ?? false}
+		hideLeftNav={isCreateRoute}
 		rightSidebarWidgets={data.rightSidebarWidgets}
 		leftSidebarWidgets={isCreateRoute || isSettings || isDashboard || isRoadmap || isAi ? [] : data.leftSidebarWidgets}
 

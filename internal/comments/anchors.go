@@ -137,9 +137,17 @@ func (s *Service) anchorBotUser(ctx context.Context, fallback pgtype.UUID) pgtyp
 // Shared by the mint gate (describeEntity) and the resolve gate so a
 // re-filed parent stops resolving on the same rule that blocked minting.
 func (s *Service) anchorSpaceForContent(ctx context.Context, row gen.GetContentByIDRow) (pgtype.UUID, bool) {
+	return s.anchorSpaceForContentWithQueries(ctx, s.read, row)
+}
+
+// anchorSpaceForContentWithQueries is the query-scoped form used on the
+// mint path. CreateAnchor reads through the writer so a same-request publish
+// after a content_spaces PATCH cannot lose the replication race and skip the
+// canonical thread permanently.
+func (s *Service) anchorSpaceForContentWithQueries(ctx context.Context, q *gen.Queries, row gen.GetContentByIDRow) (pgtype.UUID, bool) {
 	spaceID := row.SpaceID
 	bound := spaceID.Valid
-	spaces, err := s.read.GetContentSpaces(ctx, row.ID)
+	spaces, err := q.GetContentSpaces(ctx, row.ID)
 	if err != nil && !spaceID.Valid {
 		// The authoritative binding set is unreadable and the legacy
 		// space_id can't vouch for it either — the row might be
@@ -155,7 +163,7 @@ func (s *Service) anchorSpaceForContent(ctx context.Context, row gen.GetContentB
 		}
 	}
 	if spaceID.Valid {
-		space, err := s.read.GetSpaceByID(ctx, spaceID)
+		space, err := q.GetSpaceByID(ctx, spaceID)
 		if err != nil {
 			return pgtype.UUID{}, false
 		}
@@ -313,6 +321,13 @@ type entityDescriptor struct {
 // describeEntity validates the requested anchor target and resolves its
 // display fields server-side (never trusting client-supplied titles).
 func (s *Service) describeEntity(ctx context.Context, entityType, entityKey string) (entityDescriptor, error) {
+	return s.describeEntityWithQueries(ctx, s.read, entityType, entityKey)
+}
+
+// describeEntityWithQueries is the query-scoped descriptor resolver. The
+// mint path passes the writer for read-your-writes consistency immediately
+// after publish/space-binding writes; resolve/display paths use the replica.
+func (s *Service) describeEntityWithQueries(ctx context.Context, q *gen.Queries, entityType, entityKey string) (entityDescriptor, error) {
 	switch entityType {
 	case "content":
 		{
@@ -321,7 +336,7 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 				return entityDescriptor{}, fmt.Errorf("content key must be a content UUID: %w", errpkg.ErrInvalid)
 			}
 
-			row, err := s.read.GetContentByID(ctx, contentID)
+			row, err := q.GetContentByID(ctx, contentID)
 			if err != nil {
 				return entityDescriptor{}, err
 			}
@@ -349,7 +364,7 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 			// public+active spaces may bind a public anchor. Rows with no
 			// space binding at all (roadmap shadows, imports) fall back to
 			// the platform anchor space.
-			spaceID, ok := s.anchorSpaceForContent(ctx, row)
+			spaceID, ok := s.anchorSpaceForContentWithQueries(ctx, q, row)
 			if !ok {
 				return entityDescriptor{}, fmt.Errorf("content has no public primary space: %w", errpkg.ErrInvalid)
 			}
@@ -601,7 +616,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 		return AnchorSummary{}, fmt.Errorf("resolving thread anchor: %w", err)
 	}
 
-	desc, err := s.describeEntity(ctx, entityType, entityKey)
+	desc, err := s.describeEntityWithQueries(ctx, s.write, entityType, entityKey)
 	if err != nil {
 		return AnchorSummary{}, err
 	}
