@@ -41,6 +41,11 @@
 	let endsAt = $state('');
 	let isRecurring = $state(false);
 	let recurrencePattern = $state('');
+	// Default the pattern when recurring is toggled on — most institutional
+	// dates recur annually (§86), and an empty pattern is meaningless noise.
+	$effect(() => {
+		if (isRecurring && !recurrencePattern) recurrencePattern = 'yearly';
+	});
 	let sourceUrl = $state('');
 	let submitting = $state(false);
 	let errorMsg = $state('');
@@ -294,12 +299,19 @@
 					{t('calendar.new.label_recurring', 'Recurring event')}
 				</label>
 				{#if isRecurring}
-					<input
-						type="text"
+					<!-- Backend allow-list is daily|weekly|monthly|yearly — a
+					     free-text input (old "e.g. annual" placeholder) guaranteed
+					     a 400 for users who typed the hinted value. -->
+					<select
 						bind:value={recurrencePattern}
-						placeholder={t('calendar.new.placeholder_recurrence', 'e.g. annual')}
 						class={inputClass}
-					/>
+						aria-label={t('calendar.new.label_recurrence_pattern', 'Recurrence pattern')}
+					>
+						<option value="daily">{t('calendar.new.recurrence_daily', 'Daily')}</option>
+						<option value="weekly">{t('calendar.new.recurrence_weekly', 'Weekly')}</option>
+						<option value="monthly">{t('calendar.new.recurrence_monthly', 'Monthly')}</option>
+						<option value="yearly">{t('calendar.new.recurrence_yearly', 'Yearly')}</option>
+					</select>
 				{/if}
 			</div>
 

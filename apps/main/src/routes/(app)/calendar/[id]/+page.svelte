@@ -89,12 +89,14 @@
 		if (!authed || !entry) return;
 		saving = true;
 		try {
-			if (saved) {
-				await api.delete(`/calendar/${entry.id}/save`);
-				savedOverride = false;
-			} else {
-				await api.post(`/calendar/${entry.id}/save`);
-				savedOverride = true;
+			// The api client never throws — res.error must be checked before
+			// applying the optimistic state, or a failed save renders as saved
+			// (Rule 16/§27: no local-only state mutation for server data).
+			const res = saved
+				? await api.delete(`/calendar/${entry.id}/save`)
+				: await api.post(`/calendar/${entry.id}/save`);
+			if (!res.error) {
+				savedOverride = !saved;
 			}
 		} finally {
 			saving = false;

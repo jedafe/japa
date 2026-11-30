@@ -37,6 +37,9 @@
 	let endsAt = $state(untrack(() => (entry.ends_at ? toLocalInput(entry.ends_at) : '')));
 	let isRecurring = $state(untrack(() => entry.is_recurring));
 	let recurrencePattern = $state(untrack(() => entry.recurrence_pattern ?? ''));
+$effect(() => {
+	if (isRecurring && !recurrencePattern) recurrencePattern = 'yearly';
+});
 	let sourceURL = $state(untrack(() => entry.source_url ?? ''));
 
 	let submitting = $state(false);
@@ -98,7 +101,7 @@
 		};
 		if (originSpaceId) payload.origin_space_id = originSpaceId;
 		if (endsAt) payload.ends_at = fromLocalInput(endsAt);
-		if (recurrencePattern.trim()) payload.recurrence_pattern = recurrencePattern.trim();
+		if (isRecurring && recurrencePattern.trim()) payload.recurrence_pattern = recurrencePattern.trim();
 
 		submitting = true;
 		const res = await api.patch<CalendarEntry>(`/calendar/${entry.id}`, payload);
@@ -287,13 +290,16 @@
 					<label for="recurrence_pattern" class="mb-1 block text-sm font-medium text-[var(--color-text)]">
 						{t('calendar.new.label_recurrence_pattern', 'Recurrence pattern')}
 					</label>
-					<input
+					<select
 						id="recurrence_pattern"
-						type="text"
 						bind:value={recurrencePattern}
-						placeholder={t('calendar.new.placeholder_recurrence', 'e.g. annual')}
 						class={inputClass}
-					/>
+					>
+						<option value="daily">{t('calendar.new.recurrence_daily', 'Daily')}</option>
+						<option value="weekly">{t('calendar.new.recurrence_weekly', 'Weekly')}</option>
+						<option value="monthly">{t('calendar.new.recurrence_monthly', 'Monthly')}</option>
+						<option value="yearly">{t('calendar.new.recurrence_yearly', 'Yearly')}</option>
+					</select>
 				</div>
 			{/if}
 

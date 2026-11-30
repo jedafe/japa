@@ -7,7 +7,7 @@
 	import { useCountries } from '#lib/utils/countries.svelte.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
-	import { Eye, CheckCircle, XCircle, Trash2 } from 'lucide-svelte';
+	import { Eye, Pencil, CheckCircle, XCircle, Trash2 } from 'lucide-svelte';
 	import type { ActionItem, FilterDef } from '#lib/components/ui/data-table/index.js';
 
 	type CalendarItem = {
@@ -187,6 +187,15 @@
 			{ label: t('common.view', 'View'), icon: Eye, onclick: (_row: CalendarItem, ctx) => ctx?.openView(_row) }
 		];
 		if (canManage) {
+			// Moderation edit path — reviewers correct entries (notably the
+			// source_url the HITL gate requires) before publication. Without it
+			// AI drafts could never be published (dead-end).
+			acts.push({
+				label: t('common.edit', 'Edit'),
+				icon: Pencil,
+				onclick: (row: CalendarItem, ctx) => ctx?.openEdit(row),
+				show: (row: CalendarItem) => !row.deleted_at
+			});
 			acts.push({
 				label: t('app.calendar.approve', 'Approve'),
 				icon: CheckCircle,
@@ -228,7 +237,6 @@
 		{ key: 'title', label: t('app.calendar.col_title', 'Title'), type: 'text' },
 		{ key: 'occurs_at', label: t('app.calendar.col_start_date', 'Start Date'), type: 'datetime-local' },
 		{ key: 'ends_at', label: t('app.calendar.col_end_date', 'End Date'), type: 'datetime-local' },
-		{ key: 'status', label: t('app.calendar.col_status', 'Status'), type: 'text' },
 		{ key: 'category', label: t('app.calendar.col_category', 'Category'), type: 'text' },
 		{ key: 'source_url', label: t('app.calendar.col_source', 'Source URL'), type: 'url' },
 		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' }
@@ -264,7 +272,10 @@
 		filters,
 		title: t('app.calendar.review_queue_heading', 'Calendar Review Queue'),
 		description: t('app.calendar.review_queue_desc', 'Review and approve pending calendar events'),
-		readonly: true,
+		// Not readonly: reviewers need the edit modal for moderation
+		// corrections. Entries themselves are user-submitted — no admin create.
+		hideCreate: true,
+		editPermission: 'calendar.review',
 		pageSize: 25,
 		columns: [
 			{ key: 'title', label: t('app.calendar.col_title', 'Title'), sortable: true },
@@ -297,6 +308,24 @@
 			}
 		],
 		actions: rowActions,
+		update: async (id, body) => {
+			// Content-only PATCH (no status) — the backend overlays provided
+			// fields onto the existing row. datetime-local inputs cannot render
+			// the seeded ISO strings, so untouched date fields come back blank;
+			// blanks are omitted here so the backend keeps the existing values.
+			const payload: Record<string, unknown> = {
+				title: body.title,
+				category: body.category ?? '',
+				source_url: body.source_url ?? '',
+				description: body.description ?? ''
+			};
+			if (body.occurs_at) payload.occurs_at = new Date(body.occurs_at).toISOString();
+			if (body.ends_at) payload.ends_at = new Date(body.ends_at).toISOString();
+			const res = await calendarAdminApi.update(String(id), payload);
+			if ((res as any).ok) return { ok: true };
+			const err = (res as any).error;
+			return { ok: false, error: typeof err === 'string' ? err : (err?.message ?? t('common.error', 'An error occurred')) };
+		},
 		fields,
 		load: async (params) => {
 			// BUG-020: pass pagination params to the API for server-side paging.
@@ -320,7 +349,10 @@
 					if (v) queryParts.push(`${k}=${encodeURIComponent(String(v))}`);
 				}
 			}
-			const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+			// The api helper prepends '?' itself — a leading '?' here produced
+			// '/admin/calendar??page=…', corrupting the first param key ('?page')
+			// in Go's query parser and trapping the list on page 1.
+			const query = queryParts.join('&');
 			const result = await calendarAdminApi.list(query);
 			if (result.ok) {
 				// Backend returns { data, meta: { page, per_page, total, total_pages } }

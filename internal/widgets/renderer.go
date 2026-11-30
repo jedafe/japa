@@ -460,12 +460,18 @@ func (r *Renderer) renderUserLeaderboard(ctx context.Context, w Widget) (json.Ra
 func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
+	// §86/ADR-094: calendar_entries has no slug/start_time/end_time columns —
+	// the temporal columns are occurs_at/ends_at and entries are keyed by id.
+	// Live statuses are published|unverified (unverified renders with a
+	// warning but stays public per ADR-094); 'approved' died in migration
+	// 000378. Key names mirror the client-side fetch in
+	// SidebarWidgetRenderer (starts_at) so SSR and CSR render the same shape.
 	rows, err := r.reader.Query(ctx, `
-		SELECT id, title, slug, start_time, end_time
+		SELECT id, title, occurs_at, ends_at
 		FROM calendar_entries
-		WHERE status = 'approved' AND start_time >= now()
+		WHERE status IN ('published', 'unverified') AND occurs_at >= now()
 		  AND deleted_at IS NULL
-		ORDER BY start_time ASC
+		ORDER BY occurs_at ASC
 		LIMIT $1
 	`, limit)
 	if err != nil {
@@ -479,19 +485,19 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 	for rows.Next() {
 		var id pgtype.UUID
 
-		var title, slug string
+		var title string
 
-		var startTime, endTime interface{}
-		if err := rows.Scan(&id, &title, &slug, &startTime, &endTime); err != nil {
+		var occursAt, endsAt interface{}
+		if err := rows.Scan(&id, &title, &occursAt, &endsAt); err != nil {
 			return nil, fmt.Errorf("scanning upcoming_events: %w", err)
 		}
 
 		items = append(items, map[string]any{
-			"id":         id,
-			"title":      title,
-			"slug":       slug,
-			"start_time": startTime,
-			"end_time":   endTime,
+			"id":        id,
+			"title":     title,
+			"url":       "/calendar/" + id.String(),
+			"starts_at": occursAt,
+			"ends_at":   endsAt,
 		})
 	}
 

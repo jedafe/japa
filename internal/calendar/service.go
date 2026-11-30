@@ -105,9 +105,34 @@ type SubscribeInput struct {
 }
 
 // AdminUpdateEntryInput is the request body for PATCH /admin/calendar/:id.
+// Status is the moderation transition (published|archived|unverified); the
+// content fields are an optional moderation edit path — reviewers must be
+// able to correct an entry before publication, because AI drafts are
+// created with an empty source_url and the HITL gate (correctly) refuses
+// to publish until a verifiable official source is filled in. Without this
+// path AI drafts could never be published (dead-end). Any content field
+// present triggers a full validated entry update BEFORE the status gate.
 type AdminUpdateEntryInput struct {
-	Status string `json:"status"`
-	Reason string `json:"reason"`
+	Status             string  `json:"status"`
+	Reason             string  `json:"reason"`
+	Title              *string `json:"title"`
+	Description        *string `json:"description"`
+	Category           *string `json:"category"`
+	DestinationSpaceID *string `json:"destination_space_id"`
+	OriginSpaceID      *string `json:"origin_space_id"`
+	OccursAt           *string `json:"occurs_at"`
+	EndsAt             *string `json:"ends_at"`
+	IsRecurring        *bool   `json:"is_recurring"`
+	RecurrencePattern  *string `json:"recurrence_pattern"`
+	SourceURL          *string `json:"source_url"`
+}
+
+// HasContentEdit reports whether any moderation content field is set.
+func (in AdminUpdateEntryInput) HasContentEdit() bool {
+	return in.Title != nil || in.Description != nil || in.Category != nil ||
+		in.DestinationSpaceID != nil || in.OriginSpaceID != nil || in.OccursAt != nil ||
+		in.EndsAt != nil || in.IsRecurring != nil || in.RecurrencePattern != nil ||
+		in.SourceURL != nil
 }
 
 // UpdateEntryInput is the request body for PATCH /calendar/:id.
@@ -712,6 +737,110 @@ func (s *Service) AdminList(ctx context.Context, destSpaceID, originSpaceID pgty
 	s.populateSpaceNames(ctx, dtos)
 
 	return dtos, total, nil
+}
+
+// AdminEditContent applies a moderation content correction to a calendar
+// entry (calendar.review). Fields left nil in the input keep their existing
+// values; provided fields are overlaid and the merged entry goes through
+// the same validation as a public submit/edit (buildEntry). This is the
+// moderation edit path the review queue needs to fix entries before
+// publication — without it, AI drafts (created with an empty source_url)
+// could never satisfy the HITL gate and be published.
+func (s *Service) AdminEditContent(ctx context.Context, id pgtype.UUID, input AdminUpdateEntryInput) error {
+	existing, err := s.store.GetEntryForUpdate(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+
+		return fmt.Errorf("calendar: admin edit: %w", err)
+	}
+
+	// Merge: start from the existing row, overlay provided fields.
+	merged := SubmitEntryInput{
+		Title:       existing.Title,
+		Category:    existing.Category,
+		IsRecurring: existing.IsRecurring,
+		SourceURL:   existing.SourceURL,
+	}
+	if existing.OccursAt.Valid {
+		merged.OccursAt = existing.OccursAt.Time.UTC().Format(time.RFC3339)
+	}
+
+	if existing.EndsAt.Valid {
+		merged.EndsAt = existing.EndsAt.Time.UTC().Format(time.RFC3339)
+	}
+
+	if existing.Description != nil {
+		merged.Description = *existing.Description
+	}
+
+	if existing.DestinationSpaceID.Valid {
+		merged.DestinationSpaceID = existing.DestinationSpaceID.String()
+	}
+
+	if existing.OriginSpaceID.Valid {
+		merged.OriginSpaceID = existing.OriginSpaceID.String()
+	}
+
+	if existing.RecurrencePattern != nil {
+		merged.RecurrencePattern = *existing.RecurrencePattern
+	}
+
+	if input.Title != nil {
+		merged.Title = *input.Title
+	}
+
+	if input.Description != nil {
+		merged.Description = *input.Description
+	}
+
+	if input.Category != nil {
+		merged.Category = *input.Category
+	}
+
+	if input.DestinationSpaceID != nil {
+		merged.DestinationSpaceID = *input.DestinationSpaceID
+	}
+
+	if input.OriginSpaceID != nil {
+		merged.OriginSpaceID = *input.OriginSpaceID
+	}
+
+	if input.OccursAt != nil {
+		merged.OccursAt = *input.OccursAt
+	}
+
+	if input.EndsAt != nil {
+		merged.EndsAt = *input.EndsAt
+	}
+
+	if input.IsRecurring != nil {
+		merged.IsRecurring = *input.IsRecurring
+	}
+
+	if input.RecurrencePattern != nil {
+		merged.RecurrencePattern = *input.RecurrencePattern
+	}
+
+	if input.SourceURL != nil {
+		merged.SourceURL = *input.SourceURL
+	}
+
+	entry, err := s.buildEntry(ctx, merged)
+	if err != nil {
+		return err
+	}
+
+	if _, err := s.store.UpdateEntry(ctx, id, entry); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+
+		return fmt.Errorf("calendar: admin edit: %w", err)
+	}
+
+	return nil
 }
 
 // AdminUpdate updates the status of a calendar entry (moderator+).

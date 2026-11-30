@@ -204,20 +204,25 @@ func (s *Store) UpcomingEntriesForReminders(ctx context.Context, dayMarks []int)
 	if len(dayMarks) == 0 {
 		return nil, nil
 	}
-	// Build a parameterised OR clause: occurs_at in [now()+d days, now()+(d+1) days)
-	// for each mark d. Args start at $1.
-	args := make([]any, 0, len(dayMarks)*2)
+	// Build a parameterised OR clause matching entries whose occurs_at falls
+	// on the calendar date exactly d days from today. The window is anchored
+	// to CURRENT_DATE, not now(): a now()-anchored 24h window drifts with the
+	// task fire time (08:00 UTC), so entries occurring before fire time on
+	// the target day were never matched and were instead caught a day early
+	// by the previous run (wrong "in N days" count in the notification).
+	// Args start at $1.
+	args := make([]any, 0, len(dayMarks))
 	clauses := make([]string, 0, len(dayMarks))
 	argIdx := 1
 
 	for _, d := range dayMarks {
 		clauses = append(clauses, fmt.Sprintf(
-			"(e.occurs_at >= now() + make_interval(days => $%d) AND e.occurs_at < now() + make_interval(days => $%d))",
-			argIdx, argIdx+1,
+			"(e.occurs_at >= CURRENT_DATE + make_interval(days => $%d) AND e.occurs_at < CURRENT_DATE + make_interval(days => $%d) + interval '1 day')",
+			argIdx, argIdx,
 		))
 
-		args = append(args, d, d+1)
-		argIdx += 2
+		args = append(args, d)
+		argIdx++
 	}
 
 	whereClause := strings.Join(clauses, " OR ")
@@ -806,11 +811,14 @@ func (s *Store) AdminListEntries(ctx context.Context, f AdminListEntriesFilter) 
 		offset = 0
 	}
 
-	// Sort: allow created_at, occurs_at, title, status. Default created_at DESC.
+	// Sort: allow created_at, occurs_at, ends_at, title, status, category.
+	// The admin review table marks ends_at/category as sortable columns —
+	// they must be in the allow-list or the sort silently falls back to
+	// created_at. Default created_at DESC.
 	sortCol := "created_at"
 
 	switch f.Sort {
-	case "occurs_at", "title", "status", "updated_at":
+	case "occurs_at", "ends_at", "title", "status", "category", "updated_at":
 		sortCol = f.Sort
 	}
 
