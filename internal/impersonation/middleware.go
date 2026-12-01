@@ -17,8 +17,9 @@ import (
 const adminAPIPrefix = "/api/v1/admin/"
 
 // ImpersonationMiddleware extracts the impersonation state from Valkey
-// and injects it into the request context. The real admin identity stays in
-// auth.UserContextKey for audit logging; the resolved effective user
+// and injects it into the request context. The impersonated target replaces the
+// admin in auth.UserContextKey (Section 46 identity injection); the real admin
+// is preserved in the ImpersonationContext for audit. The resolved effective user
 // (target when impersonating, else the real user) is additionally placed
 // under EffectiveUserKey for downstream enforcement (ban checks, RBAC).
 //
@@ -69,10 +70,49 @@ func ImpersonationMiddleware(store *Store) func(http.Handler) http.Handler { //n
 				AdminID:        user.UserID,
 				ImpersonatedID: impersonatedID,
 			})
-			// Effective identity switches to the impersonated target; the
-			// real admin remains in auth.UserContextKey for audit.
 			ctx = context.WithValue(ctx, EffectiveUserKey, impersonatedID)
+			// Section 46 identity injection: downstream /me and content handlers
+			// must act as the target, so the impersonated user replaces the
+			// admin in auth.UserContextKey. RBAC re-resolves permissions per
+			// request from this identity, so the target permission posture
+			// applies automatically. The real admin identity is preserved in
+			// the ImpersonationContext above for audit attribution; admin API
+			// routes are skipped entirely (see adminAPIPrefix) so session
+			// management endpoints still operate on the real admin identity.
+			ctx = context.WithValue(ctx, auth.UserContextKey, &auth.AuthenticatedUser{
+				UserID:    impersonatedID,
+				SessionID: user.SessionID,
+			})
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
+	}
+}
+
+// EffectiveUserHook adapts the impersonation store to auth.EffectiveUserHook.
+// Registered once at server startup, it re-applies the Section 46 identity
+// injection inside RequireAuth/OptionalAuth at every token validation — route
+// level auth middleware re-writes the authenticated identity from the JWT on
+// each request, so a swap applied only in upstream middleware would be lost.
+// Admin API paths are exempt exactly as in ImpersonationMiddleware.
+func EffectiveUserHook(store *Store) auth.EffectiveUserHook {
+	return func(ctx context.Context, path string, user *auth.AuthenticatedUser) *auth.AuthenticatedUser {
+		if user == nil || !user.UserID.Valid {
+			return user
+		}
+		if strings.HasPrefix(path, adminAPIPrefix) {
+			return user
+		}
+		targetID, err := store.GetImpersonation(ctx, user.UserID)
+		if err != nil || targetID == "" {
+			return user
+		}
+		var impersonatedID pgtype.UUID
+		if err := impersonatedID.Scan(targetID); err != nil {
+			return user
+		}
+		return &auth.AuthenticatedUser{
+			UserID:    impersonatedID,
+			SessionID: user.SessionID,
+		}
 	}
 }

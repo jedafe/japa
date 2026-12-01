@@ -3581,6 +3581,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// Admin Impersonation subsystem (Section 46).
 	impersonationStore := impersonation.NewStore(vkClient.Redis())
+	// Section 46 identity injection: route-level RequireAuth re-validates the
+	// JWT on every protected endpoint and would overwrite the swap applied by
+	// the impersonation middleware — the hook re-applies it at the point of
+	// validation so the target identity survives the whole chain.
+	auth.SetEffectiveUserHook(impersonation.EffectiveUserHook(impersonationStore))
 	impersonationService := impersonation.NewService(impersonationStore, database.Writer)
 	impersonationService.SetRBAC(rbacResolver) // SEC-009: no-admin-on-admin safety check (Section 46, ADR-047)
 	impersonationHandlers := impersonation.NewHandlers(impersonationService)

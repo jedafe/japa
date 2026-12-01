@@ -320,7 +320,6 @@ var adminCapabilityNodes = []string{
 	"intel.sources.manage",
 	"intel.sources.crawl_now",
 	"intel.sources.probe",
-	"intel.sources.view",
 	"intel.inbound.manage",
 	"intel.channels.list",
 	"intel.channels.view",
