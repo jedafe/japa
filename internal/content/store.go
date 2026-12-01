@@ -1806,6 +1806,31 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		}
 	}
 
+	// Tool stub guides auto-promote out of noindex once the body clears
+	// the guide substance gate — effective values throughout, since a
+	// partial PATCH leaves untouched inputs empty.
+	if existing.ContentType == TypeGuide {
+		effStatus := input.Status
+		if effStatus == "" {
+			effStatus = existing.Status
+		}
+		effVisibility := input.Visibility
+		if effVisibility == "" {
+			effVisibility = existing.Visibility
+		}
+		effBody := input.Body
+		if strings.TrimSpace(effBody) == "" {
+			effBody = existing.Body
+		}
+		effFields := input.FieldValues
+		if len(effFields) == 0 {
+			effFields = existing.FieldValues
+		}
+		if derived := s.stubGuideSeoIndexable(ctx, existing.ContentType, effFields, effStatus, effVisibility, effBody); derived != nil {
+			input.SeoIndexable = derived
+		}
+	}
+
 	// Post-as-org (ADR-062): attributing an org on this post requires the
 	// editor be an owner/admin/editor of that org. Symmetric with CreateContent.
 	// The guard only runs when the input sets an org — OrganizationID persists
@@ -2434,6 +2459,12 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 		params.SeoIndexable = s.comparisonSeoIndexable(ctx, id, status, row.Visibility, row.Body)
 	}
 
+	// Same stub-guide derivation on status transitions — publish/archive
+	// are inputs to it, so the flag cannot go stale.
+	if row.ContentType == TypeGuide {
+		params.SeoIndexable = s.stubGuideSeoIndexable(ctx, row.ContentType, row.FieldValues, status, row.Visibility, row.Body)
+	}
+
 	var content gen.UpdateContentStatusRow
 	runStatusUpdate := func(q *gen.Queries) error {
 		// §79: publish/schedule is the final wall-projection gate. Sync inside
@@ -2530,6 +2561,30 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 	worker.EnqueueFederationFanout(ctx, content.ID)
 
 	return content, nil
+}
+
+// stubGuideSeoIndexable derives the stored seo_indexable flag for a tool
+// stub guide — a guide carrying field_values.tool_slug minted as the
+// backing entity for a /tools/{slug} discussion (internal/comments/
+// tool_guides.go). The minted boilerplate is thin content next to the
+// canonical tool page, so the row noindexes; once editors flesh the body
+// past the §43 guide substance gate (seo.sitemap.guide_min_words) the row
+// is real editorial content and the flag promotes automatically — no
+// manual flip needed. Derivation owns the flag while the key is present,
+// same as the JCE comparison derivation; removing tool_slug from
+// field_values returns the row to the editorial toggle. Nil for non-stub
+// rows so the caller leaves input.SeoIndexable untouched.
+func (s *Service) stubGuideSeoIndexable(ctx context.Context, contentType string, fieldValues []byte, status, visibility, body string) *bool {
+	if contentType != TypeGuide || !guideHasToolSlug(fieldValues) {
+		return nil
+	}
+	minWords := 500
+	if s.settings != nil {
+		minWords = s.settings.GetIntOr(ctx, "seo.sitemap.guide_min_words", minWords)
+	}
+	v := status == StatusPublished && visibility == VisibilityPublic &&
+		len(strings.Fields(body)) >= minWords
+	return &v
 }
 
 // comparisonSeoIndexable derives the stored seo_indexable flag for a
