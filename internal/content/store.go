@@ -1806,10 +1806,14 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		}
 	}
 
-	// Tool stub guides auto-promote out of noindex once the body clears
-	// the guide substance gate — effective values throughout, since a
-	// partial PATCH leaves untouched inputs empty.
-	if existing.ContentType == TypeGuide {
+	// §43: seo_indexable derives from the substance gate for prose types —
+	// thin rows stay out of the index and fleshed-out rows promote without
+	// a manual flip. The editorial override: an explicit input wins, and
+	// diverging from the derivation stamps the field_values marker that
+	// parks the row in manual mode until the editor realigns with the
+	// derived value. Effective values throughout — a partial PATCH leaves
+	// untouched inputs empty.
+	{
 		effStatus := input.Status
 		if effStatus == "" {
 			effStatus = existing.Status
@@ -1826,8 +1830,29 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		if len(effFields) == 0 {
 			effFields = existing.FieldValues
 		}
-		if derived := s.stubGuideSeoIndexable(ctx, existing.ContentType, effFields, effStatus, effVisibility, effBody); derived != nil {
-			input.SeoIndexable = derived
+		if derived := s.deriveSeoIndexable(ctx, existing.ContentType, effStatus, effVisibility, effBody); derived != nil {
+			// "Explicit" means the write actually CHANGES the flag.
+			// Editorial UIs echo the loaded row's value back on unrelated
+			// saves; treating the echo as a deliberate choice would lock
+			// manual mode on the first body edit and kill auto-promotion.
+			explicit := input.SeoIndexable != nil && *input.SeoIndexable != existing.SeoIndexable
+			switch {
+			case explicit:
+				// Explicit write: the editor's value lands as given.
+				// Diverging from the derivation locks manual mode;
+				// aligning with it clears the lock — nothing to remember.
+				if *input.SeoIndexable == *derived {
+					if seoManualLocked(effFields) {
+						input.FieldValues = mergeSeoManualLock(effFields, false)
+					}
+				} else {
+					input.FieldValues = mergeSeoManualLock(effFields, true)
+				}
+			case seoManualLocked(effFields):
+				// Manual mode — the stored editorial choice stands.
+			default:
+				input.SeoIndexable = derived
+			}
 		}
 	}
 
@@ -2459,10 +2484,11 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 		params.SeoIndexable = s.comparisonSeoIndexable(ctx, id, status, row.Visibility, row.Body)
 	}
 
-	// Same stub-guide derivation on status transitions — publish/archive
-	// are inputs to it, so the flag cannot go stale.
-	if row.ContentType == TypeGuide {
-		params.SeoIndexable = s.stubGuideSeoIndexable(ctx, row.ContentType, row.FieldValues, status, row.Visibility, row.Body)
+	// Same substance derivation on status transitions — publish/archive
+	// are inputs to it, so the flag cannot go stale. A manual-locked row
+	// keeps its editorial override.
+	if seoDerivableContentType(row.ContentType) && row.ContentType != TypeComparison && !seoManualLocked(row.FieldValues) {
+		params.SeoIndexable = s.deriveSeoIndexable(ctx, row.ContentType, status, row.Visibility, row.Body)
 	}
 
 	var content gen.UpdateContentStatusRow
@@ -2563,31 +2589,103 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 	return content, nil
 }
 
-// stubGuideSeoIndexable derives the stored seo_indexable flag for a tool
-// stub guide — a guide carrying field_values.tool_slug minted as the
-// backing entity for a /tools/{slug} discussion (internal/comments/
-// tool_guides.go). The minted boilerplate is thin content next to the
-// canonical tool page, so the row noindexes; once editors flesh the body
-// past the §43 guide substance gate (seo.sitemap.guide_min_words) the row
-// is real editorial content and the flag promotes automatically — no
-// manual flip needed. Derivation owns the flag while the key is present,
-// same as the JCE comparison derivation; removing tool_slug from
-// field_values returns the row to the editorial toggle. Nil for non-stub
-// rows so the caller leaves input.SeoIndexable untouched.
-func (s *Service) stubGuideSeoIndexable(ctx context.Context, contentType string, fieldValues []byte, status, visibility, body string) *bool {
-	if contentType != TypeGuide || !guideHasToolSlug(fieldValues) {
+// seoIndexableManualKey is the field_values marker recording a deliberate
+// editorial seo_indexable override. Derivation owns the flag while no
+// marker exists; an explicit write that diverges from the derived value
+// stamps the marker and derivation steps aside until the editor realigns
+// (explicit value matching the derivation clears it — nothing left to
+// remember). The leading underscore keeps it out of the details card.
+const seoIndexableManualKey = "_seo_indexable_manual"
+
+// seoManualLocked reports whether the effective field values carry the
+// manual-override marker.
+func seoManualLocked(fieldValues []byte) bool {
+	if len(fieldValues) == 0 {
+		return false
+	}
+	var fv map[string]any
+	if err := json.Unmarshal(fieldValues, &fv); err != nil {
+		return false
+	}
+	v, _ := fv[seoIndexableManualKey].(bool)
+	return v
+}
+
+// mergeSeoManualLock returns the field values with the marker set or
+// removed, preserving every other key. base is the effective field bag
+// (the update's own when resubmitted, else the stored row's).
+func mergeSeoManualLock(base []byte, locked bool) []byte {
+	fv := map[string]any{}
+	if len(base) > 0 {
+		// A corrupt bag must not be clobbered — leave it untouched rather
+		// than dropping editorial data to record a flag.
+		if err := json.Unmarshal(base, &fv); err != nil {
+			return base
+		}
+	}
+	if locked {
+		fv[seoIndexableManualKey] = true
+	} else {
+		delete(fv, seoIndexableManualKey)
+	}
+	out, err := json.Marshal(fv)
+	if err != nil {
+		return base
+	}
+	return out
+}
+
+// seoDerivableContentType reports whether seo_indexable derives from the
+// substance gate for the type (§43). Discussions and forum threads are
+// excluded: a thread's substance is its comment stream, not the body —
+// their indexing follows the discussion quality gate (canonical shells,
+// discussion_min_comments) rather than word count. Comparison rows derive
+// through the JCE depth-aware path instead (comparisonSeoIndexable),
+// which takes precedence in the write paths.
+func seoDerivableContentType(contentType string) bool {
+	switch contentType {
+	case "discussion", "forum_thread", TypeComparison:
+		return false
+	}
+	return true
+}
+
+// deriveSeoIndexable computes the substance-gated flag: published +
+// public + body words past the per-type §43 gate
+// (seo.sitemap.{type}_min_words, falling back to
+// seo.sitemap.content_min_words, then the spec defaults). This replaces
+// the manual toggle for prose types — thin content stays out of the
+// index no matter which write path lands the row, and fleshed-out
+// content promotes automatically.
+func (s *Service) deriveSeoIndexable(ctx context.Context, contentType, status, visibility, body string) *bool {
+	if !seoDerivableContentType(contentType) {
 		return nil
 	}
-	minWords := 500
+	def := bots.DefaultSitemapQualityConfig()
+	minWords := def.MinWords
 	if s.settings != nil {
-		minWords = s.settings.GetIntOr(ctx, "seo.sitemap.guide_min_words", minWords)
+		minWords = s.settings.GetIntOr(ctx, "seo.sitemap.content_min_words", minWords)
+	}
+	typeKey := ""
+	switch contentType {
+	case "blog_post":
+		typeKey, minWords = "seo.sitemap.blog_min_words", def.BlogMinWords
+	case "story":
+		typeKey, minWords = "seo.sitemap.story_min_words", def.StoryMinWords
+	case "list":
+		typeKey, minWords = "seo.sitemap.list_min_words", def.ListMinWords
+	case TypeGuide:
+		typeKey, minWords = "seo.sitemap.guide_min_words", def.GuideMinWords
+	}
+	if typeKey != "" && s.settings != nil {
+		minWords = s.settings.GetIntOr(ctx, typeKey, minWords)
 	}
 	v := status == StatusPublished && visibility == VisibilityPublic &&
 		len(strings.Fields(body)) >= minWords
 	return &v
 }
 
-// comparisonSeoIndexable derives the stored seo_indexable flag for a
+// comparisonSeoIndexable derives the stored seo_indexable flag for a// comparisonSeoIndexable derives the stored seo_indexable flag for a
 // comparison row: the JCE depth from comparison_content_metadata, the
 // effective status/visibility, and the body's word count against
 // seo.sitemap.comparison_min_words (§43). The same derivation runs on every
