@@ -2091,8 +2091,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	})
 	// Same reconcile once at startup — flags already off before this hook
 	// existed leave stale threads behind; the sweep is an idempotent no-op
-	// when everything live is enabled.
-	go commentsService.ReconcileAnchorsWithFlags(context.Background())
+	// when everything live is enabled. Legacy tool anchors (pre tool-guide
+	// indirection) convert alongside — both sweeps are idempotent.
+	go func() {
+		commentsService.MigrateLegacyToolAnchors(context.Background())
+		commentsService.ReconcileAnchorsWithFlags(context.Background())
+	}()
 	// B4/B5: wire the reputation (points) checker and RBAC resolver so the
 	// wiki.edit submission gate can enforce wiki.min_reputation_to_edit and
 	// wiki.community_edits (§80 business-logic gates).
@@ -2475,6 +2479,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		ecaGuideService,
 		credentialCheckerService,
 		housingGuideService,
+		// Tool stub guides (the backing entities for /tools/{slug}
+		// discussions) bind their tool page as a landing-only link so
+		// the guide renders the generic CTA card into the tool.
+		&toollink.StubBinder{Enabled: featureChecker.IsEnabled},
 	}})
 
 	sopGeneratorStore := sopgenerator.NewStore(database)

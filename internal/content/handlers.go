@@ -1746,8 +1746,8 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 	// identically instead of re-implementing per-category lookups.
 	// Best-effort — a binder failure degrades to no tool_links rather
 	// than failing the content read.
-	if content.ContentType == TypeGuide && content.GuideCategory != nil && h.toolLinker != nil {
-		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, *content.GuideCategory, content.FieldValues); lErr == nil {
+	if content.ContentType == TypeGuide && h.toolLinker != nil && (content.GuideCategory != nil || guideHasToolSlug(content.FieldValues)) {
+		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, guideCategoryOrEmpty(content.GuideCategory), content.FieldValues); lErr == nil {
 			if len(links) > 0 {
 				resp["tool_links"] = links
 			}

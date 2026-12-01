@@ -141,7 +141,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		if (article.content_type !== 'guide' || !article.field_values) return [] as { key: string; label: string; value: string }[];
 		const out: { key: string; label: string; value: string }[] = [];
 		for (const [k, v] of Object.entries(article.field_values)) {
-			if (k.startsWith('_') || k === 'pathway_id' || k === 'guide_id' || v == null || v === '' || typeof v === 'function') continue;
+			if (k.startsWith('_') || k === 'pathway_id' || k === 'guide_id' || k === 'tool_slug' || v == null || v === '' || typeof v === 'function') continue;
 			let text = '';
 			if (Array.isArray(v)) {
 				text = v.filter((x) => x != null && typeof x !== 'object').map(String).join(', ');

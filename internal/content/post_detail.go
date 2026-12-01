@@ -8,6 +8,7 @@ package content
 
 import (
 	"encoding/json"
+	"strings"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -246,8 +247,8 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 	// Guide↔tool reverse binding — same contract as GET /content/{slug}
 	// (conventions/guide-tool-binding.md). Best-effort: a binder failure
 	// degrades to no tool_links rather than failing the read.
-	if content.ContentType == TypeGuide && content.GuideCategory != nil && h.toolLinker != nil {
-		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, *content.GuideCategory, content.FieldValues); lErr == nil {
+	if content.ContentType == TypeGuide && h.toolLinker != nil && (content.GuideCategory != nil || guideHasToolSlug(content.FieldValues)) {
+		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, guideCategoryOrEmpty(content.GuideCategory), content.FieldValues); lErr == nil {
 			if len(links) > 0 {
 				resp["tool_links"] = links
 			}
@@ -272,6 +273,32 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, resp)
+}
+
+// guideHasToolSlug reports whether a guide row is a tool stub guide — the
+// field_values.tool_slug key is stamped at mint (internal/comments/
+// tool_guides.go). Tool stub guides carry no guide_category, so the
+// tool_links emission gate keys off this alongside the category.
+func guideHasToolSlug(fieldValues []byte) bool {
+	if len(fieldValues) == 0 {
+		return false
+	}
+	var fv map[string]any
+	if err := json.Unmarshal(fieldValues, &fv); err != nil {
+		return false
+	}
+	s, _ := fv["tool_slug"].(string)
+	return strings.TrimSpace(s) != ""
+}
+
+// guideCategoryOrEmpty dereferences the optional category for the binder
+// fan-out — the stub binder dispatches on field_values, not category, so
+// an empty category must still reach it.
+func guideCategoryOrEmpty(category *string) string {
+	if category == nil {
+		return ""
+	}
+	return *category
 }
 
 // postContentJSONLDFields builds the {{field_key}} map for the social post

@@ -202,6 +202,17 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 // window sees the just-minted anchor instead of minting a duplicate thread
 // row that then has to be soft-deleted as the race loser.
 func (s *Service) resolveAnchorWithQueries(ctx context.Context, q *gen.Queries, entityType, entityKey string) (AnchorSummary, error) {
+	// Tool pages anchor through their stub guide (see tool_guides.go) —
+	// the redirect rewrites the entity coordinates before any lookup, so
+	// every downstream gate is the content path's own. A tool with no
+	// guide yet has no thread: ErrNoRows, same as any unminted entity.
+	if entityType == "tool" {
+		guideKey, err := s.redirectToolAnchor(ctx, q, entityKey, false)
+		if err != nil {
+			return AnchorSummary{}, err
+		}
+		entityType, entityKey = "content", guideKey
+	}
 	if entityType == "content" {
 		var contentID pgtype.UUID
 		if err := contentID.Scan(entityKey); err != nil {
@@ -267,10 +278,6 @@ func (s *Service) resolveAnchorWithQueries(ctx context.Context, q *gen.Queries, 
 	// block minting. Flag writes fire the drop hook, but direct flag edits,
 	// rollout scoping and lazy states never reach it, so resolve re-checks.
 	switch entityType {
-	case "tool":
-		if !s.toolAnchorEnabled(ctx, entityKey) {
-			return AnchorSummary{}, pgx.ErrNoRows
-		}
 	case "wiki_page":
 		if s.flags != nil && !s.flags.IsEnabled(ctx, "wiki.enabled") {
 			return AnchorSummary{}, pgx.ErrNoRows
@@ -415,23 +422,6 @@ func (s *Service) describeEntityWithQueries(ctx context.Context, q *gen.Queries,
 	}
 
 	switch entityType {
-	case "tool":
-		page, ok := tools.Lookup(entityKey)
-		if !ok {
-			return entityDescriptor{}, fmt.Errorf("unknown tool %q: %w", entityKey, errpkg.ErrInvalid)
-		}
-		// A disabled tool page must not mint a thread — same leak gate as
-		// content status/visibility (the flag write path drops live anchors).
-		if !s.toolAnchorEnabled(ctx, entityKey) {
-			return entityDescriptor{}, fmt.Errorf("tool %q is disabled: %w", entityKey, errpkg.ErrInvalid)
-		}
-
-		return entityDescriptor{
-			URL:     "/tools/" + entityKey,
-			Title:   page.Title,
-			Summary: &page.Summary,
-			SpaceID: spaceID,
-		}, nil
 	case "wiki_page":
 		var pageID pgtype.UUID
 		if err := pageID.Scan(entityKey); err != nil {
@@ -526,6 +516,17 @@ func isGeneratedAnchorTitle(title string) bool {
 // under the platform anchor space so comments aren't gated by a wiki-only
 // or member-restricted space.
 func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityType, entityKey string) (AnchorSummary, error) {
+	// Tool discussions anchor to the tool's stub guide — minting the
+	// guide here keeps the whole chain inside the content anchor path:
+	// the thread files under the guide, /thread/{slug} embeds the guide
+	// card, and the guide carries the CTA back to the tool.
+	if entityType == "tool" {
+		guideKey, err := s.redirectToolAnchor(ctx, s.write, entityKey, true)
+		if err != nil {
+			return AnchorSummary{}, err
+		}
+		entityType, entityKey = "content", guideKey
+	}
 	existing, err := s.resolveAnchorWithQueries(ctx, s.write, entityType, entityKey)
 	// Any successful resolve is get-or-create "get": existing anchors return
 	// their thread, and content `discussion` rows resolve to themselves —
@@ -882,6 +883,16 @@ func (s *Service) ReconcileAnchorsWithFlags(ctx context.Context) {
 	}
 	for _, page := range tools.Pages {
 		if page.Flag != "" && !s.flags.IsEnabled(ctx, page.Flag) {
+			// Post-indirection the live anchor hangs off the stub guide —
+			// drop through the content coordinates; the legacy DeleteAnchor
+			// covers rows the conversion sweep skipped because the tool
+			// was already disabled. Both no-op when absent.
+			if guideKey, err := s.redirectToolAnchor(ctx, s.read, page.Slug, false); err == nil {
+				if err := s.DeleteAnchor(ctx, "content", guideKey); err != nil {
+					slog.Warn("comments: drop disabled-tool guide anchor failed",
+						"entity_key", page.Slug, "error", err)
+				}
+			}
 			if err := s.DeleteAnchor(ctx, "tool", page.Slug); err != nil {
 				slog.Warn("comments: drop disabled-tool anchor failed",
 					"entity_key", page.Slug, "error", err)
