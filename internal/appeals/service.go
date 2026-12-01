@@ -358,10 +358,20 @@ func (s *Service) Submit(ctx context.Context, userID pgtype.UUID, entityType, en
 	// 'ban'/'suspension'/'warning'/'operation_ban' subjects (which key on
 	// moderation-action row ids, not user_id), so the (entity_type,
 	// entity_id) pending check can't catch it — guard explicitly.
-	if entityType == SubjectUser {
+	// Symmetric: the aggregate 'user' check above catches granular-first
+	// ordering; for a granular submission the only overlapping subject is
+	// the aggregate itself (siblings are distinct moderation actions the
+	// user may appeal independently), so the probe narrows to 'user'.
+	restrictionFamily := entityType == SubjectUser || entityType == SubjectBan ||
+		entityType == SubjectSuspension || entityType == SubjectWarning || entityType == SubjectOperationBan
+	if restrictionFamily {
+		probe := []string{SubjectUser}
+		if entityType == SubjectUser {
+			probe = []string{SubjectUser, SubjectBan, SubjectSuspension, SubjectWarning, SubjectOperationBan}
+		}
 		dup, err := s.write.HasPendingUserRestrictionAppeal(ctx, gen.HasPendingUserRestrictionAppealParams{
 			UserID:  userID,
-			Column2: []string{SubjectUser, SubjectBan, SubjectSuspension, SubjectWarning, SubjectOperationBan},
+			Column2: probe,
 		})
 		if err != nil {
 			return Appeal{}, fmt.Errorf("checking pending restriction appeal: %w", err)
@@ -693,6 +703,28 @@ func (s *Service) Resolve(ctx context.Context, appealID, reviewerID pgtype.UUID,
 
 	if row.TicketID.Valid && s.tickets != nil {
 		s.resolveAppealTicket(ctx, row.TicketID, reviewerID, note, appeal.ID)
+	}
+
+	// §22/ADR-055: appeal-specific resolution email to the appellant — the
+	// generic ticket status update covers the thread, but the moderation
+	// outcome (upheld/overturn/dismissed + reviewer note) is the message
+	// the appellant actually needs. Fire-and-forget per Rule 8.
+	if s.enqueuer != nil {
+		if to, eerr := s.read.GetUserEmailByID(ctx, row.UserID); eerr == nil && to != "" {
+			payload, _ := json.Marshal(map[string]any{
+				"to":            to,
+				"template_slug": "appeal_resolved",
+				"template_data": map[string]any{
+					"subject_label":   appeal.Label,
+					"outcome":         status,
+					"resolution_note": notePtr,
+					"entity_type":     appeal.EntityType,
+				},
+			})
+			if err := s.enqueuer.Enqueue(worker.TypeEmailSend, payload); err != nil {
+				slog.Warn("appeals: enqueue appeal_resolved", "error", err)
+			}
+		}
 	}
 
 	return nil

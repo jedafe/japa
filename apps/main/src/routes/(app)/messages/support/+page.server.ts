@@ -146,10 +146,15 @@ export const load: PageServerLoad = async (event) => {
 		// static card fallback in the page.
 		let appealTicket: TicketDetailResponse | null = null;
 		if (selectedAppeal?.ticket_id) {
-			appealTicket = await apiGet<TicketDetailResponse>(
-				ctx,
-				`/me/tickets/${encodeURIComponent(selectedAppeal.ticket_id)}`
-			).catch(() => null);
+			// Freshly created tickets can 404 on the read replica for a few
+			// hundred ms (write→read lag) — retry once before falling back
+			// to the static card.
+			const ticketPath = `/me/tickets/${encodeURIComponent(selectedAppeal.ticket_id)}`;
+			appealTicket = await apiGet<TicketDetailResponse>(ctx, ticketPath).catch(() => null);
+			if (!appealTicket) {
+				await new Promise((r) => setTimeout(r, 500));
+				appealTicket = await apiGet<TicketDetailResponse>(ctx, ticketPath).catch(() => null);
+			}
 		}
 
 		return {
