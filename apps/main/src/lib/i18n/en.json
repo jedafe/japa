@@ -2597,6 +2597,7 @@
 	"forum.expand": "Expand",
 	"forum.featured_empty": "No featured discussions yet.",
 	"forum.heading": "Threads",
+	"forum.in_space": "in",
 	"forum.latest": "Latest",
 	"forum.list_description": "Discussions, questions, and answers from the diaspora community.",
 	"forum.list_title": "Threads — {site}",

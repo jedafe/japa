@@ -449,12 +449,6 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					{:else}
 						<span class="text-sm font-medium text-[var(--color-text-subtle)]">{authorLabel}</span>
 					{/if}
-					{#if article.space_name}
-						<span>·</span>
-						<span class="text-[var(--color-text-subtle)]">
-							{#if article.space_slug}<a href="/spaces/{article.space_slug}" class="hover:underline">{article.space_name}</a>{:else}{article.space_name}{/if}
-						</span>
-					{/if}
 					{#if time}<span>·</span><span>{time}</span>{/if}
 					{#if article.view_count != null}
 						<span>·</span>
@@ -493,6 +487,12 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						{/if}
 					</div>
 				</div>
+
+				{#if article.space_name}
+					<div class="mt-0.5 text-xs text-[var(--color-muted)]">
+						{t('forum.in_space', 'in')}&nbsp;{#if article.space_slug}<a href="/spaces/{article.space_slug}" class="font-medium text-[var(--color-text-subtle)] hover:text-[var(--color-primary-text)] hover:underline">{article.space_name}</a>{:else}<span class="font-medium text-[var(--color-text-subtle)]">{article.space_name}</span>{/if}
+					</div>
+				{/if}
 
 				{#if editing}
 					<input

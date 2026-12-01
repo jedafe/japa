@@ -563,12 +563,6 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 							{/snippet}
 						</UserHoverCard>
 					{/if}
-					{#if thread.space_name}
-						<span>·</span>
-						<span class="text-[var(--color-text-subtle)]">
-							{#if spaceHref}<a href={spaceHref} class="hover:underline">{thread.space_name}</a>{:else}{thread.space_name}{/if}
-						</span>
-					{/if}
 					{#if time}<span>·</span><span>{time}</span>{/if}
 					{#if thread.is_edited}<span>·</span><span class="italic">{t('forum.edited', 'edited')}</span>{/if}
 					{#if thread.view_count != null}
@@ -591,6 +585,12 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						</span>
 					</div>
 				</div>
+				{#if thread.space_name}
+					<div class="mt-0.5 text-xs text-[var(--color-muted)]">
+						{t('forum.in_space', 'in')}&nbsp;{#if spaceHref}<a href={spaceHref} class="font-medium text-[var(--color-text-subtle)] hover:text-[var(--color-primary-text)] hover:underline">{thread.space_name}</a>{:else}<span class="font-medium text-[var(--color-text-subtle)]">{thread.space_name}</span>{/if}
+					</div>
+				{/if}
+
 				{#if deleteError}
 					<p class="mt-2 rounded-[var(--radius)] border border-[var(--color-error)]/30 bg-[color-mix(in_srgb,var(--color-error)_8%,transparent)] px-3 py-2 text-sm text-[var(--color-error)]">
 						{deleteError}
