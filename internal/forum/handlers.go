@@ -721,7 +721,7 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 			// §126: a forum_thread is federatable — the member's per-post
 			// "don't federate" flag must reach the contents row or the
 			// discussion publishes to the fediverse with no opt-out.
-			FederateOptOut:  input.FederateOptOut,
+			FederateOptOut: input.FederateOptOut,
 		})
 		if err != nil {
 			handleServiceError(w, err)
