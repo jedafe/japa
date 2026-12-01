@@ -243,9 +243,15 @@
 		     completed draft opens in the compose sheet. -->
 		<div class="mt-3 border-t border-[var(--color-border)] pt-3">
 			{#if noSpaces}
-				<p class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-sm text-[var(--color-text-subtle)]">
-					{t('forum.new.no_spaces', 'Join a space before starting a discussion.')}
-				</p>
+				<div class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-sm text-[var(--color-text-subtle)]">
+					<p>{t('forum.new.no_spaces', 'Join a space before starting a discussion.')}</p>
+					<a
+						href="/spaces"
+						class="mt-2 inline-flex items-center gap-1.5 rounded-[var(--radius)] bg-[var(--color-primary)] px-3 py-1.5 text-sm font-medium text-[var(--color-primary-contrast)] transition-colors hover:bg-[var(--color-primary-hover)]"
+					>
+						{t('forum.new.browse_spaces', 'Browse spaces')}
+					</a>
+				</div>
 			{:else}
 				<div bind:this={pollOptionsEl} class="space-y-1.5">
 					{#each pollOptions as opt, i (i)}
