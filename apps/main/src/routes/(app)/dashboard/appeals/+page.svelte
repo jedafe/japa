@@ -9,7 +9,6 @@
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
 	import PaginationControls from '#lib/components/ui/PaginationControls.svelte';
 	import AppealButton from '#lib/components/appeals/AppealButton.svelte';
-	import { ticketHref } from '#lib/tickets.js';
 	import { AlertTriangle, Scale, Ticket } from 'lucide-svelte';
 	import type { AppealEligibleItem, AppealListItem } from '#lib/types/index.js';
 
@@ -166,50 +165,53 @@
 	{:else}
 		<ul class="space-y-2">
 			{#each appeals as appeal (appeal.id)}
-				<li
-					class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4"
-				>
-					<div class="flex items-start justify-between gap-3">
-						<div class="min-w-0 flex-1">
-							<p class="text-sm font-medium text-[var(--color-text)]">
-								{appeal.label ||
-									t(ENTITY_KEY[appeal.entity_type] ?? 'appeals.entity.other', appeal.entity_type)}
-							</p>
-							{#if appeal.label}
-								<p class="mt-0.5 text-xs text-[var(--color-muted)]">
-									{t(
-										ENTITY_KEY[appeal.entity_type] ?? 'appeals.entity.other',
-										appeal.entity_type
-									)}
+				<li>
+					<!-- The whole card deep-links into the support workbench —
+					     ?a=<id> opens the appeal detail (the linked staff thread)
+					     inline at /messages/support?view=appeals. -->
+					<a
+						href="/messages/support?view=appeals&a={appeal.id}"
+						class="block rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 transition hover:border-[var(--color-primary)]/50 hover:bg-[var(--color-surface-subtle)]"
+					>
+						<div class="flex items-start justify-between gap-3">
+							<div class="min-w-0 flex-1">
+								<p class="text-sm font-medium text-[var(--color-text)]">
+									{appeal.label ||
+										t(ENTITY_KEY[appeal.entity_type] ?? 'appeals.entity.other', appeal.entity_type)}
 								</p>
-							{/if}
-							<p class="mt-0.5 line-clamp-2 text-xs text-[var(--color-muted)]">{appeal.reason}</p>
-							{#if appeal.resolution_note}
-								<p class="mt-1 text-xs text-[var(--color-text-subtle)]">{appeal.resolution_note}</p>
+								{#if appeal.label}
+									<p class="mt-0.5 text-xs text-[var(--color-muted)]">
+										{t(
+											ENTITY_KEY[appeal.entity_type] ?? 'appeals.entity.other',
+											appeal.entity_type
+										)}
+									</p>
+								{/if}
+								<p class="mt-0.5 line-clamp-2 text-xs text-[var(--color-muted)]">{appeal.reason}</p>
+								{#if appeal.resolution_note}
+									<p class="mt-1 text-xs text-[var(--color-text-subtle)]">{appeal.resolution_note}</p>
+								{/if}
+							</div>
+							<span
+								class="shrink-0 rounded-full px-2 py-0.5 text-xs font-medium {statusClass(
+									appeal.status
+								)}"
+							>
+								{t(STATUS_KEY[appeal.status])}
+							</span>
+						</div>
+						<div class="mt-2 flex items-center gap-3 text-xs text-[var(--color-muted)]">
+							<span>#{appeal.id.slice(0, 8)}</span>
+							<span>·</span>
+							<time>{new Date(appeal.created_at).toLocaleDateString()}</time>
+							{#if appeal.ticket_id}
+								<span>·</span>
+								<span class="text-[var(--color-primary-text)]">
+									{t('appeals.view_ticket', 'View ticket')}
+								</span>
 							{/if}
 						</div>
-						<span
-							class="shrink-0 rounded-full px-2 py-0.5 text-xs font-medium {statusClass(
-								appeal.status
-							)}"
-						>
-							{t(STATUS_KEY[appeal.status])}
-						</span>
-					</div>
-					<div class="mt-2 flex items-center gap-3 text-xs text-[var(--color-muted)]">
-						<span>#{appeal.id.slice(0, 8)}</span>
-						<span>·</span>
-						<time>{new Date(appeal.created_at).toLocaleDateString()}</time>
-						{#if appeal.ticket_id}
-							<span>·</span>
-							<a
-								href={ticketHref({ id: appeal.ticket_id, ticket_number: appeal.ticket_number })}
-								class="text-[var(--color-primary-text)] hover:underline"
-							>
-								{t('appeals.view_ticket', 'View ticket')}
-							</a>
-						{/if}
-					</div>
+					</a>
 				</li>
 			{/each}
 		</ul>

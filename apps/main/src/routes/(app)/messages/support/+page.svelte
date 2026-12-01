@@ -440,6 +440,31 @@
 					</div>
 				{/if}
 			{:else if selectedAppeal}
+			{#if data.appealTicket}
+				<!-- Appeal detail = the linked staff thread (§22). The banner
+				     carries the appeal-specific context the ticket lacks — the
+				     moderation outcome (pending/upheld/overturn/dismissed) and the
+				     reviewer's resolution note. -->
+				<div class="flex min-h-0 min-w-0 flex-1 flex-col">
+					<div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-[var(--color-border)] bg-[var(--color-surface-subtle)]/40 px-4 py-2.5">
+						<span class="flex items-center gap-1.5 text-xs font-medium text-[var(--color-muted)]">
+							<Scale size={13} aria-hidden="true" />
+							{t(ENTITY_KEY[selectedAppeal.entity_type] ?? 'appeals.entity.other', selectedAppeal.entity_type)}
+						</span>
+						<span
+							class="rounded-full px-2 py-0.5 text-[11px] font-medium {appealStatusClass(
+								selectedAppeal.status
+							)}"
+						>{t(APPEAL_STATUS_KEY[selectedAppeal.status])}</span>
+						{#if selectedAppeal.resolution_note}
+							<span class="min-w-0 text-xs text-[var(--color-text-subtle)]">
+								{selectedAppeal.resolution_note}
+							</span>
+						{/if}
+					</div>
+					<TicketThreadPane detail={data.appealTicket} onBack={closeDetail} />
+				</div>
+			{:else}
 				<div class="p-4 sm:p-6">
 					<button
 						type="button"
@@ -503,6 +528,7 @@
 						{/if}
 					</div>
 				</div>
+			{/if}
 			{:else if selectedAppealId}
 				<div class="grid flex-1 place-items-center p-8">
 					<EmptyState

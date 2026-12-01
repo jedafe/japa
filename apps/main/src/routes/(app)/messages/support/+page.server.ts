@@ -56,7 +56,14 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	const params = event.url.searchParams;
-	const view = params.get('view') === 'appeals' ? 'appeals' : 'tickets';
+	// ?a=<appeal id> without an explicit view implies the appeals inbox —
+	// otherwise a bare deep link lands on the tickets view and the appeal
+	// detail silently never resolves.
+	const explicitView = params.get('view');
+	const view =
+		explicitView === 'appeals' || (!explicitView && params.get('a') && UUID_RE.test(params.get('a')!))
+			? 'appeals'
+			: 'tickets';
 	const rawStatus = params.get('status')?.trim() ?? '';
 	const status = VALID_STATUSES.has(rawStatus) ? rawStatus : '';
 	const page = Math.max(1, Math.floor(Number(params.get('page'))) || 1);
@@ -122,6 +129,21 @@ export const load: PageServerLoad = async (event) => {
 			}
 		}
 
+		// The appeal detail IS the linked staff thread (§22: the appellant
+		// converses with staff on the §38 ticket) — resolve it here so the
+		// pane can render the full conversation inline instead of a static
+		// summary card. /me/tickets/* is on the ban-exempt appeal channel,
+		// so this stays reachable for the banned/suspended sessions the
+		// feature exists for. A missing/failed ticket degrades to the
+		// static card fallback in the page.
+		let appealTicket: TicketDetailResponse | null = null;
+		if (selectedAppeal?.ticket_id) {
+			appealTicket = await apiGet<TicketDetailResponse>(
+				ctx,
+				`/me/tickets/${encodeURIComponent(selectedAppeal.ticket_id)}`
+			).catch(() => null);
+		}
+
 		return {
 			view,
 			tickets: [],
@@ -129,6 +151,7 @@ export const load: PageServerLoad = async (event) => {
 			eligible,
 			types,
 			selectedAppeal,
+			appealTicket,
 			userStatus: event.locals.user.status ?? 'active',
 			hasMore: appealRes.length > pageSize,
 			page,
@@ -175,6 +198,7 @@ export const load: PageServerLoad = async (event) => {
 		eligible: [],
 		types,
 		selectedAppeal: null,
+		appealTicket: null,
 		userStatus: 'active',
 		hasMore: fetched > pageSize,
 		page,
