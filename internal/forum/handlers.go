@@ -692,16 +692,17 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 	if h.content != nil && !contentID.Valid {
 		needsReview := spaceID.Valid && !h.isThreadModerator(r.Context(), effectiveID, spaceID)
 
-		status := content.StatusDraft
+		// §08 treats space_id as optional: a top-level (spaceless) thread has
+		// no moderator roster to review it, so holding it back as a draft
+		// strands it invisible forever — even its author cannot load it.
+		// Spaceless threads publish immediately and rely on post-publication
+		// moderation (reports), the same as space threads a moderator posts.
+		status := content.StatusPublished
 
-		if spaceID.Valid {
-			if needsReview {
-				// Moderation-hold state is "in_review" per the contents
-				// CHECK constraint (there is no "pending_review" value).
-				status = content.StatusInReview
-			} else {
-				status = content.StatusPublished
-			}
+		if spaceID.Valid && needsReview {
+			// Moderation-hold state is "in_review" per the contents
+			// CHECK constraint (there is no "pending_review" value).
+			status = content.StatusInReview
 		}
 
 		contentRow, err := h.content.CreateContent(r.Context(), content.CreateContentInput{
