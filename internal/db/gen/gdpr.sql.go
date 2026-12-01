@@ -1409,6 +1409,26 @@ func (q *Queries) GdprExportInstructorProfiles(ctx context.Context, userID pgtyp
 	return data, err
 }
 
+const gdprExportModerationAppeals = `-- name: GdprExportModerationAppeals :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (
+ SELECT id, user_id, entity_type, entity_id, reason, subject_label, status,
+        ticket_id, reviewed_by, resolution_note, created_at, updated_at, resolved_at
+ FROM moderation_appeals
+ WHERE user_id = $1
+ ORDER BY created_at DESC
+) t
+`
+
+// §22 appeals carry the appellant's free-text reason and resolution metadata;
+// portability export must include them even though erasure anonymizes the text.
+func (q *Queries) GdprExportModerationAppeals(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportModerationAppeals, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
 const gdprExportOwnedSpaceParents = `-- name: GdprExportOwnedSpaceParents :many
 SELECT sps.space_id, sps.parent_space_id
 FROM space_parent_spaces sps

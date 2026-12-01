@@ -433,7 +433,7 @@ func (s *Service) Submit(ctx context.Context, userID pgtype.UUID, entityType, en
 		if u, uerr := s.read.GetUserByID(ctx, userID); uerr == nil {
 			appellant = u.Username
 		}
-		if adminIDs, err := s.read.ListUserIDsByPermissionKey(ctx, "reports.review"); err == nil {
+		if adminIDs, err := s.read.ListUserIDsByPermissionKey(ctx, "moderation.appeal.review"); err == nil {
 			for _, aid := range adminIDs {
 				if to, eerr := s.read.GetUserEmailByID(ctx, aid); eerr == nil && to != "" {
 					payload, _ := json.Marshal(map[string]any{

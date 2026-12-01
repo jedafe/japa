@@ -1595,13 +1595,25 @@ WHERE ($1::text IS NULL OR ma.status = $1::text)
  OR u.username ILIKE '%' || $2 || '%'
  OR up.display_name ILIKE '%' || $2 || '%'
  ))
-ORDER BY ma.created_at DESC
-LIMIT $4 OFFSET $3
+ORDER BY
+ CASE WHEN $3::text = 'entity_type' AND $4::text = 'desc' THEN ma.entity_type END DESC,
+ CASE WHEN $3::text = 'entity_type' AND $4::text <> 'desc' THEN ma.entity_type END ASC,
+ CASE WHEN $3::text IN ('user', 'display_name', 'username') AND $4::text = 'desc' THEN COALESCE(up.display_name, u.username, '') END DESC NULLS LAST,
+ CASE WHEN $3::text IN ('user', 'display_name', 'username') AND $4::text <> 'desc' THEN COALESCE(up.display_name, u.username, '') END ASC NULLS LAST,
+ CASE WHEN $3::text = 'status' AND $4::text = 'desc' THEN ma.status END DESC,
+ CASE WHEN $3::text = 'status' AND $4::text <> 'desc' THEN ma.status END ASC,
+ CASE WHEN $3::text = 'created_at' AND $4::text = 'asc' THEN ma.created_at END ASC,
+ CASE WHEN $3::text NOT IN ('entity_type', 'user', 'display_name', 'username', 'status', 'created_at')
+  OR ($3::text = 'created_at' AND $4::text <> 'asc') THEN ma.created_at END DESC,
+ ma.id DESC
+LIMIT $6 OFFSET $5
 `
 
 type ListModerationAppealsParams struct {
 	Status     *string `json:"status"`
 	Search     *string `json:"search"`
+	Sort       string  `json:"sort"`
+	SortDir    string  `json:"sort_dir"`
 	PageOffset int32   `json:"page_offset"`
 	PageLimit  int32   `json:"page_limit"`
 }
@@ -1629,6 +1641,8 @@ func (q *Queries) ListModerationAppeals(ctx context.Context, arg ListModerationA
 	rows, err := q.db.Query(ctx, listModerationAppeals,
 		arg.Status,
 		arg.Search,
+		arg.Sort,
+		arg.SortDir,
 		arg.PageOffset,
 		arg.PageLimit,
 	)

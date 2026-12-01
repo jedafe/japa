@@ -146,7 +146,17 @@ WHERE (sqlc.narg(status)::text IS NULL OR ma.status = sqlc.narg(status)::text)
  OR u.username ILIKE '%' || sqlc.narg(search) || '%'
  OR up.display_name ILIKE '%' || sqlc.narg(search) || '%'
  ))
-ORDER BY ma.created_at DESC
+ORDER BY
+ CASE WHEN @sort::text = 'entity_type' AND @sort_dir::text = 'desc' THEN ma.entity_type END DESC,
+ CASE WHEN @sort::text = 'entity_type' AND @sort_dir::text <> 'desc' THEN ma.entity_type END ASC,
+ CASE WHEN @sort::text IN ('user', 'display_name', 'username') AND @sort_dir::text = 'desc' THEN COALESCE(up.display_name, u.username, '') END DESC NULLS LAST,
+ CASE WHEN @sort::text IN ('user', 'display_name', 'username') AND @sort_dir::text <> 'desc' THEN COALESCE(up.display_name, u.username, '') END ASC NULLS LAST,
+ CASE WHEN @sort::text = 'status' AND @sort_dir::text = 'desc' THEN ma.status END DESC,
+ CASE WHEN @sort::text = 'status' AND @sort_dir::text <> 'desc' THEN ma.status END ASC,
+ CASE WHEN @sort::text = 'created_at' AND @sort_dir::text = 'asc' THEN ma.created_at END ASC,
+ CASE WHEN @sort::text NOT IN ('entity_type', 'user', 'display_name', 'username', 'status', 'created_at')
+  OR (@sort::text = 'created_at' AND @sort_dir::text <> 'asc') THEN ma.created_at END DESC,
+ ma.id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: CountModerationAppeals :one

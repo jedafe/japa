@@ -436,6 +436,7 @@
 	"appeals.appeal_decision": "Contester cette décision",
 	"appeals.appeal_dismissal": "Appel irrecevable",
 	"appeals.appeal_rejection": "Appel rejeté",
+	"appeals.description": "Suivez le statut et les résultats de vos appels.",
 	"appeals.dialog_subtitle": "Dites à notre équipe pourquoi cette décision devrait être reconsidérée. Un membre du personnel examinera votre cas.",
 	"appeals.dialog_title": "Contester cette décision",
 	"appeals.done_title": "Appel soumis",

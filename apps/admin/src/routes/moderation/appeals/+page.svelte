@@ -23,6 +23,8 @@
 		reason: string;
 		status: string;
 		resolution_note?: string;
+		ticket_id?: string;
+		ticket_number?: number;
 		created_at: string;
 		updated_at?: string;
 	};
@@ -192,25 +194,26 @@
 		],
 		actions: rowActions,
 		fields,
-		load: async ({ page, pageSize, q, filter }) => {
+		load: async ({ page, pageSize, q, sort, filter }) => {
 			const params = new URLSearchParams({
-				page_size: String(pageSize),
-				page_offset: String(page * pageSize)
+				page: String(page),
+				page_size: String(pageSize)
 			});
 			if (filter.status) params.set('status', filter.status);
 			if (q) params.set('q', q);
+			if (sort) {
+				const [sortKey, sortDir] = sort.split(':');
+				if (sortKey) params.set('sort', sortKey);
+				if (sortDir) params.set('sort_dir', sortDir);
+			}
 			const result = await moderationAdminApi.listAppeals(params.toString());
 			if (result.ok) {
-				const data = result.data as Appeal[] | { items: Appeal[]; total: number; total_pages: number };
-				if (Array.isArray(data)) {
-					const start = (page - 1) * pageSize;
-					const total = data.length;
-					return { data: data.slice(start, start + pageSize), total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
-				}
+				const body = result.data as { data?: Appeal[]; meta?: { total?: number; total_pages?: number } };
+				const items = body.data ?? [];
 				return {
-					data: data.items ?? [],
-					total: data.total ?? 0,
-					totalPages: data.total_pages ?? 1
+					data: items,
+					total: body.meta?.total ?? items.length,
+					totalPages: body.meta?.total_pages ?? 1
 				};
 			}
 			throw new Error(result.error ?? t('common.error', 'Failed to load appeals'));
@@ -297,6 +300,14 @@
 			<div>
 				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('moderation.resolution_note', 'Resolution Note')}</p>
 				<p class="mt-1 text-sm" style="color: var(--color-foreground)">{row.resolution_note}</p>
+			</div>
+		{/if}
+		{#if row.ticket_id}
+			<div>
+				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('moderation.linked_ticket', 'Linked ticket')}</p>
+				<a class="mt-1 inline-block text-sm font-medium text-primary hover:underline" href={`/tickets/${row.ticket_id}`}>
+					{row.ticket_number ? `JC-${row.ticket_number}` : `#${row.ticket_id.slice(0, 8)}`}
+				</a>
 			</div>
 		{/if}
 		<div>

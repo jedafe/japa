@@ -21,8 +21,8 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
-	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/organizations"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/rbac"
 	"github.com/jedafe/japa/internal/verification"
 	"github.com/jedafe/japa/internal/worker"
@@ -1539,25 +1539,21 @@ func (h *Handlers) ListAppeals(w http.ResponseWriter, r *http.Request) {
 		status = &s
 	}
 
-	pageSize := int32(25)
-	if v := r.URL.Query().Get("page_size"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
-			pageSize = int32(n) // #nosec
-		}
-	}
+	pg := pagination.Parse(r, 25, 100)
 
-	var pageOffset int32
-	if v := r.URL.Query().Get("page_offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			pageOffset = int32(n) // #nosec
-		}
+	sortDir := r.URL.Query().Get("sort_dir")
+	if sortDir != "" && sortDir != "asc" && sortDir != "desc" {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_filter", "sort_dir must be 'asc' or 'desc'")
+		return
 	}
 
 	rows, err := h.Queries.ListModerationAppeals(r.Context(), gen.ListModerationAppealsParams{
 		Status:     status,
 		Search:     search,
-		PageLimit:  pageSize,
-		PageOffset: pageOffset,
+		Sort:       r.URL.Query().Get("sort"),
+		SortDir:    sortDir,
+		PageLimit:  pg.PageSize,
+		PageOffset: pg.Offset,
 	})
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list appeals")
@@ -1607,19 +1603,9 @@ func (h *Handlers) ListAppeals(w http.ResponseWriter, r *http.Request) {
 		appeals = append(appeals, entry)
 	}
 
-	totalPages := int64(1)
-	if total > 0 {
-		totalPages = (total + int64(pageSize) - 1) / int64(pageSize)
-	}
-
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       appeals,
-			"total":       total,
-			"total_pages": totalPages,
-			"page_size":   pageSize,
-			"page_offset": pageOffset,
-		},
+		"data": appeals,
+		"meta": pg.Meta(total),
 	})
 }
 

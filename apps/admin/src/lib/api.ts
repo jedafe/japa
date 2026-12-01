@@ -1420,7 +1420,8 @@ export const moderationAdminApi = {
 	updateReport: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/reports/${id}`, { method: 'PATCH', body }),
 	deleteReport: (id: string) => api<{ deleted: boolean }>(`/admin/reports/${id}`, { method: 'DELETE' }),
-	listAppeals: (params?: string) => api<unknown>(`/admin/appeals${params ? `?${params}` : ''}`),
+	listAppeals: (params?: string) =>
+		apiRaw<{ data?: unknown[]; meta?: { total?: number; total_pages?: number } }>(`/admin/appeals${params ? `?${params}` : ''}`),
 	getAppeal: (id: string) => api<unknown>(`/admin/appeals/${id}`),
 	updateAppeal: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/appeals/${id}`, { method: 'PATCH', body }),

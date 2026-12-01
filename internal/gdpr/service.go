@@ -2738,6 +2738,7 @@ type UserDataExport struct {
 	UserMutes                   []map[string]interface{} `json:"user_mutes"`
 	SpaceMutes                  []map[string]interface{} `json:"space_mutes"`
 	TicketComments              []map[string]interface{} `json:"ticket_comments"`
+	ModerationAppeals           []map[string]interface{} `json:"moderation_appeals"`
 	AcademyInstructorProfiles   []map[string]interface{} `json:"academy_instructor_profiles"`
 	RevenueSplits               []map[string]interface{} `json:"revenue_splits"`
 	AcademyInstructorPayouts    []map[string]interface{} `json:"academy_instructor_payouts"`
@@ -3298,6 +3299,14 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 		export.TicketComments = rows
 	} else {
 		slog.Warn("failed to collect ticket_comments for export", "user_id", userID.String(), "error", err)
+	}
+
+	// §22 moderation appeals — the reason and resolution note are user-supplied
+	// personal data and must be portable even though erasure anonymizes them.
+	if rows, err := s.store.gdprExportModerationAppeals(ctx, userID); err == nil {
+		export.ModerationAppeals = rows
+	} else {
+		slog.Warn("failed to collect moderation_appeals for export", "user_id", userID.String(), "error", err)
 	}
 
 	// Comparison data authored by the user (BUG-004). The parent content rows

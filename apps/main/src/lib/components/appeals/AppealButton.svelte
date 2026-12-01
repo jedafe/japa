@@ -46,7 +46,7 @@
 	let { entityType, entityId, subject, label, class: cls = '', onSubmitted }: Props = $props();
 
 	const MAX_REASON = 4000;
-	const textareaId = `appeal-reason-${Math.random().toString(36).slice(2, 9)}`;
+	const textareaId = $derived(`appeal-reason-${entityType}-${entityId}`);
 
 	let open = $state(false);
 	let step = $state(1);

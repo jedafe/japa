@@ -6649,11 +6649,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// a banned user has no other recourse. The linked ticket is still
 			// created server-side (it just isn't listable while the portal
 			// feature is disabled).
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate"), rbac.RequirePermission(rbacResolver, "tickets.submit")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Post("/appeals", appealsHandlers.HandleSubmit)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "tickets.view_own")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/me/appeals", appealsHandlers.HandleListMine)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "tickets.view_own")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/me/appeals/eligible", appealsHandlers.HandleListEligible)
 
 			// Public Product Roadmap routes (Section 113, ADR-127).

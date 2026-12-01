@@ -1630,6 +1630,18 @@ FROM (
  ORDER BY created_at DESC
 ) t;
 
+-- name: GdprExportModerationAppeals :one
+-- §22 appeals carry the appellant's free-text reason and resolution metadata;
+-- portability export must include them even though erasure anonymizes the text.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (
+ SELECT id, user_id, entity_type, entity_id, reason, subject_label, status,
+        ticket_id, reviewed_by, resolution_note, created_at, updated_at, resolved_at
+ FROM moderation_appeals
+ WHERE user_id = @user_id
+ ORDER BY created_at DESC
+) t;
+
 -- name: AnonymizeModerationAppeals :exec
 UPDATE moderation_appeals
 SET reason = '[erased]', resolution_note = NULL, updated_at = now()

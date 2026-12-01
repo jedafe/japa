@@ -188,6 +188,12 @@ func (s *Store) gdprExportUserBookmarks(ctx context.Context, userID pgtype.UUID)
 	return exportJSONSlice(ctx, s.read.GdprExportUserBookmarks, userID)
 }
 
+// gdprExportModerationAppeals exports the user's §22 appeal records — the
+// free-text reason is personal data and the ticket link completes the record.
+func (s *Store) gdprExportModerationAppeals(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportModerationAppeals, userID)
+}
+
 func (s *Store) gdprExportUserBookmarkFolders(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
 	return exportJSONSlice(ctx, s.read.GdprExportUserBookmarkFolders, userID)
 }
