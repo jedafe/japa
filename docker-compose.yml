@@ -257,7 +257,13 @@ services:
       # §120 discovery must advertise the browser-reachable API issuer, not
       # the container-internal listener. The default follows the published
       # host port; deployed environments override it with the HTTPS origin.
+      # The same browser-reachable origin anchors ActivityPub actor/object
+      # ids and the ATProto PDS service endpoint — both are permanent
+      # absolute URLs, so they cannot fall back to container-internal or
+      # relative values (§126/§127).
       JC_MCP_PUBLIC_URL: ${JC_MCP_PUBLIC_URL:-http://localhost:${JC_API_HOST_PORT:-8080}}
+      JC_API_PUBLIC_URL: ${JC_API_PUBLIC_URL:-http://localhost:${JC_API_HOST_PORT:-8080}}
+      JC_SITE_URL: ${JC_SITE_URL:-http://localhost:3000}
       JC_PORT: "8080"
     ports:
       - "127.0.0.1:${JC_API_HOST_PORT:-8080}:8080"

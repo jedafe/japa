@@ -12,7 +12,7 @@ import type { RequestHandler } from './$types';
  *
  * Ref: japaconnect-engineering/sections/127-atproto-native.md
  */
-export const GET: RequestHandler = async ({ fetch, url, getClientAddress }) => {
+export const GET: RequestHandler = async ({ fetch, url, request, getClientAddress }) => {
 	const apiBase = PRIVATE_API_BASE_URL ?? 'http://localhost:8080';
 	const headers: Record<string, string> = {
 		'x-forwarded-host': url.host,

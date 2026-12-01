@@ -234,7 +234,6 @@ func (a oga9SyncAdapter) PullSync(ctx context.Context) error {
 	return err
 }
 
-
 func Shutdown() {
 	shutdownOnce.Do(func() {
 		for _, fn := range closers {
@@ -477,9 +476,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		ApplePrivateKeyPEM: applePrivateKeyPEM,
 		FacebookAppID:      cfg.OAuthFacebookAppID,
 		FacebookAppSecret:  cfg.OAuthFacebookAppSecret,
-		OGA9ClientID:     cfg.OAuthOGA9ClientID,
-		OGA9ClientSecret: cfg.OAuthOGA9ClientSecret,
-		OGA9BaseURL:      cfg.OAuthOGA9BaseURL,
+		OGA9ClientID:       cfg.OAuthOGA9ClientID,
+		OGA9ClientSecret:   cfg.OAuthOGA9ClientSecret,
+		OGA9BaseURL:        cfg.OAuthOGA9BaseURL,
 		RedirectBase:       cfg.OAuthRedirectBase,
 	}
 	oauthStore := auth.NewOAuthStore(database)
@@ -756,8 +755,16 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Federation, ADR-138). Public AP surface lives at root under
 	// /federation/* and /.well-known/*; member opt-in + admin management
 	// under /api/v1. feature.federation gates the whole surface.
+	//
+	// Federation identifiers and atproto DIDs must be absolute URLs. Prefer
+	// the dedicated public-API base; when it is unset, reuse the §120 MCP
+	// public URL — that variable is defined as the public origin of this
+	// same API host and is already required for OAuth discovery. Without
+	// this fallback a stock docker-compose boot silently minted relative
+	// ActivityPub ids and left the mini-PDS permanently misconfigured.
+	apiPublicBase := effectiveAPIPublicBase(cfg)
 	federationService := federation.NewService(database, federation.Config{
-		APIBase:      cfg.APIPublicURL,
+		APIBase:      apiPublicBase,
 		SiteBase:     cfg.SiteURL,
 		HandleDomain: cfg.FederationDomain,
 		Version:      cfg.DeploymentVersion,
@@ -787,7 +794,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	atprotoService := atproto.NewService(database, atproto.Config{
 		PDSURL:                 cfg.ATProtoPDSURL,
-		APIBase:                cfg.APIPublicURL,
+		APIBase:                apiPublicBase,
 		SiteBase:               cfg.SiteURL,
 		HandleDomain:           cfg.ATProtoHandleDomain,
 		RelayURL:               cfg.ATProtoRelayURL,
