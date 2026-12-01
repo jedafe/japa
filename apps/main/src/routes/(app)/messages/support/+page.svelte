@@ -68,6 +68,13 @@
 	// to the derived below.
 	let submittedIds = $state(new Set<string>());
 	const eligible = $derived(data.eligible.filter((i) => !submittedIds.has(i.entity_id)));
+	// Client-side selection for the eligible picker — all data is already
+	// loaded, so no URL param/refetch is needed. Keyed type:id because
+	// entity_id alone is not unique across subjects.
+	let selectedEligibleKey = $state<string | null>(null);
+	const selectedEligibleItem = $derived(
+		eligible.find((i) => i.entity_type + ':' + i.entity_id === selectedEligibleKey) ?? null
+	);
 	const selectedAppeal = $derived(data.selectedAppeal);
 	const restricted = $derived(view === 'appeals' && data.userStatus !== 'active');
 
@@ -141,6 +148,7 @@
 	}
 
 	function closeDetail() {
+		selectedEligibleKey = null;
 		goto(hrefFor(view === 'appeals' ? { a: null } : { t: null }), { reset: false });
 	}
 
@@ -150,7 +158,7 @@
 
 	const showPagination = $derived(data.page > 1 || data.hasMore);
 	const paneOpen = $derived(
-		newOpen || (view === 'appeals' ? !!selectedAppealId : !!selectedId)
+		newOpen || (view === 'appeals' ? !!(selectedAppealId || selectedEligibleItem) : !!selectedId)
 	);
 
 	// Details rail — third column on lg+ like /messages, re-opening on
@@ -312,12 +320,16 @@
 						<ul class="mt-2 space-y-2">
 							{#each eligible as item (item.entity_type + item.entity_id)}
 								<li class="flex items-center justify-between gap-2">
-									<div class="min-w-0">
+									<button
+										type="button"
+										onclick={() => (selectedEligibleKey = item.entity_type + ':' + item.entity_id)}
+										class="min-w-0 flex-1 rounded-[var(--radius)] px-1 py-0.5 text-left transition-colors hover:bg-[var(--color-surface-subtle)]"
+									>
 										<p class="truncate text-sm text-[var(--color-text)]">{item.label}</p>
 										{#if item.detail}
 											<p class="mt-0.5 line-clamp-1 text-xs text-[var(--color-muted)]">{item.detail}</p>
 										{/if}
-									</div>
+									</button>
 									<AppealButton
 										entityType={item.entity_type}
 										entityId={item.entity_id}
@@ -535,6 +547,41 @@
 					</div>
 				</div>
 			{/if}
+		{:else if selectedEligibleItem}
+			<div class="p-4 sm:p-6">
+				<button
+					type="button"
+					onclick={closeDetail}
+					class="mb-3 text-sm text-[var(--color-muted)] hover:underline sm:hidden"
+				>← {t('messages.back', 'Back')}</button>
+				<div
+					class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4"
+				>
+					<p class="text-xs font-medium uppercase tracking-wider text-[var(--color-muted)]">
+						{t(ENTITY_KEY[selectedEligibleItem.entity_type] ?? 'appeals.entity.other', selectedEligibleItem.entity_type)}
+					</p>
+					<p class="mt-1 text-sm font-medium text-[var(--color-text)]">
+						{selectedEligibleItem.label}
+					</p>
+					{#if selectedEligibleItem.detail}
+						<p class="mt-2 whitespace-pre-wrap text-sm text-[var(--color-text-subtle)]">
+							{selectedEligibleItem.detail}
+						</p>
+					{/if}
+					<div class="mt-4">
+						<AppealButton
+							entityType={selectedEligibleItem.entity_type}
+							entityId={selectedEligibleItem.entity_id}
+							subject={selectedEligibleItem.label}
+							onSubmitted={() => {
+								submittedIds = new Set(submittedIds).add(selectedEligibleItem!.entity_id);
+								selectedEligibleKey = null;
+								void invalidateAll();
+							}}
+						/>
+					</div>
+				</div>
+			</div>
 			{:else if selectedAppealId}
 				<div class="grid flex-1 place-items-center p-8">
 					<EmptyState
