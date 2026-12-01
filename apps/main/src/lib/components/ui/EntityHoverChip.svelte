@@ -490,7 +490,7 @@
 					goto(href);
 				}}
 			>
-				{t('entity.view_profile', 'View profile')}
+				{type === 'space' ? t('entity.view_space', 'View space') : t('entity.view_profile', 'View profile')}
 			</button>
 			</LinkPreview.Content>
 		</LinkPreview.Portal>

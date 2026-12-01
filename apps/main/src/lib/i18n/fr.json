@@ -2426,6 +2426,7 @@
 	"entity.stat_followers": "abonnés",
 	"entity.stat_following": "abonnements",
 	"entity.view_profile": "Voir le profil",
+	"entity.view_space": "Voir l’espace",
 	"error.403_body": "Vous n'avez pas la permission de voir cette page.",
 	"error.403_title": "Accès refusé",
 	"error.404_body": "Nous n'avons pas trouvé la page que vous cherchiez.",
