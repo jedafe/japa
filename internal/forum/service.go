@@ -1106,7 +1106,7 @@ func (s *Service) GetUserVotesForThread(ctx context.Context, threadID, userID pg
 func (s *Service) AddBookmark(ctx context.Context, userID pgtype.UUID, entityType string, entityID pgtype.UUID, folder string) (gen.Bookmark, error) {
 	normalized := normalizeForumEntityType(entityType)
 	if normalized != EntityTypeForumThread && normalized != EntityTypeForumReply {
-		return gen.Bookmark{}, errors.New("entity type must be 'thread' or 'reply'")
+		return gen.Bookmark{}, fmt.Errorf("%w: entity type must be 'thread' or 'reply'", errpkg.ErrInvalid)
 	}
 
 	folderID := pgtype.UUID{}
