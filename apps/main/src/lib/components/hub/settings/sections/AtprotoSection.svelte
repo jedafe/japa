@@ -51,6 +51,11 @@
 	const appPasswords = $derived(sectionData?.appPasswords ?? []);
 	const oauthSessions = $derived(sectionData?.oauthSessions ?? []);
 	const enabled = $derived(acct?.enabled === true);
+	// Disabled identities still exist: the member must be able to see the
+	// reserved handle/DID, export the repo, and revoke credentials. In
+	// particular the migration flow is deactivate-then-export (§127 A6-3).
+	const hasAccount = $derived(acct?.status != null && acct.status !== 'none');
+	const credentialsVisible = $derived(hasAccount && acct?.status !== 'tombstone');
 
 	// §127: the member's username becomes the handle's local part, which
 	// must be DNS-legal — lowercase letters, digits, hyphens, 2–63 chars.
@@ -214,7 +219,7 @@
 			<p role="status" class="mt-3 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-sm text-[var(--color-text)]">{notice}</p>
 		{/if}
 
-		{#if !enabled}
+		{#if !hasAccount}
 			<div class="mt-4">
 				{#if username && !handleLocalOk}
 					<p class="text-sm text-[var(--color-muted)]">
@@ -251,28 +256,41 @@
 			</dl>
 
 			<div class="mt-4 flex flex-wrap gap-2">
-				<button
-					type="button"
-					disabled={exportBusy}
-					onclick={handleExport}
-					class="inline-flex items-center gap-1.5 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-sm text-[var(--color-text)] hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
-				>
-					<Download size={14} aria-hidden="true" />
-					{exportBusy ? t('common.submitting', 'Submitting…') : t('settings.atproto.export_repo', 'Export repository (.car)')}
-				</button>
-				<button
-					type="button"
-					disabled={busy}
-					onclick={() => (disableOpen = true)}
-					class="rounded-[var(--radius)] border border-[var(--color-danger,#dc2626)]/50 px-3 py-1.5 text-sm text-[var(--color-danger,#dc2626)] hover:bg-[var(--color-danger,#dc2626)]/10 disabled:opacity-50"
-				>
-					{t('settings.atproto.disable', 'Disable')}
-				</button>
+				{#if credentialsVisible}
+					<button
+						type="button"
+						disabled={exportBusy}
+						onclick={handleExport}
+						class="inline-flex items-center gap-1.5 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-sm text-[var(--color-text)] hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+					>
+						<Download size={14} aria-hidden="true" />
+						{exportBusy ? t('common.submitting', 'Submitting…') : t('settings.atproto.export_repo', 'Export repository (.car)')}
+					</button>
+				{/if}
+				{#if enabled}
+					<button
+						type="button"
+						disabled={busy}
+						onclick={() => (disableOpen = true)}
+						class="rounded-[var(--radius)] border border-[var(--color-danger,#dc2626)]/50 px-3 py-1.5 text-sm text-[var(--color-danger,#dc2626)] hover:bg-[var(--color-danger,#dc2626)]/10 disabled:opacity-50"
+					>
+						{t('settings.atproto.disable', 'Disable')}
+					</button>
+				{:else if acct?.status !== 'tombstone'}
+					<button
+						type="button"
+						disabled={busy}
+						onclick={handleEnable}
+						class="rounded-[var(--radius)] bg-[var(--color-primary)] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+					>
+						{busy ? t('common.submitting', 'Submitting…') : t('settings.atproto.enable', 'Enable Bluesky identity')}
+					</button>
+				{/if}
 			</div>
 		{/if}
 	</section>
 
-	{#if enabled}
+	{#if credentialsVisible}
 		<!-- App passwords -->
 		<section class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
 			<h3 class="flex items-center gap-2 text-sm font-semibold text-[var(--color-text)]">

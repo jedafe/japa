@@ -286,23 +286,24 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 	// §127 / ADR-139: member ATProto state — {enabled, status, did, handle,
 	// created_at} plus app passwords and OAuth grants. The list routes 404
 	// on a member with no atproto account, so they're only fetched once the
-	// status reports enabled — and each leg still degrades independently.
+	// status reports an existing account — credentials remain manageable
+	// while the identity is disabled — and each leg still degrades independently.
 	atproto: async (ctx) => {
 		// The profile's username drives the enable-form handle preview —
 		// enable fails 400 invalid_handle when it can't be a DNS-legal
 		// local part, so the section needs it up front (§127 validHandle).
 		const [status, profile] = await Promise.all([
-			apiGet<{ enabled?: boolean }>(ctx, '/me/atproto').catch(() => null),
+			apiGet<{ enabled?: boolean; status?: string }>(ctx, '/me/atproto').catch(() => null),
 			apiGet<MeProfile>(ctx, '/me').catch(() => null)
 		]);
-		const enabled = status?.enabled === true;
+		const hasAccount = status?.status != null && status.status !== 'none' && status.status !== 'tombstone';
 		return {
 			status,
 			username: profile?.username ?? '',
-			appPasswords: enabled
+			appPasswords: hasAccount
 				? await apiGet<unknown[]>(ctx, '/me/atproto/app-passwords').catch(() => [] as unknown[])
 				: [],
-			oauthSessions: enabled
+			oauthSessions: hasAccount
 				? await apiGet<unknown[]>(ctx, '/me/atproto/oauth-sessions').catch(() => [] as unknown[])
 				: []
 		};

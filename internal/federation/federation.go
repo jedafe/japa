@@ -45,6 +45,12 @@ var ErrRotationCooldown = errors.New("federation: rotation cooldown active")
 // distinct from a never-federated handle's `not_found`.
 var ErrNotFederated = errors.New("federation: not federated")
 
+// ErrMisconfigured marks an attempt to mint or reactivate permanent actor
+// identifiers without an absolute public API origin. Federation fails closed
+// here because relative actor/object ids cannot be repaired once remotes
+// cache them.
+var ErrMisconfigured = errors.New("federation: public api url not configured")
+
 // Federatable content types (§126 Object Mapping) — real contents
 // content_type values only. blog_post and guide serialize as Article;
 // everything else as Note. Flag-gated types are pruned per request by

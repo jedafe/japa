@@ -785,6 +785,13 @@ func (s *Service) statusFor(ctx context.Context, actor gen.FederatedActor, usern
 // Keypair generation + row insert happen together; the private key is
 // stored only as internal/crypto ciphertext.
 func (s *Service) EnableFederation(ctx context.Context, userID pgtype.UUID) (FederationStatus, error) {
+	// Actor/object ids are permanent absolute URLs. Refuse to mint or
+	// reactivate identity without the public API origin — otherwise the row
+	// persists relative /federation/* ids that remote servers can never
+	// resolve and later configuration cannot repair in-place.
+	if s.apiBase() == "" {
+		return FederationStatus{}, ErrMisconfigured
+	}
 	user, err := s.store.userByID(ctx, userID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -883,13 +890,28 @@ func (s *Service) EnableFederation(ctx context.Context, userID pgtype.UUID) (Fed
 	return s.statusFor(ctx, actor, username), nil
 }
 
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string   { return e.err.Error() }
+func (e permanentError) Unwrap() error   { return e.err }
+func (e permanentError) Permanent() bool { return true }
+
+func permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return permanentError{err: err}
+}
+
 // AutoProvision creates the caller's actor only when none exists — the
 // §126 auto opt-in path fired by federation:auto_optin at registration.
 // Unlike EnableFederation it never reactivates: an existing row of any
 // status (disabled opt-out, tombstone) is left alone so a member's
 // explicit opt-out can't be silently resurrected. Ineligibility is not a
 // failure: a suspended/deleted member (ErrNotFound) has nothing to
-// provision, so the task ends clean instead of burning retries.
+// provision, so the task ends clean instead of burning retries. A missing
+// public API origin is terminal operator misconfiguration (ErrMisconfigured),
+// marked permanent so the task surfaces once instead of retrying uselessly.
 func (s *Service) AutoProvision(ctx context.Context, userID pgtype.UUID) error {
 	if _, err := s.store.actorByUserID(ctx, userID); err == nil {
 		return nil
@@ -897,8 +919,13 @@ func (s *Service) AutoProvision(ctx context.Context, userID pgtype.UUID) error {
 		return fmt.Errorf("federation: auto-provision lookup: %w", err)
 	}
 	_, err := s.EnableFederation(ctx, userID)
-	if errors.Is(err, ErrNotFound) {
+	switch {
+	case errors.Is(err, ErrNotFound):
 		return nil
+	case errors.Is(err, ErrMisconfigured):
+		// Retrying cannot create the missing public origin; surface once in
+		// the DLQ as an operator signal instead of burning the retry budget.
+		return permanent(err)
 	}
 	return err
 }
