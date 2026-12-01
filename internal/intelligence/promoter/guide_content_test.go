@@ -385,3 +385,39 @@ func TestGuideContentPromoter_GetContentErrorPropagates(t *testing.T) {
 		t.Fatal("expected error to propagate")
 	}
 }
+
+func TestNewsProjectionRendersArticleCopy(t *testing.T) {
+	t.Parallel()
+
+	ext := extractor.Extraction{
+		"title":      {Value: "Visa rules change"},
+		"summary":    {Value: "A concise factual summary."},
+		"key_points": {Value: []any{"First point", "Second point", "First point"}},
+	}
+
+	body := newsBodyFromExtraction(ext, "Visa rules change")
+	if !strings.Contains(body, "A concise factual summary.") || !strings.Contains(body, "- First point") {
+		t.Fatalf("news body missing summary/key points: %q", body)
+	}
+	if strings.Contains(body, `\"summary\"`) || strings.Contains(body, "key_points") {
+		t.Fatalf("news body leaked extraction keys/JSON: %q", body)
+	}
+
+	html := newsBodyHTMLFromExtraction(ext, body)
+	if !strings.Contains(html, "<p>A concise factual summary.</p>") || !strings.Contains(html, "<li>Second point</li>") {
+		t.Fatalf("news html missing semantic summary/list markup: %q", html)
+	}
+}
+
+func TestNewsProjectionSparseExtractionFallsBack(t *testing.T) {
+	t.Parallel()
+
+	ext := extractor.Extraction{"title": {Value: "Only a title"}}
+	body := newsBodyFromExtraction(ext, "Only a title")
+	if !strings.Contains(body, "Only a title") {
+		t.Fatalf("sparse fallback lost title: %q", body)
+	}
+	if html := newsBodyHTMLFromExtraction(ext, body); !strings.HasPrefix(html, "<p>") {
+		t.Fatalf("sparse fallback html not escaped paragraph markup: %q", html)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -224,7 +225,7 @@ func guideTitle(ext extractor.Extraction, source gen.IntelSource) string {
 // promotion — shared by the create path and the update path's
 // recreate-when-missing branch.
 func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, title string) gen.CreateContentParams {
-	body := guideBodyFromExtraction(ext, title)
+	body := p.bodyFromExtraction(ext, title)
 	hash := content.ComputeContentHash(body)
 	// Prefer the extraction's own article link (news schema carries
 	// article_url — the per-item URL is a better canonical than the feed
@@ -248,7 +249,7 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 		Title:           title,
 		Slug:            content.Slugify(title),
 		Body:            body,
-		BodyHtml:        "<p>" + html.EscapeString(body) + "</p>",
+		BodyHtml:        p.bodyHTMLFromExtraction(ext, body),
 		ContentHash:     &hash,
 		CanonicalUrl:    &canonicalURL,
 		Status:          "published",
@@ -275,7 +276,7 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 
 func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction) (PromoteResult, error) {
 	title := guideTitle(ext, source)
-	body := guideBodyFromExtraction(ext, title)
+	body := p.bodyFromExtraction(ext, title)
 	hash := content.ComputeContentHash(body)
 	fieldValues := extractedFieldValues(ext)
 	canonicalURL := source.SourceUrl
@@ -352,6 +353,9 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 		}
 
 		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash)
+		if p.contentType == content.TypeNews {
+			params.BodyHtml = p.bodyHTMLFromExtraction(ext, body)
+		}
 		params.FieldValues = updateFieldValues
 		params.CanonicalUrl = &canonicalURL
 		params.AiGeneratedAt = pgtype.Timestamptz{Time: p.now(), Valid: true}
@@ -484,6 +488,126 @@ func diffFieldValues(oldJSON, newJSON []byte, changes []fieldChange, changed []s
 	}
 
 	return changes, changed
+}
+
+// bodyFromExtraction picks the user-facing plain-text projection for the
+// promoted content type. Guide domains historically serialize every extracted
+// key so reviewers can trace the projection; news is a reading surface, so it
+// gets an article-shaped summary + key-points body instead of a raw JSON
+// debug dump.
+func (p *GuideContentPromoter) bodyFromExtraction(ext extractor.Extraction, title string) string {
+	if p.contentType == content.TypeNews {
+		return newsBodyFromExtraction(ext, title)
+	}
+
+	return guideBodyFromExtraction(ext, title)
+}
+
+// bodyHTMLFromExtraction renders the matching HTML projection. News writes
+// real paragraphs and a bullet list; other guide projections keep the legacy
+// single-paragraph serialization.
+func (p *GuideContentPromoter) bodyHTMLFromExtraction(ext extractor.Extraction, body string) string {
+	if p.contentType == content.TypeNews {
+		return newsBodyHTMLFromExtraction(ext, body)
+	}
+
+	return "<p>" + html.EscapeString(body) + "</p>"
+}
+
+// extractionStrings returns a trimmed string slice for text_array /
+// country_array extraction fields. The extractor normally validates these
+// into []any, but accepting []string keeps the projection tolerant of older
+// rows and unit-test fixtures.
+func extractionStrings(ext extractor.Extraction, key string) []string {
+	f, ok := ext[key]
+	if !ok || f.Value == nil {
+		return nil
+	}
+
+	var raw []any
+	switch v := f.Value.(type) {
+	case []any:
+		raw = v
+	case []string:
+		raw = make([]any, 0, len(v))
+		for _, s := range v {
+			raw = append(raw, s)
+		}
+	case string:
+		if strings.TrimSpace(v) != "" {
+			raw = []any{v}
+		}
+	}
+
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || seen[strings.ToLower(s)] {
+			continue
+		}
+		seen[strings.ToLower(s)] = true
+		out = append(out, s)
+	}
+
+	return out
+}
+
+// newsBodyFromExtraction renders the news schema as article copy rather than
+// exposing extraction internals. Summary leads, key points follow as readable
+// lines, and sparse records fall back to the generic projection so a real
+// extraction never produces an empty contents.body.
+func newsBodyFromExtraction(ext extractor.Extraction, title string) string {
+	var parts []string
+	if summary := stringField(ext, "summary"); summary != "" {
+		parts = append(parts, summary)
+	}
+
+	if points := extractionStrings(ext, "key_points"); len(points) > 0 {
+		parts = append(parts, "Key points:\n- "+strings.Join(points, "\n- "))
+	}
+
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n\n")
+	}
+
+	// Sparse extraction fallback — keeps the row substantive and preserves
+	// the old evidence trail when the feed item carried no summary/key points.
+	return guideBodyFromExtraction(ext, title)
+}
+
+// newsBodyHTMLFromExtraction renders semantic HTML for the news projection.
+// When the sparse fallback was used, the plain body is still wrapped safely
+// paragraph-by-paragraph rather than embedded as raw extraction JSON.
+func newsBodyHTMLFromExtraction(ext extractor.Extraction, fallbackBody string) string {
+	var b strings.Builder
+	if summary := stringField(ext, "summary"); summary != "" {
+		b.WriteString("<p>" + html.EscapeString(summary) + "</p>")
+	}
+
+	if points := extractionStrings(ext, "key_points"); len(points) > 0 {
+		b.WriteString("<ul>")
+		for _, point := range points {
+			b.WriteString("<li>" + html.EscapeString(point) + "</li>")
+		}
+		b.WriteString("</ul>")
+	}
+
+	if b.Len() > 0 {
+		return b.String()
+	}
+
+	paras := strings.Split(strings.TrimSpace(fallbackBody), "\n\n")
+	for i, para := range paras {
+		escaped := html.EscapeString(para)
+		escaped = strings.ReplaceAll(escaped, "\n", "<br>")
+		paras[i] = "<p>" + escaped + "</p>"
+	}
+	return strings.Join(paras, "")
 }
 
 // guideBodyFromExtraction serializes the extraction as a JSON body for

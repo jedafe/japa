@@ -167,6 +167,41 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		return out;
 	});
 
+	// §14 news content type — structured fields shared by user-authored
+	// posts (news_fields composer group) and intelligence-promoted records.
+	// The body already carries pipeline summaries/key points, so duplicate
+	// text is filtered out; metadata always renders as scannable facts.
+	function fieldStrings(value: unknown): string[] {
+		if (!Array.isArray(value)) return typeof value === 'string' && value.trim() ? [value.trim()] : [];
+		return [...new Set(value.filter((v): v is string => typeof v === 'string').map((v) => v.trim()).filter(Boolean))];
+	}
+	const newsDetails = $derived.by(() => {
+		if (article.content_type !== 'news' || !article.field_values) return [] as { key: string; label: string; value: string }[];
+		const fv = article.field_values;
+		const rows: { key: string; label: string; value: string }[] = [];
+		const add = (key: string, label: string, value: unknown) => {
+			const text = Array.isArray(value) ? fieldStrings(value).join(', ') : typeof value === 'string' ? value.trim() : '';
+			if (text) rows.push({ key, label, value: text });
+		};
+		add('published_date', t('news.published_date', 'Published'), fv.published_date);
+		add('countries', t('news.countries', 'Countries'), fv.countries);
+		add('topics', t('news.topics', 'Topics'), fv.topics);
+		add('author', t('news.source_author', 'Source author'), fv.author);
+		add('article_url', t('news.original_article', 'Original article'), fv.article_url);
+		return rows;
+	});
+	const newsKeyPoints = $derived.by(() => {
+		if (article.content_type !== 'news') return [] as string[];
+		const bodyText = `${article.body_html ?? ''} ${article.body ?? ''}`;
+		return fieldStrings(article.field_values?.key_points).filter((point) => !bodyText.includes(point));
+	});
+	const newsSummary = $derived.by(() => {
+		if (article.content_type !== 'news') return '';
+		const summary = typeof article.field_values?.summary === 'string' ? article.field_values.summary.trim() : '';
+		const bodyText = `${article.body_html ?? ''} ${article.body ?? ''}`;
+		return summary && !bodyText.includes(summary) ? summary : '';
+	});
+
 	// §97 attestation-category guides — the structured pathway_steps repeater
 	// renders as an ordered card (the generic details card skips object
 	// arrays), and a CTA deep-links into the interactive tool. The href is
@@ -604,6 +639,41 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					</div>
 				{/each}
 			</dl>
+		{/if}
+
+		{#if article.content_type === 'news' && (newsSummary || newsKeyPoints.length > 0 || newsDetails.length > 0)}
+			<section class="mt-6 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4" aria-labelledby="news-details-heading">
+				<h2 id="news-details-heading" class="text-sm font-semibold text-[var(--color-text)]">{t('news.details', 'News details')}</h2>
+				{#if newsSummary}
+					<p class="mt-3 text-sm leading-relaxed text-[var(--color-text-subtle)]">{newsSummary}</p>
+				{/if}
+				{#if newsKeyPoints.length > 0}
+					<div class="mt-4">
+						<h3 class="text-xs font-medium uppercase text-[var(--color-muted)]">{t('news.key_points', 'Key points')}</h3>
+						<ul class="mt-2 list-disc space-y-1 ps-5 text-sm text-[var(--color-text)]">
+							{#each newsKeyPoints as point (point)}
+								<li>{point}</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
+				{#if newsDetails.length > 0}
+					<dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
+						{#each newsDetails as field (field.key)}
+							<div class="min-w-0">
+								<dt class="text-xs font-medium uppercase text-[var(--color-muted)]">{field.label}</dt>
+								<dd class="mt-0.5 truncate text-sm text-[var(--color-text)]" title={field.value}>
+									{#if field.key === 'article_url'}
+										<a href={field.value} target="_blank" rel="noopener noreferrer" class="text-[var(--color-primary-text)] hover:underline">{field.value}</a>
+									{:else}
+										{field.value}
+									{/if}
+								</dd>
+							</div>
+						{/each}
+					</dl>
+				{/if}
+			</section>
 		{/if}
 
 		<!-- Series navigation (Phase 06.10) — dev.to style part list, same as
