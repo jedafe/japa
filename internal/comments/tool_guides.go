@@ -48,6 +48,10 @@ func (s *Service) findToolGuide(ctx context.Context, q *gen.Queries, toolSlug st
 // a stub is thin content next to the canonical tool page, and editors
 // flip the flag when they flesh the guide out.
 func (s *Service) ensureToolGuide(ctx context.Context, page tools.Page, fallbackAuthor ...pgtype.UUID) (pgtype.UUID, error) {
+	return s.ensureToolGuideOpt(ctx, page, false, fallbackAuthor...)
+}
+
+func (s *Service) ensureToolGuideOpt(ctx context.Context, page tools.Page, skipAnchorMint bool, fallbackAuthor ...pgtype.UUID) (pgtype.UUID, error) {
 	if id, err := s.findToolGuide(ctx, s.write, page.Slug); err == nil {
 		return id, nil
 	}
@@ -68,17 +72,18 @@ func (s *Service) ensureToolGuide(ctx context.Context, page tools.Page, fallback
 	}
 
 	row, err := s.creator.CreateContent(ctx, content.CreateContentInput{
-		AuthorID:            s.anchorBotUser(ctx, firstUUID(fallbackAuthor)),
-		ContentType:         "guide",
-		Title:               page.Title,
-		Body:                body,
-		FieldValues:         fieldValues,
-		MetaDescription:     &metaDescription,
-		SpaceID:             spaceID,
-		Status:              content.StatusPublished,
-		Visibility:          content.VisibilityPublic,
-		SeoIndexable:        false,
-		SkipStoryModeration: true,
+		AuthorID:             s.anchorBotUser(ctx, firstUUID(fallbackAuthor)),
+		ContentType:          "guide",
+		Title:                page.Title,
+		Body:                 body,
+		FieldValues:          fieldValues,
+		MetaDescription:      &metaDescription,
+		SpaceID:              spaceID,
+		Status:               content.StatusPublished,
+		Visibility:           content.VisibilityPublic,
+		SeoIndexable:         false,
+		SkipStoryModeration:  true,
+		SkipThreadAnchorMint: skipAnchorMint,
 	})
 	if err != nil {
 		// content_hash uniqueness makes the loser of a concurrent mint
@@ -119,7 +124,10 @@ func (s *Service) redirectToolAnchor(ctx context.Context, q *gen.Queries, entity
 		return id.String(), nil
 	}
 
-	id, err := s.findToolGuide(ctx, q, entityKey)
+	// Writer, deliberately not q: right after a mint the replica can lag
+	// and the resolve would miss a guide that exists — the lookup is a
+	// single indexed row, cheap enough to always read-your-writes.
+	id, err := s.findToolGuide(ctx, s.write, entityKey)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", pgx.ErrNoRows
@@ -158,7 +166,7 @@ func (s *Service) convertLegacyToolAnchor(ctx context.Context, row gen.ListLegac
 		return
 	}
 
-	guideID, err := s.ensureToolGuide(ctx, page)
+	guideID, err := s.ensureToolGuideOpt(ctx, page, true)
 	if err != nil {
 		slog.Warn("comments: legacy tool anchor conversion — guide mint failed",
 			"tool", row.EntityKey, "error", err)

@@ -68,6 +68,11 @@ type CreateContentInput struct {
 	VisaRoute     *string
 	SourceCountry *string
 	TargetCountry *string
+	// SkipThreadAnchorMint suppresses the publish-seam thread mint — used by
+	// the legacy tool-anchor conversion, where the pre-existing tool thread
+	// becomes the guide's thread and a freshly minted shell would only have
+	// to be deleted again.
+	SkipThreadAnchorMint bool
 	// SkipStoryModeration lets moderator callers (story.verify,
 	// content.edit_any, super-admin) set published/scheduled directly on
 	// content_type='story' — author-facing writes always clamp to in_review.
@@ -706,7 +711,7 @@ func (s *Service) CreateContent(ctx context.Context, input CreateContentInput) (
 
 	// Unified-discussion spec: a row born published gets its canonical
 	// discussion thread immediately — every content has a /thread page.
-	if content.Status == StatusPublished {
+	if content.Status == StatusPublished && !input.SkipThreadAnchorMint {
 		s.maybeMintThreadAnchor(ctx, content.ContentType, content.ID, content.AuthorID)
 
 		// §127 A2: project the post into the author's mini-PDS repo. This
@@ -1572,6 +1577,11 @@ type UpdateContentInput struct {
 	// BypassSpaceCheck lets admins update the primary space without the
 	// per-space membership/permission gate.
 	BypassSpaceCheck bool
+	// SkipThreadAnchorMint suppresses the publish-seam thread mint — used by
+	// the legacy tool-anchor conversion, where the pre-existing tool thread
+	// becomes the guide's thread and a freshly minted shell would only have
+	// to be deleted again.
+	SkipThreadAnchorMint bool
 	// SkipStoryModeration lets moderator callers publish/schedule stories
 	// directly instead of re-entering the §79 in_review queue.
 	SkipStoryModeration bool
