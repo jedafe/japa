@@ -44,9 +44,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export const load: PageServerLoad = async (event) => {
 	const { features } = await event.parent();
-	if (features && features['feature.tickets'] === false) {
-		throw error(404, { code: 'feature_disabled', message: 'Support tickets are not available' });
-	}
 
 	if (!event.locals.user) {
 		throw redirect(
@@ -60,10 +57,21 @@ export const load: PageServerLoad = async (event) => {
 	// otherwise a bare deep link lands on the tickets view and the appeal
 	// detail silently never resolves.
 	const explicitView = params.get('view');
+	// §22/§38: the appeals inbox is the recourse channel of last resort and
+	// must survive the ticket portal feature being switched off — only the
+	// tickets VIEW is gated, never the whole page. With the portal off and
+	// no explicit view, default to appeals rather than a dead tickets pane.
+	const ticketsEnabled = !features || features['feature.tickets'] !== false;
+	const implyAppeals = !explicitView && !!params.get('a') && UUID_RE.test(params.get('a')!);
 	const view =
-		explicitView === 'appeals' || (!explicitView && params.get('a') && UUID_RE.test(params.get('a')!))
-			? 'appeals'
-			: 'tickets';
+		explicitView === 'appeals' || explicitView === 'tickets'
+			? explicitView
+			: implyAppeals || !ticketsEnabled
+				? 'appeals'
+				: 'tickets';
+	if (!ticketsEnabled && view === 'tickets') {
+		throw error(404, { code: 'feature_disabled', message: 'Support tickets are not available' });
+	}
 	const rawStatus = params.get('status')?.trim() ?? '';
 	const status = VALID_STATUSES.has(rawStatus) ? rawStatus : '';
 	const page = Math.max(1, Math.floor(Number(params.get('page'))) || 1);
@@ -146,6 +154,7 @@ export const load: PageServerLoad = async (event) => {
 
 		return {
 			view,
+			ticketsEnabled,
 			tickets: [],
 			appeals,
 			eligible,
@@ -193,13 +202,14 @@ export const load: PageServerLoad = async (event) => {
 
 	return {
 		view,
+		ticketsEnabled,
 		tickets,
 		appeals: [],
 		eligible: [],
 		types,
 		selectedAppeal: null,
 		appealTicket: null,
-		userStatus: 'active',
+		userStatus: event.locals.user.status ?? 'active',
 		hasMore: fetched > pageSize,
 		page,
 		pageSize,

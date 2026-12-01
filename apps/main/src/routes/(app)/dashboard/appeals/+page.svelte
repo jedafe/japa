@@ -4,7 +4,7 @@
 	// Lists the user's submitted appeals (GET /me/appeals) with status pills
 	// and links to the linked staff ticket (the conversation thread).
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
+	import { goto, invalidateAll } from '$app/navigation';
 	import { t } from '#lib/i18n/index.js';
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
 	import PaginationControls from '#lib/components/ui/PaginationControls.svelte';
@@ -144,8 +144,10 @@
 							entityId={item.entity_id}
 							subject={item.label}
 							class="shrink-0 !px-3 !py-1.5"
-							onSubmitted={() =>
-								(submittedIds = new Set(submittedIds).add(item.entity_id))}
+							onSubmitted={() => {
+								submittedIds = new Set(submittedIds).add(item.entity_id);
+								void invalidateAll();
+							}}
 						/>
 					</li>
 				{/each}

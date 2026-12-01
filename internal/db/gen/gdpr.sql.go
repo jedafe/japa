@@ -3980,6 +3980,23 @@ func (q *Queries) RevokeConsent(ctx context.Context, arg RevokeConsentParams) er
 	return err
 }
 
+const scrubAppealTicketDescriptions = `-- name: ScrubAppealTicketDescriptions :exec
+UPDATE tickets SET description = '[erased]', updated_at = now()
+WHERE id IN (SELECT ticket_id FROM moderation_appeals
+             WHERE user_id = $1 AND ticket_id IS NOT NULL)
+`
+
+// §22 appeal tickets quote the appellant's free-text reason verbatim in the
+// description (see createAppealTicket). Erasure anonymizes
+// moderation_appeals.reason, so the ticket copy must be scrubbed in the same
+// pass or the personal data survives anonymization. The subject line is
+// staff-facing metadata derived from the moderated entity, not appellant
+// free text, so it is kept.
+func (q *Queries) ScrubAppealTicketDescriptions(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, scrubAppealTicketDescriptions, userID)
+	return err
+}
+
 const softDeleteAttestationCommunityUpdatesByUser = `-- name: SoftDeleteAttestationCommunityUpdatesByUser :exec
 UPDATE attestation_community_updates
 SET deleted_at = now()

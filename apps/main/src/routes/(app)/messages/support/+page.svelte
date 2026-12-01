@@ -12,7 +12,7 @@
 	//      japaconnect-engineering/sections/22-admin-panel.md (Appeals)
 	import { t } from '#lib/i18n/index.js';
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
+	import { goto, invalidateAll } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { AlertTriangle, LifeBuoy, Plus, Scale } from 'lucide-svelte';
 	import {
@@ -45,8 +45,10 @@
 	// standalone /messages/support/new page stays as a full-page fallback).
 	const newOpen = $derived(page.url.searchParams.get('new') === '1');
 
+	// The tickets chip disappears when the portal feature is off — the
+	// appeals inbox stays, it is the recourse channel of last resort (§22).
 	const viewFilters = $derived([
-		{ id: 'tickets', label: t('tickets.list_title', 'My Tickets') },
+		...(data.ticketsEnabled ? [{ id: 'tickets', label: t('tickets.list_title', 'My Tickets') }] : []),
 		{ id: 'appeals', label: t('appeals.list_title', 'My Appeals') }
 	]);
 
@@ -199,6 +201,7 @@
 	<ListPageBar>
 		<MessagesTabs value="support" />
 		{#snippet actions()}
+			{#if data.ticketsEnabled}
 			<a
 				href={hrefFor({ new: '1', t: null, a: null })}
 				class="inline-flex items-center gap-1.5 rounded-[var(--radius)] bg-[var(--color-primary)] px-3 py-1.5 text-xs font-medium text-[var(--color-primary-contrast)] transition-colors hover:bg-[var(--color-primary-hover)]"
@@ -206,6 +209,7 @@
 				<Plus size={14} />
 				{t('tickets.new')}
 			</a>
+			{/if}
 		{/snippet}
 	</ListPageBar>
 
@@ -319,8 +323,10 @@
 										entityId={item.entity_id}
 										subject={item.label}
 										class="shrink-0 !px-3 !py-1.5"
-										onSubmitted={() =>
-											(submittedIds = new Set(submittedIds).add(item.entity_id))}
+										onSubmitted={() => {
+											submittedIds = new Set(submittedIds).add(item.entity_id);
+											void invalidateAll();
+										}}
 									/>
 								</li>
 							{/each}

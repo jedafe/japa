@@ -516,6 +516,17 @@ WHERE user_id = @user_id;
 UPDATE tickets SET submitter_user_id = NULL
 WHERE submitter_user_id = @user_id;
 
+-- name: ScrubAppealTicketDescriptions :exec
+-- §22 appeal tickets quote the appellant's free-text reason verbatim in the
+-- description (see createAppealTicket). Erasure anonymizes
+-- moderation_appeals.reason, so the ticket copy must be scrubbed in the same
+-- pass or the personal data survives anonymization. The subject line is
+-- staff-facing metadata derived from the moderated entity, not appellant
+-- free text, so it is kept.
+UPDATE tickets SET description = '[erased]', updated_at = now()
+WHERE id IN (SELECT ticket_id FROM moderation_appeals
+             WHERE user_id = @user_id AND ticket_id IS NOT NULL);
+
 -- =====================
 -- Audit Logs
 -- =====================

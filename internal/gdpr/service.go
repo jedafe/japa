@@ -1349,6 +1349,16 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 			return fmt.Errorf("nullifying ticket submitter: %w", err)
 		}
 
+		// 3a. Scrub the §22 appeal-ticket descriptions — they quote the
+		// appellant's reason verbatim, which AnonymizeModerationAppeals
+		// erases from moderation_appeals; without this the same personal
+		// data survives anonymization inside the linked ticket.
+		if err := q.ScrubAppealTicketDescriptions(ctx,
+			userID,
+		); err != nil {
+			return fmt.Errorf("scrubbing appeal ticket descriptions: %w", err)
+		}
+
 		// 3b. Anonymize comparison_items authored by the user (BUG-029).
 		// comparison_items carry title/description/image_id that can re-identify
 		// a user even after their content is soft-deleted.
