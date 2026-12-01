@@ -5436,6 +5436,7 @@
 	"settings.atproto.disable_confirm_title": "Disable Bluesky identity?",
 	"settings.atproto.disabled_msg": "Your Bluesky identity is disabled. Your DID and handle stay reserved.",
 	"settings.atproto.enable": "Enable Bluesky identity",
+	"settings.atproto.admin_disabled": "This identity was disabled by an administrator. You can still export your repository and revoke connected apps, but only an administrator can reactivate it.",
 	"settings.atproto.enable_hint": "Creates a DID for your account and starts publishing your public posts as AT Protocol records.",
 	"settings.atproto.enabled_msg": "Your Bluesky identity is live.",
 	"settings.atproto.export_failed": "Export failed — try again.",

@@ -21,6 +21,7 @@
 		status?: string;
 		did?: string;
 		handle?: string;
+		disabled_reason?: string;
 		created_at?: string;
 	};
 
@@ -56,6 +57,7 @@
 	// particular the migration flow is deactivate-then-export (§127 A6-3).
 	const hasAccount = $derived(acct?.status != null && acct.status !== 'none');
 	const credentialsVisible = $derived(hasAccount && acct?.status !== 'tombstone');
+	const adminDisabled = $derived(acct?.status === 'disabled' && acct.disabled_reason === 'admin');
 
 	// §127: the member's username becomes the handle's local part, which
 	// must be DNS-legal — lowercase letters, digits, hyphens, 2–63 chars.
@@ -255,6 +257,12 @@
 				</div>
 			</dl>
 
+			{#if adminDisabled}
+				<p class="mt-4 rounded-[var(--radius)] border border-[var(--color-warning)] bg-[var(--color-warning)]/10 px-3 py-2 text-xs text-[var(--color-text)]">
+					{t('settings.atproto.admin_disabled', 'This identity was disabled by an administrator. You can still export your repository and revoke connected apps, but only an administrator can reactivate it.')}
+				</p>
+			{/if}
+
 			<div class="mt-4 flex flex-wrap gap-2">
 				{#if credentialsVisible}
 					<button
@@ -276,7 +284,7 @@
 					>
 						{t('settings.atproto.disable', 'Disable')}
 					</button>
-				{:else if acct?.status !== 'tombstone'}
+				{:else if !adminDisabled && acct?.status !== 'tombstone'}
 					<button
 						type="button"
 						disabled={busy}

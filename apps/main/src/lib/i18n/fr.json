@@ -5353,6 +5353,7 @@
 	"settings.atproto.disable_confirm_title": "Désactiver l'identité Bluesky ?",
 	"settings.atproto.disabled_msg": "Votre identité Bluesky est désactivée. Votre DID et votre handle restent réservés.",
 	"settings.atproto.enable": "Activer l'identité Bluesky",
+	"settings.atproto.admin_disabled": "Cette identité a été désactivée par un administrateur. Vous pouvez toujours exporter votre dépôt et révoquer les applications connectées, mais seul un administrateur peut la réactiver.",
 	"settings.atproto.enable_hint": "Crée un DID pour votre compte et commence à publier vos publications publiques comme des enregistrements AT Protocol.",
 	"settings.atproto.enabled_msg": "Votre identité Bluesky est active.",
 	"settings.atproto.export_failed": "Échec de l'export — réessayez.",
