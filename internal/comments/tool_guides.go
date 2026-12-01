@@ -47,7 +47,7 @@ func (s *Service) findToolGuide(ctx context.Context, q *gen.Queries, toolSlug st
 // platform anchor space, and published — but seo_indexable stays false:
 // a stub is thin content next to the canonical tool page, and editors
 // flip the flag when they flesh the guide out.
-func (s *Service) ensureToolGuide(ctx context.Context, page tools.Page) (pgtype.UUID, error) {
+func (s *Service) ensureToolGuide(ctx context.Context, page tools.Page, fallbackAuthor ...pgtype.UUID) (pgtype.UUID, error) {
 	if id, err := s.findToolGuide(ctx, s.write, page.Slug); err == nil {
 		return id, nil
 	}
@@ -68,7 +68,7 @@ func (s *Service) ensureToolGuide(ctx context.Context, page tools.Page) (pgtype.
 	}
 
 	row, err := s.creator.CreateContent(ctx, content.CreateContentInput{
-		AuthorID:            s.anchorBotUser(ctx, pgtype.UUID{}),
+		AuthorID:            s.anchorBotUser(ctx, firstUUID(fallbackAuthor)),
 		ContentType:         "guide",
 		Title:               page.Title,
 		Body:                body,
@@ -102,7 +102,7 @@ func (s *Service) ensureToolGuide(ctx context.Context, page tools.Page) (pgtype.
 // (mint path) mints the guide first. The tool's feature flag is the same
 // leak gate the direct anchor applied: a disabled tool neither resolves
 // nor mints.
-func (s *Service) redirectToolAnchor(ctx context.Context, q *gen.Queries, entityKey string, create bool) (string, error) {
+func (s *Service) redirectToolAnchor(ctx context.Context, q *gen.Queries, entityKey string, create bool, fallbackAuthor ...pgtype.UUID) (string, error) {
 	page, ok := tools.Lookup(entityKey)
 	if !ok {
 		return "", fmt.Errorf("unknown tool %q: %w", entityKey, errpkg.ErrInvalid)
@@ -112,7 +112,7 @@ func (s *Service) redirectToolAnchor(ctx context.Context, q *gen.Queries, entity
 	}
 
 	if create {
-		id, err := s.ensureToolGuide(ctx, page)
+		id, err := s.ensureToolGuide(ctx, page, fallbackAuthor...)
 		if err != nil {
 			return "", err
 		}
@@ -269,4 +269,14 @@ func guideSlug(ctx context.Context, q *gen.Queries, id pgtype.UUID) string {
 		return ""
 	}
 	return row.Slug
+}
+
+// firstUUID returns the first variadic UUID or the zero value — lets
+// ensureToolGuide stay callable without an author context (sweeps) while
+// preferring the triggering user when one exists (CreateAnchor).
+func firstUUID(ids []pgtype.UUID) pgtype.UUID {
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return pgtype.UUID{}
 }

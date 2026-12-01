@@ -939,6 +939,12 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		}
 	}
 
+	// Same substance derivation as the update paths — a thin born row
+	// starts noindex instead of waiting for its first edit to flip it.
+	if d := s.deriveSeoIndexable(ctx, input.ContentType, input.Status, input.Visibility, input.Body); d != nil {
+		input.SeoIndexable = *d
+	}
+
 	content, err := writeQ.CreateContent(ctx, gen.CreateContentParams{
 		AuthorID:        input.AuthorID,
 		OrganizationID:  input.OrganizationID,
@@ -2644,7 +2650,16 @@ func mergeSeoManualLock(base []byte, locked bool) []byte {
 // which takes precedence in the write paths.
 func seoDerivableContentType(contentType string) bool {
 	switch contentType {
+	// Threads: substance is the comment stream — the discussion quality
+	// gate owns their indexing. Comparisons: the JCE depth-aware
+	// derivation owns the flag.
 	case "discussion", "forum_thread", TypeComparison:
+		return false
+	// Non-prose types: substance lives in media or structured fields, not
+	// body words — a video is the video, a job listing is its salary/
+	// location fields. Word-count derivation would pin them noindex
+	// forever, so they keep the editorial toggle.
+	case TypeVideo, TypeJobListing, TypeEvent, TypeServiceListing, TypeAchievement, "roadmap":
 		return false
 	}
 	return true

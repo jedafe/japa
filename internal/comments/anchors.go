@@ -521,7 +521,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 	// the thread files under the guide, /thread/{slug} embeds the guide
 	// card, and the guide carries the CTA back to the tool.
 	if entityType == "tool" {
-		guideKey, err := s.redirectToolAnchor(ctx, s.write, entityKey, true)
+		guideKey, err := s.redirectToolAnchor(ctx, s.write, entityKey, true, userID)
 		if err != nil {
 			return AnchorSummary{}, err
 		}
