@@ -16,6 +16,7 @@
 	import ReplyThread from '#lib/components/forum/ReplyThread.svelte';
 	import VoteRail from '#lib/components/forum/VoteRail.svelte';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
+	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import PostEditor from '#lib/components/create/editors/PostEditor.svelte';
 	import { Menu, MenuItem, MenuSeparator } from '#lib/components/ui/index.js';
@@ -489,8 +490,21 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				</div>
 
 				{#if article.space_name}
-					<div class="mt-0.5 text-xs text-[var(--color-muted)]">
-						{t('forum.in_space', 'in')}&nbsp;{#if article.space_slug}<a href="/spaces/{article.space_slug}" class="font-medium text-[var(--color-text-subtle)] hover:text-[var(--color-primary-text)] hover:underline">{article.space_name}</a>{:else}<span class="font-medium text-[var(--color-text-subtle)]">{article.space_name}</span>{/if}
+					<div class="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-muted)]">
+						<span>{t('forum.in_space', 'in')}</span>
+						{#if article.space_slug && article.space_id}
+							<EntityHoverChip
+								type="space"
+								id={article.space_id}
+								slug={article.space_slug}
+								name={article.space_name}
+								class="font-medium text-[var(--color-text-subtle)] transition-colors hover:text-[var(--color-primary-text)] hover:underline"
+							>
+								{#snippet trigger()}{article.space_name}{/snippet}
+							</EntityHoverChip>
+						{:else}
+							<span class="font-medium text-[var(--color-text-subtle)]">{article.space_name}</span>
+						{/if}
 					</div>
 				{/if}
 
@@ -502,7 +516,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						aria-label={t('forum.new.title_placeholder', 'Title')}
 					/>
 				{:else}
-					<h1 class="mt-2 text-balance text-2xl font-bold leading-tight tracking-tight text-[var(--color-text)] sm:text-3xl">
+					<h1 class="mt-4 text-balance text-2xl font-bold leading-tight tracking-tight text-[var(--color-text)] sm:text-3xl">
 						{article.title}
 					</h1>
 				{/if}

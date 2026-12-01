@@ -470,15 +470,18 @@ func (s *Service) describeEntityWithQueries(ctx context.Context, q *gen.Queries,
 	}
 }
 
-// anchorThreadTitle composes a minted thread's title — "{Title} (A
-// Thread)" for content and wiki pages (the wiki title is the page's
-// "{Space} {Page}" display label), "{Name} Tool (A Thread)" for tools.
-// The 001100 migration mirrors this for pre-existing minted wiki threads.
+// anchorThreadTitle composes a minted thread's title — the entity title
+// itself for content and wiki pages (the wiki title is the page's
+// "{Space} {Page}" display label), "{Name} Tool" for tools. Earlier
+// templates appended " (A Thread)"; the suffix was junk tokens in the
+// indexed <title> and is no longer minted — the drift heal strips it
+// from rows that still carry a generated legacy form, since an empty
+// anchor shell canonicalizes to its parent entity (§43) either way.
 func anchorThreadTitle(entityType, title string) string {
 	if entityType == "tool" {
-		return title + " Tool (A Thread)"
+		return title + " Tool"
 	}
-	return title + " (A Thread)"
+	return title
 }
 
 // pageDisplayTitle is a wiki page's display label — "{Space Name} {Page
@@ -547,6 +550,11 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 		// keeps content_id. Best-effort: a describe failure never blocks
 		// the get.
 		if desc, dErr := s.describeEntityWithQueries(ctx, s.write, entityType, entityKey); dErr == nil {
+			// Captured before the upsert rewrites EntityTitle: a thread
+			// whose title still equals the mint-time entity title was
+			// never author-retitled, so it heals on rename exactly like
+			// the legacy generated forms isGeneratedAnchorTitle matches.
+			prevEntityTitle := existing.EntityTitle
 			if !selfResolving && (existing.EntityURL != desc.URL || existing.EntityTitle != desc.Title ||
 				!summaryEqual(existing.EntitySummary, desc.Summary)) {
 				if _, uErr := s.write.CreateThreadAnchor(ctx, gen.CreateThreadAnchorParams{
@@ -565,17 +573,20 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 				}
 			}
 			// Title + space heal — one read of the thread row covers both:
-			//   - title: a minted title is "{Entity} (A Thread)" (or a
-			//     legacy "Discussing …" template); still carrying a
-			//     generated form means it was never author-retitled, so an
-			//     entity rename retitles the thread here.
+			//   - title: a minted title is the entity title itself (older
+			//     rows carry the " (A Thread)" suffix or a legacy
+			//     "Discussing …" template); still carrying a generated
+			//     form means it was never author-retitled, so an entity
+			//     rename retitles the thread here.
 			//   - space: the thread files under the parent's primary
 			//     space — a public→public re-file (UpdateContentSpaces)
 			//     leaves it under the stale space until this re-homes it.
 			if tRow, tErr := s.write.GetContentByID(ctx, existing.ContentID); !selfResolving && tErr == nil {
 				healed := false
 				expectedTitle := anchorThreadTitle(entityType, desc.Title)
-				if tRow.Title != expectedTitle && isGeneratedAnchorTitle(tRow.Title) {
+				generated := isGeneratedAnchorTitle(tRow.Title) ||
+					(prevEntityTitle != "" && tRow.Title == prevEntityTitle)
+				if tRow.Title != expectedTitle && generated {
 					if uErr := s.write.SetThreadRowTitle(ctx, gen.SetThreadRowTitleParams{
 						ID:       existing.ContentID,
 						Title:    expectedTitle,

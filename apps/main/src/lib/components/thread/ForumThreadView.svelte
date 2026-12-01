@@ -4,6 +4,7 @@
 	import { goto, invalidateAll } from '$app/navigation';
 	import { t, i18n } from '#lib/i18n/index.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
+	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import { ArrowLeft, CheckCircle2, Eye, MessageSquare, Bookmark, Share2, Flag, Pencil, Save, Trash2, X, Loader2, Plus, MoreVertical } from 'lucide-svelte';
 	import { Menu, MenuItem, MenuSeparator } from '#lib/components/ui/index.js';
@@ -75,7 +76,6 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			? t('forum.anonymous', 'Anonymous')
 			: thread.author_display_name || thread.author_username || t('forum.member', 'Member')
 	);
-	const spaceHref = $derived(thread.space_slug ? `/spaces/${thread.space_slug}` : null);
 
 	const title = $derived(`${thread.title} — ${t('forum.list_title', 'Threads')}`);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
@@ -586,8 +586,21 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					</div>
 				</div>
 				{#if thread.space_name}
-					<div class="mt-0.5 text-xs text-[var(--color-muted)]">
-						{t('forum.in_space', 'in')}&nbsp;{#if spaceHref}<a href={spaceHref} class="font-medium text-[var(--color-text-subtle)] hover:text-[var(--color-primary-text)] hover:underline">{thread.space_name}</a>{:else}<span class="font-medium text-[var(--color-text-subtle)]">{thread.space_name}</span>{/if}
+					<div class="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-muted)]">
+						<span>{t('forum.in_space', 'in')}</span>
+						{#if thread.space_slug && thread.space_id}
+							<EntityHoverChip
+								type="space"
+								id={thread.space_id}
+								slug={thread.space_slug}
+								name={thread.space_name}
+								class="font-medium text-[var(--color-text-subtle)] transition-colors hover:text-[var(--color-primary-text)] hover:underline"
+							>
+								{#snippet trigger()}{thread.space_name}{/snippet}
+							</EntityHoverChip>
+						{:else}
+							<span class="font-medium text-[var(--color-text-subtle)]">{thread.space_name}</span>
+						{/if}
 					</div>
 				{/if}
 
@@ -607,7 +620,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						placeholder={t('forum.new.placeholder_title', 'Title')}
 					/>
 				{:else}
-					<h1 class="mt-2 text-balance text-2xl font-bold leading-tight tracking-tight text-[var(--color-text)] sm:text-3xl">
+					<h1 class="mt-4 text-balance text-2xl font-bold leading-tight tracking-tight text-[var(--color-text)] sm:text-3xl">
 						{thread.title}
 					</h1>
 				{/if}
