@@ -233,7 +233,7 @@ func (h *Handlers) adminLifecycle(w http.ResponseWriter, r *http.Request,
 		handleServiceErr(w, err)
 		return
 	}
-	errpkg.WriteJSON(w, http.StatusOK, st)
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": st})
 }
 
 // writeTypedJSON is shared with the federation package's convention:

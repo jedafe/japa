@@ -9,7 +9,6 @@ package federation
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jedafe/japa/internal/netutil"
 	"github.com/valkey-io/valkey-go"
 )
 
@@ -27,78 +27,11 @@ const (
 	fetchMaxWait    = 3 * time.Second
 )
 
-// fetchCIDRs covers non-public ranges the net.IP helpers miss — the same
-// set media's proxy rejects (CGNAT, benchmarking, reserved, TEST-NET).
-var fetchCIDRs = func() []*net.IPNet {
-	cidrs := []string{
-		"100.64.0.0/10",
-		"192.0.0.0/24",
-		"198.18.0.0/15",
-		"240.0.0.0/4",
-		"192.0.2.0/24",
-		"198.51.100.0/24",
-		"203.0.113.0/24",
-	}
-	var out []*net.IPNet
-	for _, c := range cidrs {
-		if _, n, err := net.ParseCIDR(c); err == nil {
-			out = append(out, n)
-		}
-	}
-	return out
-}()
-
-// publicIP reports whether ip is globally routable. Loopback, private
-// RFC1918, link-local, CGNAT, ULA, multicast, unspecified, and reserved
-// space are all rejected — a remote instance must never aim our fetches
-// at the backend network.
-func publicIP(ip net.IP) bool {
-	if !ip.IsGlobalUnicast() ||
-		ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified() {
-		return false
-	}
-	for _, n := range fetchCIDRs {
-		if n.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
-
-// fetchTransport resolves the host, rejects any non-public answer, and
-// dials the validated IP directly — re-resolving at dial time would
-// re-open the DNS answer window (rebinding TOCTOU). TLS ServerName and
-// the Host header still come from the request URL.
-var fetchTransport = &http.Transport{
-	DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-		if err != nil {
-			return nil, fmt.Errorf("federation fetch: resolving %s: %w", host, err)
-		}
-		var target net.IP
-		for _, ip := range ips {
-			if !publicIP(ip) {
-				return nil, fmt.Errorf("federation fetch: %s resolves to non-public IP %s", host, ip)
-			}
-			if target == nil {
-				target = ip
-			}
-		}
-		if target == nil {
-			return nil, fmt.Errorf("federation fetch: %s has no addresses", host)
-		}
-		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, net.JoinHostPort(target.String(), port))
-	},
-}
+// fetchTransport is the shared resolve-validate-dial SSRF guard. It
+// rejects non-public answers and dials the validated IP directly —
+// re-resolving at dial time would re-open the DNS answer window
+// (rebinding TOCTOU). TLS ServerName and Host still come from the URL.
+var fetchTransport = netutil.PublicTransport(false)
 
 // fetchClient is the SSRF-guarded client. Redirects are re-validated per
 // hop — a public entry URL may not 302 into the backend network.
@@ -134,7 +67,7 @@ func checkFetchURL(u *url.URL) error {
 	if u == nil || !strings.EqualFold(u.Scheme, "https") {
 		return fmt.Errorf("federation fetch: https only")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && !publicIP(ip) {
+	if ip := net.ParseIP(u.Hostname()); ip != nil && !netutil.IsPublicIP(ip) {
 		return fmt.Errorf("federation fetch: %s is not a public address", ip)
 	}
 	return nil
@@ -221,11 +154,6 @@ func (s *Service) deliverAP(ctx context.Context, req *http.Request) (*http.Respo
 	}
 	s.throttleDomain(ctx, u.Hostname())
 	return deliverClient.Do(req)
-}
-
-// tlsConfig keeps a modern floor on outbound federation connections.
-func init() {
-	fetchTransport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 }
 
 var _ = valkey.Nil // referenced so the valkey import documents SetNX usage

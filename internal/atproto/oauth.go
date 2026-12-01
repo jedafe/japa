@@ -35,6 +35,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	gen "github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/netutil"
 )
 
 const (
@@ -59,6 +60,21 @@ const (
 
 	clientAssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 )
+
+var (
+	oauthPublicTransport    = netutil.PublicTransport(false)
+	oauthLocalhostTransport = netutil.PublicTransport(true)
+)
+
+// oauthHTTPTransport selects the shared guarded transport. Transports are
+// safe for concurrent use and must be reused — constructing one per fetch
+// strands idle connections.
+func oauthHTTPTransport(allowLocalhost bool) *http.Transport {
+	if allowLocalhost {
+		return oauthLocalhostTransport
+	}
+	return oauthPublicTransport
+}
 
 var (
 	ErrOAuthInvalidRequest = errors.New("invalid_request")
@@ -537,7 +553,8 @@ func (s *Service) fetchURL(ctx context.Context, rawURL string, maxBytes int64) (
 		req.Header.Set("User-Agent", "JapaConnect-PDS/1.0")
 	}
 	client := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: oauthHTTPTransport(s.cfg.OAuthLocalhostClients),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

@@ -757,10 +757,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// under /api/v1. feature.federation gates the whole surface.
 	//
 	// Federation identifiers and atproto DIDs must be absolute URLs. Prefer
-	// the dedicated public-API base; when it is unset, reuse the §120 MCP
-	// public URL — that variable is defined as the public origin of this
-	// same API host and is already required for OAuth discovery. Without
-	// this fallback a stock docker-compose boot silently minted relative
+	// the dedicated public-API base; when it is unset, an explicitly configured
+	// §120 MCP public URL is the fallback — that variable is defined as the
+	// public origin of this same API host. Derived config defaults are not
+	// trusted with permanent identifiers. Without this fallback a stock
+	// docker-compose boot silently minted relative
 	// ActivityPub ids and left the mini-PDS permanently misconfigured.
 	apiPublicBase := effectiveAPIPublicBase(cfg)
 	federationService := federation.NewService(database, federation.Config{
