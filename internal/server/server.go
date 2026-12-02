@@ -3409,6 +3409,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// because the WithTx callback type differs per domain (the TxStore
 	// interface is domain-specific). The underlying *stores.Store is
 	// shared; only the WithTx bridge differs.
+	// §43 substance gates for machine-promoted rows — one option instance
+	// shared across every GuideContentPromoter construction below.
+	guideSeoMinWordsOpt := promoter.WithGuideContentSeoMinWords(
+		settingsService.GetIntOr(context.Background(), "seo.sitemap.guide_min_words", content.DefaultGuideMinWords()),
+		settingsService.GetIntOr(context.Background(), "seo.sitemap.content_min_words", content.DefaultContentMinWords()),
+	)
+
 	intelPromoters := map[string]worker.IntelPromoterPort{
 		schemas.EntityTypeScholarship: &intelPromoterPortAdapter{
 			prom: promoter.NewScholarshipPromoter(
@@ -3418,6 +3425,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				promoter.WithConfidenceThresholds(
 					settingsService.GetFloatOr(context.Background(), "intel.extraction_confidence_auto", 0.85),
 					settingsService.GetFloatOr(context.Background(), "intel.extraction_confidence_review", 0.50),
+				),
+				// §43: machine-promoted guides derive seo_indexable from the
+				// same substance gate as editorial content.
+				promoter.WithGuideMinWords(
+					settingsService.GetIntOr(context.Background(), "seo.sitemap.guide_min_words", content.DefaultGuideMinWords()),
 				),
 			),
 		},
@@ -3441,31 +3453,31 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// GuideContentPromoter implementation with different entityType
 		// + guideCategory parameters.
 		schemas.EntityTypeTravelRoutes: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "travel_routes", "travel_routes", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "travel_routes", "travel_routes", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeGrants: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "grants", "grants", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "grants", "grants", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeAdmission: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "admission", "admission", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "admission", "admission", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeBanking: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "banking", "banking", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "banking", "banking", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeWorkCareer: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "work_career", "work_career", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "work_career", "work_career", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeHealthInsurance: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "health_insurance", "health_insurance", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "health_insurance", "health_insurance", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeCultureLifestyle: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "culture_lifestyle", "culture_lifestyle", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "culture_lifestyle", "culture_lifestyle", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeInternship: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "internship", "internship", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "internship", "internship", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeImportExport: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "import_export", "import_export", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "import_export", "import_export", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeWikiPage: &intelPromoterPortAdapter{
 			prom: promoter.NewWikiPromoter(&intelWikiPromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, promoter.WithWikiAIModel(intelExtractionModel)),
@@ -3494,7 +3506,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// through the review queue before approval — the promoter only runs
 		// once the publish gate or a moderator approves them.
 		schemas.EntityTypeNews: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "news", "", promoter.WithGuideContentType(content.TypeNews), promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "news", "", promoter.WithGuideContentType(content.TypeNews), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		// intel-channels Phase 1 curate-only types (spec §6): deterministic
 		// curator output promotes to contents rows like every other
@@ -3505,13 +3517,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// no-promoter branch would flip every curated record back to
 		// review_required after the trust gate already approved it.
 		schemas.EntityTypeArticle: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "article", "", promoter.WithGuideContentType(content.TypeArticle), promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "article", "", promoter.WithGuideContentType(content.TypeArticle), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeEvent: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "event", "", promoter.WithGuideContentType(content.TypeEvent), promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "event", "", promoter.WithGuideContentType(content.TypeEvent), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeDataset: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "dataset", "dataset", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "dataset", "dataset", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 	}
 

@@ -95,6 +95,9 @@ type GuideContentPromoter struct {
 	contentType   string  // contents.content_type to write; default "guide"
 	aiModel       *string // AI model used for extraction (ADR-088, INTEL-003)
 	now           func() time.Time
+
+	seoGuideMinWords   int // §43 gate for guide rows — wired from seo.sitemap.guide_min_words
+	seoContentMinWords int // §43 fallback for other prose types (news) — seo.sitemap.content_min_words
 }
 
 // GuideContentPromoterOption configures a GuideContentPromoter.
@@ -113,9 +116,36 @@ func WithGuideContentAIModel(model string) GuideContentPromoterOption {
 // WithGuideContentType overrides the contents.content_type written on
 // promotion. Used by non-guide domains that still project to a contents row —
 // e.g. the 'news' entity_type promotes to content_type='news' so
-// extracted articles surface on the source feed and /content/{slug}.
+// extracted articles surface on the source feed and /news/{slug}.
 func WithGuideContentType(contentType string) GuideContentPromoterOption {
 	return func(p *GuideContentPromoter) { p.contentType = contentType }
+}
+
+// WithGuideContentSeoMinWords wires the §43 substance gates used to derive
+// seo_indexable on created and refreshed rows — from
+// seo.sitemap.guide_min_words / seo.sitemap.content_min_words. Unset values
+// fall back to the spec defaults, matching the service-layer derivation.
+func WithGuideContentSeoMinWords(guide, fallback int) GuideContentPromoterOption {
+	return func(p *GuideContentPromoter) {
+		p.seoGuideMinWords = guide
+		p.seoContentMinWords = fallback
+	}
+}
+
+// seoMinWords picks the §43 gate for the row's content type: guides use
+// their own key, other prose types (news) the content fallback — the same
+// dispatch the service derivation performs.
+func (p *GuideContentPromoter) seoMinWords() int {
+	if p.contentType == "" || p.contentType == content.TypeGuide {
+		if p.seoGuideMinWords > 0 {
+			return p.seoGuideMinWords
+		}
+		return content.DefaultGuideMinWords()
+	}
+	if p.seoContentMinWords > 0 {
+		return p.seoContentMinWords
+	}
+	return content.DefaultContentMinWords()
 }
 
 // NewGuideContentPromoter creates a promoter for the given guide content
@@ -243,18 +273,20 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 	}
 
 	params := gen.CreateContentParams{
-		AuthorID:        resolveAuthorID(ctx, p.store, source, p.authorID),
-		FieldValues:     extractedFieldValues(ext),
-		ContentType:     p.contentType,
-		Title:           title,
-		Slug:            content.Slugify(title),
-		Body:            body,
-		BodyHtml:        p.bodyHTMLFromExtraction(ext, body),
-		ContentHash:     &hash,
-		CanonicalUrl:    &canonicalURL,
-		Status:          "published",
-		Visibility:      "public",
-		SeoIndexable:    true,
+		AuthorID:     resolveAuthorID(ctx, p.store, source, p.authorID),
+		FieldValues:  extractedFieldValues(ext),
+		ContentType:  p.contentType,
+		Title:        title,
+		Slug:         content.Slugify(title),
+		Body:         body,
+		BodyHtml:     p.bodyHTMLFromExtraction(ext, body),
+		ContentHash:  &hash,
+		CanonicalUrl: &canonicalURL,
+		Status:       "published",
+		Visibility:   "public",
+		// §43 derivation — machine rows obey the same substance gate as
+		// editorial ones; thin extractions stay out of the index.
+		SeoIndexable:    content.ProseSeoIndexable(statusPublished, "public", body, p.seoMinWords()),
 		ReadTimeMinutes: content.ComputeReadTime(body),
 		GuideCategory:   guideCategory,
 		PublishAt:       pgtype.Timestamptz{Time: p.now(), Valid: true},
@@ -352,7 +384,7 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 			return nil
 		}
 
-		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash)
+		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash, p.seoMinWords())
 		if p.contentType == content.TypeNews {
 			params.BodyHtml = p.bodyHTMLFromExtraction(ext, body)
 		}

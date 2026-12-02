@@ -2748,9 +2748,39 @@ func (s *Service) deriveSeoIndexable(ctx context.Context, contentType, status, v
 	if typeKey != "" && s.settings != nil {
 		minWords = s.settings.GetIntOr(ctx, typeKey, minWords)
 	}
-	v := status == StatusPublished && visibility == VisibilityPublic &&
-		len(strings.Fields(body)) >= minWords
+	v := ProseSeoIndexable(status, visibility, body, minWords)
 	return &v
+}
+
+// ProseSeoIndexable is the pure §43 substance gate: published + public +
+// body words past the per-type threshold. Exported for the ingestion
+// pipelines (intelligence promoter) that write rows through raw sqlc and
+// therefore bypass the service-layer derivation — machine content must
+// obey the same gate or thin rows index while editorial rows don't.
+func ProseSeoIndexable(status, visibility, body string, minWords int) bool {
+	return status == StatusPublished && visibility == VisibilityPublic &&
+		len(strings.Fields(body)) >= minWords
+}
+
+// SeoManualLocked reports whether the field_values bag carries the sticky
+// manual-override marker. Exported for the same raw-write pipelines: a
+// row an editor explicitly pinned must not be re-derived by machine
+// updates any more than by service writes.
+func SeoManualLocked(fieldValues []byte) bool {
+	return seoManualLocked(fieldValues)
+}
+
+// DefaultGuideMinWords exposes the §43 spec default for guide substance —
+// the fallback the service derivation uses when seo.sitemap.guide_min_words
+// is unset, so raw-write pipelines share one fallback chain.
+func DefaultGuideMinWords() int {
+	return bots.DefaultSitemapQualityConfig().GuideMinWords
+}
+
+// DefaultContentMinWords exposes the §43 fallback substance gate for prose
+// types without their own seo.sitemap.{type}_min_words key.
+func DefaultContentMinWords() int {
+	return bots.DefaultSitemapQualityConfig().MinWords
 }
 
 // comparisonSeoIndexable derives the stored seo_indexable flag for a// comparisonSeoIndexable derives the stored seo_indexable flag for a

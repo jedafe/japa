@@ -604,6 +604,17 @@ WHERE c.deleted_at IS NULL
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
+ -- Thin tool stub guides don't list. The §43 derivation owns their
+ -- seo_indexable flag, so this filter self-clears when an editor fleshes
+ -- a stub past the substance gate — graduated guides return to the
+ -- listing automatically (the tool_slug key itself is permanent
+ -- infrastructure: it backs the anchor indirection and the tool CTA,
+ -- so keying the filter on it alone would hide graduated guides
+ -- forever). Moderators still see hidden rows for management.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
  AND (
  (@cursor_created_at::timestamptz IS NULL)
  OR (c.created_at < @cursor_created_at::timestamptz)
@@ -714,6 +725,17 @@ WHERE c.deleted_at IS NULL
          SELECT 1 FROM thread_anchors ta
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
+ )
+ -- Thin tool stub guides don't list. The §43 derivation owns their
+ -- seo_indexable flag, so this filter self-clears when an editor fleshes
+ -- a stub past the substance gate — graduated guides return to the
+ -- listing automatically (the tool_slug key itself is permanent
+ -- infrastructure: it backs the anchor indirection and the tool CTA,
+ -- so keying the filter on it alone would hide graduated guides
+ -- forever). Moderators still see hidden rows for management.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
  AND c.title ILIKE '%' || @query || '%'
 ORDER BY c.created_at DESC, c.id DESC
