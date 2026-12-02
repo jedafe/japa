@@ -1669,6 +1669,7 @@
 	"course_offering.tuition": "Tuition",
 	"course_offering.university": "University",
 	"course_offering.years": "{n} years",
+	"create.action.add_tag": "Add tag \"{query}\"",
 	"create.action.publish": "Publish",
 	"create.action.remove_tag": "Remove tag",
 	"create.action.save": "Save",

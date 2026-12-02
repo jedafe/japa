@@ -1618,6 +1618,7 @@
 	"course_offering.tuition": "Frais de scolarité",
 	"course_offering.university": "Université",
 	"course_offering.years": "{n} ans",
+	"create.action.add_tag": "Ajouter le tag « {query} »",
 	"create.action.publish": "Publier",
 	"create.action.remove_tag": "Retirer le tag",
 	"create.action.save": "Enregistrer",

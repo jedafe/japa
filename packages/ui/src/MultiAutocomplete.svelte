@@ -29,6 +29,10 @@
 		allowFreeText?: boolean;
 		/** Optional maximum number of selected values. */
 		maxValues?: number | null;
+		/** Optional label for an empty/exact-miss action that creates a new option. */
+		addActionLabel?: string;
+		/** Create a new option from the current query. */
+		onAdd?: (query: string) => Promise<AutocompleteItem | null>;
 		/** Input id (for label association). */
 		id?: string;
 		/** Disable interaction. */
@@ -53,6 +57,8 @@
 		onchange,
 		allowFreeText = false,
 		maxValues = null,
+		addActionLabel,
+		onAdd,
 		id,
 		disabled = false,
 		class: wrapperClass = '',
@@ -113,6 +119,8 @@
 		selectedLabel={null}
 		onSelect={add}
 		{allowFreeText}
+		{addActionLabel}
+		{onAdd}
 		{disabled}
 		{clearLabel}
 		{loadingLabel}

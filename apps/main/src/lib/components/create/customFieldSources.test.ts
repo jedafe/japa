@@ -5,6 +5,7 @@ import {
 	firstTagSourcedRepeaterKey,
 	isTagSourcedRepeater,
 	stringArrayValue,
+	tagSlugify,
 	uniqueStrings
 } from './customFieldSources.js';
 
@@ -47,5 +48,10 @@ describe('custom field sources', () => {
 	it('normalizes string arrays and dedupes preserving order', () => {
 		expect(stringArrayValue(['visa', '', 3, 'immigration'])).toEqual(['visa', 'immigration']);
 		expect(uniqueStrings(['visa', 'immigration', 'visa'])).toEqual(['visa', 'immigration']);
+	});
+
+	it('normalizes new tag labels to backend-compatible slugs', () => {
+		expect(tagSlugify('  Visa Fraud & Scams!!  ')).toBe('visa-fraud-scams');
+		expect(tagSlugify('already-slugged')).toBe('already-slugged');
 	});
 });

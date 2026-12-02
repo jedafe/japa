@@ -45,3 +45,12 @@ export function stringArrayValue(value: unknown): string[] {
 export function uniqueStrings(values: string[]): string[] {
 	return [...new Set(values)];
 }
+
+export function tagSlugify(value: string): string {
+	return value
+		.toLowerCase()
+		.trim()
+		.replace(/[^a-z0-9-]+/g, '-')
+		.replace(/-{2,}/g, '-')
+		.replace(/^-+|-+$/g, '');
+}

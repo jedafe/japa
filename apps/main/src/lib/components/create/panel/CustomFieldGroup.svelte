@@ -13,7 +13,7 @@
 	import { page } from '$app/state';
 	import { currencyName, currencySymbol, type CurrencyInfo } from '#lib/utils/currency.js';
 	import { t } from '#lib/i18n/index.js';
-	import { customFieldOptionSource as optionSource } from '../customFieldSources.js';
+	import { customFieldOptionSource as optionSource, tagSlugify } from '../customFieldSources.js';
 
 	interface Props {
 		fields: CustomFieldDef[];
@@ -477,6 +477,15 @@
 		tagOptions = [...bySlug.values()];
 	}
 
+	function addTagOption(query: string): Promise<AutocompleteItem | null> {
+		const slug = tagSlugify(query);
+		if (!slug) return Promise.resolve(null);
+		const existing = (tagOptions ?? []).find((tag) => tag.slug === slug);
+		const name = existing?.name ?? query.trim();
+		if (!existing) rememberTags([{ slug, name }]);
+		return Promise.resolve({ id: slug, label: name, sublabel: `#${slug}` });
+	}
+
 	// Managed currency list (Control → Currencies). Fetched lazily when a
 	// field declares options {"source":"wallet_currencies"} OR a repeater
 	// item_field uses minmax with a 'currency' part — select fields and the
@@ -882,6 +891,8 @@
 						loadingLabel={t('common.loading', 'Loading...')}
 						removeLabel={t('common.remove', 'Remove')}
 						maxValues={optionSource(field) === 'tags' ? maxTagItems : undefined}
+						addActionLabel={optionSource(field) === 'tags' ? t('create.action.add_tag', 'Add tag "{query}"') : undefined}
+						onAdd={optionSource(field) === 'tags' ? addTagOption : undefined}
 					/>
 				{:else}
 				{#each (Array.isArray(values[field.key]) ? (values[field.key] as unknown[]) : []) as item, idx (idx)}
