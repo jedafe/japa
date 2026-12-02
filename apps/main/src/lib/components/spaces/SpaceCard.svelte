@@ -40,18 +40,11 @@
 	const avatars = $derived((space.member_avatars ?? []).filter((a) => a && a.length > 0));
 	const avatarOverflow = $derived(Math.max(0, space.member_count - avatars.length));
 
-	// Deterministic cover tint — same hue derivation as DirectoryCard so a
-	// space without a header image still gets a stable branded gradient.
-	const hue = $derived.by(() => {
-		let h = 0;
-		for (let i = 0; i < space.id.length; i++) h = (h * 31 + space.id.charCodeAt(i)) % 360;
-		return h;
-	});
-	const accentColor = $derived(`hsl(${hue} 65% 42%)`);
-	const accentSoftStyle = $derived(`background-color: hsl(${hue} 65% 42% / 0.12); color: ${accentColor}`);
-	const coverFallbackStyle = $derived(
-		`background-image: linear-gradient(135deg, hsl(${hue} 65% 55% / 0.45), hsl(${hue} 65% 40% / 0.2))`
-	);
+	// Japa brand accent — consistent across cards instead of random per-space hues.
+	const accentColor = 'var(--color-primary)';
+	const accentSoftStyle = 'background-color: color-mix(in srgb, var(--color-primary) 12%, transparent); color: var(--color-primary-text)';
+	const coverFallbackStyle =
+		'background-image: linear-gradient(135deg, color-mix(in srgb, var(--color-primary) 42%, transparent), color-mix(in srgb, var(--color-primary) 16%, var(--color-surface-subtle)))';
 </script>
 
 <article
@@ -73,7 +66,7 @@
 			<div class="h-full w-full" style={coverFallbackStyle}></div>
 		{/if}
 		<span
-			class="absolute right-2 top-2 rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-text)] shadow-sm backdrop-blur-sm"
+			class="absolute right-2 top-2 rounded-full bg-[var(--color-surface)]/90 px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-text)] shadow-sm backdrop-blur-sm"
 		>
 			{membersLabel}
 		</span>

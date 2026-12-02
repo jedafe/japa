@@ -12,9 +12,10 @@
 	 */
 	import { t } from '#lib/i18n/index.js';
 	import {
-		Bell, BellOff, BookOpen, Check, Flag, Globe, Loader2, UserPlus
+		Bell, BellOff, BookOpen, Check, Flag, Globe, Loader2, MoreVertical, UserPlus
 	} from 'lucide-svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
+	import { Menu, MenuItem } from '#lib/components/ui/index.js';
 	import { imgLightbox } from '#lib/lightbox.svelte.js';
 	import type { Space } from '#lib/types/index.js';
 
@@ -83,19 +84,24 @@
 		<div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-black/10"></div>
 
 		{#if authed}
-			<div class="absolute right-3 top-3 flex items-center gap-2">
-				<button type="button" onclick={onMute} disabled={mutePending} aria-busy={mutePending} aria-label={muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')} title={muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')} class="grid h-9 w-9 place-items-center rounded-full border border-white/40 bg-black/25 text-white backdrop-blur-sm transition-colors hover:bg-black/40 disabled:opacity-50">
-					{#if mutePending}<Loader2 size={16} class="animate-spin" />{:else if muted}<BellOff size={16} />{:else}<Bell size={16} />{/if}
-				</button>
-				<button type="button" onclick={onReport} aria-label={t('space.report', 'Report')} title={t('space.report', 'Report')} class="grid h-9 w-9 place-items-center rounded-full border border-white/40 bg-black/25 text-white backdrop-blur-sm transition-colors hover:bg-black/40">
-					<Flag size={16} />
-				</button>
+			<div class="absolute right-3 top-3">
+				<Menu>
+					{#snippet trigger(props)}
+						<button type="button" {...props} aria-label={t('space.actions', 'Space actions')} title={t('space.actions', 'Space actions')} class="grid h-9 w-9 place-items-center rounded-full border border-white/40 bg-black/25 text-white backdrop-blur-sm transition-colors hover:bg-black/40">
+							<MoreVertical size={16} />
+						</button>
+					{/snippet}
+					<MenuItem icon={muted ? BellOff : Bell} disabled={mutePending} onSelect={onMute}>
+						{mutePending ? t('common.loading', 'Loading…') : muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')}
+					</MenuItem>
+					<MenuItem icon={Flag} onSelect={onReport}>{t('space.report', 'Report')}</MenuItem>
+				</Menu>
 			</div>
 		{/if}
 
 		<!-- Identity row — logo, name/meta. -->
 		<div class="absolute inset-x-0 bottom-0 flex flex-col gap-3 px-4 pb-3.5 sm:px-5">
-			<div class="flex items-end gap-3 sm:gap-4">
+			<div class="flex flex-col items-center gap-2 text-center sm:flex-row sm:items-end sm:gap-4 sm:text-left">
 				<!-- Circular logo — falls back to the first letter. -->
 				{#if logoUrl}
 					<img
@@ -112,14 +118,14 @@
 				{/if}
 
 				<div class="min-w-0 flex-1 pb-0.5 text-white">
-					<h1 class="flex items-center gap-1.5 text-xl font-bold drop-shadow-sm sm:text-3xl">
+					<h1 class="flex items-center justify-center gap-1.5 text-xl font-bold sm:justify-start drop-shadow-sm sm:text-3xl">
 						<span class="truncate">{space.name}</span>
 						<VerifiedBadge verified={space.verified ?? space.is_primary} type={space.verified ? space.verification_type : 'platform'} scope="space" size={20} />
 					</h1>
 					<p class="mt-0.5 truncate text-sm text-white/90">
 						{#if locationLine}{locationLine}{/if}{#if locationLine && typeName} · {/if}{#if typeName}{typeName}{/if}
 					</p>
-					<p class="mt-0.5 flex items-center gap-1 text-xs text-white/80">
+					<p class="mt-0.5 flex items-center justify-center gap-1 text-xs sm:justify-start text-white/80">
 						<Globe size={12} class="shrink-0" />
 						<span class="capitalize">{t('space.visibility_label', '{visibility} space').replace('{visibility}', space.visibility)}</span>
 					</p>
@@ -131,7 +137,7 @@
 			     thin vertical dividers (mockup). -->
 			<div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-x-3">
 				{#if stats.length > 0}
-					<div class="flex min-w-0 w-full items-center overflow-x-auto text-white sm:flex-1">
+					<div class="flex min-w-0 w-full items-center justify-center overflow-x-auto text-white sm:flex-1 sm:justify-start">
 						{#each stats as stat, i (stat.label)}
 							<div class="shrink-0 px-4 first:pl-0 sm:px-6 {i > 0 ? 'border-l border-white/30' : ''}">
 								<span class="block text-lg font-bold leading-tight sm:text-xl">{fmt(stat.value)}</span>
@@ -143,7 +149,7 @@
 					<div class="flex-1"></div>
 				{/if}
 
-				<div class="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
+				<div class="flex w-full shrink-0 flex-wrap items-center justify-center gap-2 sm:w-auto sm:justify-end">
 					<!-- Follow renders for guests too — the handler redirects to
 					     /login before touching the API. -->
 					<button
