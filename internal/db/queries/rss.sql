@@ -11,6 +11,9 @@ WHERE c.status = 'published'
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -23,6 +26,9 @@ WHERE c.status = 'published'
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -36,6 +42,9 @@ WHERE c.status = 'published'
  AND s.slug = @slug
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -50,6 +59,9 @@ WHERE c.status = 'published'
  AND t.slug = @slug
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -70,6 +82,9 @@ WHERE c.status = 'published'
                                         OR lower(ux.public_username) = lower(@username))))
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
