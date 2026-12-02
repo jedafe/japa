@@ -117,15 +117,15 @@
 					</span>
 				{/if}
 
-				<div class="min-w-0 flex-1 pb-0.5 text-white">
-					<h1 class="flex items-center justify-center gap-1.5 text-xl font-bold sm:justify-start drop-shadow-sm sm:text-3xl">
+				<div class="min-w-0 pb-0.5 text-white sm:flex-1">
+					<h1 class="flex items-center gap-1.5 text-xl font-bold drop-shadow-sm sm:text-3xl">
 						<span class="truncate">{space.name}</span>
 						<VerifiedBadge verified={space.verified ?? space.is_primary} type={space.verified ? space.verification_type : 'platform'} scope="space" size={20} />
 					</h1>
 					<p class="mt-0.5 truncate text-sm text-white/90">
 						{#if locationLine}{locationLine}{/if}{#if locationLine && typeName} · {/if}{#if typeName}{typeName}{/if}
 					</p>
-					<p class="mt-0.5 flex items-center justify-center gap-1 text-xs sm:justify-start text-white/80">
+					<p class="mt-0.5 flex items-center gap-1 text-xs text-white/80">
 						<Globe size={12} class="shrink-0" />
 						<span class="capitalize">{t('space.visibility_label', '{visibility} space').replace('{visibility}', space.visibility)}</span>
 					</p>
@@ -149,7 +149,7 @@
 					<div class="flex-1"></div>
 				{/if}
 
-				<div class="flex w-full shrink-0 flex-wrap items-center justify-center gap-3 sm:w-auto sm:justify-end sm:gap-2">
+				<div class="flex w-full shrink-0 flex-wrap items-center justify-center gap-4 sm:w-auto sm:justify-end sm:gap-3">
 					<!-- Follow renders for guests too — the handler redirects to
 					     /login before touching the API. -->
 					<button
