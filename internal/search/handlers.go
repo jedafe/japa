@@ -62,6 +62,7 @@ var indexTypeByUID = map[string]string{
 	IndexAcademyTracks:     "course",
 	IndexDocPages:          "doc_page",
 	IndexOrganizations:     "organization",
+	IndexWikiPages:         "wiki_page",
 }
 
 // searchAttributesToRetrieve limits each hit to the fields the response needs,
@@ -72,7 +73,8 @@ var searchAttributesToRetrieve = []string{
 	"id", "title", "excerpt", "url",
 	"content_type", "slug", "avatar_url",
 	"username", "display_name", "name", "level",
-	"member_count", "content_count",
+	"member_count", "content_count", "category", "space_slug", "space_name",
+	"entity_type", "entity_slug",
 	// §07: verified flag + managed badge type surface on user/org results.
 	"verified", "verification_type",
 	// §41: author_user_id feeds the post-cache mutual-block filter — it is
@@ -86,6 +88,7 @@ var searchAttributesToRetrieve = []string{
 var indexesWithRelevantCountries = map[string]bool{
 	IndexPosts:         true,
 	IndexAcademyTracks: true,
+	IndexWikiPages:     true,
 }
 
 // hasRelevantCountries returns true when the given index UID has a
@@ -249,6 +252,9 @@ type SearchResultItem struct {
 	// §07 verification — populated on user/organization/space hits.
 	Verified         bool   `json:"verified,omitempty"`
 	VerificationType string `json:"verification_type,omitempty"`
+	// §80 wiki metadata — populated only for wiki_page results.
+	Category  string `json:"category,omitempty"`
+	SpaceName string `json:"space_name,omitempty"`
 }
 
 // SearchResult represents a single search result. Per §54 the response shape
@@ -579,9 +585,9 @@ func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, lim
 			filters = append(filters, Eq{Field: "status", Value: "published"})
 		}
 
-		// Organizations index: suspended and pending_verification orgs are
-		// removed at index time; the filter also hides stale docs.
-		if idx == IndexOrganizations {
+		// Organizations and wiki pages remove ineligible rows at index time;
+		// the filter also hides stale docs indexed before lifecycle changes.
+		if idx == IndexOrganizations || idx == IndexWikiPages {
 			filters = append(filters, Eq{Field: "status", Value: "active"})
 		}
 
@@ -780,6 +786,10 @@ func mapHitToItem(resultType string, hit Hit) SearchResultItem {
 		item.Verified = boolField(hit, "verified")
 		item.VerificationType = stringField(hit, "verification_type")
 		item.Title = ""
+	case "wiki_page":
+		item.Category = stringField(hit, "category")
+		item.SpaceName = stringField(hit, "space_name")
+		item.Slug = stringField(hit, "slug")
 	case "course":
 		// indexTypeByUID maps the academy_tracks index to the "course"
 		// result type — this case must match that label.
@@ -837,7 +847,7 @@ const maxPerGroup = 3
 // canonicalTypeOrder is the display order for grouped results.
 var canonicalTypeOrder = []string{
 	"content", "forum_thread", "space", "user", "tag",
-	"organization", "course", "article", "doc_page",
+	"organization", "wiki_page", "course", "article", "doc_page",
 }
 
 func groupResults(flat []SearchResult, totals map[string]int64) []ResultGroup {
@@ -967,6 +977,9 @@ type AutocompleteSuggestion struct {
 	// §07 verification — populated on user/organization/space suggestions.
 	Verified         bool   `json:"verified,omitempty"`
 	VerificationType string `json:"verification_type,omitempty"`
+	// §80 wiki metadata — populated only for wiki_page results.
+	Category  string `json:"category,omitempty"`
+	SpaceName string `json:"space_name,omitempty"`
 }
 
 // AutocompleteResponse is the API response for autocomplete.
@@ -1054,6 +1067,7 @@ var searchTypeFeatureFlag = map[string]string{
 	"forum_thread": "feature.forum",
 	"article":      "feature.academy",
 	"course":       "feature.academy",
+	"wiki_page":    "wiki.enabled",
 }
 
 // featureResultDisabled reports whether a search hit should be suppressed
@@ -1280,6 +1294,8 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		indexes = []string{IndexForumThreads}
 	case "organization":
 		indexes = []string{IndexOrganizations}
+	case "wiki_page":
+		indexes = []string{IndexWikiPages}
 	case "article":
 		indexes = []string{IndexKnowledgeArticles}
 	case "course":
@@ -1290,7 +1306,7 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		// DOC-016: include doc_pages in omnibox autocomplete; organizations
 		// are a first-class result type on the /search page, so the omnibox
 		// must surface them too.
-		indexes = []string{IndexUsers, IndexSpaces, IndexTags, IndexPosts, IndexDocPages, IndexOrganizations}
+		indexes = []string{IndexUsers, IndexSpaces, IndexTags, IndexPosts, IndexDocPages, IndexOrganizations, IndexWikiPages}
 	}
 
 	// The users index is authenticated-only (§54): strip it AFTER type
@@ -1324,10 +1340,9 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 				Eq{Field: "review_status", Value: "published"},
 				In{Field: "audience", Values: publicDocAudiences},
 			)
-		case IndexOrganizations:
-			// Same gating as runMultiSearchFiltered: suspended/pending orgs
-			// are removed at index time, but a stale doc must not surface in
-			// the omnibox either.
+		case IndexOrganizations, IndexWikiPages:
+			// Same gating as runMultiSearchFiltered: ineligible rows are
+			// removed at index time, but stale docs must not surface either.
 			filter = Eq{Field: "status", Value: "active"}
 		}
 
@@ -1414,6 +1429,11 @@ func mapAutocompleteResults(indexResults []IndexResult) []AutocompleteSuggestion
 				s.Name = stringField(hit, "title")
 				s.Verified = boolField(hit, "verified")
 				s.VerificationType = stringField(hit, "verification_type")
+			case "wiki_page":
+				s.Title = stringField(hit, "title")
+				s.Excerpt = stringField(hit, "excerpt")
+				s.Category = stringField(hit, "category")
+				s.SpaceName = stringField(hit, "space_name")
 			case "course":
 				s.Title = stringField(hit, "title")
 			default:
@@ -1804,7 +1824,7 @@ func typeFromParam(raw string) string {
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		switch p {
-		case "content", "user", "space", "tag", "doc", "doc_page", "course", "forum_thread", "organization", "article":
+		case "content", "user", "space", "tag", "doc", "doc_page", "course", "forum_thread", "organization", "article", "wiki_page":
 			valid = append(valid, p)
 		}
 	}
@@ -1827,7 +1847,7 @@ func searchTypeIndexes(typeFilter string) []string {
 	if typeFilter == "" || strings.Contains(typeFilter, ",") {
 		// Comma-separated: merge index sets for each type.
 		if typeFilter == "" {
-			return []string{IndexPosts, IndexForumThreads, IndexSpaces, IndexUsers, IndexTags, IndexKnowledgeArticles, IndexAcademyTracks, IndexDocPages, IndexOrganizations}
+			return []string{IndexPosts, IndexForumThreads, IndexSpaces, IndexUsers, IndexTags, IndexKnowledgeArticles, IndexAcademyTracks, IndexDocPages, IndexOrganizations, IndexWikiPages}
 		}
 
 		seen := map[string]bool{}
@@ -1872,6 +1892,8 @@ func singleTypeIndexes(typeFilter string) []string {
 		return []string{IndexForumThreads}
 	case "organization":
 		return []string{IndexOrganizations}
+	case "wiki_page":
+		return []string{IndexWikiPages}
 	case "article":
 		return []string{IndexKnowledgeArticles}
 	case "all_no_users":

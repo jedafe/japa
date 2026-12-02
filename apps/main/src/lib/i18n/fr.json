@@ -7913,5 +7913,6 @@
 	"wiki.view_canonical_program": "Programme canonique",
 	"wiki.view_more_prices": "Voir plus de prix {section}",
 	"wiki.wiki_only_banner_body": "{name} est un lieu wiki uniquement — les guides et informations sont ici plutôt que dans un fil communautaire.",
-	"wiki.wiki_only_banner_title": "Ce lieu vit sur le wiki"
+	"wiki.wiki_only_banner_title": "Ce lieu vit sur le wiki",
+	"search.filter_wiki": "Wiki"
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/rag"
 	"github.com/jedafe/japa/internal/valkey"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // WikiPageDTO is the API response shape for a wiki page (index listing).
@@ -1921,6 +1922,13 @@ func (s *Service) SetRAGIndexer(ri ragIndexer) {
 // is_japabot_indexed arm of SearchContentEmbeddings is the defense-in-
 // depth counterpart: even a failed sync can never serve a withdrawn page.
 func (s *Service) onPageLifecycle(ctx context.Context, pageID pgtype.UUID) {
+	// Meilisearch site search follows every lifecycle transition independently
+	// of the RAG indexer being configured. The indexer upserts when the page is
+	// publicly readable and deletes the stale document when it is not.
+	if pageID.Valid {
+		worker.EnqueueSearchIndexSync(ctx, "wiki_page", pageID)
+	}
+
 	if s.rag == nil || !pageID.Valid {
 		return
 	}

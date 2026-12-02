@@ -1257,6 +1257,199 @@ func (ix *Indexer) IndexDocPage(ctx context.Context, pageID [16]byte) error {
 }
 
 // ---------------------------------------------------------------------------
+// Wiki Page Indexer (§80, §13)
+// ---------------------------------------------------------------------------
+
+// wikiPageDocument is the shape stored in the wiki_pages index. Field names
+// deliberately mirror the shared search mapper contract (title/excerpt/url)
+// while carrying wiki-specific category/space labels for filtering and display.
+type wikiPageDocument struct {
+	ID                string   `json:"id"`
+	Title             string   `json:"title"`
+	Slug              string   `json:"slug"`
+	Excerpt           string   `json:"excerpt"`
+	URL               string   `json:"url"`
+	Status            string   `json:"status"`
+	Category          string   `json:"category"`
+	SpaceID           string   `json:"space_id"`
+	SpaceSlug         string   `json:"space_slug"`
+	SpaceName         string   `json:"space_name"`
+	EntityType        string   `json:"entity_type,omitempty"`
+	EntitySlug        string   `json:"entity_slug,omitempty"`
+	RelevantCountries []string `json:"relevant_countries"`
+	CreatedAt         int64    `json:"created_at"`
+}
+
+// IndexWikiPage fetches one wiki page plus its latest approved prose and
+// upserts it into the wiki_pages index. Public readability is enforced here
+// rather than in the listing query so every lifecycle path converges on the
+// same delete-on-ineligible behavior. Unlike RAG, is_locked is not a
+// visibility gate: locked pages are still readable, just not community-editable.
+func (ix *Indexer) IndexWikiPage(ctx context.Context, pageID [16]byte) error {
+	if ix.engine == nil {
+		slog.Warn("search:index: no search engine, skipping")
+		return nil
+	}
+
+	id := pgtype.UUID{Bytes: pageID, Valid: true}
+	row, err := ix.latest.GetWikiPageSearchDocument(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ix.DeleteDocument(ctx, IndexWikiPages, pageID)
+		}
+		return fmt.Errorf("fetching wiki page for index: %w", err)
+	}
+
+	deleteStale := func() error { return ix.DeleteDocument(ctx, IndexWikiPages, pageID) }
+
+	// §13/§80: only materialized pages with approved prose are searchable.
+	// Empty shells and fields-only revisions remain useful wiki pages, but
+	// must not flood universal search with contentless hits.
+	if !row.IsActive || row.DeletedAt.Valid || strings.TrimSpace(row.ApprovedContent) == "" {
+		return deleteStale()
+	}
+
+	excerpt := buildExcerpt(row.ApprovedContent)
+	if excerpt == "" {
+		return deleteStale()
+	}
+
+	doc := wikiPageDocument{
+		ID:        row.ID.String(),
+		Title:     row.Title,
+		Slug:      row.Slug,
+		Excerpt:   excerpt,
+		Status:    "active",
+		Category:  row.Category,
+		CreatedAt: row.CreatedAt.Time.Unix(),
+	}
+
+	// Space-bound pages are the common destination-wiki form. Entity-bound
+	// pages canonicalize through /wiki/e/{type}/{entity}/{page}.
+	if row.SpaceID.Valid {
+		if row.SpaceSlug == "" || row.SpaceStatus != "active" || row.SpaceVisibility != "public" || boolSearchValue(row.SpaceDeleted) {
+			return deleteStale()
+		}
+		doc.URL = "/wiki/" + row.SpaceSlug + "/" + row.Slug
+		doc.SpaceID = row.SpaceID.String()
+		doc.SpaceSlug = row.SpaceSlug
+		doc.SpaceName = row.SpaceName
+		doc.RelevantCountries = ix.resolveRelevantCountries(ctx, row.SpaceID)
+	} else if row.EntityType != nil && row.EntityID.Valid {
+		url, entitySlug, parentSpaceID, ok := ix.resolveWikiEntityURL(ctx, *row.EntityType, row.EntityID, row.Slug)
+		if !ok {
+			return deleteStale()
+		}
+		doc.URL = url
+		doc.EntityType = *row.EntityType
+		doc.EntitySlug = entitySlug
+		doc.RelevantCountries = ix.resolveRelevantCountries(ctx, parentSpaceID)
+	} else {
+		return deleteStale()
+	}
+
+	if err := ix.engine.UpsertDocuments(ctx, IndexWikiPages, []wikiPageDocument{doc}); err != nil {
+		return fmt.Errorf("indexing wiki page %s: %w", doc.ID, err)
+	}
+
+	slog.Info("search:index: wiki page indexed", "wiki_page_id", doc.ID, "title", doc.Title)
+	return nil
+}
+
+// resolveWikiEntityURL resolves the canonical public URL for an entity-bound
+// wiki page. The backing entity must still be live; the type key follows the
+// same discriminator-aware canonicalization as the wiki/sitemap resolver.
+func (ix *Indexer) resolveWikiEntityURL(ctx context.Context, kind string, entityID pgtype.UUID, pageSlug string) (url, entitySlug string, parentSpaceID pgtype.UUID, ok bool) {
+	ref, err := ix.latest.ResolveWikiEntityRefByID(ctx, gen.ResolveWikiEntityRefByIDParams{
+		EntityKind: kind,
+		EntityID:   entityID,
+	})
+	if err != nil {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	entitySlug = searchInterfaceString(ref.EntitySlug)
+	if entitySlug == "" {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	types, err := ix.latest.ListEntityWikiTypesByKind(ctx, &kind)
+	if err != nil || len(types) == 0 {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	typeSlug := canonicalWikiTypeSlug(searchInterfaceString(ref.Discriminator), types)
+	if typeSlug == "" {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	return "/wiki/e/" + typeSlug + "/" + entitySlug + "/" + pageSlug, entitySlug, ref.ParentSpaceID, true
+}
+
+// canonicalWikiTypeSlug picks the discriminator-specific wiki type when it
+// matches, then the generic undiscriminated type, then the first seeded type.
+func canonicalWikiTypeSlug(entityDiscriminator string, types []gen.ListEntityWikiTypesByKindRow) string {
+	generic := ""
+	for _, typ := range types {
+		disc := wikiDiscriminatorValue(typ.EntityDiscriminator)
+		if disc == "" {
+			if generic == "" {
+				generic = typ.Slug
+			}
+			continue
+		}
+		if entityDiscriminator != "" && disc == entityDiscriminator {
+			return typ.Slug
+		}
+	}
+	if generic != "" {
+		return generic
+	}
+	if len(types) > 0 {
+		return types[0].Slug
+	}
+	return ""
+}
+
+func wikiDiscriminatorValue(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	for _, v := range m {
+		return v
+	}
+	return ""
+}
+
+func searchInterfaceString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	default:
+		return ""
+	}
+}
+
+func boolSearchValue(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return t == "true" || t == "t"
+	case []byte:
+		return string(t) == "true" || string(t) == "t"
+	default:
+		return false
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Bulk Reindex
 // ---------------------------------------------------------------------------
 
@@ -1277,6 +1470,7 @@ type ReindexSummary struct {
 	AcademyTrack int `json:"academy_track"`
 	DocPage      int `json:"doc_page"`
 	Organization int `json:"organization"`
+	WikiPage     int `json:"wiki_page"`
 	Errors       int `json:"errors"`
 }
 
@@ -1293,6 +1487,7 @@ var reindexManagedIndexes = []string{
 	IndexAcademyTracks,
 	IndexDocPages,
 	IndexOrganizations,
+	IndexWikiPages,
 }
 
 // ReindexAll iterates every entity for the given platform and upserts it into
@@ -1544,6 +1739,44 @@ func (ix *Indexer) ReindexAll(ctx context.Context) (any, error) {
 				summary.DocPage++
 			}
 		}
+	}
+
+	// Wiki pages — composite (created_at, id) cursor, unfiltered because
+	// IndexWikiPage owns the public readability/delete-on-ineligible gate.
+	wikiCursor := pgtype.Timestamptz{}
+	wikiCursorID := pgtype.UUID{}
+
+	for {
+		rows, err := ix.read.ListWikiPageSearchIDs(ctx, gen.ListWikiPageSearchIDsParams{
+			CursorCreatedAt: wikiCursor,
+			CursorID:        wikiCursorID,
+			PageLimit:       reindexBatchSize,
+		})
+		if err != nil {
+			slog.Warn("search:reindex: listing wiki pages failed", "error", err)
+
+			summary.Errors++
+
+			break
+		}
+
+		for _, row := range rows {
+			if err := ix.IndexWikiPage(ctx, row.ID.Bytes); err != nil {
+				slog.Warn("search:reindex: wiki page failed", "id", row.ID, "error", err)
+
+				summary.Errors++
+			} else {
+				summary.WikiPage++
+			}
+		}
+
+		if len(rows) < reindexBatchSize {
+			break
+		}
+
+		last := rows[len(rows)-1]
+		wikiCursor = last.CreatedAt
+		wikiCursorID = last.ID
 	}
 
 	// Organizations — offset-paginated via ListOrganizations with empty filters.

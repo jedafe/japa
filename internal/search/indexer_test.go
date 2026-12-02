@@ -1,6 +1,7 @@
 package search
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -104,5 +105,21 @@ func TestContentURLCanonicalRouteFamilies(t *testing.T) {
 		if got := contentURL(contentType, "x"); got != want {
 			t.Errorf("contentURL(%q) = %q, want %q", contentType, got, want)
 		}
+	}
+}
+
+func TestCanonicalWikiTypeSlug(t *testing.T) {
+	t.Parallel()
+
+	types := []gen.ListEntityWikiTypesByKindRow{
+		{Slug: "visa_route", EntityDiscriminator: json.RawMessage(`{}`), Position: 1},
+		{Slug: "student_visa", EntityDiscriminator: json.RawMessage(`{"visa_category":"student"}`), Position: 2},
+	}
+
+	if got := canonicalWikiTypeSlug("student", types); got != "student_visa" {
+		t.Fatalf("discriminator match = %q, want student_visa", got)
+	}
+	if got := canonicalWikiTypeSlug("work", types); got != "visa_route" {
+		t.Fatalf("generic fallback = %q, want visa_route", got)
 	}
 }

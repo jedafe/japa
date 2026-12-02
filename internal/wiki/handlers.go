@@ -40,6 +40,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/rag"
+	"github.com/jedafe/japa/internal/worker"
 
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/config"
@@ -284,6 +285,10 @@ func (h *Handlers) indexApprovedContent(r *http.Request, pageID pgtype.UUID, con
 
 	go func() { // #nosec G118 -- fire-and-forget: request ctx is cancelled on HTTP return (Rule 8)
 		ctx := context.Background()
+		// Universal site search mirrors the same lifecycle gate. Enqueue even
+		// when the page is currently ineligible — IndexWikiPage deletes stale
+		// documents for inactive/deleted/prose-less rows.
+		worker.EnqueueSearchIndexSync(ctx, "wiki_page", pageID)
 		// An approval landing on a page that is already locked/inactive
 		// must not re-index it — is_japabot_indexed governs retrieval.
 		indexable, err := h.service.PageIndexState(ctx, pageID)

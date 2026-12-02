@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -741,5 +742,41 @@ func TestRunMultiSearchFiltered_DeepPageDowngrade(t *testing.T) {
 	}
 	if got := eng.lastQueries[0]; got.Offset != 990 || got.Limit != 10 {
 		t.Errorf("straddling query = %+v, want Offset=990 Limit=10", got)
+	}
+}
+
+func TestWikiPageSearchTypeResolution(t *testing.T) {
+	t.Parallel()
+
+	if got := typeFromParam("wiki_page"); got != "wiki_page" {
+		t.Fatalf("typeFromParam wiki_page = %q", got)
+	}
+	indexes := searchTypeIndexes("wiki_page")
+	if len(indexes) != 1 || indexes[0] != IndexWikiPages {
+		t.Fatalf("searchTypeIndexes wiki_page = %#v", indexes)
+	}
+	if !slices.Contains(searchTypeIndexes(""), IndexWikiPages) {
+		t.Fatal("all-index search does not include wiki_pages")
+	}
+	if searchTypeFeatureFlag["wiki_page"] != "wiki.enabled" {
+		t.Fatalf("wiki_page feature gate = %q", searchTypeFeatureFlag["wiki_page"])
+	}
+}
+
+func TestMapHitToItemWikiPage(t *testing.T) {
+	t.Parallel()
+
+	hit := Hit{
+		"id":         json.RawMessage(`"page-1"`),
+		"title":      json.RawMessage(`"Settling In"`),
+		"excerpt":    json.RawMessage(`"Arrival steps"`),
+		"url":        json.RawMessage(`"/wiki/canada/settling-in"`),
+		"slug":       json.RawMessage(`"settling-in"`),
+		"category":   json.RawMessage(`"arrival"`),
+		"space_name": json.RawMessage(`"Canada"`),
+	}
+	item := mapHitToItem("wiki_page", hit)
+	if item.Title != "Settling In" || item.URL != "/wiki/canada/settling-in" || item.Category != "arrival" || item.SpaceName != "Canada" {
+		t.Fatalf("wiki item mapped incorrectly: %#v", item)
 	}
 }

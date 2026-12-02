@@ -3,7 +3,7 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { Search as SearchIcon, FileText, Users, MessageSquare, Building2, Hash, Layers, Loader2, BookOpen } from 'lucide-svelte';
+	import { Search as SearchIcon, FileText, Users, MessageSquare, Building2, Hash, Layers, Loader2, BookOpen, BookMarked } from 'lucide-svelte';
 	import { docsUrl } from '#lib/appOrigins.js';
 	import { t } from '#lib/i18n/index.js';
 	import { SearchInput, type SearchSuggestion } from '#lib/components/ui/index.js';
@@ -166,6 +166,7 @@
 		{ key: 'space', label: t('search.filter_spaces', 'Spaces'), icon: Hash },
 		{ key: 'discussions', label: t('search.filter_discussions', 'Discussions'), icon: MessageSquare },
 		{ key: 'doc', label: t('search.filter_docs', 'Docs'), icon: BookOpen },
+		{ key: 'wiki_page', label: t('search.filter_wiki', 'Wiki'), icon: BookMarked },
 		{ key: 'organization', label: t('search.filter_orgs', 'Organizations'), icon: Building2 }
 	]);
 
@@ -196,6 +197,7 @@
 		course: t('search.filter_courses', 'Courses'),
 		tag: t('search.filter_tags', 'Tags'),
 		article: t('search.filter_articles', 'Articles'),
+		wiki_page: t('search.filter_wiki', 'Wiki'),
 		doc_page: t('search.filter_docs', 'Docs'),
 		doc: t('search.filter_docs', 'Docs')
 	});

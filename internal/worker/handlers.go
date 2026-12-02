@@ -2163,6 +2163,7 @@ var entityTypeIndexNames = map[string]string{
 	"sop_sample":                "sop_samples",
 	"credential_pathway":        "credential_pathways",
 	"housing_guide":             "housing_guides",
+	"wiki_page":                 "wiki_pages",
 }
 
 // entityIndexers maps an entity_type to the matching index method on the
@@ -2185,6 +2186,7 @@ func entityIndexers(ix SearchIndexer) map[string]func(context.Context, [16]byte)
 		"sop_sample":                ix.IndexSopSample,
 		"credential_pathway":        ix.IndexCredentialPathway,
 		"housing_guide":             ix.IndexHousingGuide,
+		"wiki_page":                 ix.IndexWikiPage,
 	}
 }
 
@@ -2364,7 +2366,7 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 		return ids, nil
 	}
 
-	var threadIDs, contentIDs []pgtype.UUID
+	var threadIDs, contentIDs, wikiPageIDs []pgtype.UUID
 	if len(payload.ThreadIDs) > 0 || len(payload.ContentIDs) > 0 {
 		var err error
 		threadIDs, err = parseIDs(payload.ThreadIDs, "thread_id")
@@ -2394,6 +2396,14 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 		if err != nil {
 			return fmt.Errorf("listing space content: %w", err)
 		}
+		wikiRows, err := q.ListWikiPagesBySpaceID(ctx, spaceID)
+		if err != nil {
+			return fmt.Errorf("listing space wiki pages: %w", err)
+		}
+		wikiPageIDs = make([]pgtype.UUID, 0, len(wikiRows))
+		for _, row := range wikiRows {
+			wikiPageIDs = append(wikiPageIDs, row.ID)
+		}
 	}
 
 	resynced, failed := 0, 0
@@ -2417,10 +2427,13 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 	for _, id := range contentIDs {
 		sync("content", id, searchIndexer.IndexContent)
 	}
+	for _, id := range wikiPageIDs {
+		sync("wiki_page", id, searchIndexer.IndexWikiPage)
+	}
 
 	slog.Info("task:search:reindex_space_entities: completed",
 		"space_id", payload.SpaceID,
-		"threads", len(threadIDs), "contents", len(contentIDs),
+		"threads", len(threadIDs), "contents", len(contentIDs), "wiki_pages", len(wikiPageIDs),
 		"resynced", resynced, "failed", failed)
 
 	if firstErr != nil {

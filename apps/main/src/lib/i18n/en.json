@@ -8008,5 +8008,6 @@
 	"wiki.view_canonical_program": "Canonical program",
 	"wiki.view_more_prices": "View more {section} prices",
 	"wiki.wiki_only_banner_body": "{name} is a wiki-only place — guides and facts live here instead of a community feed.",
-	"wiki.wiki_only_banner_title": "This place lives on the wiki"
+	"wiki.wiki_only_banner_title": "This place lives on the wiki",
+	"search.filter_wiki": "Wiki"
 }

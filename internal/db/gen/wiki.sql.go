@@ -1972,6 +1972,86 @@ func (q *Queries) GetWikiPageIndexState(ctx context.Context, pageID pgtype.UUID)
 	return i, err
 }
 
+const getWikiPageSearchDocument = `-- name: GetWikiPageSearchDocument :one
+
+
+
+SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title,
+       wp.category, wp.is_active, wp.is_locked, wp.deleted_at, wp.created_at,
+       COALESCE(sp.slug, '') AS space_slug,
+       COALESCE(sp.name, '') AS space_name,
+       COALESCE(sp.status, '') AS space_status,
+       COALESCE(sp.visibility, '') AS space_visibility,
+       COALESCE(sp.deleted_at::text, '') AS space_deleted,
+       COALESCE(rev.content::text, '')::text AS approved_content
+FROM wiki_pages wp
+LEFT JOIN spaces sp ON sp.id = wp.space_id
+LEFT JOIN LATERAL (
+    SELECT wr.content
+    FROM wiki_revisions wr
+    WHERE wr.wiki_page_id = wp.id
+      AND wr.status = 'approved'
+      AND wr.kind IN ('content', 'mixed')
+      AND wr.deleted_at IS NULL
+    ORDER BY wr.created_at DESC
+    LIMIT 1
+) rev ON true
+WHERE wp.id = $1
+`
+
+type GetWikiPageSearchDocumentRow struct {
+	ID              pgtype.UUID        `json:"id"`
+	SpaceID         pgtype.UUID        `json:"space_id"`
+	EntityType      *string            `json:"entity_type"`
+	EntityID        pgtype.UUID        `json:"entity_id"`
+	Slug            string             `json:"slug"`
+	Title           string             `json:"title"`
+	Category        string             `json:"category"`
+	IsActive        bool               `json:"is_active"`
+	IsLocked        bool               `json:"is_locked"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	SpaceSlug       string             `json:"space_slug"`
+	SpaceName       string             `json:"space_name"`
+	SpaceStatus     string             `json:"space_status"`
+	SpaceVisibility string             `json:"space_visibility"`
+	SpaceDeleted    interface{}        `json:"space_deleted"`
+	ApprovedContent string             `json:"approved_content"`
+}
+
+// Wiki (§80) queries — consolidated from internal/wiki/store.go.
+// Ref: japaconnect-engineering/sections/80-destination-wiki.md
+// =====================
+// Pages
+// =====================
+// Search-index projection (§13/§80): one wiki page plus its parent space and
+// latest approved prose revision. Fields-only revisions never satisfy the
+// approved-prose gate; empty approved_content means the page must not index.
+func (q *Queries) GetWikiPageSearchDocument(ctx context.Context, id pgtype.UUID) (GetWikiPageSearchDocumentRow, error) {
+	row := q.db.QueryRow(ctx, getWikiPageSearchDocument, id)
+	var i GetWikiPageSearchDocumentRow
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.EntityType,
+		&i.EntityID,
+		&i.Slug,
+		&i.Title,
+		&i.Category,
+		&i.IsActive,
+		&i.IsLocked,
+		&i.DeletedAt,
+		&i.CreatedAt,
+		&i.SpaceSlug,
+		&i.SpaceName,
+		&i.SpaceStatus,
+		&i.SpaceVisibility,
+		&i.SpaceDeleted,
+		&i.ApprovedContent,
+	)
+	return i, err
+}
+
 const getWikiPageViewerVote = `-- name: GetWikiPageViewerVote :one
 SELECT vote FROM wiki_page_feedback
 WHERE wiki_page_id = $1 AND user_id = $2
@@ -3164,9 +3244,51 @@ func (q *Queries) ListWikiEntityKinds(ctx context.Context) ([]ListWikiEntityKind
 	return items, nil
 }
 
+const listWikiPageSearchIDs = `-- name: ListWikiPageSearchIDs :many
+SELECT wp.id, wp.created_at
+FROM wiki_pages wp
+WHERE ($1::timestamptz IS NULL
+       OR wp.created_at < $1::timestamptz
+       OR (wp.created_at = $1::timestamptz AND wp.id < $2::uuid))
+ORDER BY wp.created_at DESC, wp.id DESC
+LIMIT $3
+`
+
+type ListWikiPageSearchIDsParams struct {
+	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
+	PageLimit       int32              `json:"page_limit"`
+}
+
+type ListWikiPageSearchIDsRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+// Keyset pagination for the bulk wiki reindex sweep. Rows are intentionally
+// unfiltered: IndexWikiPage applies the public readability gate and deletes
+// stale documents for rows that no longer qualify.
+func (q *Queries) ListWikiPageSearchIDs(ctx context.Context, arg ListWikiPageSearchIDsParams) ([]ListWikiPageSearchIDsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiPageSearchIDs, arg.CursorCreatedAt, arg.CursorID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiPageSearchIDsRow
+	for rows.Next() {
+		var i ListWikiPageSearchIDsRow
+		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWikiPageSiblings = `-- name: ListWikiPageSiblings :many
-
-
 SELECT wp.id, wp.slug, wp.title, wp.position, wp.created_at
 FROM wiki_pages wp
 WHERE wp.space_id = $1 AND wp.category = $2
@@ -3187,11 +3309,6 @@ type ListWikiPageSiblingsRow struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
-// Wiki (§80) queries — consolidated from internal/wiki/store.go.
-// Ref: japaconnect-engineering/sections/80-destination-wiki.md
-// =====================
-// Pages
-// =====================
 // Ordered sibling pages within a space+category — the Prev/Next set (§80
 // Hierarchical UX amendment). position ASC, then created_at for stability.
 // Soft-deleted pages are excluded like every other wiki_pages read.
@@ -3660,6 +3777,57 @@ type RemoveProductProviderParams struct {
 func (q *Queries) RemoveProductProvider(ctx context.Context, arg RemoveProductProviderParams) error {
 	_, err := q.db.Exec(ctx, removeProductProvider, arg.ProductID, arg.ProviderID)
 	return err
+}
+
+const resolveWikiEntityRefByID = `-- name: ResolveWikiEntityRefByID :one
+SELECT COALESCE((
+    CASE
+        WHEN $1::text = 'visa_route' THEN (SELECT slug FROM visa_routes vr WHERE vr.id = $2 AND is_active = true)
+        WHEN $1::text = 'organization' THEN (SELECT slug FROM organizations org WHERE org.id = $2 AND deleted_at IS NULL AND status = 'active')
+        WHEN $1::text = 'bank' THEN (SELECT slug FROM banks b WHERE b.id = $2 AND is_active = true)
+        WHEN $1::text = 'embassy' THEN (SELECT slug FROM embassies e WHERE e.id = $2 AND is_active = true)
+        WHEN $1::text = 'course' THEN (SELECT slug FROM university_course_offerings uco WHERE uco.id = $2 AND deleted_at IS NULL AND is_published = true)
+        WHEN $1::text = 'program' THEN (SELECT slug FROM university_course_catalog ucc WHERE ucc.id = $2 AND deleted_at IS NULL AND is_published = true)
+        WHEN $1::text = 'scholarship' THEN (SELECT slug FROM scholarships sc WHERE sc.id = $2)
+    END)::text, '') AS entity_slug,
+COALESCE((
+    CASE
+        WHEN $1::text = 'visa_route' THEN (SELECT visa_category FROM visa_routes vr WHERE vr.id = $2 AND is_active = true)
+        WHEN $1::text = 'organization' THEN (SELECT org_type FROM organizations org WHERE org.id = $2 AND deleted_at IS NULL AND status = 'active')
+    END)::text, '') AS discriminator,
+(
+    CASE
+        WHEN $1::text = 'visa_route' THEN (SELECT destination_space_id FROM visa_routes vr WHERE vr.id = $2 AND is_active = true)
+        WHEN $1::text = 'organization' THEN (SELECT geo_space_id FROM organizations org WHERE org.id = $2 AND deleted_at IS NULL AND status = 'active')
+        WHEN $1::text = 'bank' THEN (SELECT geo_space_id FROM banks b WHERE b.id = $2 AND is_active = true)
+        WHEN $1::text = 'embassy' THEN (SELECT host_space_id FROM embassies e WHERE e.id = $2 AND is_active = true)
+        WHEN $1::text = 'course' THEN (SELECT university_id FROM university_course_offerings uco WHERE uco.id = $2 AND deleted_at IS NULL AND is_published = true)
+        WHEN $1::text = 'scholarship' THEN (SELECT country_space_id FROM scholarships sc WHERE sc.id = $2)
+        ELSE NULL
+    END
+)::uuid AS parent_space_id
+`
+
+type ResolveWikiEntityRefByIDParams struct {
+	EntityKind string      `json:"entity_kind"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+type ResolveWikiEntityRefByIDRow struct {
+	EntitySlug    interface{} `json:"entity_slug"`
+	Discriminator interface{} `json:"discriminator"`
+	ParentSpaceID pgtype.UUID `json:"parent_space_id"`
+}
+
+// Static kind-specific entity lookup for search indexing. Dynamic table
+// resolution is unsafe in sqlc, so each seeded wiki_entity_kind is resolved
+// explicitly. Empty entity_slug means the backing row is missing or no
+// longer publicly live; the indexer must evict the wiki document.
+func (q *Queries) ResolveWikiEntityRefByID(ctx context.Context, arg ResolveWikiEntityRefByIDParams) (ResolveWikiEntityRefByIDRow, error) {
+	row := q.db.QueryRow(ctx, resolveWikiEntityRefByID, arg.EntityKind, arg.EntityID)
+	var i ResolveWikiEntityRefByIDRow
+	err := row.Scan(&i.EntitySlug, &i.Discriminator, &i.ParentSpaceID)
+	return i, err
 }
 
 const searchDeals = `-- name: SearchDeals :many

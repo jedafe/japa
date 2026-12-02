@@ -5,6 +5,77 @@
 -- Pages
 -- =====================
 
+
+-- name: GetWikiPageSearchDocument :one
+-- Search-index projection (§13/§80): one wiki page plus its parent space and
+-- latest approved prose revision. Fields-only revisions never satisfy the
+-- approved-prose gate; empty approved_content means the page must not index.
+SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title,
+       wp.category, wp.is_active, wp.is_locked, wp.deleted_at, wp.created_at,
+       COALESCE(sp.slug, '') AS space_slug,
+       COALESCE(sp.name, '') AS space_name,
+       COALESCE(sp.status, '') AS space_status,
+       COALESCE(sp.visibility, '') AS space_visibility,
+       COALESCE(sp.deleted_at::text, '') AS space_deleted,
+       COALESCE(rev.content::text, '')::text AS approved_content
+FROM wiki_pages wp
+LEFT JOIN spaces sp ON sp.id = wp.space_id
+LEFT JOIN LATERAL (
+    SELECT wr.content
+    FROM wiki_revisions wr
+    WHERE wr.wiki_page_id = wp.id
+      AND wr.status = 'approved'
+      AND wr.kind IN ('content', 'mixed')
+      AND wr.deleted_at IS NULL
+    ORDER BY wr.created_at DESC
+    LIMIT 1
+) rev ON true
+WHERE wp.id = @id;
+
+-- name: ListWikiPageSearchIDs :many
+-- Keyset pagination for the bulk wiki reindex sweep. Rows are intentionally
+-- unfiltered: IndexWikiPage applies the public readability gate and deletes
+-- stale documents for rows that no longer qualify.
+SELECT wp.id, wp.created_at
+FROM wiki_pages wp
+WHERE (@cursor_created_at::timestamptz IS NULL
+       OR wp.created_at < @cursor_created_at::timestamptz
+       OR (wp.created_at = @cursor_created_at::timestamptz AND wp.id < @cursor_id::uuid))
+ORDER BY wp.created_at DESC, wp.id DESC
+LIMIT @page_limit;
+
+-- name: ResolveWikiEntityRefByID :one
+-- Static kind-specific entity lookup for search indexing. Dynamic table
+-- resolution is unsafe in sqlc, so each seeded wiki_entity_kind is resolved
+-- explicitly. Empty entity_slug means the backing row is missing or no
+-- longer publicly live; the indexer must evict the wiki document.
+SELECT COALESCE((
+    CASE
+        WHEN @entity_kind::text = 'visa_route' THEN (SELECT slug FROM visa_routes vr WHERE vr.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'organization' THEN (SELECT slug FROM organizations org WHERE org.id = @entity_id AND deleted_at IS NULL AND status = 'active')
+        WHEN @entity_kind::text = 'bank' THEN (SELECT slug FROM banks b WHERE b.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'embassy' THEN (SELECT slug FROM embassies e WHERE e.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'course' THEN (SELECT slug FROM university_course_offerings uco WHERE uco.id = @entity_id AND deleted_at IS NULL AND is_published = true)
+        WHEN @entity_kind::text = 'program' THEN (SELECT slug FROM university_course_catalog ucc WHERE ucc.id = @entity_id AND deleted_at IS NULL AND is_published = true)
+        WHEN @entity_kind::text = 'scholarship' THEN (SELECT slug FROM scholarships sc WHERE sc.id = @entity_id)
+    END)::text, '') AS entity_slug,
+COALESCE((
+    CASE
+        WHEN @entity_kind::text = 'visa_route' THEN (SELECT visa_category FROM visa_routes vr WHERE vr.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'organization' THEN (SELECT org_type FROM organizations org WHERE org.id = @entity_id AND deleted_at IS NULL AND status = 'active')
+    END)::text, '') AS discriminator,
+(
+    CASE
+        WHEN @entity_kind::text = 'visa_route' THEN (SELECT destination_space_id FROM visa_routes vr WHERE vr.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'organization' THEN (SELECT geo_space_id FROM organizations org WHERE org.id = @entity_id AND deleted_at IS NULL AND status = 'active')
+        WHEN @entity_kind::text = 'bank' THEN (SELECT geo_space_id FROM banks b WHERE b.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'embassy' THEN (SELECT host_space_id FROM embassies e WHERE e.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'course' THEN (SELECT university_id FROM university_course_offerings uco WHERE uco.id = @entity_id AND deleted_at IS NULL AND is_published = true)
+        WHEN @entity_kind::text = 'scholarship' THEN (SELECT country_space_id FROM scholarships sc WHERE sc.id = @entity_id)
+        ELSE NULL
+    END
+)::uuid AS parent_space_id;
+
 -- name: ListWikiPageSiblings :many
 -- Ordered sibling pages within a space+category — the Prev/Next set (§80
 -- Hierarchical UX amendment). position ASC, then created_at for stability.
