@@ -42,25 +42,33 @@
 		error = '';
 		try {
 			if (!sourceID) {
-				const src = await api<{ data: { id: string } }>(`/sources/${ONESHOT_SLUG}`);
+				// api() already unwraps the backend envelope — src.data is the
+				// public source object itself, not another {data: ...} layer.
+				const src = await api<{ id: string }>(`/sources/${ONESHOT_SLUG}`);
 				if (!src.ok) {
+					// The shared source is created lazily by the first submission.
+					// Before that first row exists the queue is empty, not broken.
+					if (src.status === 404 || src.code === 'source_not_found') {
+						channels = [];
+						return;
+					}
 					error = src.error ?? 'Shared submissions source not found';
 					return;
 				}
-				if (!src.data?.data?.id) {
+				if (!src.data?.id) {
 					error = 'Shared submissions source not found';
 					return;
 				}
-				sourceID = src.data.data.id;
+				sourceID = src.data.id;
 			}
-			const res = await api<{ data: PendingChannel[] }>(
+			const res = await api<PendingChannel[]>(
 				`/admin/intel/sources/${sourceID}/channels?enabled=false&pipeline=extract`
 			);
 			if (!res.ok) {
 				error = res.error ?? 'Failed to load pending submissions';
 				return;
 			}
-			channels = res.data?.data ?? [];
+			channels = res.data ?? [];
 		} finally {
 			loading = false;
 		}
@@ -72,7 +80,7 @@
 		try {
 			const en = await api(`/admin/intel/channels/${ch.id}`, {
 				method: 'PATCH',
-				body: JSON.stringify({ enabled: true })
+				body: { enabled: true }
 			});
 			if (!en.ok) {
 				error = en.error ?? 'Failed to enable channel';

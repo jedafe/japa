@@ -1588,6 +1588,15 @@ func (h *Handlers) HandleRadarSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.GuideID.Valid {
+		// Projection rows are published to the radar before the Studio links
+		// their editorial contents row. The legacy tracker is still keyed by
+		// guide_id, so such rows cannot be saved yet; say so explicitly rather
+		// than surfacing a misleading missing-guide 404.
+		errpkg.WriteError(w, http.StatusUnprocessableEntity, "opportunity_not_savable", "This opportunity is not available for saving yet")
+		return
+	}
+
 	saved, err := h.scholarSvc.SaveScholarship(r.Context(), userID, s.GuideID)
 	if err != nil {
 		if errors.Is(err, scholarships.ErrGuideNotFound) {

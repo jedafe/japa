@@ -816,9 +816,11 @@ func (s *Service) WriteChannelAudit(ctx context.Context, actor pgtype.UUID, acti
 //
 // The channel's entity_types come from the caller-supplied categories via
 // the category map plus an optional registered entity_hint (prepended —
-// a caller-asserted type outranks category inference). Empty entity types
-// are allowed — pipeline 'curate' tolerates them, landing unresolvable docs
-// in the review queue with no LLM call.
+// a caller-asserted type outranks category inference). A bare share-target
+// submission carries neither, so it defaults to the deterministic article
+// schema: channel validation requires a type for curate pipelines, and the
+// static/oneshot curator uses it for page-level records while typed JSON-LD
+// nodes still override it per item.
 // Callers must pre-validate entityHint against schemas.ForEntityType.
 //
 // Pipeline routing is the LLM cost gate: channels are created 'curate'
@@ -883,6 +885,14 @@ func (s *Service) SubmitOneshot(ctx context.Context, rawURL string, categories [
 		}
 	}
 
+	// Bare share-target/bookmarklet submissions carry only a URL. Default
+	// them to the deterministic article type instead of rejecting them:
+	// validation requires a type for curate channels, and "article" is the
+	// generic page-level schema the static/oneshot curator is designed for.
+	if pipeline == PipelineCurate && len(entityTypes) == 0 {
+		entityTypes = []string{"article"}
+	}
+
 	pending := pipeline == PipelineExtract
 
 	ch, err := s.CreateChannel(ctx, gen.CreateIntelSourceChannelParams{
@@ -932,6 +942,8 @@ func (s *Service) SubmitOneshot(ctx context.Context, rawURL string, categories [
 	return Channel{}, false, false, errors.New("sources: oneshot: channel exists but could not be loaded")
 }
 
+func stringPtr(v string) *string { return &v }
+
 // oneshotSource returns the shared system source, creating it on first
 // submission. A concurrent first submission can race the insert — on a
 // slug/URL conflict the row is re-fetched.
@@ -954,9 +966,14 @@ func (s *Service) oneshotSource(ctx context.Context) (Source, error) {
 		// "system" + crawl_method manual → verifySkipSource skips a reprobe
 		// (an admin reprobe must not probe japa.to and materialize
 		// channels onto the shared submissions source).
-		SourceType:         "system",
-		SourceKind:         string(SourceKindAggregator),
-		TrustLevel:         5,
+		SourceType: "system",
+		SourceKind: string(SourceKindAggregator),
+		TrustLevel: 5,
+		// The shared row is a routing aggregate for user-supplied URLs, not
+		// the content owner. A non-nil marker keeps the tier-5 license gate
+		// from treating every oneshot as an undocumented proprietary source;
+		// curated output remains metadata/structured facts plus provenance.
+		SourceLicense:      stringPtr("user-submitted"),
 		CrawlMethod:        string(CrawlMethodManual),
 		CrawlFrequency:     string(CrawlFrequencyManual),
 		CrawlFrequencyMins: 0,
