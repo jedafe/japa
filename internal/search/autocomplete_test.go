@@ -27,12 +27,11 @@ func TestMapAutocompleteResultsKeepsWikiInLeadingGroup(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("len(suggestions) = %d, want 3", len(got))
 	}
-	if got[2].Type != "space" {
-		t.Fatalf("third type = %q, want space after canonical read surfaces", got[2].Type)
-	}
-	leading := map[string]bool{got[0].Type: true, got[1].Type: true}
-	if !leading["content"] || !leading["wiki_page"] {
-		t.Fatalf("leading types = %q, %q; want content and wiki_page", got[0].Type, got[1].Type)
+	wantTypes := []string{"content", "wiki_page", "space"}
+	for i, want := range wantTypes {
+		if got[i].Type != want {
+			t.Fatalf("type at position %d = %q, want %q", i, got[i].Type, want)
+		}
 	}
 	var wiki AutocompleteSuggestion
 	for _, suggestion := range got {

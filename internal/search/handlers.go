@@ -1274,11 +1274,11 @@ func (h *Handlers) blockedAuthorSet(ctx context.Context, viewerID pgtype.UUID, c
 }
 
 // runAutocomplete queries the omnibox indexes (users, spaces, tags, posts,
-// doc_pages, organizations) with a small limit for typeahead suggestions.
+// doc_pages, organizations, wiki_pages) with a small limit for typeahead suggestions.
 // typeFilter restricts which indexes are queried; empty means the full set.
 func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int, typeFilter string, authenticated bool) ([]AutocompleteSuggestion, error) {
 	// Build the index list from the type filter. Default: the full omnibox
-	// index set (users, spaces, tags, posts, doc_pages, organizations).
+	// index set (users, spaces, tags, posts, doc_pages, organizations, wiki_pages).
 	var indexes []string
 
 	switch typeFilter {
@@ -1363,8 +1363,9 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 	suggestions := mapAutocompleteResults(results)
 	// §54 caps the response itself (?limit=5, max 8) — each index fetches
 	// up to limit hits, so without a post-merge trim a 6-index omnibox
-	// could return 6×limit suggestions. Truncate AFTER the content-first
-	// regrouping in mapAutocompleteResults so leading content survives.
+	// could return 6×limit suggestions. Truncate after the diversity-aware
+	// regrouping in mapAutocompleteResults so one abundant type cannot
+	// consume every slot.
 	if len(suggestions) > limit {
 		suggestions = suggestions[:limit]
 	}
@@ -1447,25 +1448,83 @@ func mapAutocompleteResults(indexResults []IndexResult) []AutocompleteSuggestion
 		}
 	}
 
-	// §54 omnibus — canonical read destinations surface first in the
-	// omnibox: content and wiki-page suggestions lead, followed by users,
-	// spaces, tags, docs, organizations, and courses, preserving relative
-	// order within each group. Wiki pages must lead before the response cap
-	// or an exact wiki match can be crowded out by looser space/tag hits.
-	ordered := make([]AutocompleteSuggestion, 0, len(suggestions))
-	for _, s := range suggestions {
-		if s.Type == "content" || s.Type == "wiki_page" {
-			ordered = append(ordered, s)
-		}
-	}
-	for _, s := range suggestions {
-		if s.Type != "content" && s.Type != "wiki_page" {
-			ordered = append(ordered, s)
-		}
-	}
-	suggestions = ordered
+	// §54 omnibus — merge type-first rounds rather than whole-type groups:
+	// canonical read destinations lead each round, but no type may consume
+	// every low-cap omnibox slot before the other types contribute their
+	// top hit. Engine ranking is preserved within each type bucket.
+	suggestions = orderAutocompleteSuggestions(suggestions)
 
 	return suggestions
+}
+
+// autocompleteTypePriority is the §54 type order used for each round of the
+// omnibox merge. Content and wiki pages lead as canonical read destinations;
+// forum threads and knowledge articles are last because the default omnibox
+// does not query those indexes today, but keeping them explicit makes the
+// merge deterministic if they are added.
+var autocompleteTypePriority = []string{
+	"content",
+	"wiki_page",
+	"user",
+	"space",
+	"tag",
+	"doc_page",
+	"organization",
+	"course",
+	"forum_thread",
+	"article",
+}
+
+// orderAutocompleteSuggestions interleaves suggestions one type at a time in
+// autocompleteTypePriority order. Round zero takes the top hit from every
+// available type, round one takes the second hit in the same type order, and
+// so on. This keeps canonical destinations first while preserving type
+// diversity when the response cap is smaller than the number of content hits.
+func orderAutocompleteSuggestions(suggestions []AutocompleteSuggestion) []AutocompleteSuggestion {
+	if len(suggestions) < 2 {
+		return suggestions
+	}
+
+	byType := make(map[string][]AutocompleteSuggestion, len(autocompleteTypePriority))
+	typeOrder := make([]string, 0, len(autocompleteTypePriority))
+	seenType := make(map[string]bool, len(autocompleteTypePriority))
+	maxDepth := 0
+	for _, s := range suggestions {
+		byType[s.Type] = append(byType[s.Type], s)
+		if !seenType[s.Type] {
+			seenType[s.Type] = true
+			typeOrder = append(typeOrder, s.Type)
+		}
+		if len(byType[s.Type]) > maxDepth {
+			maxDepth = len(byType[s.Type])
+		}
+	}
+
+	prioritized := make(map[string]bool, len(autocompleteTypePriority))
+	for _, resultType := range autocompleteTypePriority {
+		prioritized[resultType] = true
+	}
+
+	ordered := make([]AutocompleteSuggestion, 0, len(suggestions))
+	for depth := 0; depth < maxDepth; depth++ {
+		for _, resultType := range autocompleteTypePriority {
+			bucket := byType[resultType]
+			if depth < len(bucket) {
+				ordered = append(ordered, bucket[depth])
+			}
+		}
+		for _, resultType := range typeOrder {
+			if prioritized[resultType] {
+				continue
+			}
+			bucket := byType[resultType]
+			if depth < len(bucket) {
+				ordered = append(ordered, bucket[depth])
+			}
+		}
+	}
+
+	return ordered
 }
 
 // SearchSpace handles GET /api/v1/spaces/:id/search?q=...&content_type=.
