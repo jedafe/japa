@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/auth"
+	"github.com/jedafe/japa/internal/clientip"
 	"github.com/jedafe/japa/internal/comparison/resolver"
 	"github.com/jedafe/japa/internal/content"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -748,11 +749,31 @@ func (h *Handlers) GetJCEComparisonPage(w http.ResponseWriter, r *http.Request) 
 		_ = h.Service.contentSvc.ResolveContentFields(r.Context(), &page.Comparison.Content, rc)
 	}
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+	// JSON-LD canonicals must be stable across crawler/request hosts — prefer
+	// the configured public site origin and use the forwarded host only as a
+	// development fallback when no site URL is configured.
+	baseURL := strings.TrimRight(h.SiteURL, "/")
+	if baseURL == "" {
+		baseURL = strings.TrimRight(clientip.ForwardedBaseURL(r, ""), "/")
+	}
+	canonicalURL := baseURL + "/comparisons/" + page.Comparison.Content.Slug
+	var jsonLd json.RawMessage
+	if raw, err := h.Service.ResolveComparisonJSONLD(r.Context(), page, canonicalURL); err == nil {
+		jsonLd = content.InjectFaqPageJSONLD(raw, page.Comparison.Content.BodyHtml, page.Comparison.Content.Body)
+	} else {
+		slog.Warn("comparison: JSON-LD resolution failed", "slug", page.Comparison.Content.Slug, "error", err)
+	}
+
+	data := map[string]any{
 		"comparison": jceComparisonResponse(page.Comparison),
 		"matrix":     jceMatrixResponse(page.Matrix),
 		"indexable":  page.Indexable,
-	}})
+	}
+	if len(jsonLd) > 0 {
+		data["json_ld"] = jsonLd
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
 // SearchJCEEntities handles GET /api/v1/jce/entities/{type}.

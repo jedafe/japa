@@ -87,14 +87,23 @@ type Handlers struct {
 	AsynqClient         TaskEnqueueClient
 	SpamPipeline        *spam.SpamPipeline
 	settings            *config.Settings
-	checker             FeatureChecker       // nil falls back to system_settings
-	notifier            MentionNotifier      // nil disables mention notifications (test-only)
-	spaceChecker        SpacePostChecker     // nil disables space posting-perm checks (BUG-003)
-	spaceMatcher        SpaceKeywordMatcher  // nil disables auto-assign by keyword matching
-	tagResolver         TagSlugResolver      // nil disables bulk tag_slugs resolution (BUG-006)
-	mentionCheckers     *mentions.DBCheckers // nil disables privacy filtering (BUG-004)
-	guideCategoryLister GuideCategoryLister  // nil disables guide category listing
-	toolLinker          toollink.Binder      // nil disables guide tool_links emission
+	checker             FeatureChecker           // nil falls back to system_settings
+	notifier            MentionNotifier          // nil disables mention notifications (test-only)
+	spaceChecker        SpacePostChecker         // nil disables space posting-perm checks (BUG-003)
+	spaceMatcher        SpaceKeywordMatcher      // nil disables auto-assign by keyword matching
+	tagResolver         TagSlugResolver          // nil disables bulk tag_slugs resolution (BUG-006)
+	mentionCheckers     *mentions.DBCheckers     // nil disables privacy filtering (BUG-004)
+	guideCategoryLister GuideCategoryLister      // nil disables guide category listing
+	toolLinker          toollink.Binder          // nil disables guide tool_links emission
+	comparisonJSONLD    ComparisonJSONLDResolver // nil leaves comparison rows on the generic template path
+}
+
+// ComparisonJSONLDResolver produces the dynamic matrix JSON-LD document for
+// a comparison content row. Implemented by comparison.Service through the
+// server composition root so content does not import comparison (comparison
+// already imports content).
+type ComparisonJSONLDResolver interface {
+	ResolveComparisonJSONLDByContentID(ctx context.Context, contentID pgtype.UUID, canonicalURL string) (json.RawMessage, error)
 }
 
 // TagSlugResolver resolves tag slugs to tag IDs within a platform (Section 14).
@@ -280,6 +289,12 @@ func NewHandlers(service *Service) *Handlers {
 // SetSpamPipeline injects the spam detection pipeline for content safety checks.
 func (h *Handlers) SetSpamPipeline(p *spam.SpamPipeline) {
 	h.SpamPipeline = p
+}
+
+// SetComparisonJSONLDResolver wires the dynamic comparison matrix JSON-LD
+// provider used for comparison content rows.
+func (h *Handlers) SetComparisonJSONLDResolver(r ComparisonJSONLDResolver) {
+	h.comparisonJSONLD = r
 }
 
 // SetSettings injects the settings service for reading content.max_tags.
@@ -1763,7 +1778,25 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 	// values plus any scalar custom_fields (EAV) it carries. Best-effort: a
 	// missing template or resolution error degrades to no json_ld field.
 	// Emitted as a sibling of `data` for frontend consumption.
-	if jsonLd, jErr := h.Service.ResolveJSONLD(r.Context(), jsonldTemplateKey(content.ContentType), contentJSONLDFields(content)); jErr == nil {
+	var jsonLd json.RawMessage
+	var jErr error
+	if content.ContentType == TypeComparison && h.comparisonJSONLD != nil {
+		// §30: comparison JSON-LD is dynamic — the provider resolves the
+		// WebPage/ItemList template and injects every populated matrix cell.
+		// The URL is the canonical public comparisons route even when this
+		// payload was requested through the generic content endpoint.
+		baseURL := strings.TrimRight(h.SiteURL, "/")
+		if baseURL == "" {
+			baseURL = strings.TrimRight(clientip.ForwardedBaseURL(r, ""), "/")
+		}
+		jsonLd, jErr = h.comparisonJSONLD.ResolveComparisonJSONLDByContentID(
+			r.Context(), content.ID, baseURL+"/comparisons/"+content.Slug,
+		)
+	} else {
+		jsonLd, jErr = h.Service.ResolveJSONLD(r.Context(), jsonldTemplateKey(content.ContentType), contentJSONLDFields(content))
+	}
+
+	if jErr == nil {
 		// §14 list amendment: the {{field}} interpolator only emits strings,
 		// so itemListElement/numberOfItems are injected from
 		// field_values.items after template resolution.

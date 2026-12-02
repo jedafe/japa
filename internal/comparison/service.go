@@ -1652,6 +1652,7 @@ type ComparisonMatrixItem struct { //nolint:revive // stuttering type name prese
 type ComparisonMatrixItemVisual struct {
 	EntityName string `json:"entity_name,omitempty"`
 	AvatarURL  string `json:"avatar_url,omitempty"`
+	URL        string `json:"url,omitempty"`
 	GeoCode    string `json:"geo_code,omitempty"`
 	GeoLabel   string `json:"geo_label,omitempty"`
 }
@@ -1896,9 +1897,8 @@ func (s *Service) assembleComparisonMatrix(
 				md.Value = val.Value
 
 				if val.ValueRating.Valid {
-					var r float64
-					if err := val.ValueRating.Scan(&r); err == nil {
-						md.ValueRating = &r
+					if f, err := val.ValueRating.Float64Value(); err == nil && f.Valid {
+						md.ValueRating = &f.Float64
 					}
 				}
 
@@ -2062,16 +2062,19 @@ func (s *Service) hydrateMatrixItemVisuals(
 		item := matrix[i].Item
 		v := &matrix[i].Visual
 
-		if resolved := resolveItem(item); resolved != nil && resolved.Metadata != nil {
-			// Anchor entity name — course items name their host university;
-			// other entities display under their own title.
-			if name, _ := resolved.Metadata["university_name"].(string); name != "" {
-				v.EntityName = name
-			} else {
-				v.EntityName = resolved.Title
-			}
-			if c, _ := resolved.Metadata["geo_code"].(string); c != "" {
-				v.GeoCode = c
+		if resolved := resolveItem(item); resolved != nil {
+			v.URL = resolved.URL
+			if resolved.Metadata != nil {
+				// Anchor entity name — course items name their host university;
+				// other entities display under their own title.
+				if name, _ := resolved.Metadata["university_name"].(string); name != "" {
+					v.EntityName = name
+				} else {
+					v.EntityName = resolved.Title
+				}
+				if c, _ := resolved.Metadata["geo_code"].(string); c != "" {
+					v.GeoCode = c
+				}
 			}
 		}
 		if gp, ok := geoBySpace[spaceByIdx[i].Bytes]; ok {

@@ -123,8 +123,8 @@
 	// Section 26 — full head tags for the quick-compare surface: title,
 	// description (body excerpt with title fallback so it is never empty),
 	// self-referencing canonical on the clean slug URL, OG/Twitter tags.
-	// Section 26 deliberately assigns comparison pages no JSON-LD — there is
-	// no clean schema.org fit for this content shape.
+	// The quick workspace stays noindex and canonicalizes to /comparisons/{slug};
+	// the canonical detailed page carries the full comparison matrix JSON-LD.
 	const headTitle = $derived(`${comparison.content.title} — ${t('jce.compare.title', 'Compare')}`);
 	const headDescription = $derived(
 		(comparison.content.body_html ?? comparison.content.body ?? '')

@@ -1756,6 +1756,9 @@ func jceMatrixResponse(matrix []ComparisonMatrixItem) []map[string]any {
 		if row.Visual.AvatarURL != "" {
 			item["avatar_url"] = row.Visual.AvatarURL
 		}
+		if row.Visual.URL != "" {
+			item["url"] = row.Visual.URL
+		}
 		if row.Visual.GeoCode != "" {
 			item["geo_code"] = row.Visual.GeoCode
 		}

@@ -395,8 +395,8 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	// resolves the admin-managed template (matching the content's
 	// content_type) server-side and returns it in the `json_ld` sidecar.
 	// Fall back to a basic Article schema when absent.
-	// comparison pages intentionally get no JSON-LD (Section 26 — no clean
-	// schema.org fit), so the generic Article fallback skips them.
+	// comparison pages use their own WebPage/ItemList matrix schema (§30),
+	// so the generic Article fallback skips them.
 	// mergeJsonLd keeps the fallback alongside a standalone FAQPage payload
 	// (backend emits one when no template resolves but the body carries a
 	// §45 editor faq block).

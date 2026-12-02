@@ -165,8 +165,8 @@
 	);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	// Section 26 deliberately assigns comparison pages no JSON-LD — there is
-	// no clean schema.org fit for this content shape.
+	// Section 26/§30 — the backend emits the comparison matrix JSON-LD sidecar;
+	// this page additionally emits the standard hierarchical BreadcrumbList.
 	const canonical = $derived(`${page.url.origin}/comparisons/${comparison.content.slug}`);
 	const sanitizedBody = $derived(
 		sanitizeContentHtml(comparison.content.body_html ?? comparison.content.body ?? '')
@@ -215,6 +215,9 @@
 			{ name: comparison.content.title, path: canonical }
 		])
 	)}
+	{#if data.jsonLd}
+		{@html safeJsonLdScript(data.jsonLd)}
+	{/if}
 </svelte:head>
 
 <!-- ADR-058 Exception #1: dev.to reading layout. Left nav auto-collapses;
@@ -464,8 +467,8 @@
 					{/if}
 					<tr>
 						<th class="text-[var(--color-text)]"><span class="compare-pin compare-pin-head">{t('jce.compare.matrix_dimension')}</span></th>
-						{#each matrix as item (item.id)}
-							<th class="text-[var(--color-text)]">{@render itemHeader(item)}</th>
+						{#each matrix as item, index (item.id)}
+							<th id={`item-${index + 1}`} class="text-[var(--color-text)]">{@render itemHeader(item)}</th>
 						{/each}
 					</tr>
 				</thead>

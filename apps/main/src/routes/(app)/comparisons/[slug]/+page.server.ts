@@ -28,15 +28,18 @@ export const load: PageServerLoad = async (event) => {
 	let comparison: JCEComparisonDetail | null = null;
 	let matrix: MatrixItem[] = [];
 	let indexable = true;
+	let jsonLd: unknown = null;
 	try {
 		const page = await apiGet<{
 			comparison: JCEComparisonDetail;
 			matrix: MatrixItem[];
 			indexable?: boolean;
+			json_ld?: unknown;
 		}>(ctx, `/jce/comparisons/${slug}/page`);
 		comparison = page?.comparison ?? null;
 		matrix = page?.matrix ?? [];
 		indexable = page?.indexable ?? true;
+		jsonLd = page?.json_ld ?? null;
 	} catch (err) {
 		if (err instanceof ApiError && err.status === 404) {
 			if (err.code === 'feature_disabled') {
@@ -120,6 +123,7 @@ export const load: PageServerLoad = async (event) => {
 	return {
 		comparison,
 		indexable,
+		jsonLd,
 		matrix,
 		fieldPoolGroups,
 		resolvedItems: resolvedItems(comparison),

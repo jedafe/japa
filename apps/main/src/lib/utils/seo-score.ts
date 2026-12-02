@@ -94,9 +94,11 @@ export function computeSeoScore(input: SeoScoreInput): SeoScoreResult {
 	const jsonLDType =
 		contentType === 'blog_post'
 			? 'BlogPosting'
-			: contentType === 'discussion' || contentType === 'question'
-				? 'QAPage'
-				: 'Article';
+			: contentType === 'comparison'
+				? 'WebPage'
+				: contentType === 'discussion' || contentType === 'question'
+					? 'QAPage'
+					: 'Article';
 
 	// Build issues list — each missing/empty resolved field is one issue,
 	// and each present-but-too-short field is a separate issue.

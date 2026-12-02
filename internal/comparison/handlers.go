@@ -34,6 +34,8 @@ type literalResolver interface {
 // Handlers holds dependencies for comparison HTTP handlers.
 type Handlers struct {
 	Service *Service
+	// SiteURL is the configured public origin used for stable absolute JSON-LD URLs.
+	SiteURL string
 	lit     literalResolver // nil disables literal resolution (§14)
 }
 

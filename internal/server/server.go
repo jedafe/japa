@@ -1076,7 +1076,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// jceResolver is populated below once all backing services are available.
 
 	comparisonHandlers := comparison.NewHandlers(comparisonService)
+	comparisonHandlers.SiteURL = cfg.SiteURL
 	comparisonHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in comparison titles/descriptions
+	contentHandlers.SetComparisonJSONLDResolver(comparisonService)
 
 	// Organization system (Section 07).
 	orgService := organizations.NewServiceWithSettings(database, settingsService)
