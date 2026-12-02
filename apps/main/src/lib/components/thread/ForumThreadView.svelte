@@ -573,11 +573,11 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 							{/snippet}
 						</UserHoverCard>
 					{/if}
-					{#if time}<span>·</span><span>{time}</span>{/if}
-					{#if thread.is_edited}<span>·</span><span class="italic">{t('forum.edited', 'edited')}</span>{/if}
+					{#if time}<span class="hidden sm:inline">·</span><span class="hidden sm:inline">{time}</span>{/if}
+					{#if thread.is_edited}<span class="hidden sm:inline">·</span><span class="hidden italic sm:inline">{t('forum.edited', 'edited')}</span>{/if}
 					{#if thread.view_count != null}
-						<span>·</span>
-						<span class="flex items-center gap-1">
+						<span class="hidden sm:inline">·</span>
+						<span class="hidden items-center gap-1 sm:flex">
 							<Eye size={12} /> {thread.view_count} {t('content.views', 'views')}
 						</span>
 					{/if}
@@ -594,6 +594,16 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 							{t('content_type.discussion', 'Discussion')}
 						</span>
 					</div>
+				</div>
+				<div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-muted)] sm:hidden">
+					{#if time}<span>{time}</span>{/if}
+					{#if thread.is_edited}<span>·</span><span class="italic">{t('forum.edited', 'edited')}</span>{/if}
+					{#if thread.view_count != null}
+						<span>·</span>
+						<span class="flex items-center gap-1">
+							<Eye size={12} /> {thread.view_count} {t('content.views', 'views')}
+						</span>
+					{/if}
 				</div>
 				{#if thread.space_name}
 					<div class="mt-0.5 hidden items-center gap-1 text-xs text-[var(--color-muted)] sm:flex">

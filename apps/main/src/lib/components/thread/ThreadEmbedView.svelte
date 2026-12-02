@@ -455,10 +455,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					{:else}
 						<span class="text-sm font-medium text-[var(--color-text-subtle)]">{authorLabel}</span>
 					{/if}
-					{#if time}<span>·</span><span>{time}</span>{/if}
+					{#if time}<span class="hidden sm:inline">·</span><span class="hidden sm:inline">{time}</span>{/if}
 					{#if article.view_count != null}
-						<span>·</span>
-						<span class="flex items-center gap-1">
+						<span class="hidden sm:inline">·</span>
+						<span class="hidden items-center gap-1 sm:flex">
 							<Eye size={12} /> {article.view_count} {t('content.views', 'views')}
 						</span>
 					{/if}
@@ -492,6 +492,15 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 							</Menu>
 						{/if}
 					</div>
+				</div>
+				<div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-muted)] sm:hidden">
+					{#if time}<span>{time}</span>{/if}
+					{#if article.view_count != null}
+						<span>·</span>
+						<span class="flex items-center gap-1">
+							<Eye size={12} /> {article.view_count} {t('content.views', 'views')}
+						</span>
+					{/if}
 				</div>
 
 				{#if article.space_name}
