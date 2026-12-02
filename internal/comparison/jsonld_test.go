@@ -156,3 +156,99 @@ func TestComparisonItemSchemaType(t *testing.T) {
 }
 
 func ptrString(s string) *string { return &s }
+
+func TestComparisonJSONLDCellValueFallbacks(t *testing.T) {
+	str := func(v string) *string { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+	floatPtr := func(v float64) *float64 { return &v }
+
+	cases := []struct {
+		name  string
+		dim   ComparisonMatrixDimension
+		want  any
+		wantOK bool
+	}{
+		{
+			name:   "boolean dimension parses text true",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeBoolean, Value: str("true")},
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "boolean dimension parses text false",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeBoolean, Value: str("False")},
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "boolean dimension carries non-parseable text",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeBoolean, Value: str("sometimes")},
+			want:   "sometimes",
+			wantOK: true,
+		},
+		{
+			name:   "boolean dimension falls through to typed slot",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeBoolean, ValueBoolean: boolPtr(true)},
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "whitespace-only text is omitted",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeText, Value: str("   ")},
+			wantOK: false,
+		},
+		{
+			name:   "whitespace-only text falls through to typed slots",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeText, Value: str("  "), ValueBoolean: boolPtr(false)},
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "numeric dimension parses numeric text",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeNumber, Value: str("42.5")},
+			want:   42.5,
+			wantOK: true,
+		},
+		{
+			name:   "numeric dimension carries non-numeric text",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeNumber, Value: str("high")},
+			want:   "high",
+			wantOK: true,
+		},
+		{
+			name:   "currency prefers numeric slot over text",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeCurrency, Value: str("cheap"), ValueRating: floatPtr(999.0)},
+			want:   999.0,
+			wantOK: true,
+		},
+		{
+			name:   "rating uses typed slot",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeRating, ValueRating: floatPtr(3.5)},
+			want:   3.5,
+			wantOK: true,
+		},
+		{
+			name:   "empty dimension is omitted",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeText},
+			wantOK: false,
+		},
+		{
+			name:   "text is trimmed",
+			dim:    ComparisonMatrixDimension{Type: DimensionTypeText, Value: str("  padded  ")},
+			want:   "padded",
+			wantOK: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := comparisonJSONLDCellValue(tc.dim)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (value %#v)", ok, tc.wantOK, got)
+			}
+			if tc.wantOK && got != tc.want {
+				t.Fatalf("value = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}

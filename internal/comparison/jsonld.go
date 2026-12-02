@@ -235,29 +235,35 @@ func comparisonJSONLDItemNode(row ComparisonMatrixItem) map[string]any {
 	return node
 }
 
-// comparisonJSONLDCellValue keeps typed matrix values typed in JSON-LD:
-// booleans stay boolean, ratings/numbers/currency stay numeric when the
-// numeric slot is populated, and text remains text.
+// comparisonJSONLDCellValue mirrors the visible matrix fallback order — the
+// write path does not constrain which value slot a dimension type uses, so a
+// boolean dimension can legitimately carry text ("true") and a numeric one a
+// bare string. Structured data must reflect what the matrix renders: values
+// are typed when they parse as the dimension's type and otherwise carried as
+// text. Whitespace-only text is treated as empty so no "" values are emitted.
 func comparisonJSONLDCellValue(dim ComparisonMatrixDimension) (any, bool) {
-	if dim.Type == DimensionTypeBoolean {
-		if dim.ValueBoolean != nil {
-			return *dim.ValueBoolean, true
-		}
-		return nil, false
-	}
+	isNumeric := dim.Type == DimensionTypeRating || dim.Type == DimensionTypeNumber || dim.Type == DimensionTypeCurrency
 
-	if (dim.Type == DimensionTypeRating || dim.Type == DimensionTypeNumber || dim.Type == DimensionTypeCurrency) && dim.ValueRating != nil {
+	// Currency dimensions render their normalized numeric slot first (the
+	// matrix formats it as money), matching formatValue in the matrix page.
+	if dim.Type == DimensionTypeCurrency && dim.ValueRating != nil {
 		return *dim.ValueRating, true
 	}
 
-	if dim.Value != nil && *dim.Value != "" {
-		text := strings.TrimSpace(*dim.Value)
-		if dim.Type == DimensionTypeRating || dim.Type == DimensionTypeNumber || dim.Type == DimensionTypeCurrency {
-			if n, err := strconv.ParseFloat(text, 64); err == nil {
-				return n, true
+	if dim.Value != nil {
+		if text := strings.TrimSpace(*dim.Value); text != "" {
+			switch {
+			case dim.Type == DimensionTypeBoolean:
+				if b, err := strconv.ParseBool(strings.ToLower(text)); err == nil {
+					return b, true
+				}
+			case isNumeric:
+				if n, err := strconv.ParseFloat(text, 64); err == nil {
+					return n, true
+				}
 			}
+			return text, true
 		}
-		return text, true
 	}
 
 	if dim.ValueRating != nil {

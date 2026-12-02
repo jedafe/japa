@@ -358,6 +358,7 @@
 				slug,
 				body: String(body.body ?? '').trim() || undefined,
 				visibility: String(body.visibility ?? 'members'),
+				status: String(body.status ?? '') || undefined,
 				type_id: String(body.type_id ?? '') || undefined,
 				depth: 'detailed'
 			});
@@ -370,7 +371,8 @@
 				title,
 				slug,
 				body: String(body.body ?? '').trim() || undefined,
-				visibility: String(body.visibility ?? 'members')
+				visibility: String(body.visibility ?? 'members'),
+				status: String(body.status ?? '') || undefined
 			});
 			return res.ok ? { ok: true } : { ok: false, error: res.error };
 		},

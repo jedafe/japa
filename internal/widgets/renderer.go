@@ -1231,20 +1231,31 @@ func (r *Renderer) renderReviews(ctx context.Context, w Widget) (json.RawMessage
 	return json.Marshal(items)
 }
 
-// renderComparisons returns recent comparison items.
+// renderComparisons returns recent published public comparison articles.
+// Comparison items (the entities inside a matrix) have no standalone public
+// route, so the widget lists the comparisons themselves — each row carries
+// content_type/depth/slug so renderers deep-link quick workspaces to
+// /compare/{slug} and detailed articles to /comparisons/{slug}. Quick
+// comparisons never appear: they are private drafts by construction (§30).
 // Ref: §30 Generic Comparison System.
 func (r *Renderer) renderComparisons(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
 	rows, err := r.reader.Query(ctx, `
-		SELECT ci.id, ci.content_id, ci.title, ci.description, ci.image_id,
-		       ci.geo_space_id, ci.position, ci.created_at,
-		       m.storage_bucket AS image_storage_bucket,
-		       m.storage_path AS image_storage_path
-		FROM comparison_items ci
-		LEFT JOIN media m ON m.id = ci.image_id AND m.deleted_at IS NULL
-		WHERE ci.deleted_at IS NULL
-		ORDER BY ci.created_at DESC
+		SELECT c.id, c.title, c.slug, c.published_at, cm.depth,
+		       u.username AS author_username,
+		       m.storage_bucket AS cover_storage_bucket,
+		       m.storage_path AS cover_storage_path
+		FROM contents c
+		JOIN comparison_content_metadata cm ON cm.content_id = c.id
+		LEFT JOIN users u ON u.id = c.author_id
+		LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+		  AND m.deleted_at IS NULL
+		WHERE c.deleted_at IS NULL
+		  AND c.status = 'published'
+		  AND c.content_type = 'comparison'
+		  AND c.visibility = 'public'
+		ORDER BY c.published_at DESC
 		LIMIT $1
 	`, limit)
 	if err != nil {
@@ -1255,36 +1266,33 @@ func (r *Renderer) renderComparisons(ctx context.Context, w Widget) (json.RawMes
 	items := make([]map[string]any, 0)
 
 	for rows.Next() {
-		var id, contentID pgtype.UUID
+		var id pgtype.UUID
 
-		var title string
+		var title, slug, depth string
 
-		var description *string
+		var publishedAt interface{}
 
-		var imageID, geoSpaceID pgtype.UUID
+		var authorUsername *string
 
-		var position int32
-
-		var createdAt interface{}
-
-		var imageBucket, imagePath *string
-		if err := rows.Scan(&id, &contentID, &title, &description, &imageID,
-			&geoSpaceID, &position, &createdAt, &imageBucket, &imagePath); err != nil {
+		var coverBucket, coverPath *string
+		if err := rows.Scan(&id, &title, &slug, &publishedAt, &depth,
+			&authorUsername, &coverBucket, &coverPath); err != nil {
 			return nil, fmt.Errorf("scanning comparisons: %w", err)
 		}
 
 		item := map[string]any{
 			"id":           id,
-			"content_id":   contentID,
 			"title":        title,
-			"description":  description,
-			"image_id":     imageID,
-			"geo_space_id": geoSpaceID,
-			"position":     position,
-			"created_at":   createdAt,
+			"slug":         slug,
+			"content_type": "comparison",
+			"depth":        depth,
+			"published_at": publishedAt,
 		}
-		if url := coverImageURL(imageBucket, imagePath); url != "" {
-			item["image_url"] = url
+		if authorUsername != nil && *authorUsername != "" {
+			item["author_username"] = *authorUsername
+		}
+		if url := coverImageURL(coverBucket, coverPath); url != "" {
+			item["cover_image_url"] = url
 		}
 
 		items = append(items, item)

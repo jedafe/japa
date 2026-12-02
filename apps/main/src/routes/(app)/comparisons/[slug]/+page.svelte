@@ -167,7 +167,19 @@
 	// the query-string form) so filtered/paginated hits consolidate.
 	// Section 26/§30 — the backend emits the comparison matrix JSON-LD sidecar;
 	// this page additionally emits the standard hierarchical BreadcrumbList.
-	const canonical = $derived(`${page.url.origin}/comparisons/${comparison.content.slug}`);
+	// The canonical prefers the backend-provided stable URL (built from the
+	// configured site origin) so <link rel="canonical">, og:url, breadcrumb
+	// URLs, and the JSON-LD @id never disagree on host aliases.
+	const canonical = $derived(
+		data.canonicalUrl ?? `${page.url.origin}/comparisons/${comparison.content.slug}`
+	);
+	const canonicalOrigin = $derived.by(() => {
+		try {
+			return new URL(canonical).origin;
+		} catch {
+			return page.url.origin;
+		}
+	});
 	const sanitizedBody = $derived(
 		sanitizeContentHtml(comparison.content.body_html ?? comparison.content.body ?? '')
 	);
@@ -210,8 +222,8 @@
 	{#if headDescription}<meta name="twitter:description" content={headDescription} />{/if}
 	{@html safeJsonLdScript(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: 'Comparisons', path: `${page.url.origin}/comparisons` },
+			{ name: 'Home', path: canonicalOrigin },
+			{ name: 'Comparisons', path: `${canonicalOrigin}/comparisons` },
 			{ name: comparison.content.title, path: canonical }
 		])
 	)}

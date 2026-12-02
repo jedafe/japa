@@ -768,6 +768,10 @@ func (h *Handlers) GetJCEComparisonPage(w http.ResponseWriter, r *http.Request) 
 		"comparison": jceComparisonResponse(page.Comparison),
 		"matrix":     jceMatrixResponse(page.Matrix),
 		"indexable":  page.Indexable,
+		// Stable canonical for the page's <link rel="canonical">/og:url —
+		// the frontend otherwise derives them from the request origin, which
+		// would contradict the JSON-LD canonical on any host alias.
+		"canonical_url": canonicalURL,
 	}
 	if len(jsonLd) > 0 {
 		data["json_ld"] = jsonLd
