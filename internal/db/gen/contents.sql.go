@@ -4526,6 +4526,10 @@ WHERE c.author_id = $1
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ -- Thin tool stub guides don't list even on the author's profile — the
+ -- community-threads bot's page would otherwise be twenty-one thin
+ -- stubs. Derivation-keyed: self-clears when a stub graduates.
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
 ORDER BY c.is_pinned DESC, c.published_at DESC NULLS LAST, c.created_at DESC, c.id DESC
 LIMIT $3 OFFSET $2
 `

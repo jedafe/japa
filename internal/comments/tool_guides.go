@@ -72,16 +72,21 @@ func (s *Service) ensureToolGuideOpt(ctx context.Context, page tools.Page, skipA
 	}
 
 	row, err := s.creator.CreateContent(ctx, content.CreateContentInput{
-		AuthorID:             s.anchorBotUser(ctx, firstUUID(fallbackAuthor)),
-		ContentType:          "guide",
-		Title:                page.Title,
-		Body:                 body,
-		FieldValues:          fieldValues,
-		MetaDescription:      &metaDescription,
-		SpaceID:              spaceID,
-		Status:               content.StatusPublished,
-		Visibility:           content.VisibilityPublic,
-		SeoIndexable:         false,
+		AuthorID:        s.anchorBotUser(ctx, firstUUID(fallbackAuthor)),
+		ContentType:     "guide",
+		Title:           page.Title,
+		Body:            body,
+		FieldValues:     fieldValues,
+		MetaDescription: &metaDescription,
+		SpaceID:         spaceID,
+		Status:          content.StatusPublished,
+		Visibility:      content.VisibilityPublic,
+		// True is the system-caller neutral input: the §43 derivation owns
+		// this flag while tool_slug is present, and a false input on a
+		// substantial-at-birth body would read as a deliberate divergence —
+		// stamping the manual marker and parking auto-promotion forever.
+		// Passing true is always aligned-or-derived, never a lock.
+		SeoIndexable:         true,
 		SkipStoryModeration:  true,
 		SkipThreadAnchorMint: skipAnchorMint,
 	})
