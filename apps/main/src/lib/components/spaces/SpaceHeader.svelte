@@ -125,7 +125,7 @@
 					<p class="mt-0.5 truncate text-sm text-white/90">
 						{#if locationLine}{locationLine}{/if}{#if locationLine && typeName} · {/if}{#if typeName}{typeName}{/if}
 					</p>
-					<p class="mt-0.5 flex items-center gap-1 text-xs text-white/80">
+					<p class="mt-0.5 flex items-center justify-center gap-1 text-xs sm:justify-start text-white/80">
 						<Globe size={12} class="shrink-0" />
 						<span class="capitalize">{t('space.visibility_label', '{visibility} space').replace('{visibility}', space.visibility)}</span>
 					</p>
