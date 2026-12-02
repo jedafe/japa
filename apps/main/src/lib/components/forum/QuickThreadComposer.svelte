@@ -321,17 +321,17 @@
 		</div>
 	{/if}
 
-	<div class="mt-2 flex items-center gap-1 border-t border-[var(--color-border)] pt-2">
+	<div class="mt-2 flex flex-col gap-2 border-t border-[var(--color-border)] pt-2 sm:flex-row sm:items-center sm:gap-1">
 		<!-- Intent switch — same ghost-button row the card always had; the
 		     active intent keeps the hover fill so it reads as selected. -->
-		<div class="flex items-center gap-2" role="group" aria-label={t('forum.composer.mode', 'Post type')}>
+		<div class="grid grid-cols-3 gap-1 sm:flex sm:items-center sm:gap-2" role="group" aria-label={t('forum.composer.mode', 'Post type')}>
 			{#each modes as m (m.value)}
 				{@const Icon = m.icon}
 				<button
 					type="button"
 					onclick={() => (mode = m.value)}
 					aria-pressed={mode === m.value}
-					class="inline-flex items-center gap-1.5 rounded-[var(--radius)] px-4 py-2 text-sm font-medium transition-colors {mode === m.value ? 'bg-[var(--color-surface-subtle)] text-[var(--color-text)]' : 'text-[var(--color-text-subtle)] hover:bg-[var(--color-surface-subtle)]'}"
+					class="inline-flex items-center justify-center gap-1.5 rounded-[var(--radius)] px-2 py-2 sm:px-4 text-sm font-medium transition-colors {mode === m.value ? 'bg-[var(--color-surface-subtle)] text-[var(--color-text)]' : 'text-[var(--color-text-subtle)] hover:bg-[var(--color-surface-subtle)]'}"
 				>
 					<Icon size={16} class="text-[var(--color-primary-text)]" />
 					{m.label}
@@ -341,7 +341,7 @@
 		<button
 			type="button"
 			onclick={openComposer}
-			class="ms-auto inline-flex shrink-0 items-center gap-1.5 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-1.5 text-sm font-medium text-[var(--color-primary-contrast)] transition-colors hover:bg-[var(--color-primary-hover)]"
+			class="inline-flex w-full shrink-0 items-center justify-center gap-1.5 sm:ms-auto sm:w-auto rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-1.5 text-sm font-medium text-[var(--color-primary-contrast)] transition-colors hover:bg-[var(--color-primary-hover)]"
 		>
 			{actionLabel}
 		</button>

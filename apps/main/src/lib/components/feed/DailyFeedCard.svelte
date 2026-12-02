@@ -305,7 +305,7 @@
 		<div class="ms-auto flex shrink-0 items-center gap-3">
 			<a
 				href={itemHref}
-				class="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-[var(--color-primary)]/10 px-3 py-1.5 text-[13px] font-semibold text-[var(--color-primary-text)] transition-colors hover:bg-[var(--color-primary)]/20"
+				class="hidden shrink-0 items-center gap-2 whitespace-nowrap rounded-full sm:flex bg-[var(--color-primary)]/10 px-3 py-1.5 text-[13px] font-semibold text-[var(--color-primary-text)] transition-colors hover:bg-[var(--color-primary)]/20"
 				aria-label={actionLabel}
 			>
 				<Icon size={15} />
