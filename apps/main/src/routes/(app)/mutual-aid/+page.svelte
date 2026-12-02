@@ -18,6 +18,11 @@
 	import type { PageData } from './$types';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const posts = $derived(data.posts);
@@ -197,11 +202,11 @@
 <svelte:head>
 	<title>{title}</title>
 	<meta name="description" content={description} />
-	<link rel="canonical" href={page.url.origin + '/mutual-aid'} />
+	<link rel="canonical" href={siteOrigin + '/mutual-aid'} />
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:type" content="website" />
-	<meta property="og:url" content={page.url.origin + '/mutual-aid'} />
+	<meta property="og:url" content={siteOrigin + '/mutual-aid'} />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:title" content={title} />

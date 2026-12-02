@@ -31,6 +31,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	let comparison = $derived(data.comparison);
@@ -135,7 +140,7 @@
 	);
 	// The JCE workspace is a tool view, not content — consolidate ranking on
 	// the canonical /comparisons/{slug} route and stay out of the index.
-	const canonical = $derived(`${page.url.origin}/comparisons/${comparison.content.slug}`);
+	const canonical = $derived(`${siteOrigin}/comparisons/${comparison.content.slug}`);
 
 	function cellFor(item: MatrixItem, dim: JCEDimension): MatrixDimension | undefined {
 		return item.dimensions.find((d: MatrixDimension) => d.dimension_id === dim.id);
@@ -177,8 +182,8 @@
 	<meta name="twitter:description" content={headDescription} />
 	{@html safeJsonLdScript(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: 'Compare', path: `${page.url.origin}/compare` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: 'Compare', path: `${siteOrigin}/compare` },
 			{ name: comparison.content.title, path: canonical }
 		])
 	)}

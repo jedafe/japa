@@ -45,6 +45,11 @@
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { breadcrumbJsonLd } from '#lib/seo/breadcrumbs.js';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -290,7 +295,7 @@
 	const ogImage = $derived(
 		ogMediaUrl(page.url.origin, heroUrl) || ogCardUrl(page.url.origin, `wiki-space:${data.spaceSlug}`)
 	);
-	const canonicalUrl = $derived(page.url.origin + page.url.pathname);
+	const canonicalUrl = $derived(siteOrigin + page.url.pathname);
 	// CollectionPage + BreadcrumbList JSON-LD (Section 26 — the space
 	// index lists that destination's wiki articles).
 	const wikiIndexJsonLd = $derived({
@@ -305,11 +310,11 @@
 	// rather than a flat Home → space pair.
 	const wikiIndexBreadcrumbJsonLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('wiki.heading', 'Wiki'), path: `${page.url.origin}/wiki` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` },
 			...(data.ancestors ?? []).map((anc) => ({
 				name: anc.name,
-				path: `${page.url.origin}/wiki/${encodeURIComponent(anc.slug)}`
+				path: `${siteOrigin}/wiki/${encodeURIComponent(anc.slug)}`
 			})),
 			{ name: spaceName, path: canonicalUrl }
 		])

@@ -10,6 +10,11 @@
 	import { ogCardUrl } from '#lib/seo/og.js';
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import { getCsrfToken } from '#lib/api/csrf.svelte.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -54,7 +59,7 @@
 		'@context': 'https://schema.org',
 		'@type': 'WebSite',
 		name: t('app.name'),
-		url: page.url.origin
+		url: siteOrigin
 	});
 
 	// Fetch context for Page Builder blocks (newsletter, widgets, etc.).

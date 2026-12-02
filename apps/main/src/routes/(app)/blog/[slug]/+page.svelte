@@ -31,6 +31,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const article = $derived(data.article);
@@ -86,7 +91,7 @@
 	);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/blog/${article.slug}`);
+	const canonical = $derived(`${siteOrigin}/blog/${article.slug}`);
 	// The featured image is the LCP element on most posts — preconnect its
 	// (usually cross-origin) host and preload it so discovery isn't blocked
 	// behind stylesheet fetches. Guarded because URL parsing can throw on
@@ -139,8 +144,8 @@
 	// BreadcrumbList JSON-LD (Section 26 — all pages with hierarchy).
 	const breadcrumbLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: 'Blog', path: `${page.url.origin}/blog` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: 'Blog', path: `${siteOrigin}/blog` },
 			{ name: article.title, path: canonical }
 		])
 	);

@@ -13,6 +13,11 @@
 import { page } from '$app/state';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const source = $derived(data.videoSource);
@@ -45,7 +50,7 @@ import { page } from '$app/state';
 		{#if source.description}
 			<meta name="description" content={source.description.slice(0, 160)} />
 		{/if}
-		{@const videoCanonical = `https://japa.to/video/${source.slug ?? source.id}`}
+		{@const videoCanonical = `${siteOrigin}/video/${source.slug ?? source.id}`}
 		<link rel="canonical" href={videoCanonical} />
 		<meta property="og:url" content={videoCanonical} />
 	<meta property="og:image" content={seoOgImage} />

@@ -85,6 +85,11 @@
 	import { sanitizeContentHtml, safeJsonLdScript } from '#lib/utils/safeHtml.js';
 
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const service = $derived<ServiceListing | null>(data.service);
@@ -138,7 +143,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	);
 	const heroExcerpt = $derived(excerpt(service?.body_html || service?.body || '', 200));
 	const canonical = $derived(
-		service ? `${page.url.origin}/services/${service.slug}` : `${page.url.origin}/services`
+		service ? `${siteOrigin}/services/${service.slug}` : `${siteOrigin}/services`
 	);
 	const ogImage = $derived(
 		ogMediaUrl(page.url.origin, service?.featured_image_url) ||
@@ -666,7 +671,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 									'@type': 'Organization',
 									name: service.org_name,
 									...(service.org_slug
-										? { url: `${page.url.origin}/org/${service.org_slug}` }
+										? { url: `${siteOrigin}/org/${service.org_slug}` }
 										: {})
 								}
 							}

@@ -28,6 +28,11 @@
 	import { browser } from '$app/env';
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	const fetchCtx = $derived(
 		browser ? { fetch, apiBase: apiBaseUrl, surface: 'main' as const } : undefined
@@ -177,12 +182,12 @@
 		'@type': 'CollectionPage',
 		name: t('wiki.heading', 'Wiki'),
 		description: t('wiki.landing_description', 'Explore destination wikis'),
-		url: `${page.url.origin}/wiki`
+		url: `${siteOrigin}/wiki`
 	});
 	const wikiHomeBreadcrumbJsonLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('wiki.heading', 'Wiki'), path: `${page.url.origin}/wiki` }
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` }
 		])
 	);
 </script>

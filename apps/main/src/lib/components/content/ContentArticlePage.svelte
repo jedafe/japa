@@ -42,6 +42,11 @@
 
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	// Mirrors the loadContentArticle() return shape ($lib/server/content-article.ts).
 	// Type-only imports from $lib/server are avoided so the component stays
 	// outside SvelteKit's server-module boundary.
@@ -347,7 +352,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	// (§14) are the exception: each ?page=N is structural content and
 	// self-canonicalizes so every page stays indexable.
 	const listPageUrl = (n: number): string =>
-		`${page.url.origin}${contentHref(article)}` + (n > 1 ? `?page=${n}` : '');
+		`${siteOrigin}${contentHref(article)}` + (n > 1 ? `?page=${n}` : '');
 	const canonical = $derived(listPageUrl(listPageNo));
 	// Pager links keep unrelated query params (utm etc.) but normalize
 	// page=1 away so it shares the clean canonical. When no params remain
@@ -385,8 +390,8 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	const breadcrumbLd = $derived.by(() => {
 		const hub = typeHub;
 		return breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: hub.name, path: `${page.url.origin}${hub.path}` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: hub.name, path: `${siteOrigin}${hub.path}` },
 			{ name: article.title, path: canonical }
 		]);
 	});

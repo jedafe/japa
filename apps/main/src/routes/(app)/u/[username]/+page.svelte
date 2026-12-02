@@ -41,6 +41,11 @@
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	// Map ProfilePost → FeedItem so profile posts render through FeedCard.
@@ -667,7 +672,7 @@
 	const description = $derived(user.bio ?? `${displayName} on ${t('app.name')}`);
 	// Section 26 — self-referencing canonical on the clean username URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/u/${user.username}`);
+	const canonical = $derived(`${siteOrigin}/u/${user.username}`);
 	// JSON-LD: Person schema (Section 14 / Section 26). The backend resolves
 	// the admin-managed Person template server-side and returns it in the
 	// `json_ld` sidecar. Fall back to a basic schema when absent.

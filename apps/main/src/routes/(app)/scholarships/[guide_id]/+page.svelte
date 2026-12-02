@@ -26,6 +26,11 @@
 	import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	/**
 	 * Scholarship detail page — Section 73, ADR-073.
 	 * Shows full scholarship info and lets authenticated users save/unsave,
@@ -241,10 +246,10 @@
 <svelte:head>
 	<title>{title}</title>
 	<meta name="description" content={description} />
-	<link rel="canonical" href="{page.url.origin}/guide/{scholarship.slug}" />
+	<link rel="canonical" href="{siteOrigin}/guide/{scholarship.slug}" />
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
-	<meta property="og:url" content={`${page.url.origin}/guide/${scholarship.slug}`} />
+	<meta property="og:url" content={`${siteOrigin}/guide/${scholarship.slug}`} />
 	<meta property="og:type" content="website" />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />

@@ -19,6 +19,11 @@
 import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const session = $derived(data.session);
@@ -78,7 +83,7 @@ import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 	const description = $derived(session ? tiptapExcerpt(session.body, 160) : '');
 	// Section 26 — self-referencing canonical on the clean ID URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/ama/${session?.id ?? ''}`);
+	const canonical = $derived(`${siteOrigin}/ama/${session?.id ?? ''}`);
 
 	// FAQPage JSON-LD for completed AMAs (§88 / §26). Each host reply that
 	// answered a top-level question becomes an `acceptedAnswer`. Only emitted

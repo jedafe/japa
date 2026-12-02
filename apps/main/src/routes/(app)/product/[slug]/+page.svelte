@@ -15,11 +15,16 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 	let product = $derived(data.product);
 
 	const canonicalUrl = $derived(
-		`${page.url.origin}/product/${encodeURIComponent(product.slug)}`
+		`${siteOrigin}/product/${encodeURIComponent(product.slug)}`
 	);
 	const metaDescription = $derived(
 		product.tagline ||
@@ -50,8 +55,8 @@
 	const crumbsJsonLd = $derived(
 		JSON.stringify(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: t('products.heading', 'Products'), path: `${page.url.origin}/products` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: t('products.heading', 'Products'), path: `${siteOrigin}/products` },
 				{ name: product.name, path: canonicalUrl }
 			])
 		)

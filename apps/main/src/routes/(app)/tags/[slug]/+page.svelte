@@ -20,6 +20,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	// The native <input type="color"> only understands #rrggbb — stored values
@@ -250,7 +255,7 @@
 	);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/tags/${tag.slug}`);
+	const canonical = $derived(`${siteOrigin}/tags/${tag.slug}`);
 
 	const followerLabel = $derived(
 		t('tag.followers', '{n} followers').replace('{n}', String(tag.follower_count))

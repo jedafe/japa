@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	/**
 	 * Shared SEO head — one component owns the title/description/OG/Twitter/
@@ -45,7 +50,7 @@
 		jsonLd
 	}: Props = $props();
 
-	const url = $derived(canonical ?? `${page.url.origin}${page.url.pathname}`);
+	const url = $derived(canonical ?? `${siteOrigin}${page.url.pathname}`);
 	const twitterCard = $derived(ogImage ? 'summary_large_image' : 'summary');
 	const jsonLdMarkup = $derived(jsonLd ? safeJsonLdScript(jsonLd) : '');
 </script>

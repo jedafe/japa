@@ -14,6 +14,11 @@
 	import ReviewForm from '#lib/components/reviews/ReviewForm.svelte';
 	import { excerpt } from '#lib/utils/seo-score.js';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -35,7 +40,7 @@
 			})
 	);
 	// Self-canonical on the clean /reviews path — ?page= hits consolidate.
-	const canonical = $derived(`${page.url.origin}/services/${service.slug}/reviews`);
+	const canonical = $derived(`${siteOrigin}/services/${service.slug}/reviews`);
 
 	function gotoPage(p: number) {
 		const params = new URLSearchParams(page.url.search);

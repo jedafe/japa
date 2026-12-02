@@ -60,6 +60,11 @@
 	} from '#lib/types/index.js';
 	import type { PageData } from './$types';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -67,7 +72,7 @@
 	const description = $derived(t('tools.travel_desc', 'Search flights and hotels for your move.'));
 	// Section 26 — self-referencing canonical on the clean tool URL (never
 	// the query-string form) so tab/filter hits consolidate.
-	const canonical = $derived(`${page.url.origin}/tools/travel`);
+	const canonical = $derived(`${siteOrigin}/tools/travel`);
 	// WebApplication JSON-LD (Section 26 — interactive tool surface).
 	const travelJsonLd = $derived(
 		JSON.stringify({

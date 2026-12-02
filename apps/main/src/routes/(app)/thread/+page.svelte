@@ -15,6 +15,11 @@
 	import type { FeedItem } from '#lib/types/index.js';
 	import type { GuideListItem } from '#lib/types/content.js';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -33,7 +38,7 @@
 	);
 	const robots = $derived(isFiltered ? '' : 'noindex,follow');
 	const canonical = $derived.by(() => {
-		if (!isFiltered) return `${page.url.origin}/explore`;
+		if (!isFiltered) return `${siteOrigin}/explore`;
 		const params = new URLSearchParams();
 		if (data.sort !== 'latest') params.set('sort', data.sort);
 		if (data.sort !== 'featured') {
@@ -42,7 +47,7 @@
 			if (data.authorId) params.set('author_id', data.authorId);
 		}
 		const qs = params.toString();
-		return `${page.url.origin}/thread${qs ? `?${qs}` : ''}`;
+		return `${siteOrigin}/thread${qs ? `?${qs}` : ''}`;
 	});
 
 	function buildUrl(sort: string, status: string) {

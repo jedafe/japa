@@ -4020,6 +4020,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// Config handlers for public settings endpoint.
 	configHandlers := config.NewHandlers(settingsService)
+	configHandlers.SiteURL = cfg.SiteURL
 
 	// Control panel handlers (super-admin).
 	controlHandlers := control.NewHandlers(database, featureChecker, spamStore, publicAPIHandlers)

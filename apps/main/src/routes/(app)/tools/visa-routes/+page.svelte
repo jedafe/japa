@@ -14,6 +14,11 @@
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
 	import ToolHeader from '#lib/components/tools/ToolHeader.svelte';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	/**
 	 * Visa Route Comparison tool — §90, ADR-088.
@@ -197,7 +202,7 @@
      app state, not distinct indexable content — consolidate every variant
      on the clean tool URL. -->
 <SeoHead title={title} description={description} ogTitle={title}
-	canonical="{page.url.origin}/tools/visa-routes"
+	canonical="{siteOrigin}/tools/visa-routes"
 	ogImage={toolOgCard(page.url.origin, page.url.pathname)}
 />
 

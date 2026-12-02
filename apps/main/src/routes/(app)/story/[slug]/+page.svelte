@@ -36,6 +36,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const story = $derived(data.story);
@@ -86,7 +91,7 @@
 	const description = $derived(story?.biggest_challenge ?? story?.title ?? '');
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(story ? `${page.url.origin}/story/${story.slug}` : `${page.url.origin}/stories`);
+	const canonical = $derived(story ? `${siteOrigin}/story/${story.slug}` : `${siteOrigin}/stories`);
 	const publishedDate = $derived(
 		story
 			? new Date(story.published_at || story.created_at).toLocaleDateString(i18n.locale, { year: 'numeric', month: 'long', day: 'numeric' })
@@ -208,8 +213,8 @@
 	{#if story}
 		{@html safeJsonLdScript(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: 'Stories', path: `${page.url.origin}/stories` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: 'Stories', path: `${siteOrigin}/stories` },
 				{ name: story.title, path: canonical }
 			])
 		)}

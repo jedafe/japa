@@ -30,6 +30,11 @@ import { contentHref } from '#lib/utils/contentLink.js';
 
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	// /thread/{slug} forum-kind payload — identical to the former
 	// (app)/forum/[slug] page data (thread-rename spec: forum render
 	// unchanged).
@@ -80,7 +85,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	const title = $derived(`${thread.title} — ${t('forum.list_title', 'Threads')}`);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/thread/${thread.slug}`);
+	const canonical = $derived(`${siteOrigin}/thread/${thread.slug}`);
 	const description = $derived(tiptapExcerpt(thread.body, 160));
 
 	// BUG-013: use the backend-provided JSON-LD (which includes the
@@ -113,14 +118,14 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			breadcrumbJsonLd(
 				thread.space_slug
 					? [
-							{ name: 'Home', path: page.url.origin },
-							{ name: 'Threads', path: `${page.url.origin}/thread` },
-							{ name: thread.space_name ?? thread.space_slug, path: `${page.url.origin}/spaces/${thread.space_slug}` },
+							{ name: 'Home', path: siteOrigin },
+							{ name: 'Threads', path: `${siteOrigin}/thread` },
+							{ name: thread.space_name ?? thread.space_slug, path: `${siteOrigin}/spaces/${thread.space_slug}` },
 							{ name: thread.title, path: canonical }
 						]
 					: [
-							{ name: 'Home', path: page.url.origin },
-							{ name: 'Threads', path: `${page.url.origin}/thread` },
+							{ name: 'Home', path: siteOrigin },
+							{ name: 'Threads', path: `${siteOrigin}/thread` },
 							{ name: thread.title, path: canonical }
 						]
 			)

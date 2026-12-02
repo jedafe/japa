@@ -27,6 +27,11 @@
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 	import { salaryPeriodLabel } from '#lib/utils/jobs.js';
 	import { currencySymbol } from '#lib/utils/currency.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -85,7 +90,7 @@
 	const title = $derived(job ? `${job.title} — ${siteName()}` : `Job — ${siteName()}`);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(job ? `${page.url.origin}/jobs/${job.slug}` : `${page.url.origin}/jobs`);
+	const canonical = $derived(job ? `${siteOrigin}/jobs/${job.slug}` : `${siteOrigin}/jobs`);
 	// Fallback excerpt when job.summary is null — strip HTML from the body
 	// so the meta description is never empty (ResolveMetadata fallback).
 	const fallbackDescription = $derived(
