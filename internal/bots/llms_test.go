@@ -300,6 +300,8 @@ func TestContentURLPath(t *testing.T) {
 		{"job_listing", "my-job", "/jobs/my-job"},
 		{"service_listing", "my-svc", "/services/my-svc"},
 		{"video", "my-video", "/video/my-video"},
+		{"list", "my-list", "/list/my-list"},
+		{"news", "my-news", "/news/my-news"},
 		{"unknown_type", "my-content", "/content/my-content"},
 		{"", "no-type", "/content/no-type"},
 	}

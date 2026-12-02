@@ -322,3 +322,23 @@ func TestHTMLToTextExcerpt(t *testing.T) {
 		})
 	}
 }
+
+func TestTypeFeedsIncludesNewsRouteFamily(t *testing.T) {
+	t.Parallel()
+
+	var found bool
+	for _, feed := range model.TypeFeeds() {
+		if feed.Prefix == "news" {
+			found = true
+			if feed.ContentType != "news" || feed.Label != "News" {
+				t.Fatalf("news feed registration = %+v, want content type news and label News", feed)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("TypeFeeds missing the /news/feed.xml registration")
+	}
+	if got := model.LinkPathFor("news"); got != "/news/" {
+		t.Fatalf("LinkPathFor(news) = %q, want /news/", got)
+	}
+}

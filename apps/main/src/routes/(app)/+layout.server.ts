@@ -118,7 +118,8 @@ export const load: LayoutServerLoad = async (event) => {
 		rid === '/(app)/story/[slug]' ||
 		rid === '/(app)/comparisons/[slug]' ||
 		rid === '/(app)/video/[slug]' ||
-		rid === '/(app)/list/[slug]';
+		rid === '/(app)/list/[slug]' ||
+		rid === '/(app)/news/[slug]';
 	const skipRightResolve = hideRight || (shellHideSidebar && !inPageAsideRoute);
 	const skipLeftResolve = hideLeft || shellHideSidebar;
 

@@ -62,7 +62,7 @@
 					blog_post: '/blog', guide: '/guide', discussion: '/thread', forum_thread: '/thread',
 					comparison: '/comparisons', story: '/story', achievement: '/achievements',
 					page: '/pages', job_listing: '/jobs', service_listing: '/services',
-					video: '/video', list: '/list'
+					video: '/video', list: '/list', news: '/news'
 					};
 					const prefix = row.entity_content_type && prefixes[row.entity_content_type] || '/content';
 					return `${PUBLIC_JC_SITE_URL}${prefix}/${slug}`;

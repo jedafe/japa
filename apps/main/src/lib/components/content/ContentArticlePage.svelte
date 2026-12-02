@@ -375,7 +375,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		blog_post: { name: 'Blog', path: '/blog' },
 		story: { name: 'Stories', path: '/stories' },
 		comparison: { name: 'Comparisons', path: '/comparisons' },
-		news: { name: 'Explore', path: '/explore' },
+		news: { name: 'News', path: '/news' },
 		video: { name: 'Explore', path: '/explore' }
 	};
 	// The visible back link and the BreadcrumbList share the same hub so the

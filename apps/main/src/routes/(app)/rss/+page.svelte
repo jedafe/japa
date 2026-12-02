@@ -47,7 +47,8 @@
 		{ name: t('rss.feed.jobs', 'Jobs'), desc: '', path: '/jobs/feed.xml' },
 		{ name: t('rss.feed.services', 'Services'), desc: '', path: '/services/feed.xml' },
 		{ name: t('rss.feed.videos', 'Videos'), desc: '', path: '/video/feed.xml' },
-		{ name: t('rss.feed.lists', 'Lists'), desc: '', path: '/list/feed.xml' }
+		{ name: t('rss.feed.lists', 'Lists'), desc: '', path: '/list/feed.xml' },
+		{ name: t('rss.feed.news', 'News'), desc: '', path: '/news/feed.xml' }
 	];
 
 	let copiedPath = $state<string | null>(null);

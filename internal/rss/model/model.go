@@ -146,6 +146,7 @@ var contentRoutePrefix = map[string]string{
 	"service_listing": "/services/",
 	"video":           "/video/", // §106 video posts live at /video/{slug}
 	"list":            "/list/",  // §14 list amendment
+	"news":            "/news/",  // §14 news route family
 }
 
 // federatableTypes is the shared AP/atproto content-type allowlist —
@@ -189,6 +190,7 @@ var typeFeeds = []TypeFeed{
 	{Prefix: "services", ContentType: "service_listing", Label: "Services"},
 	{Prefix: "video", ContentType: "video", Label: "Videos"},
 	{Prefix: "list", ContentType: "list", Label: "Lists"},
+	{Prefix: "news", ContentType: "news", Label: "News"},
 }
 
 // TypeFeeds returns the per-type feed registry — handlers mount a route per

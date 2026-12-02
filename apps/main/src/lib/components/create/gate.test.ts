@@ -82,6 +82,7 @@ describe('isExceptionRoute', () => {
 	});
 	it('matches the list single route (§14 list amendment)', () => {
 		expect(isExceptionRoute('/(app)/list/[slug]')).toBe(true);
+		expect(isExceptionRoute('/(app)/news/[slug]')).toBe(true);
 	});
 	it('does not match the home route', () => {
 		expect(isExceptionRoute('/(app)')).toBe(false);
