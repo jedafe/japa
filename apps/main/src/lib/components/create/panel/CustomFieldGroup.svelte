@@ -13,6 +13,7 @@
 	import { page } from '$app/state';
 	import { currencyName, currencySymbol, type CurrencyInfo } from '#lib/utils/currency.js';
 	import { t } from '#lib/i18n/index.js';
+	import { customFieldOptionSource as optionSource } from '../customFieldSources.js';
 
 	interface Props {
 		fields: CustomFieldDef[];
@@ -23,9 +24,12 @@
 		 *  page's space currency); denomination fallback for
 		 *  currency/price_range fields with no options.currency_code. */
 		contextCurrencyCode?: string;
+		/** content.max_tags — enforced when a sourced repeater is the
+		 *  canonical tag editor (§06/§14). */
+		maxTagItems?: number;
 	}
 
-	let { fields, values, onvalues, onedit, contextCurrencyCode = '' }: Props = $props();
+	let { fields, values, onvalues, onedit, contextCurrencyCode = '', maxTagItems }: Props = $props();
 
 	function setField(key: string, val: unknown) {
 		onvalues({ ...values, [key]: val });
@@ -388,18 +392,6 @@
 	// config (repeater item_fields, number min/max) — optionList normalizes.
 	function optionList(field: CustomFieldDef): (string | { value: string; label: string })[] {
 		return Array.isArray(field.options) ? field.options : [];
-	}
-
-	// §06 suggest/select/repeater fields can declare a named option source
-	// instead of a static list — {"source":"geo_countries"} pulls countries
-	// from GET /geo/countries, {"source":"tags"} server-searches GET /tags?q=,
-	// and {"source":"wallet_currencies"} pulls GET /currencies (Rule 16, §58).
-	function optionSource(field: CustomFieldDef): string | null {
-		const o = field.options;
-		if (o && !Array.isArray(o) && typeof (o as { source?: unknown }).source === 'string') {
-			return (o as { source: string }).source;
-		}
-		return null;
 	}
 
 	// §06/§58 'currency'/'price_range' fields are denominated by the field's
@@ -889,6 +881,7 @@
 						clearLabel={t('common.clear', 'Clear')}
 						loadingLabel={t('common.loading', 'Loading...')}
 						removeLabel={t('common.remove', 'Remove')}
+						maxValues={optionSource(field) === 'tags' ? maxTagItems : undefined}
 					/>
 				{:else}
 				{#each (Array.isArray(values[field.key]) ? (values[field.key] as unknown[]) : []) as item, idx (idx)}

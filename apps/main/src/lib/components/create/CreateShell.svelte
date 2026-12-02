@@ -7,6 +7,7 @@
 	import { t } from '#lib/i18n/index.js';
 	import { ComposerState, type ComposerDeps } from './composerState.svelte';
 	import { evaluatePublish, hasRequiredFieldValue } from './gate';
+	import { firstTagSourcedRepeaterKey, stringArrayValue, uniqueStrings } from './customFieldSources.js';
 	import { resolveType } from './contentTypeRegistry';
 	import * as createApi from '#lib/api/create.js';
 	import { classifyError } from '#lib/api/create.js';
@@ -180,9 +181,17 @@
 	// draft.publish_at is a zoned ISO instant (timestamptz) — convert to the
 	// browser-local "YYYY-MM-DDTHH:mm" the datetime-local input requires.
 	let publishAt = $state<string | null>(untrack(() => isoToLocalDateTime(draft?.publish_at)));
-	let tags = $state<string[]>(untrack(() => draftTags ?? []));
+	const initialTagSync = untrack(() => {
+		const values = { ...(draft?.field_values ?? {}) } as Record<string, unknown>;
+		const key = firstTagSourcedRepeaterKey(fieldGroups.filter((g) => g.slug === `${selectedType.value}_fields`));
+		if (!key) return { values, tags: draftTags ?? [] };
+		const merged = uniqueStrings([...(draftTags ?? []), ...stringArrayValue(values[key])]);
+		if (merged.length > 0 || key in values) values[key] = merged;
+		return { values, tags: merged };
+	});
+	let tags = $state<string[]>(initialTagSync.tags);
 	let seriesId = $state<string | null>(untrack(() => draftSeriesId ?? null));
-	let fieldValues = $state<Record<string, unknown>>(untrack(() => draft?.field_values ?? {}));
+	let fieldValues = $state<Record<string, unknown>>(initialTagSync.values);
 	let coverMediaId = $state<string | null>(untrack(() => coverMedia?.id ?? null));
 	let coverPreviewUrl = $state<string | null>(untrack(() => coverMedia?.url ?? null));
 	// SEO + feature image fields (migration 000165).
@@ -287,6 +296,8 @@
 		}
 		return merged;
 	});
+
+	const canonicalTagFieldKey = $derived(firstTagSourcedRepeaterKey(allFieldGroups));
 
 	// Only persist field_values for the custom field groups that are active
 	// for the current content type. Prevents guide category field values from
@@ -517,6 +528,34 @@
 		composer?.markDirty();
 	}
 
+	function sameStringList(a: string[], b: string[]): boolean {
+		return a.length === b.length && a.every((value, index) => value === b[index]);
+	}
+
+	function applyCustomFieldValues(next: Record<string, unknown>) {
+		const key = canonicalTagFieldKey;
+		if (!key) {
+			fieldValues = next;
+			return;
+		}
+		const nextTags = uniqueStrings(stringArrayValue(next[key]));
+		const rawTags = stringArrayValue(next[key]);
+		fieldValues = sameStringList(rawTags, nextTags) ? next : { ...next, [key]: nextTags };
+		if (!sameStringList(tags, nextTags)) tags = nextTags;
+	}
+
+	function setCanonicalTags(next: string[]) {
+		const deduped = uniqueStrings(next);
+		tags = deduped;
+		const key = canonicalTagFieldKey;
+		if (key) fieldValues = { ...fieldValues, [key]: deduped };
+	}
+
+	function handleCustomFieldValues(next: Record<string, unknown>) {
+		applyCustomFieldValues(next);
+		markDirty();
+	}
+
 	// Shared by the header type Autocomplete and the studio layout's mobile
 	// content-type modal — both keep the ?type= param and dirty state in sync.
 	function selectTypeByValue(value: string) {
@@ -532,6 +571,8 @@
 			url.searchParams.delete('category');
 		}
 		goto(url, { shallow: true, replace: true });
+		const tagKey = firstTagSourcedRepeaterKey(fieldGroups.filter((g) => g.slug === `${selectedType.value}_fields`));
+		if (tagKey) fieldValues = { ...fieldValues, [tagKey]: tags };
 		markDirty();
 	}
 
@@ -811,7 +852,7 @@
 					bodyHtml = payload.body;
 				}
 				if (payload.fieldValues) {
-					fieldValues = { ...fieldValues, ...payload.fieldValues };
+					applyCustomFieldValues({ ...fieldValues, ...payload.fieldValues });
 				}
 				// §20 assist actions: summarize→meta description, og→meta
 				// title+description, generate-tags→merge into the tag field
@@ -819,7 +860,7 @@
 				if (payload.metaTitle) metaTitle = payload.metaTitle;
 				if (payload.metaDescription) metaDescription = payload.metaDescription;
 				if (payload.tags && payload.tags.length > 0) {
-					tags = [...new Set([...tags, ...payload.tags])].slice(0, maxTags);
+					setCanonicalTags([...new Set([...tags, ...payload.tags])].slice(0, maxTags));
 				}
 				markDirty();
 			}}
@@ -834,7 +875,8 @@
 						<CustomFieldGroupCmp
 							fields={group.fields}
 							values={fieldValues}
-							onvalues={(v) => { fieldValues = v; markDirty(); }}
+							maxTagItems={maxTags}
+							onvalues={handleCustomFieldValues}
 							onedit={markDirty}
 						/>
 					</div>
@@ -917,6 +959,7 @@
 			spaceIds={spaceIds}
 			tags={tags}
 			maxTags={maxTags}
+			hideTags={!!canonicalTagFieldKey}
 			coverMediaId={coverMediaId}
 			coverPreviewUrl={coverPreviewUrl}
 			metaTitle={metaTitle}
@@ -945,7 +988,7 @@
 			}}
 			onspacefocus={() => focusedField = 'space'}
 			ontags={(next) => {
-				tags = next;
+				setCanonicalTags(next);
 				markDirty();
 			}}
 			ontagsfocus={() => focusedField = 'tags'}

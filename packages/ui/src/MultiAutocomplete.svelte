@@ -27,6 +27,8 @@
 		onchange?: (values: string[]) => void;
 		/** Allow committing a typed value not in the option list. */
 		allowFreeText?: boolean;
+		/** Optional maximum number of selected values. */
+		maxValues?: number | null;
 		/** Input id (for label association). */
 		id?: string;
 		/** Disable interaction. */
@@ -50,6 +52,7 @@
 		labels = {},
 		onchange,
 		allowFreeText = false,
+		maxValues = null,
 		id,
 		disabled = false,
 		class: wrapperClass = '',
@@ -70,6 +73,7 @@
 
 	function add(item: AutocompleteItem) {
 		if (disabled || values.includes(item.id)) return;
+		if (maxValues != null && values.length >= maxValues) return;
 		learnedLabels[item.id] = item.label;
 		onchange?.([...values, item.id]);
 	}
