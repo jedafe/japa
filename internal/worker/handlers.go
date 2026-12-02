@@ -2121,26 +2121,87 @@ func HandleSearchIndexSync(ctx context.Context, t *asynq.Task) error {
 		entityType = entityTypeContent
 	}
 
+	handled := false
+	var firstErr error
+
 	// Handle delete operation. An unmapped entity_type is skipped with a
 	// warning rather than written to a fallback index — silently targeting
 	// a nonexistent index is how deleted content stayed searchable (the
 	// old "contents" fallback was never a real index).
 	if payload.Operation == "delete" {
 		indexName := entityTypeIndexNames[entityType]
-		if indexName == "" {
-			slog.Warn("task:search:index_entity: delete for unmapped entity type, skipping", "entity_type", entityType)
-			return nil
+		if indexName != "" {
+			handled = true
+			firstErr = searchIndexer.DeleteDocument(ctx, indexName, entityID.Bytes)
 		}
-
-		return searchIndexer.DeleteDocument(ctx, indexName, entityID.Bytes)
+	} else if indexFn, ok := entityIndexers(searchIndexer)[entityType]; ok {
+		handled = true
+		firstErr = indexFn(ctx, entityID.Bytes)
 	}
 
-	if indexFn, ok := entityIndexers(searchIndexer)[entityType]; ok {
-		return indexFn(ctx, entityID.Bytes)
+	// Entity-bound wiki pages inherit the backing row's slug, liveness,
+	// discriminator, and host space. Most backing kinds are not searchable
+	// entities themselves, so this fan-out is the trigger that keeps their
+	// dependent wiki documents correct after promoter/admin lifecycle writes.
+	if wikiBackingEntityTypes[entityType] {
+		handled = true
+		if err := resyncWikiPagesForEntity(ctx, searchIndexer, entityType, entityID); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 
-	slog.Warn("task:search:index_entity: unknown entity type, skipping", "entity_type", entityType)
+	if !handled {
+		slog.Warn("task:search:index_entity: unknown entity type, skipping", "entity_type", entityType, "operation", payload.Operation)
+	}
 
+	return firstErr
+}
+
+// wikiBackingEntityTypes are the seeded wiki_entity_kinds whose rows can own
+// entity-bound wiki pages. They may or may not have a first-class public
+// search index; either way a lifecycle mutation must fan out to dependent
+// wiki pages because the wiki document denormalizes their canonical URL.
+var wikiBackingEntityTypes = map[string]bool{
+	"visa_route":   true,
+	"organization": true,
+	"bank":         true,
+	"embassy":      true,
+	"course":       true,
+	"program":      true,
+	"scholarship":  true,
+}
+
+// resyncWikiPagesForEntity resyncs every wiki page bound to one backing
+// entity. IndexWikiPage reapplies the live-entity gate, so both update and
+// delete operations converge here: live rows are corrected and dead rows are
+// evicted. Individual page failures are aggregated into one retryable error.
+func resyncWikiPagesForEntity(ctx context.Context, ix SearchIndexer, entityType string, entityID pgtype.UUID) error {
+	if dbPool == nil {
+		return fmt.Errorf("db pool not initialized")
+	}
+
+	ids, err := gen.New(dbPool.Writer).ListWikiPageIDsByEntity(ctx, gen.ListWikiPageIDsByEntityParams{
+		EntityType: &entityType,
+		EntityID:   entityID,
+	})
+	if err != nil {
+		return fmt.Errorf("listing wiki pages for %s %s: %w", entityType, entityID.String(), err)
+	}
+
+	failed := 0
+	var firstErr error
+	for _, id := range ids {
+		if err := ix.IndexWikiPage(ctx, id.Bytes); err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+
+	if firstErr != nil {
+		return fmt.Errorf("resyncing %d/%d dependent wiki pages for %s %s: %w", failed, len(ids), entityType, entityID.String(), firstErr)
+	}
 	return nil
 }
 
@@ -2323,8 +2384,8 @@ func HandleSearchReindexAll(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-// HandleSearchReindexSpaceEntities resyncs every forum thread and content
-// row inside one space. Both inherit space visibility (§05): a space going
+// HandleSearchReindexSpaceEntities resyncs every forum thread, content
+// row, and wiki page inside one space. Both inherit space visibility (§05): a space going
 // private, deleted, suspended, or back to public changes what its entities
 // may expose in the index, so the owning paths enqueue this fan-out and the
 // per-entity index gates decide upsert vs. delete. The ID listings
@@ -2341,13 +2402,14 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 	}
 
 	// Two modes: {"space_id"} lists current entities (visibility/status
-	// changes — the space row still exists), or {"thread_ids","content_ids"}
+	// changes — the space row still exists), or {"thread_ids","content_ids","wiki_page_ids"}
 	// resyncs explicit sets (space deletion — space_id is SET NULL by the
 	// delete, so the caller must capture IDs beforehand).
 	var payload struct {
-		SpaceID    string   `json:"space_id"`
-		ThreadIDs  []string `json:"thread_ids"`
-		ContentIDs []string `json:"content_ids"`
+		SpaceID     string   `json:"space_id"`
+		ThreadIDs   []string `json:"thread_ids"`
+		ContentIDs  []string `json:"content_ids"`
+		WikiPageIDs []string `json:"wiki_page_ids"`
 	}
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		slog.Error("task:search:reindex_space_entities: invalid payload", "error", err)
@@ -2367,7 +2429,7 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 	}
 
 	var threadIDs, contentIDs, wikiPageIDs []pgtype.UUID
-	if len(payload.ThreadIDs) > 0 || len(payload.ContentIDs) > 0 {
+	if len(payload.ThreadIDs) > 0 || len(payload.ContentIDs) > 0 || len(payload.WikiPageIDs) > 0 {
 		var err error
 		threadIDs, err = parseIDs(payload.ThreadIDs, "thread_id")
 		if err != nil {
@@ -2375,6 +2437,11 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 			return err
 		}
 		contentIDs, err = parseIDs(payload.ContentIDs, "content_id")
+		if err != nil {
+			slog.Error("task:search:reindex_space_entities", "error", err)
+			return err
+		}
+		wikiPageIDs, err = parseIDs(payload.WikiPageIDs, "wiki_page_id")
 		if err != nil {
 			slog.Error("task:search:reindex_space_entities", "error", err)
 			return err
@@ -2396,13 +2463,9 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 		if err != nil {
 			return fmt.Errorf("listing space content: %w", err)
 		}
-		wikiRows, err := q.ListWikiPagesBySpaceID(ctx, spaceID)
+		wikiPageIDs, err = q.ListWikiPageIDsBySpace(ctx, spaceID)
 		if err != nil {
 			return fmt.Errorf("listing space wiki pages: %w", err)
-		}
-		wikiPageIDs = make([]pgtype.UUID, 0, len(wikiRows))
-		for _, row := range wikiRows {
-			wikiPageIDs = append(wikiPageIDs, row.ID)
 		}
 	}
 
@@ -2437,7 +2500,7 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 		"resynced", resynced, "failed", failed)
 
 	if firstErr != nil {
-		return fmt.Errorf("resyncing %d/%d entities: %w", failed, len(threadIDs)+len(contentIDs), firstErr)
+		return fmt.Errorf("resyncing %d/%d entities: %w", failed, len(threadIDs)+len(contentIDs)+len(wikiPageIDs), firstErr)
 	}
 	return nil
 }

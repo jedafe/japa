@@ -1479,6 +1479,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 		// by space_id would find nothing.
 		threadIDs, _ := h.Service.write.ListForumThreadIDsBySpace(r.Context(), id)
 		contentIDs, _ := h.Service.write.ListContentIDsBySpace(r.Context(), id)
+		wikiPageIDs, _ := h.Service.write.ListWikiPageIDsBySpace(r.Context(), id)
 
 		if err := h.Service.HardDeleteSpace(r.Context(), id); err != nil {
 			handleServiceError(w, err)
@@ -1486,7 +1487,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 		}
 
 		h.Service.EnqueueSearchIndex(r.Context(), id, "delete")
-		h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs)
+		h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs, wikiPageIDs)
 		h.purgeSpaceRAG(r.Context(), id)
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"status": "deleted", "force": "true"}})
 
@@ -1534,6 +1535,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 	// by space_id would find nothing.
 	threadIDs, _ := h.Service.write.ListForumThreadIDsBySpace(r.Context(), id)
 	contentIDs, _ := h.Service.write.ListContentIDsBySpace(r.Context(), id)
+	wikiPageIDs, _ := h.Service.write.ListWikiPageIDsBySpace(r.Context(), id)
 
 	if err := h.Service.DeleteSpace(r.Context(), id); err != nil {
 		handleServiceError(w, err)
@@ -1542,7 +1544,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 
 	// Remove the space from the Meilisearch index (BL-004).
 	h.Service.EnqueueSearchIndex(r.Context(), id, "delete")
-	h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs)
+	h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs, wikiPageIDs)
 
 	// RAG purge — fire-and-forget (§69/ADR-069 BUG-001 fix: deleted spaces
 	// must not be retrievable in RAG).

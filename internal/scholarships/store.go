@@ -18,6 +18,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // Store wraps the sqlc-generated Queries for the scholarship finder.
@@ -318,6 +319,7 @@ func (s *Store) AdminCreateScholarship(ctx context.Context, arg gen.CreateSchola
 		return gen.Scholarship{}, fmt.Errorf("scholarships: admin create: %w", err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "scholarship", row.ID)
 	return row, nil
 }
 
@@ -328,6 +330,7 @@ func (s *Store) AdminUpdateScholarship(ctx context.Context, arg gen.UpdateSchola
 		return fmt.Errorf("scholarships: admin update: %w", err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "scholarship", arg.ID)
 	return nil
 }
 
@@ -360,6 +363,7 @@ func (s *Store) AdminDeleteScholarship(ctx context.Context, id pgtype.UUID) erro
 		return fmt.Errorf("scholarships: admin delete: %w", err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "scholarship", id)
 	return nil
 }
 
@@ -602,6 +606,7 @@ func (s *Store) UpdateScholarship(ctx context.Context, id pgtype.UUID, in Update
 		return gen.Scholarship{}, fmt.Errorf("scholarships: update: %w", err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "scholarship", row.ID)
 	return row, nil
 }
 
@@ -633,5 +638,6 @@ func (s *Store) DeleteScholarship(ctx context.Context, id pgtype.UUID) error {
 		return errors.New("scholarships: delete: no rows affected")
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "scholarship", id)
 	return nil
 }

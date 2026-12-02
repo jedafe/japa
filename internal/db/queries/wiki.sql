@@ -122,6 +122,25 @@ JOIN spaces sp ON sp.id = wp.space_id
 WHERE sp.slug = @space_slug AND sp.deleted_at IS NULL AND wp.is_active = true
 ORDER BY wp.category, wp.title;
 
+
+-- name: ListWikiPageIDsBySpace :many
+-- Unfiltered ID listing for search fan-outs. Visibility/status/delete
+-- decisions belong to IndexWikiPage; deletion paths must include inactive
+-- and tombstoned rows so their stale documents are purged too.
+SELECT id
+FROM wiki_pages
+WHERE space_id = @space_id
+ORDER BY id;
+
+-- name: ListWikiPageIDsByEntity :many
+-- Unfiltered dependent-page listing for backing-entity lifecycle fan-outs.
+-- IndexWikiPage decides whether each page still qualifies; missing/inactive
+-- backing entities must purge stale documents rather than filter here.
+SELECT id
+FROM wiki_pages
+WHERE entity_type = @entity_type AND entity_id = @entity_id
+ORDER BY id;
+
 -- name: ListWikiPagesBySpaceID :many
 SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        wp.is_active, wp.is_featured, wp.is_locked, wp.created_by,

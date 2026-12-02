@@ -33,12 +33,13 @@ type Store struct {
 	pool  *db.DB
 	read  *gen.Queries
 	write *gen.Queries
-	// pageLifecycleHook fires after mutations that change a page's
-	// is_japabot_indexed state — UpdatePage when is_active/is_locked are
-	// passed, and both delete paths. Registered by Service so every write
-	// path — REST handlers and the agent tool registry, which invokes
-	// these store methods directly — keeps content_embeddings in step
-	// (§69/ADR-069). Nil hook is a no-op.
+	// pageLifecycleHook fires after mutations that change a page's public
+	// prose/indexability state — approval of a page-bound prose revision,
+	// UpdatePage when is_active/is_locked are passed, and both delete paths.
+	// Registered by Service so every write path — REST handlers, super-admin
+	// auto-approval, and the agent tool registry, which invokes these store
+	// methods directly — keeps content embeddings and site search in step
+	// (§69/ADR-069, §13/§80). Nil hook is a no-op.
 	pageLifecycleHook func(ctx context.Context, pageID pgtype.UUID)
 	// threadAnchorHook fires on the writes that change whether a page may
 	// hold a public /thread: UpdatePage when is_active is passed, and both
@@ -873,6 +874,14 @@ func (s *Store) ApproveRevisionByID(ctx context.Context, revID, reviewerID pgtyp
 
 	if err := tx.Commit(ctx); err != nil {
 		return WikiRevision{}, fmt.Errorf("wiki: approve: commit: %w", err)
+	}
+
+	// Approval is what makes prose public. The hook must live at the store
+	// boundary too because super-admin submission paths auto-approve through
+	// Store.ApproveRevisionByID directly, bypassing Service.ReviewRevision.
+	// Fields-only approvals do not alter the searchable prose document.
+	if s.pageLifecycleHook != nil && r.WikiPageID.Valid && r.Kind != "fields" {
+		s.pageLifecycleHook(ctx, r.WikiPageID)
 	}
 
 	return r, nil

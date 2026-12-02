@@ -3244,6 +3244,71 @@ func (q *Queries) ListWikiEntityKinds(ctx context.Context) ([]ListWikiEntityKind
 	return items, nil
 }
 
+const listWikiPageIDsByEntity = `-- name: ListWikiPageIDsByEntity :many
+SELECT id
+FROM wiki_pages
+WHERE entity_type = $1 AND entity_id = $2
+ORDER BY id
+`
+
+type ListWikiPageIDsByEntityParams struct {
+	EntityType *string     `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+// Unfiltered dependent-page listing for backing-entity lifecycle fan-outs.
+// IndexWikiPage decides whether each page still qualifies; missing/inactive
+// backing entities must purge stale documents rather than filter here.
+func (q *Queries) ListWikiPageIDsByEntity(ctx context.Context, arg ListWikiPageIDsByEntityParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listWikiPageIDsByEntity, arg.EntityType, arg.EntityID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiPageIDsBySpace = `-- name: ListWikiPageIDsBySpace :many
+SELECT id
+FROM wiki_pages
+WHERE space_id = $1
+ORDER BY id
+`
+
+// Unfiltered ID listing for search fan-outs. Visibility/status/delete
+// decisions belong to IndexWikiPage; deletion paths must include inactive
+// and tombstoned rows so their stale documents are purged too.
+func (q *Queries) ListWikiPageIDsBySpace(ctx context.Context, spaceID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listWikiPageIDsBySpace, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWikiPageSearchIDs = `-- name: ListWikiPageSearchIDs :many
 SELECT wp.id, wp.created_at
 FROM wiki_pages wp

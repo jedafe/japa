@@ -1327,7 +1327,7 @@ func (ix *Indexer) IndexWikiPage(ctx context.Context, pageID [16]byte) error {
 	// Space-bound pages are the common destination-wiki form. Entity-bound
 	// pages canonicalize through /wiki/e/{type}/{entity}/{page}.
 	if row.SpaceID.Valid {
-		if row.SpaceSlug == "" || row.SpaceStatus != "active" || row.SpaceVisibility != "public" || boolSearchValue(row.SpaceDeleted) {
+		if row.SpaceSlug == "" || row.SpaceStatus != "active" || row.SpaceVisibility != "public" || wikiSpaceDeleted(row.SpaceDeleted) {
 			return deleteStale()
 		}
 		doc.URL = "/wiki/" + row.SpaceSlug + "/" + row.Slug
@@ -1436,17 +1436,12 @@ func searchInterfaceString(v any) string {
 	}
 }
 
-func boolSearchValue(v any) bool {
-	switch t := v.(type) {
-	case bool:
-		return t
-	case string:
-		return t == "true" || t == "t"
-	case []byte:
-		return string(t) == "true" || string(t) == "t"
-	default:
-		return false
-	}
+// wikiSpaceDeleted interprets the text projection of spaces.deleted_at in
+// GetWikiPageSearchDocument. sqlc cannot infer the COALESCE text type through
+// the LEFT JOIN, so the row reaches us as any; any non-empty timestamp means
+// the parent space is tombstoned.
+func wikiSpaceDeleted(v any) bool {
+	return searchInterfaceString(v) != ""
 }
 
 // ---------------------------------------------------------------------------

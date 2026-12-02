@@ -222,6 +222,9 @@ func (p *ScholarshipPromoter) Promote(ctx context.Context, recordID uuid.UUID) (
 		(result.Action == ActionCreated || result.Action == ActionUpdated) {
 		worker.EnqueueAtprotoPublishContent(ctx, uuidToPg(result.ContentID))
 	}
+	if err == nil && result.DomainID != uuid.Nil {
+		worker.EnqueueSearchIndexSync(ctx, "scholarship", uuidToPg(result.DomainID))
+	}
 	return result, err
 }
 

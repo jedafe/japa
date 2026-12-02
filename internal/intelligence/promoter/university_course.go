@@ -24,6 +24,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/stores"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // iso4217 is a strict 3-letter currency check — anything else fails the
@@ -101,6 +102,14 @@ var ErrNotUniversityCourse = errors.New("promoter: intel record is not a univers
 // (course_id, university_id) pair inside the path — so this Promote writes
 // the promoteDomain skeleton's flow directly.
 func (p *UniversityCoursePromoter) Promote(ctx context.Context, recordID uuid.UUID) (PromoteResult, error) {
+	result, err := p.promote(ctx, recordID)
+	if err == nil && result.DomainID != uuid.Nil {
+		worker.EnqueueSearchIndexSync(ctx, "course", uuidToPg(result.DomainID))
+	}
+	return result, err
+}
+
+func (p *UniversityCoursePromoter) promote(ctx context.Context, recordID uuid.UUID) (PromoteResult, error) {
 	pgID := uuidToPg(recordID)
 
 	record, err := p.store.GetIntelRecord(ctx, pgID)

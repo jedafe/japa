@@ -1121,6 +1121,12 @@ func (s *Service) ClearRevisions(ctx context.Context, pageID pgtype.UUID) (int64
 		return 0, fmt.Errorf("wiki: clear revisions: %w", err)
 	}
 
+	// Clearing resolved history can withdraw the latest approved prose (or
+	// expose an older approved revision), so refresh both search indexes.
+	if n > 0 {
+		s.onPageLifecycle(ctx, pageID)
+	}
+
 	return n, nil
 }
 
@@ -1188,6 +1194,13 @@ func (s *Service) approveOpsRevision(ctx context.Context, revID, reviewerID pgty
 
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("wiki: approve ops: commit: %w", err)
+	}
+
+	// Mixed/prose ops approvals publish a new searchable revision. This path
+	// shares one caller-owned transaction, so the store-level post-commit
+	// hook in ApproveRevisionByID cannot fire here.
+	if rev.WikiPageID.Valid && rev.Kind != "fields" {
+		s.onPageLifecycle(ctx, rev.WikiPageID)
 	}
 
 	s.propagateFields(ctx, rev, ops)

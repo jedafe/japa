@@ -123,3 +123,17 @@ func TestCanonicalWikiTypeSlug(t *testing.T) {
 		t.Fatalf("generic fallback = %q, want visa_route", got)
 	}
 }
+
+func TestWikiSpaceDeletedProjection(t *testing.T) {
+	t.Parallel()
+
+	if wikiSpaceDeleted("") {
+		t.Fatal("empty space_deleted projection must mean live parent space")
+	}
+	if !wikiSpaceDeleted("2026-04-24 00:00:00+00") {
+		t.Fatal("non-empty timestamp projection must mean tombstoned parent space")
+	}
+	if !wikiSpaceDeleted([]byte("2026-04-24 00:00:00+00")) {
+		t.Fatal("byte timestamp projection must mean tombstoned parent space")
+	}
+}

@@ -1594,3 +1594,34 @@ func TestSubmitRevision_SuperAdminDirectPublish(t *testing.T) {
 		t.Fatalf("expected approved revision, got %q", rev.Status)
 	}
 }
+
+// TestApproveRevisionByIDFiresLifecycleHook regression-covers the search/RAG
+// lifecycle boundary: super-admin submission paths approve through the store
+// directly, so the post-commit page hook must live below the service layer.
+func TestApproveRevisionByIDFiresLifecycleHook(t *testing.T) {
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	fx := seedOpsFixture(t, ctx, database)
+
+	revID, err := store.SubmitRevision(ctx, fx.pageID, fx.userID, "content",
+		json.RawMessage(`{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"approved prose"}]}]}`),
+		nil, "lifecycle hook coverage", nil, pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("SubmitRevision: %v", err)
+	}
+
+	calls := 0
+	store.SetPageLifecycleHook(func(_ context.Context, pageID pgtype.UUID) {
+		calls++
+		if pageID != fx.pageID {
+			t.Errorf("hook page id = %s, want %s", pageID.String(), fx.pageID.String())
+		}
+	})
+
+	if _, err := store.ApproveRevisionByID(ctx, revID, fx.userID, "ok"); err != nil {
+		t.Fatalf("ApproveRevisionByID: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("lifecycle hook calls = %d, want 1", calls)
+	}
+}

@@ -2945,7 +2945,6 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// into the wiki service/handlers. These are wired here because ragService
 	// is created above; the wiki handlers were created earlier at line ~1028.
 	wikiService.SetValkey(vkClient.Redis())
-	wikiHandlers.SetRAGIndexer(ragService)
 	// Service-level RAG injection registers the store's page lifecycle
 	// hook — the agent tool registry calls wikiStore.UpdatePage /
 	// DeleteWikiPage directly, so embedding sync must live below the

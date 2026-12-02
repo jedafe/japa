@@ -516,7 +516,14 @@ type mediaURLResolver interface {
 
 // NewService creates a wiki service.
 func NewService(store *Store, settings *config.Settings) *Service {
-	return &Service{store: store, settings: settings}
+	s := &Service{store: store, settings: settings}
+	// Site search must stay in step even when the optional RAG indexer is
+	// disabled, so the store lifecycle hook is registered unconditionally.
+	// SetRAGIndexer only controls the embedding half of onPageLifecycle.
+	if store != nil {
+		store.SetPageLifecycleHook(s.onPageLifecycle)
+	}
+	return s
 }
 
 // SetFeatureChecker injects the feature flag checker so Enabled can read the
@@ -1902,15 +1909,11 @@ func (s *Service) ApprovedPageContent(ctx context.Context, pageID pgtype.UUID) (
 }
 
 // SetRAGIndexer injects the RAG indexer for lifecycle-driven embedding
-// sync (§69/ADR-069). Installing it also registers the store's page
-// lifecycle hook, so writes that reach the store directly — the agent
-// tool registry's wiki_page update/delete path — keep content_embeddings
-// in step exactly like the REST handlers.
+// sync (§69/ADR-069). The store's page lifecycle hook itself is registered
+// by NewService unconditionally because Meilisearch sync must run even when
+// embeddings are disabled.
 func (s *Service) SetRAGIndexer(ri ragIndexer) {
 	s.rag = ri
-	if ri != nil {
-		s.store.SetPageLifecycleHook(s.onPageLifecycle)
-	}
 }
 
 // onPageLifecycle re-aligns a page's content_embeddings with its
@@ -2096,7 +2099,14 @@ func (s *Service) DeletePage(ctx context.Context, pageID pgtype.UUID, force bool
 // pgx.ErrNoRows (missing/already-deleted) and ErrRevisionNotDeleted (force
 // on a live row) — the handler maps them to 404/409.
 func (s *Service) DeleteRevision(ctx context.Context, revID pgtype.UUID, force bool) error {
-	var err error
+	// Load before deleting so the host page can be resynced afterwards —
+	// removing the latest approved prose can make the page ineligible for
+	// search, or can expose an earlier approved revision as the new excerpt.
+	rev, err := s.store.GetRevision(ctx, revID)
+	if err != nil {
+		return err
+	}
+
 	if force {
 		err = s.store.HardDeleteWikiRevision(ctx, revID)
 	} else {
@@ -2109,6 +2119,10 @@ func (s *Service) DeleteRevision(ctx context.Context, revID pgtype.UUID, force b
 		}
 
 		return fmt.Errorf("wiki: delete revision: %w", err)
+	}
+
+	if rev.WikiPageID.Valid && rev.Status == "approved" && rev.Kind != "fields" {
+		s.onPageLifecycle(ctx, rev.WikiPageID)
 	}
 
 	return nil

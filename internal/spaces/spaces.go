@@ -586,8 +586,8 @@ func (s *Service) EnqueueSpaceEntitiesReindex(ctx context.Context, spaceID pgtyp
 // delete NULLs each entity's space_id (ON DELETE SET NULL), so the IDs
 // must be captured before the delete commits. Best-effort — never fails
 // the caller.
-func (s *Service) EnqueueSpaceEntitiesReindexByIDs(ctx context.Context, threadIDs, contentIDs []pgtype.UUID) {
-	if s.enqueuer == nil || (len(threadIDs) == 0 && len(contentIDs) == 0) {
+func (s *Service) EnqueueSpaceEntitiesReindexByIDs(ctx context.Context, threadIDs, contentIDs, wikiPageIDs []pgtype.UUID) {
+	if s.enqueuer == nil || (len(threadIDs) == 0 && len(contentIDs) == 0 && len(wikiPageIDs) == 0) {
 		return
 	}
 
@@ -599,12 +599,13 @@ func (s *Service) EnqueueSpaceEntitiesReindexByIDs(ctx context.Context, threadID
 		return out
 	}
 	payload, _ := json.Marshal(map[string][]string{
-		"thread_ids":  toStrings(threadIDs),
-		"content_ids": toStrings(contentIDs),
+		"thread_ids":    toStrings(threadIDs),
+		"content_ids":   toStrings(contentIDs),
+		"wiki_page_ids": toStrings(wikiPageIDs),
 	})
 	if err := s.enqueuer.Enqueue(worker.TypeSearchReindexSpaceEntities, payload); err != nil {
 		slog.Warn("spaces: failed to enqueue search:reindex_space_entities",
-			"threads", len(threadIDs), "contents", len(contentIDs), "error", err)
+			"threads", len(threadIDs), "contents", len(contentIDs), "wiki_pages", len(wikiPageIDs), "error", err)
 	}
 }
 
