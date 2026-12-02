@@ -60,6 +60,8 @@
 		onFollow, onMute, onReport, onInvite
 	}: Props = $props();
 
+		const actionCount = $derived(1 + (canInvite ? 1 : 0) + (showWikiLink ? 1 : 0));
+
 	function fmt(n: number): string {
 		return n >= 1000
 			? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, '')}k`
@@ -147,7 +149,7 @@
 					<div class="flex-1"></div>
 				{/if}
 
-				<div class="flex w-full shrink-0 flex-wrap items-center justify-between gap-3 sm:w-auto sm:justify-end">
+				<div class="flex w-full shrink-0 flex-wrap items-center gap-3 sm:w-auto sm:justify-end {actionCount > 1 ? 'justify-between' : 'justify-center'}">
 					<!-- Follow renders for guests too — the handler redirects to
 					     /login before touching the API. -->
 					<button
