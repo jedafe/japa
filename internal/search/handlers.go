@@ -1447,17 +1447,19 @@ func mapAutocompleteResults(indexResults []IndexResult) []AutocompleteSuggestion
 		}
 	}
 
-	// §54 omnibus — contents surface first in the omnibox: content-type
-	// suggestions lead, followed by users, spaces, tags, and doc pages,
-	// preserving relative order within each group.
+	// §54 omnibus — canonical read destinations surface first in the
+	// omnibox: content and wiki-page suggestions lead, followed by users,
+	// spaces, tags, docs, organizations, and courses, preserving relative
+	// order within each group. Wiki pages must lead before the response cap
+	// or an exact wiki match can be crowded out by looser space/tag hits.
 	ordered := make([]AutocompleteSuggestion, 0, len(suggestions))
 	for _, s := range suggestions {
-		if s.Type == "content" {
+		if s.Type == "content" || s.Type == "wiki_page" {
 			ordered = append(ordered, s)
 		}
 	}
 	for _, s := range suggestions {
-		if s.Type != "content" {
+		if s.Type != "content" && s.Type != "wiki_page" {
 			ordered = append(ordered, s)
 		}
 	}
