@@ -30,7 +30,13 @@ type StubBinder struct {
 // convention: the feature-flag stem ("arrival_checklist" for
 // "arrival_checklist.enabled") — the frontend CTA resolves its i18n copy
 // from the same stem and falls back generically when no keys exist.
-func (b *StubBinder) GuideToolLinks(ctx context.Context, _ pgtype.UUID, _ string, fieldValues []byte) ([]Link, error) {
+func (b *StubBinder) GuideToolLinks(ctx context.Context, _ pgtype.UUID, guideCategory string, fieldValues []byte) ([]Link, error) {
+	// A categorized guide belongs to its category binder — editors
+	// fleshing a stub into a real attestation/eca/… guide must not end
+	// up with duplicate CTAs (entity deep link + bare landing).
+	if guideCategory != "" {
+		return nil, nil
+	}
 	if len(fieldValues) == 0 {
 		return nil, nil
 	}

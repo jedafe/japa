@@ -2266,6 +2266,16 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 //   - is_locked / is_pinned: nil keeps the stored flag; non-nil writes the
 //     pointed-at value so callers can both set and unset.
 func buildUpdateContentParams(id pgtype.UUID, input UpdateContentInput, existing gen.GetContentByIDRow, newSlug string, primarySpaceID pgtype.UUID) gen.UpdateContentParams {
+	// System-owned field_values keys ("_" prefix — _seo_indexable_manual
+	// and any future internal state) survive editorial resubmission: the
+	// create shell and admin editors POST the whole bag without knowing
+	// internal keys, and wholesale replacement would silently drop the
+	// manual seo override on any unrelated custom-field edit. Editorial
+	// keys remain fully replaceable; only the system namespace is merged.
+	if len(input.FieldValues) > 0 && len(existing.FieldValues) > 0 {
+		input.FieldValues = preserveSystemFieldKeys(input.FieldValues, existing.FieldValues)
+	}
+
 	params := gen.UpdateContentParams{
 		ID:                 id,
 		AuthorID:           input.AuthorID,
@@ -2625,6 +2635,39 @@ func seoManualLocked(fieldValues []byte) bool {
 	}
 	v, _ := fv[seoIndexableManualKey].(bool)
 	return v
+}
+
+// preserveSystemFieldKeys merges "_" prefixed keys from the stored bag
+// into an incoming resubmission. Keys in that namespace are system
+// implementation state, never editorial data — the details card already
+// hides them, and no editor payload constructs them. A corrupt bag on
+// either side passes the incoming bag through unchanged: dropping
+// editorial data to save a flag would be worse than losing the flag.
+func preserveSystemFieldKeys(incoming, stored []byte) []byte {
+	var inMap, storedMap map[string]any
+	if err := json.Unmarshal(incoming, &inMap); err != nil {
+		return incoming
+	}
+	if err := json.Unmarshal(stored, &storedMap); err != nil {
+		return incoming
+	}
+	merged := false
+	for k, v := range storedMap {
+		if strings.HasPrefix(k, "_") {
+			if _, ok := inMap[k]; !ok {
+				inMap[k] = v
+				merged = true
+			}
+		}
+	}
+	if !merged {
+		return incoming
+	}
+	out, err := json.Marshal(inMap)
+	if err != nil {
+		return incoming
+	}
+	return out
 }
 
 // mergeSeoManualLock returns the field values with the marker set or
