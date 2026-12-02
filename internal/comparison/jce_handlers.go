@@ -305,6 +305,9 @@ func (h *Handlers) ListJCEComparisonsAdmin(w http.ResponseWriter, r *http.Reques
 type createJCEComparisonBody struct {
 	Title      string        `json:"title"`
 	Body       string        `json:"body"`
+	Slug       string        `json:"slug"`
+	Visibility string        `json:"visibility"`
+	Status     string        `json:"status"`
 	SpaceID    string        `json:"space_id"`
 	TypeID     string        `json:"type_id"`
 	Depth      string        `json:"depth"`
@@ -431,6 +434,9 @@ func (h *Handlers) CreateJCEComparison(w http.ResponseWriter, r *http.Request) {
 	res, err := h.Service.CreateJCEComparison(r.Context(), user.UserID, CreateJCEComparisonInput{
 		Title:         body.Title,
 		Body:          body.Body,
+		Slug:          body.Slug,
+		Visibility:    body.Visibility,
+		Status:        body.Status,
 		SpaceID:       spaceID,
 		TypeID:        typeID,
 		Depth:         depth,
@@ -745,6 +751,7 @@ func (h *Handlers) GetJCEComparisonPage(w http.ResponseWriter, r *http.Request) 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
 		"comparison": jceComparisonResponse(page.Comparison),
 		"matrix":     jceMatrixResponse(page.Matrix),
+		"indexable":  page.Indexable,
 	}})
 }
 

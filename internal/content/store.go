@@ -91,6 +91,15 @@ type CreateContentInput struct {
 	// author is a delegated persona (§68). Internal ownership only — never
 	// serialized; grants the operator author-equivalent manage rights.
 	CreatedByUserID pgtype.UUID
+	// Comparison metadata (§30) is written atomically with comparison
+	// content rows. Generic /content creates omit these fields and default
+	// to a detailed comparison; JCE passes its explicit quick/detailed depth
+	// and config. The metadata row is what makes the content reachable
+	// through the canonical /jce/comparisons contract.
+	ComparisonDepth          string
+	ComparisonConfig         []byte
+	ComparisonPromotedFromID pgtype.UUID
+	ComparisonPromotedAt     pgtype.Timestamptz
 }
 
 // resolveSpaceCountryCode walks a space's parent_id chain until it reaches
@@ -1018,6 +1027,33 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		}
 
 		return gen.CreateContentRow{}, fmt.Errorf("creating content: %w", err)
+	}
+
+	// §30: every comparison content row must carry its JCE metadata row in
+	// the same transaction. Detailed is the safe default for rows authored
+	// through the generic contents pipeline (the publishable composer);
+	// quick comparisons are created only by JCE and pass DepthQuick explicitly.
+	if input.ContentType == TypeComparison {
+		depth := input.ComparisonDepth
+		if depth == "" {
+			depth = "detailed"
+		}
+		if depth != "quick" && depth != "detailed" {
+			return gen.CreateContentRow{}, fmt.Errorf("invalid comparison depth: %s", depth)
+		}
+		config := input.ComparisonConfig
+		if len(config) == 0 {
+			config = []byte("{}")
+		}
+		if err := writeQ.InsertComparisonContentMetadata(ctx, gen.InsertComparisonContentMetadataParams{
+			ContentID:      content.ID,
+			Depth:          depth,
+			PromotedFromID: input.ComparisonPromotedFromID,
+			PromotedAt:     input.ComparisonPromotedAt,
+			Config:         config,
+		}); err != nil {
+			return gen.CreateContentRow{}, fmt.Errorf("inserting comparison metadata: %w", err)
+		}
 	}
 
 	// Create the initial content_space row for the primary space (Section 14).

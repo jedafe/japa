@@ -353,7 +353,7 @@
 				case 'blog_post': return slug ? `/blog/${slug}` : '#';
 				case 'discussion': return slug ? `/thread/${slug}` : '#'; // §49 contents-typed discussion — no forum_threads row
 				case 'forum_thread': return slug ? `/thread/${slug}` : '#';
-				case 'comparison': return slug ? `/compare/${slug}` : '#';
+				case 'comparison': return slug ? (item.depth === 'quick' ? `/compare/${slug}` : `/comparisons/${slug}`) : '#';
 				case 'guide': return slug ? `/content/${slug}` : '#';
 				default: return slug ? `/content/${slug}` : '#';
 			}

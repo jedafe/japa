@@ -335,3 +335,44 @@ func TestDBComparisonSeoIndexableRawTransitions(t *testing.T) {
 		}
 	})
 }
+
+// TestDBCreateComparisonWritesMetadata proves comparison rows created through
+// the generic contents pipeline are complete JCE rows: the metadata companion
+// is inserted atomically with contents instead of depending on a separate
+// caller. Generic creates default to detailed; only the JCE service supplies
+// quick explicitly.
+func TestDBCreateComparisonWritesMetadata(t *testing.T) {
+	d := cmpSeoTestDB(t)
+	ctx := context.Background()
+	svc := NewService(d)
+	author := cmpSeoTestUser(t, ctx, d)
+
+	row, err := svc.CreateContent(ctx, CreateContentInput{
+		AuthorID:    author,
+		ContentType: TypeComparison,
+		Title:       fmt.Sprintf("comparison metadata create %d", time.Now().UnixNano()),
+		Body:        "comparison body",
+		Status:      StatusDraft,
+		Visibility:  VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatalf("CreateContent: %v", err)
+	}
+	t.Cleanup(func() {
+		d.Writer.Exec(context.Background(), `DELETE FROM contents WHERE id = $1`, row.ID)
+	})
+
+	var depth string
+	var config []byte
+	if err := d.Reader.QueryRow(ctx,
+		`SELECT depth, config FROM comparison_content_metadata WHERE content_id = $1`, row.ID).
+		Scan(&depth, &config); err != nil {
+		t.Fatalf("reading comparison metadata: %v", err)
+	}
+	if depth != "detailed" {
+		t.Errorf("depth = %q, want detailed", depth)
+	}
+	if string(config) != "{}" {
+		t.Errorf("config = %s, want {}", config)
+	}
+}

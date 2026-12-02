@@ -47,6 +47,7 @@ type JCEItemInput struct {
 type CreateJCEComparisonInput struct {
 	Title      string
 	Body       string
+	Slug       string
 	Visibility string
 	Status     string
 	SpaceID    pgtype.UUID
@@ -248,31 +249,13 @@ func (s *Service) createJCEContentAndMetadata(
 		depth, status, visibility,
 		len(strings.Fields(input.Body)), s.comparisonMinWords(ctx))
 
-	contentRow, err := s.contentSvc.CreateContentWithQueries(ctx, q, content.CreateContentInput{
-		AuthorID:      userID,
-		SpaceID:       input.SpaceID,
-		ContentType:   content.TypeComparison,
-		Title:         input.Title,
-		Body:          input.Body,
-		SeoIndexable:  seoIndexable,
-		Status:        status,
-		Visibility:    visibility,
-		JourneyStage:  input.JourneyStage,
-		VisaRoute:     input.VisaRoute,
-		SourceCountry: input.SourceCountry,
-		TargetCountry: input.TargetCountry,
-	})
-	if err != nil {
-		return gen.CreateContentRow{}, gen.ComparisonContentMetadatum{}, fmt.Errorf("creating comparison content: %w", err)
-	}
-
 	config := input.Config
 	if len(config) == 0 {
 		config = []byte("{}")
 	}
 
 	metadata := gen.ComparisonContentMetadatum{
-		ContentID: contentRow.ID,
+		ContentID: pgtype.UUID{Valid: false},
 
 		Depth:          depth,
 		PromotedFromID: pgtype.UUID{Valid: false},
@@ -280,16 +263,29 @@ func (s *Service) createJCEContentAndMetadata(
 		Config:         config,
 	}
 
-	if err := q.InsertComparisonContentMetadata(ctx, gen.InsertComparisonContentMetadataParams{
-		ContentID: contentRow.ID,
-
-		Depth:          depth,
-		PromotedFromID: metadata.PromotedFromID,
-		PromotedAt:     metadata.PromotedAt,
-		Config:         config,
-	}); err != nil {
-		return gen.CreateContentRow{}, gen.ComparisonContentMetadatum{}, fmt.Errorf("inserting comparison metadata: %w", err)
+	contentRow, err := s.contentSvc.CreateContentWithQueries(ctx, q, content.CreateContentInput{
+		AuthorID:                 userID,
+		SpaceID:                  input.SpaceID,
+		ContentType:              content.TypeComparison,
+		Title:                    input.Title,
+		Slug:                     input.Slug,
+		Body:                     input.Body,
+		SeoIndexable:             seoIndexable,
+		Status:                   status,
+		Visibility:               visibility,
+		JourneyStage:             input.JourneyStage,
+		VisaRoute:                input.VisaRoute,
+		SourceCountry:            input.SourceCountry,
+		TargetCountry:            input.TargetCountry,
+		ComparisonDepth:          depth,
+		ComparisonConfig:         config,
+		ComparisonPromotedFromID: metadata.PromotedFromID,
+		ComparisonPromotedAt:     metadata.PromotedAt,
+	})
+	if err != nil {
+		return gen.CreateContentRow{}, gen.ComparisonContentMetadatum{}, fmt.Errorf("creating comparison content: %w", err)
 	}
+	metadata.ContentID = contentRow.ID
 
 	return contentRow, metadata, nil
 }

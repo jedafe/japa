@@ -358,7 +358,8 @@
 				slug,
 				body: String(body.body ?? '').trim() || undefined,
 				visibility: String(body.visibility ?? 'members'),
-				type_id: String(body.type_id ?? '') || undefined
+				type_id: String(body.type_id ?? '') || undefined,
+				depth: 'detailed'
 			});
 			return res.ok ? { ok: true } : { ok: false, error: res.error };
 		},
