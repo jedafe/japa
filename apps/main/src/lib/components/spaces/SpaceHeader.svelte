@@ -101,7 +101,7 @@
 
 		<!-- Identity row — logo, name/meta. -->
 		<div class="absolute inset-x-0 bottom-0 flex flex-col gap-3 px-4 pb-3.5 sm:px-5">
-			<div class="flex flex-col items-center gap-2 text-center sm:flex-row sm:items-end sm:gap-4 sm:text-left">
+			<div class="flex flex-row items-end justify-center gap-3 sm:justify-start sm:gap-4">
 				<!-- Circular logo — falls back to the first letter. -->
 				{#if logoUrl}
 					<img
@@ -149,7 +149,7 @@
 					<div class="flex-1"></div>
 				{/if}
 
-				<div class="flex w-full shrink-0 flex-wrap items-center justify-center gap-2 sm:w-auto sm:justify-end">
+				<div class="flex w-full shrink-0 flex-wrap items-center justify-center gap-3 sm:w-auto sm:justify-end sm:gap-2">
 					<!-- Follow renders for guests too — the handler redirects to
 					     /login before touching the API. -->
 					<button
