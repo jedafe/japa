@@ -83,8 +83,7 @@
 		{/if}
 		<div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-black/10"></div>
 
-		{#if authed}
-			<div class="absolute right-3 top-3">
+		<div class="absolute right-3 top-3">
 				<Menu>
 					{#snippet trigger(props)}
 						<button type="button" {...props} aria-label={t('space.actions', 'Space actions')} title={t('space.actions', 'Space actions')} class="grid h-9 w-9 place-items-center rounded-full border border-white/40 bg-black/25 text-white backdrop-blur-sm transition-colors hover:bg-black/40">
@@ -96,8 +95,7 @@
 					</MenuItem>
 					<MenuItem icon={Flag} onSelect={onReport}>{t('space.report', 'Report')}</MenuItem>
 				</Menu>
-			</div>
-		{/if}
+		</div>
 
 		<!-- Identity row — logo, name/meta. -->
 		<div class="absolute inset-0 flex flex-col gap-3 px-4 pb-3.5 pt-4 text-center sm:inset-x-0 sm:bottom-0 sm:top-auto sm:px-5 sm:text-left">
