@@ -72,7 +72,7 @@
 	     logo + name + meta sit over the dark fade, and the stats strip
 	     shares the bottom row with the action pills (stats left, actions
 	     right) so the cover stays compact. -->
-	<div class="relative h-56 overflow-hidden sm:h-52">
+	<div class="relative h-64 overflow-hidden sm:h-52">
 		{#if headerUrl}
 			<img src={headerUrl} alt="" class="h-full w-full object-cover" />
 		{:else}
@@ -100,8 +100,8 @@
 		{/if}
 
 		<!-- Identity row — logo, name/meta. -->
-		<div class="absolute inset-x-0 bottom-0 flex flex-col gap-3 px-4 pb-3.5 sm:px-5">
-			<div class="flex flex-row items-end justify-center gap-3 sm:justify-start sm:gap-4">
+		<div class="absolute inset-0 flex flex-col gap-3 px-4 pb-3.5 pt-4 text-center sm:inset-x-0 sm:bottom-0 sm:top-auto sm:px-5 sm:text-left">
+			<div class="flex flex-col items-center gap-2 sm:flex-row sm:items-end sm:justify-start sm:gap-4">
 				<!-- Circular logo — falls back to the first letter. -->
 				{#if logoUrl}
 					<img
@@ -135,7 +135,7 @@
 			<!-- Bottom row — stats strip (left) shares the row with the
 			     action pills (right). Stats: bold number over small label,
 			     thin vertical dividers (mockup). -->
-			<div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-x-3">
+			<div class="mt-auto flex flex-col gap-2 sm:mt-0 sm:flex-row sm:items-center sm:gap-x-3">
 				{#if stats.length > 0}
 					<div class="flex min-w-0 w-full items-center justify-center overflow-x-auto text-white sm:flex-1 sm:justify-start">
 						{#each stats as stat, i (stat.label)}
@@ -149,7 +149,7 @@
 					<div class="flex-1"></div>
 				{/if}
 
-				<div class="flex w-full shrink-0 flex-wrap items-center justify-center gap-4 sm:w-auto sm:justify-end sm:gap-3">
+				<div class="flex w-full shrink-0 flex-wrap items-center justify-between gap-3 sm:w-auto sm:justify-end">
 					<!-- Follow renders for guests too — the handler redirects to
 					     /login before touching the API. -->
 					<button
