@@ -1827,6 +1827,16 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		return gen.UpdateContentRow{}, ErrBodyTooShort
 	}
 
+	// System field_values keys ("_" prefixed — the seo manual lock and any
+	// future internal state) must be merged into a resubmitted bag BEFORE
+	// the derivation logic below runs, not after: the lock checks read the
+	// effective bag, and derivation may deliberately clear the marker — a
+	// later merge would re-add it, undoing the clear. Editorial keys remain
+	// fully replaceable; only the system namespace is merged.
+	if len(input.FieldValues) > 0 && len(existing.FieldValues) > 0 {
+		input.FieldValues = preserveSystemFieldKeys(input.FieldValues, existing.FieldValues)
+	}
+
 	// §30/§43: JCE comparison rows derive seo_indexable — detailed depth +
 	// published + public + enough body words to pass the comparison word
 	// gate. Deriving it here keeps the stored flag correct no matter which
@@ -2284,16 +2294,6 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 //   - is_locked / is_pinned: nil keeps the stored flag; non-nil writes the
 //     pointed-at value so callers can both set and unset.
 func buildUpdateContentParams(id pgtype.UUID, input UpdateContentInput, existing gen.GetContentByIDRow, newSlug string, primarySpaceID pgtype.UUID) gen.UpdateContentParams {
-	// System-owned field_values keys ("_" prefix — _seo_indexable_manual
-	// and any future internal state) survive editorial resubmission: the
-	// create shell and admin editors POST the whole bag without knowing
-	// internal keys, and wholesale replacement would silently drop the
-	// manual seo override on any unrelated custom-field edit. Editorial
-	// keys remain fully replaceable; only the system namespace is merged.
-	if len(input.FieldValues) > 0 && len(existing.FieldValues) > 0 {
-		input.FieldValues = preserveSystemFieldKeys(input.FieldValues, existing.FieldValues)
-	}
-
 	params := gen.UpdateContentParams{
 		ID:                 id,
 		AuthorID:           input.AuthorID,
