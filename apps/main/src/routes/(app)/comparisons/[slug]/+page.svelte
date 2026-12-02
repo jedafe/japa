@@ -212,7 +212,10 @@
 	<meta property="og:type" content="article" />
 	<link rel="canonical" href={canonical} />
 	{#if data.indexable === false}
-		<meta name="robots" content="noindex,nofollow" />
+		<meta
+			name="robots"
+			content={comparison.content.visibility === 'private' ? 'noindex,nofollow' : 'noindex,follow'}
+		/>
 	{/if}
 	<meta property="og:url" content={canonical} />
 	<meta property="og:image" content={seoOgImage} />

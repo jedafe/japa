@@ -1513,6 +1513,23 @@ func (s *Service) BatchUpsertComparisonValues(ctx context.Context, dimensionID p
 		return nil, fmt.Errorf("getting comparison dimension: %w", err)
 	}
 
+	// Values pair this dimension with items of the SAME comparison — the
+	// (dimension_id, item_id) FKs do not enforce it, and cross-comparison
+	// pairs would persist as junk rows no matrix can render.
+	items, err := s.store.listComparisonItemsByContent(ctx, dim.ContentID)
+	if err != nil {
+		return nil, fmt.Errorf("listing comparison items: %w", err)
+	}
+	validItems := make(map[[16]byte]struct{}, len(items))
+	for _, it := range items {
+		validItems[it.ID.Bytes] = struct{}{}
+	}
+	for _, input := range inputs {
+		if _, ok := validItems[input.ItemID.Bytes]; !ok {
+			return nil, fmt.Errorf("%w: item_id %s does not belong to this comparison", errpkg.ErrInvalid, input.ItemID.String())
+		}
+	}
+
 	const upsertSQL = `INSERT INTO comparison_values (
     dimension_id, item_id, value, value_rating, value_boolean, data_source_id, updated_at
 ) VALUES ($1, $2, $3, $4, $5, $6, now())

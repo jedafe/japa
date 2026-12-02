@@ -442,7 +442,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		{#if listPageNo < listPageCount}<link rel="next" href={listPageUrl(listPageNo + 1)} />{/if}
 	{/if}
 	{#if article?.seo_indexable === false || article?.indexable === false}
-		<meta name="robots" content="noindex,nofollow" />
+		<meta
+			name="robots"
+			content={article?.visibility === 'private' ? 'noindex,nofollow' : 'noindex,follow'}
+		/>
 	{/if}
 	<meta property="og:url" content={canonical} />
 	<meta property="og:image" content={seoOgImage} />
