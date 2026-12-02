@@ -1,6 +1,5 @@
-import { PRIVATE_API_BASE_URL } from '$app/env/private';
 import { buildApiUrl } from '@japaconnect/api-url';
-import { JC_SURFACE, forwardingHeaders } from '#lib/server/api.js';
+import { API_BASE, JC_SURFACE, forwardingHeaders } from '#lib/server/api.js';
 import type { RequestHandler } from './$types';
 
 /**
@@ -14,7 +13,7 @@ import type { RequestHandler } from './$types';
  * Ref: japaconnect-engineering/sections/26-seo-performance.md
  */
 export const GET: RequestHandler = async ({ fetch, params, url, request, getClientAddress }) => {
-	const apiBase = PRIVATE_API_BASE_URL ?? 'http://localhost:8080';
+	const apiBase = API_BASE;
 	const headers: Record<string, string> = {
 		'x-forwarded-host': url.host,
 		host: url.host,

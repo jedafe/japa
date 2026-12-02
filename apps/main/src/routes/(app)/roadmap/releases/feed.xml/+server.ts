@@ -1,6 +1,5 @@
-import { PRIVATE_API_BASE_URL } from '$app/env/private';
 import { buildApiUrl } from '@japaconnect/api-url';
-import { JC_SURFACE, forwardingHeaders } from '#lib/server/api.js';
+import { API_BASE, JC_SURFACE, forwardingHeaders } from '#lib/server/api.js';
 import type { RequestHandler } from './$types';
 
 /**
@@ -10,7 +9,7 @@ import type { RequestHandler } from './$types';
  * GET /api/v1/roadmap/releases/feed.xml (§113, ADR-135).
  */
 export const GET: RequestHandler = async ({ fetch, url, request, getClientAddress }) => {
-	const apiBase = PRIVATE_API_BASE_URL ?? 'http://localhost:8080';
+	const apiBase = API_BASE;
 	const headers: Record<string, string> = {
 		'x-forwarded-host': url.host,
 		host: url.host,
