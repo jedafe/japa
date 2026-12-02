@@ -342,7 +342,12 @@
 		meta_title: metaTitle,
 		meta_description: metaDescription,
 		og_image_url: ogImageUrl,
-		seo_indexable: seoIndexable,
+		// Send only when the editor actually flipped the toggle: on create
+		// (no draft) the choice is always real, but on edit an unchanged
+		// value is just the loaded state echoing back — the backend's
+		// substance derivation must not read it as a deliberate override.
+		// undefined keys drop out of the JSON payload entirely.
+		seo_indexable: !draft?.id || seoIndexable !== draft?.seo_indexable ? seoIndexable : undefined,
 		// '' (not null) when no org is selected — the backend PATCH treats
 		// null as "keep" and "" as ClearOrganizationID, so switching a
 		// draft's post-as to "yourself" actually detaches the org.
