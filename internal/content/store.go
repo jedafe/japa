@@ -957,7 +957,12 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		// create-then-edit away. The asymmetry is inherent to the boolean
 		// contract; the update path's delta detection has no such luxury.
 		if !input.SeoIndexable && *d {
-			input.FieldValues = mergeSeoManualLock(input.FieldValues, true)
+			// Both writes: the local fieldValues (copied at function head
+			// and fed to the INSERT params) and input.FieldValues must not
+			// drift — the story-journey merge above already depends on
+			// that invariant.
+			fieldValues = mergeSeoManualLock(input.FieldValues, true)
+			input.FieldValues = fieldValues
 		} else {
 			input.SeoIndexable = *d
 		}
