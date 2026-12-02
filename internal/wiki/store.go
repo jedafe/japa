@@ -613,6 +613,23 @@ func (s *Store) GetApprovedRevision(ctx context.Context, pageID pgtype.UUID) (Wi
 	return revisionFromApprovedRow(r), nil
 }
 
+// GetApprovedRevisionForLifecycle reads the latest approved prose revision
+// through the writer pool. Approval lifecycle hooks run immediately after
+// commit; reading the replica there can lose the just-approved revision to
+// replication lag and skip the search/RAG refresh permanently.
+func (s *Store) GetApprovedRevisionForLifecycle(ctx context.Context, pageID pgtype.UUID) (WikiRevision, error) {
+	r, err := s.write.GetApprovedWikiRevision(ctx, pageID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return WikiRevision{}, pgx.ErrNoRows
+		}
+
+		return WikiRevision{}, fmt.Errorf("wiki: get approved revision for lifecycle: %w", err)
+	}
+
+	return revisionFromApprovedRow(r), nil
+}
+
 // ListRevisions returns the revision history for a wiki page (all statuses).
 func (s *Store) ListRevisions(ctx context.Context, pageID pgtype.UUID, limit, offset int32) ([]WikiRevision, int64, error) {
 	if limit <= 0 {

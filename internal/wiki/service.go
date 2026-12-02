@@ -1900,7 +1900,7 @@ func (s *Service) PageIndexState(ctx context.Context, pageID pgtype.UUID) (bool,
 // (unlock/reactivate). pgx.ErrNoRows means the page has no approved
 // prose; callers treat that as "nothing to index".
 func (s *Service) ApprovedPageContent(ctx context.Context, pageID pgtype.UUID) ([]byte, error) {
-	rev, err := s.store.GetApprovedRevision(ctx, pageID)
+	rev, err := s.store.GetApprovedRevisionForLifecycle(ctx, pageID)
 	if err != nil {
 		return nil, err
 	}
