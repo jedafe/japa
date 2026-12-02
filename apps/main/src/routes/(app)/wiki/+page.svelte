@@ -55,8 +55,11 @@
 	let hasMore = $state(untrack(() => (data.destinations?.length ?? 0) < (data.total ?? 0)));
 
 	$effect(() => {
-		destinations = data.destinations ?? [];
-		hasMore = destinations.length < (data.total ?? 0);
+		// Compute from the incoming payload, not the `destinations` signal —
+		// reading a signal this effect also writes re-schedules it forever.
+		const next = data.destinations ?? [];
+		destinations = next;
+		hasMore = next.length < (data.total ?? 0);
 	});
 
 	async function loadMore() {
