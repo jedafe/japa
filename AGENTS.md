@@ -16,7 +16,7 @@
 | apps/academy | 3003 |
 | apps/docs | 3004 |
 
-Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API target for dev proxies: `http://localhost:8080`.
+Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API target for host-run dev proxies: `http://localhost:${JC_API_HOST_PORT:-8080}`. On the shared dev VPS `JC_API_HOST_PORT=8181` because Coolify owns `:8080` — `localhost:8080` is not the JapaConnect API there. The containerized dev servers use the compose-internal `http://go-api:8080` target instead.
 
 ## Git / committing
 
