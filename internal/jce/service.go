@@ -214,11 +214,17 @@ func (s *Service) canViewJCEComparison(ctx context.Context, cmp comparison.JCECo
 	if !userID.Valid {
 		return false
 	}
-	// Public published detailed comparisons are always visible.
+	// Published detailed comparisons are visible to their audience: public
+	// to everyone, members to any authenticated user — mirrors the fixed
+	// logic in internal/comparison/jce_handlers.go (canAccessJCEComparison).
 	if cmp.Content.Status == content.StatusPublished &&
-		cmp.Content.Visibility == content.VisibilityPublic &&
 		cmp.Metadata.Depth == "detailed" {
-		return true
+		switch cmp.Content.Visibility {
+		case content.VisibilityPublic:
+			return true
+		case content.VisibilityMembers:
+			return true // userID is valid here — the invalid case returned above
+		}
 	}
 	// Owner.
 	if cmp.Content.AuthorID.Valid && cmp.Content.AuthorID == userID {
