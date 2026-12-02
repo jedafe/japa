@@ -22,6 +22,7 @@ import (
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/literals"
 	"github.com/jedafe/japa/internal/seo"
+	"github.com/jedafe/japa/internal/seoderive"
 	"github.com/jedafe/japa/internal/visitor"
 	"github.com/jedafe/japa/internal/wallet"
 	"github.com/jedafe/japa/internal/worker"
@@ -947,7 +948,19 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	// Same substance derivation as the update paths — a thin born row
 	// starts noindex instead of waiting for its first edit to flip it.
 	if d := s.deriveSeoIndexable(ctx, input.ContentType, input.Status, input.Visibility, input.Body); d != nil {
-		input.SeoIndexable = *d
+		// A deliberate false at birth is distinguishable from the default:
+		// creates default seo_indexable to true, so a false input always
+		// means the author toggled it off — respect the divergence and
+		// stamp the sticky marker so later derivation respects it too.
+		// True is ambiguous (default OR deliberate) and therefore cannot
+		// override the derivation — a deliberate index-this-thin-row is a
+		// create-then-edit away. The asymmetry is inherent to the boolean
+		// contract; the update path's delta detection has no such luxury.
+		if !input.SeoIndexable && *d {
+			input.FieldValues = mergeSeoManualLock(input.FieldValues, true)
+		} else {
+			input.SeoIndexable = *d
+		}
 	}
 
 	content, err := writeQ.CreateContent(ctx, gen.CreateContentParams{
@@ -2702,20 +2715,7 @@ func mergeSeoManualLock(base []byte, locked bool) []byte {
 // through the JCE depth-aware path instead (comparisonSeoIndexable),
 // which takes precedence in the write paths.
 func seoDerivableContentType(contentType string) bool {
-	switch contentType {
-	// Threads: substance is the comment stream — the discussion quality
-	// gate owns their indexing. Comparisons: the JCE depth-aware
-	// derivation owns the flag.
-	case "discussion", "forum_thread", TypeComparison:
-		return false
-	// Non-prose types: substance lives in media or structured fields, not
-	// body words — a video is the video, a job listing is its salary/
-	// location fields. Word-count derivation would pin them noindex
-	// forever, so they keep the editorial toggle.
-	case TypeVideo, TypeJobListing, TypeEvent, TypeServiceListing, TypeAchievement, "roadmap":
-		return false
-	}
-	return true
+	return seoderive.DerivableContentType(contentType)
 }
 
 // deriveSeoIndexable computes the substance-gated flag: published +
@@ -2729,27 +2729,28 @@ func (s *Service) deriveSeoIndexable(ctx context.Context, contentType, status, v
 	if !seoDerivableContentType(contentType) {
 		return nil
 	}
-	def := bots.DefaultSitemapQualityConfig()
-	minWords := def.MinWords
+	lookup := func(key string, def int) int { return def }
 	if s.settings != nil {
-		minWords = s.settings.GetIntOr(ctx, "seo.sitemap.content_min_words", minWords)
+		lookup = func(key string, def int) int { return s.settings.GetIntOr(ctx, key, def) }
 	}
-	typeKey := ""
-	switch contentType {
-	case "blog_post":
-		typeKey, minWords = "seo.sitemap.blog_min_words", def.BlogMinWords
-	case "story":
-		typeKey, minWords = "seo.sitemap.story_min_words", def.StoryMinWords
-	case "list":
-		typeKey, minWords = "seo.sitemap.list_min_words", def.ListMinWords
-	case TypeGuide:
-		typeKey, minWords = "seo.sitemap.guide_min_words", def.GuideMinWords
-	}
-	if typeKey != "" && s.settings != nil {
-		minWords = s.settings.GetIntOr(ctx, typeKey, minWords)
-	}
-	v := ProseSeoIndexable(status, visibility, body, minWords)
+	v := ProseSeoIndexable(status, visibility, body, SeoMinWordsForType(lookup, contentType))
 	return &v
+}
+
+// SeoDerivableContentType reports whether the word-count derivation governs
+// a content type — exported for raw-write paths (the scheduled-publish
+// worker) that must apply the same dispatch.
+func SeoDerivableContentType(contentType string) bool {
+	return seoderive.DerivableContentType(contentType)
+}
+
+// SeoMinWordsForType resolves the §43 substance gate for a prose type:
+// seo.sitemap.{type}_min_words where the type has its own key, else the
+// content fallback. lookup mirrors system_settings access (key, default)
+// — pass a default-echo func for spec defaults. Shared by the service
+// derivation and the scheduled-publish worker so the dispatch cannot drift.
+func SeoMinWordsForType(lookup func(key string, def int) int, contentType string) int {
+	return seoderive.MinWordsForType(lookup, contentType)
 }
 
 // ProseSeoIndexable is the pure §43 substance gate: published + public +
@@ -2758,8 +2759,7 @@ func (s *Service) deriveSeoIndexable(ctx context.Context, contentType, status, v
 // therefore bypass the service-layer derivation — machine content must
 // obey the same gate or thin rows index while editorial rows don't.
 func ProseSeoIndexable(status, visibility, body string, minWords int) bool {
-	return status == StatusPublished && visibility == VisibilityPublic &&
-		len(strings.Fields(body)) >= minWords
+	return seoderive.ProseIndexable(status, visibility, body, minWords)
 }
 
 // SeoManualLocked reports whether the field_values bag carries the sticky
@@ -2767,20 +2767,20 @@ func ProseSeoIndexable(status, visibility, body string, minWords int) bool {
 // row an editor explicitly pinned must not be re-derived by machine
 // updates any more than by service writes.
 func SeoManualLocked(fieldValues []byte) bool {
-	return seoManualLocked(fieldValues)
+	return seoderive.ManualLocked(fieldValues)
 }
 
 // DefaultGuideMinWords exposes the §43 spec default for guide substance —
 // the fallback the service derivation uses when seo.sitemap.guide_min_words
 // is unset, so raw-write pipelines share one fallback chain.
 func DefaultGuideMinWords() int {
-	return bots.DefaultSitemapQualityConfig().GuideMinWords
+	return seoderive.DefaultGuideMinWords()
 }
 
 // DefaultContentMinWords exposes the §43 fallback substance gate for prose
 // types without their own seo.sitemap.{type}_min_words key.
 func DefaultContentMinWords() int {
-	return bots.DefaultSitemapQualityConfig().MinWords
+	return seoderive.DefaultContentMinWords()
 }
 
 // comparisonSeoIndexable derives the stored seo_indexable flag for a// comparisonSeoIndexable derives the stored seo_indexable flag for a

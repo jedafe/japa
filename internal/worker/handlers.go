@@ -37,6 +37,7 @@ import (
 	"github.com/jedafe/japa/internal/ledger"
 	rssmodel "github.com/jedafe/japa/internal/rss/model"
 	"github.com/jedafe/japa/internal/seo"
+	"github.com/jedafe/japa/internal/seoderive"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 
@@ -2834,6 +2835,7 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 	// rows. Status stays 'published'; the CASE in the query preserves the
 	// published_at stamp PublishScheduledContent just set.
 	rederiveComparisonSeoIndexable(ctx, contentID, "task:content:publish_scheduled")
+	rederiveProseSeoIndexable(ctx, contentID, "task:content:publish_scheduled")
 
 	runScheduledPublishSideEffects(ctx, contentID, "task:content:publish_scheduled")
 
@@ -2888,6 +2890,41 @@ func runScheduledPublishSideEffects(ctx context.Context, contentID pgtype.UUID, 
 // derivation — this restores the invariant. No-op for non-comparison rows.
 // Reads go off Writer — a replica can lag the just-committed flip and hand
 // back a stale status, writing a wrong durable flag.
+
+// rederiveProseSeoIndexable mirrors rederiveComparisonSeoIndexable for the
+// prose types the §43 word-count derivation governs. Rows born scheduled
+// derive false at create (status != published); when this raw publish path
+// flips them live, the substantial ones must promote — otherwise a
+// perfectly good guide stays out of the index until its first edit.
+// Manual overrides are respected exactly like the service write paths.
+func rederiveProseSeoIndexable(ctx context.Context, contentID pgtype.UUID, logPrefix string) {
+	row, rerr := gen.New(dbPool.Writer).GetContentByID(ctx, contentID)
+	if rerr != nil || row.ContentType == "comparison" || !seoderive.DerivableContentType(row.ContentType) {
+		return
+	}
+	if seoderive.ManualLocked(row.FieldValues) {
+		return
+	}
+
+	lookup := func(key string, def int) int { return def }
+	if appSettings != nil {
+		lookup = func(key string, def int) int { return appSettings.GetIntOr(ctx, key, def) }
+	}
+	indexable := seoderive.ProseIndexable(row.Status, row.Visibility, row.Body,
+		seoderive.MinWordsForType(lookup, row.ContentType))
+	if indexable == row.SeoIndexable {
+		return
+	}
+	if _, werr := gen.New(dbPool.Writer).UpdateContentStatus(ctx, gen.UpdateContentStatusParams{
+		Status:       row.Status,
+		SeoIndexable: &indexable,
+		ID:           contentID,
+	}); werr != nil {
+		slog.Warn(logPrefix+": prose seo_indexable derive failed",
+			"content_id", contentID.String(), "error", werr)
+	}
+}
+
 func rederiveComparisonSeoIndexable(ctx context.Context, contentID pgtype.UUID, logPrefix string) {
 	row, rerr := gen.New(dbPool.Writer).GetContentByID(ctx, contentID)
 	if rerr != nil || row.ContentType != "comparison" {
@@ -6254,6 +6291,7 @@ func HandleScheduledPublishSweep(ctx context.Context, _ *asynq.Task) error {
 		// is indistinguishable from a task-published one (score row, /thread
 		// anchor, fan-out, scholarship sync, search index, PDS record).
 		rederiveComparisonSeoIndexable(ctx, pc, "task:content:publish_sweep")
+		rederiveProseSeoIndexable(ctx, pc, "task:content:publish_sweep")
 		runScheduledPublishSideEffects(ctx, pc, "task:content:publish_sweep")
 
 		slog.Info("task:content:publish_sweep: content published", "content_id", pc.String())
