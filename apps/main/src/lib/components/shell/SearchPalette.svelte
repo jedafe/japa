@@ -64,7 +64,7 @@
 			try {
 				// api.get already unwraps the {data: ...} envelope.
 				const res = await api.get<{ suggestions: SearchSuggestion[] }>(
-					`/search/autocomplete?q=${encodeURIComponent(q)}&limit=10`
+					`/search/autocomplete?q=${encodeURIComponent(q)}&limit=8`
 				);
 				if (seq === fetchSeq) suggestions = res.data?.suggestions ?? [];
 			} catch {

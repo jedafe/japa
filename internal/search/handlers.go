@@ -1007,6 +1007,17 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	cap := maxAutocompleteLimit
 	if h.settings != nil {
 		cap = h.settings.GetIntOr(r.Context(), "search.autocomplete_max", maxAutocompleteLimit)
+		// §54/autocomplete settings catalog: the configured cap is valid only
+		// in the inclusive 0–8 range. Clamp invalid values rather than letting
+		// a negative setting reach slicing below (which panics) or a large
+		// setting exceed the API's hard maximum. Zero intentionally disables
+		// autocomplete.
+		if cap < 0 {
+			cap = 0
+		}
+		if cap > maxAutocompleteLimit {
+			cap = maxAutocompleteLimit
+		}
 	}
 
 	if limit > cap {
@@ -1018,7 +1029,7 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	// to all indexes.
 	typeFilter := r.URL.Query().Get("type")
 
-	if h.engine == nil {
+	if limit == 0 || h.engine == nil {
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 			"data": AutocompleteResponse{Suggestions: []AutocompleteSuggestion{}},
 		})
@@ -1029,7 +1040,9 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	autocompleteUser := auth.FromContext(r.Context())
 	authenticated := autocompleteUser != nil && autocompleteUser.UserID != (pgtype.UUID{})
 
-	suggestions, err := h.runAutocomplete(r.Context(), query, limit, typeFilter, authenticated)
+	callerScope := features.ScopeForRequest(h.flags, r)
+
+	suggestions, err := h.runAutocomplete(r.Context(), query, limit, typeFilter, authenticated, callerScope)
 	if err != nil {
 		slog.Warn("autocomplete query failed", "query", query, "error", err)
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "search_unavailable", "Search is temporarily unavailable")
@@ -1047,7 +1060,14 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// §42: drop suggestions belonging to disabled features.
-	suggestions = h.filterDisabledFeatureSuggestions(r.Context(), features.ScopeForRequest(h.flags, r), suggestions)
+	suggestions = h.filterDisabledFeatureSuggestions(r.Context(), callerScope, suggestions)
+
+	// §54: the response cap applies after visibility, feature-flag, and block
+	// filtering. Applying it inside runAutocomplete would let filtered-out hits
+	// consume slots even though later eligible hits were already fetched.
+	if len(suggestions) > limit {
+		suggestions = suggestions[:limit]
+	}
 
 	h.resolveLiterals(r, &suggestions)
 
@@ -1068,6 +1088,15 @@ var searchTypeFeatureFlag = map[string]string{
 	"article":      "feature.academy",
 	"course":       "feature.academy",
 	"wiki_page":    "wiki.enabled",
+}
+
+// searchIndexFeatureFlag is the index-level form of searchTypeFeatureFlag,
+// used to prune disabled feature indexes before autocomplete queries.
+var searchIndexFeatureFlag = map[string]string{
+	IndexForumThreads:      "feature.forum",
+	IndexKnowledgeArticles: "feature.academy",
+	IndexAcademyTracks:     "feature.academy",
+	IndexWikiPages:         "wiki.enabled",
 }
 
 // featureResultDisabled reports whether a search hit should be suppressed
@@ -1276,7 +1305,7 @@ func (h *Handlers) blockedAuthorSet(ctx context.Context, viewerID pgtype.UUID, c
 // runAutocomplete queries the omnibox indexes (users, spaces, tags, posts,
 // doc_pages, organizations, wiki_pages) with a small limit for typeahead suggestions.
 // typeFilter restricts which indexes are queried; empty means the full set.
-func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int, typeFilter string, authenticated bool) ([]AutocompleteSuggestion, error) {
+func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int, typeFilter string, authenticated bool, sc features.CallerScope) ([]AutocompleteSuggestion, error) {
 	// Build the index list from the type filter. Default: the full omnibox
 	// index set (users, spaces, tags, posts, doc_pages, organizations, wiki_pages).
 	var indexes []string
@@ -1315,6 +1344,17 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		indexes = slices.DeleteFunc(indexes, func(uid string) bool { return uid == IndexUsers })
 	}
 
+	// §42: prune whole indexes whose feature is disabled before querying the
+	// engine. Post-query filtering remains as defense in depth, but excluding
+	// them here keeps disabled types from consuming the small per-index
+	// candidate window needed to fill the final omnibox cap.
+	if h.flags != nil {
+		indexes = slices.DeleteFunc(indexes, func(idx string) bool {
+			flag, ok := searchIndexFeatureFlag[idx]
+			return ok && !featureVisible(ctx, h.flags, flag, sc)
+		})
+	}
+
 	// A type filter with no backing index after gating (guest ?type=user)
 	// yields no queries — short-circuit to empty instead of issuing a
 	// zero-query multi-search, which engines may reject.
@@ -1330,7 +1370,20 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		var filter FilterExpr
 		switch idx {
 		case IndexPosts:
-			filter = Eq{Field: "status", Value: "published"}
+			postFilters := []FilterExpr{Eq{Field: "status", Value: "published"}}
+			if h.flags != nil {
+				hiddenTypes := make([]string, 0, len(contentTypeFeatureFlag))
+				for contentType, flag := range contentTypeFeatureFlag {
+					if !featureVisible(ctx, h.flags, flag, sc) {
+						hiddenTypes = append(hiddenTypes, contentType)
+					}
+				}
+				slices.Sort(hiddenTypes)
+				for _, contentType := range hiddenTypes {
+					postFilters = append(postFilters, Ne{Field: "content_type", Value: contentType})
+				}
+			}
+			filter = andAll(postFilters...)
 		case IndexSpaces:
 			filter = Eq{Field: "status", Value: "active"}
 		case IndexDocPages:
@@ -1361,15 +1414,10 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 	}
 
 	suggestions := mapAutocompleteResults(results)
-	// §54 caps the response itself (?limit=5, max 8) — each index fetches
-	// up to limit hits, so without a post-merge trim a 6-index omnibox
-	// could return 6×limit suggestions. Truncate after the diversity-aware
-	// regrouping in mapAutocompleteResults so one abundant type cannot
-	// consume every slot.
-	if len(suggestions) > limit {
-		suggestions = suggestions[:limit]
-	}
-
+	// The final response cap is applied by Autocomplete after post-query
+	// filtering (§41/§42); runAutocomplete intentionally returns the full
+	// diversity-aware candidate window so filtered-out hits do not starve
+	// later eligible suggestions.
 	return suggestions, nil
 }
 

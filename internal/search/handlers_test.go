@@ -7,12 +7,14 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/auth"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/features"
 )
 
 // mustUUID scans a UUID string into a pgtype.UUID, failing the test on error.
@@ -25,6 +27,43 @@ func mustUUID(t *testing.T, s string) pgtype.UUID {
 	}
 
 	return id
+}
+
+type disabledSearchFlags map[string]bool
+
+func (f disabledSearchFlags) IsEnabled(_ context.Context, key string) bool {
+	return !f[key]
+}
+
+func (f disabledSearchFlags) EvalFlag(_ context.Context, key string, _ features.CallerScope) features.EvalResult {
+	enabled := !f[key]
+	return features.EvalResult{Enabled: enabled, Visible: enabled}
+}
+
+type fixedAutocompleteMaxSetting int
+
+func (v fixedAutocompleteMaxSetting) GetIntOr(_ context.Context, _ string, _ int) int {
+	return int(v)
+}
+
+func autocompleteViaHTTP(t *testing.T, h *Handlers, target string) []AutocompleteSuggestion {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	rr := httptest.NewRecorder()
+	h.Autocomplete(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Autocomplete status = %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+
+	var body struct {
+		Data AutocompleteResponse `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode autocomplete response: %v; body=%s", err, rr.Body.String())
+	}
+	return body.Data.Suggestions
 }
 
 // ---------------------------------------------------------------------------
@@ -568,7 +607,7 @@ func TestGroupResults_UsesEstimatedTotals(t *testing.T) {
 // runAutocomplete — merged response respects the §54 total cap (max 8)
 // ---------------------------------------------------------------------------
 
-func TestRunAutocomplete_CapsMergedResponseAtLimit(t *testing.T) {
+func TestAutocomplete_CapsMergedResponseAtLimit(t *testing.T) {
 	t.Parallel()
 
 	eng := &stubEngine{multiResults: []IndexResult{
@@ -588,10 +627,7 @@ func TestRunAutocomplete_CapsMergedResponseAtLimit(t *testing.T) {
 
 	h := NewHandlers(eng)
 
-	suggestions, err := h.runAutocomplete(context.Background(), "x", 4, "", true)
-	if err != nil {
-		t.Fatalf("runAutocomplete: %v", err)
-	}
+	suggestions := autocompleteViaHTTP(t, h, "/api/v1/search/autocomplete?q=xx&limit=4")
 	if len(suggestions) != 4 {
 		t.Fatalf("len(suggestions) = %d, want 4 (§54 response cap)", len(suggestions))
 	}
@@ -604,7 +640,7 @@ func TestRunAutocomplete_CapsMergedResponseAtLimit(t *testing.T) {
 	}
 }
 
-func TestRunAutocomplete_DiverseMergePreservesNonContentHitsAtSmallCap(t *testing.T) {
+func TestAutocomplete_DiverseMergePreservesNonContentHitsAtSmallCap(t *testing.T) {
 	t.Parallel()
 
 	eng := &stubEngine{multiResults: []IndexResult{
@@ -625,10 +661,7 @@ func TestRunAutocomplete_DiverseMergePreservesNonContentHitsAtSmallCap(t *testin
 
 	h := NewHandlers(eng)
 
-	suggestions, err := h.runAutocomplete(context.Background(), "Finland", 3, "", false)
-	if err != nil {
-		t.Fatalf("runAutocomplete: %v", err)
-	}
+	suggestions := autocompleteViaHTTP(t, h, "/api/v1/search/autocomplete?q=Finland&limit=3")
 	if len(suggestions) != 3 {
 		t.Fatalf("len(suggestions) = %d, want 3", len(suggestions))
 	}
@@ -639,6 +672,118 @@ func TestRunAutocomplete_DiverseMergePreservesNonContentHitsAtSmallCap(t *testin
 			t.Errorf("suggestions[%d].Type = %q, want %q", i, suggestions[i].Type, want)
 		}
 	}
+}
+
+func TestAutocomplete_RefillsCapAfterFeatureFiltering(t *testing.T) {
+	t.Parallel()
+
+	eng := &stubEngine{multiResults: []IndexResult{
+		{IndexUID: IndexPosts, Hits: []Hit{
+			hitWith(map[string]string{"id": "post-1", "title": "Finland post 1", "url": "/post/post-1"}),
+			hitWith(map[string]string{"id": "post-2", "title": "Finland post 2", "url": "/post/post-2"}),
+			hitWith(map[string]string{"id": "post-3", "title": "Finland post 3", "url": "/post/post-3"}),
+		}},
+		{IndexUID: IndexWikiPages, Hits: []Hit{
+			hitWith(map[string]string{"id": "wiki-1", "title": "Finland Overview", "url": "/wiki/finland/overview"}),
+		}},
+		{IndexUID: IndexSpaces, Hits: []Hit{
+			hitWith(map[string]string{"id": "space-1", "title": "Finland", "url": "/spaces/finland"}),
+		}},
+	}}
+
+	h := NewHandlers(eng)
+	h.SetFeatureChecker(disabledSearchFlags{"wiki.enabled": true})
+
+	suggestions := autocompleteViaHTTP(t, h, "/api/v1/search/autocomplete?q=xx&limit=3")
+	if len(suggestions) != 3 {
+		t.Fatalf("len(suggestions) = %d, want 3 after refilling around disabled-feature hits: %#v", len(suggestions), suggestions)
+	}
+
+	wantTypes := []string{"content", "space", "content"}
+	for i, want := range wantTypes {
+		if suggestions[i].Type != want {
+			t.Errorf("suggestions[%d].Type = %q, want %q", i, suggestions[i].Type, want)
+		}
+	}
+}
+
+func TestAutocomplete_ExcludesDisabledFeaturesBeforeEngineQuery(t *testing.T) {
+	t.Parallel()
+
+	eng := &stubEngine{multiResults: []IndexResult{
+		{IndexUID: IndexPosts, Hits: []Hit{
+			hitWith(map[string]string{"id": "post-1", "title": "Guide", "content_type": "guide"}),
+		}},
+	}}
+	h := NewHandlers(eng)
+	h.SetFeatureChecker(disabledSearchFlags{"story.enabled": true, "wiki.enabled": true})
+
+	_ = autocompleteViaHTTP(t, h, "/api/v1/search/autocomplete?q=xx&limit=3")
+
+	queriedWiki := false
+	queriedPosts := false
+	for _, q := range eng.lastQueries {
+		if q.IndexUID == IndexWikiPages {
+			queriedWiki = true
+		}
+		if q.IndexUID != IndexPosts {
+			continue
+		}
+		queriedPosts = true
+		rendered := renderMeiliFilter(q.Filter)
+		if !strings.Contains(rendered, `content_type != "story"`) {
+			t.Errorf("posts query filter %q missing disabled story exclusion", rendered)
+		}
+	}
+	if queriedWiki {
+		t.Error("disabled wiki_pages index was queried")
+	}
+	if !queriedPosts {
+		t.Error("posts index was not queried")
+	}
+}
+
+func TestAutocomplete_ClampsConfiguredCap(t *testing.T) {
+	t.Parallel()
+
+	hits := make([]Hit, 0, 9)
+	for i := 1; i <= 9; i++ {
+		hits = append(hits, hitWith(map[string]string{
+			"id":    "post-" + strconv.Itoa(i),
+			"title": "Post",
+			"url":   "/post/post",
+		}))
+	}
+
+	newHandler := func(setting int) *Handlers {
+		h := NewHandlers(&stubEngine{multiResults: []IndexResult{{IndexUID: IndexPosts, Hits: hits}}})
+		h.settings = fixedAutocompleteMaxSetting(setting)
+		return h
+	}
+
+	t.Run("above hard max", func(t *testing.T) {
+		t.Parallel()
+		suggestions := autocompleteViaHTTP(t, newHandler(99), "/api/v1/search/autocomplete?q=xx&limit=20&type=content")
+		if len(suggestions) != maxAutocompleteLimit {
+			t.Fatalf("len(suggestions) = %d, want hard max %d", len(suggestions), maxAutocompleteLimit)
+		}
+	})
+
+	t.Run("negative disables instead of panicking", func(t *testing.T) {
+		t.Parallel()
+		suggestions := autocompleteViaHTTP(t, newHandler(-1), "/api/v1/search/autocomplete?q=xx&limit=5&type=content")
+		if len(suggestions) != 0 {
+			t.Fatalf("len(suggestions) = %d, want 0 for an out-of-range negative cap", len(suggestions))
+		}
+	})
+
+	t.Run("zero disables", func(t *testing.T) {
+		t.Parallel()
+		suggestions := autocompleteViaHTTP(t, newHandler(0), "/api/v1/search/autocomplete?q=xx&limit=5&type=content")
+		if len(suggestions) != 0 {
+			t.Fatalf("len(suggestions) = %d, want 0 for a zero cap", len(suggestions))
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

@@ -320,7 +320,7 @@ var settingsCatalog = map[string]settingMeta{
 	"gdpr.retention_days":                {Type: "int", DefaultValue: "0", Description: "Days after anonymization before hard delete (0 = immediate, ADR-057).", Panel: "admin"},
 	"gdpr.deleted_user_placeholder_uuid": {Type: "string", DefaultValue: "", Description: "UUID assigned to orphaned content authorship after hard delete.", Panel: "admin"},
 	// Search
-	"search.autocomplete_max": {Type: "int", DefaultValue: "8", Description: "Max autocomplete suggestions returned.", Panel: "admin"},
+	"search.autocomplete_max": {Type: "int", DefaultValue: "8", Description: "Max autocomplete suggestions returned (clamped to 0-8; 0 disables autocomplete).", Panel: "admin"},
 	// Pricing Plans (SETTING-001 / Rule 3 — prices must be configurable).
 	"pricing.plan.pro.monthly_amount":      {Type: "int", DefaultValue: "500000", Description: "Pro plan monthly price in kobo (NGN).", Panel: "control"},
 	"pricing.plan.pro.yearly_amount":       {Type: "int", DefaultValue: "5000000", Description: "Pro plan yearly price in kobo (NGN).", Panel: "control"},

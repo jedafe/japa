@@ -698,7 +698,7 @@ var defaultSettings = map[string]SettingCategory{
 		Key:   "search",
 		Label: "Search",
 		Settings: []SettingDef{
-			{Key: "autocomplete_max", Label: "Autocomplete Max", Type: "number"},
+			{Key: "autocomplete_max", Label: "Autocomplete Max", Type: "number", Description: "Clamped to 0-8; 0 disables autocomplete"},
 		},
 	},
 	"affiliate": {
