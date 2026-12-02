@@ -268,25 +268,33 @@ WHERE c.content_type = 'comparison'
  AND ($5::text IS NULL OR m.depth = $5)
  AND ($6::text IS NULL OR c.status = $6)
  AND ($7::text IS NULL OR c.visibility = $7)
- AND ($8::boolean IS NOT TRUE OR c.author_id = $9)
  AND (
- $10::text IS NULL OR $10 = ''
- OR c.title ILIKE '%' || $10 || '%'
- OR c.slug ILIKE '%' || $10 || '%'
+ $8::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($9::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($9::uuid IS NOT NULL AND c.author_id = $9)
+ )
+ AND ($10::boolean IS NOT TRUE OR c.author_id = $11)
+ AND (
+ $12::text IS NULL OR $12 = ''
+ OR c.title ILIKE '%' || $12 || '%'
+ OR c.slug ILIKE '%' || $12 || '%'
  )
 `
 
 type CountComparisonsWithFiltersParams struct {
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	TypeIds    []pgtype.UUID `json:"type_ids"`
-	GroupIds   []pgtype.UUID `json:"group_ids"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	TypeIds        []pgtype.UUID `json:"type_ids"`
+	GroupIds       []pgtype.UUID `json:"group_ids"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
 }
 
 // Count of comparisons matching the same filters as ListComparisonsWithFilters.
@@ -299,6 +307,8 @@ func (q *Queries) CountComparisonsWithFilters(ctx context.Context, arg CountComp
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
@@ -1790,11 +1800,17 @@ WHERE c.content_type = 'comparison'
  AND ($6::text IS NULL OR m.depth = $6)
  AND ($7::text IS NULL OR c.status = $7)
  AND ($8::text IS NULL OR c.visibility = $8)
- AND ($9::boolean IS NOT TRUE OR c.author_id = $10)
  AND (
- $11::text IS NULL OR $11 = ''
- OR c.title ILIKE '%' || $11 || '%'
- OR c.slug ILIKE '%' || $11 || '%'
+ $9::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($10::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($10::uuid IS NOT NULL AND c.author_id = $10)
+ )
+ AND ($11::boolean IS NOT TRUE OR c.author_id = $12)
+ AND (
+ $13::text IS NULL OR $13 = ''
+ OR c.title ILIKE '%' || $13 || '%'
+ OR c.slug ILIKE '%' || $13 || '%'
  )
 ORDER BY
  CASE WHEN $1::text = 'title' THEN c.title END ASC,
@@ -1803,23 +1819,25 @@ ORDER BY
  -- first — DESC defaults to NULLS FIRST in Postgres.
  CASE WHEN $1::text = 'trending' THEN ts.score END DESC NULLS LAST,
  c.created_at DESC, c.id DESC
-LIMIT $13 OFFSET $12
+LIMIT $15 OFFSET $14
 `
 
 type ListComparisonsWithFiltersParams struct {
-	Sort       *string       `json:"sort"`
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	TypeIds    []pgtype.UUID `json:"type_ids"`
-	GroupIds   []pgtype.UUID `json:"group_ids"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
-	PageOffset int32         `json:"page_offset"`
-	PageLimit  int32         `json:"page_limit"`
+	Sort           *string       `json:"sort"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	TypeIds        []pgtype.UUID `json:"type_ids"`
+	GroupIds       []pgtype.UUID `json:"group_ids"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
+	PageOffset     int32         `json:"page_offset"`
+	PageLimit      int32         `json:"page_limit"`
 }
 
 type ListComparisonsWithFiltersRow struct {
@@ -1881,6 +1899,8 @@ func (q *Queries) ListComparisonsWithFilters(ctx context.Context, arg ListCompar
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,

@@ -2366,14 +2366,15 @@ func (s *Service) ListComparisonsAdmin(ctx context.Context, f ListComparisonsFil
 	}
 
 	res, err := s.ListJCEComparisons(ctx, JCEComparisonFilter{
-		SpaceID:    f.SpaceID,
-		TypeIDs:    typeIDs,
-		Depth:      f.Depth,
-		Status:     f.Status,
-		Visibility: f.Visibility,
-		Deleted:    f.Deleted,
-		Limit:      f.Limit,
-		Offset:     f.Offset,
+		SpaceID:        f.SpaceID,
+		TypeIDs:        typeIDs,
+		Depth:          f.Depth,
+		Status:         f.Status,
+		Visibility:     f.Visibility,
+		Deleted:        f.Deleted,
+		Limit:          f.Limit,
+		Offset:         f.Offset,
+		BypassAudience: true,
 	})
 	if err != nil {
 		return nil, err

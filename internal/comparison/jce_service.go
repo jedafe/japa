@@ -105,6 +105,13 @@ type JCEComparisonFilter struct {
 	UserID     pgtype.UUID
 	Query      string
 	Sort       string
+	// ViewerID is the authenticated caller (invalid for anonymous) and
+	// BypassAudience marks comparison.edit_any callers — together they drive
+	// the SQL audience clause so private/draft/quick rows are only ever
+	// listed to their owner or privileged viewers, members rows only to
+	// authenticated users, regardless of caller-supplied filters.
+	ViewerID       pgtype.UUID
+	BypassAudience bool
 	// Deleted selects the soft-delete view: "" = live only, "only" = deleted
 	// only, "all" = both. Only settable by admin list paths — public callers
 	// never populate it.
@@ -767,19 +774,21 @@ func (s *Service) ListJCEComparisons(ctx context.Context, f JCEComparisonFilter)
 	}
 
 	items, err := s.store.listComparisonsWithFilters(ctx, gen.ListComparisonsWithFiltersParams{
-		Deleted:    deleted,
-		SpaceID:    f.SpaceID,
-		TypeIds:    f.TypeIDs,
-		GroupIds:   f.ThemeGroupIds,
-		Depth:      depth,
-		Status:     status,
-		Visibility: visibility,
-		Mine:       &mine,
-		UserID:     userID,
-		Q:          query,
-		Sort:       sort,
-		PageLimit:  f.Limit,
-		PageOffset: f.Offset,
+		Deleted:        deleted,
+		SpaceID:        f.SpaceID,
+		TypeIds:        f.TypeIDs,
+		GroupIds:       f.ThemeGroupIds,
+		Depth:          depth,
+		Status:         status,
+		Visibility:     visibility,
+		BypassAudience: f.BypassAudience,
+		ViewerID:       f.ViewerID,
+		Mine:           &mine,
+		UserID:         userID,
+		Q:              query,
+		Sort:           sort,
+		PageLimit:      f.Limit,
+		PageOffset:     f.Offset,
 	})
 	if err != nil {
 		return JCEComparisonListResult{}, err
@@ -803,16 +812,18 @@ func (s *Service) ListJCEComparisons(ctx context.Context, f JCEComparisonFilter)
 	}
 
 	total, err := s.store.countComparisonsWithFilters(ctx, gen.CountComparisonsWithFiltersParams{
-		Deleted:    deleted,
-		SpaceID:    f.SpaceID,
-		TypeIds:    f.TypeIDs,
-		GroupIds:   f.ThemeGroupIds,
-		Depth:      depth,
-		Status:     status,
-		Visibility: visibility,
-		Mine:       &mine,
-		UserID:     userID,
-		Q:          query,
+		Deleted:        deleted,
+		SpaceID:        f.SpaceID,
+		TypeIds:        f.TypeIDs,
+		GroupIds:       f.ThemeGroupIds,
+		Depth:          depth,
+		Status:         status,
+		Visibility:     visibility,
+		BypassAudience: f.BypassAudience,
+		ViewerID:       f.ViewerID,
+		Mine:           &mine,
+		UserID:         userID,
+		Q:              query,
 	})
 	if err != nil {
 		return JCEComparisonListResult{}, err

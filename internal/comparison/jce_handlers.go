@@ -171,6 +171,8 @@ func (h *Handlers) ListJCEComparisons(w http.ResponseWriter, r *http.Request) {
 		filter.Depth = DepthDetailed
 	} else {
 		filter.UserID = user.UserID
+		filter.ViewerID = user.UserID
+		filter.BypassAudience = hasAnyPermission(r, user, "comparison.edit_any")
 		if filter.Status == "" && filter.Visibility == "" && filter.Depth == "" && !filter.Mine {
 			filter.Status = content.StatusPublished
 			filter.Visibility = content.VisibilityPublic
@@ -457,6 +459,11 @@ func (h *Handlers) CreateJCEComparison(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if errors.Is(err, content.ErrMissingPrimarySpace) {
+			errpkg.WriteError(w, http.StatusUnprocessableEntity, "missing_primary_space", "Content requires a primary space before publishing or scheduling")
+			return
+		}
+
 		if errors.Is(err, ErrNestedNotAllowed) {
 			errpkg.WriteError(w, http.StatusBadRequest, "nested_not_allowed", err.Error())
 			return
@@ -518,11 +525,20 @@ func (h *Handlers) GetJCEComparison(w http.ResponseWriter, r *http.Request) {
 // bypass is true when the caller has comparison.edit_any, allowing admins to view
 // private or quick comparisons they do not own.
 func canAccessJCEComparison(cmp JCEComparison, user *auth.AuthenticatedUser, bypass bool) bool {
-	// Public published detailed comparisons are always visible.
+	// Published detailed comparisons are visible to their audience: public
+	// to everyone, members to any authenticated user — matching the content
+	// visibility semantics everywhere else on the platform. Quick/private/
+	// draft rows fall through to the owner/admin check below.
 	if cmp.Content.Status == content.StatusPublished &&
-		cmp.Content.Visibility == content.VisibilityPublic &&
 		cmp.Metadata.Depth == DepthDetailed {
-		return true
+		switch cmp.Content.Visibility {
+		case content.VisibilityPublic:
+			return true
+		case content.VisibilityMembers:
+			if user != nil {
+				return true
+			}
+		}
 	}
 
 	// Authenticated owner or admin can view non-public or quick.

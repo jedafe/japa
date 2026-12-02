@@ -527,6 +527,9 @@ func (a *agentComparisonAdapter) ListComparisons(ctx context.Context, f ai.Compa
 		typeIDs = []pgtype.UUID{f.TypeID}
 	}
 
+	// The agent acts on behalf of its user, so it inherits exactly that
+	// user's audience — ViewerID scopes members/private visibility the same
+	// way the HTTP directory does.
 	res, err := a.svc.ListJCEComparisons(ctx, comparison.JCEComparisonFilter{
 		SpaceID:    f.SpaceID,
 		TypeIDs:    typeIDs,
@@ -535,6 +538,7 @@ func (a *agentComparisonAdapter) ListComparisons(ctx context.Context, f ai.Compa
 		Visibility: f.Visibility,
 		Mine:       f.Mine,
 		UserID:     f.UserID,
+		ViewerID:   f.UserID,
 		Query:      f.Query,
 		Sort:       f.Sort,
 		Limit:      f.Limit,

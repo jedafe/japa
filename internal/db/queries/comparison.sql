@@ -326,6 +326,12 @@ WHERE c.content_type = 'comparison'
  AND (sqlc.narg(depth)::text IS NULL OR m.depth = sqlc.narg(depth))
  AND (sqlc.narg(status)::text IS NULL OR c.status = sqlc.narg(status))
  AND (sqlc.narg(visibility)::text IS NULL OR c.visibility = sqlc.narg(visibility))
+ AND (
+ @bypass_audience::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR (@viewer_id::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR (@viewer_id::uuid IS NOT NULL AND c.author_id = @viewer_id)
+ )
  AND (sqlc.narg(mine)::boolean IS NOT TRUE OR c.author_id = @user_id)
  AND (
  sqlc.narg(q)::text IS NULL OR sqlc.narg(q) = ''
@@ -377,6 +383,12 @@ WHERE c.content_type = 'comparison'
  AND (sqlc.narg(depth)::text IS NULL OR m.depth = sqlc.narg(depth))
  AND (sqlc.narg(status)::text IS NULL OR c.status = sqlc.narg(status))
  AND (sqlc.narg(visibility)::text IS NULL OR c.visibility = sqlc.narg(visibility))
+ AND (
+ @bypass_audience::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR (@viewer_id::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR (@viewer_id::uuid IS NOT NULL AND c.author_id = @viewer_id)
+ )
  AND (sqlc.narg(mine)::boolean IS NOT TRUE OR c.author_id = @user_id)
  AND (
  sqlc.narg(q)::text IS NULL OR sqlc.narg(q) = ''
