@@ -2867,6 +2867,13 @@ WHERE c.deleted_at IS NULL
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
+ -- Thin tool stub guides don't list — derivation-keyed like the space
+ -- listing: the filter self-clears when a stub is fleshed out past the
+ -- §43 substance gate, since the derivation owns seo_indexable for them.
+ AND (
+     $1::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
  AND (
  ($6::timestamptz IS NULL)
  OR (c.created_at < $6::timestamptz)
@@ -3704,6 +3711,12 @@ WHERE c.content_type = $1
  ($7::timestamptz IS NULL)
  OR (c.created_at < $7::timestamptz)
  OR (c.created_at = $7::timestamptz AND ($8::uuid IS NULL OR c.id < $8))
+ )
+ -- Thin tool stub guides don't list — derivation-keyed: self-clears when
+ -- an editor fleshes a stub past the §43 substance gate.
+ AND (
+     $3::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
 ORDER BY
  CASE WHEN $9::text = 'roadmap' THEN
