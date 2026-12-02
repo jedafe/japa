@@ -108,6 +108,16 @@ export function safeHref(url: string | undefined | null): string {
 	return trimmed;
 }
 
+/**
+ * Strict external http(s) URL guard. Use for pipeline/user-controlled
+ * "original source" links where relative paths, mailto:, tel:, and dangerous
+ * schemes are all invalid — only a real external web URL may become an href.
+ */
+export function safeHttpUrl(url: string | undefined | null): string {
+	const safe = safeHref(url);
+	return /^https?:\/\//i.test(safe) ? safe : '';
+}
+
 // Any `style` value that could execute code, load remote content, or overlay
 // the page (phish click-jacking via position:fixed) rejects the whole attribute.
 const UNSAFE_STYLE =

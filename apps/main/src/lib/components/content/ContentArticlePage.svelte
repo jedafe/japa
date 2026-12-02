@@ -24,7 +24,7 @@
 	import TocBlock from '#lib/components/toc/TocBlock.svelte';
 	import TocFloat from '#lib/components/toc/TocFloat.svelte';
 	import { extractToc, tocHidden } from '#lib/utils/toc.js';
-	import { safeJsonLdScript, sanitizeContentHtml } from '#lib/utils/safeHtml.js';
+	import { safeHttpUrl, safeJsonLdScript, sanitizeContentHtml } from '#lib/utils/safeHtml.js';
 	import {
 		splitListItems,
 		clampListPage,
@@ -187,7 +187,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		add('countries', t('news.countries', 'Countries'), fv.countries);
 		add('topics', t('news.topics', 'Topics'), fv.topics);
 		add('author', t('news.source_author', 'Source author'), fv.author);
-		add('article_url', t('news.original_article', 'Original article'), fv.article_url);
+		add('article_url', t('news.original_article', 'Original article'), safeHttpUrl(typeof fv.article_url === 'string' ? fv.article_url : ''));
 		return rows;
 	});
 	const newsKeyPoints = $derived.by(() => {

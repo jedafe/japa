@@ -421,3 +421,25 @@ func TestNewsProjectionSparseExtractionFallsBack(t *testing.T) {
 		t.Fatalf("sparse fallback html not escaped paragraph markup: %q", html)
 	}
 }
+
+func TestArticleURLMustBeHTTP(t *testing.T) {
+	t.Parallel()
+
+	for _, raw := range []string{"javascript:alert(1)", "data:text/html,x", "notaurl", ""} {
+		ext := extractor.Extraction{"article_url": {Value: raw}}
+		if got := httpURLField(ext, "article_url"); got != "" {
+			t.Errorf("httpURLField(%q) = %q, want empty", raw, got)
+		}
+		if got := string(extractedFieldValues(ext)); strings.Contains(got, "article_url") {
+			t.Errorf("extractedFieldValues persisted dangerous article_url %q: %s", raw, got)
+		}
+	}
+
+	valid := extractor.Extraction{"article_url": {Value: "https://example.com/story"}}
+	if got := httpURLField(valid, "article_url"); got != "https://example.com/story" {
+		t.Errorf("httpURLField(valid) = %q", got)
+	}
+	if got := string(extractedFieldValues(valid)); !strings.Contains(got, "https://example.com/story") {
+		t.Errorf("extractedFieldValues dropped valid article_url: %s", got)
+	}
+}

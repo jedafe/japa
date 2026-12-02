@@ -15,6 +15,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	rssmodel "github.com/jedafe/japa/internal/rss/model"
 )
 
 // sourceItem is a single item in a source's feed. It is intentionally a
@@ -479,7 +480,7 @@ func (h *Handlers) contentRecordToSourceItem(ctx context.Context, rec gen.IntelR
 		Title:        content.Title,
 		Excerpt:      excerptPtr,
 		OriginalURL:  originalURL,
-		Href:         "/content/" + content.Slug,
+		Href:         rssmodel.LinkPathFor(content.ContentType) + content.Slug,
 		PublishedAt:  publishedAt,
 		ViewCount:    content.ViewCount,
 		CommentCount: content.CommentCount,

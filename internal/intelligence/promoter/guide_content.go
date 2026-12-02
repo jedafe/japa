@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -33,6 +34,15 @@ func extractedFieldValues(ext extractor.Extraction) []byte {
 	out := make(map[string]any, len(ext))
 	for name, fe := range ext {
 		if fe.Value != nil {
+			// article_url becomes both an external source link and the row's
+			// canonical_url. Never persist non-http(s) schemes — a hostile feed
+			// must not be able to smuggle javascript:/data: into a rendered href.
+			if name == "article_url" {
+				str, ok := fe.Value.(string)
+				if !ok || !isValidHTTPURL(str) {
+					continue
+				}
+			}
 			out[name] = fe.Value
 		}
 	}
@@ -261,7 +271,7 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 	// article_url — the per-item URL is a better canonical than the feed
 	// URL); fall back to the source URL when absent.
 	canonicalURL := source.SourceUrl
-	if u := stringField(ext, "article_url"); u != "" {
+	if u := httpURLField(ext, "article_url"); u != "" {
 		canonicalURL = u
 	}
 
@@ -312,7 +322,7 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 	hash := content.ComputeContentHash(body)
 	fieldValues := extractedFieldValues(ext)
 	canonicalURL := source.SourceUrl
-	if u := stringField(ext, "article_url"); u != "" {
+	if u := httpURLField(ext, "article_url"); u != "" {
 		canonicalURL = u
 	}
 
@@ -544,6 +554,21 @@ func (p *GuideContentPromoter) bodyHTMLFromExtraction(ext extractor.Extraction, 
 	}
 
 	return "<p>" + html.EscapeString(body) + "</p>"
+}
+
+// httpURLField returns a validated http(s) extraction URL, or "" when the
+// model/feed supplied a missing, malformed, or dangerous-scheme value.
+func httpURLField(ext extractor.Extraction, key string) string {
+	u := stringField(ext, key)
+	if !isValidHTTPURL(u) {
+		return ""
+	}
+	return u
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")
 }
 
 // extractionStrings returns a trimmed string slice for text_array /

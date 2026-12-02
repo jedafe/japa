@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/features"
+	rssmodel "github.com/jedafe/japa/internal/rss/model"
 )
 
 // maxExcerptRunes caps the excerpt stored in the search document so the
@@ -86,9 +87,9 @@ type contentDocument struct {
 	// faceting (empty for every other content type).
 	OriginSpaceID      string `json:"origin_space_id,omitempty"`
 	DestinationSpaceID string `json:"destination_space_id,omitempty"`
-	AuthorID           string `json:"author_user_id"` // §41 mutual-block filter (never serialized)
-	CreatedAt         int64    `json:"created_at"`       // unix timestamp for §54 ?sort=latest
-	EngagementScore   int64    `json:"engagement_score"` // weighted engagement for §54 ?sort=top
+	AuthorID           string `json:"author_user_id"`   // §41 mutual-block filter (never serialized)
+	CreatedAt          int64  `json:"created_at"`       // unix timestamp for §54 ?sort=latest
+	EngagementScore    int64  `json:"engagement_score"` // weighted engagement for §54 ?sort=top
 }
 
 // IndexContent fetches the content row identified by contentID+ID and
@@ -413,16 +414,12 @@ func stripHTMLTags(s string) string {
 // should open. Unknown types fall back to the generic content path so a new
 // type never produces a broken link — it just routes to the content viewer.
 func contentURL(contentType, slug string) string {
-	switch contentType {
-	case "blog_post":
-		return "/blog/" + slug
-	case "discussion", "forum_thread":
-		return "/thread/" + slug
-	case "page":
+	// Page Builder pages are canonical at the root-level /{slug}; every
+	// other type resolves through the shared ADR-058 route-prefix map.
+	if contentType == "page" {
 		return "/" + slug
-	default:
-		return "/content/" + slug
 	}
+	return rssmodel.LinkPathFor(contentType) + slug
 }
 
 // ---------------------------------------------------------------------------

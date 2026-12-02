@@ -8,6 +8,7 @@
 	import ShareButton from '#lib/components/ui/ShareButton.svelte';
 	import SourceActions from './SourceActions.svelte';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { safeHttpUrl } from '#lib/utils/safeHtml.js';
 	import type { Source, SourceItem } from '#lib/types/sources.js';
 
 	interface Props {
@@ -46,7 +47,7 @@
 		if (e.key === 'Enter') goto(item.href);
 	}
 
-	const viewHref = $derived(item.original_url);
+	const viewHref = $derived(safeHttpUrl(item.original_url));
 	const viewLabel = $derived(
 		t('sources.view_content_type', 'View {type}').replace('{type}', entityLabel || item.entity_type)
 	);

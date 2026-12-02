@@ -86,3 +86,23 @@ func TestAdminListSpacesZeroUUIDSentinel(t *testing.T) {
 		t.Fatal("NULL space_type_id unexpectedly matched rows — the sentinel semantics changed; check ReindexAll")
 	}
 }
+
+func TestContentURLCanonicalRouteFamilies(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"blog_post":    "/blog/x",
+		"forum_thread": "/thread/x",
+		"guide":        "/guide/x",
+		"story":        "/story/x",
+		"list":         "/list/x",
+		"news":         "/news/x",
+		"page":         "/x",
+		"unknown":      "/content/x",
+	}
+	for contentType, want := range cases {
+		if got := contentURL(contentType, "x"); got != want {
+			t.Errorf("contentURL(%q) = %q, want %q", contentType, got, want)
+		}
+	}
+}
