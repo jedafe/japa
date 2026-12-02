@@ -1234,7 +1234,7 @@ func (s *Service) UpdateComparisonItem(ctx context.Context, id pgtype.UUID, inpu
 		description = &input.Description
 	}
 
-	return s.store.updateComparisonItem(ctx, gen.UpdateComparisonItemParams{
+	row, err := s.store.updateComparisonItem(ctx, gen.UpdateComparisonItemParams{
 		ID: id,
 
 		Title:       input.Title,
@@ -1244,11 +1244,29 @@ func (s *Service) UpdateComparisonItem(ctx context.Context, id pgtype.UUID, inpu
 		Position:    input.Position,
 		ItemRef:     ensureItemRef(input.ItemRef),
 	})
+	if err != nil {
+		return row, err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, row.ContentID)
+
+	return row, nil
 }
 
 // DeleteComparisonItem removes a comparison item.
 func (s *Service) DeleteComparisonItem(ctx context.Context, id pgtype.UUID) error {
-	return s.store.deleteComparisonItem(ctx, id)
+	item, err := s.store.getComparisonItemByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("getting comparison item for delete: %w", err)
+	}
+
+	if err := s.store.deleteComparisonItem(ctx, id); err != nil {
+		return err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, item.ContentID)
+
+	return nil
 }
 
 // ReorderComparisonItem changes the position of a comparison item.
@@ -1427,7 +1445,7 @@ func (s *Service) UpdateComparisonDimension(ctx context.Context, id pgtype.UUID,
 		return gen.UpdateComparisonDimensionRow{}, err
 	}
 
-	return s.store.updateComparisonDimension(ctx, gen.UpdateComparisonDimensionParams{
+	row, err := s.store.updateComparisonDimension(ctx, gen.UpdateComparisonDimensionParams{
 		ID: id,
 
 		Label:         input.Label,
@@ -1435,16 +1453,34 @@ func (s *Service) UpdateComparisonDimension(ctx context.Context, id pgtype.UUID,
 		Position:      input.Position,
 		SourceFieldID: existing.SourceFieldID,
 	})
+	if err != nil {
+		return row, err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, row.ContentID)
+
+	return row, nil
 }
 
 // DeleteComparisonDimension removes a comparison dimension and its values.
 func (s *Service) DeleteComparisonDimension(ctx context.Context, id pgtype.UUID) error {
+	dim, err := s.store.getComparisonDimensionByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("getting comparison dimension for delete: %w", err)
+	}
+
 	// Delete values first (FK cascade handles this, but explicit for clarity).
 	if err := s.store.deleteComparisonValuesByDimension(ctx, id); err != nil {
 		return fmt.Errorf("deleting dimension values: %w", err)
 	}
 
-	return s.store.deleteComparisonDimension(ctx, id)
+	if err := s.store.deleteComparisonDimension(ctx, id); err != nil {
+		return err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, dim.ContentID)
+
+	return nil
 }
 
 // ReorderComparisonDimension changes the position of a dimension.

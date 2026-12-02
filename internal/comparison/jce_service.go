@@ -1058,6 +1058,10 @@ func (s *Service) UpdateJCEComparison(ctx context.Context, id, userID pgtype.UUI
 		return JCEComparison{}, fmt.Errorf("updating comparison content: %w", uerr)
 	}
 
+	// The freshness cache derives from matrix/visibility state — any content
+	// or metadata mutation must drop it, not just value writes.
+	s.DeleteJCEComparisonCaches(ctx, id)
+
 	if len(input.Config) > 0 {
 		cfg := input.Config
 		if len(cfg) == 0 {
@@ -1091,6 +1095,8 @@ func (s *Service) DeleteJCEComparison(ctx context.Context, id, userID pgtype.UUI
 	if err := s.contentSvc.DeleteContent(ctx, id); err != nil {
 		return fmt.Errorf("deleting comparison content: %w", err)
 	}
+
+	s.DeleteJCEComparisonCaches(ctx, id)
 
 	return nil
 }
