@@ -1752,7 +1752,7 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 				resp["tool_links"] = links
 			}
 		} else {
-			slog.Warn("content: tool link resolution failed", "slug", slug, "guide_category", *content.GuideCategory, "error", lErr)
+			slog.Warn("content: tool link resolution failed", "slug", slug, "guide_category", guideCategoryOrEmpty(content.GuideCategory), "error", lErr)
 		}
 	}
 
