@@ -17,6 +17,7 @@
 	import VoteRail from '#lib/components/forum/VoteRail.svelte';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
+	import ThreadSpaceChip from '#lib/components/thread/ThreadSpaceChip.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import PostEditor from '#lib/components/create/editors/PostEditor.svelte';
 	import { Menu, MenuItem, MenuSeparator } from '#lib/components/ui/index.js';
@@ -394,6 +395,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	</a>
 
 	<article class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-6">
+		{#if article.space_name}
+			<ThreadSpaceChip id={article.space_id} slug={article.space_slug} name={article.space_name} />
+		{/if}
+
 		<!-- Header — author avatar in the left gutter (same layout as the
 		     former forum thread page). -->
 		<div class="flex items-start gap-3">
@@ -490,7 +495,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				</div>
 
 				{#if article.space_name}
-					<div class="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-muted)]">
+					<div class="mt-0.5 hidden items-center gap-1 text-xs text-[var(--color-muted)] sm:flex">
 						<span>{t('forum.in_space', 'in')}</span>
 						{#if article.space_slug && article.space_id}
 							<EntityHoverChip

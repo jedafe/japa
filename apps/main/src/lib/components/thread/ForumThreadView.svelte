@@ -5,6 +5,7 @@
 	import { t, i18n } from '#lib/i18n/index.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
+	import ThreadSpaceChip from '#lib/components/thread/ThreadSpaceChip.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import { ArrowLeft, CheckCircle2, Eye, MessageSquare, Bookmark, Share2, Flag, Pencil, Save, Trash2, X, Loader2, Plus, MoreVertical } from 'lucide-svelte';
 	import { Menu, MenuItem, MenuSeparator } from '#lib/components/ui/index.js';
@@ -512,6 +513,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	</a>
 
 	<article class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-6">
+		{#if thread.space_name}
+			<ThreadSpaceChip id={thread.space_id} slug={thread.space_slug} name={thread.space_name} />
+		{/if}
+
 		<!-- Header — author avatar in the left gutter (universal comment-style
 		     layout; thread voting lives in the footer action row). -->
 		<div class="flex items-start gap-3">
@@ -591,7 +596,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					</div>
 				</div>
 				{#if thread.space_name}
-					<div class="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-muted)]">
+					<div class="mt-0.5 hidden items-center gap-1 text-xs text-[var(--color-muted)] sm:flex">
 						<span>{t('forum.in_space', 'in')}</span>
 						{#if thread.space_slug && thread.space_id}
 							<EntityHoverChip
