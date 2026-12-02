@@ -305,8 +305,14 @@ func comparisonItemSchemaType(raw json.RawMessage) string {
 		return "Organization"
 	case "product", "deal":
 		return "Product"
-	case "visa_route", "scholarship", "languagetest", "remittance", "travel":
+	case "visa_route", "scholarship", "languagetest", "remittance", "travel", "pof_requirement":
 		return "Service"
+	case "guide":
+		return "Article"
+	case "comparison":
+		return "WebPage"
+	case "credential_pathway":
+		return "Course"
 	default:
 		return "Thing"
 	}

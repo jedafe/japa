@@ -66,26 +66,34 @@ WHERE c.content_type = 'comparison'
  AND ($4::text IS NULL OR m.depth = $4)
  AND ($5::text IS NULL OR c.status = $5)
  AND ($6::text IS NULL OR c.visibility = $6)
- AND ($7::boolean IS NOT TRUE OR c.author_id = $8)
  AND (
- $9::text IS NULL OR $9 = ''
- OR c.title ILIKE '%' || $9 || '%'
- OR c.slug ILIKE '%' || $9 || '%'
+ $7::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($8::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($8::uuid IS NOT NULL AND c.author_id = $8)
+ )
+ AND ($9::boolean IS NOT TRUE OR c.author_id = $10)
+ AND (
+ $11::text IS NULL OR $11 = ''
+ OR c.title ILIKE '%' || $11 || '%'
+ OR c.slug ILIKE '%' || $11 || '%'
  )
 GROUP BY g.id, g.slug, g.name
 ORDER BY count DESC, g.name
 `
 
 type CountComparisonGroupsParams struct {
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	TypeIds    []pgtype.UUID `json:"type_ids"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	TypeIds        []pgtype.UUID `json:"type_ids"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
 }
 
 type CountComparisonGroupsRow struct {
@@ -107,6 +115,8 @@ func (q *Queries) CountComparisonGroups(ctx context.Context, arg CountComparison
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
@@ -166,30 +176,38 @@ FROM (
   AND ($3::text IS NULL OR m.depth = $3)
   AND ($4::text IS NULL OR c.status = $4)
   AND ($5::text IS NULL OR c.visibility = $5)
-  AND ($6::boolean IS NOT TRUE OR c.author_id = $7)
   AND (
-  $8::text IS NULL OR $8 = ''
-  OR c.title ILIKE '%' || $8 || '%'
-  OR c.slug ILIKE '%' || $8 || '%'
+ $6::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($7::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($7::uuid IS NOT NULL AND c.author_id = $7)
+ )
+  AND ($8::boolean IS NOT TRUE OR c.author_id = $9)
+  AND (
+  $10::text IS NULL OR $10 = ''
+  OR c.title ILIKE '%' || $10 || '%'
+  OR c.slug ILIKE '%' || $10 || '%'
   )
 ) first_type
 LEFT JOIN comparison_type_definitions td ON td.id = first_type.type_id
 WHERE first_type.type_id IS NOT NULL
- AND ($9::uuid[] IS NULL OR first_type.type_id = ANY($9::uuid[]))
+ AND ($11::uuid[] IS NULL OR first_type.type_id = ANY($11::uuid[]))
 GROUP BY first_type.type_id, td.slug
 ORDER BY count DESC
 `
 
 type CountComparisonsByTypeParams struct {
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
-	ScopeIds   []pgtype.UUID `json:"scope_ids"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
+	ScopeIds       []pgtype.UUID `json:"scope_ids"`
 }
 
 type CountComparisonsByTypeRow struct {
@@ -210,6 +228,8 @@ func (q *Queries) CountComparisonsByType(ctx context.Context, arg CountCompariso
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
