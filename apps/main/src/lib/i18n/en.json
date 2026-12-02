@@ -2511,7 +2511,7 @@
 	"feed.card.like": "Like",
 	"feed.card.to": "→",
 	"feed.end": "You're all caught up",
-	"feed.read_list": "Read list",
+	"feed.view_list": "View List",
 	"feed.read_news": "Read news",
 	"feed.geo_auto": "Auto (GeoIP)",
 	"feed.geo_more": "More options…",

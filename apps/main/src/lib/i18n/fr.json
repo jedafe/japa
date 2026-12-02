@@ -2452,7 +2452,7 @@
 	"feed.card.like": "J'aime",
 	"feed.card.to": "→",
 	"feed.end": "Vous êtes à jour",
-	"feed.read_list": "Lire la liste",
+	"feed.view_list": "Voir la liste",
 	"feed.read_news": "Lire l’actualité",
 	"feed.geo_auto": "Auto (GeoIP)",
 	"feed.geo_more": "Plus d'options…",

@@ -78,8 +78,8 @@ const META: Record<string, ContentTypeMeta> = {
 	list: {
 		icon: ListOrdered,
 		accentVar: '--color-content-list',
-		readKey: 'feed.read_list',
-		readFallback: 'Read list'
+		readKey: 'feed.view_list',
+		readFallback: 'View List'
 	},
 	news: {
 		icon: Newspaper,
