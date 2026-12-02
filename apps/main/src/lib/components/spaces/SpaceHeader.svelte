@@ -71,7 +71,7 @@
 	     logo + name + meta sit over the dark fade, and the stats strip
 	     shares the bottom row with the action pills (stats left, actions
 	     right) so the cover stays compact. -->
-	<div class="relative h-48 overflow-hidden sm:h-52">
+	<div class="relative h-56 overflow-hidden sm:h-52">
 		{#if headerUrl}
 			<img src={headerUrl} alt="" class="h-full w-full object-cover" />
 		{:else}
@@ -82,6 +82,17 @@
 		{/if}
 		<div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-black/10"></div>
 
+		{#if authed}
+			<div class="absolute right-3 top-3 flex items-center gap-2">
+				<button type="button" onclick={onMute} disabled={mutePending} aria-busy={mutePending} aria-label={muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')} title={muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')} class="grid h-9 w-9 place-items-center rounded-full border border-white/40 bg-black/25 text-white backdrop-blur-sm transition-colors hover:bg-black/40 disabled:opacity-50">
+					{#if mutePending}<Loader2 size={16} class="animate-spin" />{:else if muted}<BellOff size={16} />{:else}<Bell size={16} />{/if}
+				</button>
+				<button type="button" onclick={onReport} aria-label={t('space.report', 'Report')} title={t('space.report', 'Report')} class="grid h-9 w-9 place-items-center rounded-full border border-white/40 bg-black/25 text-white backdrop-blur-sm transition-colors hover:bg-black/40">
+					<Flag size={16} />
+				</button>
+			</div>
+		{/if}
+
 		<!-- Identity row — logo, name/meta. -->
 		<div class="absolute inset-x-0 bottom-0 flex flex-col gap-3 px-4 pb-3.5 sm:px-5">
 			<div class="flex items-end gap-3 sm:gap-4">
@@ -90,18 +101,18 @@
 					<img
 						src={logoUrl}
 						alt={space.name}
-						class="h-20 w-20 shrink-0 rounded-full bg-[var(--color-surface)] object-cover shadow-lg sm:h-24 sm:w-24"
+						class="h-14 w-14 shrink-0 rounded-full bg-[var(--color-surface)] object-cover shadow-lg sm:h-24 sm:w-24"
 					/>
 				{:else}
 					<span
-						class="grid h-20 w-20 shrink-0 place-items-center rounded-full bg-[var(--color-surface-subtle)] text-2xl font-bold text-[var(--color-primary-text)] shadow-lg sm:h-24 sm:w-24"
+						class="grid h-14 w-14 shrink-0 place-items-center rounded-full bg-[var(--color-surface-subtle)] text-xl font-bold text-[var(--color-primary-text)] shadow-lg sm:h-24 sm:w-24 sm:text-2xl"
 					>
 						{space.name.charAt(0).toUpperCase()}
 					</span>
 				{/if}
 
 				<div class="min-w-0 flex-1 pb-0.5 text-white">
-					<h1 class="flex items-center gap-1.5 text-2xl font-bold drop-shadow-sm sm:text-3xl">
+					<h1 class="flex items-center gap-1.5 text-xl font-bold drop-shadow-sm sm:text-3xl">
 						<span class="truncate">{space.name}</span>
 						<VerifiedBadge verified={space.verified ?? space.is_primary} type={space.verified ? space.verification_type : 'platform'} scope="space" size={20} />
 					</h1>
@@ -118,9 +129,9 @@
 			<!-- Bottom row — stats strip (left) shares the row with the
 			     action pills (right). Stats: bold number over small label,
 			     thin vertical dividers (mockup). -->
-			<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+			<div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-x-3">
 				{#if stats.length > 0}
-					<div class="flex min-w-0 flex-1 items-center overflow-x-auto text-white">
+					<div class="flex min-w-0 w-full items-center overflow-x-auto text-white sm:flex-1">
 						{#each stats as stat, i (stat.label)}
 							<div class="shrink-0 px-4 first:pl-0 sm:px-6 {i > 0 ? 'border-l border-white/30' : ''}">
 								<span class="block text-lg font-bold leading-tight sm:text-xl">{fmt(stat.value)}</span>
@@ -132,33 +143,7 @@
 					<div class="flex-1"></div>
 				{/if}
 
-				<div class="flex shrink-0 items-center justify-end gap-2">
-					{#if authed}
-						<button
-							type="button"
-							onclick={onMute}
-							disabled={mutePending}
-							aria-busy={mutePending}
-							title={muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')}
-							class="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-white/40 bg-white/10 text-white backdrop-blur-sm transition-colors hover:bg-white/20 disabled:opacity-50"
-						>
-							{#if mutePending}
-								<Loader2 size={16} class="animate-spin" />
-							{:else if muted}
-								<BellOff size={16} />
-							{:else}
-								<Bell size={16} />
-							{/if}
-						</button>
-						<button
-							type="button"
-							onclick={onReport}
-							title={t('space.report', 'Report')}
-							class="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-white/40 bg-white/10 text-white backdrop-blur-sm transition-colors hover:bg-white/20"
-						>
-							<Flag size={16} />
-						</button>
-					{/if}
+				<div class="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
 					<!-- Follow renders for guests too — the handler redirects to
 					     /login before touching the API. -->
 					<button

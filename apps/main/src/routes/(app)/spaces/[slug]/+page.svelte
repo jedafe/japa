@@ -1007,7 +1007,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
      surface (GET /me/space-invites seed, decline via /me/space-invites). -->
 {#if myInvite}
 	<div class="mx-auto w-full max-w-3xl px-4 pt-3">
-		<div class="flex items-center gap-3 rounded-[var(--radius-card)] border border-[var(--color-primary)]/30 bg-[var(--color-primary)]/5 px-4 py-3">
+		<div class="flex flex-wrap items-center gap-3 rounded-[var(--radius-card)] border border-[var(--color-primary)]/30 bg-[var(--color-primary)]/5 px-4 py-3">
 			<UserPlus size={18} class="shrink-0 text-[var(--color-primary-text)]" />
 			<p class="min-w-0 flex-1 text-sm text-[var(--color-text)]">
 				{t('space.invited_banner', '{name} invited you to join this space', {

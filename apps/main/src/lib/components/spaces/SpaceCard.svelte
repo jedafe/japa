@@ -47,13 +47,16 @@
 		for (let i = 0; i < space.id.length; i++) h = (h * 31 + space.id.charCodeAt(i)) % 360;
 		return h;
 	});
+	const accentColor = $derived(`hsl(${hue} 65% 42%)`);
+	const accentSoftStyle = $derived(`background-color: hsl(${hue} 65% 42% / 0.12); color: ${accentColor}`);
 	const coverFallbackStyle = $derived(
 		`background-image: linear-gradient(135deg, hsl(${hue} 65% 55% / 0.45), hsl(${hue} 65% 40% / 0.2))`
 	);
 </script>
 
 <article
-	class="flex flex-col overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-shadow hover:shadow-md"
+	class="flex flex-col overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] border-t-2 bg-[var(--color-surface)] transition-shadow hover:shadow-md"
+	style:border-top-color={accentColor}
 >
 	<!-- Cover — header_url with a members-count badge; tinted gradient
 	     fallback when the space has no header image. -->
@@ -127,7 +130,8 @@
 				{#each tagPills as kw (kw)}
 					<a
 						href="/tags/{encodeURIComponent(kw)}"
-						class="rounded-full bg-[var(--color-primary)]/10 px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-primary)] transition-colors hover:bg-[var(--color-primary)]/20"
+						class="rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors"
+						style={accentSoftStyle}
 					>
 						{kw}
 					</a>
@@ -140,14 +144,14 @@
 		<div class="mt-auto flex flex-col gap-1 text-xs">
 			<p class="flex items-center justify-between text-[var(--color-muted)]">
 				<span class="inline-flex items-center gap-1.5">
-					<MessageSquare size={12} /> {t('space.card_active_discussions', 'Active discussions')}
+					<MessageSquare size={12} style="color: {accentColor}" /> {t('space.card_active_discussions', 'Active discussions')}
 				</span>
 				<span class="font-semibold text-[var(--color-text)]">{space.discussion_count ?? 0}</span>
 			</p>
 			{#if (space.upcoming_event_count ?? 0) > 0}
 				<p class="flex items-center justify-between text-[var(--color-muted)]">
 					<span class="inline-flex items-center gap-1.5">
-						<Calendar size={12} /> {t('space.events.upcoming', 'Upcoming events')}
+						<Calendar size={12} style="color: {accentColor}" /> {t('space.events.upcoming', 'Upcoming events')}
 					</span>
 					<span class="font-semibold text-[var(--color-text)]">{space.upcoming_event_count}</span>
 				</p>
