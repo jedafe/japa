@@ -716,6 +716,21 @@ var defaultSettings = map[string]SettingCategory{
 			{Key: "unregistered_link_policy", Label: "Unregistered Link Policy", Type: "text", Description: "How to handle unregistered affiliate links: `\"flag\"` (log only), `\"block\"` (prevent publish), `\"strip\"` (remove link)", Value: "flag"},
 		},
 	},
+	"wiki": {
+		Key:   "wiki",
+		Label: "Destination Wiki",
+		Settings: []SettingDef{
+			// wiki.enabled is intentionally absent — feature toggles live in
+			// feature_flags (Control → Extensions), not system_settings.
+			{Key: "community_edits", Label: "Community Edits", Type: "toggle", Description: "Allow community members to submit wiki revisions. When false, only moderators/admins may edit.", Value: true},
+			{Key: "min_reputation_to_edit", Label: "Min Reputation To Edit", Type: "number", Description: "Lifetime points required before a member may submit wiki edits (§80 reputation gate).", Value: 100},
+			{Key: "rollup_default_rows_limit", Label: "Rollup Default Rows Limit", Type: "number", Description: "Default row cap for wiki entity rollup tables on country pages.", Value: 50},
+			{Key: "destinations_page_limit", Label: "Destinations Page Limit", Type: "number", Description: "Page size for the public wiki destinations directory.", Value: 24},
+			{Key: "directory_default_limit", Label: "Directory Default Limit", Type: "number", Description: "Default entity cap for wiki directory listings when no explicit limit is given.", Value: 200},
+			{Key: "suggest.max_ops_per_revision", Label: "Max Ops Per Revision", Type: "number", Description: "Maximum structured field ops allowed in a single suggested revision (§80).", Value: 50},
+			{Key: "entity_index_cache_ttl_seconds", Label: "Entity Index Cache TTL", Type: "number", Description: "Seconds the wiki entity-index Valkey cache entries live before refresh.", Value: 300},
+		},
+	},
 	"organizations": {
 		Key:   "organizations",
 		Label: "Organizations",
