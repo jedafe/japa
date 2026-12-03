@@ -30,6 +30,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	jcvalkey "github.com/jedafe/japa/internal/valkey"
 )
 
@@ -409,6 +410,11 @@ func (s *Service) ListPublicReleases(ctx context.Context) (ReleaseListResponse, 
 // entry linkage).
 func (s *Service) GetReleaseBySlug(ctx context.Context, slug, scope string) (ReleaseDetail, error) {
 	r, err := s.store.read.GetRoadmapReleaseBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "roadmap_release", slug); ok {
+			r, err = s.store.read.GetRoadmapReleaseBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ReleaseDetail{}, ErrNotFound

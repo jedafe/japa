@@ -7,15 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // whitespaceRun matches any run of whitespace characters (spaces, tabs,
@@ -89,59 +88,10 @@ func (s *Service) ensureUniqueSlugWithQueries(ctx context.Context, q *gen.Querie
 	return "", fmt.Errorf("could not find unique slug after %d attempts", MaxSlugAttempts)
 }
 
-// RecordSlugChange writes a slug_history entry when a content's slug
-// changes. This enables 301 redirects from old URLs to new ones,
-// preserving SEO equity. The call is silent on error — a failed history
-// write should not block a content update.
-func (s *Service) RecordSlugChange(ctx context.Context, entityType string, entityID pgtype.UUID, oldSlug, newSlug string) {
-	if oldSlug == newSlug || oldSlug == "" {
-		return
-	}
-
-	if _, err := s.write.CreateSlugHistory(ctx, gen.CreateSlugHistoryParams{
-		EntityType: entityType,
-		EntityID:   entityID,
-		OldSlug:    oldSlug,
-		NewSlug:    newSlug,
-	}); err != nil {
-		// A failed history entry should not block the content update.
-		slog.Error("recording slug change",
-			"error", err, "entity_type", entityType, "entity_id", entityID.String(),
-			"old_slug", oldSlug, "new_slug", newSlug)
-	}
-}
-
 // ResolveSlugRedirect looks up slug_history for the given entity type and
-// old slug, following rename chains until the newest target. If no redirect
-// exists, it returns an empty string and false. The walk is bounded and
-// cycle-guarded because legacy rows may form an A→B→A loop.
+// old slug, following bounded rename chains until the newest target.
 func (s *Service) ResolveSlugRedirect(ctx context.Context, entityType, oldSlug string) (string, bool) {
-	current := oldSlug
-	seen := map[string]bool{strings.ToLower(current): true}
-	latest := ""
-
-	for range 10 {
-		history, err := s.read.GetSlugRedirect(ctx, gen.GetSlugRedirectParams{
-			EntityType: entityType,
-			OldSlug:    current,
-		})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return latest, latest != ""
-			}
-			return "", false
-		}
-
-		latest = history.NewSlug
-		key := strings.ToLower(latest)
-		if key == "" || seen[key] {
-			return latest, true
-		}
-		seen[key] = true
-		current = latest
-	}
-
-	return latest, latest != ""
+	return slugredirect.Resolve(ctx, s.read, entityType, oldSlug)
 }
 
 // ComputeReadTime estimates reading time in minutes from a body of text.

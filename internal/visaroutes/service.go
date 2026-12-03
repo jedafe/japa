@@ -25,6 +25,8 @@ import (
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/content"
+	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/ssrfguard"
 	"github.com/jedafe/japa/internal/timeparse"
 )
@@ -382,6 +384,11 @@ func (s *Service) GetByID(ctx context.Context, id pgtype.UUID) (RouteDTO, error)
 // destination); pass an invalid UUID for unscoped deterministic lookup.
 func (s *Service) GetBySlug(ctx context.Context, slug string, destSpaceID pgtype.UUID) (RouteDTO, error) {
 	row, err := s.store.GetBySlug(ctx, slug, destSpaceID)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, gen.New(s.store.pool.Reader), "visa_route", slug); ok {
+			row, err = s.store.GetBySlug(ctx, renamed, destSpaceID)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RouteDTO{}, pgx.ErrNoRows
@@ -853,7 +860,6 @@ func (s *Service) Update(ctx context.Context, id pgtype.UUID, input UpdateRouteI
 
 		return RouteDTO{}, fmt.Errorf("visaroutes: update: %w", err)
 	}
-
 	return rowToDTO(row), nil
 }
 

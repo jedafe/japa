@@ -52,6 +52,12 @@ func Middleware(service *Service, store any) func(http.Handler) http.Handler {
 
 			targetURL, httpStatus := service.ResolveRedirect(r.Context(), path)
 			if targetURL == "" || httpStatus == 0 {
+				targetURL, httpStatus = service.ResolveSlugPathRedirect(r.Context(), path)
+				if targetURL != "" && r.URL.RawQuery != "" {
+					targetURL += "?" + r.URL.RawQuery
+				}
+			}
+			if targetURL == "" || httpStatus == 0 {
 				next.ServeHTTP(w, r)
 				return
 			}

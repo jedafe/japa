@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 	slugpkg "github.com/jedafe/japa/internal/slug"
@@ -480,8 +481,12 @@ func (a *ProcessorAdapter) uniqueAttractionSlug(ctx context.Context, name string
 			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
-		if _, err := a.svc.GetSpaceBySlug(ctx, candidate); err != nil {
+		_, err := a.svc.read.GetSpaceBySlug(ctx, candidate)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return candidate, nil
+		}
+		if err != nil {
+			return "", err
 		}
 	}
 

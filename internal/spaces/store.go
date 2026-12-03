@@ -15,6 +15,7 @@ import (
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/rbac"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/wallet"
 )
 
@@ -794,9 +795,12 @@ func (s *Service) GetSpace(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByI
 // GetSpaceBySlug returns the space matching the given slug, scoped to the
 // platform.
 func (s *Service) GetSpaceBySlug(ctx context.Context, slug string) (gen.GetSpaceBySlugRow, error) {
-	space, err := s.read.GetSpaceBySlug(ctx,
-		slug,
-	)
+	space, err := s.read.GetSpaceBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "space", slug); ok {
+			space, err = s.read.GetSpaceBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetSpaceBySlugRow{}, fmt.Errorf("getting space by slug: %w", err)
 	}
@@ -808,6 +812,11 @@ func (s *Service) GetSpaceBySlug(ctx context.Context, slug string) (gen.GetSpace
 // it is public, active, and not soft-deleted (Section 47 public surface).
 func (s *Service) GetPublicSpaceBySlug(ctx context.Context, slug string) (gen.GetPublicSpaceBySlugRow, error) {
 	space, err := s.read.GetPublicSpaceBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "space", slug); ok {
+			space, err = s.read.GetPublicSpaceBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetPublicSpaceBySlugRow{}, fmt.Errorf("getting public space by slug: %w", err)
 	}
@@ -1208,7 +1217,6 @@ func (s *Service) UpdateSpaceSlug(ctx context.Context, id pgtype.UUID, slug stri
 	if err != nil {
 		return gen.UpdateSpaceSlugRow{}, fmt.Errorf("updating space slug: %w", err)
 	}
-
 	return space, nil
 }
 

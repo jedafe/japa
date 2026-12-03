@@ -23,6 +23,7 @@ import (
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/media"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
@@ -128,16 +129,24 @@ func (s *Service) GetDocPageBySlug(ctx context.Context, audience, slug, lang str
 		}
 	}
 
-	page, err := s.store.getBySlug(ctx, audience, slug, lang)
+	lookupSlug := slug
+	page, err := s.store.getBySlug(ctx, audience, lookupSlug, lang)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "doc_page", slug); ok {
+			lookupSlug = renamed
+			page, err = s.store.getBySlug(ctx, audience, lookupSlug, lang)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	result := toDocPage(page)
 	if s.cache != nil {
+		canonicalKey := valkey.MustKey("cache:page:docs:%s:%s:%s:", audience, lookupSlug, lang)
 		if data, jsonErr := json.Marshal(result); jsonErr == nil {
-			if err := s.cache.Set(ctx, cacheKey, string(data), docPageCacheTTL).Err(); err != nil {
-				slog.Warn("docs: failed to cache page", "key", cacheKey, "error", err)
+			if err := s.cache.Set(ctx, canonicalKey, string(data), docPageCacheTTL).Err(); err != nil {
+				slog.Warn("docs: failed to cache page", "key", canonicalKey, "error", err)
 			}
 		}
 	}

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // CreateSeriesInput holds parameters for creating a new blog series.
@@ -53,6 +55,11 @@ func (s *Service) GetSeries(ctx context.Context, id pgtype.UUID) (gen.BlogSeries
 // with a computed cover_image_url.
 func (s *Service) GetSeriesBySlug(ctx context.Context, slug string) (Series, error) {
 	row, err := s.store.getBlogSeriesBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "blog_series", slug); ok {
+			row, err = s.store.getBlogSeriesBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return Series{}, err
 	}
@@ -127,7 +134,7 @@ func (s *Service) UpdateSeries(ctx context.Context, id pgtype.UUID, title, slug,
 		slugPtr = &normalized
 	}
 
-	return s.store.updateBlogSeries(ctx, gen.UpdateBlogSeriesParams{
+	updated, err := s.store.updateBlogSeries(ctx, gen.UpdateBlogSeriesParams{
 		ID: id,
 
 		Title:        title,
@@ -136,6 +143,10 @@ func (s *Service) UpdateSeries(ctx context.Context, id pgtype.UUID, title, slug,
 		CoverImageID: coverImageID,
 		Status:       status,
 	})
+	if err != nil {
+		return gen.BlogSeries{}, err
+	}
+	return updated, nil
 }
 
 // DeleteSeries deletes a blog series. force=true permanently removes an

@@ -24,6 +24,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // Store wraps the sqlc-generated Queries for the intelligence spine tables
@@ -1544,10 +1545,12 @@ func (s *Store) GetCredentialProfessionByName(ctx context.Context, name string) 
 // GetPublicSourceBySlugWithLinkedEntity loads an enabled source by slug,
 // joining any linked space, organization, or user.
 func (s *Store) GetPublicSourceBySlugWithLinkedEntity(ctx context.Context, slug string) (gen.GetIntelSourceBySlugWithLinkedEntityRow, error) {
-	row, err := s.queries.GetIntelSourceBySlugWithLinkedEntity(ctx,
-
-		slug,
-	)
+	row, err := s.queries.GetIntelSourceBySlugWithLinkedEntity(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.queries, "intel_source", slug); ok {
+			row, err = s.queries.GetIntelSourceBySlugWithLinkedEntity(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetIntelSourceBySlugWithLinkedEntityRow{}, fmt.Errorf("stores: get public source by slug: %w", err)
 	}

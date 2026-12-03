@@ -15,14 +15,17 @@ package tags
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // Service provides tag read and admin-write access.
@@ -89,6 +92,11 @@ func (s *Service) AdminCountTags(ctx context.Context, params gen.AdminCountTagsP
 // GetTagBySlug returns a single tag by its slug.
 func (s *Service) GetTagBySlug(ctx context.Context, slug string) (gen.GetTagBySlugRow, error) {
 	tag, err := s.read.GetTagBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "tag", slug); ok {
+			tag, err = s.read.GetTagBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetTagBySlugRow{}, fmt.Errorf("getting tag by slug: %w", err)
 	}

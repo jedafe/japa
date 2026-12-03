@@ -10,6 +10,7 @@ import (
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // Store provides low-level database access for roadmap operations.
@@ -75,10 +76,17 @@ func (s *Store) getItemIDBySlug(ctx context.Context, slug string) (pgtype.UUID, 
 }
 
 func (s *Store) getItemBySlug(ctx context.Context, slug string, viewerID pgtype.UUID) (gen.GetRoadmapItemBySlugRow, error) {
-	row, err := s.read.GetRoadmapItemBySlug(ctx, gen.GetRoadmapItemBySlugParams{
+	params := gen.GetRoadmapItemBySlugParams{
 		ViewerID: viewerID, // zero-value UUID → NULL → anonymous viewer
 		Slug:     slug,
-	})
+	}
+	row, err := s.read.GetRoadmapItemBySlug(ctx, params)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "roadmap_item", slug); ok {
+			params.Slug = renamed
+			row, err = s.read.GetRoadmapItemBySlug(ctx, params)
+		}
+	}
 	if err != nil {
 		return gen.GetRoadmapItemBySlugRow{}, fmt.Errorf("getting roadmap item by slug: %w", err)
 	}

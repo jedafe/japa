@@ -2226,9 +2226,6 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		s.syncStoryMetaBestEffort(ctx, s.write, content.ID, src, dst, params.FieldValues)
 	}
 
-	// Record slug change for 301 redirect.
-	s.RecordSlugChange(ctx, EntityContent, id, existing.Slug, newSlug)
-
 	// Create a revision.
 	if _, err := s.write.CreateContentRevision(ctx, gen.CreateContentRevisionParams{
 		ContentID:   id,

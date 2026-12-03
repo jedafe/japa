@@ -641,15 +641,6 @@ func (s *Service) UpdateCoupon(ctx context.Context, id pgtype.UUID, input Update
 		return gen.UpdateCouponRow{}, mapOrgCouponWriteErr(err)
 	}
 
-	// Record a slug redirect so old /deal/{provider}/{slug} URLs keep
-	// resolving (§55 Deal Pages). Best-effort, mirrors content.RecordSlugChange.
-	if c.Slug != current.Slug {
-		if err := s.store.createSlugHistory(ctx, id, current.Slug, c.Slug); err != nil {
-			slog.Warn("coupons: failed to record slug history",
-				"coupon_id", id.String(), "old_slug", current.Slug, "new_slug", c.Slug, "error", err)
-		}
-	}
-
 	s.invalidateCouponCaches(ctx, c.ID, current.Slug, c.Slug)
 
 	// Org-linked providers are created inactive (providerForOrg) so unvetted

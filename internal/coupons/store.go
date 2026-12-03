@@ -234,19 +234,6 @@ func (s *Store) deleteOrgCoupon(ctx context.Context, id, orgID pgtype.UUID) (int
 
 // ── Slug History ────────────────────────────────────────────────────
 
-// createSlugHistory records a coupon slug rename (entity_type 'coupon') so
-// old /deal URLs keep resolving via the slug_history redirect table (§55).
-func (s *Store) createSlugHistory(ctx context.Context, couponID pgtype.UUID, oldSlug, newSlug string) error {
-	_, err := s.write.CreateSlugHistory(ctx, gen.CreateSlugHistoryParams{
-		EntityType: "coupon",
-		EntityID:   couponID,
-		OldSlug:    oldSlug,
-		NewSlug:    newSlug,
-	})
-
-	return err
-}
-
 // getSlugRedirect returns the most recent slug_history redirect for a
 // coupon slug, or pgx.ErrNoRows when none exists.
 func (s *Store) getSlugRedirect(ctx context.Context, oldSlug string) (gen.SlugHistory, error) {
