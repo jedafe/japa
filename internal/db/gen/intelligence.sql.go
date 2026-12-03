@@ -244,6 +244,9 @@ const countPublicSources = `-- name: CountPublicSources :one
 SELECT COUNT(*) FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -819,7 +822,7 @@ LEFT JOIN spaces sp ON sp.source_id = s.id
 LEFT JOIN organizations o ON o.source_id = s.id
 LEFT JOIN users u ON u.source_id = s.id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE LOWER(s.slug) = LOWER($1) AND s.enabled = true AND s.status = 'active'
+WHERE LOWER(s.slug) = LOWER($1) AND s.enabled = true AND s.status = 'active' AND s.source_type <> 'system'
 `
 
 type GetIntelSourceBySlugWithLinkedEntityRow struct {
@@ -2169,6 +2172,9 @@ const listPublicSourcesPopular = `-- name: ListPublicSourcesPopular :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2258,6 +2264,9 @@ const listPublicSourcesRecent = `-- name: ListPublicSourcesRecent :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2347,6 +2356,9 @@ const listPublicSourcesRising = `-- name: ListPublicSourcesRising :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2440,6 +2452,9 @@ const listPublicSourcesTrending = `-- name: ListPublicSourcesTrending :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2533,6 +2548,9 @@ SELECT
 FROM source_collection_items i
 JOIN intel_sources s ON s.id = i.source_id
 WHERE i.collection_id = $1
+ -- Manual collections are still public surface: internal system routing
+ -- containers must not become visible by being curated into a collection.
+ AND s.source_type <> 'system'
 ORDER BY i.position, i.source_id
 `
 
