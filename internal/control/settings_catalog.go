@@ -622,6 +622,10 @@ var settingsCatalog = map[string]settingMeta{
 	"wiki.community_edits":           {Type: "bool", DefaultValue: "true", Description: "Allow community edits when wiki is enabled.", Panel: "control"},
 	"wiki.min_reputation_to_edit":    {Type: "int", DefaultValue: "100", Description: "Reputation score required to submit a wiki edit.", Panel: "control"},
 	"wiki.rollup_default_rows_limit": {Type: "int", DefaultValue: "50", Min: 1, Description: "Fallback cap on rollup descendant rows when a category's rollup.section_limit is unset or ≤0 (§80).", Panel: "control"},
+	"wiki.destinations_page_limit":      {Type: "int", DefaultValue: "24", Min: 1, Description: "Page size for the public wiki destinations directory (§80).", Panel: "control"},
+	"wiki.directory_default_limit":      {Type: "int", DefaultValue: "200", Min: 1, Description: "Default entity cap for wiki directory listings when no explicit limit is given (§80).", Panel: "control"},
+	"wiki.suggest.max_ops_per_revision": {Type: "int", DefaultValue: "50", Min: 1, Description: "Maximum structured field ops allowed in a single suggested revision (§80).", Panel: "control"},
+	"wiki.entity_index_cache_ttl_seconds": {Type: "int", DefaultValue: "300", Min: 0, Description: "Seconds wiki entity-index Valkey cache entries live before refresh (§80).", Panel: "control"},
 
 	// Scam Alert Board (§81, ADR-089)
 	"scam_alert.enabled":           {Type: "bool", DefaultValue: "false", Description: "Global scam alert board toggle.", Panel: "control"},

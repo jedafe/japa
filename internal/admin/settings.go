@@ -808,6 +808,7 @@ var settingCategoryOrder = []string{
 	"notifications", "tickets", "audit", "i18n", "gdpr",
 	"search", "affiliate",
 	"organizations",
+	"wiki",
 	"page",
 	"site",
 	"docs",
