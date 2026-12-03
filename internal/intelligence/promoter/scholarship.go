@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 	"github.com/jedafe/japa/internal/intelligence/services"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -1868,7 +1869,7 @@ func (p *ScholarshipPromoter) ensureUniqueSlug(ctx context.Context, tx TxStore, 
 	for i := 2; i <= maxSlugAttempts+1; i++ {
 		candidate := base
 		if i > 2 {
-			candidate = fmt.Sprintf("%s-%d", base, i-1)
+			candidate = slugpkg.WithSuffix(base, i-1)
 		}
 
 		exists, err := tx.ContentSlugExists(ctx, candidate)
@@ -1933,7 +1934,7 @@ func (p *ScholarshipPromoter) ensureUniqueScholarshipSlug(ctx context.Context, t
 	for i := 2; i <= maxSlugAttempts+1; i++ {
 		candidate := base
 		if i > 2 {
-			candidate = fmt.Sprintf("%s-%d", base, i-1)
+			candidate = slugpkg.WithSuffix(base, i-1)
 		}
 
 		exists, err := tx.ScholarshipSlugExists(ctx, candidate)

@@ -905,6 +905,9 @@ func (s *Service) CreateDocPage(ctx context.Context, req CreateDocPageRequest) (
 		return pgtype.UUID{}, fmt.Errorf("%w: pages cannot be created with status %q — use approve/publish", errpkg.ErrInvalidStatusTransition, status)
 	}
 
+	if strings.TrimSpace(req.Slug) != "" {
+		req.Slug = slugify(req.Slug)
+	}
 	if err := validateDocSlug(req.Audience, req.Slug); err != nil {
 		return pgtype.UUID{}, err
 	}
@@ -1067,12 +1070,15 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 	// reserved list) against the target audience.
 	slug := existing.Slug
 
-	if req.Slug != nil && *req.Slug != "" && *req.Slug != existing.Slug {
-		if err := validateDocSlug(audience, *req.Slug); err != nil {
-			return err
-		}
+	if req.Slug != nil && strings.TrimSpace(*req.Slug) != "" {
+		candidate := slugify(*req.Slug)
+		if candidate != existing.Slug {
+			if err := validateDocSlug(audience, candidate); err != nil {
+				return err
+			}
 
-		slug = *req.Slug
+			slug = candidate
+		}
 	}
 
 	position := existing.Position

@@ -16,6 +16,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -425,7 +426,7 @@ func (s *Service) resolveCouponSlug(ctx context.Context, input *string, title st
 	for i := range maxCouponSlugAttempts {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		if reservedCouponSlugs[candidate] {
@@ -1309,7 +1310,7 @@ func (s *Service) providerForOrg(ctx context.Context, org gen.Organization) (gen
 	for i := range maxCouponSlugAttempts {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		if _, err := s.store.getProviderBySlug(ctx, candidate); err == nil {

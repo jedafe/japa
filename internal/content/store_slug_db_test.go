@@ -72,8 +72,23 @@ func TestDBContentSlugNormalizationCaseUniquenessAndRedirect(t *testing.T) {
 		t.Fatalf("renamed slug = %q, want accent-folded %q", updated.Slug, wantRenamed)
 	}
 
+	renamedAgain, err := svc.UpdateContent(ctx, first.ID, author, UpdateContentInput{
+		Title:      "Slug normalization renamed again " + uniq,
+		Slug:       "Final Slug " + uniq,
+		Body:       "renamed again body " + uniq,
+		Status:     StatusDraft,
+		Visibility: VisibilityPublic,
+	}, true)
+	if err != nil {
+		t.Fatalf("UpdateContent second rename: %v", err)
+	}
+	wantFinal := "final-slug-" + uniq
+	if renamedAgain.Slug != wantFinal {
+		t.Fatalf("second renamed slug = %q, want %q", renamedAgain.Slug, wantFinal)
+	}
+
 	newSlug, found := svc.ResolveSlugRedirect(ctx, EntityContent, "MY-MIXED-SLUG-"+uniq)
-	if !found || newSlug != wantRenamed {
-		t.Fatalf("ResolveSlugRedirect uppercase old slug = %q, %v; want %q, true", newSlug, found, wantRenamed)
+	if !found || newSlug != wantFinal {
+		t.Fatalf("ResolveSlugRedirect uppercase original slug = %q, %v; want chained target %q, true", newSlug, found, wantFinal)
 	}
 }

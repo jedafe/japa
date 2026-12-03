@@ -29,6 +29,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	jcvalkey "github.com/jedafe/japa/internal/valkey"
 )
 
@@ -966,7 +967,7 @@ func (s *Service) uniqueReleaseSlug(ctx context.Context, base string) (string, e
 		if i > content.MaxSlugAttempts {
 			return "", fmt.Errorf("%w: could not find unique slug for %q", errpkg.ErrInvalid, base)
 		}
-		candidate = fmt.Sprintf("%s-%d", base, i)
+		candidate = slugpkg.WithSuffix(base, i)
 	}
 }
 

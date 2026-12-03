@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,26 +17,13 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
-// slugify helpers mirror content.Slugify to avoid an import cycle.
-var (
-	invalidSlugChars       = regexp.MustCompile(`[^a-z0-9-]+`)
-	multipleHyphens        = regexp.MustCompile(`-{2,}`)
-	leadingTrailingHyphens = regexp.MustCompile(`^-+|-+$`)
-)
-
+// slugify delegates to the dependency-free platform canonicalizer; the
+// local function keeps this service's call sites stable without forking rules.
 func slugify(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-	s = invalidSlugChars.ReplaceAllString(s, "-")
-	s = multipleHyphens.ReplaceAllString(s, "-")
-	s = leadingTrailingHyphens.ReplaceAllString(s, "")
-
-	if s == "" {
-		return "untitled"
-	}
-
-	return s
+	return slugpkg.Slugify(title)
 }
 
 // Service applies the business logic for the intel_sources registry. It
@@ -1156,7 +1142,7 @@ func (s *Service) uniqueSlug(ctx context.Context, base string) string {
 
 	for i := range 100 {
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		_, err := s.store.GetBySlug(ctx, candidate)
@@ -1166,11 +1152,11 @@ func (s *Service) uniqueSlug(ctx context.Context, base string) string {
 
 		if err != nil {
 			// On unexpected error, fall back to a UUID-suffixed slug.
-			return fmt.Sprintf("%s-%d", base, time.Now().Unix())
+			return slugpkg.WithSuffix(base, int(time.Now().Unix()))
 		}
 	}
 
-	return fmt.Sprintf("%s-%d", base, time.Now().Unix())
+	return slugpkg.WithSuffix(base, int(time.Now().Unix()))
 }
 
 // ToggleSourceBlock blocks the source if it is not blocked, otherwise unblocks it.

@@ -15,6 +15,7 @@ func TestSlugifyCanonicalForm(t *testing.T) {
 		"under_score/slash":    "under-score-slash",
 		"  Multiple   Spaces ": "multiple-spaces",
 		"!!!":                  "untitled",
+		"a\u20dd b":            "a-b",
 	}
 	for input, want := range tests {
 		if got := Slugify(input); got != want {

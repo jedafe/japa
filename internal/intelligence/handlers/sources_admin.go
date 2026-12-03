@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/follows"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/sources"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -868,16 +868,11 @@ func mergeEditorialOverrides(existing []byte, newFields map[string]json.RawMessa
 	return out
 }
 
-// slugifySourceName converts a source name into a URL-safe slug.
-// It lowercases, replaces non-alphanumeric characters with hyphens, and
-// collapses multiple hyphens. It does not guarantee uniqueness; callers
-// should rely on the database unique index and retry on conflict.
+// slugifySourceName converts a source name into the canonical public slug
+// form. It does not guarantee uniqueness; callers rely on the database unique
+// index and retry on conflict.
 func slugifySourceName(name string) string {
-	re := regexp.MustCompile(`[^a-zA-Z0-9]+`)
-	slug := re.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
-	slug = strings.Trim(slug, "-")
-
-	return slug
+	return slugpkg.Slugify(name)
 }
 
 // extractDomain returns the host portion of a URL string. Used as a fallback

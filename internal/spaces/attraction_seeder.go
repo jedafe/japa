@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 const (
@@ -476,7 +477,7 @@ func (a *ProcessorAdapter) uniqueAttractionSlug(ctx context.Context, name string
 	for i := range 20 {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		if _, err := a.svc.GetSpaceBySlug(ctx, candidate); err != nil {

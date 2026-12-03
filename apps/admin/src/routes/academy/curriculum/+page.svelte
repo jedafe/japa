@@ -12,6 +12,7 @@
 	import { api } from "#lib/api.js";
 	import { hasPermission } from "#lib/stores/permissions.svelte.js";
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	// ── Types ──────────────────────────────────────────────────────────────
 
@@ -133,9 +134,6 @@
 
 	// ── Helpers ────────────────────────────────────────────────────────────
 
-	function slugify(text: string): string {
-		return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-	}
 
 	const difficultyOptions = [
 		{ value: "", label: "—" },
@@ -365,7 +363,7 @@
 		creating = true;
 		error = "";
 		try {
-			const slug = newTrack.slug.trim() || slugify(newTrack.title);
+			const slug = newTrack.slug.trim() || suggestSlug(newTrack.title);
 			const result = await api("/admin/academy/curriculum/tracks", {
 				method: "POST",
 				body: {
@@ -396,7 +394,7 @@
 		creating = true;
 		error = "";
 		try {
-			const slug = newModule.slug.trim() || slugify(newModule.title);
+			const slug = newModule.slug.trim() || suggestSlug(newModule.title);
 			const result = await api(`/admin/academy/curriculum/tracks/${newModule.track_id}/modules`, {
 				method: "POST",
 				body: {
@@ -424,7 +422,7 @@
 		creating = true;
 		error = "";
 		try {
-			const slug = newLesson.slug.trim() || slugify(newLesson.title);
+			const slug = newLesson.slug.trim() || suggestSlug(newLesson.title);
 			const result = await api(`/admin/academy/curriculum/modules/${newLesson.module_id}/lessons`, {
 				method: "POST",
 				body: {
@@ -737,7 +735,7 @@
 					class="h-10 w-full rounded-lg border border bg-surface px-3 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
 					placeholder={t('app.academy.placeholder_track_title', 'e.g. JavaScript Fundamentals')}
 					bind:value={newTrack.title}
-					onblur={() => { if (!newTrack.slug) newTrack.slug = slugify(newTrack.title); }}
+					onblur={() => { if (!newTrack.slug) newTrack.slug = suggestSlug(newTrack.title); }}
 				/>
 			</div>
 			<div>
@@ -803,7 +801,7 @@
 					class="h-10 w-full rounded-lg border border bg-surface px-3 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
 					placeholder={t('app.academy.placeholder_module_title', 'e.g. Variables and Types')}
 					bind:value={newModule.title}
-					onblur={() => { if (!newModule.slug) newModule.slug = slugify(newModule.title); }}
+					onblur={() => { if (!newModule.slug) newModule.slug = suggestSlug(newModule.title); }}
 				/>
 			</div>
 			<div>
@@ -856,7 +854,7 @@
 					class="h-10 w-full rounded-lg border border bg-surface px-3 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
 					placeholder={t('app.academy.placeholder_lesson_title', 'e.g. Introduction to Closures')}
 					bind:value={newLesson.title}
-					onblur={() => { if (!newLesson.slug) newLesson.slug = slugify(newLesson.title); }}
+					onblur={() => { if (!newLesson.slug) newLesson.slug = suggestSlug(newLesson.title); }}
 				/>
 			</div>
 			<div>

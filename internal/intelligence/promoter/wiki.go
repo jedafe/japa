@@ -13,6 +13,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -458,7 +459,7 @@ func ensureUniqueWikiSlug(ctx context.Context, tx WikiTxStore, spaceID pgtype.UU
 	for i := 1; i <= maxSlugAttempts; i++ {
 		candidate := slug
 		if i > 1 {
-			candidate = fmt.Sprintf("%s-%d", slug, i)
+			candidate = slugpkg.WithSuffix(slug, i)
 		}
 
 		exists, err := tx.WikiPageSlugExists(ctx, gen.WikiPageSlugExistsParams{
@@ -544,28 +545,7 @@ func boolField(ext extractor.Extraction, key string) *bool {
 	return nil
 }
 
-// slugify converts a title into a URL-safe slug. It lowercases, replaces
-// non-alphanumeric runs with a single hyphen, and trims leading/trailing
-// hyphens.
+// slugify converts a title into the platform's canonical public slug form.
 func slugify(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-
-	var b strings.Builder
-
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('-')
-		}
-	}
-
-	out := strings.Trim(b.String(), "-")
-	// Collapse runs of hyphens.
-	for strings.Contains(out, "--") {
-		out = strings.ReplaceAll(out, "--", "-")
-	}
-
-	return out
+	return slugpkg.Slugify(title)
 }

@@ -1689,7 +1689,10 @@ func (s *Service) createLazyBoundPage(ctx context.Context, spaceID pgtype.UUID, 
 // normalizes dash→underscore so 'Cost-of-Living'/'cost-of-living' resolve
 // identically downstream.
 func canonicalizePageInput(input CreateWikiPageInput) (slug, category, title string, err error) {
-	slug = strings.TrimSpace(strings.ToLower(input.Slug))
+	slug = strings.TrimSpace(input.Slug)
+	if slug != "" {
+		slug = slugpkg.Slugify(slug)
+	}
 	category = strings.ReplaceAll(strings.TrimSpace(strings.ToLower(input.Category)), "-", "_")
 	title = strings.TrimSpace(input.Title)
 

@@ -16,6 +16,7 @@
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import type { AutocompleteItem } from '#lib/components/ui/Autocomplete.svelte';
 	import type { GeoCountry, CatalogOption } from '#lib/types/index.js';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	type Category = { id: string; slug: string; name: string; sort_order: number };
 
@@ -69,13 +70,7 @@
 	// Auto-generate slug from title unless the user has manually edited the slug.
 	$effect(() => {
 		if (!slugTouched) {
-			slug = title
-				.toLowerCase()
-				.trim()
-				.replace(/[^a-z0-9\s-]/g, '')
-				.replace(/\s+/g, '-')
-				.replace(/-+/g, '-')
-				.replace(/^-|-$/g, '');
+			slug = suggestSlug(title);
 		}
 	});
 

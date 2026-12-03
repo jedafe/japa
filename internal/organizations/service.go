@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/httpx"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -72,20 +72,14 @@ func (s *Service) validateOrgType(ctx context.Context, orgType string) error {
 	return nil
 }
 
-var (
-	invalidOrgSlugChars = regexp.MustCompile(`[^a-z0-9-]+`)
-	multiOrgSlugHyphens = regexp.MustCompile(`-{2,}`)
-	trimOrgSlugHyphens  = regexp.MustCompile(`^-+|-+$`)
-)
-
-// slugifyOrgSlug normalizes a caller-supplied slug to lowercase
-// [a-z0-9-] (same convention as universities/pagebuilder slugs). Returns ""
-// when nothing valid remains — the caller enforces "slug is required".
+// slugifyOrgSlug normalizes a caller-supplied slug with the platform
+// canonicalizer. Blank input stays blank so the caller enforces "slug is
+// required" instead of minting an "untitled" organization.
 func slugifyOrgSlug(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = invalidOrgSlugChars.ReplaceAllString(s, "-")
-	s = multiOrgSlugHyphens.ReplaceAllString(s, "-")
-	return trimOrgSlugHyphens.ReplaceAllString(s, "")
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return slugpkg.Slugify(s)
 }
 
 // CreateOrganizationInput is the input for creating an organization.

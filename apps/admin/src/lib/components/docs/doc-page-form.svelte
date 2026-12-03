@@ -9,7 +9,7 @@
 	import Autocomplete from '#lib/components/ui/Autocomplete.svelte';
 	import type { AutocompleteItem } from '#lib/components/ui/Autocomplete.svelte';
 	import MediaPickerModal from '#lib/components/ui/MediaPickerModal.svelte';
-	import { RichTextEditor } from '@japaconnect/ui';
+	import { RichTextEditor, suggestSlug } from '@japaconnect/ui';
 	import { Image as ImageIcon } from 'lucide-svelte';
 	import { onMount } from 'svelte';
 
@@ -178,9 +178,6 @@
 		}
 	});
 
-	function slugify(text: string): string {
-		return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-	}
 
 	async function submit() {
 		if (!form.title.trim()) {
@@ -192,7 +189,7 @@
 		// Flush any pending editor transaction so the JSON reflects the latest
 		// keystroke before it ships.
 		rte?.flush();
-		const slug = form.slug.trim() || slugify(form.title);
+		const slug = form.slug.trim() || suggestSlug(form.title);
 		// §44 amendment 2: only draft/in_review are writable via create/PATCH.
 		// Selecting approved/published omits review_status from the write and
 		// chains the dedicated approve/publish endpoints afterwards so reviewer
@@ -361,7 +358,7 @@
 		<div class="grid gap-3 sm:grid-cols-2">
 			<div>
 				<label for="doc-title" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('docs.title_2')}</label>
-				<input id="doc-title" type="text" class="w-full rounded-md border px-3 py-2 text-sm" style="border-color: var(--color-border); background-color: var(--color-surface)" bind:value={form.title} oninput={() => { if (!docId) form.slug = slugify(form.title); }} />
+				<input id="doc-title" type="text" class="w-full rounded-md border px-3 py-2 text-sm" style="border-color: var(--color-border); background-color: var(--color-surface)" bind:value={form.title} oninput={() => { if (!docId) form.slug = suggestSlug(form.title); }} />
 			</div>
 			<div>
 				<label for="doc-slug" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('docs.slug')}</label>

@@ -5,7 +5,7 @@
 	import { untrack } from 'svelte';
 	import { t } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
-	import { slugify } from '#lib/studio/prompt.js';
+	import { suggestSlug } from '@japaconnect/ui';
 	import { Plus, Loader2, AlertCircle, Trash2 } from 'lucide-svelte';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
@@ -133,7 +133,7 @@
 	);
 
 	function onTitleInput() {
-		if (!slugTouched) v.slug = slugify(v.title);
+		if (!slugTouched) v.slug = suggestSlug(v.title);
 	}
 
 	function onSlugInput() {
@@ -142,7 +142,7 @@
 	}
 
 	function onProviderNameInput() {
-		if (!npSlugTouched) np.slug = slugify(np.name);
+		if (!npSlugTouched) np.slug = suggestSlug(np.name);
 	}
 
 	function onProviderSlugInput() {
@@ -179,7 +179,7 @@
 			// Staff may attach a brand-new provider inline — create it first so
 			// the coupon can reference the returned id.
 			if (audience === 'staff' && canManageProviders && npOpen && np.name.trim()) {
-				if (!np.slug.trim()) np.slug = slugify(np.name);
+				if (!np.slug.trim()) np.slug = suggestSlug(np.name);
 				const pres = await api.post<DealPartnerRef>(
 					'/admin/affiliate-providers',
 					buildProviderPayload(np)

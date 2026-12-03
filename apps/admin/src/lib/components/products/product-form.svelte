@@ -8,6 +8,7 @@
 	import { Loader2, Plus, Trash2, ImagePlus, X } from 'lucide-svelte';
 	import MediaPickerModal from '#lib/components/ui/MediaPickerModal.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	type Provider = { id: string; name: string; slug: string };
 	type Deal = { id: string; title: string; provider_name?: string | null; provider_id?: string | null };
@@ -158,16 +159,9 @@
 		schema = res.ok ? (((res.data as any)?.groups) ?? []) : [];
 	}
 
-	function slugify(s: string): string {
-		return s
-			.toLowerCase()
-			.trim()
-			.replace(/[^a-z0-9]+/g, '-')
-			.replace(/^-+|-+$/g, '');
-	}
 
 	function onNameInput() {
-		if (!slugTouched) slug = slugify(name);
+		if (!slugTouched) slug = suggestSlug(name);
 	}
 
 	// Deal options scoped to the chosen providers when any are picked.

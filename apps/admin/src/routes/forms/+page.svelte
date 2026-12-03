@@ -16,6 +16,7 @@
 	import { goto } from '$app/navigation';
 	import { formsAdminApi, spacesAdminApi } from '#lib/api.js';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	type Form = {
 		id: string;
@@ -282,9 +283,6 @@
 		}
 	}
 
-	function slugify(value: string): string {
-		return value.toLowerCase().trim().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'form';
-	}
 
 	function openCreate() {
 		createTitle = '';
@@ -300,7 +298,7 @@
 	}
 
 	function onTitleInput() {
-		if (!slugTouched) createSlug = slugify(createTitle);
+		if (!slugTouched) createSlug = suggestSlug(createTitle) || 'form';
 	}
 
 	async function createForm() {

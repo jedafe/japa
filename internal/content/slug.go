@@ -111,19 +111,37 @@ func (s *Service) RecordSlugChange(ctx context.Context, entityType string, entit
 	}
 }
 
-// ResolveSlugRedirect looks up the most recent slug_history entry for the
-// given entity type and old slug. If found, it returns the new slug and
-// true. If no redirect exists, it returns an empty string and false.
+// ResolveSlugRedirect looks up slug_history for the given entity type and
+// old slug, following rename chains until the newest target. If no redirect
+// exists, it returns an empty string and false. The walk is bounded and
+// cycle-guarded because legacy rows may form an A→B→A loop.
 func (s *Service) ResolveSlugRedirect(ctx context.Context, entityType, oldSlug string) (string, bool) {
-	history, err := s.read.GetSlugRedirect(ctx, gen.GetSlugRedirectParams{
-		EntityType: entityType,
-		OldSlug:    oldSlug,
-	})
-	if err != nil {
-		return "", false
+	current := oldSlug
+	seen := map[string]bool{strings.ToLower(current): true}
+	latest := ""
+
+	for range 10 {
+		history, err := s.read.GetSlugRedirect(ctx, gen.GetSlugRedirectParams{
+			EntityType: entityType,
+			OldSlug:    current,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return latest, latest != ""
+			}
+			return "", false
+		}
+
+		latest = history.NewSlug
+		key := strings.ToLower(latest)
+		if key == "" || seen[key] {
+			return latest, true
+		}
+		seen[key] = true
+		current = latest
 	}
 
-	return history.NewSlug, true
+	return latest, latest != ""
 }
 
 // ComputeReadTime estimates reading time in minutes from a body of text.

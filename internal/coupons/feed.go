@@ -22,6 +22,7 @@ import (
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/crypto"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -691,7 +692,7 @@ func (s *Service) resolveOfferProvider(ctx context.Context, src gen.CouponFeedSo
 	for i := range maxCouponSlugAttempts {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		id, err := s.store.getProviderIDBySlug(ctx, candidate)

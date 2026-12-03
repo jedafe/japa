@@ -33,7 +33,7 @@ func Slugify(input string) string {
 	s = strings.NewReplacer("'", "", "’", "", "‘", "", "`", "").Replace(s)
 	s = norm.NFD.String(s)
 	s = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Mn, r) {
+		if unicode.Is(unicode.M, r) {
 			return -1
 		}
 		return r

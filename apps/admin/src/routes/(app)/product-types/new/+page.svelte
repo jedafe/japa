@@ -7,6 +7,7 @@
 	import { goto } from '$app/navigation';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { Plus, Trash2 } from 'lucide-svelte';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	const inp =
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] outline-none focus:border-[var(--color-primary)]';
@@ -20,11 +21,8 @@
 	let saving = $state(false);
 	let err = $state('');
 
-	function slugify(s: string) {
-		return s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-	}
 	function onLabel() {
-		if (!slugTouched) slug = slugify(label);
+		if (!slugTouched) slug = suggestSlug(label);
 	}
 	async function submit() {
 		err = '';
