@@ -349,18 +349,24 @@ func (s *Service) UpdateProduct(ctx context.Context, slug string, in ProductInpu
 			return fmt.Errorf("product type %q not found: %w", in.TypeSlug, terr)
 		}
 	}
-	if err := q.UpdateProduct(ctx, gen.UpdateProductParams{
-		Name: name, ProductTypeID: typeID, Tagline: in.Tagline,
-		Description: in.Description, LogoID: logoID, WebsiteUrl: in.WebsiteURL,
-		PricingModel: in.PricingModel, PriceFrom: numPtr(in.PriceFrom), Slug: slug,
-		ClearFields: clear,
-	}); err != nil {
-		return err
-	}
+	// Resolve the target inside the tx first: multiple soft-deleted rows may
+	// share a slug, so the UPDATE itself must target the row's immutable id.
 	// AdminGetProductBySlug includes soft-deleted rows — a PATCH on a deleted
 	// product still works (edit-then-restore flow).
 	p, err := q.AdminGetProductBySlug(ctx, slug)
 	if err != nil {
+		return err
+	}
+	var newSlug *string
+	if in.Slug != "" {
+		newSlug = &in.Slug
+	}
+	if err := q.UpdateProduct(ctx, gen.UpdateProductParams{
+		Name: name, NewSlug: newSlug, ProductTypeID: typeID, Tagline: in.Tagline,
+		Description: in.Description, LogoID: logoID, WebsiteUrl: in.WebsiteURL,
+		PricingModel: in.PricingModel, PriceFrom: numPtr(in.PriceFrom), ID: p.ID,
+		ClearFields: clear,
+	}); err != nil {
 		return err
 	}
 	// Providers full-replace when the key is present (nil = untouched).
@@ -381,6 +387,18 @@ func (s *Service) UpdateProduct(ctx context.Context, slug string, in ProductInpu
 					return fmt.Errorf("unlink provider: %w", err)
 				}
 			}
+		}
+	}
+	// Gallery full-replace when the key is present.
+	if in.GalleryMediaIDs != nil {
+		keep := make([]pgtype.UUID, 0, len(in.GalleryMediaIDs))
+		for _, gid := range in.GalleryMediaIDs {
+			keep = append(keep, uuidOf(gid))
+		}
+		if err := q.DeleteProductGalleryNotIn(ctx, gen.DeleteProductGalleryNotInParams{
+			ProductID: p.ID, Keep: keep,
+		}); err != nil {
+			return fmt.Errorf("prune gallery: %w", err)
 		}
 	}
 	// Deals full-replace when the key is present.

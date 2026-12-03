@@ -1161,6 +1161,7 @@ RETURNING id, slug, name;
 -- a named field — so a PATCH can both preserve and clear per key.
 UPDATE products SET
     name = COALESCE(sqlc.narg(name), name),
+    slug = COALESCE(sqlc.narg(new_slug), slug),
     product_type_id = COALESCE(sqlc.narg(product_type_id), product_type_id),
     tagline = CASE WHEN 'tagline' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(tagline), tagline) END,
     description = CASE WHEN 'description' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(description), description) END,
@@ -1169,7 +1170,7 @@ UPDATE products SET
     pricing_model = CASE WHEN 'pricing_model' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(pricing_model), pricing_model) END,
     price_from = CASE WHEN 'price_from' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(price_from), price_from) END,
     updated_at = now()
-WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL;
+WHERE id = @id;
 
 -- name: DeleteProduct :execrows
 UPDATE products SET deleted_at = now() WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL;

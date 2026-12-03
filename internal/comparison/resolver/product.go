@@ -74,16 +74,34 @@ func (r *productResolver) toItem(ctx context.Context, id pgtype.UUID, slug, name
 	if website != nil && *website != "" {
 		md["website_url"] = *website
 	}
-	md["field_values"] = customfields.EntityFieldValues(ctx, r.queries, typeSlug, id)
+	// §80 product cfv rows are keyed by the generic 'product' entity type.
+	// Type-slug rows are merged only as defensive backfill for data written
+	// under the older, contradictory reading of the spec.
+	fieldValues := customfields.EntityFieldValues(ctx, r.queries, "product", id)
+	if legacy := customfields.EntityFieldValues(ctx, r.queries, typeSlug, id); len(legacy) > 0 {
+		if fieldValues == nil {
+			fieldValues = make(map[string]any, len(legacy))
+		}
+		for k, v := range legacy {
+			if _, ok := fieldValues[k]; !ok {
+				fieldValues[k] = v
+			}
+		}
+	}
+	md["field_values"] = fieldValues
 	providers, _ := r.queries.ListProductProviders(ctx, id)
 	plist := make([]map[string]any, 0, len(providers))
+	hasDeal := false
 	for _, pp := range providers {
-		plist = append(plist, map[string]any{"provider_id": pp.ProviderID.String(), "name": pp.Name, "price_from": pp.PriceFrom, "offer_url": pp.OfferUrl})
+		if pp.HasDeal {
+			hasDeal = true
+		}
+		plist = append(plist, map[string]any{"provider_id": pp.ProviderID.String(), "name": pp.Name, "price_from": pp.PriceFrom, "offer_url": pp.OfferUrl, "has_deal": pp.HasDeal})
 	}
 	md["providers"] = plist
 	md["review_count"] = reviewCount
 	md["rating_avg"] = ratingAvg
-	md["has_deal"] = len(plist) > 0
+	md["has_deal"] = hasDeal
 	md["slug"] = slug
 	return ResolvedItem{ID: id.String(), Title: name, Type: "product", Metadata: md}
 }

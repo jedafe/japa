@@ -19,6 +19,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/media"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // ProductListItem is one card on /products — core identity plus the meta
@@ -65,6 +66,7 @@ type ProductDetailDTO struct {
 	Slug         string                `json:"slug"`
 	Name         string                `json:"name"`
 	Tagline      string                `json:"tagline,omitempty"`
+	Description  string                `json:"description,omitempty"`
 	WebsiteURL   string                `json:"website_url,omitempty"`
 	LogoURL      string                `json:"logo_url,omitempty"`
 	PricingModel string                `json:"pricing_model,omitempty"`
@@ -74,11 +76,13 @@ type ProductDetailDTO struct {
 	TypeSlug     string                `json:"type_slug"`
 	TypeLabel    string                `json:"type_label"`
 	Providers    []ProductProviderDTO  `json:"providers"`
+	Gallery      []map[string]any      `json:"gallery,omitempty"`
 	FieldGroups  []EntityFieldGroupDTO `json:"field_groups,omitempty"`
 }
 
-// mergeEntityGroupValues fills nil-valued fields on dst from src — the
-// legacy 'product'-bucket cfv backfill for the type-slug bucket read.
+// mergeEntityGroupValues fills nil-valued fields on dst from src. Product cfv
+// reads are canonical under entity_type='product'; type-slug rows merge in
+// only as defensive backfill.
 func mergeEntityGroupValues(dst, src *EntityFieldGroupDTO) {
 	byKey := make(map[string]*EntityFieldDTO, len(src.Fields))
 	for i := range src.Fields {
@@ -202,7 +206,15 @@ func (h *Handlers) HandleListProductTypes(w http.ResponseWriter, r *http.Request
 // groups hydrated through the comparison type's dimension pool.
 func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	p, err := h.service.store.read.GetPublicProductBySlug(ctx, chi.URLParam(r, "slug"))
+	requestedSlug := chi.URLParam(r, "slug")
+	p, err := h.service.store.read.GetPublicProductBySlug(ctx, requestedSlug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		// Renames are recorded by the public-slug-history trigger; resolve
+		// bounded chains so old /product/{slug} URLs keep working (slug-policy).
+		if renamed, ok := slugredirect.Resolve(ctx, h.service.store.read, "product", requestedSlug); ok {
+			p, err = h.service.store.read.GetPublicProductBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			errpkg.WriteError(w, http.StatusNotFound, "product_not_found", "Product not found")
@@ -232,6 +244,9 @@ func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 	if p.Tagline != nil {
 		dto.Tagline = *p.Tagline
 	}
+	if p.Description != nil {
+		dto.Description = *p.Description
+	}
 	if p.WebsiteUrl != nil {
 		dto.WebsiteURL = *p.WebsiteUrl
 	}
@@ -244,6 +259,16 @@ func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 			bucket = *p.LogoStorageBucket
 		}
 		dto.LogoURL = media.MediaURL(bucket, *p.LogoStoragePath, media.ImageProxyOpts{})
+	}
+
+	if gal, gerr := h.service.store.read.ListProductGallery(ctx, p.ID); gerr == nil {
+		for _, g := range gal {
+			dto.Gallery = append(dto.Gallery, map[string]any{
+				"media_id": uuidStr(g.MediaID), "position": g.Position,
+				"url":      media.MediaURL(g.StorageBucket, g.StoragePath, media.ImageProxyOpts{}),
+				"filename": g.OriginalFilename, "mime_type": g.MimeType,
+			})
+		}
 	}
 
 	provs, err := h.service.store.read.ListProductProviders(ctx, p.ID)
@@ -264,18 +289,17 @@ func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Field groups — the comparison type's pool is the type's group set
-	// post-de-wiki; cfv reads run under the type-slug entity_class bucket,
-	// the same convention the product resolver hydrates on /compare.
+	// post-de-wiki. cfv reads run under entity_type='product' per the product
+	// management amendment (§80); type-slug rows are only defensive backfill.
 	if ct, err := h.service.store.read.GetComparisonTypeBySlug(ctx, p.TypeSlug); err == nil {
 		if groups, gerr := h.service.store.read.ListComparisonTypeFieldGroups(ctx, ct.ID); gerr == nil {
 			for _, g := range groups {
-				grp, ferr := h.service.getFieldsForEntity(ctx, userID, p.TypeSlug, p.ID, g.GroupID, p.GeoSpaceID)
-				if ferr == nil || grp == nil {
+				grp, ferr := h.service.getFieldsForEntity(ctx, userID, "product", p.ID, g.GroupID, p.GeoSpaceID)
+				if ferr != nil || grp == nil {
 					continue
 				}
-				// Legacy backfill — the retired wiki page path keyed cfv on
-				// the 'product' kind bucket, not the type slug. Values
-				// already stored there fill the gaps rather than vanish.
+				// Defensive backfill for rows keyed by type slug under the older,
+				// contradictory reading of §80. Canonical 'product' values win.
 				needsBackfill := false
 				for _, f := range grp.Fields {
 					if f.Value == nil {
@@ -284,7 +308,7 @@ func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if needsBackfill {
-					if alt, aerr := h.service.getFieldsForEntity(ctx, userID, "product", p.ID, g.GroupID, p.GeoSpaceID); aerr == nil && alt != nil {
+					if alt, aerr := h.service.getFieldsForEntity(ctx, userID, p.TypeSlug, p.ID, g.GroupID, p.GeoSpaceID); aerr == nil && alt != nil {
 						mergeEntityGroupValues(grp, alt)
 					}
 				}

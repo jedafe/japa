@@ -353,7 +353,7 @@ func (q *Queries) DeleteProductType(ctx context.Context, slug string) (int64, er
 }
 
 const getPublicProductBySlug = `-- name: GetPublicProductBySlug :one
-SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
+SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.description, p.website_url,
        p.pricing_model, p.price_from, p.rating_avg, p.review_count,
        p.geo_space_id, t.slug AS type_slug, t.label AS type_label,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket
@@ -369,6 +369,7 @@ type GetPublicProductBySlugRow struct {
 	Slug              string         `json:"slug"`
 	Name              string         `json:"name"`
 	Tagline           *string        `json:"tagline"`
+	Description       *string        `json:"description"`
 	WebsiteUrl        *string        `json:"website_url"`
 	PricingModel      *string        `json:"pricing_model"`
 	PriceFrom         pgtype.Numeric `json:"price_from"`
@@ -390,6 +391,7 @@ func (q *Queries) GetPublicProductBySlug(ctx context.Context, slug string) (GetP
 		&i.Slug,
 		&i.Name,
 		&i.Tagline,
+		&i.Description,
 		&i.WebsiteUrl,
 		&i.PricingModel,
 		&i.PriceFrom,

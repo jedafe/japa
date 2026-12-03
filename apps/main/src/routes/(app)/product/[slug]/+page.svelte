@@ -28,6 +28,7 @@
 	);
 	const metaDescription = $derived(
 		product.tagline ||
+			product.description?.slice(0, 160) ||
 			t('product.description_fallback', '{name} — {type} on {site}.', {
 				name: product.name,
 				type: product.type_label
@@ -144,6 +145,33 @@
 				</span>
 			{/if}
 		</div>
+
+		{#if product.description}
+			<section class="rounded-lg border border-[var(--color-border)] px-4 py-3">
+				<h2 class="mb-2 text-sm font-semibold uppercase tracking-wide text-[var(--color-muted)]">
+					{t('product.about', 'About')}
+				</h2>
+				<p class="whitespace-pre-line text-sm leading-6 text-[var(--color-text)]">{product.description}</p>
+			</section>
+		{/if}
+
+		{#if product.gallery?.length}
+			<section class="space-y-2">
+				<h2 class="text-sm font-semibold uppercase tracking-wide text-[var(--color-muted)]">
+					{t('product.gallery', 'Gallery')}
+				</h2>
+				<div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
+					{#each product.gallery as image (image.media_id)}
+						<img
+							src={remoteImageUrl(image.url)}
+							alt={image.filename || product.name}
+							class="aspect-video w-full rounded-lg border border-[var(--color-border)] object-cover"
+							loading="lazy"
+						/>
+					{/each}
+				</div>
+			</section>
+		{/if}
 
 		{#if product.providers.length > 0}
 			<section class="space-y-2">

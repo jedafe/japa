@@ -65,13 +65,14 @@ export const routeFeatureFlags: Map<string, RouteFeatureFlag> = new Map<
 	['/me/applications', 'jobs.enabled'],
 	['/donate', 'tips.enabled'],
 	['/me/tips', 'tips.enabled'],
-	// Coupons & deals surfaces — all backed by the service_coupons feature.
-	// The deals index moved under /products (/products/deals); the legacy
-	// entries stay so older nav items still hide with the flag.
+	// Coupons & deals surfaces — product deals are decoupled from service
+	// listing coupons and gated by feature.products.deals. The deals index moved
+	// under /products (/products/deals); the legacy entries stay so older nav
+	// items still hide with the flag.
 	['/products/deals', 'feature.products.deals'],
-	['/deals', 'service_coupons.enabled'],
-	['/deal', 'service_coupons.enabled'],
-	['/coupons', 'service_coupons.enabled'],
+	['/deals', 'feature.products.deals'],
+	['/deal', 'feature.products.deals'],
+	['/coupons', 'feature.products.deals'],
 	// /me surfaces: service bookings are the buyer-side bookings inbox —
 	// OR-gated like /messages/bookings; saved items are calendar entries.
 	['/me/service-bookings', ['service_directory.enabled', 'mentorship.enabled']],

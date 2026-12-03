@@ -131,10 +131,10 @@
 		if (body.terms_url) payload.terms_url = String(body.terms_url).trim();
 		if (opts?.forModeration) {
 			if (body._valid_from_iso) payload.valid_from = String(body._valid_from_iso);
-			if (body._expires_at_iso) payload.valid_until = String(body._expires_at_iso);
+			if (body._expires_at_iso) payload.expires_at = String(body._expires_at_iso);
 		} else {
 			if (body.valid_from) payload.valid_from = dateInputToStartOfDayISO(String(body.valid_from));
-			if (body.expires_at) payload.valid_until = dateInputToEndOfDayISO(String(body.expires_at));
+			if (body.expires_at) payload.expires_at = dateInputToEndOfDayISO(String(body.expires_at));
 		}
 		return { ok: true, payload };
 	}

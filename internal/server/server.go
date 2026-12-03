@@ -4199,7 +4199,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// §42: sub-sitemaps for gated surfaces carry the same Gate as the
 		// routes they describe — a disabled feature must not keep public SEO
 		// entry points that all 404.
-		r.With(features.Gate(featureChecker, "service_coupons.enabled")).Get("/sitemap-deals.xml", sitemapHandler.ServeDealsSitemap)
+		r.With(features.Gate(featureChecker, "feature.products.deals")).Get("/sitemap-deals.xml", sitemapHandler.ServeDealsSitemap)
 		r.With(features.Gate(featureChecker, "feature.jce")).Get("/sitemap-products.xml", sitemapHandler.ServeProductsSitemap)
 		r.With(features.Gate(featureChecker, "roadmap.enabled")).Get("/sitemap-roadmap.xml", sitemapHandler.ServeRoadmapSitemap)
 		r.Get("/sitemap-universities.xml", sitemapHandler.ServeUniversitiesSitemap)
@@ -6134,9 +6134,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			}
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), requireActiveOrgByID(orgService)).Get("/organizations/{id}/media", mediaHandlers.ListByOrganization)
 			// Organization deal submissions (§55) — org member-role gated inside the handler.
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate")).
+			// These are product-deal submissions, so they follow feature.products.deals
+			// rather than service_coupons.enabled (which gates service-listing coupons).
+			r.With(features.Gate(featureChecker, "feature.products.deals"), auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Post("/organizations/{id}/deals", couponHandlers.SubmitOrgDeal)
-			r.With(auth.RequireAuth(kr, vkClient.Redis())).
+			r.With(features.Gate(featureChecker, "feature.products.deals"), auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/organizations/{id}/deals", couponHandlers.ListOrgDeals)
 			// Org-owned service coupons (Services Marketplace) — member-role gated inside the handler.
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/organizations/{id}/coupons", couponHandlers.ListOrgCoupons)
@@ -7713,11 +7715,14 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 			// §80 Product Domain — dedicated public surface (de-wikied):
 			// products/providers/deals are comparison entities like mentors,
-			// not wiki kinds. Ungated like /coupons.
-			r.Get("/products", wikiHandlers.HandleListProducts)
-			r.Get("/products/types", wikiHandlers.HandleListProductTypes)
-			r.Get("/products/{slug}", wikiHandlers.HandleGetProduct)
-			r.Get("/products/{slug}/providers", wikiHandlers.HandleListProductProviders)
+			// not wiki kinds. The public directory follows the same feature.jce
+			// gate as /compare and the main app's /products routes.
+			r.With(features.Gate(featureChecker, "feature.jce")).Group(func(r chi.Router) {
+				r.Get("/products", wikiHandlers.HandleListProducts)
+				r.Get("/products/types", wikiHandlers.HandleListProductTypes)
+				r.Get("/products/{slug}", wikiHandlers.HandleGetProduct)
+				r.Get("/products/{slug}/providers", wikiHandlers.HandleListProductProviders)
+			})
 
 			// §80 Product Domain — canonical admin CRUD under /admin/products*
 			// + /admin/product-types*, gated by the dedicated products.* /
@@ -7781,17 +7786,23 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wiki.manage")).
 				Delete("/admin/wiki/products/{slug}/providers/{provider_id}", wikiHandlers.HandleSetProductProvider)
 
-			// Public coupon routes
-			r.Get("/coupons", couponHandlers.ListPublicCoupons)
-			r.Get("/coupons/{id}", couponHandlers.GetCoupon)
-			r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Post("/coupons/{id}/click", couponHandlers.RecordCouponClick)
-
-			// Deal pages — slug-based public routes backing /deal/* on the
-			// main app (§55 Deal Pages).
+			// Public coupon/product-deal routes. These power /products/deals and
+			// /deal/*, so they gate on feature.products.deals — decoupled from
+			// service_coupons.enabled, which is only for service-listing coupons.
+			// Affiliate provider directory is shared with product create/edit
+			// pickers, so it stays reachable when only the public deal surface is off.
 			r.Get("/deals/partners", couponHandlers.ListDealPartners)
 			r.Get("/deals/partners/{slug}", couponHandlers.GetDealPartner)
-			r.Get("/deals/{slug}", couponHandlers.GetDealBySlug)
-			r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Get("/deals/{slug}/go", couponHandlers.DealGo)
+			r.With(features.Gate(featureChecker, "feature.products.deals")).Group(func(r chi.Router) {
+				r.Get("/coupons", couponHandlers.ListPublicCoupons)
+				r.Get("/coupons/{id}", couponHandlers.GetCoupon)
+				r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Post("/coupons/{id}/click", couponHandlers.RecordCouponClick)
+
+				// Deal pages — slug-based public routes backing /deal/* on the
+				// main app (§55 Deal Pages).
+				r.Get("/deals/{slug}", couponHandlers.GetDealBySlug)
+				r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Get("/deals/{slug}/go", couponHandlers.DealGo)
+			})
 
 			// Render helpers (internal — called by Go renderer, AUDIT-BE-022).
 			// Gated by InternalGuard: only service-to-service calls or

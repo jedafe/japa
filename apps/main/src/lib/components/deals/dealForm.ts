@@ -67,7 +67,7 @@ export interface DealFormValues {
 	referral_url: string;
 	is_verified: boolean;
 	valid_from: string;
-	/** Maps to CreateCouponInput.valid_until on the wire. */
+	/** Maps to CreateCouponInput.expires_at on the wire. */
 	expires_at: string;
 	details: DealDetailsValues;
 }
@@ -179,8 +179,8 @@ export function couponToFormValues(coupon: Coupon): DealFormValues {
  * therefore carry the complete field set (which it does); empty optional
  * strings are omitted only where absent→NULL is the intended write.
  * Note: `details` must be omitted rather than sent as JSON null —
- * validateCouponDetails rejects a null body; expires_at (form) →
- * valid_until (wire).
+ * validateCouponDetails rejects a null body; expires_at uses the canonical
+ * coupons column name on the wire (the API still accepts legacy valid_until).
  *
  * Org submissions (POST /organizations/{id}/deals → SubmitDealInput) share the
  * same input struct but the server forces status='pending' and derives the
@@ -218,8 +218,8 @@ export function buildCouponPayload(
 
 	const validFrom = fromDateTimeLocal(v.valid_from);
 	if (validFrom) payload.valid_from = validFrom;
-	const validUntil = fromDateTimeLocal(v.expires_at);
-	if (validUntil) payload.valid_until = validUntil;
+	const expiresAt = fromDateTimeLocal(v.expires_at);
+	if (expiresAt) payload.expires_at = expiresAt;
 
 	const details = buildDetails(v.details);
 	if (details) payload.details = details;

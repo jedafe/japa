@@ -1,4 +1,4 @@
-import { error } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import { apiContext, apiGet, ApiError } from '#lib/server/api.js';
 import type { PageServerLoad } from './$types';
 
@@ -33,11 +33,20 @@ export interface ProductProvider {
 	has_deal?: boolean;
 }
 
+export interface ProductGalleryImage {
+	media_id: string;
+	position: number;
+	url: string;
+	filename?: string;
+	mime_type?: string;
+}
+
 export interface ProductDetail {
 	id: string;
 	slug: string;
 	name: string;
 	tagline?: string;
+	description?: string;
 	website_url?: string;
 	logo_url?: string;
 	pricing_model?: string;
@@ -47,6 +56,7 @@ export interface ProductDetail {
 	type_slug: string;
 	type_label: string;
 	providers: ProductProvider[];
+	gallery?: ProductGalleryImage[];
 	field_groups?: ProductFieldGroup[];
 }
 
@@ -61,6 +71,11 @@ export const load: PageServerLoad = async (event) => {
 		const product = await apiGet<ProductDetail>(ctx, `/products/${encodeURIComponent(event.params.slug)}`);
 		if (!product) {
 			throw error(404, { code: 'product_not_found', message: 'Product not found' });
+		}
+		// The API resolves slug_history aliases transparently; browser-facing
+		// product URLs 301 to the canonical slug (slug-policy rule 6).
+		if (product.slug !== event.params.slug) {
+			throw redirect(301, `/product/${encodeURIComponent(product.slug)}`);
 		}
 		return { product };
 	} catch (err) {

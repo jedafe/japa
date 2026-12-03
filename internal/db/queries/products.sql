@@ -19,7 +19,7 @@ GROUP BY t.id
 ORDER BY t.label;
 
 -- name: GetPublicProductBySlug :one
-SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
+SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.description, p.website_url,
        p.pricing_model, p.price_from, p.rating_avg, p.review_count,
        p.geo_space_id, t.slug AS type_slug, t.label AS type_label,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket

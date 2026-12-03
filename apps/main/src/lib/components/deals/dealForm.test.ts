@@ -62,14 +62,14 @@ describe('buildCouponPayload', () => {
 		expect('details' in payload).toBe(false);
 	});
 
-	it('converts expires_at datetime-local to the valid_until ISO key', () => {
+	it('converts expires_at datetime-local to the canonical ISO key', () => {
 		const payload = buildCouponPayload(
 			baseValues({ expires_at: '2026-03-01T12:30', valid_from: '2026-01-01T00:00' }),
 			'staff'
 		);
-		expect(payload.valid_until).toBe(new Date('2026-03-01T12:30').toISOString());
+		expect(payload.expires_at).toBe(new Date('2026-03-01T12:30').toISOString());
 		expect(payload.valid_from).toBe(new Date('2026-01-01T00:00').toISOString());
-		expect('expires_at' in payload).toBe(false);
+		expect('valid_until' in payload).toBe(false);
 	});
 
 	it('omits empty optional strings and numbers', () => {
@@ -84,7 +84,7 @@ describe('buildCouponPayload', () => {
 			'terms_url',
 			'referral_url',
 			'valid_from',
-			'valid_until',
+			'expires_at',
 			'provider_id'
 		]) {
 			expect(key in payload).toBe(false);

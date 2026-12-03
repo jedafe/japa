@@ -244,8 +244,20 @@ type CreateCouponInput struct {
 	ReferralURL   *string             `json:"referral_url,omitempty"`
 	IsVerified    bool                `json:"is_verified,omitempty"`
 	ValidFrom     *pgtype.Timestamptz `json:"valid_from,omitempty"`
-	ExpiresAt     *pgtype.Timestamptz `json:"valid_until,omitempty"`
+	ExpiresAt     *pgtype.Timestamptz `json:"expires_at,omitempty"`
+	// ValidUntil is the legacy wire spelling kept for older admin/main clients;
+	// expires_at is canonical because it matches the coupons column and every
+	// public response payload.
+	ValidUntil    *pgtype.Timestamptz `json:"valid_until,omitempty"`
 	Details       json.RawMessage     `json:"details,omitempty"`
+}
+
+// normalizeCouponInput folds the legacy valid_until spelling into expires_at.
+// An explicit expires_at wins when both keys are present.
+func normalizeCouponInput(input *CreateCouponInput) {
+	if input.ExpiresAt == nil {
+		input.ExpiresAt = input.ValidUntil
+	}
 }
 
 // maxCouponDetailsBytes caps the coupons.details JSONB payload (§55).
@@ -359,6 +371,7 @@ func mapCouponWriteErr(err error) error {
 
 // CreateCoupon is an exported method.
 func (s *Service) CreateCoupon(ctx context.Context, userID pgtype.UUID, input CreateCouponInput) (gen.CreateCouponRow, error) {
+	normalizeCouponInput(&input)
 	input.Title = strings.TrimSpace(input.Title)
 	if err := validateCouponWrite(input); err != nil {
 		return gen.CreateCouponRow{}, err
@@ -600,6 +613,7 @@ type UpdateCouponInput = CreateCouponInput
 
 // UpdateCoupon is an exported method.
 func (s *Service) UpdateCoupon(ctx context.Context, id pgtype.UUID, input UpdateCouponInput) (gen.UpdateCouponRow, error) {
+	normalizeCouponInput(&input)
 	input.Title = strings.TrimSpace(input.Title)
 	if err := validateCouponWrite(input); err != nil {
 		return gen.UpdateCouponRow{}, err
@@ -1233,6 +1247,7 @@ type SubmitDealInput = CreateCouponInput
 // affiliate provider (auto-created from the org on first submission).
 // Ref: japaconnect-engineering/sections/55-coupons-external-affiliates.md.
 func (s *Service) SubmitOrgDeal(ctx context.Context, org gen.Organization, userID pgtype.UUID, input SubmitDealInput) (gen.CreateCouponRow, error) {
+	normalizeCouponInput(&input)
 	input.Title = strings.TrimSpace(input.Title)
 	if err := validateCouponDetails(input.Details); err != nil {
 		return gen.CreateCouponRow{}, err
