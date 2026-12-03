@@ -24,6 +24,7 @@ import (
 	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 )
 
@@ -969,6 +970,13 @@ func (s *Service) StructuredEditsEnabled(ctx context.Context) bool {
 // Returns ErrSpaceNotFound for unknown spaces and pgx.ErrNoRows for
 // unknown/untemplated pages.
 func (s *Service) GetPageEntityTarget(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string) (pageID, spaceID pgtype.UUID, locked bool, err error) {
+	// This path can materialize a lazy page too, so the URL slug must be
+	// canonical before it is used for lookup or persistence.
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return pgtype.UUID{}, pgtype.UUID{}, false, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	resolvedSpaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

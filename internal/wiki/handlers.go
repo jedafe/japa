@@ -44,6 +44,7 @@ import (
 	"github.com/jedafe/japa/internal/customfields"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/literals"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // literalResolver resolves {{...}} template literals in user-facing text
@@ -1580,6 +1581,7 @@ func (h *Handlers) HandleGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	input.PageSlug = slugpkg.Normalize(input.PageSlug)
 	if input.SpaceSlug == "" || input.PageSlug == "" || input.Title == "" {
 		errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "space_slug, page_slug, and title are required")
 		return

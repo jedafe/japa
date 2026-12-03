@@ -14,6 +14,8 @@ describe('suggestSlug', () => {
 	it('folds accented Latin letters to ASCII', () => {
 		expect(suggestSlug("Côte d'Ivoire")).toBe('cote-divoire');
 		expect(suggestSlug('Sant Julià de Lòria')).toBe('sant-julia-de-loria');
+		expect(suggestSlug('Łódź Sønderho Ærø')).toBe('lodz-sonderho-aero');
+		expect(suggestSlug('Balıkesir ß')).toBe('balikesir-ss');
 		expect(suggestSlug('a\u20dd b')).toBe('a-b');
 	});
 	it('returns empty string for empty/symbol-only input', () => {

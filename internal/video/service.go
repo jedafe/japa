@@ -369,6 +369,11 @@ func (s *Service) createSourceFromMetadata(ctx context.Context, metadata *Metada
 		}
 	}
 
+	videoSlug, slugErr := s.uniqueVideoSlug(ctx, metadata.Title)
+	if slugErr != nil {
+		return ResolveResult{}, fmt.Errorf("resolving video slug: %w", slugErr)
+	}
+
 	source, err := s.store.CreateOrUpdateSource(ctx, gen.CreateOrUpdateVideoSourceParams{
 		AuthorUserID:     authorID,
 		SourceType:       metadata.SourceType,
@@ -382,7 +387,7 @@ func (s *Service) createSourceFromMetadata(ctx context.Context, metadata *Metada
 		DurationSecs:     durationSecs,
 		FieldValues:      fieldValues,
 		SourceID:         intelSourceID,
-		Slug:             s.uniqueVideoSlug(ctx, metadata.Title),
+		Slug:             videoSlug,
 	})
 	if err != nil {
 		return ResolveResult{}, fmt.Errorf("storing video source: %w", err)
@@ -449,6 +454,11 @@ func (s *Service) UploadVideo(ctx context.Context, uploaderID pgtype.UUID, filen
 		thumbnailURL = &tURL
 	}
 
+	videoSlug, slugErr := s.uniqueVideoSlug(ctx, title)
+	if slugErr != nil {
+		return ResolveResult{}, fmt.Errorf("resolving video slug: %w", slugErr)
+	}
+
 	source, err := s.store.CreateOrUpdateSource(ctx, gen.CreateOrUpdateVideoSourceParams{
 		AuthorUserID:     uploaderID,
 		SourceType:       SourceUpload,
@@ -458,7 +468,7 @@ func (s *Service) UploadVideo(ctx context.Context, uploaderID pgtype.UUID, filen
 		ThumbnailUrl:     thumbnailURL,
 		ThumbnailMediaID: thumbnailMediaID,
 		FieldValues:      []byte("{}"),
-		Slug:             s.uniqueVideoSlug(ctx, title),
+		Slug:             videoSlug,
 	})
 	if err != nil {
 		return ResolveResult{}, fmt.Errorf("storing video source: %w", err)
@@ -558,7 +568,7 @@ func (s *Service) GetSourceBySlug(ctx context.Context, slug string) (gen.VideoSo
 // contents.slug scheme (Slugify + numeric suffix on collision) scoped to
 // video_sources (§106 /video/{slug} canonical route). The slug is generated
 // pre-insert; ON CONFLICT (source_url) keeps an existing row's slug.
-func (s *Service) uniqueVideoSlug(ctx context.Context, title string) string {
+func (s *Service) uniqueVideoSlug(ctx context.Context, title string) (string, error) {
 	base := content.Slugify(title)
 	for i := range content.MaxSlugAttempts {
 		candidate := base
@@ -566,12 +576,16 @@ func (s *Service) uniqueVideoSlug(ctx context.Context, title string) string {
 			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
-		if _, err := s.store.GetSourceBySlug(ctx, candidate); err != nil {
-			return candidate
+		_, err := s.store.GetSourceBySlug(ctx, candidate)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("checking video slug %q: %w", candidate, err)
 		}
 	}
 
-	return base
+	return "", fmt.Errorf("could not find unique video slug after %d attempts", content.MaxSlugAttempts)
 }
 
 // MaxUploadBytes returns the platform's configured upload size cap in bytes.

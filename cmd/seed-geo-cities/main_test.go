@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -20,7 +21,8 @@ func TestSlugify(t *testing.T) {
 		"Al Bayda'":               "al-bayda",
 		"'s-Hertogenbosch":        "s-hertogenbosch",
 		"Machida-shi":             "machida-shi",
-		"Cox’s Bāzār":             "cox-s-bazar",
+		"Cox’s Bāzār":             "coxs-bazar",
+		"Łódź":                    "lodz",
 		"City - trailing - dash-": "city-trailing-dash",
 	}
 	for in, want := range cases {
@@ -203,6 +205,15 @@ func TestUniqueSlugDeterministic(t *testing.T) {
 
 	if got := uniqueSlug("fresh", "GB", "ENG", taken); got != "fresh" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestUniqueSlugLengthCapped(t *testing.T) {
+	base := strings.Repeat("a", 79)
+	taken := map[string]struct{}{base: {}}
+	got := uniqueSlug(base, "GB", "ENG", taken)
+	if len(got) > 80 {
+		t.Fatalf("uniqueSlug length = %d (>80): %q", len(got), got)
 	}
 }
 

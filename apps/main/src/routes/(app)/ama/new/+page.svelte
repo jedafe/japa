@@ -10,6 +10,7 @@
 	import { api } from '#lib/api/client.js';
 	import type { PageData } from './$types';
 	import BodyField from '#lib/components/ui/BodyField.svelte';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	let { data }: { data: PageData } = $props();
 
@@ -32,15 +33,6 @@
 	const inputClass =
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] placeholder:text-[var(--color-muted)] focus:border-[var(--color-primary)] focus:outline-none';
 
-	function slugify(s: string): string {
-		return s
-			.toLowerCase()
-			.trim()
-			.replace(/[^a-z0-9\s-]/g, '')
-			.replace(/\s+/g, '-')
-			.replace(/-+/g, '-')
-			.slice(0, 80);
-	}
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -50,7 +42,7 @@
 		try {
 			const bodyPayload: Record<string, unknown> = {
 				title: title.trim(),
-				slug: slugify(title) || `ama-${Date.now()}`,
+				slug: suggestSlug(title) || `ama-${Date.now()}`,
 				body: body ? JSON.stringify([{ type: 'paragraph', content: [{ type: 'text', text: body }] }]) : '[]',
 				host_profession: hostProfession.trim(),
 				host_dest_country_id: hostDestCountryId,

@@ -18,6 +18,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -336,10 +337,10 @@ func ensureUniqueScholarshipSlug(ctx context.Context, q *gen.Queries, base strin
 		return "", fmt.Errorf("scholarships: cannot ensure unique empty slug")
 	}
 
-	for i := 2; i <= 101; i++ {
+	for attempt := 1; attempt <= 100; attempt++ {
 		candidate := base
-		if i > 2 {
-			candidate = fmt.Sprintf("%s-%d", base, i-1)
+		if attempt > 1 {
+			candidate = slugpkg.WithSuffix(base, attempt)
 		}
 
 		exists, err := q.ScholarshipSlugExists(ctx, candidate)

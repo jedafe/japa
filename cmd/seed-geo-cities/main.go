@@ -59,6 +59,7 @@ import (
 
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -178,33 +179,10 @@ func subset(a, b map[string]struct{}) bool {
 	return true
 }
 
-// slugify builds a URL slug from a city name: lowercase, diacritics stripped,
-// non-alphanumeric runs collapsed to single hyphens.
+// slugify builds the canonical public slug for a city name using the
+// platform normalizer — ASCII-only, apostrophe-eliding, and length-capped.
 func slugify(s string) string {
-	out := asciiFold(s)
-
-	var b strings.Builder
-
-	b.Grow(len(out))
-
-	dash := false
-
-	for _, r := range strings.ToLower(out) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', unicode.IsLetter(r):
-			b.WriteRune(r)
-
-			dash = false
-		default:
-			if b.Len() > 0 && !dash {
-				b.WriteByte('-')
-			}
-
-			dash = true
-		}
-	}
-
-	return strings.TrimRight(b.String(), "-")
+	return slugpkg.Slugify(s)
 }
 
 func main() {
@@ -998,14 +976,19 @@ func uniqueSlug(base, country, admin1 string, taken map[string]struct{}) string 
 	}
 
 	cc := strings.ToLower(country)
-	for _, cand := range []string{base + "-" + cc, base + "-" + cc + "-" + strings.ToLower(admin1)} {
+	countryBase := slugpkg.WithSuffixText(base, cc)
+	for _, cand := range []string{
+		countryBase,
+		slugpkg.WithSuffixText(countryBase, admin1),
+	} {
 		if _, ok := taken[cand]; !ok {
 			return cand
 		}
 	}
 
+	scopedBase := slugpkg.WithSuffixText(countryBase, admin1)
 	for i := 2; i < 100; i++ {
-		cand := fmt.Sprintf("%s-%s-%s-%d", base, cc, strings.ToLower(admin1), i)
+		cand := slugpkg.WithSuffix(scopedBase, i)
 		if _, ok := taken[cand]; !ok {
 			return cand
 		}

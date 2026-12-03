@@ -1,7 +1,29 @@
+const latinASCII: Record<string, string> = {
+	'ı': 'i',
+	'đ': 'd',
+	'ø': 'o',
+	'ð': 'd',
+	'þ': 'th',
+	'ł': 'l',
+	'æ': 'ae',
+	'œ': 'oe',
+	'ß': 'ss',
+	'ŋ': 'n',
+	'ħ': 'h',
+	'ə': 'e',
+	'ș': 's',
+	'ț': 't',
+	'ŭ': 'u'
+};
+const latinASCIIRe = new RegExp(`[${Object.keys(latinASCII).join('')}]`, 'g');
+
+function foldLatinASCII(value: string): string {
+	return value.replace(latinASCIIRe, (ch) => latinASCII[ch] ?? ch);
+}
+
 /** Derive a canonical public URL slug from a human title. Pure; safe to call on every keystroke. */
 export function suggestSlug(title: string): string {
-	const base = title
-		.toLowerCase()
+	const base = foldLatinASCII(title.toLowerCase())
 		.replace(/['’‘`]/g, '') // elide apostrophes inside words
 		.normalize('NFD')
 		.replace(/\p{M}/gu, '') // fold accented Latin letters to their base form
@@ -17,8 +39,7 @@ export function suggestSlug(title: string): string {
  * at a time; the backend still canonicalizes/trims it before persistence.
  */
 export function normalizeSlugInput(value: string): string {
-	return value
-		.toLowerCase()
+	return foldLatinASCII(value.toLowerCase())
 		.replace(/['’‘`]/g, '')
 		.normalize('NFD')
 		.replace(/\p{M}/gu, '')

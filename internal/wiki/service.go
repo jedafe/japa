@@ -1515,6 +1515,14 @@ func (s *Service) GetRevisionHistory(ctx context.Context, viewerID pgtype.UUID, 
 // The lock is released on success or failure; a 5-minute TTL auto-expires
 // if the process crashes mid-request.
 func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, input SubmitRevisionInput) (string, pgtype.UUID, bool, error) {
+	// URL slugs are lookup inputs as well as the value persisted when a lazy
+	// page is materialized. Canonicalize before either use so a mixed-case URL
+	// cannot create a noncanonical row.
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return "", pgtype.UUID{}, false, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	spaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1691,7 +1699,7 @@ func (s *Service) createLazyBoundPage(ctx context.Context, spaceID pgtype.UUID, 
 func canonicalizePageInput(input CreateWikiPageInput) (slug, category, title string, err error) {
 	slug = strings.TrimSpace(input.Slug)
 	if slug != "" {
-		slug = slugpkg.Slugify(slug)
+		slug = slugpkg.Normalize(slug)
 	}
 	category = strings.ReplaceAll(strings.TrimSpace(strings.ToLower(input.Category)), "-", "_")
 	title = strings.TrimSpace(input.Title)
@@ -2156,6 +2164,11 @@ var ErrSpaceNotFound = errors.New("destination space not found")
 // via the Content Agent — this method only ensures the page shell exists
 // (B3: replaces the former stub handler).
 func (s *Service) GeneratePage(ctx context.Context, userID pgtype.UUID, input GeneratePageInput) (string, error) {
+	input.PageSlug = slugpkg.Normalize(input.PageSlug)
+	if input.PageSlug == "" {
+		return "", fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	spaceID, _, err := s.store.GetSpaceBySlug(ctx, input.SpaceSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2331,8 +2344,13 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest)
 		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: invalid space_id: %w", err)
 	}
 
-	slug := input.PageSlug
-	if slug == "" {
+	slug := ""
+	if strings.TrimSpace(input.PageSlug) != "" {
+		slug = slugpkg.Normalize(input.PageSlug)
+		if slug == "" {
+			return GenerateDraftResponse{}, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+		}
+	} else {
 		slug = slugify(input.Title)
 	}
 

@@ -5,6 +5,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { comparisonAdminApi, type ComparisonEntry, type ComparisonType } from '#lib/api.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
+	import { suggestSlug } from '@japaconnect/ui';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
 	import { escapeHtml } from '#lib/utils/html.js';
 	import { Trash2 } from 'lucide-svelte';
@@ -61,12 +62,6 @@
 		loadOptions();
 	});
 
-	function slugify(text: string): string {
-		return text
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, '-')
-			.replace(/^-|-$/g, '');
-	}
 
 	const typeOptions = $derived([
 		{ value: '', label: t('comparisons.type_none', 'No type (generic)') },
@@ -352,7 +347,7 @@
 		},
 		create: async (body) => {
 			const title = String(body.title ?? '').trim();
-			const slug = String(body.slug ?? '').trim() || slugify(title);
+			const slug = String(body.slug ?? '').trim() || suggestSlug(title);
 			const res = await comparisonAdminApi.createComparison({
 				title,
 				slug,
@@ -366,7 +361,7 @@
 		},
 		update: async (id, body) => {
 			const title = String(body.title ?? '').trim();
-			const slug = String(body.slug ?? '').trim() || slugify(title);
+			const slug = String(body.slug ?? '').trim() || suggestSlug(title);
 			const res = await comparisonAdminApi.updateComparison(id, {
 				title,
 				slug,

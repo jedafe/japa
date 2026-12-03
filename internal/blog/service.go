@@ -123,7 +123,8 @@ func (s *Service) UpdateSeries(ctx context.Context, id pgtype.UUID, title, slug,
 
 	var slugPtr *string
 	if slug != "" {
-		slugPtr = &slug
+		normalized := slugpkg.Slugify(slug)
+		slugPtr = &normalized
 	}
 
 	return s.store.updateBlogSeries(ctx, gen.UpdateBlogSeriesParams{
