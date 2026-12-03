@@ -38,6 +38,40 @@ func NewStore(database *db.DB) *Store {
 	}
 }
 
+// GetScholarship returns a scholarship projection row by its canonical id.
+func (s *Store) GetScholarship(ctx context.Context, id pgtype.UUID) (gen.Scholarship, error) {
+	row, err := s.queries.GetScholarship(ctx, id)
+	if err != nil {
+		return gen.Scholarship{}, fmt.Errorf("scholarships: get projection: %w", err)
+	}
+
+	return row, nil
+}
+
+// GetScholarshipByGuide returns the scholarship projection row linked to an
+// editorial contents guide id.
+func (s *Store) GetScholarshipByGuide(ctx context.Context, guideID pgtype.UUID) (gen.Scholarship, error) {
+	row, err := s.queries.GetScholarshipByGuide(ctx, guideID)
+	if err != nil {
+		return gen.Scholarship{}, fmt.Errorf("scholarships: get projection by guide: %w", err)
+	}
+
+	return row, nil
+}
+
+// ListScholarshipDetailsByIDs batch-fetches projection detail rows keyed by
+// canonical scholarship id. The generated query intentionally left-joins the
+// optional editorial contents row, but only exposes public published guide
+// metadata so draft editorial data cannot leak through the tracker.
+func (s *Store) ListScholarshipDetailsByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListScholarshipDetailsByIDsRow, error) {
+	rows, err := s.queries.ListScholarshipDetailsByIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("scholarships: list projection details: %w", err)
+	}
+
+	return rows, nil
+}
+
 // SaveScholarship persists a user's saved-scholarship record.
 func (s *Store) SaveScholarship(ctx context.Context, arg gen.SaveScholarshipParams) (gen.SavedScholarship, error) {
 	row, err := s.queries.SaveScholarship(ctx, arg)
@@ -136,7 +170,19 @@ func (s *Store) CountUpcomingDeadlines(ctx context.Context) (int64, error) {
 		FROM saved_scholarships ss
 		LEFT JOIN scholarships s ON s.id = ss.scholarship_id
 		LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
-		WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL`).Scan(&n)
+		WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL
+		   OR EXISTS (
+		     SELECT 1
+		     FROM custom_field_values cfv
+		     JOIN custom_fields cf ON cf.id = cfv.field_id
+		     WHERE cfv.entity_type = 'content'
+		       AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+		       AND cf.key = 'application_deadline'
+		       AND (
+		         cfv.value_date IS NOT NULL
+		         OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+		       )
+		   )`).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("scholarships: count upcoming deadlines: %w", err)
 	}

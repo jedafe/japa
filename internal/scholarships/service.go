@@ -869,13 +869,13 @@ func (s *Service) resolveSavedTargetIDs(ctx context.Context, targetID pgtype.UUI
 		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("%w: scholarship target id", errpkg.ErrRequired)
 	}
 
-	if sch, err := s.store.queries.GetScholarship(ctx, targetID); err == nil {
+	if sch, err := s.store.GetScholarship(ctx, targetID); err == nil {
 		return sch.GuideID, sch.ID, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("scholarships: resolve target: %w", err)
 	}
 
-	if sch, err := s.store.queries.GetScholarshipByGuide(ctx, targetID); err == nil {
+	if sch, err := s.store.GetScholarshipByGuide(ctx, targetID); err == nil {
 		return targetID, sch.ID, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("scholarships: resolve target guide: %w", err)
@@ -894,7 +894,7 @@ func (s *Service) resolveScholarshipForSave(ctx context.Context, targetID pgtype
 		return gen.Scholarship{}, ErrGuideNotFound
 	}
 
-	if sch, err := s.store.queries.GetScholarship(ctx, targetID); err == nil {
+	if sch, err := s.store.GetScholarship(ctx, targetID); err == nil {
 		return sch, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return gen.Scholarship{}, fmt.Errorf("scholarships: resolve save target: %w", err)
@@ -906,7 +906,7 @@ func (s *Service) resolveScholarshipForSave(ctx context.Context, targetID pgtype
 		return gen.Scholarship{}, ErrGuideNotFound
 	}
 
-	sch, err := s.store.queries.GetScholarshipByGuide(ctx, targetID)
+	sch, err := s.store.GetScholarshipByGuide(ctx, targetID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return gen.Scholarship{}, ErrGuideNotFound
@@ -1344,84 +1344,49 @@ func (s *Service) getScholarshipDetailsByIDs(ctx context.Context, scholarshipIDs
 		return out, nil
 	}
 
-	const query = `
-		SELECT s.id, s.intel_record_id, s.guide_id, s.title, c.slug, c.meta_description,
-		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
-		       s.university, s.eligible_countries, s.funding, s.description,
-		       (
-			   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
-			   FROM custom_field_values cfv
-			   JOIN custom_fields cf ON cf.id = cfv.field_id
-			   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
-			     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
-		       ) AS field_values
-		FROM scholarships s
-		LEFT JOIN contents c ON c.id = s.guide_id
-		WHERE s.id = ANY($1)`
-
-	rows, err := s.store.pool.Reader.Query(ctx, query, scholarshipIDs)
+	rows, err := s.store.ListScholarshipDetailsByIDs(ctx, scholarshipIDs)
 	if err != nil {
-		return nil, fmt.Errorf("scholarships: list projection details: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
 
 	var intelIDs []pgtype.UUID
 
-	for rows.Next() {
-		var (
-			r                 ScholarshipResult
-			id                pgtype.UUID
-			intelRecordID     pgtype.UUID
-			guideID           pgtype.UUID
-			slug              *string
-			summary           *string
-			country           string
-			countrySpaceID    pgtype.UUID
-			degreeLevel       *string
-			fieldsOfStudy     []string
-			deadline          pgtype.Date
-			applicationURL    *string
-			university        *string
-			eligibleCountries []string
-			funding           []byte
-			description       *string
-			fieldValues       []byte
+	for _, row := range rows {
+		var r ScholarshipResult
+		r.ID = pgtypeUUIDString(row.ID)
+		r.IntelRecordID = pgtypeUUIDString(row.IntelRecordID)
+		r.GuideID = pgtypeUUIDString(row.GuideID)
+		r.Title = row.Title
+		r.CountrySpaceID = pgtypeUUIDString(row.CountrySpaceID)
+		r.FieldsOfStudy = row.FieldsOfStudy
+
+		if row.Slug != nil {
+			r.Slug = *row.Slug
+		}
+
+		if row.MetaDescription != nil && *row.MetaDescription != "" {
+			r.Summary = *row.MetaDescription
+		} else if row.Description != nil && *row.Description != "" {
+			r.Summary = *row.Description
+		}
+
+		populateScholarshipResult(
+			&r,
+			row.Country,
+			row.DegreeLevel,
+			row.Deadline,
+			row.ApplicationUrl,
+			row.University,
+			row.EligibleCountries,
+			[]byte(row.Funding),
+			row.Description,
+			[]byte(row.FieldValues),
 		)
+		out[row.ID] = r
 
-		if err := rows.Scan(
-			&id, &intelRecordID, &guideID, &r.Title, &slug, &summary,
-			&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
-			&university, &eligibleCountries, &funding, &description, &fieldValues,
-		); err != nil {
-			return nil, fmt.Errorf("scholarships: scan projection detail: %w", err)
+		if row.IntelRecordID.Valid {
+			intelIDs = append(intelIDs, row.IntelRecordID)
 		}
-
-		r.ID = pgtypeUUIDString(id)
-		r.IntelRecordID = pgtypeUUIDString(intelRecordID)
-		r.GuideID = pgtypeUUIDString(guideID)
-		r.CountrySpaceID = pgtypeUUIDString(countrySpaceID)
-		r.FieldsOfStudy = fieldsOfStudy
-
-		if slug != nil {
-			r.Slug = *slug
-		}
-
-		if summary != nil && *summary != "" {
-			r.Summary = *summary
-		} else if description != nil && *description != "" {
-			r.Summary = *description
-		}
-
-		populateScholarshipResult(&r, country, degreeLevel, deadline, applicationURL, university, eligibleCountries, funding, description, fieldValues)
-		out[id] = r
-
-		if intelRecordID.Valid {
-			intelIDs = append(intelIDs, intelRecordID)
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("scholarships: iterate projection details: %w", err)
 	}
 
 	if len(intelIDs) > 0 {

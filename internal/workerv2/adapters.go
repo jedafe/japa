@@ -327,11 +327,15 @@ func (a *ScholarshipAdapter) dispatchReminder(ctx context.Context, r gen.FindSch
 
 	body := fmt.Sprintf("The application deadline for %q is %s. Apply soon.", r.GuideTitle, deadline)
 
-	// The main app's finder has no detail page for a single guide; link to
-	// the finder search for the scholarship so the notification resolves to a
-	// real page (the previous /scholarships/{id} link routed to a 404).
+	// Link to the canonical detail surface: editorial guide-backed rows use
+	// the scholarship finder detail page; projection-only rows use the Radar
+	// detail page until Studio links their guide.
 	actionURL := "/scholarships"
-	if r.GuideTitle != "" {
+	if r.GuideID.Valid {
+		actionURL = "/scholarships/" + r.GuideID.String()
+	} else if r.ScholarshipID.Valid {
+		actionURL = "/radar/feed/" + r.ScholarshipID.String() + "?item_type=scholarship"
+	} else if r.GuideTitle != "" {
 		actionURL = "/scholarships?q=" + url.QueryEscape(r.GuideTitle)
 	}
 

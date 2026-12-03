@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -16,7 +17,7 @@ const adminScholarshipReminderLog = `-- name: AdminScholarshipReminderLog :many
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
  ss.scholarship_id,
  ss.last_reminded_at,
  ss.status,
@@ -176,21 +177,37 @@ const adminScholarshipUpcomingDeadlines = `-- name: AdminScholarshipUpcomingDead
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
  ss.scholarship_id,
  ss.status,
  ss.remind_before_days,
  ss.last_reminded_at,
  COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  u.username AS username,
- COALESCE(s.deadline, legacy_s.deadline)::text AS deadline_value
+ COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value
 FROM saved_scholarships ss
 JOIN users u ON u.id = ss.user_id
 LEFT JOIN scholarships s ON s.id = ss.scholarship_id
 LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
 LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
-WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL
-ORDER BY COALESCE(s.deadline, legacy_s.deadline) ASC
+LEFT JOIN LATERAL (
+ SELECT COALESCE(cfv.value_date::date,
+   CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' THEN cfv.value_text::date END
+ ) AS deadline_date
+ FROM custom_field_values cfv
+ JOIN custom_fields cf ON cf.id = cfv.field_id
+ WHERE cfv.entity_type = 'content'
+  AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+  AND cf.key = 'application_deadline'
+  AND (
+   cfv.value_date IS NOT NULL
+   OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  )
+ ORDER BY (cfv.value_date IS NULL), cfv.updated_at DESC
+ LIMIT 1
+) legacy_deadline ON true
+WHERE COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) IS NOT NULL
+ORDER BY COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) ASC
 LIMIT $2 OFFSET $1
 `
 
@@ -213,8 +230,9 @@ type AdminScholarshipUpcomingDeadlinesRow struct {
 }
 
 // =====================================================================
-// Admin: upcoming deadline report. Deadlines come from the structured
-// scholarships projection (ADR-112), not custom_field_values. Projection-only
+// Admin: upcoming deadline report. Deadlines come from the canonical
+// structured scholarships projection, with the legacy application_deadline
+// custom field retained only for pre-migration guide-only rows. Projection-only
 // saves are included; title falls back to the projection title when no
 // editorial contents row exists yet.
 // =====================================================================
@@ -309,18 +327,39 @@ const findScholarshipsNeedingReminders = `-- name: FindScholarshipsNeedingRemind
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ CASE WHEN c.id IS NOT NULL THEN COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) ELSE NULL::uuid END AS guide_id,
  ss.scholarship_id,
  ss.remind_before_days,
  ss.last_reminded_at,
- COALESCE(s.deadline, legacy_s.deadline)::text AS deadline_value,
+ COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value,
  COALESCE(c.title, s.title, legacy_s.title, 'Scholarship') AS guide_title,
  COALESCE(c.slug, '') AS guide_slug
 FROM saved_scholarships ss
 LEFT JOIN scholarships s ON s.id = ss.scholarship_id
 LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
 LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
-WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+LEFT JOIN LATERAL (
+ SELECT COALESCE(cfv.value_date::date,
+   CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' THEN cfv.value_text::date END
+ ) AS deadline_date
+ FROM custom_field_values cfv
+ JOIN custom_fields cf ON cf.id = cfv.field_id
+ WHERE cfv.entity_type = 'content'
+  AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+  AND cf.key = 'application_deadline'
+  AND (
+   cfv.value_date IS NOT NULL
+   OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  )
+ ORDER BY (cfv.value_date IS NULL), cfv.updated_at DESC
+ LIMIT 1
+) legacy_deadline ON true
+WHERE COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) IS NOT NULL
+ AND COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) >= CURRENT_DATE
+ AND COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) <= CURRENT_DATE + ss.remind_before_days
  AND (ss.last_reminded_at IS NULL OR ss.last_reminded_at < now() - interval '1 day')
 LIMIT $1
 `
@@ -498,6 +537,105 @@ func (q *Queries) ListSavedScholarships(ctx context.Context, arg ListSavedSchola
 			&i.EffectiveGuideID,
 			&i.GuideTitle,
 			&i.GuideSlug,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScholarshipDetailsByIDs = `-- name: ListScholarshipDetailsByIDs :many
+
+SELECT
+ s.id,
+ s.intel_record_id,
+ CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+ s.title,
+ c.slug,
+ c.meta_description,
+ s.country,
+ s.country_space_id,
+ s.degree_level,
+ s.fields_of_study,
+ s.deadline,
+ s.application_url,
+ s.university,
+ s.eligible_countries,
+ s.funding,
+ s.description,
+ (
+   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
+   FROM custom_field_values cfv
+   JOIN custom_fields cf ON cf.id = cfv.field_id
+   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+ )::jsonb AS field_values
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE s.id = ANY($1::uuid[])
+`
+
+type ListScholarshipDetailsByIDsRow struct {
+	ID                pgtype.UUID     `json:"id"`
+	IntelRecordID     pgtype.UUID     `json:"intel_record_id"`
+	GuideID           pgtype.UUID     `json:"guide_id"`
+	Title             string          `json:"title"`
+	Slug              *string         `json:"slug"`
+	MetaDescription   *string         `json:"meta_description"`
+	Country           string          `json:"country"`
+	CountrySpaceID    pgtype.UUID     `json:"country_space_id"`
+	DegreeLevel       *string         `json:"degree_level"`
+	FieldsOfStudy     []string        `json:"fields_of_study"`
+	Deadline          pgtype.Date     `json:"deadline"`
+	ApplicationUrl    *string         `json:"application_url"`
+	University        *string         `json:"university"`
+	EligibleCountries []string        `json:"eligible_countries"`
+	Funding           json.RawMessage `json:"funding"`
+	Description       *string         `json:"description"`
+	FieldValues       json.RawMessage `json:"field_values"`
+}
+
+// =====================================================================
+// Batch projection details keyed by scholarships.id. The contents join is
+// deliberately LEFT: saved projection-only rows must remain visible before
+// Studio creates their optional editorial wrapper. Editorial fields are joined
+// only when public so draft/unpublished guide data is never exposed through
+// the private tracker.
+// =====================================================================
+func (q *Queries) ListScholarshipDetailsByIDs(ctx context.Context, ids []pgtype.UUID) ([]ListScholarshipDetailsByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listScholarshipDetailsByIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListScholarshipDetailsByIDsRow
+	for rows.Next() {
+		var i ListScholarshipDetailsByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.IntelRecordID,
+			&i.GuideID,
+			&i.Title,
+			&i.Slug,
+			&i.MetaDescription,
+			&i.Country,
+			&i.CountrySpaceID,
+			&i.DegreeLevel,
+			&i.FieldsOfStudy,
+			&i.Deadline,
+			&i.ApplicationUrl,
+			&i.University,
+			&i.EligibleCountries,
+			&i.Funding,
+			&i.Description,
+			&i.FieldValues,
 		); err != nil {
 			return nil, err
 		}
