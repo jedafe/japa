@@ -7691,6 +7691,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 			// ── Redirects (ADR-056) ─────────────────────────────────────
 
+			// Public frontend-edge resolver (ADR-056 amendment): SvelteKit
+			// server hooks call this before rendering a public path because
+			// browser navigations never traverse the API-host middleware.
+			r.Get("/redirects/resolve", redirectsHandlers.ResolvePublic)
+
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "redirects.manage")).
 				Get("/admin/redirects", redirectsHandlers.ListRedirects)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "redirects.manage")).

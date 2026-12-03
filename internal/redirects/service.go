@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/worker"
 	valkeycompat "github.com/valkey-io/valkey-go/valkeycompat"
@@ -381,7 +382,7 @@ func (s *Service) ResolveSlugPathRedirect(ctx context.Context, path string) (str
 			}
 			oldSlug := parts[segment.index]
 			newSlug, ok := slugredirect.Resolve(ctx, s.store.read, segment.entity, oldSlug)
-			if !ok || newSlug == "" || newSlug == oldSlug {
+			if !ok || newSlug == "" || newSlug == oldSlug || slugpkg.Normalize(newSlug) != newSlug {
 				continue
 			}
 			parts[segment.index] = newSlug

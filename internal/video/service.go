@@ -29,6 +29,7 @@ import (
 	"github.com/jedafe/japa/internal/httpx"
 	"github.com/jedafe/japa/internal/media"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/tiers"
 	"github.com/jedafe/japa/internal/users"
 	"github.com/jedafe/japa/internal/worker"
@@ -561,7 +562,13 @@ func (s *Service) GetSourceByID(ctx context.Context, id pgtype.UUID) (gen.VideoS
 // GetSourceBySlug resolves a video source by its public slug (§106
 // /video/{slug} canonical route).
 func (s *Service) GetSourceBySlug(ctx context.Context, slug string) (gen.VideoSource, error) {
-	return s.store.GetSourceBySlug(ctx, slug)
+	source, err := s.store.GetSourceBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "video_source", slug); ok {
+			source, err = s.store.GetSourceBySlug(ctx, renamed)
+		}
+	}
+	return source, err
 }
 
 // uniqueVideoSlug generates a URL-safe slug for a video source — the

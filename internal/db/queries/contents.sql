@@ -1003,9 +1003,10 @@ INSERT INTO slug_history (entity_type, entity_id, old_slug, new_slug) VALUES (@e
 RETURNING id, entity_type, entity_id, old_slug, new_slug, created_at;
 
 -- name: GetSlugRedirect :one
-SELECT id, entity_type, entity_id, old_slug, new_slug, created_at
+SELECT id, entity_type, entity_id, old_slug, new_slug, scope_key, created_at
 FROM slug_history
 WHERE entity_type = @entity_type AND LOWER(old_slug) = LOWER(@old_slug)
+AND (sqlc.narg(scope_key)::text IS NULL OR scope_key = sqlc.narg(scope_key))
 ORDER BY created_at DESC
 LIMIT 1;
 

@@ -1,4 +1,5 @@
 import type { Handle, HandleFetch } from '@sveltejs/kit/hooks';
+import { redirect } from '@sveltejs/kit';
 import { building, dev } from '$app/env';
 import { JC_BASE_DOMAIN, JC_ACADEMY_HOSTS, JC_ROADMAP_HOSTS, JC_ENV, PUBLIC_JC_ENV } from '$app/env/private';
 import { PUBLIC_JC_API_URL } from '$app/env/public';
@@ -82,6 +83,62 @@ const CSRF_COOKIE_DOMAIN = (() => {
 		return '';
 	}
 })();
+
+
+/**
+ * ADR-056 frontend-edge redirect resolution. Browser navigations hit the
+ * SvelteKit service, not the Go API host, so API middleware alone cannot
+ * return the SEO redirect. Positive and negative resolutions are cached
+ * briefly per host+path; the backend remains authoritative.
+ */
+interface RedirectResolution {
+	target_url: string | null;
+	http_status: number | null;
+}
+interface CachedRedirect {
+	value: RedirectResolution;
+	expiresAt: number;
+}
+const REDIRECT_POSITIVE_TTL_MS = 15 * 60_000;
+const REDIRECT_NEGATIVE_TTL_MS = 60_000;
+const redirectCache = new Map<string, CachedRedirect>();
+const STATIC_OR_INFRA_PATH = /^\/(?:api(?:\/|$)|_app(?:\/|$)|\.well-known(?:\/|$)|sitemap[^/]*\.xml$|robots\.txt$|favicon\.)/;
+const CASE_SENSITIVE_PATH = /^\/(?:r\/|org\/invite\/)/;
+
+function appendOriginalQuery(target: string, search: string): string {
+	if (!search) return target;
+	return target + (target.includes('?') ? '&' : '?') + search.slice(1);
+}
+
+function shouldResolveBrowserRedirect(event: Parameters<Handle>[0]['event']): boolean {
+	return (event.request.method === 'GET' || event.request.method === 'HEAD') &&
+		!STATIC_OR_INFRA_PATH.test(event.url.pathname);
+}
+
+async function resolveBrowserRedirect(
+	event: Parameters<Handle>[0]['event'],
+	lookupPath: string
+): Promise<RedirectResolution | null> {
+	const key = `${event.locals.requestHost}|${lookupPath}`;
+	const now = Date.now();
+	const cached = redirectCache.get(key);
+	if (cached && cached.expiresAt > now) return cached.value;
+	try {
+		const resolved = await apiGet<RedirectResolution>(
+			apiContext(event),
+			`/redirects/resolve?path=${encodeURIComponent(lookupPath)}`
+		);
+		const value = resolved ?? { target_url: null, http_status: null };
+		if (redirectCache.size >= 5000) redirectCache.clear();
+		redirectCache.set(key, {
+			value,
+			expiresAt: now + (value.target_url ? REDIRECT_POSITIVE_TTL_MS : REDIRECT_NEGATIVE_TTL_MS)
+		});
+		return value;
+	} catch {
+		return null;
+	}
+}
 
 /**
  * ADR-063: detect whether the request host is the Japa Academy branded
@@ -399,6 +456,41 @@ export const handle: Handle = async ({ event, resolve }) => {
 		const defaultLang = siteSettings['i18n.default_language'] as string | undefined ?? 'en';
 		event.locals.locale = enabledLanguages.includes(defaultLang) ? defaultLang : 'en';
 	}
+	// ADR-056 frontend-edge redirects. Case canonicalization happens locally;
+	// exact admin rules and slug_history renames are resolved by the public
+	// backend endpoint. Locale prefixes are stripped for lookup and restored
+	// on relative targets so /fr/blog/old redirects to /fr/blog/new.
+	if (!building && shouldResolveBrowserRedirect(event)) {
+		const originalPath = event.url.pathname;
+		if (!CASE_SENSITIVE_PATH.test(originalPath)) {
+			const lowerPath = originalPath.toLowerCase();
+			if (lowerPath !== originalPath) {
+				throw redirect(301, appendOriginalQuery(lowerPath, event.url.search));
+			}
+		}
+
+		let lookupPath = originalPath;
+		let localePrefix = '';
+		if (pathLocale && enabledLanguages.includes(pathLocale)) localePrefix = `/${pathLocale}`;
+		let resolved = await resolveBrowserRedirect(event, lookupPath);
+		let strippedLocaleLookup = false;
+		if (!resolved?.target_url && localePrefix) {
+			lookupPath = originalPath.slice(localePrefix.length) || '/';
+			resolved = await resolveBrowserRedirect(event, lookupPath);
+			strippedLocaleLookup = true;
+		}
+		if (resolved?.target_url && resolved.target_url !== lookupPath) {
+			let target = resolved.target_url;
+			if (strippedLocaleLookup && target.startsWith('/') && !target.startsWith('//') && !target.startsWith(`${localePrefix}/`)) {
+				target = localePrefix + target;
+			}
+			if (target !== originalPath) {
+				const status = resolved.http_status === 302 || resolved.http_status === 307 ? resolved.http_status : 301;
+				throw redirect(status, appendOriginalQuery(target, event.url.search));
+			}
+		}
+	}
+
 	event.locals.user = null;
 	event.locals.csrfToken = null;
 	event.locals.siteSettings = siteSettings;

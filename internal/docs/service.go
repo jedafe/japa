@@ -132,7 +132,7 @@ func (s *Service) GetDocPageBySlug(ctx context.Context, audience, slug, lang str
 	lookupSlug := slug
 	page, err := s.store.getBySlug(ctx, audience, lookupSlug, lang)
 	if err != nil && errors.Is(err, pgx.ErrNoRows) {
-		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "doc_page", slug); ok {
+		if renamed, ok := slugredirect.ResolveScoped(ctx, s.store.read, "doc_page", slug, "audience="+audience+";lang="+lang); ok {
 			lookupSlug = renamed
 			page, err = s.store.getBySlug(ctx, audience, lookupSlug, lang)
 		}

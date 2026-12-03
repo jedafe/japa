@@ -809,6 +809,9 @@ func (s *Store) anonymizeUser(ctx context.Context, userID pgtype.UUID) error {
 	if err := s.write.DeleteUsernameRedirectsForUser(ctx, userID); err != nil {
 		return fmt.Errorf("clearing username redirects: %w", err)
 	}
+	if err := s.write.DeleteSlugHistoryForUser(ctx, userID); err != nil {
+		return fmt.Errorf("clearing slug redirect history: %w", err)
+	}
 
 	if err := s.write.AnonymizeUser(ctx, userID); err != nil {
 		return fmt.Errorf("anonymizing user: %w", err)

@@ -385,7 +385,11 @@ func (s *Service) GetByID(ctx context.Context, id pgtype.UUID) (RouteDTO, error)
 func (s *Service) GetBySlug(ctx context.Context, slug string, destSpaceID pgtype.UUID) (RouteDTO, error) {
 	row, err := s.store.GetBySlug(ctx, slug, destSpaceID)
 	if err != nil && errors.Is(err, pgx.ErrNoRows) {
-		if renamed, ok := slugredirect.Resolve(ctx, gen.New(s.store.pool.Reader), "visa_route", slug); ok {
+		scopeKey := ""
+		if destSpaceID.Valid {
+			scopeKey = "destination_space=" + destSpaceID.String()
+		}
+		if renamed, ok := slugredirect.ResolveScoped(ctx, gen.New(s.store.pool.Reader), "visa_route", slug, scopeKey); ok {
 			row, err = s.store.GetBySlug(ctx, renamed, destSpaceID)
 		}
 	}

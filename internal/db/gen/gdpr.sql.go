@@ -795,6 +795,45 @@ func (q *Queries) DeletePushSubscriptionsByUser(ctx context.Context, userID pgty
 	return err
 }
 
+const deleteSlugHistoryForUser = `-- name: DeleteSlugHistoryForUser :exec
+DELETE FROM slug_history sh
+WHERE (sh.entity_type = 'content' AND EXISTS (
+	SELECT 1 FROM contents c WHERE c.id = sh.entity_id AND c.author_id = $1
+)) OR (sh.entity_type = 'blog_series' AND EXISTS (
+	SELECT 1 FROM blog_series bs WHERE bs.id = sh.entity_id AND bs.author_user_id = $1
+)) OR (sh.entity_type = 'space' AND EXISTS (
+	SELECT 1 FROM spaces sp WHERE sp.id = sh.entity_id AND sp.creator_user_id = $1
+)) OR (sh.entity_type = 'video_source' AND EXISTS (
+	SELECT 1 FROM video_sources vs WHERE vs.id = sh.entity_id AND vs.author_user_id = $1
+)) OR (sh.entity_type = 'wiki_page' AND EXISTS (
+	SELECT 1 FROM wiki_pages wp WHERE wp.id = sh.entity_id AND wp.created_by = $1
+)) OR (sh.entity_type = 'doc_page' AND EXISTS (
+	SELECT 1 FROM doc_pages dp WHERE dp.id = sh.entity_id AND dp.created_by = $1
+)) OR (sh.entity_type = 'organization' AND EXISTS (
+	SELECT 1 FROM organizations o WHERE o.id = sh.entity_id AND o.owner_user_id = $1
+)) OR (sh.entity_type = 'academy_track' AND EXISTS (
+	SELECT 1 FROM academy_tracks at WHERE at.id = sh.entity_id AND at.instructor_id = $1
+)) OR (sh.entity_type = 'academy_module' AND EXISTS (
+	SELECT 1 FROM academy_modules am
+	JOIN academy_tracks at ON at.id = am.track_id
+	WHERE am.id = sh.entity_id AND at.instructor_id = $1
+)) OR (sh.entity_type = 'academy_lesson' AND EXISTS (
+	SELECT 1 FROM academy_lessons al
+	JOIN academy_modules am ON am.id = al.module_id
+	JOIN academy_tracks at ON at.id = am.track_id
+	WHERE al.id = sh.entity_id AND at.instructor_id = $1
+))
+`
+
+// §19 redirect cleanup: slug_history rows are redirects, not content, but
+// their old/new slugs can preserve a personal identifier after the visible
+// entity has been anonymized or reassigned. Remove user-owned redirect
+// history before AnonymizeUser, mirroring username_redirects cleanup.
+func (q *Queries) DeleteSlugHistoryForUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteSlugHistoryForUser, userID)
+	return err
+}
+
 const deleteSpaceInvitesByUser = `-- name: DeleteSpaceInvitesByUser :exec
 DELETE FROM space_invites WHERE inviter_id = $1 OR invitee_id = $1
 `

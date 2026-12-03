@@ -22,6 +22,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // Enqueuer is the interface for enqueuing background tasks.
@@ -744,13 +745,22 @@ func buildImportQuery(importType, mode string, row map[string]string) (string, [
 		// BUG-003: compute content_hash before insert (Rule 12).
 		body := row["body"]
 		contentHash := computeContentHash(body)
+		slug := row["slug"]
+		if strings.TrimSpace(slug) == "" {
+			slug = slugpkg.Slugify(row["title"])
+		} else {
+			slug = slugpkg.Normalize(slug)
+		}
+		if slug == "" {
+			return "", nil, errors.New("posts: slug has no URL-safe characters")
+		}
 
 		return `
 			INSERT INTO contents (author_id, content_type, title, body, status, visibility, slug, canonical_url, content_hash)
 			SELECT u.id, COALESCE(NULLIF($2, ''), 'blog_post'), $3, $4, COALESCE(NULLIF($5, ''), 'draft'), COALESCE(NULLIF($6, ''), 'public'), $7, $8, $9
 			FROM users u WHERE u.username = $1
 			ON CONFLICT DO NOTHING`,
-			[]any{row["author"], row["content_type"], row["title"], body, row["status"], row["visibility"], row["slug"], row["canonical_url"], contentHash},
+			[]any{row["author"], row["content_type"], row["title"], body, row["status"], row["visibility"], slug, row["canonical_url"], contentHash},
 			nil
 
 	case TypeComments:

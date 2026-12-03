@@ -16,6 +16,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 )
 
@@ -827,9 +828,12 @@ func (s *Service) GetForm(ctx context.Context, id pgtype.UUID) (gen.GetFormByIDR
 // GetFormBySlug returns the form matching the given slug, scoped to the
 // platform.
 func (s *Service) GetFormBySlug(ctx context.Context, slug string) (gen.GetFormBySlugRow, error) {
-	form, err := s.read.GetFormBySlug(ctx,
-		slug,
-	)
+	form, err := s.read.GetFormBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "form", slug); ok {
+			form, err = s.read.GetFormBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetFormBySlugRow{}, fmt.Errorf("getting form by slug: %w", err)
 	}

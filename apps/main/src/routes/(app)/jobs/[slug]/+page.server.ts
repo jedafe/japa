@@ -52,7 +52,7 @@ export const load: PageServerLoad = async (event) => {
 	// client can attach CV/cover-letter field_values (JOBS apply flow).
 	let applicationFormId: string | null = null;
 	if (authed && !job.field_values?.application_url && !job.my_application) {
-		const form = await apiGet<FormEmbed>(ctx, '/forms/job_application_form/embed').catch(() => null);
+		const form = await apiGet<FormEmbed>(ctx, '/forms/job-application-form/embed').catch(() => null);
 		applicationFormId = form?.id ?? null;
 	}
 

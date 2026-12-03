@@ -234,15 +234,6 @@ func (s *Store) deleteOrgCoupon(ctx context.Context, id, orgID pgtype.UUID) (int
 
 // ── Slug History ────────────────────────────────────────────────────
 
-// getSlugRedirect returns the most recent slug_history redirect for a
-// coupon slug, or pgx.ErrNoRows when none exists.
-func (s *Store) getSlugRedirect(ctx context.Context, oldSlug string) (gen.SlugHistory, error) {
-	return s.read.GetSlugRedirect(ctx, gen.GetSlugRedirectParams{
-		EntityType: "coupon",
-		OldSlug:    oldSlug,
-	})
-}
-
 // ── Coupon Events ───────────────────────────────────────────────────
 
 func (s *Store) createCouponEvent(ctx context.Context, e gen.CreateCouponEventParams) (gen.CouponEvent, error) {

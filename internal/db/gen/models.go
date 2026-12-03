@@ -4460,6 +4460,15 @@ type SlugHistory struct {
 	OldSlug    string             `json:"old_slug"`
 	NewSlug    string             `json:"new_slug"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	ScopeKey   string             `json:"scope_key"`
+}
+
+type SlugRepairBackup001281 struct {
+	EntityType string             `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	OldSlug    string             `json:"old_slug"`
+	NewSlug    string             `json:"new_slug"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
 type SopDraft struct {

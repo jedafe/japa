@@ -17,6 +17,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -742,19 +743,17 @@ func (s *Service) ResolveCouponBySlug(ctx context.Context, slug string) (gen.Get
 		}
 	}
 
-	c, err := s.store.getCouponBySlug(ctx, slug)
+	lookupSlug := slug
+	c, err := s.store.getCouponBySlug(ctx, lookupSlug)
 	if err != nil {
 		if !isNoRows(err) {
 			return gen.GetCouponBySlugRow{}, fmt.Errorf("getting coupon by slug: %w", err)
 		}
 
-		// Renamed-deal redirect via slug_history.
-		history, histErr := s.store.getSlugRedirect(ctx, slug)
-		if histErr != nil {
-			return gen.GetCouponBySlugRow{}, ErrCouponNotFound
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "coupon", slug); ok {
+			lookupSlug = renamed
+			c, err = s.store.getCouponBySlug(ctx, lookupSlug)
 		}
-
-		c, err = s.store.getCouponBySlug(ctx, history.NewSlug)
 		if err != nil {
 			if isNoRows(err) {
 				return gen.GetCouponBySlugRow{}, ErrCouponNotFound
@@ -764,11 +763,13 @@ func (s *Service) ResolveCouponBySlug(ctx context.Context, slug string) (gen.Get
 		}
 	}
 
-	// Best-effort cache write.
+	// Best-effort cache write under the canonical slug. Stale aliases resolve
+	// through slug_history on each miss rather than pinning a duplicate copy.
 	if s.vk != nil {
+		canonicalKey := valkey.MustKey("coupon_slug:%s", lookupSlug)
 		if data, jsonErr := json.Marshal(c); jsonErr == nil {
-			if err := s.vk.Set(ctx, cacheKey, string(data), couponCacheTTL).Err(); err != nil {
-				slog.Warn("coupons: failed to cache coupon by slug", "slug", slug, "error", err)
+			if err := s.vk.Set(ctx, canonicalKey, string(data), couponCacheTTL).Err(); err != nil {
+				slog.Warn("coupons: failed to cache coupon by slug", "slug", lookupSlug, "error", err)
 			}
 		}
 	}

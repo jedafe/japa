@@ -556,17 +556,26 @@ type CreateSlugHistoryParams struct {
 	NewSlug    string      `json:"new_slug"`
 }
 
+type CreateSlugHistoryRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	EntityType string             `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	OldSlug    string             `json:"old_slug"`
+	NewSlug    string             `json:"new_slug"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
 // =====================
 // Slug History
 // =====================
-func (q *Queries) CreateSlugHistory(ctx context.Context, arg CreateSlugHistoryParams) (SlugHistory, error) {
+func (q *Queries) CreateSlugHistory(ctx context.Context, arg CreateSlugHistoryParams) (CreateSlugHistoryRow, error) {
 	row := q.db.QueryRow(ctx, createSlugHistory,
 		arg.EntityType,
 		arg.EntityID,
 		arg.OldSlug,
 		arg.NewSlug,
 	)
-	var i SlugHistory
+	var i CreateSlugHistoryRow
 	err := row.Scan(
 		&i.ID,
 		&i.EntityType,
@@ -1984,27 +1993,40 @@ func (q *Queries) GetPublishedContentByID(ctx context.Context, id pgtype.UUID) (
 }
 
 const getSlugRedirect = `-- name: GetSlugRedirect :one
-SELECT id, entity_type, entity_id, old_slug, new_slug, created_at
+SELECT id, entity_type, entity_id, old_slug, new_slug, scope_key, created_at
 FROM slug_history
 WHERE entity_type = $1 AND LOWER(old_slug) = LOWER($2)
+AND ($3::text IS NULL OR scope_key = $3)
 ORDER BY created_at DESC
 LIMIT 1
 `
 
 type GetSlugRedirectParams struct {
-	EntityType string `json:"entity_type"`
-	OldSlug    string `json:"old_slug"`
+	EntityType string  `json:"entity_type"`
+	OldSlug    string  `json:"old_slug"`
+	ScopeKey   *string `json:"scope_key"`
 }
 
-func (q *Queries) GetSlugRedirect(ctx context.Context, arg GetSlugRedirectParams) (SlugHistory, error) {
-	row := q.db.QueryRow(ctx, getSlugRedirect, arg.EntityType, arg.OldSlug)
-	var i SlugHistory
+type GetSlugRedirectRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	EntityType string             `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	OldSlug    string             `json:"old_slug"`
+	NewSlug    string             `json:"new_slug"`
+	ScopeKey   string             `json:"scope_key"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) GetSlugRedirect(ctx context.Context, arg GetSlugRedirectParams) (GetSlugRedirectRow, error) {
+	row := q.db.QueryRow(ctx, getSlugRedirect, arg.EntityType, arg.OldSlug, arg.ScopeKey)
+	var i GetSlugRedirectRow
 	err := row.Scan(
 		&i.ID,
 		&i.EntityType,
 		&i.EntityID,
 		&i.OldSlug,
 		&i.NewSlug,
+		&i.ScopeKey,
 		&i.CreatedAt,
 	)
 	return i, err
