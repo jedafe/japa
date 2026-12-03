@@ -9,3 +9,22 @@ CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_contents_review_author_produc
     WHERE content_type = 'review'
       AND deleted_at IS NULL
       AND btrim(COALESCE(field_values ->> 'product_id', '')) <> '';
+
+-- CREATE INDEX CONCURRENTLY can leave an invalid index if interrupted.
+-- IF NOT EXISTS alone would mistake that leftover for a successful retry and
+-- record the migration without uniqueness enforcement, so fail loudly instead;
+-- drop the invalid leftover with DROP INDEX CONCURRENTLY before retrying.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'idx_contents_review_author_product_unique'
+          AND NOT i.indisvalid
+    ) THEN
+        RAISE EXCEPTION 'invalid leftover unique review index; drop it with DROP INDEX CONCURRENTLY and retry migration 001290';
+    END IF;
+END $$;

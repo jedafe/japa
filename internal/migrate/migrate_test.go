@@ -213,6 +213,12 @@ func TestApplyMigrationNoTransactionConcurrentIndex(t *testing.T) {
 	migrationSQL := fmt.Sprintf(`-- +migrate NoTransaction
 CREATE TABLE %s (id int);
 CREATE INDEX CONCURRENTLY %s_id_idx ON %s (id);
+DO $$
+BEGIN
+    IF false THEN
+        RAISE EXCEPTION 'unreachable; semicolon inside body';
+    END IF;
+END $$;
 `, tableName, tableName, tableName)
 	defer func() {
 		_, _ = pool.Exec(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
