@@ -6362,7 +6362,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
 						Get("/me/wallet/withdrawals", walletHandlers.ListWithdrawals)
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
+						Get("/me/wallet/withdrawals/{id}", walletHandlers.GetWithdrawal)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
 						Get("/me/wallet/withdrawal-methods", walletHandlers.ListWithdrawalMethods)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
+						Patch("/me/wallet/withdrawal-methods/{id}", walletHandlers.UpdateWithdrawalMethod)
 					// Idempotency: the paystack branch makes external calls
 					// (resolve + recipient create) before insert — a retry
 					// without a key could orphan provider-side recipients.
@@ -6380,7 +6384,26 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Get("/admin/wallet/withdrawals", walletHandlers.AdminListWithdrawals)
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
+						Get("/admin/wallet/withdrawals/{id}", walletHandlers.AdminGetWithdrawal)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Post("/admin/wallet/withdrawals/{id}/process", walletHandlers.ProcessWithdrawal)
+					// §58 payout-provider + fee-tier configuration. The
+					// backend already gates method creation/quotes on these
+					// tables; these routes expose the operational CRUD.
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.payout_provider.manage")).
+						Get("/admin/wallet/payout-providers", walletHandlers.AdminListPayoutProviders)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.payout_provider.manage")).
+						Post("/admin/wallet/payout-providers", walletHandlers.AdminCreatePayoutProvider)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.payout_provider.manage")).
+						Patch("/admin/wallet/payout-providers/{id}", walletHandlers.AdminUpdatePayoutProvider)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Get("/admin/wallet/withdrawal-fee-tiers", walletHandlers.AdminListWithdrawalFeeTiers)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Post("/admin/wallet/withdrawal-fee-tiers", walletHandlers.AdminCreateWithdrawalFeeTier)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Patch("/admin/wallet/withdrawal-fee-tiers/{id}", walletHandlers.AdminUpdateWithdrawalFeeTier)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Delete("/admin/wallet/withdrawal-fee-tiers/{id}", walletHandlers.AdminDeleteWithdrawalFeeTier)
 					// SEC-W-NGN ops: provider float + Paystack OTP disable flow.
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Get("/admin/wallet/payout-float", walletHandlers.GetPayoutFloat)

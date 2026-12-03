@@ -146,6 +146,18 @@ export const createStablecoinOnramp = (body: { asset: string; fiat_currency?: st
 		'Idempotency-Key': idemKey ?? crypto.randomUUID()
 	});
 
+// POST /auth/step-up (SEC-W-015) mints a short-lived, single-use scoped
+// token after fresh password/TOTP verification. Its response is top-level,
+// not the standard { data } envelope, so read the raw envelope.
+export const requestStepUp = async (body: { password?: string; code?: string }) => {
+	const res = await api.postEnvelope<never>('/auth/step-up', body);
+	const envelope = res.envelope as { step_up_token?: string; expires_in?: number } | null;
+	return {
+		...res,
+		data: envelope?.step_up_token ? { step_up_token: envelope.step_up_token, expires_in: envelope.expires_in ?? 0 } : null
+	};
+};
+
 export const calculateWithdrawal = (body: { credit_amount: number; currency_code?: string }) =>
 	api.post<{
 		credit_amount: number;
@@ -158,7 +170,7 @@ export const calculateWithdrawal = (body: { credit_amount: number; currency_code
 		net_amount: number;
 	}>('/wallet/withdraw/calculate', body);
 
-export const createWithdrawal = (body: { credit_amount: number; currency_code?: string; payout_method_id?: string }, idemKey?: string) =>
+export const createWithdrawal = (body: { credit_amount: number; currency_code?: string; payout_method_id?: string; step_up_token?: string }, idemKey?: string) =>
 	api.post<{
 		id: string;
 		credit_amount: number;
@@ -184,6 +196,7 @@ export const createWithdrawalMethod = (body: {
 	currency_code: string;
 	is_default?: boolean;
 	metadata?: unknown;
+	step_up_token?: string;
 }) =>
 	api.post<{
 		id: string;
@@ -196,6 +209,17 @@ export const createWithdrawalMethod = (body: {
 		is_active: boolean;
 		metadata?: unknown;
 	}>('/me/wallet/withdrawal-methods', body);
+
+export const updateWithdrawalMethod = (id: string, body: { is_default?: boolean; is_active?: boolean }) =>
+	api.patch<{
+		id: string;
+		provider: string;
+		label?: string | null;
+		account: string;
+		currency_code?: string | null;
+		is_default: boolean;
+		is_active: boolean;
+	}>(`/me/wallet/withdrawal-methods/${id}`, body);
 
 export const cancelSubscription = (idemKey?: string) =>
 	api.post('/me/subscription/cancel', undefined, {

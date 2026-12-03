@@ -136,6 +136,9 @@
 				case 'withdrawals':
 					label = t('nav.withdrawals', 'Withdrawals');
 					break;
+				case 'payout-config':
+					label = t('nav.payout_config', 'Payout Config');
+					break;
 				case 'spam':
 					label = t('spam.title');
 					break;

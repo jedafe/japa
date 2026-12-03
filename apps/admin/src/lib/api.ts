@@ -280,6 +280,19 @@ export const walletApi = {
 	processWithdrawal: (id: string, body?: { action?: string; admin_note?: string; step_up_token?: string }) =>
 		api(`/admin/wallet/withdrawals/${id}/process`, { method: 'POST', body }),
 
+	// §58 withdrawal configuration — payout providers + fee tiers.
+	listPayoutProviders: () => api<any[]>('/admin/wallet/payout-providers'),
+	createPayoutProvider: (body: { type: string; name: string; is_active: boolean; is_default: boolean; config?: Record<string, unknown>; supported_currencies?: string[] }) =>
+		api('/admin/wallet/payout-providers', { method: 'POST', body }),
+	updatePayoutProvider: (id: string, body: { name?: string; is_active?: boolean; is_default?: boolean; config?: Record<string, unknown>; supported_currencies?: string[] }) =>
+		api(`/admin/wallet/payout-providers/${id}`, { method: 'PATCH', body }),
+	listWithdrawalFeeTiers: () => api<any[]>('/admin/wallet/withdrawal-fee-tiers'),
+	createWithdrawalFeeTier: (body: { min_amount: number; max_amount?: number | null; fee_type: string; fee_value: number; tier_mode: string; is_active: boolean; position: number }) =>
+		api('/admin/wallet/withdrawal-fee-tiers', { method: 'POST', body }),
+	updateWithdrawalFeeTier: (id: string, body: { min_amount: number; max_amount?: number | null; fee_type: string; fee_value: number; tier_mode: string; is_active: boolean; position: number }) =>
+		api(`/admin/wallet/withdrawal-fee-tiers/${id}`, { method: 'PATCH', body }),
+	deleteWithdrawalFeeTier: (id: string) => api(`/admin/wallet/withdrawal-fee-tiers/${id}`, { method: 'DELETE' }),
+
 	// Currencies — for currency symbol lookup (Rule 16, BUG-022).
 	// Uses the public /currencies reference list (Section 58).
 	getCurrencies: () => api<{ code: string; symbol: string; name?: string }[]>('/currencies'),

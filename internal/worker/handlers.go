@@ -771,9 +771,12 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 	// - pro_membership: refunds affect future renewal only (no reversal)
 	if payload.Status == "refunded" {
 		if err := reversePaymentSideEffects(ctx, p); err != nil {
-			// Non-fatal: still mark the payment as refunded so the status
-			// reflects the provider's state. The reversal can be retried.
-			slog.Error("task:payment:process_webhook: failed to reverse side effects", "payment_id", p.ID, "purpose_type", p.PurposeType, "error", err)
+			// Refund reversal is part of the financial transition, not a
+			// best-effort side effect. Returning the error keeps the payment
+			// in its pre-refund state and lets Asynq retry; marking the row
+			// refunded first would make resolveWebhookPayment ignore every
+			// retry and silently strand the recipient credit (balance inflation).
+			return fmt.Errorf("reverse payment side effects: %w", err)
 		}
 	}
 

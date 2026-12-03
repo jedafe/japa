@@ -289,23 +289,7 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 	}
 
 	newBalance := currentBalance - input.CreditAmount
-	reference := input.IdempotencyKey
 	reason := "credit withdrawal"
-
-	_, err = qtx.InsertLedgerEntry(ctx, gen.InsertLedgerEntryParams{
-		UserID:           userID,
-		LedgerType:       LedgerTypeCredits,
-		Operation:        OperationWithdraw,
-		Amount:           -input.CreditAmount,
-		ResultingBalance: newBalance,
-		Source:           nil,
-		Reference:        &reference,
-		IdempotencyKey:   &input.IdempotencyKey,
-		Reason:           &reason,
-	})
-	if err != nil {
-		return WithdrawalResult{}, fmt.Errorf("inserting withdrawal ledger entry: %w", err)
-	}
 
 	var adminNote *string
 	if len(reviewNotes) > 0 {
@@ -334,6 +318,28 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 	})
 	if err != nil {
 		return WithdrawalResult{}, fmt.Errorf("inserting withdrawal: %w", err)
+	}
+
+	// §58 ledger discipline: the reservation references the withdrawal row
+	// itself, so audit/provenance can join ledger entries back to the payout
+	// lifecycle without depending on a client-supplied idempotency key.
+	// Namespace the persistence key — the HTTP idempotency key is scoped to
+	// this endpoint, while ledger keys are globally unique across wallet writes.
+	reference := withdrawal.ID.String()
+	ledgerIdempotencyKey := "withdrawal:" + input.IdempotencyKey
+	_, err = qtx.InsertLedgerEntry(ctx, gen.InsertLedgerEntryParams{
+		UserID:           userID,
+		LedgerType:       LedgerTypeCredits,
+		Operation:        OperationWithdraw,
+		Amount:           -input.CreditAmount,
+		ResultingBalance: newBalance,
+		Source:           nil,
+		Reference:        &reference,
+		IdempotencyKey:   &ledgerIdempotencyKey,
+		Reason:           &reason,
+	})
+	if err != nil {
+		return WithdrawalResult{}, fmt.Errorf("inserting withdrawal ledger entry: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1230,6 +1236,313 @@ func (s *Service) ListWithdrawalMethods(ctx context.Context, userID pgtype.UUID)
 
 		userID,
 	)
+}
+
+// GetWithdrawal returns one withdrawal owned by the user.
+func (s *Service) GetWithdrawal(ctx context.Context, userID, withdrawalID pgtype.UUID) (gen.WalletWithdrawal, error) {
+	w, err := s.store.read.GetWithdrawalByID(ctx, withdrawalID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.WalletWithdrawal{}, errpkg.ErrNotFound
+		}
+		return gen.WalletWithdrawal{}, fmt.Errorf("loading withdrawal: %w", err)
+	}
+	if w.UserID != userID {
+		return gen.WalletWithdrawal{}, errpkg.ErrNotFound
+	}
+	return w, nil
+}
+
+// AdminGetWithdrawal returns one withdrawal for the admin review surface.
+func (s *Service) AdminGetWithdrawal(ctx context.Context, withdrawalID pgtype.UUID) (gen.WalletWithdrawal, error) {
+	w, err := s.store.read.GetWithdrawalByID(ctx, withdrawalID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.WalletWithdrawal{}, errpkg.ErrNotFound
+		}
+		return gen.WalletWithdrawal{}, fmt.Errorf("loading withdrawal: %w", err)
+	}
+	return w, nil
+}
+
+// UpdateWithdrawalMethodInput is the member-editable subset of a payout
+// method. Account/provider/currency are immutable once provider artifacts
+// (e.g. Paystack recipient_code) have been created against them.
+type UpdateWithdrawalMethodInput struct {
+	IsDefault *bool
+	IsActive  *bool
+}
+
+// UpdateWithdrawalMethod sets default/active state on a caller-owned payout
+// method (PATCH /me/wallet/withdrawal-methods/{id}).
+func (s *Service) UpdateWithdrawalMethod(ctx context.Context, userID, methodID pgtype.UUID, input UpdateWithdrawalMethodInput) (gen.WalletWithdrawalMethod, error) {
+	method, err := s.store.read.GetWithdrawalMethodByID(ctx, gen.GetWithdrawalMethodByIDParams{ID: methodID, UserID: userID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.WalletWithdrawalMethod{}, errpkg.ErrNotFound
+		}
+		return gen.WalletWithdrawalMethod{}, fmt.Errorf("loading payout method: %w", err)
+	}
+	if input.IsDefault == nil && input.IsActive == nil {
+		return gen.WalletWithdrawalMethod{}, newValidationError("body", "is_default or is_active is required")
+	}
+
+	isDefault := method.IsDefault
+	if input.IsDefault != nil {
+		isDefault = *input.IsDefault
+	}
+	isActive := method.IsActive
+	if input.IsActive != nil {
+		isActive = *input.IsActive
+	}
+	if isDefault && !isActive {
+		return gen.WalletWithdrawalMethod{}, newValidationError("is_default", "an inactive payout method cannot be the default")
+	}
+
+	tx, err := s.db.Writer.Begin(ctx)
+	if err != nil {
+		return gen.WalletWithdrawalMethod{}, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	qtx := ledger.New(s.store.write.WithTx(tx))
+
+	if isDefault && !method.IsDefault {
+		if err := qtx.UpdateWithdrawalMethodDefault(ctx, userID); err != nil {
+			return gen.WalletWithdrawalMethod{}, fmt.Errorf("clearing default method: %w", err)
+		}
+	}
+	updated, err := qtx.UpdateWithdrawalMethod(ctx, gen.UpdateWithdrawalMethodParams{
+		IsDefault: isDefault,
+		IsActive:  isActive,
+		ID:        methodID,
+	})
+	if err != nil {
+		return gen.WalletWithdrawalMethod{}, fmt.Errorf("updating payout method: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return gen.WalletWithdrawalMethod{}, fmt.Errorf("committing payout method update: %w", err)
+	}
+	return updated, nil
+}
+
+// PayoutProviderInput is the admin configuration for an outbound payout
+// provider. Config stays opaque JSON because each provider has different
+// credentials/options; the API validates only that it is a JSON object.
+type PayoutProviderInput struct {
+	Type                string
+	Name                string
+	IsActive            bool
+	IsDefault           bool
+	Config              json.RawMessage
+	SupportedCurrencies []string
+}
+
+// PatchPayoutProviderInput is the partial-update form of PayoutProviderInput.
+type PatchPayoutProviderInput struct {
+	Name                *string
+	IsActive            *bool
+	IsDefault           *bool
+	Config              json.RawMessage
+	SupportedCurrencies *[]string
+}
+
+func validJSONObject(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var v map[string]interface{}
+	return json.Unmarshal(raw, &v) == nil && v != nil
+}
+
+func validatePayoutProviderType(providerType string) error {
+	for _, p := range AllowedWithdrawalProviders {
+		if p == providerType {
+			return nil
+		}
+	}
+	return newValidationError("type", "unsupported provider")
+}
+
+// AdminListPayoutProviders returns every configured payout provider row.
+func (s *Service) AdminListPayoutProviders(ctx context.Context) ([]gen.PayoutProvider, error) {
+	rows, err := s.store.read.ListPayoutProviders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing payout providers: %w", err)
+	}
+	return rows, nil
+}
+
+// AdminUpsertPayoutProvider creates or replaces a provider configuration by type.
+func (s *Service) AdminUpsertPayoutProvider(ctx context.Context, input PayoutProviderInput) (gen.PayoutProvider, error) {
+	input.Type = strings.TrimSpace(input.Type)
+	input.Name = strings.TrimSpace(input.Name)
+	if err := validatePayoutProviderType(input.Type); err != nil {
+		return gen.PayoutProvider{}, err
+	}
+	if input.Name == "" {
+		return gen.PayoutProvider{}, newValidationError("name", "name is required")
+	}
+	if !validJSONObject(input.Config) {
+		return gen.PayoutProvider{}, newValidationError("config", "config must be a JSON object")
+	}
+	if len(input.Config) == 0 {
+		input.Config = []byte("{}")
+	}
+	row, err := s.store.write.UpsertPayoutProvider(ctx, gen.UpsertPayoutProviderParams{
+		Type:                input.Type,
+		Name:                input.Name,
+		IsActive:            input.IsActive,
+		IsDefault:           input.IsDefault,
+		Config:              input.Config,
+		SupportedCurrencies: input.SupportedCurrencies,
+	})
+	if err != nil {
+		return gen.PayoutProvider{}, fmt.Errorf("upserting payout provider: %w", err)
+	}
+	return row, nil
+}
+
+// AdminUpdatePayoutProvider merges a PATCH into the provider row addressed
+// by UUID, then writes through the type-keyed upsert query.
+func (s *Service) AdminUpdatePayoutProvider(ctx context.Context, id pgtype.UUID, patch PatchPayoutProviderInput) (gen.PayoutProvider, error) {
+	rows, err := s.AdminListPayoutProviders(ctx)
+	if err != nil {
+		return gen.PayoutProvider{}, err
+	}
+	var current *gen.PayoutProvider
+	for i := range rows {
+		if rows[i].ID == id {
+			current = &rows[i]
+			break
+		}
+	}
+	if current == nil {
+		return gen.PayoutProvider{}, errpkg.ErrNotFound
+	}
+	merged := PayoutProviderInput{
+		Type:                current.Type,
+		Name:                current.Name,
+		IsActive:            current.IsActive,
+		IsDefault:           current.IsDefault,
+		Config:              current.Config,
+		SupportedCurrencies: current.SupportedCurrencies,
+	}
+	if patch.Name != nil {
+		merged.Name = *patch.Name
+	}
+	if patch.IsActive != nil {
+		merged.IsActive = *patch.IsActive
+	}
+	if patch.IsDefault != nil {
+		merged.IsDefault = *patch.IsDefault
+	}
+	if len(patch.Config) > 0 {
+		merged.Config = patch.Config
+	}
+	if patch.SupportedCurrencies != nil {
+		merged.SupportedCurrencies = *patch.SupportedCurrencies
+	}
+	return s.AdminUpsertPayoutProvider(ctx, merged)
+}
+
+// WithdrawalFeeTierInput is the admin-editable fee-tier shape.
+type WithdrawalFeeTierInput struct {
+	MinAmount int32
+	MaxAmount *int32
+	FeeType   string
+	FeeValue  int32
+	TierMode  string
+	IsActive  bool
+	Position  int32
+}
+
+func validateFeeTierInput(input WithdrawalFeeTierInput) error {
+	if input.MinAmount < 0 {
+		return newValidationError("min_amount", "min_amount cannot be negative")
+	}
+	if input.MaxAmount != nil && *input.MaxAmount != 0 && *input.MaxAmount < input.MinAmount {
+		return newValidationError("max_amount", "max_amount must be greater than min_amount")
+	}
+	if input.FeeType != "percentage" && input.FeeType != "fixed" {
+		return newValidationError("fee_type", "fee_type must be percentage or fixed")
+	}
+	if input.TierMode != "credit" && input.TierMode != "fiat" {
+		return newValidationError("tier_mode", "tier_mode must be credit or fiat")
+	}
+	if input.FeeValue < 0 {
+		return newValidationError("fee_value", "fee_value cannot be negative")
+	}
+	if input.FeeType == "percentage" && input.FeeValue > 10000 {
+		return newValidationError("fee_value", "percentage fee cannot exceed 10000 basis points")
+	}
+	return nil
+}
+
+// AdminListWithdrawalFeeTiers returns active fee tiers. The §58 admin list is
+// operational configuration for future quotes; inactive rows are audit history.
+func (s *Service) AdminListWithdrawalFeeTiers(ctx context.Context) ([]gen.WalletWithdrawalFeeTier, error) {
+	rows, err := s.store.read.ListWithdrawalFeeTiers(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing withdrawal fee tiers: %w", err)
+	}
+	return rows, nil
+}
+
+// AdminCreateWithdrawalFeeTier creates a withdrawal fee tier.
+func (s *Service) AdminCreateWithdrawalFeeTier(ctx context.Context, input WithdrawalFeeTierInput) (gen.WalletWithdrawalFeeTier, error) {
+	if err := validateFeeTierInput(input); err != nil {
+		return gen.WalletWithdrawalFeeTier{}, err
+	}
+	row, err := s.store.write.InsertWithdrawalFeeTier(ctx, gen.InsertWithdrawalFeeTierParams{
+		MinAmount: input.MinAmount,
+		MaxAmount: input.MaxAmount,
+		FeeType:   input.FeeType,
+		FeeValue:  input.FeeValue,
+		TierMode:  input.TierMode,
+		IsActive:  input.IsActive,
+		Position:  input.Position,
+	})
+	if err != nil {
+		return gen.WalletWithdrawalFeeTier{}, fmt.Errorf("creating withdrawal fee tier: %w", err)
+	}
+	return row, nil
+}
+
+// AdminUpdateWithdrawalFeeTier replaces the editable fields of a fee tier.
+func (s *Service) AdminUpdateWithdrawalFeeTier(ctx context.Context, id pgtype.UUID, input WithdrawalFeeTierInput) (gen.WalletWithdrawalFeeTier, error) {
+	if err := validateFeeTierInput(input); err != nil {
+		return gen.WalletWithdrawalFeeTier{}, err
+	}
+	row, err := s.store.write.UpdateWithdrawalFeeTier(ctx, gen.UpdateWithdrawalFeeTierParams{
+		MinAmount: input.MinAmount,
+		MaxAmount: input.MaxAmount,
+		FeeType:   input.FeeType,
+		FeeValue:  input.FeeValue,
+		TierMode:  input.TierMode,
+		IsActive:  input.IsActive,
+		Position:  input.Position,
+		ID:        id,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.WalletWithdrawalFeeTier{}, errpkg.ErrNotFound
+		}
+		return gen.WalletWithdrawalFeeTier{}, fmt.Errorf("updating withdrawal fee tier: %w", err)
+	}
+	return row, nil
+}
+
+// AdminDeleteWithdrawalFeeTier deactivates a fee tier (never hard-deletes it;
+// historical withdrawals retain their snapshotted fee fields).
+func (s *Service) AdminDeleteWithdrawalFeeTier(ctx context.Context, id pgtype.UUID) error {
+	_, err := s.store.write.DeleteWithdrawalFeeTier(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errpkg.ErrNotFound
+		}
+		return fmt.Errorf("deactivating withdrawal fee tier: %w", err)
+	}
+	return nil
 }
 
 // AdminListWithdrawals returns a paginated list of withdrawals for a platform.
