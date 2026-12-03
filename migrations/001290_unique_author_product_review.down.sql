@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_contents_review_author_product_unique;

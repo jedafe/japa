@@ -40,6 +40,12 @@ var ErrOrgPostForbidden = errors.New("not authorized to post as this organizatio
 // 23505 violation.
 var ErrDuplicateContent = errors.New("duplicate content: a post with this content already exists")
 
+// ErrDuplicateReview enforces the §14/§29 one-review-per-author-per-product
+// rule. The partial unique index idx_contents_review_author_product_unique is
+// the race-safe guard; service pre-checks produce the same sentinel for a
+// clean 409 duplicate_review response.
+var ErrDuplicateReview = errors.New("duplicate review: you already have a review for this product")
+
 // ErrEditWindowExpired is returned when the original author tries to edit
 // content after the `content.edit_window_minutes` window has elapsed
 // (BL-008 / Section 49). Moderators/admins editing someone else's post

@@ -3,9 +3,12 @@ package content
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/worker"
@@ -37,6 +40,30 @@ func reviewProductID(raw json.RawMessage) pgtype.UUID {
 	return id
 }
 
+// canonicalizeReviewFieldValues stores the authoritative product key in the
+// UUID's canonical lowercase form. This keeps semantically equal UUID spellings
+// inside one uniqueness slot regardless of which API surface wrote the draft.
+func canonicalizeReviewFieldValues(raw json.RawMessage) json.RawMessage {
+	var fv map[string]any
+	if len(raw) == 0 || json.Unmarshal(raw, &fv) != nil || fv == nil {
+		return raw
+	}
+	text, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(strings.TrimSpace(text)) != nil || !productID.Valid {
+		return raw
+	}
+	if text == productID.String() {
+		return raw
+	}
+	fv["product_id"] = productID.String()
+	out, err := json.Marshal(fv)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // hydrateReviewFieldValues projects the current product slug/type onto a
 // review detail read. product_id is authoritative; the denormalized keys are
 // render aids and can otherwise go stale after a product rename or be absent
@@ -61,6 +88,34 @@ func hydrateReviewFieldValues(ctx context.Context, q *gen.Queries, raw json.RawM
 		return raw
 	}
 	return out
+}
+
+// ensureUniqueReviewProduct applies the §14/§29 one-review-per-author-per-
+// product rule before the write. The database partial unique index remains
+// authoritative under races; this lookup exists to return a deterministic
+// conflict instead of depending on constraint timing.
+func ensureUniqueReviewProduct(ctx context.Context, q *gen.Queries, authorID, productID, excludeID pgtype.UUID) error {
+	if !authorID.Valid || !productID.Valid {
+		return nil
+	}
+	_, err := q.GetReviewByAuthorProduct(ctx, gen.GetReviewByAuthorProductParams{
+		AuthorID:      authorID,
+		ProductIDText: productID.String(),
+		ExcludeID:     excludeID,
+	})
+	if err == nil {
+		return ErrDuplicateReview
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return fmt.Errorf("checking review uniqueness: %w", err)
+}
+
+func isDuplicateReviewViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+		pgErr.ConstraintName == "idx_contents_review_author_product_unique"
 }
 
 // syncProductReviewStats enqueues the §14 rollup after a committed review

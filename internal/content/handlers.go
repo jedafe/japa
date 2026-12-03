@@ -419,6 +419,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
 			"This content was modified by someone else. Reload and retry.")
 	case errors.Is(err, ErrDuplicateContent):
 		errpkg.WriteError(w, http.StatusConflict, "duplicate_content", "Content with this body already exists")
+	case errors.Is(err, ErrDuplicateReview):
+		errpkg.WriteError(w, http.StatusConflict, "duplicate_review", "You already have a review for this product — edit the existing review instead")
 	case errors.Is(err, ErrOrgPostForbidden):
 		errpkg.WriteError(w, http.StatusForbidden, "org_post_forbidden", "Your organization role doesn't allow posting on its behalf")
 	case errors.Is(err, ErrEditWindowExpired):

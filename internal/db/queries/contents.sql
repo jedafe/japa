@@ -34,6 +34,19 @@ FROM contents c
 LEFT JOIN content_scores cs ON cs.content_id = c.id
 WHERE c.intel_record_id = @intel_record_id AND c.deleted_at IS NULL;
 
+-- name: GetReviewByAuthorProduct :one
+-- §14/§29 conflict lookup for the one-review-per-author-per-product rule.
+-- The expression mirrors idx_contents_review_author_product_unique so the
+-- pre-check and the race-safety database guard use the same normalization.
+SELECT id
+FROM contents
+WHERE content_type = 'review'
+  AND deleted_at IS NULL
+  AND author_id = @author_id
+  AND btrim(lower(field_values ->> 'product_id')) = lower(@product_id_text)
+  AND (CAST(@exclude_id AS uuid) IS NULL OR id <> @exclude_id)
+LIMIT 1;
+
 -- name: GetContentByHash :one
 -- Duplicate-detection check (Rule 12 / BL-006). Returns a conflicting row
 -- with the same (content_hash), excluding the row being updated.

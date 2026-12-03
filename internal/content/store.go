@@ -786,6 +786,16 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		fieldValues = []byte("{}")
 	}
 
+	// §14/§29: a product review is editable in place; a second non-deleted
+	// review by the same author for the same product is a conflict, not a new post.
+	if input.ContentType == TypeReview {
+		fieldValues = canonicalizeReviewFieldValues(fieldValues)
+		input.FieldValues = fieldValues
+		if err := ensureUniqueReviewProduct(ctx, readQ, input.AuthorID, reviewProductID(fieldValues), pgtype.UUID{}); err != nil {
+			return gen.CreateContentRow{}, err
+		}
+	}
+
 	// Default status and visibility to safe public-draft values. The HTTP
 	// handler already does this, but non-HTTP callers (AI agent, imports,
 	// bulk creation) can omit the fields and still satisfy the DB CHECK.
@@ -1030,6 +1040,9 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if isDuplicateReviewViolation(err) {
+				return gen.CreateContentRow{}, ErrDuplicateReview
+			}
 			return gen.CreateContentRow{}, ErrDuplicateContent
 		}
 
@@ -1887,6 +1900,27 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		input.FieldValues = preserveSystemFieldKeys(input.FieldValues, existing.FieldValues)
 	}
 
+	// §14/§29: enforce the one-review slot against the effective post-update
+	// author and product. field_values is wholesale-replacement for reviews,
+	// so an omitted bag preserves the stored product while an author
+	// reassignment still has to be checked.
+	if existing.ContentType == TypeReview {
+		if len(input.FieldValues) > 0 {
+			input.FieldValues = canonicalizeReviewFieldValues(input.FieldValues)
+		}
+		effectiveReviewFields := existing.FieldValues
+		if len(input.FieldValues) > 0 {
+			effectiveReviewFields = input.FieldValues
+		}
+		effectiveAuthor := existing.AuthorID
+		if input.AuthorID.Valid {
+			effectiveAuthor = input.AuthorID
+		}
+		if err := ensureUniqueReviewProduct(ctx, s.write, effectiveAuthor, reviewProductID(effectiveReviewFields), id); err != nil {
+			return gen.UpdateContentRow{}, err
+		}
+	}
+
 	// §30/§43: JCE comparison rows derive seo_indexable — detailed depth +
 	// published + public + enough body words to pass the comparison word
 	// gate. Deriving it here keeps the stored flag correct no matter which
@@ -2119,6 +2153,9 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		var err error
 		content, err = write.UpdateContent(ctx, params)
 		if err != nil {
+			if isDuplicateReviewViolation(err) {
+				return ErrDuplicateReview
+			}
 			return fmt.Errorf("updating content: %w", err)
 		}
 

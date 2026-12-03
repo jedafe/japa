@@ -1992,6 +1992,33 @@ func (q *Queries) GetPublishedContentByID(ctx context.Context, id pgtype.UUID) (
 	return i, err
 }
 
+const getReviewByAuthorProduct = `-- name: GetReviewByAuthorProduct :one
+SELECT id
+FROM contents
+WHERE content_type = 'review'
+  AND deleted_at IS NULL
+  AND author_id = $1
+  AND btrim(lower(field_values ->> 'product_id')) = lower($2)
+  AND (CAST($3 AS uuid) IS NULL OR id <> $3)
+LIMIT 1
+`
+
+type GetReviewByAuthorProductParams struct {
+	AuthorID      pgtype.UUID `json:"author_id"`
+	ProductIDText string      `json:"product_id_text"`
+	ExcludeID     pgtype.UUID `json:"exclude_id"`
+}
+
+// §14/§29 conflict lookup for the one-review-per-author-per-product rule.
+// The expression mirrors idx_contents_review_author_product_unique so the
+// pre-check and the race-safety database guard use the same normalization.
+func (q *Queries) GetReviewByAuthorProduct(ctx context.Context, arg GetReviewByAuthorProductParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getReviewByAuthorProduct, arg.AuthorID, arg.ProductIDText, arg.ExcludeID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getSlugRedirect = `-- name: GetSlugRedirect :one
 SELECT id, entity_type, entity_id, old_slug, new_slug, scope_key, created_at
 FROM slug_history
