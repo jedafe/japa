@@ -352,6 +352,14 @@ WHERE (sh.entity_type = 'content' AND EXISTS (
 	WHERE al.id = sh.entity_id AND at.instructor_id = @user_id
 ));
 
+-- name: AnonymizeAffiliateProviderClicks :exec
+-- Scrubs the erased user's product-provider click attribution and pseudonymous
+-- tracking hashes during the GDPR retention window. Rows survive for aggregate
+-- product/provider analytics; author linkage, ip hash, and user-agent hash do not.
+UPDATE affiliate_provider_clicks
+SET author_user_id = NULL, ip_hash = NULL, user_agent_hash = NULL
+WHERE author_user_id = @user_id;
+
 -- name: AnonymizeCouponEvents :exec
 -- Scrubs user_id PII from coupon_events recorded by the deleted user during
 -- the GDPR retention window (Section 55, ADR-014). The events themselves are

@@ -721,6 +721,11 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 		if err := s.store.anonymizeAffiliateLinkEvents(ctx, request.UserID); err != nil {
 			slog.Warn("failed to anonymize affiliate link events during deletion", "user_id", request.UserID.String(), "error", err)
 		}
+		// Scrub user linkage and pseudonymous hashes from product-provider
+		// click rows attributed to the erased author's reviews (ADR-142/ADR-014).
+		if err := s.store.anonymizeAffiliateProviderClicks(ctx, request.UserID); err != nil {
+			slog.Warn("failed to anonymize affiliate provider clicks during deletion", "user_id", request.UserID.String(), "error", err)
+		}
 		// Scrub user_id from coupon_events recorded by the deleted user
 		// (Section 55, ADR-014). The events are retained for aggregate
 		// click/copy analytics; only the user association is cleared.

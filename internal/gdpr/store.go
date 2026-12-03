@@ -845,6 +845,16 @@ func (s *Store) anonymizeAffiliateLinkEvents(ctx context.Context, userID pgtype.
 	return nil
 }
 
+// anonymizeAffiliateProviderClicks scrubs author linkage and pseudonymous
+// tracking hashes from product-provider click rows during the GDPR retention
+// window. Rows survive only as aggregate product/provider analytics.
+func (s *Store) anonymizeAffiliateProviderClicks(ctx context.Context, userID pgtype.UUID) error {
+	if err := s.write.AnonymizeAffiliateProviderClicks(ctx, userID); err != nil {
+		return fmt.Errorf("anonymizing affiliate provider clicks: %w", err)
+	}
+	return nil
+}
+
 // anonymizeCouponEvents scrubs user_id PII from coupon_events recorded by the
 // deleted user during the GDPR retention window (Section 55, ADR-014). The
 // events are retained for aggregate click/copy analytics; only the user

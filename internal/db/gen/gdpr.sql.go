@@ -32,6 +32,20 @@ func (q *Queries) AnonymizeAffiliateLinkEvents(ctx context.Context, userID pgtyp
 	return err
 }
 
+const anonymizeAffiliateProviderClicks = `-- name: AnonymizeAffiliateProviderClicks :exec
+UPDATE affiliate_provider_clicks
+SET author_user_id = NULL, ip_hash = NULL, user_agent_hash = NULL
+WHERE author_user_id = $1
+`
+
+// Scrubs the erased user's product-provider click attribution and pseudonymous
+// tracking hashes during the GDPR retention window. Rows survive for aggregate
+// product/provider analytics; author linkage, ip hash, and user-agent hash do not.
+func (q *Queries) AnonymizeAffiliateProviderClicks(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, anonymizeAffiliateProviderClicks, userID)
+	return err
+}
+
 const anonymizeAuditLogActor = `-- name: AnonymizeAuditLogActor :exec
 UPDATE audit_logs
 SET actor_user_id = $1,
