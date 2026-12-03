@@ -165,6 +165,12 @@ func taskDefaults(taskType string) []asynq.Option {
 	// WebSub subscribe/renew: one hub POST + self re-enqueue.
 	case TypeIntelWebSubSubscribe, TypeIntelWebSubRenew:
 		opts = append(opts, asynq.Timeout(1*time.Minute), asynq.MaxRetry(3))
+	// Intel channel/source fetches: one bounded external retrieval. Without
+	// explicit limits these inherit asynq's 25-retry/no-timeout defaults, so
+	// a hung or persistently unreachable upstream can occupy a worker and
+	// retry-storm for hours (observed as repeated stream-error fetch tasks).
+	case TypeIntelFetchChannel, TypeIntelFetchSource:
+		opts = append(opts, asynq.Timeout(2*time.Minute), asynq.MaxRetry(3))
 	// Search poll: one SERP request + the shared fetch bookkeeping.
 	case TypeIntelSearchPoll:
 		opts = append(opts, asynq.Timeout(2*time.Minute), asynq.MaxRetry(3))

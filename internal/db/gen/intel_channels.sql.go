@@ -617,10 +617,35 @@ func (q *Queries) NoteIntelChannelError(ctx context.Context, arg NoteIntelChanne
 	return err
 }
 
+const noteIntelChannelFetchAttemptError = `-- name: NoteIntelChannelFetchAttemptError :exec
+UPDATE intel_source_channels SET
+  last_error_message = $2,
+  last_error_at = now(),
+  last_crawled_at = now()
+WHERE id = $1
+`
+
+type NoteIntelChannelFetchAttemptErrorParams struct {
+	ID               pgtype.UUID `json:"id"`
+	LastErrorMessage *string     `json:"last_error_message"`
+}
+
+// Surface a failed upstream fetch attempt without touching
+// consecutive_failures or last_success_at. Unlike NoteIntelChannelError
+// (used for non-fetch operational flags such as WebSub denials), this DOES
+// stamp last_crawled_at: the fetch was attempted, so once asynq retries are
+// exhausted the channel must wait for its configured interval instead of
+// remaining continuously due and retry-storming on every scheduler tick.
+func (q *Queries) NoteIntelChannelFetchAttemptError(ctx context.Context, arg NoteIntelChannelFetchAttemptErrorParams) error {
+	_, err := q.db.Exec(ctx, noteIntelChannelFetchAttemptError, arg.ID, arg.LastErrorMessage)
+	return err
+}
+
 const noteIntelChannelWall = `-- name: NoteIntelChannelWall :exec
 UPDATE intel_source_channels SET
   blocked_reason = $2,
   last_wall_at = now(),
+  last_crawled_at = now(),
   wall_seen_count = wall_seen_count + CASE
     WHEN last_wall_at IS NULL OR last_wall_at < now() - make_interval(secs => $3::int) THEN 1
     ELSE 0
@@ -638,13 +663,15 @@ type NoteIntelChannelWallParams struct {
 
 // Stamp a bot-wall sighting on the channel row: records the wall class as
 // blocked_reason and mirrors the message into last_error_* (a flag, not a
-// crawl result — consecutive_failures, last_crawled_at, and updated_at are
-// untouched, same contract as NoteIntelChannelError). wall_seen_count
-// counts wall EPISODES, not sightings: a continuously-walled channel
-// increments once per intel.wall_episode_secs window rather than once per
-// crawl, so the count means "distinct block events" instead of "schedule
-// ticks". A later successful crawl clears blocked_reason via
-// UpdateIntelChannelCrawlStatus.
+// crawl result — consecutive_failures and updated_at are untouched, same
+// contract as NoteIntelChannelError. last_crawled_at IS stamped: a wall is
+// still a scheduling attempt, and without that the due-channel query would
+// reselect a continuously walled channel on every scheduler tick instead of
+// waiting for its configured crawl interval. wall_seen_count counts wall
+// EPISODES, not sightings: a continuously-walled channel increments once per
+// intel.wall_episode_secs window rather than once per crawl, so the count
+// means "distinct block events" instead of "schedule ticks". A later
+// successful crawl clears blocked_reason via UpdateIntelChannelCrawlStatus.
 func (q *Queries) NoteIntelChannelWall(ctx context.Context, arg NoteIntelChannelWallParams) error {
 	_, err := q.db.Exec(ctx, noteIntelChannelWall, arg.ID, arg.BlockedReason, arg.EpisodeWindowSecs)
 	return err

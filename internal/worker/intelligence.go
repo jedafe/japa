@@ -1165,7 +1165,7 @@ func classifyChannelFetchFailure(ctx context.Context, logPrefix string, ch gen.I
 	intelReleaseChannelLock(ctx, channelIDStr, "")
 
 	noteErr := func() {
-		_ = intelSourcesStore.NoteChannelError(ctx, gen.NoteIntelChannelErrorParams{
+		_ = intelSourcesStore.NoteChannelFetchAttemptError(ctx, gen.NoteIntelChannelFetchAttemptErrorParams{
 			ID:               ch.ID,
 			LastErrorMessage: strPtr(fetchErr.Error()),
 		})

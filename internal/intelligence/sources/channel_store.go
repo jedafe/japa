@@ -332,11 +332,22 @@ func (s *Store) NoteChannelError(ctx context.Context, arg gen.NoteIntelChannelEr
 	return nil
 }
 
+// NoteChannelFetchAttemptError records a failed upstream fetch attempt while
+// preserving the consecutive-failure budget. Unlike NoteChannelError it stamps
+// last_crawled_at so transient failures pace the crawl schedule after retry.
+func (s *Store) NoteChannelFetchAttemptError(ctx context.Context, arg gen.NoteIntelChannelFetchAttemptErrorParams) error {
+	if err := s.queries.NoteIntelChannelFetchAttemptError(ctx, arg); err != nil {
+		return fmt.Errorf("sources: note channel fetch attempt error: %w", err)
+	}
+
+	return nil
+}
+
 // NoteChannelWall stamps a bot-wall sighting on the channel row
 // (blocked_reason + last_wall_at + wall_seen_count, mirrored into
-// last_error_*). Like NoteChannelError it is a flag, not a crawl result —
-// failure counters are untouched. The next successful crawl clears
-// blocked_reason; the count remains as history.
+// last_error_*). Failure counters are untouched, but last_crawled_at is
+// stamped because the walling response was a scheduling attempt. The next
+// successful crawl clears blocked_reason; the count remains as history.
 func (s *Store) NoteChannelWall(ctx context.Context, id ChannelID, reason string, episodeWindowSecs int32) error {
 	if err := s.queries.NoteIntelChannelWall(ctx, gen.NoteIntelChannelWallParams{
 		ID:                id,
