@@ -828,6 +828,15 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		input.Status = StatusInReview
 	}
 
+	// §14: the review structured contract is a service invariant as well as
+	// an HTTP contract — agent/import/internal callers must not be able to
+	// write malformed complete reviews or publish incomplete ones.
+	if input.ContentType == TypeReview {
+		if err := validateReviewFieldValues(ctx, readQ, fieldValues, reviewStatusRequiresComplete(input.Status)); err != nil {
+			return gen.CreateContentRow{}, err
+		}
+	}
+
 	if input.Visibility == "" {
 		input.Visibility = VisibilityPublic
 	}
@@ -1919,6 +1928,11 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		if err := ensureUniqueReviewProduct(ctx, s.write, effectiveAuthor, reviewProductID(effectiveReviewFields), id); err != nil {
 			return gen.UpdateContentRow{}, err
 		}
+		if len(input.FieldValues) > 0 || reviewStatusRequiresComplete(input.Status) {
+			if err := validateReviewFieldValues(ctx, s.write, effectiveReviewFields, reviewStatusRequiresComplete(input.Status)); err != nil {
+				return gen.UpdateContentRow{}, err
+			}
+		}
 	}
 
 	// §30/§43: JCE comparison rows derive seo_indexable — detailed depth +
@@ -2578,6 +2592,12 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 	row, err := s.write.GetContentByID(ctx, id)
 	if err != nil {
 		return gen.UpdateContentStatusRow{}, fmt.Errorf("getting content for status change: %w", err)
+	}
+
+	if row.ContentType == TypeReview && reviewStatusRequiresComplete(status) {
+		if err := validateReviewFieldValues(ctx, s.write, row.FieldValues, true); err != nil {
+			return gen.UpdateContentStatusRow{}, err
+		}
 	}
 
 	if row.ContentType == TypeStory && (status == StatusInReview || status == StatusPublished || status == StatusScheduled) &&

@@ -1806,6 +1806,7 @@ func (s *Service) GetUserDraft(ctx context.Context, userID, contentID pgtype.UUI
 		return nil, fmt.Errorf("getting user draft: %w", err)
 	}
 
+	row.FieldValues = hydrateReviewComposerFieldValues(ctx, s.store.read, row.ContentType, row.FieldValues)
 	var fieldValues json.RawMessage
 	if len(row.FieldValues) > 0 {
 		fieldValues = json.RawMessage(row.FieldValues)
@@ -1850,6 +1851,35 @@ func (s *Service) GetUserDraft(ctx context.Context, userID, contentID pgtype.UUI
 	}, nil
 }
 
+// hydrateReviewComposerFieldValues projects the current product slug/type
+// onto review field_values for composer edit reads. product_id remains the
+// authoritative key; the denormalized values are only selector/render aids.
+func hydrateReviewComposerFieldValues(ctx context.Context, q *gen.Queries, contentType string, raw []byte) []byte {
+	if contentType != "review" || len(raw) == 0 {
+		return raw
+	}
+	var fv map[string]any
+	if json.Unmarshal(raw, &fv) != nil || fv == nil {
+		return raw
+	}
+	text, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(strings.TrimSpace(text)) != nil || !productID.Valid {
+		return raw
+	}
+	product, err := q.GetProductByID(ctx, productID)
+	if err != nil {
+		return raw
+	}
+	fv["product_slug"] = product.Slug
+	fv["product_type_slug"] = product.TypeSlug
+	out, err := json.Marshal(fv)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // GetUserContent returns the caller's own content by ID (any status) for the
 // /create composer to restore published, scheduled, or draft content for
 // editing. Returns pgx.ErrNoRows (→ 404) when the content is missing or owned
@@ -1861,6 +1891,7 @@ func (s *Service) GetUserContent(ctx context.Context, userID, contentID pgtype.U
 		return nil, fmt.Errorf("getting user content: %w", err)
 	}
 
+	row.FieldValues = hydrateReviewComposerFieldValues(ctx, s.store.read, row.ContentType, row.FieldValues)
 	return draftResponseFromRow(row.ID, row.Slug, row.ContentType, row.Title, row.Body, row.BodyHtml, row.FieldValues, row.CanonicalUrl, row.HeaderImageID, row.FeaturedImageID, row.VideoSourceID, row.MetaTitle, row.MetaDescription, row.OgImageUrl, row.SeoIndexable, row.OrganizationID, row.Status, row.Visibility, row.SpaceID, row.GeoSpaceID, row.GuideCategory, row.JourneyStage, row.VisaRoute, row.SourceCountry, row.TargetCountry, row.PublishAt, row.PublishedAt, row.CreatedAt, row.UpdatedAt), nil
 }
 
@@ -1876,6 +1907,7 @@ func (s *Service) GetContentForEditor(ctx context.Context, contentID pgtype.UUID
 		return nil, fmt.Errorf("getting content for editor: %w", err)
 	}
 
+	row.FieldValues = hydrateReviewComposerFieldValues(ctx, s.store.read, row.ContentType, row.FieldValues)
 	return draftResponseFromRow(row.ID, row.Slug, row.ContentType, row.Title, row.Body, row.BodyHtml, row.FieldValues, row.CanonicalUrl, row.HeaderImageID, row.FeaturedImageID, row.VideoSourceID, row.MetaTitle, row.MetaDescription, row.OgImageUrl, row.SeoIndexable, row.OrganizationID, row.Status, row.Visibility, row.SpaceID, row.GeoSpaceID, row.GuideCategory, row.JourneyStage, row.VisaRoute, row.SourceCountry, row.TargetCountry, row.PublishAt, row.PublishedAt, row.CreatedAt, row.UpdatedAt), nil
 }
 

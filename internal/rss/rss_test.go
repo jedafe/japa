@@ -361,4 +361,7 @@ func TestTypeFeedsIncludesReviewRouteFamily(t *testing.T) {
 	if got := model.LinkPathFor("review"); got != "/review/" {
 		t.Fatalf("LinkPathFor(review) = %q, want /review/", got)
 	}
+	if got := model.ContentTypeFeatureFlag["review"]; got != "feature.jce" {
+		t.Fatalf("review feature flag = %q, want feature.jce", got)
+	}
 }

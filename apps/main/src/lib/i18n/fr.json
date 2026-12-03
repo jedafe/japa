@@ -2455,6 +2455,7 @@
 	"feed.end": "Vous êtes à jour",
 	"feed.view_list": "Voir la liste",
 	"feed.read_news": "Lire l’actualité",
+	"feed.read_review": "Lire l’avis",
 	"feed.geo_auto": "Auto (GeoIP)",
 	"feed.geo_more": "Plus d'options…",
 	"feed.geo_save_failed": "Impossible de mettre à jour le pays. Réessayez.",

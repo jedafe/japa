@@ -14,6 +14,15 @@ import (
 	"github.com/jedafe/japa/internal/worker"
 )
 
+// reviewValidationError preserves the machine-readable validation code when
+// a non-HTTP service caller reaches the invariant directly, letting the HTTP
+// error mapper distinguish a bad review payload from an internal failure.
+type reviewValidationError struct{ code string }
+
+func (e *reviewValidationError) Error() string { return e.code }
+
+func invalidReview(code string) error { return &reviewValidationError{code: code} }
+
 func reviewFieldCompleteness(fv map[string]any) (productIDText, typeSlug string, rating float64, providers []any, complete bool) {
 	productIDText, _ = fv["product_id"].(string)
 	productIDText = strings.TrimSpace(productIDText)
@@ -133,12 +142,12 @@ func validateReviewFieldValues(ctx context.Context, q *gen.Queries, raw json.Raw
 	var fv map[string]any
 	if len(raw) == 0 {
 		if requireComplete {
-			return fmt.Errorf("invalid_review_fields")
+			return invalidReview("invalid_review_fields")
 		}
 		return nil
 	}
 	if json.Unmarshal(raw, &fv) != nil || fv == nil {
-		return fmt.Errorf("invalid_review_fields")
+		return invalidReview("invalid_review_fields")
 	}
 	productIDText, typeSlug, rating, providers, complete := reviewFieldCompleteness(fv)
 	if !complete && !requireComplete {
@@ -146,32 +155,32 @@ func validateReviewFieldValues(ctx context.Context, q *gen.Queries, raw json.Raw
 	}
 	var productID pgtype.UUID
 	if productID.Scan(productIDText) != nil {
-		return fmt.Errorf("invalid_review_product")
+		return invalidReview("invalid_review_product")
 	}
 	product, err := q.GetProductByID(ctx, productID)
 	if err != nil || (typeSlug != "" && product.TypeSlug != typeSlug) {
-		return fmt.Errorf("invalid_review_product")
+		return invalidReview("invalid_review_product")
 	}
 	if rating != float64(int(rating)) || rating < 1 || rating > 5 {
-		return fmt.Errorf("invalid_review_rating")
+		return invalidReview("invalid_review_rating")
 	}
 	if len(providers) == 0 {
-		return fmt.Errorf("invalid_review_providers")
+		return invalidReview("invalid_review_providers")
 	}
 	seen := map[string]bool{}
 	for _, item := range providers {
 		obj, ok := item.(map[string]any)
 		if !ok {
-			return fmt.Errorf("invalid_review_providers")
+			return invalidReview("invalid_review_providers")
 		}
 		pidText, _ := obj["provider_id"].(string)
 		var providerID pgtype.UUID
 		if providerID.Scan(pidText) != nil || seen[pidText] {
-			return fmt.Errorf("invalid_review_providers")
+			return invalidReview("invalid_review_providers")
 		}
 		seen[pidText] = true
 		if _, err := q.GetProductProviderClickTarget(ctx, gen.GetProductProviderClickTargetParams{Slug: product.Slug, ProviderID: providerID}); err != nil {
-			return fmt.Errorf("invalid_review_providers")
+			return invalidReview("invalid_review_providers")
 		}
 	}
 	return nil

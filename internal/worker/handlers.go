@@ -2790,6 +2790,72 @@ func HandleModerationScan(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
+var errInvalidScheduledReview = errors.New("scheduled review is incomplete or invalid")
+
+// validateScheduledReviewPublishable re-checks the §14 structured contract at
+// the moment a scheduled review goes live. Product/provider links can change
+// after scheduling, so schedule-time validation alone is insufficient. This
+// mirrors content.validateReviewFieldValues without importing internal/content
+// (content already imports worker for enqueue hooks).
+func validateScheduledReviewPublishable(ctx context.Context, q *gen.Queries, contentID pgtype.UUID) error {
+	row, err := q.GetContentByID(ctx, contentID)
+	if err != nil || row.ContentType != "review" {
+		return nil
+	}
+	var fv map[string]any
+	if json.Unmarshal(row.FieldValues, &fv) != nil || fv == nil {
+		return errInvalidScheduledReview
+	}
+	productText, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(strings.TrimSpace(productText)) != nil || !productID.Valid {
+		return errInvalidScheduledReview
+	}
+	product, err := q.GetProductByID(ctx, productID)
+	if err != nil {
+		return errInvalidScheduledReview
+	}
+	if typeSlug, _ := fv["product_type_slug"].(string); strings.TrimSpace(typeSlug) != "" && product.TypeSlug != strings.TrimSpace(typeSlug) {
+		return errInvalidScheduledReview
+	}
+	rating, _ := fv["rating"].(float64)
+	if rating != float64(int(rating)) || rating < 1 || rating > 5 {
+		return errInvalidScheduledReview
+	}
+	providers, _ := fv["providers"].([]any)
+	if len(providers) == 0 {
+		return errInvalidScheduledReview
+	}
+	seen := map[string]bool{}
+	for _, item := range providers {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			return errInvalidScheduledReview
+		}
+		providerText, _ := obj["provider_id"].(string)
+		var providerID pgtype.UUID
+		if providerID.Scan(strings.TrimSpace(providerText)) != nil || seen[providerText] {
+			return errInvalidScheduledReview
+		}
+		seen[providerText] = true
+		if _, err := q.GetProductProviderClickTarget(ctx, gen.GetProductProviderClickTargetParams{Slug: product.Slug, ProviderID: providerID}); err != nil {
+			return errInvalidScheduledReview
+		}
+	}
+	return nil
+}
+
+// publishScheduledRow flips one due scheduled row after revalidating any
+// review structured contract. Invalid reviews stay scheduled rather than
+// going live with broken product/provider CTAs.
+func publishScheduledRow(ctx context.Context, contentID pgtype.UUID) (int64, error) {
+	q := gen.New(dbPool.Writer)
+	if err := validateScheduledReviewPublishable(ctx, q, contentID); err != nil {
+		return 0, err
+	}
+	return q.PublishScheduledContent(ctx, contentID)
+}
+
 // HandleScheduledPublish publishes content that has reached its scheduled publish time.
 func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 	slog.Info("task:content:publish_scheduled")
@@ -2815,9 +2881,7 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 
 	// Re-validate: only publish if still scheduled and publish_at has passed.
 	// Prevents force-publishing canceled or already-published content.
-	rowsAffected, err := gen.New(dbPool.Writer).PublishScheduledContent(ctx,
-		contentID,
-	)
+	rowsAffected, err := publishScheduledRow(ctx, contentID)
 	if err != nil {
 		slog.Error("task:content:publish_scheduled: failed to publish", "content_id", payload.ContentID, "error", err)
 		return err
@@ -6292,7 +6356,7 @@ func HandleScheduledPublishSweep(ctx context.Context, _ *asynq.Task) error {
 	published := 0
 
 	for _, pc := range pending {
-		rowsAffected, err := gen.New(dbPool.Writer).PublishScheduledContent(ctx, pc)
+		rowsAffected, err := publishScheduledRow(ctx, pc)
 		if err != nil {
 			slog.Error("task:content:publish_sweep: failed to publish", "content_id", pc.String(), "error", err)
 			continue

@@ -11,7 +11,8 @@ import {
 	Trophy,
 	MessageCircle,
 	ListOrdered,
-	Newspaper
+	Newspaper,
+	Star
 } from 'lucide-svelte';
 import type { IconComponent } from '#lib/components/ui/icons.js';
 import { t } from '#lib/i18n/index.js';
@@ -86,6 +87,12 @@ const META: Record<string, ContentTypeMeta> = {
 		accentVar: '--color-content-news',
 		readKey: 'feed.read_news',
 		readFallback: 'Read news'
+	},
+	review: {
+		icon: Star,
+		accentVar: '--color-content-news',
+		readKey: 'feed.read_review',
+		readFallback: 'Read review'
 	},
 	comparison: {
 		icon: Scale,

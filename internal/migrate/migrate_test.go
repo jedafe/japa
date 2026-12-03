@@ -192,3 +192,40 @@ func TestStripTransactionControlStatementsHandlesEscapeStrings(t *testing.T) {
 		t.Fatalf("transaction controls remained: %q", got)
 	}
 }
+
+func TestApplyMigrationNoTransactionConcurrentIndex(t *testing.T) {
+	dsn := os.Getenv("JC_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("JC_TEST_DATABASE_URL not set — skipping DB integration test")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Skipf("test database unreachable: %v", err)
+	}
+	defer pool.Close()
+	if err := EnsureMigrationsTable(ctx, pool); err != nil {
+		t.Fatalf("EnsureMigrationsTable: %v", err)
+	}
+	suffix := time.Now().UnixNano()
+	tableName := fmt.Sprintf("migrate_nt_test_%d", suffix)
+	filename := fmt.Sprintf("999998_nt_test_%d.up.sql", suffix)
+	migrationSQL := fmt.Sprintf(`-- +migrate NoTransaction
+CREATE TABLE %s (id int);
+CREATE INDEX CONCURRENTLY %s_id_idx ON %s (id);
+`, tableName, tableName, tableName)
+	defer func() {
+		_, _ = pool.Exec(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
+		_, _ = pool.Exec(context.Background(), "DELETE FROM schema_migrations WHERE filename = $1", filename)
+	}()
+	if err := ApplyMigration(ctx, pool, filename, migrationSQL); err != nil {
+		t.Fatalf("ApplyMigration no-transaction concurrent index: %v", err)
+	}
+	var recorded bool
+	if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE filename = $1)", filename).Scan(&recorded); err != nil {
+		t.Fatalf("checking migration record: %v", err)
+	}
+	if !recorded {
+		t.Fatal("successful no-transaction migration was not recorded")
+	}
+}

@@ -216,6 +216,7 @@ var ContentTypeFeatureFlag = map[string]string{
 	"video":           "video.enabled",
 	"list":            "list.enabled",
 	"comparison":      "feature.comparison",
+	"review":          "feature.jce",
 	"blog_post":       "feature.blog",
 	"discussion":      "feature.forum",
 	"forum_thread":    "feature.forum",

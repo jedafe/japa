@@ -409,6 +409,8 @@ func isStoryModerator(r *http.Request, userID pgtype.UUID) bool {
 func handleServiceError(w http.ResponseWriter, err error) {
 	// §80 wiki-only space types reject community writes with 409.
 	var wikiOnly interface{ WikiOnlySpace() bool }
+	var reviewErr *reviewValidationError
+	isReviewValidation := errors.As(err, &reviewErr)
 
 	switch {
 	case errors.As(err, &wikiOnly):
@@ -421,6 +423,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
 		errpkg.WriteError(w, http.StatusConflict, "duplicate_content", "Content with this body already exists")
 	case errors.Is(err, ErrDuplicateReview):
 		errpkg.WriteError(w, http.StatusConflict, "duplicate_review", "You already have a review for this product — edit the existing review instead")
+	case isReviewValidation:
+		errpkg.WriteError(w, http.StatusBadRequest, reviewErr.Error(), "Invalid review product, rating, or providers")
 	case errors.Is(err, ErrOrgPostForbidden):
 		errpkg.WriteError(w, http.StatusForbidden, "org_post_forbidden", "Your organization role doesn't allow posting on its behalf")
 	case errors.Is(err, ErrEditWindowExpired):

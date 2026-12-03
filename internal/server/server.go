@@ -4247,6 +4247,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			"services":    {"service_directory.enabled"},
 			"video":       {"video.enabled"},
 			"list":        {"list.enabled"},
+			"review":      {"feature.jce"},
 		}
 		for _, tf := range rssmodel.TypeFeeds() {
 			feedHandler := rssHandlers.HandleTypeFeed(tf.Prefix)

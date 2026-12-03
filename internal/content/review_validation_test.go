@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,5 +91,18 @@ func TestDBReviewUniquePerAuthorProduct(t *testing.T) {
 		FieldValues: fields, Status: StatusDraft, Visibility: VisibilityPublic,
 	}, true); err != nil {
 		t.Fatalf("editing the existing review in place: %v", err)
+	}
+}
+
+func TestReviewValidationErrorMapsToBadRequest(t *testing.T) {
+	t.Parallel()
+
+	rr := httptest.NewRecorder()
+	handleServiceError(rr, invalidReview("invalid_review_product"))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
+	}
+	if !strings.Contains(rr.Body.String(), "invalid_review_product") {
+		t.Fatalf("response does not contain validation code: %s", rr.Body.String())
 	}
 }

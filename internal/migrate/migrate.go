@@ -11,7 +11,9 @@
 //   - the forward-only file selection rule (apply "NNNNNN_name.sql" and
 //     "NNNNNN_name.up.sql"; skip "NNNNNN_name.down.sql" rollbacks —
 //     AUDIT-BE-003), and
-//   - the per-migration transactional apply + record sequence.
+//   - the per-migration transactional apply + record sequence, except for
+//     explicitly marked no-transaction migrations (for example,
+//     CREATE INDEX CONCURRENTLY), which execute statements independently.
 //
 // All functions are safe to call more than once against the same database:
 // already-applied filenames are skipped, so re-running is idempotent.
@@ -409,6 +411,53 @@ func maskSQLComments(sql string) string {
 	return out.String()
 }
 
+// migrationUsesNoTransaction marks migrations containing statements such as
+// CREATE INDEX CONCURRENTLY that PostgreSQL forbids inside a transaction.
+// The marker must appear before the first executable statement.
+func migrationUsesNoTransaction(sql string) bool {
+	for _, line := range strings.Split(sql, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.EqualFold(line, "-- +migrate NoTransaction") {
+			return true
+		}
+		if strings.HasPrefix(line, "--") {
+			continue
+		}
+		break
+	}
+	return false
+}
+
+// applyMigrationNoTransaction executes each statement independently for the
+// rare migration that cannot run transactionally. Such migrations must be
+// idempotent/repairable because SQL execution and schema_migrations recording
+// cannot be atomic; the marker is never a general escape hatch.
+func applyMigrationNoTransaction(ctx context.Context, pool *pgxpool.Pool, filename, sql string) error {
+	var alreadyApplied bool
+	if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE filename = $1)", filename).Scan(&alreadyApplied); err != nil {
+		return fmt.Errorf("checking applied state: %w", err)
+	}
+	if alreadyApplied {
+		return nil
+	}
+	for _, stmt := range splitSQLStatements(sql) {
+		text := strings.TrimSpace(stmt.text)
+		if text == "" {
+			continue
+		}
+		if _, err := pool.Exec(ctx, text); err != nil {
+			return fmt.Errorf("executing SQL: %w", err)
+		}
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO schema_migrations (filename) VALUES ($1)", filename); err != nil {
+		return fmt.Errorf("recording migration: %w", err)
+	}
+	return nil
+}
+
 // ApplyMigration executes a single migration's SQL in a transaction and
 // records it as applied. If the SQL fails, the transaction rolls back and
 // the filename is not recorded, so a retry will apply it again.
@@ -443,6 +492,12 @@ func ApplyMigration(ctx context.Context, pool *pgxpool.Pool, filename, sql strin
 	// tracking row commit atomically. Function bodies and string literals are
 	// preserved by the SQL-aware splitter.
 	sql = stripTransactionControlStatements(sql)
+	if migrationUsesNoTransaction(sql) {
+		if err := tx.Rollback(ctx); err != nil {
+			return fmt.Errorf("abandoning transaction before no-transaction migration: %w", err)
+		}
+		return applyMigrationNoTransaction(ctx, pool, filename, sql)
+	}
 
 	if _, err := tx.Exec(ctx, sql); err != nil {
 		return fmt.Errorf("executing SQL: %w", err)

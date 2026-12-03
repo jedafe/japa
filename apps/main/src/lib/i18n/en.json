@@ -2514,6 +2514,7 @@
 	"feed.end": "You're all caught up",
 	"feed.view_list": "View List",
 	"feed.read_news": "Read news",
+	"feed.read_review": "Read review",
 	"feed.geo_auto": "Auto (GeoIP)",
 	"feed.geo_more": "More options…",
 	"feed.geo_save_failed": "Could not update country. Try again.",
