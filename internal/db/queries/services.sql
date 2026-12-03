@@ -135,7 +135,7 @@ LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
 LEFT JOIN review_aggregates ra ON ra.entity_type = 'service_listing' AND ra.entity_id = c.id
-WHERE c.slug = @slug AND c.content_type = 'service_listing'
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.content_type = 'service_listing'
   AND c.deleted_at IS NULL
   AND COALESCE(u.status, 'active') <> 'banned'
 LIMIT 1;
@@ -314,7 +314,7 @@ SET title = @title,
     slug = CASE
         WHEN contents.slug <> @target_slug AND NOT EXISTS (
             SELECT 1 FROM contents o
-            WHERE o.slug = @target_slug
+            WHERE LOWER(o.slug) = LOWER(@target_slug)
               AND o.id <> @id
               AND o.deleted_at IS NULL
         ) THEN @target_slug

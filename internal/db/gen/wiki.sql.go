@@ -17,7 +17,7 @@ SELECT COUNT(*)
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
 WHERE ($1::uuid IS NULL OR wp.space_id = $1::uuid)
-  AND ($2::text = '' OR (sp.slug = $2 AND sp.deleted_at IS NULL))
+  AND ($2::text = '' OR (LOWER(sp.slug) = LOWER($2) AND sp.deleted_at IS NULL))
   AND ($3::text = '' OR wp.category = $3)
   AND ($4::bool IS NULL OR wp.is_locked = $4::bool)
   AND ($5::bool IS NULL OR wp.is_featured = $5::bool)
@@ -136,7 +136,7 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) lr ON true
 WHERE ($1::uuid IS NULL OR wp.space_id = $1::uuid)
-  AND ($2::text = '' OR (sp.slug = $2 AND sp.deleted_at IS NULL))
+  AND ($2::text = '' OR (LOWER(sp.slug) = LOWER($2) AND sp.deleted_at IS NULL))
   AND ($3::text = '' OR wp.category = $3)
   AND ($4::bool IS NULL OR wp.is_locked = $4::bool)
   AND ($5::bool IS NULL OR wp.is_featured = $5::bool)
@@ -564,7 +564,7 @@ WITH RECURSIVE subtree AS (
         SELECT c.id FROM spaces c WHERE c.parent_id = t.id
     ) kid ON true
     JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
-    WHERE t.slug = $5 AND t.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER($5) AND t.deleted_at IS NULL
     UNION ALL
     SELECT kid.id, st.depth + 1
     FROM subtree st
@@ -588,8 +588,8 @@ SELECT COUNT(*) FROM (
       AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
       AND ($2::text = '' OR sp.region = $2)
       AND ($3::text = '' OR sp.name ILIKE '%' || $3 || '%')
-      AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE p.slug = $4 AND p.deleted_at IS NULL))
-      AND ($5::text = '' OR sp.slug <> $5)
+      AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
+      AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
       AND ($5::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
     GROUP BY sp.id
     HAVING (NOT $6::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
@@ -1063,7 +1063,7 @@ func (q *Queries) CreateWikiPage(ctx context.Context, arg CreateWikiPageParams) 
 }
 
 const deleteProduct = `-- name: DeleteProduct :execrows
-UPDATE products SET deleted_at = now() WHERE slug = $1 AND deleted_at IS NULL
+UPDATE products SET deleted_at = now() WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL
 `
 
 func (q *Queries) DeleteProduct(ctx context.Context, slug string) (int64, error) {
@@ -1093,7 +1093,7 @@ const entityWikiPageRowExists = `-- name: EntityWikiPageRowExists :one
 SELECT EXISTS (
     SELECT 1 FROM wiki_pages wp
     WHERE wp.entity_type = $1 AND wp.entity_id = $2
-      AND wp.slug = $3
+      AND LOWER(wp.slug) = LOWER($3)
 ) AS exists
 `
 
@@ -1223,7 +1223,7 @@ func (q *Queries) GetApprovedWikiRevision(ctx context.Context, pageID pgtype.UUI
 const getBankBySlug = `-- name: GetBankBySlug :one
 SELECT id, slug
 FROM banks
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1242,7 +1242,7 @@ func (q *Queries) GetBankBySlug(ctx context.Context, slug string) (GetBankBySlug
 const getBankForWiki = `-- name: GetBankForWiki :one
 SELECT id, slug, name, geo_space_id
 FROM banks
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1270,7 +1270,7 @@ SELECT o.id, o.slug, o.university_id, o.course_id,
        c.title AS name, c.slug AS program_slug
 FROM university_course_offerings o
 JOIN university_course_catalog c ON c.id = o.course_id
-WHERE o.slug = $1 AND o.deleted_at IS NULL AND o.is_published = true
+WHERE LOWER(o.slug) = LOWER($1) AND o.deleted_at IS NULL AND o.is_published = true
 LIMIT 1
 `
 
@@ -1343,7 +1343,7 @@ SELECT c.id, c.slug, c.title, c.coupon_type, c.discount_type, c.discount_value,
        c.currency, c.status, c.expires_at, c.referral_url, ap.name AS provider_name
 FROM coupons c
 LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
-WHERE c.slug = $1 AND c.status = 'active'
+WHERE LOWER(c.slug) = LOWER($1) AND c.status = 'active'
 `
 
 type GetDealBySlugRow struct {
@@ -1382,7 +1382,7 @@ func (q *Queries) GetDealBySlug(ctx context.Context, slug string) (GetDealBySlug
 const getEmbassyForWiki = `-- name: GetEmbassyForWiki :one
 SELECT id, slug, name, host_space_id
 FROM embassies
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1412,7 +1412,7 @@ SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title, wp.c
        wp.data_entity_type, wp.page_template_id, wp.field_group_id, wp.position
 FROM wiki_pages wp
 WHERE wp.entity_type = $1 AND wp.entity_id = $2
-  AND wp.slug = $3
+  AND LOWER(wp.slug) = LOWER($3)
   AND wp.is_active = true AND wp.deleted_at IS NULL
 LIMIT 1
 `
@@ -1473,7 +1473,7 @@ func (q *Queries) GetEntityWikiPage(ctx context.Context, arg GetEntityWikiPagePa
 const getOrganizationForWiki = `-- name: GetOrganizationForWiki :one
 SELECT id, slug, name, geo_space_id, org_type
 FROM organizations
-WHERE slug = $1 AND deleted_at IS NULL AND status = 'active'
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL AND status = 'active'
 LIMIT 1
 `
 
@@ -1593,7 +1593,7 @@ func (q *Queries) GetProductBySlug(ctx context.Context, slug string) (GetProduct
 const getProductTypeBySlug = `-- name: GetProductTypeBySlug :one
 SELECT id, slug, label, icon, is_enabled, config
 FROM product_types
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetProductTypeBySlugRow struct {
@@ -1622,7 +1622,7 @@ func (q *Queries) GetProductTypeBySlug(ctx context.Context, slug string) (GetPro
 const getProgramForWiki = `-- name: GetProgramForWiki :one
 SELECT id, slug, title AS name
 FROM university_course_catalog
-WHERE slug = $1 AND deleted_at IS NULL AND is_published = true
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL AND is_published = true
 LIMIT 1
 `
 
@@ -1680,7 +1680,7 @@ const getProviderBySlug = `-- name: GetProviderBySlug :one
 SELECT id, slug, name, provider_type, logo_media_id, base_url, category,
        commission_rate, is_featured
 FROM affiliate_providers
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 `
 
 type GetProviderBySlugRow struct {
@@ -1715,7 +1715,7 @@ func (q *Queries) GetProviderBySlug(ctx context.Context, slug string) (GetProvid
 const getScholarshipForWiki = `-- name: GetScholarshipForWiki :one
 SELECT id, slug, title, country_space_id
 FROM scholarships
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetScholarshipForWikiRow struct {
@@ -1780,7 +1780,7 @@ const getVisaRouteForWiki = `-- name: GetVisaRouteForWiki :one
 
 SELECT id, slug, name, destination_space_id, visa_category
 FROM visa_routes
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1848,8 +1848,8 @@ SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        sp.slug AS space_slug, sp.name AS space_name
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
-WHERE sp.slug = $1 AND sp.deleted_at IS NULL
-  AND wp.slug = $2
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.deleted_at IS NULL
+  AND LOWER(wp.slug) = LOWER($2)
   AND wp.is_active = true AND wp.deleted_at IS NULL
 LIMIT 1
 `
@@ -2896,7 +2896,7 @@ JOIN university_course_offerings o2
  AND o2.deleted_at IS NULL AND o2.is_published = true
 JOIN spaces s ON s.id = o2.university_id
  AND s.deleted_at IS NULL AND s.status = 'active'
-WHERE o.slug = $1 AND o.deleted_at IS NULL AND o.is_published = true
+WHERE LOWER(o.slug) = LOWER($1) AND o.deleted_at IS NULL AND o.is_published = true
 GROUP BY s.id, s.slug, s.name, s.geo_code
 ORDER BY s.name
 LIMIT 200
@@ -2946,7 +2946,7 @@ JOIN university_course_offerings o
   ON o.course_id = c.id AND o.deleted_at IS NULL AND o.is_published = true
 JOIN spaces s ON s.id = o.university_id
  AND s.deleted_at IS NULL AND s.status = 'active'
-WHERE c.slug = $1 AND c.deleted_at IS NULL AND c.is_published = true
+WHERE LOWER(c.slug) = LOWER($1) AND c.deleted_at IS NULL AND c.is_published = true
 GROUP BY s.id, s.slug, s.name, s.geo_code
 ORDER BY s.name
 LIMIT 200
@@ -3047,7 +3047,7 @@ WITH RECURSIVE subtree AS (
         SELECT c.id FROM spaces c WHERE c.parent_id = t.id
     ) kid ON true
     JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
-    WHERE t.slug = $5 AND t.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER($5) AND t.deleted_at IS NULL
     UNION ALL
     -- Recursive: children of any node already in the subtree.
     SELECT kid.id, st.depth + 1
@@ -3089,10 +3089,10 @@ WHERE sp.status = 'active'
   AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
   AND ($2::text = '' OR sp.region = $2)
   AND ($3::text = '' OR sp.name ILIKE '%' || $3 || '%')
-  AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE p.slug = $4 AND p.deleted_at IS NULL))
+  AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
   -- would otherwise let the target match its own ancestor walk.
-  AND ($5::text = '' OR sp.slug <> $5)
+  AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
   -- §80 directories: ?within= membership is the subtree CTE above — the
   -- same ≤3-hop edges over space_parent_spaces ∪ parent_id as
   -- ListWikiDirectoryChildren descends, resolved once for the whole scan.
@@ -3483,7 +3483,7 @@ SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        sp.slug AS space_slug, sp.name AS space_name
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
-WHERE sp.slug = $1 AND sp.deleted_at IS NULL AND wp.is_active = true
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.deleted_at IS NULL AND wp.is_active = true
 ORDER BY wp.category, wp.title
 `
 
@@ -3952,7 +3952,7 @@ FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
 WHERE p.deleted_at IS NULL
-  AND ($1::text = '' OR t.slug = $1)
+  AND ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\')
 ORDER BY p.name, p.id
 LIMIT $4 OFFSET $3
@@ -4127,7 +4127,7 @@ UPDATE products SET
     pricing_model = CASE WHEN 'pricing_model' = ANY($3::text[]) THEN NULL ELSE COALESCE($8, pricing_model) END,
     price_from = CASE WHEN 'price_from' = ANY($3::text[]) THEN NULL ELSE COALESCE($9, price_from) END,
     updated_at = now()
-WHERE slug = $10 AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER($10) AND deleted_at IS NULL
 `
 
 type UpdateProductParams struct {
@@ -4322,8 +4322,8 @@ const wikiPageRowExistsBySlug = `-- name: WikiPageRowExistsBySlug :one
 SELECT EXISTS (
     SELECT 1 FROM wiki_pages wp
     JOIN spaces sp ON sp.id = wp.space_id
-    WHERE sp.slug = $1 AND sp.deleted_at IS NULL
-      AND wp.slug = $2
+    WHERE LOWER(sp.slug) = LOWER($1) AND sp.deleted_at IS NULL
+      AND LOWER(wp.slug) = LOWER($2)
 ) AS exists
 `
 

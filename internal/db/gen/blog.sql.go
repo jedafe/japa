@@ -155,7 +155,7 @@ WHERE c.content_type = 'blog_post'
  AND ($4::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = $4))
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER($4)))
 `
 
 type CountPublishedBlogPostsParams struct {
@@ -1540,7 +1540,7 @@ WHERE c.content_type = 'blog_post'
  AND ($4::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = $4))
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER($4)))
 ORDER BY
  CASE WHEN $5::text = 'top' THEN c.view_count END DESC,
  CASE WHEN $5::text = 'top' THEN c.reshare_count END DESC,

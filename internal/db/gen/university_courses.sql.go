@@ -467,7 +467,7 @@ const getCourseCatalogBySlug = `-- name: GetCourseCatalogBySlug :one
 SELECT id, title, slug, description, degree_type, department, field_of_study,
        language, default_duration_years, is_published, created_at, updated_at
 FROM university_course_catalog
-WHERE slug = $1 AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL
 LIMIT 1
 `
 
@@ -647,7 +647,7 @@ FROM university_course_offerings o
 JOIN university_course_catalog c ON c.id = o.course_id AND c.deleted_at IS NULL
 JOIN spaces s ON s.id = o.university_id AND s.deleted_at IS NULL
 WHERE o.deleted_at IS NULL
- AND o.slug = $1
+ AND LOWER(o.slug) = LOWER($1)
 LIMIT 1
 `
 
@@ -774,8 +774,8 @@ JOIN spaces s ON s.id = o.university_id AND s.deleted_at IS NULL
 WHERE o.deleted_at IS NULL
  AND o.is_published = true
  AND c.is_published = true
- AND o.slug = $1
- AND s.slug = $2
+ AND LOWER(o.slug) = LOWER($1)
+ AND LOWER(s.slug) = LOWER($2)
 LIMIT 1
 `
 

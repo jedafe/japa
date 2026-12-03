@@ -876,11 +876,11 @@ func (q *Queries) ListScholarshipsKeyset(ctx context.Context, arg ListScholarshi
 }
 
 const scholarshipSlugExists = `-- name: ScholarshipSlugExists :one
-SELECT EXISTS(SELECT 1 FROM scholarships WHERE slug = $1)::bool AS exists
+SELECT EXISTS(SELECT 1 FROM scholarships WHERE LOWER(slug) = LOWER($1))::bool AS exists
 `
 
-func (q *Queries) ScholarshipSlugExists(ctx context.Context, slug string) (bool, error) {
-	row := q.db.QueryRow(ctx, scholarshipSlugExists, slug)
+func (q *Queries) ScholarshipSlugExists(ctx context.Context, lower string) (bool, error) {
+	row := q.db.QueryRow(ctx, scholarshipSlugExists, lower)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err

@@ -545,7 +545,7 @@ WHERE c.content_type = 'blog_post'
  AND (sqlc.narg(tag)::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = sqlc.narg(tag)))
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER(sqlc.narg(tag))))
 ORDER BY
  CASE WHEN @sort::text = 'top' THEN c.view_count END DESC,
  CASE WHEN @sort::text = 'top' THEN c.reshare_count END DESC,
@@ -569,7 +569,7 @@ WHERE c.content_type = 'blog_post'
  AND (sqlc.narg(tag)::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = sqlc.narg(tag)));
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER(sqlc.narg(tag))));
 
 -- =====================
 -- RSS Feed Queries

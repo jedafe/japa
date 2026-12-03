@@ -1079,7 +1079,7 @@ FROM roadmap_items i
 LEFT JOIN roadmap_categories c ON c.id = i.category_id AND c.deleted_at IS NULL
 LEFT JOIN roadmap_votes v ON v.item_id = i.id AND v.user_id = $1
 WHERE i.status = ANY($2::text[]) AND i.deleted_at IS NULL
-  AND ($3::text = '' OR c.slug = $3::text)
+  AND ($3::text = '' OR LOWER(c.slug) = LOWER($3::text))
   AND (i.status <> 'shipped' OR i.shipped_at > now() - make_interval(days => $4))
 ORDER BY i.is_flagship DESC, i.sort_order ASC, i.vote_count DESC, i.created_at DESC
 `

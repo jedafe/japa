@@ -429,7 +429,7 @@ WHERE ci.type_id = (SELECT id FROM comparison_type_definitions
  AND is_system = true
  LIMIT 1)
  AND ci.deleted_at IS NULL
- AND s.slug = $1
+ AND LOWER(s.slug) = LOWER($1)
 LIMIT 1
 `
 

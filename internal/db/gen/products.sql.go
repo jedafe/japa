@@ -28,7 +28,7 @@ const adminCountProducts = `-- name: AdminCountProducts :one
 SELECT count(*)
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE ($1::text = '' OR t.slug = $1)
+WHERE ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\' OR p.slug ILIKE '%' || $2 || '%' ESCAPE '\')
   AND ($3::text = 'all'
        OR ($3 = 'deleted' AND p.deleted_at IS NOT NULL)
@@ -195,7 +195,7 @@ SELECT p.id, p.slug, p.name, p.tagline, p.website_url, p.pricing_model,
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE ($1::text = '' OR t.slug = $1)
+WHERE ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\' OR p.slug ILIKE '%' || $2 || '%' ESCAPE '\')
   AND ($3::text = 'all'
        OR ($3 = 'deleted' AND p.deleted_at IS NOT NULL)
@@ -291,7 +291,7 @@ SELECT count(*)
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 WHERE p.deleted_at IS NULL
-  AND ($1::text = '' OR t.slug = $1)
+  AND ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\')
 `
 
@@ -341,7 +341,7 @@ func (q *Queries) DeleteProductGalleryNotIn(ctx context.Context, arg DeleteProdu
 }
 
 const deleteProductType = `-- name: DeleteProductType :execrows
-DELETE FROM product_types WHERE slug = $1
+DELETE FROM product_types WHERE LOWER(slug) = LOWER($1)
 `
 
 func (q *Queries) DeleteProductType(ctx context.Context, slug string) (int64, error) {
@@ -405,7 +405,7 @@ func (q *Queries) GetPublicProductBySlug(ctx context.Context, slug string) (GetP
 }
 
 const hardDeleteProduct = `-- name: HardDeleteProduct :execrows
-DELETE FROM products WHERE slug = $1 AND deleted_at IS NOT NULL
+DELETE FROM products WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NOT NULL
 `
 
 func (q *Queries) HardDeleteProduct(ctx context.Context, slug string) (int64, error) {
@@ -695,7 +695,7 @@ func (q *Queries) RemoveProductDeal(ctx context.Context, arg RemoveProductDealPa
 
 const restoreProduct = `-- name: RestoreProduct :execrows
 UPDATE products SET deleted_at = NULL, updated_at = now()
-WHERE slug = $1 AND deleted_at IS NOT NULL
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NOT NULL
 `
 
 func (q *Queries) RestoreProduct(ctx context.Context, slug string) (int64, error) {

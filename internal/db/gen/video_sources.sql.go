@@ -214,7 +214,7 @@ func (q *Queries) GetVideoSourceByID(ctx context.Context, id pgtype.UUID) (Video
 const getVideoSourceBySlug = `-- name: GetVideoSourceBySlug :one
 SELECT id, author_user_id, source_type, source_url, external_id, title, description, category, thumbnail_url, thumbnail_media_id, duration_secs, status, field_values, created_at, updated_at, source_id, slug
 FROM video_sources
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 // §106 — /video/{slug} resolves bare video sources by slug (UUIDs still

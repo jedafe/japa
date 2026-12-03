@@ -7,7 +7,7 @@ SELECT count(*)
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 WHERE p.deleted_at IS NULL
-  AND ($1::text = '' OR t.slug = $1)
+  AND ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\');
 
 -- name: ListProductTypesWithCounts :many
@@ -41,7 +41,7 @@ SELECT p.id, p.slug, p.name, p.tagline, p.website_url, p.pricing_model,
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE (@type_slug::text = '' OR t.slug = @type_slug)
+WHERE (@type_slug::text = '' OR LOWER(t.slug) = LOWER(@type_slug))
   AND (@q::text = '' OR p.name ILIKE '%' || @q || '%' ESCAPE '\' OR p.slug ILIKE '%' || @q || '%' ESCAPE '\')
   AND (@status::text = 'all'
        OR (@status = 'deleted' AND p.deleted_at IS NOT NULL)
@@ -57,7 +57,7 @@ LIMIT @limit_count OFFSET @offset_count;
 SELECT count(*)
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE (@type_slug::text = '' OR t.slug = @type_slug)
+WHERE (@type_slug::text = '' OR LOWER(t.slug) = LOWER(@type_slug))
   AND (@q::text = '' OR p.name ILIKE '%' || @q || '%' ESCAPE '\' OR p.slug ILIKE '%' || @q || '%' ESCAPE '\')
   AND (@status::text = 'all'
        OR (@status = 'deleted' AND p.deleted_at IS NOT NULL)
@@ -96,10 +96,10 @@ WHERE product_id = @product_id AND media_id <> ALL(@keep::uuid[]);
 
 -- name: RestoreProduct :execrows
 UPDATE products SET deleted_at = NULL, updated_at = now()
-WHERE slug = @slug AND deleted_at IS NOT NULL;
+WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NOT NULL;
 
 -- name: HardDeleteProduct :execrows
-DELETE FROM products WHERE slug = @slug AND deleted_at IS NOT NULL;
+DELETE FROM products WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NOT NULL;
 
 -- Product deals (product_deals join — §80 product management).
 -- name: ListProductDeals :many
@@ -151,7 +151,7 @@ WHERE LOWER(slug) = LOWER(@slug)
 RETURNING id, slug, label, icon, is_enabled, config;
 
 -- name: DeleteProductType :execrows
-DELETE FROM product_types WHERE slug = @slug;
+DELETE FROM product_types WHERE LOWER(slug) = LOWER(@slug);
 
 -- Field schema for a product type: groups bound via
 -- custom_field_group_assignments(entity_class = type slug), fields joined in

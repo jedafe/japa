@@ -28,6 +28,7 @@ import (
 	"github.com/jedafe/japa/internal/features"
 	"github.com/jedafe/japa/internal/httpx"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/tiers"
 	"github.com/jedafe/japa/internal/users"
 	"github.com/jedafe/japa/internal/worker"
@@ -562,7 +563,7 @@ func (s *Service) uniqueVideoSlug(ctx context.Context, title string) string {
 	for i := range content.MaxSlugAttempts {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		if _, err := s.store.GetSourceBySlug(ctx, candidate); err != nil {
