@@ -235,20 +235,24 @@
 		error = null;
 		success = null;
 		addingMethod = true;
+		const account = newAccount.trim();
+		const currency = newCurrency.trim();
+		const scope = `withdrawal-method|${newProvider}|${account}|${currency}`;
 		const res = await createWithdrawalMethod({
 			provider: newProvider,
-			account: newAccount.trim(),
-			currency_code: newCurrency.trim(),
+			account,
+			currency_code: currency,
 			label: newLabel.trim() || undefined,
 			is_default: true,
 			step_up_token: stepUpToken
-		});
+		}, idem.for(scope));
 		addingMethod = false;
 		if (res.error) {
 			if (res.error.code === 'step_up_required') beginStepUp('method');
 			error = res.error.message;
 			return;
 		}
+		idem.drop(scope);
 		success = t('wallet.withdraw.method_added', 'Payout method added.');
 		newAccount = '';
 		newCurrency = '';

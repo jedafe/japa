@@ -137,7 +137,7 @@ func (s *Service) CalculateWithdrawal(ctx context.Context, userID pgtype.UUID, i
 
 	fiatAmount := CreditsToFiat(int(input.CreditAmount), currency)
 
-	feeAmount, feeBasis, feeRate, err := s.calculateWithdrawalFee(ctx, input.CreditAmount, fiatAmount)
+	feeAmount, feeBasis, feeRate, err := s.calculateWithdrawalFee(ctx, input.CreditAmount, fiatAmount, currency)
 	if err != nil {
 		return CalculateWithdrawalResult{}, err
 	}
@@ -511,7 +511,7 @@ func (s *Service) resolveWithdrawalCurrency(ctx context.Context, userID pgtype.U
 
 // calculateWithdrawalFee resolves the first matching active fee tier and
 // returns the fee amount, basis, and rate.
-func (s *Service) calculateWithdrawalFee(ctx context.Context, creditAmount, fiatAmount int64) (int64, string, float64, error) {
+func (s *Service) calculateWithdrawalFee(ctx context.Context, creditAmount, fiatAmount int64, currency gen.Currency) (int64, string, float64, error) {
 	tiers, err := s.store.read.ListWithdrawalFeeTiers(ctx)
 	if err != nil {
 		return 0, "", 0, fmt.Errorf("loading fee tiers: %w", err)
@@ -538,10 +538,18 @@ func (s *Service) calculateWithdrawalFee(ctx context.Context, creditAmount, fiat
 
 		var rate float64
 		if tier.FeeType == "percentage" {
-			// fee_value is basis points (e.g. 500 = 5%).
+			// fee_value is basis points (e.g. 500 = 5%). tier_mode selects the
+			// threshold/percentage basis only; the persisted fee is always fiat
+			// minor units because it is subtracted from fiat_amount. Convert
+			// credit-mode fee amounts through the same rate as the principal.
 			rate = float64(tier.FeeValue) / 100.0
 			fee = basisAmount * int64(tier.FeeValue) / 10000
+			if tier.TierMode != "fiat" {
+				fee = CreditsToFiat(int(fee), currency)
+			}
 		} else {
+			// §58: fixed fee_value is already denominated in fiat minor units,
+			// regardless of whether tier thresholds are credit- or fiat-based.
 			rate = float64(tier.FeeValue)
 			fee = int64(tier.FeeValue)
 		}

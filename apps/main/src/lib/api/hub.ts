@@ -197,7 +197,7 @@ export const createWithdrawalMethod = (body: {
 	is_default?: boolean;
 	metadata?: unknown;
 	step_up_token?: string;
-}) =>
+}, idempotencyKey?: string) =>
 	api.post<{
 		id: string;
 		provider: string;
@@ -208,7 +208,7 @@ export const createWithdrawalMethod = (body: {
 		is_default: boolean;
 		is_active: boolean;
 		metadata?: unknown;
-	}>('/me/wallet/withdrawal-methods', body);
+	}>('/me/wallet/withdrawal-methods', body, idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined);
 
 export const updateWithdrawalMethod = (id: string, body: { is_default?: boolean; is_active?: boolean }) =>
 	api.patch<{
