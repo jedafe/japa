@@ -32,6 +32,10 @@ RETURNING *;
 SELECT * FROM wallet_withdrawals
 WHERE id = @id;
 
+-- name: GetWithdrawalByIdempotencyKey :one
+SELECT * FROM wallet_withdrawals
+WHERE idempotency_key = @idempotency_key;
+
 -- name: ListWithdrawalsByUser :many
 SELECT * FROM wallet_withdrawals
 WHERE user_id = @user_id

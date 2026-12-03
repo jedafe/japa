@@ -317,6 +317,39 @@ func (q *Queries) GetWithdrawalByID(ctx context.Context, id pgtype.UUID) (Wallet
 	return i, err
 }
 
+const getWithdrawalByIdempotencyKey = `-- name: GetWithdrawalByIdempotencyKey :one
+SELECT id, user_id, credit_amount, currency_code, credits_per_unit, fiat_amount, fee_amount, fee_basis, fee_rate, net_amount, status, payout_method_id, payout_provider, provider_ref, admin_note, reviewed_by, reviewed_at, idempotency_key, created_at, updated_at FROM wallet_withdrawals
+WHERE idempotency_key = $1
+`
+
+func (q *Queries) GetWithdrawalByIdempotencyKey(ctx context.Context, idempotencyKey *string) (WalletWithdrawal, error) {
+	row := q.db.QueryRow(ctx, getWithdrawalByIdempotencyKey, idempotencyKey)
+	var i WalletWithdrawal
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.CreditAmount,
+		&i.CurrencyCode,
+		&i.CreditsPerUnit,
+		&i.FiatAmount,
+		&i.FeeAmount,
+		&i.FeeBasis,
+		&i.FeeRate,
+		&i.NetAmount,
+		&i.Status,
+		&i.PayoutMethodID,
+		&i.PayoutProvider,
+		&i.ProviderRef,
+		&i.AdminNote,
+		&i.ReviewedBy,
+		&i.ReviewedAt,
+		&i.IdempotencyKey,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getWithdrawalByProviderRef = `-- name: GetWithdrawalByProviderRef :one
 SELECT id, user_id, credit_amount, currency_code, credits_per_unit, fiat_amount, fee_amount, fee_basis, fee_rate, net_amount, status, payout_method_id, payout_provider, provider_ref, admin_note, reviewed_by, reviewed_at, idempotency_key, created_at, updated_at FROM wallet_withdrawals
 WHERE provider_ref = $1

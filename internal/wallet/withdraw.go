@@ -98,6 +98,19 @@ type WithdrawalResult struct {
 	CreatedAt      string  `json:"created_at"`
 }
 
+func withdrawalResultFromRow(w gen.WalletWithdrawal) WithdrawalResult {
+	providerRef := ""
+	if w.ProviderRef != nil {
+		providerRef = *w.ProviderRef
+	}
+	return WithdrawalResult{
+		ID: w.ID.String(), CreditAmount: w.CreditAmount, CurrencyCode: w.CurrencyCode,
+		CreditsPerUnit: w.CreditsPerUnit, FiatAmount: w.FiatAmount, FeeAmount: w.FeeAmount,
+		NetAmount: w.NetAmount, Status: w.Status, PayoutProvider: w.PayoutProvider,
+		ProviderRef: providerRef, CreatedAt: w.CreatedAt.Time.Format("2006-01-02T15:04:05Z"),
+	}
+}
+
 // CalculateWithdrawal previews the fiat value, fee, and net amount for a
 // proposed credit withdrawal without mutating state.
 //
@@ -158,6 +171,17 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 
 	if input.IdempotencyKey == "" {
 		return WithdrawalResult{}, newValidationError("idempotency_key", "Idempotency-Key is required")
+	}
+
+	// Persistent replay guard. Valkey is a response cache, not the system of
+	// record: after cache expiry the withdrawal row itself must make retries
+	// safe. Namespace by user so identical client keys cannot collide across
+	// accounts (the table-level key is globally unique).
+	persistedIdempotencyKey := userID.String() + ":" + input.IdempotencyKey
+	if existing, err := s.store.read.GetWithdrawalByIdempotencyKey(ctx, &persistedIdempotencyKey); err == nil {
+		return withdrawalResultFromRow(existing), nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return WithdrawalResult{}, fmt.Errorf("checking withdrawal idempotency: %w", err)
 	}
 
 	// SEC-W-015: a stolen session must not be able to drain a wallet.
@@ -314,7 +338,7 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 		AdminNote:      adminNote,
 		ReviewedBy:     pgtype.UUID{},
 		ReviewedAt:     pgtype.Timestamptz{},
-		IdempotencyKey: &input.IdempotencyKey,
+		IdempotencyKey: &persistedIdempotencyKey,
 	})
 	if err != nil {
 		return WithdrawalResult{}, fmt.Errorf("inserting withdrawal: %w", err)
@@ -326,7 +350,7 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 	// Namespace the persistence key — the HTTP idempotency key is scoped to
 	// this endpoint, while ledger keys are globally unique across wallet writes.
 	reference := withdrawal.ID.String()
-	ledgerIdempotencyKey := "withdrawal:" + input.IdempotencyKey
+	ledgerIdempotencyKey := "withdrawal:" + persistedIdempotencyKey
 	_, err = qtx.InsertLedgerEntry(ctx, gen.InsertLedgerEntryParams{
 		UserID:           userID,
 		LedgerType:       LedgerTypeCredits,
@@ -426,19 +450,10 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 		}
 	}
 
-	return WithdrawalResult{
-		ID:             withdrawal.ID.String(),
-		CreditAmount:   withdrawal.CreditAmount,
-		CurrencyCode:   withdrawal.CurrencyCode,
-		CreditsPerUnit: withdrawal.CreditsPerUnit,
-		FiatAmount:     withdrawal.FiatAmount,
-		FeeAmount:      withdrawal.FeeAmount,
-		NetAmount:      withdrawal.NetAmount,
-		Status:         status,
-		PayoutProvider: withdrawal.PayoutProvider,
-		ProviderRef:    providerRef,
-		CreatedAt:      withdrawal.CreatedAt.Time.Format("2006-01-02T15:04:05Z"),
-	}, nil
+	result := withdrawalResultFromRow(withdrawal)
+	result.Status = status
+	result.ProviderRef = providerRef
+	return result, nil
 }
 
 // resolveWithdrawalCurrency returns the active currency row to use for the

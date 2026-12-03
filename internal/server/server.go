@@ -6376,8 +6376,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					// SEC-W-NGN: bank_code picker for Paystack payout methods.
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
 						Get("/me/wallet/banks", walletHandlers.ListNGNBanks)
+				})
 
-					// Admin withdrawal management (Section 58 Credit Withdrawal amendment).
+				// Admin withdrawal management (Section 58 Credit Withdrawal amendment).
+				// Control-plane operations stay available when feature.withdraw is off —
+				// the feature flag gates member withdrawal use, not the operators who
+				// must settle/refund existing withdrawals or reconfigure payout rails.
+				r.Group(func(r chi.Router) {
 					// wallet.withdraw.manage is the JEOS-catalogued super_admin
 					// node for this surface; wallet.withdraw.approve is the
 					// fine-grained operational node seeded alongside it.
