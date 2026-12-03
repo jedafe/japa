@@ -1049,9 +1049,9 @@ func (s *Service) ListWithdrawalProviders(ctx context.Context) []string {
 			out = append(out, r.Type)
 		}
 	}
-	if len(out) == 0 {
-		return AllowedWithdrawalProviders
-	}
+	// Once the registry is seeded it is authoritative even when every row is
+	// inactive — that empty result is the operational kill switch, not a
+	// reason to silently re-enable the compiled-in provider list.
 	return out
 }
 
@@ -1080,8 +1080,14 @@ func (s *Service) CreateWithdrawalMethod(ctx context.Context, userID pgtype.UUID
 	// SEC-W-NGN: the payout_providers registry gates which providers and
 	// currencies are offered — is_active flips rails on/off without
 	// deploys, supported_currencies constrains the method's currency_code.
-	// Rows absent for a provider fall back to the static list so unseeded
-	// deployments keep working.
+	// Rows absent for a provider fall back to the static list only while the
+	// registry is completely unseeded. Once any rows exist, omission means the
+	// rail is not offered; otherwise deleting/disabling a row could never
+	// actually remove a provider.
+	registryRows, registryErr := s.store.read.ListPayoutProviders(ctx)
+	if registryErr != nil {
+		return gen.WalletWithdrawalMethod{}, fmt.Errorf("listing payout providers: %w", registryErr)
+	}
 	provRow, provErr := s.store.read.GetPayoutProviderByType(ctx, input.Provider)
 	if provErr == nil {
 		if !provRow.IsActive {
@@ -1104,7 +1110,7 @@ func (s *Service) CreateWithdrawalMethod(ctx context.Context, userID pgtype.UUID
 		for _, p := range AllowedWithdrawalProviders {
 			allowed[p] = true
 		}
-		if !allowed[input.Provider] {
+		if len(registryRows) > 0 || !allowed[input.Provider] {
 			return gen.WalletWithdrawalMethod{}, newValidationError("provider", "unsupported provider")
 		}
 	} else {
