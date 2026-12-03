@@ -1070,7 +1070,7 @@ func (h *Handlers) AdminCreatePayoutProvider(w http.ResponseWriter, r *http.Requ
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
 		return
 	}
-	row, err := h.Service.AdminUpsertPayoutProvider(r.Context(), PayoutProviderInput{
+	row, err := h.Service.AdminCreatePayoutProvider(r.Context(), PayoutProviderInput{
 		Type:                input.Type,
 		Name:                input.Name,
 		IsActive:            input.IsActive,

@@ -101,6 +101,13 @@ ORDER BY seq DESC LIMIT 1;
 SELECT * FROM credits_ledger
 WHERE id = @id;
 
+-- name: GetCreditLedgerEntryByPaymentID :one
+-- Original purchase grant linked to a payment — the refund webhook reversal
+-- starts here so compensating rows can carry reverses_id linkage.
+SELECT * FROM credits_ledger
+WHERE payment_id = @payment_id AND operation = 'purchase'
+ORDER BY seq ASC LIMIT 1;
+
 -- name: GetCreditRefundedTotal :one
 -- Total already refunded against an original credits entry (refund linkage
 -- enforcement: partial refunds may not exceed the original magnitude).

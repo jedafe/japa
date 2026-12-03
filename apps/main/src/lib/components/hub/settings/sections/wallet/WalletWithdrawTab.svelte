@@ -3,6 +3,7 @@
 	import { invalidateAll } from '$app/navigation';
 	import { api } from '#lib/api/client.js';
 	import { calculateWithdrawal, createWithdrawal, createWithdrawalMethod, updateWithdrawalMethod, requestStepUp, createIdemKeys } from '#lib/api/hub.js';
+	import { fiatDisplay } from '#lib/api/tips.js';
 	import type { WalletData, Withdrawal } from './types';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import AppealButton from '#lib/components/appeals/AppealButton.svelte';
@@ -111,7 +112,7 @@
 	function formatFiat(minor: number, code: string): string {
 		const currency = currencies.find((c) => c.code === code);
 		const symbol = currency?.symbol ?? '';
-		return `${symbol}${(minor / 100).toFixed(2)} ${code}`;
+		return `${symbol}${fiatDisplay(minor, code)}`;
 	}
 
 	async function calculate() {
@@ -173,6 +174,8 @@
 		}
 		const intent = stepUpIntent;
 		const token = res.data.step_up_token;
+		stepUpPassword = '';
+		stepUpCode = '';
 		stepUpIntent = null;
 		if (intent === 'withdraw') await executeWithdrawal(token);
 		else await executeAddMethod(token);

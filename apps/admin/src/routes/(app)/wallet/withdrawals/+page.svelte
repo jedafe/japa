@@ -65,7 +65,10 @@
 
 	function formatFiat(minor: number, code: string): string {
 		const c = currencies.find((x) => x.code === code);
-		return `${c?.symbol ?? ''}${(minor / 100).toFixed(2)} ${code}`;
+		const exp0 = ['BIF','CLP','DJF','GNF','ISK','JPY','KMF','KRW','PYG','RWF','UGX','VND','VUV','XAF','XOF','XPF'];
+		const exp3 = ['BHD','IQD','JOD','KWD','LYD','OMR','TND'];
+		const exp = exp0.includes(code) ? 0 : exp3.includes(code) ? 3 : 2;
+		return `${c?.symbol ?? ''}${(minor / Math.pow(10, exp)).toFixed(exp)} ${code}`;
 	}
 
 	function currencyName(code: string): string {

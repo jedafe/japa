@@ -929,6 +929,15 @@ func (s *Service) CreateRefund(ctx context.Context, input CreateRefundInput) (ge
 		return gen.PaymentRefund{}, errors.New("payment must be in 'succeeded' status to be refunded")
 	}
 
+	// Credit purchases are indivisible at the ledger reversal layer: the
+	// reversal is keyed to the purchase grant and JEOS does not define a
+	// credit-proration policy for partial fiat refunds. Until one is specified,
+	// accepting a partial refund would either strand credits or over-debit the
+	// member, so only the full net amount may be refunded.
+	if payment.PurposeType == "credit_purchase" && input.Amount != payment.Amount-payment.DiscountAmount {
+		return gen.PaymentRefund{}, errors.New("credit purchase refunds must be for the full net amount")
+	}
+
 	// Cumulative net cap: the customer was charged Amount−DiscountAmount,
 	// and earlier refunds already consumed part of it. payments.Amount is
 	// the GROSS, so capping at it alone over-refunds by the discount, and

@@ -91,11 +91,120 @@ func (s *Service) ProcessCreditPurchaseTask(ctx context.Context, payload []byte)
 		return fmt.Errorf("invalid user_id: %w", err)
 	}
 
-	if p.CreditsToGrant <= 0 {
-		return fmt.Errorf("credits_to_grant must be positive, got %d", p.CreditsToGrant)
+	if p.CreditsToGrant == 0 {
+		return fmt.Errorf("credits_to_grant must be non-zero")
+	}
+	if p.CreditsToGrant < 0 {
+		return s.reverseCreditsFromPurchase(ctx, userID, p)
 	}
 
 	return s.grantCreditsFromPurchase(ctx, userID, p)
+}
+
+// reverseCreditsFromPurchase posts the compensating debit for a refunded
+// credit purchase. The original purchase row is authoritative for the amount
+// and linkage; the task payload only identifies which payment reversed.
+// Idempotent on credit_purchase_refund:{payment_id}. An insufficient current
+// balance is retryable: the database forbids negative credit balances, so the
+// refund needs operator intervention rather than a silent skipped reversal.
+func (s *Service) reverseCreditsFromPurchase(ctx context.Context, userID pgtype.UUID, p ProcessCreditPurchasePayload) error {
+	var paymentID pgtype.UUID
+	if err := paymentID.Scan(p.PaymentID); err != nil {
+		return fmt.Errorf("invalid payment_id: %w", err)
+	}
+
+	tx, err := s.db.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := ledger.New(s.store.write.WithTx(tx))
+	lockKey := "wallet::" + userID.String()
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+		return fmt.Errorf("acquiring wallet lock: %w", err)
+	}
+
+	original, err := qtx.GetCreditLedgerEntryByPaymentID(ctx, paymentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Asynq does not order the purchase-grant and refund tasks. If the
+			// reversal arrives first it must retry until the grant lands —
+			// returning success here would let a later grant re-introduce the
+			// refunded credits permanently.
+			return fmt.Errorf("purchase grant for payment %s not visible yet", paymentID.String())
+		}
+		return fmt.Errorf("loading purchase ledger entry: %w", err)
+	}
+	if original.UserID != userID {
+		return fmt.Errorf("purchase ledger user mismatch")
+	}
+	if original.Amount <= 0 {
+		return fmt.Errorf("purchase ledger entry %s is not a positive grant", original.ID.String())
+	}
+
+	refunded, err := qtx.GetCreditRefundedTotal(ctx, original.ID)
+	if err != nil {
+		return fmt.Errorf("reading refunded total: %w", err)
+	}
+	debit := original.Amount - refunded
+	if debit <= 0 {
+		return nil
+	}
+
+	currentBalance, err := qtx.GetLatestBalance(ctx, gen.GetLatestBalanceParams{
+		UserID:     userID,
+		LedgerType: LedgerTypeCredits,
+	})
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("getting credits balance: %w", err)
+		}
+		currentBalance = 0
+	}
+	newBalance := currentBalance - debit
+	if newBalance < 0 {
+		return fmt.Errorf("%w: credit purchase refund exceeds remaining balance (current=%d, reversal=%d)", errpkg.ErrInsufficientBalance, currentBalance, debit)
+	}
+
+	idempotencyKey := "credit_purchase_refund:" + paymentID.String()
+	source := "credit_purchase_refund"
+	reference := "refund:credit_purchase:" + paymentID.String()
+	reason := "credit purchase refunded"
+	if _, err = qtx.InsertCreditLedgerEntry(ctx, gen.InsertCreditLedgerEntryParams{
+		UserID:           userID,
+		Operation:        OperationRefund,
+		Amount:           -debit,
+		ResultingBalance: newBalance,
+		Source:           &source,
+		Reference:        &reference,
+		IdempotencyKey:   &idempotencyKey,
+		Reason:           &reason,
+		PaymentID:        paymentID,
+		ReversesID:       original.ID,
+	}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil
+		}
+		return fmt.Errorf("inserting credit purchase reversal: %w", err)
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"payment_id": paymentID.String(), "entry_id": original.ID.String(),
+		"amount": -debit, "balance_after": newBalance, "reason": reason,
+	})
+	if err := qtx.InsertWalletAuditLog(ctx, gen.InsertWalletAuditLogParams{
+		ActorUserID: pgtype.UUID{},
+		ActionType:  "wallet.credit_purchase_refund",
+		TargetType:  strPtr("credits_ledger"),
+		TargetID:    original.ID,
+		Metadata:    meta,
+	}); err != nil {
+		return fmt.Errorf("writing credit purchase refund audit log: %w", err)
+	}
+
+	return tx.Commit(ctx)
 }
 
 // grantCreditsFromPurchase inserts a credits ledger entry for a successful

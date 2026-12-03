@@ -120,6 +120,13 @@ SELECT * FROM wallet_withdrawal_fee_tiers
 WHERE is_active = true
 ORDER BY position, min_amount;
 
+-- name: ListAllWithdrawalFeeTiers :many
+-- Admin CRUD list — includes inactive rows so deactivated tiers remain
+-- inspectable and can be reactivated. Quote calculation uses the active-only
+-- ListWithdrawalFeeTiers query above.
+SELECT * FROM wallet_withdrawal_fee_tiers
+ORDER BY position, min_amount;
+
 -- name: InsertWithdrawalFeeTier :one
 INSERT INTO wallet_withdrawal_fee_tiers (min_amount, max_amount, fee_type, fee_value, tier_mode, is_active, position) VALUES (@min_amount, @max_amount, @fee_type, @fee_value, @tier_mode, @is_active, @position)
 RETURNING *;

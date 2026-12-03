@@ -540,6 +540,45 @@ func (q *Queries) InsertWithdrawalMethod(ctx context.Context, arg InsertWithdraw
 	return i, err
 }
 
+const listAllWithdrawalFeeTiers = `-- name: ListAllWithdrawalFeeTiers :many
+SELECT id, min_amount, max_amount, fee_type, fee_value, tier_mode, is_active, position, created_at, updated_at FROM wallet_withdrawal_fee_tiers
+ORDER BY position, min_amount
+`
+
+// Admin CRUD list — includes inactive rows so deactivated tiers remain
+// inspectable and can be reactivated. Quote calculation uses the active-only
+// ListWithdrawalFeeTiers query above.
+func (q *Queries) ListAllWithdrawalFeeTiers(ctx context.Context) ([]WalletWithdrawalFeeTier, error) {
+	rows, err := q.db.Query(ctx, listAllWithdrawalFeeTiers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalletWithdrawalFeeTier
+	for rows.Next() {
+		var i WalletWithdrawalFeeTier
+		if err := rows.Scan(
+			&i.ID,
+			&i.MinAmount,
+			&i.MaxAmount,
+			&i.FeeType,
+			&i.FeeValue,
+			&i.TierMode,
+			&i.IsActive,
+			&i.Position,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPayoutProviders = `-- name: ListPayoutProviders :many
 SELECT id, type, name, is_active, is_default, config, supported_currencies, created_at, updated_at FROM payout_providers
 

@@ -1295,6 +1295,12 @@ func (s *Service) UpdateWithdrawalMethod(ctx context.Context, userID, methodID p
 	if input.IsActive != nil {
 		isActive = *input.IsActive
 	}
+	// Deactivating the current default implicitly clears default-ness; the
+	// §58 contract is "set default / deactivate", not a validation trap that
+	// forces callers to understand the interaction between the two flags.
+	if input.IsActive != nil && !*input.IsActive && input.IsDefault == nil {
+		isDefault = false
+	}
 	if isDefault && !isActive {
 		return gen.WalletWithdrawalMethod{}, newValidationError("is_default", "an inactive payout method cannot be the default")
 	}
@@ -1370,6 +1376,19 @@ func (s *Service) AdminListPayoutProviders(ctx context.Context) ([]gen.PayoutPro
 		return nil, fmt.Errorf("listing payout providers: %w", err)
 	}
 	return rows, nil
+}
+
+// AdminCreatePayoutProvider creates a provider configuration. POST semantics
+// are create-only: an existing type is a conflict rather than an accidental
+// overwrite of the live rail configuration.
+func (s *Service) AdminCreatePayoutProvider(ctx context.Context, input PayoutProviderInput) (gen.PayoutProvider, error) {
+	input.Type = strings.TrimSpace(input.Type)
+	if _, err := s.store.read.GetPayoutProviderByType(ctx, input.Type); err == nil {
+		return gen.PayoutProvider{}, fmt.Errorf("%w: payout provider %s already exists", errpkg.ErrDuplicate, input.Type)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return gen.PayoutProvider{}, fmt.Errorf("checking payout provider type: %w", err)
+	}
+	return s.AdminUpsertPayoutProvider(ctx, input)
 }
 
 // AdminUpsertPayoutProvider creates or replaces a provider configuration by type.
@@ -1478,10 +1497,11 @@ func validateFeeTierInput(input WithdrawalFeeTierInput) error {
 	return nil
 }
 
-// AdminListWithdrawalFeeTiers returns active fee tiers. The §58 admin list is
-// operational configuration for future quotes; inactive rows are audit history.
+// AdminListWithdrawalFeeTiers returns every fee tier, including inactive rows,
+// so the admin CRUD surface can inspect and reactivate deactivated tiers. Quote
+// calculation continues to use the active-only query.
 func (s *Service) AdminListWithdrawalFeeTiers(ctx context.Context) ([]gen.WalletWithdrawalFeeTier, error) {
-	rows, err := s.store.read.ListWithdrawalFeeTiers(ctx)
+	rows, err := s.store.read.ListAllWithdrawalFeeTiers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing withdrawal fee tiers: %w", err)
 	}

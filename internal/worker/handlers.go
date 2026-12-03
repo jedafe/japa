@@ -1323,20 +1323,24 @@ func HandleFormExpirePendingSubmissions(ctx context.Context, _ *asynq.Task) erro
 func reversePaymentSideEffects(ctx context.Context, p gen.Payment) error {
 	switch p.PurposeType {
 	case "credit_purchase":
-		// Reverse the wallet credit grant by enqueueing a negative grant.
+		// Reverse the wallet credit grant by enqueueing a negative grant. The
+		// wallet task uses the original payment-linked ledger row as the amount
+		// authority; the payload magnitude is only a sign marker, so malformed
+		// or missing metadata must not silently skip the reversal.
 		if taskEnqueuer != nil {
 			creditsToGrant, currencyCode := parseCreditPurchaseMetadata(p.Metadata)
-			if creditsToGrant > 0 {
-				reversalPayload, _ := json.Marshal(map[string]any{
-					"payment_id": p.ID.String(),
+			if creditsToGrant <= 0 {
+				creditsToGrant = 1
+			}
+			reversalPayload, _ := json.Marshal(map[string]any{
+				"payment_id": p.ID.String(),
 
-					"user_id":          p.UserID.String(),
-					"credits_to_grant": -creditsToGrant, // negative = debit
-					"currency_code":    currencyCode,
-				})
-				if err := taskEnqueuer.Enqueue(TypeWalletProcessCreditPurchase, reversalPayload); err != nil {
-					return fmt.Errorf("enqueue credit reversal: %w", err)
-				}
+				"user_id":          p.UserID.String(),
+				"credits_to_grant": -creditsToGrant, // negative = debit
+				"currency_code":    currencyCode,
+			})
+			if err := taskEnqueuer.Enqueue(TypeWalletProcessCreditPurchase, reversalPayload); err != nil {
+				return fmt.Errorf("enqueue credit reversal: %w", err)
 			}
 		}
 	case "course_access":

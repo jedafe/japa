@@ -466,6 +466,36 @@ func (q *Queries) GetCreditLedgerEntryByID(ctx context.Context, id pgtype.UUID) 
 	return i, err
 }
 
+const getCreditLedgerEntryByPaymentID = `-- name: GetCreditLedgerEntryByPaymentID :one
+SELECT id, seq, user_id, operation, amount, resulting_balance, source, actor_user_id, reference, idempotency_key, reason, payment_id, reverses_id, created_at FROM credits_ledger
+WHERE payment_id = $1 AND operation = 'purchase'
+ORDER BY seq ASC LIMIT 1
+`
+
+// Original purchase grant linked to a payment — the refund webhook reversal
+// starts here so compensating rows can carry reverses_id linkage.
+func (q *Queries) GetCreditLedgerEntryByPaymentID(ctx context.Context, paymentID pgtype.UUID) (CreditsLedger, error) {
+	row := q.db.QueryRow(ctx, getCreditLedgerEntryByPaymentID, paymentID)
+	var i CreditsLedger
+	err := row.Scan(
+		&i.ID,
+		&i.Seq,
+		&i.UserID,
+		&i.Operation,
+		&i.Amount,
+		&i.ResultingBalance,
+		&i.Source,
+		&i.ActorUserID,
+		&i.Reference,
+		&i.IdempotencyKey,
+		&i.Reason,
+		&i.PaymentID,
+		&i.ReversesID,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getCreditLedgerEntryByReference = `-- name: GetCreditLedgerEntryByReference :one
 SELECT id, seq, user_id, operation, amount, resulting_balance, source, actor_user_id, reference, idempotency_key, reason, payment_id, reverses_id, created_at FROM credits_ledger
 WHERE user_id = $1 AND reference = $2
