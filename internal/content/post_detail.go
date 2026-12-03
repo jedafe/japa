@@ -8,10 +8,10 @@ package content
 
 import (
 	"encoding/json"
-	"strings"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jedafe/japa/internal/auth"
@@ -112,6 +112,10 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 			content.BodyHtml = redactedHTML
 			erasedIDs = ids
 		}
+	}
+
+	if content.ContentType == TypeReview {
+		content.FieldValues = hydrateReviewFieldValues(r.Context(), h.Service.read, content.FieldValues)
 	}
 
 	// Same public detail DTO as GET /content/{slug}, with reaction_count included.

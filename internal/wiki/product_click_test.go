@@ -28,8 +28,8 @@ func TestAppendProviderTracking(t *testing.T) {
 	if got != "https://provider.example/path?a=1&aff=jc" {
 		t.Fatalf("unexpected url: %q", got)
 	}
-	got = appendProviderTracking("https://provider.example/path?aff=existing", "aff", "jc")
-	if got != "https://provider.example/path?aff=existing" {
-		t.Fatalf("must not overwrite existing tracking: %q", got)
+	got = appendProviderTracking("https://provider.example/path?aff=foreign", "aff", "jc")
+	if got != "https://provider.example/path?aff=jc" {
+		t.Fatalf("platform tracking must replace stale/foreign tracking: %q", got)
 	}
 }

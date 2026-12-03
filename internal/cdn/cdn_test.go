@@ -200,6 +200,7 @@ func TestContentRoutePrefixParity(t *testing.T) {
 		"video":           "/video/",
 		"list":            "/list/",
 		"news":            "/news/",
+		"review":          "/review/",
 	}
 	for k, v := range want {
 		if got := model.LinkPathFor(k); got != v {

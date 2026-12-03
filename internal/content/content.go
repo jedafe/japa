@@ -187,6 +187,7 @@ var validVisibilities = map[string]bool{
 // supports, but rejects clearly invalid values.
 var validContentTypes = map[string]bool{
 	TypeBlogPost:       true,
+	TypeReview:         true,
 	TypeDiscussion:     true,
 	TypePage:           true,
 	TypeComparison:     true,
@@ -239,6 +240,7 @@ func ContentTypes() []string {
 // Ref: japaconnect-engineering/sections/14-content-type-system.md.
 var ContentTypeLabels = map[string]string{
 	TypeBlogPost:       "Blog Post",
+	TypeReview:         "Review",
 	TypeDiscussion:     "Discussion",
 	TypePage:           "Page",
 	TypeComparison:     "Comparison",

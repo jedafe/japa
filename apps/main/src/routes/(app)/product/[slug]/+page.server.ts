@@ -28,6 +28,7 @@ export interface ProductProvider {
 	provider_id: string;
 	provider_slug?: string;
 	name: string;
+	base_url?: string;
 	price_from?: number | null;
 	offer_url?: string;
 	has_deal?: boolean;

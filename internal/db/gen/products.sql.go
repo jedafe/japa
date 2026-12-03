@@ -470,12 +470,18 @@ WHERE c.id = $1
     c.field_values->>'product_id' = CAST($2 AS text)
     OR c.field_values->>'product_slug' = CAST($3 AS text)
   )
+  AND EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(c.field_values->'providers') AS provider_row
+    WHERE provider_row->>'provider_id' = CAST($4 AS text)
+  )
 `
 
 type GetPublishedReviewAttributionParams struct {
 	ContentID   pgtype.UUID `json:"content_id"`
 	ProductID   string      `json:"product_id"`
 	ProductSlug string      `json:"product_slug"`
+	ProviderID  string      `json:"provider_id"`
 }
 
 type GetPublishedReviewAttributionRow struct {
@@ -484,10 +490,16 @@ type GetPublishedReviewAttributionRow struct {
 }
 
 // Validate optional review attribution on a product provider click. The review
-// must be published, live, and reference the same product. product_slug is
-// accepted for rows written before the form carried product_id (§14/ADR-142).
+// must be published, live, reference the same product, and include the clicked
+// provider in its selected providers repeater. product_slug is accepted for
+// rows written before the form carried product_id (§14/ADR-142).
 func (q *Queries) GetPublishedReviewAttribution(ctx context.Context, arg GetPublishedReviewAttributionParams) (GetPublishedReviewAttributionRow, error) {
-	row := q.db.QueryRow(ctx, getPublishedReviewAttribution, arg.ContentID, arg.ProductID, arg.ProductSlug)
+	row := q.db.QueryRow(ctx, getPublishedReviewAttribution,
+		arg.ContentID,
+		arg.ProductID,
+		arg.ProductSlug,
+		arg.ProviderID,
+	)
 	var i GetPublishedReviewAttributionRow
 	err := row.Scan(&i.ID, &i.AuthorID)
 	return i, err
@@ -828,6 +840,33 @@ func (q *Queries) RestoreProduct(ctx context.Context, slug string) (int64, error
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const syncProductReviewStats = `-- name: SyncProductReviewStats :exec
+WITH stats AS (
+    SELECT AVG((c.field_values->>'rating')::numeric) AS rating_avg,
+           count(*)::integer AS review_count
+    FROM contents c
+    WHERE c.content_type = 'review'
+      AND c.status = 'published'
+      AND c.deleted_at IS NULL
+      AND c.field_values->>'product_id' = CAST($1 AS text)
+      AND c.field_values->>'rating' ~ '^[1-5](\.0+)?$'
+)
+UPDATE products p
+SET rating_avg = stats.rating_avg,
+    review_count = stats.review_count,
+    updated_at = now()
+FROM stats
+WHERE p.id = $1
+`
+
+// Recompute the denormalized product review rollup after a review lifecycle
+// write. Only live published rows count; malformed legacy ratings are ignored
+// rather than breaking the rollup. product_id is the authoritative §14 key.
+func (q *Queries) SyncProductReviewStats(ctx context.Context, productID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, syncProductReviewStats, productID)
+	return err
 }
 
 const updateProductType = `-- name: UpdateProductType :one

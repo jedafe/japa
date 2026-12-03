@@ -342,3 +342,23 @@ func TestTypeFeedsIncludesNewsRouteFamily(t *testing.T) {
 		t.Fatalf("LinkPathFor(news) = %q, want /news/", got)
 	}
 }
+
+func TestTypeFeedsIncludesReviewRouteFamily(t *testing.T) {
+	t.Parallel()
+
+	var found bool
+	for _, feed := range model.TypeFeeds() {
+		if feed.Prefix == "review" {
+			found = true
+			if feed.ContentType != "review" || feed.Label != "Reviews" {
+				t.Fatalf("review feed registration = %+v, want content type review and label Reviews", feed)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("TypeFeeds missing the /review/feed.xml registration")
+	}
+	if got := model.LinkPathFor("review"); got != "/review/" {
+		t.Fatalf("LinkPathFor(review) = %q, want /review/", got)
+	}
+}

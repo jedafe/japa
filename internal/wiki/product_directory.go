@@ -54,6 +54,7 @@ type ProductProviderDTO struct {
 	ProviderID   string   `json:"provider_id"`
 	ProviderSlug string   `json:"provider_slug,omitempty"`
 	Name         string   `json:"name"`
+	BaseURL      string   `json:"base_url,omitempty"`
 	PriceFrom    *float64 `json:"price_from,omitempty"`
 	OfferURL     string   `json:"offer_url,omitempty"`
 	HasDeal      bool     `json:"has_deal"`
@@ -283,6 +284,9 @@ func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 			}
 			if pp.OfferUrl != nil {
 				d.OfferURL = *pp.OfferUrl
+			}
+			if pp.BaseUrl != nil {
+				d.BaseURL = *pp.BaseUrl
 			}
 			dto.Providers = append(dto.Providers, d)
 		}

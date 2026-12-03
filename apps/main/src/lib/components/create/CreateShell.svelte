@@ -331,12 +331,12 @@
 	const isReview = $derived(selectedType.value === 'review');
 	const reviewValidationError = $derived.by(() => {
 		if (!isReview) return '';
-		const slug = typeof reviewFieldValues.product_slug === 'string' ? reviewFieldValues.product_slug.trim() : '';
+		const productID = typeof reviewFieldValues.product_id === 'string' ? reviewFieldValues.product_id.trim() : '';
 		const rating = Number(reviewFieldValues.rating ?? 0);
 		const providers = Array.isArray(reviewFieldValues.providers) ? reviewFieldValues.providers : [];
-		if (!slug) return t('review.validation_product', 'Select a product.');
-		if (!Number.isInteger(rating) || rating < 1 || rating > 5) return t('review.validation_rating', 'Choose a rating from 1 to 5.');
-		if (providers.length === 0) return t('review.validation_providers', 'Select at least one provider.');
+		if (!productID) return 'review.validation_product';
+		if (!Number.isInteger(rating) || rating < 1 || rating > 5) return 'review.validation_rating';
+		if (providers.length === 0) return 'review.validation_providers';
 		return '';
 	});
 
@@ -834,6 +834,7 @@
 		{:else if selectedType.formKind === 'review'}
 			<ReviewForm
 				initial={draft?.content_type === 'review' ? draft.field_values : null}
+				html={bodyHtml}
 				defaultEditor={defaultEditor}
 				onvalues={(fv: Record<string, unknown>) => { reviewFieldValues = fv; }}
 				onhtml={(v: string) => { bodyHtml = v; }}

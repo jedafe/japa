@@ -195,8 +195,9 @@ WHERE LOWER(p.slug) = LOWER(@slug)
   AND p.deleted_at IS NULL;
 
 -- Validate optional review attribution on a product provider click. The review
--- must be published, live, and reference the same product. product_slug is
--- accepted for rows written before the form carried product_id (§14/ADR-142).
+-- must be published, live, reference the same product, and include the clicked
+-- provider in its selected providers repeater. product_slug is accepted for
+-- rows written before the form carried product_id (§14/ADR-142).
 -- name: GetPublishedReviewAttribution :one
 SELECT c.id, c.author_id
 FROM contents c
@@ -207,6 +208,11 @@ WHERE c.id = @content_id
   AND (
     c.field_values->>'product_id' = CAST(@product_id AS text)
     OR c.field_values->>'product_slug' = CAST(@product_slug AS text)
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(c.field_values->'providers') AS provider_row
+    WHERE provider_row->>'provider_id' = CAST(@provider_id AS text)
   );
 
 -- name: InsertAffiliateProviderClick :exec
@@ -217,3 +223,24 @@ INSERT INTO affiliate_provider_clicks (
     @product_id, @provider_id, sqlc.narg(content_id), sqlc.narg(author_user_id),
     @destination_url, sqlc.narg(referrer_url), sqlc.narg(ip_hash), sqlc.narg(user_agent_hash)
 );
+
+-- Recompute the denormalized product review rollup after a review lifecycle
+-- write. Only live published rows count; malformed legacy ratings are ignored
+-- rather than breaking the rollup. product_id is the authoritative §14 key.
+-- name: SyncProductReviewStats :exec
+WITH stats AS (
+    SELECT AVG((c.field_values->>'rating')::numeric) AS rating_avg,
+           count(*)::integer AS review_count
+    FROM contents c
+    WHERE c.content_type = 'review'
+      AND c.status = 'published'
+      AND c.deleted_at IS NULL
+      AND c.field_values->>'product_id' = CAST(@product_id AS text)
+      AND c.field_values->>'rating' ~ '^[1-5](\.0+)?$'
+)
+UPDATE products p
+SET rating_avg = stats.rating_avg,
+    review_count = stats.review_count,
+    updated_at = now()
+FROM stats
+WHERE p.id = @product_id;

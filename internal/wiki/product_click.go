@@ -18,6 +18,7 @@ import (
 	"github.com/jedafe/japa/internal/clientip"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -51,10 +52,10 @@ func appendProviderTracking(rawURL, param, value string) string {
 	if err != nil {
 		return rawURL
 	}
+	// The platform's configured tracking value wins — an offer URL already
+	// carrying a foreign/stale tag is rewritten, matching coupon resolution.
 	q := u.Query()
-	if q.Get(param) == "" {
-		q.Set(param, value)
-	}
+	q.Set(param, value)
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -79,6 +80,7 @@ func (h *Handlers) resolveReviewAttribution(ctx context.Context, target gen.GetP
 		ContentID:   contentID,
 		ProductID:   target.ProductID.String(),
 		ProductSlug: target.ProductSlug,
+		ProviderID:  target.ProviderID.String(),
 	})
 	if err != nil {
 		return zero, zero
@@ -126,9 +128,19 @@ func (h *Handlers) HandleProductProviderGo(w http.ResponseWriter, r *http.Reques
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_provider_id", "Invalid provider id")
 		return
 	}
+	requestedSlug := chi.URLParam(r, "slug")
 	target, err := h.service.store.read.GetProductProviderClickTarget(ctx, gen.GetProductProviderClickTargetParams{
-		Slug: chi.URLParam(r, "slug"), ProviderID: providerID,
+		Slug: requestedSlug, ProviderID: providerID,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Reviews denormalize the slug at write time for rendering. Resolve a
+		// rename chain before giving up so those published CTAs survive renames.
+		if renamed, ok := slugredirect.Resolve(ctx, h.service.store.read, "product", requestedSlug); ok && renamed != requestedSlug {
+			target, err = h.service.store.read.GetProductProviderClickTarget(ctx, gen.GetProductProviderClickTargetParams{
+				Slug: renamed, ProviderID: providerID,
+			})
+		}
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			errpkg.WriteError(w, http.StatusNotFound, "product_provider_not_found", "Product provider not found")
@@ -155,7 +167,7 @@ func (h *Handlers) HandleProductProviderGo(w http.ResponseWriter, r *http.Reques
 	fresh := true
 	if h.service.vk != nil {
 		key := valkey.MustKey("product_provider_click_dedup:%s:%s:%s:%s",
-			target.ProductID.String(), target.ProviderID.String(), ipHash, time.Now().Format("2006-01-02-15"))
+			target.ProductID.String(), target.ProviderID.String(), ipHash, time.Now().UTC().Format("2006-01-02-15"))
 		if ok, derr := h.service.vk.SetNX(ctx, key, "1", time.Hour).Result(); derr == nil {
 			fresh = ok
 		} else {
@@ -166,5 +178,8 @@ func (h *Handlers) HandleProductProviderGo(w http.ResponseWriter, r *http.Reques
 		h.enqueueProviderClick(ctx, target, contentID, authorID, destination, ipHash, uaHash, r.Referer())
 	}
 
+	// Click-through redirects must reach the server on every click; otherwise
+	// a heuristic browser/proxy cache can suppress later attribution events.
+	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, destination, http.StatusFound)
 }

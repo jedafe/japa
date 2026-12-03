@@ -1441,10 +1441,23 @@ func (h *Handlers) HandleListProductProviders(w http.ResponseWriter, r *http.Req
 	}
 	items := make([]map[string]any, 0, len(rows))
 	for _, pp := range rows {
+		d := ProductProviderDTO{
+			ProviderID:   pp.ProviderID.String(),
+			ProviderSlug: pp.ProviderSlug,
+			Name:         pp.Name,
+			PriceFrom:    numToFloatPtr(pp.PriceFrom),
+			HasDeal:      pp.HasDeal,
+		}
+		if pp.OfferUrl != nil {
+			d.OfferURL = *pp.OfferUrl
+		}
+		if pp.BaseUrl != nil {
+			d.BaseURL = *pp.BaseUrl
+		}
 		items = append(items, map[string]any{
-			"provider_id": pp.ProviderID.String(), "provider_slug": pp.ProviderSlug,
-			"name": pp.Name, "price_from": pp.PriceFrom, "offer_url": pp.OfferUrl,
-			"has_deal": pp.HasDeal,
+			"provider_id": d.ProviderID, "provider_slug": d.ProviderSlug,
+			"name": d.Name, "base_url": d.BaseURL, "price_from": d.PriceFrom,
+			"offer_url": d.OfferURL, "has_deal": d.HasDeal,
 		})
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"items": items}})

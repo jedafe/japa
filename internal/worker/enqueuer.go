@@ -299,6 +299,8 @@ var taskTier = func() map[string]string {
 		TypeJobsNotifyApplicationStatus,
 		TypeImportProcessSource,
 		TypeAffiliateRecordClick,
+		TypeAffiliateRecordProviderClick,
+		TypeProductSyncReviewStats,
 		// §91 Embassy Appointment Alerter (ADR-099) — default tier per spec.
 		TypeEmbassyPoll,
 		// §86 Community Calendar (ADR-094) — daily reminders on default tier.
@@ -630,6 +632,8 @@ var taskTypeCatalog = []struct {
 	{TypeSubscriptionWebhookProcess, "critical", "Process subscription lifecycle webhook (activate/renew/past_due/cancel)"},
 	{TypeSubscriptionExpirySweep, "low", "Expire subscriptions past entitlement window + downgrade tier"},
 	{TypeAffiliateRecordClick, "default", "Record affiliate link click"},
+	{TypeAffiliateRecordProviderClick, "default", "Record product provider click-through"},
+	{TypeProductSyncReviewStats, "default", "Recompute product review rating/count rollup"},
 	{TypeAffiliateCreditCommission, "critical", "Credit affiliate commission (financial side effect — §56, BUG-012)"},
 	{TypeAffiliateExpireCheck, "low", "Expire stale affiliate links"},
 	{TypeContentScanAffiliateLinks, "low", "Scan content for unregistered affiliate links and record results for moderation"},

@@ -215,11 +215,21 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		const v = article.field_values?.product_slug;
 		return typeof v === 'string' ? v.trim() : '';
 	});
+	const reviewPros = $derived.by(() => {
+		if (article.content_type !== 'review') return '';
+		const v = article.field_values?.pros;
+		return typeof v === 'string' ? v.trim() : '';
+	});
+	const reviewCons = $derived.by(() => {
+		if (article.content_type !== 'review') return '';
+		const v = article.field_values?.cons;
+		return typeof v === 'string' ? v.trim() : '';
+	});
 	const reviewProviders = $derived.by(() => {
-		if (article.content_type !== 'review' || !reviewProductSlug) return [] as { provider_id: string; name: string; price_from?: string }[];
+		if (article.content_type !== 'review' || !reviewProductSlug) return [] as { provider_id: string; name: string; price_from?: number | string }[];
 		const raw = article.field_values?.providers;
 		if (!Array.isArray(raw)) return [];
-		return raw.filter((p): p is { provider_id: string; name: string; price_from?: string } =>
+		return raw.filter((p): p is { provider_id: string; name: string; price_from?: number | string } =>
 			!!p && typeof p === 'object' &&
 			typeof (p as Record<string, unknown>).provider_id === 'string' &&
 			typeof (p as Record<string, unknown>).name === 'string'
@@ -706,6 +716,23 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			</section>
 		{/if}
 
+		{#if reviewPros || reviewCons}
+			<section class="mt-6 grid gap-3 sm:grid-cols-2" aria-label={t('review.pros_cons', 'Pros and cons')}>
+				{#if reviewPros}
+					<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+						<h2 class="text-sm font-semibold text-[var(--color-text)]">{t('review.pros', 'Pros')}</h2>
+						<p class="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-subtle)]">{reviewPros}</p>
+					</div>
+				{/if}
+				{#if reviewCons}
+					<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+						<h2 class="text-sm font-semibold text-[var(--color-text)]">{t('review.cons', 'Cons')}</h2>
+						<p class="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-subtle)]">{reviewCons}</p>
+					</div>
+				{/if}
+			</section>
+		{/if}
+
 		{#if reviewProviders.length > 0}
 			<section class="mt-6 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4" aria-labelledby="review-providers-heading">
 				<h2 id="review-providers-heading" class="text-sm font-semibold text-[var(--color-text)]">{t('review.providers_heading', 'Where to get it')}</h2>
@@ -713,7 +740,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					{#each reviewProviders as provider (provider.provider_id)}
 						<div class="flex items-center gap-3 py-2.5">
 							<span class="min-w-0 flex-1 truncate text-sm font-medium text-[var(--color-text)]">{provider.name}</span>
-							{#if provider.price_from}<span class="text-sm tabular-nums text-[var(--color-muted)]">${provider.price_from}</span>{/if}
+							{#if provider.price_from}<span class="text-sm tabular-nums text-[var(--color-muted)]">{provider.price_from}</span>{/if}
 							<a href={reviewProviderHref(provider.provider_id)} target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]">
 								{t('product.get_it', 'Get it')} <ExternalLink size={12} />
 							</a>

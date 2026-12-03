@@ -1117,6 +1117,22 @@ func (h *Handlers) CreateContent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// §80/001073: review creation carries its own review.create node in
+	// addition to the route's generic content.create grant (same pattern as
+	// story.create/list.create — the composer must not bypass RBAC).
+	if input.ContentType == TypeReview {
+		allowed := false
+		if resolver := rbac.FromContext(r.Context()); resolver != nil {
+			allowed = resolver.IsSuperAdmin(r.Context(), user.UserID) ||
+				resolver.HasPermission(r.Context(), user.UserID, "review.create")
+		}
+		if !allowed {
+			errpkg.WriteError(w, http.StatusForbidden, "review_permission_required",
+				"Your account isn't allowed to create reviews — contact an administrator if you need access")
+			return
+		}
+	}
+
 	// §42: a flagged-off content type can't be created — generalized from
 	// the U17 list.enabled killswitch to every mapped type. The
 	// list_feature_disabled error code stays stable for lists.
@@ -1161,7 +1177,7 @@ func (h *Handlers) CreateContent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if input.ContentType == TypeReview {
-		if err := validateReviewFieldValues(r.Context(), h.Service.read, input.FieldValues); err != nil {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, input.FieldValues, reviewStatusRequiresComplete(input.Status)); err != nil {
 			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
 			return
 		}
@@ -1561,6 +1577,10 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 			content.BodyHtml = redactedHTML
 			erasedIDs = ids
 		}
+	}
+
+	if content.ContentType == TypeReview {
+		content.FieldValues = hydrateReviewFieldValues(r.Context(), h.Service.read, content.FieldValues)
 	}
 
 	// Enriched response DTO — mirrors GET /blog/{slug} (author name, avatar,
@@ -2198,10 +2218,23 @@ func (h *Handlers) UpdateContent(w http.ResponseWriter, r *http.Request) {
 		input.FieldValues = fv
 	}
 
-	if prevContent.ContentType == TypeReview && len(input.FieldValues) > 0 {
-		if err := validateReviewFieldValues(r.Context(), h.Service.read, input.FieldValues); err != nil {
-			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
-			return
+	if prevContent.ContentType == TypeReview {
+		effectiveStatus := prevContent.Status
+		if input.Status != "" {
+			effectiveStatus = input.Status
+		}
+		if len(input.FieldValues) > 0 || reviewStatusRequiresComplete(effectiveStatus) {
+			// Unlike listicles (§14 list amendment), review field_values PATCHes
+			// replace the object wholesale; validating a merged object here would
+			// bless a write that drops product/providers from the stored row.
+			effectiveReviewFields := prevContent.FieldValues
+			if len(input.FieldValues) > 0 {
+				effectiveReviewFields = input.FieldValues
+			}
+			if err := validateReviewFieldValues(r.Context(), h.Service.read, effectiveReviewFields, reviewStatusRequiresComplete(effectiveStatus)); err != nil {
+				errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
+				return
+			}
 		}
 	}
 
@@ -2730,6 +2763,13 @@ func (h *Handlers) PublishContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if prevContent.ContentType == TypeReview {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, prevContent.FieldValues, true); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Review product, rating, and providers are required before publishing")
+			return
+		}
+	}
+
 	// §79: a story's destination country is structural — without it the
 	// story_meta row cannot exist and the post would vanish from the wall.
 	// Drafts may be incomplete, but a publish/review transition must reject
@@ -2927,6 +2967,13 @@ func (h *Handlers) ScheduleContent(w http.ResponseWriter, r *http.Request) {
 	if !canSchedule {
 		errpkg.WriteError(w, http.StatusForbidden, "not_author", "You can only schedule your own content")
 		return
+	}
+
+	if prevContent.ContentType == TypeReview {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, prevContent.FieldValues, true); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Review product, rating, and providers are required before scheduling")
+			return
+		}
 	}
 
 	// BUG-CE-011: scheduling is a publish transition — the body must meet

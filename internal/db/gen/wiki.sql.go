@@ -2740,8 +2740,16 @@ func (q *Queries) ListOrganizationsForWiki(ctx context.Context, arg ListOrganiza
 }
 
 const listProductProviders = `-- name: ListProductProviders :many
-SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, pp.price_from, pp.offer_url,
-       EXISTS (SELECT 1 FROM coupons c WHERE c.provider_id = pp.provider_id AND c.status = 'active') AS has_deal
+SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, pp.price_from, pp.offer_url,
+       EXISTS (
+           SELECT 1 FROM coupons c
+           WHERE c.provider_id = pp.provider_id
+             AND c.status = 'active'
+             AND c.organization_id IS NULL
+             AND ap.is_active
+             AND (c.valid_from IS NULL OR c.valid_from <= now())
+             AND (c.expires_at IS NULL OR c.expires_at > now())
+       ) AS has_deal
 FROM product_providers pp
 JOIN affiliate_providers ap ON ap.id = pp.provider_id
 WHERE pp.product_id = $1
@@ -2752,6 +2760,7 @@ type ListProductProvidersRow struct {
 	ProviderID   pgtype.UUID    `json:"provider_id"`
 	Name         string         `json:"name"`
 	ProviderSlug string         `json:"provider_slug"`
+	BaseUrl      *string        `json:"base_url"`
 	PriceFrom    pgtype.Numeric `json:"price_from"`
 	OfferUrl     *string        `json:"offer_url"`
 	HasDeal      bool           `json:"has_deal"`
@@ -2770,6 +2779,7 @@ func (q *Queries) ListProductProviders(ctx context.Context, productID pgtype.UUI
 			&i.ProviderID,
 			&i.Name,
 			&i.ProviderSlug,
+			&i.BaseUrl,
 			&i.PriceFrom,
 			&i.OfferUrl,
 			&i.HasDeal,

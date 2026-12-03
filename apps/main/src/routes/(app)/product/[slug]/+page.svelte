@@ -24,6 +24,10 @@
 	let { data }: { data: PageData } = $props();
 	let product = $derived(data.product);
 
+	function canShowProviderCta(p: ProductProvider): boolean {
+		return !!safeHttpUrl(p.offer_url) || !!safeHttpUrl(p.base_url) || !!safeHttpUrl(product.website_url);
+	}
+
 	const canonicalUrl = $derived(
 		`${siteOrigin}/product/${encodeURIComponent(product.slug)}`
 	);
@@ -198,6 +202,7 @@
 								{/if}
 							</div>
 							<span class="text-sm tabular-nums text-[var(--color-text)]">{fmtPrice(p)}</span>
+							{#if canShowProviderCta(p)}
 							<a
 								href={`${apiBaseUrl}/products/${encodeURIComponent(product.slug)}/providers/${encodeURIComponent(p.provider_id)}/go`}
 								target="_blank"
@@ -206,6 +211,7 @@
 							>
 								{t('product.get_it', 'Get it')} <ExternalLink size={12} />
 							</a>
+							{/if}
 						</div>
 					{/each}
 				</div>

@@ -711,6 +711,10 @@ func (s *Service) CreateContent(ctx context.Context, input CreateContentInput) (
 		return content, err
 	}
 
+	if content.ContentType == TypeReview {
+		syncProductReviewStats(ctx, content.FieldValues)
+	}
+
 	// §64: record the content.created activity so badge/challenge triggers
 	// (e.g. first_post) can fire. Fire-and-forget. The WithQueries variant
 	// does not emit — it runs inside a caller's transaction, so the row is
@@ -2314,6 +2318,15 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	// Delete{tombstone} off current state, so the emit stays unconditional.
 	worker.EnqueueFederationFanout(ctx, content.ID)
 
+	if content.ContentType == TypeReview {
+		syncProductReviewStats(ctx, content.FieldValues)
+		// A product reassignment is not part of the public contract, but if a
+		// moderator repairs one, the previously linked product must lose the row.
+		if existing.ContentType == TypeReview && reviewProductID(existing.FieldValues) != reviewProductID(content.FieldValues) {
+			syncProductReviewStats(ctx, existing.FieldValues)
+		}
+	}
+
 	return content, nil
 }
 
@@ -2672,6 +2685,10 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 	// task — publish/restore → Create-or-Update, unpublish → Delete when
 	// the object was previously delivered.
 	worker.EnqueueFederationFanout(ctx, content.ID)
+
+	if content.ContentType == TypeReview {
+		syncProductReviewStats(ctx, content.FieldValues)
+	}
 
 	return content, nil
 }
@@ -3281,6 +3298,10 @@ func (s *Service) DeleteContent(ctx context.Context, id pgtype.UUID) error {
 	// Unified-discussion spec: the canonical discussion thread dies with
 	// its content row — /thread/{slug} 404s and drops out of listings.
 	s.maybeDeleteThreadAnchor(ctx, existing.ContentType, id)
+
+	if existing.ContentType == TypeReview {
+		syncProductReviewStats(ctx, existing.FieldValues)
+	}
 
 	return nil
 }

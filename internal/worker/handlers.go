@@ -2842,6 +2842,23 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
+func syncScheduledProductReviewStats(ctx context.Context, contentID pgtype.UUID) {
+	row, err := gen.New(dbPool.Writer).GetContentByID(ctx, contentID)
+	if err != nil || row.ContentType != "review" {
+		return
+	}
+	var fv map[string]any
+	if err := json.Unmarshal(row.FieldValues, &fv); err != nil {
+		return
+	}
+	text, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(text) != nil {
+		return
+	}
+	EnqueueProductReviewStats(ctx, productID)
+}
+
 // runScheduledPublishSideEffects runs the post-publish effect set shared by
 // the per-item scheduled-publish task and the periodic sweep: both publish
 // via raw PublishScheduledContent, bypassing every content.Service hook, so
@@ -2849,6 +2866,8 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 // without a score row, /thread anchor, fan-out, search index, or PDS record.
 // Effects are fire-and-forget — individual failures are logged, not fatal.
 func runScheduledPublishSideEffects(ctx context.Context, contentID pgtype.UUID, logPrefix string) {
+	syncScheduledProductReviewStats(ctx, contentID)
+
 	// Ensure a content_scores row exists so the published content is not
 	// excluded from INNER JOIN feed queries (explore/top/rising/space/profile).
 	// Ref: Section 32, Guide §21.
@@ -8193,6 +8212,32 @@ func HandleGeoPopulateScope(ctx context.Context, t *asynq.Task) error {
 		n++
 	}
 	slog.Info("geo:populate_scope complete", "geo_code", p.GeoCode, "level", p.Level, "enqueued", n)
+	return nil
+}
+
+// HandleProductSyncReviewStats recomputes the denormalized product review
+// rollup from live published review rows (§14 review amendment). Returning the
+// DB error keeps the task retryable; a malformed payload is a data bug and is
+// surfaced through Asynq's normal retry/DLQ path.
+func HandleProductSyncReviewStats(ctx context.Context, t *asynq.Task) error {
+	var payload map[string]string
+	if err := parsePayload(t, &payload); err != nil {
+		return err
+	}
+	if _, err := requireDB(); err != nil {
+		return err
+	}
+	var productID pgtype.UUID
+	if err := productID.Scan(payload["product_id"]); err != nil {
+		return fmt.Errorf("product:sync_review_stats: invalid product_id: %w", err)
+	}
+	if !productID.Valid {
+		return fmt.Errorf("product:sync_review_stats: missing product_id")
+	}
+	if err := gen.New(dbPool.Writer).SyncProductReviewStats(ctx, productID); err != nil {
+		slog.Error("product:sync_review_stats failed", "product_id", productID.String(), "error", err)
+		return err
+	}
 	return nil
 }
 

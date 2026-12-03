@@ -1082,8 +1082,16 @@ ORDER BY p.name, p.id
 LIMIT @limit_count OFFSET @offset_count;
 
 -- name: ListProductProviders :many
-SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, pp.price_from, pp.offer_url,
-       EXISTS (SELECT 1 FROM coupons c WHERE c.provider_id = pp.provider_id AND c.status = 'active') AS has_deal
+SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, pp.price_from, pp.offer_url,
+       EXISTS (
+           SELECT 1 FROM coupons c
+           WHERE c.provider_id = pp.provider_id
+             AND c.status = 'active'
+             AND c.organization_id IS NULL
+             AND ap.is_active
+             AND (c.valid_from IS NULL OR c.valid_from <= now())
+             AND (c.expires_at IS NULL OR c.expires_at > now())
+       ) AS has_deal
 FROM product_providers pp
 JOIN affiliate_providers ap ON ap.id = pp.provider_id
 WHERE pp.product_id = @product_id
