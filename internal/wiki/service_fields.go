@@ -389,7 +389,7 @@ func (s *Service) persistFieldOps(ctx context.Context, userID, pageID pgtype.UUI
 	// entity+field and both can be approved (last-approver wins on the value —
 	// standard wiki semantics; content_hash dedupes identical submissions).
 	if pageID.Valid && s.vk != nil {
-		lockKey := valkey.MustKey("wiki_edit_lock::%s:%s", pageID.String(), userID.String())
+		lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", pageID.String(), userID.String())
 
 		acquired, lerr := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
 

@@ -1569,8 +1569,8 @@ func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceS
 	}
 
 	// B6: acquire the per-user-per-page edit lock. SET NX EX 5m.
-	// Platform-scoped per Rule 4 (VALKEY-004): jc:wiki_edit_lock:{}:{page_id}:{user_id}
-	lockKey := valkey.MustKey("wiki_edit_lock::%s:%s", page.ID.String(), userID.String())
+	// Platform-scoped per Rule 4 (VALKEY-004): jc:wiki_edit_lock:{page_id}:{user_id}
+	lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", page.ID.String(), userID.String())
 	if s.vk != nil {
 		acquired, lerr := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
 		if lerr != nil {

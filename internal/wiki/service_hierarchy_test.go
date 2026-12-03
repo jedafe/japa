@@ -1788,6 +1788,72 @@ func TestListWikiDestinations_WithinJunctionDescendants(t *testing.T) {
 	}
 }
 
+// TestListWikiDestinations_ExcludesSoftDeletedPages — page_count, has_wiki,
+// and has_content must reflect only live pages. A soft-deleted row must not
+// keep an otherwise empty destination visible or inflate its guide count.
+func TestListWikiDestinations_ExcludesSoftDeletedPages(t *testing.T) {
+	t.Parallel()
+
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	hf := seedHierarchyFixture(t, ctx, database)
+	fx := seedOpsFixture(t, ctx, database)
+
+	liveID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "live")
+	deadID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "dead")
+
+	// Registered after the space cleanups so it runs first (LIFO): wiki_pages
+	// reference spaces, and deleting the space first would leave the fixture
+	// behind when the FK is restrictive.
+	t.Cleanup(func() {
+		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE space_id IN ($1,$2)`, liveID, deadID)
+	})
+
+	mkPage := func(spaceID pgtype.UUID, slug string) pgtype.UUID {
+		return mustIDF(t, ctx, database,
+			`INSERT INTO wiki_pages (id,space_id,slug,title,category,created_by,is_active)
+			 VALUES (gen_random_uuid(),$1,$2,$2,'overview',$3,true) RETURNING id`,
+			spaceID, slug, fx.userID)
+	}
+
+	livePage := mkPage(liveID, "live-page")
+	deadPage := mkPage(deadID, "dead-page")
+
+	// page_count is the number of guides with approved prose, so both pages
+	// need an approved content revision before the soft-delete distinction is
+	// observable.
+	for _, pageID := range []pgtype.UUID{livePage, deadPage} {
+		if _, err := database.Writer.Exec(ctx,
+			`INSERT INTO wiki_revisions (wiki_page_id,content,status,submitted_by,kind)
+			 VALUES ($1,'{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"guide body"}]}]}'::jsonb,'approved',$2,'content')`,
+			pageID, fx.userID); err != nil {
+			t.Fatalf("approved revision: %v", err)
+		}
+	}
+
+	if err := store.DeleteWikiPage(ctx, deadPage); err != nil {
+		t.Fatalf("soft delete page: %v", err)
+	}
+
+	dests, err := store.ListWikiDestinations(ctx, "", "", "", "", "", true, false, "name", 0, 0)
+	if err != nil {
+		t.Fatalf("destinations: %v", err)
+	}
+
+	counts := map[pgtype.UUID]int64{}
+	for _, d := range dests {
+		counts[d.SpaceID] = d.PageCount
+	}
+
+	if counts[liveID] != 1 {
+		t.Fatalf("live destination page_count: got %d want 1", counts[liveID])
+	}
+
+	if _, found := counts[deadID]; found {
+		t.Fatalf("destination with only a soft-deleted page must be hidden: %+v", counts)
+	}
+}
+
 // TestGetWikiPage_LazyRespectsTombstones — a template-matching slug whose
 // wiki_pages row exists but is inactive or soft-deleted must 404, not
 // resurrect as a lazy render.
@@ -1994,10 +2060,10 @@ func TestCreatePageWithRevision_Canonicalizes(t *testing.T) {
 		t.Fatalf("sibling bucket fragmented: got %d want 2: %+v", len(sibs), sibs)
 	}
 
-	// Slugs outside the canonical pattern are rejected.
+	// Caller input with no usable slug characters is rejected.
 	if _, _, _, _, err := svc.CreatePageWithRevision(ctx, fx.userID, CreateWikiPageInput{
 		SpaceSlug: spaceSlug,
-		Slug:      "Bad Slug!",
+		Slug:      "!!!",
 		Title:     "Bad",
 		Category:  "cost_of_living",
 		Content:   content,

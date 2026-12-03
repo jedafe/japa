@@ -370,10 +370,16 @@ func (h *OGImageHandler) lookupWikiPage(ctx context.Context, idStr string) *cont
 
 	var meta contentMeta
 	err = h.reader.QueryRow(ctx,
-		// Indexability mirrors PageIndexState (is_japabot_indexed) — the flag
-		// the article page noindexes on — not just is_active, which also
-		// covers thin stubs that serve but shouldn't surface title cards.
-		`SELECT title FROM wiki_pages WHERE id = $1 AND is_active = true AND is_japabot_indexed = true AND deleted_at IS NULL`,
+		// Public readability, not the RAG generated flag: locked pages are
+		// still readable (locking only blocks community edits), while thin
+		// stubs without approved prose should not surface title cards.
+		`SELECT title FROM wiki_pages wp
+			 WHERE wp.id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL
+			   AND EXISTS (
+			       SELECT 1 FROM wiki_revisions wr
+			       WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+			         AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+			   )`,
 		pgID).Scan(&meta.Title)
 	if err != nil {
 		return nil

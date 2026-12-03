@@ -203,7 +203,7 @@ SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-LEFT JOIN wiki_pages wp ON wp.space_id = sp.id
+LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
 WHERE sp.status = 'active'
   -- Soft-deleted spaces stay active-status in some rows — exclude them
   -- (ancestor hops were already deleted-checked; the candidate itself
@@ -285,7 +285,7 @@ SELECT COUNT(*) FROM (
     FROM spaces sp
     JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
     LEFT JOIN space_types st ON st.id = sp.space_type_id
-    LEFT JOIN wiki_pages wp ON wp.space_id = sp.id
+    LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
     WHERE sp.status = 'active'
       AND sp.deleted_at IS NULL
       AND (st.slug <> 'education' OR sp.level = 'university')
