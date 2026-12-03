@@ -1223,18 +1223,25 @@ FROM custom_field_permissions
 WHERE field_id = $1
 `
 
+type ListPermissionsByFieldRow struct {
+	FieldID     pgtype.UUID `json:"field_id"`
+	UserGroupID pgtype.UUID `json:"user_group_id"`
+	CanView     bool        `json:"can_view"`
+	CanEdit     bool        `json:"can_edit"`
+}
+
 // =====================
 // Field Permissions
 // =====================
-func (q *Queries) ListPermissionsByField(ctx context.Context, fieldID pgtype.UUID) ([]CustomFieldPermission, error) {
+func (q *Queries) ListPermissionsByField(ctx context.Context, fieldID pgtype.UUID) ([]ListPermissionsByFieldRow, error) {
 	rows, err := q.db.Query(ctx, listPermissionsByField, fieldID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []CustomFieldPermission
+	var items []ListPermissionsByFieldRow
 	for rows.Next() {
-		var i CustomFieldPermission
+		var i ListPermissionsByFieldRow
 		if err := rows.Scan(
 			&i.FieldID,
 			&i.UserGroupID,

@@ -11,16 +11,22 @@
 
 BEGIN;
 
+-- Rollback provenance. NULL/manual rows remain distinguishable from rows this
+-- migration inserts; the down migration deletes only the exact marker below.
+ALTER TABLE custom_field_permissions
+    ADD COLUMN IF NOT EXISTS source text;
+
 -- Community-editable wiki fields are viewable by every user group. Fields in
 -- groups assigned/bound into the wiki surface are editable by every non-guest
 -- group regardless of the field-row is_system flag (the §8.1a/000743 contract;
 -- is_system protects the schema definition, not community value editing).
 -- Existing rows are intentionally left untouched.
-INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit)
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
 SELECT f.id,
        ug.id,
        true,
-       ug.slug <> 'guest'
+       ug.slug <> 'guest',
+       'migration:001284_wiki_field_permission_backfill'
 FROM custom_fields f
 JOIN custom_field_groups g ON g.id = f.group_id
 CROSS JOIN user_groups ug

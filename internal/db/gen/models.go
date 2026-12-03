@@ -1929,6 +1929,7 @@ type CustomFieldPermission struct {
 	UserGroupID pgtype.UUID `json:"user_group_id"`
 	CanView     bool        `json:"can_view"`
 	CanEdit     bool        `json:"can_edit"`
+	Source      *string     `json:"source"`
 }
 
 type CustomFieldTemplate struct {
