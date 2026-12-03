@@ -93,6 +93,9 @@ func (r *productResolver) toItem(ctx context.Context, id pgtype.UUID, slug, name
 	plist := make([]map[string]any, 0, len(providers))
 	hasDeal := false
 	for _, pp := range providers {
+		if !pp.IsActive {
+			continue
+		}
 		if pp.HasDeal {
 			hasDeal = true
 		}

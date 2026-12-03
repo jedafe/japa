@@ -40,6 +40,11 @@
 	let cons = $state<string>(untrack(() => initial?.cons ?? ''));
 	let providers = $state<Provider[]>(untrack(() => initial?.providers ?? []));
 	let picked = $state<Set<string>>(untrack(() => new Set((initial?.providers ?? []).map((p: Provider) => p.provider_id))));
+	// An edit's stored repeater is authoritative until the provider directory
+	// successfully loads. A transient picker/API failure must not emit an empty
+	// providers array and clobber the saved review in composer state.
+	let storedProviders = untrack(() => Array.isArray(initial?.providers) ? [...initial.providers] as Provider[] : []);
+	let providerDirectoryLoaded = $state(false);
 
 	async function loadProducts() {
 		products = [];
@@ -48,10 +53,11 @@
 		products = res?.data?.items ?? [];
 	}
 
-	async function loadProviders(selectAll: boolean) {
+	async function loadProviders(selectAll: boolean): Promise<boolean> {
 		providers = [];
-		if (!productSlug) return;
+		if (!productSlug) return false;
 		const res = await api.get<{ items?: Provider[] }>(`/products/${encodeURIComponent(productSlug)}/providers`);
+		if (res?.error) return false;
 		providers = res?.data?.items ?? [];
 		if (selectAll) {
 			// New selection: default-check every provider — reviewer prunes to
@@ -61,6 +67,7 @@
 			const linked = new Set(providers.map((p) => p.provider_id));
 			picked = new Set([...picked].filter((id) => linked.has(id)));
 		}
+		return true;
 	}
 
 	onMount(async () => {
@@ -71,7 +78,7 @@
 		// Rows written before product_id became authoritative can heal their
 		// immutable key from the slug the first time they are opened for edit.
 		if (!productId && productSlug) productId = products.find((p) => p.slug === productSlug)?.id ?? '';
-		if (productSlug) await loadProviders(false);
+		if (productSlug) providerDirectoryLoaded = await loadProviders(false);
 		emit();
 	});
 
@@ -79,6 +86,8 @@
 		productSlug = '';
 		productId = '';
 		providers = [];
+		storedProviders = [];
+		providerDirectoryLoaded = false;
 		picked = new Set();
 		emit();
 		await loadProducts();
@@ -88,9 +97,11 @@
 	async function pickProduct() {
 		productId = products.find((p) => p.slug === productSlug)?.id ?? '';
 		providers = [];
+		storedProviders = [];
+		providerDirectoryLoaded = false;
 		picked = new Set();
 		emit();
-		await loadProviders(true);
+		providerDirectoryLoaded = await loadProviders(true);
 		emit();
 	}
 
@@ -103,6 +114,7 @@
 	}
 
 	function emit() {
+		const source = providerDirectoryLoaded || providers.length > 0 ? providers : storedProviders;
 		onvalues({
 			product_type_slug: typeSlug,
 			product_id: productId,
@@ -110,7 +122,7 @@
 			rating,
 			pros,
 			cons,
-			providers: providers.filter((p) => picked.has(p.provider_id)),
+			providers: source.filter((p) => picked.has(p.provider_id)),
 		});
 	}
 </script>
@@ -165,7 +177,7 @@
 		</fieldset>
 	{/if}
 
-	<PostEditor {html} {onedit} {onhtml} />
+	<PostEditor {html} {onedit} {onhtml} defaultMode={defaultEditor} />
 </div>
 
 <style>

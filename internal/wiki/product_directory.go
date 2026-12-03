@@ -275,6 +275,9 @@ func (h *Handlers) HandleGetProduct(w http.ResponseWriter, r *http.Request) {
 	provs, err := h.service.store.read.ListProductProviders(ctx, p.ID)
 	if err == nil {
 		for _, pp := range provs {
+			if !pp.IsActive {
+				continue
+			}
 			d := ProductProviderDTO{
 				ProviderID:   pp.ProviderID.String(),
 				ProviderSlug: pp.ProviderSlug,

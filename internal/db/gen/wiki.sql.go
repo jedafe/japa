@@ -2740,7 +2740,7 @@ func (q *Queries) ListOrganizationsForWiki(ctx context.Context, arg ListOrganiza
 }
 
 const listProductProviders = `-- name: ListProductProviders :many
-SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, pp.price_from, pp.offer_url,
+SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, ap.is_active, pp.price_from, pp.offer_url,
        EXISTS (
            SELECT 1 FROM coupons c
            WHERE c.provider_id = pp.provider_id
@@ -2761,6 +2761,7 @@ type ListProductProvidersRow struct {
 	Name         string         `json:"name"`
 	ProviderSlug string         `json:"provider_slug"`
 	BaseUrl      *string        `json:"base_url"`
+	IsActive     bool           `json:"is_active"`
 	PriceFrom    pgtype.Numeric `json:"price_from"`
 	OfferUrl     *string        `json:"offer_url"`
 	HasDeal      bool           `json:"has_deal"`
@@ -2780,6 +2781,7 @@ func (q *Queries) ListProductProviders(ctx context.Context, productID pgtype.UUI
 			&i.Name,
 			&i.ProviderSlug,
 			&i.BaseUrl,
+			&i.IsActive,
 			&i.PriceFrom,
 			&i.OfferUrl,
 			&i.HasDeal,
@@ -3957,7 +3959,7 @@ const searchProducts = `-- name: SearchProducts :many
 SELECT p.id, p.slug, p.name, p.tagline, t.slug AS type_slug, t.label AS type_label,
        p.price_from, p.rating_avg, p.review_count,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket,
-       (SELECT count(*) FROM product_providers pp WHERE pp.product_id = p.id) AS provider_count
+       (SELECT count(*) FROM product_providers pp JOIN affiliate_providers pap ON pap.id = pp.provider_id AND pap.is_active WHERE pp.product_id = p.id) AS provider_count
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id

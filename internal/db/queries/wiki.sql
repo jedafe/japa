@@ -1071,7 +1071,7 @@ WHERE p.id = @id AND p.deleted_at IS NULL;
 SELECT p.id, p.slug, p.name, p.tagline, t.slug AS type_slug, t.label AS type_label,
        p.price_from, p.rating_avg, p.review_count,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket,
-       (SELECT count(*) FROM product_providers pp WHERE pp.product_id = p.id) AS provider_count
+       (SELECT count(*) FROM product_providers pp JOIN affiliate_providers pap ON pap.id = pp.provider_id AND pap.is_active WHERE pp.product_id = p.id) AS provider_count
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
@@ -1082,7 +1082,7 @@ ORDER BY p.name, p.id
 LIMIT @limit_count OFFSET @offset_count;
 
 -- name: ListProductProviders :many
-SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, pp.price_from, pp.offer_url,
+SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, ap.is_active, pp.price_from, pp.offer_url,
        EXISTS (
            SELECT 1 FROM coupons c
            WHERE c.provider_id = pp.provider_id

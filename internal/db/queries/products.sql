@@ -192,7 +192,8 @@ JOIN product_types pt ON pt.id = p.product_type_id
 JOIN affiliate_providers ap ON ap.id = pp.provider_id
 WHERE LOWER(p.slug) = LOWER(@slug)
   AND pp.provider_id = @provider_id
-  AND p.deleted_at IS NULL;
+  AND p.deleted_at IS NULL
+  AND ap.is_active;
 
 -- Validate optional review attribution on a product provider click. The review
 -- must be published, live, reference the same product, and include the clicked
@@ -206,7 +207,7 @@ WHERE c.id = @content_id
   AND c.status = 'published'
   AND c.deleted_at IS NULL
   AND (
-    c.field_values->>'product_id' = CAST(@product_id AS text)
+    btrim(lower(c.field_values->>'product_id')) = lower(btrim(CAST(@product_id AS text)))
     OR c.field_values->>'product_slug' = CAST(@product_slug AS text)
   )
   AND EXISTS (
@@ -235,7 +236,7 @@ WITH stats AS (
     WHERE c.content_type = 'review'
       AND c.status = 'published'
       AND c.deleted_at IS NULL
-      AND c.field_values->>'product_id' = CAST(@product_id AS text)
+      AND btrim(lower(c.field_values->>'product_id')) = lower(btrim(CAST(@product_id AS text)))
       AND c.field_values->>'rating' ~ '^[1-5](\.0+)?$'
 )
 UPDATE products p

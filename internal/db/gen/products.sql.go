@@ -364,6 +364,7 @@ JOIN affiliate_providers ap ON ap.id = pp.provider_id
 WHERE LOWER(p.slug) = LOWER($1)
   AND pp.provider_id = $2
   AND p.deleted_at IS NULL
+  AND ap.is_active
 `
 
 type GetProductProviderClickTargetParams struct {
@@ -467,7 +468,7 @@ WHERE c.id = $1
   AND c.status = 'published'
   AND c.deleted_at IS NULL
   AND (
-    c.field_values->>'product_id' = CAST($2 AS text)
+    btrim(lower(c.field_values->>'product_id')) = lower(btrim(CAST($2 AS text)))
     OR c.field_values->>'product_slug' = CAST($3 AS text)
   )
   AND EXISTS (
@@ -850,7 +851,7 @@ WITH stats AS (
     WHERE c.content_type = 'review'
       AND c.status = 'published'
       AND c.deleted_at IS NULL
-      AND c.field_values->>'product_id' = CAST($1 AS text)
+      AND btrim(lower(c.field_values->>'product_id')) = lower(btrim(CAST($1 AS text)))
       AND c.field_values->>'rating' ~ '^[1-5](\.0+)?$'
 )
 UPDATE products p

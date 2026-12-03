@@ -199,6 +199,7 @@ func (s *Service) CreateProduct(ctx context.Context, in ProductInput) (string, e
 }
 
 var errInvalidID = errors.New("invalid id")
+var errInvalidInput = errors.New("invalid input")
 
 // validUUID parses an id into a pgtype.UUID, failing with errInvalidID on
 // malformed input (uuidOf alone would silently produce a zero UUID → FK error).
@@ -220,7 +221,9 @@ func (s *Service) syncProductLinks(ctx context.Context, q *gen.Queries, productI
 		}
 		var pf pgtype.Numeric
 		if pv.PriceFrom != "" {
-			_ = pf.Scan(pv.PriceFrom)
+			if err := pf.Scan(pv.PriceFrom); err != nil || !pf.Valid {
+				return fmt.Errorf("%w: provider price_from %q", errInvalidInput, pv.PriceFrom)
+			}
 		}
 		var ou *string
 		if pv.OfferURL != "" {
@@ -272,11 +275,15 @@ func (s *Service) writeProductFieldValues(ctx context.Context, q *gen.Queries, p
 		}
 		var num pgtype.Numeric
 		if f.ValueNumber != nil {
-			_ = num.Scan(fmt.Sprintf("%f", *f.ValueNumber))
+			if err := num.Scan(fmt.Sprintf("%f", *f.ValueNumber)); err != nil || !num.Valid {
+				return fmt.Errorf("%w: custom field number", errInvalidInput)
+			}
 		}
 		var dt pgtype.Timestamptz
 		if f.ValueDate != nil {
-			_ = dt.Scan(*f.ValueDate)
+			if err := dt.Scan(*f.ValueDate); err != nil || !dt.Valid {
+				return fmt.Errorf("%w: custom field date %q", errInvalidInput, *f.ValueDate)
+			}
 		}
 		var vj []byte
 		if f.ValueJSON != nil {
@@ -443,7 +450,9 @@ func (s *Service) SetProductProvider(ctx context.Context, productSlug string, pr
 	}
 	var pf pgtype.Numeric
 	if priceStr != "" {
-		_ = pf.Scan(priceStr)
+		if err := pf.Scan(priceStr); err != nil || !pf.Valid {
+			return fmt.Errorf("%w: provider price_from %q", errInvalidInput, priceStr)
+		}
 	}
 	var ou *string
 	if offerURL != "" {
@@ -531,7 +540,7 @@ func (s *Service) AdminGetProduct(ctx context.Context, slug string) (*ProductDet
 		d.Providers = append(d.Providers, map[string]any{
 			"provider_id": pp.ProviderID.String(), "provider_slug": pp.ProviderSlug,
 			"name": pp.Name, "price_from": pp.PriceFrom, "offer_url": pp.OfferUrl,
-			"has_deal": pp.HasDeal,
+			"is_active": pp.IsActive, "has_deal": pp.HasDeal,
 		})
 	}
 	d.Deals, err = s.store.read.ListProductDeals(ctx, p.ID)
@@ -795,7 +804,7 @@ func (h *Handlers) HandleCreateProduct(w http.ResponseWriter, r *http.Request) {
 			errpkg.WriteError(w, http.StatusConflict, "slug_conflict", "A product with this slug already exists")
 			return
 		}
-		if errors.Is(err, errInvalidID) || errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, errInvalidID) || errors.Is(err, errInvalidInput) || errors.Is(err, pgx.ErrNoRows) {
 			errpkg.WriteError(w, http.StatusBadRequest, "invalid_input", err.Error())
 			return
 		}
@@ -1004,6 +1013,10 @@ func writeErr(w http.ResponseWriter, err error, code, msg string) {
 	}
 	if errors.Is(err, errInvalidID) {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if errors.Is(err, errInvalidInput) {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_input", err.Error())
 		return
 	}
 	if errors.Is(err, errInvalidSlug) {
@@ -1441,6 +1454,9 @@ func (h *Handlers) HandleListProductProviders(w http.ResponseWriter, r *http.Req
 	}
 	items := make([]map[string]any, 0, len(rows))
 	for _, pp := range rows {
+		if !pp.IsActive {
+			continue
+		}
 		d := ProductProviderDTO{
 			ProviderID:   pp.ProviderID.String(),
 			ProviderSlug: pp.ProviderSlug,
