@@ -125,11 +125,9 @@
 			{t('radar.back')}
 		</a>
 		<!-- v1: only scholarships are savable (spec §763 reserves saved_jobs
-		     for later). Guide-less projection rows are still awaiting their
-		     editorial contents row; the legacy tracker is guide-keyed, so
-		     offering Save there can only fail. Guide-backed scholarships
-		     redirect to the canonical finder page, which owns the action. -->
-		{#if item.type === 'scholarship' && item.guide_id}
+		     for later). The tracker is keyed by scholarships.id, so
+		     projection-only rows are savable before editorial content exists. -->
+		{#if item.type === 'scholarship'}
 			<button
 				onclick={toggleSave}
 				disabled={saving}

@@ -126,19 +126,17 @@ func (s *Store) MapSourcesByRecordIDs(ctx context.Context, recordIDs []pgtype.UU
 	return m, nil
 }
 
-// CountUpcomingDeadlines returns the COUNT(*) of saved scholarships with a
-// non-null application_deadline custom-field value (admin aggregate).
+// CountUpcomingDeadlines returns the COUNT(*) of saved scholarships whose
+// canonical projection target has a non-null structured deadline (admin aggregate).
 func (s *Store) CountUpcomingDeadlines(ctx context.Context) (int64, error) {
 	var n int64
 
 	err := s.pool.Reader.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM saved_scholarships ss
-		JOIN custom_field_values cfv ON cfv.entity_id = ss.guide_id
-		 AND cfv.entity_type = 'content'
-		JOIN custom_fields cf ON cf.id = cfv.field_id
-		 AND cf.key = 'application_deadline'
-		WHERE cfv.value_text IS NOT NULL`).Scan(&n)
+		LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+		LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+		WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL`).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("scholarships: count upcoming deadlines: %w", err)
 	}

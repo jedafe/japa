@@ -4152,6 +4152,7 @@ type SavedScholarship struct {
 	LastRemindedAt   pgtype.Timestamptz `json:"last_reminded_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	ScholarshipID    pgtype.UUID        `json:"scholarship_id"`
 }
 
 type ScamAlertSubscription struct {

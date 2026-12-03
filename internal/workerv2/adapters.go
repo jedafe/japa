@@ -335,6 +335,13 @@ func (a *ScholarshipAdapter) dispatchReminder(ctx context.Context, r gen.FindSch
 		actionURL = "/scholarships?q=" + url.QueryEscape(r.GuideTitle)
 	}
 
+	// Prefer the canonical projection id for projection-keyed saves; legacy
+	// guide-only rows retain the guide id until they are backfilled.
+	entityID := r.ScholarshipID
+	if !entityID.Valid {
+		entityID = r.GuideID
+	}
+
 	return a.notif.CreateNotification(
 		ctx,
 
@@ -343,7 +350,7 @@ func (a *ScholarshipAdapter) dispatchReminder(ctx context.Context, r gen.FindSch
 		"system",
 		pgtype.UUID{},
 		"scholarship",
-		r.GuideID,
+		entityID,
 		title,
 		body,
 		actionURL,
