@@ -1218,35 +1218,29 @@ func (q *Queries) ListEditableFieldIDsForUser(ctx context.Context, userID pgtype
 
 const listPermissionsByField = `-- name: ListPermissionsByField :many
 
-SELECT field_id, user_group_id, can_view, can_edit
+SELECT field_id, user_group_id, can_view, can_edit, source
 FROM custom_field_permissions
 WHERE field_id = $1
 `
 
-type ListPermissionsByFieldRow struct {
-	FieldID     pgtype.UUID `json:"field_id"`
-	UserGroupID pgtype.UUID `json:"user_group_id"`
-	CanView     bool        `json:"can_view"`
-	CanEdit     bool        `json:"can_edit"`
-}
-
 // =====================
 // Field Permissions
 // =====================
-func (q *Queries) ListPermissionsByField(ctx context.Context, fieldID pgtype.UUID) ([]ListPermissionsByFieldRow, error) {
+func (q *Queries) ListPermissionsByField(ctx context.Context, fieldID pgtype.UUID) ([]CustomFieldPermission, error) {
 	rows, err := q.db.Query(ctx, listPermissionsByField, fieldID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListPermissionsByFieldRow
+	var items []CustomFieldPermission
 	for rows.Next() {
-		var i ListPermissionsByFieldRow
+		var i CustomFieldPermission
 		if err := rows.Scan(
 			&i.FieldID,
 			&i.UserGroupID,
 			&i.CanView,
 			&i.CanEdit,
+			&i.Source,
 		); err != nil {
 			return nil, err
 		}

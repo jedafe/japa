@@ -174,7 +174,7 @@ WHERE group_id = @group_id AND entity_class = @entity_class
 -- =====================
 
 -- name: ListPermissionsByField :many
-SELECT field_id, user_group_id, can_view, can_edit
+SELECT field_id, user_group_id, can_view, can_edit, source
 FROM custom_field_permissions
 WHERE field_id = @field_id;
 
