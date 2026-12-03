@@ -85,13 +85,32 @@ func (s *Store) CreateGroup(ctx context.Context, name, slug, description string)
 		descPtr = &description
 	}
 
-	id, err := s.write.CreateUserGroup(ctx, gen.CreateUserGroupParams{
+	// Group insert + §06 field-permission matrix seed must be atomic — a
+	// group without its matrix rows drifts fail-closed out of the "every
+	// non-guest user group" invariant.
+	tx, err := s.db.Writer.Begin(ctx)
+	if err != nil {
+		return pgtype.UUID{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	q := gen.New(tx)
+
+	id, err := q.CreateUserGroup(ctx, gen.CreateUserGroupParams{
 		Name:        name,
 		Slug:        slug,
 		Description: descPtr,
 	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("creating group: %w", err)
+	}
+
+	if err := q.SeedFieldPermissionsForGroup(ctx, id); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("seeding field permissions for group: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return pgtype.UUID{}, err
 	}
 
 	return id, nil
@@ -157,6 +176,13 @@ func (s *Store) CreateGroupWithRole(ctx context.Context, name, slug, description
 		}); err != nil {
 			return pgtype.UUID{}, fmt.Errorf("assigning role to group: %w", err)
 		}
+	}
+
+	// §06 runtime twin: seed the new group's full field-permission matrix
+	// in the same transaction (assigned-group fields can_view+can_edit,
+	// all other non-system fields view-only).
+	if err := q.SeedFieldPermissionsForGroup(ctx, groupID); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("seeding field permissions for group: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

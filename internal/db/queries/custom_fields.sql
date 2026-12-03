@@ -201,6 +201,36 @@ SELECT @field_id::uuid, ug.id, true,
 FROM user_groups ug
 ON CONFLICT (field_id, user_group_id) DO NOTHING;
 
+-- name: SeedFieldPermissionsForGroup :exec
+-- §06 runtime twin of the 000743 bootstrap, group-creation arm: a newly
+-- created user group receives the full field-permission matrix in one
+-- set-based insert so the "every non-guest user group" invariant cannot
+-- drift when admins create groups after bootstrap. Mirrors the field
+-- matrix exactly: fields in groups assigned to an entity class get
+-- can_view+can_edit for non-guest groups (assignment is the opt-in,
+-- regardless of is_system); all other non-system fields are view-only;
+-- unassigned system fields get no row (fail-closed, manage-only).
+-- source carries runtime provenance; ON CONFLICT preserves anything
+-- pre-existing.
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
+SELECT cf.id, ug.id, true,
+       (ug.slug <> 'guest' AND EXISTS (
+           SELECT 1 FROM custom_field_group_assignments a
+           WHERE a.group_id = cf.group_id
+       )),
+       'runtime:group_create'
+FROM custom_fields cf
+CROSS JOIN user_groups ug
+WHERE ug.id = @group_id::uuid
+  AND (
+      cf.is_system = false
+      OR EXISTS (
+          SELECT 1 FROM custom_field_group_assignments a2
+          WHERE a2.group_id = cf.group_id
+      )
+  )
+ON CONFLICT (field_id, user_group_id) DO NOTHING;
+
 -- name: DeleteFieldPermission :exec
 DELETE FROM custom_field_permissions
 WHERE field_id = @field_id AND user_group_id = @user_group_id;

@@ -1343,6 +1343,42 @@ func (q *Queries) SeedFieldPermissions(ctx context.Context, arg SeedFieldPermiss
 	return err
 }
 
+const seedFieldPermissionsForGroup = `-- name: SeedFieldPermissionsForGroup :exec
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
+SELECT cf.id, ug.id, true,
+       (ug.slug <> 'guest' AND EXISTS (
+           SELECT 1 FROM custom_field_group_assignments a
+           WHERE a.group_id = cf.group_id
+       )),
+       'runtime:group_create'
+FROM custom_fields cf
+CROSS JOIN user_groups ug
+WHERE ug.id = $1::uuid
+  AND (
+      cf.is_system = false
+      OR EXISTS (
+          SELECT 1 FROM custom_field_group_assignments a2
+          WHERE a2.group_id = cf.group_id
+      )
+  )
+ON CONFLICT (field_id, user_group_id) DO NOTHING
+`
+
+// §06 runtime twin of the 000743 bootstrap, group-creation arm: a newly
+// created user group receives the full field-permission matrix in one
+// set-based insert so the "every non-guest user group" invariant cannot
+// drift when admins create groups after bootstrap. Mirrors the field
+// matrix exactly: fields in groups assigned to an entity class get
+// can_view+can_edit for non-guest groups (assignment is the opt-in,
+// regardless of is_system); all other non-system fields are view-only;
+// unassigned system fields get no row (fail-closed, manage-only).
+// source carries runtime provenance; ON CONFLICT preserves anything
+// pre-existing.
+func (q *Queries) SeedFieldPermissionsForGroup(ctx context.Context, groupID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, seedFieldPermissionsForGroup, groupID)
+	return err
+}
+
 const updateCustomField = `-- name: UpdateCustomField :one
 UPDATE custom_fields
 SET label = $1, field_type = $2,
