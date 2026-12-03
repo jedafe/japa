@@ -84,7 +84,7 @@ func seedOpsFixture(t *testing.T, ctx context.Context, database *db.DB) opsFixtu
 	t.Cleanup(func() {
 		// t.Context() is canceled before cleanups run — use a fresh context
 		// so these deletes actually execute.
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE submitted_by = $1 OR target_entity_id = $2`, fx.userID, fx.target)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE id = $1`, fx.pageID)
 		database.Writer.Exec(cctx, `DELETE FROM spaces WHERE id = $1`, fx.spaceID)
@@ -133,7 +133,7 @@ func TestCreatePage_SoftDeletedSlugReusable(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE space_id = $1 AND slug = $2`, fx.spaceID, slug)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE space_id = $1 AND slug = $2`, fx.spaceID, slug)
 	})
 
 	// A second live page with the same slug still conflicts.
@@ -166,8 +166,8 @@ func TestCreatePage_SoftDeletedSlugReusable(t *testing.T) {
 		VALUES (gen_random_uuid(),$1,'wop_'||gen_random_uuid()::text,'wop-'||replace(gen_random_uuid()::text,'-',''),'custom','public','active',now(),now()) RETURNING id`, spaceTypeID)
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE space_id = $1`, otherSpace)
-		database.Writer.Exec(t.Context(), `DELETE FROM spaces WHERE id = $1`, otherSpace)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE space_id = $1`, otherSpace)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM spaces WHERE id = $1`, otherSpace)
 	})
 
 	if _, err := store.CreatePage(ctx, otherSpace, fx.userID, slug, "Other Space", "overview"); err != nil {
@@ -516,7 +516,7 @@ func TestDeleteWikiRevision_SoftAndHard(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_revisions WHERE id = $1`, rev2)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_revisions WHERE id = $1`, rev2)
 	})
 
 	// Hard delete removes the row for good.
