@@ -74,7 +74,7 @@ func Middleware(service *Service, store any) func(http.Handler) http.Handler {
 
 // shouldSkipPath returns true for paths that must never be redirected.
 func isCaseSensitivePath(path string) bool {
-	return strings.HasPrefix(path, "/r/") || strings.HasPrefix(path, "/org/invite/")
+	return len(path) >= 3 && strings.EqualFold(path[:3], "/r/") || len(path) >= 12 && strings.EqualFold(path[:12], "/org/invite/")
 }
 
 func shouldSkipPath(path string) bool {

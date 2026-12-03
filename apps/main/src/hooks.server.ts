@@ -103,7 +103,7 @@ const REDIRECT_POSITIVE_TTL_MS = 15 * 60_000;
 const REDIRECT_NEGATIVE_TTL_MS = 60_000;
 const redirectCache = new Map<string, CachedRedirect>();
 const STATIC_OR_INFRA_PATH = /^\/(?:api(?:\/|$)|_app(?:\/|$)|\.well-known(?:\/|$)|sitemap[^/]*\.xml$|robots\.txt$|favicon\.)/;
-const CASE_SENSITIVE_PATH = /^\/(?:r\/|org\/invite\/)/;
+const CASE_SENSITIVE_PATH = /^\/(?:r\/|org\/invite\/)/i;
 
 function appendOriginalQuery(target: string, search: string): string {
 	if (!search) return target;
