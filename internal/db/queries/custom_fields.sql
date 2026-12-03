@@ -192,12 +192,13 @@ SET can_view = EXCLUDED.can_view, can_edit = EXCLUDED.can_edit;
 -- fail-closed field-permission check would leave approved fields
 -- permanently invisible and uneditable. ON CONFLICT preserves any
 -- pre-existing grants or denials.
-INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit)
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
 SELECT @field_id::uuid, ug.id, true,
        ug.slug <> 'guest'
            AND EXISTS (SELECT 1
                        FROM custom_field_group_assignments a
-                       WHERE a.group_id = @group_id::uuid)
+                       WHERE a.group_id = @group_id::uuid),
+       'runtime:field_create'
 FROM user_groups ug
 ON CONFLICT (field_id, user_group_id) DO NOTHING;
 

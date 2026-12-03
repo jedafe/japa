@@ -1316,12 +1316,13 @@ func (q *Queries) ListVisibleFieldIDsForUser(ctx context.Context, userID pgtype.
 }
 
 const seedFieldPermissions = `-- name: SeedFieldPermissions :exec
-INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit)
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
 SELECT $1::uuid, ug.id, true,
        ug.slug <> 'guest'
            AND EXISTS (SELECT 1
                        FROM custom_field_group_assignments a
-                       WHERE a.group_id = $2::uuid)
+                       WHERE a.group_id = $2::uuid),
+       'runtime:field_create'
 FROM user_groups ug
 ON CONFLICT (field_id, user_group_id) DO NOTHING
 `
