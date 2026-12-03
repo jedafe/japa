@@ -83,7 +83,7 @@ func (q *Queries) ContentExistsAny(ctx context.Context, id pgtype.UUID) (bool, e
 }
 
 const contentSlugExists = `-- name: ContentSlugExists :one
-SELECT EXISTS(SELECT 1 FROM contents WHERE slug = $1 AND deleted_at IS NULL)
+SELECT EXISTS(SELECT 1 FROM contents WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL)
 `
 
 // Returns true if a live contents row uses the given slug. Mirrors the
@@ -1015,7 +1015,7 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country, c.video_source_id
 FROM contents c
-WHERE c.slug = $1 AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER($1) AND c.deleted_at IS NULL
 `
 
 type GetContentBySlugRow struct {
@@ -1203,7 +1203,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = $1 AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER($1) AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -1479,7 +1479,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = $1 AND c.content_type = $2 AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER($1) AND c.content_type = $2 AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -1986,7 +1986,7 @@ func (q *Queries) GetPublishedContentByID(ctx context.Context, id pgtype.UUID) (
 const getSlugRedirect = `-- name: GetSlugRedirect :one
 SELECT id, entity_type, entity_id, old_slug, new_slug, created_at
 FROM slug_history
-WHERE entity_type = $1 AND old_slug = $2
+WHERE entity_type = $1 AND LOWER(old_slug) = LOWER($2)
 ORDER BY created_at DESC
 LIMIT 1
 `

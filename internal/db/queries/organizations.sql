@@ -21,7 +21,7 @@ WHERE owner_user_id = $1 AND deleted_at IS NULL;
 
 -- name: GetOrganizationBySlug :one
 SELECT * FROM organizations
-WHERE slug = $1 AND deleted_at IS NULL;
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL;
 
 -- name: ListOrganizations :many
 -- Soft-deleted orgs are hidden by default; $7 'only'|'all' surfaces them so
@@ -367,7 +367,7 @@ SELECT EXISTS (
 -- Public org profile header: only ACTIVE, non-deleted orgs (unverified-but-
 -- active is a valid public state per Section 07). Non-active/deleted → no row → 404.
 SELECT * FROM organizations
-WHERE slug = @slug
+WHERE LOWER(slug) = LOWER(@slug)
  AND status = 'active' AND deleted_at IS NULL;
 
 -- name: GetOrgOwnerPublicProfile :one

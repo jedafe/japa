@@ -6,7 +6,7 @@
 	import { Plus, Loader2 } from 'lucide-svelte';
 	import { t } from '#lib/i18n/index.js';
 	import { createSeries } from '#lib/api/create.js';
-	import { suggestSlug } from '../slug';
+	import { normalizeSlugInput, suggestSlug } from '../slug';
 	import type { BlogSeries } from '#lib/types/index.js';
 
 	interface Props {
@@ -37,7 +37,7 @@
 	}
 
 	function onSlugInput(e: Event) {
-		slug = (e.currentTarget as HTMLInputElement).value;
+		slug = normalizeSlugInput((e.currentTarget as HTMLInputElement).value);
 		slugTouched = true;
 	}
 

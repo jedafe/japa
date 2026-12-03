@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { suggestSlug } from './slug';
+import { normalizeSlugInput, suggestSlug } from './slug';
 
 describe('suggestSlug', () => {
 	it('lowercases and hyphenates', () => {
@@ -11,6 +11,10 @@ describe('suggestSlug', () => {
 	it('keeps digits and drops diacritics-adjacent symbols', () => {
 		expect(suggestSlug('Top 10 — Universities')).toBe('top-10-universities');
 	});
+	it('folds accented Latin letters to ASCII', () => {
+		expect(suggestSlug("Côte d'Ivoire")).toBe('cote-divoire');
+		expect(suggestSlug('Sant Julià de Lòria')).toBe('sant-julia-de-loria');
+	});
 	it('returns empty string for empty/symbol-only input', () => {
 		expect(suggestSlug('   ')).toBe('');
 		expect(suggestSlug('!!!')).toBe('');
@@ -21,4 +25,13 @@ describe('suggestSlug', () => {
 		expect(out.length).toBeLessThanOrEqual(80);
 		expect(out.endsWith('-')).toBe(false);
 	});
+
+	describe('normalizeSlugInput', () => {
+		it('normalizes case and punctuation without eating a trailing separator while typing', () => {
+			expect(normalizeSlugInput('My Slug-')).toBe('my-slug-');
+			expect(normalizeSlugInput('My Slug-b')).toBe('my-slug-b');
+			expect(normalizeSlugInput('  Côte — test')).toBe('cote-test');
+		});
+	});
+
 });

@@ -479,11 +479,11 @@ func (q *Queries) GetOrganizationByIDOnly(ctx context.Context, id pgtype.UUID) (
 
 const getOrganizationBySlug = `-- name: GetOrganizationBySlug :one
 SELECT id, owner_user_id, name, slug, tagline, description, logo_media_id, header_media_id, website_url, country_code, geo_space_id, org_type, verified, verification_type, follower_count, member_count, status, field_values, created_at, updated_at, deleted_at, source_id FROM organizations
-WHERE slug = $1 AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL
 `
 
-func (q *Queries) GetOrganizationBySlug(ctx context.Context, slug string) (Organization, error) {
-	row := q.db.QueryRow(ctx, getOrganizationBySlug, slug)
+func (q *Queries) GetOrganizationBySlug(ctx context.Context, lower string) (Organization, error) {
+	row := q.db.QueryRow(ctx, getOrganizationBySlug, lower)
 	var i Organization
 	err := row.Scan(
 		&i.ID,
@@ -719,7 +719,7 @@ func (q *Queries) GetPendingOwnershipClaims(ctx context.Context) ([]GetPendingOw
 
 const getPublicOrganizationBySlug = `-- name: GetPublicOrganizationBySlug :one
 SELECT id, owner_user_id, name, slug, tagline, description, logo_media_id, header_media_id, website_url, country_code, geo_space_id, org_type, verified, verification_type, follower_count, member_count, status, field_values, created_at, updated_at, deleted_at, source_id FROM organizations
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
  AND status = 'active' AND deleted_at IS NULL
 `
 

@@ -201,7 +201,7 @@ SELECT p.id, p.title, p.slug, p.audience, p.content, p.ai_generated, p.review_st
  p.created_at, p.updated_at
 FROM doc_pages p
 LEFT JOIN media m ON m.id = p.feature_image_id
-WHERE p.audience = $1 AND p.slug = $2 AND p.review_status = 'published'
+WHERE p.audience = $1 AND LOWER(p.slug) = LOWER($2) AND p.review_status = 'published'
   AND p.deleted_at IS NULL
   AND (p.lang_code = $3 OR p.lang_code = 'en')
 ORDER BY (p.lang_code = $3) DESC
@@ -279,7 +279,7 @@ SELECT p.id, p.title, p.slug, p.audience, p.content, p.ai_generated, p.ai_model,
  p.created_at, p.updated_at
 FROM doc_pages p
 LEFT JOIN media m ON m.id = p.feature_image_id
-WHERE p.audience = $1 AND p.slug = $2 AND p.deleted_at IS NULL
+WHERE p.audience = $1 AND LOWER(p.slug) = LOWER($2) AND p.deleted_at IS NULL
   AND (p.lang_code = $3 OR p.lang_code = 'en')
 ORDER BY (p.lang_code = $3) DESC
 LIMIT 1
@@ -358,7 +358,7 @@ const getDocPageFeedback = `-- name: GetDocPageFeedback :one
 SELECT p.id AS page_id, p.helpful_yes, p.helpful_no, v.vote AS my_vote
 FROM doc_pages p
 LEFT JOIN doc_page_votes v ON v.page_id = p.id AND v.user_id = $1::uuid
-WHERE p.audience = $2 AND p.slug = $3 AND p.review_status = 'published'
+WHERE p.audience = $2 AND LOWER(p.slug) = LOWER($3) AND p.review_status = 'published'
   AND p.lang_code = 'en' AND p.deleted_at IS NULL
 `
 
@@ -474,7 +474,7 @@ const incrementDocPageHelpful = `-- name: IncrementDocPageHelpful :exec
 UPDATE doc_pages
 SET helpful_yes = helpful_yes + CASE WHEN $1 = 'up' THEN 1 ELSE 0 END,
  helpful_no = helpful_no + CASE WHEN $1 = 'down' THEN 1 ELSE 0 END
-WHERE audience = $2 AND slug = $3 AND lang_code = 'en' AND deleted_at IS NULL
+WHERE audience = $2 AND LOWER(slug) = LOWER($3) AND lang_code = 'en' AND deleted_at IS NULL
 `
 
 type IncrementDocPageHelpfulParams struct {

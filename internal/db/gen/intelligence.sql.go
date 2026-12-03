@@ -755,11 +755,11 @@ func (q *Queries) GetIntelSource(ctx context.Context, id pgtype.UUID) (IntelSour
 }
 
 const getIntelSourceBySlug = `-- name: GetIntelSourceBySlug :one
-SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources WHERE slug = $1
+SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources WHERE LOWER(slug) = LOWER($1)
 `
 
-func (q *Queries) GetIntelSourceBySlug(ctx context.Context, slug *string) (IntelSource, error) {
-	row := q.db.QueryRow(ctx, getIntelSourceBySlug, slug)
+func (q *Queries) GetIntelSourceBySlug(ctx context.Context, lower string) (IntelSource, error) {
+	row := q.db.QueryRow(ctx, getIntelSourceBySlug, lower)
 	var i IntelSource
 	err := row.Scan(
 		&i.ID,
@@ -819,7 +819,7 @@ LEFT JOIN spaces sp ON sp.source_id = s.id
 LEFT JOIN organizations o ON o.source_id = s.id
 LEFT JOIN users u ON u.source_id = s.id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE s.slug = $1 AND s.enabled = true AND s.status = 'active'
+WHERE LOWER(s.slug) = LOWER($1) AND s.enabled = true AND s.status = 'active'
 `
 
 type GetIntelSourceBySlugWithLinkedEntityRow struct {
@@ -874,8 +874,8 @@ type GetIntelSourceBySlugWithLinkedEntityRow struct {
 	UserName            string             `json:"user_name"`
 }
 
-func (q *Queries) GetIntelSourceBySlugWithLinkedEntity(ctx context.Context, slug *string) (GetIntelSourceBySlugWithLinkedEntityRow, error) {
-	row := q.db.QueryRow(ctx, getIntelSourceBySlugWithLinkedEntity, slug)
+func (q *Queries) GetIntelSourceBySlugWithLinkedEntity(ctx context.Context, lower string) (GetIntelSourceBySlugWithLinkedEntityRow, error) {
+	row := q.db.QueryRow(ctx, getIntelSourceBySlugWithLinkedEntity, lower)
 	var i GetIntelSourceBySlugWithLinkedEntityRow
 	err := row.Scan(
 		&i.ID,

@@ -5,7 +5,7 @@ type Res<T = unknown> = { data: T | null; error: { message: string; status: numb
 
 export interface ComposerDeps {
 	create: (input: CreateContentInput) => Promise<Res<{ id: string; slug: string; updated_at?: string }>>;
-	patch: (id: string, patch: Partial<CreateContentInput>) => Promise<Res<{ updated_at?: string }>>;
+	patch: (id: string, patch: Partial<CreateContentInput>) => Promise<Res<{ slug?: string; updated_at?: string }>>;
 	publish: (id: string) => Promise<Res>;
 	schedule: (id: string, at: string) => Promise<Res>;
 	attachTag: (id: string, tagId: string) => Promise<Res>;
@@ -26,6 +26,10 @@ export interface ComposerOptions {
 export class ComposerState {
 	status = $state<ComposerStatus>('pristine');
 	contentId = $state<string | null>(null);
+	/** Canonical slug persisted by the backend. The server may normalize or
+	 *  suffix the requested slug, so clients must use this value for canonical
+	 *  links instead of the pre-save input. */
+	serverSlug = $state<string | null>(null);
 	/** Latest server-side updated_at — sent as expected_updated_at on each
 	 *  PATCH so the U1 optimistic lock detects concurrent edits (BUG-CE-006).
 	 *  Must advance after every successful save or the next PATCH 409s. */
@@ -115,6 +119,7 @@ export class ComposerState {
 					const res = await this.#deps.create({ ...body, status: 'draft' });
 					if (res.error || !res.data) return this.#fail(res.status, res.error?.message);
 					this.contentId = res.data.id;
+					this.serverSlug = res.data.slug;
 					if (res.data.updated_at) this.expectedUpdatedAt = res.data.updated_at;
 					// Reconcile tags/series before marking saved so a linkage failure
 					// leaves the composer in an error/dirty state instead of "saved".
@@ -130,6 +135,7 @@ export class ComposerState {
 						expected_updated_at: this.expectedUpdatedAt
 					});
 					if (res.error) return this.#fail(res.status, res.error.message);
+					if (res.data?.slug) this.serverSlug = res.data.slug;
 					if (res.data?.updated_at) this.expectedUpdatedAt = res.data.updated_at;
 					this.#markSaved(rev);
 				}

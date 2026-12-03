@@ -457,7 +457,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = $1
+WHERE LOWER(c.slug) = LOWER($1)
  AND c.content_type = 'blog_post'
  AND c.deleted_at IS NULL
  AND (
@@ -621,7 +621,7 @@ SELECT bs.id, bs.title, bs.slug, bs.description, bs.cover_image_id,
  m.storage_path AS cover_storage_path
 FROM blog_series bs
 LEFT JOIN media m ON m.id = bs.cover_image_id AND m.deleted_at IS NULL
-WHERE bs.slug = $1 AND bs.deleted_at IS NULL
+WHERE LOWER(bs.slug) = LOWER($1) AND bs.deleted_at IS NULL
 `
 
 type GetBlogSeriesBySlugRow struct {

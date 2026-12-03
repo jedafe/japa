@@ -19,7 +19,7 @@ SELECT id, name, slug, description, provider_type, logo_media_id,
  is_active, is_featured, author_commission_pct, category, organization_id,
  created_at, updated_at
 FROM affiliate_providers
-WHERE slug = @slug;
+WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: ListAffiliateProviders :many
 SELECT id, name, slug, description, provider_type, logo_media_id,
@@ -103,7 +103,7 @@ WHERE c.id = @id;
 -- INSERT time (§55).
 SELECT id
 FROM coupons
-WHERE slug = @slug;
+WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: GetCouponBySlug :one
 -- Public deal detail — organization_id IS NULL scopes out org service
@@ -118,7 +118,7 @@ SELECT c.id, c.provider_id, c.coupon_type, c.title, c.slug, c.description,
  ap.base_url AS provider_base_url, ap.is_active AS provider_is_active
 FROM coupons c
 LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
-WHERE c.slug = @slug AND c.status <> 'pending'
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.status <> 'pending'
  AND c.organization_id IS NULL
  AND (ap.id IS NULL OR ap.is_active = true);
 
@@ -319,7 +319,7 @@ RETURNING id;
 -- like any other collision (§55).
 SELECT id
 FROM affiliate_providers
-WHERE slug = @slug AND organization_id IS NULL;
+WHERE LOWER(slug) = LOWER(@slug) AND organization_id IS NULL;
 
 -- =====================
 -- Coupon Events

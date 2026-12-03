@@ -1737,7 +1737,7 @@ SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
-WHERE spaces.slug = $1
+WHERE LOWER(spaces.slug) = LOWER($1)
  AND spaces.visibility = 'public'
  AND spaces.status = 'active'
  AND spaces.deleted_at IS NULL
@@ -1976,7 +1976,7 @@ SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
 FROM spaces
 WHERE spaces.deleted_at IS NULL
   AND (
-    spaces.slug = $1
+    LOWER(spaces.slug) = LOWER($1)
     OR spaces.id = CASE
         WHEN $1 ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
         THEN $1::uuid

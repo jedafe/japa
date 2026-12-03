@@ -9,7 +9,7 @@
 	import { page } from '$app/state';
 	import { api } from '#lib/api/client.js';
 	import { goto } from '$app/navigation';
-	import { suggestSlug } from '../create/slug';
+	import { normalizeSlugInput, suggestSlug } from '../create/slug';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 
 	interface SpaceType {
@@ -151,7 +151,7 @@
 		searchNames(name);
 	}
 	function onSlugInput(e: Event) {
-		slug = (e.currentTarget as HTMLInputElement).value;
+		slug = normalizeSlugInput((e.currentTarget as HTMLInputElement).value);
 		slugTouched = true;
 	}
 

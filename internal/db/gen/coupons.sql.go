@@ -696,7 +696,7 @@ SELECT id, name, slug, description, provider_type, logo_media_id,
  is_active, is_featured, author_commission_pct, category, organization_id,
  created_at, updated_at
 FROM affiliate_providers
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetAffiliateProviderBySlugRow struct {
@@ -775,7 +775,7 @@ func (q *Queries) GetAffiliateProviderForRender(ctx context.Context, id pgtype.U
 const getAffiliateProviderIDBySlug = `-- name: GetAffiliateProviderIDBySlug :one
 SELECT id
 FROM affiliate_providers
-WHERE slug = $1 AND organization_id IS NULL
+WHERE LOWER(slug) = LOWER($1) AND organization_id IS NULL
 `
 
 // Feed-import provider match: org-linked providers are excluded — a feed
@@ -1030,7 +1030,7 @@ SELECT c.id, c.provider_id, c.coupon_type, c.title, c.slug, c.description,
  ap.base_url AS provider_base_url, ap.is_active AS provider_is_active
 FROM coupons c
 LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
-WHERE c.slug = $1 AND c.status <> 'pending'
+WHERE LOWER(c.slug) = LOWER($1) AND c.status <> 'pending'
  AND c.organization_id IS NULL
  AND (ap.id IS NULL OR ap.is_active = true)
 `
@@ -1188,7 +1188,7 @@ func (q *Queries) GetCouponForRender(ctx context.Context, id pgtype.UUID) (GetCo
 const getCouponSlugExists = `-- name: GetCouponSlugExists :one
 SELECT id
 FROM coupons
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 // Write-path slug ownership check: intentionally NO status or provider

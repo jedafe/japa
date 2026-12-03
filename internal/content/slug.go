@@ -5,22 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"regexp"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
-
-// invalidSlugChars matches any character that is not a lowercase letter,
-// digit, or hyphen. These are stripped during slug normalization.
-var invalidSlugChars = regexp.MustCompile(`[^a-z0-9-]+`)
-
-// multipleHyphens matches consecutive hyphens, replaced with a single one.
-var multipleHyphens = regexp.MustCompile(`-{2,}`)
 
 // whitespaceRun matches any run of whitespace characters (spaces, tabs,
 // newlines) for collapsing to a single space during content_hash
@@ -43,22 +39,15 @@ var (
 	htmlTag            = regexp.MustCompile(`<[^>]+>`)
 )
 
-// leadingTrailingHyphens matches hyphens at the start or end of a string.
-var leadingTrailingHyphens = regexp.MustCompile(`^-+|-+$`)
+// MaxSlugLength bounds generated slugs. Kept as a content-package alias for
+// existing callers; new dependency-sensitive packages should use internal/slug.
+const MaxSlugLength = slugpkg.MaxLength
 
-// Slugify converts a title into a URL-safe slug: lowercase, hyphenated,
-// alphanumeric only. Empty or whitespace-only input returns "untitled".
+// Slugify converts a title into a canonical URL slug. The implementation lives
+// in internal/slug so every domain shares one normalizer; this wrapper keeps
+// the established content.Slugify call sites stable.
 func Slugify(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-	s = invalidSlugChars.ReplaceAllString(s, "-")
-	s = multipleHyphens.ReplaceAllString(s, "-")
-	s = leadingTrailingHyphens.ReplaceAllString(s, "")
-
-	if s == "" {
-		return "untitled"
-	}
-
-	return s
+	return slugpkg.Slugify(title)
 }
 
 // MaxSlugAttempts bounds the number of suffix candidates tried by
@@ -80,15 +69,20 @@ func (s *Service) ensureUniqueSlugWithQueries(ctx context.Context, q *gen.Querie
 	for i := 2; i <= MaxSlugAttempts; i++ {
 		candidate := base
 		if i > 2 {
-			candidate = fmt.Sprintf("%s-%d", base, i-1)
+			candidate = slugpkg.WithSuffix(base, i-1)
 		}
 
 		_, err := q.GetContentBySlug(ctx,
 			candidate,
 		)
 		if err != nil {
-			// pgx.ErrNoRows means the slug is available.
-			return candidate, nil //nolint:nilerr // intentional: no row means slug is unique
+			// Only pgx.ErrNoRows means the slug is available. Other database
+			// errors must not masquerade as availability — that would let a
+			// transient read failure mint a duplicate slug.
+			if errors.Is(err, pgx.ErrNoRows) {
+				return candidate, nil
+			}
+			return "", fmt.Errorf("checking slug %q: %w", candidate, err)
 		}
 	}
 

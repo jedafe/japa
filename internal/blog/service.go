@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // CreateSeriesInput holds parameters for creating a new blog series.
@@ -24,7 +25,8 @@ func (s *Service) CreateSeries(ctx context.Context, authorUserID pgtype.UUID, in
 		return gen.BlogSeries{}, errors.New("title is required")
 	}
 
-	if input.Slug == "" {
+	input.Slug = slugpkg.Slugify(input.Slug)
+	if input.Slug == "" || input.Slug == "untitled" {
 		return gen.BlogSeries{}, errors.New("slug is required")
 	}
 

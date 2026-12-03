@@ -31,6 +31,7 @@ import (
 	"github.com/jedafe/japa/internal/features"
 	"github.com/jedafe/japa/internal/literals"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/spaces"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -800,23 +801,8 @@ func parseIntDefault(s string, def int) int {
 
 // ─── Admin University CRUD (P5.6 — Task 11) ──────────────────────────────
 
-var (
-	invalidSlugChars = regexp.MustCompile(`[^a-z0-9-]+`)
-	multipleHyphens  = regexp.MustCompile(`-{2,}`)
-	trimHyphens      = regexp.MustCompile(`^-+|-+$`)
-)
-
 func slugify(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = invalidSlugChars.ReplaceAllString(s, "-")
-	s = multipleHyphens.ReplaceAllString(s, "-")
-	s = trimHyphens.ReplaceAllString(s, "")
-
-	if s == "" {
-		return "untitled"
-	}
-
-	return s
+	return slugpkg.Slugify(s)
 }
 
 // alpha2GeoCode matches an ISO 3166-1 alpha-2 country code (spaces.geo_code).
@@ -1058,6 +1044,7 @@ func (h *Handlers) UpdateUniversity(w http.ResponseWriter, r *http.Request) {
 	// surfaces as a 409.
 	if input.Slug != nil {
 		newSlug := strings.TrimSpace(*input.Slug)
+		newSlug = slugify(newSlug)
 		if newSlug != "" && newSlug != existing.Slug {
 			updated, err := h.spaces.UpdateSpaceSlug(r.Context(), id, newSlug)
 			if err != nil {

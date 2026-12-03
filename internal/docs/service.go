@@ -22,6 +22,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
@@ -318,7 +319,7 @@ func (s *Service) ListDocSummaries(ctx context.Context, audiences []string) ([]D
 			ParentID:        uuidPtr(r.ParentID),
 			Position:        r.Position,
 			Category:        r.Category,
-			Subcategory:    r.Subcategory,
+			Subcategory:     r.Subcategory,
 			CreatedAt:       r.CreatedAt.Time.Format(time.RFC3339Nano),
 			FeatureImageID:  uuidPtr(r.FeatureImageID),
 			FeatureImageURL: docMediaURL(r.FeatureImageBucket, r.FeatureImagePath),
@@ -1502,7 +1503,7 @@ var nonSlugChars = regexp.MustCompile(`[^a-z0-9]+`)
 // slugify converts a title into a URL-safe slug: lowercase alphanumeric
 // segments joined by single dashes (the docSlugRe shape).
 func slugify(s string) string {
-	return strings.Trim(nonSlugChars.ReplaceAllString(strings.ToLower(strings.TrimSpace(s)), "-"), "-")
+	return slugpkg.Slugify(s)
 }
 
 // GenerateDraft creates a doc page draft via the Content Agent (ADR-088).

@@ -1550,7 +1550,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
        p.geo_space_id, t.slug AS type_slug
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE p.slug = $1 AND p.deleted_at IS NULL
+WHERE LOWER(p.slug) = LOWER($1) AND p.deleted_at IS NULL
 `
 
 type GetProductBySlugRow struct {
@@ -1740,7 +1740,7 @@ func (q *Queries) GetScholarshipForWiki(ctx context.Context, slug string) (GetSc
 const getSpaceBySlugKind = `-- name: GetSpaceBySlugKind :one
 SELECT s.id FROM spaces s
 JOIN space_types st ON st.id = s.space_type_id
-WHERE s.slug = $1 AND st.slug = $2 AND s.deleted_at IS NULL
+WHERE LOWER(s.slug) = LOWER($1) AND LOWER(st.slug) = LOWER($2) AND s.deleted_at IS NULL
 `
 
 type GetSpaceBySlugKindParams struct {
@@ -2172,7 +2172,7 @@ const getWikiSpaceBySlug = `-- name: GetWikiSpaceBySlug :one
 SELECT sp.id, sp.name
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
-WHERE sp.slug = $1 AND sp.status = 'active' AND sp.deleted_at IS NULL
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.status = 'active' AND sp.deleted_at IS NULL
  -- §05 amendment — education-typed spaces need level='university' for wiki.
  AND (sp.level = 'university' OR NOT EXISTS (
  SELECT 1 FROM space_types st WHERE st.id = sp.space_type_id AND st.slug = 'education'))
@@ -2422,7 +2422,7 @@ const isUniversitySpaceBySlug = `-- name: IsUniversitySpaceBySlug :one
 SELECT (sp.level = 'university') AS is_university
 FROM spaces sp
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-WHERE sp.slug = $1 AND sp.status = 'active' AND sp.deleted_at IS NULL
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.status = 'active' AND sp.deleted_at IS NULL
 LIMIT 1
 `
 
@@ -4343,7 +4343,7 @@ func (q *Queries) WikiPageRowExistsBySlug(ctx context.Context, arg WikiPageRowEx
 }
 
 const wikiPageSlugExists = `-- name: WikiPageSlugExists :one
-SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = $1 AND slug = $2 AND deleted_at IS NULL) AS exists
+SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL) AS exists
 `
 
 type WikiPageSlugExistsParams struct {

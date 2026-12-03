@@ -548,7 +548,7 @@ LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
 LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
 WHERE c.content_type = 'comparison'
  AND c.deleted_at IS NULL
- AND (c.id = sqlc.narg(id) OR c.slug = sqlc.narg(slug));
+ AND (c.id = sqlc.narg(id) OR LOWER(c.slug) = LOWER(sqlc.narg(slug)));
 
 -- name: CountComparisonItemsByType :one
 SELECT count(*)::int FROM comparison_items WHERE type_id = @type_id AND deleted_at IS NULL;

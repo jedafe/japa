@@ -310,7 +310,7 @@ SELECT id, space_id, name, slug, description, is_multi_step,
  submit_label, success_message, status, is_system, form_type,
  submission_fee_credits, created_at
 FROM forms
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetFormBySlugRow struct {

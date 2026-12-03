@@ -675,7 +675,7 @@ LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
 LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
 WHERE c.content_type = 'comparison'
  AND c.deleted_at IS NULL
- AND (c.id = $1 OR c.slug = $2)
+ AND (c.id = $1 OR LOWER(c.slug) = LOWER($2))
 `
 
 type GetComparisonBySlugOrIDParams struct {

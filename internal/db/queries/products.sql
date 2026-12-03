@@ -26,7 +26,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE p.slug = @slug AND p.deleted_at IS NULL;
+WHERE LOWER(p.slug) = LOWER(@slug) AND p.deleted_at IS NULL;
 
 -- ── Admin product management (§80) ──────────────────────────────────────
 
@@ -74,7 +74,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.description,
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE p.slug = @slug;
+WHERE LOWER(p.slug) = LOWER(@slug);
 
 -- Product gallery (product_gallery join — §80 product management).
 -- name: ListProductGallery :many
@@ -147,7 +147,7 @@ UPDATE product_types SET
     is_enabled = COALESCE(sqlc.narg(is_enabled), is_enabled),
     config = COALESCE(sqlc.narg(config), config),
     updated_at = now()
-WHERE slug = @slug
+WHERE LOWER(slug) = LOWER(@slug)
 RETURNING id, slug, label, icon, is_enabled, config;
 
 -- name: DeleteProductType :execrows

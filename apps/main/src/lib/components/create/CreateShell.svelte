@@ -32,7 +32,7 @@
 	import type { TypeEntry } from './contentTypeRegistry';
 	import SaveBar from './SaveBar.svelte';
 	import TitleField from './TitleField.svelte';
-	import { suggestSlug } from './slug';
+	import { normalizeSlugInput, suggestSlug } from './slug';
 	import PostEditor from './editors/PostEditor.svelte';
 	import type { EditorMode } from './editors/PostEditor.svelte';
 	import ComparisonBuilder from './editors/ComparisonBuilder.svelte';
@@ -609,7 +609,7 @@
 
 	function handleSlug(v: string) {
 		slugTouched = true;
-		slug = suggestSlug(v);
+		slug = normalizeSlugInput(v);
 		markDirty();
 	}
 
@@ -631,8 +631,17 @@
 		}
 	}
 
+	function adoptServerSlug() {
+		// Only overwrite the input when the response belongs to the newest
+		// revision. A dirty state means the user edited again mid-flight.
+		if ((composer?.status === 'saved' || composer?.status === 'published' || composer?.status === 'scheduled') && composer.serverSlug && composer.serverSlug !== slug) {
+			slug = composer.serverSlug;
+		}
+	}
+
 	async function saveDraft() {
 		await composer?.flush();
+		adoptServerSlug();
 		await saveSpaces();
 	}
 
@@ -649,14 +658,16 @@
 			// re-saving publish_at through /schedule (a no-op-looking resched).
 			if (draft?.status === 'scheduled' && publishAt) publishAt = null;
 			await composer?.flush();
+			adoptServerSlug();
 			await saveSpaces();
 			const ok = await composer?.publish();
+			adoptServerSlug();
 		// Land on the published piece instead of silently staying in the
 		// composer — the reader now expects to see it live. Only on an
 		// actual publish: scheduled content isn't served on the canonical
 		// route yet, and a missing slug means the href can't be trusted.
 			if (ok && composer?.status === 'published' && slug) {
-				await goto(contentHref({ slug, content_type: selectedType.value }));
+				await goto(contentHref({ slug: composer.serverSlug ?? slug, content_type: selectedType.value }));
 			} else if (composer?.lastPublishStatus === 'in_review') {
 				// §79: story submissions clamp publish/schedule to in_review —
 				// the canonical route would 404, so land on the content
@@ -676,6 +687,7 @@
 		if (!composer) return null;
 		if (composer.contentId) return composer.contentId;
 		await composer.flush();
+		adoptServerSlug();
 		await saveSpaces();
 		return composer.contentId;
 	}

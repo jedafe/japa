@@ -740,7 +740,7 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
  vote_score, reply_count, view_count, bookmark_count, edit_window_minutes,
  is_edited, created_at, updated_at, deleted_at, created_by_user_id
 FROM forum_threads
-WHERE slug = $1 AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL
 `
 
 type GetForumThreadBySlugRow struct {
@@ -826,8 +826,8 @@ LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
 LEFT JOIN users su ON su.id = ft.solved_by_user_id
 LEFT JOIN user_profiles sup ON sup.user_id = ft.solved_by_user_id
 LEFT JOIN spaces s ON s.id = ft.space_id
-WHERE (ft.slug = $1 OR c.slug = $1) AND ft.deleted_at IS NULL
-ORDER BY (ft.slug = $1) DESC
+WHERE (LOWER(ft.slug) = LOWER($1) OR LOWER(c.slug) = LOWER($1)) AND ft.deleted_at IS NULL
+ORDER BY (LOWER(ft.slug) = LOWER($1)) DESC
 LIMIT 1
 `
 

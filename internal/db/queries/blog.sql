@@ -16,7 +16,7 @@ SELECT bs.id, bs.title, bs.slug, bs.description, bs.cover_image_id,
  m.storage_path AS cover_storage_path
 FROM blog_series bs
 LEFT JOIN media m ON m.id = bs.cover_image_id AND m.deleted_at IS NULL
-WHERE bs.slug = @slug AND bs.deleted_at IS NULL;
+WHERE LOWER(bs.slug) = LOWER(@slug) AND bs.deleted_at IS NULL;
 
 -- name: ListBlogSeries :many
 SELECT bs.id, bs.title, bs.slug, bs.description, bs.cover_image_id,
@@ -453,7 +453,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = @slug
+WHERE LOWER(c.slug) = LOWER(@slug)
  AND c.content_type = 'blog_post'
  AND c.deleted_at IS NULL
  AND (

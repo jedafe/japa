@@ -19,7 +19,7 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
  vote_score, reply_count, view_count, bookmark_count, edit_window_minutes,
  is_edited, created_at, updated_at, deleted_at, created_by_user_id
 FROM forum_threads
-WHERE slug = @slug AND deleted_at IS NULL;
+WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL;
 
 -- name: ListForumThreadIDsBySpace :many
 -- Intentionally includes tombstoned rows — the search fan-out worker
@@ -131,8 +131,8 @@ LEFT JOIN spaces s ON s.id = ft.space_id
 -- may dedupe contents slugs, so /thread/{contents-slug} must still render
 -- the forum thread (unified-discussion spec). Forum-slug match wins on
 -- the (theoretical) cross-table slug collision.
-WHERE (ft.slug = @slug OR c.slug = @slug) AND ft.deleted_at IS NULL
-ORDER BY (ft.slug = @slug) DESC
+WHERE (LOWER(ft.slug) = LOWER(@slug) OR LOWER(c.slug) = LOWER(@slug)) AND ft.deleted_at IS NULL
+ORDER BY (LOWER(ft.slug) = LOWER(@slug)) DESC
 LIMIT 1;
 
 -- name: GetForumThreadSpaceAccess :one

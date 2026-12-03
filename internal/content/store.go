@@ -764,9 +764,12 @@ func (s *Service) CreateContentWithQueries(ctx context.Context, q *gen.Queries, 
 // non-transactional path can use the reader/writer split while the
 // transactional path uses a single queries instance for both.
 func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries, input CreateContentInput) (gen.CreateContentRow, error) {
-	slug := input.Slug
-	if slug == "" {
-		slug = Slugify(input.Title)
+	// Caller-supplied slugs are canonicalized exactly like title-derived
+	// slugs — direct API writes cannot bypass the composer's lowercase,
+	// charset, and length rules.
+	slug := Slugify(input.Title)
+	if strings.TrimSpace(input.Slug) != "" {
+		slug = Slugify(input.Slug)
 	}
 
 	uniqueSlug, err := s.ensureUniqueSlugWithQueries(ctx, readQ, slug)
@@ -1823,16 +1826,23 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		}
 	}
 
-	newSlug := input.Slug
-	if newSlug == "" {
-		newSlug = existing.Slug
-	} else if newSlug != existing.Slug {
-		uniqueSlug, err := s.EnsureUniqueSlug(ctx, newSlug)
-		if err != nil {
-			return gen.UpdateContentRow{}, fmt.Errorf("ensuring unique slug on update: %w", err)
-		}
+	newSlug := existing.Slug
+	if strings.TrimSpace(input.Slug) != "" {
+		candidate := Slugify(input.Slug)
+		if candidate != existing.Slug {
+			if strings.EqualFold(candidate, existing.Slug) {
+				// Canonicalizing a legacy mixed-case row must not collide with
+				// the row itself in the case-insensitive uniqueness lookup.
+				newSlug = candidate
+			} else {
+				uniqueSlug, err := s.EnsureUniqueSlug(ctx, candidate)
+				if err != nil {
+					return gen.UpdateContentRow{}, fmt.Errorf("ensuring unique slug on update: %w", err)
+				}
 
-		newSlug = uniqueSlug
+				newSlug = uniqueSlug
+			}
+		}
 	}
 
 	// Preserve body, body_html, and content_hash on metadata-only updates

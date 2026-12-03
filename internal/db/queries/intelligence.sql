@@ -20,7 +20,7 @@ SELECT * FROM intel_sources WHERE id = $1;
 SELECT * FROM intel_sources WHERE source_url = $1;
 
 -- name: GetIntelSourceBySlug :one
-SELECT * FROM intel_sources WHERE slug = $1;
+SELECT * FROM intel_sources WHERE LOWER(slug) = LOWER($1);
 
 -- name: ListIntelSourcesByIDs :many
 -- Batch fetch for the blocked-sources list (BLK-018 — replaces the per-ID
@@ -478,7 +478,7 @@ LEFT JOIN spaces sp ON sp.source_id = s.id
 LEFT JOIN organizations o ON o.source_id = s.id
 LEFT JOIN users u ON u.source_id = s.id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE s.slug = $1 AND s.enabled = true AND s.status = 'active';
+WHERE LOWER(s.slug) = LOWER($1) AND s.enabled = true AND s.status = 'active';
 
 -- name: ListIntelRecordsBySource :many
 -- Published records for a source, sorted at the DB level by the requested

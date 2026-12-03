@@ -28,6 +28,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/rag"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -2300,9 +2301,9 @@ func formatTs(t pgtype.Timestamptz) string {
 	return t.Time.UTC().Format(time.RFC3339)
 }
 
-// slugify produces a lowercase, hyphen-joined slug from a free-form title.
+// slugify produces the canonical public slug form from a free-form title.
 func slugify(s string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), " ", "-"))
+	return slugpkg.Slugify(s)
 }
 
 // GenerateDraft creates a wiki page draft via the Content Agent (ADR-088).

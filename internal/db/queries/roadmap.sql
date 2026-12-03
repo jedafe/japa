@@ -23,7 +23,7 @@ SELECT * FROM roadmap_items WHERE id = @id;
 -- name: GetRoadmapItemIDBySlug :one
 -- Existence check ignoring soft deletes — the slug UNIQUE constraint covers
 -- deleted rows too, so uniqueItemSlug must see them or create hits 23505.
-SELECT id FROM roadmap_items WHERE slug = @slug;
+SELECT id FROM roadmap_items WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: GetRoadmapItemBySlug :one
 -- content_slug resolves the item's shadow contents row slug — the detail
@@ -36,7 +36,7 @@ FROM roadmap_items i
 LEFT JOIN roadmap_categories c ON c.id = i.category_id AND c.deleted_at IS NULL
 LEFT JOIN contents sc ON sc.id = i.content_id AND sc.deleted_at IS NULL
 LEFT JOIN roadmap_votes v ON v.item_id = i.id AND v.user_id = sqlc.narg(viewer_id)
-WHERE i.slug = @slug AND i.deleted_at IS NULL;
+WHERE LOWER(i.slug) = LOWER(@slug) AND i.deleted_at IS NULL;
 
 -- name: ListPublicRoadmapItems :many
 SELECT i.*, c.name AS category_name, c.slug AS category_slug, c.color AS category_color,
@@ -178,7 +178,7 @@ SELECT * FROM roadmap_categories WHERE id = @id;
 -- Existence check ignoring soft deletes — the slug UNIQUE constraint covers
 -- deleted rows too, so admin create/update must see them to return 409
 -- instead of a raw 23505.
-SELECT id FROM roadmap_categories WHERE slug = @slug;
+SELECT id FROM roadmap_categories WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: CreateRoadmapCategory :one
 INSERT INTO roadmap_categories (slug, name, description, color, sort_order)
@@ -293,7 +293,7 @@ ORDER BY r.surface, r.released_at DESC;
 -- Plain row fetch — superseded_at is only needed by the timeline list
 -- (LEAD must run over the whole surface set, not a post-WHERE single row).
 SELECT * FROM roadmap_releases
-WHERE slug = @slug AND status IN ('published','yanked') AND deleted_at IS NULL;
+WHERE LOWER(slug) = LOWER(@slug) AND status IN ('published','yanked') AND deleted_at IS NULL;
 
 -- name: ListRoadmapReleaseItems :many
 SELECT i.id, i.slug, i.title, i.summary, i.shipped_at, i.vote_count,
@@ -330,7 +330,7 @@ SELECT * FROM roadmap_releases WHERE id = @id;
 -- name: GetRoadmapReleaseIDBySlug :one
 -- Existence check ignoring soft deletes — the slug UNIQUE covers deleted
 -- rows too, so slug dedupe must see them to avoid 23505.
-SELECT id FROM roadmap_releases WHERE slug = @slug;
+SELECT id FROM roadmap_releases WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: CreateRoadmapRelease :one
 INSERT INTO roadmap_releases

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/hibiken/asynq"
@@ -2091,9 +2092,10 @@ func (h *Handlers) CreateForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	canonicalSlug := slugpkg.Slugify(req.Slug)
 	form, err := h.Service.CreateForm(r.Context(), gen.CreateFormParams{
 		Name:           req.Name,
-		Slug:           req.Slug,
+		Slug:           canonicalSlug,
 		Description:    req.Description,
 		IsMultiStep:    req.IsMultiStep,
 		SubmitLabel:    req.SubmitLabel,
@@ -2110,7 +2112,7 @@ func (h *Handlers) CreateForm(w http.ResponseWriter, r *http.Request) {
 	// CF15: surface provisioning errors — a form without its group is
 	// unusable in the admin field editor, so fail loudly instead of
 	// returning a half-provisioned form.
-	if err := h.Service.EnsureFormGroup(r.Context(), form.ID, req.Name, req.Slug); err != nil {
+	if err := h.Service.EnsureFormGroup(r.Context(), form.ID, req.Name, canonicalSlug); err != nil {
 		slog.Error("customfields: provisioning form field group", "form_id", form.ID, "error", err)
 		handleServiceError(w, err)
 
@@ -2164,24 +2166,9 @@ func (h *Handlers) CreateSpaceForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Auto-generate slug from name: lowercase, replace non-alphanum with
-	// hyphens, collapse runs, trim edges.
-	slug := strings.ToLower(strings.TrimSpace(req.Name))
-	slug = strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == ' ' {
-			return r
-		}
-
-		return -1
-	}, slug)
-	slug = strings.ReplaceAll(slug, " ", "-")
-
-	for strings.Contains(slug, "--") {
-		slug = strings.ReplaceAll(slug, "--", "-")
-	}
-
-	slug = strings.Trim(slug, "-")
-	if slug == "" {
+	// Auto-generate the public slug with the platform canonicalizer.
+	slug := slugpkg.Slugify(req.Name)
+	if slug == "untitled" {
 		slug = "form"
 	}
 

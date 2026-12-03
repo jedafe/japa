@@ -1544,7 +1544,7 @@ func (s *Store) GetCredentialProfessionByName(ctx context.Context, name string) 
 func (s *Store) GetPublicSourceBySlugWithLinkedEntity(ctx context.Context, slug string) (gen.GetIntelSourceBySlugWithLinkedEntityRow, error) {
 	row, err := s.queries.GetIntelSourceBySlugWithLinkedEntity(ctx,
 
-		&slug,
+		slug,
 	)
 	if err != nil {
 		return gen.GetIntelSourceBySlugWithLinkedEntityRow{}, fmt.Errorf("stores: get public source by slug: %w", err)

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +14,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/rbac"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/wallet"
 )
 
@@ -831,6 +831,7 @@ func (s *Service) GetPublicSpaceByGeoCode(ctx context.Context, geoCode string) (
 // CreateSpace creates a new space. The caller is responsible for validating
 // the level and permission axes before calling this method.
 func (s *Service) CreateSpace(ctx context.Context, params gen.CreateSpaceParams) (gen.CreateSpaceRow, error) {
+	params.Slug = slugify(params.Slug)
 	s.coerceWikiOnlyAxes(ctx, &params)
 	s.coercePrimaryVerification(&params)
 
@@ -855,6 +856,7 @@ func (s *Service) CreateSpaceWithOwner(
 	creatorUserID pgtype.UUID,
 	parentSpaceIDs []pgtype.UUID,
 ) (gen.CreateSpaceRow, error) {
+	params.Slug = slugify(params.Slug)
 	s.coerceWikiOnlyAxes(ctx, &params)
 	s.coercePrimaryVerification(&params)
 
@@ -944,20 +946,14 @@ func (s *Service) maybeCreateSourceForSpace(ctx context.Context, space gen.Creat
 	}
 }
 
-var (
-	slugReplaceRe = regexp.MustCompile(`[^\w\s-]+`)
-	slugSpaceRe   = regexp.MustCompile(`[\s_]+`)
-	slugHyphenRe  = regexp.MustCompile(`-{2,}`)
-)
-
-// slugify converts a human-readable name to a URL-friendly slug.
+// slugify converts a human-readable name to the platform's canonical public
+// slug form. Blank input stays blank so required-field validation can reject
+// it instead of minting an "untitled" space.
 func slugify(name string) string {
-	s := strings.ToLower(strings.TrimSpace(name))
-	s = slugReplaceRe.ReplaceAllString(s, "")
-	s = slugSpaceRe.ReplaceAllString(s, "-")
-	s = slugHyphenRe.ReplaceAllString(s, "-")
-
-	return strings.Trim(s, "-")
+	if strings.TrimSpace(name) == "" {
+		return ""
+	}
+	return slugpkg.Slugify(name)
 }
 
 // CreateCity creates a city-level geo space under the given state. It is
@@ -1200,6 +1196,10 @@ func (s *Service) UpdateSpace(ctx context.Context, params gen.UpdateSpaceParams)
 // The caller is responsible for mapping a unique-violation (pgcode 23505)
 // to a 409. Ref: sections/39-space-types-university.md (admin slug rename).
 func (s *Service) UpdateSpaceSlug(ctx context.Context, id pgtype.UUID, slug string) (gen.UpdateSpaceSlugRow, error) {
+	slug = slugify(slug)
+	if slug == "" {
+		return gen.UpdateSpaceSlugRow{}, errors.New("slug is required")
+	}
 	space, err := s.write.UpdateSpaceSlug(ctx, gen.UpdateSpaceSlugParams{
 		ID: id,
 

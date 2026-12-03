@@ -599,7 +599,7 @@ WHERE wp.id = @page_id;
 SELECT sp.id, sp.name
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
-WHERE sp.slug = @slug AND sp.status = 'active' AND sp.deleted_at IS NULL
+WHERE LOWER(sp.slug) = LOWER(@slug) AND sp.status = 'active' AND sp.deleted_at IS NULL
  -- §05 amendment — education-typed spaces need level='university' for wiki.
  AND (sp.level = 'university' OR NOT EXISTS (
  SELECT 1 FROM space_types st WHERE st.id = sp.space_type_id AND st.slug = 'education'))
@@ -630,7 +630,7 @@ WHERE s.status = 'active' AND s.deleted_at IS NULL
 SELECT (sp.level = 'university') AS is_university
 FROM spaces sp
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-WHERE sp.slug = @slug AND sp.status = 'active' AND sp.deleted_at IS NULL
+WHERE LOWER(sp.slug) = LOWER(@slug) AND sp.status = 'active' AND sp.deleted_at IS NULL
 LIMIT 1;
 
 -- name: CreateWikiPage :one
@@ -769,7 +769,7 @@ WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
 -- promoter's suffix loop before inserting a promoted page (§80 Intel
 -- ingestion → wiki_pages). Mirrors the partial unique index: soft-deleted
 -- pages no longer occupy their slug (000744).
-SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = @space_id AND slug = @slug AND deleted_at IS NULL) AS exists;
+SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = @space_id AND LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL) AS exists;
 
 -- =====================
 -- Page Feedback (§80 Reader UX)
@@ -1057,7 +1057,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
        p.geo_space_id, t.slug AS type_slug
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE p.slug = @slug AND p.deleted_at IS NULL;
+WHERE LOWER(p.slug) = LOWER(@slug) AND p.deleted_at IS NULL;
 
 -- name: GetProductByID :one
 SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
@@ -1217,7 +1217,7 @@ RETURNING slug;
 -- Resolve a hosting space by slug + type slug (university for offerings).
 SELECT s.id FROM spaces s
 JOIN space_types st ON st.id = s.space_type_id
-WHERE s.slug = @slug AND st.slug = @type_slug AND s.deleted_at IS NULL;
+WHERE LOWER(s.slug) = LOWER(@slug) AND LOWER(st.slug) = LOWER(@type_slug) AND s.deleted_at IS NULL;
 
 -- name: CreateOfferingForWiki :one
 -- Mirrors the admin CreateCourseOffering field set (§39) — the wiki create

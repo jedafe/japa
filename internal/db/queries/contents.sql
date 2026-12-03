@@ -59,7 +59,7 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country, c.video_source_id
 FROM contents c
-WHERE c.slug = @slug AND c.deleted_at IS NULL;
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.deleted_at IS NULL;
 
 -- name: GetContentDetailBySlug :one
 -- Enriched single-content row for the public /content/[slug] reading page.
@@ -150,7 +150,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = @slug AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -250,7 +250,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = @slug AND c.content_type = @content_type AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.content_type = @content_type AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -264,7 +264,7 @@ GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
 -- name: ContentSlugExists :one
 -- Returns true if a live contents row uses the given slug. Mirrors the
 -- partial unique index (000745): soft-deleted rows no longer occupy slugs.
-SELECT EXISTS(SELECT 1 FROM contents WHERE slug = @slug AND deleted_at IS NULL);
+SELECT EXISTS(SELECT 1 FROM contents WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL);
 
 -- name: ListContents :many
 SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
@@ -1005,7 +1005,7 @@ RETURNING id, entity_type, entity_id, old_slug, new_slug, created_at;
 -- name: GetSlugRedirect :one
 SELECT id, entity_type, entity_id, old_slug, new_slug, created_at
 FROM slug_history
-WHERE entity_type = @entity_type AND old_slug = @old_slug
+WHERE entity_type = @entity_type AND LOWER(old_slug) = LOWER(@old_slug)
 ORDER BY created_at DESC
 LIMIT 1;
 
