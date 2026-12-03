@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -64,11 +65,12 @@ func mkInboundChannel(t *testing.T, h *Handlers, database *db.DB, method, provid
 
 	ctx := t.Context()
 	svc := h.intelSources
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 
 	src, err := svc.Create(ctx, gen.CreateIntelSourceParams{
-		Name:               "Inbound Test Source " + t.Name(),
+		Name:               "Inbound Test Source " + t.Name() + " " + suffix,
 		Domain:             "example.test",
-		SourceUrl:          "https://example.test/feed/" + t.Name(),
+		SourceUrl:          "https://example.test/feed/" + t.Name() + "/" + suffix,
 		Category:           "job",
 		SourceType:         "static",
 		TrustLevel:         3,
@@ -88,7 +90,7 @@ func mkInboundChannel(t *testing.T, h *Handlers, database *db.DB, method, provid
 	ch, err := svc.CreateChannel(ctx, gen.CreateIntelSourceChannelParams{
 		SourceID:             sourceID,
 		Label:                "inbound test channel",
-		EntryUrl:             "https://example.test/inbound/" + t.Name(),
+		EntryUrl:             "https://example.test/inbound/" + t.Name() + "/" + suffix,
 		CrawlMethod:          method,
 		EntityTypes:          []string{"news"},
 		Pipeline:             "curate",
@@ -105,9 +107,13 @@ func mkInboundChannel(t *testing.T, h *Handlers, database *db.DB, method, provid
 	}
 
 	t.Cleanup(func() {
-		_, _ = database.Writer.Exec(ctx, "DELETE FROM intel_raw_documents WHERE channel_id=$1", ch.ID)
-		_ = svc.DeleteChannel(ctx, ch.ID)
-		_ = svc.Delete(ctx, sourceID)
+		// t.Context() is already cancelled when cleanups run, so reusing it
+		// silently skips these deletes and leaves enabled schedulable test
+		// sources behind in the shared dev database.
+		cleanupCtx := context.Background()
+		_, _ = database.Writer.Exec(cleanupCtx, "DELETE FROM intel_raw_documents WHERE channel_id=$1", ch.ID)
+		_ = svc.DeleteChannel(cleanupCtx, ch.ID)
+		_ = svc.Delete(cleanupCtx, sourceID)
 	})
 
 	return ch
