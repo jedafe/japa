@@ -11,7 +11,7 @@
 	let { initial = null, defaultEditor = 'markdown' as EditorMode, onvalues = (fv: Record<string, unknown>) => {}, onhtml = (v: string) => {}, onedit = () => {} } = $props();
 
 	interface ProductType { slug: string; label: string }
-	interface Product { slug: string; name: string }
+	interface Product { id: string; slug: string; name: string }
 	interface Provider { provider_id: string; name: string; price_from?: string; offer_url?: string }
 
 	let types = $state<ProductType[]>([]);
@@ -20,6 +20,7 @@
 	let typeSlug = $state(untrack(() => initial?.product_type_slug ?? ''));
 	let products = $state<Product[]>([]);
 	let productSlug = $state(untrack(() => initial?.product_slug ?? ''));
+	let productId = $state(untrack(() => initial?.product_id ?? ''));
 	let rating = $state<number>(untrack(() => initial?.rating ?? 0));
 	let providers = $state<Provider[]>(untrack(() => initial?.providers ?? []));
 	let picked = $state<Set<string>>(untrack(() => new Set((initial?.providers ?? []).map((p: Provider) => p.provider_id))));
@@ -32,6 +33,7 @@
 
 	async function pickType() {
 		productSlug = '';
+		productId = '';
 		products = [];
 		providers = [];
 		emit();
@@ -42,6 +44,7 @@
 	}
 
 	async function pickProduct() {
+		productId = products.find((p) => p.slug === productSlug)?.id ?? productId;
 		providers = [];
 		picked = new Set();
 		emit();
@@ -64,6 +67,7 @@
 	function emit() {
 		onvalues({
 			product_type_slug: typeSlug,
+			product_id: productId,
 			product_slug: productSlug,
 			rating,
 			providers: providers.filter((p) => picked.has(p.provider_id)),

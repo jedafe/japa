@@ -177,3 +177,43 @@ LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
 WHERE c.status = 'active'
   AND (cardinality(@provider_ids::uuid[]) = 0 OR c.provider_id = ANY(@provider_ids::uuid[]))
 ORDER BY c.title;
+
+-- Product provider CTA click-through (§80/ADR-142). Joins the product,
+-- provider link, and affiliate provider registry in one read so the redirect
+-- can choose the most specific safe destination and apply click-time tracking.
+-- name: GetProductProviderClickTarget :one
+SELECT p.id AS product_id, p.slug AS product_slug, p.website_url AS product_website_url,
+       pt.slug AS product_type_slug, pp.offer_url,
+       ap.id AS provider_id, ap.base_url, ap.tracking_param, ap.tracking_value,
+       ap.is_active AS provider_is_active
+FROM products p
+JOIN product_providers pp ON pp.product_id = p.id
+JOIN product_types pt ON pt.id = p.product_type_id
+JOIN affiliate_providers ap ON ap.id = pp.provider_id
+WHERE LOWER(p.slug) = LOWER(@slug)
+  AND pp.provider_id = @provider_id
+  AND p.deleted_at IS NULL;
+
+-- Validate optional review attribution on a product provider click. The review
+-- must be published, live, and reference the same product. product_slug is
+-- accepted for rows written before the form carried product_id (§14/ADR-142).
+-- name: GetPublishedReviewAttribution :one
+SELECT c.id, c.author_id
+FROM contents c
+WHERE c.id = @content_id
+  AND c.content_type = 'review'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND (
+    c.field_values->>'product_id' = CAST(@product_id AS text)
+    OR c.field_values->>'product_slug' = CAST(@product_slug AS text)
+  );
+
+-- name: InsertAffiliateProviderClick :exec
+INSERT INTO affiliate_provider_clicks (
+    product_id, provider_id, content_id, author_user_id,
+    destination_url, referrer_url, ip_hash, user_agent_hash
+) VALUES (
+    @product_id, @provider_id, sqlc.narg(content_id), sqlc.narg(author_user_id),
+    @destination_url, sqlc.narg(referrer_url), sqlc.narg(ip_hash), sqlc.narg(user_agent_hash)
+);

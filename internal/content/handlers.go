@@ -1160,6 +1160,13 @@ func (h *Handlers) CreateContent(w http.ResponseWriter, r *http.Request) {
 		input.FieldValues = fv
 	}
 
+	if input.ContentType == TypeReview {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, input.FieldValues); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
+			return
+		}
+	}
+
 	if !IsValidStatus(input.Status) {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_status",
 			fmt.Sprintf("Invalid status: %q", input.Status))
@@ -2189,6 +2196,13 @@ func (h *Handlers) UpdateContent(w http.ResponseWriter, r *http.Request) {
 		}
 
 		input.FieldValues = fv
+	}
+
+	if prevContent.ContentType == TypeReview && len(input.FieldValues) > 0 {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, input.FieldValues); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
+			return
+		}
 	}
 
 	// Derive plain-text body from body_html when the client sends only

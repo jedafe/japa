@@ -328,10 +328,21 @@
 	});
 
 	const isGuide = $derived(selectedType.value === 'guide');
+	const isReview = $derived(selectedType.value === 'review');
+	const reviewValidationError = $derived.by(() => {
+		if (!isReview) return '';
+		const slug = typeof reviewFieldValues.product_slug === 'string' ? reviewFieldValues.product_slug.trim() : '';
+		const rating = Number(reviewFieldValues.rating ?? 0);
+		const providers = Array.isArray(reviewFieldValues.providers) ? reviewFieldValues.providers : [];
+		if (!slug) return t('review.validation_product', 'Select a product.');
+		if (!Number.isInteger(rating) || rating < 1 || rating > 5) return t('review.validation_rating', 'Choose a rating from 1 to 5.');
+		if (providers.length === 0) return t('review.validation_providers', 'Select at least one provider.');
+		return '';
+	});
+
 	const isStory = $derived(selectedType.value === 'story');
 	const isVideo = $derived(selectedType.value === 'video');
 	const isList = $derived(selectedType.value === 'list');
-	const isReview = $derived(selectedType.value === 'review');
 	const snapshot = $derived({
 		content_type: selectedType.value,
 		title,
@@ -406,7 +417,7 @@
 			.every((f) => !f.is_required || hasRequiredFieldValue(f.key, fieldValues[f.key], { story: isStory, journeyTarget: targetCountry }))
 	);
 
-	const gate = $derived(
+	const baseGate = $derived(
 		evaluatePublish({
 			title,
 			primarySpaceId: spaceIds[0] ?? null,
@@ -419,6 +430,7 @@
 			personaIncomplete: !draft?.id && postAsPersona && !authorId
 		})
 	);
+	const gate = $derived(baseGate.ok && reviewValidationError ? { ok: false, reason: reviewValidationError } : baseGate);
 
 	onMount(() => {
 		// Mobile editor/config swap always re-opens on the editor column.

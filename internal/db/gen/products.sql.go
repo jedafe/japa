@@ -352,6 +352,59 @@ func (q *Queries) DeleteProductType(ctx context.Context, slug string) (int64, er
 	return result.RowsAffected(), nil
 }
 
+const getProductProviderClickTarget = `-- name: GetProductProviderClickTarget :one
+SELECT p.id AS product_id, p.slug AS product_slug, p.website_url AS product_website_url,
+       pt.slug AS product_type_slug, pp.offer_url,
+       ap.id AS provider_id, ap.base_url, ap.tracking_param, ap.tracking_value,
+       ap.is_active AS provider_is_active
+FROM products p
+JOIN product_providers pp ON pp.product_id = p.id
+JOIN product_types pt ON pt.id = p.product_type_id
+JOIN affiliate_providers ap ON ap.id = pp.provider_id
+WHERE LOWER(p.slug) = LOWER($1)
+  AND pp.provider_id = $2
+  AND p.deleted_at IS NULL
+`
+
+type GetProductProviderClickTargetParams struct {
+	Slug       string      `json:"slug"`
+	ProviderID pgtype.UUID `json:"provider_id"`
+}
+
+type GetProductProviderClickTargetRow struct {
+	ProductID         pgtype.UUID `json:"product_id"`
+	ProductSlug       string      `json:"product_slug"`
+	ProductWebsiteUrl *string     `json:"product_website_url"`
+	ProductTypeSlug   string      `json:"product_type_slug"`
+	OfferUrl          *string     `json:"offer_url"`
+	ProviderID        pgtype.UUID `json:"provider_id"`
+	BaseUrl           *string     `json:"base_url"`
+	TrackingParam     *string     `json:"tracking_param"`
+	TrackingValue     *string     `json:"tracking_value"`
+	ProviderIsActive  bool        `json:"provider_is_active"`
+}
+
+// Product provider CTA click-through (§80/ADR-142). Joins the product,
+// provider link, and affiliate provider registry in one read so the redirect
+// can choose the most specific safe destination and apply click-time tracking.
+func (q *Queries) GetProductProviderClickTarget(ctx context.Context, arg GetProductProviderClickTargetParams) (GetProductProviderClickTargetRow, error) {
+	row := q.db.QueryRow(ctx, getProductProviderClickTarget, arg.Slug, arg.ProviderID)
+	var i GetProductProviderClickTargetRow
+	err := row.Scan(
+		&i.ProductID,
+		&i.ProductSlug,
+		&i.ProductWebsiteUrl,
+		&i.ProductTypeSlug,
+		&i.OfferUrl,
+		&i.ProviderID,
+		&i.BaseUrl,
+		&i.TrackingParam,
+		&i.TrackingValue,
+		&i.ProviderIsActive,
+	)
+	return i, err
+}
+
 const getPublicProductBySlug = `-- name: GetPublicProductBySlug :one
 SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.description, p.website_url,
        p.pricing_model, p.price_from, p.rating_avg, p.review_count,
@@ -406,6 +459,40 @@ func (q *Queries) GetPublicProductBySlug(ctx context.Context, slug string) (GetP
 	return i, err
 }
 
+const getPublishedReviewAttribution = `-- name: GetPublishedReviewAttribution :one
+SELECT c.id, c.author_id
+FROM contents c
+WHERE c.id = $1
+  AND c.content_type = 'review'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND (
+    c.field_values->>'product_id' = CAST($2 AS text)
+    OR c.field_values->>'product_slug' = CAST($3 AS text)
+  )
+`
+
+type GetPublishedReviewAttributionParams struct {
+	ContentID   pgtype.UUID `json:"content_id"`
+	ProductID   string      `json:"product_id"`
+	ProductSlug string      `json:"product_slug"`
+}
+
+type GetPublishedReviewAttributionRow struct {
+	ID       pgtype.UUID `json:"id"`
+	AuthorID pgtype.UUID `json:"author_id"`
+}
+
+// Validate optional review attribution on a product provider click. The review
+// must be published, live, and reference the same product. product_slug is
+// accepted for rows written before the form carried product_id (§14/ADR-142).
+func (q *Queries) GetPublishedReviewAttribution(ctx context.Context, arg GetPublishedReviewAttributionParams) (GetPublishedReviewAttributionRow, error) {
+	row := q.db.QueryRow(ctx, getPublishedReviewAttribution, arg.ContentID, arg.ProductID, arg.ProductSlug)
+	var i GetPublishedReviewAttributionRow
+	err := row.Scan(&i.ID, &i.AuthorID)
+	return i, err
+}
+
 const hardDeleteProduct = `-- name: HardDeleteProduct :execrows
 DELETE FROM products WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NOT NULL
 `
@@ -416,6 +503,41 @@ func (q *Queries) HardDeleteProduct(ctx context.Context, slug string) (int64, er
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const insertAffiliateProviderClick = `-- name: InsertAffiliateProviderClick :exec
+INSERT INTO affiliate_provider_clicks (
+    product_id, provider_id, content_id, author_user_id,
+    destination_url, referrer_url, ip_hash, user_agent_hash
+) VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7, $8
+)
+`
+
+type InsertAffiliateProviderClickParams struct {
+	ProductID      pgtype.UUID `json:"product_id"`
+	ProviderID     pgtype.UUID `json:"provider_id"`
+	ContentID      pgtype.UUID `json:"content_id"`
+	AuthorUserID   pgtype.UUID `json:"author_user_id"`
+	DestinationUrl string      `json:"destination_url"`
+	ReferrerUrl    *string     `json:"referrer_url"`
+	IpHash         *string     `json:"ip_hash"`
+	UserAgentHash  *string     `json:"user_agent_hash"`
+}
+
+func (q *Queries) InsertAffiliateProviderClick(ctx context.Context, arg InsertAffiliateProviderClickParams) error {
+	_, err := q.db.Exec(ctx, insertAffiliateProviderClick,
+		arg.ProductID,
+		arg.ProviderID,
+		arg.ContentID,
+		arg.AuthorUserID,
+		arg.DestinationUrl,
+		arg.ReferrerUrl,
+		arg.IpHash,
+		arg.UserAgentHash,
+	)
+	return err
 }
 
 const listCouponsForProviders = `-- name: ListCouponsForProviders :many

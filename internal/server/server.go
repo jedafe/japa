@@ -7722,6 +7722,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.Get("/products/types", wikiHandlers.HandleListProductTypes)
 				r.Get("/products/{slug}", wikiHandlers.HandleGetProduct)
 				r.Get("/products/{slug}/providers", wikiHandlers.HandleListProductProviders)
+				r.With(mw.RateLimit(vkClient.Redis(), "loose")).Get("/products/{slug}/providers/{provider_id}/go", wikiHandlers.HandleProductProviderGo)
 			})
 
 			// §80 Product Domain — canonical admin CRUD under /admin/products*

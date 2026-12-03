@@ -5,7 +5,7 @@
 	import { goto } from '$app/navigation';
 	import { t, i18n } from '#lib/i18n/index.js';
 	import { ArrowLeft, Bot, Clock, Eye, ExternalLink, Pencil, GraduationCap, Maximize2, Stamp, House } from 'lucide-svelte';
-	import { api } from '#lib/api/client.js';
+	import { api, apiBaseUrl } from '#lib/api/client.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
@@ -206,6 +206,28 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		const bodyText = `${article.body_html ?? ''} ${article.body ?? ''}`;
 		return summary && !bodyText.includes(summary) ? summary : '';
 	});
+
+	// §14 review CTAs — providers selected in the review composer render through
+	// the first-party click-through endpoint. content_id lets the backend validate
+	// that attribution belongs to this published review/product pair (ADR-142).
+	const reviewProductSlug = $derived.by(() => {
+		if (article.content_type !== 'review') return '';
+		const v = article.field_values?.product_slug;
+		return typeof v === 'string' ? v.trim() : '';
+	});
+	const reviewProviders = $derived.by(() => {
+		if (article.content_type !== 'review' || !reviewProductSlug) return [] as { provider_id: string; name: string; price_from?: string }[];
+		const raw = article.field_values?.providers;
+		if (!Array.isArray(raw)) return [];
+		return raw.filter((p): p is { provider_id: string; name: string; price_from?: string } =>
+			!!p && typeof p === 'object' &&
+			typeof (p as Record<string, unknown>).provider_id === 'string' &&
+			typeof (p as Record<string, unknown>).name === 'string'
+		);
+	});
+	function reviewProviderHref(providerID: string): string {
+		return `${apiBaseUrl}/products/${encodeURIComponent(reviewProductSlug)}/providers/${encodeURIComponent(providerID)}/go?content_id=${encodeURIComponent(article.id)}`;
+	}
 
 	// §97 attestation-category guides — the structured pathway_steps repeater
 	// renders as an ordered card (the generic details card skips object
@@ -681,6 +703,23 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						{/each}
 					</dl>
 				{/if}
+			</section>
+		{/if}
+
+		{#if reviewProviders.length > 0}
+			<section class="mt-6 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4" aria-labelledby="review-providers-heading">
+				<h2 id="review-providers-heading" class="text-sm font-semibold text-[var(--color-text)]">{t('review.providers_heading', 'Where to get it')}</h2>
+				<div class="mt-3 divide-y divide-[var(--color-border)]">
+					{#each reviewProviders as provider (provider.provider_id)}
+						<div class="flex items-center gap-3 py-2.5">
+							<span class="min-w-0 flex-1 truncate text-sm font-medium text-[var(--color-text)]">{provider.name}</span>
+							{#if provider.price_from}<span class="text-sm tabular-nums text-[var(--color-muted)]">${provider.price_from}</span>{/if}
+							<a href={reviewProviderHref(provider.provider_id)} target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]">
+								{t('product.get_it', 'Get it')} <ExternalLink size={12} />
+							</a>
+						</div>
+					{/each}
+				</div>
 			</section>
 		{/if}
 

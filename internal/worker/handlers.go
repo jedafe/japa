@@ -8195,3 +8195,59 @@ func HandleGeoPopulateScope(ctx context.Context, t *asynq.Task) error {
 	slog.Info("geo:populate_scope complete", "geo_code", p.GeoCode, "level", p.Level, "enqueued", n)
 	return nil
 }
+
+// HandleAffiliateRecordProviderClick persists a product/provider CTA click
+// (ADR-142). Payload ip/ua values are already SHA-256 hashes from the public
+// redirect; raw clicker PII never transits Asynq.
+func HandleAffiliateRecordProviderClick(ctx context.Context, t *asynq.Task) error {
+	var payload map[string]string
+	if err := parsePayload(t, &payload); err != nil {
+		slog.Error("affiliate:record_provider_click: invalid payload", "error", err)
+		return err
+	}
+	if _, err := requireDB(); err != nil {
+		return err
+	}
+	if payload["destination_url"] == "" {
+		return fmt.Errorf("affiliate:record_provider_click: missing destination_url")
+	}
+	var productID, providerID, contentID, authorID pgtype.UUID
+	if err := productID.Scan(payload["product_id"]); err != nil {
+		return fmt.Errorf("affiliate:record_provider_click: invalid product_id: %w", err)
+	}
+	if err := providerID.Scan(payload["provider_id"]); err != nil {
+		return fmt.Errorf("affiliate:record_provider_click: invalid provider_id: %w", err)
+	}
+	if payload["content_id"] != "" {
+		if err := contentID.Scan(payload["content_id"]); err != nil {
+			return fmt.Errorf("affiliate:record_provider_click: invalid content_id: %w", err)
+		}
+	}
+	if payload["author_user_id"] != "" {
+		if err := authorID.Scan(payload["author_user_id"]); err != nil {
+			return fmt.Errorf("affiliate:record_provider_click: invalid author_user_id: %w", err)
+		}
+	}
+	var referrer, ipHash, uaHash *string
+	if payload["referrer_url"] != "" {
+		v := payload["referrer_url"]
+		referrer = &v
+	}
+	if payload["ip_hash"] != "" {
+		v := payload["ip_hash"]
+		ipHash = &v
+	}
+	if payload["ua_hash"] != "" {
+		v := payload["ua_hash"]
+		uaHash = &v
+	}
+	if err := gen.New(dbPool.Writer).InsertAffiliateProviderClick(ctx, gen.InsertAffiliateProviderClickParams{
+		ProductID: productID, ProviderID: providerID, ContentID: contentID,
+		AuthorUserID: authorID, DestinationUrl: payload["destination_url"],
+		ReferrerUrl: referrer, IpHash: ipHash, UserAgentHash: uaHash,
+	}); err != nil {
+		slog.Error("affiliate:record_provider_click failed", "error", err)
+		return err
+	}
+	return nil
+}

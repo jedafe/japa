@@ -157,6 +157,7 @@ const (
 	TypeCouponSyncFeeds                 = "coupon:sync_feeds"
 	TypeCouponImportFeed                = "coupon:import_feed"
 	TypeAffiliateRecordClick            = "affiliate:record_click"
+	TypeAffiliateRecordProviderClick    = "affiliate:record_provider_click"
 	TypeAffiliateCreditCommission       = "affiliate:credit_commission"
 	TypeAffiliateExpireCheck            = "affiliate:expire_check"
 	TypeAffiliateCreditAuthorCommission = "affiliate:credit_author_commission"
@@ -368,6 +369,7 @@ var handlerRegistry = []struct {
 	{TypeCouponImportFeed, HandleCouponImportFeed},
 	{TypeSubscriptionExpirySweep, HandleSubscriptionExpirySweep},
 	{TypeAffiliateRecordClick, HandleAffiliateRecordClick},
+	{TypeAffiliateRecordProviderClick, HandleAffiliateRecordProviderClick},
 	{TypeAffiliateCreditCommission, HandleAffiliateCreditCommission},
 	{TypeAffiliateExpireCheck, HandleAffiliateExpireCheck},
 	{TypeAffiliateCreditAuthorCommission, HandleAffiliateCreditAuthorCommission},

@@ -442,6 +442,19 @@ type AffiliateProvider struct {
 	OrganizationID      pgtype.UUID    `json:"organization_id"`
 }
 
+type AffiliateProviderClick struct {
+	ID             pgtype.UUID        `json:"id"`
+	ProductID      pgtype.UUID        `json:"product_id"`
+	ProviderID     pgtype.UUID        `json:"provider_id"`
+	ContentID      pgtype.UUID        `json:"content_id"`
+	AuthorUserID   pgtype.UUID        `json:"author_user_id"`
+	DestinationUrl string             `json:"destination_url"`
+	ReferrerUrl    *string            `json:"referrer_url"`
+	IpHash         *string            `json:"ip_hash"`
+	UserAgentHash  *string            `json:"user_agent_hash"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
 type AiAgentSession struct {
 	ID             pgtype.UUID        `json:"id"`
 	UserID         pgtype.UUID        `json:"user_id"`

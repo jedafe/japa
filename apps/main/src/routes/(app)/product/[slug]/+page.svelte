@@ -16,6 +16,7 @@
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+	import { apiBaseUrl } from '#lib/api/client.js';
 
 	// Stable canonical origin — the backend-configured public site origin wins over
 	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
@@ -197,16 +198,14 @@
 								{/if}
 							</div>
 							<span class="text-sm tabular-nums text-[var(--color-text)]">{fmtPrice(p)}</span>
-							{#if safeHttpUrl(p.offer_url)}
-								<a
-									href={safeHttpUrl(p.offer_url)}
-									target="_blank"
-									rel="noopener noreferrer"
-									class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]"
-								>
-									{t('product.get_it', 'Get it')} <ExternalLink size={12} />
-								</a>
-							{/if}
+							<a
+								href={`${apiBaseUrl}/products/${encodeURIComponent(product.slug)}/providers/${encodeURIComponent(p.provider_id)}/go`}
+								target="_blank"
+								rel="noopener noreferrer"
+								class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]"
+							>
+								{t('product.get_it', 'Get it')} <ExternalLink size={12} />
+							</a>
 						</div>
 					{/each}
 				</div>

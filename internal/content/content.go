@@ -126,6 +126,7 @@ const (
 // V1 types plus V2 types per §14 and V2 community types per §§79/88/98.
 const (
 	TypeBlogPost   = "blog_post"
+	TypeReview     = "review"
 	TypeDiscussion = "discussion"
 	TypePage       = "page"
 	TypeComparison = "comparison"
