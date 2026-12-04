@@ -11,6 +11,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // Service provides university course catalog/offering business logic.
@@ -115,6 +116,7 @@ func (s *Service) CreateCatalog(ctx context.Context, p gen.CreateCourseCatalogPa
 		return CourseCatalog{}, mapStoreError(err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "program", c.ID)
 	return c, nil
 }
 
@@ -125,18 +127,27 @@ func (s *Service) UpdateCatalog(ctx context.Context, p gen.UpdateCourseCatalogPa
 		return CourseCatalog{}, mapStoreError(err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "program", c.ID)
 	return c, nil
 }
 
 // SoftDeleteCatalog marks a catalog row deleted.
 func (s *Service) SoftDeleteCatalog(ctx context.Context, id pgtype.UUID) error {
-	return mapStoreError(s.store.SoftDeleteCatalog(ctx, id))
+	if err := mapStoreError(s.store.SoftDeleteCatalog(ctx, id)); err != nil {
+		return err
+	}
+	worker.EnqueueSearchIndexSync(ctx, "program", id)
+	return nil
 }
 
 // HardDeleteCatalog permanently removes a soft-deleted catalog row.
 // Offerings must be force-deleted first (ErrInUse when any remain).
 func (s *Service) HardDeleteCatalog(ctx context.Context, id pgtype.UUID) error {
-	return mapStoreError(s.store.HardDeleteCatalog(ctx, id))
+	if err := mapStoreError(s.store.HardDeleteCatalog(ctx, id)); err != nil {
+		return err
+	}
+	worker.EnqueueSearchIndexSync(ctx, "program", id)
+	return nil
 }
 
 // ListOfferingsAdmin returns offering rows for the admin DataTable.
@@ -156,6 +167,7 @@ func (s *Service) CreateOffering(ctx context.Context, p gen.CreateCourseOffering
 		return pgtype.UUID{}, mapStoreError(err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "course", id)
 	return id, nil
 }
 
@@ -166,17 +178,26 @@ func (s *Service) UpdateOffering(ctx context.Context, p gen.UpdateCourseOffering
 		return pgtype.UUID{}, mapStoreError(err)
 	}
 
+	worker.EnqueueSearchIndexSync(ctx, "course", id)
 	return id, nil
 }
 
 // SoftDeleteOffering marks an offering row deleted.
 func (s *Service) SoftDeleteOffering(ctx context.Context, id pgtype.UUID) error {
-	return mapStoreError(s.store.SoftDeleteOffering(ctx, id))
+	if err := mapStoreError(s.store.SoftDeleteOffering(ctx, id)); err != nil {
+		return err
+	}
+	worker.EnqueueSearchIndexSync(ctx, "course", id)
+	return nil
 }
 
 // HardDeleteOffering permanently removes a soft-deleted offering.
 func (s *Service) HardDeleteOffering(ctx context.Context, id pgtype.UUID) error {
-	return mapStoreError(s.store.HardDeleteOffering(ctx, id))
+	if err := mapStoreError(s.store.HardDeleteOffering(ctx, id)); err != nil {
+		return err
+	}
+	worker.EnqueueSearchIndexSync(ctx, "course", id)
+	return nil
 }
 
 // BulkSetOfferingsPublished sets is_published on a set of offering ids and
@@ -185,6 +206,9 @@ func (s *Service) BulkSetOfferingsPublished(ctx context.Context, ids []pgtype.UU
 	affected, err := s.store.BulkSetOfferingsPublished(ctx, ids, published)
 	if err != nil {
 		return 0, mapStoreError(err)
+	}
+	for _, id := range ids {
+		worker.EnqueueSearchIndexSync(ctx, "course", id)
 	}
 
 	return affected, nil
@@ -196,6 +220,9 @@ func (s *Service) BulkSoftDeleteOfferings(ctx context.Context, ids []pgtype.UUID
 	affected, err := s.store.BulkSoftDeleteOfferings(ctx, ids)
 	if err != nil {
 		return 0, mapStoreError(err)
+	}
+	for _, id := range ids {
+		worker.EnqueueSearchIndexSync(ctx, "course", id)
 	}
 
 	return affected, nil

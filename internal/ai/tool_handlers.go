@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
 // ToolHandlers holds dependencies for AI tool admin HTTP handlers.
@@ -37,7 +38,7 @@ func toolWriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	if err := json.NewEncoder(w).Encode(errpkg.NormalizeJSON(v)); err != nil {
 		slog.Warn("json encode error", "error", err)
 	}
 }

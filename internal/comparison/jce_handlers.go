@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/auth"
+	"github.com/jedafe/japa/internal/clientip"
 	"github.com/jedafe/japa/internal/comparison/resolver"
 	"github.com/jedafe/japa/internal/content"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -170,6 +171,8 @@ func (h *Handlers) ListJCEComparisons(w http.ResponseWriter, r *http.Request) {
 		filter.Depth = DepthDetailed
 	} else {
 		filter.UserID = user.UserID
+		filter.ViewerID = user.UserID
+		filter.BypassAudience = hasAnyPermission(r, user, "comparison.edit_any")
 		if filter.Status == "" && filter.Visibility == "" && filter.Depth == "" && !filter.Mine {
 			filter.Status = content.StatusPublished
 			filter.Visibility = content.VisibilityPublic
@@ -305,6 +308,9 @@ func (h *Handlers) ListJCEComparisonsAdmin(w http.ResponseWriter, r *http.Reques
 type createJCEComparisonBody struct {
 	Title      string        `json:"title"`
 	Body       string        `json:"body"`
+	Slug       string        `json:"slug"`
+	Visibility string        `json:"visibility"`
+	Status     string        `json:"status"`
 	SpaceID    string        `json:"space_id"`
 	TypeID     string        `json:"type_id"`
 	Depth      string        `json:"depth"`
@@ -431,6 +437,9 @@ func (h *Handlers) CreateJCEComparison(w http.ResponseWriter, r *http.Request) {
 	res, err := h.Service.CreateJCEComparison(r.Context(), user.UserID, CreateJCEComparisonInput{
 		Title:         body.Title,
 		Body:          body.Body,
+		Slug:          body.Slug,
+		Visibility:    body.Visibility,
+		Status:        body.Status,
 		SpaceID:       spaceID,
 		TypeID:        typeID,
 		Depth:         depth,
@@ -447,6 +456,11 @@ func (h *Handlers) CreateJCEComparison(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errpkg.ErrForbidden) {
 			errpkg.WriteError(w, http.StatusForbidden, "forbidden", "Your group cannot create comparisons of this type")
+			return
+		}
+
+		if errors.Is(err, content.ErrMissingPrimarySpace) {
+			errpkg.WriteError(w, http.StatusUnprocessableEntity, "missing_primary_space", "Content requires a primary space before publishing or scheduling")
 			return
 		}
 
@@ -511,11 +525,20 @@ func (h *Handlers) GetJCEComparison(w http.ResponseWriter, r *http.Request) {
 // bypass is true when the caller has comparison.edit_any, allowing admins to view
 // private or quick comparisons they do not own.
 func canAccessJCEComparison(cmp JCEComparison, user *auth.AuthenticatedUser, bypass bool) bool {
-	// Public published detailed comparisons are always visible.
+	// Published detailed comparisons are visible to their audience: public
+	// to everyone, members to any authenticated user — matching the content
+	// visibility semantics everywhere else on the platform. Quick/private/
+	// draft rows fall through to the owner/admin check below.
 	if cmp.Content.Status == content.StatusPublished &&
-		cmp.Content.Visibility == content.VisibilityPublic &&
 		cmp.Metadata.Depth == DepthDetailed {
-		return true
+		switch cmp.Content.Visibility {
+		case content.VisibilityPublic:
+			return true
+		case content.VisibilityMembers:
+			if user != nil {
+				return true
+			}
+		}
 	}
 
 	// Authenticated owner or admin can view non-public or quick.
@@ -742,10 +765,35 @@ func (h *Handlers) GetJCEComparisonPage(w http.ResponseWriter, r *http.Request) 
 		_ = h.Service.contentSvc.ResolveContentFields(r.Context(), &page.Comparison.Content, rc)
 	}
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+	// JSON-LD canonicals must be stable across crawler/request hosts — prefer
+	// the configured public site origin and use the forwarded host only as a
+	// development fallback when no site URL is configured.
+	baseURL := strings.TrimRight(h.SiteURL, "/")
+	if baseURL == "" {
+		baseURL = strings.TrimRight(clientip.ForwardedBaseURL(r, ""), "/")
+	}
+	canonicalURL := baseURL + "/comparisons/" + page.Comparison.Content.Slug
+	var jsonLd json.RawMessage
+	if raw, err := h.Service.ResolveComparisonJSONLD(r.Context(), page, canonicalURL); err == nil {
+		jsonLd = content.InjectFaqPageJSONLD(raw, page.Comparison.Content.BodyHtml, page.Comparison.Content.Body)
+	} else {
+		slog.Warn("comparison: JSON-LD resolution failed", "slug", page.Comparison.Content.Slug, "error", err)
+	}
+
+	data := map[string]any{
 		"comparison": jceComparisonResponse(page.Comparison),
 		"matrix":     jceMatrixResponse(page.Matrix),
-	}})
+		"indexable":  page.Indexable,
+		// Stable canonical for the page's <link rel="canonical">/og:url —
+		// the frontend otherwise derives them from the request origin, which
+		// would contradict the JSON-LD canonical on any host alias.
+		"canonical_url": canonicalURL,
+	}
+	if len(jsonLd) > 0 {
+		data["json_ld"] = jsonLd
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
 // SearchJCEEntities handles GET /api/v1/jce/entities/{type}.

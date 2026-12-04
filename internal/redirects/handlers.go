@@ -132,6 +132,38 @@ func handleServiceError(w http.ResponseWriter, err error) {
 
 // ── Admin CRUD ──────────────────────────────────────────────────────────
 
+// ResolvePublic handles GET /redirects/resolve?path=/... — the public
+// frontend-edge resolver required by ADR-056's 2026-12-03 amendment. Admin
+// exact-path rules win; automatic slug-history resolution is the fallback.
+// The response is deliberately small and cacheable by the caller.
+func (h *Handlers) ResolvePublic(w http.ResponseWriter, r *http.Request) {
+	if h.Service == nil {
+		errpkg.WriteError(w, http.StatusServiceUnavailable, "redirects_unavailable", "Redirect service not configured")
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path == "" || len(path) > maxPathLength || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_path", "path must be a relative site path")
+		return
+	}
+	for _, c := range path {
+		if c < 0x20 || c == 0x7f {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_path", "path contains invalid characters")
+			return
+		}
+	}
+
+	target, status := h.Service.ResolveRedirect(r.Context(), path)
+	if target == "" {
+		target, status = h.Service.ResolveSlugPathRedirect(r.Context(), path)
+	}
+	if target == "" || status == 0 {
+		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"target_url": nil, "http_status": nil}})
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"target_url": target, "http_status": status}})
+}
+
 // ListRedirects is an exported method.
 func (h *Handlers) ListRedirects(w http.ResponseWriter, r *http.Request) {
 	var isActive *bool

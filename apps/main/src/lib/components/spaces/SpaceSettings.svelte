@@ -14,6 +14,7 @@
 	import SpaceCombobox from '#lib/components/spaces/SpaceCombobox.svelte';
 	import PostEditor from '#lib/components/create/editors/PostEditor.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
+	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import { decodeBase64Text } from '#lib/tiptap/serialize.js';
 	import { sanitizeContentHtml } from '#lib/utils/safeHtml.js';
 	import type {
@@ -663,6 +664,28 @@
 		</div>
 		</fieldset>
 
+		<!-- §07 space verification (001236) — the owner files a verification
+		     request for the badge; primary spaces arrive verified. -->
+		{#if isOwner && !space.verified}
+			<fieldset class="rounded-lg border border-[var(--color-border)] p-5">
+				<legend class="px-2 text-sm font-semibold text-[var(--color-text)]">
+					{t('spaces.settings_verification', 'Verification')}
+				</legend>
+				<div class="flex items-center justify-between gap-3">
+					<p class="text-xs text-[var(--color-muted)]">
+						{t('spaces.settings_verification_hint', 'A verification badge tells members this space is authentic. Submit evidence for our review team to check.')}
+					</p>
+					<a
+						href="/verification-request?space={space.slug}"
+						class="inline-flex shrink-0 items-center gap-2 rounded-lg border border-[var(--color-border)] px-3 py-1.5 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)]"
+					>
+						<ShieldCheck class="h-4 w-4" />
+						{t('spaces.settings_request_verification', 'Request verification')}
+					</a>
+				</div>
+			</fieldset>
+		{/if}
+
 		<!-- Permission presets (Ref: §05 lines 122-133) -->
 		{#if presets.length > 0}
 			<fieldset class="rounded-lg border border-[var(--color-border)] p-5">
@@ -813,8 +836,9 @@
 									<ShieldCheck size={15} />
 								</span>
 								<a href="/u/{mod.user_username}" class="min-w-0 flex-1">
-									<span class="block truncate text-sm font-medium text-[var(--color-text)]">
-										{mod.user_display_name ?? mod.user_username}
+									<span class="flex items-center gap-1 truncate text-sm font-medium text-[var(--color-text)]">
+										<span class="truncate">{mod.user_display_name ?? mod.user_username}</span>
+										<VerifiedBadge verified={mod.user_verified} type={mod.user_verification_type} size={14} />
 									</span>
 									<span class="block text-xs text-[var(--color-muted)]">@{mod.user_username}</span>
 								</a>

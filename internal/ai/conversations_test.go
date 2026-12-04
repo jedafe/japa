@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -266,7 +267,7 @@ func (s *stubConvoStore) UnlinkAgentSessionsForConversation(_ context.Context, c
 	return nil
 }
 
-func (s *stubConvoStore) GetAIPreferences(_ context.Context, userID pgtype.UUID) ([]byte, error) {
+func (s *stubConvoStore) GetAIPreferences(_ context.Context, userID pgtype.UUID) (json.RawMessage, error) {
 	raw, ok := s.prefs[uuidStr(userID)]
 	if !ok {
 		return nil, pgx.ErrNoRows
@@ -278,6 +279,27 @@ func (s *stubConvoStore) GetAIPreferences(_ context.Context, userID pgtype.UUID)
 func (s *stubConvoStore) UpsertAIPreferences(_ context.Context, arg gen.UpsertAIPreferencesParams) error {
 	s.prefs[uuidStr(arg.UserID)] = arg.AiPrefs
 	return nil
+}
+
+func (s *stubConvoStore) MergeAIPreferences(_ context.Context, arg gen.MergeAIPreferencesParams) (json.RawMessage, error) {
+	key := uuidStr(arg.UserID)
+	base := map[string]any{}
+	if raw := s.prefs[key]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &base)
+	}
+	patch := map[string]any{}
+	if err := json.Unmarshal(arg.AiPrefs, &patch); err != nil {
+		return nil, err
+	}
+	for k, v := range patch {
+		base[k] = v
+	}
+	merged, err := json.Marshal(base)
+	if err != nil {
+		return nil, err
+	}
+	s.prefs[key] = merged
+	return merged, nil
 }
 
 func TestConversationService_Resolve(t *testing.T) {

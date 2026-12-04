@@ -9,8 +9,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/auth"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -213,19 +215,11 @@ func (h *Handlers) ListReports(w http.ResponseWriter, r *http.Request) {
 		q = &s
 	}
 
-	// Frontend sends a 0-indexed `page`; derive the absolute offset.
-	page := int32(0)
+	// Unified pagination (conventions/api-response-format.md): 1-indexed
+	// ?page= + ?page_size=, meta envelope as a data sibling.
+	pg := pagination.Parse(r, defaultPageSize, 100)
 
-	if p := r.URL.Query().Get("page"); p != "" {
-		if v, err := strconv.ParseInt(p, 10, 32); err == nil && v >= 0 {
-			page = int32(v)
-		}
-	}
-
-	limit := parsePageSize(r)
-	offset := page * limit
-
-	allReports, err := h.service.ListReports(r.Context(), status, entityType, q, limit, offset)
+	allReports, err := h.service.ListReports(r.Context(), status, entityType, q, pg.PageSize, pg.Offset)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list reports")
 		return
@@ -237,18 +231,9 @@ func (h *Handlers) ListReports(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	totalPages := int32(0)
-	if limit > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       allReports,
-			"page":        page,
-			"total":       total,
-			"total_pages": totalPages,
-		},
+		"data": reportListOrEmpty(allReports),
+		"meta": pg.Meta(int64(total)),
 	})
 }
 
@@ -373,6 +358,14 @@ func parseUUIDParam(r *http.Request, name string) (pgtype.UUID, error) {
 	err := id.Scan(chi.URLParam(r, name))
 
 	return id, err
+}
+
+// reportListOrEmpty keeps the list envelope an empty array rather than null.
+func reportListOrEmpty(items []gen.ListReportsRow) []gen.ListReportsRow {
+	if items == nil {
+		return []gen.ListReportsRow{}
+	}
+	return items
 }
 
 // parsePageSize extracts and clamps the page_size query parameter.

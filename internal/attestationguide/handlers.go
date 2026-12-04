@@ -264,10 +264,10 @@ func (h *Handlers) HandleExportPDF(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="attestation-pathway-`+pathway.ID+`.json"`)
 	w.WriteHeader(http.StatusOK)
 
-	if err := json.NewEncoder(w).Encode(map[string]any{
+	if err := json.NewEncoder(w).Encode(errpkg.NormalizeJSON(map[string]any{
 		"data":   pathway,
 		"format": "attestation_pathway_v1",
-	}); err != nil {
+	})); err != nil {
 		slog.Error("attestationguide: encode export response", "error", err)
 	}
 }

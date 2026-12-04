@@ -25,6 +25,9 @@ import (
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/customfields"
+	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // ErrInvalidInput marks request-validation failures so handlers can map them
@@ -37,6 +40,21 @@ var ErrInvalidInput = errors.New("invalid input")
 func isJSONArray(b []byte) bool {
 	t := bytes.TrimSpace(b)
 	return len(t) > 0 && t[0] == '[' && json.Valid(t)
+}
+
+// effectivePathwaySteps resolves the steps array a public reader — and
+// therefore a submitting user — actually sees: the CFV repeater value when
+// it marshals back to a valid array, the typed compatibility projection
+// otherwise. Submission validation must run against this projection, never
+// the raw typed column: legacy rows carried mismatched step locators across
+// the two copies (reconciled in 001254), and CFV is canonical on reads.
+func effectivePathwaySteps(typed json.RawMessage, cfv map[string]any) json.RawMessage {
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			return raw
+		}
+	}
+	return typed
 }
 
 // isValidDocumentType reports whether v is a §97 canonical document type.
@@ -90,6 +108,7 @@ type PathwayDTO struct {
 	HITLReviewNotes       string          `json:"hitl_review_notes,omitempty"`
 	IsJapabotIndexed      bool            `json:"is_japabot_indexed"`
 	GuideSlug             string          `json:"guide_slug,omitempty"`
+	FieldValues           map[string]any  `json:"field_values,omitempty"`
 	CreatedAt             string          `json:"created_at"`
 	UpdatedAt             string          `json:"updated_at"`
 }
@@ -102,6 +121,39 @@ func (d *PathwayDTO) scrubInternal() {
 	d.HITLReviewedAt = ""
 	d.HITLReviewNotes = ""
 	d.AIPromptHash = ""
+}
+
+// pathwayCFV returns batched display-ready custom field values for tool
+// entities. The read is best-effort: a CFV lookup failure never fails the
+// underlying pathway read (§80 Tool Surface Hydration).
+func (s *Service) pathwayCFV(ctx context.Context, ids []pgtype.UUID) map[pgtype.UUID]map[string]any {
+	if s == nil || s.store == nil || s.store.pool == nil || s.store.pool.Reader == nil || len(ids) == 0 {
+		return nil
+	}
+
+	return customfields.EntityFieldValuesForEntities(ctx, db.NewQueries(s.store.pool.Reader), "attestation_guide", ids)
+}
+
+// mergePathwayCFV projects CFV onto the public pathway DTO. pathway_steps is
+// field-shaped JSONB, so a valid CFV repeater value overlays the stored base;
+// typed identity/lifecycle columns are never shadowed. The full CFV map is
+// also exposed for wiki/JCE consumers that need schema-keyed values.
+func mergePathwayCFV(dto *PathwayDTO, cfv map[string]any) {
+	if dto == nil || len(cfv) == 0 {
+		return
+	}
+
+	values := make(map[string]any, len(cfv))
+	for k, v := range cfv {
+		values[k] = v
+	}
+	dto.FieldValues = values
+
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			dto.PathwaySteps = json.RawMessage(raw)
+		}
+	}
 }
 
 // CommunityUpdateDTO is the API response shape for a community update.
@@ -117,6 +169,7 @@ type CommunityUpdateDTO struct {
 	SubmitterName        string `json:"submitter_name,omitempty"`
 	ReviewerName         string `json:"reviewer_name,omitempty"`
 	StepIndex            *int32 `json:"step_index,omitempty"`
+	StepID               string `json:"step_id,omitempty"`
 	FeeEstimate          string `json:"fee_estimate,omitempty"`
 	TurnaroundDays       *int32 `json:"turnaround_days,omitempty"`
 	Note                 string `json:"note,omitempty"`
@@ -144,7 +197,11 @@ type CreatePathwayInput struct {
 // CreateCommunityUpdateInput is the request body for
 // POST /attestation/:id/updates.
 type CreateCommunityUpdateInput struct {
-	StepIndex      *int32 `json:"step_index"`
+	StepIndex *int32 `json:"step_index"`
+	// StepID is the authoritative step locator (guide-tool-binding.md —
+	// stable step identity). When present it wins over StepIndex, which
+	// survives as display context for the moderation queue.
+	StepID         string `json:"step_id"`
 	FeeEstimate    string `json:"fee_estimate"`
 	TurnaroundDays *int32 `json:"turnaround_days"`
 	Note           string `json:"note"`
@@ -423,9 +480,16 @@ func (s *Service) List(ctx context.Context, destSpaceID, issuingSpaceID pgtype.U
 		return nil, 0, fmt.Errorf("attestationguide: list: %w", err)
 	}
 
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	cfvByID := s.pathwayCFV(ctx, ids)
+
 	dtos := make([]PathwayDTO, 0, len(rows))
 	for _, r := range rows {
 		d := pathwayRowToDTO(r)
+		mergePathwayCFV(&d, cfvByID[r.ID])
 		d.scrubInternal()
 		dtos = append(dtos, d)
 	}
@@ -447,6 +511,7 @@ func (s *Service) GetByID(ctx context.Context, id pgtype.UUID) (PathwayDTO, erro
 	}
 
 	dto := pathwayRowToDTO(row)
+	mergePathwayCFV(&dto, s.pathwayCFV(ctx, []pgtype.UUID{row.ID})[row.ID])
 	dto.scrubInternal()
 
 	// Enrich with the linked editorial guide slug — matched by explicit
@@ -840,7 +905,7 @@ func (s *Service) AdminUpdatePathway(ctx context.Context, id pgtype.UUID, input 
 	// The merge runs inside MutatePathway's FOR UPDATE transaction — two
 	// concurrent PATCHes serialize instead of silently losing one set of
 	// changes (UpdatePathway writes the full row).
-	err := s.store.MutatePathway(ctx, id, func(p *Pathway) error {
+	err := s.store.MutatePathway(ctx, id, input.PathwaySteps != nil, func(p *Pathway) error {
 		return s.mergePathwayPatch(ctx, p, input)
 	})
 	if err != nil {
@@ -1018,11 +1083,21 @@ func (s *Service) SubmitCommunityUpdate(ctx context.Context, pathwayID, userID p
 	}
 
 	// step_index is 0-based into pathway_steps; validate it is in range so a
-	// later approval can always apply it.
-	if input.StepIndex != nil {
+	// later approval can always apply it. step_id is the authoritative
+	// locator when present — it must resolve in the effective public steps
+	// (CFV wins over the typed compatibility projection), and the index
+	// bounds check is skipped (the index is display context only).
+	effectiveSteps := effectivePathwaySteps(pathway.PathwaySteps, s.pathwayCFV(ctx, []pgtype.UUID{pathwayID})[pathwayID])
+
+	stepID := strings.TrimSpace(input.StepID)
+	if stepID != "" {
+		if repeater.IndexOfID(effectiveSteps, stepID) < 0 {
+			return CommunityUpdateDTO{}, fmt.Errorf("%w: step_id does not match any step in this pathway", ErrInvalidInput)
+		}
+	} else if input.StepIndex != nil {
 		var steps []json.RawMessage
-		if len(pathway.PathwaySteps) > 0 {
-			_ = json.Unmarshal(pathway.PathwaySteps, &steps)
+		if len(effectiveSteps) > 0 {
+			_ = json.Unmarshal(effectiveSteps, &steps)
 		}
 
 		if *input.StepIndex < 0 || int(*input.StepIndex) >= len(steps) {
@@ -1036,6 +1111,9 @@ func (s *Service) SubmitCommunityUpdate(ctx context.Context, pathwayID, userID p
 		StepIndex:      input.StepIndex,
 		TurnaroundDays: input.TurnaroundDays,
 		Status:         UpdateStatusPending,
+	}
+	if stepID != "" {
+		u.StepID = &stepID
 	}
 	if fee != "" {
 		u.FeeEstimate = &fee
@@ -1083,9 +1161,12 @@ func (s *Service) ReviewCommunityUpdate(ctx context.Context, updateID, reviewerI
 
 	// On approval, validate the step index is still in range BEFORE the
 	// apply — a stale index must fail here or the pathway gets a verified
-	// bump on a patch that never landed.
+	// bump on a patch that never landed. Submissions carrying a step_id
+	// skip this check: the id is the authoritative locator and the store
+	// re-resolves it against the locked patch base at apply time, so the
+	// display-context index being stale cannot block a valid patch.
 	if approve {
-		if pending.StepIndex != nil && pending.PathwayID.Valid {
+		if pending.StepIndex != nil && pending.StepID == nil && pending.PathwayID.Valid {
 			pw, err := s.store.GetPathwayByID(ctx, pending.PathwayID)
 			if err != nil {
 				return CommunityUpdateDTO{}, fmt.Errorf("attestationguide: review update: pathway lookup: %w", err)
@@ -1107,7 +1188,11 @@ func (s *Service) ReviewCommunityUpdate(ctx context.Context, updateID, reviewerI
 		// simply re-applies (the patch writes absolute values, so it is
 		// idempotent).
 		if pending.PathwayID.Valid {
-			if err := s.store.ApplyApprovedUpdateToPathway(ctx, pending.PathwayID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
+			stepID := ""
+			if pending.StepID != nil {
+				stepID = *pending.StepID
+			}
+			if err := s.store.ApplyApprovedUpdateToPathway(ctx, pending.PathwayID, stepID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
 				return CommunityUpdateDTO{}, fmt.Errorf("attestationguide: review update: apply: %w", err)
 			}
 		}
@@ -1309,6 +1394,9 @@ func communityUpdateToDTO(u CommunityUpdate) CommunityUpdateDTO {
 	}
 
 	dto.StepIndex = u.StepIndex
+	if u.StepID != nil {
+		dto.StepID = *u.StepID
+	}
 	if u.FeeEstimate != nil {
 		dto.FeeEstimate = *u.FeeEstimate
 	}

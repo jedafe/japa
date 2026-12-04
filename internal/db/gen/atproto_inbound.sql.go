@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -207,12 +208,12 @@ RETURNING id
 `
 
 type InsertAtprotoInboundParams struct {
-	EventUri   string `json:"event_uri"`
-	EventSeq   int64  `json:"event_seq"`
-	Did        string `json:"did"`
-	Collection string `json:"collection"`
-	Operation  string `json:"operation"`
-	Payload    []byte `json:"payload"`
+	EventUri   string          `json:"event_uri"`
+	EventSeq   int64           `json:"event_seq"`
+	Did        string          `json:"did"`
+	Collection string          `json:"collection"`
+	Operation  string          `json:"operation"`
+	Payload    json.RawMessage `json:"payload"`
 }
 
 // Audit ledger insert doubles as the DB-level dedupe: the (event_uri,

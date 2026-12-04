@@ -26,7 +26,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_threads ft
 LEFT JOIN users u ON u.id = ft.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
@@ -42,7 +42,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_threads ft
 LEFT JOIN users u ON u.id = ft.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
@@ -54,8 +54,11 @@ WHERE ft.ama_config IS NOT NULL
  OR ft.ama_config->>'host_dest_country_id' = @dest)
  AND (sqlc.narg(profession)::text IS NULL
  OR ft.ama_config->>'host_profession' ILIKE '%' || @profession || '%')
- AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
- OR ft.created_at < @cursor_created_at)
+ AND (
+ (sqlc.narg(cursor_created_at)::timestamptz IS NULL)
+ OR (ft.created_at < @cursor_created_at)
+ OR (ft.created_at = @cursor_created_at AND (@cursor_id::uuid IS NULL OR ft.id < @cursor_id))
+ )
 ORDER BY ft.created_at DESC, ft.id DESC
 LIMIT @page_limit;
 
@@ -68,7 +71,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_threads ft
 LEFT JOIN users u ON u.id = ft.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
@@ -79,8 +82,11 @@ WHERE ft.ama_config IS NOT NULL
  OR ft.ama_config->>'host_dest_country_id' = @dest)
  AND (sqlc.narg(profession)::text IS NULL
  OR ft.ama_config->>'host_profession' ILIKE '%' || @profession || '%')
- AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
- OR ft.created_at < @cursor_created_at)
+ AND (
+ (sqlc.narg(cursor_created_at)::timestamptz IS NULL)
+ OR (ft.created_at < @cursor_created_at)
+ OR (ft.created_at = @cursor_created_at AND (@cursor_id::uuid IS NULL OR ft.id < @cursor_id))
+ )
 ORDER BY ft.created_at DESC, ft.id DESC
 LIMIT @page_limit;
 
@@ -162,7 +168,7 @@ RETURNING ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type;
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type;
 
 -- name: CloseAMA :exec
 UPDATE forum_threads

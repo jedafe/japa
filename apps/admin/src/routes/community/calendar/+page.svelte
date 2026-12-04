@@ -7,7 +7,7 @@
 	import { useCountries } from '#lib/utils/countries.svelte.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
-	import { Eye, CheckCircle, XCircle, Trash2 } from 'lucide-svelte';
+	import { Eye, Pencil, CheckCircle, XCircle, Trash2 } from 'lucide-svelte';
 	import type { ActionItem, FilterDef } from '#lib/components/ui/data-table/index.js';
 
 	type CalendarItem = {
@@ -15,12 +15,17 @@
 		title: string;
 		occurs_at: string;
 		ends_at?: string;
+		timezone?: string;
+		occurs_at_raw?: string;
+		ends_at_raw?: string;
 		status: string;
 		description?: string;
 		category?: string;
 		destination_space_id?: string;
 		origin_space_id?: string;
 		source_url?: string;
+		is_recurring?: boolean;
+		recurrence_pattern?: string;
 		deleted_at?: string;
 		// ADR-088 AI generation columns
 		ai_generated?: boolean;
@@ -187,6 +192,15 @@
 			{ label: t('common.view', 'View'), icon: Eye, onclick: (_row: CalendarItem, ctx) => ctx?.openView(_row) }
 		];
 		if (canManage) {
+			// Moderation edit path — reviewers correct entries (notably the
+			// source_url the HITL gate requires) before publication. Without it
+			// AI drafts could never be published (dead-end).
+			acts.push({
+				label: t('common.edit', 'Edit'),
+				icon: Pencil,
+				onclick: (row: CalendarItem, ctx) => ctx?.openEdit(row),
+				show: (row: CalendarItem) => !row.deleted_at
+			});
 			acts.push({
 				label: t('app.calendar.approve', 'Approve'),
 				icon: CheckCircle,
@@ -224,14 +238,62 @@
 		return acts;
 	});
 
-	const fields: FieldDef[] = [
+	// §86/ADR-094 destination-tz modeling: the entry's wall time lives in the
+	// destination's timezone (row.timezone, resolved server-side from the
+	// destination space's country). Seeding renders the stored instant back
+	// into that zone so the input shows the destination-local wall time;
+	// submits send the raw wall value verbatim and the API re-interprets it
+	// in the destination zone authoritatively — an untouched value therefore
+	// round-trips to the identical instant for every row.
+	function isoToLocalInput(iso: string, tz?: string): string {
+		const d = new Date(iso);
+		if (Number.isNaN(d.getTime())) return iso;
+		try {
+			const parts = new Intl.DateTimeFormat('en-US', {
+				timeZone: tz || 'UTC',
+				year: 'numeric',
+				month: '2-digit',
+				day: '2-digit',
+				hour: '2-digit',
+				minute: '2-digit',
+				hourCycle: 'h23'
+			}).formatToParts(d);
+			const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+			return `${get('year')}-${get('month')}-${get('day')}T${get('hour') === '24' ? '00' : get('hour')}:${get('minute')}`;
+		} catch {
+			return iso;
+		}
+	}
+
+	// Recurrence allow-list mirrors the backend validation enum — fixed values,
+	// not API data (same options the public submit form uses).
+	const recurrenceOptions = $derived([
+		{ value: '', label: t('common.none', 'None') },
+		{ value: 'daily', label: t('app.calendar.recurrence_daily', 'Daily') },
+		{ value: 'weekly', label: t('app.calendar.recurrence_weekly', 'Weekly') },
+		{ value: 'monthly', label: t('app.calendar.recurrence_monthly', 'Monthly') },
+		{ value: 'yearly', label: t('app.calendar.recurrence_yearly', 'Yearly') }
+	]);
+
+		const fields: FieldDef[] = [
 		{ key: 'title', label: t('app.calendar.col_title', 'Title'), type: 'text' },
-		{ key: 'occurs_at', label: t('app.calendar.col_start_date', 'Start Date'), type: 'datetime-local' },
-		{ key: 'ends_at', label: t('app.calendar.col_end_date', 'End Date'), type: 'datetime-local' },
-		{ key: 'status', label: t('app.calendar.col_status', 'Status'), type: 'text' },
+		{
+			key: 'occurs_at',
+			label: t('app.calendar.col_start_date', 'Start Date'),
+			type: 'datetime-local',
+			help: t('app.calendar.hint_timezone', 'Wall time in the entry’s destination timezone — the API re-interprets it there on save.')
+		},
+		{
+			key: 'ends_at',
+			label: t('app.calendar.col_end_date', 'End Date'),
+			type: 'datetime-local',
+			help: t('app.calendar.hint_timezone', 'Wall time in the entry’s destination timezone — the API re-interprets it there on save.')
+		},
 		{ key: 'category', label: t('app.calendar.col_category', 'Category'), type: 'text' },
 		{ key: 'source_url', label: t('app.calendar.col_source', 'Source URL'), type: 'url' },
-		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' }
+		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' },
+		{ key: 'is_recurring', label: t('app.calendar.col_recurring', 'Recurring'), type: 'checkbox' },
+		{ key: 'recurrence_pattern', label: t('app.calendar.col_recurrence_pattern', 'Recurrence pattern'), type: 'select', options: recurrenceOptions }
 	];
 
 	const filters = $derived.by<FilterDef[]>(() => {
@@ -264,7 +326,10 @@
 		filters,
 		title: t('app.calendar.review_queue_heading', 'Calendar Review Queue'),
 		description: t('app.calendar.review_queue_desc', 'Review and approve pending calendar events'),
-		readonly: true,
+		// Not readonly: reviewers need the edit modal for moderation
+		// corrections. Entries themselves are user-submitted — no admin create.
+		hideCreate: true,
+		editPermission: 'calendar.review',
 		pageSize: 25,
 		columns: [
 			{ key: 'title', label: t('app.calendar.col_title', 'Title'), sortable: true },
@@ -272,13 +337,19 @@
 				key: 'occurs_at',
 				label: t('app.calendar.col_start_date', 'Start Date'),
 				sortable: true,
-				render: (value: string) => (value ? new Date(value).toLocaleDateString() : '—')
+				render: (_value: string, row: any) =>
+					row.occurs_at_raw
+						? new Date(row.occurs_at_raw).toLocaleDateString(undefined, { timeZone: row.timezone || 'UTC' })
+						: '—'
 			},
 			{
 				key: 'ends_at',
 				label: t('app.calendar.col_end_date', 'End Date'),
 				sortable: true,
-				render: (value: string) => (value ? new Date(value).toLocaleDateString() : '—')
+				render: (_value: string, row: any) =>
+					row.ends_at_raw
+						? new Date(row.ends_at_raw).toLocaleDateString(undefined, { timeZone: row.timezone || 'UTC' })
+						: '—'
 			},
 			{
 				key: 'status',
@@ -297,11 +368,34 @@
 			}
 		],
 		actions: rowActions,
+		update: async (id, body) => {
+			// Content-only PATCH (no status) — the backend overlays provided
+			// fields onto the existing row. Rows seed the date inputs in valid
+			// datetime-local format (see load), so a blank ends_at here is a
+			// deliberate clear — sent as an explicit empty string, which the
+			// backend merge treats as "remove the end date". occurs_at is
+			// required; if it comes back blank the backend 400s loudly rather
+			// than silently keeping stale data.
+			const payload: Record<string, unknown> = {
+				title: body.title,
+				category: body.category ?? '',
+				source_url: body.source_url ?? '',
+				description: body.description ?? '',
+				is_recurring: !!body.is_recurring,
+				occurs_at: body.occurs_at ? body.occurs_at : '',
+				ends_at: body.ends_at ? body.ends_at : ''
+			};
+			if (body.recurrence_pattern) payload.recurrence_pattern = body.recurrence_pattern;
+			const res = await calendarAdminApi.update(String(id), payload);
+			if ((res as any).ok) return { ok: true };
+			const err = (res as any).error;
+			return { ok: false, error: typeof err === 'string' ? err : (err?.message ?? t('common.error', 'An error occurred')) };
+		},
 		fields,
 		load: async (params) => {
 			// BUG-020: pass pagination params to the API for server-side paging.
 			const queryParts: string[] = [];
-			queryParts.push(`page=${params.page + 1}`);
+			queryParts.push(`page=${params.page}`);
 			if (params.pageSize) queryParts.push(`page_size=${params.pageSize}`);
 			if (params.q) queryParts.push(`q=${encodeURIComponent(params.q)}`);
 			if (params.sort) {
@@ -320,18 +414,33 @@
 					if (v) queryParts.push(`${k}=${encodeURIComponent(String(v))}`);
 				}
 			}
-			const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+			// The api helper prepends '?' itself — a leading '?' here produced
+			// '/admin/calendar??page=…', corrupting the first param key ('?page')
+			// in Go's query parser and trapping the list on page 1.
+			const query = queryParts.join('&');
 			const result = await calendarAdminApi.list(query);
 			if (result.ok) {
 				// Backend returns { data, meta: { page, per_page, total, total_pages } }
 				const body = result.data as any;
 				const data = (body?.data ?? body) as CalendarItem[];
+				// Seed datetime-local-editability: convert ISO instants to the
+				// input format in local time (instant-preserving — see helper).
+				for (const row of data) {
+					// Preserve the raw instants for display columns/modals —
+					// the mutated occurs_at/ends_at are destination-local wall
+					// input values, not ISO timestamps, so Date-rendering them
+					// would double-convert.
+					row.occurs_at_raw = row.occurs_at;
+					row.ends_at_raw = row.ends_at;
+					if (row.occurs_at) row.occurs_at = isoToLocalInput(row.occurs_at, row.timezone);
+					if (row.ends_at) row.ends_at = isoToLocalInput(row.ends_at, row.timezone);
+				}
 				const meta = body?.meta;
 				if (meta) {
 					return { data, total: meta.total, totalPages: meta.total_pages };
 				}
 				const pageSize = params.pageSize || 10;
-				const start = params.page * pageSize;
+				const start = (params.page - 1) * pageSize;
 				const total = data.length;
 				return { data: data.slice(start, start + pageSize), total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
 			}
@@ -447,7 +556,7 @@
 		</div>
 		<div>
 			<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('app.calendar.col_start_date', 'Start Date')}</p>
-			<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.occurs_at ? new Date(row.occurs_at).toLocaleString() : '—'}</p>
+			<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.occurs_at_raw ? new Date(row.occurs_at_raw).toLocaleString(undefined, { timeZone: row.timezone || 'UTC' }) : '—'}</p>
 		</div>
 		<div>
 			<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('app.calendar.col_end_date', 'End Date')}</p>

@@ -53,6 +53,7 @@ export const load: PageServerLoad = async (event) => {
 	const authed = !!event.locals.user;
 
 	const dest = event.url.searchParams.get('dest') ?? '';
+	const origin = event.url.searchParams.get('origin') ?? '';
 	const categoryRaw = event.url.searchParams.get('category') ?? '';
 	const from = event.url.searchParams.get('from') ?? '';
 	const to = event.url.searchParams.get('to') ?? '';
@@ -108,12 +109,17 @@ export const load: PageServerLoad = async (event) => {
 		// List view defaults to upcoming entries from today; preserve explicit
 		// URL filters. The raw user-supplied `from` (not the default) is what
 		// gets echoed back in filters so hasActiveFilters stays honest.
-		apiFrom = from || today.toISOString();
+		// Entries are destination-local wall times (ADR-094), so "upcoming"
+		// means today-or-later — anchoring to the current instant would hide
+		// same-day entries once their wall time has passed. The backend
+		// interprets the range per-entry-timezone; this is a broad anchor.
+		apiFrom = from || new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())).toISOString();
 		apiTo = to;
 	}
 
 	const params = new URLSearchParams({ view, page_size: String(PAGE_SIZE) });
 	if (dest) params.set('dest', dest);
+	if (origin) params.set('origin', origin);
 	if (category) params.set('category', category);
 	if (apiFrom) params.set('from', apiFrom);
 	if (apiTo) params.set('to', apiTo);
@@ -132,7 +138,7 @@ export const load: PageServerLoad = async (event) => {
 			loadError: false,
 			rangeFrom: apiFrom,
 			rangeTo: apiTo,
-			filters: { dest, category, from, to, view, focus }
+			filters: { dest, origin, category, from, to, view, focus }
 		};
 	} catch {
 		return {
@@ -146,7 +152,7 @@ export const load: PageServerLoad = async (event) => {
 			loadError: true,
 			rangeFrom: apiFrom,
 			rangeTo: apiTo,
-			filters: { dest, category, from, to, view, focus }
+			filters: { dest, origin, category, from, to, view, focus }
 		};
 	}
 };

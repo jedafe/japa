@@ -270,8 +270,8 @@ func seedTestGroup(t *testing.T, ctx context.Context, database *db.DB, slug stri
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM custom_field_group_assignments WHERE group_id = $1`, id)
-		database.Writer.Exec(t.Context(), `DELETE FROM custom_field_groups WHERE id = $1`, id)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM custom_field_group_assignments WHERE group_id = $1`, id)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM custom_field_groups WHERE id = $1`, id)
 	})
 
 	return id
@@ -292,7 +292,7 @@ func TestDeleteWikiTypeCategory_SystemGuard(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
 	})
 
 	if err := svc.DeleteWikiTypeCategory(ctx, cat.ID.String()); !errors.Is(err, ErrWikiCategoryProtected) {
@@ -323,7 +323,7 @@ func TestDeleteWikiTypeCategory_ProseGuard(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
 	})
 
 	// A page in the category with an approved content revision = prose.
@@ -333,7 +333,7 @@ func TestDeleteWikiTypeCategory_ProseGuard(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE id = $1`, pageID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE id = $1`, pageID)
 	})
 
 	revID, err := store.SubmitRevision(ctx, pageID, fx.userID, "content", []byte(`{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"body"}]}]}`), nil, "prose", nil, pgtype.UUID{})
@@ -408,11 +408,11 @@ func TestCreateWikiTypeCategory_DBValidation(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_categories WHERE slug = $1`, slug)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_categories WHERE slug = $1`, slug)
 
 		if cat.FieldGroupID != "" {
-			database.Writer.Exec(t.Context(), `DELETE FROM custom_field_group_assignments WHERE group_id = $1`, cat.FieldGroupID)
-			database.Writer.Exec(t.Context(), `DELETE FROM custom_field_groups WHERE id = $1`, cat.FieldGroupID)
+			database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM custom_field_group_assignments WHERE group_id = $1`, cat.FieldGroupID)
+			database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM custom_field_groups WHERE id = $1`, cat.FieldGroupID)
 		}
 	})
 
@@ -464,7 +464,7 @@ func TestUpdateWikiTypeCategory_PatchesMutableFields(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
 	})
 
 	// The binding is mandatory — an explicit empty field_group_id is
@@ -645,7 +645,7 @@ func TestDeleteFieldGroup_BlockedWhileCategoryBound(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_categories WHERE id = $1`, cat.ID)
 	})
 
 	// ON DELETE RESTRICT — a bound group cannot be deleted even with force.
@@ -701,7 +701,7 @@ func TestUpsertWikiType_ParentsMustBeWikiTypes(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_parents WHERE space_type_id = $1`, typeID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_parents WHERE space_type_id = $1`, typeID)
 	})
 
 	dto, err := svc.UpsertWikiType(ctx, UpsertWikiTypeRequest{
@@ -775,7 +775,7 @@ func TestUpsertWikiType_RejectsTransitiveParentCycle(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(),
+		database.Writer.Exec(context.WithoutCancel(t.Context()),
 			`DELETE FROM wiki_type_parents WHERE space_type_id = ANY($1)`,
 			[]pgtype.UUID{typeID, otherA, otherB})
 	})
@@ -786,5 +786,20 @@ func TestUpsertWikiType_RejectsTransitiveParentCycle(t *testing.T) {
 func TestValidateRollupInput_RelatedMode(t *testing.T) {
 	if _, err := validateRollupInput(json.RawMessage(`{"enabled":true,"mode":"related"}`)); err != nil {
 		t.Fatalf("related mode rejected: %v", err)
+	}
+}
+
+func TestReservedWikiSpaceSlugs(t *testing.T) {
+	t.Parallel()
+
+	for _, slug := range []string{"create", "guides"} {
+		if !isReservedWikiSpaceSlug(slug) {
+			t.Fatalf("expected %q to be reserved", slug)
+		}
+	}
+	for _, slug := range []string{"overview", "visa-routes", "guide", ""} {
+		if isReservedWikiSpaceSlug(slug) {
+			t.Fatalf("expected %q to remain available", slug)
+		}
 	}
 }

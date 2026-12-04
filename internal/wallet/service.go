@@ -1229,6 +1229,12 @@ func (s *Service) ListLedgerEntries(ctx context.Context, userID pgtype.UUID, led
 	return s.store.listLedgerEntriesByUser(ctx, userID, ledgerType, limit, offset)
 }
 
+// CountLedgerEntries returns the total merged-ledger row count for the
+// admin ledger endpoint's pagination meta.
+func (s *Service) CountLedgerEntries(ctx context.Context, userID pgtype.UUID, ledgerType *string) (int64, error) {
+	return s.store.countLedgerEntriesByUser(ctx, userID, ledgerType)
+}
+
 // GetLedgerEntry returns a ledger entry by ID.
 func (s *Service) GetLedgerEntry(ctx context.Context, id pgtype.UUID) (gen.WalletLedger, error) {
 	return s.store.getLedgerEntryByID(ctx, id)

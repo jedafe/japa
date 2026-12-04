@@ -27,6 +27,7 @@ import (
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/db/gen"
+	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/publicapi"
 )
 
@@ -296,7 +297,7 @@ type jsonRPCRequest struct {
 // jsonRPCResponse is the envelope for every MCP reply.
 type jsonRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
@@ -400,10 +401,19 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, user *auth.
 	var out []*jsonRPCResponse
 
 	for i := range raw {
+		// JSON-RPC batch members must be request objects. null, scalars, and
+		// arrays are malformed members — not notifications — and each gets an
+		// Invalid Request response with a null id.
+		trimmed := bytes.TrimSpace(raw[i])
+		if bytes.Equal(trimmed, []byte("null")) || len(trimmed) == 0 || trimmed[0] != '{' {
+			out = append(out, s.errorResp(nil, -32600, "Invalid Request", "element is not a valid JSON-RPC request"))
+			continue
+		}
+
 		var req jsonRPCRequest
 		if err := json.Unmarshal(raw[i], &req); err != nil {
-			// A malformed element (number, string, broken object) is an
-			// Invalid Request, not a notification — the id is unknowable.
+			// A malformed object is an Invalid Request, not a notification —
+			// the id is unknowable.
 			out = append(out, s.errorResp(nil, -32600, "Invalid Request", "element is not a valid JSON-RPC request"))
 			continue
 		}
@@ -438,7 +448,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, user *auth.
 
 	w.WriteHeader(http.StatusOK)
 
-	if err := json.NewEncoder(w).Encode(out); err != nil {
+	if err := json.NewEncoder(w).Encode(errpkg.NormalizeJSON(out)); err != nil {
 		slog.Error("mcp: write batch response", "error", err)
 	}
 }
@@ -601,15 +611,51 @@ type mcpTool struct {
 }
 
 // toolAnnotations carries the MCP tool hints both connector directories
-// (Anthropic, OpenAI) require at review time. Derived from the catalog's
-// WritesUserData flag: writers are destructive + open-world, readers are
-// read-only + idempotent.
+// (Anthropic, OpenAI) require at review time. Explicit mcp_annotations in the
+// ai_tools catalog are authoritative per field; absent fields use the §119
+// compatibility defaults resolved by annotationsForTool.
 type toolAnnotations struct {
 	Title           string `json:"title,omitempty"`
 	ReadOnlyHint    bool   `json:"readOnlyHint"`
 	DestructiveHint bool   `json:"destructiveHint"`
 	IdempotentHint  bool   `json:"idempotentHint"`
 	OpenWorldHint   bool   `json:"openWorldHint"`
+}
+
+// annotationsForTool resolves MCP safety hints for a catalog tool. The
+// defaults preserve backward compatibility for legacy rows without metadata
+// while no longer treating open-world access as a synonym for writing user
+// data: JapaConnect tools are closed-world unless their catalog row says
+// otherwise. Writes remain conservatively destructive/non-idempotent by
+// default until the catalog carries exact overrides.
+func annotationsForTool(tc ai.ToolConfig, title string) *toolAnnotations {
+	readOnly := !tc.WritesUserData
+	destructive := tc.WritesUserData
+	idempotent := !tc.WritesUserData
+	openWorld := false
+
+	if overrides := tc.MCPAnnotations; overrides != nil {
+		if overrides.ReadOnlyHint != nil {
+			readOnly = *overrides.ReadOnlyHint
+		}
+		if overrides.DestructiveHint != nil {
+			destructive = *overrides.DestructiveHint
+		}
+		if overrides.IdempotentHint != nil {
+			idempotent = *overrides.IdempotentHint
+		}
+		if overrides.OpenWorldHint != nil {
+			openWorld = *overrides.OpenWorldHint
+		}
+	}
+
+	return &toolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    readOnly,
+		DestructiveHint: destructive,
+		IdempotentHint:  idempotent,
+		OpenWorldHint:   openWorld,
+	}
 }
 
 // humanizeToolName turns "content.search"/"persona_voices.list" into the
@@ -649,13 +695,7 @@ func (s *Server) handleToolsList(ctx context.Context, user *auth.AuthenticatedUs
 			Title:       title,
 			Description: tc.Description,
 			InputSchema: schema,
-			Annotations: &toolAnnotations{
-				Title:           title,
-				ReadOnlyHint:    !tc.WritesUserData,
-				DestructiveHint: tc.WritesUserData,
-				IdempotentHint:  !tc.WritesUserData,
-				OpenWorldHint:   tc.WritesUserData,
-			},
+			Annotations: annotationsForTool(tc, title),
 		})
 	}
 
@@ -978,7 +1018,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, resp *jsonRPCRespo
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 
-	if err := json.NewEncoder(w).Encode(resp); err != nil {
+	if err := json.NewEncoder(w).Encode(errpkg.NormalizeJSON(resp)); err != nil {
 		slog.Error("mcp: write json response", "error", err)
 	}
 }

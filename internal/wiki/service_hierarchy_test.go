@@ -547,7 +547,7 @@ func seedHierarchyFixture(t *testing.T, ctx context.Context, database *db.DB) hi
 		VALUES ($1,'other','other','Other',$2) RETURNING id`, fx.typeID, gB)
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		// categories cascade with the type config row; groups must outlive
 		// nothing else — delete them explicitly (ON DELETE RESTRICT).
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_configs WHERE space_type_id = $1`, fx.typeID)
@@ -577,7 +577,7 @@ func TestListPageSiblings_ExcludesSoftDeleted(t *testing.T) {
 	live1, dead, live2 := mk("sib-a"), mk("sib-b"), mk("sib-c")
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(),
+		database.Writer.Exec(context.WithoutCancel(t.Context()),
 			`DELETE FROM wiki_pages WHERE space_id = $1 AND category = $2`, fx.spaceID, cat)
 	})
 
@@ -619,7 +619,7 @@ func TestGetPageTemplateForSpace_CategoryScoped(t *testing.T) {
 		hf.typeID, "wop-tmpl-"+strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:12])
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM spaces WHERE id = $1`, spaceID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM spaces WHERE id = $1`, spaceID)
 	})
 
 	tmplA, err := store.CreatePageTemplate(ctx, hf.catAID, "prices", "Prices in {name}", hf.groupIDs[0], pgtype.UUID{}, nil, nil, 0, false)
@@ -633,7 +633,7 @@ func TestGetPageTemplateForSpace_CategoryScoped(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_page_templates WHERE id IN ($1,$2)`, tmplA.ID, tmplB.ID)
 	})
 
@@ -685,7 +685,7 @@ func TestDeleteWikiPageTemplate_Guards(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_page_templates WHERE id = $1`, sys.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_page_templates WHERE id = $1`, sys.ID)
 	})
 
 	if err := svc.DeleteWikiPageTemplate(ctx, sys.ID.String()); !errors.Is(err, ErrWikiPageTemplateProtected) {
@@ -699,7 +699,7 @@ func TestDeleteWikiPageTemplate_Guards(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_page_templates WHERE id = $1`, prose.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_page_templates WHERE id = $1`, prose.ID)
 	})
 
 	pageID := mustIDF(t, ctx, database,
@@ -708,7 +708,7 @@ func TestDeleteWikiPageTemplate_Guards(t *testing.T) {
 		fx.spaceID, "wop-bound-"+strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8], fx.userID, prose.ID)
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE id = $1`, pageID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE id = $1`, pageID)
 	})
 
 	revID, err := store.SubmitRevision(ctx, pageID, fx.userID, "content",
@@ -760,7 +760,7 @@ func seedSpaceOfType(t *testing.T, ctx context.Context, database *db.DB, typeID 
 		typeID, namePrefix+" "+slug, slug)
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM spaces WHERE id = $1`, spaceID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM spaces WHERE id = $1`, spaceID)
 	})
 
 	return spaceID, slug
@@ -783,7 +783,7 @@ func TestGetWikiPage_LazyTemplatePage(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
 	})
 
 	svc := NewService(store, nil)
@@ -866,7 +866,7 @@ func TestSubmitRevision_MaterializesLazyTemplatePage(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id = $1 AND slug = 'prices'`, spaceID)
 	})
@@ -885,7 +885,7 @@ func TestSubmitRevision_MaterializesLazyTemplatePage(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_revisions WHERE wiki_page_id IN (SELECT id FROM wiki_pages WHERE space_id = $1 AND slug = 'prices')`, spaceID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_revisions WHERE wiki_page_id IN (SELECT id FROM wiki_pages WHERE space_id = $1 AND slug = 'prices')`, spaceID)
 	})
 
 	var (
@@ -943,7 +943,7 @@ func TestSubmitPageFieldOps_ValidatesBeforeMaterializing(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE wiki_page_id IN (SELECT id FROM wiki_pages WHERE space_id = $1 AND slug = 'prices')`, spaceID)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id = $1 AND slug = 'prices'`, spaceID)
@@ -1040,7 +1040,7 @@ func TestComputeRollup_IncludesTemplateGroupFields(t *testing.T) {
 		VALUES ($1,'space',$2,'{"avg":2.29}') RETURNING id`, milkField, childSpace)
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_configs WHERE space_type_id = $1`, childTypeID)
 		database.Writer.Exec(cctx, `DELETE FROM space_types WHERE id = $1`, childTypeID)
@@ -1355,7 +1355,7 @@ func TestComputeDirectory_ListsValuelessChildren(t *testing.T) {
 	nonWikiTypeID := mk(`INSERT INTO space_types (id,name,slug) VALUES (gen_random_uuid(),$1,$1) RETURNING id`, "wop-plain-"+uniq)
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_configs WHERE space_type_id = $1`, childTypeID)
 		database.Writer.Exec(cctx, `DELETE FROM space_types WHERE id IN ($1,$2)`, childTypeID, nonWikiTypeID)
 	})
@@ -1395,7 +1395,7 @@ func TestComputeDirectory_ListsValuelessChildren(t *testing.T) {
 	pg("p1", true)
 	pg("p2", false)
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE space_id = $1`, childA)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE space_id = $1`, childA)
 	})
 
 	svc := NewService(store, nil)
@@ -1455,7 +1455,7 @@ func TestGetWikiPage_LazyCategoryStubPage(t *testing.T) {
 	mk(`INSERT INTO wiki_type_configs (space_type_id,enabled,label) VALUES ($1,true,$2) RETURNING space_type_id`,
 		childTypeID, "Wop Child "+uniq)
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_type_configs WHERE space_type_id = $1`, childTypeID)
 		database.Writer.Exec(cctx, `DELETE FROM space_types WHERE id = $1`, childTypeID)
 	})
@@ -1526,7 +1526,7 @@ func TestGetWikiPage_LazyCategoryStubPage(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
 	})
 
 	collide, err := svc.GetWikiPage(ctx, pgtype.UUID{}, spaceSlug, "other")
@@ -1589,7 +1589,7 @@ func TestSubmitRevision_MaterializesLazyCategoryPage(t *testing.T) {
 
 	spaceID, spaceSlug := seedSpaceOfType(t, ctx, database, hf.typeID, "lazycat")
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE wiki_page_id IN (SELECT id FROM wiki_pages WHERE space_id = $1 AND slug = 'other')`, spaceID)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id = $1 AND slug = 'other'`, spaceID)
 	})
@@ -1645,7 +1645,7 @@ func TestDeleteWikiPageTemplate_ValuesGuard(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_type_page_templates WHERE id = $1`, tmpl.ID)
 	})
 
 	pageID := mustIDF(t, ctx, database,
@@ -1654,7 +1654,7 @@ func TestDeleteWikiPageTemplate_ValuesGuard(t *testing.T) {
 		fx.spaceID, "wop-vals-"+strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8], fx.userID, tmpl.ID)
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE id = $1`, pageID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE id = $1`, pageID)
 	})
 
 	// No revision — a stored value in the template's bound group is enough.
@@ -1665,7 +1665,7 @@ func TestDeleteWikiPageTemplate_ValuesGuard(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM custom_field_values WHERE field_id = $1`, fieldID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM custom_field_values WHERE field_id = $1`, fieldID)
 	})
 
 	svc := NewService(store, nil)
@@ -1685,7 +1685,7 @@ func TestDeleteWikiPageTemplate_ValuesGuard(t *testing.T) {
 		fx.spaceID, "wop-empty-"+strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8], fx.userID, empty.ID)
 
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM wiki_pages WHERE id = $1`, pageID2)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE id = $1`, pageID2)
 	})
 
 	if err := svc.DeleteWikiPageTemplate(ctx, empty.ID.String()); err != nil {
@@ -1785,6 +1785,79 @@ func TestListWikiDestinations_WithinJunctionDescendants(t *testing.T) {
 
 	if got[parentID] {
 		t.Fatal("within target must not appear in its own descendant list")
+	}
+}
+
+// TestListWikiDestinations_ExcludesSoftDeletedPages — page_count, has_wiki,
+// and has_content must reflect only live pages. A soft-deleted row must not
+// keep an otherwise empty destination visible or inflate its guide count.
+func TestListWikiDestinations_ExcludesSoftDeletedPages(t *testing.T) {
+	t.Parallel()
+
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	hf := seedHierarchyFixture(t, ctx, database)
+	liveID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "live")
+	deadID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "dead")
+
+	// Registered after the space cleanups so it runs first (LIFO): wiki_pages
+	// reference spaces, and deleting the space first would leave the fixture
+	// behind when the FK is restrictive.
+	t.Cleanup(func() {
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM wiki_pages WHERE space_id IN ($1,$2)`, liveID, deadID)
+	})
+
+	mkPage := func(spaceID pgtype.UUID, slug string) pgtype.UUID {
+		return mustIDF(t, ctx, database,
+			`INSERT INTO wiki_pages (id,space_id,slug,title,category,is_active)
+			 VALUES (gen_random_uuid(),$1,$2,$2,'overview',true) RETURNING id`,
+			spaceID, slug)
+	}
+
+	livePage := mkPage(liveID, "live-page")
+	deadPage := mkPage(deadID, "dead-page")
+
+	// page_count is the number of guides with approved prose, so both pages
+	// need an approved content revision before the soft-delete distinction is
+	// observable.
+	for _, pageID := range []pgtype.UUID{livePage, deadPage} {
+		if _, err := database.Writer.Exec(ctx,
+			`INSERT INTO wiki_revisions (wiki_page_id,content,status,kind)
+			 VALUES ($1,'{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"guide body"}]}]}'::jsonb,'approved','content')`,
+			pageID); err != nil {
+			t.Fatalf("approved revision: %v", err)
+		}
+	}
+
+	if err := store.DeleteWikiPage(ctx, deadPage); err != nil {
+		t.Fatalf("soft delete page: %v", err)
+	}
+
+	// Soft delete normally flips is_active=false as well. Force the legacy /
+	// operator-inconsistent combination this predicate guards against — a
+	// tombstoned row that is still active — so the regression cannot pass
+	// merely because of the is_active side effect.
+	if _, err := database.Writer.Exec(ctx,
+		`UPDATE wiki_pages SET is_active = true WHERE id = $1`, deadPage); err != nil {
+		t.Fatalf("reactivate tombstone: %v", err)
+	}
+
+	dests, err := store.ListWikiDestinations(ctx, "", "", "", "", "", true, false, "name", 0, 0)
+	if err != nil {
+		t.Fatalf("destinations: %v", err)
+	}
+
+	counts := map[pgtype.UUID]int64{}
+	for _, d := range dests {
+		counts[d.SpaceID] = d.PageCount
+	}
+
+	if counts[liveID] != 1 {
+		t.Fatalf("live destination page_count: got %d want 1", counts[liveID])
+	}
+
+	if _, found := counts[deadID]; found {
+		t.Fatalf("destination with only a soft-deleted page must be hidden: %+v", counts)
 	}
 }
 
@@ -1994,10 +2067,10 @@ func TestCreatePageWithRevision_Canonicalizes(t *testing.T) {
 		t.Fatalf("sibling bucket fragmented: got %d want 2: %+v", len(sibs), sibs)
 	}
 
-	// Slugs outside the canonical pattern are rejected.
+	// Caller input with no usable slug characters is rejected.
 	if _, _, _, _, err := svc.CreatePageWithRevision(ctx, fx.userID, CreateWikiPageInput{
 		SpaceSlug: spaceSlug,
-		Slug:      "Bad Slug!",
+		Slug:      "!!!",
 		Title:     "Bad",
 		Category:  "cost_of_living",
 		Content:   content,
@@ -2342,7 +2415,7 @@ func TestComputeDirectory_EntityChildren(t *testing.T) {
 		courseID, spaceID, "wop-offering-"+uniq)
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM university_course_offerings WHERE slug = $1`, "wop-offering-"+uniq)
 		database.Writer.Exec(cctx, `DELETE FROM university_course_catalog WHERE slug = $1`, "wop-program-"+uniq)
 		database.Writer.Exec(cctx, `DELETE FROM spaces WHERE id = $1`, spaceID)

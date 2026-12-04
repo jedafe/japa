@@ -679,6 +679,19 @@ func (s *Service) UpdateCampaign(ctx context.Context, id pgtype.UUID, input Upda
 		return gen.NewsletterCampaign{}, fmt.Errorf("updating newsletter campaign %s: %w", id, err)
 	}
 
+	// A 'draft' campaign must not carry scheduled_at — the value only has
+	// meaning while 'scheduled', and a stale date would be silently re-armed
+	// by a later {status:'scheduled'} PATCH. COALESCE can't express
+	// "set NULL", so clear it with a follow-up write (§62 invariant).
+	if campaign.Status == CampaignDraft && campaign.ScheduledAt.Valid {
+		if _, cerr := s.db.Writer.Exec(ctx,
+			`UPDATE newsletter_campaigns SET scheduled_at = NULL WHERE id = $1`, id); cerr != nil {
+			slog.Warn("newsletter: clear stale scheduled_at failed", "campaign_id", id.String(), "error", cerr)
+		} else {
+			campaign.ScheduledAt = pgtype.Timestamptz{}
+		}
+	}
+
 	// Re-scheduling a scheduled campaign enqueues the task at the new time
 	// (payload carries scheduled_at so Unique() doesn't collapse it).
 	if campaign.Status == CampaignScheduled && campaign.ScheduledAt.Valid {
@@ -746,6 +759,58 @@ func (s *Service) GetPreferencesByUserID(ctx context.Context, userID pgtype.UUID
 
 		userID,
 	)
+}
+
+// GetPreferencesForUser resolves the caller's subscriber row: by user_id
+// first, then by the account email (fetched from users). The
+// Subscribe/SubscribePending upserts intentionally leave user_id untouched
+// on conflict (an unauthenticated subscribe must not unlink a row), so an
+// address subscribed as a guest — before the account existed — keeps
+// user_id NULL and is invisible to the user_id lookup: preferences 404,
+// tokenless unsubscribe is rejected, and GDPR's user_id delete misses the
+// row. The account's email is the ownership proof, so a NULL-user_id
+// email match is opportunistically linked, which also closes the erasure
+// gap.
+func (s *Service) GetPreferencesForUser(ctx context.Context, userID pgtype.UUID) (gen.NewsletterSubscriber, error) {
+	sub, err := s.queries.GetSubscriberByUserID(ctx, userID)
+	if err == nil {
+		return sub, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return gen.NewsletterSubscriber{}, err
+	}
+
+	var email string
+	if err := s.db.Reader.QueryRow(ctx,
+		`SELECT email FROM users WHERE id = $1`, userID).Scan(&email); err != nil {
+		return gen.NewsletterSubscriber{}, err
+	}
+	if email == "" {
+		return gen.NewsletterSubscriber{}, pgx.ErrNoRows
+	}
+
+	sub, err = s.queries.GetSubscriberByEmail(ctx, email)
+	if err != nil {
+		return gen.NewsletterSubscriber{}, err
+	}
+
+	// The email row may already belong to a different account (address
+	// recycled to a new user) — never surface or relink another user's row.
+	if sub.UserID.Valid && sub.UserID != userID {
+		return gen.NewsletterSubscriber{}, pgx.ErrNoRows
+	}
+
+	if !sub.UserID.Valid {
+		if _, lerr := s.db.Writer.Exec(ctx,
+			`UPDATE newsletter_subscribers SET user_id = $1 WHERE id = $2 AND user_id IS NULL`,
+			userID, sub.ID); lerr != nil {
+			slog.Warn("newsletter: link subscriber to user failed", "subscriber_id", sub.ID, "error", lerr)
+		} else {
+			sub.UserID = userID
+		}
+	}
+
+	return sub, nil
 }
 
 // UpdatePreferences updates a subscriber's digest/campaign toggles.
@@ -884,8 +949,12 @@ func (s *Service) AdminSubscriberStats(ctx context.Context) ([]gen.AdminSubscrib
 	return s.queries.AdminSubscriberStats(ctx)
 }
 
-// AdminListCampaigns returns paginated campaigns for admin oversight.
-func (s *Service) AdminListCampaigns(ctx context.Context, status string, page, limit int) ([]gen.NewsletterCampaign, int64, error) {
+// AdminListCampaigns returns campaigns for the admin table, filtered by
+// ?status= and ?search= (name/subject ILIKE). The sqlc query has no
+// search clause, so this mirrors its exact SELECT/scan shape with the
+// search predicate added — without it the admin search box silently
+// did nothing (the request param was ignored).
+func (s *Service) AdminListCampaigns(ctx context.Context, status, search string, page, limit int) ([]gen.NewsletterCampaign, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -897,24 +966,48 @@ func (s *Service) AdminListCampaigns(ctx context.Context, status string, page, l
 	// #nosec G115 // value bounded by caller
 	offset := int32((page - 1) * limit)
 
-	rows, err := s.queries.AdminListCampaigns(ctx, gen.AdminListCampaignsParams{
-		Status:     status,
-		PageLimit:  int32(limit), //nolint:gosec // G115: bounded
-		PageOffset: offset,
-	})
+	const query = `SELECT id, name, subject, html, status, sent_at, created_at, updated_at,
+			preview_text, body, segment, segment_id, scheduled_at, recipient_count,
+			open_count, click_count, created_by, send_id
+		FROM newsletter_campaigns
+		WHERE ($1::text = '' OR status = $1)
+		  AND ($2::text = '' OR name ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%')
+		ORDER BY created_at DESC
+		LIMIT $4 OFFSET $3`
+
+	rows, err := s.db.Reader.Query(ctx, query, status, search, offset, int32(limit))
 	if err != nil {
 		return nil, 0, fmt.Errorf("newsletter: admin list campaigns: %w", err)
 	}
+	defer rows.Close()
 
-	total, err := s.queries.AdminCountCampaigns(ctx,
+	var items []gen.NewsletterCampaign
+	for rows.Next() {
+		var i gen.NewsletterCampaign
+		if err := rows.Scan(
+			&i.ID, &i.Name, &i.Subject, &i.Html, &i.Status, &i.SentAt,
+			&i.CreatedAt, &i.UpdatedAt, &i.PreviewText, &i.Body, &i.Segment,
+			&i.SegmentID, &i.ScheduledAt, &i.RecipientCount, &i.OpenCount,
+			&i.ClickCount, &i.CreatedBy, &i.SendID,
+		); err != nil {
+			return nil, 0, fmt.Errorf("newsletter: scan campaign row: %w", err)
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("newsletter: admin list campaigns: %w", err)
+	}
 
-		status,
-	)
-	if err != nil {
+	var total int64
+	if err := s.db.Reader.QueryRow(ctx, `
+		SELECT COUNT(*) FROM newsletter_campaigns
+		WHERE ($1::text = '' OR status = $1)
+		  AND ($2::text = '' OR name ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%')
+	`, status, search).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("newsletter: admin count campaigns: %w", err)
 	}
 
-	return rows, total, nil
+	return items, total, nil
 }
 
 // MarkBounced marks a subscriber as bounced (from email provider webhook).

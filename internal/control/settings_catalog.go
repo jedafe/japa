@@ -182,6 +182,8 @@ var settingsCatalog = map[string]settingMeta{
 	"ai.byok.daily_query_cap.staff":               {Type: "int", DefaultValue: "2000", Description: "Max BYOK AI queries per day for staff-tier users.", Panel: "admin"},
 	"ai.byok.daily_query_cap.admin":               {Type: "int", DefaultValue: "5000", Description: "Max BYOK AI queries per day for admin-tier users.", Panel: "admin"},
 	"ai.byok.daily_query_cap.super_admin":         {Type: "int", DefaultValue: "-1", Description: "Max BYOK AI queries per day for super_admin-tier users (-1 = unlimited).", Panel: "admin"},
+	"ai.byok.max_keys_per_user":                    {Type: "int", DefaultValue: "10", Description: "Max BYOK provider keys a single user may attach.", Panel: "control"},
+	"ai.byok.max_reject_attempts":                  {Type: "int", DefaultValue: "5", Description: "Provider-rejected BYOK key submissions per user per hour before key creation is temporarily blocked.", Panel: "control"},
 	"japa_stage.max_journeys.regular":             {Type: "int", DefaultValue: "10", Description: "Max live journeys for regular-tier users.", Panel: "admin"},
 	"japa_stage.max_journeys.pro":                 {Type: "int", DefaultValue: "25", Description: "Max live journeys for pro-tier users.", Panel: "admin"},
 	"japa_stage.max_journeys.business":            {Type: "int", DefaultValue: "50", Description: "Max live journeys for business-tier users.", Panel: "admin"},
@@ -244,7 +246,7 @@ var settingsCatalog = map[string]settingMeta{
 	"ai.chat.allowed_models":       {Type: "csv", DefaultValue: "", Description: "Comma-separated model ids shown in the /ai platform model picker. Empty = all registered chat models.", Panel: "control"},
 	"ai.history_window":            {Type: "int", DefaultValue: "20", Description: "Max prior messages loaded into the unified chat prompt (ADR-130).", Panel: "control"},
 	"ai.conversation_title_length": {Type: "int", DefaultValue: "80", Description: "Chars of first user message used as auto-title for a new ai_conversations row (ADR-130).", Panel: "control"},
-	"ai.provider_cost_overrides":   {Type: "json", DefaultValue: "{}", Description: `Per-provider/model price overrides. Keys are "provider" or "provider.model" (e.g. "xiaomi.mimo-v2-flash"), values are USD per 1,000 tokens.`, Panel: "control"},
+	"ai.provider_cost_overrides":   {Type: "json", DefaultValue: "", Description: `Per-provider/model price overrides. Keys are "provider" or "provider.model" (e.g. "xiaomi.mimo-v2-flash"), values are USD per 1,000 tokens.`, Panel: "control"},
 	// AI Humanization — injects natural-language style instructions into every
 	// AI generation surface (generate, chat, assist, persona/studio drafts).
 	// Gated by the ai.humanize.manage RBAC node for the admin toggle; users
@@ -318,7 +320,7 @@ var settingsCatalog = map[string]settingMeta{
 	"gdpr.retention_days":                {Type: "int", DefaultValue: "0", Description: "Days after anonymization before hard delete (0 = immediate, ADR-057).", Panel: "admin"},
 	"gdpr.deleted_user_placeholder_uuid": {Type: "string", DefaultValue: "", Description: "UUID assigned to orphaned content authorship after hard delete.", Panel: "admin"},
 	// Search
-	"search.autocomplete_max": {Type: "int", DefaultValue: "8", Description: "Max autocomplete suggestions returned.", Panel: "admin"},
+	"search.autocomplete_max": {Type: "int", DefaultValue: "8", Description: "Max autocomplete suggestions returned (clamped to 0-8; 0 disables autocomplete).", Panel: "admin"},
 	// Pricing Plans (SETTING-001 / Rule 3 — prices must be configurable).
 	"pricing.plan.pro.monthly_amount":      {Type: "int", DefaultValue: "500000", Description: "Pro plan monthly price in kobo (NGN).", Panel: "control"},
 	"pricing.plan.pro.yearly_amount":       {Type: "int", DefaultValue: "5000000", Description: "Pro plan yearly price in kobo (NGN).", Panel: "control"},
@@ -330,6 +332,21 @@ var settingsCatalog = map[string]settingMeta{
 	// pricing.currency, which controls plan-display currency in the Control
 	// Panel. Ref: .jeos/conventions/system-settings-catalog.md §Payment.
 	"payment.currency": {Type: "string", DefaultValue: "NGN", Description: "Default payment currency for payment and credit operations.", Panel: "admin", Options: `[{"value":"NGN","label":"Nigerian Naira (NGN)"},{"value":"USD","label":"US Dollar (USD)"},{"value":"GBP","label":"British Pound (GBP)"},{"value":"EUR","label":"Euro (EUR)"}]`},
+	// Provider-side recurring plan codes (JEOS §17 / system-settings-catalog
+	// §Payment). POST /subscriptions resolves payments.{provider}.{price|plan}.
+	// {slug}_{cycle} via payments.providerPriceCode — a missing key fails the
+	// checkout with 503 plan_not_configured, so these must be UI-manageable.
+	"payments.stripe.price.pro_monthly":        {Type: "string", DefaultValue: "", Description: "Stripe Price ID for the Pro monthly recurring plan (subscription_plans slug 'pro', monthly cycle).", Panel: "control"},
+	"payments.stripe.price.pro_yearly":         {Type: "string", DefaultValue: "", Description: "Stripe Price ID for the Pro yearly recurring plan.", Panel: "control"},
+	"payments.stripe.price.business_monthly":   {Type: "string", DefaultValue: "", Description: "Stripe Price ID for the Business monthly recurring plan.", Panel: "control"},
+	"payments.stripe.price.business_yearly":    {Type: "string", DefaultValue: "", Description: "Stripe Price ID for the Business yearly recurring plan.", Panel: "control"},
+	"payments.paystack.plan.pro_monthly":       {Type: "string", DefaultValue: "", Description: "Paystack plan_code for the Pro monthly recurring plan.", Panel: "control"},
+	"payments.paystack.plan.pro_yearly":        {Type: "string", DefaultValue: "", Description: "Paystack plan_code for the Pro yearly recurring plan.", Panel: "control"},
+	"payments.paystack.plan.business_monthly":  {Type: "string", DefaultValue: "", Description: "Paystack plan_code for the Business monthly recurring plan.", Panel: "control"},
+	"payments.paystack.plan.business_yearly":   {Type: "string", DefaultValue: "", Description: "Paystack plan_code for the Business yearly recurring plan.", Panel: "control"},
+	"payments.pending_checkout_ttl_hours":     {Type: "int", DefaultValue: "48", Description: "Hours an abandoned hosted-checkout payment may sit 'pending' before payments:expire_pending_checkouts marks it failed and reclaims its discount-code use (§17).", Panel: "control"},
+	"subscription.past_due_grace_hours":        {Type: "int", DefaultValue: "72", Description: "Hours a past_due subscription keeps its tier before the expiry sweep downgrades it (§17).", Panel: "control"},
+	"subscription.expiry_sweep_interval_minutes": {Type: "int", DefaultValue: "30", Description: "Cadence of the subscription:expiry_sweep periodic task, in minutes. Read at scheduler boot; JC_SCHEDULER_CRON_SUBSCRIPTION_EXPIRY_SWEEP takes precedence.", Panel: "control"},
 	// Affiliate
 	"affiliate.min_account_days":        {Type: "int", DefaultValue: "30", Description: "Minimum account age (days) to enroll in affiliate program.", Panel: "admin"},
 	"affiliate.attribution_window_days": {Type: "int", DefaultValue: "30", Description: "Click attribution window in days.", Panel: "admin"},
@@ -554,8 +571,8 @@ var settingsCatalog = map[string]settingMeta{
 	// RAG / JapaBot Knowledge Layer (§69, ADR-069)
 	"rag.enabled":          {Type: "bool", DefaultValue: "true", Description: "Global RAG toggle — falls back to non-grounded LLM if false.", Panel: "control"},
 	"rag.embedding_model":  {Type: "string", DefaultValue: "text-embedding-3-small", Description: "Embedding model name (via AI gateway).", Panel: "control"},
-	"rag.retrieval_top_k":  {Type: "int", DefaultValue: "5", Description: "Number of chunks retrieved per query.", Panel: "control", Min: 1, Max: 50},
-	"rag.chunk_max_tokens": {Type: "int", DefaultValue: "400", Description: "Max tokens per chunk during indexing.", Panel: "control", Min: 1, Max: 8000},
+	"rag.retrieval_top_k":  {Type: "int", DefaultValue: "", Min: 1, Max: 50},
+	"rag.chunk_max_tokens": {Type: "int", DefaultValue: "", Min: 1, Max: 8000},
 
 	// AI Content Studio (§75, ADR-076)
 	"studio.enabled":                    {Type: "bool", DefaultValue: "true", Description: "Global studio toggle.", Panel: "control"},
@@ -605,6 +622,10 @@ var settingsCatalog = map[string]settingMeta{
 	"wiki.community_edits":           {Type: "bool", DefaultValue: "true", Description: "Allow community edits when wiki is enabled.", Panel: "control"},
 	"wiki.min_reputation_to_edit":    {Type: "int", DefaultValue: "100", Description: "Reputation score required to submit a wiki edit.", Panel: "control"},
 	"wiki.rollup_default_rows_limit": {Type: "int", DefaultValue: "50", Min: 1, Description: "Fallback cap on rollup descendant rows when a category's rollup.section_limit is unset or ≤0 (§80).", Panel: "control"},
+	"wiki.destinations_page_limit":      {Type: "int", DefaultValue: "24", Min: 1, Description: "Page size for the public wiki destinations directory (§80).", Panel: "control"},
+	"wiki.directory_default_limit":      {Type: "int", DefaultValue: "200", Min: 1, Description: "Default entity cap for wiki directory listings when no explicit limit is given (§80).", Panel: "control"},
+	"wiki.suggest.max_ops_per_revision": {Type: "int", DefaultValue: "50", Min: 1, Description: "Maximum structured field ops allowed in a single suggested revision (§80).", Panel: "control"},
+	"wiki.entity_index_cache_ttl_seconds": {Type: "int", DefaultValue: "300", Min: 0, Description: "Seconds wiki entity-index Valkey cache entries live before refresh (§80).", Panel: "control"},
 
 	// Scam Alert Board (§81, ADR-089)
 	"scam_alert.enabled":           {Type: "bool", DefaultValue: "false", Description: "Global scam alert board toggle.", Panel: "control"},
@@ -621,6 +642,16 @@ var settingsCatalog = map[string]settingMeta{
 	// Community Digest Widget (§84, ADR-092)
 	"digest.enabled": {Type: "bool", DefaultValue: "false", Description: "Global community digest toggle.", Panel: "control"},
 	"digest.email":   {Type: "bool", DefaultValue: "true", Description: "Send digest via email when published.", Panel: "control"},
+	// §84 generation tuning (system-settings-catalog.md) — editable in
+	// Control → Settings → Digest; the generator falls back to these
+	// defaults when a key is unset.
+	"digest.cadence":            {Type: "string", DefaultValue: "weekly", Description: "Digest generation cadence (weekly|monthly).", Panel: "control"},
+	"digest.top_threads_limit":  {Type: "int", DefaultValue: "5", Description: "Max top forum threads per digest edition.", Panel: "control"},
+	"digest.new_members_limit":  {Type: "int", DefaultValue: "10", Description: "Max new members per digest edition.", Panel: "control"},
+	"digest.events_limit":       {Type: "int", DefaultValue: "5", Description: "Max upcoming events per digest edition.", Panel: "control"},
+	"digest.recent_window_days": {Type: "int", DefaultValue: "7", Description: "Activity look-back window (days) for threads, members, polls and space fan-out.", Panel: "control"},
+	"digest.story_window_days":  {Type: "int", DefaultValue: "30", Description: "Look-back window (days) for the featured story section.", Panel: "control"},
+	"digest.admin_generate_cooldown_seconds": {Type: "int", DefaultValue: "300", Description: "Per-admin cooldown (seconds) between manual digest generation triggers; 0 disables.", Panel: "control"},
 
 	// Mutual Aid Board (§85, ADR-093)
 	"mutual_aid.enabled":                   {Type: "bool", DefaultValue: "false", Description: "Global mutual aid board toggle.", Panel: "control"},
@@ -931,7 +962,7 @@ var settingsCatalog = map[string]settingMeta{
 	// §128 stablecoin wallet subsystem — tunables only; reachability lives
 	// in feature_flags (feature.stablecoin_wallet / feature.escrow_services).
 	"stablecoin.network":                    {Type: "string", DefaultValue: "solana", Description: "Primary chain for member smart wallets. Ref: Section 128.", Panel: "admin"},
-	"stablecoin.assets":                     {Type: "string", DefaultValue: "[\"usdc\",\"usdt\"]", Description: "Accepted settlement assets (JSON array of SPL mints). Ref: Section 128.", Panel: "admin"},
+	"stablecoin.assets":                     {Type: "string", DefaultValue: "", Description: "Accepted settlement assets (JSON array of SPL mints). Ref: Section 128.", Panel: "admin"},
 	"stablecoin.signer_killswitch":          {Type: "bool", DefaultValue: "false", Description: "Durable halt flag for all delegated-signer money operations. Mirrored from jc:stablecoin:signer_killswitch so a Valkey flush can't disengage the halt. Ref: Section 128.", Panel: "admin"},
 	"stablecoin.signer_daily_cap_usd_minor": {Type: "int", DefaultValue: "50000000", Description: "Per-wallet delegated-signer daily spend cap in USD-token minor units (6 decimals — 50000000 = $50). Ref: Section 128.", Panel: "admin"},
 	"stablecoin.signer_scope_expiry_days":   {Type: "int", DefaultValue: "365", Description: "Days a delegated-signer scope grant stays valid before re-approval is required. Ref: Section 128.", Panel: "admin"},
@@ -945,6 +976,7 @@ var settingsCatalog = map[string]settingMeta{
 	"stablecoin.delegated_signer_ref":       {Type: "string", DefaultValue: "", Description: "Public key/locator of the platform delegated signer registered on member wallets with per-asset scopes. Ref: Section 128.", Panel: "admin"},
 	"stablecoin.escrow_arbiter_ref":         {Type: "string", DefaultValue: "", Description: "Public key of the platform escrow-arbiter signer (third key on each Squads 2-of-3 service vault). Ref: Section 128.", Panel: "admin"},
 	"stablecoin.signup_bonus_credits":       {Type: "int", DefaultValue: "500", Description: "One-time bonus-credit signup grant on email.verified (spend-only). Ref: Section 128.", Panel: "admin"},
+	"stablecoin.fiat_tip_settlement_hold_hours": {Type: "int", DefaultValue: "72", Min: 0, Description: "Hours a successful fiat/card/manual-transfer tip waits before treasury-backed stablecoin settlement; refunds inside the window cancel settlement. Ref: Section 128.", Panel: "admin"},
 	"tips.min_fiat_minor":                   {Type: "int", DefaultValue: "100", Description: "Minimum fiat tip amount in the currency's minor units (cents). Ref: Section 125.", Panel: "admin"},
 	"tips.min_fiat_credits":                 {Type: "int", DefaultValue: "100", Min: 1, Description: "Minimum credit-equivalent value a fiat tip must NET after fee — the weak-currency floor (a ₦5 tip is rejected while $1 is not). Ref: Section 125.", Panel: "admin"},
 	"tips.max_fiat_credits":                 {Type: "int", DefaultValue: "1000000", Min: 1, Description: "Maximum credit-equivalent gross value of a fiat tip — currency-aware cap alongside tips.max_fiat_minor. Ref: Section 125.", Panel: "admin"},
@@ -996,6 +1028,88 @@ var settingsCatalog = map[string]settingMeta{
 	"japa_stage.guide":   {Type: "json", DefaultValue: "", Public: true, Description: "How-it-works slide-over content for /japa-stage.", Panel: "admin"},
 
 	"japa_stage.top_destinations_limit": {Type: "int", DefaultValue: "5", Min: 1, Description: "Max destinations returned by GET /japa-stage/stats (§87 discovery hub).", Panel: "control"},
+
+	"ai.provider.xiaomi.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0", Min: 0, Description: "USD cost per 1k tokens for the Xiaomi provider (flat-key override, resolution tier 3 — §ai cost chain).", Panel: "control"},
+	"ai.provider.xiaomi.mimo-v2-5.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0", Min: 0, Description: "USD cost per 1k tokens for Xiaomi mimo-v2-5 (flat-key override, resolution tier 1).", Panel: "control"},
+	"ai.provider.xiaomi.mimo-v2-flash.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0", Min: 0, Description: "USD cost per 1k tokens for Xiaomi mimo-v2-flash (flat-key override, resolution tier 1).", Panel: "control"},
+	"travel.results_retention_days": {Type: "int", DefaultValue: "30", Min: 1, Description: "Days expired travel search results are retained before the weekly purge.", Panel: "control"},
+	// Reconciled entries — keys seeded in system_settings and consumed by services
+	// that were absent from the catalog (audit reconciliation pass). Types verified
+	// against call-site accessors; intel.email.signing_key is deliberately excluded
+	// as a secret-managed key.
+	"agent.auto_enable_discovered_sources": {Type: "bool", DefaultValue: "false", Description: "Auto enable discovered sources.", Panel: "control"},
+	"agent.regenerate_content_on_promote": {Type: "bool", DefaultValue: "false", Description: "Regenerate content on promote.", Panel: "control"},
+	"federation.min_posts_discoverable": {Type: "int", DefaultValue: "3", Min: 0, Description: "Min posts discoverable.", Panel: "control"},
+	"intel.admission.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.admission.freshness_decay_policy": {Type: "string", DefaultValue: "normal", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.banking.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.banking.freshness_decay_policy": {Type: "string", DefaultValue: "slow", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.cost_of_living.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.cost_of_living.freshness_decay_policy": {Type: "string", DefaultValue: "normal", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.culture_lifestyle.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.culture_lifestyle.freshness_decay_policy": {Type: "string", DefaultValue: "slow", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.grants.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.grants.freshness_decay_policy": {Type: "string", DefaultValue: "normal", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.health_insurance.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.health_insurance.freshness_decay_policy": {Type: "string", DefaultValue: "slow", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.housing.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.housing.freshness_decay_policy": {Type: "string", DefaultValue: "slow", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.inbound.retention_days": {Type: "int", DefaultValue: "30", Min: 0, Description: "Retention days.", Panel: "control"},
+	"intel.jobs.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.jobs.freshness_decay_policy": {Type: "string", DefaultValue: "normal", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.remittance.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.remittance.freshness_decay_policy": {Type: "string", DefaultValue: "fast", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.sitemap.max_children_per_crawl": {Type: "int", DefaultValue: "25", Min: 0, Description: "Max children per crawl.", Panel: "control"},
+	"intel.travel_routes.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.travel_routes.freshness_decay_policy": {Type: "string", DefaultValue: "normal", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.visa.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.visa.freshness_decay_policy": {Type: "string", DefaultValue: "slow", Description: "Freshness decay policy.", Panel: "control"},
+	"intel.work_career.enabled": {Type: "string", DefaultValue: "true", Description: "Enabled.", Panel: "control"},
+	"intel.work_career.freshness_decay_policy": {Type: "string", DefaultValue: "normal", Description: "Freshness decay policy.", Panel: "control"},
+	"media.video_thumbnail_time": {Type: "string", DefaultValue: "00:00:01", Description: "Video thumbnail time.", Panel: "control"},
+	"mentorship.comparison": {Type: "bool", DefaultValue: "false", Description: "Comparison.", Panel: "control"},
+	"roadmap.commit_scope_paths": {Type: "string", DefaultValue: "", Description: "Commit scope paths.", Panel: "control"},
+	"service_marketplace.badges.min_rating": {Type: "float", DefaultValue: "4.0", Min: 0, Description: "Min rating.", Panel: "control"},
+	"service_marketplace.badges.min_reviews": {Type: "int", DefaultValue: "10", Min: 0, Description: "Min reviews.", Panel: "control"},
+	"service_marketplace.content.max_audience": {Type: "int", DefaultValue: "12", Min: 0, Description: "Max audience.", Panel: "control"},
+	"service_marketplace.content.max_facts": {Type: "int", DefaultValue: "8", Min: 0, Description: "Max facts.", Panel: "control"},
+	"service_marketplace.content.max_faqs": {Type: "int", DefaultValue: "12", Min: 0, Description: "Max faqs.", Panel: "control"},
+	"service_marketplace.content.max_highlights": {Type: "int", DefaultValue: "12", Min: 0, Description: "Max highlights.", Panel: "control"},
+	"service_marketplace.content.max_included": {Type: "int", DefaultValue: "12", Min: 0, Description: "Max included.", Panel: "control"},
+	"service_marketplace.content.max_selling_points": {Type: "int", DefaultValue: "6", Min: 0, Description: "Max selling points.", Panel: "control"},
+	"service_marketplace.content.max_steps": {Type: "int", DefaultValue: "8", Min: 0, Description: "Max steps.", Panel: "control"},
+	"service_packages.coupons.max_per_listing": {Type: "int", DefaultValue: "3", Min: 0, Description: "Max per listing.", Panel: "control"},
+	"service_packages.fee_enabled": {Type: "bool", DefaultValue: "true", Description: "Fee enabled.", Panel: "control"},
+	"service_packages.fee_fixed": {Type: "int", DefaultValue: "0", Min: 0, Description: "Fee fixed.", Panel: "control"},
+	"service_packages.fee_pct": {Type: "int", DefaultValue: "10", Min: 0, Description: "Fee pct.", Panel: "control"},
+	"service_packages.fee_type": {Type: "string", DefaultValue: "percent", Description: "Fee type.", Panel: "control"},
+	"service_packages.max_items": {Type: "int", DefaultValue: "25", Min: 0, Description: "Max items.", Panel: "control"},
+	"service_packages.org_response_sla_hours": {Type: "int", DefaultValue: "72", Min: 0, Description: "Org response sla hours.", Panel: "control"},
+	"service_packages.refund_window_days": {Type: "int", DefaultValue: "7", Min: 0, Description: "Refund window days.", Panel: "control"},
+	"service_packages.require_verified_org": {Type: "bool", DefaultValue: "true", Description: "Require verified org.", Panel: "control"},
+	"service_packages.review_before_publish": {Type: "bool", DefaultValue: "true", Description: "Review before publish.", Panel: "control"},
+	"service_packages.tiers.max_count": {Type: "int", DefaultValue: "5", Min: 0, Description: "Max count.", Panel: "control"},
+	"sop_generator.prompt_template": {Type: "string", DefaultValue: "", Description: "Prompt template.", Panel: "control"},
+	"sop_generator.quota_standard": {Type: "int", DefaultValue: "3", Min: 0, Description: "Quota standard.", Panel: "control"},
+	"sources.auto_create_for_organizations": {Type: "bool", DefaultValue: "false", Description: "Auto create for organizations.", Panel: "control"},
+	"sources.auto_create_for_universities": {Type: "bool", DefaultValue: "false", Description: "Auto create for universities.", Panel: "control"},
+	"sources.auto_create_for_users": {Type: "bool", DefaultValue: "false", Description: "Auto create for users.", Panel: "control"},
+	"travel.inventory_enabled": {Type: "bool", DefaultValue: "false", Description: "Inventory enabled.", Panel: "control"},
+	"travel.locations_cache_ttl_seconds": {Type: "int", DefaultValue: "86400", Min: 0, Description: "Locations cache ttl seconds.", Panel: "control"},
+	"travel.max_provider_calls_per_day": {Type: "int", DefaultValue: "1000", Min: 0, Description: "Max provider calls per day.", Panel: "control"},
+	"travel.offer_ttl_7_30d_seconds": {Type: "int", DefaultValue: "7200", Min: 0, Description: "Offer ttl 7 30d seconds.", Panel: "control"},
+	"travel.offer_ttl_gt30d_seconds": {Type: "int", DefaultValue: "21600", Min: 0, Description: "Offer ttl gt30d seconds.", Panel: "control"},
+	"travel.offer_ttl_hotel_seconds": {Type: "int", DefaultValue: "21600", Min: 0, Description: "Offer ttl hotel seconds.", Panel: "control"},
+	"travel.offer_ttl_lt7d_seconds": {Type: "int", DefaultValue: "1800", Min: 0, Description: "Offer ttl lt7d seconds.", Panel: "control"},
+	"travel.results_ttl_seconds": {Type: "int", DefaultValue: "3600", Min: 0, Description: "Results ttl seconds.", Panel: "control"},
+	"wallet.admin_approval_requires_step_up": {Type: "bool", DefaultValue: "true", Description: "Admin approval requires step up.", Panel: "control"},
+	"wallet.daily_withdrawal_cap_credits": {Type: "int", DefaultValue: "0", Min: 0, Description: "Daily withdrawal cap credits.", Panel: "control"},
+	"wallet.max_daily_earn_credits": {Type: "int", DefaultValue: "0", Min: 0, Description: "Max daily earn credits.", Panel: "control"},
+	"wallet.min_withdrawal_credits": {Type: "int", DefaultValue: "1000", Min: 0, Description: "Min withdrawal credits.", Panel: "control"},
+	"wallet.require_step_up": {Type: "bool", DefaultValue: "true", Description: "Require step up.", Panel: "control"},
+	"wallet.withdrawal_method_hold_hours": {Type: "int", DefaultValue: "24", Min: 0, Description: "Withdrawal method hold hours.", Panel: "control"},
+	"wallet.withdrawal_requires_verification": {Type: "bool", DefaultValue: "true", Description: "Withdrawal requires verification.", Panel: "control"},
+	"wallet.withdrawal_verification_level": {Type: "string", DefaultValue: "email", Description: "Withdrawal verification level.", Panel: "control"},
 }
 
 // IsPublicSetting reports whether the given dot-notation key is marked Public

@@ -452,7 +452,7 @@ const getAcademyLessonBySlug = `-- name: GetAcademyLessonBySlug :one
 SELECT id, module_id, title, slug, lesson_type, content, media_id,
  duration_minutes, sort_order, is_published, is_preview, created_at, updated_at
 FROM academy_lessons
-WHERE module_id = $1 AND slug = $2
+WHERE module_id = $1 AND LOWER(slug) = LOWER($2)
 `
 
 type GetAcademyLessonBySlugParams struct {
@@ -509,7 +509,7 @@ FROM academy_lessons ll
 JOIN academy_modules lm ON lm.id = ll.module_id
 JOIN academy_tracks lt ON lt.id = lm.track_id
 LEFT JOIN media vm ON vm.id = ll.media_id
-WHERE ll.module_id = $1 AND ll.slug = $2 AND ll.is_published = true
+WHERE ll.module_id = $1 AND LOWER(ll.slug) = LOWER($2) AND ll.is_published = true
 `
 
 type GetAcademyLessonDetailBySlugParams struct {
@@ -598,7 +598,7 @@ func (q *Queries) GetAcademyModuleByID(ctx context.Context, id pgtype.UUID) (Aca
 const getAcademyModuleBySlug = `-- name: GetAcademyModuleBySlug :one
 SELECT id, track_id, title, slug, description, sort_order, created_at, updated_at
 FROM academy_modules
-WHERE track_id = $1 AND slug = $2
+WHERE track_id = $1 AND LOWER(slug) = LOWER($2)
 `
 
 type GetAcademyModuleBySlugParams struct {
@@ -684,7 +684,7 @@ SELECT id, title, slug, description, difficulty, cover_media_id,
  instructor_id, price_kobo, currency, is_published_to_academy,
  category, language, total_enrolled, subscription_eligible
 FROM academy_tracks
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
  AND is_published = true
  AND (instructor_id IS NULL OR is_published_to_academy = true)
 `
@@ -751,7 +751,7 @@ LEFT JOIN media m ON m.id = lt.cover_media_id
 LEFT JOIN academy_instructor_profiles ip ON ip.id = lt.instructor_id
 LEFT JOIN users u ON u.id = ip.user_id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE lt.slug = $1
+WHERE LOWER(lt.slug) = LOWER($1)
  AND lt.is_published = true
  AND (lt.instructor_id IS NULL OR lt.is_published_to_academy = true)
 `

@@ -51,6 +51,13 @@ type DigestEdition struct {
 	GeneratedBy  string // TEXT per §84 schema ('system'|'ai'|'manual')
 	ReviewedBy   pgtype.UUID
 	CreatedAt    pgtype.Timestamptz
+
+	// Resolved display names — populated by the LEFT JOINs in
+	// GetEdition/ListEditions for admin surfaces (audit BUG-015). Not
+	// table columns.
+	SpaceName    string
+	SpaceSlug    string
+	ReviewerName string
 }
 
 // EditionRow is the full row shape for digest_editions returned by update
@@ -85,16 +92,74 @@ type UpdateEditionInput struct {
 	EmailSentAt  *pgtype.Timestamptz `json:"email_sent_at,omitempty"`
 	GeneratedBy  *string             `json:"generated_by,omitempty"`
 	ReviewedBy   *pgtype.UUID        `json:"reviewed_by,omitempty"`
+
+	// ExpectedStatuses, when non-empty, appends AND status = ANY($n) to the
+	// UPDATE so lifecycle preconditions are enforced atomically in the same
+	// statement — a Go-side status pre-check would race a concurrent
+	// publish (cancel/delay/PATCH clobbering a just-published edition).
+	// A mismatched row yields pgx.ErrNoRows, identical to PublishEdition's
+	// guarded UPDATE.
+	ExpectedStatuses []string `json:"-"`
 }
 
-// CreateEdition inserts a new digest edition and returns its id.
+// CreateEdition records a freshly generated edition, idempotent per
+// (space_id, cadence, period): a pending draft/review row for the same
+// scope is refreshed in place (new content snapshot + new review window);
+// a period that already shipped a published edition yields pgx.ErrNoRows
+// so the generator can skip instead of double-mailing subscribers.
+// A cancelled row neither blocks nor is touched — cancelled is terminal,
+// so a manual re-generate after cancel produces a fresh edition.
+// Period boundaries follow the cadence: ISO week for weekly, calendar
+// month for monthly. space_id IS NOT DISTINCT FROM keeps the platform
+// (NULL) scope comparable.
 func (s *Store) CreateEdition(ctx context.Context, edition DigestEdition) (pgtype.UUID, error) {
 	var id pgtype.UUID
 
 	err := s.pool.Writer.QueryRow(ctx, `
-INSERT INTO digest_editions (space_id, cadence, status, scheduled_for,
-    content, generated_by) VALUES ($1, $2, COALESCE($3, 'draft'), $4, $5, $6)
-RETURNING id
+WITH period AS (
+	SELECT date_trunc(CASE WHEN $2 = 'monthly' THEN 'month' ELSE 'week' END, now()) AS ts
+),
+pending AS (
+	SELECT d.id FROM digest_editions d
+	WHERE d.space_id IS NOT DISTINCT FROM $1 AND d.cadence = $2
+	  AND d.status IN ('draft', 'review')
+	ORDER BY d.created_at DESC LIMIT 1
+),
+shipped AS (
+	SELECT 1 FROM digest_editions d, period p
+	WHERE d.space_id IS NOT DISTINCT FROM $1 AND d.cadence = $2
+	  AND d.status = 'published' AND d.created_at >= p.ts LIMIT 1
+),
+keep AS (
+	-- The pending row survives only when the period has not shipped —
+	-- otherwise every pending row is superseded below.
+	SELECT id FROM pending WHERE NOT EXISTS (SELECT 1 FROM shipped)
+),
+upd AS (
+	UPDATE digest_editions d
+	SET content = $5, scheduled_for = $4, generated_by = $6
+	WHERE d.id = (SELECT id FROM keep) AND d.status IN ('draft', 'review')
+	RETURNING d.id
+),
+superseded AS (
+	-- Collapse any other pending rows for the same scope (legacy dupes
+	-- predating this dedupe — and all pendings when the period shipped):
+	-- without this they would still auto-publish alongside or after the
+	-- shipped edition. IS DISTINCT FROM keeps the NULL-keep case working.
+	UPDATE digest_editions d
+	SET status = 'cancelled'
+	WHERE d.space_id IS NOT DISTINCT FROM $1 AND d.cadence = $2
+	  AND d.status IN ('draft', 'review')
+	  AND d.id IS DISTINCT FROM (SELECT id FROM keep)
+	RETURNING d.id
+),
+ins AS (
+	INSERT INTO digest_editions (space_id, cadence, status, scheduled_for, content, generated_by)
+	SELECT $1, $2, COALESCE($3, 'draft'), $4, $5, $6
+	WHERE NOT EXISTS (SELECT 1 FROM upd) AND NOT EXISTS (SELECT 1 FROM shipped)
+	RETURNING id
+)
+SELECT id FROM upd UNION ALL SELECT id FROM ins LIMIT 1
 `, edition.SpaceID, edition.Cadence, edition.Status, edition.ScheduledFor, edition.Content, edition.GeneratedBy).Scan(&id)
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("digest: create edition: %w", err)
@@ -106,10 +171,15 @@ RETURNING id
 // GetEdition returns a single digest edition by id within a platform.
 func (s *Store) GetEdition(ctx context.Context, id pgtype.UUID) (DigestEdition, error) {
 	const q = `
-SELECT id, space_id, cadence, status, scheduled_for, published_at,
-       content, email_sent, email_sent_at, generated_by, reviewed_by, created_at
-FROM digest_editions
-WHERE id = $1
+SELECT de.id, de.space_id, de.cadence, de.status, de.scheduled_for, de.published_at,
+       de.content, de.email_sent, de.email_sent_at, de.generated_by, de.reviewed_by, de.created_at,
+       COALESCE(sp.name, ''), COALESCE(sp.slug, ''),
+       COALESCE(rup.display_name, ru.username, '')
+FROM digest_editions de
+LEFT JOIN spaces sp ON sp.id = de.space_id
+LEFT JOIN users ru ON ru.id = de.reviewed_by
+LEFT JOIN user_profiles rup ON rup.user_id = ru.id
+WHERE de.id = $1
 LIMIT 1
 `
 
@@ -119,6 +189,7 @@ LIMIT 1
 		&e.ID, &e.SpaceID, &e.Cadence, &e.Status,
 		&e.ScheduledFor, &e.PublishedAt, &e.Content, &e.EmailSent,
 		&e.EmailSentAt, &e.GeneratedBy, &e.ReviewedBy, &e.CreatedAt,
+		&e.SpaceName, &e.SpaceSlug, &e.ReviewerName,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -160,9 +231,12 @@ WHERE status = 'published'
 		q.WriteString(" AND space_id IS NULL")
 	}
 
-	// space_id NULLS LAST prefers the space-scoped row over the platform
-	// fallback when both are published in the same window.
-	q.WriteString(" ORDER BY published_at DESC, space_id NULLS LAST LIMIT 1")
+	// §84 "prefers the destination Space's edition, falls back to
+	// platform-wide": space_id IS NULL sorts false(0) before true(1), so a
+	// Space's own edition always wins over a newer platform-wide one
+	// (audit BUG-002 — recency used to dominate and shadow the space
+	// edition). Recency then decides within each scope.
+	q.WriteString(" ORDER BY space_id IS NULL, published_at DESC LIMIT 1")
 
 	var e DigestEdition
 
@@ -214,20 +288,20 @@ func (s *Store) ListEditions(ctx context.Context, f ListEditionsFilter) ([]Diges
 	)
 
 	if f.SpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("space_id = $%d", argIdx))
+		conditions = append(conditions, fmt.Sprintf("de.space_id = $%d", argIdx))
 		args = append(args, f.SpaceID)
 		argIdx++
 	}
 
 	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("status = $%d", argIdx))
+		conditions = append(conditions, fmt.Sprintf("de.status = $%d", argIdx))
 		args = append(args, f.Status)
 		argIdx++
 	}
 
 	if q := strings.TrimSpace(f.Query); q != "" {
 		conditions = append(conditions, fmt.Sprintf(
-			"(cadence ILIKE $%d OR status ILIKE $%d OR generated_by ILIKE $%d)",
+			"(de.cadence ILIKE $%d OR de.status ILIKE $%d OR de.generated_by ILIKE $%d)",
 			argIdx, argIdx, argIdx))
 
 		args = append(args, "%"+q+"%")
@@ -265,11 +339,16 @@ func (s *Store) ListEditions(ctx context.Context, f ListEditionsFilter) ([]Diges
 	}
 
 	listQ := fmt.Sprintf(`
-SELECT id, space_id, cadence, status, scheduled_for, published_at,
-       content, email_sent, email_sent_at, generated_by, reviewed_by, created_at
-FROM digest_editions
+SELECT de.id, de.space_id, de.cadence, de.status, de.scheduled_for, de.published_at,
+       de.content, de.email_sent, de.email_sent_at, de.generated_by, de.reviewed_by, de.created_at,
+       COALESCE(sp.name, ''), COALESCE(sp.slug, ''),
+       COALESCE(rup.display_name, ru.username, '')
+FROM digest_editions de
+LEFT JOIN spaces sp ON sp.id = de.space_id
+LEFT JOIN users ru ON ru.id = de.reviewed_by
+LEFT JOIN user_profiles rup ON rup.user_id = ru.id
 WHERE %s
-ORDER BY %s %s
+ORDER BY de.%s %s
 LIMIT $%d OFFSET $%d
 `, whereClause, sortCol, orderDir, argIdx, argIdx+1)
 
@@ -289,6 +368,7 @@ LIMIT $%d OFFSET $%d
 			&e.ID, &e.SpaceID, &e.Cadence, &e.Status,
 			&e.ScheduledFor, &e.PublishedAt, &e.Content, &e.EmailSent,
 			&e.EmailSentAt, &e.GeneratedBy, &e.ReviewedBy, &e.CreatedAt,
+			&e.SpaceName, &e.SpaceSlug, &e.ReviewerName,
 		); err != nil {
 			return nil, 0, fmt.Errorf("digest: scan edition: %w", err)
 		}
@@ -300,7 +380,7 @@ LIMIT $%d OFFSET $%d
 		return nil, 0, fmt.Errorf("digest: iterate editions: %w", err)
 	}
 
-	countQ := "SELECT COUNT(*) FROM digest_editions WHERE " + whereClause
+	countQ := "SELECT COUNT(*) FROM digest_editions de WHERE " + whereClause
 	countArgs := args[:len(args)-2]
 
 	var total int64
@@ -388,13 +468,21 @@ func (s *Store) UpdateEdition(ctx context.Context, id pgtype.UUID, in UpdateEdit
 	}
 
 	args = append(args, id)
+	where := fmt.Sprintf("id = $%d", argIdx)
+	argIdx++
+
+	if len(in.ExpectedStatuses) > 0 {
+		where += fmt.Sprintf(" AND status = ANY($%d)", argIdx)
+		args = append(args, in.ExpectedStatuses)
+	}
+
 	q := fmt.Sprintf(`
 UPDATE digest_editions
 SET %s
-WHERE id = $%d
+WHERE %s
 RETURNING id, space_id, cadence, status, scheduled_for, published_at,
        content, email_sent, email_sent_at, generated_by, reviewed_by, created_at
-`, strings.Join(sets, ", "), argIdx)
+`, strings.Join(sets, ", "), where)
 
 	var r EditionRow
 
@@ -488,24 +576,28 @@ WHERE id = $1 AND status IN ('draft', 'review')
 }
 
 // PublishedEdition is the minimal row returned by AutoPublishDueEditions so
-// the service can clear draft locks and enqueue digest:send_email per edition.
+// the service can clear draft locks and enqueue digest:send_email per
+// platform-wide edition. SpaceID lets the service skip the email fan-out
+// for per-Space editions (audit BUG-001).
 type PublishedEdition struct {
-	ID pgtype.UUID
+	ID      pgtype.UUID
+	SpaceID pgtype.UUID
 }
 
 // AutoPublishDueEditions publishes every draft/review edition whose
 // 1-hour admin review window has elapsed (scheduled_for <= now()). This is
 // the digest:auto_publish cron body (§84: "A 1-hour review window opens after
 // generation before auto-publish"). The UPDATE is atomic and returns the
-// (id, ) pairs it transitioned to 'published' so the caller can fire
-// digest:send_email per edition. Idempotent: once status='published' the row
-// no longer matches the WHERE clause, so a duplicate cron run is a no-op.
+// (id, space_id) pairs it transitioned to 'published' so the caller can fire
+// digest:send_email per platform-wide edition. Idempotent: once
+// status='published' the row no longer matches the WHERE clause, so a
+// duplicate cron run is a no-op.
 func (s *Store) AutoPublishDueEditions(ctx context.Context) ([]PublishedEdition, error) {
 	rows, err := s.pool.Writer.Query(ctx, `
 UPDATE digest_editions
 SET status = 'published', published_at = now()
 WHERE status IN ('draft', 'review') AND scheduled_for <= now()
-RETURNING id
+RETURNING id, space_id
 `)
 	if err != nil {
 		return nil, fmt.Errorf("digest: auto-publish due editions: %w", err)
@@ -516,7 +608,7 @@ RETURNING id
 
 	for rows.Next() {
 		var e PublishedEdition
-		if err := rows.Scan(&e.ID); err != nil {
+		if err := rows.Scan(&e.ID, &e.SpaceID); err != nil {
 			return nil, fmt.Errorf("digest: auto-publish due editions: scan: %w", err)
 		}
 
@@ -649,8 +741,10 @@ type DigestThread struct {
 // DigestMember is a new-member summary (display_name only — no PII leak).
 // //nolint:revive // exported: stutter naming is intentional.
 type DigestMember struct {
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name,omitempty"`
+	Username         string `json:"username"`
+	DisplayName      string `json:"display_name,omitempty"`
+	Verified         bool   `json:"verified,omitempty"`
+	VerificationType string `json:"verification_type,omitempty"`
 }
 
 // DigestEvent is an upcoming event summary.
@@ -707,7 +801,9 @@ func (s *Store) AssembleDigestContent(ctx context.Context, spaceID pgtype.UUID, 
 		threadsQ.WriteString(`
 SELECT ft.title, ft.slug, ft.vote_score, ft.reply_count
 FROM forum_threads ft
+LEFT JOIN spaces ft_sp ON ft_sp.id = ft.space_id
 WHERE ft.deleted_at IS NULL
+  AND (ft.space_id IS NULL OR ft_sp.deleted_at IS NULL)
   AND ft.created_at >= now() - $1::interval
 `)
 		tArgs = append(tArgs, recent)
@@ -744,30 +840,46 @@ WHERE ft.deleted_at IS NULL
 		}
 	}
 
-	// 2. New members: users created in the past 7 days who completed onboarding
-	// (§84). Privacy opt-out: only members whose profile_visibility is
-	// 'public' are featured — 'members'/'followers' profiles opted out of
-	// public surfaces and must not appear in the digest (audit DG-02).
-	mrows, err := s.pool.Reader.Query(ctx, fmt.Sprintf(`
-SELECT u.username, COALESCE(up.display_name, '')
+	// 2. New members: users created in the recent window who completed
+	// onboarding (§84). Privacy opt-out: only members whose
+	// profile_visibility is 'public' are featured — 'members'/'followers'
+	// profiles opted out of public surfaces and must not appear in the
+	// digest (audit DG-02). Space editions scope the section to members
+	// anchored to that geo Space (audit BUG-003 — the unscoped query used
+	// to show platform-wide members inside a Space digest).
+	var membersQ strings.Builder
+	var mArgs []any
+
+	membersQ.WriteString(fmt.Sprintf(`
+SELECT u.username, COALESCE(up.display_name, ''), u.verified, COALESCE(u.verification_type, '')
 FROM users u
 JOIN onboarding_state os ON os.user_id = u.id
 LEFT JOIN user_profiles up ON up.user_id = u.id
 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
+LEFT JOIN spaces u_sp ON u_sp.id = u.current_geo_space_id
 WHERE u.created_at >= now() - $1::interval
   AND os.completed = true
   AND u.status = 'active'
   AND COALESCE(ups.profile_visibility, 'public') = 'public'
-ORDER BY u.created_at DESC
-LIMIT %d
-`, cfg.MembersLimit), recent)
+  AND (u.current_geo_space_id IS NULL OR u_sp.deleted_at IS NULL)
+`))
+	mArgs = append(mArgs, recent)
+
+	if spaceID.Valid {
+		membersQ.WriteString(" AND u.current_geo_space_id = $2")
+		mArgs = append(mArgs, spaceID)
+	}
+
+	membersQ.WriteString(fmt.Sprintf(" ORDER BY u.created_at DESC LIMIT %d", cfg.MembersLimit))
+
+	mrows, err := s.pool.Reader.Query(ctx, membersQ.String(), mArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("digest: assemble: new members: %w", err)
 	}
 
 	for mrows.Next() {
 		var m DigestMember
-		if err := mrows.Scan(&m.Username, &m.DisplayName); err != nil {
+		if err := mrows.Scan(&m.Username, &m.DisplayName, &m.Verified, &m.VerificationType); err != nil {
 			mrows.Close()
 			return nil, fmt.Errorf("digest: assemble: scan member: %w", err)
 		}
@@ -793,10 +905,12 @@ LIMIT %d
 		eventsQ.WriteString(`
 SELECT c.title, c.slug, c.publish_at
 FROM contents c
+LEFT JOIN spaces c_sp ON c_sp.id = c.space_id
 WHERE c.content_type = 'event'
   AND c.status = 'published'
   AND c.publish_at IS NOT NULL
   AND c.publish_at >= now()
+  AND (c.space_id IS NULL OR c_sp.deleted_at IS NULL)
 `)
 
 		argIdx := 1
@@ -850,8 +964,10 @@ WHERE c.content_type = 'event'
 		storyQ.WriteString(`
 SELECT c.title, c.slug
 FROM contents c
+LEFT JOIN spaces c_sp ON c_sp.id = c.space_id
 WHERE c.content_type = 'story'
   AND c.status = 'published'
+  AND (c.space_id IS NULL OR c_sp.deleted_at IS NULL)
   AND c.created_at >= now() - $1::interval
 `)
 		sArgs = append(sArgs, fmt.Sprintf("%d days", cfg.StoryWindowDays))
@@ -891,7 +1007,9 @@ SELECT p.question, ft.slug
 FROM forum_polls p
 JOIN forum_threads ft ON ft.id = p.thread_id
 LEFT JOIN forum_poll_votes v ON v.poll_id = p.id
+LEFT JOIN spaces ft_sp ON ft_sp.id = ft.space_id
 WHERE ft.deleted_at IS NULL
+  AND (ft.space_id IS NULL OR ft_sp.deleted_at IS NULL)
   AND (p.close_at IS NULL OR p.close_at > now())
   AND p.created_at >= now() - $1::interval
 `)
@@ -993,6 +1111,21 @@ func (s *Store) CreateUnsubscribeTokenForEmail(ctx context.Context, emailAddr st
 	}
 
 	return token, nil
+}
+
+// SpaceExists reports whether a space id resolves to a live (non-deleted)
+// space — used by admin generation to reject bogus space_id payloads
+// before they reach the Asynq queue (audit BUG-013).
+func (s *Store) SpaceExists(ctx context.Context, spaceID pgtype.UUID) (bool, error) {
+	var exists bool
+	err := s.pool.Reader.QueryRow(ctx, `
+SELECT EXISTS(SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)
+`, spaceID).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("digest: space exists: %w", err)
+	}
+
+	return exists, nil
 }
 
 // generateUnsubscribeToken generates a 32-byte hex token for one-click

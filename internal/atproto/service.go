@@ -433,11 +433,12 @@ func (s *Service) DIDDocument(ctx context.Context, id string) (map[string]any, e
 // AccountStatus is the member-facing account view — the signing key
 // has no field here by design (it never leaves the store/crypto layer).
 type AccountStatus struct {
-	Enabled   bool   `json:"enabled"`
-	Status    string `json:"status"`
-	DID       string `json:"did,omitempty"`
-	Handle    string `json:"handle,omitempty"`
-	CreatedAt string `json:"created_at,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Status         string `json:"status"`
+	DID            string `json:"did,omitempty"`
+	Handle         string `json:"handle,omitempty"`
+	DisabledReason string `json:"disabled_reason,omitempty"`
+	CreatedAt      string `json:"created_at,omitempty"`
 }
 
 func (s *Service) statusFor(a gen.AtprotoAccount) AccountStatus {
@@ -446,6 +447,9 @@ func (s *Service) statusFor(a gen.AtprotoAccount) AccountStatus {
 		Status:  a.Status,
 		DID:     a.Did,
 		Handle:  a.Handle,
+	}
+	if a.DisabledReason != nil {
+		st.DisabledReason = *a.DisabledReason
 	}
 	if a.CreatedAt.Valid {
 		st.CreatedAt = a.CreatedAt.Time.UTC().Format(time.RFC3339)

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/hibiken/asynq"
@@ -43,9 +44,11 @@ import (
 )
 
 // SuperAdminChecker reports whether a user is a super-admin (bypasses
-// field-level RBAC). Implemented by *rbac.RBAC.
+// field-level RBAC) and whether they hold any admin-level capability.
+// Implemented by *rbac.RBAC.
 type SuperAdminChecker interface {
 	IsSuperAdmin(ctx context.Context, userID pgtype.UUID) bool
+	HasAdminCapability(ctx context.Context, userID pgtype.UUID) bool
 }
 
 // Handlers holds dependencies for custom field HTTP handlers. The Service
@@ -1645,6 +1648,23 @@ func (h *Handlers) SetFieldValue(w http.ResponseWriter, r *http.Request) {
 		req.ValueText = &sanitized
 	}
 
+	// Provenance follows the actor, not the channel: this endpoint serves any
+	// permissioned writer, so admin-capable actors record 'admin' and everyone
+	// else records 'community' — both propagation-protected, but the audit
+	// trail must not falsify who wrote. An absent/unauthenticated context
+	// (impossible in practice — the route requires auth) keeps the service
+	// default.
+	provenance := ""
+	if h.rbac != nil {
+		if user := auth.FromContext(r.Context()); user != nil && user.UserID.Valid {
+			if h.rbac.HasAdminCapability(r.Context(), user.UserID) {
+				provenance = "admin"
+			} else {
+				provenance = "community"
+			}
+		}
+	}
+
 	value, err := h.Service.UpsertFieldValue(r.Context(), gen.UpsertCustomFieldValueParams{
 		FieldID:     fieldID,
 		EntityType:  req.EntityType,
@@ -1654,6 +1674,7 @@ func (h *Handlers) SetFieldValue(w http.ResponseWriter, r *http.Request) {
 		ValueBool:   req.ValueBool,
 		ValueDate:   date,
 		ValueJson:   jsonBytes,
+		Source:      provenance,
 	})
 	if err != nil {
 		handleServiceError(w, err)
@@ -2071,9 +2092,10 @@ func (h *Handlers) CreateForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	canonicalSlug := slugpkg.Slugify(req.Slug)
 	form, err := h.Service.CreateForm(r.Context(), gen.CreateFormParams{
 		Name:           req.Name,
-		Slug:           req.Slug,
+		Slug:           canonicalSlug,
 		Description:    req.Description,
 		IsMultiStep:    req.IsMultiStep,
 		SubmitLabel:    req.SubmitLabel,
@@ -2090,7 +2112,7 @@ func (h *Handlers) CreateForm(w http.ResponseWriter, r *http.Request) {
 	// CF15: surface provisioning errors — a form without its group is
 	// unusable in the admin field editor, so fail loudly instead of
 	// returning a half-provisioned form.
-	if err := h.Service.EnsureFormGroup(r.Context(), form.ID, req.Name, req.Slug); err != nil {
+	if err := h.Service.EnsureFormGroup(r.Context(), form.ID, req.Name, canonicalSlug); err != nil {
 		slog.Error("customfields: provisioning form field group", "form_id", form.ID, "error", err)
 		handleServiceError(w, err)
 
@@ -2144,24 +2166,9 @@ func (h *Handlers) CreateSpaceForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Auto-generate slug from name: lowercase, replace non-alphanum with
-	// hyphens, collapse runs, trim edges.
-	slug := strings.ToLower(strings.TrimSpace(req.Name))
-	slug = strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == ' ' {
-			return r
-		}
-
-		return -1
-	}, slug)
-	slug = strings.ReplaceAll(slug, " ", "-")
-
-	for strings.Contains(slug, "--") {
-		slug = strings.ReplaceAll(slug, "--", "-")
-	}
-
-	slug = strings.Trim(slug, "-")
-	if slug == "" {
+	// Auto-generate the public slug with the platform canonicalizer.
+	slug := slugpkg.Slugify(req.Name)
+	if slug == "untitled" {
 		slug = "form"
 	}
 
@@ -3911,7 +3918,12 @@ func validateTriggerConfig(triggerType string, raw json.RawMessage) (string, boo
 			return "send_webhook config.url must be an http(s) URL", false
 		}
 	case "create_ticket":
-		// subject/description both default server-side; no required keys.
+		// subject/description both default server-side; type_slug is optional
+		// (empty files under the default support type) but must be snake_case
+		// when present.
+		if slug, _ := cfg["type_slug"].(string); slug != "" && !guideCategorySlugRe.MatchString(slug) {
+			return "create_ticket config.type_slug must be snake_case (a-z, 0-9, underscore)", false
+		}
 	case "notify_admin":
 		// title/body/action_url all default server-side; no required keys.
 	default:

@@ -5,7 +5,7 @@
 	import { communityLocatorAdminApi, type CatalogOption } from '#lib/api.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
-	import { Eye, CheckCircle, BadgeCheck, Archive, Trash2, Hand, XCircle } from 'lucide-svelte';
+	import { Eye, CheckCircle, BadgeCheck, Archive, Trash2, Hand, XCircle, KeyRound, Copy } from 'lucide-svelte';
 	import type { ActionItem, FilterDef } from '#lib/components/ui/data-table/index.js';
 	import { useCountries } from '#lib/utils/countries.svelte.js';
 	import { Modal } from '#lib/components/ui/modal/index.js';
@@ -39,6 +39,8 @@
 		website_url?: string | null;
 		meeting_frequency?: string | null;
 		contact_info?: string | null;
+	sync_source?: string;
+	pairing_verified?: boolean;
 	};
 
 	const canManage = $derived(hasPermission('community_locator.manage'));
@@ -181,6 +183,47 @@
 		}
 	}
 
+	// ── ADR-141 pairing ceremony ─────────────────────────────────────────
+	// Generates the OGA9 pairing credential for a synced org. The credential
+	// is returned exactly once — the modal displays it with copy affordance
+	// and the paste-into-OGA9 instructions; it is never retrievable again.
+	let pairingOpen = $state(false);
+	let pairingCredential = $state('');
+	let pairingOrgName = $state('');
+	let pairingCopied = $state(false);
+
+	async function generatePairing(item: CommunityItem) {
+		if (acting) return;
+		acting = true;
+		pageError = '';
+		try {
+			const result = await communityLocatorAdminApi.generatePairing(item.id);
+			if (!result.ok) {
+				pageError = result.error ?? t('common.error', 'An error occurred');
+			} else if (result.data?.pairing_credential) {
+				pairingCredential = result.data.pairing_credential;
+				pairingOrgName = item.name;
+				pairingCopied = false;
+				pairingOpen = true;
+			} else {
+				pageError = t('common.error', 'An error occurred');
+			}
+		} catch {
+			pageError = t('common.error', 'An error occurred');
+		} finally {
+			acting = false;
+		}
+	}
+
+	async function copyPairingCredential() {
+		try {
+			await navigator.clipboard.writeText(pairingCredential);
+			pairingCopied = true;
+		} catch {
+			pairingCopied = false;
+		}
+	}
+
 	// ── Row actions ─────────────────────────────────────────────────────────
 	const rowActions = $derived.by<ActionItem[]>(() => {
 		const acts: ActionItem[] = [
@@ -213,6 +256,12 @@
 				onclick: rejectClaim,
 				show: (row: CommunityItem) => row.claim_status === 'pending',
 				variant: 'destructive'
+			});
+			acts.push({
+				label: t('app.community_locator.generate_pairing', 'Generate pairing'),
+				icon: KeyRound,
+				onclick: generatePairing,
+				show: (row: CommunityItem) => row.sync_source === 'oga9'
 			});
 			acts.push({
 				label: t('common.archive', 'Archive'),
@@ -448,6 +497,31 @@
 		>
 			{pendingAction?.kind === 'archive' ? t('common.archive', 'Archive') : t('common.delete', 'Delete')}
 		</Button>
+	</div>
+</Modal>
+
+<!-- ADR-141: once-only pairing credential display. The credential is shown
+exactly once at generation — there is no way to retrieve it afterwards; a lost
+credential means re-pairing (which invalidates the previous one). -->
+<Modal bind:open={pairingOpen} title={t('app.community_locator.pairing_title', 'OGA9 pairing credential')}>
+	<div class="space-y-3">
+		<p class="text-sm" style="color: var(--color-foreground)">
+			{t('app.community_locator.pairing_body', 'Paste this credential into the japaconnect connector configuration in')}
+			<strong>{pairingOrgName}</strong>{t('app.community_locator.pairing_body_suffix', "'s OGA9 admin. Pairing verifies automatically when the first push arrives.")}
+		</p>
+		<div class="flex items-center gap-2 rounded border p-2 font-mono text-xs break-all" style="border-color: var(--color-border); background: var(--color-muted)">
+			<span class="flex-1 select-all">{pairingCredential}</span>
+			<Button variant="ghost" size="sm" onclick={copyPairingCredential}>
+				<Copy class="h-3.5 w-3.5" />
+				{pairingCopied ? t('common.copied', 'Copied') : t('common.copy', 'Copy')}
+			</Button>
+		</div>
+		<p class="text-xs" style="color: var(--color-warning, #b45309)">
+			{t('app.community_locator.pairing_warn', 'This is the only time the credential is shown. Store it in OGA9 now — it cannot be retrieved later.')}
+		</p>
+	</div>
+	<div class="mt-4 flex justify-end">
+		<Button size="sm" onclick={() => (pairingOpen = false)}>{t('common.done', 'Done')}</Button>
 	</div>
 </Modal>
 

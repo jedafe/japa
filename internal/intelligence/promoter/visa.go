@@ -16,6 +16,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 	"github.com/jedafe/japa/internal/visaroutes"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // VisaStore is the persistence surface the VisaPromoter needs.
@@ -104,7 +105,7 @@ var ErrNotVisa = errors.New("promoter: intel record is not a visa")
 // projection row, creating it or updating it in place while respecting
 // editorial overrides.
 func (p *VisaPromoter) Promote(ctx context.Context, recordID uuid.UUID) (PromoteResult, error) {
-	return promoteDomain(ctx, p.store, recordID, domainPromoteOps[gen.VisaRoute]{
+	result, err := promoteDomain(ctx, p.store, recordID, domainPromoteOps[gen.VisaRoute]{
 		entityType: p.Entity(),
 		notErr:     ErrNotVisa,
 		loadLabel:  "visa route",
@@ -114,6 +115,12 @@ func (p *VisaPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Promote
 		createPath: p.visaCreatePath,
 		updatePath: p.visaUpdatePath,
 	})
+	if err == nil && result.DomainID != uuid.Nil {
+		// visa_category feeds the discriminator-aware canonical wiki type,
+		// so every successful projection write must fan out to dependent wiki pages.
+		worker.EnqueueSearchIndexSync(ctx, "visa_route", uuidToPg(result.DomainID))
+	}
+	return result, err
 }
 
 // visaCreatePath inserts the visa_routes projection row and flips the intel

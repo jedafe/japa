@@ -27,6 +27,11 @@
 	import type { Source } from '#lib/types/sources.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	// Load more — client-side appends (replaces Previous/Next pagination);
@@ -197,8 +202,8 @@
 	<meta name="description" content={description} />
 	<!-- Section 26 — self-referencing canonical on the clean path (never the
 	     filtered query-string form) so filter/sort hits consolidate. -->
-	<link rel="canonical" href="{page.url.origin}/sources" />
-	<meta property="og:url" content="{page.url.origin}/sources" />
+	<link rel="canonical" href="{siteOrigin}/sources" />
+	<meta property="og:url" content="{siteOrigin}/sources" />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:title" content={title} />

@@ -34,6 +34,19 @@ FROM contents c
 LEFT JOIN content_scores cs ON cs.content_id = c.id
 WHERE c.intel_record_id = @intel_record_id AND c.deleted_at IS NULL;
 
+-- name: GetReviewByAuthorProduct :one
+-- §14/§29 conflict lookup for the one-review-per-author-per-product rule.
+-- The expression mirrors idx_contents_review_author_product_unique so the
+-- pre-check and the race-safety database guard use the same normalization.
+SELECT id
+FROM contents
+WHERE content_type = 'review'
+  AND deleted_at IS NULL
+  AND author_id = @author_id
+  AND btrim(lower(field_values ->> 'product_id')) = lower(@product_id_text)
+  AND (CAST(@exclude_id AS uuid) IS NULL OR id <> @exclude_id)
+LIMIT 1;
+
 -- name: GetContentByHash :one
 -- Duplicate-detection check (Rule 12 / BL-006). Returns a conflicting row
 -- with the same (content_hash), excluding the row being updated.
@@ -59,7 +72,7 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country, c.video_source_id
 FROM contents c
-WHERE c.slug = @slug AND c.deleted_at IS NULL;
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.deleted_at IS NULL;
 
 -- name: GetContentDetailBySlug :one
 -- Enriched single-content row for the public /content/[slug] reading page.
@@ -150,7 +163,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = @slug AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -250,7 +263,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = @slug AND c.content_type = @content_type AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.content_type = @content_type AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -264,7 +277,7 @@ GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
 -- name: ContentSlugExists :one
 -- Returns true if a live contents row uses the given slug. Mirrors the
 -- partial unique index (000745): soft-deleted rows no longer occupy slugs.
-SELECT EXISTS(SELECT 1 FROM contents WHERE slug = @slug AND deleted_at IS NULL);
+SELECT EXISTS(SELECT 1 FROM contents WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL);
 
 -- name: ListContents :many
 SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
@@ -310,7 +323,18 @@ WHERE c.deleted_at IS NULL
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
- AND (c.created_at < @cursor_created_at OR (@cursor_created_at IS NULL))
+ -- Thin tool stub guides don't list — derivation-keyed like the space
+ -- listing: the filter self-clears when a stub is fleshed out past the
+ -- §43 substance gate, since the derivation owns seo_indexable for them.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (
+ (@cursor_created_at::timestamptz IS NULL)
+ OR (c.created_at < @cursor_created_at::timestamptz)
+ OR (c.created_at = @cursor_created_at::timestamptz AND (@cursor_id::uuid IS NULL OR c.id < @cursor_id))
+ )
 ORDER BY c.created_at DESC, c.id DESC
 LIMIT @page_limit;
 
@@ -455,6 +479,12 @@ WHERE c.content_type = @content_type
  OR (c.created_at < @cursor_created_at::timestamptz)
  OR (c.created_at = @cursor_created_at::timestamptz AND (@cursor_id::uuid IS NULL OR c.id < @cursor_id))
  )
+ -- Thin tool stub guides don't list — derivation-keyed: self-clears when
+ -- an editor fleshes a stub past the §43 substance gate.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
 ORDER BY
  CASE WHEN @sort::text = 'roadmap' THEN
  (CASE WHEN @v_stage::text <> '' AND c.journey_stage = @v_stage::text THEN 8 ELSE 0 END) +
@@ -473,6 +503,277 @@ ORDER BY
  c.created_at DESC,
  c.id DESC
 LIMIT @page_limit OFFSET @page_offset;
+
+
+-- name: ListWikiSpaceGuides :many
+-- §80 Destination Guide Library Blend — destination-scoped guide library.
+-- Inclusion: direct content_spaces assignment; geo-descendant roll-up
+-- (country/state/city levels only); ancestor essentials explicitly attached
+-- to a containing state/country; loose country essentials matched by
+-- target_country with no sub-country (state/city/university) attachment.
+-- The direct assignment rule is what makes university/attraction wikis useful
+-- without inheriting every guide for their host country.
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+), country AS (
+    SELECT c.id, c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), downwalk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+    UNION ALL
+    SELECT child.id, d.depth + 1
+    FROM downwalk d
+    JOIN LATERAL (
+        SELECT j.space_id AS id FROM space_parent_spaces j WHERE j.parent_space_id = d.node
+        UNION
+        SELECT s3.id FROM spaces s3 WHERE s3.parent_id = d.node
+    ) child ON true
+    WHERE d.depth < 3
+), scope AS (
+    SELECT r.id AS space_id,
+           r.level IN ('country', 'state', 'city') AS is_geo,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code,
+           (SELECT country.id FROM country) AS country_space_id
+    FROM requested r
+)
+SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+ c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
+ c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
+ c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes,
+ c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
+ c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.field_values->>'purpose' AS purpose,
+ EXISTS(SELECT 1 FROM content_featured cfx WHERE cfx.content_id = c.id
+ AND (cfx.featured_until IS NULL OR cfx.featured_until > now())) AS is_featured,
+ COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.avatar_url, '') AS author_avatar_url,
+ COALESCE(u.verified, false) AS author_verified,
+ COALESCE(u.verification_type, '') AS author_verification_type,
+ s.name AS space_name,
+ CASE WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id = scope.space_id)
+      THEN 'space'
+      WHEN EXISTS(SELECT 1 FROM content_spaces csd JOIN spaces dsd ON dsd.id = csd.space_id AND dsd.deleted_at IS NULL WHERE csd.content_id = c.id AND csd.space_id <> scope.space_id AND csd.space_id IN (SELECT node FROM downwalk) AND dsd.level IN ('country', 'state', 'city'))
+      THEN 'descendant'
+      WHEN EXISTS(SELECT 1 FROM content_spaces csa JOIN spaces asa ON asa.id = csa.space_id AND asa.deleted_at IS NULL WHERE csa.content_id = c.id AND csa.space_id <> scope.space_id AND csa.space_id IN (SELECT node FROM walk) AND asa.level IN ('country', 'state', 'city'))
+      THEN 'ancestor'
+      ELSE 'country'
+ END AS match_scope
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN spaces s ON s.id = c.space_id
+WHERE c.content_type = 'guide'
+ AND (@guide_category::text = '' OR c.guide_category = @guide_category::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     -- Rule 2 (§80) — descendant roll-up is geo-only: universities and
+     -- attractions are not geo descendants, so their guides never roll up
+     -- into country/state/city libraries through this rule.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces ds ON ds.id = cs.space_id AND ds.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+         AND ds.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 3 (§80) — ancestor essentials: guides explicitly attached to a
+     -- containing state/country flow down the containment chain. A city
+     -- library includes its own state's and country's guides.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces anc ON anc.id = cs.space_id AND anc.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM walk)
+         AND anc.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 4 (§80) — loose country essentials. A university attachment is
+     -- sub-country specificity exactly like a state/city attachment: without
+     -- it in the guard, institution-specific guides leak into every sibling
+     -- library in the country as false essentials.
+     OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
+         c.geo_space_id = scope.country_space_id
+         OR NOT EXISTS(
+             SELECT 1 FROM content_spaces cs
+             JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city', 'university')
+         )
+     ))
+ )
+ AND (
+ (@can_see_unpublished::boolean AND @can_see_private::boolean)
+ OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND @can_see_members::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = @requester_id::uuid OR @can_see_private::boolean))
+ )
+ )
+ )
+ -- Thin tool stub guides don't list — same §43 derivation rule as the
+ -- global guide list; moderators still see hidden rows for management.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL)
+ORDER BY
+ CASE WHEN @sort::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
+ CASE WHEN @sort::text = 'roadmap' THEN
+ (CASE WHEN @v_stage::text <> '' AND c.journey_stage = @v_stage::text THEN 8 ELSE 0 END) +
+ (CASE WHEN @v_dest::text <> '' AND c.target_country = @v_dest::text THEN 4 ELSE 0 END) +
+ (CASE WHEN @v_visa::text <> '' AND c.visa_route = @v_visa::text THEN 2 ELSE 0 END) +
+ (CASE WHEN @v_origin::text <> '' AND c.source_country = @v_origin::text THEN 1 ELSE 0 END)
+ END DESC,
+ CASE WHEN @sort::text = 'roadmap' THEN
+ CASE c.journey_stage
+ WHEN 'considering' THEN 0 WHEN 'planning' THEN 1 WHEN 'preparing' THEN 2
+ WHEN 'applied' THEN 3 WHEN 'approved' THEN 4 WHEN 'relocated' THEN 5
+ WHEN 'settled' THEN 6 ELSE 7
+ END
+ END ASC,
+ CASE WHEN @sort::text = 'popular' THEN c.view_count END DESC NULLS LAST,
+ c.created_at DESC,
+ c.id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountWikiSpaceGuides :one
+-- Total rows under the same scoping, visibility, category, and featured
+-- filters as ListWikiSpaceGuides — backs pagination.total + has_more.
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+), country AS (
+    SELECT c.id, c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), downwalk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+    UNION ALL
+    SELECT child.id, d.depth + 1
+    FROM downwalk d
+    JOIN LATERAL (
+        SELECT j.space_id AS id FROM space_parent_spaces j WHERE j.parent_space_id = d.node
+        UNION
+        SELECT s3.id FROM spaces s3 WHERE s3.parent_id = d.node
+    ) child ON true
+    WHERE d.depth < 3
+), scope AS (
+    SELECT r.id AS space_id,
+           r.level IN ('country', 'state', 'city') AS is_geo,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code,
+           (SELECT country.id FROM country) AS country_space_id
+    FROM requested r
+)
+SELECT COUNT(*)::bigint
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+WHERE c.content_type = 'guide'
+ AND (@guide_category::text = '' OR c.guide_category = @guide_category::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     -- Rule 2 (§80) — descendant roll-up is geo-only: universities and
+     -- attractions are not geo descendants, so their guides never roll up
+     -- into country/state/city libraries through this rule.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces ds ON ds.id = cs.space_id AND ds.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+         AND ds.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 3 (§80) — ancestor essentials: guides explicitly attached to a
+     -- containing state/country flow down the containment chain. A city
+     -- library includes its own state's and country's guides.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces anc ON anc.id = cs.space_id AND anc.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM walk)
+         AND anc.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 4 (§80) — loose country essentials. A university attachment is
+     -- sub-country specificity exactly like a state/city attachment: without
+     -- it in the guard, institution-specific guides leak into every sibling
+     -- library in the country as false essentials.
+     OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
+         c.geo_space_id = scope.country_space_id
+         OR NOT EXISTS(
+             SELECT 1 FROM content_spaces cs
+             JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city', 'university')
+         )
+     ))
+ )
+ AND (
+ (@can_see_unpublished::boolean AND @can_see_private::boolean)
+ OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND @can_see_members::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = @requester_id::uuid OR @can_see_private::boolean))
+ )
+ )
+ )
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL);
 
 -- name: ListFeaturedContentsByType :many
 -- Featured rows from the generic content_featured junction, for the
@@ -523,29 +824,63 @@ LIMIT @page_limit OFFSET @page_offset;
 -- Lists content assigned to a given space via the authoritative
 -- content_spaces table (BUG-010), with visibility gating. The space name
 -- returned is the requested space, regardless of whether it is the primary.
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+SELECT c.id, c.author_id, c.organization_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
  c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
  c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
  c.status, c.visibility, c.is_locked, c.read_time_minutes,
  c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.video_source_id,
  c.field_values->>'purpose' AS purpose,
  EXISTS(SELECT 1 FROM content_featured cf WHERE cf.content_id = c.id
  AND (cf.featured_until IS NULL OR cf.featured_until > now())) AS is_featured,
  COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.display_name, u.public_username, u.username, '') AS author_name,
  COALESCE(up.avatar_url, '') AS author_avatar_url,
  COALESCE(u.verified, false) AS author_verified,
  COALESCE(u.verification_type, '') AS author_verification_type,
  s.name AS space_name,
+ COALESCE(s.slug, '') AS space_slug,
+ sm.storage_bucket AS space_avatar_storage_bucket,
+ sm.storage_path AS space_avatar_storage_path,
+ m.storage_bucket AS cover_storage_bucket,
+ m.storage_path AS cover_storage_path,
+ vs.source_url AS video_source_url,
+ vs.source_type AS video_source_type,
+ vs.duration_secs AS video_duration_secs,
+ vs.thumbnail_url AS video_thumbnail_url,
+ COALESCE((SELECT string_agg(DISTINCT t.name, ',' ORDER BY t.name)
+  FROM content_tags ct
+  JOIN tags t ON t.id = ct.tag_id
+  WHERE ct.content_id = c.id), '') AS tags,
+ (SELECT COUNT(*)::int FROM reactions WHERE entity_id = c.id AND entity_type = 'content') AS reaction_count,
+ COALESCE(csc.bookmark_count, 0) AS bookmark_count,
+ COALESCE(csc.vote_score, 0) AS vote_score,
+ COALESCE(csc.velocity_score, 0) AS velocity_score,
+ LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS excerpt,
+ o.name AS org_name, o.slug AS org_slug, o.logo_media_id AS org_logo_media_id,
+ o.verified AS org_verified, o.verification_type AS org_verification_type,
+ om.storage_bucket AS org_logo_storage_bucket,
+ om.storage_path AS org_logo_storage_path,
  EXISTS(SELECT 1 FROM space_pinned_posts spp
   WHERE spp.space_id = @space_id AND spp.content_id = c.id) AS is_pinned
 FROM contents c
 JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = @space_id
+LEFT JOIN organizations o ON o.id = c.organization_id
+LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN spaces s ON s.id = cs.space_id
+LEFT JOIN media sm ON sm.id = s.logo_media_id AND sm.deleted_at IS NULL
+LEFT JOIN video_sources vs ON vs.id = c.video_source_id
+LEFT JOIN content_scores csc ON csc.content_id = c.id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id, vs.thumbnail_media_id) AND m.deleted_at IS NULL
 WHERE c.deleted_at IS NULL
  AND c.auto_hidden = false
+ -- §05 hub-redesign: ?type= accepts a comma-separated list — the space
+ -- Discussions tab lists thread types (forum_thread,discussion) in one
+ -- feed. An empty slice lists every type.
+ AND (coalesce(cardinality(@content_types::text[]), 0) = 0 OR c.content_type = ANY(@content_types::text[]))
  AND (
  (@can_see_unpublished::boolean AND @can_see_private::boolean)
  OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
@@ -566,23 +901,108 @@ WHERE c.deleted_at IS NULL
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
- AND (c.created_at < @cursor_created_at OR (@cursor_created_at IS NULL))
+ -- Thin tool stub guides don't list. The §43 derivation owns their
+ -- seo_indexable flag, so this filter self-clears when an editor fleshes
+ -- a stub past the substance gate — graduated guides return to the
+ -- listing automatically (the tool_slug key itself is permanent
+ -- infrastructure: it backs the anchor indirection and the tool CTA,
+ -- so keying the filter on it alone would hide graduated guides
+ -- forever). Moderators still see hidden rows for management.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (
+ (@cursor_created_at::timestamptz IS NULL)
+ OR (c.created_at < @cursor_created_at::timestamptz)
+ OR (c.created_at = @cursor_created_at::timestamptz AND (@cursor_id::uuid IS NULL OR c.id < @cursor_id))
+ )
 ORDER BY c.created_at DESC, c.id DESC
 LIMIT @page_limit;
 
--- name: SearchContentsBySpace :many
--- Searches content assigned to a given space via the authoritative
--- content_spaces table (BUG-010), with visibility gating.
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
- c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
- c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
- c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes,
- c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
- c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country
+-- name: CountContentsBySpace :one
+-- Total matching contents for a space under the same visibility + type
+-- filters as ListContentsBySpace (no cursor) — powers meta.total on
+-- GET /spaces/{slug}/content for the hub's type-tab counts.
+SELECT COUNT(*)::bigint
 FROM contents c
 JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = @space_id
 WHERE c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND (coalesce(cardinality(@content_types::text[]), 0) = 0 OR c.content_type = ANY(@content_types::text[]))
+ AND (
+ (@can_see_unpublished::boolean AND @can_see_private::boolean)
+ OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND @can_see_members::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = @requester_id::uuid OR @can_see_private::boolean))
+ )
+ )
+ )
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT EXISTS (
+         SELECT 1 FROM thread_anchors ta
+         WHERE ta.content_id = c.id AND ta.entity_type = 'content'
+     )
+ );
+
+-- name: SearchContentsBySpace :many
+-- Searches content assigned to a given space via the authoritative
+-- content_spaces table (BUG-010), with visibility gating.
+SELECT c.id, c.author_id, c.organization_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+ c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
+ c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
+ c.status, c.visibility, c.is_locked, c.read_time_minutes,
+ c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
+ c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.video_source_id,
+ COALESCE(up.display_name, u.public_username, u.username, '') AS author_name,
+ COALESCE(u.public_username, u.username, '') AS author_username,
+ COALESCE(up.avatar_url, '') AS author_avatar_url,
+ COALESCE(u.verified, false) AS author_verified,
+ COALESCE(u.verification_type, '') AS author_verification_type,
+ COALESCE(s.name, '') AS space_name,
+ COALESCE(s.slug, '') AS space_slug,
+ sm.storage_bucket AS space_avatar_storage_bucket,
+ sm.storage_path AS space_avatar_storage_path,
+ m.storage_bucket AS cover_storage_bucket,
+ m.storage_path AS cover_storage_path,
+ vs.source_url AS video_source_url,
+ vs.source_type AS video_source_type,
+ vs.duration_secs AS video_duration_secs,
+ vs.thumbnail_url AS video_thumbnail_url,
+ COALESCE((SELECT string_agg(DISTINCT t.name, ',' ORDER BY t.name)
+  FROM content_tags ct
+  JOIN tags t ON t.id = ct.tag_id
+  WHERE ct.content_id = c.id), '') AS tags,
+ (SELECT COUNT(*)::int FROM reactions WHERE entity_id = c.id AND entity_type = 'content') AS reaction_count,
+ COALESCE(csc.bookmark_count, 0) AS bookmark_count,
+ COALESCE(csc.vote_score, 0) AS vote_score,
+ COALESCE(csc.velocity_score, 0) AS velocity_score,
+ LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS excerpt,
+ o.name AS org_name, o.slug AS org_slug, o.logo_media_id AS org_logo_media_id,
+ o.verified AS org_verified, o.verification_type AS org_verification_type,
+ om.storage_bucket AS org_logo_storage_bucket,
+ om.storage_path AS org_logo_storage_path,
+ EXISTS(SELECT 1 FROM space_pinned_posts spp
+  WHERE spp.space_id = @space_id AND spp.content_id = c.id) AS is_pinned
+FROM contents c
+JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = @space_id
+LEFT JOIN organizations o ON o.id = c.organization_id
+LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN spaces s ON s.id = cs.space_id
+LEFT JOIN media sm ON sm.id = s.logo_media_id AND sm.deleted_at IS NULL
+LEFT JOIN video_sources vs ON vs.id = c.video_source_id
+LEFT JOIN content_scores csc ON csc.content_id = c.id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id, vs.thumbnail_media_id) AND m.deleted_at IS NULL
+WHERE c.deleted_at IS NULL
+ AND c.auto_hidden = false
  AND (
  (@can_see_unpublished::boolean AND @can_see_private::boolean)
  OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
@@ -602,6 +1022,17 @@ WHERE c.deleted_at IS NULL
          SELECT 1 FROM thread_anchors ta
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
+ )
+ -- Thin tool stub guides don't list. The §43 derivation owns their
+ -- seo_indexable flag, so this filter self-clears when an editor fleshes
+ -- a stub past the substance gate — graduated guides return to the
+ -- listing automatically (the tool_slug key itself is permanent
+ -- infrastructure: it backs the anchor indirection and the tool CTA,
+ -- so keying the filter on it alone would hide graduated guides
+ -- forever). Moderators still see hidden rows for management.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
  AND c.title ILIKE '%' || @query || '%'
 ORDER BY c.created_at DESC, c.id DESC
@@ -856,9 +1287,10 @@ INSERT INTO slug_history (entity_type, entity_id, old_slug, new_slug) VALUES (@e
 RETURNING id, entity_type, entity_id, old_slug, new_slug, created_at;
 
 -- name: GetSlugRedirect :one
-SELECT id, entity_type, entity_id, old_slug, new_slug, created_at
+SELECT id, entity_type, entity_id, old_slug, new_slug, scope_key, created_at
 FROM slug_history
-WHERE entity_type = @entity_type AND old_slug = @old_slug
+WHERE entity_type = @entity_type AND LOWER(old_slug) = LOWER(@old_slug)
+AND (sqlc.narg(scope_key)::text IS NULL OR scope_key = sqlc.narg(scope_key))
 ORDER BY created_at DESC
 LIMIT 1;
 
@@ -886,24 +1318,54 @@ ORDER BY spp.position ASC, spp.created_at ASC;
 -- ListContentsBySpace so guests never see members/private pins. is_pinned is
 -- true by definition for every returned row. The space name returned is the
 -- requested space (BUG-010 junction semantics).
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+SELECT c.id, c.author_id, c.organization_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
  c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
  c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
  c.status, c.visibility, c.is_locked, c.read_time_minutes,
  c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.video_source_id,
  c.field_values->>'purpose' AS purpose,
  COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.display_name, u.public_username, u.username, '') AS author_name,
  COALESCE(up.avatar_url, '') AS author_avatar_url,
  COALESCE(u.verified, false) AS author_verified,
  COALESCE(u.verification_type, '') AS author_verification_type,
  s.name AS space_name,
+ COALESCE(s.slug, '') AS space_slug,
+ sm.storage_bucket AS space_avatar_storage_bucket,
+ sm.storage_path AS space_avatar_storage_path,
+ m.storage_bucket AS cover_storage_bucket,
+ m.storage_path AS cover_storage_path,
+ vs.source_url AS video_source_url,
+ vs.source_type AS video_source_type,
+ vs.duration_secs AS video_duration_secs,
+ vs.thumbnail_url AS video_thumbnail_url,
+ COALESCE((SELECT string_agg(DISTINCT t.name, ',' ORDER BY t.name)
+  FROM content_tags ct
+  JOIN tags t ON t.id = ct.tag_id
+  WHERE ct.content_id = c.id), '') AS tags,
+ (SELECT COUNT(*)::int FROM reactions WHERE entity_id = c.id AND entity_type = 'content') AS reaction_count,
+ COALESCE(csc.bookmark_count, 0) AS bookmark_count,
+ COALESCE(csc.vote_score, 0) AS vote_score,
+ COALESCE(csc.velocity_score, 0) AS velocity_score,
+ LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS excerpt,
+ o.name AS org_name, o.slug AS org_slug, o.logo_media_id AS org_logo_media_id,
+ o.verified AS org_verified, o.verification_type AS org_verification_type,
+ om.storage_bucket AS org_logo_storage_bucket,
+ om.storage_path AS org_logo_storage_path,
  true AS is_pinned
 FROM space_pinned_posts spp
 JOIN contents c ON c.id = spp.content_id
+LEFT JOIN organizations o ON o.id = c.organization_id
+LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN spaces s ON s.id = spp.space_id
+LEFT JOIN media sm ON sm.id = s.logo_media_id AND sm.deleted_at IS NULL
+LEFT JOIN video_sources vs ON vs.id = c.video_source_id
+LEFT JOIN content_scores csc ON csc.content_id = c.id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id, vs.thumbnail_media_id) AND m.deleted_at IS NULL
 WHERE spp.space_id = @space_id
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
@@ -1295,6 +1757,10 @@ WHERE c.author_id = @author_id
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ -- Thin tool stub guides don't list even on the author's profile — the
+ -- community-threads bot's page would otherwise be twenty-one thin
+ -- stubs. Derivation-keyed: self-clears when a stub graduates.
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
 ORDER BY c.is_pinned DESC, c.published_at DESC NULLS LAST, c.created_at DESC, c.id DESC
 LIMIT @page_limit OFFSET @page_offset;
 

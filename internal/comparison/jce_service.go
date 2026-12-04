@@ -47,6 +47,7 @@ type JCEItemInput struct {
 type CreateJCEComparisonInput struct {
 	Title      string
 	Body       string
+	Slug       string
 	Visibility string
 	Status     string
 	SpaceID    pgtype.UUID
@@ -104,6 +105,13 @@ type JCEComparisonFilter struct {
 	UserID     pgtype.UUID
 	Query      string
 	Sort       string
+	// ViewerID is the authenticated caller (invalid for anonymous) and
+	// BypassAudience marks comparison.edit_any callers — together they drive
+	// the SQL audience clause so private/draft/quick rows are only ever
+	// listed to their owner or privileged viewers, members rows only to
+	// authenticated users, regardless of caller-supplied filters.
+	ViewerID       pgtype.UUID
+	BypassAudience bool
 	// Deleted selects the soft-delete view: "" = live only, "only" = deleted
 	// only, "all" = both. Only settable by admin list paths — public callers
 	// never populate it.
@@ -248,31 +256,13 @@ func (s *Service) createJCEContentAndMetadata(
 		depth, status, visibility,
 		len(strings.Fields(input.Body)), s.comparisonMinWords(ctx))
 
-	contentRow, err := s.contentSvc.CreateContentWithQueries(ctx, q, content.CreateContentInput{
-		AuthorID:      userID,
-		SpaceID:       input.SpaceID,
-		ContentType:   content.TypeComparison,
-		Title:         input.Title,
-		Body:          input.Body,
-		SeoIndexable:  seoIndexable,
-		Status:        status,
-		Visibility:    visibility,
-		JourneyStage:  input.JourneyStage,
-		VisaRoute:     input.VisaRoute,
-		SourceCountry: input.SourceCountry,
-		TargetCountry: input.TargetCountry,
-	})
-	if err != nil {
-		return gen.CreateContentRow{}, gen.ComparisonContentMetadatum{}, fmt.Errorf("creating comparison content: %w", err)
-	}
-
 	config := input.Config
 	if len(config) == 0 {
 		config = []byte("{}")
 	}
 
 	metadata := gen.ComparisonContentMetadatum{
-		ContentID: contentRow.ID,
+		ContentID: pgtype.UUID{Valid: false},
 
 		Depth:          depth,
 		PromotedFromID: pgtype.UUID{Valid: false},
@@ -280,18 +270,74 @@ func (s *Service) createJCEContentAndMetadata(
 		Config:         config,
 	}
 
-	if err := q.InsertComparisonContentMetadata(ctx, gen.InsertComparisonContentMetadataParams{
-		ContentID: contentRow.ID,
-
-		Depth:          depth,
-		PromotedFromID: metadata.PromotedFromID,
-		PromotedAt:     metadata.PromotedAt,
-		Config:         config,
-	}); err != nil {
-		return gen.CreateContentRow{}, gen.ComparisonContentMetadatum{}, fmt.Errorf("inserting comparison metadata: %w", err)
+	// Infer the filing space when the caller did not pick one. Comparisons
+	// are inherently geo-scoped (type configs carry scope chains targeting
+	// geo spaces), so the modal item geo space wins; unscoped comparisons
+	// fall back to the author's current geo space — the platform default
+	// for viewer-scoped content. Without one of these, publishing fails
+	// the content primary-space gate with ErrMissingPrimarySpace.
+	var inferredGeoSpace pgtype.UUID
+	if !input.SpaceID.Valid {
+		inferredGeoSpace = modalItemGeoSpace(input.Items)
+		if !inferredGeoSpace.Valid {
+			if row, gerr := q.GetUserCurrentGeoSpace(ctx, userID); gerr == nil {
+				inferredGeoSpace = row.CurrentGeoSpaceID
+			}
+		}
 	}
 
+	contentRow, err := s.contentSvc.CreateContentWithQueries(ctx, q, content.CreateContentInput{
+		AuthorID:                 userID,
+		SpaceID:                  input.SpaceID,
+		GeoSpaceID:               inferredGeoSpace,
+		ContentType:              content.TypeComparison,
+		Title:                    input.Title,
+		Slug:                     input.Slug,
+		Body:                     input.Body,
+		SeoIndexable:             seoIndexable,
+		Status:                   status,
+		Visibility:               visibility,
+		JourneyStage:             input.JourneyStage,
+		VisaRoute:                input.VisaRoute,
+		SourceCountry:            input.SourceCountry,
+		TargetCountry:            input.TargetCountry,
+		ComparisonDepth:          depth,
+		ComparisonConfig:         config,
+		ComparisonPromotedFromID: metadata.PromotedFromID,
+		ComparisonPromotedAt:     metadata.PromotedAt,
+	})
+	if err != nil {
+		return gen.CreateContentRow{}, gen.ComparisonContentMetadatum{}, fmt.Errorf("creating comparison content: %w", err)
+	}
+	metadata.ContentID = contentRow.ID
+
 	return contentRow, metadata, nil
+}
+
+
+// modalItemGeoSpace returns the most common valid geo space across the
+// comparison's items. Ties and empty input yield an invalid UUID so the
+// caller falls back to the author's own geo space.
+func modalItemGeoSpace(items []JCEItemInput) pgtype.UUID {
+	counts := map[[16]byte]int{}
+	first := map[[16]byte]pgtype.UUID{}
+	for _, it := range items {
+		if !it.GeoSpaceID.Valid {
+			continue
+		}
+		counts[it.GeoSpaceID.Bytes]++
+		first[it.GeoSpaceID.Bytes] = it.GeoSpaceID
+	}
+
+	best, bestN := pgtype.UUID{}, 0
+	for k, n := range counts {
+		if n > bestN {
+			bestN = n
+			best = first[k]
+		}
+	}
+
+	return best
 }
 
 // jceTypeConfig mirrors the JSONB config stored on comparison_type_definitions.
@@ -771,19 +817,21 @@ func (s *Service) ListJCEComparisons(ctx context.Context, f JCEComparisonFilter)
 	}
 
 	items, err := s.store.listComparisonsWithFilters(ctx, gen.ListComparisonsWithFiltersParams{
-		Deleted:    deleted,
-		SpaceID:    f.SpaceID,
-		TypeIds:    f.TypeIDs,
-		GroupIds:   f.ThemeGroupIds,
-		Depth:      depth,
-		Status:     status,
-		Visibility: visibility,
-		Mine:       &mine,
-		UserID:     userID,
-		Q:          query,
-		Sort:       sort,
-		PageLimit:  f.Limit,
-		PageOffset: f.Offset,
+		Deleted:        deleted,
+		SpaceID:        f.SpaceID,
+		TypeIds:        f.TypeIDs,
+		GroupIds:       f.ThemeGroupIds,
+		Depth:          depth,
+		Status:         status,
+		Visibility:     visibility,
+		BypassAudience: f.BypassAudience,
+		ViewerID:       f.ViewerID,
+		Mine:           &mine,
+		UserID:         userID,
+		Q:              query,
+		Sort:           sort,
+		PageLimit:      f.Limit,
+		PageOffset:     f.Offset,
 	})
 	if err != nil {
 		return JCEComparisonListResult{}, err
@@ -807,16 +855,18 @@ func (s *Service) ListJCEComparisons(ctx context.Context, f JCEComparisonFilter)
 	}
 
 	total, err := s.store.countComparisonsWithFilters(ctx, gen.CountComparisonsWithFiltersParams{
-		Deleted:    deleted,
-		SpaceID:    f.SpaceID,
-		TypeIds:    f.TypeIDs,
-		GroupIds:   f.ThemeGroupIds,
-		Depth:      depth,
-		Status:     status,
-		Visibility: visibility,
-		Mine:       &mine,
-		UserID:     userID,
-		Q:          query,
+		Deleted:        deleted,
+		SpaceID:        f.SpaceID,
+		TypeIds:        f.TypeIDs,
+		GroupIds:       f.ThemeGroupIds,
+		Depth:          depth,
+		Status:         status,
+		Visibility:     visibility,
+		BypassAudience: f.BypassAudience,
+		ViewerID:       f.ViewerID,
+		Mine:           &mine,
+		UserID:         userID,
+		Q:              query,
 	})
 	if err != nil {
 		return JCEComparisonListResult{}, err
@@ -844,15 +894,17 @@ func (s *Service) ListJCEComparisons(ctx context.Context, f JCEComparisonFilter)
 	var typeFacets []JCETypeFacet
 	if f.FacetTypes {
 		rows, ferr := s.store.countComparisonsByType(ctx, gen.CountComparisonsByTypeParams{
-			Deleted:    deleted,
-			SpaceID:    f.SpaceID,
-			Depth:      depth,
-			Status:     status,
-			Visibility: visibility,
-			Mine:       &mine,
-			UserID:     userID,
-			Q:          query,
-			ScopeIds:   f.FacetScope,
+			Deleted:        deleted,
+			SpaceID:        f.SpaceID,
+			Depth:          depth,
+			Status:         status,
+			Visibility:     visibility,
+			BypassAudience: f.BypassAudience,
+			ViewerID:       f.ViewerID,
+			Mine:           &mine,
+			UserID:         userID,
+			Q:              query,
+			ScopeIds:       f.FacetScope,
 		})
 		if ferr == nil {
 			typeFacets = make([]JCETypeFacet, 0, len(rows))
@@ -881,15 +933,17 @@ func (s *Service) ListJCEComparisons(ctx context.Context, f JCEComparisonFilter)
 			scope = f.TypeIDs
 		}
 		rows, gerr := s.store.countComparisonGroups(ctx, gen.CountComparisonGroupsParams{
-			Deleted:    deleted,
-			SpaceID:    f.SpaceID,
-			TypeIds:    scope,
-			Depth:      depth,
-			Status:     status,
-			Visibility: visibility,
-			Mine:       &mine,
-			UserID:     userID,
-			Q:          query,
+			Deleted:        deleted,
+			SpaceID:        f.SpaceID,
+			TypeIds:        scope,
+			Depth:          depth,
+			Status:         status,
+			Visibility:     visibility,
+			BypassAudience: f.BypassAudience,
+			ViewerID:       f.ViewerID,
+			Mine:           &mine,
+			UserID:         userID,
+			Q:              query,
 		})
 		if gerr == nil {
 			// Strip " (scope)" suffixes for clean labels — but when two
@@ -1004,6 +1058,10 @@ func (s *Service) UpdateJCEComparison(ctx context.Context, id, userID pgtype.UUI
 		return JCEComparison{}, fmt.Errorf("updating comparison content: %w", uerr)
 	}
 
+	// The freshness cache derives from matrix/visibility state — any content
+	// or metadata mutation must drop it, not just value writes.
+	s.DeleteJCEComparisonCaches(ctx, id)
+
 	if len(input.Config) > 0 {
 		cfg := input.Config
 		if len(cfg) == 0 {
@@ -1037,6 +1095,8 @@ func (s *Service) DeleteJCEComparison(ctx context.Context, id, userID pgtype.UUI
 	if err := s.contentSvc.DeleteContent(ctx, id); err != nil {
 		return fmt.Errorf("deleting comparison content: %w", err)
 	}
+
+	s.DeleteJCEComparisonCaches(ctx, id)
 
 	return nil
 }
@@ -1759,6 +1819,9 @@ func jceMatrixResponse(matrix []ComparisonMatrixItem) []map[string]any {
 		}
 		if row.Visual.AvatarURL != "" {
 			item["avatar_url"] = row.Visual.AvatarURL
+		}
+		if row.Visual.URL != "" {
+			item["url"] = row.Visual.URL
 		}
 		if row.Visual.GeoCode != "" {
 			item["geo_code"] = row.Visual.GeoCode

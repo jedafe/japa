@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jedafe/japa/internal/auth"
@@ -113,6 +114,10 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if content.ContentType == TypeReview {
+		content.FieldValues = hydrateReviewFieldValues(r.Context(), h.Service.read, content.FieldValues)
+	}
+
 	// Same public detail DTO as GET /content/{slug}, with reaction_count included.
 	dto := map[string]any{
 		"id":                content.ID,
@@ -170,8 +175,8 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 		"author_verification_type": content.AuthorVerificationType,
 		"space_name":               content.SpaceName,
 		"space_slug":               content.SpaceSlug,
-		"space_avatar_url":         mediaURL(content.SpaceAvatarStorageBucket, content.SpaceAvatarStoragePath),
-		"organization":             orgRefFrom(content.OrganizationID, content.OrganizationName, content.OrganizationSlug, content.OrganizationLogoStorageBucket, content.OrganizationLogoStoragePath, content.OrganizationVerified, content.OrganizationVerificationType),
+		"space_avatar_url":         MediaURL(content.SpaceAvatarStorageBucket, content.SpaceAvatarStoragePath),
+		"organization":             OrgRefFrom(content.OrganizationID, content.OrganizationName, content.OrganizationSlug, content.OrganizationLogoStorageBucket, content.OrganizationLogoStoragePath, content.OrganizationVerified, content.OrganizationVerificationType),
 		"excerpt":                  ExcerptFromBody(content.Body, content.BodyHtml, 160),
 	}
 
@@ -243,6 +248,19 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 		resp["deleted_user_ids"] = erasedIDs
 	}
 
+	// Guide↔tool reverse binding — same contract as GET /content/{slug}
+	// (conventions/guide-tool-binding.md). Best-effort: a binder failure
+	// degrades to no tool_links rather than failing the read.
+	if content.ContentType == TypeGuide && h.toolLinker != nil && (content.GuideCategory != nil || guideHasToolSlug(content.FieldValues)) {
+		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, guideCategoryOrEmpty(content.GuideCategory), content.FieldValues); lErr == nil {
+			if len(links) > 0 {
+				resp["tool_links"] = links
+			}
+		} else {
+			slog.Warn("content: tool link resolution failed", "slug", slug, "guide_category", *content.GuideCategory, "error", lErr)
+		}
+	}
+
 	// JSON-LD structured data using the same template interpolation as the
 	// canonical single-type page.
 	if jsonLd, jErr := h.Service.ResolveJSONLD(r.Context(), jsonldTemplateKey(content.ContentType), postContentJSONLDFields(content)); jErr == nil {
@@ -259,6 +277,32 @@ func (h *Handlers) GetPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, resp)
+}
+
+// guideHasToolSlug reports whether a guide row is a tool stub guide — the
+// field_values.tool_slug key is stamped at mint (internal/comments/
+// tool_guides.go). Tool stub guides carry no guide_category, so the
+// tool_links emission gate keys off this alongside the category.
+func guideHasToolSlug(fieldValues []byte) bool {
+	if len(fieldValues) == 0 {
+		return false
+	}
+	var fv map[string]any
+	if err := json.Unmarshal(fieldValues, &fv); err != nil {
+		return false
+	}
+	s, _ := fv["tool_slug"].(string)
+	return strings.TrimSpace(s) != ""
+}
+
+// guideCategoryOrEmpty dereferences the optional category for the binder
+// fan-out — the stub binder dispatches on field_values, not category, so
+// an empty category must still reach it.
+func guideCategoryOrEmpty(category *string) string {
+	if category == nil {
+		return ""
+	}
+	return *category
 }
 
 // postContentJSONLDFields builds the {{field_key}} map for the social post

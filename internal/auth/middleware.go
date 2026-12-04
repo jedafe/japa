@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -27,6 +28,35 @@ type AuthenticatedUser struct {
 func FromContext(ctx context.Context) *AuthenticatedUser {
 	u, _ := ctx.Value(UserContextKey).(*AuthenticatedUser)
 	return u
+}
+
+// EffectiveUserHook may replace the authenticated identity before it is
+// written to the request context. The impersonation subsystem registers one
+// (Section 46 identity injection): route-level RequireAuth re-validates the
+// token on every protected endpoint and would otherwise overwrite an identity
+// swap applied by upstream middleware — applying the hook at the point of
+// validation makes the injected identity survive every re-validation.
+type EffectiveUserHook func(ctx context.Context, path string, user *AuthenticatedUser) *AuthenticatedUser
+
+var effectiveUserHook atomic.Value // stores EffectiveUserHook
+
+// SetEffectiveUserHook registers the process-wide hook. Called once at server
+// startup; nil disables the hook.
+func SetEffectiveUserHook(h EffectiveUserHook) {
+	if h == nil {
+		effectiveUserHook = atomic.Value{}
+		return
+	}
+	effectiveUserHook.Store(h)
+}
+
+func applyEffectiveUserHook(ctx context.Context, path string, user *AuthenticatedUser) *AuthenticatedUser {
+	if h, ok := effectiveUserHook.Load().(EffectiveUserHook); ok && h != nil {
+		if replaced := h(ctx, path, user); replaced != nil {
+			return replaced
+		}
+	}
+	return user
 }
 
 // RequireAuth is middleware that requires a valid Bearer token.
@@ -78,6 +108,8 @@ func RequireAuth(kr *KeyRotation, vkClient valkeycompat.Cmdable) func(http.Handl
 
 				SessionID: claims.JTI,
 			}
+
+			user = applyEffectiveUserHook(r.Context(), r.URL.Path, user)
 
 			ctx := context.WithValue(r.Context(), UserContextKey, user)
 			next.ServeHTTP(w, r.WithContext(ctx))
@@ -134,6 +166,8 @@ func OptionalAuth(kr *KeyRotation, vkClient valkeycompat.Cmdable) func(http.Hand
 
 				SessionID: claims.JTI,
 			}
+
+			user = applyEffectiveUserHook(r.Context(), r.URL.Path, user)
 
 			ctx := context.WithValue(r.Context(), UserContextKey, user)
 			next.ServeHTTP(w, r.WithContext(ctx))

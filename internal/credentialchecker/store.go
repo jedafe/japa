@@ -23,7 +23,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/repeater"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/guideprop"
 )
 
 // Profession categories (§94).
@@ -122,6 +124,8 @@ type CommunityNoteRow struct {
 	PathwayID            pgtype.UUID
 	UserID               pgtype.UUID
 	UserName             *string
+	UserVerified         *bool
+	UserVerificationType *string
 	Note                 string
 	Upvotes              int32
 	Status               string
@@ -372,7 +376,9 @@ func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]Pathw
 		whereClause = "TRUE"
 	}
 
-	orderBy := "p.updated_at DESC"
+	// id tiebreak keeps pagination stable: seed writes share one
+	// transaction timestamp, and scan-style consumers page the whole corpus.
+	orderBy := "p.updated_at DESC, p.id"
 	if col, dir, ok := parsePathwaySort(f.Sort); ok {
 		orderBy = col + " " + dir
 	}
@@ -530,6 +536,7 @@ LIMIT 1
 func (s *Store) GetPathwayNotes(ctx context.Context, pathwayID pgtype.UUID) ([]CommunityNoteRow, error) {
 	const q = `
 SELECT n.id, n.pathway_id, n.user_id, u.username AS user_name,
+       u.verified AS user_verified, u.verification_type AS user_verification_type,
        n.note, n.upvotes, n.status, n.created_at
 FROM credential_community_notes n
 JOIN credential_pathways p ON p.id = n.pathway_id
@@ -552,6 +559,7 @@ LIMIT 200
 		var r CommunityNoteRow
 		if err := rows.Scan(
 			&r.ID, &r.PathwayID, &r.UserID, &r.UserName,
+			&r.UserVerified, &r.UserVerificationType,
 			&r.Note, &r.Upvotes, &r.Status, &r.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("credentialchecker: scan note row: %w", err)
@@ -595,10 +603,20 @@ RETURNING id
 	if len(steps) == 0 {
 		steps = json.RawMessage("[]")
 	}
+	// Stable step identity (guide-tool-binding.md) — creation is a write
+	// chokepoint for every pipeline (admin, generation, provisioning).
+	steps, _ = repeater.EnsureIDs(steps)
+
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: begin tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var id pgtype.UUID
 
-	err := s.pool.Writer.QueryRow(
+	err = tx.QueryRow(
 		ctx, q,
 		input.ProfessionID, input.IssuingSpaceID, input.DestinationSpaceID,
 		input.RegulatoryBody, input.RegulatoryBodyURL, input.PathwayType,
@@ -612,6 +630,17 @@ RETURNING id
 		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: %w", err)
 	}
 
+	// Seed the canonical CFV row in the same transaction (§94 CFV/surface
+	// integration) so the editable value never diverges from the
+	// admin-authored base at creation time.
+	if err := syncPathwayStepsCFV(ctx, tx, id, steps, "seed"); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: seed pathway_steps cfv: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: commit: %w", err)
+	}
+
 	return id, nil
 }
 
@@ -619,6 +648,14 @@ RETURNING id
 // Only non-nil pointers in the input are applied. Returns pgx.ErrNoRows
 // if the row does not exist for the given platform.
 func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdatePathwayInput) error {
+	// Stable step identity — new steps introduced by an admin replacement
+	// gain ids here; existing ids are never rewritten. Normalizing before
+	// the tx keeps the typed write and the CFV sync byte-identical.
+	if input.PathwaySteps != nil {
+		normalized, _ := repeater.EnsureIDs(*input.PathwaySteps)
+		*input.PathwaySteps = normalized
+	}
+
 	var (
 		sets   []string
 		args   []any
@@ -702,13 +739,138 @@ SET %s
 WHERE id = $%d
 `, strings.Join(sets, ", "), argIdx)
 
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("credentialchecker: update pathway: begin tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Write convergence (guide-tool-binding.md rule 4): pre-update scalars
+	// are read inside the tx so provenance mirrors only flip for values
+	// this write actually changed.
+	var prev struct {
+		regBody, ptype, timeline, cost, officialURL *string
+	}
+	if err := tx.QueryRow(ctx,
+		"SELECT regulatory_body, pathway_type, timeline_estimate, cost_estimate_usd, official_application_url FROM credential_pathways WHERE id = $1",
+		id,
+	).Scan(&prev.regBody, &prev.ptype, &prev.timeline, &prev.cost, &prev.officialURL); err != nil {
+		return fmt.Errorf("credentialchecker: update pathway: pre-read: %w", err)
+	}
+
+	cmd, err := tx.Exec(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("credentialchecker: update pathway: %w", err)
 	}
 
 	if cmd.RowsAffected() == 0 {
 		return pgx.ErrNoRows
+	}
+
+	// A non-nil PathwaySteps is an intentional steps edit and replaces the
+	// CFV row transactionally (§94 CFV/surface integration); a nil value is
+	// a lifecycle/scalar patch that must not overwrite CFV with the older
+	// typed base.
+	if input.PathwaySteps != nil {
+		if err := syncPathwayStepsCFV(ctx, tx, id, *input.PathwaySteps, "admin"); err != nil {
+			return fmt.Errorf("credentialchecker: update pathway: sync pathway_steps cfv: %w", err)
+		}
+	}
+
+	// Scalar provenance mirrors — only for values this write changed.
+	mirrors := []struct {
+		key  string
+		in   *string
+		prev *string
+	}{
+		{"regulatory_body", input.RegulatoryBody, prev.regBody},
+		{"pathway_type", input.PathwayType, prev.ptype},
+		{"timeline_estimate", input.TimelineEstimate, prev.timeline},
+		{"cost_estimate", input.CostEstimateUSD, prev.cost},
+		{"official_application_url", input.OfficialApplicationURL, prev.officialURL},
+	}
+	for _, m := range mirrors {
+		if m.in == nil || !strPtrDiff(m.prev, m.in) {
+			continue
+		}
+		if err := guideprop.MirrorScalar(ctx, tx, propagationSpec, id, m.key, *m.in, "admin"); err != nil {
+			return fmt.Errorf("credentialchecker: update pathway: mirror %s: %w", m.key, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("credentialchecker: update pathway: commit: %w", err)
+	}
+
+	return nil
+}
+
+// strPtrDiff reports whether two nullable strings differ.
+func strPtrDiff(a, b *string) bool {
+	if a == nil || b == nil {
+		return (a == nil) != (b == nil)
+	}
+	return *a != *b
+}
+
+// pathwayStepsFieldID resolves the shared guide_credential_fields schema
+// field used for the tool entity's pathway_steps CFV row.
+func pathwayStepsFieldID(ctx context.Context, tx pgx.Tx) (pgtype.UUID, error) {
+	const q = `
+SELECT f.id
+FROM custom_fields f
+JOIN custom_field_groups g ON g.id = f.group_id
+WHERE g.slug = 'guide_credential_fields'
+  AND f.key = 'pathway_steps'
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := tx.QueryRow(ctx, q).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
+// syncPathwayStepsCFV mirrors the pathway steps into CFV when the shared
+// schema is installed. A missing field definition means the custom-field
+// surface is not configured; the typed base write still succeeds rather
+// than making tool administration depend on removable seed data.
+func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, steps []byte, source string) error {
+	fieldID, err := pathwayStepsFieldID(ctx, tx)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+
+	return upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps, source)
+}
+
+// upsertPathwayStepsCFV writes the canonical tool-entity custom field value
+// in the same transaction as the compatibility projection update. The insert
+// leaves the typed value columns NULL; conflict updates clear them so a
+// repeater value can never split across storage slots.
+func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte, source string) error {
+	const q = `
+INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_json, source, created_at, updated_at
+) VALUES ($1, 'credential_pathway', $2, $3, NULLIF($4, ''), now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = NULL,
+    value_number = NULL,
+    value_bool = NULL,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
+    updated_at = now()
+`
+
+	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps, source); err != nil {
+		return fmt.Errorf("credentialchecker: upsert pathway_steps cfv: %w", err)
 	}
 
 	return nil
@@ -962,6 +1124,7 @@ func (s *Store) AdminListNotes(ctx context.Context, status string, limit, offset
 
 	listQuery := fmt.Sprintf(`
 SELECT n.id, n.pathway_id, n.user_id, u.username AS user_name,
+       u.verified AS user_verified, u.verification_type AS user_verification_type,
        n.note, n.upvotes, n.status, n.created_at,
        pr.name AS profession_name, dst.name AS destination_space_name
 FROM credential_community_notes n
@@ -988,6 +1151,7 @@ LIMIT $%d OFFSET $%d
 		var r CommunityNoteRow
 		if err := rows.Scan(
 			&r.ID, &r.PathwayID, &r.UserID, &r.UserName,
+			&r.UserVerified, &r.UserVerificationType,
 			&r.Note, &r.Upvotes, &r.Status, &r.CreatedAt,
 			&r.ProfessionName, &r.DestinationSpaceName,
 		); err != nil {
@@ -1071,6 +1235,28 @@ LIMIT 1
 	return id, nil
 }
 
+// PublishedPathwayIDForContent resolves the canonical editorial reverse
+// link — the published, active pathway whose guide_id points at this
+// content row (conventions/guide-tool-binding.md precedence step 1).
+// Returns pgx.ErrNoRows when nothing is canonically bound.
+func (s *Store) PublishedPathwayIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
+	const q = `
+SELECT id FROM credential_pathways
+WHERE guide_id = $1
+  AND status = 'published'
+  AND is_active = true
+ORDER BY created_at, id
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
 // ProfessionIDBySlug resolves a credential_professions row by slug
 // (case-insensitive) — the profession field in editorial guides stores
 // the slug, matching the ?profession= public filter convention.
@@ -1119,13 +1305,13 @@ LIMIT 1
 // explicit rather than computed (§97 precedent). field_values is
 // JSONB-merged, not rewritten — concurrent edits to other keys survive.
 func (s *Store) LinkPathwayToContent(ctx context.Context, pathwayID, contentID pgtype.UUID) error {
-	if _, err := s.pool.Writer.Exec(ctx, `
-		UPDATE credential_pathways SET guide_id = $2, updated_at = now()
-		WHERE id = $1`, pathwayID, contentID); err != nil {
-		return fmt.Errorf("credentialchecker: link pathway to content: %w", err)
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("credentialchecker: link pathway to content: begin tx: %w", err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := s.pool.Writer.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE contents
 		SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('pathway_id', $2::text),
 		    updated_at = now()
@@ -1136,6 +1322,24 @@ func (s *Store) LinkPathwayToContent(ctx context.Context, pathwayID, contentID p
 		return fmt.Errorf("credentialchecker: backfill guide pathway_id: %w", err)
 	}
 
+	// Do not steal a pathway already canonically linked to another editorial
+	// guide. COALESCE keeps repeated publication idempotent and preserves the
+	// oldest claimed relationship; the new content still carries its explicit
+	// mirror for fallback resolution.
+	cmd, err := tx.Exec(ctx, `
+		UPDATE credential_pathways
+		SET guide_id = COALESCE(guide_id, $2), updated_at = now()
+		WHERE id = $1`, pathwayID, contentID)
+	if err != nil {
+		return fmt.Errorf("credentialchecker: link pathway to content: %w", err)
+	}
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("credentialchecker: link pathway to content: commit: %w", err)
+	}
 	return nil
 }
 

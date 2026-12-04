@@ -89,6 +89,7 @@ type Handlers struct {
 	Orgs                OrgVerifier
 	OrgClaims           OrgClaimReviewer // Optional — wired by server after organizations.Service is constructed
 	Users               UserVerifier
+	Spaces              SpaceVerifier // Optional — wired by server after spaces.Service is constructed
 	Tasks               TaskEnqueuer
 	StudioHook          StudioReviewHook
 	DraftPublishHook    DraftPublishHook           // Optional — publishes non-studio ai_hitl_reviews targets on approve (§103)
@@ -197,6 +198,15 @@ type UserVerifier interface {
 	UnverifyUser(ctx context.Context, id, adminID pgtype.UUID) error
 }
 
+// SpaceVerifier is the subset of the spaces service the admin verify
+// handlers need to grant/revoke the §07 space verification badge and emit
+// the space.verified / space.unverified webhook events (Section 12).
+// Local interface so admin does not import spaces (cycle-safe).
+type SpaceVerifier interface {
+	VerifySpace(ctx context.Context, id, adminID pgtype.UUID, vtype *string) error
+	UnverifySpace(ctx context.Context, id, adminID pgtype.UUID) error
+}
+
 // NewHandlers creates Handlers with the given database pool.
 func NewHandlers(database *db.DB, queries *gen.Queries) *Handlers {
 	return &Handlers{DB: database, Queries: queries}
@@ -244,6 +254,12 @@ func (h *Handlers) SetOrgClaimReviewer(o OrgClaimReviewer) {
 // flow (which emits the user.verified webhook event, Section 12).
 func (h *Handlers) SetUserVerifier(u UserVerifier) {
 	h.Users = u
+}
+
+// SetSpaceVerifier injects the spaces service for the admin space-verify
+// flow (which emits the space.verified webhook event, Section 12).
+func (h *Handlers) SetSpaceVerifier(s SpaceVerifier) {
+	h.Spaces = s
 }
 
 // SetStudioReviewHook injects the studio service hook so ModerateItem can
@@ -682,7 +698,7 @@ var defaultSettings = map[string]SettingCategory{
 		Key:   "search",
 		Label: "Search",
 		Settings: []SettingDef{
-			{Key: "autocomplete_max", Label: "Autocomplete Max", Type: "number"},
+			{Key: "autocomplete_max", Label: "Autocomplete Max", Type: "number", Description: "Clamped to 0-8; 0 disables autocomplete"},
 		},
 	},
 	"affiliate": {
@@ -698,6 +714,21 @@ var defaultSettings = map[string]SettingCategory{
 			{Key: "author_commission_default", Label: "Author Commission Default", Type: "number", Description: "Default % of external affiliate commission shared with content author (when provider has no override)", Value: 25},
 			{Key: "scan_on_publish", Label: "Scan On Publish", Type: "toggle", Description: "Whether to scan content for unregistered affiliate links on publish", Value: true},
 			{Key: "unregistered_link_policy", Label: "Unregistered Link Policy", Type: "text", Description: "How to handle unregistered affiliate links: `\"flag\"` (log only), `\"block\"` (prevent publish), `\"strip\"` (remove link)", Value: "flag"},
+		},
+	},
+	"wiki": {
+		Key:   "wiki",
+		Label: "Destination Wiki",
+		Settings: []SettingDef{
+			// wiki.enabled is intentionally absent — feature toggles live in
+			// feature_flags (Control → Extensions), not system_settings.
+			{Key: "community_edits", Label: "Community Edits", Type: "toggle", Description: "Allow community members to submit wiki revisions. When false, only moderators/admins may edit.", Value: true},
+			{Key: "min_reputation_to_edit", Label: "Min Reputation To Edit", Type: "number", Description: "Lifetime points required before a member may submit wiki edits (§80 reputation gate).", Value: 100},
+			{Key: "rollup_default_rows_limit", Label: "Rollup Default Rows Limit", Type: "number", Description: "Default row cap for wiki entity rollup tables on country pages.", Value: 50},
+			{Key: "destinations_page_limit", Label: "Destinations Page Limit", Type: "number", Description: "Page size for the public wiki destinations directory.", Value: 24},
+			{Key: "directory_default_limit", Label: "Directory Default Limit", Type: "number", Description: "Default entity cap for wiki directory listings when no explicit limit is given.", Value: 200},
+			{Key: "suggest.max_ops_per_revision", Label: "Max Ops Per Revision", Type: "number", Description: "Maximum structured field ops allowed in a single suggested revision (§80).", Value: 50},
+			{Key: "entity_index_cache_ttl_seconds", Label: "Entity Index Cache TTL", Type: "number", Description: "Seconds the wiki entity-index Valkey cache entries live before refresh.", Value: 300},
 		},
 	},
 	"organizations": {
@@ -777,6 +808,7 @@ var settingCategoryOrder = []string{
 	"notifications", "tickets", "audit", "i18n", "gdpr",
 	"search", "affiliate",
 	"organizations",
+	"wiki",
 	"page",
 	"site",
 	"docs",

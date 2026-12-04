@@ -17,6 +17,11 @@
 	import type { JCEComparisonSummary } from '#lib/types/jce.js';
 
 	import { ogCardUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	// "How it works" slide-over — editable via comparisons.guide (admins).
@@ -299,7 +304,7 @@
 <svelte:head>
 	<title>{listTitle}</title>
 	<meta name="description" content={listDescription} />
-	<link rel="canonical" href={page.url.origin + '/comparisons'} />
+	<link rel="canonical" href={siteOrigin + '/comparisons'} />
 	<meta property="og:title" content={listTitle} />
 	<meta property="og:description" content={listDescription} />
 	<meta property="og:type" content="website" />
@@ -308,7 +313,7 @@
 	<meta name="twitter:title" content={listTitle} />
 	<meta name="twitter:description" content={listDescription} />
 	<meta name="twitter:image" content={seoOgImage} />
-	<meta property="og:url" content={page.url.origin + '/comparisons'} />
+	<meta property="og:url" content={siteOrigin + '/comparisons'} />
 	{#if currentPage > 1}
 		{@const compPrevUrl = (() => { const u = new URL(page.url.href); if (currentPage - 1 <= 1) u.searchParams.delete('page'); else u.searchParams.set('page', String(currentPage - 1)); return u.toString(); })()}
 		<link rel="prev" href={compPrevUrl} />

@@ -165,9 +165,21 @@
 	);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	// Section 26 deliberately assigns comparison pages no JSON-LD — there is
-	// no clean schema.org fit for this content shape.
-	const canonical = $derived(`${page.url.origin}/comparisons/${comparison.content.slug}`);
+	// Section 26/§30 — the backend emits the comparison matrix JSON-LD sidecar;
+	// this page additionally emits the standard hierarchical BreadcrumbList.
+	// The canonical prefers the backend-provided stable URL (built from the
+	// configured site origin) so <link rel="canonical">, og:url, breadcrumb
+	// URLs, and the JSON-LD @id never disagree on host aliases.
+	const canonical = $derived(
+		data.canonicalUrl ?? `${page.url.origin}/comparisons/${comparison.content.slug}`
+	);
+	const canonicalOrigin = $derived.by(() => {
+		try {
+			return new URL(canonical).origin;
+		} catch {
+			return page.url.origin;
+		}
+	});
 	const sanitizedBody = $derived(
 		sanitizeContentHtml(comparison.content.body_html ?? comparison.content.body ?? '')
 	);
@@ -200,7 +212,10 @@
 	<meta property="og:type" content="article" />
 	<link rel="canonical" href={canonical} />
 	{#if data.indexable === false}
-		<meta name="robots" content="noindex,nofollow" />
+		<meta
+			name="robots"
+			content={comparison.content.visibility === 'private' ? 'noindex,nofollow' : 'noindex,follow'}
+		/>
 	{/if}
 	<meta property="og:url" content={canonical} />
 	<meta property="og:image" content={seoOgImage} />
@@ -210,11 +225,14 @@
 	{#if headDescription}<meta name="twitter:description" content={headDescription} />{/if}
 	{@html safeJsonLdScript(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: 'Comparisons', path: `${page.url.origin}/comparisons` },
+			{ name: 'Home', path: canonicalOrigin },
+			{ name: 'Comparisons', path: `${canonicalOrigin}/comparisons` },
 			{ name: comparison.content.title, path: canonical }
 		])
 	)}
+	{#if data.jsonLd}
+		{@html safeJsonLdScript(data.jsonLd)}
+	{/if}
 </svelte:head>
 
 <!-- ADR-058 Exception #1: dev.to reading layout. Left nav auto-collapses;
@@ -464,8 +482,8 @@
 					{/if}
 					<tr>
 						<th class="text-[var(--color-text)]"><span class="compare-pin compare-pin-head">{t('jce.compare.matrix_dimension')}</span></th>
-						{#each matrix as item (item.id)}
-							<th class="text-[var(--color-text)]">{@render itemHeader(item)}</th>
+						{#each matrix as item, index (item.id)}
+							<th id={`item-${index + 1}`} class="text-[var(--color-text)]">{@render itemHeader(item)}</th>
 						{/each}
 					</tr>
 				</thead>

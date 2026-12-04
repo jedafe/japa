@@ -83,6 +83,7 @@ type StoryRow struct {
 	DestSpaceID        pgtype.UUID
 	DestSpaceName      *string
 	DestSpaceCode      *string
+	DestSpaceSlug      *string
 	RelocationYear     pgtype.Int2
 	VisaCategory       *string
 	Profession         *string
@@ -95,6 +96,12 @@ type StoryRow struct {
 	AuthorUsername     *string
 	AuthorDisplayName  *string
 	AuthorAvatar       *string
+	// §79 inheritance — stories support reactions/bookmarks like any other
+	// content type; wall cards render the engagement counts.
+	ReactionCount          int32
+	BookmarkCount          int32
+	AuthorVerified         bool
+	AuthorVerificationType *string
 	// Series membership — stories may belong to a blog_series like any other
 	// content type (series nav on the single page mirrors the blog layout).
 	SeriesID    pgtype.UUID
@@ -380,8 +387,11 @@ func (s *Store) ListStories(ctx context.Context, f ListStoriesFilter) ([]StoryRo
 	}
 
 	if f.Profession != "" {
-		conditions = append(conditions, fmt.Sprintf("sm.profession ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Profession+"%")
+		// Escape LIKE metacharacters — user input must match literally,
+		// not act as a wildcard pattern.
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Profession)
+		conditions = append(conditions, fmt.Sprintf("sm.profession ILIKE $%d ESCAPE '\\'", argIdx))
+		args = append(args, "%"+escaped+"%")
 		argIdx++
 	}
 
@@ -428,11 +438,14 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.status, c.visibility, c.view_count, c.comment_count,
        c.published_at, c.created_at, c.updated_at,
        sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
-       u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type
 FROM contents c
 JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
@@ -461,11 +474,12 @@ LIMIT $%d OFFSET $%d
 			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
 			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
 			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
+			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
 			&r.RelocationYear, &r.VisaCategory, &r.Profession,
 			&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
 			&r.Verified,
 			&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
+			&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
 		); err != nil {
 			return nil, 0, fmt.Errorf("story: scan story row: %w", err)
 		}
@@ -504,11 +518,14 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.status, c.visibility, c.view_count, c.comment_count,
        c.published_at, c.created_at, c.updated_at,
        sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
-       u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type,
        bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
        bsp.position AS series_part,
        (SELECT COUNT(*) FROM blog_series_posts WHERE series_id = bs.id) AS series_total,
@@ -516,9 +533,9 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
        c.seo_indexable
 FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
@@ -537,11 +554,12 @@ LIMIT 1
 		&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
 		&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
 		&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
+		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
 		&r.RelocationYear, &r.VisaCategory, &r.Profession,
 		&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
 		&r.Verified,
 		&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
+		&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
 		&r.SeriesID, &r.SeriesTitle, &r.SeriesSlug, &r.SeriesPart, &r.SeriesTotal,
 		&r.FeaturedImageID, &r.FeaturedStorageBucket, &r.FeaturedStoragePath,
 		&r.HeaderImageID, &r.HeaderStorageBucket, &r.HeaderStoragePath,
@@ -567,11 +585,14 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.status, c.visibility, c.view_count, c.comment_count,
        c.published_at, c.created_at, c.updated_at,
        sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
-       u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type,
        bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
        bsp.position AS series_part,
        (SELECT COUNT(*) FROM blog_series_posts WHERE series_id = bs.id) AS series_total,
@@ -579,9 +600,9 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
        c.seo_indexable
 FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
@@ -600,11 +621,12 @@ LIMIT 1
 		&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
 		&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
 		&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
+		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
 		&r.RelocationYear, &r.VisaCategory, &r.Profession,
 		&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
 		&r.Verified,
 		&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
+		&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
 		&r.SeriesID, &r.SeriesTitle, &r.SeriesSlug, &r.SeriesPart, &r.SeriesTotal,
 		&r.FeaturedImageID, &r.FeaturedStorageBucket, &r.FeaturedStoragePath,
 		&r.HeaderImageID, &r.HeaderStorageBucket, &r.HeaderStoragePath,
@@ -712,16 +734,19 @@ SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
        c.status, c.visibility, c.view_count, c.comment_count,
        c.published_at, c.created_at, c.updated_at,
        sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
        sm.relocation_year, sm.visa_category, sm.profession,
        sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       sm.verified,
+       COALESCE(sm.verified, false) AS verified,
        c.deleted_at,
-       u.username AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type
 FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN story_meta sm ON sm.content_id = c.id
 LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 WHERE %s
@@ -746,12 +771,13 @@ LIMIT $%d OFFSET $%d
 			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
 			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
 			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
+			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
 			&r.RelocationYear, &r.VisaCategory, &r.Profession,
 			&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
 			&r.Verified,
 			&r.DeletedAt,
 			&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
+			&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
 		); err != nil {
 			return nil, 0, fmt.Errorf("story: admin scan story row: %w", err)
 		}

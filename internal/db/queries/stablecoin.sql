@@ -330,3 +330,130 @@ SELECT EXISTS (
       AND operation = 'spend'
       AND reference = @reference
 )::bool AS has_debit;
+
+-- =====================
+-- Backed recovery (§128.12)
+-- =====================
+
+-- name: UpsertStablecoinTipSettlement :one
+-- Exact gross/net split for a treasury-backed fiat tip. The row is created
+-- before the external send so a retry never re-plans recovery netting.
+INSERT INTO stablecoin_tip_settlements (tip_id, recipient_user_id, wallet_id, chain, asset, amount_minor, transfer_minor, recovery_minor)
+VALUES (@tip_id, @recipient_user_id, @wallet_id, @chain, @asset, @amount_minor, @transfer_minor, @recovery_minor)
+ON CONFLICT (tip_id) DO NOTHING
+RETURNING *;
+
+-- name: GetStablecoinTipSettlement :one
+SELECT * FROM stablecoin_tip_settlements WHERE tip_id = @tip_id;
+
+-- name: MarkStablecoinTipSettlementSubmitted :one
+UPDATE stablecoin_tip_settlements
+SET status = 'submitted', tx_signature = sqlc.narg(tx_signature), updated_at = now()
+WHERE tip_id = @tip_id
+RETURNING *;
+
+
+-- name: CancelStablecoinTipSettlement :one
+-- Refund-before-send cancellation: the plan row exists, but no provider
+-- acceptance/tx signature does, so no backed value reached the recipient.
+UPDATE stablecoin_tip_settlements
+SET status = 'cancelled', updated_at = now()
+WHERE tip_id = @tip_id AND status = 'pending_send'
+RETURNING *;
+
+-- name: VoidStablecoinRecoveryApplicationsForSettlement :exec
+UPDATE stablecoin_recovery_applications
+SET status = 'void'
+WHERE source_type = @source_type AND source_id = @source_id AND status = 'reserved';
+
+-- name: InsertStablecoinRecoveryCase :one
+INSERT INTO stablecoin_recovery_cases (user_id, source_type, source_id, payment_id, chain, asset, amount_minor, reason, metadata)
+VALUES (@user_id, @source_type, @source_id, sqlc.narg(payment_id), @chain, @asset, @amount_minor, @reason, @metadata)
+ON CONFLICT (source_type, source_id) DO NOTHING
+RETURNING *;
+
+-- name: GetStablecoinRecoveryCase :one
+SELECT * FROM stablecoin_recovery_cases WHERE id = @id;
+
+-- name: ListOpenStablecoinRecoveryCasesForUserAssetForUpdate :many
+-- Netting planner lock — oldest obligations first. Call inside a transaction
+-- that also holds the per-user recovery advisory lock.
+SELECT * FROM stablecoin_recovery_cases
+WHERE user_id = @user_id AND chain = @chain AND asset = @asset AND status = 'open'
+ORDER BY created_at ASC
+FOR UPDATE;
+
+-- name: HasOpenStablecoinRecoveryCase :one
+SELECT EXISTS(SELECT 1 FROM stablecoin_recovery_cases WHERE user_id = @user_id AND status = 'open') AS has_case;
+
+-- name: InsertStablecoinRecoveryApplication :execrows
+INSERT INTO stablecoin_recovery_applications (case_id, source_type, source_id, amount_minor)
+VALUES (@case_id, @source_type, @source_id, @amount_minor)
+ON CONFLICT (case_id, source_type, source_id) DO NOTHING;
+
+-- name: GetStablecoinRecoveryApplicationsForSettlement :many
+SELECT * FROM stablecoin_recovery_applications
+WHERE source_type = @source_type AND source_id = @source_id;
+
+-- name: ClaimStablecoinRecoveryApplications :many
+-- Finalize a reservation exactly once: only rows transitioned here may be
+-- counted toward their cases, so finalize retries cannot double-apply.
+UPDATE stablecoin_recovery_applications
+SET status = 'applied', applied_at = now()
+WHERE source_type = @source_type AND source_id = @source_id AND status = 'reserved'
+RETURNING *;
+
+-- name: IncrementStablecoinRecoveryCaseRecovered :one
+UPDATE stablecoin_recovery_cases
+SET recovered_minor = recovered_minor + @amount_minor,
+    status = CASE WHEN recovered_minor + @amount_minor >= amount_minor THEN 'resolved' ELSE status END,
+    resolved_at = CASE WHEN recovered_minor + @amount_minor >= amount_minor THEN now() ELSE resolved_at END,
+    updated_at = now()
+WHERE id = @id AND status = 'open' AND recovered_minor + @amount_minor <= amount_minor
+RETURNING *;
+
+-- name: ResolveStablecoinRecoveryCase :one
+UPDATE stablecoin_recovery_cases
+SET status = @status, resolved_by = sqlc.narg(resolved_by), resolved_at = now(), resolution_note = sqlc.narg(resolution_note), updated_at = now()
+WHERE id = @id AND status = 'open'
+RETURNING *;
+
+-- name: ListStablecoinRecoveryCases :many
+SELECT c.*, u.username, u.email
+FROM stablecoin_recovery_cases c
+JOIN users u ON u.id = c.user_id
+WHERE (sqlc.narg(status)::text IS NULL OR c.status = sqlc.narg(status))
+  AND (sqlc.narg(q)::text IS NULL OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%' OR c.reason ILIKE '%' || sqlc.narg(q) || '%' OR c.source_id::text = sqlc.narg(q))
+ORDER BY
+ CASE WHEN @sort = 'created_at:asc' THEN c.created_at END ASC NULLS LAST,
+ CASE WHEN @sort = 'created_at:desc' THEN c.created_at END DESC NULLS LAST,
+ CASE WHEN @sort = 'amount_minor:asc' THEN c.amount_minor END ASC NULLS LAST,
+ CASE WHEN @sort = 'amount_minor:desc' THEN c.amount_minor END DESC NULLS LAST,
+ CASE WHEN @sort = 'status:asc' THEN c.status END ASC NULLS LAST,
+ CASE WHEN @sort = 'status:desc' THEN c.status END DESC NULLS LAST,
+ CASE WHEN @sort = 'username:asc' THEN u.username END ASC NULLS LAST,
+ CASE WHEN @sort = 'username:desc' THEN u.username END DESC NULLS LAST,
+ c.created_at DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountStablecoinRecoveryCases :one
+SELECT COUNT(*) FROM stablecoin_recovery_cases c
+JOIN users u ON u.id = c.user_id
+WHERE (sqlc.narg(status)::text IS NULL OR c.status = sqlc.narg(status))
+  AND (sqlc.narg(q)::text IS NULL OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%' OR c.reason ILIKE '%' || sqlc.narg(q) || '%' OR c.source_id::text = sqlc.narg(q));
+
+-- name: ListStablecoinRecoveryApplicationsByCase :many
+SELECT * FROM stablecoin_recovery_applications
+WHERE case_id = @case_id
+ORDER BY created_at ASC;
+
+-- name: GetStablecoinRecoveryCaseForUpdate :one
+SELECT * FROM stablecoin_recovery_cases WHERE id = @id FOR UPDATE;
+
+-- name: CountReservedStablecoinRecoveryApplicationsByCase :one
+SELECT COUNT(*) FROM stablecoin_recovery_applications
+WHERE case_id = @case_id AND status = 'reserved';
+
+-- name: SumReservedStablecoinRecoveryApplicationsByCase :one
+SELECT COALESCE(SUM(amount_minor), 0)::bigint FROM stablecoin_recovery_applications
+WHERE case_id = @case_id AND status = 'reserved';

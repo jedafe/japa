@@ -165,11 +165,14 @@ func (a *WorkerAdapter) ScanContent(ctx context.Context, entityType, entityID st
 	var body string
 	var authorID pgtype.UUID
 	var subjectURL string
+	var eid pgtype.UUID
 
 	if a.pipeline.db != nil {
-		var eid pgtype.UUID
 		if err := eid.Scan(entityID); err == nil {
-			queries := gen.New(a.pipeline.db.Reader)
+			// Writer, not the replica: scan tasks fire within milliseconds of
+			// the insert/publish commit, so a replica read can miss the row
+			// entirely and the scan silently no-ops on an empty body.
+			queries := gen.New(a.pipeline.db.Writer)
 
 			switch entityType {
 			case "post", "content":
@@ -196,6 +199,11 @@ func (a *WorkerAdapter) ScanContent(ctx context.Context, entityType, entityID st
 	result, err := a.pipeline.Check(ctx, SpamCheckRequest{
 		EntityType: entityType,
 		Content:    body,
+		// Post-insert scan: the row is already committed (its body was just
+		// read from it), so the hash layer must exclude it or every scan
+		// self-matches and hard-blocks. IsEdit stays false — the creation
+		// velocity signal still applies to freshly posted spam.
+		EntityID: eid,
 	})
 	if err != nil {
 		return fmt.Errorf("spam: pipeline check failed for %s/%s: %w", entityType, entityID, err)

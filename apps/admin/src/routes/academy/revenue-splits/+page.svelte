@@ -153,7 +153,7 @@
 
 			const total = filtered.length;
 			const totalPages = Math.max(1, Math.ceil(total / pageSize));
-			const start = page * pageSize;
+			const start = (page - 1) * pageSize;
 			const paged = filtered.slice(start, start + pageSize);
 			return { data: paged, total, totalPages };
 		},

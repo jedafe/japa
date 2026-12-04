@@ -56,6 +56,15 @@ func (s *Store) listLedgerEntriesByUser(ctx context.Context, userID pgtype.UUID,
 	return rows, nil
 }
 
+// countLedgerEntriesByUser totals the merged-history rows for the admin
+// endpoint's meta envelope — same union semantics as the listing.
+func (s *Store) countLedgerEntriesByUser(ctx context.Context, userID pgtype.UUID, ledgerType *string) (int64, error) {
+	return ledger.New(s.read).CountMergedLedgerEntriesByUser(ctx, gen.CountMergedLedgerEntriesByUserParams{
+		UserID:     userID,
+		LedgerType: derefString(ledgerType),
+	})
+}
+
 func (s *Store) getLatestBalance(ctx context.Context, userID pgtype.UUID, ledgerType string) (int64, error) {
 	balance, err := ledger.New(s.read).GetLatestBalance(ctx, gen.GetLatestBalanceParams{
 		UserID:     userID,

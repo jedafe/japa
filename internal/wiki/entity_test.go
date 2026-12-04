@@ -44,7 +44,7 @@ func seedOfferingFixtures(t *testing.T, ctx context.Context, database *db.DB, ty
 	}
 
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM university_course_offerings WHERE course_id = $1`, courseID)
 		database.Writer.Exec(cctx, `DELETE FROM university_course_catalog WHERE id = $1`, courseID)
 		database.Writer.Exec(cctx, `DELETE FROM spaces WHERE id IN ($1, $2)`, uniA, uniB)
@@ -65,7 +65,7 @@ func TestResolveEntityRef_Program(t *testing.T) {
 		 VALUES (gen_random_uuid(),$1,$2,true) RETURNING id`,
 		"Wop Program "+uniq, "wop-program-"+uniq)
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(),
+		database.Writer.Exec(context.WithoutCancel(t.Context()),
 			`DELETE FROM university_course_catalog WHERE slug = $1`, "wop-program-"+uniq)
 	})
 

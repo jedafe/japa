@@ -188,12 +188,13 @@ func (h *Handlers) CreateTicket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		TypeID      string         `json:"type_id"`
-		Subject     string         `json:"subject"`
-		Description string         `json:"description"`
-		Priority    string         `json:"priority"`
-		Email       string         `json:"email"`
-		FieldValues map[string]any `json:"field_values"`
+		TypeID        string         `json:"type_id"`
+		Subject       string         `json:"subject"`
+		Description   string         `json:"description"`
+		Priority      string         `json:"priority"`
+		Email         string         `json:"email"`
+		FieldValues   map[string]any `json:"field_values"`
+		AttachmentIDs []string       `json:"attachment_ids"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -211,12 +212,37 @@ func (h *Handlers) CreateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if input.TypeID == "" {
+		errpkg.WriteError(w, http.StatusBadRequest, "missing_type_id", "type_id is required")
+		return
+	}
+
 	var typeID pgtype.UUID
-	if input.TypeID != "" {
-		if err := typeID.Scan(input.TypeID); err != nil {
-			errpkg.WriteError(w, http.StatusBadRequest, "invalid_type_id", "Invalid type_id")
+	if err := typeID.Scan(input.TypeID); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_type_id", "Invalid type_id")
+		return
+	}
+
+	// Portal submissions file under public types only — non-public types
+	// (appeal, internal) exist for their own channels; the type_id body
+	// field must not become a backdoor into them.
+	ticketType, err := h.Service.GetTicketType(r.Context(), typeID)
+	if err != nil || !ticketType.IsPublic {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_type_id", "Invalid type_id")
+		return
+	}
+
+	// attachment_ids references media already uploaded by the caller —
+	// validate the formats up front so a bad id can't half-succeed after
+	// the ticket row lands.
+	mediaIDs := make([]pgtype.UUID, 0, len(input.AttachmentIDs))
+	for _, raw := range input.AttachmentIDs {
+		var mediaID pgtype.UUID
+		if err := mediaID.Scan(raw); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_attachment_id", "attachment_ids must be UUIDs")
 			return
 		}
+		mediaIDs = append(mediaIDs, mediaID)
 	}
 
 	ticket, err := h.Service.CreateTicket(r.Context(), CreateTicketInput{
@@ -231,6 +257,14 @@ func (h *Handlers) CreateTicket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		handleServiceError(w, err)
 		return
+	}
+
+	// Link pre-uploaded media. A nonexistent media_id fails the FK insert —
+	// logged and skipped so a stray id never loses the created ticket.
+	for _, mediaID := range mediaIDs {
+		if _, err := h.Service.AddAttachment(r.Context(), ticket.ID, AddAttachmentInput{MediaID: mediaID}); err != nil {
+			slog.Warn("linking ticket attachment", "ticket_id", ticket.ID.String(), "media_id", mediaID.String(), "error", err)
+		}
 	}
 
 	h.resolveLiterals(r, &ticket)
@@ -291,10 +325,27 @@ func (h *Handlers) GetMyTicket(w http.ResponseWriter, r *http.Request) {
 		slog.Error("listing ticket comments", "ticket_id", id, "error", err)
 	}
 
-	// Fetch attachments.
-	attachments, err := h.Service.ListAttachments(r.Context(), id)
+	// Fetch attachments — the public variant drops rows bound to internal
+	// staff notes (same exposure class as internal comments above).
+	attachments, err := h.Service.ListAttachmentsPublic(r.Context(), id)
 	if err != nil {
 		slog.Error("listing ticket attachments", "ticket_id", id, "error", err)
+	}
+
+	// Submitter-visible event subset (§38 "comments + events") — status
+	// transitions only. Assignment/priority/comment events expose staff
+	// routing metadata (assignee ids, internal-note timing) the submitter
+	// must not see.
+	var publicEvents []gen.TicketEvent
+	if evs, eerr := h.Service.ListEvents(r.Context(), id); eerr != nil {
+		slog.Error("listing ticket events", "ticket_id", id, "error", eerr)
+	} else {
+		publicEvents = make([]gen.TicketEvent, 0, len(evs))
+		for _, e := range evs {
+			if e.EventType == string(EventStatusChanged) {
+				publicEvents = append(publicEvents, e)
+			}
+		}
 	}
 
 	h.resolveLiterals(r, &ticket)
@@ -308,6 +359,7 @@ func (h *Handlers) GetMyTicket(w http.ResponseWriter, r *http.Request) {
 			"ticket":      ticket,
 			"comments":    comments,
 			"attachments": attachments,
+			"events":      publicEvents,
 		},
 	})
 }
@@ -324,8 +376,9 @@ func (h *Handlers) AddReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the user is the submitter.
-	ticket, err := h.Service.GetTicket(r.Context(), id)
+	// Verify the user is the submitter. Write pool: a reply can land in the
+	// replica's lag window on a just-created ticket.
+	ticket, err := h.Service.GetTicketPrimary(r.Context(), id)
 	if err != nil {
 		handleServiceError(w, err)
 		return
@@ -337,7 +390,8 @@ func (h *Handlers) AddReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		Body string `json:"body"`
+		Body          string   `json:"body"`
+		AttachmentIDs []string `json:"attachment_ids"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -350,6 +404,19 @@ func (h *Handlers) AddReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// attachment_ids references media already uploaded by the caller —
+	// same upfront validation as ticket create so a bad id can't
+	// half-succeed after the comment lands.
+	mediaIDs := make([]pgtype.UUID, 0, len(input.AttachmentIDs))
+	for _, raw := range input.AttachmentIDs {
+		var mediaID pgtype.UUID
+		if err := mediaID.Scan(raw); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_attachment_id", "attachment_ids must be UUIDs")
+			return
+		}
+		mediaIDs = append(mediaIDs, mediaID)
+	}
+
 	comment, err := h.Service.AddComment(r.Context(), id, AddCommentInput{
 		Body:       input.Body,
 		IsInternal: false,
@@ -358,6 +425,14 @@ func (h *Handlers) AddReply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		handleServiceError(w, err)
 		return
+	}
+
+	// Link pre-uploaded media to the comment — warn-on-failure so a stray
+	// id never loses the posted reply.
+	for _, mediaID := range mediaIDs {
+		if _, err := h.Service.AddAttachment(r.Context(), id, AddAttachmentInput{CommentID: comment.ID, MediaID: mediaID}); err != nil {
+			slog.Warn("linking comment attachment", "ticket_id", id.String(), "comment_id", comment.ID.String(), "media_id", mediaID.String(), "error", err)
+		}
 	}
 
 	h.resolveLiterals(r, &comment)
@@ -746,19 +821,28 @@ func (h *Handlers) DeleteTicket(w http.ResponseWriter, r *http.Request) {
 // Ticket Type Management Handlers
 // ---------------------------------------------------------------------------
 
-// ListTicketTypes handles GET /api/v1/ticket-types (public).
+// ListTicketTypes handles GET /api/v1/ticket-types (public). The portal
+// list is always restricted to is_public types — non-public types (appeal,
+// internal) must never be selectable outside their own channels.
 func (h *Handlers) ListTicketTypes(w http.ResponseWriter, r *http.Request) {
-	h.listTicketTypes(w, r, true)
+	publicOnly := true
+	h.listTicketTypes(w, r, true, &publicOnly)
 }
 
 // AdminListTicketTypes handles GET /api/v1/admin/ticket-types. Same listing
 // but literals stay unresolved — admin surfaces must round-trip raw {{...}}
-// syntax (public keeps resolution).
+// syntax (public keeps resolution). The optional ?is_public= filter is
+// honored here only.
 func (h *Handlers) AdminListTicketTypes(w http.ResponseWriter, r *http.Request) {
-	h.listTicketTypes(w, r, false)
+	var isPublic *bool
+	if v := r.URL.Query().Get("is_public"); v != "" {
+		b := v == "true"
+		isPublic = &b
+	}
+	h.listTicketTypes(w, r, false, isPublic)
 }
 
-func (h *Handlers) listTicketTypes(w http.ResponseWriter, r *http.Request, resolve bool) {
+func (h *Handlers) listTicketTypes(w http.ResponseWriter, r *http.Request, resolve bool, isPublic *bool) {
 	_, ok := h.requireUser(w, r)
 	if !ok {
 		return
@@ -766,13 +850,6 @@ func (h *Handlers) listTicketTypes(w http.ResponseWriter, r *http.Request, resol
 
 	limit := parsePageSize(r)
 	offset := parsePageSizeOffset(r)
-
-	var isPublic *bool
-
-	if v := r.URL.Query().Get("is_public"); v != "" {
-		b := v == "true"
-		isPublic = &b
-	}
 
 	types, err := h.Service.ListTicketTypes(r.Context(), limit, offset, isPublic)
 	if err != nil {
@@ -803,8 +880,9 @@ func (h *Handlers) AddAttachment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify the caller owns the ticket — sibling AddReply/GetMyTicket
-	// enforce SubmitterUserID==caller; attachments must match.
-	ticket, err := h.Service.GetTicket(r.Context(), ticketID)
+	// enforce SubmitterUserID==caller; attachments must match. Write pool:
+	// an attach can land in the replica's lag window on a new ticket.
+	ticket, err := h.Service.GetTicketPrimary(r.Context(), ticketID)
 	if err != nil {
 		handleServiceError(w, err)
 		return
@@ -876,7 +954,7 @@ func (h *Handlers) ListAttachments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	attachments, err := h.Service.ListAttachments(r.Context(), ticketID)
+	attachments, err := h.Service.ListAttachmentsPublic(r.Context(), ticketID)
 	if err != nil {
 		handleServiceError(w, err)
 		return

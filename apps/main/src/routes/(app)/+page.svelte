@@ -10,20 +10,30 @@
 	import { ogCardUrl } from '#lib/seo/og.js';
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import { getCsrfToken } from '#lib/api/csrf.svelte.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
 	// Tab bar values — labels match the old FeedTabs component. The active tab
 	// comes from the server load (data.tab); switching calls goto() so SvelteKit
 	// re-runs the load function for the new tab's per-tab feed data.
-	// The Global tab (§126 M5 remote timeline) only shows when the
+	// The Thread tab is a link, not a feed — its href renders a real <a> to
+	// the /thread index (client-side nav + hover prefetch, never a reload).
+	// It only shows when feature.forum (the /thread route gate) is on. The
+	// Global tab (§126 M5 remote timeline) likewise only shows when the
 	// feature.federation flag is on — the backend 404s its surface otherwise.
 	const tabs = $derived<UrlTab[]>(
 		data.authed
 			? [
 					{ value: 'for_you', label: t('feed.tab.for_you') },
 					{ value: 'following', label: t('feed.tab.following') },
-					{ value: 'thread', label: t('feed.tab.thread', 'Thread') },
+					...(page.data.features?.['feature.forum']
+						? [{ value: 'thread', label: t('feed.tab.thread', 'Thread'), href: '/thread' }]
+						: []),
 					...(page.data.features?.['feature.federation']
 						? [{ value: 'global', label: t('feed.tab.global', 'Global') }]
 						: [])
@@ -49,7 +59,7 @@
 		'@context': 'https://schema.org',
 		'@type': 'WebSite',
 		name: t('app.name'),
-		url: page.url.origin
+		url: siteOrigin
 	});
 
 	// Fetch context for Page Builder blocks (newsletter, widgets, etc.).
@@ -63,7 +73,10 @@
 					csrfToken: data.csrfToken ?? getCsrfToken() ?? null,
 					// X-JC-Surface for scoped feature-flag resolution on
 					// block-level backend fetches.
-					surface: 'main'
+					surface: 'main',
+					// Resolved flags so flag-gated blocks (newsletter signup)
+					// hide instead of rendering a form that 404s on submit.
+					features: (page.data.features ?? {}) as Record<string, boolean>
 			  }
 			: undefined
 	);
@@ -90,6 +103,7 @@
 		fetchCtx={fetchCtx}
 		geoCountry={data.contentCountry}
 		guestHome={data.home}
+		features={(page.data.features ?? {}) as Record<string, boolean>}
 	/>
 {:else if data.landing}
 	<!-- ADR-058 §5 Exception #3: guest Page Builder landing page (or default seed) -->
@@ -99,6 +113,7 @@
 		fetchCtx={fetchCtx}
 		geoCountry={data.contentCountry}
 		guestHome={data.home}
+		features={(page.data.features ?? {}) as Record<string, boolean>}
 	/>
 {:else}
 	<!-- Authenticated home timeline — dynamic import keeps the feed stack out

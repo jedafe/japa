@@ -49,7 +49,7 @@
 		try {
 			const params = new URLSearchParams();
 			params.set('page_size', String(pageSize));
-			params.set('page', String(page + 1)); // backend is 1-based
+			params.set('page', String(page)); // backend is 1-based
 			if (filters.user_id) params.set('user_id', filters.user_id);
 			if (filters.currency) params.set('currency', filters.currency);
 			if (filters.from) params.set('from', filters.from);

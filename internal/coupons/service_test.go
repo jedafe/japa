@@ -228,3 +228,20 @@ func TestValidateCouponWriteURLs(t *testing.T) {
 		t.Errorf("expected ErrInvalidURL, got %v", err)
 	}
 }
+
+func TestNormalizeCouponInputExpiresAtPrecedence(t *testing.T) {
+	canonical := pgtype.Timestamptz{Time: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), Valid: true}
+	legacy := pgtype.Timestamptz{Time: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC), Valid: true}
+
+	input := CreateCouponInput{ValidUntil: &legacy}
+	normalizeCouponInput(&input)
+	if input.ExpiresAt == nil || !input.ExpiresAt.Time.Equal(legacy.Time) {
+		t.Fatal("legacy valid_until should fold into expires_at")
+	}
+
+	input = CreateCouponInput{ExpiresAt: &canonical, ValidUntil: &legacy}
+	normalizeCouponInput(&input)
+	if input.ExpiresAt == nil || !input.ExpiresAt.Time.Equal(canonical.Time) {
+		t.Fatal("explicit expires_at must win when both spellings are present")
+	}
+}

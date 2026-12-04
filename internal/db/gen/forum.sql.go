@@ -593,7 +593,7 @@ SELECT fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN fr.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_replies fr
 LEFT JOIN users u ON u.id = fr.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = fr.author_user_id
@@ -624,7 +624,7 @@ type GetForumReplyByIDWithAuthorRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 // Returns a single reply with author details. Used for the accepted-answer
@@ -740,7 +740,7 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
  vote_score, reply_count, view_count, bookmark_count, edit_window_minutes,
  is_edited, created_at, updated_at, deleted_at, created_by_user_id
 FROM forum_threads
-WHERE slug = $1 AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL
 `
 
 type GetForumThreadBySlugRow struct {
@@ -809,7 +809,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  CASE WHEN ft.solved_by_user_id IS NULL THEN NULL ELSE COALESCE(su.public_username, su.username) END AS solved_by_username,
  CASE WHEN ft.solved_by_user_id IS NULL THEN NULL ELSE sup.display_name END AS solved_by_display_name,
  s.name AS space_name,
@@ -826,8 +826,8 @@ LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
 LEFT JOIN users su ON su.id = ft.solved_by_user_id
 LEFT JOIN user_profiles sup ON sup.user_id = ft.solved_by_user_id
 LEFT JOIN spaces s ON s.id = ft.space_id
-WHERE (ft.slug = $1 OR c.slug = $1) AND ft.deleted_at IS NULL
-ORDER BY (ft.slug = $1) DESC
+WHERE (LOWER(ft.slug) = LOWER($1) OR LOWER(c.slug) = LOWER($1)) AND ft.deleted_at IS NULL
+ORDER BY (LOWER(ft.slug) = LOWER($1)) DESC
 LIMIT 1
 `
 
@@ -857,7 +857,7 @@ type GetForumThreadBySlugWithDetailsRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 	SolvedByUsername       interface{}        `json:"solved_by_username"`
 	SolvedByDisplayName    interface{}        `json:"solved_by_display_name"`
 	SpaceName              *string            `json:"space_name"`
@@ -1065,7 +1065,7 @@ SELECT fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN fr.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_replies fr
 LEFT JOIN users u ON u.id = fr.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = fr.author_user_id
@@ -1093,7 +1093,7 @@ type GetTopReplyForThreadRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 // Returns the highest-voted non-deleted reply for a thread. Used as the
@@ -1364,7 +1364,7 @@ SELECT fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN fr.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_replies fr
 LEFT JOIN users u ON u.id = fr.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = fr.author_user_id
@@ -1402,7 +1402,7 @@ type ListForumRepliesByThreadWithAuthorRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 // viewer_can_manage flags author-or-creator ownership for @viewer_id
@@ -1587,13 +1587,18 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
  is_edited, created_at, updated_at, deleted_at
 FROM forum_threads
 WHERE deleted_at IS NULL
- AND (created_at < $1 OR ($1 IS NULL))
+ AND (
+ ($1::timestamptz IS NULL)
+ OR (created_at < $1)
+ OR (created_at = $1 AND ($2::uuid IS NULL OR id < $2))
+ )
 ORDER BY created_at DESC, id DESC
-LIMIT $2
+LIMIT $3
 `
 
 type ListForumThreadsParams struct {
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
 }
 
@@ -1622,7 +1627,7 @@ type ListForumThreadsRow struct {
 }
 
 func (q *Queries) ListForumThreads(ctx context.Context, arg ListForumThreadsParams) ([]ListForumThreadsRow, error) {
-	rows, err := q.db.Query(ctx, listForumThreads, arg.CursorCreatedAt, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listForumThreads, arg.CursorCreatedAt, arg.CursorID, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -1671,14 +1676,19 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
 FROM forum_threads
 WHERE author_user_id = $1
  AND deleted_at IS NULL
- AND (created_at < $2 OR ($2 IS NULL))
+ AND (
+ ($2::timestamptz IS NULL)
+ OR (created_at < $2)
+ OR (created_at = $2 AND ($3::uuid IS NULL OR id < $3))
+ )
 ORDER BY created_at DESC, id DESC
-LIMIT $3
+LIMIT $4
 `
 
 type ListForumThreadsByAuthorParams struct {
 	AuthorUserID    pgtype.UUID        `json:"author_user_id"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
 }
 
@@ -1707,7 +1717,12 @@ type ListForumThreadsByAuthorRow struct {
 }
 
 func (q *Queries) ListForumThreadsByAuthor(ctx context.Context, arg ListForumThreadsByAuthorParams) ([]ListForumThreadsByAuthorRow, error) {
-	rows, err := q.db.Query(ctx, listForumThreadsByAuthor, arg.AuthorUserID, arg.CursorCreatedAt, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listForumThreadsByAuthor,
+		arg.AuthorUserID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1758,7 +1773,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level,
@@ -1840,7 +1855,7 @@ type ListForumThreadsByAuthorWithDetailsRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 	SpaceName              *string            `json:"space_name"`
 	SpaceSlug              *string            `json:"space_slug"`
 	SpaceLevel             *string            `json:"space_level"`
@@ -1917,14 +1932,19 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
 FROM forum_threads
 WHERE space_id = $1
  AND deleted_at IS NULL
- AND (created_at < $2 OR ($2 IS NULL))
+ AND (
+ ($2::timestamptz IS NULL)
+ OR (created_at < $2)
+ OR (created_at = $2 AND ($3::uuid IS NULL OR id < $3))
+ )
 ORDER BY created_at DESC, id DESC
-LIMIT $3
+LIMIT $4
 `
 
 type ListForumThreadsBySpaceParams struct {
 	SpaceID         pgtype.UUID        `json:"space_id"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
 }
 
@@ -1953,7 +1973,12 @@ type ListForumThreadsBySpaceRow struct {
 }
 
 func (q *Queries) ListForumThreadsBySpace(ctx context.Context, arg ListForumThreadsBySpaceParams) ([]ListForumThreadsBySpaceRow, error) {
-	rows, err := q.db.Query(ctx, listForumThreadsBySpace, arg.SpaceID, arg.CursorCreatedAt, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listForumThreadsBySpace,
+		arg.SpaceID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2004,7 +2029,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level
@@ -2073,7 +2098,7 @@ type ListForumThreadsBySpaceWithDetailsRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 	SpaceName              *string            `json:"space_name"`
 	SpaceSlug              *string            `json:"space_slug"`
 	SpaceLevel             *string            `json:"space_level"`
@@ -2147,14 +2172,19 @@ FROM forum_threads ft
 JOIN content_tags ct ON ct.content_id = ft.content_id
 WHERE ct.tag_id = $1
  AND ft.deleted_at IS NULL
- AND (ft.created_at < $2 OR ($2 IS NULL))
+ AND (
+ ($2::timestamptz IS NULL)
+ OR (ft.created_at < $2)
+ OR (ft.created_at = $2 AND ($3::uuid IS NULL OR ft.id < $3))
+ )
 ORDER BY ft.created_at DESC, ft.id DESC
-LIMIT $3
+LIMIT $4
 `
 
 type ListForumThreadsByTagParams struct {
 	TagID           pgtype.UUID        `json:"tag_id"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
 }
 
@@ -2183,7 +2213,12 @@ type ListForumThreadsByTagRow struct {
 }
 
 func (q *Queries) ListForumThreadsByTag(ctx context.Context, arg ListForumThreadsByTagParams) ([]ListForumThreadsByTagRow, error) {
-	rows, err := q.db.Query(ctx, listForumThreadsByTag, arg.TagID, arg.CursorCreatedAt, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listForumThreadsByTag,
+		arg.TagID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2234,7 +2269,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level,
@@ -2317,7 +2352,7 @@ type ListForumThreadsByTagWithDetailsRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 	SpaceName              *string            `json:"space_name"`
 	SpaceSlug              *string            `json:"space_slug"`
 	SpaceLevel             *string            `json:"space_level"`
@@ -2396,7 +2431,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level,
@@ -2479,7 +2514,7 @@ type ListForumThreadsWithDetailsRow struct {
 	AuthorDisplayName      interface{}        `json:"author_display_name"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 	SpaceName              *string            `json:"space_name"`
 	SpaceSlug              *string            `json:"space_slug"`
 	SpaceLevel             *string            `json:"space_level"`

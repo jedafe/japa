@@ -2,7 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { enhance } from '$app/forms';
 	import { beforeNavigate, goto } from '$app/navigation';
-	import { confirmDialog } from '@japaconnect/ui';
+	import { confirmDialog, suggestSlug } from '@japaconnect/ui';
 	import AppShell from '#lib/components/shell/AppShell.svelte';
 	import DocEditor from '#lib/components/docs/DocEditor.svelte';
 	import FeatureImageField from '#lib/components/docs/FeatureImageField.svelte';
@@ -93,13 +93,9 @@
 		)
 	);
 
-	function slugify(s: string): string {
-		return s.normalize('NFD').replace(/[̀-ͯ]/g, '').// fold diacritics — "Guides d'étude" → "guides-detude"
-		toLowerCase().trim().replace(/[^a-z0-9\s-]/g, '').replace(/[\s_]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-	}
 
 	function onTitleInput() {
-		if (!slugTouched) slug = slugify(title);
+		if (!slugTouched) slug = suggestSlug(title);
 	}
 
 	// Category/subcategory suggestions — managed catalog (docs.categories)

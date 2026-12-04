@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/literals"
+	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -194,9 +195,10 @@ func (s *DMStore) GetUserConversations(ctx context.Context, userID pgtype.UUID, 
 	})
 }
 
-// InsertDMMessage inserts a new message into a conversation. mc carries
-// the optional structured context (000941) — nil for plain DMs.
-func (s *DMStore) InsertDMMessage(ctx context.Context, conversationID, senderID pgtype.UUID, body string, mc *DMMessageContext, asOrg bool) error {
+// InsertDMMessage inserts a new message into a conversation and returns
+// the stored row. mc carries the optional structured context (000941) —
+// nil for plain DMs.
+func (s *DMStore) InsertDMMessage(ctx context.Context, conversationID, senderID pgtype.UUID, body string, mc *DMMessageContext, asOrg bool) (gen.DmMessage, error) {
 	p := gen.InsertDMMessageParams{
 		ConversationID: conversationID,
 		SenderID:       senderID,
@@ -361,8 +363,9 @@ func (s *DMStore) CreateMessageRequest(ctx context.Context, requesterID, recipie
 }
 
 // UpdateMessageRequestStatus updates the status of a message request by its
-// dm_requests.id.
-func (s *DMStore) UpdateMessageRequestStatus(ctx context.Context, requestID pgtype.UUID, status string) error {
+// dm_requests.id — atomically, only while still pending. Returns rows
+// affected (0 = the request was already resolved by a racing action).
+func (s *DMStore) UpdateMessageRequestStatus(ctx context.Context, requestID pgtype.UUID, status string) (int64, error) {
 	return s.write.UpdateMessageRequestStatus(ctx, gen.UpdateMessageRequestStatusParams{
 		ID: requestID,
 
@@ -625,6 +628,12 @@ var (
 	// recipient (spoofed privacy-bypass attempt or stale entity id).
 	ErrDMInvalidContext = errors.New("invalid message context")
 	ErrDMNotParticipant = errors.New("user is not a participant in this conversation")
+	// The 15-minute edit window (Section 48) is enforced in the
+	// EditDMMessage WHERE clause — this sentinel lets the service report
+	// an expired-window edit as an error instead of a silent 200 no-op
+	// (the :exec affects 0 rows without error).
+	ErrDMEditWindowExpired = errors.New("message edit window has expired")
+	ErrDMMessageDeleted    = errors.New("message has been deleted")
 )
 
 // GetOrCreateConversation gets existing or creates new DM conversation.
@@ -836,23 +845,25 @@ func (s *DMService) GetOrCreateConversation(ctx context.Context, senderID, recip
 	return ConversationResult{Conversation: conv, IsNew: true}, nil
 }
 
-// SendMessage sends a message in a conversation.
-func (s *DMService) SendMessage(ctx context.Context, conversationID, senderID pgtype.UUID, body string) error {
+// SendMessage sends a message in a conversation and returns the stored
+// row — the API response carries the real message id so clients can
+// replace their optimistic temp-id bubbles.
+func (s *DMService) SendMessage(ctx context.Context, conversationID, senderID pgtype.UUID, body string) (gen.DmMessage, error) {
 	return s.SendMessageWithContext(ctx, conversationID, senderID, body, nil)
 }
 
 // SendMessageWithContext stores an optional structured context on the
 // message row (000941) — the first DM of a listing-initiated conversation
 // carries the listing so the thread renders a context card.
-func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, senderID pgtype.UUID, body string, mc *DMMessageContext) error {
+func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, senderID pgtype.UUID, body string, mc *DMMessageContext) (gen.DmMessage, error) {
 	if body == "" {
-		return errors.New("message body cannot be empty")
+		return gen.DmMessage{}, errors.New("message body cannot be empty")
 	}
 
 	// Verify the sender is a participant in this conversation.
 	conv, err := s.store.GetConversationByID(ctx, conversationID)
 	if err != nil {
-		return fmt.Errorf("verifying conversation access: %w", err)
+		return gen.DmMessage{}, fmt.Errorf("verifying conversation access: %w", err)
 	}
 
 	// 000942 — org conversations admit any org member as the org side;
@@ -862,14 +873,14 @@ func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, 
 	if conv.ConversationType == "org" && conv.Participant1ID != senderID {
 		member, mErr := s.store.IsOrgMember(ctx, conv.OrgID, senderID)
 		if mErr != nil {
-			return fmt.Errorf("checking org membership: %w", mErr)
+			return gen.DmMessage{}, fmt.Errorf("checking org membership: %w", mErr)
 		}
 		if !member {
-			return ErrDMNotParticipant
+			return gen.DmMessage{}, ErrDMNotParticipant
 		}
 		asOrg = true
 	} else if conv.ConversationType != "org" && conv.Participant1ID != senderID && conv.Participant2ID != senderID {
-		return ErrDMNotParticipant
+		return gen.DmMessage{}, ErrDMNotParticipant
 	}
 
 	// A later block must prevent further interaction even on existing
@@ -884,16 +895,17 @@ func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, 
 		}
 		blocked, bErr := s.store.IsBlocked(ctx, senderID, peer)
 		if bErr != nil {
-			return fmt.Errorf("checking block status: %w", bErr)
+			return gen.DmMessage{}, fmt.Errorf("checking block status: %w", bErr)
 		}
 		if blocked {
-			return ErrDMBlocked
+			return gen.DmMessage{}, ErrDMBlocked
 		}
 	}
 
 	// Insert the message.
-	if err := s.store.InsertDMMessage(ctx, conversationID, senderID, body, mc, asOrg); err != nil {
-		return fmt.Errorf("inserting dm message: %w", err)
+	msg, err := s.store.InsertDMMessage(ctx, conversationID, senderID, body, mc, asOrg)
+	if err != nil {
+		return gen.DmMessage{}, fmt.Errorf("inserting dm message: %w", err)
 	}
 
 	// 000942 — notification/unread targets by conversation shape:
@@ -912,7 +924,7 @@ func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, 
 	case conv.ConversationType == "org":
 		members, mErr := s.store.ListOrgMembers(ctx, conv.OrgID)
 		if mErr != nil {
-			return fmt.Errorf("listing org members: %w", mErr)
+			return gen.DmMessage{}, fmt.Errorf("listing org members: %w", mErr)
 		}
 		notifyIDs = append(notifyIDs, members...)
 	default:
@@ -925,13 +937,16 @@ func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, 
 
 	// Increment the external user's DB counter when an org member sends —
 	// org members read unread from dm_org_read_state instead.
+	// Post-commit side-effects — the message is already stored. A failed
+	// counter or preview write must degrade to a stale badge/preview, not
+	// a client-visible 500 that invites a duplicate retry.
 	if conv.ConversationType == "org" && asOrg && conv.Participant1ID.Valid {
 		if err := s.store.IncrementUnreadCount(ctx, conversationID, conv.Participant1ID); err != nil {
-			return fmt.Errorf("incrementing unread count: %w", err)
+			slog.Error("incrementing unread count", "conversation_id", conversationID, "error", err)
 		}
 	} else if conv.ConversationType == "dm" && len(notifyIDs) > 0 {
 		if err := s.store.IncrementUnreadCount(ctx, conversationID, notifyIDs[0]); err != nil {
-			return fmt.Errorf("incrementing unread count: %w", err)
+			slog.Error("incrementing unread count", "conversation_id", conversationID, "error", err)
 		}
 	}
 
@@ -960,12 +975,15 @@ func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, 
 	// Update conversation last message. The timestamp is set to now() in
 	// SQL (BUG-001: previously passed a zero-time pgtype.Timestamptz).
 	if err := s.store.UpdateConversationLastMessage(ctx, conversationID, previewPtr); err != nil {
-		return fmt.Errorf("updating conversation last message: %w", err)
+		slog.Error("updating conversation last message", "conversation_id", conversationID, "error", err)
 	}
 
 	// Broadcast DM message event via WebSocket hub. §14: resolve {{...}} —
 	// the live event has no later read-path resolution.
 	payload := map[string]interface{}{
+		// Real message id — clients swap their optimistic temp-id bubbles
+		// and report/edit/delete need the stored id, not a random UUID.
+		"id":              msg.ID.String(),
 		"conversation_id": conversationID.String(),
 		"sender_id":       senderID.String(),
 		"body":            s.resolveDMText(ctx, body),
@@ -1003,7 +1021,7 @@ func (s *DMService) SendMessageWithContext(ctx context.Context, conversationID, 
 		s.enqueueDMNotifyMessage(ctx, uid, senderID, conversationID, preview)
 	}
 
-	return nil
+	return msg, nil
 }
 
 // GetConversations returns user's conversations with unread counts plus the
@@ -1058,6 +1076,15 @@ func (s *DMService) GetConversations(ctx context.Context, userID pgtype.UUID, q,
 			if r.OrgSlug != "" {
 				slug := r.OrgSlug
 				infos[i].OrgSlug = &slug
+			}
+			// External user (p1) views the org as the other party — resolve
+			// its logo_media_id to a displayable URL (imgproxy thumb,
+			// same as org endpoints).
+			if r.Participant1ID == userID {
+				if u := media.URLFromParts(r.OrgLogoStorageBucket, r.OrgLogoStoragePath,
+					media.ImageProxyOpts{Width: 128, Height: 128, Format: "webp"}); u != nil {
+					infos[i].OtherAvatarURL = *u
+				}
 			}
 		}
 
@@ -1261,15 +1288,28 @@ func (s *DMService) HandleMessageRequest(ctx context.Context, requestID, userID 
 		return "", ErrDMRequestAlreadyResolved
 	}
 
+	// The guarded UPDATE below makes the pending→resolved transition atomic
+	// — 0 rows means a racing action already resolved the request.
+	updateStatus := func(status string) error {
+		n, err := s.store.UpdateMessageRequestStatus(ctx, requestID, status)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrDMRequestAlreadyResolved
+		}
+		return nil
+	}
+
 	switch action {
 	case MessageRequestAccepted:
-		if err := s.store.UpdateMessageRequestStatus(ctx, requestID, MessageRequestAccepted); err != nil {
+		if err := updateStatus(MessageRequestAccepted); err != nil {
 			return "", err
 		}
 
 		return dmReq.ConversationID.String(), nil
 	case MessageRequestDeclined:
-		return "", s.store.UpdateMessageRequestStatus(ctx, requestID, MessageRequestDeclined)
+		return "", updateStatus(MessageRequestDeclined)
 	case MessageRequestBlocked:
 		// Section 48: block = decline + add requester to user_blocks so they
 		// can no longer DM or see the recipient's content (Section 41).
@@ -1287,7 +1327,7 @@ func (s *DMService) HandleMessageRequest(ctx context.Context, requestID, userID 
 			return "", fmt.Errorf("creating user block: %w", err)
 		}
 
-		if err := s.store.UpdateMessageRequestStatus(ctx, requestID, MessageRequestBlocked); err != nil {
+		if err := updateStatus(MessageRequestBlocked); err != nil {
 			return "", err
 		}
 
@@ -1428,6 +1468,18 @@ func (s *DMService) EditMessage(ctx context.Context, conversationID, messageID, 
 
 	if msg.SenderID != senderID {
 		return ErrDMNotSender
+	}
+
+	// The EditDMMessage WHERE clause also filters deleted_at IS NULL and
+	// the 15-minute window — but :exec silently affects 0 rows on either,
+	// so both conditions are surfaced explicitly rather than returning a
+	// misleading success.
+	if msg.DeletedAt.Valid {
+		return ErrDMMessageDeleted
+	}
+
+	if !msg.CreatedAt.Valid || time.Since(msg.CreatedAt.Time) > 15*time.Minute {
+		return ErrDMEditWindowExpired
 	}
 
 	if err := s.store.EditDMMessage(ctx, messageID, conversationID, senderID, body); err != nil {

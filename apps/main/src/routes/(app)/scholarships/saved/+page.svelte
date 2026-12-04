@@ -44,9 +44,19 @@
 		return 'bg-[var(--color-surface-subtle)] text-[var(--color-text-subtle)]';
 	}
 
+
+	function saveTarget(savedItem: SavedScholarship): string {
+		return savedItem.scholarship.id || savedItem.scholarship.guide_id;
+	}
+
+	function detailUrl(scholarship: SavedScholarship['scholarship']): string {
+		if (scholarship.guide_id) return `/scholarships/${scholarship.guide_id}`;
+		return `/radar/feed/${scholarship.id}?item_type=scholarship`;
+	}
+
 	async function updateStatus(savedItem: SavedScholarship, status: string) {
 		updating[savedItem.id] = true;
-		const res = await api.patch(`/scholarships/${savedItem.scholarship.guide_id}/save`, { status });
+		const res = await api.patch(`/scholarships/${saveTarget(savedItem)}/save`, { status });
 		if (!res.error) {
 			saved = saved.map((s) => (s.id === savedItem.id ? { ...s, status } : s));
 		}
@@ -55,7 +65,7 @@
 
 	async function unsave(savedItem: SavedScholarship) {
 		updating[savedItem.id] = true;
-		const res = await api.delete(`/scholarships/${savedItem.scholarship.guide_id}/save`);
+		const res = await api.delete(`/scholarships/${saveTarget(savedItem)}/save`);
 		if (!res.error) {
 			saved = saved.filter((s) => s.id !== savedItem.id);
 		}
@@ -64,7 +74,7 @@
 
 	async function updateNotes(savedItem: SavedScholarship, notes: string) {
 		updating[savedItem.id] = true;
-		const res = await api.patch(`/scholarships/${savedItem.scholarship.guide_id}/save`, { notes });
+		const res = await api.patch(`/scholarships/${saveTarget(savedItem)}/save`, { notes });
 		if (!res.error) {
 			saved = saved.map((s) => (s.id === savedItem.id ? { ...s, notes } : s));
 		}
@@ -73,7 +83,7 @@
 
 	async function updateReminder(savedItem: SavedScholarship, remindBeforeDays: number) {
 		updating[savedItem.id] = true;
-		const res = await api.patch(`/scholarships/${savedItem.scholarship.guide_id}/save`, { remind_before_days: remindBeforeDays });
+		const res = await api.patch(`/scholarships/${saveTarget(savedItem)}/save`, { remind_before_days: remindBeforeDays });
 		if (!res.error) {
 			saved = saved.map((s) => (s.id === savedItem.id ? { ...s, remind_before_days: remindBeforeDays } : s));
 		}
@@ -174,7 +184,7 @@
 						<div class="flex items-start justify-between gap-3">
 							<div class="min-w-0 flex-1">
 								<a
-									href="/scholarships/{s.guide_id}"
+									href={detailUrl(s)}
 									class="text-sm font-semibold text-[var(--color-text)] hover:text-[var(--color-primary-text)]"
 								>
 									{s.title}

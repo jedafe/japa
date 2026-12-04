@@ -50,6 +50,8 @@ type OrgDTO struct {
 	JapaconnectSpaceSlug string  `json:"japaconnect_space_slug,omitempty"`
 	JapaconnectOrgID     string  `json:"japaconnect_org_id,omitempty"`
 	ClaimStatus          string  `json:"claim_status"`
+	SyncSource           string  `json:"sync_source,omitempty"`
+	PairingVerified      bool    `json:"pairing_verified,omitempty"`
 	IsVerified           bool    `json:"is_verified"`
 	IsActive             bool    `json:"is_active"`
 	IsCommunitySubmitted bool    `json:"is_community_submitted"`
@@ -773,15 +775,24 @@ func (s *Service) ResolveClaim(ctx context.Context, id pgtype.UUID, approve bool
 }
 
 // rowToDTO converts an OrgRow (joined query result) to an OrgDTO.
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 func rowToDTO(r OrgRow) OrgDTO {
 	dto := OrgDTO{
 		ID:                   r.ID.String(),
 		Name:                 r.Name,
 		Slug:                 r.Slug,
 		OrgType:              r.OrgType,
-		OriginCommunity:      r.OriginCommunity,
+		OriginCommunity:      derefStr(r.OriginCommunity),
 		ClaimStatus:          r.ClaimStatus,
 		IsVerified:           r.IsVerified,
+		PairingVerified:      r.PairingVerifiedAt.Valid,
+		SyncSource:           derefStr(r.SyncSource),
 		IsActive:             r.IsActive,
 		IsCommunitySubmitted: r.IsCommunitySubmitted,
 		Status:               r.Status,

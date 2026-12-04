@@ -19,6 +19,11 @@
 import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	// SavedScholarship is exported from +page.server.ts as
 	// SavedScholarshipView and inferred by $types via PageData, but we
 	// redeclare the interface here for direct use in component state
@@ -28,6 +33,7 @@ import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 	interface SavedScholarship {
 		id: string;
 		guide_id: string;
+		scholarship_id: string;
 		title: string;
 		slug: string;
 		summary?: string;
@@ -203,6 +209,16 @@ const hasActiveFilters = $derived(
 	const showingStart = $derived((data.currentPage - 1) * data.pageSize + 1);
 	const showingEnd = $derived(Math.min(data.currentPage * data.pageSize, data.total));
 
+
+	function saveTarget(saved: SavedScholarship): string {
+		return saved.scholarship_id || saved.guide_id;
+	}
+
+	function savedDetailUrl(saved: SavedScholarship): string {
+		if (saved.guide_id) return `/scholarships/${saved.guide_id}`;
+		return `/radar/feed/${saved.scholarship_id}?item_type=scholarship`;
+	}
+
 	async function toggleSave(s: Scholarship) {
 		if (!authed) return;
 		if (savedIds.has(s.guide_id)) {
@@ -226,6 +242,7 @@ const hasActiveFilters = $derived(
 				{
 					id: s.guide_id,
 					guide_id: s.guide_id,
+					scholarship_id: s.id,
 					title: s.title,
 					slug: s.slug,
 					summary: s.summary,
@@ -243,7 +260,7 @@ const hasActiveFilters = $derived(
 	// the select reverts to the previous value via Svelte's reactivity.
 	async function updateStatus(saved: SavedScholarship, status: string) {
 		const prev = saved.status;
-		const res = await api.patch(`/scholarships/${saved.guide_id}/save`, { status });
+		const res = await api.patch(`/scholarships/${saveTarget(saved)}/save`, { status });
 		if (res.error) {
 			// Revert: re-assign the object so Svelte re-renders the select.
 			savedScholarships.splice(savedScholarships.indexOf(saved), 1, { ...saved, status: prev });
@@ -303,7 +320,7 @@ const hasActiveFilters = $derived(
 							'@type': 'EducationalOccupationalProgram',
 							name: s.title,
 							description: s.summary,
-							url: `${page.url.origin}/scholarships/${s.guide_id}`
+							url: `${siteOrigin}/scholarships/${s.guide_id}`
 						}
 					}))
 				})
@@ -344,8 +361,8 @@ const hasActiveFilters = $derived(
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:type" content="website" />
-	<link rel="canonical" href={`${page.url.origin}${page.url.pathname}`} />
-	<meta property="og:url" content={`${page.url.origin}${page.url.pathname}`} />
+	<link rel="canonical" href={`${siteOrigin}${page.url.pathname}`} />
+	<meta property="og:url" content={`${siteOrigin}${page.url.pathname}`} />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:title" content={title} />
@@ -554,12 +571,12 @@ const hasActiveFilters = $derived(
 					</a>
 				</div>
 				<div class="space-y-2">
-					{#each savedScholarships as saved (saved.guide_id)}
+					{#each savedScholarships as saved (saved.id)}
 						<div class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
 							<div class="flex items-start justify-between gap-3">
 								<div class="min-w-0 flex-1">
 									<a
-										href="/scholarships/{saved.guide_id}"
+										href={savedDetailUrl(saved)}
 										class="truncate text-sm font-medium text-[var(--color-text)] hover:text-[var(--color-primary-text)]"
 									>
 										{saved.title}

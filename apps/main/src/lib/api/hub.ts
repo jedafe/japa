@@ -99,10 +99,37 @@ export const setCurrencyPreference = (currencyCode: string) =>
 export const listCurrencies = () =>
 	api.get<Array<{ code: string; name: string; symbol: string }>>('/currencies');
 export const listCreditPacks = () => api.get<Array<unknown>>('/wallet/credit-packs');
-export const purchaseCredits = (body: { pack_id?: string; credit_amount?: number; currency?: string; provider?: string }) =>
+// Rule 9: financial endpoints require an Idempotency-Key. Callers pass a
+// stable key per attempt intent (minted when the user opens the confirm
+// flow / first submits) so a retried request replays instead of
+// re-executing — a fresh key per call would defeat the middleware.
+/**
+ * Mint-or-reuse an Idempotency-Key per attempt scope. Build the scope from
+ * the action + submitted params (e.g. `purchase|${packId}|${amount}`):
+ * retries of the same intent reuse the key and replay server-side, while a
+ * changed body or a new action gets a fresh key and executes. Call
+ * `drop(scope)` on success so a future identical intent re-executes.
+ */
+export function createIdemKeys() {
+	const keys = new Map<string, string>();
+	return {
+		for(scope: string): string {
+			let key = keys.get(scope);
+			if (!key) {
+				key = crypto.randomUUID();
+				keys.set(scope, key);
+			}
+			return key;
+		},
+		drop(scope: string): void {
+			keys.delete(scope);
+		}
+	};
+}
+
+export const purchaseCredits = (body: { pack_id?: string; credit_amount?: number; currency?: string; provider?: string }, idemKey?: string) =>
 	api.post<{ checkout_url?: string }>('/wallet/purchase-credits', body, {
-		// Rule 9: financial endpoints require an Idempotency-Key.
-		'Idempotency-Key': crypto.randomUUID()
+		'Idempotency-Key': idemKey ?? crypto.randomUUID()
 	});
 
 export const listWithdrawalProviders = () => api.get<string[]>('/wallet/withdraw/providers');
@@ -114,11 +141,22 @@ export const provisionStablecoinWallet = () =>
 
 // Fiat top-up — returns the Crossmint-hosted checkout URL; USDC/USDT is
 // delivered directly to the member's wallet address (§128, no custody).
-export const createStablecoinOnramp = (body: { asset: string; fiat_currency?: string }) =>
+export const createStablecoinOnramp = (body: { asset: string; fiat_currency?: string }, idemKey?: string) =>
 	api.post<{ url?: string; token?: string; id?: string }>('/me/funding/onramp-session', body, {
-		// Rule 9: financial endpoints require an Idempotency-Key.
-		'Idempotency-Key': crypto.randomUUID()
+		'Idempotency-Key': idemKey ?? crypto.randomUUID()
 	});
+
+// POST /auth/step-up (SEC-W-015) mints a short-lived, single-use scoped
+// token after fresh password/TOTP verification. Its response is top-level,
+// not the standard { data } envelope, so read the raw envelope.
+export const requestStepUp = async (body: { password?: string; code?: string }) => {
+	const res = await api.postEnvelope<never>('/auth/step-up', body);
+	const envelope = res.envelope as { step_up_token?: string; expires_in?: number } | null;
+	return {
+		...res,
+		data: envelope?.step_up_token ? { step_up_token: envelope.step_up_token, expires_in: envelope.expires_in ?? 0 } : null
+	};
+};
 
 export const calculateWithdrawal = (body: { credit_amount: number; currency_code?: string }) =>
 	api.post<{
@@ -132,7 +170,7 @@ export const calculateWithdrawal = (body: { credit_amount: number; currency_code
 		net_amount: number;
 	}>('/wallet/withdraw/calculate', body);
 
-export const createWithdrawal = (body: { credit_amount: number; currency_code?: string; payout_method_id?: string }) =>
+export const createWithdrawal = (body: { credit_amount: number; currency_code?: string; payout_method_id?: string; step_up_token?: string }, idemKey?: string) =>
 	api.post<{
 		id: string;
 		credit_amount: number;
@@ -147,7 +185,7 @@ export const createWithdrawal = (body: { credit_amount: number; currency_code?: 
 		'/me/wallet/withdraw',
 		body,
 		{
-			'Idempotency-Key': crypto.randomUUID()
+			'Idempotency-Key': idemKey ?? crypto.randomUUID()
 		}
 	);
 
@@ -158,7 +196,8 @@ export const createWithdrawalMethod = (body: {
 	currency_code: string;
 	is_default?: boolean;
 	metadata?: unknown;
-}) =>
+	step_up_token?: string;
+}, idempotencyKey?: string) =>
 	api.post<{
 		id: string;
 		provider: string;
@@ -169,17 +208,26 @@ export const createWithdrawalMethod = (body: {
 		is_default: boolean;
 		is_active: boolean;
 		metadata?: unknown;
-	}>('/me/wallet/withdrawal-methods', body);
+	}>('/me/wallet/withdrawal-methods', body, idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined);
 
-export const cancelSubscription = () =>
+export const updateWithdrawalMethod = (id: string, body: { is_default?: boolean; is_active?: boolean }) =>
+	api.patch<{
+		id: string;
+		provider: string;
+		label?: string | null;
+		account: string;
+		currency_code?: string | null;
+		is_default: boolean;
+		is_active: boolean;
+	}>(`/me/wallet/withdrawal-methods/${id}`, body);
+
+export const cancelSubscription = (idemKey?: string) =>
 	api.post('/me/subscription/cancel', undefined, {
-		// Rule 9: financial state-change endpoints require an Idempotency-Key.
-		'Idempotency-Key': crypto.randomUUID()
+		'Idempotency-Key': idemKey ?? crypto.randomUUID()
 	});
-export const reactivateSubscription = () =>
+export const reactivateSubscription = (idemKey?: string) =>
 	api.post('/me/subscription/reactivate', undefined, {
-		// Rule 9: financial state-change endpoints require an Idempotency-Key.
-		'Idempotency-Key': crypto.randomUUID()
+		'Idempotency-Key': idemKey ?? crypto.randomUUID()
 	});
 
 export interface PaymentProvider {
@@ -187,6 +235,8 @@ export interface PaymentProvider {
 	name: string;
 	description: string;
 	enabled: boolean;
+	/** §17/ADR-012: provider can run subscription (recurring) checkout — stripe/paystack only. */
+	recurring?: boolean;
 }
 
 export const listPaymentProviders = () => api.get<PaymentProvider[]>('/payment-providers');
@@ -195,10 +245,9 @@ export interface SubscriptionCheckout {
 	checkout_url: string;
 }
 
-export const createSubscription = (plan: string, provider: string) =>
+export const createSubscription = (plan: string, provider: string, idemKey?: string) =>
 	api.post<SubscriptionCheckout>('/subscriptions', { plan, provider }, {
-		// Rule 9: financial state-change endpoints require an Idempotency-Key.
-		'Idempotency-Key': crypto.randomUUID()
+		'Idempotency-Key': idemKey ?? crypto.randomUUID()
 	});
 
 /* ---- danger ---- */

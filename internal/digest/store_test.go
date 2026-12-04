@@ -2,10 +2,21 @@ package digest
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/valkey-io/valkey-go"
+	"github.com/valkey-io/valkey-go/valkeycompat"
+
+	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/db"
 )
 
 // ---------------------------------------------------------------------------
@@ -192,16 +203,22 @@ func TestParsePageParams(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		query     string
-		wantPage  int32
-		wantLimit int32
+		query      string
+		wantPage   int32
+		wantLimit  int32
+		wantOffset int32
 	}{
-		{"defaults", "", 1, 20},
-		{"page and limit", "?page=3&limit=50", 3, 50},
-		{"zero page rejected", "?page=0", 1, 20},
-		{"negative page rejected", "?page=-2", 1, 20},
-		{"non-numeric ignored", "?page=abc&limit=xyz", 1, 20},
-		{"limit over 100 rejected to default", "?limit=500", 1, 20},
+		{"defaults", "", 1, 20, 0},
+		{"page and limit", "?page=3&limit=50", 3, 50, 100},
+		{"zero page rejected", "?page=0", 1, 20, 0},
+		{"negative page rejected", "?page=-2", 1, 20, 0},
+		{"non-numeric ignored", "?page=abc&limit=xyz", 1, 20, 0},
+		{"limit over 100 rejected to default", "?limit=500", 1, 20, 0},
+		{"canonical page_size+page_offset", "?page_size=25&page_offset=50", 3, 25, 50},
+		{"unaligned page_offset kept verbatim", "?page_size=20&page_offset=50", 3, 20, 50},
+		{"page_offset wins over page", "?page=5&page_size=10&page_offset=30", 4, 10, 30},
+		{"negative page_offset rejected to default", "?page_offset=-4", 1, 20, 0},
+		{"page_size wins over limit alias", "?page_size=15&limit=40", 1, 15, 0},
 	}
 
 	for _, tc := range tests {
@@ -210,10 +227,10 @@ func TestParsePageParams(t *testing.T) {
 
 			r := httptest.NewRequest(http.MethodGet, "/admin/digest"+tc.query, nil)
 
-			page, limit := parsePageParams(r)
-			if page != tc.wantPage || limit != tc.wantLimit {
-				t.Errorf("parsePageParams(%q) = (%d, %d), want (%d, %d)",
-					tc.query, page, limit, tc.wantPage, tc.wantLimit)
+			page, limit, offset := parsePageParams(r)
+			if page != tc.wantPage || limit != tc.wantLimit || offset != tc.wantOffset {
+				t.Errorf("parsePageParams(%q) = (%d, %d, %d), want (%d, %d, %d)",
+					tc.query, page, limit, offset, tc.wantPage, tc.wantLimit, tc.wantOffset)
 			}
 		})
 	}
@@ -267,5 +284,111 @@ func TestAllowedSortColumns(t *testing.T) {
 
 	if _, ok := allowedSortColumns["content"]; ok {
 		t.Error("content must not be sortable (JSONB)")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// AdminGenerate — per-admin cooldown lock (audit BUG-013)
+// ---------------------------------------------------------------------------
+
+func newCooldownTestService(t *testing.T) (*Service, *miniredis.Miniredis) {
+	t.Helper()
+
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("failed to start miniredis: %v", err)
+	}
+	t.Cleanup(mr.Close)
+
+	vk, err := valkey.NewClient(valkey.ClientOption{
+		InitAddress:  []string{mr.Addr()},
+		DisableCache: true,
+	})
+	if err != nil {
+		t.Fatalf("valkey connect: %v", err)
+	}
+	t.Cleanup(func() { vk.Close() })
+
+	compat := valkeycompat.NewAdapter(vk)
+
+	// Settings read path resolves via the L2 Valkey cache — seeding it keeps
+	// the nil-pool DB out of the test.
+	settings := config.NewSettings(&db.DB{}, compat)
+	t.Cleanup(settings.Close)
+
+	seed := fmt.Sprintf(`{"value":%q,"created_at":%q}`, "300", time.Now().UTC().Format(time.RFC3339Nano))
+	if err := compat.Set(t.Context(), "jc:settings:digest.admin_generate_cooldown_seconds", seed, 0).Err(); err != nil {
+		t.Fatalf("seed settings cache: %v", err)
+	}
+
+	svc := NewService(nil, settings)
+	svc.SetValkey(compat)
+	return svc, mr
+}
+
+func TestAdminGenerateCooldown(t *testing.T) {
+	t.Parallel()
+
+	svc, mr := newCooldownTestService(t)
+	ctx := t.Context()
+
+	var adminA, adminB pgtype.UUID
+	if err := adminA.Scan("11111111-1111-1111-1111-111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if err := adminB.Scan("22222222-2222-2222-2222-222222222222"); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := svc.AdminGenerate(ctx, adminA, pgtype.UUID{})
+	if err != nil || st != "accepted" {
+		t.Fatalf("first generate = (%q, %v), want (accepted, nil)", st, err)
+	}
+	if !mr.Exists("jc:digest_admin_gen_lock:" + adminA.String()) {
+		t.Fatal("cooldown lock key was not written")
+	}
+
+	if _, err := svc.AdminGenerate(ctx, adminA, pgtype.UUID{}); !errors.Is(err, ErrGenerateCooldown) {
+		t.Fatalf("second generate err = %v, want ErrGenerateCooldown", err)
+	}
+
+	// A different admin is not blocked by A's lock.
+	if _, err := svc.AdminGenerate(ctx, adminB, pgtype.UUID{}); err != nil {
+		t.Fatalf("admin B generate err = %v, want nil", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// AdminUpdate — PATCH validation (audit BUG-023)
+// ---------------------------------------------------------------------------
+
+func TestAdminUpdateValidation(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil)
+	ctx := t.Context()
+
+	var id pgtype.UUID
+	if err := id.Scan("33333333-3333-3333-3333-333333333333"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.AdminUpdate(ctx, id, AdminUpdateInput{}); !errors.Is(err, ErrNoUpdateFields) {
+		t.Errorf("empty input err = %v, want ErrNoUpdateFields", err)
+	}
+
+	badCadence := "daily"
+	if err := svc.AdminUpdate(ctx, id, AdminUpdateInput{Cadence: &badCadence}); !errors.Is(err, ErrInvalidCadence) {
+		t.Errorf("bad cadence err = %v, want ErrInvalidCadence", err)
+	}
+
+	past := time.Now().Add(-time.Hour)
+	if err := svc.AdminUpdate(ctx, id, AdminUpdateInput{ScheduledFor: &past}); !errors.Is(err, ErrInvalidSchedule) {
+		t.Errorf("past schedule err = %v, want ErrInvalidSchedule", err)
+	}
+
+	array := json.RawMessage(`[1,2]`)
+	if err := svc.AdminUpdate(ctx, id, AdminUpdateInput{Content: &array}); !errors.Is(err, ErrInvalidContent) {
+		t.Errorf("array content err = %v, want ErrInvalidContent", err)
 	}
 }

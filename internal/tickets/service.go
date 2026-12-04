@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
@@ -204,10 +205,38 @@ func (s *Service) CreateTicket(ctx context.Context, input CreateTicketInput) (ge
 		return gen.Ticket{}, errors.New("description is required")
 	}
 
+	// tickets.type_id is NOT NULL — every create path (HTTP portal,
+	// form triggers, inbound mail, appeals) must resolve a real type.
+	// An invalid UUID here would otherwise surface as a misleading
+	// "ticket type not found" lookup error.
+	if !input.TypeID.Valid {
+		return gen.Ticket{}, errors.New("type_id is required")
+	}
+
 	// Resolve ticket type for default priority and SLA.
 	ticketType, err := s.store.getTicketTypeByID(ctx, input.TypeID)
 	if err != nil {
 		return gen.Ticket{}, fmt.Errorf("resolving ticket type: %w", err)
+	}
+
+	// Field-group contract (§06/§38): when the type defines custom fields,
+	// required keys must be present and non-empty in field_values. Unknown
+	// keys are tolerated — internal channels stuff metadata (appeal_id,
+	// entity ids) alongside declared fields.
+	if ticketType.FieldGroupID.Valid {
+		typeFields, ferr := s.store.read.ListCustomFieldsByGroup(ctx, ticketType.FieldGroupID)
+		if ferr != nil {
+			return gen.Ticket{}, fmt.Errorf("loading ticket type fields: %w", ferr)
+		}
+		for _, f := range typeFields {
+			if !f.IsRequired {
+				continue
+			}
+			v, ok := input.FieldValues[f.Key]
+			if !ok || v == nil || v == "" {
+				return gen.Ticket{}, fmt.Errorf("%w: field_values.%s is required", errpkg.ErrRequired, f.Key)
+			}
+		}
 	}
 
 	priority := input.Priority
@@ -216,7 +245,7 @@ func (s *Service) CreateTicket(ctx context.Context, input CreateTicketInput) (ge
 	}
 
 	if !ValidPriority(priority) {
-		return gen.Ticket{}, fmt.Errorf("invalid priority %q: must be one of low, normal, high, urgent", priority)
+		return gen.Ticket{}, fmt.Errorf("%w: invalid priority %q: must be one of low, normal, high, urgent", errpkg.ErrInvalid, priority)
 	}
 
 	// Compute SLA breach time. Fall back to tickets.default_sla_hours
@@ -262,7 +291,15 @@ func (s *Service) CreateTicket(ctx context.Context, input CreateTicketInput) (ge
 
 	// Determine submitter email.
 	var submitterEmail *string
-	if input.SubmitterEmail != "" {
+	// A client-supplied email must never steer notifications for an
+	// authenticated submission — the account email is authoritative,
+	// otherwise the ticket system becomes a relay to arbitrary addresses.
+	// Only guest/mail-bridge tickets (no user id) honor the supplied email.
+	if input.SubmitterUserID.Valid {
+		if u, uerr := s.store.read.GetUserByID(ctx, input.SubmitterUserID); uerr == nil && u.Email != "" {
+			submitterEmail = &u.Email
+		}
+	} else if input.SubmitterEmail != "" {
 		submitterEmail = &input.SubmitterEmail
 	}
 
@@ -303,6 +340,13 @@ func (s *Service) CreateTicket(ctx context.Context, input CreateTicketInput) (ge
 // GetTicket retrieves a ticket by ID.
 func (s *Service) GetTicket(ctx context.Context, id pgtype.UUID) (gen.GetTicketByIDRow, error) {
 	return s.store.getTicketByID(ctx, id)
+}
+
+// GetTicketPrimary reads on the write pool — for mutation-adjacent
+// lookups (reply/attach on a just-created ticket) where replica lag
+// would 404 a row the caller just saw created.
+func (s *Service) GetTicketPrimary(ctx context.Context, id pgtype.UUID) (gen.GetTicketByIDRow, error) {
+	return s.store.getTicketByIDPrimary(ctx, id)
 }
 
 // ResolveTicketRef accepts a ticket UUID or its public JC-<number> reference
@@ -411,12 +455,12 @@ func (s *Service) UpdateTicketStatus(ctx context.Context, id pgtype.UUID, input 
 
 	// Validate state machine transition.
 	if !IsValidStatusTransition(oldStatus, newStatus) {
-		return gen.Ticket{}, fmt.Errorf("invalid status transition: %s → %s", oldStatus, newStatus)
+		return gen.Ticket{}, fmt.Errorf("%w: %s → %s", errpkg.ErrInvalidStatusTransition, oldStatus, newStatus)
 	}
 
 	// Resolve or close tickets need resolution note.
 	if newStatus == StatusResolved && input.ResolutionNote == "" {
-		return gen.Ticket{}, errors.New("resolution note is required when resolving a ticket")
+		return gen.Ticket{}, fmt.Errorf("%w: resolution note is required when resolving a ticket", errpkg.ErrRequired)
 	}
 
 	// Update status.
@@ -455,7 +499,7 @@ type UpdateTicketPriorityInput struct {
 // UpdateTicketPriority changes the ticket priority.
 func (s *Service) UpdateTicketPriority(ctx context.Context, id pgtype.UUID, input UpdateTicketPriorityInput) (gen.Ticket, error) {
 	if !ValidPriority(input.Priority) {
-		return gen.Ticket{}, fmt.Errorf("invalid priority %q: must be one of low, normal, high, urgent", input.Priority)
+		return gen.Ticket{}, fmt.Errorf("%w: invalid priority %q: must be one of low, normal, high, urgent", errpkg.ErrInvalid, input.Priority)
 	}
 
 	current, err := s.store.getTicketByID(ctx, id)
@@ -534,7 +578,7 @@ func (s *Service) ResolveTicket(ctx context.Context, id pgtype.UUID, input Resol
 	}
 
 	if !IsValidStatusTransition(TicketStatus(current.Status), StatusResolved) {
-		return gen.Ticket{}, fmt.Errorf("ticket cannot be resolved from status: %s", current.Status)
+		return gen.Ticket{}, fmt.Errorf("%w: ticket cannot be resolved from status: %s", errpkg.ErrInvalidStatusTransition, current.Status)
 	}
 
 	var resolutionNote *string
@@ -645,6 +689,16 @@ func (s *Service) AddComment(ctx context.Context, ticketID pgtype.UUID, input Ad
 		return gen.TicketComment{}, errors.New("body is required")
 	}
 
+	// Resolve the ticket up front — the submitter-reply transition below
+	// needs its state, and a nonexistent ticket should 404 rather than
+	// surface as an FK violation on the comment insert. Read on the write
+	// pool: a reply can land inside the replica's lag window on a
+	// just-created ticket.
+	ticket, terr := s.store.getTicketByIDPrimary(ctx, ticketID)
+	if terr != nil {
+		return gen.TicketComment{}, terr
+	}
+
 	comment, err := s.store.createTicketComment(ctx, gen.CreateTicketCommentParams{
 		TicketID:   ticketID,
 		UserID:     input.UserID,
@@ -666,12 +720,33 @@ func (s *Service) AddComment(ctx context.Context, ticketID pgtype.UUID, input Ad
 		slog.Error("create ticket event", "ticket_id", ticketID, "error", err)
 	}
 
+	// §38 state machine — waiting_on_user → in_progress on a submitter
+	// reply: staff parked the ticket waiting on the user; the user's
+	// answer must resurface it in the active queue. Staff comments and
+	// comments on other statuses don't drive transitions.
+	if ticket.Status == string(StatusWaitingUser) &&
+		ticket.SubmitterUserID.Valid && ticket.SubmitterUserID == input.UserID {
+		if _, terr := s.store.updateTicketStatus(ctx, gen.UpdateTicketStatusParams{
+			ID:     ticketID,
+			Status: string(StatusInProgress),
+		}); terr != nil {
+			slog.Error("auto-transition ticket on submitter reply", "ticket_id", ticketID, "error", terr)
+		} else if _, eerr := s.store.createTicketEvent(ctx, gen.CreateTicketEventParams{
+			TicketID:  ticketID,
+			UserID:    input.UserID,
+			EventType: string(EventStatusChanged),
+			OldValue:  strPtr(string(StatusWaitingUser)),
+			NewValue:  strPtr(string(StatusInProgress)),
+		}); eerr != nil {
+			slog.Error("create ticket event", "ticket_id", ticketID, "error", eerr)
+		}
+	}
+
 	// ADR-055: notify the submitter via the ticket_response template when a
 	// non-submitter (staff) posts a public reply. Internal notes and the
 	// submitter's own comments never trigger the email.
 	if !input.IsInternal {
-		if ticket, terr := s.store.getTicketByID(ctx, ticketID); terr == nil &&
-			ticket.SubmitterEmail != nil && *ticket.SubmitterEmail != "" &&
+		if ticket.SubmitterEmail != nil && *ticket.SubmitterEmail != "" &&
 			(!ticket.SubmitterUserID.Valid || ticket.SubmitterUserID != input.UserID) {
 			ticketRef := ticketID.String()
 			if ticket.TicketNumber != nil {
@@ -726,6 +801,23 @@ type AddAttachmentInput struct {
 
 // AddAttachment adds a media attachment to a ticket.
 func (s *Service) AddAttachment(ctx context.Context, ticketID pgtype.UUID, input AddAttachmentInput) (gen.TicketAttachment, error) {
+	// A comment-scoped attachment must reference a comment on THIS ticket —
+	// otherwise a caller could graft attachments onto comments belonging to
+	// other tickets. Read on the write pool: the reply path links a comment
+	// created milliseconds ago, inside the replica's lag window.
+	if input.CommentID.Valid {
+		comment, err := s.store.write.GetTicketComment(ctx, input.CommentID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return gen.TicketAttachment{}, fmt.Errorf("%w: comment_id not found", errpkg.ErrInvalid)
+			}
+			return gen.TicketAttachment{}, fmt.Errorf("fetching attachment comment: %w", err)
+		}
+		if comment.TicketID != ticketID {
+			return gen.TicketAttachment{}, fmt.Errorf("%w: comment_id does not belong to this ticket", errpkg.ErrInvalid)
+		}
+	}
+
 	return s.store.createTicketAttachment(ctx, gen.CreateTicketAttachmentParams{
 		TicketID:  ticketID,
 		CommentID: input.CommentID,
@@ -736,6 +828,12 @@ func (s *Service) AddAttachment(ctx context.Context, ticketID pgtype.UUID, input
 // ListAttachments returns attachments for a ticket.
 func (s *Service) ListAttachments(ctx context.Context, ticketID pgtype.UUID) ([]gen.TicketAttachment, error) {
 	return s.store.listTicketAttachments(ctx, ticketID)
+}
+
+// ListAttachmentsPublic is the submitter-facing variant — attachments on
+// internal staff notes are hidden (they'd expose internal-note media ids).
+func (s *Service) ListAttachmentsPublic(ctx context.Context, ticketID pgtype.UUID) ([]gen.TicketAttachment, error) {
+	return s.store.listTicketAttachmentsPublic(ctx, ticketID)
 }
 
 // ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
  vote_score, reply_count, view_count, bookmark_count, edit_window_minutes,
  is_edited, created_at, updated_at, deleted_at, created_by_user_id
 FROM forum_threads
-WHERE slug = @slug AND deleted_at IS NULL;
+WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL;
 
 -- name: ListForumThreadIDsBySpace :many
 -- Intentionally includes tombstoned rows — the search fan-out worker
@@ -35,7 +35,11 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
 FROM forum_threads
 WHERE space_id = @space_id
  AND deleted_at IS NULL
- AND (created_at < @cursor_created_at OR (@cursor_created_at IS NULL))
+ AND (
+ (@cursor_created_at::timestamptz IS NULL)
+ OR (created_at < @cursor_created_at)
+ OR (created_at = @cursor_created_at AND (@cursor_id::uuid IS NULL OR id < @cursor_id))
+ )
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit;
 
@@ -47,7 +51,11 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
 FROM forum_threads
 WHERE author_user_id = @author_user_id
  AND deleted_at IS NULL
- AND (created_at < @cursor_created_at OR (@cursor_created_at IS NULL))
+ AND (
+ (@cursor_created_at::timestamptz IS NULL)
+ OR (created_at < @cursor_created_at)
+ OR (created_at = @cursor_created_at AND (@cursor_id::uuid IS NULL OR id < @cursor_id))
+ )
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit;
 
@@ -58,7 +66,11 @@ SELECT id, content_id, space_id, author_user_id, parent_reply_id,
  is_edited, created_at, updated_at, deleted_at
 FROM forum_threads
 WHERE deleted_at IS NULL
- AND (created_at < @cursor_created_at OR (@cursor_created_at IS NULL))
+ AND (
+ (@cursor_created_at::timestamptz IS NULL)
+ OR (created_at < @cursor_created_at)
+ OR (created_at = @cursor_created_at AND (@cursor_id::uuid IS NULL OR id < @cursor_id))
+ )
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit;
 
@@ -72,7 +84,11 @@ FROM forum_threads ft
 JOIN content_tags ct ON ct.content_id = ft.content_id
 WHERE ct.tag_id = @tag_id
  AND ft.deleted_at IS NULL
- AND (ft.created_at < @cursor_created_at OR (@cursor_created_at IS NULL))
+ AND (
+ (@cursor_created_at::timestamptz IS NULL)
+ OR (ft.created_at < @cursor_created_at)
+ OR (ft.created_at = @cursor_created_at AND (@cursor_id::uuid IS NULL OR ft.id < @cursor_id))
+ )
 ORDER BY ft.created_at DESC, ft.id DESC
 LIMIT @page_limit;
 
@@ -94,7 +110,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  CASE WHEN ft.solved_by_user_id IS NULL THEN NULL ELSE COALESCE(su.public_username, su.username) END AS solved_by_username,
  CASE WHEN ft.solved_by_user_id IS NULL THEN NULL ELSE sup.display_name END AS solved_by_display_name,
  s.name AS space_name,
@@ -115,8 +131,8 @@ LEFT JOIN spaces s ON s.id = ft.space_id
 -- may dedupe contents slugs, so /thread/{contents-slug} must still render
 -- the forum thread (unified-discussion spec). Forum-slug match wins on
 -- the (theoretical) cross-table slug collision.
-WHERE (ft.slug = @slug OR c.slug = @slug) AND ft.deleted_at IS NULL
-ORDER BY (ft.slug = @slug) DESC
+WHERE (LOWER(ft.slug) = LOWER(@slug) OR LOWER(c.slug) = LOWER(@slug)) AND ft.deleted_at IS NULL
+ORDER BY (LOWER(ft.slug) = LOWER(@slug)) DESC
 LIMIT 1;
 
 -- name: GetForumThreadSpaceAccess :one
@@ -155,7 +171,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level,
@@ -211,7 +227,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level
@@ -253,7 +269,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level,
@@ -307,7 +323,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type,
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type,
  s.name AS space_name,
  s.slug AS space_slug,
  s.level AS space_level,
@@ -422,7 +438,7 @@ SELECT fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN fr.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_replies fr
 LEFT JOIN users u ON u.id = fr.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = fr.author_user_id
@@ -455,7 +471,7 @@ SELECT fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN fr.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_replies fr
 LEFT JOIN users u ON u.id = fr.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = fr.author_user_id
@@ -477,7 +493,7 @@ SELECT fr.id, fr.thread_id, fr.parent_reply_id, fr.author_user_id,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.display_name END AS author_display_name,
  CASE WHEN fr.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN fr.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN fr.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_replies fr
 LEFT JOIN users u ON u.id = fr.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = fr.author_user_id

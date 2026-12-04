@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { zonedDayKey, zonedWallParts } from '#lib/utils/datetime.js';
 	// Ref: japaconnect-engineering/sections/86-community-calendar.md
 	import { untrack } from 'svelte';
 	import { t, i18n } from '#lib/i18n/index.js';
@@ -31,6 +32,11 @@
 	import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const title = $derived(t('calendar.list_title', 'Community Calendar — {site}'));
@@ -60,12 +66,14 @@
 
 	// Local filter inputs seeded from URL params.
 	let destInput = $state(untrack(() => data.filters.dest));
+	let originInput = $state(untrack(() => data.filters.origin));
 	let categoryInput = $state(untrack(() => data.filters.category));
 	let fromInput = $state(untrack(() => data.filters.from));
 	let toInput = $state(untrack(() => data.filters.to));
 
 	$effect(() => {
 		destInput = data.filters.dest;
+		originInput = data.filters.origin;
 		categoryInput = data.filters.category;
 		fromInput = data.filters.from;
 		toInput = data.filters.to;
@@ -119,12 +127,14 @@
 		const params = new URLSearchParams();
 		const view = overrides.view ?? currentView;
 		const dest = overrides.dest ?? destInput;
+		const origin = overrides.origin ?? originInput;
 		const category = overrides.category ?? categoryInput;
 		const from = overrides.from ?? fromInput;
 		const to = overrides.to ?? toInput;
 		const focusV = overrides.focus ?? focus;
 		if (view) params.set('view', view);
 		if (dest) params.set('dest', dest);
+		if (origin) params.set('origin', origin);
 		if (category) params.set('category', category);
 		if (from && view === 'list') params.set('from', from);
 		if (to && view === 'list') params.set('to', to);
@@ -147,6 +157,7 @@
 
 	function clearFilters() {
 		destInput = '';
+		originInput = '';
 		categoryInput = '';
 		fromInput = '';
 		toInput = '';
@@ -154,7 +165,7 @@
 	}
 
 	const hasActiveFilters = $derived(
-		!!data.filters.dest || !!data.filters.category || !!data.filters.from || !!data.filters.to
+		!!data.filters.dest || !!data.filters.origin || !!data.filters.category || !!data.filters.from || !!data.filters.to
 	);
 
 	async function toggleSave(entry: CalendarEntry) {
@@ -200,12 +211,29 @@
 	);
 	let loadingMore = $state(false);
 
+	// Month/week views render straight from allEntries with no load-more
+	// control — drain the remaining pages automatically so entries past the
+	// first page are not invisible in the grid/strip. Terminates because
+	// hasMore flips false once allEntries reaches the reported total, and
+	// loadMore's loadingMore guard prevents reentry mid-flight.
+	// drainExhausted stops the auto-load loop if a page ever comes back empty
+	// while hasMore is still true (e.g. rows deleted mid-pagination) — without
+	// it the effect would re-fire forever.
+	let drainExhausted = $state(false);
+
+	$effect(() => {
+		if ((currentView === 'month' || currentView === 'week') && hasMore && !loadingMore && !drainExhausted) {
+			loadMore();
+		}
+	});
+
 	async function loadMore() {
 		if (loadingMore || !hasMore) return;
 		loadingMore = true;
 		const params = new URLSearchParams({ page_size: String(data.pageSize) });
 		params.set('page_offset', String(allEntries.length));
 		if (data.filters.dest) params.set('dest', data.filters.dest);
+		if (data.filters.origin) params.set('origin', data.filters.origin);
 		if (data.filters.category) params.set('category', data.filters.category);
 		if (data.rangeFrom) params.set('from', data.rangeFrom);
 		if (data.rangeTo) params.set('to', data.rangeTo);
@@ -213,6 +241,8 @@
 		loadingMore = false;
 		if (res.data?.length) {
 			extraEntries = [...extraEntries, ...res.data];
+		} else {
+			drainExhausted = true;
 		}
 	}
 
@@ -231,27 +261,31 @@
 		return entry.status === 'pending' || isStale(entry);
 	}
 
-	function fmtDate(iso: string): string {
+	function fmtDate(iso: string, tz?: string): string {
 		try {
+			// §86/ADR-094 destination-tz modeling: render in the entry's own
+			// zone so every viewer sees the destination-local wall time.
 			return new Date(iso).toLocaleString(i18n.locale, {
 				year: 'numeric',
 				month: 'short',
 				day: 'numeric',
 				hour: '2-digit',
-				minute: '2-digit'
+				minute: '2-digit',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
 		}
 	}
 
-	function fmtDay(iso: string): string {
+	function fmtDay(iso: string, tz?: string): string {
 		try {
 			return new Date(iso).toLocaleDateString(i18n.locale, {
 				weekday: 'short',
 				year: 'numeric',
 				month: 'short',
-				day: 'numeric'
+				day: 'numeric',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
@@ -259,12 +293,6 @@
 	}
 
 	// ── Date helpers for month/week views ───────────────────────────────────
-	function dayKey(iso: string): string {
-		const d = new Date(iso);
-		if (isNaN(d.getTime())) return '';
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-	}
 
 	// Entries indexed by local calendar day. Multi-day entries appear on every
 	// covered day (span capped at 62 days to bound rendering).
@@ -274,14 +302,20 @@
 			const start = new Date(e.occurs_at);
 			if (isNaN(start.getTime())) continue;
 			const end = e.ends_at ? new Date(e.ends_at) : start;
-			const days = Math.min(
-				62,
-				Math.max(1, Math.round((end.getTime() - start.getTime()) / 86400000) + 1)
-			);
+			const tz = e.timezone || 'UTC';
+			// Iterate WALL days in the entry's zone as pure calendar arithmetic.
+			// Instant+24h stepping breaks across DST: on fall-back a 00:30 entry
+			// lands at 23:30 the prior wall day, repeating one key and skipping
+			// the next. Civil-date component stepping is exact regardless.
+			const sp = zonedWallParts(start, tz);
+			const ep = zonedWallParts(end, tz);
+			if (!sp || !ep) continue;
+			const startUtcDay = Date.UTC(sp.year, sp.month - 1, sp.day) / 86400000;
+			const endUtcDay = Date.UTC(ep.year, ep.month - 1, ep.day) / 86400000;
+			const days = Math.min(62, Math.max(1, endUtcDay - startUtcDay + 1));
 			for (let i = 0; i < days; i++) {
-				const d = new Date(start.getTime() + i * 86400000);
-				const pad = (n: number) => String(n).padStart(2, '0');
-				const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+				const dd = new Date((startUtcDay + i) * 86400000);
+				const key = `${dd.getUTCFullYear()}-${String(dd.getUTCMonth() + 1).padStart(2, '0')}-${String(dd.getUTCDate()).padStart(2, '0')}`;
 				const arr = map.get(key) ?? [];
 				arr.push(e);
 				map.set(key, arr);
@@ -294,6 +328,24 @@
 	const dayGroups = $derived(
 		Array.from(entriesByDay.entries()).sort((a, b) => a[0].localeCompare(b[0]))
 	);
+
+	// localTodayKey is the viewer's current local calendar day as YYYY-MM-DD.
+	// Grid cells are pure wall-calendar strings, so "today" must be built from
+	// local components — never round-tripped through toISOString, which would
+	// shift the day for non-UTC timezones.
+	function localTodayKey(): string {
+		const now = new Date();
+		const pad = (n: number) => String(n).padStart(2, '0');
+		return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+	}
+
+	// cellKey builds a grid key from a Date constructed with local-component
+	// arithmetic — extracting the same local components round-trips exactly
+	// in any timezone.
+	function cellKey(d: Date): string {
+		const pad = (n: number) => String(n).padStart(2, '0');
+		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+	}
 
 	// ── Month grid model ────────────────────────────────────────────────────
 	const monthLabel = $derived(
@@ -312,10 +364,10 @@
 		const daysInMonth = new Date(y, m, 0).getDate();
 		const lead = (first.getDay() + 6) % 7; // Monday-first offset
 		const cells: { key: string; day: number; inMonth: boolean; isToday: boolean }[] = [];
-		const todayKey = dayKey(new Date().toISOString());
+		const todayKey = localTodayKey();
 		for (let i = 0; i < lead; i++) {
 			const d = new Date(y, m - 1, 1 - (lead - i));
-			cells.push({ key: dayKey(d.toISOString()), day: d.getDate(), inMonth: false, isToday: dayKey(d.toISOString()) === todayKey });
+			cells.push({ key: cellKey(d), day: d.getDate(), inMonth: false, isToday: cellKey(d) === todayKey });
 		}
 		for (let d = 1; d <= daysInMonth; d++) {
 			const key = `${focus}-${String(d).padStart(2, '0')}`;
@@ -324,7 +376,7 @@
 		const trailing = (7 - (cells.length % 7)) % 7;
 		for (let i = 1; i <= trailing; i++) {
 			const d = new Date(y, m, i);
-			cells.push({ key: dayKey(d.toISOString()), day: d.getDate(), inMonth: false, isToday: dayKey(d.toISOString()) === todayKey });
+			cells.push({ key: cellKey(d), day: d.getDate(), inMonth: false, isToday: cellKey(d) === todayKey });
 		}
 		const weeks: typeof cells[] = [];
 		for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
@@ -336,16 +388,17 @@
 		if (currentView !== 'week' || !focus) return [];
 		const start = new Date(`${focus}T00:00:00`);
 		if (isNaN(start.getTime())) return [];
-		const todayKey = dayKey(new Date().toISOString());
+		const todayKey = localTodayKey();
 		return Array.from({ length: 7 }, (_, i) => {
-			const d = new Date(start.getTime() + i * 86400000);
-			const pad = (n: number) => String(n).padStart(2, '0');
-			const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+			// Calendar-day arithmetic on components, not start+i*86400000 —
+			// fixed-millisecond addition lands on the wrong day across DST
+			// transitions (fall-back days are 25h, spring-forward 23h).
+			const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
 			return {
-				key,
+				key: cellKey(d),
 				day: d.getDate(),
 				name: d.toLocaleDateString(i18n.locale, { weekday: 'short' }),
-				isToday: key === todayKey
+				isToday: cellKey(d) === todayKey
 			};
 		});
 	});
@@ -386,7 +439,7 @@
 							startDate: e.occurs_at,
 							...(e.ends_at ? { endDate: e.ends_at } : {}),
 							eventStatus: e.status === 'published' ? 'https://schema.org/EventScheduled' : 'https://schema.org/EventPostponed',
-							url: `${page.url.origin}/calendar/${e.id}`
+							url: `${siteOrigin}/calendar/${e.id}`
 						}
 					}))
 				})
@@ -417,6 +470,30 @@
 		destInput ? (data.countries ?? []).find((c) => c.id === destInput)?.name ?? null : null
 	);
 
+	// §86 geo awareness: origin filter — entries can target a specific origin
+	// country (e.g. a visa window for Nigerian applicants). The API has always
+	// accepted ?origin=; this wires it into the filter UI.
+	function fetchOriginCountries(q: string): Promise<AutocompleteItem[]> {
+		const allLabel = t('calendar.filter_origin_all', 'All origin countries');
+		const query = q.toLowerCase().trim();
+		const allItem: AutocompleteItem = { id: '', label: allLabel };
+		if (query === '') {
+			return Promise.resolve([allItem, ...(data.countries ?? []).map((c) => ({ id: c.id, label: c.name, sublabel: c.geo_code }))]);
+		}
+		const matchesAll = allLabel.toLowerCase().includes(query);
+		const filtered = (data.countries ?? []).filter(
+			(c) => c.name.toLowerCase().includes(query) || c.geo_code.toLowerCase().includes(query)
+		);
+		const items = filtered.map((c) => ({ id: c.id, label: c.name, sublabel: c.geo_code }));
+		return Promise.resolve(matchesAll ? [allItem, ...items] : items);
+	}
+	function fetchOriginCountriesInitial(): Promise<AutocompleteItem[]> {
+		return fetchOriginCountries('');
+	}
+	const selectedOriginLabel = $derived(
+		originInput ? (data.countries ?? []).find((c) => c.id === originInput)?.name ?? null : null
+	);
+
 	const dayNames = $derived(
 		Array.from({ length: 7 }, (_, i) =>
 			new Date(Date.UTC(2024, 0, 1 + i)).toLocaleDateString(i18n.locale, { weekday: 'short' })
@@ -434,8 +511,8 @@
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:type" content="website" />
-	<link rel="canonical" href={`${page.url.origin}${page.url.pathname}`} />
-	<meta property="og:url" content={`${page.url.origin}${page.url.pathname}`} />
+	<link rel="canonical" href={`${siteOrigin}${page.url.pathname}`} />
+	<meta property="og:url" content={`${siteOrigin}${page.url.pathname}`} />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />
@@ -516,6 +593,17 @@
 				selectedLabel={selectedDestinationLabel}
 				onSelect={(item) => { destInput = item.id; applyFilters(); }}
 				onClear={() => { destInput = ''; applyFilters(); }}
+			/>
+			<Autocomplete
+				placeholder={t('calendar.filter_origin_all', 'All origin countries')}
+				ariaLabel={t('calendar.filter_origin_all', 'All origin countries')}
+				emptyMessage={t('common.no_results', 'No results found')}
+				fetcher={fetchOriginCountries}
+				initialFetcher={fetchOriginCountriesInitial}
+				selectedId={originInput || null}
+				selectedLabel={selectedOriginLabel}
+				onSelect={(item) => { originInput = item.id; applyFilters(); }}
+				onClear={() => { originInput = ''; applyFilters(); }}
 			/>
 			<Autocomplete
 				placeholder={t('calendar.filter_category', 'All categories')}
@@ -624,7 +712,7 @@
 									{/each}
 									{#if dayEntries.length > 3}
 										<a
-											href="/calendar?view=list&from={cell.key}&to={cell.key}{data.filters.dest ? `&dest=${data.filters.dest}` : ''}{data.filters.category ? `&category=${data.filters.category}` : ''}"
+											href="/calendar?view=list&from={cell.key}&to={cell.key}{data.filters.dest ? `&dest=${data.filters.dest}` : ''}{data.filters.origin ? `&origin=${data.filters.origin}` : ''}{data.filters.category ? `&category=${data.filters.category}` : ''}"
 											class="block px-1 text-[11px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
 										>
 											+{dayEntries.length - 3} {t('calendar.more', 'more')}
@@ -736,11 +824,11 @@
 			<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--color-muted)]">
 				<span class="inline-flex items-center gap-1">
 					<CalendarDays size={12} />
-					{fmtDate(entry.occurs_at)}
+					{fmtDate(entry.occurs_at, entry.timezone)}
 				</span>
 				{#if entry.ends_at}
 					<span class="inline-flex items-center gap-1">
-						→ {fmtDate(entry.ends_at)}
+						→ {fmtDate(entry.ends_at, entry.timezone)}
 					</span>
 				{/if}
 				{#if entry.destination_space_name}

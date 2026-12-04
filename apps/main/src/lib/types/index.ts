@@ -24,6 +24,9 @@ export interface ApiOk<T> {
 	has_more?: boolean;
 	/** Optional JSON-LD structured data emitted by some GET endpoints (e.g. forum thread detail). */
 	json_ld?: unknown;
+	/** Guide↔tool reverse bindings emitted on guide detail responses
+	 * (conventions/guide-tool-binding.md). */
+	tool_links?: GuideToolLink[];
 	/** Optional capability flag emitted by some GET endpoints (e.g. forum can_solve). */
 	can_solve?: boolean;
 	/** §43 indexability flags emitted as envelope siblings on the forum thread
@@ -1132,6 +1135,8 @@ export interface ProfileLike {
 	comment_count: number;
 	author_name: string;
 	author_avatar_url: string;
+	author_verified?: boolean;
+	author_verification_type?: string | null;
 	excerpt: string;
 	reacted_at: string;
 }
@@ -1526,6 +1531,14 @@ export interface Space {
 	keywords?: string[];
 	/** Resolved imgproxy-signed logo URL (GET /spaces list & detail). Empty/null when no logo is set. */
 	logo_url?: string | null;
+	/** Resolved imgproxy-signed cover URL (GET /spaces list & detail). §05
+	 *  directory card cover — empty/null when no header image is set. */
+	header_url?: string | null;
+	/** §05 directory card — up to 4 latest approved members' avatar URLs
+	 *  (null when the space has no avatar-carrying members). */
+	member_avatars?: string[] | null;
+	/** §05 directory card — published upcoming calendar entries for the space. */
+	upcoming_event_count?: number;
 	/** University short code / acronym (initials custom field, Section 39). */
 	initials?: string | null;
 	/** Viewer-scoped (list responses): the caller is an approved member. */
@@ -1540,6 +1553,10 @@ export interface Space {
 	 *  platform-seeded, e.g. universities). Primary spaces are follow-only:
 	 *  no Join button (no owner — the platform owns them). */
 	is_primary?: boolean;
+	/** §07 — space verification badge. Primary (geo/university/global)
+	 *  spaces are verified at creation with type 'official' (001236). */
+	verified?: boolean;
+	verification_type?: string | null;
 }
 
 /** GET /spaces/{slug} response — `{ space, rules, keywords, logo_url }` bundle. */
@@ -1582,6 +1599,8 @@ export interface SpaceModerator {
 	created_at: string;
 	user_username: string;
 	user_display_name: string | null;
+	user_verified?: boolean;
+	user_verification_type?: string | null;
 }
 
 /** GET /spaces/{slug}/rules item — gen.SpaceRule row. */
@@ -1595,6 +1614,67 @@ export interface SpaceRule {
 	updated_at: string;
 }
 
+/** GET /spaces/{slug}/leaders item — owner ∪ moderator, owners first. */
+export interface SpaceLeader {
+	user_id: string;
+	role: 'owner' | 'moderator';
+	username: string;
+	display_name: string | null;
+	avatar_url: string | null;
+	verified?: boolean;
+	verification_type?: string | null;
+}
+
+/** GET /spaces/{slug}/contributors item — top authors ranked by score. */
+export interface SpaceContributor {
+	user_id: string;
+	username: string;
+	display_name: string | null;
+	avatar_url: string | null;
+	verified?: boolean;
+	verification_type?: string | null;
+	score: number;
+}
+
+/** GET /space-types item — used to resolve the hub's Category line. */
+export interface SpaceTypeOption {
+	id: string;
+	name: string;
+	slug: string;
+	category?: string;
+	selectable?: boolean;
+}
+
+/** GET /spaces/{slug}/invites item (admin view) — pending invite + parties. */
+export interface SpaceInvite {
+	id: string;
+	space_id: string;
+	inviter_id: string;
+	invitee_id: string;
+	status: 'pending' | 'accepted' | 'declined' | 'revoked';
+	created_at: string;
+	invitee_username?: string;
+	invitee_display_name?: string | null;
+	invitee_avatar_url?: string | null;
+	inviter_username?: string;
+	inviter_display_name?: string | null;
+}
+
+/** GET /me/space-invites item — caller's pending invite + space display fields. */
+export interface MySpaceInvite {
+	id: string;
+	space_id: string;
+	inviter_id: string;
+	invitee_id: string;
+	status: 'pending' | 'accepted' | 'declined' | 'revoked';
+	created_at: string;
+	space_name: string;
+	space_slug: string;
+	inviter_username?: string;
+	inviter_display_name?: string | null;
+	inviter_avatar_url?: string | null;
+}
+
 /** GET /spaces/{id}/reviews item — published review with author name. */
 export interface SpaceReview {
 	id: string;
@@ -1602,6 +1682,8 @@ export interface SpaceReview {
 	title: string;
 	body: string;
 	author_name: string;
+	author_verified?: boolean;
+	author_verification_type?: string | null;
 	created_at: string;
 }
 
@@ -1647,6 +1729,8 @@ export interface SpaceJoinRequest {
 	username: string;
 	display_name: string | null;
 	avatar_url: string | null;
+	verified?: boolean;
+	verification_type?: string | null;
 	joined_at: string;
 	status: string;
 }
@@ -1693,7 +1777,9 @@ export interface MyReport {
 	entity_author_username?: string | null;
 }
 
-/** GET /spaces/{slug}/content item — ListContentsBySpaceRow (content cards). */
+/** GET /spaces/{slug}/content, /pinned and ?q= search item — the
+ * spaceContentCard payload (content.PostCard shape + moderation columns),
+ * the same surface fields explore feed cards render. */
 export interface SpaceContentItem {
 	id: string;
 	author_id: string;
@@ -1701,7 +1787,10 @@ export interface SpaceContentItem {
 	content_type: string;
 	title: string;
 	slug: string;
-	body_html: string;
+	excerpt?: string;
+	/** Full HTML body — not shipped on card payloads (the backend suppresses
+	 *  the key to keep cards lean); only present on detail responses. */
+	body_html?: string;
 	status: string;
 	visibility: string;
 	is_pinned: boolean;
@@ -1709,17 +1798,41 @@ export interface SpaceContentItem {
 	view_count: number;
 	comment_count: number;
 	share_count: number;
+	reaction_count?: number;
+	bookmark_count?: number;
+	vote_score?: number;
 	published_at: string;
 	/** Row creation timestamp — the ?cursor= pagination key for
 	 * GET /spaces/{slug}/content (ORDER BY created_at DESC, id DESC). */
 	created_at: string;
 	/** Author fields joined from users/user_profiles — FeedCard renders
 	 * these via toFeedItem. Nullable: LEFT JOINs. */
+	author_name?: string | null;
 	author_username?: string | null;
 	author_display_name?: string | null;
 	author_avatar_url?: string | null;
 	author_verified?: boolean;
 	author_verification_type?: string | null;
+	/** Org-attributed posts (§07) — lean org badge reference. */
+	organization_id?: string | null;
+	organization?: FeedOrganization | null;
+	space_name?: string | null;
+	space_slug?: string | null;
+	space_avatar_url?: string | null;
+	header_image_id?: string | null;
+	featured_image_id?: string | null;
+	cover_image_url?: string | null;
+	tags?: string[];
+	journey_stage?: string | null;
+	visa_route?: string | null;
+	source_country?: string | null;
+	target_country?: string | null;
+	guide_category?: string | null;
+	video_source_id?: string | null;
+	video_source_url?: string | null;
+	video_source_type?: string | null;
+	video_duration_secs?: number | null;
+	video_thumbnail_url?: string | null;
 }
 
 /* ------------------------------------------------------------------ *
@@ -3057,6 +3170,23 @@ export interface SourceAttribution {
 }
 
 // --- Section 73: Scholarship Finder ---
+/**
+ * Guide↔tool reverse binding entry (conventions/guide-tool-binding.md) —
+ * emitted as the `tool_links` envelope sibling on guide detail responses.
+ * `entity_id` absent means the link is the pre-filtered tool landing;
+ * `field_values` is the entity's effective CFV-overlaid projection overlay
+ * keyed to the editorial schema; `identity_keys` are the editorial keys
+ * that stay editorially authoritative over the overlay.
+ */
+export interface GuideToolLink {
+	tool: string;
+	entity_type: string;
+	entity_id?: string;
+	tool_path: string;
+	field_values?: Record<string, unknown>;
+	identity_keys?: string[];
+}
+
 export interface Scholarship {
 	guide_id: string;
 	id: string;
@@ -3619,7 +3749,6 @@ export interface Story {
 	author_id?: string;
 	author_verified?: boolean;
 	author_verification_type?: string | null;
-	verification_type?: string | null;
 	title: string;
 	slug: string;
 	body: string;
@@ -3637,6 +3766,7 @@ export interface Story {
 	destination_space_id: string;
 	destination_space_name: string;
 	destination_space_code?: string;
+	destination_space_slug?: string;
 	relocation_year?: number;
 	visa_category?: string;
 	profession?: string;
@@ -4150,6 +4280,8 @@ export interface TrendPoint {
 }
 
 // --- Section 84: Community Digest Widget ---
+// Matches the slim public DTO — operational fields (scheduled_for,
+// email_sent, generated_by, reviewed_by) only exist on the admin payload.
 export interface DigestEdition {
 	id: string;
 	space_id?: string;
@@ -4157,7 +4289,7 @@ export interface DigestEdition {
 	status: string;
 	scheduled_for?: string;
 	published_at?: string;
-	email_sent: boolean;
+	email_sent?: boolean;
 	generated_by?: string;
 	reviewed_by?: string;
 	created_at: string;
@@ -4188,6 +4320,8 @@ export interface DigestMember {
 	/** Backend emits display_name (§84 — only username + display_name). */
 	display_name?: string;
 	avatar_url?: string;
+	verified?: boolean;
+	verification_type?: string | null;
 }
 
 export interface DigestEvent {
@@ -4265,6 +4399,9 @@ export interface CalendarEntry {
 	origin_space_name?: string;
 	occurs_at: string;
 	ends_at?: string;
+	/** IANA zone the wall time was entered against — render occurs_at/ends_at
+	    in this zone (§86/ADR-094 destination-tz modeling). */
+	timezone?: string;
 	is_recurring: boolean;
 	recurrence_pattern?: string;
 	source_url?: string;
@@ -4451,6 +4588,8 @@ export interface Achievement {
 	author_id?: string;
 	author_name?: string;
 	author_avatar?: string;
+	author_verified?: boolean;
+	author_verification_type?: string | null;
 	allowed_reactions?: AchievementReaction[];
 }
 
@@ -4507,6 +4646,8 @@ export interface ServiceListing {
 	author_id?: string;
 	author_name?: string;
 	author_avatar?: string;
+	author_verified?: boolean;
+	author_verification_type?: string | null;
 	// §111 package fields — populated when listing_kind='package'.
 	listing_kind?: string;
 	price_amount?: number | null; // minor units (kobo/cents)
@@ -4925,6 +5066,32 @@ export interface MentorShadowContent {
 	tiers?: PackageTier[];
 }
 
+/** §102 2026-11-28 — one mentor_applications row. */
+export interface MentorApplication {
+	id: string;
+	user_id: string;
+	status: 'pending' | 'approved' | 'declined';
+	motivation: string;
+	mentor_areas: string[];
+	reviewer_user_id?: string;
+	reviewed_at?: string | null;
+	decline_reason?: string;
+	created_at: string;
+	updated_at: string;
+	username?: string;
+	display_name?: string;
+}
+
+/** GET /me/mentor-application — eligibility probe + application row; the
+ *  single call every become-mentor surface branches on. */
+export interface MyMentorApplicationStatus {
+	/** Caller already holds mentorship.become_mentor — opt in directly. */
+	eligible: boolean;
+	/** Caller already has is_mentor on. */
+	is_mentor: boolean;
+	application: MentorApplication | null;
+}
+
 /** Mentorship connection (outgoing/incoming/admin list item). */
 export interface MentorshipConnection {
 	id: string;
@@ -5112,6 +5279,8 @@ export interface CredentialPathway {
 	cost_estimate_usd?: string | null;
 	pathway_description: string;
 	pathway_steps?: EcaPathwayStep[];
+	/** Schema-keyed CFV map with the effective CFV-overlaid values (§94 CFV/surface integration). */
+	field_values?: Record<string, unknown>;
 	official_application_url?: string | null;
 	source_url_last_checked?: string | null;
 	status: string;
@@ -5128,6 +5297,8 @@ export interface CredentialCommunityNote {
 	pathway_id: string;
 	user_id: string;
 	user_name?: string | null;
+	user_verified?: boolean;
+	user_verification_type?: string | null;
 	note: string;
 	upvotes: number;
 	status: string;
@@ -5219,6 +5390,8 @@ export interface AttestationPathway {
 	status: string;
 	is_active: boolean;
 	guide_slug?: string;
+	/** Schema-keyed custom field values projected from CFV on public reads. */
+	field_values?: Record<string, unknown> | null;
 	created_at: string;
 	updated_at: string;
 }
@@ -5287,6 +5460,8 @@ export interface LanguageTestScoreStory {
 	status: string;
 	created_at: string;
 	author_name?: string | null;
+	author_verified?: boolean;
+	author_verification_type?: string | null;
 }
 export interface LanguageTestHubPage {
 	test: LanguageTest;
@@ -5351,6 +5526,10 @@ export interface CommunityOrg {
 	claim_status: string;
 	is_verified: boolean;
 	verification_type?: string | null;
+	/** ADR-141 federation provenance — 'oga9' for directory-synced orgs, absent/empty for native rows. */
+	sync_source?: string;
+	/** True once the org's pairing credential has proven itself via a verified push. */
+	pairing_verified?: boolean;
 	is_active: boolean;
 	is_community_submitted: boolean;
 	status: string;
@@ -5677,11 +5856,14 @@ export interface EcaProvider {
 export interface EcaGuide {
 	id: string;
 	destination_space_id: string;
+	destination_space_name?: string;
 	provider_id: string;
 	provider_slug?: string;
 	provider_name?: string;
 	purpose: string;
 	pathway_steps: EcaPathwayStep[];
+	/** Schema-keyed CFV map with the effective CFV-overlaid values (§109 CFV/surface integration). */
+	field_values?: Record<string, unknown>;
 	fee_estimate?: string;
 	currency?: string;
 	timeline_estimate?: string;
@@ -5715,6 +5897,8 @@ export interface EcaCommunityUpdate {
 	id: string;
 	guide_id: string;
 	user_name?: string;
+	user_verified?: boolean;
+	user_verification_type?: string | null;
 	step_index?: number;
 	fee_estimate?: string;
 	turnaround_days?: number;
@@ -5922,11 +6106,14 @@ export interface NextAction {
 /** GET /me/verification-requests row (§07 Verification Requests). */
 export interface MyVerificationRequest {
 	id: string;
-	entity_type: 'organization' | 'user' | 'service_listing' | string;
+	entity_type: 'organization' | 'user' | 'service_listing' | 'space' | string;
 	organization_id?: string | null;
 	service_listing_id?: string | null;
+	space_id?: string | null;
 	listing_title?: string | null;
 	listing_slug?: string | null;
+	space_name?: string | null;
+	space_slug?: string | null;
 	requested_type?: string | null;
 	status: 'pending' | 'approved' | 'rejected' | 'withdrawn' | string;
 	resolution_note?: string | null;

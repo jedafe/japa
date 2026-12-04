@@ -85,7 +85,7 @@ func (q *Queries) CalendarAdminUpdateEntry(ctx context.Context, arg CalendarAdmi
 
 const calendarCreateEntry = `-- name: CalendarCreateEntry :one
 
-INSERT INTO calendar_entries (title, description, category, destination_space_id, origin_space_id, occurs_at, ends_at, is_recurring, recurrence_pattern, source_url, status, submitted_by, staleness_check_due) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12)
+INSERT INTO calendar_entries (title, description, category, destination_space_id, origin_space_id, occurs_at, ends_at, is_recurring, recurrence_pattern, source_url, status, submitted_by, staleness_check_due, timezone) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12, $13)
 RETURNING id
 `
 
@@ -102,6 +102,7 @@ type CalendarCreateEntryParams struct {
 	SourceUrl          string             `json:"source_url"`
 	SubmittedBy        pgtype.UUID        `json:"submitted_by"`
 	StalenessCheckDue  pgtype.Timestamptz `json:"staleness_check_due"`
+	Timezone           *string            `json:"timezone"`
 }
 
 // Community Calendar queries (§86, ADR-094).
@@ -124,6 +125,7 @@ func (q *Queries) CalendarCreateEntry(ctx context.Context, arg CalendarCreateEnt
 		arg.SourceUrl,
 		arg.SubmittedBy,
 		arg.StalenessCheckDue,
+		arg.Timezone,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
@@ -161,7 +163,7 @@ func (q *Queries) CalendarFlagStaleEntries(ctx context.Context) (int64, error) {
 const calendarGetEntry = `-- name: CalendarGetEntry :one
 SELECT id, title, description, category,
  destination_space_id, origin_space_id,
- occurs_at, ends_at, is_recurring, recurrence_pattern,
+ occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
  source_url, status, submitted_by, reviewed_by, reviewed_at,
  staleness_check_due,
  ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
@@ -182,6 +184,7 @@ type CalendarGetEntryRow struct {
 	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
 	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
 	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
 	IsRecurring        bool               `json:"is_recurring"`
 	RecurrencePattern  *string            `json:"recurrence_pattern"`
 	SourceUrl          string             `json:"source_url"`
@@ -214,6 +217,7 @@ func (q *Queries) CalendarGetEntry(ctx context.Context, id pgtype.UUID) (Calenda
 		&i.OriginSpaceID,
 		&i.OccursAt,
 		&i.EndsAt,
+		&i.Timezone,
 		&i.IsRecurring,
 		&i.RecurrencePattern,
 		&i.SourceUrl,
@@ -239,7 +243,7 @@ func (q *Queries) CalendarGetEntry(ctx context.Context, id pgtype.UUID) (Calenda
 const calendarGetEntryAnyStatus = `-- name: CalendarGetEntryAnyStatus :one
 SELECT id, title, description, category,
  destination_space_id, origin_space_id,
- occurs_at, ends_at, is_recurring, recurrence_pattern,
+ occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
  source_url, status, submitted_by, reviewed_by, reviewed_at,
  staleness_check_due,
  ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
@@ -259,6 +263,7 @@ type CalendarGetEntryAnyStatusRow struct {
 	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
 	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
 	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
 	IsRecurring        bool               `json:"is_recurring"`
 	RecurrencePattern  *string            `json:"recurrence_pattern"`
 	SourceUrl          string             `json:"source_url"`
@@ -295,6 +300,7 @@ func (q *Queries) CalendarGetEntryAnyStatus(ctx context.Context, id pgtype.UUID)
 		&i.OriginSpaceID,
 		&i.OccursAt,
 		&i.EndsAt,
+		&i.Timezone,
 		&i.IsRecurring,
 		&i.RecurrencePattern,
 		&i.SourceUrl,
@@ -395,7 +401,7 @@ func (q *Queries) CalendarIsSubscribed(ctx context.Context, arg CalendarIsSubscr
 const calendarListSavedEntries = `-- name: CalendarListSavedEntries :many
 SELECT e.id, e.title, e.description, e.category,
  e.destination_space_id, e.origin_space_id,
- e.occurs_at, e.ends_at, e.is_recurring, e.recurrence_pattern,
+ e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
  e.source_url, e.status, e.submitted_by, e.reviewed_by, e.reviewed_at,
  e.staleness_check_due,
  e.ai_generated, e.ai_model, e.hitl_reviewed_by, e.ai_generated_at,
@@ -425,6 +431,7 @@ type CalendarListSavedEntriesRow struct {
 	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
 	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
 	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
 	IsRecurring        bool               `json:"is_recurring"`
 	RecurrencePattern  *string            `json:"recurrence_pattern"`
 	SourceUrl          string             `json:"source_url"`
@@ -464,6 +471,7 @@ func (q *Queries) CalendarListSavedEntries(ctx context.Context, arg CalendarList
 			&i.OriginSpaceID,
 			&i.OccursAt,
 			&i.EndsAt,
+			&i.Timezone,
 			&i.IsRecurring,
 			&i.RecurrencePattern,
 			&i.SourceUrl,

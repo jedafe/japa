@@ -19,6 +19,11 @@
 		School
 	} from 'lucide-svelte';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 	let kinds = $derived(data.kinds ?? []);
@@ -43,13 +48,13 @@
 		'@type': 'CollectionPage',
 		name: t('wiki.entities.title', 'Entity Wiki'),
 		description: t('wiki.entities.description', 'Community-maintained wiki entries for destinations, services, schools, and organisations — written and kept up to date by members.'),
-		url: `${page.url.origin}/wiki/e`
+		url: `${siteOrigin}/wiki/e`
 	});
 	const entityHomeBreadcrumbJsonLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('wiki.heading', 'Wiki'), path: `${page.url.origin}/wiki` },
-			{ name: t('wiki.entities.title', 'Entity Wiki'), path: `${page.url.origin}/wiki/e` }
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` },
+			{ name: t('wiki.entities.title', 'Entity Wiki'), path: `${siteOrigin}/wiki/e` }
 		])
 	);
 </script>

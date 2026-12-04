@@ -75,11 +75,13 @@ var idempotentTasks = map[string]bool{
 	TypePushDelivery:                    true,
 	TypeScheduledPublish:                true,
 	TypeNewsletterSend:                  true,
+	TypeDigestSendEmail:                 true, // §84 — same one-shot email fan-out shape as newsletter:send; payload is {edition_id} so Unique collapses re-enqueues
 	TypeAffiliateCreditCommission:       true,
 	TypeAffiliateCreditAuthorCommission: true, // TASK-005: defense-in-depth for author commission
 	TypeWalletProcessActivityEvent:      true,
 	TypeWalletAwardPoints:               true,
 	TypePaymentWebhookProcess:           true,
+	TypePaymentSyncSettlement:           true, // §17 — collapse duplicate success fan-out replays per payment_id
 	TypeSubscriptionWebhookProcess:      true,
 	TypeAcademyProcessEnrollment:        true, // AUDIT-BE-005: double-credit guard
 	TypeWalletProcessCreditPurchase:     true, // Section 58: double-credit guard
@@ -108,7 +110,7 @@ func taskDefaults(taskType string) []asynq.Option {
 		ttl := 1 * time.Hour
 
 		switch taskType {
-		case TypeScheduledPublish, TypeNewsletterSend, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission:
+		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission:
 			ttl = 24 * time.Hour
 		}
 
@@ -127,6 +129,12 @@ func taskDefaults(taskType string) []asynq.Option {
 	// DB-only tasks: standard timeout.
 	case TypeScheduledPublish, TypeScheduledPublishSweep:
 		opts = append(opts, asynq.Timeout(1*time.Minute), asynq.MaxRetry(5))
+	// §35 broadcast dispatch: per-recipient insert + email/push fan-out
+	// is the longest-running task class — a target=all dispatch enqueues
+	// up to 3N tasks. Generous timeout; bounded retries since a killed
+	// task's row re-arms via the 10-minute claim lease.
+	case TypeBroadcastDispatch:
+		opts = append(opts, asynq.Timeout(10*time.Minute), asynq.MaxRetry(3))
 	// Assessment scoring: pure computation + DB writes. Generous timeout
 	// for DB contention headroom; 5 retries with exponential backoff
 	// ensures a submission is eventually scored even if the worker is
@@ -158,6 +166,12 @@ func taskDefaults(taskType string) []asynq.Option {
 	// WebSub subscribe/renew: one hub POST + self re-enqueue.
 	case TypeIntelWebSubSubscribe, TypeIntelWebSubRenew:
 		opts = append(opts, asynq.Timeout(1*time.Minute), asynq.MaxRetry(3))
+	// Intel channel/source fetches: one bounded external retrieval. Without
+	// explicit limits these inherit asynq's 25-retry/no-timeout defaults, so
+	// a hung or persistently unreachable upstream can occupy a worker and
+	// retry-storm for hours (observed as repeated stream-error fetch tasks).
+	case TypeIntelFetchChannel, TypeIntelFetchSource:
+		opts = append(opts, asynq.Timeout(2*time.Minute), asynq.MaxRetry(3))
 	// Search poll: one SERP request + the shared fetch bookkeeping.
 	case TypeIntelSearchPoll:
 		opts = append(opts, asynq.Timeout(2*time.Minute), asynq.MaxRetry(3))
@@ -286,6 +300,8 @@ var taskTier = func() map[string]string {
 		TypeJobsNotifyApplicationStatus,
 		TypeImportProcessSource,
 		TypeAffiliateRecordClick,
+		TypeAffiliateRecordProviderClick,
+		TypeProductSyncReviewStats,
 		// §91 Embassy Appointment Alerter (ADR-099) — default tier per spec.
 		TypeEmbassyPoll,
 		// §86 Community Calendar (ADR-094) — daily reminders on default tier.
@@ -362,6 +378,7 @@ var taskTier = func() map[string]string {
 		TypeAffiliateExpireCheck,
 		TypeRedirectRecordHit,
 		TypeScheduledPublishSweep, TypeGdprRetentionSweep, TypeJceRefreshStale,
+		TypeBlogReconcileDecidedReviews,
 		TypeAcademyCalculatePeriodPayouts, TypeUniversityFetchLogo,
 		TypeContentScanAffiliateLinks,
 		TypePlatformDataExport, TypePlatformDataImport,
@@ -378,6 +395,7 @@ var taskTier = func() map[string]string {
 		// §102 Mentorship Matching (ADR-110) — low queue per spec.
 		TypeMentorGenerateEmbedding,
 		TypeMentorUpdateMeilisearch,
+		TypeMentorshipNotifyApplicationDecision,
 		// §91 Embassy Appointment Alerter (ADR-099) — nightly sweep, low tier.
 		TypeEmbassyExpireChecks,
 		// §91 Embassy Appointment Alerter (ADR-099) — recurring poll
@@ -519,6 +537,7 @@ var taskTypeCatalog = []struct {
 	{TypeContentRegenerateFromSource, "default", "Rewrite an existing content row from a linked intelligence extraction (§75, ADR-076 Amendment 2)"},
 	{TypeFormFireSubmissionTriggers, "default", "Fire form submission triggers (assign_user_group / send_email / send_webhook / create_ticket / notify_admin)"},
 	{TypeFormExpirePendingSubmissions, "low", "Hourly sweep — expire paid form submissions whose hosted checkout was abandoned (pending_payment TTL)"},
+	{TypePaymentsExpirePendingCheckouts, "low", "Hourly sweep — expire abandoned hosted-checkout payments past TTL and reclaim discount-code uses on failed payments (§17)"},
 	// §111 Service Packages & Bookings (ADR-123)
 	{TypeServiceBookingCreated, "default", "Notify org members of a new service booking/inquiry"},
 	{TypeServiceBookingStatusChanged, "default", "Notify booker of a service booking status transition"},
@@ -614,11 +633,14 @@ var taskTypeCatalog = []struct {
 	{TypeSubscriptionWebhookProcess, "critical", "Process subscription lifecycle webhook (activate/renew/past_due/cancel)"},
 	{TypeSubscriptionExpirySweep, "low", "Expire subscriptions past entitlement window + downgrade tier"},
 	{TypeAffiliateRecordClick, "default", "Record affiliate link click"},
+	{TypeAffiliateRecordProviderClick, "default", "Record product provider click-through"},
+	{TypeProductSyncReviewStats, "default", "Recompute product review rating/count rollup"},
 	{TypeAffiliateCreditCommission, "critical", "Credit affiliate commission (financial side effect — §56, BUG-012)"},
 	{TypeAffiliateExpireCheck, "low", "Expire stale affiliate links"},
 	{TypeContentScanAffiliateLinks, "low", "Scan content for unregistered affiliate links and record results for moderation"},
 	{TypeRedirectRecordHit, "low", "Record URL redirect hit"},
 	{TypeScheduledPublishSweep, "low", "Sweep and publish due scheduled content"},
+	{TypeBlogReconcileDecidedReviews, "low", "Reopen decided blog reviews stuck on in_review posts (crash-window sweep)"},
 	{TypeGdprRetentionSweep, "low", "Process GDPR retention-wait deletions"},
 	{TypeJceRefreshStale, "low", "Enqueue refresh tasks for stale JCE comparisons"},
 	{TypeAcademyCalculatePeriodPayouts, "low", "Roll open revenue splits into instructor payouts for a period"},
@@ -628,6 +650,7 @@ var taskTypeCatalog = []struct {
 	// §102 Mentorship Matching (ADR-110) — low queue per spec.
 	{TypeMentorGenerateEmbedding, "low", "Generate pgvector embedding for a mentor's bio"},
 	{TypeMentorUpdateMeilisearch, "low", "Sync a mentor's profile to the Meilisearch mentors index"},
+	{TypeMentorshipNotifyApplicationDecision, "low", "Notify applicant on mentor-application approve/decline"},
 	// §91 Embassy Appointment Alerter (ADR-099)
 	{TypeEmbassyPoll, "default", "Poll a monitored embassy booking page for open appointment slots"},
 	{TypeEmbassyDispatchAlerts, "critical", "Dispatch notifications to users with a matching active appointment alert"},

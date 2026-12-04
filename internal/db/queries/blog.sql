@@ -16,7 +16,7 @@ SELECT bs.id, bs.title, bs.slug, bs.description, bs.cover_image_id,
  m.storage_path AS cover_storage_path
 FROM blog_series bs
 LEFT JOIN media m ON m.id = bs.cover_image_id AND m.deleted_at IS NULL
-WHERE bs.slug = @slug AND bs.deleted_at IS NULL;
+WHERE LOWER(bs.slug) = LOWER(@slug) AND bs.deleted_at IS NULL;
 
 -- name: ListBlogSeries :many
 SELECT bs.id, bs.title, bs.slug, bs.description, bs.cover_image_id,
@@ -229,6 +229,63 @@ WHERE cr.status = 'pending'
 ORDER BY cr.created_at ASC
 LIMIT @page_limit OFFSET @page_offset;
 
+-- name: ListPendingEditorialReviewsByContent :many
+-- Pending *editorial* reviews only — content_reviews is shared with
+-- persona_action rows (source CHECK allows 'editorial'|'persona_action'),
+-- and persona actions may legitimately stack multiple pending rows per
+-- content. Used by the advisory-locked dedup insert.
+SELECT id, content_id, reviewer_user_id, status, feedback,
+ created_at, updated_at, deleted_at
+FROM content_reviews
+WHERE content_id = @content_id AND status = 'pending'
+ AND source = 'editorial' AND deleted_at IS NULL
+ORDER BY created_at DESC;
+
+-- name: DecideContentReview :one
+-- Atomic single-decider claim: only a pending editorial review can be
+-- decided, so concurrent approve/reject requests serialize on the row —
+-- exactly one caller receives the row and proceeds to transition the post.
+-- A lost claim means another decider already ran (or the row is
+-- non-editorial); callers compensate via ReopenContentReview when the post
+-- transition fails after a won claim.
+UPDATE content_reviews
+SET status = @status, feedback = sqlc.narg(feedback),
+ reviewer_user_id = COALESCE(sqlc.narg(reviewer_user_id), reviewer_user_id),
+ updated_at = now()
+WHERE id = @id AND status = 'pending'
+ AND source = 'editorial' AND deleted_at IS NULL
+RETURNING id, content_id, reviewer_user_id, status, feedback,
+ created_at, updated_at, deleted_at;
+
+-- name: ReopenContentReview :one
+-- Returns a decided editorial review to pending — compensates a failed post
+-- transition after DecideContentReview, and serves PATCH→pending reopens.
+UPDATE content_reviews
+SET status = 'pending', updated_at = now()
+WHERE id = @id AND status != 'pending'
+ AND source = 'editorial' AND deleted_at IS NULL
+RETURNING id, content_id, reviewer_user_id, status, feedback,
+ created_at, updated_at, deleted_at;
+
+-- name: ReopenStaleDecidedBlogReviews :many
+-- Crash-window sweeper for the decide saga: a review claim commits before
+-- the post transition runs, so a process kill in the gap can leave the
+-- review decided while the post is still in_review. The in_review check
+-- is precise — a legit post-moved-on-after-decision (author republishes a
+-- rejected draft, unpublishes an approved post) never lands back at
+-- in_review, which only submit-for-review flows produce. The age margin
+-- skips reviews whose decide is still in flight.
+UPDATE content_reviews cr
+SET status = 'pending', updated_at = now()
+FROM contents c
+WHERE cr.content_id = c.id
+ AND c.content_type = 'blog_post' AND c.deleted_at IS NULL
+ AND c.status = 'in_review'
+ AND cr.status IN ('approved', 'rejected', 'changes_requested')
+ AND cr.source = 'editorial' AND cr.deleted_at IS NULL
+ AND cr.updated_at < now() - interval '2 minutes'
+RETURNING cr.id;
+
 -- name: UpdateContentReviewStatus :one
 -- BUG-003: also set reviewer_user_id (nullable) so the actual reviewer is
 -- recorded on approve/reject, not the submitting author placeholder.
@@ -396,7 +453,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = @slug
+WHERE LOWER(c.slug) = LOWER(@slug)
  AND c.content_type = 'blog_post'
  AND c.deleted_at IS NULL
  AND (
@@ -488,7 +545,7 @@ WHERE c.content_type = 'blog_post'
  AND (sqlc.narg(tag)::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = sqlc.narg(tag)))
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER(sqlc.narg(tag))))
 ORDER BY
  CASE WHEN @sort::text = 'top' THEN c.view_count END DESC,
  CASE WHEN @sort::text = 'top' THEN c.reshare_count END DESC,
@@ -512,7 +569,7 @@ WHERE c.content_type = 'blog_post'
  AND (sqlc.narg(tag)::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = sqlc.narg(tag)));
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER(sqlc.narg(tag))));
 
 -- =====================
 -- RSS Feed Queries

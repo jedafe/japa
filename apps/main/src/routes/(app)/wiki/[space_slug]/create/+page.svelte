@@ -2,7 +2,7 @@
 	import SeoHead from '#lib/seo/SeoHead.svelte';
 	// Ref: japaconnect-engineering/sections/80-destination-wiki.md
 	import { beforeNavigate, goto } from '$app/navigation';
-	import { confirmDialog } from '@japaconnect/ui';
+	import { confirmDialog, suggestSlug } from '@japaconnect/ui';
 	import { t } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
 	import PostEditor from '#lib/components/create/editors/PostEditor.svelte';
@@ -125,7 +125,7 @@
 	// editable before saving.
 	function onTplLabelInput() {
 		if (!tplSlugEdited) {
-			tplSlug = slugify(tplLabel.replace(/\{name\}/gi, '')).replace(/-(in|of|for|at|the|a)$/, '');
+			tplSlug = suggestSlug(tplLabel.replace(/\{name\}/gi, '')).replace(/-(in|of|for|at|the|a)$/, '');
 		}
 	}
 
@@ -245,20 +245,11 @@
 		})();
 	});
 
-	function slugify(value: string): string {
-		return value
-			.toLowerCase()
-			.trim()
-			.replace(/[^\w\s-]/g, '')
-			.replace(/\s+/g, '-')
-			.replace(/-+/g, '-')
-			.replace(/^-|-$/g, '');
-	}
 
 	function onTitleInput() {
 		dirty = true;
-		if (slug === '' || slug === slugify(title.slice(0, -1))) {
-			slug = slugify(title);
+		if (slug === '' || slug === suggestSlug(title.slice(0, -1))) {
+			slug = suggestSlug(title);
 		}
 	}
 

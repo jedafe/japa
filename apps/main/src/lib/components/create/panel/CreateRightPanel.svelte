@@ -37,6 +37,9 @@
 		spaceIds: string[];
 		tags: string[];
 		maxTags?: number;
+		/** Hide the generic tag input when the active content type owns a
+		 *  tag-sourced custom field (§06 canonical tag editor). */
+		hideTags?: boolean;
 		coverMediaId: string | null;
 		coverPreviewUrl: string | null;
 		metaTitle: string | null;
@@ -101,6 +104,7 @@
 		spaceIds,
 		tags,
 		maxTags = 5,
+		hideTags = false,
 		coverMediaId,
 		coverPreviewUrl,
 		metaTitle,
@@ -159,6 +163,7 @@
 			{spaceIds}
 			{tags}
 			{maxTags}
+			{hideTags}
 			{coverMediaId}
 			{coverPreviewUrl}
 			{onseries}

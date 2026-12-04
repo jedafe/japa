@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -19,8 +20,8 @@ WHERE space_id = $2
 `
 
 type AddUniversityIntelOverridesParams struct {
-	Overrides []byte      `json:"overrides"`
-	SpaceID   pgtype.UUID `json:"space_id"`
+	Overrides json.RawMessage `json:"overrides"`
+	SpaceID   pgtype.UUID     `json:"space_id"`
 }
 
 // Merge field keys into the override set (admin-edit marking).
@@ -124,7 +125,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.posting_perm, s.replying_perm, s.commenting_perm, s.joining_perm, s.status
 FROM spaces s
 JOIN space_types st ON st.id = s.space_type_id
-WHERE st.slug = 'education' AND s.level = 'university' AND s.slug = $1
+WHERE st.slug = 'education' AND s.level = 'university' AND LOWER(s.slug) = LOWER($1)
   AND s.deleted_at IS NULL
 LIMIT 1
 `

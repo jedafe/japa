@@ -17,6 +17,7 @@ import (
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/feed"
 	"github.com/jedafe/japa/internal/rag"
+	rssmodel "github.com/jedafe/japa/internal/rss/model"
 	"github.com/jedafe/japa/internal/scamalert"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/visitor"
@@ -550,7 +551,7 @@ func (s *Service) semanticHit(ctx context.Context, c rag.RetrievedChunk) (Public
 
 			title := row.Title
 			hit.Title = &title
-			href := "/content/" + row.Slug
+			href := rssmodel.LinkPathFor(row.ContentType) + row.Slug
 			hit.Href = &href
 		}
 	default:

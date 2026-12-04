@@ -1,11 +1,14 @@
 <script lang="ts">
   import type { FormEmbedProps } from '../types';
+  import type { FetchContext } from '../data/types';
+  import { buildApiUrl } from '@japaconnect/api-url';
 
   interface Props {
     props: FormEmbedProps;
     id?: string;
+    fetchCtx?: FetchContext;
   }
-  let { props, id }: Props = $props();
+  let { props, id, fetchCtx }: Props = $props();
 
   // Field schema as emitted by GET /forms/{slug}/embed (§06).
   interface EmbedField {
@@ -35,23 +38,44 @@
   let success = $state(false);
   let error = $state(false);
   let liveFields = $state<EmbedField[] | null>(null);
+  let liveFormId = $state<string | null>(null);
   let countries = $state<string[]>([]);
 
   // §06: when form_slug names a platform form, pull the live field schema
   // from the public embed endpoint so the block never drifts from admin
   // edits (the embed is already guest-scoped). props.fields is the fallback.
+  //
+  // The API base comes from the injected fetch context when present — the
+  // baked submit_endpoint is a *relative* URL on split-origin deploys
+  // (japa.to does not proxy /api), so deriving the base from it resolves
+  // every fetch against the frontend origin and 404s.
+  const SUBMISSIONS_ENDPOINT = /\/forms\/([0-9a-f-]{36})\/submissions\/?$/i;
   const apiBase = $derived(
-    props.submit_endpoint.replace(/\/forms\/[0-9a-f-]{36}\/submissions\/?$/i, '')
+    fetchCtx?.apiBase ?? props.submit_endpoint.replace(SUBMISSIONS_ENDPOINT, '')
   );
+  const doFetch = $derived(fetchCtx?.fetch ?? fetch);
+  // X-JC-Surface lets the backend resolve feature flags/geo rules for the
+  // right surface (same convention as GuestHomeLegacyBlock/WidgetBlock).
+  const reqHeaders = $derived.by((): Record<string, string> => {
+    const h: Record<string, string> = {};
+    if (fetchCtx?.surface) h['x-jc-surface'] = fetchCtx.surface;
+    return h;
+  });
 
   $effect(() => {
     if (!props.form_slug || !apiBase) return;
     let cancelled = false;
-    fetch(`${apiBase}/forms/${props.form_slug}/embed`)
+    doFetch(buildApiUrl(`/forms/${props.form_slug}/embed`, apiBase), { headers: reqHeaders })
       .then((r) => r.json())
       .then((p) => {
         const fields = p?.data?.fields;
         if (!cancelled && Array.isArray(fields) && fields.length) liveFields = fields;
+        // The live form id is also the submission target — the baked
+        // submit_endpoint carries a literal UUID that goes stale when the
+        // seeded form lives under a different id (e.g. a contact form that
+        // predated the seed kept its own id on slug conflict).
+        const id = p?.data?.id;
+        if (!cancelled && typeof id === 'string' && id) liveFormId = id;
       })
       .catch(() => {});
     return () => {
@@ -64,7 +88,7 @@
   $effect(() => {
     if (!apiBase || !liveFields?.some((f) => f.options_source === 'geo_countries')) return;
     let cancelled = false;
-    fetch(`${apiBase}/geo/countries`)
+    doFetch(buildApiUrl('/geo/countries', apiBase), { headers: reqHeaders })
       .then((r) => r.json())
       .then((p) => {
         if (!cancelled && Array.isArray(p?.data)) {
@@ -103,11 +127,18 @@
 
   // §06 POST /forms/{id}/submissions expects the values under field_values;
   // other preset endpoints (newsletter/waitlist) take the bare map.
-  const SUBMISSIONS_ENDPOINT = /\/forms\/[0-9a-f-]{36}\/submissions\/?$/i;
+  // Submissions endpoint rebuilds on apiBase with the best-known form id:
+  // the live embed's id is authoritative on every environment; the UUID
+  // baked into submit_endpoint is the fallback (kept when the embed fetch
+  // fails or no form_slug was configured). Non-forms submit endpoints
+  // (newsletter/waitlist presets) pass through untouched.
+  const endpoint = $derived.by(() => {
+    const m = props.submit_endpoint.match(SUBMISSIONS_ENDPOINT);
+    if (!m || !apiBase) return props.submit_endpoint;
+    return buildApiUrl(`/forms/${liveFormId ?? m[1]}/submissions`, apiBase);
+  });
   const body = $derived(
-    SUBMISSIONS_ENDPOINT.test(props.submit_endpoint)
-      ? { field_values: formData }
-      : formData
+    SUBMISSIONS_ENDPOINT.test(endpoint) ? { field_values: formData } : formData
   );
 
   async function handleSubmit(e: SubmitEvent) {
@@ -115,10 +146,16 @@
     submitting = true;
     error = false;
     try {
-      const res = await fetch(props.submit_endpoint, {
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        ...reqHeaders,
+      };
+      if (fetchCtx?.csrfToken) headers['x-csrf-token'] = fetchCtx.csrfToken;
+      const res = await doFetch(endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify(body),
+        credentials: 'include',
       });
       if (!res.ok) throw new Error('Failed');
       success = true;

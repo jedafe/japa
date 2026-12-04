@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -92,7 +93,7 @@ type AdminGetContentRow struct {
 	Slug              string             `json:"slug"`
 	Body              string             `json:"body"`
 	BodyHtml          string             `json:"body_html"`
-	FieldValues       []byte             `json:"field_values"`
+	FieldValues       json.RawMessage    `json:"field_values"`
 	ContentHash       *string            `json:"content_hash"`
 	GeoSpaceID        pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID     pgtype.UUID        `json:"header_image_id"`
@@ -876,30 +877,15 @@ func (q *Queries) CountModerationAppeals(ctx context.Context, arg CountModeratio
 	return count, err
 }
 
-const createAdminBroadcastRecord = `-- name: CreateAdminBroadcastRecord :exec
-INSERT INTO admin_broadcasts (title, body, sent_by, recipient_count, sent_at) VALUES ($1, $2, $3, $4, now())
-`
-
-type CreateAdminBroadcastRecordParams struct {
-	Title          string      `json:"title"`
-	Body           string      `json:"body"`
-	SentBy         pgtype.UUID `json:"sent_by"`
-	RecipientCount int32       `json:"recipient_count"`
-}
-
-func (q *Queries) CreateAdminBroadcastRecord(ctx context.Context, arg CreateAdminBroadcastRecordParams) error {
-	_, err := q.db.Exec(ctx, createAdminBroadcastRecord,
-		arg.Title,
-		arg.Body,
-		arg.SentBy,
-		arg.RecipientCount,
-	)
-	return err
-}
-
-const createBroadcastNotifications = `-- name: CreateBroadcastNotifications :exec
+const createBroadcastNotifications = `-- name: CreateBroadcastNotifications :many
 INSERT INTO notifications (recipient_id, notification_type, actor_type, title, body, created_at)
-SELECT unnest($1::uuid[]), 'broadcast', 'system', $2, $3, $4
+SELECT r.user_id, 'broadcast', 'system', $2, $3, $4
+FROM unnest($1::uuid[]) AS r(user_id)
+JOIN notification_types nt ON nt.key = 'broadcast' AND nt.enabled
+LEFT JOIN notification_preferences np
+       ON np.user_id = r.user_id AND np.notification_type = nt.key
+WHERE COALESCE(np.in_app, nt.default_in_app)
+RETURNING id, recipient_id
 `
 
 type CreateBroadcastNotificationsParams struct {
@@ -909,20 +895,45 @@ type CreateBroadcastNotificationsParams struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
+type CreateBroadcastNotificationsRow struct {
+	ID          pgtype.UUID `json:"id"`
+	RecipientID pgtype.UUID `json:"recipient_id"`
+}
+
 // BUG-001: the previous version mapped the SENDER into recipient_id,
 // unnested recipient UUIDs into notification_type, put 'system' into the
 // uuid actor_id, and inserted into a nonexistent updated_at column — every
 // broadcast INSERT failed at runtime. Correct shape: one row per recipient,
 // 'broadcast' type (seeded §35 catalog), system actor (NULL actor_id —
 // actor_id is uuid and 'system' is not a valid uuid).
-func (q *Queries) CreateBroadcastNotifications(ctx context.Context, arg CreateBroadcastNotificationsParams) error {
-	_, err := q.db.Exec(ctx, createBroadcastNotifications,
+// BUG-027: honor the §35 channel contract — insert only for recipients
+// whose effective in-app preference is on (user override wins over the
+// notification_types default) while the 'broadcast' type itself is
+// enabled. RETURNING gives the caller the true delivered set (plus the
+// notification ids the mobile-push fan-out keys on).
+func (q *Queries) CreateBroadcastNotifications(ctx context.Context, arg CreateBroadcastNotificationsParams) ([]CreateBroadcastNotificationsRow, error) {
+	rows, err := q.db.Query(ctx, createBroadcastNotifications,
 		arg.Column1,
 		arg.Title,
 		arg.Body,
 		arg.CreatedAt,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CreateBroadcastNotificationsRow
+	for rows.Next() {
+		var i CreateBroadcastNotificationsRow
+		if err := rows.Scan(&i.ID, &i.RecipientID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const createScheduledBroadcast = `-- name: CreateScheduledBroadcast :one
@@ -1327,6 +1338,93 @@ func (q *Queries) ListAdminBroadcasts(ctx context.Context, arg ListAdminBroadcas
 	return items, nil
 }
 
+const listBroadcastChannelRecipients = `-- name: ListBroadcastChannelRecipients :many
+SELECT r.user_id::uuid AS user_id, u.email,
+       COALESCE(np.email, nt.default_email) AS wants_email,
+       COALESCE(np.push,  nt.default_push)  AS wants_push
+FROM unnest($1::uuid[]) AS r(user_id)
+JOIN users u ON u.id = r.user_id
+JOIN notification_types nt ON nt.key = 'broadcast' AND nt.enabled
+LEFT JOIN notification_preferences np
+       ON np.user_id = r.user_id AND np.notification_type = nt.key
+`
+
+type ListBroadcastChannelRecipientsRow struct {
+	UserID     pgtype.UUID `json:"user_id"`
+	Email      string      `json:"email"`
+	WantsEmail bool        `json:"wants_email"`
+	WantsPush  bool        `json:"wants_push"`
+}
+
+// BUG-027: resolves the effective email/push channels for a broadcast
+// recipient set so the caller can fan out email:send / push:deliver per
+// user — the seeded 'broadcast' type carries default_email=true but the
+// old bulk insert never delivered any channel besides in-app.
+func (q *Queries) ListBroadcastChannelRecipients(ctx context.Context, dollar_1 []pgtype.UUID) ([]ListBroadcastChannelRecipientsRow, error) {
+	rows, err := q.db.Query(ctx, listBroadcastChannelRecipients, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListBroadcastChannelRecipientsRow
+	for rows.Next() {
+		var i ListBroadcastChannelRecipientsRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.Email,
+			&i.WantsEmail,
+			&i.WantsPush,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBroadcastPushTargets = `-- name: ListBroadcastPushTargets :many
+SELECT DISTINCT ON (r.user_id) r.user_id::uuid AS user_id, dt.id AS device_token_id
+FROM unnest($1::uuid[]) AS r(user_id)
+JOIN device_tokens dt ON dt.user_id = r.user_id AND dt.is_active
+JOIN notification_types nt ON nt.key = 'broadcast' AND nt.enabled
+LEFT JOIN notification_preferences np
+       ON np.user_id = r.user_id AND np.notification_type = nt.key
+WHERE COALESCE(np.push, nt.default_push)
+ORDER BY r.user_id, dt.last_used_at DESC NULLS LAST
+`
+
+type ListBroadcastPushTargetsRow struct {
+	UserID        pgtype.UUID `json:"user_id"`
+	DeviceTokenID pgtype.UUID `json:"device_token_id"`
+}
+
+// BUG-027: §77 mobile fan-out for broadcasts — one row per targeted
+// user whose effective push preference is on and who has ≥1 active
+// device_tokens row; DISTINCT ON picks a single token per user because
+// PushAdapter fans out to all of the user's devices itself.
+func (q *Queries) ListBroadcastPushTargets(ctx context.Context, dollar_1 []pgtype.UUID) ([]ListBroadcastPushTargetsRow, error) {
+	rows, err := q.db.Query(ctx, listBroadcastPushTargets, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListBroadcastPushTargetsRow
+	for rows.Next() {
+		var i ListBroadcastPushTargetsRow
+		if err := rows.Scan(&i.UserID, &i.DeviceTokenID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDeletedContents = `-- name: ListDeletedContents :many
 SELECT c.id, c.author_id, c.title, c.content_type, c.status,
  c.deleted_at, c.updated_at, c.created_at,
@@ -1497,13 +1595,25 @@ WHERE ($1::text IS NULL OR ma.status = $1::text)
  OR u.username ILIKE '%' || $2 || '%'
  OR up.display_name ILIKE '%' || $2 || '%'
  ))
-ORDER BY ma.created_at DESC
-LIMIT $4 OFFSET $3
+ORDER BY
+ CASE WHEN $3::text = 'entity_type' AND $4::text = 'desc' THEN ma.entity_type END DESC,
+ CASE WHEN $3::text = 'entity_type' AND $4::text <> 'desc' THEN ma.entity_type END ASC,
+ CASE WHEN $3::text IN ('user', 'display_name', 'username') AND $4::text = 'desc' THEN COALESCE(up.display_name, u.username, '') END DESC NULLS LAST,
+ CASE WHEN $3::text IN ('user', 'display_name', 'username') AND $4::text <> 'desc' THEN COALESCE(up.display_name, u.username, '') END ASC NULLS LAST,
+ CASE WHEN $3::text = 'status' AND $4::text = 'desc' THEN ma.status END DESC,
+ CASE WHEN $3::text = 'status' AND $4::text <> 'desc' THEN ma.status END ASC,
+ CASE WHEN $3::text = 'created_at' AND $4::text = 'asc' THEN ma.created_at END ASC,
+ CASE WHEN $3::text NOT IN ('entity_type', 'user', 'display_name', 'username', 'status', 'created_at')
+  OR ($3::text = 'created_at' AND $4::text <> 'asc') THEN ma.created_at END DESC,
+ ma.id DESC
+LIMIT $6 OFFSET $5
 `
 
 type ListModerationAppealsParams struct {
 	Status     *string `json:"status"`
 	Search     *string `json:"search"`
+	Sort       string  `json:"sort"`
+	SortDir    string  `json:"sort_dir"`
 	PageOffset int32   `json:"page_offset"`
 	PageLimit  int32   `json:"page_limit"`
 }
@@ -1531,6 +1641,8 @@ func (q *Queries) ListModerationAppeals(ctx context.Context, arg ListModerationA
 	rows, err := q.db.Query(ctx, listModerationAppeals,
 		arg.Status,
 		arg.Search,
+		arg.Sort,
+		arg.SortDir,
 		arg.PageOffset,
 		arg.PageLimit,
 	)
@@ -1629,6 +1741,27 @@ func (q *Queries) ListUserWarnings(ctx context.Context, userID pgtype.UUID) ([]L
 	return items, nil
 }
 
+const makeBroadcastDue = `-- name: MakeBroadcastDue :execrows
+UPDATE admin_broadcasts
+SET scheduled_at = now()
+WHERE id = $1 AND sent_at IS NULL
+ AND (claimed_at IS NULL OR claimed_at < now() - interval '10 minutes')
+`
+
+// Manual "send now" (POST /admin/broadcasts/:id/send and the immediate
+// POST /admin/broadcast path): mark the stored row due so the
+// broadcast:dispatch_scheduled worker delivers it — Rule 8 keeps the
+// per-recipient fan-out off the request path. Mirrors the ClaimBroadcast
+// lease predicate: a row already sent or claimed mid-dispatch can't be
+// re-due'd (0 rows → caller returns a conflict).
+func (q *Queries) MakeBroadcastDue(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, makeBroadcastDue, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const markBroadcastSent = `-- name: MarkBroadcastSent :exec
 UPDATE admin_broadcasts
 SET sent_at = now(), recipient_count = $2, claimed_at = NULL
@@ -1698,6 +1831,21 @@ func (q *Queries) RemoveContentByAdmin(ctx context.Context, id pgtype.UUID) (int
 	return result.RowsAffected(), nil
 }
 
+const resetBroadcastToDraft = `-- name: ResetBroadcastToDraft :exec
+UPDATE admin_broadcasts
+SET scheduled_at = NULL, claimed_at = NULL
+WHERE id = $1 AND sent_at IS NULL
+`
+
+// Permanent dispatch failure (an unrecognized stored target — reachable
+// only via direct DB writes since the API whitelists targets): revert
+// the pending row to draft so the every-minute sweep stops retrying it
+// and it surfaces in the admin Drafts tab for an operator to fix/delete.
+func (q *Queries) ResetBroadcastToDraft(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, resetBroadcastToDraft, id)
+	return err
+}
+
 const restoreContentByAdmin = `-- name: RestoreContentByAdmin :execrows
 UPDATE contents SET status = 'draft', auto_hidden = false, deleted_at = NULL, updated_at = now(),
  seo_indexable = CASE
@@ -1761,15 +1909,20 @@ func (q *Queries) UnclaimBroadcast(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
-const unverifyOrganization = `-- name: UnverifyOrganization :exec
+const unverifyOrganization = `-- name: UnverifyOrganization :execrows
 UPDATE organizations SET verified = false, verification_type = NULL, updated_at = now()
-WHERE id = $1
+WHERE id = $1 AND verified
 `
 
 // Platform-scoped and clears verification_type (BUG-002, BUG-016).
-func (q *Queries) UnverifyOrganization(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, unverifyOrganization, id)
-	return err
+// AND verified makes the revoke atomic-idempotent — a concurrent/repeat
+// call matches 0 rows and the service skips organization.unverified.
+func (q *Queries) UnverifyOrganization(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, unverifyOrganization, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateAppealStatus = `-- name: UpdateAppealStatus :exec
@@ -1804,12 +1957,15 @@ func (q *Queries) UpdateUserStatus(ctx context.Context, arg UpdateUserStatusPara
 	return err
 }
 
-const verifyOrganization = `-- name: VerifyOrganization :exec
+const verifyOrganization = `-- name: VerifyOrganization :execrows
 
 UPDATE organizations SET verified = true,
-  verification_type = COALESCE($2::text, verification_type),
+  verification_type = COALESCE(NULLIF($2::text, ''), verification_type),
   updated_at = now()
 WHERE id = $1
+  AND (verified = false
+       OR (NULLIF($2::text, '') IS NOT NULL
+           AND NULLIF($2::text, '') IS DISTINCT FROM verification_type))
 `
 
 type VerifyOrganizationParams struct {
@@ -1823,7 +1979,14 @@ type VerifyOrganizationParams struct {
 // Platform-scoped to prevent cross-platform verification (BUG-002).
 // §7: verification_type is set when supplied and preserved otherwise —
 // §111 package publishing gates on it (business|professional_body).
-func (q *Queries) VerifyOrganization(ctx context.Context, arg VerifyOrganizationParams) error {
-	_, err := q.db.Exec(ctx, verifyOrganization, arg.ID, arg.VerificationType)
-	return err
+// The WHERE clause makes the grant atomic-idempotent: a concurrent or
+// repeated grant with no effective change matches 0 rows and the service
+// skips the owner email/webhook instead of re-notifying. NULLIF
+// normalizes ” to NULL so an empty type can never be written.
+func (q *Queries) VerifyOrganization(ctx context.Context, arg VerifyOrganizationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, verifyOrganization, arg.ID, arg.VerificationType)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

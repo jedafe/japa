@@ -36,6 +36,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const story = $derived(data.story);
@@ -86,7 +91,7 @@
 	const description = $derived(story?.biggest_challenge ?? story?.title ?? '');
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(story ? `${page.url.origin}/story/${story.slug}` : `${page.url.origin}/stories`);
+	const canonical = $derived(story ? `${siteOrigin}/story/${story.slug}` : `${siteOrigin}/stories`);
 	const publishedDate = $derived(
 		story
 			? new Date(story.published_at || story.created_at).toLocaleDateString(i18n.locale, { year: 'numeric', month: 'long', day: 'numeric' })
@@ -208,8 +213,8 @@
 	{#if story}
 		{@html safeJsonLdScript(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: 'Stories', path: `${page.url.origin}/stories` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: 'Stories', path: `${siteOrigin}/stories` },
 				{ name: story.title, path: canonical }
 			])
 		)}
@@ -237,7 +242,10 @@
 				authorName={story.author_display_name ?? story.author_name}
 				authorUsername={story.author_username}
 				authorAvatarUrl={story.author_avatar}
+				authorVerified={story.author_verified}
+				authorVerificationType={story.author_verification_type}
 				spaceName={story.destination_space_name}
+				spaceSlug={story.destination_space_slug}
 				authorId={story.author_id}
 				initiallyFollowing={data.initiallyFollowing}
 				authed={data.authed}
@@ -296,7 +304,7 @@
 
 			<div class="flex items-start gap-2">
 				<h1 class="text-balance text-4xl font-bold leading-tight tracking-tight text-[var(--color-text)] md:text-5xl" style="font-family: var(--font-heading, var(--font-serif));">{story.title}</h1>
-				<VerifiedBadge verified={story.verified} type={story.verification_type} scope="user" size={22} class="mt-2" />
+				<span title={t('stories.verified_story', 'Verified story')} class="inline-flex shrink-0"><VerifiedBadge verified={story.verified} size={22} class="mt-2" /></span>
 			</div>
 
 			{#if story.featured_image_url}
@@ -331,6 +339,7 @@
 								<span class="grid h-9 w-9 place-items-center rounded-full bg-[var(--color-primary)]/10 text-sm font-bold text-[var(--color-primary-text)]">{authorDisplay.charAt(0)}</span>
 							{/if}
 							<span class="font-medium text-[var(--color-text)]">{authorDisplay}</span>
+							<VerifiedBadge verified={story.author_verified} type={story.author_verification_type} scope="user" size={15} />
 						{/snippet}
 					</UserHoverCard>
 					<span>·</span>

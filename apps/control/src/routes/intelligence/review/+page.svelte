@@ -46,7 +46,7 @@
 	let filter = $state('');
 	let filterEntity = $state('all');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -84,7 +84,7 @@
 		errorMessage = '';
 		const params = new URLSearchParams();
 		params.set('page_size', String(pageSize));
-		params.set('page', String(page + 1)); // backend pagination is 1-based
+		params.set('page', String(page));
 		if (debouncedFilter) params.set('q', debouncedFilter);
 		if (filterEntity !== 'all') params.set('entity_type', filterEntity);
 		if (sortKey) {
@@ -411,7 +411,7 @@
 			<AutocompleteSelect
 				value={statusFilter}
 				onValueChange={(v) => {
-					page = 0;
+					page = 1;
 					const url = new URL(window.location.href);
 					if (v === 'review_required') {
 						url.searchParams.delete('status');

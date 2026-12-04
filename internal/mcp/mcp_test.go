@@ -554,6 +554,113 @@ func TestMCP_BatchRequests(t *testing.T) {
 	}
 }
 
+func TestMCP_ToolAnnotationsDefaultsAndOverrides(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	deps.registry.RegisterConfig("test.write", ai.ToolConfig{
+		FunctionName:   "test.write",
+		Description:    "write fixture",
+		Parameters:     map[string]any{"type": "object"},
+		WritesUserData: true,
+	}, "", pgtype.UUID{})
+
+	trueValue := true
+	falseValue := false
+	deps.registry.RegisterConfig("test.external", ai.ToolConfig{
+		FunctionName:   "test.external",
+		Description:    "external read fixture",
+		Parameters:     map[string]any{"type": "object"},
+		WritesUserData: false,
+		MCPAnnotations: &ai.ToolMCPAnnotations{
+			ReadOnlyHint:    &trueValue,
+			DestructiveHint: &falseValue,
+			IdempotentHint:  &trueValue,
+			OpenWorldHint:   &trueValue,
+		},
+	}, "", pgtype.UUID{})
+
+	ctx := withUser(t.Context(), testUserID)
+	_, out := postJSON(t, srv, ctx, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	tools := out["result"].(map[string]any)["tools"].([]any)
+	byName := map[string]map[string]any{}
+	for _, raw := range tools {
+		tool := raw.(map[string]any)
+		byName[tool["name"].(string)] = tool
+	}
+
+	readAnnotations := byName["test.echo"]["annotations"].(map[string]any)
+	if readAnnotations["readOnlyHint"] != true || readAnnotations["idempotentHint"] != true || readAnnotations["destructiveHint"] != false || readAnnotations["openWorldHint"] != false {
+		t.Fatalf("read tool annotations = %v", readAnnotations)
+	}
+
+	writeAnnotations := byName["test.write"]["annotations"].(map[string]any)
+	if writeAnnotations["readOnlyHint"] != false || writeAnnotations["idempotentHint"] != false || writeAnnotations["destructiveHint"] != true || writeAnnotations["openWorldHint"] != false {
+		t.Fatalf("write tool annotations = %v", writeAnnotations)
+	}
+
+	externalAnnotations := byName["test.external"]["annotations"].(map[string]any)
+	if externalAnnotations["readOnlyHint"] != true || externalAnnotations["idempotentHint"] != true || externalAnnotations["destructiveHint"] != false || externalAnnotations["openWorldHint"] != true {
+		t.Fatalf("external tool annotations = %v", externalAnnotations)
+	}
+}
+
+func TestMCP_ParseErrorIncludesNullID(t *testing.T) {
+	srv, _ := newTestMCP(t)
+	ctx := withUser(t.Context(), testUserID)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", strings.NewReader(`{broken`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req.WithContext(ctx))
+
+	var resp map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode parse error response: %v", err)
+	}
+	id, present := resp["id"]
+	if !present {
+		t.Fatal("parse error response omitted required id member")
+	}
+	if id != nil {
+		t.Fatalf("parse error id = %#v, want JSON null", id)
+	}
+}
+
+func TestMCP_BatchMalformedElementsReturnInvalidRequest(t *testing.T) {
+	srv, _ := newTestMCP(t)
+	ctx := withUser(t.Context(), testUserID)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", strings.NewReader(`[
+		{"jsonrpc":"2.0","id":1,"method":"ping"},
+		null,
+		42,
+		{"jsonrpc":"2.0","method":"notifications/initialized"}
+	]`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req.WithContext(ctx))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch: expected 200, got %d", rec.Code)
+	}
+
+	var batch []map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&batch); err != nil {
+		t.Fatalf("batch: decode: %v", err)
+	}
+	if len(batch) != 3 {
+		t.Fatalf("batch responses = %d, want ping + two malformed-element errors", len(batch))
+	}
+	for i, idx := range []int{1, 2} {
+		resp := batch[idx]
+		id, present := resp["id"]
+		if !present || id != nil {
+			t.Fatalf("malformed response %d id = %#v (present %v), want explicit null", i, id, present)
+		}
+		errObj, ok := resp["error"].(map[string]any)
+		if !ok || int(errObj["code"].(float64)) != -32600 {
+			t.Fatalf("malformed response %d error = %v, want -32600", i, resp["error"])
+		}
+	}
+}
+
 func TestAPIKeyCallerGetsReadOnlyCatalog(t *testing.T) {
 	srv, deps := newTestMCP(t)
 	_ = deps

@@ -108,6 +108,16 @@
 				nofollow: linkedPage ? linkedPage.indexable === false : true
 			});
 		}
+		// §80 Destination Guide Library Blend — the system guide library is
+		// a destination tab alongside the wiki categories, but it is not itself
+		// a wiki category/page. It stays visible even when empty so readers can
+		// discover the procedural half of the knowledge hub.
+		list.push({
+			slug: 'guides',
+			label: t('wiki.guides_tab', 'Guides'),
+			href: `${base}/guides`,
+			icon: categoryIcon('guides')
+		});
 		// Pages whose category isn't in the canonical set still get a tab —
 		// otherwise they'd be unreachable from the strip (data drift between
 		// the categories endpoint and stored page categories).

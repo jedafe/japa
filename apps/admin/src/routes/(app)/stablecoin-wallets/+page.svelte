@@ -57,7 +57,7 @@
 			if (res.ok) {
 				wallets = res.data ?? [];
 				// { data: [...] } without a count — a short page signals the end.
-				totalRows = page * pageSize + wallets.length + (wallets.length === pageSize ? 1 : 0);
+				totalRows = (page - 1) * pageSize + wallets.length + (wallets.length === pageSize ? 1 : 0);
 				totalPages = Math.max(page + (wallets.length === pageSize ? 2 : 1), 1);
 			} else {
 				errorMessage = res.error ?? t('app.stablecoin.error_load', 'Failed to load wallets');

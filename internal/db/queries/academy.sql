@@ -19,7 +19,7 @@ SELECT id, title, slug, description, difficulty, cover_media_id,
  instructor_id, price_kobo, currency, is_published_to_academy,
  category, language, total_enrolled, subscription_eligible
 FROM academy_tracks
-WHERE slug = @slug
+WHERE LOWER(slug) = LOWER(@slug)
  AND is_published = true
  AND (instructor_id IS NULL OR is_published_to_academy = true);
 
@@ -52,7 +52,7 @@ LEFT JOIN media m ON m.id = lt.cover_media_id
 LEFT JOIN academy_instructor_profiles ip ON ip.id = lt.instructor_id
 LEFT JOIN users u ON u.id = ip.user_id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE lt.slug = @slug
+WHERE LOWER(lt.slug) = LOWER(@slug)
  AND lt.is_published = true
  AND (lt.instructor_id IS NULL OR lt.is_published_to_academy = true);
 
@@ -102,7 +102,7 @@ ORDER BY sort_order ASC, created_at DESC;
 -- name: GetAcademyModuleBySlug :one
 SELECT id, track_id, title, slug, description, sort_order, created_at, updated_at
 FROM academy_modules
-WHERE track_id = @track_id AND slug = @slug;
+WHERE track_id = @track_id AND LOWER(slug) = LOWER(@slug);
 
 -- name: GetAcademyModuleByID :one
 SELECT id, track_id, title, slug, description, sort_order, created_at, updated_at
@@ -162,7 +162,7 @@ ORDER BY sort_order ASC, created_at DESC;
 SELECT id, module_id, title, slug, lesson_type, content, media_id,
  duration_minutes, sort_order, is_published, is_preview, created_at, updated_at
 FROM academy_lessons
-WHERE module_id = @module_id AND slug = @slug;
+WHERE module_id = @module_id AND LOWER(slug) = LOWER(@slug);
 
 -- name: GetAcademyLessonByID :one
 SELECT id, module_id, title, slug, lesson_type, content, media_id,
@@ -185,7 +185,7 @@ FROM academy_lessons ll
 JOIN academy_modules lm ON lm.id = ll.module_id
 JOIN academy_tracks lt ON lt.id = lm.track_id
 LEFT JOIN media vm ON vm.id = ll.media_id
-WHERE ll.module_id = @module_id AND ll.slug = @slug AND ll.is_published = true;
+WHERE ll.module_id = @module_id AND LOWER(ll.slug) = LOWER(@slug) AND ll.is_published = true;
 
 -- name: GetLessonCompletionStatus :one
 -- Checks whether a user has completed a specific lesson. Used by GetLessonDetail

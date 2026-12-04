@@ -130,6 +130,11 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// Scheduled content publishing sweep — every minute.
 	schedule("* * * * *", TypeScheduledPublishSweep, 1*time.Minute)
 
+	// §24 decide-saga crash-window sweep — reopens decided blog reviews
+	// whose post is still in_review (a kill between the won claim and the
+	// post transition leaves the review decided on an untransitioned post).
+	schedule("*/5 * * * *", TypeBlogReconcileDecidedReviews, 5*time.Minute)
+
 	// §35 scheduled admin broadcasts — every minute.
 	schedule("* * * * *", TypeBroadcastDispatch, 1*time.Minute)
 
@@ -173,9 +178,25 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 
 	// §17: subscription expiry sweep — expires rows whose entitlement window
 	// ended (cancel_at_period_end reached, or past_due past grace) and
-	// downgrades the granted tier. Webhook-miss safety net; default 30 min,
-	// overridable via JC_SCHEDULER_CRON_SUBSCRIPTION_EXPIRY_SWEEP.
-	schedule("*/30 * * * *", TypeSubscriptionExpirySweep, 30*time.Minute)
+	// downgrades the granted tier. Webhook-miss safety net; the cadence comes
+	// from system_settings 'subscription.expiry_sweep_interval_minutes'
+	// (default 30), overridable via JC_SCHEDULER_CRON_SUBSCRIPTION_EXPIRY_SWEEP.
+	// The */N minute-field form only covers 1–59; values ≥60 are emitted as
+	// "0 */H" (rounded down to whole hours, capped at daily).
+	sweepSpec := "*/30 * * * *"
+	if appSettings != nil {
+		if mins := appSettings.GetIntOr(context.Background(), "subscription.expiry_sweep_interval_minutes", 30); mins > 0 {
+			switch {
+			case mins < 60:
+				sweepSpec = fmt.Sprintf("*/%d * * * *", mins)
+			case mins < 1440:
+				sweepSpec = fmt.Sprintf("0 */%d * * *", mins/60)
+			default:
+				sweepSpec = "0 0 * * *"
+			}
+		}
+	}
+	schedule(sweepSpec, TypeSubscriptionExpirySweep, 30*time.Minute)
 
 	// §62 self-hosted MTA transport: poll the IMAP bounce mailbox every
 	// 15 min — DSN/ARF notices mark subscribers bounced/complained so
@@ -278,6 +299,7 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// status update — confirms rows whose debit exists (with sync-settlement
 	// fan-out replay) and fails the rest.
 	schedule("25 * * * *", TypePaymentReconcileCredit, 1*time.Hour)
+	schedule("41 * * * *", TypePaymentsExpirePendingCheckouts, 1*time.Hour)
 
 	// Affiliate link expiry — daily.
 	schedule("0 4 * * *", TypeAffiliateExpireCheck, 24*time.Hour)
@@ -492,6 +514,9 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// PTS-024: re-enqueue stranded unprocessed activity_events (offset 7 to
 	// spread cron load away from the :00/:15/:30/:45 cluster).
 	schedule("7-59/10 * * * *", TypeWalletReprocessEvents, 10*time.Minute)
+	// ADR-141: OGA9 directory pull + reconcile — 6h default
+	// (oga9.sync.cadence_minutes=360), offset :13 off the cron cluster.
+	schedule("13 */6 * * *", TypeOGA9LocatorPull, 6*time.Hour)
 
 	return scheduler
 }

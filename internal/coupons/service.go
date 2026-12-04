@@ -16,6 +16,8 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -242,8 +244,20 @@ type CreateCouponInput struct {
 	ReferralURL   *string             `json:"referral_url,omitempty"`
 	IsVerified    bool                `json:"is_verified,omitempty"`
 	ValidFrom     *pgtype.Timestamptz `json:"valid_from,omitempty"`
-	ExpiresAt     *pgtype.Timestamptz `json:"valid_until,omitempty"`
+	ExpiresAt     *pgtype.Timestamptz `json:"expires_at,omitempty"`
+	// ValidUntil is the legacy wire spelling kept for older admin/main clients;
+	// expires_at is canonical because it matches the coupons column and every
+	// public response payload.
+	ValidUntil    *pgtype.Timestamptz `json:"valid_until,omitempty"`
 	Details       json.RawMessage     `json:"details,omitempty"`
+}
+
+// normalizeCouponInput folds the legacy valid_until spelling into expires_at.
+// An explicit expires_at wins when both keys are present.
+func normalizeCouponInput(input *CreateCouponInput) {
+	if input.ExpiresAt == nil {
+		input.ExpiresAt = input.ValidUntil
+	}
 }
 
 // maxCouponDetailsBytes caps the coupons.details JSONB payload (§55).
@@ -357,6 +371,7 @@ func mapCouponWriteErr(err error) error {
 
 // CreateCoupon is an exported method.
 func (s *Service) CreateCoupon(ctx context.Context, userID pgtype.UUID, input CreateCouponInput) (gen.CreateCouponRow, error) {
+	normalizeCouponInput(&input)
 	input.Title = strings.TrimSpace(input.Title)
 	if err := validateCouponWrite(input); err != nil {
 		return gen.CreateCouponRow{}, err
@@ -425,7 +440,7 @@ func (s *Service) resolveCouponSlug(ctx context.Context, input *string, title st
 	for i := range maxCouponSlugAttempts {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		if reservedCouponSlugs[candidate] {
@@ -598,6 +613,7 @@ type UpdateCouponInput = CreateCouponInput
 
 // UpdateCoupon is an exported method.
 func (s *Service) UpdateCoupon(ctx context.Context, id pgtype.UUID, input UpdateCouponInput) (gen.UpdateCouponRow, error) {
+	normalizeCouponInput(&input)
 	input.Title = strings.TrimSpace(input.Title)
 	if err := validateCouponWrite(input); err != nil {
 		return gen.UpdateCouponRow{}, err
@@ -638,15 +654,6 @@ func (s *Service) UpdateCoupon(ctx context.Context, id pgtype.UUID, input Update
 	if err != nil {
 		// Same code-taken mapping as the create path.
 		return gen.UpdateCouponRow{}, mapOrgCouponWriteErr(err)
-	}
-
-	// Record a slug redirect so old /deal/{provider}/{slug} URLs keep
-	// resolving (§55 Deal Pages). Best-effort, mirrors content.RecordSlugChange.
-	if c.Slug != current.Slug {
-		if err := s.store.createSlugHistory(ctx, id, current.Slug, c.Slug); err != nil {
-			slog.Warn("coupons: failed to record slug history",
-				"coupon_id", id.String(), "old_slug", current.Slug, "new_slug", c.Slug, "error", err)
-		}
 	}
 
 	s.invalidateCouponCaches(ctx, c.ID, current.Slug, c.Slug)
@@ -750,19 +757,17 @@ func (s *Service) ResolveCouponBySlug(ctx context.Context, slug string) (gen.Get
 		}
 	}
 
-	c, err := s.store.getCouponBySlug(ctx, slug)
+	lookupSlug := slug
+	c, err := s.store.getCouponBySlug(ctx, lookupSlug)
 	if err != nil {
 		if !isNoRows(err) {
 			return gen.GetCouponBySlugRow{}, fmt.Errorf("getting coupon by slug: %w", err)
 		}
 
-		// Renamed-deal redirect via slug_history.
-		history, histErr := s.store.getSlugRedirect(ctx, slug)
-		if histErr != nil {
-			return gen.GetCouponBySlugRow{}, ErrCouponNotFound
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "coupon", slug); ok {
+			lookupSlug = renamed
+			c, err = s.store.getCouponBySlug(ctx, lookupSlug)
 		}
-
-		c, err = s.store.getCouponBySlug(ctx, history.NewSlug)
 		if err != nil {
 			if isNoRows(err) {
 				return gen.GetCouponBySlugRow{}, ErrCouponNotFound
@@ -772,11 +777,13 @@ func (s *Service) ResolveCouponBySlug(ctx context.Context, slug string) (gen.Get
 		}
 	}
 
-	// Best-effort cache write.
+	// Best-effort cache write under the canonical slug. Stale aliases resolve
+	// through slug_history on each miss rather than pinning a duplicate copy.
 	if s.vk != nil {
+		canonicalKey := valkey.MustKey("coupon_slug:%s", lookupSlug)
 		if data, jsonErr := json.Marshal(c); jsonErr == nil {
-			if err := s.vk.Set(ctx, cacheKey, string(data), couponCacheTTL).Err(); err != nil {
-				slog.Warn("coupons: failed to cache coupon by slug", "slug", slug, "error", err)
+			if err := s.vk.Set(ctx, canonicalKey, string(data), couponCacheTTL).Err(); err != nil {
+				slog.Warn("coupons: failed to cache coupon by slug", "slug", lookupSlug, "error", err)
 			}
 		}
 	}
@@ -1240,6 +1247,7 @@ type SubmitDealInput = CreateCouponInput
 // affiliate provider (auto-created from the org on first submission).
 // Ref: japaconnect-engineering/sections/55-coupons-external-affiliates.md.
 func (s *Service) SubmitOrgDeal(ctx context.Context, org gen.Organization, userID pgtype.UUID, input SubmitDealInput) (gen.CreateCouponRow, error) {
+	normalizeCouponInput(&input)
 	input.Title = strings.TrimSpace(input.Title)
 	if err := validateCouponDetails(input.Details); err != nil {
 		return gen.CreateCouponRow{}, err
@@ -1309,7 +1317,7 @@ func (s *Service) providerForOrg(ctx context.Context, org gen.Organization) (gen
 	for i := range maxCouponSlugAttempts {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		if _, err := s.store.getProviderBySlug(ctx, candidate); err == nil {

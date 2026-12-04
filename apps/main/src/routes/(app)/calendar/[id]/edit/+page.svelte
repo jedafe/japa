@@ -12,6 +12,7 @@
 	import { api } from '#lib/api/client.js';
 	import type { CalendarCategory, CalendarEntry } from '#lib/types/index.js';
 	import { destinationMarkets, originMarkets, pinMarketsFirst } from '#lib/utils/geoMarkets.js';
+	import { isoToZonedDateTime } from '#lib/utils/datetime.js';
 	import type { PageData } from './$types';
 	import BodyField from '#lib/components/ui/BodyField.svelte';
 
@@ -49,25 +50,19 @@
 	const inputClass =
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] outline-none transition focus:border-[var(--color-primary)] focus:ring-2 focus:ring-[var(--color-primary)]/20';
 
+	// §86/ADR-094 destination-tz modeling: the entry's wall time lives in the
+	// destination's timezone (entry.timezone). Seeding renders the stored
+	// instant back into that zone so the input shows the destination-local
+	// wall time; submits send the raw wall value and the API re-interprets it
+	// in the destination zone authoritatively.
 	function toLocalInput(iso: string | undefined): string {
 		if (!iso) return '';
-		try {
-			const d = new Date(iso);
-			// Convert to a YYYY-MM-DDTHH:mm string in the local browser timezone.
-			const pad = (n: number) => String(n).padStart(2, '0');
-			return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-		} catch {
-			return '';
-		}
+		return isoToZonedDateTime(iso, entry.timezone || 'UTC');
 	}
 
 	function fromLocalInput(value: string): string | undefined {
 		if (!value) return undefined;
-		try {
-			return new Date(value).toISOString();
-		} catch {
-			return undefined;
-		}
+		return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) ? value : undefined;
 	}
 
 	function validate(): boolean {
@@ -98,7 +93,7 @@
 		};
 		if (originSpaceId) payload.origin_space_id = originSpaceId;
 		if (endsAt) payload.ends_at = fromLocalInput(endsAt);
-		if (recurrencePattern.trim()) payload.recurrence_pattern = recurrencePattern.trim();
+		if (isRecurring && recurrencePattern.trim()) payload.recurrence_pattern = recurrencePattern.trim();
 
 		submitting = true;
 		const res = await api.patch<CalendarEntry>(`/calendar/${entry.id}`, payload);
@@ -257,6 +252,9 @@
 						bind:value={occursAt}
 						class={inputClass}
 					/>
+					<p class="mt-1 text-xs text-[var(--color-muted)]">
+						{t('calendar.new.hint_timezone', 'Times are in the destination country’s local timezone.')}
+					</p>
 				</div>
 				<div>
 					<label for="ends_at" class="mb-1 block text-sm font-medium text-[var(--color-text)]">
@@ -276,7 +274,10 @@
 				<input
 					type="checkbox"
 					checked={isRecurring}
-					onchange={(e) => (isRecurring = e.currentTarget.checked)}
+					onchange={(e) => {
+						isRecurring = e.currentTarget.checked;
+						if (isRecurring && !recurrencePattern) recurrencePattern = 'yearly';
+					}}
 					class="h-4 w-4 rounded border-[var(--color-border)]"
 				/>
 				{t('calendar.new.label_recurring', 'Recurring event')}
@@ -287,13 +288,16 @@
 					<label for="recurrence_pattern" class="mb-1 block text-sm font-medium text-[var(--color-text)]">
 						{t('calendar.new.label_recurrence_pattern', 'Recurrence pattern')}
 					</label>
-					<input
+					<select
 						id="recurrence_pattern"
-						type="text"
 						bind:value={recurrencePattern}
-						placeholder={t('calendar.new.placeholder_recurrence', 'e.g. annual')}
 						class={inputClass}
-					/>
+					>
+						<option value="daily">{t('calendar.new.recurrence_daily', 'Daily')}</option>
+						<option value="weekly">{t('calendar.new.recurrence_weekly', 'Weekly')}</option>
+						<option value="monthly">{t('calendar.new.recurrence_monthly', 'Monthly')}</option>
+						<option value="yearly">{t('calendar.new.recurrence_yearly', 'Yearly')}</option>
+					</select>
 				</div>
 			{/if}
 
@@ -311,6 +315,15 @@
 				/>
 				<p class="mt-1 text-xs text-[var(--color-muted)]">{t('calendar.new.source_help', 'Must link to a verifiable official source.')}</p>
 			</div>
+
+			<!-- Live entries return to the moderation queue on save — the backend
+			     resets published/unverified entries to pending on owner edits so
+			     verified content cannot be rewritten without re-moderation (ADR-094). -->
+			{#if entry.status === 'published' || entry.status === 'unverified'}
+				<p class="rounded-[var(--radius)] bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-400">
+					{t('calendar.edit_returns_to_review', 'This entry is live. Saving your changes will return it to the moderation queue for re-review before it is visible again.')}
+				</p>
+			{/if}
 
 			<!-- Error -->
 			{#if errorMsg}

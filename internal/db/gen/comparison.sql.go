@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -65,26 +66,34 @@ WHERE c.content_type = 'comparison'
  AND ($4::text IS NULL OR m.depth = $4)
  AND ($5::text IS NULL OR c.status = $5)
  AND ($6::text IS NULL OR c.visibility = $6)
- AND ($7::boolean IS NOT TRUE OR c.author_id = $8)
  AND (
- $9::text IS NULL OR $9 = ''
- OR c.title ILIKE '%' || $9 || '%'
- OR c.slug ILIKE '%' || $9 || '%'
+ $7::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($8::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($8::uuid IS NOT NULL AND c.author_id = $8)
+ )
+ AND ($9::boolean IS NOT TRUE OR c.author_id = $10)
+ AND (
+ $11::text IS NULL OR $11 = ''
+ OR c.title ILIKE '%' || $11 || '%'
+ OR c.slug ILIKE '%' || $11 || '%'
  )
 GROUP BY g.id, g.slug, g.name
 ORDER BY count DESC, g.name
 `
 
 type CountComparisonGroupsParams struct {
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	TypeIds    []pgtype.UUID `json:"type_ids"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	TypeIds        []pgtype.UUID `json:"type_ids"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
 }
 
 type CountComparisonGroupsRow struct {
@@ -106,6 +115,8 @@ func (q *Queries) CountComparisonGroups(ctx context.Context, arg CountComparison
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
@@ -165,30 +176,38 @@ FROM (
   AND ($3::text IS NULL OR m.depth = $3)
   AND ($4::text IS NULL OR c.status = $4)
   AND ($5::text IS NULL OR c.visibility = $5)
-  AND ($6::boolean IS NOT TRUE OR c.author_id = $7)
   AND (
-  $8::text IS NULL OR $8 = ''
-  OR c.title ILIKE '%' || $8 || '%'
-  OR c.slug ILIKE '%' || $8 || '%'
+ $6::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($7::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($7::uuid IS NOT NULL AND c.author_id = $7)
+ )
+  AND ($8::boolean IS NOT TRUE OR c.author_id = $9)
+  AND (
+  $10::text IS NULL OR $10 = ''
+  OR c.title ILIKE '%' || $10 || '%'
+  OR c.slug ILIKE '%' || $10 || '%'
   )
 ) first_type
 LEFT JOIN comparison_type_definitions td ON td.id = first_type.type_id
 WHERE first_type.type_id IS NOT NULL
- AND ($9::uuid[] IS NULL OR first_type.type_id = ANY($9::uuid[]))
+ AND ($11::uuid[] IS NULL OR first_type.type_id = ANY($11::uuid[]))
 GROUP BY first_type.type_id, td.slug
 ORDER BY count DESC
 `
 
 type CountComparisonsByTypeParams struct {
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
-	ScopeIds   []pgtype.UUID `json:"scope_ids"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
+	ScopeIds       []pgtype.UUID `json:"scope_ids"`
 }
 
 type CountComparisonsByTypeRow struct {
@@ -209,6 +228,8 @@ func (q *Queries) CountComparisonsByType(ctx context.Context, arg CountCompariso
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
@@ -267,25 +288,33 @@ WHERE c.content_type = 'comparison'
  AND ($5::text IS NULL OR m.depth = $5)
  AND ($6::text IS NULL OR c.status = $6)
  AND ($7::text IS NULL OR c.visibility = $7)
- AND ($8::boolean IS NOT TRUE OR c.author_id = $9)
  AND (
- $10::text IS NULL OR $10 = ''
- OR c.title ILIKE '%' || $10 || '%'
- OR c.slug ILIKE '%' || $10 || '%'
+ $8::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($9::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($9::uuid IS NOT NULL AND c.author_id = $9)
+ )
+ AND ($10::boolean IS NOT TRUE OR c.author_id = $11)
+ AND (
+ $12::text IS NULL OR $12 = ''
+ OR c.title ILIKE '%' || $12 || '%'
+ OR c.slug ILIKE '%' || $12 || '%'
  )
 `
 
 type CountComparisonsWithFiltersParams struct {
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	TypeIds    []pgtype.UUID `json:"type_ids"`
-	GroupIds   []pgtype.UUID `json:"group_ids"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	TypeIds        []pgtype.UUID `json:"type_ids"`
+	GroupIds       []pgtype.UUID `json:"group_ids"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
 }
 
 // Count of comparisons matching the same filters as ListComparisonsWithFilters.
@@ -298,6 +327,8 @@ func (q *Queries) CountComparisonsWithFilters(ctx context.Context, arg CountComp
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
@@ -387,14 +418,14 @@ RETURNING id, content_id, type_id, title, description, image_id, geo_space_id, p
 `
 
 type CreateComparisonItemParams struct {
-	ContentID   pgtype.UUID `json:"content_id"`
-	TypeID      pgtype.UUID `json:"type_id"`
-	Title       string      `json:"title"`
-	Description *string     `json:"description"`
-	ImageID     pgtype.UUID `json:"image_id"`
-	GeoSpaceID  pgtype.UUID `json:"geo_space_id"`
-	Position    int32       `json:"position"`
-	ItemRef     []byte      `json:"item_ref"`
+	ContentID   pgtype.UUID     `json:"content_id"`
+	TypeID      pgtype.UUID     `json:"type_id"`
+	Title       string          `json:"title"`
+	Description *string         `json:"description"`
+	ImageID     pgtype.UUID     `json:"image_id"`
+	GeoSpaceID  pgtype.UUID     `json:"geo_space_id"`
+	Position    int32           `json:"position"`
+	ItemRef     json.RawMessage `json:"item_ref"`
 }
 
 type CreateComparisonItemRow struct {
@@ -406,7 +437,7 @@ type CreateComparisonItemRow struct {
 	ImageID     pgtype.UUID        `json:"image_id"`
 	GeoSpaceID  pgtype.UUID        `json:"geo_space_id"`
 	Position    int32              `json:"position"`
-	ItemRef     []byte             `json:"item_ref"`
+	ItemRef     json.RawMessage    `json:"item_ref"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
@@ -448,14 +479,14 @@ RETURNING id, name, slug, description, icon, field_group_id, item_label, is_syst
 `
 
 type CreateComparisonTypeParams struct {
-	Name         string      `json:"name"`
-	Slug         string      `json:"slug"`
-	Description  *string     `json:"description"`
-	Icon         *string     `json:"icon"`
-	FieldGroupID pgtype.UUID `json:"field_group_id"`
-	ItemLabel    string      `json:"item_label"`
-	IsSystem     bool        `json:"is_system"`
-	Config       []byte      `json:"config"`
+	Name         string          `json:"name"`
+	Slug         string          `json:"slug"`
+	Description  *string         `json:"description"`
+	Icon         *string         `json:"icon"`
+	FieldGroupID pgtype.UUID     `json:"field_group_id"`
+	ItemLabel    string          `json:"item_label"`
+	IsSystem     bool            `json:"is_system"`
+	Config       json.RawMessage `json:"config"`
 }
 
 type CreateComparisonTypeRow struct {
@@ -467,7 +498,7 @@ type CreateComparisonTypeRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	ItemLabel    string             `json:"item_label"`
 	IsSystem     bool               `json:"is_system"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -644,7 +675,7 @@ LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
 LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
 WHERE c.content_type = 'comparison'
  AND c.deleted_at IS NULL
- AND (c.id = $1 OR c.slug = $2)
+ AND (c.id = $1 OR LOWER(c.slug) = LOWER($2))
 `
 
 type GetComparisonBySlugOrIDParams struct {
@@ -661,7 +692,7 @@ type GetComparisonBySlugOrIDRow struct {
 	Slug                  string             `json:"slug"`
 	Body                  string             `json:"body"`
 	BodyHtml              string             `json:"body_html"`
-	FieldValues           []byte             `json:"field_values"`
+	FieldValues           json.RawMessage    `json:"field_values"`
 	ContentHash           *string            `json:"content_hash"`
 	GeoSpaceID            pgtype.UUID        `json:"geo_space_id"`
 	SourceCountry         *string            `json:"source_country"`
@@ -696,7 +727,7 @@ type GetComparisonBySlugOrIDRow struct {
 	Depth                 string             `json:"depth"`
 	PromotedFromID        pgtype.UUID        `json:"promoted_from_id"`
 	PromotedAt            pgtype.Timestamptz `json:"promoted_at"`
-	MetadataConfig        []byte             `json:"metadata_config"`
+	MetadataConfig        json.RawMessage    `json:"metadata_config"`
 	FeaturedStorageBucket *string            `json:"featured_storage_bucket"`
 	FeaturedStoragePath   *string            `json:"featured_storage_path"`
 	HeaderStorageBucket   *string            `json:"header_storage_bucket"`
@@ -833,7 +864,7 @@ type GetComparisonItemByIDRow struct {
 	ImageID     pgtype.UUID        `json:"image_id"`
 	GeoSpaceID  pgtype.UUID        `json:"geo_space_id"`
 	Position    int32              `json:"position"`
-	ItemRef     []byte             `json:"item_ref"`
+	ItemRef     json.RawMessage    `json:"item_ref"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
@@ -872,7 +903,7 @@ type GetComparisonTypeByIDRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	ItemLabel    string             `json:"item_label"`
 	IsSystem     bool               `json:"is_system"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -909,7 +940,7 @@ type GetComparisonTypeBySlugRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	ItemLabel    string             `json:"item_label"`
 	IsSystem     bool               `json:"is_system"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1009,7 +1040,7 @@ type InsertComparisonContentMetadataParams struct {
 	Depth          string             `json:"depth"`
 	PromotedFromID pgtype.UUID        `json:"promoted_from_id"`
 	PromotedAt     pgtype.Timestamptz `json:"promoted_at"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 }
 
 // =====================
@@ -1082,7 +1113,7 @@ type ListComparisonDimensionsByContentRow struct {
 	Position           int32              `json:"position"`
 	SourceFieldID      pgtype.UUID        `json:"source_field_id"`
 	SourceFieldKey     *string            `json:"source_field_key"`
-	SourceFieldOptions []byte             `json:"source_field_options"`
+	SourceFieldOptions json.RawMessage    `json:"source_field_options"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
 }
@@ -1137,13 +1168,13 @@ ORDER BY ranked.content_id, ranked.position
 `
 
 type ListComparisonItemPreviewsRow struct {
-	ContentID  pgtype.UUID `json:"content_id"`
-	ID         pgtype.UUID `json:"id"`
-	Title      string      `json:"title"`
-	ImageID    pgtype.UUID `json:"image_id"`
-	GeoSpaceID pgtype.UUID `json:"geo_space_id"`
-	ItemRef    []byte      `json:"item_ref"`
-	Position   int32       `json:"position"`
+	ContentID  pgtype.UUID     `json:"content_id"`
+	ID         pgtype.UUID     `json:"id"`
+	Title      string          `json:"title"`
+	ImageID    pgtype.UUID     `json:"image_id"`
+	GeoSpaceID pgtype.UUID     `json:"geo_space_id"`
+	ItemRef    json.RawMessage `json:"item_ref"`
+	Position   int32           `json:"position"`
 }
 
 // First ≤3 live items per content row for directory card previews.
@@ -1191,7 +1222,7 @@ type ListComparisonItemsByContentRow struct {
 	ImageID     pgtype.UUID        `json:"image_id"`
 	GeoSpaceID  pgtype.UUID        `json:"geo_space_id"`
 	Position    int32              `json:"position"`
-	ItemRef     []byte             `json:"item_ref"`
+	ItemRef     json.RawMessage    `json:"item_ref"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
@@ -1335,17 +1366,17 @@ ORDER BY ctfg.is_default DESC, ctfg.position ASC, f.position ASC, f.created_at A
 `
 
 type ListComparisonTypePoolFieldsRow struct {
-	ID             pgtype.UUID `json:"id"`
-	GroupID        pgtype.UUID `json:"group_id"`
-	Label          string      `json:"label"`
-	Key            string      `json:"key"`
-	FieldType      string      `json:"field_type"`
-	Options        []byte      `json:"options"`
-	Position       int32       `json:"position"`
-	Section        *string     `json:"section"`
-	GroupIsDefault bool        `json:"group_is_default"`
-	GroupCategory  *string     `json:"group_category"`
-	GroupLabel     *string     `json:"group_label"`
+	ID             pgtype.UUID     `json:"id"`
+	GroupID        pgtype.UUID     `json:"group_id"`
+	Label          string          `json:"label"`
+	Key            string          `json:"key"`
+	FieldType      string          `json:"field_type"`
+	Options        json.RawMessage `json:"options"`
+	Position       int32           `json:"position"`
+	Section        *string         `json:"section"`
+	GroupIsDefault bool            `json:"group_is_default"`
+	GroupCategory  *string         `json:"group_category"`
+	GroupLabel     *string         `json:"group_label"`
 }
 
 func (q *Queries) ListComparisonTypePoolFields(ctx context.Context, typeID pgtype.UUID) ([]ListComparisonTypePoolFieldsRow, error) {
@@ -1402,7 +1433,7 @@ type ListComparisonTypesRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	ItemLabel    string             `json:"item_label"`
 	IsSystem     bool               `json:"is_system"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1454,7 +1485,7 @@ type ListComparisonValuesByDimensionRow struct {
 	ValueRating  pgtype.Numeric     `json:"value_rating"`
 	ValueBoolean *bool              `json:"value_boolean"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	Metadata     []byte             `json:"metadata"`
+	Metadata     json.RawMessage    `json:"metadata"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 	DataSourceID pgtype.UUID        `json:"data_source_id"`
 	ItemTitle    string             `json:"item_title"`
@@ -1529,7 +1560,7 @@ type ListComparisonsFilteredRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1652,7 +1683,7 @@ type ListComparisonsFilteredAdminRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1789,11 +1820,17 @@ WHERE c.content_type = 'comparison'
  AND ($6::text IS NULL OR m.depth = $6)
  AND ($7::text IS NULL OR c.status = $7)
  AND ($8::text IS NULL OR c.visibility = $8)
- AND ($9::boolean IS NOT TRUE OR c.author_id = $10)
  AND (
- $11::text IS NULL OR $11 = ''
- OR c.title ILIKE '%' || $11 || '%'
- OR c.slug ILIKE '%' || $11 || '%'
+ $9::boolean
+ OR (c.status = 'published' AND c.visibility = 'public' AND m.depth = 'detailed')
+ OR ($10::uuid IS NOT NULL AND c.status = 'published' AND c.visibility = 'members' AND m.depth = 'detailed')
+ OR ($10::uuid IS NOT NULL AND c.author_id = $10)
+ )
+ AND ($11::boolean IS NOT TRUE OR c.author_id = $12)
+ AND (
+ $13::text IS NULL OR $13 = ''
+ OR c.title ILIKE '%' || $13 || '%'
+ OR c.slug ILIKE '%' || $13 || '%'
  )
 ORDER BY
  CASE WHEN $1::text = 'title' THEN c.title END ASC,
@@ -1802,23 +1839,25 @@ ORDER BY
  -- first — DESC defaults to NULLS FIRST in Postgres.
  CASE WHEN $1::text = 'trending' THEN ts.score END DESC NULLS LAST,
  c.created_at DESC, c.id DESC
-LIMIT $13 OFFSET $12
+LIMIT $15 OFFSET $14
 `
 
 type ListComparisonsWithFiltersParams struct {
-	Sort       *string       `json:"sort"`
-	Deleted    *string       `json:"deleted"`
-	SpaceID    pgtype.UUID   `json:"space_id"`
-	TypeIds    []pgtype.UUID `json:"type_ids"`
-	GroupIds   []pgtype.UUID `json:"group_ids"`
-	Depth      *string       `json:"depth"`
-	Status     *string       `json:"status"`
-	Visibility *string       `json:"visibility"`
-	Mine       *bool         `json:"mine"`
-	UserID     pgtype.UUID   `json:"user_id"`
-	Q          *string       `json:"q"`
-	PageOffset int32         `json:"page_offset"`
-	PageLimit  int32         `json:"page_limit"`
+	Sort           *string       `json:"sort"`
+	Deleted        *string       `json:"deleted"`
+	SpaceID        pgtype.UUID   `json:"space_id"`
+	TypeIds        []pgtype.UUID `json:"type_ids"`
+	GroupIds       []pgtype.UUID `json:"group_ids"`
+	Depth          *string       `json:"depth"`
+	Status         *string       `json:"status"`
+	Visibility     *string       `json:"visibility"`
+	BypassAudience bool          `json:"bypass_audience"`
+	ViewerID       pgtype.UUID   `json:"viewer_id"`
+	Mine           *bool         `json:"mine"`
+	UserID         pgtype.UUID   `json:"user_id"`
+	Q              *string       `json:"q"`
+	PageOffset     int32         `json:"page_offset"`
+	PageLimit      int32         `json:"page_limit"`
 }
 
 type ListComparisonsWithFiltersRow struct {
@@ -1830,7 +1869,7 @@ type ListComparisonsWithFiltersRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1857,7 +1896,7 @@ type ListComparisonsWithFiltersRow struct {
 	Depth           string             `json:"depth"`
 	PromotedFromID  pgtype.UUID        `json:"promoted_from_id"`
 	PromotedAt      pgtype.Timestamptz `json:"promoted_at"`
-	MetadataConfig  []byte             `json:"metadata_config"`
+	MetadataConfig  json.RawMessage    `json:"metadata_config"`
 	TypeID          pgtype.UUID        `json:"type_id"`
 }
 
@@ -1880,6 +1919,8 @@ func (q *Queries) ListComparisonsWithFilters(ctx context.Context, arg ListCompar
 		arg.Depth,
 		arg.Status,
 		arg.Visibility,
+		arg.BypassAudience,
+		arg.ViewerID,
 		arg.Mine,
 		arg.UserID,
 		arg.Q,
@@ -1955,7 +1996,7 @@ type ListCustomFieldsByIDsRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	IsRequired     bool               `json:"is_required"`
 	IsSystem       bool               `json:"is_system"`
 	ShowInFrontend bool               `json:"show_in_frontend"`
@@ -2012,14 +2053,14 @@ type ListPoolFieldsByGroupIDsParams struct {
 }
 
 type ListPoolFieldsByGroupIDsRow struct {
-	ID        pgtype.UUID `json:"id"`
-	GroupID   pgtype.UUID `json:"group_id"`
-	Label     string      `json:"label"`
-	Key       string      `json:"key"`
-	FieldType string      `json:"field_type"`
-	Options   []byte      `json:"options"`
-	Position  int32       `json:"position"`
-	Section   *string     `json:"section"`
+	ID        pgtype.UUID     `json:"id"`
+	GroupID   pgtype.UUID     `json:"group_id"`
+	Label     string          `json:"label"`
+	Key       string          `json:"key"`
+	FieldType string          `json:"field_type"`
+	Options   json.RawMessage `json:"options"`
+	Position  int32           `json:"position"`
+	Section   *string         `json:"section"`
 }
 
 func (q *Queries) ListPoolFieldsByGroupIDs(ctx context.Context, arg ListPoolFieldsByGroupIDsParams) ([]ListPoolFieldsByGroupIDsRow, error) {
@@ -2294,7 +2335,7 @@ type UpdateComparisonContentMetadataParams struct {
 	Depth          *string            `json:"depth"`
 	PromotedFromID pgtype.UUID        `json:"promoted_from_id"`
 	PromotedAt     pgtype.Timestamptz `json:"promoted_at"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	ContentID      pgtype.UUID        `json:"content_id"`
 }
 
@@ -2370,13 +2411,13 @@ RETURNING id, content_id, type_id, title, description, image_id, geo_space_id, p
 `
 
 type UpdateComparisonItemParams struct {
-	Title       string      `json:"title"`
-	Description *string     `json:"description"`
-	ImageID     pgtype.UUID `json:"image_id"`
-	GeoSpaceID  pgtype.UUID `json:"geo_space_id"`
-	Position    int32       `json:"position"`
-	ItemRef     []byte      `json:"item_ref"`
-	ID          pgtype.UUID `json:"id"`
+	Title       string          `json:"title"`
+	Description *string         `json:"description"`
+	ImageID     pgtype.UUID     `json:"image_id"`
+	GeoSpaceID  pgtype.UUID     `json:"geo_space_id"`
+	Position    int32           `json:"position"`
+	ItemRef     json.RawMessage `json:"item_ref"`
+	ID          pgtype.UUID     `json:"id"`
 }
 
 type UpdateComparisonItemRow struct {
@@ -2388,7 +2429,7 @@ type UpdateComparisonItemRow struct {
 	ImageID     pgtype.UUID        `json:"image_id"`
 	GeoSpaceID  pgtype.UUID        `json:"geo_space_id"`
 	Position    int32              `json:"position"`
-	ItemRef     []byte             `json:"item_ref"`
+	ItemRef     json.RawMessage    `json:"item_ref"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
@@ -2429,14 +2470,14 @@ RETURNING id, name, slug, description, icon, field_group_id, item_label, is_syst
 `
 
 type UpdateComparisonTypeParams struct {
-	Name         string      `json:"name"`
-	Slug         *string     `json:"slug"`
-	Description  *string     `json:"description"`
-	Icon         *string     `json:"icon"`
-	FieldGroupID pgtype.UUID `json:"field_group_id"`
-	ItemLabel    string      `json:"item_label"`
-	Config       []byte      `json:"config"`
-	ID           pgtype.UUID `json:"id"`
+	Name         string          `json:"name"`
+	Slug         *string         `json:"slug"`
+	Description  *string         `json:"description"`
+	Icon         *string         `json:"icon"`
+	FieldGroupID pgtype.UUID     `json:"field_group_id"`
+	ItemLabel    string          `json:"item_label"`
+	Config       json.RawMessage `json:"config"`
+	ID           pgtype.UUID     `json:"id"`
 }
 
 type UpdateComparisonTypeRow struct {
@@ -2448,7 +2489,7 @@ type UpdateComparisonTypeRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	ItemLabel    string             `json:"item_label"`
 	IsSystem     bool               `json:"is_system"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -2540,13 +2581,13 @@ RETURNING dimension_id, item_id, value, value_rating, value_boolean, created_at,
 `
 
 type UpsertComparisonValueWithMetadataParams struct {
-	DimensionID  pgtype.UUID    `json:"dimension_id"`
-	ItemID       pgtype.UUID    `json:"item_id"`
-	Value        *string        `json:"value"`
-	ValueRating  pgtype.Numeric `json:"value_rating"`
-	ValueBoolean *bool          `json:"value_boolean"`
-	Metadata     []byte         `json:"metadata"`
-	DataSourceID pgtype.UUID    `json:"data_source_id"`
+	DimensionID  pgtype.UUID     `json:"dimension_id"`
+	ItemID       pgtype.UUID     `json:"item_id"`
+	Value        *string         `json:"value"`
+	ValueRating  pgtype.Numeric  `json:"value_rating"`
+	ValueBoolean *bool           `json:"value_boolean"`
+	Metadata     json.RawMessage `json:"metadata"`
+	DataSourceID pgtype.UUID     `json:"data_source_id"`
 }
 
 // Upserts a comparison value together with its provenance metadata JSONB

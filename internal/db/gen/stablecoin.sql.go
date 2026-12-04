@@ -7,9 +7,82 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const cancelStablecoinTipSettlement = `-- name: CancelStablecoinTipSettlement :one
+UPDATE stablecoin_tip_settlements
+SET status = 'cancelled', updated_at = now()
+WHERE tip_id = $1 AND status = 'pending_send'
+RETURNING tip_id, recipient_user_id, wallet_id, chain, asset, amount_minor, transfer_minor, recovery_minor, status, tx_signature, created_at, updated_at
+`
+
+// Refund-before-send cancellation: the plan row exists, but no provider
+// acceptance/tx signature does, so no backed value reached the recipient.
+func (q *Queries) CancelStablecoinTipSettlement(ctx context.Context, tipID pgtype.UUID) (StablecoinTipSettlement, error) {
+	row := q.db.QueryRow(ctx, cancelStablecoinTipSettlement, tipID)
+	var i StablecoinTipSettlement
+	err := row.Scan(
+		&i.TipID,
+		&i.RecipientUserID,
+		&i.WalletID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.TransferMinor,
+		&i.RecoveryMinor,
+		&i.Status,
+		&i.TxSignature,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const claimStablecoinRecoveryApplications = `-- name: ClaimStablecoinRecoveryApplications :many
+UPDATE stablecoin_recovery_applications
+SET status = 'applied', applied_at = now()
+WHERE source_type = $1 AND source_id = $2 AND status = 'reserved'
+RETURNING id, case_id, source_type, source_id, amount_minor, status, created_at, applied_at
+`
+
+type ClaimStablecoinRecoveryApplicationsParams struct {
+	SourceType string      `json:"source_type"`
+	SourceID   pgtype.UUID `json:"source_id"`
+}
+
+// Finalize a reservation exactly once: only rows transitioned here may be
+// counted toward their cases, so finalize retries cannot double-apply.
+func (q *Queries) ClaimStablecoinRecoveryApplications(ctx context.Context, arg ClaimStablecoinRecoveryApplicationsParams) ([]StablecoinRecoveryApplication, error) {
+	rows, err := q.db.Query(ctx, claimStablecoinRecoveryApplications, arg.SourceType, arg.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StablecoinRecoveryApplication
+	for rows.Next() {
+		var i StablecoinRecoveryApplication
+		if err := rows.Scan(
+			&i.ID,
+			&i.CaseID,
+			&i.SourceType,
+			&i.SourceID,
+			&i.AmountMinor,
+			&i.Status,
+			&i.CreatedAt,
+			&i.AppliedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const confirmStablecoinActivity = `-- name: ConfirmStablecoinActivity :execrows
 UPDATE stablecoin_activity
@@ -32,7 +105,7 @@ type ConfirmStablecoinActivityParams struct {
 	TxSignature        *string            `json:"tx_signature"`
 	Slot               *int64             `json:"slot"`
 	OccurredAt         pgtype.Timestamptz `json:"occurred_at"`
-	Raw                []byte             `json:"raw"`
+	Raw                json.RawMessage    `json:"raw"`
 	ID                 pgtype.UUID        `json:"id"`
 }
 
@@ -60,6 +133,37 @@ func (q *Queries) ConfirmStablecoinActivity(ctx context.Context, arg ConfirmStab
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const countReservedStablecoinRecoveryApplicationsByCase = `-- name: CountReservedStablecoinRecoveryApplicationsByCase :one
+SELECT COUNT(*) FROM stablecoin_recovery_applications
+WHERE case_id = $1 AND status = 'reserved'
+`
+
+func (q *Queries) CountReservedStablecoinRecoveryApplicationsByCase(ctx context.Context, caseID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countReservedStablecoinRecoveryApplicationsByCase, caseID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countStablecoinRecoveryCases = `-- name: CountStablecoinRecoveryCases :one
+SELECT COUNT(*) FROM stablecoin_recovery_cases c
+JOIN users u ON u.id = c.user_id
+WHERE ($1::text IS NULL OR c.status = $1)
+  AND ($2::text IS NULL OR u.username ILIKE '%' || $2 || '%' OR u.email ILIKE '%' || $2 || '%' OR c.reason ILIKE '%' || $2 || '%' OR c.source_id::text = $2)
+`
+
+type CountStablecoinRecoveryCasesParams struct {
+	Status *string `json:"status"`
+	Q      *string `json:"q"`
+}
+
+func (q *Queries) CountStablecoinRecoveryCases(ctx context.Context, arg CountStablecoinRecoveryCasesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countStablecoinRecoveryCases, arg.Status, arg.Q)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const decideTreasurySweep = `-- name: DecideTreasurySweep :one
@@ -330,6 +434,127 @@ func (q *Queries) GetStablecoinActivityByTxSignature(ctx context.Context, arg Ge
 	return i, err
 }
 
+const getStablecoinRecoveryApplicationsForSettlement = `-- name: GetStablecoinRecoveryApplicationsForSettlement :many
+SELECT id, case_id, source_type, source_id, amount_minor, status, created_at, applied_at FROM stablecoin_recovery_applications
+WHERE source_type = $1 AND source_id = $2
+`
+
+type GetStablecoinRecoveryApplicationsForSettlementParams struct {
+	SourceType string      `json:"source_type"`
+	SourceID   pgtype.UUID `json:"source_id"`
+}
+
+func (q *Queries) GetStablecoinRecoveryApplicationsForSettlement(ctx context.Context, arg GetStablecoinRecoveryApplicationsForSettlementParams) ([]StablecoinRecoveryApplication, error) {
+	rows, err := q.db.Query(ctx, getStablecoinRecoveryApplicationsForSettlement, arg.SourceType, arg.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StablecoinRecoveryApplication
+	for rows.Next() {
+		var i StablecoinRecoveryApplication
+		if err := rows.Scan(
+			&i.ID,
+			&i.CaseID,
+			&i.SourceType,
+			&i.SourceID,
+			&i.AmountMinor,
+			&i.Status,
+			&i.CreatedAt,
+			&i.AppliedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getStablecoinRecoveryCase = `-- name: GetStablecoinRecoveryCase :one
+SELECT id, user_id, source_type, source_id, payment_id, chain, asset, amount_minor, recovered_minor, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at FROM stablecoin_recovery_cases WHERE id = $1
+`
+
+func (q *Queries) GetStablecoinRecoveryCase(ctx context.Context, id pgtype.UUID) (StablecoinRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, getStablecoinRecoveryCase, id)
+	var i StablecoinRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.SourceType,
+		&i.SourceID,
+		&i.PaymentID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.RecoveredMinor,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getStablecoinRecoveryCaseForUpdate = `-- name: GetStablecoinRecoveryCaseForUpdate :one
+SELECT id, user_id, source_type, source_id, payment_id, chain, asset, amount_minor, recovered_minor, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at FROM stablecoin_recovery_cases WHERE id = $1 FOR UPDATE
+`
+
+func (q *Queries) GetStablecoinRecoveryCaseForUpdate(ctx context.Context, id pgtype.UUID) (StablecoinRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, getStablecoinRecoveryCaseForUpdate, id)
+	var i StablecoinRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.SourceType,
+		&i.SourceID,
+		&i.PaymentID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.RecoveredMinor,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getStablecoinTipSettlement = `-- name: GetStablecoinTipSettlement :one
+SELECT tip_id, recipient_user_id, wallet_id, chain, asset, amount_minor, transfer_minor, recovery_minor, status, tx_signature, created_at, updated_at FROM stablecoin_tip_settlements WHERE tip_id = $1
+`
+
+func (q *Queries) GetStablecoinTipSettlement(ctx context.Context, tipID pgtype.UUID) (StablecoinTipSettlement, error) {
+	row := q.db.QueryRow(ctx, getStablecoinTipSettlement, tipID)
+	var i StablecoinTipSettlement
+	err := row.Scan(
+		&i.TipID,
+		&i.RecipientUserID,
+		&i.WalletID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.TransferMinor,
+		&i.RecoveryMinor,
+		&i.Status,
+		&i.TxSignature,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getStablecoinWalletByAddress = `-- name: GetStablecoinWalletByAddress :one
 SELECT id, user_id, chain, address, locator, status, recovery_methods, delegated_signer, created_at, updated_at FROM stablecoin_wallets
 WHERE address = $1
@@ -529,6 +754,57 @@ func (q *Queries) HasCreditDebitForReference(ctx context.Context, arg HasCreditD
 	return has_debit, err
 }
 
+const hasOpenStablecoinRecoveryCase = `-- name: HasOpenStablecoinRecoveryCase :one
+SELECT EXISTS(SELECT 1 FROM stablecoin_recovery_cases WHERE user_id = $1 AND status = 'open') AS has_case
+`
+
+func (q *Queries) HasOpenStablecoinRecoveryCase(ctx context.Context, userID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasOpenStablecoinRecoveryCase, userID)
+	var has_case bool
+	err := row.Scan(&has_case)
+	return has_case, err
+}
+
+const incrementStablecoinRecoveryCaseRecovered = `-- name: IncrementStablecoinRecoveryCaseRecovered :one
+UPDATE stablecoin_recovery_cases
+SET recovered_minor = recovered_minor + $1,
+    status = CASE WHEN recovered_minor + $1 >= amount_minor THEN 'resolved' ELSE status END,
+    resolved_at = CASE WHEN recovered_minor + $1 >= amount_minor THEN now() ELSE resolved_at END,
+    updated_at = now()
+WHERE id = $2 AND status = 'open' AND recovered_minor + $1 <= amount_minor
+RETURNING id, user_id, source_type, source_id, payment_id, chain, asset, amount_minor, recovered_minor, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at
+`
+
+type IncrementStablecoinRecoveryCaseRecoveredParams struct {
+	AmountMinor int64       `json:"amount_minor"`
+	ID          pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) IncrementStablecoinRecoveryCaseRecovered(ctx context.Context, arg IncrementStablecoinRecoveryCaseRecoveredParams) (StablecoinRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, incrementStablecoinRecoveryCaseRecovered, arg.AmountMinor, arg.ID)
+	var i StablecoinRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.SourceType,
+		&i.SourceID,
+		&i.PaymentID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.RecoveredMinor,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const insertServiceEscrow = `-- name: InsertServiceEscrow :one
 
 INSERT INTO service_escrows (booking_id, buyer_wallet_id, seller_wallet_id, vault_address, asset, amount_minor, fee_minor, confirmation_deadline)
@@ -602,7 +878,7 @@ type InsertStablecoinActivityParams struct {
 	Slot               *int64             `json:"slot"`
 	Status             string             `json:"status"`
 	OccurredAt         pgtype.Timestamptz `json:"occurred_at"`
-	Raw                []byte             `json:"raw"`
+	Raw                json.RawMessage    `json:"raw"`
 }
 
 // =====================
@@ -645,6 +921,86 @@ func (q *Queries) InsertStablecoinActivity(ctx context.Context, arg InsertStable
 	return i, err
 }
 
+const insertStablecoinRecoveryApplication = `-- name: InsertStablecoinRecoveryApplication :execrows
+INSERT INTO stablecoin_recovery_applications (case_id, source_type, source_id, amount_minor)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (case_id, source_type, source_id) DO NOTHING
+`
+
+type InsertStablecoinRecoveryApplicationParams struct {
+	CaseID      pgtype.UUID `json:"case_id"`
+	SourceType  string      `json:"source_type"`
+	SourceID    pgtype.UUID `json:"source_id"`
+	AmountMinor int64       `json:"amount_minor"`
+}
+
+func (q *Queries) InsertStablecoinRecoveryApplication(ctx context.Context, arg InsertStablecoinRecoveryApplicationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertStablecoinRecoveryApplication,
+		arg.CaseID,
+		arg.SourceType,
+		arg.SourceID,
+		arg.AmountMinor,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const insertStablecoinRecoveryCase = `-- name: InsertStablecoinRecoveryCase :one
+INSERT INTO stablecoin_recovery_cases (user_id, source_type, source_id, payment_id, chain, asset, amount_minor, reason, metadata)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (source_type, source_id) DO NOTHING
+RETURNING id, user_id, source_type, source_id, payment_id, chain, asset, amount_minor, recovered_minor, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at
+`
+
+type InsertStablecoinRecoveryCaseParams struct {
+	UserID      pgtype.UUID     `json:"user_id"`
+	SourceType  string          `json:"source_type"`
+	SourceID    pgtype.UUID     `json:"source_id"`
+	PaymentID   pgtype.UUID     `json:"payment_id"`
+	Chain       string          `json:"chain"`
+	Asset       string          `json:"asset"`
+	AmountMinor int64           `json:"amount_minor"`
+	Reason      string          `json:"reason"`
+	Metadata    json.RawMessage `json:"metadata"`
+}
+
+func (q *Queries) InsertStablecoinRecoveryCase(ctx context.Context, arg InsertStablecoinRecoveryCaseParams) (StablecoinRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, insertStablecoinRecoveryCase,
+		arg.UserID,
+		arg.SourceType,
+		arg.SourceID,
+		arg.PaymentID,
+		arg.Chain,
+		arg.Asset,
+		arg.AmountMinor,
+		arg.Reason,
+		arg.Metadata,
+	)
+	var i StablecoinRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.SourceType,
+		&i.SourceID,
+		&i.PaymentID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.RecoveredMinor,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const insertStablecoinWallet = `-- name: InsertStablecoinWallet :one
 
 
@@ -654,11 +1010,11 @@ RETURNING id, user_id, chain, address, locator, status, recovery_methods, delega
 `
 
 type InsertStablecoinWalletParams struct {
-	UserID          pgtype.UUID `json:"user_id"`
-	Chain           string      `json:"chain"`
-	Address         string      `json:"address"`
-	Locator         string      `json:"locator"`
-	RecoveryMethods []byte      `json:"recovery_methods"`
+	UserID          pgtype.UUID     `json:"user_id"`
+	Chain           string          `json:"chain"`
+	Address         string          `json:"address"`
+	Locator         string          `json:"locator"`
+	RecoveryMethods json.RawMessage `json:"recovery_methods"`
 }
 
 // Stablecoin Wallets (Section 128)
@@ -872,6 +1228,59 @@ func (q *Queries) ListLiveEscrowsByWallet(ctx context.Context, walletID pgtype.U
 	return items, nil
 }
 
+const listOpenStablecoinRecoveryCasesForUserAssetForUpdate = `-- name: ListOpenStablecoinRecoveryCasesForUserAssetForUpdate :many
+SELECT id, user_id, source_type, source_id, payment_id, chain, asset, amount_minor, recovered_minor, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at FROM stablecoin_recovery_cases
+WHERE user_id = $1 AND chain = $2 AND asset = $3 AND status = 'open'
+ORDER BY created_at ASC
+FOR UPDATE
+`
+
+type ListOpenStablecoinRecoveryCasesForUserAssetForUpdateParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Chain  string      `json:"chain"`
+	Asset  string      `json:"asset"`
+}
+
+// Netting planner lock — oldest obligations first. Call inside a transaction
+// that also holds the per-user recovery advisory lock.
+func (q *Queries) ListOpenStablecoinRecoveryCasesForUserAssetForUpdate(ctx context.Context, arg ListOpenStablecoinRecoveryCasesForUserAssetForUpdateParams) ([]StablecoinRecoveryCase, error) {
+	rows, err := q.db.Query(ctx, listOpenStablecoinRecoveryCasesForUserAssetForUpdate, arg.UserID, arg.Chain, arg.Asset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StablecoinRecoveryCase
+	for rows.Next() {
+		var i StablecoinRecoveryCase
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.SourceType,
+			&i.SourceID,
+			&i.PaymentID,
+			&i.Chain,
+			&i.Asset,
+			&i.AmountMinor,
+			&i.RecoveredMinor,
+			&i.Status,
+			&i.Reason,
+			&i.Metadata,
+			&i.ResolvedBy,
+			&i.ResolvedAt,
+			&i.ResolutionNote,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPendingStablecoinActivity = `-- name: ListPendingStablecoinActivity :many
 SELECT id, wallet_id, direction, kind, asset, amount_minor, credits_amount, counterparty_user_id, tx_signature, slot, status, occurred_at, raw FROM stablecoin_activity
 WHERE status = 'pending'
@@ -999,6 +1408,136 @@ func (q *Queries) ListStablecoinActivityByWallet(ctx context.Context, arg ListSt
 			&i.Status,
 			&i.OccurredAt,
 			&i.Raw,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStablecoinRecoveryApplicationsByCase = `-- name: ListStablecoinRecoveryApplicationsByCase :many
+SELECT id, case_id, source_type, source_id, amount_minor, status, created_at, applied_at FROM stablecoin_recovery_applications
+WHERE case_id = $1
+ORDER BY created_at ASC
+`
+
+func (q *Queries) ListStablecoinRecoveryApplicationsByCase(ctx context.Context, caseID pgtype.UUID) ([]StablecoinRecoveryApplication, error) {
+	rows, err := q.db.Query(ctx, listStablecoinRecoveryApplicationsByCase, caseID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StablecoinRecoveryApplication
+	for rows.Next() {
+		var i StablecoinRecoveryApplication
+		if err := rows.Scan(
+			&i.ID,
+			&i.CaseID,
+			&i.SourceType,
+			&i.SourceID,
+			&i.AmountMinor,
+			&i.Status,
+			&i.CreatedAt,
+			&i.AppliedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStablecoinRecoveryCases = `-- name: ListStablecoinRecoveryCases :many
+SELECT c.id, c.user_id, c.source_type, c.source_id, c.payment_id, c.chain, c.asset, c.amount_minor, c.recovered_minor, c.status, c.reason, c.metadata, c.resolved_by, c.resolved_at, c.resolution_note, c.created_at, c.updated_at, u.username, u.email
+FROM stablecoin_recovery_cases c
+JOIN users u ON u.id = c.user_id
+WHERE ($1::text IS NULL OR c.status = $1)
+  AND ($2::text IS NULL OR u.username ILIKE '%' || $2 || '%' OR u.email ILIKE '%' || $2 || '%' OR c.reason ILIKE '%' || $2 || '%' OR c.source_id::text = $2)
+ORDER BY
+ CASE WHEN $3 = 'created_at:asc' THEN c.created_at END ASC NULLS LAST,
+ CASE WHEN $3 = 'created_at:desc' THEN c.created_at END DESC NULLS LAST,
+ CASE WHEN $3 = 'amount_minor:asc' THEN c.amount_minor END ASC NULLS LAST,
+ CASE WHEN $3 = 'amount_minor:desc' THEN c.amount_minor END DESC NULLS LAST,
+ CASE WHEN $3 = 'status:asc' THEN c.status END ASC NULLS LAST,
+ CASE WHEN $3 = 'status:desc' THEN c.status END DESC NULLS LAST,
+ CASE WHEN $3 = 'username:asc' THEN u.username END ASC NULLS LAST,
+ CASE WHEN $3 = 'username:desc' THEN u.username END DESC NULLS LAST,
+ c.created_at DESC
+LIMIT $5 OFFSET $4
+`
+
+type ListStablecoinRecoveryCasesParams struct {
+	Status     *string     `json:"status"`
+	Q          *string     `json:"q"`
+	Sort       interface{} `json:"sort"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
+}
+
+type ListStablecoinRecoveryCasesRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	SourceType     string             `json:"source_type"`
+	SourceID       pgtype.UUID        `json:"source_id"`
+	PaymentID      pgtype.UUID        `json:"payment_id"`
+	Chain          string             `json:"chain"`
+	Asset          string             `json:"asset"`
+	AmountMinor    int64              `json:"amount_minor"`
+	RecoveredMinor int64              `json:"recovered_minor"`
+	Status         string             `json:"status"`
+	Reason         string             `json:"reason"`
+	Metadata       json.RawMessage    `json:"metadata"`
+	ResolvedBy     pgtype.UUID        `json:"resolved_by"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	ResolutionNote *string            `json:"resolution_note"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	Username       string             `json:"username"`
+	Email          string             `json:"email"`
+}
+
+func (q *Queries) ListStablecoinRecoveryCases(ctx context.Context, arg ListStablecoinRecoveryCasesParams) ([]ListStablecoinRecoveryCasesRow, error) {
+	rows, err := q.db.Query(ctx, listStablecoinRecoveryCases,
+		arg.Status,
+		arg.Q,
+		arg.Sort,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStablecoinRecoveryCasesRow
+	for rows.Next() {
+		var i ListStablecoinRecoveryCasesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.SourceType,
+			&i.SourceID,
+			&i.PaymentID,
+			&i.Chain,
+			&i.Asset,
+			&i.AmountMinor,
+			&i.RecoveredMinor,
+			&i.Status,
+			&i.Reason,
+			&i.Metadata,
+			&i.ResolvedBy,
+			&i.ResolvedAt,
+			&i.ResolutionNote,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Username,
+			&i.Email,
 		); err != nil {
 			return nil, err
 		}
@@ -1253,6 +1792,38 @@ func (q *Queries) MarkPaymentStatusByID(ctx context.Context, arg MarkPaymentStat
 	return err
 }
 
+const markStablecoinTipSettlementSubmitted = `-- name: MarkStablecoinTipSettlementSubmitted :one
+UPDATE stablecoin_tip_settlements
+SET status = 'submitted', tx_signature = $1, updated_at = now()
+WHERE tip_id = $2
+RETURNING tip_id, recipient_user_id, wallet_id, chain, asset, amount_minor, transfer_minor, recovery_minor, status, tx_signature, created_at, updated_at
+`
+
+type MarkStablecoinTipSettlementSubmittedParams struct {
+	TxSignature *string     `json:"tx_signature"`
+	TipID       pgtype.UUID `json:"tip_id"`
+}
+
+func (q *Queries) MarkStablecoinTipSettlementSubmitted(ctx context.Context, arg MarkStablecoinTipSettlementSubmittedParams) (StablecoinTipSettlement, error) {
+	row := q.db.QueryRow(ctx, markStablecoinTipSettlementSubmitted, arg.TxSignature, arg.TipID)
+	var i StablecoinTipSettlement
+	err := row.Scan(
+		&i.TipID,
+		&i.RecipientUserID,
+		&i.WalletID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.TransferMinor,
+		&i.RecoveryMinor,
+		&i.Status,
+		&i.TxSignature,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const markTreasurySweepExecuted = `-- name: MarkTreasurySweepExecuted :exec
 UPDATE treasury_sweeps
 SET state = 'executed', executed_sig = $1, executed_at = now()
@@ -1267,6 +1838,50 @@ type MarkTreasurySweepExecutedParams struct {
 func (q *Queries) MarkTreasurySweepExecuted(ctx context.Context, arg MarkTreasurySweepExecutedParams) error {
 	_, err := q.db.Exec(ctx, markTreasurySweepExecuted, arg.ExecutedSig, arg.ID)
 	return err
+}
+
+const resolveStablecoinRecoveryCase = `-- name: ResolveStablecoinRecoveryCase :one
+UPDATE stablecoin_recovery_cases
+SET status = $1, resolved_by = $2, resolved_at = now(), resolution_note = $3, updated_at = now()
+WHERE id = $4 AND status = 'open'
+RETURNING id, user_id, source_type, source_id, payment_id, chain, asset, amount_minor, recovered_minor, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at
+`
+
+type ResolveStablecoinRecoveryCaseParams struct {
+	Status         string      `json:"status"`
+	ResolvedBy     pgtype.UUID `json:"resolved_by"`
+	ResolutionNote *string     `json:"resolution_note"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) ResolveStablecoinRecoveryCase(ctx context.Context, arg ResolveStablecoinRecoveryCaseParams) (StablecoinRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, resolveStablecoinRecoveryCase,
+		arg.Status,
+		arg.ResolvedBy,
+		arg.ResolutionNote,
+		arg.ID,
+	)
+	var i StablecoinRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.SourceType,
+		&i.SourceID,
+		&i.PaymentID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.RecoveredMinor,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const setServiceEscrowState = `-- name: SetServiceEscrowState :one
@@ -1285,7 +1900,7 @@ type SetServiceEscrowStateParams struct {
 	State                string             `json:"state"`
 	FundedSig            *string            `json:"funded_sig"`
 	ReleaseSig           *string            `json:"release_sig"`
-	ArbiterDecision      []byte             `json:"arbiter_decision"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
 	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
 	ID                   pgtype.UUID        `json:"id"`
 }
@@ -1380,8 +1995,8 @@ WHERE id = $2
 `
 
 type SetStablecoinWalletDelegatedSignerParams struct {
-	DelegatedSigner []byte      `json:"delegated_signer"`
-	ID              pgtype.UUID `json:"id"`
+	DelegatedSigner json.RawMessage `json:"delegated_signer"`
+	ID              pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) SetStablecoinWalletDelegatedSigner(ctx context.Context, arg SetStablecoinWalletDelegatedSignerParams) error {
@@ -1396,8 +2011,8 @@ WHERE id = $2
 `
 
 type SetStablecoinWalletRecoveryMethodsParams struct {
-	RecoveryMethods []byte      `json:"recovery_methods"`
-	ID              pgtype.UUID `json:"id"`
+	RecoveryMethods json.RawMessage `json:"recovery_methods"`
+	ID              pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) SetStablecoinWalletRecoveryMethods(ctx context.Context, arg SetStablecoinWalletRecoveryMethodsParams) error {
@@ -1490,6 +2105,71 @@ func (q *Queries) SumPendingInCreditsByWallet(ctx context.Context, walletID pgty
 	return column_1, err
 }
 
+const sumReservedStablecoinRecoveryApplicationsByCase = `-- name: SumReservedStablecoinRecoveryApplicationsByCase :one
+SELECT COALESCE(SUM(amount_minor), 0)::bigint FROM stablecoin_recovery_applications
+WHERE case_id = $1 AND status = 'reserved'
+`
+
+func (q *Queries) SumReservedStablecoinRecoveryApplicationsByCase(ctx context.Context, caseID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, sumReservedStablecoinRecoveryApplicationsByCase, caseID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const upsertStablecoinTipSettlement = `-- name: UpsertStablecoinTipSettlement :one
+
+INSERT INTO stablecoin_tip_settlements (tip_id, recipient_user_id, wallet_id, chain, asset, amount_minor, transfer_minor, recovery_minor)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (tip_id) DO NOTHING
+RETURNING tip_id, recipient_user_id, wallet_id, chain, asset, amount_minor, transfer_minor, recovery_minor, status, tx_signature, created_at, updated_at
+`
+
+type UpsertStablecoinTipSettlementParams struct {
+	TipID           pgtype.UUID `json:"tip_id"`
+	RecipientUserID pgtype.UUID `json:"recipient_user_id"`
+	WalletID        pgtype.UUID `json:"wallet_id"`
+	Chain           string      `json:"chain"`
+	Asset           string      `json:"asset"`
+	AmountMinor     int64       `json:"amount_minor"`
+	TransferMinor   int64       `json:"transfer_minor"`
+	RecoveryMinor   int64       `json:"recovery_minor"`
+}
+
+// =====================
+// Backed recovery (§128.12)
+// =====================
+// Exact gross/net split for a treasury-backed fiat tip. The row is created
+// before the external send so a retry never re-plans recovery netting.
+func (q *Queries) UpsertStablecoinTipSettlement(ctx context.Context, arg UpsertStablecoinTipSettlementParams) (StablecoinTipSettlement, error) {
+	row := q.db.QueryRow(ctx, upsertStablecoinTipSettlement,
+		arg.TipID,
+		arg.RecipientUserID,
+		arg.WalletID,
+		arg.Chain,
+		arg.Asset,
+		arg.AmountMinor,
+		arg.TransferMinor,
+		arg.RecoveryMinor,
+	)
+	var i StablecoinTipSettlement
+	err := row.Scan(
+		&i.TipID,
+		&i.RecipientUserID,
+		&i.WalletID,
+		&i.Chain,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.TransferMinor,
+		&i.RecoveryMinor,
+		&i.Status,
+		&i.TxSignature,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const upsertTreasuryWallet = `-- name: UpsertTreasuryWallet :one
 
 INSERT INTO treasury_wallets (role, chain, address, locator, float_cap_minor)
@@ -1531,4 +2211,20 @@ func (q *Queries) UpsertTreasuryWallet(ctx context.Context, arg UpsertTreasuryWa
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const voidStablecoinRecoveryApplicationsForSettlement = `-- name: VoidStablecoinRecoveryApplicationsForSettlement :exec
+UPDATE stablecoin_recovery_applications
+SET status = 'void'
+WHERE source_type = $1 AND source_id = $2 AND status = 'reserved'
+`
+
+type VoidStablecoinRecoveryApplicationsForSettlementParams struct {
+	SourceType string      `json:"source_type"`
+	SourceID   pgtype.UUID `json:"source_id"`
+}
+
+func (q *Queries) VoidStablecoinRecoveryApplicationsForSettlement(ctx context.Context, arg VoidStablecoinRecoveryApplicationsForSettlementParams) error {
+	_, err := q.db.Exec(ctx, voidStablecoinRecoveryApplicationsForSettlement, arg.SourceType, arg.SourceID)
+	return err
 }

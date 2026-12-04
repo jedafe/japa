@@ -50,6 +50,9 @@ func handleServiceErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		errpkg.WriteError(w, http.StatusNotFound, "not_found", "Not found")
+	case errors.Is(err, ErrMisconfigured):
+		slog.Error("federation misconfigured", "err", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "misconfigured", "Federation is not configured")
 	case errors.Is(err, ErrNotFederated):
 		// §126: a disabled/opted-out actor answers 404 with the
 		// not_federated code — never-found handles keep "not_found".

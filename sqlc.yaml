@@ -26,6 +26,23 @@ sql:
             go_type:
               type: "Prefix"
               import: "net/netip"
+          # jsonb columns embed as raw JSON in API responses instead of the
+          # base64 blob Go produces for []byte — the client contract for
+          # editorial/structured payloads is the object itself. RawMessage is
+          # mutually assignable with []byte so call sites compile unchanged,
+          # and pgx v5.12 encodes nil RawMessage as SQL NULL identically to
+          # nil []byte (verified empirically), so write semantics — including
+          # COALESCE fallbacks — are unchanged for nullable and NOT NULL
+          # columns alike.
+          - db_type: "jsonb"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - db_type: "jsonb"
+            nullable: true
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
           # pgvector: always emit *pgvector.Vector (params and columns).
           # Columns are declared public.vector(1536) in the baseline schema;
           # without this override sqlc maps the type to interface{}.
@@ -40,6 +57,24 @@ sql:
               type: "Vector"
               import: "github.com/pgvector/pgvector-go"
               pointer: true
+          # comments.body and spaces.wiki_content are deliberate symmetric
+          # base64 transport contracts: clients post TipTap documents
+          # base64-encoded and expect the same shape back (the editor seeds
+          # from it, thread views decode it). Reverting the sweep for these
+          # two columns — embedded objects would break the comment/wiki
+          # rendering pipeline end-to-end.
+          - column: "comments.body"
+            go_type:
+              type: "[]byte"
+          - column: "spaces.wiki_content"
+            go_type:
+              type: "[]byte"
+          - column: "forum_threads.body"
+            go_type:
+              type: "[]byte"
+          - column: "forum_replies.body"
+            go_type:
+              type: "[]byte"
           # coupons.details is editorial JSON for the deal page; RawMessage so
           # API responses embed the object instead of base64 (§55). Pointer so
           # an unset param writes SQL NULL — a bare nil RawMessage would write
@@ -60,3 +95,32 @@ sql:
           - column: "wallet_withdrawals.credits_per_unit"
             go_type:
               type: "float64"
+
+          - column: "contents.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "content_revisions.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "form_submissions.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "organizations.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "tags.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "tickets.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"
+          - column: "video_sources.field_values"
+            go_type:
+              type: "RawMessage"
+              import: "encoding/json"

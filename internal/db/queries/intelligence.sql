@@ -20,7 +20,7 @@ SELECT * FROM intel_sources WHERE id = $1;
 SELECT * FROM intel_sources WHERE source_url = $1;
 
 -- name: GetIntelSourceBySlug :one
-SELECT * FROM intel_sources WHERE slug = $1;
+SELECT * FROM intel_sources WHERE LOWER(slug) = LOWER($1);
 
 -- name: ListIntelSourcesByIDs :many
 -- Batch fetch for the blocked-sources list (BLK-018 — replaces the per-ID
@@ -409,6 +409,9 @@ WHERE (@search::text = '' OR name ILIKE '%' || @search || '%'
 SELECT * FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -419,6 +422,9 @@ LIMIT $4 OFFSET $5;
 SELECT * FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -429,6 +435,9 @@ LIMIT $4 OFFSET $5;
 SELECT * FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -443,6 +452,9 @@ LIMIT $4 OFFSET $5;
 SELECT * FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -454,6 +466,9 @@ LIMIT $4 OFFSET $5;
 SELECT COUNT(*) FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'));
@@ -478,7 +493,7 @@ LEFT JOIN spaces sp ON sp.source_id = s.id
 LEFT JOIN organizations o ON o.source_id = s.id
 LEFT JOIN users u ON u.source_id = s.id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE s.slug = $1 AND s.enabled = true AND s.status = 'active';
+WHERE LOWER(s.slug) = LOWER($1) AND s.enabled = true AND s.status = 'active' AND s.source_type <> 'system';
 
 -- name: ListIntelRecordsBySource :many
 -- Published records for a source, sorted at the DB level by the requested
@@ -581,6 +596,9 @@ SELECT
 FROM source_collection_items i
 JOIN intel_sources s ON s.id = i.source_id
 WHERE i.collection_id = $1
+ -- Manual collections are still public surface: internal system routing
+ -- containers must not become visible by being curated into a collection.
+ AND s.source_type <> 'system'
 ORDER BY i.position, i.source_id;
 
 -- name: UpdateIntelSourceMetadata :exec

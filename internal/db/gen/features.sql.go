@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -100,10 +101,10 @@ DO UPDATE SET enabled = $2, config = $3, updated_by = $4, updated_at = now()
 `
 
 type UpsertFeatureFlagWithConfigParams struct {
-	Key       string      `json:"key"`
-	Enabled   bool        `json:"enabled"`
-	Config    []byte      `json:"config"`
-	UpdatedBy pgtype.UUID `json:"updated_by"`
+	Key       string          `json:"key"`
+	Enabled   bool            `json:"enabled"`
+	Config    json.RawMessage `json:"config"`
+	UpdatedBy pgtype.UUID     `json:"updated_by"`
 }
 
 func (q *Queries) UpsertFeatureFlagWithConfig(ctx context.Context, arg UpsertFeatureFlagWithConfigParams) error {

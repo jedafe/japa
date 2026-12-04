@@ -77,6 +77,9 @@ type Config struct {
 	OAuthApplePrivateKeyPath     string // JC_OAUTH_APPLE_PRIVATE_KEY_PATH — path to .p8 private key file
 	OAuthFacebookAppID           string // JC_OAUTH_FACEBOOK_APP_ID — Facebook App ID
 	OAuthFacebookAppSecret       string // JC_OAUTH_FACEBOOK_APP_SECRET — Facebook App Secret
+	OAuthOGA9ClientID            string // JC_OAUTH_OGA9_CLIENT_ID — OGA9 platform client ID (ADR-028)
+	OAuthOGA9ClientSecret        string // JC_OAUTH_OGA9_CLIENT_SECRET — OGA9 platform client secret
+	OAuthOGA9BaseURL             string // JC_OAUTH_OGA9_BASE_URL — OGA9 deployment base URL
 	OAuthRedirectBase            string // JC_OAUTH_REDIRECT_BASE — base URL for OAuth callbacks (e.g. https://api.example.com)
 	MCPPublicURL                 string // JC_MCP_PUBLIC_URL — public base URL of the API host serving MCP/OAuth (e.g. https://api.example.com); §120 issuer
 	FederationDomain             string // JC_FEDERATION_DOMAIN — ActivityPub acct handle domain (e.g. japa.to); default: host of JC_SITE_URL (§126)
@@ -194,6 +197,9 @@ func Load() (Config, error) {
 		OAuthAppleKeyID:              os.Getenv("JC_OAUTH_APPLE_KEY_ID"),
 		OAuthApplePrivateKeyPath:     os.Getenv("JC_OAUTH_APPLE_PRIVATE_KEY_PATH"),
 		OAuthFacebookAppID:           os.Getenv("JC_OAUTH_FACEBOOK_APP_ID"),
+		OAuthOGA9ClientID:            os.Getenv("JC_OAUTH_OGA9_CLIENT_ID"),
+		OAuthOGA9ClientSecret:        os.Getenv("JC_OAUTH_OGA9_CLIENT_SECRET"),
+		OAuthOGA9BaseURL:             os.Getenv("JC_OAUTH_OGA9_BASE_URL"),
 		OAuthFacebookAppSecret:       os.Getenv("JC_OAUTH_FACEBOOK_APP_SECRET"),
 		OAuthRedirectBase:            os.Getenv("JC_OAUTH_REDIRECT_BASE"),
 		MCPPublicURL:                 os.Getenv("JC_MCP_PUBLIC_URL"),

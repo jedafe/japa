@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -154,7 +155,7 @@ WHERE c.content_type = 'blog_post'
  AND ($4::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = $4))
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER($4)))
 `
 
 type CountPublishedBlogPostsParams struct {
@@ -253,6 +254,62 @@ func (q *Queries) CreateContentReview(ctx context.Context, arg CreateContentRevi
 		arg.Feedback,
 	)
 	var i CreateContentReviewRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContentID,
+		&i.ReviewerUserID,
+		&i.Status,
+		&i.Feedback,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const decideContentReview = `-- name: DecideContentReview :one
+UPDATE content_reviews
+SET status = $1, feedback = $2,
+ reviewer_user_id = COALESCE($3, reviewer_user_id),
+ updated_at = now()
+WHERE id = $4 AND status = 'pending'
+ AND source = 'editorial' AND deleted_at IS NULL
+RETURNING id, content_id, reviewer_user_id, status, feedback,
+ created_at, updated_at, deleted_at
+`
+
+type DecideContentReviewParams struct {
+	Status         string      `json:"status"`
+	Feedback       *string     `json:"feedback"`
+	ReviewerUserID pgtype.UUID `json:"reviewer_user_id"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+type DecideContentReviewRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	ContentID      pgtype.UUID        `json:"content_id"`
+	ReviewerUserID pgtype.UUID        `json:"reviewer_user_id"`
+	Status         string             `json:"status"`
+	Feedback       *string            `json:"feedback"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+}
+
+// Atomic single-decider claim: only a pending editorial review can be
+// decided, so concurrent approve/reject requests serialize on the row —
+// exactly one caller receives the row and proceeds to transition the post.
+// A lost claim means another decider already ran (or the row is
+// non-editorial); callers compensate via ReopenContentReview when the post
+// transition fails after a won claim.
+func (q *Queries) DecideContentReview(ctx context.Context, arg DecideContentReviewParams) (DecideContentReviewRow, error) {
+	row := q.db.QueryRow(ctx, decideContentReview,
+		arg.Status,
+		arg.Feedback,
+		arg.ReviewerUserID,
+		arg.ID,
+	)
+	var i DecideContentReviewRow
 	err := row.Scan(
 		&i.ID,
 		&i.ContentID,
@@ -400,7 +457,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = $1
+WHERE LOWER(c.slug) = LOWER($1)
  AND c.content_type = 'blog_post'
  AND c.deleted_at IS NULL
  AND (
@@ -429,7 +486,7 @@ type GetBlogPostDetailRow struct {
 	Slug                  string             `json:"slug"`
 	Body                  string             `json:"body"`
 	BodyHtml              string             `json:"body_html"`
-	FieldValues           []byte             `json:"field_values"`
+	FieldValues           json.RawMessage    `json:"field_values"`
 	ContentHash           *string            `json:"content_hash"`
 	GeoSpaceID            pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID         pgtype.UUID        `json:"header_image_id"`
@@ -564,7 +621,7 @@ SELECT bs.id, bs.title, bs.slug, bs.description, bs.cover_image_id,
  m.storage_path AS cover_storage_path
 FROM blog_series bs
 LEFT JOIN media m ON m.id = bs.cover_image_id AND m.deleted_at IS NULL
-WHERE bs.slug = $1 AND bs.deleted_at IS NULL
+WHERE LOWER(bs.slug) = LOWER($1) AND bs.deleted_at IS NULL
 `
 
 type GetBlogSeriesBySlugRow struct {
@@ -729,7 +786,7 @@ type ListAdminBlogPostsRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1254,6 +1311,59 @@ func (q *Queries) ListPendingContentReviews(ctx context.Context, arg ListPending
 	return items, nil
 }
 
+const listPendingEditorialReviewsByContent = `-- name: ListPendingEditorialReviewsByContent :many
+SELECT id, content_id, reviewer_user_id, status, feedback,
+ created_at, updated_at, deleted_at
+FROM content_reviews
+WHERE content_id = $1 AND status = 'pending'
+ AND source = 'editorial' AND deleted_at IS NULL
+ORDER BY created_at DESC
+`
+
+type ListPendingEditorialReviewsByContentRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	ContentID      pgtype.UUID        `json:"content_id"`
+	ReviewerUserID pgtype.UUID        `json:"reviewer_user_id"`
+	Status         string             `json:"status"`
+	Feedback       *string            `json:"feedback"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+}
+
+// Pending *editorial* reviews only — content_reviews is shared with
+// persona_action rows (source CHECK allows 'editorial'|'persona_action'),
+// and persona actions may legitimately stack multiple pending rows per
+// content. Used by the advisory-locked dedup insert.
+func (q *Queries) ListPendingEditorialReviewsByContent(ctx context.Context, contentID pgtype.UUID) ([]ListPendingEditorialReviewsByContentRow, error) {
+	rows, err := q.db.Query(ctx, listPendingEditorialReviewsByContent, contentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPendingEditorialReviewsByContentRow
+	for rows.Next() {
+		var i ListPendingEditorialReviewsByContentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContentID,
+			&i.ReviewerUserID,
+			&i.Status,
+			&i.Feedback,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPendingReviewSummaries = `-- name: ListPendingReviewSummaries :many
 SELECT cr.id, cr.content_id, cr.status, cr.created_at AS submitted_at,
  cr.feedback,
@@ -1430,7 +1540,7 @@ WHERE c.content_type = 'blog_post'
  AND ($4::text IS NULL OR EXISTS (
  SELECT 1 FROM content_tags ct2
  JOIN tags t2 ON t2.id = ct2.tag_id
- WHERE ct2.content_id = c.id AND t2.slug = $4))
+ WHERE ct2.content_id = c.id AND LOWER(t2.slug) = LOWER($4)))
 ORDER BY
  CASE WHEN $5::text = 'top' THEN c.view_count END DESC,
  CASE WHEN $5::text = 'top' THEN c.reshare_count END DESC,
@@ -1457,7 +1567,7 @@ type ListPublishedBlogPostsRow struct {
 	Slug                  string             `json:"slug"`
 	Body                  string             `json:"body"`
 	BodyHtml              string             `json:"body_html"`
-	FieldValues           []byte             `json:"field_values"`
+	FieldValues           json.RawMessage    `json:"field_values"`
 	ContentHash           *string            `json:"content_hash"`
 	GeoSpaceID            pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID         pgtype.UUID        `json:"header_image_id"`
@@ -1645,6 +1755,84 @@ type RemovePostFromSeriesParams struct {
 func (q *Queries) RemovePostFromSeries(ctx context.Context, arg RemovePostFromSeriesParams) error {
 	_, err := q.db.Exec(ctx, removePostFromSeries, arg.SeriesID, arg.ContentID)
 	return err
+}
+
+const reopenContentReview = `-- name: ReopenContentReview :one
+UPDATE content_reviews
+SET status = 'pending', updated_at = now()
+WHERE id = $1 AND status != 'pending'
+ AND source = 'editorial' AND deleted_at IS NULL
+RETURNING id, content_id, reviewer_user_id, status, feedback,
+ created_at, updated_at, deleted_at
+`
+
+type ReopenContentReviewRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	ContentID      pgtype.UUID        `json:"content_id"`
+	ReviewerUserID pgtype.UUID        `json:"reviewer_user_id"`
+	Status         string             `json:"status"`
+	Feedback       *string            `json:"feedback"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+}
+
+// Returns a decided editorial review to pending — compensates a failed post
+// transition after DecideContentReview, and serves PATCH→pending reopens.
+func (q *Queries) ReopenContentReview(ctx context.Context, id pgtype.UUID) (ReopenContentReviewRow, error) {
+	row := q.db.QueryRow(ctx, reopenContentReview, id)
+	var i ReopenContentReviewRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContentID,
+		&i.ReviewerUserID,
+		&i.Status,
+		&i.Feedback,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const reopenStaleDecidedBlogReviews = `-- name: ReopenStaleDecidedBlogReviews :many
+UPDATE content_reviews cr
+SET status = 'pending', updated_at = now()
+FROM contents c
+WHERE cr.content_id = c.id
+ AND c.content_type = 'blog_post' AND c.deleted_at IS NULL
+ AND c.status = 'in_review'
+ AND cr.status IN ('approved', 'rejected', 'changes_requested')
+ AND cr.source = 'editorial' AND cr.deleted_at IS NULL
+ AND cr.updated_at < now() - interval '2 minutes'
+RETURNING cr.id
+`
+
+// Crash-window sweeper for the decide saga: a review claim commits before
+// the post transition runs, so a process kill in the gap can leave the
+// review decided while the post is still in_review. The in_review check
+// is precise — a legit post-moved-on-after-decision (author republishes a
+// rejected draft, unpublishes an approved post) never lands back at
+// in_review, which only submit-for-review flows produce. The age margin
+// skips reviews whose decide is still in flight.
+func (q *Queries) ReopenStaleDecidedBlogReviews(ctx context.Context) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, reopenStaleDecidedBlogReviews)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const reorderSeriesPosts = `-- name: ReorderSeriesPosts :exec

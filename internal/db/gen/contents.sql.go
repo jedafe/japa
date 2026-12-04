@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -82,7 +83,7 @@ func (q *Queries) ContentExistsAny(ctx context.Context, id pgtype.UUID) (bool, e
 }
 
 const contentSlugExists = `-- name: ContentSlugExists :one
-SELECT EXISTS(SELECT 1 FROM contents WHERE slug = $1 AND deleted_at IS NULL)
+SELECT EXISTS(SELECT 1 FROM contents WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL)
 `
 
 // Returns true if a live contents row uses the given slug. Mirrors the
@@ -137,6 +138,60 @@ func (q *Queries) CountContentShares(ctx context.Context, contentID pgtype.UUID)
 	return count, err
 }
 
+const countContentsBySpace = `-- name: CountContentsBySpace :one
+SELECT COUNT(*)::bigint
+FROM contents c
+JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = $1
+WHERE c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (coalesce(cardinality($2::text[]), 0) = 0 OR c.content_type = ANY($2::text[]))
+ AND (
+ ($3::boolean AND $4::boolean)
+ OR (c.author_id = $5::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND $6::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $5::uuid OR $4::boolean))
+ )
+ )
+ )
+ AND (
+     $3::boolean
+     OR NOT EXISTS (
+         SELECT 1 FROM thread_anchors ta
+         WHERE ta.content_id = c.id AND ta.entity_type = 'content'
+     )
+ )
+`
+
+type CountContentsBySpaceParams struct {
+	SpaceID           pgtype.UUID `json:"space_id"`
+	ContentTypes      []string    `json:"content_types"`
+	CanSeeUnpublished bool        `json:"can_see_unpublished"`
+	CanSeePrivate     bool        `json:"can_see_private"`
+	RequesterID       pgtype.UUID `json:"requester_id"`
+	CanSeeMembers     bool        `json:"can_see_members"`
+}
+
+// Total matching contents for a space under the same visibility + type
+// filters as ListContentsBySpace (no cursor) — powers meta.total on
+// GET /spaces/{slug}/content for the hub's type-tab counts.
+func (q *Queries) CountContentsBySpace(ctx context.Context, arg CountContentsBySpaceParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countContentsBySpace,
+		arg.SpaceID,
+		arg.ContentTypes,
+		arg.CanSeeUnpublished,
+		arg.CanSeePrivate,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countPostsByAuthor = `-- name: CountPostsByAuthor :one
 SELECT COUNT(*)::int AS count
 FROM contents c
@@ -168,6 +223,142 @@ func (q *Queries) CountPublishedSlugsForSitemap(ctx context.Context) (int64, err
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const countWikiSpaceGuides = `-- name: CountWikiSpaceGuides :one
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $7::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = $7::uuid
+), country AS (
+    SELECT c.id, c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), downwalk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $7::uuid
+    UNION ALL
+    SELECT child.id, d.depth + 1
+    FROM downwalk d
+    JOIN LATERAL (
+        SELECT j.space_id AS id FROM space_parent_spaces j WHERE j.parent_space_id = d.node
+        UNION
+        SELECT s3.id FROM spaces s3 WHERE s3.parent_id = d.node
+    ) child ON true
+    WHERE d.depth < 3
+), scope AS (
+    SELECT r.id AS space_id,
+           r.level IN ('country', 'state', 'city') AS is_geo,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code,
+           (SELECT country.id FROM country) AS country_space_id
+    FROM requested r
+)
+SELECT COUNT(*)::bigint
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+WHERE c.content_type = 'guide'
+ AND ($1::text = '' OR c.guide_category = $1::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     -- Rule 2 (§80) — descendant roll-up is geo-only: universities and
+     -- attractions are not geo descendants, so their guides never roll up
+     -- into country/state/city libraries through this rule.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces ds ON ds.id = cs.space_id AND ds.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+         AND ds.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 3 (§80) — ancestor essentials: guides explicitly attached to a
+     -- containing state/country flow down the containment chain. A city
+     -- library includes its own state's and country's guides.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces anc ON anc.id = cs.space_id AND anc.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM walk)
+         AND anc.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 4 (§80) — loose country essentials. A university attachment is
+     -- sub-country specificity exactly like a state/city attachment: without
+     -- it in the guard, institution-specific guides leak into every sibling
+     -- library in the country as false essentials.
+     OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
+         c.geo_space_id = scope.country_space_id
+         OR NOT EXISTS(
+             SELECT 1 FROM content_spaces cs
+             JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city', 'university')
+         )
+     ))
+ )
+ AND (
+ ($2::boolean AND $3::boolean)
+ OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND $5::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ )
+ )
+ )
+ AND (
+     $2::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND ($6::text <> 'featured' OR cf.content_id IS NOT NULL)
+`
+
+type CountWikiSpaceGuidesParams struct {
+	GuideCategory     string      `json:"guide_category"`
+	CanSeeUnpublished bool        `json:"can_see_unpublished"`
+	CanSeePrivate     bool        `json:"can_see_private"`
+	RequesterID       pgtype.UUID `json:"requester_id"`
+	CanSeeMembers     bool        `json:"can_see_members"`
+	Sort              string      `json:"sort"`
+	SpaceID           pgtype.UUID `json:"space_id"`
+}
+
+// Total rows under the same scoping, visibility, category, and featured
+// filters as ListWikiSpaceGuides — backs pagination.total + has_more.
+func (q *Queries) CountWikiSpaceGuides(ctx context.Context, arg CountWikiSpaceGuidesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWikiSpaceGuides,
+		arg.GuideCategory,
+		arg.CanSeeUnpublished,
+		arg.CanSeePrivate,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+		arg.Sort,
+		arg.SpaceID,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const createBookmark = `-- name: CreateBookmark :one
@@ -242,7 +433,7 @@ type CreateContentParams struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -284,7 +475,7 @@ type CreateContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -424,12 +615,12 @@ RETURNING id, content_id, field_values, title, body, body_html, edited_by, creat
 `
 
 type CreateContentRevisionParams struct {
-	ContentID   pgtype.UUID `json:"content_id"`
-	FieldValues []byte      `json:"field_values"`
-	Title       string      `json:"title"`
-	Body        string      `json:"body"`
-	BodyHtml    string      `json:"body_html"`
-	EditedBy    pgtype.UUID `json:"edited_by"`
+	ContentID   pgtype.UUID     `json:"content_id"`
+	FieldValues json.RawMessage `json:"field_values"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	BodyHtml    string          `json:"body_html"`
+	EditedBy    pgtype.UUID     `json:"edited_by"`
 }
 
 // =====================
@@ -501,17 +692,26 @@ type CreateSlugHistoryParams struct {
 	NewSlug    string      `json:"new_slug"`
 }
 
+type CreateSlugHistoryRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	EntityType string             `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	OldSlug    string             `json:"old_slug"`
+	NewSlug    string             `json:"new_slug"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
 // =====================
 // Slug History
 // =====================
-func (q *Queries) CreateSlugHistory(ctx context.Context, arg CreateSlugHistoryParams) (SlugHistory, error) {
+func (q *Queries) CreateSlugHistory(ctx context.Context, arg CreateSlugHistoryParams) (CreateSlugHistoryRow, error) {
 	row := q.db.QueryRow(ctx, createSlugHistory,
 		arg.EntityType,
 		arg.EntityID,
 		arg.OldSlug,
 		arg.NewSlug,
 	)
-	var i SlugHistory
+	var i CreateSlugHistoryRow
 	err := row.Scan(
 		&i.ID,
 		&i.EntityType,
@@ -669,14 +869,14 @@ LIMIT $8 OFFSET $7
 `
 
 type FindRoadmapContentByDimensionParams struct {
-	Dimension          []byte `json:"dimension"`
-	DestinationCountry string `json:"destination_country"`
-	JourneyStage       string `json:"journey_stage"`
-	VisaRoute          string `json:"visa_route"`
-	OriginCountry      string `json:"origin_country"`
-	Purpose            string `json:"purpose"`
-	PageOffset         int32  `json:"page_offset"`
-	PageLimit          int32  `json:"page_limit"`
+	Dimension          json.RawMessage `json:"dimension"`
+	DestinationCountry string          `json:"destination_country"`
+	JourneyStage       string          `json:"journey_stage"`
+	VisaRoute          string          `json:"visa_route"`
+	OriginCountry      string          `json:"origin_country"`
+	Purpose            string          `json:"purpose"`
+	PageOffset         int32           `json:"page_offset"`
+	PageLimit          int32           `json:"page_limit"`
 }
 
 type FindRoadmapContentByDimensionRow struct {
@@ -788,7 +988,7 @@ type GetContentByIDRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -960,7 +1160,7 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country, c.video_source_id
 FROM contents c
-WHERE c.slug = $1 AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER($1) AND c.deleted_at IS NULL
 `
 
 type GetContentBySlugRow struct {
@@ -972,7 +1172,7 @@ type GetContentBySlugRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1148,7 +1348,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = $1 AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER($1) AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -1170,7 +1370,7 @@ type GetContentDetailBySlugRow struct {
 	Slug                          string             `json:"slug"`
 	Body                          string             `json:"body"`
 	BodyHtml                      string             `json:"body_html"`
-	FieldValues                   []byte             `json:"field_values"`
+	FieldValues                   json.RawMessage    `json:"field_values"`
 	ContentHash                   *string            `json:"content_hash"`
 	GeoSpaceID                    pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID                 pgtype.UUID        `json:"header_image_id"`
@@ -1424,7 +1624,7 @@ LEFT JOIN LATERAL (
  ORDER BY bsp3.position ASC
  LIMIT 1
 ) next_c ON true
-WHERE c.slug = $1 AND c.content_type = $2 AND c.deleted_at IS NULL
+WHERE LOWER(c.slug) = LOWER($1) AND c.content_type = $2 AND c.deleted_at IS NULL
 GROUP BY c.id, up.display_name, up.avatar_url, u.username, u.public_username,
  u.verified, u.verification_type, s.name, s.slug,
  ap.disclosure_mode,
@@ -1451,7 +1651,7 @@ type GetContentDetailBySlugAndTypeRow struct {
 	Slug                          string             `json:"slug"`
 	Body                          string             `json:"body"`
 	BodyHtml                      string             `json:"body_html"`
-	FieldValues                   []byte             `json:"field_values"`
+	FieldValues                   json.RawMessage    `json:"field_values"`
 	ContentHash                   *string            `json:"content_hash"`
 	GeoSpaceID                    pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID                 pgtype.UUID        `json:"header_image_id"`
@@ -1857,7 +2057,7 @@ type GetPublishedContentByIDRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1928,28 +2128,68 @@ func (q *Queries) GetPublishedContentByID(ctx context.Context, id pgtype.UUID) (
 	return i, err
 }
 
+const getReviewByAuthorProduct = `-- name: GetReviewByAuthorProduct :one
+SELECT id
+FROM contents
+WHERE content_type = 'review'
+  AND deleted_at IS NULL
+  AND author_id = $1
+  AND btrim(lower(field_values ->> 'product_id')) = lower($2)
+  AND (CAST($3 AS uuid) IS NULL OR id <> $3)
+LIMIT 1
+`
+
+type GetReviewByAuthorProductParams struct {
+	AuthorID      pgtype.UUID `json:"author_id"`
+	ProductIDText string      `json:"product_id_text"`
+	ExcludeID     pgtype.UUID `json:"exclude_id"`
+}
+
+// §14/§29 conflict lookup for the one-review-per-author-per-product rule.
+// The expression mirrors idx_contents_review_author_product_unique so the
+// pre-check and the race-safety database guard use the same normalization.
+func (q *Queries) GetReviewByAuthorProduct(ctx context.Context, arg GetReviewByAuthorProductParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getReviewByAuthorProduct, arg.AuthorID, arg.ProductIDText, arg.ExcludeID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getSlugRedirect = `-- name: GetSlugRedirect :one
-SELECT id, entity_type, entity_id, old_slug, new_slug, created_at
+SELECT id, entity_type, entity_id, old_slug, new_slug, scope_key, created_at
 FROM slug_history
-WHERE entity_type = $1 AND old_slug = $2
+WHERE entity_type = $1 AND LOWER(old_slug) = LOWER($2)
+AND ($3::text IS NULL OR scope_key = $3)
 ORDER BY created_at DESC
 LIMIT 1
 `
 
 type GetSlugRedirectParams struct {
-	EntityType string `json:"entity_type"`
-	OldSlug    string `json:"old_slug"`
+	EntityType string  `json:"entity_type"`
+	OldSlug    string  `json:"old_slug"`
+	ScopeKey   *string `json:"scope_key"`
 }
 
-func (q *Queries) GetSlugRedirect(ctx context.Context, arg GetSlugRedirectParams) (SlugHistory, error) {
-	row := q.db.QueryRow(ctx, getSlugRedirect, arg.EntityType, arg.OldSlug)
-	var i SlugHistory
+type GetSlugRedirectRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	EntityType string             `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	OldSlug    string             `json:"old_slug"`
+	NewSlug    string             `json:"new_slug"`
+	ScopeKey   string             `json:"scope_key"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) GetSlugRedirect(ctx context.Context, arg GetSlugRedirectParams) (GetSlugRedirectRow, error) {
+	row := q.db.QueryRow(ctx, getSlugRedirect, arg.EntityType, arg.OldSlug, arg.ScopeKey)
+	var i GetSlugRedirectRow
 	err := row.Scan(
 		&i.ID,
 		&i.EntityType,
 		&i.EntityID,
 		&i.OldSlug,
 		&i.NewSlug,
+		&i.ScopeKey,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -2508,7 +2748,7 @@ type ListContentByTagRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -2812,9 +3052,20 @@ WHERE c.deleted_at IS NULL
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
- AND (c.created_at < $6 OR ($6 IS NULL))
+ -- Thin tool stub guides don't list — derivation-keyed like the space
+ -- listing: the filter self-clears when a stub is fleshed out past the
+ -- §43 substance gate, since the derivation owns seo_indexable for them.
+ AND (
+     $1::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (
+ ($6::timestamptz IS NULL)
+ OR (c.created_at < $6::timestamptz)
+ OR (c.created_at = $6::timestamptz AND ($7::uuid IS NULL OR c.id < $7))
+ )
 ORDER BY c.created_at DESC, c.id DESC
-LIMIT $7
+LIMIT $8
 `
 
 type ListContentsParams struct {
@@ -2824,6 +3075,7 @@ type ListContentsParams struct {
 	CanSeeMembers     bool               `json:"can_see_members"`
 	Q                 string             `json:"q"`
 	CursorCreatedAt   pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID          pgtype.UUID        `json:"cursor_id"`
 	PageLimit         int32              `json:"page_limit"`
 }
 
@@ -2836,7 +3088,7 @@ type ListContentsRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -2883,6 +3135,7 @@ func (q *Queries) ListContents(ctx context.Context, arg ListContentsParams) ([]L
 		arg.CanSeeMembers,
 		arg.Q,
 		arg.CursorCreatedAt,
+		arg.CursorID,
 		arg.PageLimit,
 	)
 	if err != nil {
@@ -3003,7 +3256,7 @@ type ListContentsByIDsRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -3187,7 +3440,7 @@ type ListContentsBySlugsRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -3318,110 +3571,186 @@ func (q *Queries) ListContentsBySlugs(ctx context.Context, arg ListContentsBySlu
 }
 
 const listContentsBySpace = `-- name: ListContentsBySpace :many
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+SELECT c.id, c.author_id, c.organization_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
  c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
  c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
  c.status, c.visibility, c.is_locked, c.read_time_minutes,
  c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.video_source_id,
  c.field_values->>'purpose' AS purpose,
  EXISTS(SELECT 1 FROM content_featured cf WHERE cf.content_id = c.id
  AND (cf.featured_until IS NULL OR cf.featured_until > now())) AS is_featured,
  COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.display_name, u.public_username, u.username, '') AS author_name,
  COALESCE(up.avatar_url, '') AS author_avatar_url,
  COALESCE(u.verified, false) AS author_verified,
  COALESCE(u.verification_type, '') AS author_verification_type,
  s.name AS space_name,
+ COALESCE(s.slug, '') AS space_slug,
+ sm.storage_bucket AS space_avatar_storage_bucket,
+ sm.storage_path AS space_avatar_storage_path,
+ m.storage_bucket AS cover_storage_bucket,
+ m.storage_path AS cover_storage_path,
+ vs.source_url AS video_source_url,
+ vs.source_type AS video_source_type,
+ vs.duration_secs AS video_duration_secs,
+ vs.thumbnail_url AS video_thumbnail_url,
+ COALESCE((SELECT string_agg(DISTINCT t.name, ',' ORDER BY t.name)
+  FROM content_tags ct
+  JOIN tags t ON t.id = ct.tag_id
+  WHERE ct.content_id = c.id), '') AS tags,
+ (SELECT COUNT(*)::int FROM reactions WHERE entity_id = c.id AND entity_type = 'content') AS reaction_count,
+ COALESCE(csc.bookmark_count, 0) AS bookmark_count,
+ COALESCE(csc.vote_score, 0) AS vote_score,
+ COALESCE(csc.velocity_score, 0) AS velocity_score,
+ LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS excerpt,
+ o.name AS org_name, o.slug AS org_slug, o.logo_media_id AS org_logo_media_id,
+ o.verified AS org_verified, o.verification_type AS org_verification_type,
+ om.storage_bucket AS org_logo_storage_bucket,
+ om.storage_path AS org_logo_storage_path,
  EXISTS(SELECT 1 FROM space_pinned_posts spp
   WHERE spp.space_id = $1 AND spp.content_id = c.id) AS is_pinned
 FROM contents c
 JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = $1
+LEFT JOIN organizations o ON o.id = c.organization_id
+LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN spaces s ON s.id = cs.space_id
+LEFT JOIN media sm ON sm.id = s.logo_media_id AND sm.deleted_at IS NULL
+LEFT JOIN video_sources vs ON vs.id = c.video_source_id
+LEFT JOIN content_scores csc ON csc.content_id = c.id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id, vs.thumbnail_media_id) AND m.deleted_at IS NULL
 WHERE c.deleted_at IS NULL
  AND c.auto_hidden = false
+ -- §05 hub-redesign: ?type= accepts a comma-separated list — the space
+ -- Discussions tab lists thread types (forum_thread,discussion) in one
+ -- feed. An empty slice lists every type.
+ AND (coalesce(cardinality($2::text[]), 0) = 0 OR c.content_type = ANY($2::text[]))
  AND (
- ($2::boolean AND $3::boolean)
- OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ ($3::boolean AND $4::boolean)
+ OR (c.author_id = $5::uuid AND c.author_id IS NOT NULL)
  OR (
  c.status = 'published'
  AND (
  c.visibility = 'public'
- OR (c.visibility = 'members' AND $5::boolean)
- OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ OR (c.visibility = 'members' AND $6::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $5::uuid OR $4::boolean))
  )
  )
  )
  -- Anchored discussion containers don't list (see ListContents).
  AND (
-     $2::boolean
+     $3::boolean
      OR NOT EXISTS (
          SELECT 1 FROM thread_anchors ta
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
- AND (c.created_at < $6 OR ($6 IS NULL))
+ -- Thin tool stub guides don't list. The §43 derivation owns their
+ -- seo_indexable flag, so this filter self-clears when an editor fleshes
+ -- a stub past the substance gate — graduated guides return to the
+ -- listing automatically (the tool_slug key itself is permanent
+ -- infrastructure: it backs the anchor indirection and the tool CTA,
+ -- so keying the filter on it alone would hide graduated guides
+ -- forever). Moderators still see hidden rows for management.
+ AND (
+     $3::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (
+ ($7::timestamptz IS NULL)
+ OR (c.created_at < $7::timestamptz)
+ OR (c.created_at = $7::timestamptz AND ($8::uuid IS NULL OR c.id < $8))
+ )
 ORDER BY c.created_at DESC, c.id DESC
-LIMIT $7
+LIMIT $9
 `
 
 type ListContentsBySpaceParams struct {
 	SpaceID           pgtype.UUID        `json:"space_id"`
+	ContentTypes      []string           `json:"content_types"`
 	CanSeeUnpublished bool               `json:"can_see_unpublished"`
 	CanSeePrivate     bool               `json:"can_see_private"`
 	RequesterID       pgtype.UUID        `json:"requester_id"`
 	CanSeeMembers     bool               `json:"can_see_members"`
 	CursorCreatedAt   pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID          pgtype.UUID        `json:"cursor_id"`
 	PageLimit         int32              `json:"page_limit"`
 }
 
 type ListContentsBySpaceRow struct {
-	ID                     pgtype.UUID        `json:"id"`
-	AuthorID               pgtype.UUID        `json:"author_id"`
-	SpaceID                pgtype.UUID        `json:"space_id"`
-	ContentType            string             `json:"content_type"`
-	Title                  string             `json:"title"`
-	Slug                   string             `json:"slug"`
-	Body                   string             `json:"body"`
-	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
-	ContentHash            *string            `json:"content_hash"`
-	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
-	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
-	FeaturedImageID        pgtype.UUID        `json:"featured_image_id"`
-	CanonicalUrl           *string            `json:"canonical_url"`
-	MetaTitle              *string            `json:"meta_title"`
-	MetaDescription        *string            `json:"meta_description"`
-	OgImageUrl             *string            `json:"og_image_url"`
-	SeoIndexable           bool               `json:"seo_indexable"`
-	FederateOptOut         bool               `json:"federate_opt_out"`
-	Status                 string             `json:"status"`
-	Visibility             string             `json:"visibility"`
-	IsLocked               bool               `json:"is_locked"`
-	ReadTimeMinutes        int32              `json:"read_time_minutes"`
-	ViewCount              int32              `json:"view_count"`
-	CommentCount           int32              `json:"comment_count"`
-	ShareCount             int32              `json:"share_count"`
-	ReshareCount           int32              `json:"reshare_count"`
-	PublishAt              pgtype.Timestamptz `json:"publish_at"`
-	PublishedAt            pgtype.Timestamptz `json:"published_at"`
-	CreatedAt              pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
-	GuideCategory          *string            `json:"guide_category"`
-	JourneyStage           *string            `json:"journey_stage"`
-	VisaRoute              *string            `json:"visa_route"`
-	SourceCountry          *string            `json:"source_country"`
-	TargetCountry          *string            `json:"target_country"`
-	Purpose                interface{}        `json:"purpose"`
-	IsFeatured             bool               `json:"is_featured"`
-	AuthorUsername         string             `json:"author_username"`
-	AuthorDisplayName      *string            `json:"author_display_name"`
-	AuthorAvatarUrl        string             `json:"author_avatar_url"`
-	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
-	SpaceName              *string            `json:"space_name"`
-	IsPinned               bool               `json:"is_pinned"`
+	ID                       pgtype.UUID        `json:"id"`
+	AuthorID                 pgtype.UUID        `json:"author_id"`
+	OrganizationID           pgtype.UUID        `json:"organization_id"`
+	SpaceID                  pgtype.UUID        `json:"space_id"`
+	ContentType              string             `json:"content_type"`
+	Title                    string             `json:"title"`
+	Slug                     string             `json:"slug"`
+	Body                     string             `json:"body"`
+	BodyHtml                 string             `json:"body_html"`
+	FieldValues              json.RawMessage    `json:"field_values"`
+	ContentHash              *string            `json:"content_hash"`
+	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
+	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
+	FeaturedImageID          pgtype.UUID        `json:"featured_image_id"`
+	CanonicalUrl             *string            `json:"canonical_url"`
+	MetaTitle                *string            `json:"meta_title"`
+	MetaDescription          *string            `json:"meta_description"`
+	OgImageUrl               *string            `json:"og_image_url"`
+	SeoIndexable             bool               `json:"seo_indexable"`
+	FederateOptOut           bool               `json:"federate_opt_out"`
+	Status                   string             `json:"status"`
+	Visibility               string             `json:"visibility"`
+	IsLocked                 bool               `json:"is_locked"`
+	ReadTimeMinutes          int32              `json:"read_time_minutes"`
+	ViewCount                int32              `json:"view_count"`
+	CommentCount             int32              `json:"comment_count"`
+	ShareCount               int32              `json:"share_count"`
+	ReshareCount             int32              `json:"reshare_count"`
+	PublishAt                pgtype.Timestamptz `json:"publish_at"`
+	PublishedAt              pgtype.Timestamptz `json:"published_at"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	GuideCategory            *string            `json:"guide_category"`
+	JourneyStage             *string            `json:"journey_stage"`
+	VisaRoute                *string            `json:"visa_route"`
+	SourceCountry            *string            `json:"source_country"`
+	TargetCountry            *string            `json:"target_country"`
+	VideoSourceID            pgtype.UUID        `json:"video_source_id"`
+	Purpose                  interface{}        `json:"purpose"`
+	IsFeatured               bool               `json:"is_featured"`
+	AuthorUsername           string             `json:"author_username"`
+	AuthorDisplayName        *string            `json:"author_display_name"`
+	AuthorName               string             `json:"author_name"`
+	AuthorAvatarUrl          string             `json:"author_avatar_url"`
+	AuthorVerified           bool               `json:"author_verified"`
+	AuthorVerificationType   string             `json:"author_verification_type"`
+	SpaceName                *string            `json:"space_name"`
+	SpaceSlug                string             `json:"space_slug"`
+	SpaceAvatarStorageBucket *string            `json:"space_avatar_storage_bucket"`
+	SpaceAvatarStoragePath   *string            `json:"space_avatar_storage_path"`
+	CoverStorageBucket       *string            `json:"cover_storage_bucket"`
+	CoverStoragePath         *string            `json:"cover_storage_path"`
+	VideoSourceUrl           *string            `json:"video_source_url"`
+	VideoSourceType          *string            `json:"video_source_type"`
+	VideoDurationSecs        *int32             `json:"video_duration_secs"`
+	VideoThumbnailUrl        *string            `json:"video_thumbnail_url"`
+	Tags                     interface{}        `json:"tags"`
+	ReactionCount            int32              `json:"reaction_count"`
+	BookmarkCount            int32              `json:"bookmark_count"`
+	VoteScore                int32              `json:"vote_score"`
+	VelocityScore            pgtype.Numeric     `json:"velocity_score"`
+	Excerpt                  string             `json:"excerpt"`
+	OrgName                  *string            `json:"org_name"`
+	OrgSlug                  *string            `json:"org_slug"`
+	OrgLogoMediaID           pgtype.UUID        `json:"org_logo_media_id"`
+	OrgVerified              *bool              `json:"org_verified"`
+	OrgVerificationType      *string            `json:"org_verification_type"`
+	OrgLogoStorageBucket     *string            `json:"org_logo_storage_bucket"`
+	OrgLogoStoragePath       *string            `json:"org_logo_storage_path"`
+	IsPinned                 bool               `json:"is_pinned"`
 }
 
 // Lists content assigned to a given space via the authoritative
@@ -3430,11 +3759,13 @@ type ListContentsBySpaceRow struct {
 func (q *Queries) ListContentsBySpace(ctx context.Context, arg ListContentsBySpaceParams) ([]ListContentsBySpaceRow, error) {
 	rows, err := q.db.Query(ctx, listContentsBySpace,
 		arg.SpaceID,
+		arg.ContentTypes,
 		arg.CanSeeUnpublished,
 		arg.CanSeePrivate,
 		arg.RequesterID,
 		arg.CanSeeMembers,
 		arg.CursorCreatedAt,
+		arg.CursorID,
 		arg.PageLimit,
 	)
 	if err != nil {
@@ -3447,6 +3778,7 @@ func (q *Queries) ListContentsBySpace(ctx context.Context, arg ListContentsBySpa
 		if err := rows.Scan(
 			&i.ID,
 			&i.AuthorID,
+			&i.OrganizationID,
 			&i.SpaceID,
 			&i.ContentType,
 			&i.Title,
@@ -3481,14 +3813,38 @@ func (q *Queries) ListContentsBySpace(ctx context.Context, arg ListContentsBySpa
 			&i.VisaRoute,
 			&i.SourceCountry,
 			&i.TargetCountry,
+			&i.VideoSourceID,
 			&i.Purpose,
 			&i.IsFeatured,
 			&i.AuthorUsername,
 			&i.AuthorDisplayName,
+			&i.AuthorName,
 			&i.AuthorAvatarUrl,
 			&i.AuthorVerified,
 			&i.AuthorVerificationType,
 			&i.SpaceName,
+			&i.SpaceSlug,
+			&i.SpaceAvatarStorageBucket,
+			&i.SpaceAvatarStoragePath,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+			&i.VideoSourceUrl,
+			&i.VideoSourceType,
+			&i.VideoDurationSecs,
+			&i.VideoThumbnailUrl,
+			&i.Tags,
+			&i.ReactionCount,
+			&i.BookmarkCount,
+			&i.VoteScore,
+			&i.VelocityScore,
+			&i.Excerpt,
+			&i.OrgName,
+			&i.OrgSlug,
+			&i.OrgLogoMediaID,
+			&i.OrgVerified,
+			&i.OrgVerificationType,
+			&i.OrgLogoStorageBucket,
+			&i.OrgLogoStoragePath,
 			&i.IsPinned,
 		); err != nil {
 			return nil, err
@@ -3541,6 +3897,12 @@ WHERE c.content_type = $1
  OR (c.created_at < $7::timestamptz)
  OR (c.created_at = $7::timestamptz AND ($8::uuid IS NULL OR c.id < $8))
  )
+ -- Thin tool stub guides don't list — derivation-keyed: self-clears when
+ -- an editor fleshes a stub past the §43 substance gate.
+ AND (
+     $3::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
 ORDER BY
  CASE WHEN $9::text = 'roadmap' THEN
  (CASE WHEN $10::text <> '' AND c.journey_stage = $10::text THEN 8 ELSE 0 END) +
@@ -3588,7 +3950,7 @@ type ListContentsByTypeRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -3862,7 +4224,7 @@ type ListFeaturedContentsByTypeRow struct {
 	Slug                   string             `json:"slug"`
 	Body                   string             `json:"body"`
 	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
+	FieldValues            json.RawMessage    `json:"field_values"`
 	ContentHash            *string            `json:"content_hash"`
 	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
@@ -4051,24 +4413,54 @@ func (q *Queries) ListPinnedContent(ctx context.Context, spaceID pgtype.UUID) ([
 }
 
 const listPinnedContentBySpace = `-- name: ListPinnedContentBySpace :many
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+SELECT c.id, c.author_id, c.organization_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
  c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
  c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
  c.status, c.visibility, c.is_locked, c.read_time_minutes,
  c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
  c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.video_source_id,
  c.field_values->>'purpose' AS purpose,
  COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.display_name, u.public_username, u.username, '') AS author_name,
  COALESCE(up.avatar_url, '') AS author_avatar_url,
  COALESCE(u.verified, false) AS author_verified,
  COALESCE(u.verification_type, '') AS author_verification_type,
  s.name AS space_name,
+ COALESCE(s.slug, '') AS space_slug,
+ sm.storage_bucket AS space_avatar_storage_bucket,
+ sm.storage_path AS space_avatar_storage_path,
+ m.storage_bucket AS cover_storage_bucket,
+ m.storage_path AS cover_storage_path,
+ vs.source_url AS video_source_url,
+ vs.source_type AS video_source_type,
+ vs.duration_secs AS video_duration_secs,
+ vs.thumbnail_url AS video_thumbnail_url,
+ COALESCE((SELECT string_agg(DISTINCT t.name, ',' ORDER BY t.name)
+  FROM content_tags ct
+  JOIN tags t ON t.id = ct.tag_id
+  WHERE ct.content_id = c.id), '') AS tags,
+ (SELECT COUNT(*)::int FROM reactions WHERE entity_id = c.id AND entity_type = 'content') AS reaction_count,
+ COALESCE(csc.bookmark_count, 0) AS bookmark_count,
+ COALESCE(csc.vote_score, 0) AS vote_score,
+ COALESCE(csc.velocity_score, 0) AS velocity_score,
+ LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS excerpt,
+ o.name AS org_name, o.slug AS org_slug, o.logo_media_id AS org_logo_media_id,
+ o.verified AS org_verified, o.verification_type AS org_verification_type,
+ om.storage_bucket AS org_logo_storage_bucket,
+ om.storage_path AS org_logo_storage_path,
  true AS is_pinned
 FROM space_pinned_posts spp
 JOIN contents c ON c.id = spp.content_id
+LEFT JOIN organizations o ON o.id = c.organization_id
+LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN spaces s ON s.id = spp.space_id
+LEFT JOIN media sm ON sm.id = s.logo_media_id AND sm.deleted_at IS NULL
+LEFT JOIN video_sources vs ON vs.id = c.video_source_id
+LEFT JOIN content_scores csc ON csc.content_id = c.id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id, vs.thumbnail_media_id) AND m.deleted_at IS NULL
 WHERE spp.space_id = $1
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
@@ -4096,50 +4488,75 @@ type ListPinnedContentBySpaceParams struct {
 }
 
 type ListPinnedContentBySpaceRow struct {
-	ID                     pgtype.UUID        `json:"id"`
-	AuthorID               pgtype.UUID        `json:"author_id"`
-	SpaceID                pgtype.UUID        `json:"space_id"`
-	ContentType            string             `json:"content_type"`
-	Title                  string             `json:"title"`
-	Slug                   string             `json:"slug"`
-	Body                   string             `json:"body"`
-	BodyHtml               string             `json:"body_html"`
-	FieldValues            []byte             `json:"field_values"`
-	ContentHash            *string            `json:"content_hash"`
-	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
-	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
-	FeaturedImageID        pgtype.UUID        `json:"featured_image_id"`
-	CanonicalUrl           *string            `json:"canonical_url"`
-	MetaTitle              *string            `json:"meta_title"`
-	MetaDescription        *string            `json:"meta_description"`
-	OgImageUrl             *string            `json:"og_image_url"`
-	SeoIndexable           bool               `json:"seo_indexable"`
-	FederateOptOut         bool               `json:"federate_opt_out"`
-	Status                 string             `json:"status"`
-	Visibility             string             `json:"visibility"`
-	IsLocked               bool               `json:"is_locked"`
-	ReadTimeMinutes        int32              `json:"read_time_minutes"`
-	ViewCount              int32              `json:"view_count"`
-	CommentCount           int32              `json:"comment_count"`
-	ShareCount             int32              `json:"share_count"`
-	ReshareCount           int32              `json:"reshare_count"`
-	PublishAt              pgtype.Timestamptz `json:"publish_at"`
-	PublishedAt            pgtype.Timestamptz `json:"published_at"`
-	CreatedAt              pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
-	GuideCategory          *string            `json:"guide_category"`
-	JourneyStage           *string            `json:"journey_stage"`
-	VisaRoute              *string            `json:"visa_route"`
-	SourceCountry          *string            `json:"source_country"`
-	TargetCountry          *string            `json:"target_country"`
-	Purpose                interface{}        `json:"purpose"`
-	AuthorUsername         string             `json:"author_username"`
-	AuthorDisplayName      *string            `json:"author_display_name"`
-	AuthorAvatarUrl        string             `json:"author_avatar_url"`
-	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
-	SpaceName              *string            `json:"space_name"`
-	IsPinned               bool               `json:"is_pinned"`
+	ID                       pgtype.UUID        `json:"id"`
+	AuthorID                 pgtype.UUID        `json:"author_id"`
+	OrganizationID           pgtype.UUID        `json:"organization_id"`
+	SpaceID                  pgtype.UUID        `json:"space_id"`
+	ContentType              string             `json:"content_type"`
+	Title                    string             `json:"title"`
+	Slug                     string             `json:"slug"`
+	Body                     string             `json:"body"`
+	BodyHtml                 string             `json:"body_html"`
+	FieldValues              json.RawMessage    `json:"field_values"`
+	ContentHash              *string            `json:"content_hash"`
+	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
+	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
+	FeaturedImageID          pgtype.UUID        `json:"featured_image_id"`
+	CanonicalUrl             *string            `json:"canonical_url"`
+	MetaTitle                *string            `json:"meta_title"`
+	MetaDescription          *string            `json:"meta_description"`
+	OgImageUrl               *string            `json:"og_image_url"`
+	SeoIndexable             bool               `json:"seo_indexable"`
+	FederateOptOut           bool               `json:"federate_opt_out"`
+	Status                   string             `json:"status"`
+	Visibility               string             `json:"visibility"`
+	IsLocked                 bool               `json:"is_locked"`
+	ReadTimeMinutes          int32              `json:"read_time_minutes"`
+	ViewCount                int32              `json:"view_count"`
+	CommentCount             int32              `json:"comment_count"`
+	ShareCount               int32              `json:"share_count"`
+	ReshareCount             int32              `json:"reshare_count"`
+	PublishAt                pgtype.Timestamptz `json:"publish_at"`
+	PublishedAt              pgtype.Timestamptz `json:"published_at"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	GuideCategory            *string            `json:"guide_category"`
+	JourneyStage             *string            `json:"journey_stage"`
+	VisaRoute                *string            `json:"visa_route"`
+	SourceCountry            *string            `json:"source_country"`
+	TargetCountry            *string            `json:"target_country"`
+	VideoSourceID            pgtype.UUID        `json:"video_source_id"`
+	Purpose                  interface{}        `json:"purpose"`
+	AuthorUsername           string             `json:"author_username"`
+	AuthorDisplayName        *string            `json:"author_display_name"`
+	AuthorName               string             `json:"author_name"`
+	AuthorAvatarUrl          string             `json:"author_avatar_url"`
+	AuthorVerified           bool               `json:"author_verified"`
+	AuthorVerificationType   string             `json:"author_verification_type"`
+	SpaceName                *string            `json:"space_name"`
+	SpaceSlug                string             `json:"space_slug"`
+	SpaceAvatarStorageBucket *string            `json:"space_avatar_storage_bucket"`
+	SpaceAvatarStoragePath   *string            `json:"space_avatar_storage_path"`
+	CoverStorageBucket       *string            `json:"cover_storage_bucket"`
+	CoverStoragePath         *string            `json:"cover_storage_path"`
+	VideoSourceUrl           *string            `json:"video_source_url"`
+	VideoSourceType          *string            `json:"video_source_type"`
+	VideoDurationSecs        *int32             `json:"video_duration_secs"`
+	VideoThumbnailUrl        *string            `json:"video_thumbnail_url"`
+	Tags                     interface{}        `json:"tags"`
+	ReactionCount            int32              `json:"reaction_count"`
+	BookmarkCount            int32              `json:"bookmark_count"`
+	VoteScore                int32              `json:"vote_score"`
+	VelocityScore            pgtype.Numeric     `json:"velocity_score"`
+	Excerpt                  string             `json:"excerpt"`
+	OrgName                  *string            `json:"org_name"`
+	OrgSlug                  *string            `json:"org_slug"`
+	OrgLogoMediaID           pgtype.UUID        `json:"org_logo_media_id"`
+	OrgVerified              *bool              `json:"org_verified"`
+	OrgVerificationType      *string            `json:"org_verification_type"`
+	OrgLogoStorageBucket     *string            `json:"org_logo_storage_bucket"`
+	OrgLogoStoragePath       *string            `json:"org_logo_storage_path"`
+	IsPinned                 bool               `json:"is_pinned"`
 }
 
 // Returns the pinned content rows for a space (space_pinned_posts joined to
@@ -4165,6 +4582,7 @@ func (q *Queries) ListPinnedContentBySpace(ctx context.Context, arg ListPinnedCo
 		if err := rows.Scan(
 			&i.ID,
 			&i.AuthorID,
+			&i.OrganizationID,
 			&i.SpaceID,
 			&i.ContentType,
 			&i.Title,
@@ -4199,13 +4617,37 @@ func (q *Queries) ListPinnedContentBySpace(ctx context.Context, arg ListPinnedCo
 			&i.VisaRoute,
 			&i.SourceCountry,
 			&i.TargetCountry,
+			&i.VideoSourceID,
 			&i.Purpose,
 			&i.AuthorUsername,
 			&i.AuthorDisplayName,
+			&i.AuthorName,
 			&i.AuthorAvatarUrl,
 			&i.AuthorVerified,
 			&i.AuthorVerificationType,
 			&i.SpaceName,
+			&i.SpaceSlug,
+			&i.SpaceAvatarStorageBucket,
+			&i.SpaceAvatarStoragePath,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+			&i.VideoSourceUrl,
+			&i.VideoSourceType,
+			&i.VideoDurationSecs,
+			&i.VideoThumbnailUrl,
+			&i.Tags,
+			&i.ReactionCount,
+			&i.BookmarkCount,
+			&i.VoteScore,
+			&i.VelocityScore,
+			&i.Excerpt,
+			&i.OrgName,
+			&i.OrgSlug,
+			&i.OrgLogoMediaID,
+			&i.OrgVerified,
+			&i.OrgVerificationType,
+			&i.OrgLogoStorageBucket,
+			&i.OrgLogoStoragePath,
 			&i.IsPinned,
 		); err != nil {
 			return nil, err
@@ -4269,6 +4711,10 @@ WHERE c.author_id = $1
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ -- Thin tool stub guides don't list even on the author's profile — the
+ -- community-threads bot's page would otherwise be twenty-one thin
+ -- stubs. Derivation-keyed: self-clears when a stub graduates.
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
 ORDER BY c.is_pinned DESC, c.published_at DESC NULLS LAST, c.created_at DESC, c.id DESC
 LIMIT $3 OFFSET $2
 `
@@ -4289,7 +4735,7 @@ type ListPublishedContentByAuthorRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -4509,7 +4955,7 @@ type ListPublishedContentByOrganizationRow struct {
 	Slug                     string             `json:"slug"`
 	Body                     string             `json:"body"`
 	BodyHtml                 string             `json:"body_html"`
-	FieldValues              []byte             `json:"field_values"`
+	FieldValues              json.RawMessage    `json:"field_values"`
 	ContentHash              *string            `json:"content_hash"`
 	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
@@ -4902,6 +5348,313 @@ func (q *Queries) ListScheduledContentReady(ctx context.Context) ([]pgtype.UUID,
 	return items, nil
 }
 
+const listWikiSpaceGuides = `-- name: ListWikiSpaceGuides :many
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $13::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = $13::uuid
+), country AS (
+    SELECT c.id, c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), downwalk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $13::uuid
+    UNION ALL
+    SELECT child.id, d.depth + 1
+    FROM downwalk d
+    JOIN LATERAL (
+        SELECT j.space_id AS id FROM space_parent_spaces j WHERE j.parent_space_id = d.node
+        UNION
+        SELECT s3.id FROM spaces s3 WHERE s3.parent_id = d.node
+    ) child ON true
+    WHERE d.depth < 3
+), scope AS (
+    SELECT r.id AS space_id,
+           r.level IN ('country', 'state', 'city') AS is_geo,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code,
+           (SELECT country.id FROM country) AS country_space_id
+    FROM requested r
+)
+SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+ c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
+ c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
+ c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes,
+ c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
+ c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.field_values->>'purpose' AS purpose,
+ EXISTS(SELECT 1 FROM content_featured cfx WHERE cfx.content_id = c.id
+ AND (cfx.featured_until IS NULL OR cfx.featured_until > now())) AS is_featured,
+ COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.avatar_url, '') AS author_avatar_url,
+ COALESCE(u.verified, false) AS author_verified,
+ COALESCE(u.verification_type, '') AS author_verification_type,
+ s.name AS space_name,
+ CASE WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id = scope.space_id)
+      THEN 'space'
+      WHEN EXISTS(SELECT 1 FROM content_spaces csd JOIN spaces dsd ON dsd.id = csd.space_id AND dsd.deleted_at IS NULL WHERE csd.content_id = c.id AND csd.space_id <> scope.space_id AND csd.space_id IN (SELECT node FROM downwalk) AND dsd.level IN ('country', 'state', 'city'))
+      THEN 'descendant'
+      WHEN EXISTS(SELECT 1 FROM content_spaces csa JOIN spaces asa ON asa.id = csa.space_id AND asa.deleted_at IS NULL WHERE csa.content_id = c.id AND csa.space_id <> scope.space_id AND csa.space_id IN (SELECT node FROM walk) AND asa.level IN ('country', 'state', 'city'))
+      THEN 'ancestor'
+      ELSE 'country'
+ END AS match_scope
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN spaces s ON s.id = c.space_id
+WHERE c.content_type = 'guide'
+ AND ($1::text = '' OR c.guide_category = $1::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     -- Rule 2 (§80) — descendant roll-up is geo-only: universities and
+     -- attractions are not geo descendants, so their guides never roll up
+     -- into country/state/city libraries through this rule.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces ds ON ds.id = cs.space_id AND ds.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+         AND ds.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 3 (§80) — ancestor essentials: guides explicitly attached to a
+     -- containing state/country flow down the containment chain. A city
+     -- library includes its own state's and country's guides.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces anc ON anc.id = cs.space_id AND anc.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM walk)
+         AND anc.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 4 (§80) — loose country essentials. A university attachment is
+     -- sub-country specificity exactly like a state/city attachment: without
+     -- it in the guard, institution-specific guides leak into every sibling
+     -- library in the country as false essentials.
+     OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
+         c.geo_space_id = scope.country_space_id
+         OR NOT EXISTS(
+             SELECT 1 FROM content_spaces cs
+             JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city', 'university')
+         )
+     ))
+ )
+ AND (
+ ($2::boolean AND $3::boolean)
+ OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND $5::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ )
+ )
+ )
+ -- Thin tool stub guides don't list — same §43 derivation rule as the
+ -- global guide list; moderators still see hidden rows for management.
+ AND (
+     $2::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND ($6::text <> 'featured' OR cf.content_id IS NOT NULL)
+ORDER BY
+ CASE WHEN $6::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
+ CASE WHEN $6::text = 'roadmap' THEN
+ (CASE WHEN $7::text <> '' AND c.journey_stage = $7::text THEN 8 ELSE 0 END) +
+ (CASE WHEN $8::text <> '' AND c.target_country = $8::text THEN 4 ELSE 0 END) +
+ (CASE WHEN $9::text <> '' AND c.visa_route = $9::text THEN 2 ELSE 0 END) +
+ (CASE WHEN $10::text <> '' AND c.source_country = $10::text THEN 1 ELSE 0 END)
+ END DESC,
+ CASE WHEN $6::text = 'roadmap' THEN
+ CASE c.journey_stage
+ WHEN 'considering' THEN 0 WHEN 'planning' THEN 1 WHEN 'preparing' THEN 2
+ WHEN 'applied' THEN 3 WHEN 'approved' THEN 4 WHEN 'relocated' THEN 5
+ WHEN 'settled' THEN 6 ELSE 7
+ END
+ END ASC,
+ CASE WHEN $6::text = 'popular' THEN c.view_count END DESC NULLS LAST,
+ c.created_at DESC,
+ c.id DESC
+LIMIT $12 OFFSET $11
+`
+
+type ListWikiSpaceGuidesParams struct {
+	GuideCategory     string      `json:"guide_category"`
+	CanSeeUnpublished bool        `json:"can_see_unpublished"`
+	CanSeePrivate     bool        `json:"can_see_private"`
+	RequesterID       pgtype.UUID `json:"requester_id"`
+	CanSeeMembers     bool        `json:"can_see_members"`
+	Sort              string      `json:"sort"`
+	VStage            string      `json:"v_stage"`
+	VDest             string      `json:"v_dest"`
+	VVisa             string      `json:"v_visa"`
+	VOrigin           string      `json:"v_origin"`
+	PageOffset        int32       `json:"page_offset"`
+	PageLimit         int32       `json:"page_limit"`
+	SpaceID           pgtype.UUID `json:"space_id"`
+}
+
+type ListWikiSpaceGuidesRow struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AuthorID               pgtype.UUID        `json:"author_id"`
+	SpaceID                pgtype.UUID        `json:"space_id"`
+	ContentType            string             `json:"content_type"`
+	Title                  string             `json:"title"`
+	Slug                   string             `json:"slug"`
+	Body                   string             `json:"body"`
+	BodyHtml               string             `json:"body_html"`
+	FieldValues            json.RawMessage    `json:"field_values"`
+	ContentHash            *string            `json:"content_hash"`
+	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
+	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
+	FeaturedImageID        pgtype.UUID        `json:"featured_image_id"`
+	CanonicalUrl           *string            `json:"canonical_url"`
+	MetaTitle              *string            `json:"meta_title"`
+	MetaDescription        *string            `json:"meta_description"`
+	OgImageUrl             *string            `json:"og_image_url"`
+	SeoIndexable           bool               `json:"seo_indexable"`
+	FederateOptOut         bool               `json:"federate_opt_out"`
+	Status                 string             `json:"status"`
+	Visibility             string             `json:"visibility"`
+	IsLocked               bool               `json:"is_locked"`
+	IsPinned               bool               `json:"is_pinned"`
+	ReadTimeMinutes        int32              `json:"read_time_minutes"`
+	ViewCount              int32              `json:"view_count"`
+	CommentCount           int32              `json:"comment_count"`
+	ShareCount             int32              `json:"share_count"`
+	ReshareCount           int32              `json:"reshare_count"`
+	PublishAt              pgtype.Timestamptz `json:"publish_at"`
+	PublishedAt            pgtype.Timestamptz `json:"published_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	GuideCategory          *string            `json:"guide_category"`
+	JourneyStage           *string            `json:"journey_stage"`
+	VisaRoute              *string            `json:"visa_route"`
+	SourceCountry          *string            `json:"source_country"`
+	TargetCountry          *string            `json:"target_country"`
+	Purpose                interface{}        `json:"purpose"`
+	IsFeatured             bool               `json:"is_featured"`
+	AuthorUsername         string             `json:"author_username"`
+	AuthorDisplayName      *string            `json:"author_display_name"`
+	AuthorAvatarUrl        string             `json:"author_avatar_url"`
+	AuthorVerified         bool               `json:"author_verified"`
+	AuthorVerificationType string             `json:"author_verification_type"`
+	SpaceName              *string            `json:"space_name"`
+	MatchScope             string             `json:"match_scope"`
+}
+
+// §80 Destination Guide Library Blend — destination-scoped guide library.
+// Inclusion: direct content_spaces assignment; geo-descendant roll-up
+// (country/state/city levels only); ancestor essentials explicitly attached
+// to a containing state/country; loose country essentials matched by
+// target_country with no sub-country (state/city/university) attachment.
+// The direct assignment rule is what makes university/attraction wikis useful
+// without inheriting every guide for their host country.
+func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuidesParams) ([]ListWikiSpaceGuidesRow, error) {
+	rows, err := q.db.Query(ctx, listWikiSpaceGuides,
+		arg.GuideCategory,
+		arg.CanSeeUnpublished,
+		arg.CanSeePrivate,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+		arg.Sort,
+		arg.VStage,
+		arg.VDest,
+		arg.VVisa,
+		arg.VOrigin,
+		arg.PageOffset,
+		arg.PageLimit,
+		arg.SpaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiSpaceGuidesRow
+	for rows.Next() {
+		var i ListWikiSpaceGuidesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AuthorID,
+			&i.SpaceID,
+			&i.ContentType,
+			&i.Title,
+			&i.Slug,
+			&i.Body,
+			&i.BodyHtml,
+			&i.FieldValues,
+			&i.ContentHash,
+			&i.GeoSpaceID,
+			&i.HeaderImageID,
+			&i.FeaturedImageID,
+			&i.CanonicalUrl,
+			&i.MetaTitle,
+			&i.MetaDescription,
+			&i.OgImageUrl,
+			&i.SeoIndexable,
+			&i.FederateOptOut,
+			&i.Status,
+			&i.Visibility,
+			&i.IsLocked,
+			&i.IsPinned,
+			&i.ReadTimeMinutes,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.ShareCount,
+			&i.ReshareCount,
+			&i.PublishAt,
+			&i.PublishedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.GuideCategory,
+			&i.JourneyStage,
+			&i.VisaRoute,
+			&i.SourceCountry,
+			&i.TargetCountry,
+			&i.Purpose,
+			&i.IsFeatured,
+			&i.AuthorUsername,
+			&i.AuthorDisplayName,
+			&i.AuthorAvatarUrl,
+			&i.AuthorVerified,
+			&i.AuthorVerificationType,
+			&i.SpaceName,
+			&i.MatchScope,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pinContentToSpace = `-- name: PinContentToSpace :one
 
 INSERT INTO space_pinned_posts (space_id, content_id, pinned_by, position) VALUES ($1, $2, $3, $4)
@@ -4973,9 +5726,9 @@ RETURNING id, author_id, space_id, content_type, title, slug, body, body_html,
 `
 
 type ReassignSingleContentAuthorParams struct {
-	AuthorID    pgtype.UUID `json:"author_id"`
-	FieldValues []byte      `json:"field_values"`
-	ID          pgtype.UUID `json:"id"`
+	AuthorID    pgtype.UUID     `json:"author_id"`
+	FieldValues json.RawMessage `json:"field_values"`
+	ID          pgtype.UUID     `json:"id"`
 }
 
 type ReassignSingleContentAuthorRow struct {
@@ -4987,7 +5740,7 @@ type ReassignSingleContentAuthorRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5145,7 +5898,7 @@ type ScheduleContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5226,14 +5979,54 @@ func (q *Queries) ScheduleContent(ctx context.Context, arg ScheduleContentParams
 }
 
 const searchContentsBySpace = `-- name: SearchContentsBySpace :many
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+SELECT c.id, c.author_id, c.organization_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
  c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
  c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
- c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes,
+ c.status, c.visibility, c.is_locked, c.read_time_minutes,
  c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
- c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country
+ c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.video_source_id,
+ COALESCE(up.display_name, u.public_username, u.username, '') AS author_name,
+ COALESCE(u.public_username, u.username, '') AS author_username,
+ COALESCE(up.avatar_url, '') AS author_avatar_url,
+ COALESCE(u.verified, false) AS author_verified,
+ COALESCE(u.verification_type, '') AS author_verification_type,
+ COALESCE(s.name, '') AS space_name,
+ COALESCE(s.slug, '') AS space_slug,
+ sm.storage_bucket AS space_avatar_storage_bucket,
+ sm.storage_path AS space_avatar_storage_path,
+ m.storage_bucket AS cover_storage_bucket,
+ m.storage_path AS cover_storage_path,
+ vs.source_url AS video_source_url,
+ vs.source_type AS video_source_type,
+ vs.duration_secs AS video_duration_secs,
+ vs.thumbnail_url AS video_thumbnail_url,
+ COALESCE((SELECT string_agg(DISTINCT t.name, ',' ORDER BY t.name)
+  FROM content_tags ct
+  JOIN tags t ON t.id = ct.tag_id
+  WHERE ct.content_id = c.id), '') AS tags,
+ (SELECT COUNT(*)::int FROM reactions WHERE entity_id = c.id AND entity_type = 'content') AS reaction_count,
+ COALESCE(csc.bookmark_count, 0) AS bookmark_count,
+ COALESCE(csc.vote_score, 0) AS vote_score,
+ COALESCE(csc.velocity_score, 0) AS velocity_score,
+ LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS excerpt,
+ o.name AS org_name, o.slug AS org_slug, o.logo_media_id AS org_logo_media_id,
+ o.verified AS org_verified, o.verification_type AS org_verification_type,
+ om.storage_bucket AS org_logo_storage_bucket,
+ om.storage_path AS org_logo_storage_path,
+ EXISTS(SELECT 1 FROM space_pinned_posts spp
+  WHERE spp.space_id = $1 AND spp.content_id = c.id) AS is_pinned
 FROM contents c
 JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = $1
+LEFT JOIN organizations o ON o.id = c.organization_id
+LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN spaces s ON s.id = cs.space_id
+LEFT JOIN media sm ON sm.id = s.logo_media_id AND sm.deleted_at IS NULL
+LEFT JOIN video_sources vs ON vs.id = c.video_source_id
+LEFT JOIN content_scores csc ON csc.content_id = c.id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id, vs.thumbnail_media_id) AND m.deleted_at IS NULL
 WHERE c.deleted_at IS NULL
  AND c.auto_hidden = false
  AND (
@@ -5256,6 +6049,17 @@ WHERE c.deleted_at IS NULL
          WHERE ta.content_id = c.id AND ta.entity_type = 'content'
      )
  )
+ -- Thin tool stub guides don't list. The §43 derivation owns their
+ -- seo_indexable flag, so this filter self-clears when an editor fleshes
+ -- a stub past the substance gate — graduated guides return to the
+ -- listing automatically (the tool_slug key itself is permanent
+ -- infrastructure: it backs the anchor indirection and the tool CTA,
+ -- so keying the filter on it alone would hide graduated guides
+ -- forever). Moderators still see hidden rows for management.
+ AND (
+     $2::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
  AND c.title ILIKE '%' || $6 || '%'
 ORDER BY c.created_at DESC, c.id DESC
 LIMIT $8 OFFSET $7
@@ -5273,43 +6077,73 @@ type SearchContentsBySpaceParams struct {
 }
 
 type SearchContentsBySpaceRow struct {
-	ID              pgtype.UUID        `json:"id"`
-	AuthorID        pgtype.UUID        `json:"author_id"`
-	SpaceID         pgtype.UUID        `json:"space_id"`
-	ContentType     string             `json:"content_type"`
-	Title           string             `json:"title"`
-	Slug            string             `json:"slug"`
-	Body            string             `json:"body"`
-	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
-	ContentHash     *string            `json:"content_hash"`
-	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
-	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
-	FeaturedImageID pgtype.UUID        `json:"featured_image_id"`
-	CanonicalUrl    *string            `json:"canonical_url"`
-	MetaTitle       *string            `json:"meta_title"`
-	MetaDescription *string            `json:"meta_description"`
-	OgImageUrl      *string            `json:"og_image_url"`
-	SeoIndexable    bool               `json:"seo_indexable"`
-	FederateOptOut  bool               `json:"federate_opt_out"`
-	Status          string             `json:"status"`
-	Visibility      string             `json:"visibility"`
-	IsLocked        bool               `json:"is_locked"`
-	IsPinned        bool               `json:"is_pinned"`
-	ReadTimeMinutes int32              `json:"read_time_minutes"`
-	ViewCount       int32              `json:"view_count"`
-	CommentCount    int32              `json:"comment_count"`
-	ShareCount      int32              `json:"share_count"`
-	ReshareCount    int32              `json:"reshare_count"`
-	PublishAt       pgtype.Timestamptz `json:"publish_at"`
-	PublishedAt     pgtype.Timestamptz `json:"published_at"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	GuideCategory   *string            `json:"guide_category"`
-	JourneyStage    *string            `json:"journey_stage"`
-	VisaRoute       *string            `json:"visa_route"`
-	SourceCountry   *string            `json:"source_country"`
-	TargetCountry   *string            `json:"target_country"`
+	ID                       pgtype.UUID        `json:"id"`
+	AuthorID                 pgtype.UUID        `json:"author_id"`
+	OrganizationID           pgtype.UUID        `json:"organization_id"`
+	SpaceID                  pgtype.UUID        `json:"space_id"`
+	ContentType              string             `json:"content_type"`
+	Title                    string             `json:"title"`
+	Slug                     string             `json:"slug"`
+	Body                     string             `json:"body"`
+	BodyHtml                 string             `json:"body_html"`
+	FieldValues              json.RawMessage    `json:"field_values"`
+	ContentHash              *string            `json:"content_hash"`
+	GeoSpaceID               pgtype.UUID        `json:"geo_space_id"`
+	HeaderImageID            pgtype.UUID        `json:"header_image_id"`
+	FeaturedImageID          pgtype.UUID        `json:"featured_image_id"`
+	CanonicalUrl             *string            `json:"canonical_url"`
+	MetaTitle                *string            `json:"meta_title"`
+	MetaDescription          *string            `json:"meta_description"`
+	OgImageUrl               *string            `json:"og_image_url"`
+	SeoIndexable             bool               `json:"seo_indexable"`
+	FederateOptOut           bool               `json:"federate_opt_out"`
+	Status                   string             `json:"status"`
+	Visibility               string             `json:"visibility"`
+	IsLocked                 bool               `json:"is_locked"`
+	ReadTimeMinutes          int32              `json:"read_time_minutes"`
+	ViewCount                int32              `json:"view_count"`
+	CommentCount             int32              `json:"comment_count"`
+	ShareCount               int32              `json:"share_count"`
+	ReshareCount             int32              `json:"reshare_count"`
+	PublishAt                pgtype.Timestamptz `json:"publish_at"`
+	PublishedAt              pgtype.Timestamptz `json:"published_at"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	GuideCategory            *string            `json:"guide_category"`
+	JourneyStage             *string            `json:"journey_stage"`
+	VisaRoute                *string            `json:"visa_route"`
+	SourceCountry            *string            `json:"source_country"`
+	TargetCountry            *string            `json:"target_country"`
+	VideoSourceID            pgtype.UUID        `json:"video_source_id"`
+	AuthorName               string             `json:"author_name"`
+	AuthorUsername           string             `json:"author_username"`
+	AuthorAvatarUrl          string             `json:"author_avatar_url"`
+	AuthorVerified           bool               `json:"author_verified"`
+	AuthorVerificationType   string             `json:"author_verification_type"`
+	SpaceName                string             `json:"space_name"`
+	SpaceSlug                string             `json:"space_slug"`
+	SpaceAvatarStorageBucket *string            `json:"space_avatar_storage_bucket"`
+	SpaceAvatarStoragePath   *string            `json:"space_avatar_storage_path"`
+	CoverStorageBucket       *string            `json:"cover_storage_bucket"`
+	CoverStoragePath         *string            `json:"cover_storage_path"`
+	VideoSourceUrl           *string            `json:"video_source_url"`
+	VideoSourceType          *string            `json:"video_source_type"`
+	VideoDurationSecs        *int32             `json:"video_duration_secs"`
+	VideoThumbnailUrl        *string            `json:"video_thumbnail_url"`
+	Tags                     interface{}        `json:"tags"`
+	ReactionCount            int32              `json:"reaction_count"`
+	BookmarkCount            int32              `json:"bookmark_count"`
+	VoteScore                int32              `json:"vote_score"`
+	VelocityScore            pgtype.Numeric     `json:"velocity_score"`
+	Excerpt                  string             `json:"excerpt"`
+	OrgName                  *string            `json:"org_name"`
+	OrgSlug                  *string            `json:"org_slug"`
+	OrgLogoMediaID           pgtype.UUID        `json:"org_logo_media_id"`
+	OrgVerified              *bool              `json:"org_verified"`
+	OrgVerificationType      *string            `json:"org_verification_type"`
+	OrgLogoStorageBucket     *string            `json:"org_logo_storage_bucket"`
+	OrgLogoStoragePath       *string            `json:"org_logo_storage_path"`
+	IsPinned                 bool               `json:"is_pinned"`
 }
 
 // Searches content assigned to a given space via the authoritative
@@ -5335,6 +6169,7 @@ func (q *Queries) SearchContentsBySpace(ctx context.Context, arg SearchContentsB
 		if err := rows.Scan(
 			&i.ID,
 			&i.AuthorID,
+			&i.OrganizationID,
 			&i.SpaceID,
 			&i.ContentType,
 			&i.Title,
@@ -5355,7 +6190,6 @@ func (q *Queries) SearchContentsBySpace(ctx context.Context, arg SearchContentsB
 			&i.Status,
 			&i.Visibility,
 			&i.IsLocked,
-			&i.IsPinned,
 			&i.ReadTimeMinutes,
 			&i.ViewCount,
 			&i.CommentCount,
@@ -5370,6 +6204,36 @@ func (q *Queries) SearchContentsBySpace(ctx context.Context, arg SearchContentsB
 			&i.VisaRoute,
 			&i.SourceCountry,
 			&i.TargetCountry,
+			&i.VideoSourceID,
+			&i.AuthorName,
+			&i.AuthorUsername,
+			&i.AuthorAvatarUrl,
+			&i.AuthorVerified,
+			&i.AuthorVerificationType,
+			&i.SpaceName,
+			&i.SpaceSlug,
+			&i.SpaceAvatarStorageBucket,
+			&i.SpaceAvatarStoragePath,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+			&i.VideoSourceUrl,
+			&i.VideoSourceType,
+			&i.VideoDurationSecs,
+			&i.VideoThumbnailUrl,
+			&i.Tags,
+			&i.ReactionCount,
+			&i.BookmarkCount,
+			&i.VoteScore,
+			&i.VelocityScore,
+			&i.Excerpt,
+			&i.OrgName,
+			&i.OrgSlug,
+			&i.OrgLogoMediaID,
+			&i.OrgVerified,
+			&i.OrgVerificationType,
+			&i.OrgLogoStorageBucket,
+			&i.OrgLogoStoragePath,
+			&i.IsPinned,
 		); err != nil {
 			return nil, err
 		}
@@ -5431,7 +6295,7 @@ type SearchContentsByTypeAndSpaceRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5658,7 +6522,7 @@ type UpdateContentParams struct {
 	Slug               string             `json:"slug"`
 	Body               string             `json:"body"`
 	BodyHtml           string             `json:"body_html"`
-	FieldValues        []byte             `json:"field_values"`
+	FieldValues        json.RawMessage    `json:"field_values"`
 	ContentHash        *string            `json:"content_hash"`
 	GeoSpaceID         pgtype.UUID        `json:"geo_space_id"`
 	CanonicalUrl       *string            `json:"canonical_url"`
@@ -5701,7 +6565,7 @@ type UpdateContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -5869,7 +6733,7 @@ type UpdateContentStatusRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -6013,9 +6877,9 @@ RETURNING id, content_type, template, is_active, created_at, updated_at
 `
 
 type UpsertJSONLDTemplateParams struct {
-	ContentType string `json:"content_type"`
-	Template    []byte `json:"template"`
-	IsActive    bool   `json:"is_active"`
+	ContentType string          `json:"content_type"`
+	Template    json.RawMessage `json:"template"`
+	IsActive    bool            `json:"is_active"`
 }
 
 func (q *Queries) UpsertJSONLDTemplate(ctx context.Context, arg UpsertJSONLDTemplateParams) (ContentTypeJsonldTemplate, error) {

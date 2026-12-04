@@ -66,23 +66,43 @@ func scanUUIDParam(w http.ResponseWriter, r *http.Request, name string) (pgtype.
 	return id, true
 }
 
-func parsePageParams(r *http.Request) (page, limit int32) {
+// parsePageParams resolves list pagination. The canonical JEOS list
+// contract is ?page_size=&page_offset= (conventions/api-response-format.md,
+// Rule 5) where page_offset is a ROW offset passed straight to OFFSET —
+// mirroring blog/comments handlers; ?page=&limit= is kept as a
+// backwards-compatible alias for the existing admin client (audit BUG-009).
+func parsePageParams(r *http.Request) (page, limit, offset int32) {
 	page = 1
 	limit = 20
+	q := r.URL.Query()
 
-	if v := r.URL.Query().Get("page"); v != "" {
+	if v := q.Get("page_size"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
+			limit = int32(n) // #nosec
+		}
+	} else if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
+			limit = int32(n) // #nosec
+		}
+	}
+
+	if v := q.Get("page_offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			offset = int32(n)        // #nosec
+			page = offset/limit + 1
+			return page, limit, offset
+		}
+	}
+
+	if v := q.Get("page"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			page = int32(n) // #nosec
 		}
 	}
 
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
-			limit = int32(n) // #nosec
-		}
-	}
+	offset = (page - 1) * limit
 
-	return page, limit
+	return page, limit, offset
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +177,7 @@ func (h *Handlers) HandleAdminList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	page, limit := parsePageParams(r)
+	page, limit, offset := parsePageParams(r)
 	if limit > 200 {
 		limit = 200
 	}
@@ -183,7 +203,7 @@ func (h *Handlers) HandleAdminList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	editions, total, err := h.service.AdminList(r.Context(), f, page, limit)
+	editions, total, err := h.service.AdminList(r.Context(), f, offset, limit)
 	if err != nil {
 		slog.Error("digest: admin list failed", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "admin_list_failed", "Failed to list digest editions")
@@ -194,9 +214,11 @@ func (h *Handlers) HandleAdminList(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": editions,
 		"pagination": map[string]any{
-			"page":  page,
-			"limit": limit,
-			"total": total,
+			"page":        page,
+			"limit":       limit,
+			"page_size":   limit,
+			"page_offset": offset,
+			"total":       total,
 		},
 	})
 }
@@ -228,7 +250,8 @@ func (h *Handlers) HandleAdminGet(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": edition})
 }
 
-// HandleAdminUpdate handles PATCH /admin/digest/:id — edit draft content.
+// HandleAdminUpdate handles PATCH /admin/digest/:id — edit content, cadence,
+// or scheduled_for on a draft/review edition (§84 lifecycle).
 func (h *Handlers) HandleAdminUpdate(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireUser(w, r); !ok {
 		return
@@ -239,20 +262,41 @@ func (h *Handlers) HandleAdminUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var input UpdateEditionInput
+	// Mutable fields (§84): content body, cadence, and the scheduled_for
+	// auto-publish gate. At least one must be present.
+	var input struct {
+		Content      *json.RawMessage `json:"content"`
+		Cadence      *string          `json:"cadence"`
+		ScheduledFor *time.Time       `json:"scheduled_for"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid request body")
 		return
 	}
 
-	if input.Content == nil || len(*input.Content) == 0 {
-		errpkg.WriteError(w, http.StatusBadRequest, "missing_content", "Content is required")
-		return
-	}
+	err := h.service.AdminUpdate(r.Context(), id, AdminUpdateInput{
+		Content:      input.Content,
+		Cadence:      input.Cadence,
+		ScheduledFor: input.ScheduledFor,
+	})
+	if err != nil {
+		if errors.Is(err, ErrNoUpdateFields) {
+			errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "Provide content, cadence, or scheduled_for")
+			return
+		}
 
-	if err := h.service.AdminUpdate(r.Context(), id, *input.Content); err != nil {
 		if errors.Is(err, ErrInvalidContent) {
 			errpkg.WriteError(w, http.StatusBadRequest, "invalid_content", "Content must be a JSON object")
+			return
+		}
+
+		if errors.Is(err, ErrInvalidCadence) {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_cadence", "cadence must be weekly or monthly")
+			return
+		}
+
+		if errors.Is(err, ErrInvalidSchedule) {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_schedule", "scheduled_for must be in the future")
 			return
 		}
 
@@ -370,13 +414,15 @@ func (h *Handlers) HandleAdminDelay(w http.ResponseWriter, r *http.Request) {
 // edition from platform analytics (no AI generation — purely metrics-driven,
 // ADR-092). The edition enters the 1-hour admin review window on completion.
 func (h *Handlers) HandleAdminGenerate(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireUser(w, r); !ok {
+	user, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
 
 	// Optional {"space_id"} body scopes generation to a single Space (§84
 	// per-Space digests); empty/absent body produces the platform-wide
-	// edition plus per-space fan-out (cron semantics).
+	// edition plus per-space fan-out. The task payload is marked manual so
+	// the cron leader lock and cadence gate do not swallow the command.
 	var spaceID pgtype.UUID
 	var body struct {
 		SpaceID string `json:"space_id"`
@@ -391,8 +437,18 @@ func (h *Handlers) HandleAdminGenerate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	status, err := h.service.AdminGenerate(r.Context(), spaceID)
+	status, err := h.service.AdminGenerate(r.Context(), user.UserID, spaceID)
 	if err != nil {
+		if errors.Is(err, ErrGenerateCooldown) {
+			errpkg.WriteError(w, http.StatusTooManyRequests, "generate_cooldown", "Digest generation was triggered recently — try again shortly")
+			return
+		}
+
+		if errors.Is(err, ErrSpaceNotFound) {
+			errpkg.WriteError(w, http.StatusNotFound, "space_not_found", "Space not found")
+			return
+		}
+
 		slog.Error("digest: admin generate failed", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "generate_failed", "Failed to trigger digest generation")
 

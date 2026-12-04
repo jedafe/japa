@@ -642,13 +642,58 @@ func (h *Handlers) AdminGetUserLedger(w http.ResponseWriter, r *http.Request) {
 		ledgerType = &lt
 	}
 
-	entries, err := h.Service.ListLedgerEntries(r.Context(), userID, ledgerType, parsePageSize(r), parsePageSizeOffset(r))
+	pageSize := parsePageSize(r)
+
+	// Pagination dialect bridge: the canonical list params are
+	// page_size/page_offset (2026-07-12 convention), but admin DataTables
+	// drive off 1-indexed ?page=. Either may be supplied; an explicit
+	// page_offset still wins when both are present so offset-based
+	// consumers are unaffected.
+	offset := parsePageSizeOffset(r)
+	page := int32(1)
+	if p := r.URL.Query().Get("page"); p != "" {
+		if n, perr := strconv.Atoi(p); perr == nil && n > 0 {
+			page = int32(min(n, 1<<20)) // #nosec G109,G115 -- bounded above
+		}
+	}
+	if offset == 0 && page > 1 {
+		offset = (page - 1) * pageSize
+	} else if offset > 0 {
+		page = offset/pageSize + 1
+	}
+
+	entries, err := h.Service.ListLedgerEntries(r.Context(), userID, ledgerType, pageSize, offset)
 	if err != nil {
 		handleServiceError(w, err)
 		return
 	}
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": orEmpty(entries)})
+	total, err := h.Service.CountLedgerEntries(r.Context(), userID, ledgerType)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	// Meta envelope matches the admin DataTable contract
+	// (page/page_size/total/total_pages) used by the newer entity list
+	// endpoints; data stays the bare array for existing consumers.
+	totalPages := int32(1)
+	if pageSize > 0 {
+		totalPages = int32((total + int64(pageSize) - 1) / int64(pageSize)) // #nosec G115 -- total is a row count
+		if totalPages < 1 {
+			totalPages = 1
+		}
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+		"data": orEmpty(entries),
+		"meta": map[string]any{
+			"page":        page,
+			"page_size":   pageSize,
+			"total":       total,
+			"total_pages": totalPages,
+		},
+	})
 }
 
 // AdminRefundCreditEntry handles POST /api/v1/admin/wallet/credits/{entryId}/refund.
@@ -902,6 +947,57 @@ func (h *Handlers) ListWithdrawalMethods(w http.ResponseWriter, r *http.Request)
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": orEmpty(methods)})
 }
 
+// UpdateWithdrawalMethod handles PATCH /api/v1/me/wallet/withdrawal-methods/{id}.
+// Only active/default state is mutable; payout destination details are
+// immutable because provider-side recipient artifacts bind to them.
+func (h *Handlers) UpdateWithdrawalMethod(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid withdrawal method ID")
+		return
+	}
+	var input struct {
+		IsDefault *bool `json:"is_default"`
+		IsActive  *bool `json:"is_active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
+		return
+	}
+	method, err := h.Service.UpdateWithdrawalMethod(r.Context(), user.UserID, id, UpdateWithdrawalMethodInput{
+		IsDefault: input.IsDefault,
+		IsActive:  input.IsActive,
+	})
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": method})
+}
+
+// GetWithdrawal handles GET /api/v1/me/wallet/withdrawals/{id}.
+func (h *Handlers) GetWithdrawal(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid withdrawal ID")
+		return
+	}
+	withdrawal, err := h.Service.GetWithdrawal(r.Context(), user.UserID, id)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": withdrawal})
+}
+
 // AdminListWithdrawals handles GET /api/v1/admin/wallet/withdrawals.
 func (h *Handlers) AdminListWithdrawals(w http.ResponseWriter, r *http.Request) {
 	_, ok := h.requireUser(w, r)
@@ -924,6 +1020,197 @@ func (h *Handlers) AdminListWithdrawals(w http.ResponseWriter, r *http.Request) 
 		"data":  orEmpty(withdrawals),
 		"count": count,
 	})
+}
+
+// AdminGetWithdrawal handles GET /api/v1/admin/wallet/withdrawals/{id}.
+func (h *Handlers) AdminGetWithdrawal(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid withdrawal ID")
+		return
+	}
+	withdrawal, err := h.Service.AdminGetWithdrawal(r.Context(), id)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": withdrawal})
+}
+
+// AdminListPayoutProviders handles GET /api/v1/admin/wallet/payout-providers.
+func (h *Handlers) AdminListPayoutProviders(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	rows, err := h.Service.AdminListPayoutProviders(r.Context())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": orEmpty(rows)})
+}
+
+// AdminCreatePayoutProvider handles POST /api/v1/admin/wallet/payout-providers.
+func (h *Handlers) AdminCreatePayoutProvider(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	var input struct {
+		Type                string          `json:"type"`
+		Name                string          `json:"name"`
+		IsActive            bool            `json:"is_active"`
+		IsDefault           bool            `json:"is_default"`
+		Config              json.RawMessage `json:"config"`
+		SupportedCurrencies []string        `json:"supported_currencies"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
+		return
+	}
+	row, err := h.Service.AdminCreatePayoutProvider(r.Context(), PayoutProviderInput{
+		Type:                input.Type,
+		Name:                input.Name,
+		IsActive:            input.IsActive,
+		IsDefault:           input.IsDefault,
+		Config:              input.Config,
+		SupportedCurrencies: input.SupportedCurrencies,
+	})
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusCreated, map[string]any{"data": row})
+}
+
+// AdminUpdatePayoutProvider handles PATCH /api/v1/admin/wallet/payout-providers/{id}.
+func (h *Handlers) AdminUpdatePayoutProvider(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid payout provider ID")
+		return
+	}
+	var input struct {
+		Name                *string         `json:"name"`
+		IsActive            *bool           `json:"is_active"`
+		IsDefault           *bool           `json:"is_default"`
+		Config              json.RawMessage `json:"config"`
+		SupportedCurrencies *[]string       `json:"supported_currencies"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
+		return
+	}
+	row, err := h.Service.AdminUpdatePayoutProvider(r.Context(), id, PatchPayoutProviderInput{
+		Name:                input.Name,
+		IsActive:            input.IsActive,
+		IsDefault:           input.IsDefault,
+		Config:              input.Config,
+		SupportedCurrencies: input.SupportedCurrencies,
+	})
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": row})
+}
+
+// AdminListWithdrawalFeeTiers handles GET /api/v1/admin/wallet/withdrawal-fee-tiers.
+func (h *Handlers) AdminListWithdrawalFeeTiers(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	rows, err := h.Service.AdminListWithdrawalFeeTiers(r.Context())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": orEmpty(rows)})
+}
+
+type withdrawalFeeTierBody struct {
+	MinAmount int32  `json:"min_amount"`
+	MaxAmount *int32 `json:"max_amount"`
+	FeeType   string `json:"fee_type"`
+	FeeValue  int32  `json:"fee_value"`
+	TierMode  string `json:"tier_mode"`
+	IsActive  bool   `json:"is_active"`
+	Position  int32  `json:"position"`
+}
+
+func (b withdrawalFeeTierBody) input() WithdrawalFeeTierInput {
+	return WithdrawalFeeTierInput{
+		MinAmount: b.MinAmount,
+		MaxAmount: b.MaxAmount,
+		FeeType:   b.FeeType,
+		FeeValue:  b.FeeValue,
+		TierMode:  b.TierMode,
+		IsActive:  b.IsActive,
+		Position:  b.Position,
+	}
+}
+
+// AdminCreateWithdrawalFeeTier handles POST /api/v1/admin/wallet/withdrawal-fee-tiers.
+func (h *Handlers) AdminCreateWithdrawalFeeTier(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	var body withdrawalFeeTierBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
+		return
+	}
+	row, err := h.Service.AdminCreateWithdrawalFeeTier(r.Context(), body.input())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusCreated, map[string]any{"data": row})
+}
+
+// AdminUpdateWithdrawalFeeTier handles PATCH /api/v1/admin/wallet/withdrawal-fee-tiers/{id}.
+func (h *Handlers) AdminUpdateWithdrawalFeeTier(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid fee tier ID")
+		return
+	}
+	var body withdrawalFeeTierBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
+		return
+	}
+	row, err := h.Service.AdminUpdateWithdrawalFeeTier(r.Context(), id, body.input())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": row})
+}
+
+// AdminDeleteWithdrawalFeeTier handles DELETE /api/v1/admin/wallet/withdrawal-fee-tiers/{id}.
+func (h *Handlers) AdminDeleteWithdrawalFeeTier(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid fee tier ID")
+		return
+	}
+	if err := h.Service.AdminDeleteWithdrawalFeeTier(r.Context(), id); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ProcessWithdrawal handles POST /api/v1/admin/wallet/withdrawals/{id}/process.
@@ -1070,4 +1357,100 @@ func (h *Handlers) FinalizePaystackOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"status": "otp_disabled"}})
+}
+
+// AdminListWalletRecoveryCases handles GET /api/v1/admin/wallet/recovery-cases.
+func (h *Handlers) AdminListWalletRecoveryCases(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	pageSize := parsePageSize(r)
+	offset := parsePageSizeOffset(r)
+	page := int32(1)
+	if p := r.URL.Query().Get("page"); p != "" {
+		if n, e := strconv.Atoi(p); e == nil && n > 0 {
+			page = int32(n)
+			offset = (page - 1) * pageSize
+		}
+	}
+	var userID pgtype.UUID
+	if raw := r.URL.Query().Get("user_id"); raw != "" {
+		if err := userID.Scan(raw); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_user_id", "Invalid user ID")
+			return
+		}
+	}
+	status := r.URL.Query().Get("status")
+	if status != "" && status != "open" && status != "resolved" && status != "written_off" {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_status", "Invalid recovery case status")
+		return
+	}
+	res, err := h.Service.AdminListWalletRecoveryCases(r.Context(), status, r.URL.Query().Get("q"), r.URL.Query().Get("sort"), userID, pageSize, offset)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	totalPages := int32((res.Total + int64(pageSize) - 1) / int64(pageSize))
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": res.Cases, "meta": map[string]any{"page": page, "page_size": pageSize, "total": res.Total, "total_pages": totalPages}})
+}
+
+// AdminGetWalletRecoveryCase handles GET /api/v1/admin/wallet/recovery-cases/{id}.
+func (h *Handlers) AdminGetWalletRecoveryCase(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, 400, "invalid_id", "Invalid recovery case ID")
+		return
+	}
+	c, err := h.Service.AdminGetWalletRecoveryCase(r.Context(), id)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": c})
+}
+
+// AdminRetryWalletRecoveryCase handles POST /api/v1/admin/wallet/recovery-cases/{id}/retry.
+func (h *Handlers) AdminRetryWalletRecoveryCase(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, 400, "invalid_id", "Invalid recovery case ID")
+		return
+	}
+	if err := h.Service.AdminRetryWalletRecoveryCase(r.Context(), user.UserID, id); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]bool{"ok": true}})
+}
+
+// AdminWriteOffWalletRecoveryCase handles POST /api/v1/admin/wallet/recovery-cases/{id}/write-off.
+func (h *Handlers) AdminWriteOffWalletRecoveryCase(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, 400, "invalid_id", "Invalid recovery case ID")
+		return
+	}
+	var input struct {
+		Note string `json:"note"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&input)
+	if err := h.Service.AdminWriteOffWalletRecoveryCase(r.Context(), user.UserID, id, input.Note); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]bool{"ok": true}})
 }

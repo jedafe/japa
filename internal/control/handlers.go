@@ -31,6 +31,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/email"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/features"
 	"github.com/jedafe/japa/internal/honcho"
 	"github.com/jedafe/japa/internal/publicapi"
@@ -2500,22 +2501,11 @@ func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		UserAgent          *string         `json:"user_agent"`
 	}
 
-	page := 0
-	perPage := 25
-
-	if p := r.URL.Query().Get("page"); p != "" {
-		if v, err := strconv.ParseInt(p, 10, 32); err == nil && v >= 0 && v <= 1000000 {
-			page = int(v)
-		}
-	}
-
-	if pp := r.URL.Query().Get("per_page"); pp != "" {
-		if v, err := strconv.ParseInt(pp, 10, 32); err == nil && v > 0 && v <= 100 {
-			perPage = int(v)
-		}
-	}
-
-	offset := page * perPage
+	// Unified pagination (conventions/api-response-format.md): 1-indexed
+	// ?page= + ?page_size= (per_page/limit tolerated), meta envelope.
+	pg := pagination.Parse(r, 25, 100)
+	perPage := int(pg.PageSize)
+	offset := int(pg.Offset)
 
 	sortBy := "al.created_at"
 	sortDir := "DESC"
@@ -2651,13 +2641,8 @@ func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"data":        logs,
-			"total":       total,
-			"page":        page,
-			"per_page":    perPage,
-			"total_pages": totalPages,
-		},
+		"data": logs,
+		"meta": pg.Meta(total),
 	})
 }
 

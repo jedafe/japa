@@ -3,7 +3,9 @@ package ai
 import "encoding/json"
 
 // AIPrefs is the user_preferences.ai_prefs JSONB shape (ADR-130). All fields
-// are optional; the zero value means defaults — chat mode, no restrictions.
+// are optional; the zero value means no explicit mode or restrictions. The
+// composer treats tool-eligible users as agent-default unless default_mode is
+// explicitly "chat".
 // Ref: japaconnect-engineering/adr/ADR-130-unified-japa-ai.md.
 type AIPrefs struct {
 	DefaultMode        string         `json:"default_mode,omitempty"` // "" | "chat" | "agent"

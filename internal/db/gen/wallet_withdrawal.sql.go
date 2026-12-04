@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -316,6 +317,39 @@ func (q *Queries) GetWithdrawalByID(ctx context.Context, id pgtype.UUID) (Wallet
 	return i, err
 }
 
+const getWithdrawalByIdempotencyKey = `-- name: GetWithdrawalByIdempotencyKey :one
+SELECT id, user_id, credit_amount, currency_code, credits_per_unit, fiat_amount, fee_amount, fee_basis, fee_rate, net_amount, status, payout_method_id, payout_provider, provider_ref, admin_note, reviewed_by, reviewed_at, idempotency_key, created_at, updated_at FROM wallet_withdrawals
+WHERE idempotency_key = $1
+`
+
+func (q *Queries) GetWithdrawalByIdempotencyKey(ctx context.Context, idempotencyKey *string) (WalletWithdrawal, error) {
+	row := q.db.QueryRow(ctx, getWithdrawalByIdempotencyKey, idempotencyKey)
+	var i WalletWithdrawal
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.CreditAmount,
+		&i.CurrencyCode,
+		&i.CreditsPerUnit,
+		&i.FiatAmount,
+		&i.FeeAmount,
+		&i.FeeBasis,
+		&i.FeeRate,
+		&i.NetAmount,
+		&i.Status,
+		&i.PayoutMethodID,
+		&i.PayoutProvider,
+		&i.ProviderRef,
+		&i.AdminNote,
+		&i.ReviewedBy,
+		&i.ReviewedAt,
+		&i.IdempotencyKey,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getWithdrawalByProviderRef = `-- name: GetWithdrawalByProviderRef :one
 SELECT id, user_id, credit_amount, currency_code, credits_per_unit, fiat_amount, fee_amount, fee_basis, fee_rate, net_amount, status, payout_method_id, payout_provider, provider_ref, admin_note, reviewed_by, reviewed_at, idempotency_key, created_at, updated_at FROM wallet_withdrawals
 WHERE provider_ref = $1
@@ -498,15 +532,15 @@ RETURNING id, user_id, provider, label, account, currency_code, is_verified, is_
 `
 
 type InsertWithdrawalMethodParams struct {
-	UserID       pgtype.UUID `json:"user_id"`
-	Provider     string      `json:"provider"`
-	Label        *string     `json:"label"`
-	Account      string      `json:"account"`
-	CurrencyCode *string     `json:"currency_code"`
-	IsVerified   bool        `json:"is_verified"`
-	IsDefault    bool        `json:"is_default"`
-	IsActive     bool        `json:"is_active"`
-	Metadata     []byte      `json:"metadata"`
+	UserID       pgtype.UUID     `json:"user_id"`
+	Provider     string          `json:"provider"`
+	Label        *string         `json:"label"`
+	Account      string          `json:"account"`
+	CurrencyCode *string         `json:"currency_code"`
+	IsVerified   bool            `json:"is_verified"`
+	IsDefault    bool            `json:"is_default"`
+	IsActive     bool            `json:"is_active"`
+	Metadata     json.RawMessage `json:"metadata"`
 }
 
 func (q *Queries) InsertWithdrawalMethod(ctx context.Context, arg InsertWithdrawalMethodParams) (WalletWithdrawalMethod, error) {
@@ -537,6 +571,45 @@ func (q *Queries) InsertWithdrawalMethod(ctx context.Context, arg InsertWithdraw
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const listAllWithdrawalFeeTiers = `-- name: ListAllWithdrawalFeeTiers :many
+SELECT id, min_amount, max_amount, fee_type, fee_value, tier_mode, is_active, position, created_at, updated_at FROM wallet_withdrawal_fee_tiers
+ORDER BY position, min_amount
+`
+
+// Admin CRUD list — includes inactive rows so deactivated tiers remain
+// inspectable and can be reactivated. Quote calculation uses the active-only
+// ListWithdrawalFeeTiers query above.
+func (q *Queries) ListAllWithdrawalFeeTiers(ctx context.Context) ([]WalletWithdrawalFeeTier, error) {
+	rows, err := q.db.Query(ctx, listAllWithdrawalFeeTiers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalletWithdrawalFeeTier
+	for rows.Next() {
+		var i WalletWithdrawalFeeTier
+		if err := rows.Scan(
+			&i.ID,
+			&i.MinAmount,
+			&i.MaxAmount,
+			&i.FeeType,
+			&i.FeeValue,
+			&i.TierMode,
+			&i.IsActive,
+			&i.Position,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listPayoutProviders = `-- name: ListPayoutProviders :many
@@ -960,8 +1033,8 @@ WHERE id = $2
 `
 
 type UpdateWithdrawalMethodMetadataParams struct {
-	Metadata []byte      `json:"metadata"`
-	ID       pgtype.UUID `json:"id"`
+	Metadata json.RawMessage `json:"metadata"`
+	ID       pgtype.UUID     `json:"id"`
 }
 
 // Cache provider-side artifacts on the method (e.g. Paystack
@@ -1040,12 +1113,12 @@ RETURNING id, type, name, is_active, is_default, config, supported_currencies, c
 `
 
 type UpsertPayoutProviderParams struct {
-	Type                string   `json:"type"`
-	Name                string   `json:"name"`
-	IsActive            bool     `json:"is_active"`
-	IsDefault           bool     `json:"is_default"`
-	Config              []byte   `json:"config"`
-	SupportedCurrencies []string `json:"supported_currencies"`
+	Type                string          `json:"type"`
+	Name                string          `json:"name"`
+	IsActive            bool            `json:"is_active"`
+	IsDefault           bool            `json:"is_default"`
+	Config              json.RawMessage `json:"config"`
+	SupportedCurrencies []string        `json:"supported_currencies"`
 }
 
 func (q *Queries) UpsertPayoutProvider(ctx context.Context, arg UpsertPayoutProviderParams) (PayoutProvider, error) {

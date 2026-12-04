@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,26 +17,13 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
-// slugify helpers mirror content.Slugify to avoid an import cycle.
-var (
-	invalidSlugChars       = regexp.MustCompile(`[^a-z0-9-]+`)
-	multipleHyphens        = regexp.MustCompile(`-{2,}`)
-	leadingTrailingHyphens = regexp.MustCompile(`^-+|-+$`)
-)
-
+// slugify delegates to the dependency-free platform canonicalizer; the
+// local function keeps this service's call sites stable without forking rules.
 func slugify(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-	s = invalidSlugChars.ReplaceAllString(s, "-")
-	s = multipleHyphens.ReplaceAllString(s, "-")
-	s = leadingTrailingHyphens.ReplaceAllString(s, "")
-
-	if s == "" {
-		return "untitled"
-	}
-
-	return s
+	return slugpkg.Slugify(title)
 }
 
 // Service applies the business logic for the intel_sources registry. It
@@ -816,9 +802,11 @@ func (s *Service) WriteChannelAudit(ctx context.Context, actor pgtype.UUID, acti
 //
 // The channel's entity_types come from the caller-supplied categories via
 // the category map plus an optional registered entity_hint (prepended —
-// a caller-asserted type outranks category inference). Empty entity types
-// are allowed — pipeline 'curate' tolerates them, landing unresolvable docs
-// in the review queue with no LLM call.
+// a caller-asserted type outranks category inference). A bare share-target
+// submission carries neither, so it defaults to the deterministic article
+// schema: channel validation requires a type for curate pipelines, and the
+// static/oneshot curator uses it for page-level records while typed JSON-LD
+// nodes still override it per item.
 // Callers must pre-validate entityHint against schemas.ForEntityType.
 //
 // Pipeline routing is the LLM cost gate: channels are created 'curate'
@@ -883,6 +871,14 @@ func (s *Service) SubmitOneshot(ctx context.Context, rawURL string, categories [
 		}
 	}
 
+	// Bare share-target/bookmarklet submissions carry only a URL. Default
+	// them to the deterministic article type instead of rejecting them:
+	// validation requires a type for curate channels, and "article" is the
+	// generic page-level schema the static/oneshot curator is designed for.
+	if pipeline == PipelineCurate && len(entityTypes) == 0 {
+		entityTypes = []string{"article"}
+	}
+
 	pending := pipeline == PipelineExtract
 
 	ch, err := s.CreateChannel(ctx, gen.CreateIntelSourceChannelParams{
@@ -932,6 +928,8 @@ func (s *Service) SubmitOneshot(ctx context.Context, rawURL string, categories [
 	return Channel{}, false, false, errors.New("sources: oneshot: channel exists but could not be loaded")
 }
 
+func stringPtr(v string) *string { return &v }
+
 // oneshotSource returns the shared system source, creating it on first
 // submission. A concurrent first submission can race the insert — on a
 // slug/URL conflict the row is re-fetched.
@@ -954,9 +952,14 @@ func (s *Service) oneshotSource(ctx context.Context) (Source, error) {
 		// "system" + crawl_method manual → verifySkipSource skips a reprobe
 		// (an admin reprobe must not probe japa.to and materialize
 		// channels onto the shared submissions source).
-		SourceType:         "system",
-		SourceKind:         string(SourceKindAggregator),
-		TrustLevel:         5,
+		SourceType: "system",
+		SourceKind: string(SourceKindAggregator),
+		TrustLevel: 5,
+		// The shared row is a routing aggregate for user-supplied URLs, not
+		// the content owner. A non-nil marker keeps the tier-5 license gate
+		// from treating every oneshot as an undocumented proprietary source;
+		// curated output remains metadata/structured facts plus provenance.
+		SourceLicense:      stringPtr("user-submitted"),
 		CrawlMethod:        string(CrawlMethodManual),
 		CrawlFrequency:     string(CrawlFrequencyManual),
 		CrawlFrequencyMins: 0,
@@ -1139,7 +1142,7 @@ func (s *Service) uniqueSlug(ctx context.Context, base string) string {
 
 	for i := range 100 {
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
 		_, err := s.store.GetBySlug(ctx, candidate)
@@ -1149,11 +1152,11 @@ func (s *Service) uniqueSlug(ctx context.Context, base string) string {
 
 		if err != nil {
 			// On unexpected error, fall back to a UUID-suffixed slug.
-			return fmt.Sprintf("%s-%d", base, time.Now().Unix())
+			return slugpkg.WithSuffix(base, int(time.Now().Unix()))
 		}
 	}
 
-	return fmt.Sprintf("%s-%d", base, time.Now().Unix())
+	return slugpkg.WithSuffix(base, int(time.Now().Unix()))
 }
 
 // ToggleSourceBlock blocks the source if it is not blocked, otherwise unblocks it.

@@ -25,6 +25,7 @@ import (
 
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // ErrMentorShadowConflict marks a mentor shadow whose canonical slug
@@ -291,7 +292,7 @@ func (s *Service) ensureMentorShadow(ctx context.Context, authorID pgtype.UUID, 
 	for attempt := 1; attempt <= maxSquatRetries; attempt++ {
 		candidate := slug
 		if attempt > 1 {
-			candidate = fmt.Sprintf("%s-%d", slug, attempt)
+			candidate = slugpkg.WithSuffix(slug, attempt)
 		}
 
 		contentID, err := s.store.CreateMentorShadow(ctx, authorID, title, candidate, in.Bio, hash)

@@ -28,7 +28,8 @@ export const load: PageServerLoad = async (event) => {
 	const q = (event.url.searchParams.get('q') ?? '').trim();
 	const sortParam = event.url.searchParams.get('sort') ?? '';
 	const sort = SORT_KEYS.has(sortParam) ? sortParam : 'recent';
-	const page = Number(event.url.searchParams.get('page') ?? '1') || 1;
+	// Load-more pagination: SSR renders the first page; the client appends.
+	const page = 1;
 
 	const params = new URLSearchParams({ page_size: String(PAGE_SIZE), page: String(page) });
 	if (stage) params.set('stage', stage);

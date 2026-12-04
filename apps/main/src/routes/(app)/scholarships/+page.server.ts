@@ -31,6 +31,7 @@ const MAX_COMPARE = 4;
 export interface SavedScholarshipView {
 	id: string;
 	guide_id: string;
+	scholarship_id: string;
 	title: string;
 	slug: string;
 	summary?: string;
@@ -106,6 +107,7 @@ export const load: PageServerLoad = async (event) => {
 			savedScholarships = (res.items ?? []).map((s) => ({
 				id: s.id,
 				guide_id: s.scholarship?.guide_id ?? '',
+				scholarship_id: s.scholarship?.id ?? '',
 				title: s.scholarship?.title ?? '',
 				slug: s.scholarship?.slug ?? '',
 				summary: s.scholarship?.summary,
@@ -114,7 +116,7 @@ export const load: PageServerLoad = async (event) => {
 				remind_before_days: s.remind_before_days,
 				updated_at: s.updated_at
 			}));
-			savedIds = savedScholarships.map((s) => s.guide_id);
+			savedIds = savedScholarships.map((s) => s.guide_id).filter(Boolean);
 		} catch {
 			savedScholarships = [];
 		}

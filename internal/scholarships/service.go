@@ -129,14 +129,15 @@ type SavedScholarshipResponse struct {
 // AdminDeadlineItem is a single row in the admin upcoming-deadlines report,
 // shaped for the admin panel's DeadlineItem contract.
 type AdminDeadlineItem struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Deadline  string `json:"deadline"`
-	DaysUntil *int   `json:"days_until"`
-	Status    string `json:"status"`
-	GuideID   string `json:"guide_id"`
-	UserID    string `json:"user_id"`
-	Username  string `json:"username"`
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	Deadline      string `json:"deadline"`
+	DaysUntil     *int   `json:"days_until"`
+	Status        string `json:"status"`
+	GuideID       string `json:"guide_id"`
+	ScholarshipID string `json:"scholarship_id"`
+	UserID        string `json:"user_id"`
+	Username      string `json:"username"`
 }
 
 // AdminStats is the aggregate stats payload for the admin panel.
@@ -858,16 +859,89 @@ func sourceAttributionFromRow(src gen.ListSourcesByRecordIDsRow) SourceAttributi
 	return a
 }
 
-// SaveScholarship saves a scholarship to the user's tracker. The guide is
-// validated to be a published scholarship guide first, and a duplicate save
-// (ON CONFLICT DO NOTHING) returns the existing tracker row instead of an
-// error so repeated saves are idempotent.
-func (s *Service) SaveScholarship(ctx context.Context, userID, guideID pgtype.UUID) (gen.SavedScholarship, error) {
-	// Validate the target is a published scholarship guide before saving.
-	// Without this, any content ID (draft, unpublished, or non-scholarship)
-	// could be saved to the tracker.
-	if _, err := s.GetScholarshipDetail(ctx, guideID); err != nil {
-		return gen.SavedScholarship{}, ErrGuideNotFound
+// resolveSavedTargetIDs resolves a polymorphic save target (scholarships.id
+// or its linked contents guide id) to the pair of identifiers a tracker row
+// may carry. Unknown ids are returned in both positions so legacy guide-only
+// rows remain addressable and update/delete simply match no row for truly
+// invalid input. New-save validation uses resolveScholarshipForSave instead.
+func (s *Service) resolveSavedTargetIDs(ctx context.Context, targetID pgtype.UUID) (pgtype.UUID, pgtype.UUID, error) {
+	if !targetID.Valid {
+		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("%w: scholarship target id", errpkg.ErrRequired)
+	}
+
+	if sch, err := s.store.GetScholarship(ctx, targetID); err == nil {
+		return sch.GuideID, sch.ID, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("scholarships: resolve target: %w", err)
+	}
+
+	if sch, err := s.store.GetScholarshipByGuide(ctx, targetID); err == nil {
+		return targetID, sch.ID, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("scholarships: resolve target guide: %w", err)
+	}
+
+	return targetID, targetID, nil
+}
+
+// resolveScholarshipForSave resolves a polymorphic target id to the canonical
+// scholarships projection row. Direct projection ids are always savable —
+// including projection-only Radar rows awaiting Studio editorial content.
+// Guide ids retain the legacy validation that the contents row is a published
+// scholarship guide, preventing arbitrary content ids from entering the tracker.
+func (s *Service) resolveScholarshipForSave(ctx context.Context, targetID pgtype.UUID) (gen.Scholarship, error) {
+	if !targetID.Valid {
+		return gen.Scholarship{}, ErrGuideNotFound
+	}
+
+	if sch, err := s.store.GetScholarship(ctx, targetID); err == nil {
+		return sch, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return gen.Scholarship{}, fmt.Errorf("scholarships: resolve save target: %w", err)
+	}
+
+	// Not a projection id — treat it as the legacy guide id. GetScholarshipDetail
+	// enforces published+guide_category='scholarship' before the save is allowed.
+	if _, err := s.GetScholarshipDetail(ctx, targetID); err != nil {
+		return gen.Scholarship{}, ErrGuideNotFound
+	}
+
+	sch, err := s.store.GetScholarshipByGuide(ctx, targetID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.Scholarship{}, ErrGuideNotFound
+		}
+		return gen.Scholarship{}, fmt.Errorf("scholarships: resolve save target guide: %w", err)
+	}
+
+	return sch, nil
+}
+
+// SaveScholarship saves a scholarship to the user's tracker. The target may
+// be either a scholarships projection id (including projection-only Radar
+// rows) or the legacy contents guide id. New rows are keyed by the stable
+// projection id; guide_id is also written when a guide is already linked.
+// Duplicate saves return the existing tracker row so repeated saves are
+// idempotent.
+func (s *Service) SaveScholarship(ctx context.Context, userID, targetID pgtype.UUID) (gen.SavedScholarship, error) {
+	projection, err := s.resolveScholarshipForSave(ctx, targetID)
+	if err != nil {
+		return gen.SavedScholarship{}, err
+	}
+
+	target := gen.GetSavedScholarshipParams{
+		UserID:        userID,
+		GuideID:       projection.GuideID,
+		ScholarshipID: projection.ID,
+	}
+
+	// Fast idempotency check. Besides the direct projection key this matches
+	// a legacy guide-only row, preventing a second tracker entry when the same
+	// opportunity is later saved through its projection id.
+	if existing, err := s.store.GetSavedScholarship(ctx, target); err == nil {
+		return existing, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return gen.SavedScholarship{}, err
 	}
 
 	defaultReminderDays := int32(14)
@@ -877,18 +951,15 @@ func (s *Service) SaveScholarship(ctx context.Context, userID, guideID pgtype.UU
 
 	saved, err := s.store.SaveScholarship(ctx, gen.SaveScholarshipParams{
 		UserID:           userID,
-		GuideID:          guideID,
+		GuideID:          projection.GuideID,
+		ScholarshipID:    projection.ID,
 		RemindBeforeDays: defaultReminderDays,
 	})
 	if err != nil {
-		// ON CONFLICT ( user_id, guide_id) DO NOTHING returns no
-		// row when the tracker entry already exists; surface the existing
-		// row so a repeat save is idempotent rather than a 400.
+		// ON CONFLICT DO NOTHING returns no row when a concurrent save won the
+		// race; surface the existing row so a repeat save remains idempotent.
 		if errors.Is(err, pgx.ErrNoRows) {
-			existing, gerr := s.store.GetSavedScholarship(ctx, gen.GetSavedScholarshipParams{
-				UserID:  userID,
-				GuideID: guideID,
-			})
+			existing, gerr := s.store.GetSavedScholarship(ctx, target)
 			if gerr != nil {
 				return gen.SavedScholarship{}, gerr
 			}
@@ -924,9 +995,15 @@ func (s *Service) SaveScholarship(ctx context.Context, userID, guideID pgtype.UU
 // UpdateSavedScholarship updates the status/notes/reminder_days.
 // `notes` is a pointer so callers can clear notes with an explicit empty
 // string (nil means "leave unchanged", matching the SQL COALESCE update).
-func (s *Service) UpdateSavedScholarship(ctx context.Context, userID, guideID pgtype.UUID, status string, notes *string, remindBeforeDays *int32) (gen.SavedScholarship, error) {
+// The target id may be either the canonical projection id or its guide id.
+func (s *Service) UpdateSavedScholarship(ctx context.Context, userID, targetID pgtype.UUID, status string, notes *string, remindBeforeDays *int32) (gen.SavedScholarship, error) {
 	if status != "" && !IsValidStatus(status) {
 		return gen.SavedScholarship{}, fmt.Errorf("%w: invalid status: %s", errpkg.ErrInvalid, status)
+	}
+
+	guideID, scholarshipID, err := s.resolveSavedTargetIDs(ctx, targetID)
+	if err != nil {
+		return gen.SavedScholarship{}, err
 	}
 
 	var statusArg *string
@@ -942,34 +1019,53 @@ func (s *Service) UpdateSavedScholarship(ctx context.Context, userID, guideID pg
 	return s.store.UpdateSavedScholarship(ctx, gen.UpdateSavedScholarshipParams{
 		UserID:           userID,
 		GuideID:          guideID,
+		ScholarshipID:    scholarshipID,
 		Status:           statusArg,
 		Notes:            notes,
 		RemindBeforeDays: remindArg,
 	})
 }
 
-// SavedScholarshipResponse returns the saved-tracker row for a guide as a
-// SavedScholarshipResponse (nested scholarship object) — the PATCH save
-// response contract.
-func (s *Service) SavedScholarshipResponse(ctx context.Context, userID, guideID pgtype.UUID) (SavedScholarshipResponse, error) {
+// SavedScholarshipResponse returns the saved-tracker row for a polymorphic
+// target as a SavedScholarshipResponse (nested scholarship object) — the PATCH
+// save response contract.
+func (s *Service) SavedScholarshipResponse(ctx context.Context, userID, targetID pgtype.UUID) (SavedScholarshipResponse, error) {
+	guideID, scholarshipID, err := s.resolveSavedTargetIDs(ctx, targetID)
+	if err != nil {
+		return SavedScholarshipResponse{}, err
+	}
+
 	row, err := s.store.GetSavedScholarship(ctx, gen.GetSavedScholarshipParams{
-		UserID:  userID,
-		GuideID: guideID,
+		UserID:        userID,
+		GuideID:       guideID,
+		ScholarshipID: scholarshipID,
 	})
 	if err != nil {
 		return SavedScholarshipResponse{}, err
 	}
 
-	details, err := s.getScholarshipDetails(ctx, []pgtype.UUID{guideID})
-	if err != nil {
-		return SavedScholarshipResponse{}, err
+	var sch ScholarshipResult
+	if row.ScholarshipID.Valid {
+		details, derr := s.getScholarshipDetailsByIDs(ctx, []pgtype.UUID{row.ScholarshipID})
+		if derr != nil {
+			return SavedScholarshipResponse{}, derr
+		}
+		sch = details[row.ScholarshipID]
+	} else if row.GuideID.Valid {
+		details, derr := s.getScholarshipDetails(ctx, []pgtype.UUID{row.GuideID})
+		if derr != nil {
+			return SavedScholarshipResponse{}, derr
+		}
+		sch = details[row.GuideID]
 	}
 
-	sch, ok := details[guideID]
-	if !ok {
+	if sch.ID == "" {
 		sch = ScholarshipResult{
-			GuideID: pgtypeUUIDString(guideID),
-			ID:      pgtypeUUIDString(guideID),
+			GuideID: pgtypeUUIDString(row.GuideID),
+			ID:      pgtypeUUIDString(row.ScholarshipID),
+		}
+		if sch.ID == "" {
+			sch.ID = pgtypeUUIDString(row.GuideID)
 		}
 	}
 
@@ -985,11 +1081,18 @@ func (s *Service) SavedScholarshipResponse(ctx context.Context, userID, guideID 
 	}, nil
 }
 
-// DeleteSavedScholarship removes a scholarship from the tracker.
-func (s *Service) DeleteSavedScholarship(ctx context.Context, userID, guideID pgtype.UUID) error {
+// DeleteSavedScholarship removes a scholarship from the tracker. The target
+// may be either the canonical projection id or its linked legacy guide id.
+func (s *Service) DeleteSavedScholarship(ctx context.Context, userID, targetID pgtype.UUID) error {
+	guideID, scholarshipID, err := s.resolveSavedTargetIDs(ctx, targetID)
+	if err != nil {
+		return err
+	}
+
 	return s.store.DeleteSavedScholarship(ctx, gen.DeleteSavedScholarshipParams{
-		UserID:  userID,
-		GuideID: guideID,
+		UserID:        userID,
+		GuideID:       guideID,
+		ScholarshipID: scholarshipID,
 	})
 }
 
@@ -1049,12 +1152,19 @@ func (s *Service) ListLevels(ctx context.Context) ([]Option, error) {
 	return out, nil
 }
 
-// IsSavedScholarship checks whether the user has saved the given guide.
-// Returns false (not an error) when no saved-tracker row exists.
-func (s *Service) IsSavedScholarship(ctx context.Context, userID, guideID pgtype.UUID) (bool, error) {
-	_, err := s.store.GetSavedScholarship(ctx, gen.GetSavedScholarshipParams{
-		UserID:  userID,
-		GuideID: guideID,
+// IsSavedScholarship checks whether the user has saved the given scholarship
+// target. The id may be either the canonical projection id or its linked
+// legacy guide id. Returns false (not an error) when no tracker row exists.
+func (s *Service) IsSavedScholarship(ctx context.Context, userID, targetID pgtype.UUID) (bool, error) {
+	guideID, scholarshipID, err := s.resolveSavedTargetIDs(ctx, targetID)
+	if err != nil {
+		return false, err
+	}
+
+	_, err = s.store.GetSavedScholarship(ctx, gen.GetSavedScholarshipParams{
+		UserID:        userID,
+		GuideID:       guideID,
+		ScholarshipID: scholarshipID,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1069,11 +1179,12 @@ func (s *Service) IsSavedScholarship(ctx context.Context, userID, guideID pgtype
 
 // ListSavedScholarships returns a user's saved scholarships as
 // SavedScholarshipResponse rows (nested scholarship object). An optional
-// guideID filter scopes the list to a single scholarship — used by the
-// detail page to check saved state without paging through the tracker.
-// Scholarship details are fetched in one batch query plus one batch source
+// targetID filter scopes the list to a single scholarship — used by detail
+// pages to check saved state without paging through the tracker. The target
+// may be either a scholarships projection id or a legacy contents guide id.
+// Projection details are fetched in one batch query plus one batch source
 // lookup (no per-row detail fan-out).
-func (s *Service) ListSavedScholarships(ctx context.Context, userID pgtype.UUID, status, guideID string, page, limit int) ([]SavedScholarshipResponse, int64, error) {
+func (s *Service) ListSavedScholarships(ctx context.Context, userID pgtype.UUID, status, targetID string, page, limit int) ([]SavedScholarshipResponse, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -1084,34 +1195,48 @@ func (s *Service) ListSavedScholarships(ctx context.Context, userID pgtype.UUID,
 
 	offset := safeOffset(page, limit)
 
-	var guideFilter pgtype.UUID
-	if guideID != "" {
-		if err := guideFilter.Scan(guideID); err != nil {
-			return nil, 0, fmt.Errorf("scholarships: invalid guide_id filter: %w", err)
+	var guideFilter, scholarshipFilter pgtype.UUID
+	if targetID != "" {
+		var target pgtype.UUID
+		if err := target.Scan(targetID); err != nil {
+			return nil, 0, fmt.Errorf("scholarships: invalid target_id filter: %w", err)
+		}
+
+		var err error
+		guideFilter, scholarshipFilter, err = s.resolveSavedTargetIDs(ctx, target)
+		if err != nil {
+			return nil, 0, err
 		}
 	}
 
 	rows, err := s.store.ListSavedScholarships(ctx, gen.ListSavedScholarshipsParams{
-		UserID:     userID,
-		Status:     status,
-		GuideID:    guideFilter,
-		PageLimit:  safeInt32(limit),
-		PageOffset: offset,
+		UserID:        userID,
+		Status:        status,
+		GuideID:       guideFilter,
+		ScholarshipID: scholarshipFilter,
+		PageLimit:     safeInt32(limit),
+		PageOffset:    offset,
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 
 	total, err := s.store.CountSavedScholarships(ctx, gen.CountSavedScholarshipsParams{
-		UserID:  userID,
-		Status:  status,
-		GuideID: guideFilter,
+		UserID:        userID,
+		Status:        status,
+		GuideID:       guideFilter,
+		ScholarshipID: scholarshipFilter,
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 
-	details, err := s.getScholarshipDetails(ctx, savedGuideIDs(rows))
+	projectionDetails, err := s.getScholarshipDetailsByIDs(ctx, savedProjectionIDs(rows))
+	if err != nil {
+		return nil, 0, err
+	}
+
+	legacyDetails, err := s.getScholarshipDetails(ctx, savedLegacyGuideIDs(rows))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1119,16 +1244,39 @@ func (s *Service) ListSavedScholarships(ctx context.Context, userID pgtype.UUID,
 	out := make([]SavedScholarshipResponse, 0, len(rows))
 
 	for _, row := range rows {
-		sch, ok := details[row.GuideID]
+		var sch ScholarshipResult
+		var ok bool
+
+		if row.ProjectionID.Valid {
+			sch, ok = projectionDetails[row.ProjectionID]
+		}
+		if !ok && row.EffectiveGuideID.Valid {
+			sch, ok = legacyDetails[row.EffectiveGuideID]
+		}
 		if !ok {
 			// Fallback: build a minimal scholarship from the row's joined
-			// guide_title/guide_slug so a missing detail doesn't drop the
-			// saved entry from the tracker list.
+			// guide/projection identifiers so a missing detail doesn't drop
+			// the saved entry from the tracker list.
+			projectionID := row.ProjectionID
+			if !projectionID.Valid {
+				projectionID = row.ScholarshipID
+			}
+
+			effectiveGuideID := row.EffectiveGuideID
+			if !effectiveGuideID.Valid {
+				effectiveGuideID = row.GuideID
+			}
+
+			fallbackID := projectionID
+			if !fallbackID.Valid {
+				fallbackID = effectiveGuideID
+			}
+
 			sch = ScholarshipResult{
-				GuideID: pgtypeUUIDString(row.GuideID),
-				ID:      pgtypeUUIDString(row.GuideID),
-				Title:   row.GuideTitle,
-				Slug:    row.GuideSlug,
+				GuideID: pgtypeUUIDString(effectiveGuideID),
+				ID:      pgtypeUUIDString(fallbackID),
+				Title:   pgtypeStringRef(row.GuideTitle),
+				Slug:    pgtypeStringRef(row.GuideSlug),
 			}
 		}
 
@@ -1147,13 +1295,117 @@ func (s *Service) ListSavedScholarships(ctx context.Context, userID pgtype.UUID,
 	return out, total, nil
 }
 
-func savedGuideIDs(rows []gen.ListSavedScholarshipsRow) []pgtype.UUID {
+func savedProjectionIDs(rows []gen.ListSavedScholarshipsRow) []pgtype.UUID {
 	ids := make([]pgtype.UUID, 0, len(rows))
+	seen := make(map[[16]byte]struct{}, len(rows))
+
 	for _, row := range rows {
-		ids = append(ids, row.GuideID)
+		if !row.ProjectionID.Valid {
+			continue
+		}
+		if _, ok := seen[row.ProjectionID.Bytes]; ok {
+			continue
+		}
+		seen[row.ProjectionID.Bytes] = struct{}{}
+		ids = append(ids, row.ProjectionID)
 	}
 
 	return ids
+}
+
+func savedLegacyGuideIDs(rows []gen.ListSavedScholarshipsRow) []pgtype.UUID {
+	ids := make([]pgtype.UUID, 0, len(rows))
+	seen := make(map[[16]byte]struct{}, len(rows))
+
+	for _, row := range rows {
+		// Projection-backed rows are served by getScholarshipDetailsByIDs;
+		// this fallback exists for pre-migration guide-only tracker rows.
+		if row.ProjectionID.Valid || !row.EffectiveGuideID.Valid {
+			continue
+		}
+		if _, ok := seen[row.EffectiveGuideID.Bytes]; ok {
+			continue
+		}
+		seen[row.EffectiveGuideID.Bytes] = struct{}{}
+		ids = append(ids, row.EffectiveGuideID)
+	}
+
+	return ids
+}
+
+// getScholarshipDetailsByIDs batch-fetches scholarship details keyed by
+// projection id. Unlike the public finder detail projection this deliberately
+// LEFT JOINs contents and does not require publication: a user must be able
+// to see and manage a projection-only row they explicitly saved before the
+// Studio has written its editorial wrapper.
+func (s *Service) getScholarshipDetailsByIDs(ctx context.Context, scholarshipIDs []pgtype.UUID) (map[pgtype.UUID]ScholarshipResult, error) {
+	out := make(map[pgtype.UUID]ScholarshipResult, len(scholarshipIDs))
+	if len(scholarshipIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.store.ListScholarshipDetailsByIDs(ctx, scholarshipIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	var intelIDs []pgtype.UUID
+
+	for _, row := range rows {
+		var r ScholarshipResult
+		r.ID = pgtypeUUIDString(row.ID)
+		r.IntelRecordID = pgtypeUUIDString(row.IntelRecordID)
+		r.GuideID = pgtypeUUIDString(row.GuideID)
+		r.Title = row.Title
+		r.CountrySpaceID = pgtypeUUIDString(row.CountrySpaceID)
+		r.FieldsOfStudy = row.FieldsOfStudy
+
+		if row.Slug != nil {
+			r.Slug = *row.Slug
+		}
+
+		if row.MetaDescription != nil && *row.MetaDescription != "" {
+			r.Summary = *row.MetaDescription
+		} else if row.Description != nil && *row.Description != "" {
+			r.Summary = *row.Description
+		}
+
+		populateScholarshipResult(
+			&r,
+			row.Country,
+			row.DegreeLevel,
+			row.Deadline,
+			row.ApplicationUrl,
+			row.University,
+			row.EligibleCountries,
+			[]byte(row.Funding),
+			row.Description,
+			[]byte(row.FieldValues),
+		)
+		out[row.ID] = r
+
+		if row.IntelRecordID.Valid {
+			intelIDs = append(intelIDs, row.IntelRecordID)
+		}
+	}
+
+	if len(intelIDs) > 0 {
+		srcMap, err := s.store.MapSourcesByRecordIDs(ctx, intelIDs)
+		if err == nil {
+			for id, r := range out {
+				if r.IntelRecordID == "" {
+					continue
+				}
+
+				if src, ok := srcMap[r.IntelRecordID]; ok {
+					r.Source = sourceAttributionFromRow(src)
+					out[id] = r
+				}
+			}
+		}
+	}
+
+	return out, nil
 }
 
 // getScholarshipDetails batch-fetches published scholarship details for the
@@ -1333,20 +1585,21 @@ func (s *Service) AdminDeadlines(ctx context.Context, page, limit int) ([]AdminD
 
 	for _, row := range rows {
 		item := AdminDeadlineItem{
-			ID:       pgtypeUUIDString(row.ID),
-			Title:    row.GuideTitle,
-			Deadline: pgtypeStringRef(row.DeadlineValue),
-			Status:   row.Status,
-			GuideID:  pgtypeUUIDString(row.GuideID),
-			UserID:   pgtypeUUIDString(row.UserID),
-			Username: row.Username,
+			ID:            pgtypeUUIDString(row.ID),
+			Title:         row.GuideTitle,
+			Deadline:      row.DeadlineValue,
+			Status:        row.Status,
+			GuideID:       pgtypeUUIDString(row.GuideID),
+			ScholarshipID: pgtypeUUIDString(row.ScholarshipID),
+			UserID:        pgtypeUUIDString(row.UserID),
+			Username:      row.Username,
 		}
 
-		if row.DeadlineValue != nil && *row.DeadlineValue != "" {
-			if t, err := time.Parse("2006-01-02", *row.DeadlineValue); err == nil {
+		if row.DeadlineValue != "" {
+			if t, err := time.Parse("2006-01-02", row.DeadlineValue); err == nil {
 				days := int(t.Sub(now).Hours() / 24)
 				item.DaysUntil = &days
-			} else if t, err := time.Parse(time.RFC3339, *row.DeadlineValue); err == nil {
+			} else if t, err := time.Parse(time.RFC3339, row.DeadlineValue); err == nil {
 				days := int(t.Sub(now).Hours() / 24)
 				item.DaysUntil = &days
 			}

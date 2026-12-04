@@ -11,7 +11,7 @@ import type { FormEmbed, GeoCountry } from '#lib/types/index.js';
 // applies for link intents): the generic renderer would be a degraded clone
 // — no assessment scoring, no link intent, no upload UX — so the share URL
 // redirects to the canonical page instead. Forms without a bespoke page
-// (admin-created or contextual like job_application_form) render here.
+// (admin-created or contextual like job-application-form) render here.
 const BESPOKE_FORM_ROUTES: Record<string, string> = {
 	'verification-request': '/verification-request',
 	'claim-ownership': '/claim-ownership',

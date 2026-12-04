@@ -254,12 +254,15 @@ func RegisterPhase9Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 
 	// --- User tools (task 9.06) ---
 	// user.read_profile targets a user entity — register a privacy target.
-	// user.update_profile and user.read_own_fields are self-only (the
-	// handler enforces user_id == calling user), so no privacy target.
+	// user.update_profile is self-only (the handler enforces user_id == calling
+	// user), so no privacy target. user.read_own_fields is also self-only, but
+	// it reads data into the LLM context, so the caller's profile exemption must
+	// block it and exempt values are filtered inside the handler.
 	registry.RegisterHandler("user.read_profile", UserReadProfileHandler(deps))
 	registry.RegisterPrivacyTarget("user.read_profile", UserReadProfilePrivacyTarget)
 	registry.RegisterHandler("user.update_profile", UserUpdateProfileHandler(deps))
 	registry.RegisterHandler("user.read_own_fields", UserReadOwnFieldsHandler(deps))
+	registry.RegisterPrivacyTarget("user.read_own_fields", UserReadProfilePrivacyTarget)
 
 	// --- Custom field definition tools (task 9.07) ---
 	// No privacy targets — field definitions are schema, not user data.

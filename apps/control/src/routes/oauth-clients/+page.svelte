@@ -36,7 +36,7 @@
 	let apiAvailable = $state(true);
 	let errorMessage = $state('');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');

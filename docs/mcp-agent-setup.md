@@ -31,7 +31,7 @@ grantable through OAuth — `jcpat_*` tokens stay read-only.
 
 ## Local / CLI agents (API key)
 
-Generate a key at `/dashboard/developer` (or admin API-keys flow) with the
+Generate a key at `/settings/api-keys` (or the admin/control API-keys flow) with the
 `agent.use` scope plus the read scopes you want (`api.read.content` is
 recommended minimum for useful results).
 
@@ -99,7 +99,7 @@ go build -o mcpbridge ./cmd/mcpbridge
       "command": "/path/to/mcpbridge",
       "env": {
         "JC_MCP_URL": "https://api.japa.to/api/v1/mcp",
-        "JC_MCP_API_KEY": "jc_key_..."
+        "JC_MCP_API_KEY": "jc_live_..."
       }
     }
   }

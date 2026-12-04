@@ -102,19 +102,28 @@ ON CONFLICT (user_id, group_id) DO NOTHING;
 -- Organization Verification
 -- =====================
 
--- name: VerifyOrganization :exec
+-- name: VerifyOrganization :execrows
 -- Platform-scoped to prevent cross-platform verification (BUG-002).
 -- §7: verification_type is set when supplied and preserved otherwise —
 -- §111 package publishing gates on it (business|professional_body).
+-- The WHERE clause makes the grant atomic-idempotent: a concurrent or
+-- repeated grant with no effective change matches 0 rows and the service
+-- skips the owner email/webhook instead of re-notifying. NULLIF
+-- normalizes '' to NULL so an empty type can never be written.
 UPDATE organizations SET verified = true,
-  verification_type = COALESCE(sqlc.narg(verification_type)::text, verification_type),
+  verification_type = COALESCE(NULLIF(sqlc.narg(verification_type)::text, ''), verification_type),
   updated_at = now()
-WHERE id = $1;
+WHERE id = $1
+  AND (verified = false
+       OR (NULLIF(sqlc.narg(verification_type)::text, '') IS NOT NULL
+           AND NULLIF(sqlc.narg(verification_type)::text, '') IS DISTINCT FROM verification_type));
 
--- name: UnverifyOrganization :exec
+-- name: UnverifyOrganization :execrows
 -- Platform-scoped and clears verification_type (BUG-002, BUG-016).
+-- AND verified makes the revoke atomic-idempotent — a concurrent/repeat
+-- call matches 0 rows and the service skips organization.unverified.
 UPDATE organizations SET verified = false, verification_type = NULL, updated_at = now()
-WHERE id = $1;
+WHERE id = $1 AND verified;
 
 -- =====================
 -- Appeals
@@ -137,7 +146,17 @@ WHERE (sqlc.narg(status)::text IS NULL OR ma.status = sqlc.narg(status)::text)
  OR u.username ILIKE '%' || sqlc.narg(search) || '%'
  OR up.display_name ILIKE '%' || sqlc.narg(search) || '%'
  ))
-ORDER BY ma.created_at DESC
+ORDER BY
+ CASE WHEN @sort::text = 'entity_type' AND @sort_dir::text = 'desc' THEN ma.entity_type END DESC,
+ CASE WHEN @sort::text = 'entity_type' AND @sort_dir::text <> 'desc' THEN ma.entity_type END ASC,
+ CASE WHEN @sort::text IN ('user', 'display_name', 'username') AND @sort_dir::text = 'desc' THEN COALESCE(up.display_name, u.username, '') END DESC NULLS LAST,
+ CASE WHEN @sort::text IN ('user', 'display_name', 'username') AND @sort_dir::text <> 'desc' THEN COALESCE(up.display_name, u.username, '') END ASC NULLS LAST,
+ CASE WHEN @sort::text = 'status' AND @sort_dir::text = 'desc' THEN ma.status END DESC,
+ CASE WHEN @sort::text = 'status' AND @sort_dir::text <> 'desc' THEN ma.status END ASC,
+ CASE WHEN @sort::text = 'created_at' AND @sort_dir::text = 'asc' THEN ma.created_at END ASC,
+ CASE WHEN @sort::text NOT IN ('entity_type', 'user', 'display_name', 'username', 'status', 'created_at')
+  OR (@sort::text = 'created_at' AND @sort_dir::text <> 'asc') THEN ma.created_at END DESC,
+ ma.id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: CountModerationAppeals :one
@@ -601,19 +620,54 @@ JOIN user_group_memberships gm ON gm.user_id = u.id
 JOIN user_groups ug ON ug.id = gm.group_id
 WHERE u.status = 'active' AND ug.slug = 'super_admin' AND ug.is_system = true;
 
--- name: CreateBroadcastNotifications :exec
+-- name: CreateBroadcastNotifications :many
 -- BUG-001: the previous version mapped the SENDER into recipient_id,
 -- unnested recipient UUIDs into notification_type, put 'system' into the
 -- uuid actor_id, and inserted into a nonexistent updated_at column — every
 -- broadcast INSERT failed at runtime. Correct shape: one row per recipient,
 -- 'broadcast' type (seeded §35 catalog), system actor (NULL actor_id —
 -- actor_id is uuid and 'system' is not a valid uuid).
+-- BUG-027: honor the §35 channel contract — insert only for recipients
+-- whose effective in-app preference is on (user override wins over the
+-- notification_types default) while the 'broadcast' type itself is
+-- enabled. RETURNING gives the caller the true delivered set (plus the
+-- notification ids the mobile-push fan-out keys on).
 INSERT INTO notifications (recipient_id, notification_type, actor_type, title, body, created_at)
-SELECT unnest($1::uuid[]), 'broadcast', 'system', $2, $3, $4;
+SELECT r.user_id, 'broadcast', 'system', $2, $3, $4
+FROM unnest($1::uuid[]) AS r(user_id)
+JOIN notification_types nt ON nt.key = 'broadcast' AND nt.enabled
+LEFT JOIN notification_preferences np
+       ON np.user_id = r.user_id AND np.notification_type = nt.key
+WHERE COALESCE(np.in_app, nt.default_in_app)
+RETURNING id, recipient_id;
 
--- name: CreateAdminBroadcastRecord :exec
-INSERT INTO admin_broadcasts (title, body, sent_by, recipient_count, sent_at) VALUES ($1, $2, $3, $4, now())
-;
+-- name: ListBroadcastChannelRecipients :many
+-- BUG-027: resolves the effective email/push channels for a broadcast
+-- recipient set so the caller can fan out email:send / push:deliver per
+-- user — the seeded 'broadcast' type carries default_email=true but the
+-- old bulk insert never delivered any channel besides in-app.
+SELECT r.user_id::uuid AS user_id, u.email,
+       COALESCE(np.email, nt.default_email) AS wants_email,
+       COALESCE(np.push,  nt.default_push)  AS wants_push
+FROM unnest($1::uuid[]) AS r(user_id)
+JOIN users u ON u.id = r.user_id
+JOIN notification_types nt ON nt.key = 'broadcast' AND nt.enabled
+LEFT JOIN notification_preferences np
+       ON np.user_id = r.user_id AND np.notification_type = nt.key;
+
+-- name: ListBroadcastPushTargets :many
+-- BUG-027: §77 mobile fan-out for broadcasts — one row per targeted
+-- user whose effective push preference is on and who has ≥1 active
+-- device_tokens row; DISTINCT ON picks a single token per user because
+-- PushAdapter fans out to all of the user's devices itself.
+SELECT DISTINCT ON (r.user_id) r.user_id::uuid AS user_id, dt.id AS device_token_id
+FROM unnest($1::uuid[]) AS r(user_id)
+JOIN device_tokens dt ON dt.user_id = r.user_id AND dt.is_active
+JOIN notification_types nt ON nt.key = 'broadcast' AND nt.enabled
+LEFT JOIN notification_preferences np
+       ON np.user_id = r.user_id AND np.notification_type = nt.key
+WHERE COALESCE(np.push, nt.default_push)
+ORDER BY r.user_id, dt.last_used_at DESC NULLS LAST;
 
 -- §35 scheduled broadcasts (000870)
 -- name: CreateScheduledBroadcast :one
@@ -640,6 +694,27 @@ WHERE id = $1 AND sent_at IS NULL
 -- Roll back a claim when dispatch fails so the row can be retried.
 UPDATE admin_broadcasts
 SET claimed_at = NULL
+WHERE id = $1 AND sent_at IS NULL;
+
+-- name: MakeBroadcastDue :execrows
+-- Manual "send now" (POST /admin/broadcasts/:id/send and the immediate
+-- POST /admin/broadcast path): mark the stored row due so the
+-- broadcast:dispatch_scheduled worker delivers it — Rule 8 keeps the
+-- per-recipient fan-out off the request path. Mirrors the ClaimBroadcast
+-- lease predicate: a row already sent or claimed mid-dispatch can't be
+-- re-due'd (0 rows → caller returns a conflict).
+UPDATE admin_broadcasts
+SET scheduled_at = now()
+WHERE id = $1 AND sent_at IS NULL
+ AND (claimed_at IS NULL OR claimed_at < now() - interval '10 minutes');
+
+-- name: ResetBroadcastToDraft :exec
+-- Permanent dispatch failure (an unrecognized stored target — reachable
+-- only via direct DB writes since the API whitelists targets): revert
+-- the pending row to draft so the every-minute sweep stops retrying it
+-- and it surfaces in the admin Drafts tab for an operator to fix/delete.
+UPDATE admin_broadcasts
+SET scheduled_at = NULL, claimed_at = NULL
 WHERE id = $1 AND sent_at IS NULL;
 
 -- name: MarkBroadcastSent :exec

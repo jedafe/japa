@@ -26,6 +26,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/features"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	jcvalkey "github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -1548,12 +1549,12 @@ func (s *Service) createShadowContent(ctx context.Context, item gen.RoadmapItem,
 	bodyText := shadowBodyText(deref(item.Body))
 	hash := shadowContentHash(item, bodyText)
 
-	baseSlug := "roadmap-" + item.Slug
+	baseSlug := content.Slugify("roadmap-" + item.Slug)
 
 	for i := range content.MaxSlugAttempts {
 		slug := baseSlug
 		if i > 0 {
-			slug = fmt.Sprintf("%s-%d", baseSlug, i+1)
+			slug = slugpkg.WithSuffix(baseSlug, i+1)
 		}
 
 		id, err := s.store.createShadowContent(ctx, gen.CreateRoadmapShadowContentParams{
@@ -1806,7 +1807,7 @@ func (s *Service) uniqueItemSlug(ctx context.Context, base string) (string, erro
 			return "", fmt.Errorf("%w: could not find unique slug for %q", errpkg.ErrInvalid, base)
 		}
 
-		candidate = fmt.Sprintf("%s-%d", base, i)
+		candidate = slugpkg.WithSuffix(base, i)
 	}
 }
 

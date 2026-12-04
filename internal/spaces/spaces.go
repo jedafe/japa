@@ -233,6 +233,28 @@ func (s *Service) coerceWikiOnlyAxes(ctx context.Context, params *gen.CreateSpac
 	params.JoiningPerm = axes.Joining
 }
 
+// VerificationTypeOfficial is the §07 space badge stamped on platform-run
+// primary spaces at creation (001236) — 'official' is the space-scope
+// taxonomy seed for platform-operated spaces.
+const VerificationTypeOfficial = "official"
+
+// coercePrimaryVerification stamps verified+verification_type='official' on
+// primary levels (§07/001236) — geo (country/state/city/global) and
+// university spaces are platform-run and born verified. Member-created
+// custom spaces arrive unverified; their owner files a verification_request
+// for the badge. The CreateSpace INSERT enforces the same invariant for
+// callers that bypass the service (CreateCity tx, intelligence promoter);
+// this keeps params consistent for service-internal reads.
+func (s *Service) coercePrimaryVerification(params *gen.CreateSpaceParams) {
+	if !IsPrimaryLevel(params.Level) {
+		return
+	}
+
+	params.Verified = true
+	vtype := VerificationTypeOfficial
+	params.VerificationType = &vtype
+}
+
 // sourceManager creates canonical intel_sources rows for entity profiles
 // (v2 source directory, Task 5).
 type sourceManager interface {
@@ -269,6 +291,9 @@ type Service struct {
 	// federation.ProvisionGroupActor behind feature.federation; a no-op
 	// error for ineligible spaces makes the call site unconditional.
 	groupProvision func(ctx context.Context, spaceID pgtype.UUID) error
+	// webhooks fans space.verified / space.unverified events out to
+	// subscribed endpoints (Section 12). Optional — nil-safe.
+	webhooks spaceWebhookEmitter
 }
 
 // SetValkey wires the Valkey client for mute SET cache invalidation
@@ -324,6 +349,25 @@ func (s *Service) dropThreadAnchorsIfClosed(ctx context.Context, spaceID pgtype.
 // provisioning error must never break the space write that triggered it.
 func (s *Service) SetGroupProvisioner(fn func(ctx context.Context, spaceID pgtype.UUID) error) {
 	s.groupProvision = fn
+}
+
+// spaceWebhookEmitter fans space.* events out to subscribed webhook
+// endpoints (fire-and-forget, Section 12).
+type spaceWebhookEmitter interface {
+	EmitEvent(ctx context.Context, eventType string, payload any)
+}
+
+// SetWebhookEmitter injects the Section 12 event fan-out for space.verified /
+// space.unverified. Nil-safe — a nil emitter disables delivery.
+func (s *Service) SetWebhookEmitter(w spaceWebhookEmitter) { s.webhooks = w }
+
+// emitWebhook fires a space.* event fire-and-forget (Rule 8). Errors are
+// logged inside the emitter, never returned to the caller.
+func (s *Service) emitWebhook(ctx context.Context, eventType string, payload any) {
+	if s.webhooks == nil {
+		return
+	}
+	s.webhooks.EmitEvent(ctx, eventType, payload)
 }
 
 // maybeProvisionGroupActor asks the federation service to mint/revive the
@@ -462,6 +506,65 @@ func (s *Service) EnqueueSearchIndex(ctx context.Context, spaceID pgtype.UUID, o
 	}
 }
 
+// enqueueVerifyEmail notifies the space owner of a badge grant/revocation
+// via an email:send task — the §07 parity of org_verification_granted and
+// users' verification_granted / verification_revoked emails. Ownerless
+// spaces (platform-run geo/university primaries carry no 'owner' member)
+// skip silently. Best-effort — the badge state change is already persisted,
+// so failures only log.
+func (s *Service) enqueueVerifyEmail(ctx context.Context, spaceID pgtype.UUID, spaceName, spaceSlug, kind, subject, body string) {
+	if s.enqueuer == nil {
+		return
+	}
+
+	ownerID, err := s.read.GetSpaceOwnerID(ctx, spaceID)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Warn("spaces: fetch owner for verification notify", "space_id", spaceID.String(), "error", err)
+		}
+		return
+	}
+
+	email, err := s.read.GetUserEmailByID(ctx, ownerID)
+	if err != nil || email == "" {
+		slog.Warn("spaces: fetch owner email for verification notify",
+			"space_id", spaceID.String(), "error", err)
+		return
+	}
+
+	// ADR-055: template_slug routes through the DB-template chain; subject/
+	// body remain the caller-body fallback when the template row is
+	// missing/inactive. kind matches the seeded slug.
+	actionURL, supportURL := "", ""
+	if s.siteURL != "" && spaceSlug != "" {
+		actionURL = s.siteURL + "/spaces/" + spaceSlug
+	}
+	if s.siteURL != "" {
+		supportURL = s.siteURL + "/contact"
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"to":            email,
+		"subject":       subject,
+		"body":          body,
+		"type":          kind,
+		"template_slug": kind,
+		"template_data": map[string]any{
+			"space_name":  spaceName,
+			"action_url":  actionURL,
+			"support_url": supportURL,
+		},
+	})
+	if err != nil {
+		slog.Error("spaces: marshal verification email payload", "error", err)
+		return
+	}
+
+	if err := s.enqueuer.Enqueue(worker.TypeEmailSend, payload); err != nil {
+		slog.Error("spaces: enqueue verification email", "to", email, "error", err)
+	}
+}
+
 // EnqueueSpaceEntitiesReindex enqueues a search:reindex_space_entities
 // fan-out after a space visibility/status change — forum threads and
 // content both inherit space visibility (§05), so every doc must be
@@ -483,8 +586,8 @@ func (s *Service) EnqueueSpaceEntitiesReindex(ctx context.Context, spaceID pgtyp
 // delete NULLs each entity's space_id (ON DELETE SET NULL), so the IDs
 // must be captured before the delete commits. Best-effort — never fails
 // the caller.
-func (s *Service) EnqueueSpaceEntitiesReindexByIDs(ctx context.Context, threadIDs, contentIDs []pgtype.UUID) {
-	if s.enqueuer == nil || (len(threadIDs) == 0 && len(contentIDs) == 0) {
+func (s *Service) EnqueueSpaceEntitiesReindexByIDs(ctx context.Context, threadIDs, contentIDs, wikiPageIDs []pgtype.UUID) {
+	if s.enqueuer == nil || (len(threadIDs) == 0 && len(contentIDs) == 0 && len(wikiPageIDs) == 0) {
 		return
 	}
 
@@ -496,12 +599,13 @@ func (s *Service) EnqueueSpaceEntitiesReindexByIDs(ctx context.Context, threadID
 		return out
 	}
 	payload, _ := json.Marshal(map[string][]string{
-		"thread_ids":  toStrings(threadIDs),
-		"content_ids": toStrings(contentIDs),
+		"thread_ids":    toStrings(threadIDs),
+		"content_ids":   toStrings(contentIDs),
+		"wiki_page_ids": toStrings(wikiPageIDs),
 	})
 	if err := s.enqueuer.Enqueue(worker.TypeSearchReindexSpaceEntities, payload); err != nil {
 		slog.Warn("spaces: failed to enqueue search:reindex_space_entities",
-			"threads", len(threadIDs), "contents", len(contentIDs), "error", err)
+			"threads", len(threadIDs), "contents", len(contentIDs), "wiki_pages", len(wikiPageIDs), "error", err)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/literals"
 	"github.com/jedafe/japa/internal/seo"
+	"github.com/jedafe/japa/internal/seoderive"
 	"github.com/jedafe/japa/internal/visitor"
 	"github.com/jedafe/japa/internal/wallet"
 	"github.com/jedafe/japa/internal/worker"
@@ -68,6 +69,11 @@ type CreateContentInput struct {
 	VisaRoute     *string
 	SourceCountry *string
 	TargetCountry *string
+	// SkipThreadAnchorMint suppresses the publish-seam thread mint — used by
+	// the legacy tool-anchor conversion, where the pre-existing tool thread
+	// becomes the guide's thread and a freshly minted shell would only have
+	// to be deleted again.
+	SkipThreadAnchorMint bool
 	// SkipStoryModeration lets moderator callers (story.verify,
 	// content.edit_any, super-admin) set published/scheduled directly on
 	// content_type='story' — author-facing writes always clamp to in_review.
@@ -85,6 +91,15 @@ type CreateContentInput struct {
 	// author is a delegated persona (§68). Internal ownership only — never
 	// serialized; grants the operator author-equivalent manage rights.
 	CreatedByUserID pgtype.UUID
+	// Comparison metadata (§30) is written atomically with comparison
+	// content rows. Generic /content creates omit these fields and default
+	// to a detailed comparison; JCE passes its explicit quick/detailed depth
+	// and config. The metadata row is what makes the content reachable
+	// through the canonical /jce/comparisons contract.
+	ComparisonDepth          string
+	ComparisonConfig         []byte
+	ComparisonPromotedFromID pgtype.UUID
+	ComparisonPromotedAt     pgtype.Timestamptz
 }
 
 // resolveSpaceCountryCode walks a space's parent_id chain until it reaches
@@ -182,6 +197,193 @@ func contentGeoFromFieldValues(fieldValues []byte) (source, target string) {
 	return source, target
 }
 
+// effectiveStoryJourney resolves the canonical story origin/destination across
+// the two equivalent §79 entry points: structured field_values and the
+// Journey tab columns. An explicit Journey column wins when both are present;
+// otherwise either side can fill the other.
+func effectiveStoryJourney(fieldValues []byte, source, target *string) (*string, *string) {
+	fieldSource, fieldTarget := contentGeoFromFieldValues(fieldValues)
+
+	if (source == nil || strings.TrimSpace(*source) == "") && fieldSource != "" {
+		source = &fieldSource
+	} else if source != nil {
+		if code := literals.ToCountryCode(*source); code != "" {
+			source = &code
+		}
+	}
+
+	if (target == nil || strings.TrimSpace(*target) == "") && fieldTarget != "" {
+		target = &fieldTarget
+	} else if target != nil {
+		if code := literals.ToCountryCode(*target); code != "" {
+			target = &code
+		}
+	}
+
+	return source, target
+}
+
+// effectiveStoryJourneyForUpdate resolves the canonical journey values for a
+// PATCH. Explicit Journey-column input wins over simultaneous structured-field
+// input (the §79 conflict rule), but a newly supplied structured field must
+// beat the merely-preserved stored column; otherwise the custom-field entry
+// point could never change a destination once target_country existed.
+func effectiveStoryJourneyForUpdate(inputFieldValues, effectiveFieldValues []byte, inputSource, inputTarget, storedSource, storedTarget *string) (*string, *string) {
+	inputFieldSource, inputFieldTarget := contentGeoFromFieldValues(inputFieldValues)
+	effectiveFieldSource, effectiveFieldTarget := contentGeoFromFieldValues(effectiveFieldValues)
+
+	resolve := func(inputField, effectiveField string, inputColumn, storedColumn *string) *string {
+		if inputColumn != nil {
+			if strings.TrimSpace(*inputColumn) == "" {
+				// Explicit clear — the empty pointer must survive as a signal;
+				// collapsing it into "absent" would resurrect the stored value
+				// and silently revert the user's deletion (§79 regression).
+				return inputColumn
+			}
+			if code := literals.ToCountryCode(*inputColumn); code != "" {
+				return &code
+			}
+			return inputColumn
+		}
+		if inputField != "" {
+			if code := literals.ToCountryCode(inputField); code != "" {
+				return &code
+			}
+			return &inputField
+		}
+		if storedColumn != nil && strings.TrimSpace(*storedColumn) != "" {
+			if code := literals.ToCountryCode(*storedColumn); code != "" {
+				return &code
+			}
+			return storedColumn
+		}
+		if effectiveField != "" {
+			if code := literals.ToCountryCode(effectiveField); code != "" {
+				return &code
+			}
+			return &effectiveField
+		}
+		return nil
+	}
+
+	return resolve(inputFieldSource, effectiveFieldSource, inputSource, storedSource),
+		resolve(inputFieldTarget, effectiveFieldTarget, inputTarget, storedTarget)
+}
+
+// mergeStoryJourneyFieldValues projects canonical Journey-tab countries into
+// a copy of field_values. When the duplicate inputs conflict, the normalized
+// contents journey columns win so contents, field_values, and story_meta
+// cannot diverge again.
+func mergeStoryJourneyFieldValues(fieldValues []byte, source, target *string) []byte {
+	values := map[string]any{}
+	if len(fieldValues) > 0 {
+		if err := json.Unmarshal(fieldValues, &values); err != nil || values == nil {
+			return fieldValues
+		}
+	}
+
+	copyValues := make(map[string]any, len(values)+2)
+	for k, v := range values {
+		copyValues[k] = v
+	}
+
+	changed := false
+	if target != nil {
+		if strings.TrimSpace(*target) == "" {
+			if _, ok := copyValues["destination_country"]; ok {
+				delete(copyValues, "destination_country")
+				changed = true
+			}
+		} else if code := literals.ToCountryCode(*target); code != "" &&
+			literals.ToCountryCode(literals.GeoFieldValue(copyValues, "target_country", "destination_country", "country")) != code {
+			copyValues["destination_country"] = code
+			changed = true
+		}
+	}
+	if source != nil {
+		if strings.TrimSpace(*source) == "" {
+			if _, ok := copyValues["origin_country"]; ok {
+				delete(copyValues, "origin_country")
+				changed = true
+			}
+		} else if code := literals.ToCountryCode(*source); code != "" &&
+			literals.ToCountryCode(literals.GeoFieldValue(copyValues, "source_country", "origin_country")) != code {
+			copyValues["origin_country"] = code
+			changed = true
+		}
+	}
+	if !changed {
+		return fieldValues
+	}
+
+	b, err := json.Marshal(copyValues)
+	if err != nil {
+		return fieldValues
+	}
+	return b
+}
+
+// validateStoryRelocationYear enforces the §79 whole-year contract for the
+// composer and standalone API alike. Empty/absent remains valid; drafts may
+// be completed later.
+func validateStoryRelocationYear(fieldValues []byte) error {
+	if len(fieldValues) == 0 {
+		return nil
+	}
+	var values map[string]any
+	if err := json.Unmarshal(fieldValues, &values); err != nil {
+		return nil
+	}
+	raw, present := values["relocation_year"]
+	if !present || raw == nil {
+		return nil
+	}
+
+	var year int64
+	switch v := raw.(type) {
+	case float64:
+		if math.Trunc(v) != v {
+			return fmt.Errorf("%w: relocation_year must be a whole year", ErrInvalidStoryMetadata)
+		}
+		year = int64(v)
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 16)
+		if err != nil {
+			return fmt.Errorf("%w: relocation_year must be a whole year", ErrInvalidStoryMetadata)
+		}
+		year = n
+	default:
+		return fmt.Errorf("%w: relocation_year must be a number", ErrInvalidStoryMetadata)
+	}
+
+	if year < 1900 || year > int64(time.Now().Year()) {
+		return fmt.Errorf("%w: relocation_year must be between 1900 and %d", ErrInvalidStoryMetadata, time.Now().Year())
+	}
+	return nil
+}
+
+// storyPublicationProjection resolves the canonical journey values and the
+// field_values projection used for live story validation/sync. A missing or
+// unresolvable destination is a required-field failure because the wall
+// cannot project the row without it.
+func storyPublicationProjection(contentType string, fieldValues []byte, source, target *string) ([]byte, *string, *string, error) {
+	if contentType != TypeStory {
+		return fieldValues, source, target, nil
+	}
+	source, target = effectiveStoryJourney(fieldValues, source, target)
+	if target == nil || literals.ToCountryCode(*target) == "" {
+		return nil, nil, nil, fmt.Errorf("%w: destination_country", ErrMissingRequiredFields)
+	}
+	merged := mergeStoryJourneyFieldValues(fieldValues, source, target)
+	if err := validateStoryRelocationYear(merged); err != nil {
+		return nil, nil, nil, err
+	}
+	return merged, source, target, nil
+}
+
 // syncStoryMeta upserts the story_meta companion row for a story content row
 // written through the generic contents pipeline (/create composer, AI tools)
 // so the Story Wall and its origin/destination/visa/profession filters keep
@@ -190,14 +392,14 @@ func contentGeoFromFieldValues(fieldValues []byte) (source, target string) {
 // structured fields come from field_values (the story_fields group). The
 // wall requires a destination — when none resolves, the meta row is skipped
 // until a destination is provided.
-func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID pgtype.UUID, source, target *string, fieldValues []byte) {
+func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID pgtype.UUID, source, target *string, fieldValues []byte) error {
 	if target == nil {
-		return
+		return nil
 	}
 
 	destCode := literals.ToCountryCode(*target)
 	if destCode == "" {
-		return
+		return nil
 	}
 
 	dest, err := q.GetCountrySpaceIDByGeoCode(ctx,
@@ -205,11 +407,10 @@ func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID p
 		&destCode,
 	)
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			slog.Warn("content: story destination space lookup failed", "error", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: destination_country has no active country space", ErrMissingRequiredFields)
 		}
-
-		return
+		return fmt.Errorf("story destination space lookup: %w", err)
 	}
 
 	var origin pgtype.UUID
@@ -322,8 +523,16 @@ func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID p
 	// Origin is optional: when no source country is provided at all, keep the
 	// stored origin space instead of wiping it (contents.source_country is
 	// only populated for content that carries journey metadata).
-	if metaErr == nil && !originResolved {
+	// A nil source carries no information (legacy rows, partial callers) —
+	// preserve the existing origin. A non-nil empty source is an explicit
+	// clear (§79): the origin must leave the wall projection too.
+	sourceCleared := source != nil && strings.TrimSpace(*source) == ""
+	if metaErr == nil && !originResolved && !sourceCleared {
 		origin = existingMeta.OriginSpaceID
+	}
+
+	if metaErr != nil && !errors.Is(metaErr, pgx.ErrNoRows) {
+		return fmt.Errorf("getting existing story metadata: %w", metaErr)
 	}
 
 	if metaErr == nil {
@@ -354,8 +563,7 @@ func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID p
 	}
 
 	if err != nil {
-		slog.Warn("content: story meta sync failed", "content_id", contentID, "error", err)
-		return
+		return fmt.Errorf("upserting story metadata: %w", err)
 	}
 
 	// §79: published stories federate into the destination country Space
@@ -368,7 +576,7 @@ func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID p
 	spaces, spErr := q.GetContentSpaces(ctx, contentID)
 	if spErr != nil {
 		slog.Warn("content: story destination federation lookup failed", "content_id", contentID, "error", spErr)
-		return
+		return nil
 	}
 
 	destPresent := false
@@ -427,6 +635,17 @@ func (s *Service) syncStoryMeta(ctx context.Context, q *gen.Queries, contentID p
 			slog.Warn("content: story destination federation failed", "content_id", contentID, "error", err)
 		}
 	}
+
+	return nil
+}
+
+// syncStoryMetaBestEffort preserves the historically non-fatal create/edit
+// behaviour: drafts may be incomplete, but publish/schedule call the strict
+// variant directly so a failed projection cannot reach the wall invisibly.
+func (s *Service) syncStoryMetaBestEffort(ctx context.Context, q *gen.Queries, contentID pgtype.UUID, source, target *string, fieldValues []byte) {
+	if err := s.syncStoryMeta(ctx, q, contentID, source, target, fieldValues); err != nil {
+		slog.Warn("content: story meta sync failed", "content_id", contentID, "error", err)
+	}
 }
 
 // inferJourneyMetadataForCreate fills in source/target country and journey
@@ -462,7 +681,7 @@ func (s *Service) inferJourneyMetadataForCreate(ctx context.Context, q *gen.Quer
 		primarySpaceID = input.SpaceID
 	}
 
-	if (input.TargetCountry == nil || *input.TargetCountry == "") && primarySpaceID.Valid {
+	if input.TargetCountry == nil && primarySpaceID.Valid {
 		code, err := resolveSpaceCountryCode(ctx, q, primarySpaceID)
 		if err == nil && code != "" {
 			input.TargetCountry = &code
@@ -492,6 +711,10 @@ func (s *Service) CreateContent(ctx context.Context, input CreateContentInput) (
 		return content, err
 	}
 
+	if content.ContentType == TypeReview {
+		syncProductReviewStats(ctx, content.FieldValues)
+	}
+
 	// §64: record the content.created activity so badge/challenge triggers
 	// (e.g. first_post) can fire. Fire-and-forget. The WithQueries variant
 	// does not emit — it runs inside a caller's transaction, so the row is
@@ -502,7 +725,7 @@ func (s *Service) CreateContent(ctx context.Context, input CreateContentInput) (
 
 	// Unified-discussion spec: a row born published gets its canonical
 	// discussion thread immediately — every content has a /thread page.
-	if content.Status == StatusPublished {
+	if content.Status == StatusPublished && !input.SkipThreadAnchorMint {
 		s.maybeMintThreadAnchor(ctx, content.ContentType, content.ID, content.AuthorID)
 
 		// §127 A2: project the post into the author's mini-PDS repo. This
@@ -545,9 +768,12 @@ func (s *Service) CreateContentWithQueries(ctx context.Context, q *gen.Queries, 
 // non-transactional path can use the reader/writer split while the
 // transactional path uses a single queries instance for both.
 func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries, input CreateContentInput) (gen.CreateContentRow, error) {
-	slug := input.Slug
-	if slug == "" {
-		slug = Slugify(input.Title)
+	// Caller-supplied slugs are canonicalized exactly like title-derived
+	// slugs — direct API writes cannot bypass the composer's lowercase,
+	// charset, and length rules.
+	slug := Slugify(input.Title)
+	if strings.TrimSpace(input.Slug) != "" {
+		slug = Slugify(input.Slug)
 	}
 
 	uniqueSlug, err := s.ensureUniqueSlugWithQueries(ctx, readQ, slug)
@@ -558,6 +784,16 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	fieldValues := input.FieldValues
 	if fieldValues == nil {
 		fieldValues = []byte("{}")
+	}
+
+	// §14/§29: a product review is editable in place; a second non-deleted
+	// review by the same author for the same product is a conflict, not a new post.
+	if input.ContentType == TypeReview {
+		fieldValues = canonicalizeReviewFieldValues(fieldValues)
+		input.FieldValues = fieldValues
+		if err := ensureUniqueReviewProduct(ctx, readQ, input.AuthorID, reviewProductID(fieldValues), pgtype.UUID{}); err != nil {
+			return gen.CreateContentRow{}, err
+		}
 	}
 
 	// Default status and visibility to safe public-draft values. The HTTP
@@ -590,6 +826,15 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		(input.Status == StatusPublished || input.Status == StatusScheduled) &&
 		s.requireContentReview(ctx) {
 		input.Status = StatusInReview
+	}
+
+	// §14: the review structured contract is a service invariant as well as
+	// an HTTP contract — agent/import/internal callers must not be able to
+	// write malformed complete reviews or publish incomplete ones.
+	if input.ContentType == TypeReview {
+		if err := validateReviewFieldValues(ctx, readQ, fieldValues, reviewStatusRequiresComplete(input.Status)); err != nil {
+			return gen.CreateContentRow{}, err
+		}
 	}
 
 	if input.Visibility == "" {
@@ -638,6 +883,15 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		bodyHTML = SanitizeHTML(RenderBodyHTML(input.Body))
 	}
 
+	// §79: drafts may be incomplete, but a story cannot enter moderation or
+	// go live without its narrative body. This check runs after the
+	// publish-to-in_review clamp so author submissions are covered too.
+	if input.ContentType == TypeStory &&
+		(input.Status == StatusInReview || input.Status == StatusPublished || input.Status == StatusScheduled) &&
+		strings.TrimSpace(input.Body) == "" {
+		return gen.CreateContentRow{}, ErrBodyTooShort
+	}
+
 	// Compute content hash from body if not provided.
 	// Skip hashing for empty bodies — the unique index has
 	// `WHERE content_hash IS NULL`, so NULL hashes don't collide.
@@ -648,7 +902,7 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	// For video posts, append the video_source_id so the same body text
 	// with different sources does not collide (§106).
 	contentHash := input.ContentHash
-	if contentHash == nil && strings.TrimSpace(input.Body) != "" {
+	if contentHash == nil && strings.TrimSpace(stripMarkdown(input.Body)) != "" {
 		var h string
 		if input.ContentType == TypeVideo && input.VideoSourceID.Valid {
 			h = ComputeContentHashWithDistinguisher(input.Body, input.VideoSourceID.String())
@@ -693,6 +947,27 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	// destinations unrelated to their own journey.
 	s.inferJourneyMetadataForCreate(ctx, readQ, &input)
 
+	// §79: the Journey tab and story_fields inputs are equivalent entry
+	// points. Store the canonical structured projection so validation,
+	// reopening the composer, and story_meta all read the same value.
+	if input.ContentType == TypeStory {
+		input.SourceCountry, input.TargetCountry = effectiveStoryJourney(fieldValues, input.SourceCountry, input.TargetCountry)
+		fieldValues = mergeStoryJourneyFieldValues(fieldValues, input.SourceCountry, input.TargetCountry)
+		input.FieldValues = fieldValues
+		if err := validateStoryRelocationYear(fieldValues); err != nil {
+			return gen.CreateContentRow{}, err
+		}
+		if input.Status == StatusPublished || input.Status == StatusScheduled {
+			projectionFields, _, _, err := storyPublicationProjection(input.ContentType, fieldValues, input.SourceCountry, input.TargetCountry)
+			if err != nil {
+				return gen.CreateContentRow{}, err
+			}
+			if err := s.validateRequiredFields(ctx, input.ContentType, input.GuideCategory, projectionFields); err != nil {
+				return gen.CreateContentRow{}, err
+			}
+		}
+	}
+
 	// §79: when the caller did not pick a space, file the story into its
 	// destination country space (same behaviour as POST /stories).
 	if input.ContentType == TypeStory && !input.GeoSpaceID.Valid && !input.SpaceID.Valid {
@@ -702,6 +977,29 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 					input.GeoSpaceID = sp
 				}
 			}
+		}
+	}
+
+	// Same substance derivation as the update paths — a thin born row
+	// starts noindex instead of waiting for its first edit to flip it.
+	if d := s.deriveSeoIndexable(ctx, input.ContentType, input.Status, input.Visibility, input.Body); d != nil {
+		// A deliberate false at birth is distinguishable from the default:
+		// creates default seo_indexable to true, so a false input always
+		// means the author toggled it off — respect the divergence and
+		// stamp the sticky marker so later derivation respects it too.
+		// True is ambiguous (default OR deliberate) and therefore cannot
+		// override the derivation — a deliberate index-this-thin-row is a
+		// create-then-edit away. The asymmetry is inherent to the boolean
+		// contract; the update path's delta detection has no such luxury.
+		if !input.SeoIndexable && *d {
+			// Both writes: the local fieldValues (copied at function head
+			// and fed to the INSERT params) and input.FieldValues must not
+			// drift — the story-journey merge above already depends on
+			// that invariant.
+			fieldValues = mergeSeoManualLock(input.FieldValues, true)
+			input.FieldValues = fieldValues
+		} else {
+			input.SeoIndexable = *d
 		}
 	}
 
@@ -751,10 +1049,40 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if isDuplicateReviewViolation(err) {
+				return gen.CreateContentRow{}, ErrDuplicateReview
+			}
 			return gen.CreateContentRow{}, ErrDuplicateContent
 		}
 
 		return gen.CreateContentRow{}, fmt.Errorf("creating content: %w", err)
+	}
+
+	// §30: every comparison content row must carry its JCE metadata row in
+	// the same transaction. Detailed is the safe default for rows authored
+	// through the generic contents pipeline (the publishable composer);
+	// quick comparisons are created only by JCE and pass DepthQuick explicitly.
+	if input.ContentType == TypeComparison {
+		depth := input.ComparisonDepth
+		if depth == "" {
+			depth = "detailed"
+		}
+		if depth != "quick" && depth != "detailed" {
+			return gen.CreateContentRow{}, fmt.Errorf("invalid comparison depth: %s", depth)
+		}
+		config := input.ComparisonConfig
+		if len(config) == 0 {
+			config = []byte("{}")
+		}
+		if err := writeQ.InsertComparisonContentMetadata(ctx, gen.InsertComparisonContentMetadataParams{
+			ContentID:      content.ID,
+			Depth:          depth,
+			PromotedFromID: input.ComparisonPromotedFromID,
+			PromotedAt:     input.ComparisonPromotedAt,
+			Config:         config,
+		}); err != nil {
+			return gen.CreateContentRow{}, fmt.Errorf("inserting comparison metadata: %w", err)
+		}
 	}
 
 	// Create the initial content_space row for the primary space (Section 14).
@@ -811,9 +1139,16 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 	}
 
 	// §79: keep the story_meta companion row in sync for stories written
-	// through the generic contents pipeline.
+	// through the generic contents pipeline. A row born live must project
+	// atomically; drafts may remain incomplete and retry on a later edit.
 	if input.ContentType == TypeStory {
-		s.syncStoryMeta(ctx, writeQ, content.ID, input.SourceCountry, input.TargetCountry, fieldValues)
+		if content.Status == StatusPublished || content.Status == StatusScheduled {
+			if err := s.syncStoryMeta(ctx, writeQ, content.ID, input.SourceCountry, input.TargetCountry, fieldValues); err != nil {
+				return gen.CreateContentRow{}, err
+			}
+		} else {
+			s.syncStoryMetaBestEffort(ctx, writeQ, content.ID, input.SourceCountry, input.TargetCountry, fieldValues)
+		}
 	}
 
 	s.emitWebhook(ctx, "content.created", map[string]any{
@@ -1002,7 +1337,7 @@ func (s *Service) GetContentDetailBySlugAndType(ctx context.Context, contentType
 // Pass a zero-value CursorCreatedAt for the first page. When q is non-empty,
 // results are filtered by case-insensitive match on title, slug, or body.
 // Visibility is gated by the supplied filter.
-func (s *Service) ListContents(ctx context.Context, q string, cursor pgtype.Timestamptz, limit int32, filter visibility.VisibilityFilter) ([]gen.ListContentsRow, error) {
+func (s *Service) ListContents(ctx context.Context, q string, cursor pgtype.Timestamptz, cursorID pgtype.UUID, limit int32, filter visibility.VisibilityFilter) ([]gen.ListContentsRow, error) {
 	if limit <= 0 || limit > MaxPageSize {
 		limit = DefaultPageSize
 	}
@@ -1012,6 +1347,7 @@ func (s *Service) ListContents(ctx context.Context, q string, cursor pgtype.Time
 	contents, err := s.read.ListContents(ctx, gen.ListContentsParams{
 		Q:                 q,
 		CursorCreatedAt:   cursor,
+		CursorID:          cursorID,
 		PageLimit:         limit,
 		RequesterID:       requesterID,
 		CanSeeUnpublished: canSeeUnpublished,
@@ -1143,8 +1479,11 @@ func (s *Service) ListContentsByType(ctx context.Context, contentType, guideCate
 }
 
 // ListContentsBySpace returns a page of content filtered by space_id.
-// Visibility is gated by the supplied filter.
-func (s *Service) ListContentsBySpace(ctx context.Context, spaceID pgtype.UUID, cursor pgtype.Timestamptz, limit int32, filter visibility.VisibilityFilter) ([]gen.ListContentsBySpaceRow, error) {
+// Visibility is gated by the supplied filter. An empty contentTypes lists
+// all types; a non-empty slice restricts to those content_types (the space
+// hub's Blog/Stories/Guides/Discussions tabs — §05 hub-redesign
+// amendment; the Discussions tab passes forum_thread+discussion).
+func (s *Service) ListContentsBySpace(ctx context.Context, spaceID pgtype.UUID, cursor pgtype.Timestamptz, cursorID pgtype.UUID, limit int32, contentTypes []string, filter visibility.VisibilityFilter) ([]gen.ListContentsBySpaceRow, error) {
 	if limit <= 0 || limit > MaxPageSize {
 		limit = DefaultPageSize
 	}
@@ -1153,7 +1492,9 @@ func (s *Service) ListContentsBySpace(ctx context.Context, spaceID pgtype.UUID, 
 
 	contents, err := s.read.ListContentsBySpace(ctx, gen.ListContentsBySpaceParams{
 		SpaceID:           spaceID,
+		ContentTypes:      contentTypes,
 		CursorCreatedAt:   cursor,
+		CursorID:          cursorID,
 		PageLimit:         limit,
 		RequesterID:       requesterID,
 		CanSeeUnpublished: canSeeUnpublished,
@@ -1165,6 +1506,28 @@ func (s *Service) ListContentsBySpace(ctx context.Context, spaceID pgtype.UUID, 
 	}
 
 	return contents, nil
+}
+
+// CountContentsBySpace returns the total number of contents in a space
+// visible under the supplied filter (and matching contentTypes when set) —
+// backs meta.total on GET /spaces/{slug}/content so hub type tabs can show
+// real counts without paginating.
+func (s *Service) CountContentsBySpace(ctx context.Context, spaceID pgtype.UUID, contentTypes []string, filter visibility.VisibilityFilter) (int64, error) {
+	requesterID, canSeeUnpublished, canSeeMembers, canSeePrivate := filter.Params()
+
+	total, err := s.read.CountContentsBySpace(ctx, gen.CountContentsBySpaceParams{
+		SpaceID:           spaceID,
+		ContentTypes:      contentTypes,
+		RequesterID:       requesterID,
+		CanSeeUnpublished: canSeeUnpublished,
+		CanSeeMembers:     canSeeMembers,
+		CanSeePrivate:     canSeePrivate,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("counting contents by space: %w", err)
+	}
+
+	return total, nil
 }
 
 // SearchContentsBySpace returns content within a space whose title matches the
@@ -1297,6 +1660,11 @@ type UpdateContentInput struct {
 	// BypassSpaceCheck lets admins update the primary space without the
 	// per-space membership/permission gate.
 	BypassSpaceCheck bool
+	// SkipThreadAnchorMint suppresses the publish-seam thread mint — used by
+	// the legacy tool-anchor conversion, where the pre-existing tool thread
+	// becomes the guide's thread and a freshly minted shell would only have
+	// to be deleted again.
+	SkipThreadAnchorMint bool
 	// SkipStoryModeration lets moderator callers publish/schedule stories
 	// directly instead of re-entering the §79 in_review queue.
 	SkipStoryModeration bool
@@ -1324,11 +1692,14 @@ func (s *Service) inferJourneyMetadataForUpdate(ctx context.Context, q *gen.Quer
 	}
 
 	src, dst := contentGeoFromFieldValues(fieldValues)
-	if (input.SourceCountry == nil || *input.SourceCountry == "") && src != "" {
+	// Only a nil pointer means "absent" — a non-nil empty string is an
+	// explicit clear (§79 standalone edit contract) and must not be
+	// re-filled from the stored projection.
+	if input.SourceCountry == nil && src != "" {
 		input.SourceCountry = &src
 	}
 
-	if (input.TargetCountry == nil || *input.TargetCountry == "") && dst != "" {
+	if input.TargetCountry == nil && dst != "" {
 		input.TargetCountry = &dst
 	}
 
@@ -1481,16 +1852,23 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		}
 	}
 
-	newSlug := input.Slug
-	if newSlug == "" {
-		newSlug = existing.Slug
-	} else if newSlug != existing.Slug {
-		uniqueSlug, err := s.EnsureUniqueSlug(ctx, newSlug)
-		if err != nil {
-			return gen.UpdateContentRow{}, fmt.Errorf("ensuring unique slug on update: %w", err)
-		}
+	newSlug := existing.Slug
+	if strings.TrimSpace(input.Slug) != "" {
+		candidate := Slugify(input.Slug)
+		if candidate != existing.Slug {
+			if strings.EqualFold(candidate, existing.Slug) {
+				// Canonicalizing a legacy mixed-case row must not collide with
+				// the row itself in the case-insensitive uniqueness lookup.
+				newSlug = candidate
+			} else {
+				uniqueSlug, err := s.EnsureUniqueSlug(ctx, candidate)
+				if err != nil {
+					return gen.UpdateContentRow{}, fmt.Errorf("ensuring unique slug on update: %w", err)
+				}
 
-		newSlug = uniqueSlug
+				newSlug = uniqueSlug
+			}
+		}
 	}
 
 	// Preserve body, body_html, and content_hash on metadata-only updates
@@ -1513,6 +1891,50 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		input.BodyHtml = SanitizeHTML(RenderBodyHTML(input.Body))
 	}
 
+	// §79: the moderation queue is not a dumping ground for empty story
+	// shells. Drafts may stay incomplete; in_review/live rows may not.
+	if existing.ContentType == TypeStory &&
+		(input.Status == StatusInReview || input.Status == StatusPublished || input.Status == StatusScheduled) &&
+		strings.TrimSpace(input.Body) == "" {
+		return gen.UpdateContentRow{}, ErrBodyTooShort
+	}
+
+	// System field_values keys ("_" prefixed — the seo manual lock and any
+	// future internal state) must be merged into a resubmitted bag BEFORE
+	// the derivation logic below runs, not after: the lock checks read the
+	// effective bag, and derivation may deliberately clear the marker — a
+	// later merge would re-add it, undoing the clear. Editorial keys remain
+	// fully replaceable; only the system namespace is merged.
+	if len(input.FieldValues) > 0 && len(existing.FieldValues) > 0 {
+		input.FieldValues = preserveSystemFieldKeys(input.FieldValues, existing.FieldValues)
+	}
+
+	// §14/§29: enforce the one-review slot against the effective post-update
+	// author and product. field_values is wholesale-replacement for reviews,
+	// so an omitted bag preserves the stored product while an author
+	// reassignment still has to be checked.
+	if existing.ContentType == TypeReview {
+		if len(input.FieldValues) > 0 {
+			input.FieldValues = canonicalizeReviewFieldValues(input.FieldValues)
+		}
+		effectiveReviewFields := existing.FieldValues
+		if len(input.FieldValues) > 0 {
+			effectiveReviewFields = input.FieldValues
+		}
+		effectiveAuthor := existing.AuthorID
+		if input.AuthorID.Valid {
+			effectiveAuthor = input.AuthorID
+		}
+		if err := ensureUniqueReviewProduct(ctx, s.write, effectiveAuthor, reviewProductID(effectiveReviewFields), id); err != nil {
+			return gen.UpdateContentRow{}, err
+		}
+		if len(input.FieldValues) > 0 || reviewStatusRequiresComplete(input.Status) {
+			if err := validateReviewFieldValues(ctx, s.write, effectiveReviewFields, reviewStatusRequiresComplete(input.Status)); err != nil {
+				return gen.UpdateContentRow{}, err
+			}
+		}
+	}
+
 	// §30/§43: JCE comparison rows derive seo_indexable — detailed depth +
 	// published + public + enough body words to pass the comparison word
 	// gate. Deriving it here keeps the stored flag correct no matter which
@@ -1523,6 +1945,56 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	if existing.ContentType == TypeComparison {
 		if derived := s.comparisonSeoIndexable(ctx, id, input.Status, input.Visibility, input.Body); derived != nil {
 			input.SeoIndexable = derived
+		}
+	}
+
+	// §43: seo_indexable derives from the substance gate for prose types —
+	// thin rows stay out of the index and fleshed-out rows promote without
+	// a manual flip. The editorial override: an explicit input wins, and
+	// diverging from the derivation stamps the field_values marker that
+	// parks the row in manual mode until the editor realigns with the
+	// derived value. Effective values throughout — a partial PATCH leaves
+	// untouched inputs empty.
+	{
+		effStatus := input.Status
+		if effStatus == "" {
+			effStatus = existing.Status
+		}
+		effVisibility := input.Visibility
+		if effVisibility == "" {
+			effVisibility = existing.Visibility
+		}
+		effBody := input.Body
+		if strings.TrimSpace(effBody) == "" {
+			effBody = existing.Body
+		}
+		effFields := input.FieldValues
+		if len(effFields) == 0 {
+			effFields = existing.FieldValues
+		}
+		if derived := s.deriveSeoIndexable(ctx, existing.ContentType, effStatus, effVisibility, effBody); derived != nil {
+			// "Explicit" means the write actually CHANGES the flag.
+			// Editorial UIs echo the loaded row's value back on unrelated
+			// saves; treating the echo as a deliberate choice would lock
+			// manual mode on the first body edit and kill auto-promotion.
+			explicit := input.SeoIndexable != nil && *input.SeoIndexable != existing.SeoIndexable
+			switch {
+			case explicit:
+				// Explicit write: the editor's value lands as given.
+				// Diverging from the derivation locks manual mode;
+				// aligning with it clears the lock — nothing to remember.
+				if *input.SeoIndexable == *derived {
+					if seoManualLocked(effFields) {
+						input.FieldValues = mergeSeoManualLock(effFields, false)
+					}
+				} else {
+					input.FieldValues = mergeSeoManualLock(effFields, true)
+				}
+			case seoManualLocked(effFields):
+				// Manual mode — the stored editorial choice stands.
+			default:
+				input.SeoIndexable = derived
+			}
 		}
 	}
 
@@ -1596,6 +2068,29 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 
 	params := buildUpdateContentParams(id, input, existing, newSlug, primarySpaceID)
 
+	// §79: canonicalize the duplicate Journey/story_fields country inputs and
+	// validate structured metadata on every story save, not only direct API
+	// submissions. params.FieldValues is already the effective preserve-on-omit
+	// projection, so this also heals older rows when they are edited.
+	var storySource, storyTarget *string
+	if existing.ContentType == TypeStory {
+		storySource, storyTarget = effectiveStoryJourneyForUpdate(
+			input.FieldValues,
+			params.FieldValues,
+			input.SourceCountry,
+			input.TargetCountry,
+			existing.SourceCountry,
+			existing.TargetCountry,
+		)
+		params.SourceCountry = storySource
+		params.TargetCountry = storyTarget
+		params.FieldValues = mergeStoryJourneyFieldValues(params.FieldValues, storySource, storyTarget)
+		if err := validateStoryRelocationYear(params.FieldValues); err != nil {
+			return gen.UpdateContentRow{}, err
+		}
+	}
+	liveStoryUpdate := existing.ContentType == TypeStory && (params.Status == StatusPublished || params.Status == StatusScheduled)
+
 	// BUG-CE-001: a PATCH-driven transition to published must stamp
 	// published_at — the dedicated path stamps it inside UpdateContentStatus.
 	transitionedToPublished := input.Status == StatusPublished && existing.Status != StatusPublished
@@ -1612,6 +2107,14 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	// on the stored ones.
 	transitionedToLive := (input.Status == StatusPublished || input.Status == StatusScheduled) &&
 		existing.Status != input.Status
+	if liveStoryUpdate {
+		// §79: the wall-projection invariant applies to every update that
+		// leaves the story live, not only transitions — a PATCH must not
+		// clear the destination of an already-published story either.
+		if _, _, _, err := storyPublicationProjection(existing.ContentType, params.FieldValues, storySource, storyTarget); err != nil {
+			return gen.UpdateContentRow{}, err
+		}
+	}
 	if transitionedToLive {
 		// The resolved primarySpaceID already reflects this update's
 		// space_id input or the stored primary — only fall back to the
@@ -1643,7 +2146,15 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		if effectiveGuideCategory == nil && !input.ClearGuideCategory {
 			effectiveGuideCategory = existing.GuideCategory
 		}
-		if err := s.validateRequiredFields(ctx, existing.ContentType, effectiveGuideCategory, effectiveFields); err != nil {
+		validationFields := effectiveFields
+		if existing.ContentType == TypeStory {
+			var err error
+			validationFields, _, _, err = storyPublicationProjection(existing.ContentType, params.FieldValues, storySource, storyTarget)
+			if err != nil {
+				return gen.UpdateContentRow{}, err
+			}
+		}
+		if err := s.validateRequiredFields(ctx, existing.ContentType, effectiveGuideCategory, validationFields); err != nil {
 			return gen.UpdateContentRow{}, err
 		}
 	}
@@ -1656,6 +2167,9 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		var err error
 		content, err = write.UpdateContent(ctx, params)
 		if err != nil {
+			if isDuplicateReviewViolation(err) {
+				return ErrDuplicateReview
+			}
 			return fmt.Errorf("updating content: %w", err)
 		}
 
@@ -1678,6 +2192,15 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 			FeaturedImageID: params.FeaturedImageID,
 		}); err != nil {
 			return fmt.Errorf("syncing media fields: %w", err)
+		}
+
+		// §79: a PATCH can itself be the publish/schedule transition. In that
+		// case the wall projection must succeed inside the same transaction;
+		// otherwise a moderator-approved story can go live with no wall row.
+		if liveStoryUpdate {
+			if err := s.syncStoryMeta(ctx, write, content.ID, storySource, storyTarget, params.FieldValues); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -1744,7 +2267,7 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	// §79: keep story_meta in sync after story updates through the generic
 	// contents pipeline. Journey pointers fall back to the stored values —
 	// the UPDATE uses COALESCE, so nil means "unchanged".
-	if existing.ContentType == TypeStory {
+	if existing.ContentType == TypeStory && !liveStoryUpdate {
 		src := input.SourceCountry
 		if src == nil {
 			src = existing.SourceCountry
@@ -1755,11 +2278,8 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 			dst = existing.TargetCountry
 		}
 
-		s.syncStoryMeta(ctx, s.write, content.ID, src, dst, params.FieldValues)
+		s.syncStoryMetaBestEffort(ctx, s.write, content.ID, src, dst, params.FieldValues)
 	}
-
-	// Record slug change for 301 redirect.
-	s.RecordSlugChange(ctx, EntityContent, id, existing.Slug, newSlug)
 
 	// Create a revision.
 	if _, err := s.write.CreateContentRevision(ctx, gen.CreateContentRevisionParams{
@@ -1848,6 +2368,15 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	// opt-out toggles, plain edits. The task fans out Create/Update or
 	// Delete{tombstone} off current state, so the emit stays unconditional.
 	worker.EnqueueFederationFanout(ctx, content.ID)
+
+	if content.ContentType == TypeReview {
+		syncProductReviewStats(ctx, content.FieldValues)
+		// A product reassignment is not part of the public contract, but if a
+		// moderator repairs one, the previously linked product must lose the row.
+		if existing.ContentType == TypeReview && reviewProductID(existing.FieldValues) != reviewProductID(content.FieldValues) {
+			syncProductReviewStats(ctx, existing.FieldValues)
+		}
+	}
 
 	return content, nil
 }
@@ -2065,14 +2594,39 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 		return gen.UpdateContentStatusRow{}, fmt.Errorf("getting content for status change: %w", err)
 	}
 
-	if status == StatusPublished || status == StatusScheduled {
+	if row.ContentType == TypeReview && reviewStatusRequiresComplete(status) {
+		if err := validateReviewFieldValues(ctx, s.write, row.FieldValues, true); err != nil {
+			return gen.UpdateContentStatusRow{}, err
+		}
+	}
+
+	if row.ContentType == TypeStory && (status == StatusInReview || status == StatusPublished || status == StatusScheduled) &&
+		strings.TrimSpace(row.Body) == "" {
+		return gen.UpdateContentStatusRow{}, ErrBodyTooShort
+	}
+
+	liveTransition := status == StatusPublished || status == StatusScheduled
+	liveStory := liveTransition && row.ContentType == TypeStory
+	storyFields := row.FieldValues
+	var storySource, storyTarget *string
+	if liveTransition {
 		if err := hasPrimarySpace(ctx, s.read, id); err != nil {
 			return gen.UpdateContentStatusRow{}, err
 		}
 
+		validationFields := row.FieldValues
+		if liveStory {
+			var err error
+			storyFields, storySource, storyTarget, err = storyPublicationProjection(row.ContentType, row.FieldValues, row.SourceCountry, row.TargetCountry)
+			if err != nil {
+				return gen.UpdateContentStatusRow{}, err
+			}
+			validationFields = storyFields
+		}
+
 		// BUG-CE-009: required custom fields are enforced server-side on
 		// publish transitions — the gate.ts required-field check is UI-only.
-		if err := s.validateRequiredFields(ctx, row.ContentType, row.GuideCategory, row.FieldValues); err != nil {
+		if err := s.validateRequiredFields(ctx, row.ContentType, row.GuideCategory, validationFields); err != nil {
 			return gen.UpdateContentStatusRow{}, err
 		}
 	}
@@ -2087,9 +2641,37 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 		params.SeoIndexable = s.comparisonSeoIndexable(ctx, id, status, row.Visibility, row.Body)
 	}
 
-	content, err := s.write.UpdateContentStatus(ctx, params)
+	// Same substance derivation on status transitions — publish/archive
+	// are inputs to it, so the flag cannot go stale. A manual-locked row
+	// keeps its editorial override.
+	if seoDerivableContentType(row.ContentType) && row.ContentType != TypeComparison && !seoManualLocked(row.FieldValues) {
+		params.SeoIndexable = s.deriveSeoIndexable(ctx, row.ContentType, status, row.Visibility, row.Body)
+	}
+
+	var content gen.UpdateContentStatusRow
+	runStatusUpdate := func(q *gen.Queries) error {
+		// §79: publish/schedule is the final wall-projection gate. Sync inside
+		// the same transaction as the status mutation so a legacy row can be
+		// healed, while a failed projection can never become live invisibly.
+		if liveStory {
+			if err := s.syncStoryMeta(ctx, q, id, storySource, storyTarget, storyFields); err != nil {
+				return err
+			}
+		}
+		var err error
+		content, err = q.UpdateContentStatus(ctx, params)
+		if err != nil {
+			return fmt.Errorf("updating content status: %w", err)
+		}
+		return nil
+	}
+	if s.db != nil {
+		err = db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error { return runStatusUpdate(q) })
+	} else {
+		err = runStatusUpdate(s.write)
+	}
 	if err != nil {
-		return gen.UpdateContentStatusRow{}, fmt.Errorf("updating content status: %w", err)
+		return gen.UpdateContentStatusRow{}, err
 	}
 
 	// Ensure a content_scores row exists when content is published. The feed
@@ -2161,10 +2743,169 @@ func (s *Service) UpdateContentStatus(ctx context.Context, id pgtype.UUID, statu
 	// the object was previously delivered.
 	worker.EnqueueFederationFanout(ctx, content.ID)
 
+	if content.ContentType == TypeReview {
+		syncProductReviewStats(ctx, content.FieldValues)
+	}
+
 	return content, nil
 }
 
-// comparisonSeoIndexable derives the stored seo_indexable flag for a
+// seoIndexableManualKey is the field_values marker recording a deliberate
+// editorial seo_indexable override. Derivation owns the flag while no
+// marker exists; an explicit write that diverges from the derived value
+// stamps the marker and derivation steps aside until the editor realigns
+// (explicit value matching the derivation clears it — nothing left to
+// remember). The leading underscore keeps it out of the details card.
+const seoIndexableManualKey = "_seo_indexable_manual"
+
+// seoManualLocked reports whether the effective field values carry the
+// manual-override marker.
+func seoManualLocked(fieldValues []byte) bool {
+	if len(fieldValues) == 0 {
+		return false
+	}
+	var fv map[string]any
+	if err := json.Unmarshal(fieldValues, &fv); err != nil {
+		return false
+	}
+	v, _ := fv[seoIndexableManualKey].(bool)
+	return v
+}
+
+// preserveSystemFieldKeys merges "_" prefixed keys from the stored bag
+// into an incoming resubmission. Keys in that namespace are system
+// implementation state, never editorial data — the details card already
+// hides them, and no editor payload constructs them. A corrupt bag on
+// either side passes the incoming bag through unchanged: dropping
+// editorial data to save a flag would be worse than losing the flag.
+func preserveSystemFieldKeys(incoming, stored []byte) []byte {
+	var inMap, storedMap map[string]any
+	if err := json.Unmarshal(incoming, &inMap); err != nil {
+		return incoming
+	}
+	if err := json.Unmarshal(stored, &storedMap); err != nil {
+		return incoming
+	}
+	merged := false
+	for k, v := range storedMap {
+		if strings.HasPrefix(k, "_") {
+			if _, ok := inMap[k]; !ok {
+				inMap[k] = v
+				merged = true
+			}
+		}
+	}
+	if !merged {
+		return incoming
+	}
+	out, err := json.Marshal(inMap)
+	if err != nil {
+		return incoming
+	}
+	return out
+}
+
+// mergeSeoManualLock returns the field values with the marker set or
+// removed, preserving every other key. base is the effective field bag
+// (the update's own when resubmitted, else the stored row's).
+func mergeSeoManualLock(base []byte, locked bool) []byte {
+	fv := map[string]any{}
+	if len(base) > 0 {
+		// A corrupt bag must not be clobbered — leave it untouched rather
+		// than dropping editorial data to record a flag.
+		if err := json.Unmarshal(base, &fv); err != nil {
+			return base
+		}
+	}
+	if locked {
+		fv[seoIndexableManualKey] = true
+	} else {
+		delete(fv, seoIndexableManualKey)
+	}
+	out, err := json.Marshal(fv)
+	if err != nil {
+		return base
+	}
+	return out
+}
+
+// seoDerivableContentType reports whether seo_indexable derives from the
+// substance gate for the type (§43). Discussions and forum threads are
+// excluded: a thread's substance is its comment stream, not the body —
+// their indexing follows the discussion quality gate (canonical shells,
+// discussion_min_comments) rather than word count. Comparison rows derive
+// through the JCE depth-aware path instead (comparisonSeoIndexable),
+// which takes precedence in the write paths.
+func seoDerivableContentType(contentType string) bool {
+	return seoderive.DerivableContentType(contentType)
+}
+
+// deriveSeoIndexable computes the substance-gated flag: published +
+// public + body words past the per-type §43 gate
+// (seo.sitemap.{type}_min_words, falling back to
+// seo.sitemap.content_min_words, then the spec defaults). This replaces
+// the manual toggle for prose types — thin content stays out of the
+// index no matter which write path lands the row, and fleshed-out
+// content promotes automatically.
+func (s *Service) deriveSeoIndexable(ctx context.Context, contentType, status, visibility, body string) *bool {
+	if !seoDerivableContentType(contentType) {
+		return nil
+	}
+	lookup := func(key string, def int) int { return def }
+	if s.settings != nil {
+		lookup = func(key string, def int) int { return s.settings.GetIntOr(ctx, key, def) }
+	}
+	v := ProseSeoIndexable(status, visibility, body, SeoMinWordsForType(lookup, contentType))
+	return &v
+}
+
+// SeoDerivableContentType reports whether the word-count derivation governs
+// a content type — exported for raw-write paths (the scheduled-publish
+// worker) that must apply the same dispatch.
+func SeoDerivableContentType(contentType string) bool {
+	return seoderive.DerivableContentType(contentType)
+}
+
+// SeoMinWordsForType resolves the §43 substance gate for a prose type:
+// seo.sitemap.{type}_min_words where the type has its own key, else the
+// content fallback. lookup mirrors system_settings access (key, default)
+// — pass a default-echo func for spec defaults. Shared by the service
+// derivation and the scheduled-publish worker so the dispatch cannot drift.
+func SeoMinWordsForType(lookup func(key string, def int) int, contentType string) int {
+	return seoderive.MinWordsForType(lookup, contentType)
+}
+
+// ProseSeoIndexable is the pure §43 substance gate: published + public +
+// body words past the per-type threshold. Exported for the ingestion
+// pipelines (intelligence promoter) that write rows through raw sqlc and
+// therefore bypass the service-layer derivation — machine content must
+// obey the same gate or thin rows index while editorial rows don't.
+func ProseSeoIndexable(status, visibility, body string, minWords int) bool {
+	return seoderive.ProseIndexable(status, visibility, body, minWords)
+}
+
+// SeoManualLocked reports whether the field_values bag carries the sticky
+// manual-override marker. Exported for the same raw-write pipelines: a
+// row an editor explicitly pinned must not be re-derived by machine
+// updates any more than by service writes.
+func SeoManualLocked(fieldValues []byte) bool {
+	return seoderive.ManualLocked(fieldValues)
+}
+
+// DefaultGuideMinWords exposes the §43 spec default for guide substance —
+// the fallback the service derivation uses when seo.sitemap.guide_min_words
+// is unset, so raw-write pipelines share one fallback chain.
+func DefaultGuideMinWords() int {
+	return seoderive.DefaultGuideMinWords()
+}
+
+// DefaultContentMinWords exposes the §43 fallback substance gate for prose
+// types without their own seo.sitemap.{type}_min_words key.
+func DefaultContentMinWords() int {
+	return seoderive.DefaultContentMinWords()
+}
+
+// comparisonSeoIndexable derives the stored seo_indexable flag for a// comparisonSeoIndexable derives the stored seo_indexable flag for a
 // comparison row: the JCE depth from comparison_content_metadata, the
 // effective status/visibility, and the body's word count against
 // seo.sitemap.comparison_min_words (§43). The same derivation runs on every
@@ -2262,18 +3003,54 @@ func (s *Service) ScheduleContent(ctx context.Context, id pgtype.UUID, publishAt
 		return gen.ScheduleContentRow{}, err
 	}
 
+	if row.ContentType == TypeStory && strings.TrimSpace(row.Body) == "" {
+		return gen.ScheduleContentRow{}, ErrBodyTooShort
+	}
+
+	storyFields := row.FieldValues
+	var storySource, storyTarget *string
+	validationFields := row.FieldValues
+	liveStory := row.ContentType == TypeStory
+	if liveStory {
+		var err error
+		storyFields, storySource, storyTarget, err = storyPublicationProjection(row.ContentType, row.FieldValues, row.SourceCountry, row.TargetCountry)
+		if err != nil {
+			return gen.ScheduleContentRow{}, err
+		}
+		validationFields = storyFields
+	}
+
 	// BUG-CE-009: required custom fields are enforced server-side on
 	// schedule transitions — the gate.ts required-field check is UI-only.
-	if err := s.validateRequiredFields(ctx, row.ContentType, row.GuideCategory, row.FieldValues); err != nil {
+	if err := s.validateRequiredFields(ctx, row.ContentType, row.GuideCategory, validationFields); err != nil {
 		return gen.ScheduleContentRow{}, err
 	}
 
-	content, err := s.write.ScheduleContent(ctx, gen.ScheduleContentParams{
-		PublishAt: pgtype.Timestamptz{Time: publishAt, Valid: true},
-		ID:        id,
-	})
+	var content gen.ScheduleContentRow
+	runSchedule := func(q *gen.Queries) error {
+		// Same transactional wall-projection invariant as publish (§79).
+		if liveStory {
+			if err := s.syncStoryMeta(ctx, q, id, storySource, storyTarget, storyFields); err != nil {
+				return err
+			}
+		}
+		var err error
+		content, err = q.ScheduleContent(ctx, gen.ScheduleContentParams{
+			PublishAt: pgtype.Timestamptz{Time: publishAt, Valid: true},
+			ID:        id,
+		})
+		if err != nil {
+			return fmt.Errorf("scheduling content: %w", err)
+		}
+		return nil
+	}
+	if s.db != nil {
+		err = db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error { return runSchedule(q) })
+	} else {
+		err = runSchedule(s.write)
+	}
 	if err != nil {
-		return gen.ScheduleContentRow{}, fmt.Errorf("scheduling content: %w", err)
+		return gen.ScheduleContentRow{}, err
 	}
 
 	// status='scheduled' content is not indexable — re-sync removes any stale
@@ -2578,6 +3355,10 @@ func (s *Service) DeleteContent(ctx context.Context, id pgtype.UUID) error {
 	// Unified-discussion spec: the canonical discussion thread dies with
 	// its content row — /thread/{slug} 404s and drops out of listings.
 	s.maybeDeleteThreadAnchor(ctx, existing.ContentType, id)
+
+	if existing.ContentType == TypeReview {
+		syncProductReviewStats(ctx, existing.FieldValues)
+	}
 
 	return nil
 }

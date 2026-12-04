@@ -208,9 +208,10 @@ type PermChecker interface {
 
 // Service provides wallet operations with reader/writer pool separation.
 type Service struct {
-	store    *Store
-	db       *db.DB
-	enqueuer walletEnqueuer
+	tipClawback tipClawbackFunc
+	store       *Store
+	db          *db.DB
+	enqueuer    walletEnqueuer
 	// perms is the optional RBAC resolver — injected for grant-gated
 	// member flows (credit purchases while the killswitch is off).
 	perms PermChecker

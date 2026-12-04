@@ -20,6 +20,9 @@ WHERE c.status = 'published'
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT $1
 `
@@ -79,6 +82,9 @@ WHERE c.status = 'published'
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT $2
 `
@@ -224,9 +230,12 @@ JOIN users u ON c.author_id = u.id
 JOIN spaces s ON c.space_id = s.id
 WHERE c.status = 'published'
  AND c.visibility = 'public'
- AND s.slug = $1
+ AND LOWER(s.slug) = LOWER($1)
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT $2
 `
@@ -286,9 +295,12 @@ JOIN content_tags ct ON ct.content_id = c.id
 JOIN tags t ON ct.tag_id = t.id
 WHERE c.status = 'published'
  AND c.visibility = 'public'
- AND t.slug = $1
+ AND LOWER(t.slug) = LOWER($1)
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT $2
 `
@@ -357,6 +369,9 @@ WHERE c.status = 'published'
                                         OR lower(ux.public_username) = lower($1))))
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT $2
 `

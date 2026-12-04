@@ -4,7 +4,8 @@ import type { RequestEvent } from '@sveltejs/kit';
 import type { ApiErr, ApiOk, ListMeta } from '#lib/types/index.js';
 
 /** Server-only base URL for the Go backend (no /api/v1 suffix). */
-export const API_BASE = PRIVATE_API_BASE_URL ?? 'http://localhost:8080';
+export const API_BASE =
+	process.env.PRIVATE_API_BASE_URL || PRIVATE_API_BASE_URL || 'http://localhost:8080';
 export const API_V1 = `${API_BASE}/api/v1`;
 
 /**

@@ -57,6 +57,24 @@ describe('ComposerState lifecycle', () => {
 		expect(deps.patch).toHaveBeenCalledTimes(1);
 	});
 
+	it('adopts the canonical slug returned by create', async () => {
+		deps.create = vi.fn().mockResolvedValue(ok({ id: 'c1', slug: 's-2' }, 201));
+		const s = makeState(deps);
+		s.markDirty();
+		await s.flush();
+		expect(s.serverSlug).toBe('s-2');
+	});
+
+	it('adopts a canonical slug returned by patch', async () => {
+		deps.patch = vi.fn().mockResolvedValue(ok({ id: 'c1', slug: 'renamed-2' }));
+		const s = makeState(deps);
+		s.markDirty();
+		await s.flush();
+		s.markDirty();
+		await s.flush();
+		expect(s.serverSlug).toBe('renamed-2');
+	});
+
 	it('single-flight: overlapping flushes create once', async () => {
 		let resolve!: (v: unknown) => void;
 		deps.create = vi.fn().mockReturnValue(new Promise((r) => (resolve = r)));

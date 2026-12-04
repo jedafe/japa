@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,6 +82,12 @@ type PricingPlan struct {
 	Yearly      PlanPricing   `json:"yearly"`
 	Highlighted bool          `json:"highlighted"`
 	Tier        string        `json:"tier"`
+	// Subscribable reports whether POST /subscriptions accepts a plan code
+	// derived from this slug ({slug}_monthly|{slug}_yearly). §17 wires
+	// recurring billing to the pro/business codes only — admin can create
+	// arbitrary display plans, but without the flag the subscribe flow
+	// offers plans that always fail with `invalid`.
+	Subscribable bool `json:"subscribable"`
 }
 
 // ptrString dereferences a *string safely, returning "" for nil.
@@ -110,6 +117,11 @@ type PaymentProviderInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Enabled     bool   `json:"enabled"`
+	// Recurring reports whether the provider can run subscription
+	// (recurring) checkout — §17/ADR-012: Stripe and Paystack only. One-time
+	// providers (credit, crypto, manual) must not be offered for
+	// POST /subscriptions — checkout fails validation for them.
+	Recurring bool `json:"recurring"`
 }
 
 // ListPricingPlans handles GET /api/v1/pricing/plans.
@@ -127,14 +139,15 @@ func (h *Handlers) ListPricingPlans(w http.ResponseWriter, r *http.Request) {
 			var features []PlanFeature
 			_ = json.Unmarshal(p.Features, &features)
 			plans = append(plans, PricingPlan{
-				ID:          p.Slug,
-				Name:        p.Name,
-				Description: p.Description,
-				Highlighted: p.Highlighted,
-				Features:    features,
-				Monthly:     PlanPricing{Amount: p.MonthlyAmount, Currency: p.Currency},
-				Yearly:      PlanPricing{Amount: p.YearlyAmount, Currency: p.Currency},
-				Tier:        ptrString(p.Tier),
+				ID:           p.Slug,
+				Name:         p.Name,
+				Description:  p.Description,
+				Highlighted:  p.Highlighted,
+				Features:     features,
+				Monthly:      PlanPricing{Amount: p.MonthlyAmount, Currency: p.Currency},
+				Yearly:       PlanPricing{Amount: p.YearlyAmount, Currency: p.Currency},
+				Tier:         ptrString(p.Tier),
+				Subscribable: isValidSubscriptionPlan(p.Slug + "_monthly"),
 			})
 		}
 
@@ -174,9 +187,10 @@ func (h *Handlers) ListPricingPlans(w http.ResponseWriter, r *http.Request) {
 				{Text: "Advanced analytics", Included: false},
 				{Text: "Custom branding", Included: false},
 			},
-			Monthly: PlanPricing{Amount: 0, Currency: currency},
-			Yearly:  PlanPricing{Amount: 0, Currency: currency},
-			Tier:    "regular",
+			Monthly:      PlanPricing{Amount: 0, Currency: currency},
+			Yearly:       PlanPricing{Amount: 0, Currency: currency},
+			Tier:         "regular",
+			Subscribable: false,
 		},
 		{
 			ID:          "pro",
@@ -192,9 +206,10 @@ func (h *Handlers) ListPricingPlans(w http.ResponseWriter, r *http.Request) {
 				{Text: "Document verification", Included: true},
 				{Text: "Custom branding", Included: false},
 			},
-			Monthly: PlanPricing{Amount: proMonthly, Currency: currency},
-			Yearly:  PlanPricing{Amount: proYearly, Currency: currency},
-			Tier:    "pro",
+			Monthly:      PlanPricing{Amount: proMonthly, Currency: currency},
+			Yearly:       PlanPricing{Amount: proYearly, Currency: currency},
+			Tier:         "pro",
+			Subscribable: true,
 		},
 		{
 			ID:          "business",
@@ -211,9 +226,10 @@ func (h *Handlers) ListPricingPlans(w http.ResponseWriter, r *http.Request) {
 				{Text: "Advanced analytics", Included: true},
 				{Text: "Custom branding", Included: true},
 			},
-			Monthly: PlanPricing{Amount: bizMonthly, Currency: currency},
-			Yearly:  PlanPricing{Amount: bizYearly, Currency: currency},
-			Tier:    "business",
+			Monthly:      PlanPricing{Amount: bizMonthly, Currency: currency},
+			Yearly:       PlanPricing{Amount: bizYearly, Currency: currency},
+			Tier:         "business",
+			Subscribable: true,
 		},
 	}
 
@@ -237,12 +253,14 @@ func (h *Handlers) ListPaymentProviders(w http.ResponseWriter, r *http.Request) 
 			Name:        "Paystack",
 			Description: "Card, bank transfer, USSD",
 			Enabled:     registered[ProviderPaystack],
+			Recurring:   true, // §17/ADR-012: subscription-capable
 		},
 		{
 			ID:          ProviderStripe,
 			Name:        "Stripe",
 			Description: "International cards",
 			Enabled:     registered[ProviderStripe],
+			Recurring:   true, // §17/ADR-012: subscription-capable
 		},
 		{
 			ID:          ProviderNOWPayments,
@@ -318,6 +336,23 @@ func handleServiceError(w http.ResponseWriter, err error) {
 		// plan_not_configured, so 503 rather than a misleading 500.
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "provider_not_configured",
 			"This payment provider is not configured on this deployment")
+		return
+	}
+	if errors.Is(err, ErrProviderFailure) {
+		// §17: provider-first calls must surface upstream failure as 502,
+		// not a generic 500 — a 500 invites retry where the provider call
+		// may already have succeeded (divergence).
+		errpkg.WriteError(w, http.StatusBadGateway, "provider_error",
+			"The payment provider could not complete the request")
+		return
+	}
+	if errors.Is(err, ErrRefundExceedsBalance) {
+		errpkg.WriteError(w, http.StatusConflict, "refund_exceeds_balance", err.Error())
+		return
+	}
+	if errors.Is(err, ErrSubscriptionCheckoutInProgress) {
+		errpkg.WriteError(w, http.StatusConflict, "subscription_checkout_in_progress",
+			"A subscription checkout is already in progress — finish or let it expire first")
 		return
 	}
 	errpkg.HandleServiceError(w, err)
@@ -617,6 +652,7 @@ func (h *Handlers) HandleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	event.RawPayload = body
 	event.EventID = extractStripeEventID(event.Payload)
 	event.ProviderRef = extractStripeProviderRef(event.Payload)
+	event.AlternateProviderRef = extractStripePaymentIntentRef(event.Payload)
 	event.EventType, _ = event.Payload["type"].(string)
 
 	// Resolve payment status from the Stripe event type.
@@ -709,6 +745,23 @@ func resolvePaystackStatus(event WebhookEvent) string {
 		return "succeeded"
 	case "refund.processed":
 		return "refunded"
+	case "charge.dispute.create", "charge.dispute.remind":
+		return "disputed"
+	case "charge.dispute.resolve":
+		if data, ok := event.Payload["data"].(map[string]interface{}); ok {
+			switch data["resolution"] {
+			case "merchant-accepted":
+				return "refunded"
+			case "declined":
+				// Paystack uses "declined" for the merchant's evidence response.
+				// Treat it as a win only when the dispute object itself is final;
+				// an awaiting-bank-feedback response keeps the payment disputed.
+				if data["status"] == "resolved" {
+					return "succeeded"
+				}
+			}
+		}
+		return "disputed"
 	case "not.processed", "transfer.failed", "charge.failed":
 		return "failed"
 	}
@@ -728,6 +781,38 @@ func resolveStripeStatus(event WebhookEvent) string {
 		return "failed"
 	case "charge.refunded":
 		return "refunded"
+	case "checkout.session.completed":
+		// Checkout completion is only a payment success when the session is
+		// actually paid; async methods can complete checkout before funds move.
+		if data, ok := event.Payload["data"].(map[string]interface{}); ok {
+			if obj, ok := data["object"].(map[string]interface{}); ok {
+				switch obj["payment_status"] {
+				case "paid", "no_payment_required":
+					return "succeeded"
+				}
+			}
+		}
+		return "processing"
+	case "checkout.session.async_payment_succeeded":
+		return "succeeded"
+	case "checkout.session.async_payment_failed", "checkout.session.expired":
+		return "failed"
+	case "charge.dispute.created", "charge.dispute.updated", "charge.dispute.funds_withdrawn":
+		return "disputed"
+	case "charge.dispute.funds_reinstated":
+		return "succeeded"
+	case "charge.dispute.closed":
+		if data, ok := event.Payload["data"].(map[string]interface{}); ok {
+			if obj, ok := data["object"].(map[string]interface{}); ok {
+				switch obj["status"] {
+				case "lost":
+					return "refunded"
+				case "won", "warning_closed":
+					return "succeeded"
+				}
+			}
+		}
+		return "disputed"
 	}
 
 	return "processing"
@@ -815,6 +900,13 @@ func extractPaystackProviderRef(payload map[string]interface{}) string {
 		if ref, ok := data["reference"].(string); ok && ref != "" {
 			return ref
 		}
+		// Dispute payloads wrap the original transaction; the dispute row
+		// itself has no reference matching payments.provider_ref.
+		if tx, ok := data["transaction"].(map[string]interface{}); ok {
+			if ref, ok := tx["reference"].(string); ok && ref != "" {
+				return ref
+			}
+		}
 	}
 
 	return ""
@@ -836,14 +928,39 @@ func extractStripeEventID(payload map[string]interface{}) string {
 func extractStripeProviderRef(payload map[string]interface{}) string {
 	if data, ok := payload["data"].(map[string]interface{}); ok {
 		if obj, ok := data["object"].(map[string]interface{}); ok {
+			objectKind, _ := obj["object"].(string)
+			id, _ := obj["id"].(string)
+			// Dispute and charge objects point at the payment intent; the
+			// dp_/ch_ object id itself never matches payments.provider_ref.
+			// A checkout session is different: its own cs_ id is the initial
+			// provider_ref until the worker migrates the row to the payment intent.
+			if objectKind != "checkout.session" && !strings.HasPrefix(id, "cs_") {
+				if pi, ok := obj["payment_intent"].(string); ok && pi != "" {
+					return pi
+				}
+			}
 			// For payment_intent.succeeded, object.id is the payment intent ID.
 			// For checkout.session.completed, object.id is the checkout session ID.
-			if id, ok := obj["id"].(string); ok && id != "" {
+			if id != "" {
 				return id
 			}
 		}
 	}
 
+	return ""
+}
+
+// extractStripePaymentIntentRef returns the canonical payment-intent reference
+// carried by a Checkout Session. The worker uses it as a retry-safe alternate
+// while migrating the payment row from the checkout-session reference.
+func extractStripePaymentIntentRef(payload map[string]interface{}) string {
+	if data, ok := payload["data"].(map[string]interface{}); ok {
+		if obj, ok := data["object"].(map[string]interface{}); ok {
+			if pi, ok := obj["payment_intent"].(string); ok {
+				return pi
+			}
+		}
+	}
 	return ""
 }
 
@@ -988,8 +1105,10 @@ func (h *Handlers) RefundPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if input.Amount > payment.Amount {
-		errpkg.WriteError(w, http.StatusBadRequest, "invalid_amount", "Refund amount cannot exceed payment amount")
+	// Cap at the NET charged (gross − discount); the service enforces the
+	// cumulative cap across prior refunds.
+	if input.Amount > payment.Amount-payment.DiscountAmount {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_amount", "Refund amount cannot exceed amount paid")
 		return
 	}
 
@@ -1662,8 +1781,18 @@ func (h *Handlers) GetDiscountCodeUsage(w http.ResponseWriter, r *http.Request) 
 
 // DeleteSubscription handles DELETE /subscriptions/:id.
 // Verifies the subscription belongs to the authenticated user before
-// soft-deleting — without this check any user in the platform could delete
+// mutating — without this check any user in the platform could delete
 // another user's subscription by ID enumeration (BUG-P003).
+//
+// §17: cancel calls the provider first, then mutates local state — a
+// local-only cancel diverges (provider keeps billing) and a row marked
+// 'canceled' outright escapes the expiry sweep, so the granted tier is
+// never revoked. Rows with a live provider subscription (active, trialing,
+// past_due) therefore go through Service.CancelSubscription (provider
+// cancel-at-period-end + local pending-cancel flag; the sweep expires the
+// row and revokes the tier at current_period_end). Rows that already ended
+// (canceled/expired) have no provider subscription to stop and get the
+// local mark only.
 func (h *Handlers) DeleteSubscription(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.requireUser(w, r)
 	if !ok {
@@ -1685,6 +1814,18 @@ func (h *Handlers) DeleteSubscription(w http.ResponseWriter, r *http.Request) {
 
 	if sub.UserID != user.UserID {
 		errpkg.WriteError(w, http.StatusForbidden, "subscription_not_owned", "You do not have access to this subscription")
+		return
+	}
+
+	// Active, trialing, and past_due rows all have a live provider
+	// subscription to stop — canceled/expired rows do not.
+	if sub.Status == SubscriptionStatusActive || sub.Status == SubscriptionStatusTrialing || sub.Status == SubscriptionStatusPastDue {
+		if _, err := h.Service.CancelSubscription(r.Context(), id); err != nil {
+			handleServiceError(w, err)
+			return
+		}
+
+		errpkg.WriteJSON(w, http.StatusNoContent, nil)
 		return
 	}
 
@@ -1740,6 +1881,57 @@ type AdminPlanInput struct {
 	SortOrder     int32              `json:"sort_order"`
 	Status        string             `json:"status"`
 	Tier          *string            `json:"tier"`
+}
+
+// adminPlanSlugPattern constrains plan slugs — they are interpolated into
+// subscription plan codes ({slug}_{monthly|yearly}) and provider settings
+// keys, so anything outside [a-z0-9_-] produces unreachable config.
+var adminPlanSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+var adminPlanCurrencyPattern = regexp.MustCompile(`^[A-Za-z]{3}$`)
+
+// validateAdminPlanInput returns a machine-readable error code when the
+// create/update payload is malformed. Without this, bad values surfaced as
+// CHECK-constraint 500s (tier) or silently invisible plans (unknown status,
+// negative amounts).
+func validateAdminPlanInput(input *AdminPlanInput, requireIdentity bool) string {
+	if requireIdentity {
+		if input.Name == "" || input.Slug == "" {
+			return "missing_fields"
+		}
+	}
+
+	if input.Slug != "" && !adminPlanSlugPattern.MatchString(input.Slug) {
+		return "invalid_slug"
+	}
+
+	if input.Status != "" && input.Status != "active" && input.Status != "inactive" {
+		return "invalid_status"
+	}
+
+	if input.Tier != nil && *input.Tier != "" {
+		switch *input.Tier {
+		case "regular", "pro", "business":
+		default:
+			return "invalid_tier"
+		}
+	}
+
+	if input.MonthlyAmount < 0 || input.YearlyAmount < 0 {
+		return "invalid_amount"
+	}
+
+	if input.Currency != "" && !adminPlanCurrencyPattern.MatchString(input.Currency) {
+		return "invalid_currency"
+	}
+
+	for _, f := range input.Features {
+		if strings.TrimSpace(f.Text) == "" {
+			return "invalid_features"
+		}
+	}
+
+	return ""
 }
 
 // AdminPlanResponse is the JSON-serializable plan shape returned by admin endpoints.
@@ -1824,8 +2016,8 @@ func (h *Handlers) CreateAdminPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if input.Name == "" || input.Slug == "" {
-		errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "name and slug are required")
+	if code := validateAdminPlanInput(&input, true); code != "" {
+		errpkg.WriteError(w, http.StatusBadRequest, code, "Invalid plan payload")
 		return
 	}
 
@@ -1835,9 +2027,14 @@ func (h *Handlers) CreateAdminPlan(w http.ResponseWriter, r *http.Request) {
 
 	if input.Currency == "" {
 		input.Currency = "NGN"
+	} else {
+		input.Currency = strings.ToUpper(input.Currency)
 	}
 
 	featuresJSON, _ := json.Marshal(input.Features)
+	if input.Features == nil {
+		featuresJSON = []byte("[]")
+	}
 
 	plan, err := gen.New(h.Service.db.Writer).CreateSubscriptionPlan(r.Context(), gen.CreateSubscriptionPlanParams{
 		Slug:          input.Slug,
@@ -1880,7 +2077,21 @@ func (h *Handlers) UpdateAdminPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	featuresJSON, _ := json.Marshal(input.Features)
+	if code := validateAdminPlanInput(&input, false); code != "" {
+		errpkg.WriteError(w, http.StatusBadRequest, code, "Invalid plan payload")
+		return
+	}
+
+	if input.Currency != "" {
+		input.Currency = strings.ToUpper(input.Currency)
+	}
+
+	// features is the only field that may be legitimately absent in a PATCH —
+	// nil must keep the stored JSONB (query COALESCEs), not write literal 'null'.
+	var featuresJSON []byte
+	if input.Features != nil {
+		featuresJSON, _ = json.Marshal(input.Features)
+	}
 
 	plan, err := gen.New(h.Service.db.Writer).UpdateSubscriptionPlan(r.Context(), gen.UpdateSubscriptionPlanParams{
 		ID: id,

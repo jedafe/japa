@@ -498,6 +498,16 @@
 		queueMicrotask(() => { picking = false; });
 	}
 
+	function exactQueryMatch(items: AutocompleteItem[], q: string): boolean {
+		const normalized = q.trim().toLowerCase();
+		return items.some((item) => item.id.trim().toLowerCase() === normalized || item.label.trim().toLowerCase() === normalized);
+	}
+
+	function canAddResult(): boolean {
+		const q = query.trim();
+		return Boolean(onAdd && !loading && q && !exactQueryMatch(results, q));
+	}
+
 	function handleKeydown(e: KeyboardEvent) {
 		// Mobile keyboard entry — opens the sheet explicitly; plain focus
 		// must stay inert so bits-ui's focus-restore can't reopen it.
@@ -519,9 +529,10 @@
 			return;
 		}
 		const items = query.trim().length > 0 ? results : initialResults;
+		const addAvailable = query.trim().length > 0 && canAddResult();
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
-			activeIndex = Math.min(activeIndex + 1, items.length - 1);
+			activeIndex = Math.min(activeIndex + 1, items.length + (addAvailable ? 1 : 0) - 1);
 		} else if (e.key === 'ArrowUp') {
 			e.preventDefault();
 			activeIndex = Math.max(activeIndex - 1, 0);
@@ -529,6 +540,9 @@
 			if (items[activeIndex]) {
 				e.preventDefault();
 				pick(items[activeIndex]);
+			} else if (addAvailable && activeIndex === items.length) {
+				e.preventDefault();
+				void handleAdd();
 			} else if (allowFreeText && query.trim()) {
 				e.preventDefault();
 				pick({ id: query.trim(), label: query.trim() });
@@ -631,18 +645,6 @@
 		<!-- Search results -->
 		{#if !loading && results.length === 0}
 			<div class="autocomplete-empty">{emptyMessage}</div>
-			{#if onAdd && query.trim()}
-				{#if addError}<div class="autocomplete-empty autocomplete-add-error">{addError}</div>{/if}
-				<button
-					type="button"
-					class="autocomplete-option"
-					disabled={adding}
-					onmousedown={async (e) => { e.preventDefault(); await handleAdd(); }}
-				>
-					{#if adding}<span class="autocomplete-spinner" aria-label={loadingLabel}></span>{/if}
-					{(addActionLabel ?? 'Add "{query}"').replace('{query}', query.trim())}
-				</button>
-			{/if}
 		{:else}
 			{#each results as item, i (item.id)}
 				<button
@@ -666,6 +668,20 @@
 					{/if}
 				</button>
 			{/each}
+		{/if}
+		{#if canAddResult()}
+			{#if addError}<div class="autocomplete-empty autocomplete-add-error">{addError}</div>{/if}
+			<button
+				type="button"
+				class="autocomplete-option"
+				class:active={activeIndex === results.length}
+				disabled={adding}
+				onmousedown={async (e) => { e.preventDefault(); await handleAdd(); }}
+				onmouseenter={() => (activeIndex = results.length)}
+			>
+				{#if adding}<span class="autocomplete-spinner" aria-label={loadingLabel}></span>{/if}
+				{(addActionLabel ?? 'Add "{query}"').replace('{query}', query.trim())}
+			</button>
 		{/if}
 	{:else if initialResults.length > 0}
 		<!-- Initial suggestions (no query typed) -->

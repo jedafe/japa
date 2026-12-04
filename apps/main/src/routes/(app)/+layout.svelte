@@ -9,7 +9,7 @@
 	import ThemeLogo from '#lib/components/branding/ThemeLogo.svelte';
 	import wordmarkLight from '#lib/assets/branding/wordmark-light.webp';
 	import wordmarkDark from '#lib/assets/branding/wordmark-dark.webp';
-	import { isExceptionRoute, isNoTabBarRoute, isNoRightSidebarRoute } from '#lib/components/create/gate.js';
+	import { isExceptionRoute, isNoTabBarRoute, isNoRightSidebarRoute, isExactHeightRoute } from '#lib/components/create/gate.js';
 	import { api } from '#lib/api/client.js';
 	import { realtime } from '#lib/realtime/realtime.svelte.js';
 	// ProductTour (driver.js), MediaLightbox (bits-ui Dialog) and the AI
@@ -41,6 +41,10 @@
 	// Routes that render their own fixed mobile action bar instead of the
 	// shell's tab bar (see gate.isNoTabBarRoute).
 	const noTabBar = $derived(isNoTabBarRoute(page.route.id));
+	// Exact-height workbenches (messages family, /ai) compute their column
+	// off 100dvh and never scroll — the tab-bar clearance spacer would only
+	// add a dead scrollable strip under the composer (see gate.isExactHeightRoute).
+	const exactHeight = $derived(isExactHeightRoute(page.route.id));
 
 	// Wide workbench routes that keep nav + chrome but drop the right
 	// sidebar (gate.isNoRightSidebarRoute).
@@ -195,8 +199,12 @@
 
 	// /studio renders its own mobile chrome (bottom tab bar + composer
 	// FABs) — the AI FAB stays desktop-only there so it doesn't stack with
-	// the studio controls.
+	// the studio controls. /messages gets the same treatment: the hub's
+	// own composer sits at the bottom edge on mobile, so the FAB would
+	// cover the input.
 	const isStudioRoute = $derived(page.route.id?.startsWith('/(app)/studio') ?? false);
+	const isMessagesRoute = $derived(page.route.id?.startsWith('/(app)/messages') ?? false);
+	const hideFabOnMobile = $derived(isStudioRoute || isMessagesRoute);
 
 	// §115 AI Quick Panel: the FAB now toggles a page-aware slide-in panel
 	// instead of linking to /ai. Deps init on every page — /ai hides the
@@ -338,6 +346,7 @@
 		hideRightSidebar={exception || aiRailOpen || !data.rightSidebarEnabled || noRightSidebar}
 		shellHideNav={data.shellHideNav ?? false}
 		shellHideSidebar={data.shellHideSidebar ?? false}
+		hideLeftNav={isCreateRoute}
 		rightSidebarWidgets={data.rightSidebarWidgets}
 		leftSidebarWidgets={isCreateRoute || isSettings || isDashboard || isRoadmap || isAi ? [] : data.leftSidebarWidgets}
 
@@ -368,8 +377,12 @@
 	{#if !exception && !noTabBar}
 		<!-- Mobile: the fixed tab bar covers the last ~4rem of the page without
 		     this spacer — it reserves scroll clearance so bottom content
-		     (footers, CTAs) is never hidden behind it. -->
-		<div class="hidden h-[calc(4rem+env(safe-area-inset-bottom))] max-sm:block" aria-hidden="true"></div>
+		     (footers, CTAs) is never hidden behind it. Exact-height
+		     workbenches (messages, /ai) never scroll — the spacer would only
+		     leave a dead strip under the composer. -->
+		{#if !exactHeight}
+			<div class="hidden h-[calc(4rem+env(safe-area-inset-bottom))] max-sm:block" aria-hidden="true"></div>
+		{/if}
 		<MobileBottomTabBar user={data.user} features={data.features} menu={data.mobileMenu} />
 	{/if}
 	{#if showChatFab}
@@ -381,7 +394,7 @@
 			aria-label={t('ai.panel.title', 'Japa AI')}
 			title={t('ai.panel.title', 'Japa AI')}
 			aria-expanded={aiPanelOpen}
-			class="fixed bottom-20 end-4 z-40 grid h-12 w-12 place-items-center rounded-full bg-[var(--color-primary)] text-[var(--color-primary-contrast)] shadow-lg transition-transform hover:scale-105 sm:bottom-5 {isStudioRoute
+			class="fixed bottom-20 end-4 z-40 grid h-12 w-12 place-items-center rounded-full bg-[var(--color-primary)] text-[var(--color-primary-contrast)] shadow-lg transition-transform hover:scale-105 sm:bottom-5 {hideFabOnMobile
 				? 'max-sm:hidden'
 				: ''}"
 		>

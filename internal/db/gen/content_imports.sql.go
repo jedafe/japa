@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -51,7 +52,7 @@ type AdminListContentImportsRow struct {
 	TotalItems    int32              `json:"total_items"`
 	ImportedCount int32              `json:"imported_count"`
 	FailedCount   int32              `json:"failed_count"`
-	ErrorLog      []byte             `json:"error_log"`
+	ErrorLog      json.RawMessage    `json:"error_log"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	CompletedAt   pgtype.Timestamptz `json:"completed_at"`
 	Username      string             `json:"username"`
@@ -280,7 +281,7 @@ type UpdateContentImportStatusParams struct {
 	TotalItems    *int32             `json:"total_items"`
 	ImportedCount *int32             `json:"imported_count"`
 	FailedCount   *int32             `json:"failed_count"`
-	ErrorLog      []byte             `json:"error_log"`
+	ErrorLog      json.RawMessage    `json:"error_log"`
 	CompletedAt   pgtype.Timestamptz `json:"completed_at"`
 	ID            pgtype.UUID        `json:"id"`
 }

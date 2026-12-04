@@ -27,7 +27,7 @@
 		content_type?: string;
 		body?: string;
 		body_html?: string;
-		field_values?: string | null;
+		field_values?: Record<string, unknown> | string | null;
 		published_at?: string | null;
 		publish_at?: string | null;
 		created_at: string;
@@ -62,7 +62,11 @@
 		let tags: string[] = raw.tags ?? [];
 		if (raw.field_values) {
 			try {
-				const fv = JSON.parse(raw.field_values);
+				// The API embeds field_values as an object; a string hit only
+				// occurs against a pre-fix backend that serialized the jsonb
+				// column as base64 — unparseable either way, so ignore it.
+				const fv: any =
+					typeof raw.field_values === 'string' ? JSON.parse(raw.field_values) : raw.field_values;
 				if (Array.isArray(fv.categories)) categories = fv.categories;
 				if (Array.isArray(fv.tags)) tags = fv.tags;
 			} catch { /* ignore */ }

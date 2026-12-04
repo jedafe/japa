@@ -11,6 +11,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
@@ -70,6 +71,12 @@ func deconflictForumSlug(slug string) string {
 	return slug
 }
 
+// Note on slugs: forum_threads.slug is globally unique (URL addressing). We
+// intentionally do NOT auto-suffix — a collision means the title is taken and
+// surfaces as ErrDuplicate (409), rather than minting -2/-3 threads that read
+// as duplicate content. System-driven writes that legitimately need silent
+// dedupe go through content.ensureUniqueSlugWithQueries instead.
+
 // CreateThread creates a new forum thread and optionally a poll in a single
 // transaction. The poll is only created when input.Poll is non-nil and has at
 // least two options, so the thread and its poll are always committed (or
@@ -117,6 +124,10 @@ func (s *Service) CreateThread(ctx context.Context, authorUserID pgtype.UUID, in
 			CreatedByUserID:   input.CreatedByUserID,
 		})
 		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return gen.ForumThread{}, ErrThreadSlugTaken
+			}
 			return gen.ForumThread{}, fmt.Errorf("creating forum thread: %w", err)
 		}
 
@@ -191,23 +202,23 @@ func (s *Service) GetThreadBySlug(ctx context.Context, slug string) (gen.ForumTh
 }
 
 // ListThreadsBySpace returns paginated threads for a space.
-func (s *Service) ListThreadsBySpace(ctx context.Context, spaceID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error) {
-	return s.store.listThreadsBySpace(ctx, spaceID, cursorCreatedAt, limit)
+func (s *Service) ListThreadsBySpace(ctx context.Context, spaceID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error) {
+	return s.store.listThreadsBySpace(ctx, spaceID, cursorCreatedAt, cursorID, limit)
 }
 
 // ListThreadsByAuthor returns paginated threads for an author.
-func (s *Service) ListThreadsByAuthor(ctx context.Context, authorUserID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error) {
-	return s.store.listThreadsByAuthor(ctx, authorUserID, cursorCreatedAt, limit)
+func (s *Service) ListThreadsByAuthor(ctx context.Context, authorUserID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error) {
+	return s.store.listThreadsByAuthor(ctx, authorUserID, cursorCreatedAt, cursorID, limit)
 }
 
 // ListThreadsByPlatform returns all paginated threads for a platform (public listing).
-func (s *Service) ListThreadsByPlatform(ctx context.Context, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error) {
-	return s.store.listThreadsByPlatform(ctx, cursorCreatedAt, limit)
+func (s *Service) ListThreadsByPlatform(ctx context.Context, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error) {
+	return s.store.listThreadsByPlatform(ctx, cursorCreatedAt, cursorID, limit)
 }
 
 // ListThreadsByTag returns paginated threads for a tag.
-func (s *Service) ListThreadsByTag(ctx context.Context, tagID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error) {
-	return s.store.listThreadsByTag(ctx, tagID, cursorCreatedAt, limit)
+func (s *Service) ListThreadsByTag(ctx context.Context, tagID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error) {
+	return s.store.listThreadsByTag(ctx, tagID, cursorCreatedAt, cursorID, limit)
 }
 
 // UpdateThread updates a forum thread. The author can edit within
@@ -508,15 +519,13 @@ func (s *Service) CreateReply(ctx context.Context, threadID, authorUserID pgtype
 			subjectTitle := thread.Title
 			subjectType := "forum_thread"
 			subjectID := threadID
-			actorName := ""
-			actorAvatar := ""
 			subjectURL := "/thread/" + thread.Slug
 			_ = s.notifier.DispatchNotification(
 				notifyCtx, thread.AuthorUserID,
 				notifyType, subjectTitle,
 				actorID,
 				subjectType, subjectID,
-				subjectURL, actorName, actorAvatar,
+				subjectURL,
 			)
 		}()
 	}
@@ -580,6 +589,10 @@ const (
 // ErrMembersOnly is returned when a non-member tries to read or interact
 // with members-only forum content (title_only → 403 members_only).
 var ErrMembersOnly = errors.New("only space members can access this thread")
+
+// ErrThreadSlugTaken is returned when a thread insert hits the unique
+// forum_threads.slug index — the title is taken (→ 409 already_exists).
+var ErrThreadSlugTaken = errors.New("a thread with this title already exists")
 
 // ThreadAccessLevel resolves the viewer's access to a thread via its
 // containing space (F-009).
@@ -1093,7 +1106,7 @@ func (s *Service) GetUserVotesForThread(ctx context.Context, threadID, userID pg
 func (s *Service) AddBookmark(ctx context.Context, userID pgtype.UUID, entityType string, entityID pgtype.UUID, folder string) (gen.Bookmark, error) {
 	normalized := normalizeForumEntityType(entityType)
 	if normalized != EntityTypeForumThread && normalized != EntityTypeForumReply {
-		return gen.Bookmark{}, errors.New("entity type must be 'thread' or 'reply'")
+		return gen.Bookmark{}, fmt.Errorf("%w: entity type must be 'thread' or 'reply'", errpkg.ErrInvalid)
 	}
 
 	folderID := pgtype.UUID{}

@@ -90,7 +90,13 @@ type OAuthConfig struct {
 	ApplePrivateKeyPEM string // PEM-encoded private key content (or path resolved by caller)
 	FacebookAppID      string
 	FacebookAppSecret  string
-	RedirectBase       string
+	// ADR-028/ADR-141 — OGA9 as the ecosystem identity provider: japa.to is a
+	// relying-party OAuth client (authorization-code + PKCE, no OIDC
+	// discovery — the userinfo endpoint carries the claims).
+	OGA9ClientID     string
+	OGA9ClientSecret string
+	OGA9BaseURL      string // e.g. https://oga9.example.com — deployment-specific
+	RedirectBase     string
 }
 
 // SupportedProviders returns the list of configured provider names.
@@ -110,6 +116,10 @@ func (c OAuthConfig) SupportedProviders() []string {
 
 	if c.FacebookAppID != "" {
 		providers = append(providers, "facebook")
+	}
+
+	if c.OGA9ClientID != "" && c.OGA9BaseURL != "" {
+		providers = append(providers, "oga9")
 	}
 
 	return providers
@@ -175,6 +185,17 @@ func (c OAuthConfig) NewProvider(provider string) OAuthProvider {
 			appID:       c.FacebookAppID,
 			appSecret:   c.FacebookAppSecret,
 			redirectURL: base + "/api/v1/auth/oauth/facebook/callback",
+		}
+	case "oga9":
+		if c.OGA9ClientID == "" || c.OGA9ClientSecret == "" || c.OGA9BaseURL == "" {
+			return nil
+		}
+
+		return &oga9Provider{
+			clientID:     c.OGA9ClientID,
+			clientSecret: c.OGA9ClientSecret,
+			baseURL:      strings.TrimRight(c.OGA9BaseURL, "/"),
+			redirectURL:  base + "/api/v1/auth/oauth/oga9/callback",
 		}
 	default:
 		return nil
@@ -1221,5 +1242,95 @@ func (m *microsoftProvider) Exchange(ctx context.Context, code, codeVerifier, _ 
 		Email:          email,
 		Name:           info.DisplayName,
 		EmailVerified:  true,
+	}, nil
+}
+
+// --- OGA9 Provider (ADR-028 — authorization-code + PKCE, userinfo-claims) ---
+//
+// OGA9 is the ecosystem identity provider; japa.to is a relying-party client
+// in the same row as Google/Facebook. The contract is OAuth2 + userinfo only
+// (id_token and OIDC discovery are explicitly unimplemented OGA9-side), so
+// claims come from the userinfo endpoint after the code exchange. The sub is
+// the OGA9 user UUID — the same value that later mints join-referral
+// japa_subject tokens (ADR-141 §4).
+
+type oga9Provider struct {
+	clientID     string
+	clientSecret string
+	baseURL      string
+	redirectURL  string
+}
+
+func (o *oga9Provider) Name() string { return "oga9" }
+
+func (o *oga9Provider) AuthURL(state, codeChallenge string) string {
+	params := url.Values{
+		"client_id":             {o.clientID},
+		"redirect_uri":          {o.redirectURL},
+		"response_type":         {"code"},
+		"state":                 {state},
+		"code_challenge":        {codeChallenge},
+		"code_challenge_method": {"S256"},
+	}
+	return o.baseURL + "/oauth/authorize?" + params.Encode()
+}
+
+func (o *oga9Provider) Exchange(ctx context.Context, code, codeVerifier, _ string) (*OAuthUserInfo, error) {
+	params := url.Values{
+		"code":          {code},
+		"client_id":     {o.clientID},
+		"client_secret": {o.clientSecret},
+		"redirect_uri":  {o.redirectURL},
+	}
+	if codeVerifier != "" {
+		params.Set("code_verifier", codeVerifier)
+	}
+
+	tokenResp, err := exchangeCode(ctx, o.baseURL+"/oauth/token", params)
+	if err != nil {
+		return nil, fmt.Errorf("oga9 token exchange: %w", err)
+	}
+
+	// Userinfo carries the claims — the response is envelope-wrapped
+	// ({"data":{sub,email,name,email_verified}}) per OGA9's httpx contract.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.baseURL+"/oauth/userinfo", nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating oga9 userinfo request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := oauthHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetching oga9 userinfo: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("oga9 userinfo returned %d: %s", resp.StatusCode, body)
+	}
+
+	var envelope struct {
+		Data struct {
+			Sub           string `json:"sub"`
+			Email         string `json:"email"`
+			Name          string `json:"name"`
+			EmailVerified bool   `json:"email_verified"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return nil, fmt.Errorf("decoding oga9 userinfo: %w", err)
+	}
+	if envelope.Data.Sub == "" {
+		return nil, fmt.Errorf("oga9 userinfo: missing sub claim")
+	}
+
+	return &OAuthUserInfo{
+		Provider:       "oga9",
+		ProviderUserID: envelope.Data.Sub,
+		Email:          envelope.Data.Email,
+		Name:           envelope.Data.Name,
+		EmailVerified:  envelope.Data.EmailVerified,
 	}, nil
 }

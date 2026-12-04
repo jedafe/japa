@@ -39,13 +39,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/jedafe/japa/internal/rag"
-
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/customfields"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/literals"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // literalResolver resolves {{...}} template literals in user-facing text
@@ -61,7 +60,6 @@ type Handlers struct {
 	settings *config.Settings
 	points   pointsChecker
 	perms    permissionChecker
-	rag      ragIndexer
 	lit      literalResolver // nil disables literal resolution
 }
 
@@ -105,12 +103,6 @@ func (h *Handlers) SetPointsChecker(pc pointsChecker) {
 // Called once during server wiring.
 func (h *Handlers) SetPermissionChecker(pc permissionChecker) {
 	h.perms = pc
-}
-
-// SetRAGIndexer injects the RAG indexer for embedding approved wiki content
-// (B8). Called once during server wiring; nil disables RAG indexing.
-func (h *Handlers) SetRAGIndexer(ri ragIndexer) {
-	h.rag = ri
 }
 
 // SetLiteralResolver injects the template-literal catalog so wiki page
@@ -263,53 +255,6 @@ func writeFieldOpsError(w http.ResponseWriter, err error) {
 		errpkg.WriteError(w, http.StatusInternalServerError, "fields_submit_failed",
 			"Failed to submit field edits")
 	}
-}
-
-// indexApprovedContent fire-and-forget enqueues RAG indexing of approved
-// wiki revision content (B8, §69/ADR-069) so Japabot can retrieve wiki
-// knowledge. Skips when no indexer is wired, there is no prose, or the
-// revision is page-less. Errors are logged, never propagated (Rule 8).
-func (h *Handlers) indexApprovedContent(r *http.Request, pageID pgtype.UUID, content []byte) {
-	if h.rag == nil || len(content) == 0 || !pageID.Valid {
-		return
-	}
-
-	// BUG-002 (rag-audit): resolve the indexing language from
-	// i18n.default_language (§7 i18n) instead of passing an empty string.
-	// Falls back to "en" when settings are not injected or the key is unset.
-	language := "en"
-	if h.settings != nil {
-		language = h.settings.GetStringOr(r.Context(), "i18n.default_language", "en")
-	}
-
-	go func() { // #nosec G118 -- fire-and-forget: request ctx is cancelled on HTTP return (Rule 8)
-		ctx := context.Background()
-		// An approval landing on a page that is already locked/inactive
-		// must not re-index it — is_japabot_indexed governs retrieval.
-		indexable, err := h.service.PageIndexState(ctx, pageID)
-		if err != nil {
-			slog.Warn("wiki: page index state check failed, skipping RAG index",
-				"page_id", pageID.String(), "error", err)
-			return
-		}
-
-		if !indexable {
-			return
-		}
-		// Wiki pages are a public corpus — no scoped visibility (§69).
-		err = rag.IndexWithRetry(ctx, "wiki_page", pageID.String(), "index", func(ctx context.Context) error {
-			return h.rag.IndexEntity(ctx, "wiki_page", pageID, "public", pgtype.UUID{}, pgtype.UUID{}, string(content), language)
-		})
-		if err != nil {
-			slog.Warn("wiki: RAG index failed on approval",
-				"page_id", pageID.String(), "error", err)
-
-			if recErr := h.rag.RecordIndexFailure(ctx, "wiki_page", pageID, "index", err); recErr != nil {
-				slog.Warn("wiki: RAG index failure record failed",
-					"page_id", pageID.String(), "error", recErr)
-			}
-		}
-	}()
 }
 
 // ---------------------------------------------------------------------------
@@ -960,11 +905,6 @@ func (h *Handlers) HandleCreatePage(w http.ResponseWriter, r *http.Request) {
 	status := "pending"
 	if autoApproved {
 		status = "approved"
-
-		var pid pgtype.UUID
-		if serr := pid.Scan(pageID); serr == nil {
-			h.indexApprovedContent(r, pid, input.Content)
-		}
 	}
 
 	errpkg.WriteJSON(w, http.StatusCreated, map[string]any{
@@ -1079,7 +1019,7 @@ func (h *Handlers) HandleSubmitRevision(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	revID, pageID, autoApproved, err := h.service.SubmitRevision(r.Context(), user.UserID, spaceSlug, pageSlug, input)
+	revID, _, autoApproved, err := h.service.SubmitRevision(r.Context(), user.UserID, spaceSlug, pageSlug, input)
 	if err != nil {
 		if errors.Is(err, ErrSpaceNotFound) {
 			errpkg.WriteError(w, http.StatusNotFound, "space_not_found", "Destination space not found")
@@ -1125,8 +1065,6 @@ func (h *Handlers) HandleSubmitRevision(w http.ResponseWriter, r *http.Request) 
 	status := "pending"
 	if autoApproved {
 		status = "approved"
-
-		h.indexApprovedContent(r, pageID, input.Content)
 	}
 
 	errpkg.WriteJSON(w, http.StatusCreated, map[string]any{"data": map[string]any{
@@ -1221,8 +1159,7 @@ func (h *Handlers) HandleSuggestFields(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 // HandleApproveRevision handles POST /admin/wiki/:page_id/revisions/:id/approve.
-// After approval, fire-and-forget enqueues RAG indexing of the approved
-// content (B8, §69/ADR-069) so Japabot can retrieve wiki knowledge.
+// Approval triggers the service lifecycle hook that resyncs search and RAG.
 func (h *Handlers) HandleApproveRevision(w http.ResponseWriter, r *http.Request) {
 	user, ok := requireUser(w, r)
 	if !ok {
@@ -1245,7 +1182,7 @@ func (h *Handlers) HandleApproveRevision(w http.ResponseWriter, r *http.Request)
 
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	content, err := h.service.ApproveRevision(r.Context(), revID, pageID, user.UserID, body.Notes)
+	_, err := h.service.ApproveRevision(r.Context(), revID, pageID, user.UserID, body.Notes)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			errpkg.WriteError(w, http.StatusNotFound, "revision_not_found", "Revision not found for this page")
@@ -1262,11 +1199,6 @@ func (h *Handlers) HandleApproveRevision(w http.ResponseWriter, r *http.Request)
 
 		return
 	}
-
-	// B8: fire-and-forget RAG indexing of the approved content. The RAG
-	// indexer's IndexEntity calls ExtractPlainText internally, which handles
-	// TipTap JSON. Errors are logged, never propagated (Rule 8).
-	h.indexApprovedContent(r, pageID, content)
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"approved": true}})
 }
@@ -1443,21 +1375,6 @@ func (h *Handlers) HandleApproveRevisionByID(w http.ResponseWriter, r *http.Requ
 		notes = body.Reason
 	}
 
-	// Load the revision first so a missing row 404s cleanly and the
-	// content/page context is available for post-approval RAG indexing.
-	rev, err := h.service.GetRevision(r.Context(), revID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			errpkg.WriteError(w, http.StatusNotFound, "revision_not_found", "Revision not found")
-			return
-		}
-
-		slog.Error("wiki: approve by id: load failed", "error", err)
-		errpkg.WriteError(w, http.StatusInternalServerError, "approve_failed", "Failed to approve revision")
-
-		return
-	}
-
 	if err := h.service.ApproveRevisionByID(r.Context(), revID, user.UserID, notes); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			errpkg.WriteError(w, http.StatusNotFound, "revision_not_found", "Revision not found")
@@ -1473,11 +1390,6 @@ func (h *Handlers) HandleApproveRevisionByID(w http.ResponseWriter, r *http.Requ
 		errpkg.WriteError(w, http.StatusInternalServerError, "approve_failed", "Failed to approve revision")
 
 		return
-	}
-
-	// B8: index approved prose; fields-only revisions carry no content.
-	if rev.Kind != "fields" {
-		h.indexApprovedContent(r, rev.WikiPageID, rev.Content)
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"approved": true}})
@@ -1669,6 +1581,7 @@ func (h *Handlers) HandleGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	input.PageSlug = slugpkg.Normalize(input.PageSlug)
 	if input.SpaceSlug == "" || input.PageSlug == "" || input.Title == "" {
 		errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "space_slug, page_slug, and title are required")
 		return

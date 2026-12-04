@@ -28,7 +28,9 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/rag"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // WikiPageDTO is the API response shape for a wiki page (index listing).
@@ -515,7 +517,14 @@ type mediaURLResolver interface {
 
 // NewService creates a wiki service.
 func NewService(store *Store, settings *config.Settings) *Service {
-	return &Service{store: store, settings: settings}
+	s := &Service{store: store, settings: settings}
+	// Site search must stay in step even when the optional RAG indexer is
+	// disabled, so the store lifecycle hook is registered unconditionally.
+	// SetRAGIndexer only controls the embedding half of onPageLifecycle.
+	if store != nil {
+		store.SetPageLifecycleHook(s.onPageLifecycle)
+	}
+	return s
 }
 
 // SetFeatureChecker injects the feature flag checker so Enabled can read the
@@ -1506,6 +1515,14 @@ func (s *Service) GetRevisionHistory(ctx context.Context, viewerID pgtype.UUID, 
 // The lock is released on success or failure; a 5-minute TTL auto-expires
 // if the process crashes mid-request.
 func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, input SubmitRevisionInput) (string, pgtype.UUID, bool, error) {
+	// URL slugs are lookup inputs as well as the value persisted when a lazy
+	// page is materialized. Canonicalize before either use so a mixed-case URL
+	// cannot create a noncanonical row.
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return "", pgtype.UUID{}, false, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	spaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1552,8 +1569,8 @@ func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceS
 	}
 
 	// B6: acquire the per-user-per-page edit lock. SET NX EX 5m.
-	// Platform-scoped per Rule 4 (VALKEY-004): jc:wiki_edit_lock:{}:{page_id}:{user_id}
-	lockKey := valkey.MustKey("wiki_edit_lock::%s:%s", page.ID.String(), userID.String())
+	// Platform-scoped per Rule 4 (VALKEY-004): jc:wiki_edit_lock:{page_id}:{user_id}
+	lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", page.ID.String(), userID.String())
 	if s.vk != nil {
 		acquired, lerr := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
 		if lerr != nil {
@@ -1680,7 +1697,10 @@ func (s *Service) createLazyBoundPage(ctx context.Context, spaceID pgtype.UUID, 
 // normalizes dash→underscore so 'Cost-of-Living'/'cost-of-living' resolve
 // identically downstream.
 func canonicalizePageInput(input CreateWikiPageInput) (slug, category, title string, err error) {
-	slug = strings.TrimSpace(strings.ToLower(input.Slug))
+	slug = strings.TrimSpace(input.Slug)
+	if slug != "" {
+		slug = slugpkg.Normalize(slug)
+	}
 	category = strings.ReplaceAll(strings.TrimSpace(strings.ToLower(input.Category)), "-", "_")
 	title = strings.TrimSpace(input.Title)
 
@@ -1688,7 +1708,7 @@ func canonicalizePageInput(input CreateWikiPageInput) (slug, category, title str
 		return "", "", "", fmt.Errorf("%w: title, slug, and category are required", ErrInvalidInput)
 	}
 
-	if !wikiSlugPattern.MatchString(slug) {
+	if !wikiSlugPattern.MatchString(slug) || isReservedWikiSpaceSlug(slug) {
 		return "", "", "", fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
 	}
 
@@ -1892,7 +1912,7 @@ func (s *Service) PageIndexState(ctx context.Context, pageID pgtype.UUID) (bool,
 // (unlock/reactivate). pgx.ErrNoRows means the page has no approved
 // prose; callers treat that as "nothing to index".
 func (s *Service) ApprovedPageContent(ctx context.Context, pageID pgtype.UUID) ([]byte, error) {
-	rev, err := s.store.GetApprovedRevision(ctx, pageID)
+	rev, err := s.store.GetApprovedRevisionForLifecycle(ctx, pageID)
 	if err != nil {
 		return nil, err
 	}
@@ -1901,15 +1921,11 @@ func (s *Service) ApprovedPageContent(ctx context.Context, pageID pgtype.UUID) (
 }
 
 // SetRAGIndexer injects the RAG indexer for lifecycle-driven embedding
-// sync (§69/ADR-069). Installing it also registers the store's page
-// lifecycle hook, so writes that reach the store directly — the agent
-// tool registry's wiki_page update/delete path — keep content_embeddings
-// in step exactly like the REST handlers.
+// sync (§69/ADR-069). The store's page lifecycle hook itself is registered
+// by NewService unconditionally because Meilisearch sync must run even when
+// embeddings are disabled.
 func (s *Service) SetRAGIndexer(ri ragIndexer) {
 	s.rag = ri
-	if ri != nil {
-		s.store.SetPageLifecycleHook(s.onPageLifecycle)
-	}
 }
 
 // onPageLifecycle re-aligns a page's content_embeddings with its
@@ -1921,6 +1937,13 @@ func (s *Service) SetRAGIndexer(ri ragIndexer) {
 // is_japabot_indexed arm of SearchContentEmbeddings is the defense-in-
 // depth counterpart: even a failed sync can never serve a withdrawn page.
 func (s *Service) onPageLifecycle(ctx context.Context, pageID pgtype.UUID) {
+	// Meilisearch site search follows every lifecycle transition independently
+	// of the RAG indexer being configured. The indexer upserts when the page is
+	// publicly readable and deletes the stale document when it is not.
+	if pageID.Valid {
+		worker.EnqueueSearchIndexSync(ctx, "wiki_page", pageID)
+	}
+
 	if s.rag == nil || !pageID.Valid {
 		return
 	}
@@ -2088,7 +2111,14 @@ func (s *Service) DeletePage(ctx context.Context, pageID pgtype.UUID, force bool
 // pgx.ErrNoRows (missing/already-deleted) and ErrRevisionNotDeleted (force
 // on a live row) — the handler maps them to 404/409.
 func (s *Service) DeleteRevision(ctx context.Context, revID pgtype.UUID, force bool) error {
-	var err error
+	// Load before deleting so the host page can be resynced afterwards —
+	// removing the latest approved prose can make the page ineligible for
+	// search, or can expose an earlier approved revision as the new excerpt.
+	rev, err := s.store.GetRevision(ctx, revID)
+	if err != nil {
+		return err
+	}
+
 	if force {
 		err = s.store.HardDeleteWikiRevision(ctx, revID)
 	} else {
@@ -2101,6 +2131,10 @@ func (s *Service) DeleteRevision(ctx context.Context, revID pgtype.UUID, force b
 		}
 
 		return fmt.Errorf("wiki: delete revision: %w", err)
+	}
+
+	if rev.WikiPageID.Valid && rev.Status == "approved" && rev.Kind != "fields" {
+		s.onPageLifecycle(ctx, rev.WikiPageID)
 	}
 
 	return nil
@@ -2130,6 +2164,11 @@ var ErrSpaceNotFound = errors.New("destination space not found")
 // via the Content Agent — this method only ensures the page shell exists
 // (B3: replaces the former stub handler).
 func (s *Service) GeneratePage(ctx context.Context, userID pgtype.UUID, input GeneratePageInput) (string, error) {
+	input.PageSlug = slugpkg.Normalize(input.PageSlug)
+	if input.PageSlug == "" || isReservedWikiSpaceSlug(input.PageSlug) {
+		return "", fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	spaceID, _, err := s.store.GetSpaceBySlug(ctx, input.SpaceSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2278,9 +2317,9 @@ func formatTs(t pgtype.Timestamptz) string {
 	return t.Time.UTC().Format(time.RFC3339)
 }
 
-// slugify produces a lowercase, hyphen-joined slug from a free-form title.
+// slugify produces the canonical public slug form from a free-form title.
 func slugify(s string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), " ", "-"))
+	return slugpkg.Slugify(s)
 }
 
 // GenerateDraft creates a wiki page draft via the Content Agent (ADR-088).
@@ -2305,8 +2344,13 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest)
 		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: invalid space_id: %w", err)
 	}
 
-	slug := input.PageSlug
-	if slug == "" {
+	slug := ""
+	if strings.TrimSpace(input.PageSlug) != "" {
+		slug = slugpkg.Normalize(input.PageSlug)
+		if slug == "" {
+			return GenerateDraftResponse{}, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+		}
+	} else {
 		slug = slugify(input.Title)
 	}
 

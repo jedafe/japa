@@ -137,9 +137,17 @@ func (s *Service) anchorBotUser(ctx context.Context, fallback pgtype.UUID) pgtyp
 // Shared by the mint gate (describeEntity) and the resolve gate so a
 // re-filed parent stops resolving on the same rule that blocked minting.
 func (s *Service) anchorSpaceForContent(ctx context.Context, row gen.GetContentByIDRow) (pgtype.UUID, bool) {
+	return s.anchorSpaceForContentWithQueries(ctx, s.read, row)
+}
+
+// anchorSpaceForContentWithQueries is the query-scoped form used on the
+// mint path. CreateAnchor reads through the writer so a same-request publish
+// after a content_spaces PATCH cannot lose the replication race and skip the
+// canonical thread permanently.
+func (s *Service) anchorSpaceForContentWithQueries(ctx context.Context, q *gen.Queries, row gen.GetContentByIDRow) (pgtype.UUID, bool) {
 	spaceID := row.SpaceID
 	bound := spaceID.Valid
-	spaces, err := s.read.GetContentSpaces(ctx, row.ID)
+	spaces, err := q.GetContentSpaces(ctx, row.ID)
 	if err != nil && !spaceID.Valid {
 		// The authoritative binding set is unreadable and the legacy
 		// space_id can't vouch for it either — the row might be
@@ -155,7 +163,7 @@ func (s *Service) anchorSpaceForContent(ctx context.Context, row gen.GetContentB
 		}
 	}
 	if spaceID.Valid {
-		space, err := s.read.GetSpaceByID(ctx, spaceID)
+		space, err := q.GetSpaceByID(ctx, spaceID)
 		if err != nil {
 			return pgtype.UUID{}, false
 		}
@@ -185,13 +193,33 @@ func contentEntityURL(contentType, slug string) string {
 // to itself; every other content type resolves through its anchored
 // discussion row (minted on publish or on first "Start a conversation").
 func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey string) (AnchorSummary, error) {
+	return s.resolveAnchorWithQueries(ctx, s.read, entityType, entityKey)
+}
+
+// resolveAnchorWithQueries is the query-scoped resolver. The public GET
+// path passes the replica; CreateAnchor passes the writer so a "Start a
+// conversation" click (or a mint-hook re-entry) inside the replication
+// window sees the just-minted anchor instead of minting a duplicate thread
+// row that then has to be soft-deleted as the race loser.
+func (s *Service) resolveAnchorWithQueries(ctx context.Context, q *gen.Queries, entityType, entityKey string) (AnchorSummary, error) {
+	// Tool pages anchor through their stub guide (see tool_guides.go) —
+	// the redirect rewrites the entity coordinates before any lookup, so
+	// every downstream gate is the content path's own. A tool with no
+	// guide yet has no thread: ErrNoRows, same as any unminted entity.
+	if entityType == "tool" {
+		guideKey, err := s.redirectToolAnchor(ctx, q, entityKey, false)
+		if err != nil {
+			return AnchorSummary{}, err
+		}
+		entityType, entityKey = "content", guideKey
+	}
 	if entityType == "content" {
 		var contentID pgtype.UUID
 		if err := contentID.Scan(entityKey); err != nil {
 			return AnchorSummary{}, fmt.Errorf("content key must be a content UUID: %w", errpkg.ErrInvalid)
 		}
 
-		row, err := s.read.GetContentByID(ctx, contentID)
+		row, err := q.GetContentByID(ctx, contentID)
 		if err != nil {
 			return AnchorSummary{}, err
 		}
@@ -223,11 +251,11 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 		// re-filed into a private/inactive space (UpdateContentSpaces)
 		// stops resolving on the same gate that blocks minting, even
 		// before the sweeper drops the backing row.
-		if _, ok := s.anchorSpaceForContent(ctx, row); !ok {
+		if _, ok := s.anchorSpaceForContentWithQueries(ctx, q, row); !ok {
 			return AnchorSummary{}, pgx.ErrNoRows
 		}
 
-		anchor, err := s.read.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
+		anchor, err := q.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
 			EntityType: entityType,
 			EntityKey:  entityKey,
 		})
@@ -238,7 +266,7 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 		return anchorSummaryFromRow(anchor), nil
 	}
 
-	row, err := s.read.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
+	row, err := q.GetThreadAnchorByEntity(ctx, gen.GetThreadAnchorByEntityParams{
 		EntityType: entityType,
 		EntityKey:  entityKey,
 	})
@@ -250,10 +278,6 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 	// block minting. Flag writes fire the drop hook, but direct flag edits,
 	// rollout scoping and lazy states never reach it, so resolve re-checks.
 	switch entityType {
-	case "tool":
-		if !s.toolAnchorEnabled(ctx, entityKey) {
-			return AnchorSummary{}, pgx.ErrNoRows
-		}
 	case "wiki_page":
 		if s.flags != nil && !s.flags.IsEnabled(ctx, "wiki.enabled") {
 			return AnchorSummary{}, pgx.ErrNoRows
@@ -265,7 +289,7 @@ func (s *Service) ResolveAnchor(ctx context.Context, entityType, entityKey strin
 		if err := pageID.Scan(entityKey); err != nil {
 			return AnchorSummary{}, pgx.ErrNoRows
 		}
-		if _, err := s.read.GetWikiPageAnchorInfo(ctx, pageID); err != nil {
+		if _, err := q.GetWikiPageAnchorInfo(ctx, pageID); err != nil {
 			return AnchorSummary{}, pgx.ErrNoRows
 		}
 	}
@@ -313,6 +337,13 @@ type entityDescriptor struct {
 // describeEntity validates the requested anchor target and resolves its
 // display fields server-side (never trusting client-supplied titles).
 func (s *Service) describeEntity(ctx context.Context, entityType, entityKey string) (entityDescriptor, error) {
+	return s.describeEntityWithQueries(ctx, s.read, entityType, entityKey)
+}
+
+// describeEntityWithQueries is the query-scoped descriptor resolver. The
+// mint path passes the writer for read-your-writes consistency immediately
+// after publish/space-binding writes; resolve/display paths use the replica.
+func (s *Service) describeEntityWithQueries(ctx context.Context, q *gen.Queries, entityType, entityKey string) (entityDescriptor, error) {
 	switch entityType {
 	case "content":
 		{
@@ -321,7 +352,7 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 				return entityDescriptor{}, fmt.Errorf("content key must be a content UUID: %w", errpkg.ErrInvalid)
 			}
 
-			row, err := s.read.GetContentByID(ctx, contentID)
+			row, err := q.GetContentByID(ctx, contentID)
 			if err != nil {
 				return entityDescriptor{}, err
 			}
@@ -349,7 +380,7 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 			// public+active spaces may bind a public anchor. Rows with no
 			// space binding at all (roadmap shadows, imports) fall back to
 			// the platform anchor space.
-			spaceID, ok := s.anchorSpaceForContent(ctx, row)
+			spaceID, ok := s.anchorSpaceForContentWithQueries(ctx, q, row)
 			if !ok {
 				return entityDescriptor{}, fmt.Errorf("content has no public primary space: %w", errpkg.ErrInvalid)
 			}
@@ -368,7 +399,7 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 				// entity page is the item route, which the content slug
 				// can't reconstruct. Unresolved items keep the generic
 				// /content fallback rather than fail the describe.
-				if itemSlug, err := s.read.GetRoadmapItemSlugByContentID(ctx, row.ID); err == nil {
+				if itemSlug, err := q.GetRoadmapItemSlugByContentID(ctx, row.ID); err == nil {
 					entityURL = "/roadmap/" + itemSlug
 				}
 			}
@@ -391,23 +422,6 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 	}
 
 	switch entityType {
-	case "tool":
-		page, ok := tools.Lookup(entityKey)
-		if !ok {
-			return entityDescriptor{}, fmt.Errorf("unknown tool %q: %w", entityKey, errpkg.ErrInvalid)
-		}
-		// A disabled tool page must not mint a thread — same leak gate as
-		// content status/visibility (the flag write path drops live anchors).
-		if !s.toolAnchorEnabled(ctx, entityKey) {
-			return entityDescriptor{}, fmt.Errorf("tool %q is disabled: %w", entityKey, errpkg.ErrInvalid)
-		}
-
-		return entityDescriptor{
-			URL:     "/tools/" + entityKey,
-			Title:   page.Title,
-			Summary: &page.Summary,
-			SpaceID: spaceID,
-		}, nil
 	case "wiki_page":
 		var pageID pgtype.UUID
 		if err := pageID.Scan(entityKey); err != nil {
@@ -419,7 +433,7 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 			return entityDescriptor{}, fmt.Errorf("wiki is disabled: %w", errpkg.ErrInvalid)
 		}
 
-		page, err := s.read.GetWikiPageAnchorInfo(ctx, pageID)
+		page, err := q.GetWikiPageAnchorInfo(ctx, pageID)
 		if err != nil {
 			return entityDescriptor{}, err
 		}
@@ -446,15 +460,18 @@ func (s *Service) describeEntity(ctx context.Context, entityType, entityKey stri
 	}
 }
 
-// anchorThreadTitle composes a minted thread's title — "{Title} (A
-// Thread)" for content and wiki pages (the wiki title is the page's
-// "{Space} {Page}" display label), "{Name} Tool (A Thread)" for tools.
-// The 001100 migration mirrors this for pre-existing minted wiki threads.
+// anchorThreadTitle composes a minted thread's title — the entity title
+// itself for content and wiki pages (the wiki title is the page's
+// "{Space} {Page}" display label), "{Name} Tool" for tools. Earlier
+// templates appended " (A Thread)"; the suffix was junk tokens in the
+// indexed <title> and is no longer minted — the drift heal strips it
+// from rows that still carry a generated legacy form, since an empty
+// anchor shell canonicalizes to its parent entity (§43) either way.
 func anchorThreadTitle(entityType, title string) string {
 	if entityType == "tool" {
-		return title + " Tool (A Thread)"
+		return title + " Tool"
 	}
-	return title + " (A Thread)"
+	return title
 }
 
 // pageDisplayTitle is a wiki page's display label — "{Space Name} {Page
@@ -499,7 +516,18 @@ func isGeneratedAnchorTitle(title string) bool {
 // under the platform anchor space so comments aren't gated by a wiki-only
 // or member-restricted space.
 func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityType, entityKey string) (AnchorSummary, error) {
-	existing, err := s.ResolveAnchor(ctx, entityType, entityKey)
+	// Tool discussions anchor to the tool's stub guide — minting the
+	// guide here keeps the whole chain inside the content anchor path:
+	// the thread files under the guide, /thread/{slug} embeds the guide
+	// card, and the guide carries the CTA back to the tool.
+	if entityType == "tool" {
+		guideKey, err := s.redirectToolAnchor(ctx, s.write, entityKey, true, userID)
+		if err != nil {
+			return AnchorSummary{}, err
+		}
+		entityType, entityKey = "content", guideKey
+	}
+	existing, err := s.resolveAnchorWithQueries(ctx, s.write, entityType, entityKey)
 	// Any successful resolve is get-or-create "get": existing anchors return
 	// their thread, and content `discussion` rows resolve to themselves —
 	// they are their own thread, so "start a conversation" is a no-op link.
@@ -522,7 +550,12 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 		// upsert refreshes display fields in place; the live-binding CASE
 		// keeps content_id. Best-effort: a describe failure never blocks
 		// the get.
-		if desc, dErr := s.describeEntity(ctx, entityType, entityKey); dErr == nil {
+		if desc, dErr := s.describeEntityWithQueries(ctx, s.write, entityType, entityKey); dErr == nil {
+			// Captured before the upsert rewrites EntityTitle: a thread
+			// whose title still equals the mint-time entity title was
+			// never author-retitled, so it heals on rename exactly like
+			// the legacy generated forms isGeneratedAnchorTitle matches.
+			prevEntityTitle := existing.EntityTitle
 			if !selfResolving && (existing.EntityURL != desc.URL || existing.EntityTitle != desc.Title ||
 				!summaryEqual(existing.EntitySummary, desc.Summary)) {
 				if _, uErr := s.write.CreateThreadAnchor(ctx, gen.CreateThreadAnchorParams{
@@ -541,17 +574,20 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 				}
 			}
 			// Title + space heal — one read of the thread row covers both:
-			//   - title: a minted title is "{Entity} (A Thread)" (or a
-			//     legacy "Discussing …" template); still carrying a
-			//     generated form means it was never author-retitled, so an
-			//     entity rename retitles the thread here.
+			//   - title: a minted title is the entity title itself (older
+			//     rows carry the " (A Thread)" suffix or a legacy
+			//     "Discussing …" template); still carrying a generated
+			//     form means it was never author-retitled, so an entity
+			//     rename retitles the thread here.
 			//   - space: the thread files under the parent's primary
 			//     space — a public→public re-file (UpdateContentSpaces)
 			//     leaves it under the stale space until this re-homes it.
-			if tRow, tErr := s.read.GetContentByID(ctx, existing.ContentID); !selfResolving && tErr == nil {
+			if tRow, tErr := s.write.GetContentByID(ctx, existing.ContentID); !selfResolving && tErr == nil {
 				healed := false
 				expectedTitle := anchorThreadTitle(entityType, desc.Title)
-				if tRow.Title != expectedTitle && isGeneratedAnchorTitle(tRow.Title) {
+				generated := isGeneratedAnchorTitle(tRow.Title) ||
+					(prevEntityTitle != "" && tRow.Title == prevEntityTitle)
+				if tRow.Title != expectedTitle && generated {
 					if uErr := s.write.SetThreadRowTitle(ctx, gen.SetThreadRowTitleParams{
 						ID:       existing.ContentID,
 						Title:    expectedTitle,
@@ -601,7 +637,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 		return AnchorSummary{}, fmt.Errorf("resolving thread anchor: %w", err)
 	}
 
-	desc, err := s.describeEntity(ctx, entityType, entityKey)
+	desc, err := s.describeEntityWithQueries(ctx, s.write, entityType, entityKey)
 	if err != nil {
 		return AnchorSummary{}, err
 	}
@@ -612,7 +648,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 	// URL instead of starting an empty thread on a new slug. Re-entering
 	// CreateAnchor then runs the full "get" path: entity-field upsert,
 	// title/space heals and the comment reparent.
-	if raw, aErr := s.read.GetThreadAnchorRow(ctx, gen.GetThreadAnchorRowParams{
+	if raw, aErr := s.write.GetThreadAnchorRow(ctx, gen.GetThreadAnchorRowParams{
 		EntityType: entityType,
 		EntityKey:  entityKey,
 	}); aErr == nil {
@@ -739,7 +775,7 @@ func (s *Service) CreateAnchor(ctx context.Context, userID pgtype.UUID, entityTy
 					"content_id", row.ID.String(), "error", delErr)
 			}
 		}
-		return s.ResolveAnchor(ctx, entityType, entityKey)
+		return s.resolveAnchorWithQueries(ctx, s.write, entityType, entityKey)
 	}
 
 	// Comments posted on the article before its thread existed — guest
@@ -847,6 +883,16 @@ func (s *Service) ReconcileAnchorsWithFlags(ctx context.Context) {
 	}
 	for _, page := range tools.Pages {
 		if page.Flag != "" && !s.flags.IsEnabled(ctx, page.Flag) {
+			// Post-indirection the live anchor hangs off the stub guide —
+			// drop through the content coordinates; the legacy DeleteAnchor
+			// covers rows the conversion sweep skipped because the tool
+			// was already disabled. Both no-op when absent.
+			if guideKey, err := s.redirectToolAnchor(ctx, s.read, page.Slug, false); err == nil {
+				if err := s.DeleteAnchor(ctx, "content", guideKey); err != nil {
+					slog.Warn("comments: drop disabled-tool guide anchor failed",
+						"entity_key", page.Slug, "error", err)
+				}
+			}
 			if err := s.DeleteAnchor(ctx, "tool", page.Slug); err != nil {
 				slog.Warn("comments: drop disabled-tool anchor failed",
 					"entity_key", page.Slug, "error", err)

@@ -92,6 +92,18 @@ func tryJSONStringArray(raw string) []string {
 	return arr
 }
 
+// linkAndPropagate stamps the canonical link, then runs editorial scalar
+// propagation for the republished guide (guide-tool-binding.md rules 2–3).
+// Newly provisioned rows never reach here — creation seeds from the same
+// editorial values, so propagation would be a no-op rewrite.
+func (s *Service) linkAndPropagate(ctx context.Context, guideID, contentID pgtype.UUID, fieldValues []byte) error {
+	if err := s.store.LinkGuideToContent(ctx, guideID, contentID); err != nil {
+		return err
+	}
+
+	return s.store.PropagateEditorial(ctx, guideID, fieldValues)
+}
+
 // OnGuidePublished implements content.GuidePublishHook (wired in
 // server.go — the interface lives in the content package). When a
 // published eca-category guide has no eca_guides row for its
@@ -129,7 +141,7 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 		var id pgtype.UUID
 		if err := id.Scan(gid); err == nil {
 			if _, err := s.store.GetGuideAnyStatus(ctx, id); err == nil {
-				return s.store.LinkGuideToContent(ctx, id, contentID)
+				return s.linkAndPropagate(ctx, id, contentID, fieldValues)
 			}
 		}
 	}
@@ -164,7 +176,7 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 			return fmt.Errorf("ecaguide: combination lookup: %w", err)
 		}
 	} else if id.Valid {
-		return s.store.LinkGuideToContent(ctx, id, contentID)
+		return s.linkAndPropagate(ctx, id, contentID, fieldValues)
 	}
 
 	// A malformed steps field must not fail provisioning — a draft with
@@ -209,9 +221,13 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 	if err != nil {
 		// The (dest × provider × purpose) unique index makes a concurrent
 		// auto-create lose with a 23505 — link the winner's row instead
-		// of reporting a failure for a settled outcome.
+		// of reporting a failure for a settled outcome. Propagation must
+		// run here exactly as on the non-racing existing-row path: the
+		// race outcome must match sequential publication, where this
+		// guide's editorial values propagate over the winner's seed
+		// (protection rules unchanged — seed provenance is overwritable).
 		if id, lerr := s.store.GuideIDForCombination(ctx, destSpace, providerID, purpose); lerr == nil && id.Valid {
-			return s.store.LinkGuideToContent(ctx, id, contentID)
+			return s.linkAndPropagate(ctx, id, contentID, fieldValues)
 		}
 		return fmt.Errorf("ecaguide: auto-create guide for content %s: %w", contentID, err)
 	}

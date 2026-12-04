@@ -24,6 +24,7 @@ import (
 	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 )
 
@@ -388,7 +389,7 @@ func (s *Service) persistFieldOps(ctx context.Context, userID, pageID pgtype.UUI
 	// entity+field and both can be approved (last-approver wins on the value —
 	// standard wiki semantics; content_hash dedupes identical submissions).
 	if pageID.Valid && s.vk != nil {
-		lockKey := valkey.MustKey("wiki_edit_lock::%s:%s", pageID.String(), userID.String())
+		lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", pageID.String(), userID.String())
 
 		acquired, lerr := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
 
@@ -969,6 +970,13 @@ func (s *Service) StructuredEditsEnabled(ctx context.Context) bool {
 // Returns ErrSpaceNotFound for unknown spaces and pgx.ErrNoRows for
 // unknown/untemplated pages.
 func (s *Service) GetPageEntityTarget(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string) (pageID, spaceID pgtype.UUID, locked bool, err error) {
+	// This path can materialize a lazy page too, so the URL slug must be
+	// canonical before it is used for lookup or persistence.
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return pgtype.UUID{}, pgtype.UUID{}, false, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	resolvedSpaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1121,6 +1129,12 @@ func (s *Service) ClearRevisions(ctx context.Context, pageID pgtype.UUID) (int64
 		return 0, fmt.Errorf("wiki: clear revisions: %w", err)
 	}
 
+	// Clearing resolved history can withdraw the latest approved prose (or
+	// expose an older approved revision), so refresh both search indexes.
+	if n > 0 {
+		s.onPageLifecycle(ctx, pageID)
+	}
+
 	return n, nil
 }
 
@@ -1188,6 +1202,13 @@ func (s *Service) approveOpsRevision(ctx context.Context, revID, reviewerID pgty
 
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("wiki: approve ops: commit: %w", err)
+	}
+
+	// Mixed/prose ops approvals publish a new searchable revision. This path
+	// shares one caller-owned transaction, so the store-level post-commit
+	// hook in ApproveRevisionByID cannot fire here.
+	if rev.WikiPageID.Valid && rev.Kind != "fields" {
+		s.onPageLifecycle(ctx, rev.WikiPageID)
 	}
 
 	s.propagateFields(ctx, rev, ops)

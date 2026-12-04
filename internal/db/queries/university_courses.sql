@@ -45,7 +45,7 @@ FROM university_course_offerings o
 JOIN university_course_catalog c ON c.id = o.course_id AND c.deleted_at IS NULL
 JOIN spaces s ON s.id = o.university_id AND s.deleted_at IS NULL
 WHERE o.deleted_at IS NULL
- AND o.slug = @slug
+ AND LOWER(o.slug) = LOWER(@slug)
 LIMIT 1;
 
 -- name: CountCourseOfferingsByUniversity :one
@@ -77,8 +77,8 @@ JOIN spaces s ON s.id = o.university_id AND s.deleted_at IS NULL
 WHERE o.deleted_at IS NULL
  AND o.is_published = true
  AND c.is_published = true
- AND o.slug = @offering_slug
- AND s.slug = @university_slug
+ AND LOWER(o.slug) = LOWER(@offering_slug)
+ AND LOWER(s.slug) = LOWER(@university_slug)
 LIMIT 1;
 
 -- Admin: course catalog CRUD (universities.course_catalog.* RBAC nodes)
@@ -282,7 +282,7 @@ LIMIT 1;
 SELECT id, title, slug, description, degree_type, department, field_of_study,
        language, default_duration_years, is_published, created_at, updated_at
 FROM university_course_catalog
-WHERE slug = @slug AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL
 LIMIT 1;
 
 -- name: CreateCourseOfferingIntel :one

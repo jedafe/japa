@@ -61,6 +61,7 @@
 		initialType={data.initialType}
 		initialCategory={data.initialCategory}
 		initialSpaceId={data.initialSpaceId}
+		initialSpaceSlug={data.initialSpaceSlug}
 		initialTitle={data.initialTitle}
 		initialBody={data.initialBody}
 		user={data.user}

@@ -60,6 +60,8 @@
 		 *  resizes self-heal. See (app)/+layout.server.ts. */
 		shellHideNav?: boolean;
 		shellHideSidebar?: boolean;
+		/** Route-level suppression of the desktop nav rail. */
+		hideLeftNav?: boolean;
 	}
 
 	let {
@@ -85,7 +87,8 @@
 		composeEnabled = false,
 		features = {},
 		shellHideNav = false,
-		shellHideSidebar = false
+		shellHideSidebar = false,
+		hideLeftNav = false
 	}: Props = $props();
 
 	let mobileNavOpen = $state(false);
@@ -123,8 +126,10 @@
 	// Column width follows the PINNED state only: pinning the nav open grows
 	// the column and reflows the page (classic behavior), while hover-expand
 	// renders as an overlay so the center column never jitters on a peek.
+	// hideLeftNav collapses the column entirely so exception surfaces
+	// (/studio) keep no dead gutter where the rail would sit.
 	const columnNavWidth = $derived(
-		collapsed ? 'var(--nav-width-collapsed)' : 'var(--nav-width-expanded)'
+		hideLeftNav ? '0px' : collapsed ? 'var(--nav-width-collapsed)' : 'var(--nav-width-expanded)'
 	);
 
 	// Left rail (Section 59, ADR-066): an ad-only 160px column between the
@@ -200,14 +205,14 @@
 		<!-- Fixed inner: the nav stays viewport-pinned over whatever follows
 		     the shell (e.g. the published-page footer band), instead of
 		     stopping at the grid's bottom edge. -->
-		{#if navMounted}
+		{#if navMounted && !hideLeftNav}
 			<div class="shell-nav-fixed">
 				<LeftNav {menu} {user} collapsed={effectiveCollapsed} pinned={!collapsed} {userSpaces} {logoUrl} {logoDarkUrl} {logoWidth} {logoHeight} {logoDarkWidth} {logoDarkHeight} {features} shellRail onToggle={onToggleCollapse} />
 			</div>
 		{/if}
 	</div>
 
-	{#if collapsed && navHoverPeek && overlayAllowed}
+	{#if collapsed && navHoverPeek && overlayAllowed && !hideLeftNav}
 		<!-- Expanded overlay nav — covers the rail; closes on mouseleave. The
 		     LeftNav toggle inside calls onToggleCollapse, pinning it open. -->
 		<div class="nav-hover-peek" role="presentation" onmouseleave={() => (navHoverPeek = false)}>

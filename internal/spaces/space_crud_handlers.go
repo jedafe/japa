@@ -282,22 +282,34 @@ func (h *Handlers) spacesWithDetails(ctx context.Context, viewerUserID pgtype.UU
 			}
 		}
 
+		if headerField := elem.FieldByName("HeaderImageID"); headerField.IsValid() {
+			if headerID, ok := headerField.Interface().(pgtype.UUID); ok && headerID.Valid {
+				m["header_url"] = headerID
+			}
+		}
+
 		out = append(out, m)
 	}
 
 	// BUG-029: resolve logos concurrently — a sequential GetMedia per card
-	// was an N+1 against media/imgproxy on every directory page.
+	// was an N+1 against media/imgproxy on every directory page. Header
+	// images (§05 directory card cover) resolve in the same batch.
 	var wg sync.WaitGroup
 	for _, m := range out {
-		logoID, ok := m["logo_url"].(pgtype.UUID)
-		if !ok {
-			continue
+		if logoID, ok := m["logo_url"].(pgtype.UUID); ok {
+			wg.Add(1)
+			go func(m map[string]any, id pgtype.UUID) {
+				defer wg.Done()
+				m["logo_url"] = h.resolveLogoURL(ctx, id)
+			}(m, logoID)
 		}
-		wg.Add(1)
-		go func(m map[string]any, id pgtype.UUID) {
-			defer wg.Done()
-			m["logo_url"] = h.resolveLogoURL(ctx, id)
-		}(m, logoID)
+		if headerID, ok := m["header_url"].(pgtype.UUID); ok {
+			wg.Add(1)
+			go func(m map[string]any, id pgtype.UUID) {
+				defer wg.Done()
+				m["header_url"] = h.resolveHeaderURL(ctx, id)
+			}(m, headerID)
+		}
 	}
 	wg.Wait()
 
@@ -366,6 +378,34 @@ func (h *Handlers) spacesWithDetails(ctx context.Context, viewerUserID pgtype.UU
 			m["is_pending"] = false
 			m["is_following"] = false
 		}
+	}
+
+	// §05 directory card: batched member-avatar previews and upcoming-event
+	// counts — one query each per page of spaces. Best-effort like stats.
+	// The avatar batch carries the roster's visibility/block gates via
+	// viewerUserID (BLK-006); event counts only load when the calendar
+	// feature is on so a gated feature can't leak counts onto cards.
+	avatars, avErr := h.Service.ListSpaceMemberAvatars(ctx, viewerUserID, ids, 4)
+	if avErr != nil {
+		slog.Warn("spaces: failed to load member avatars", "error", avErr)
+
+		avatars = nil
+	}
+	var eventCounts map[string]int32
+	if h.flags != nil && h.flags.IsEnabled(ctx, "calendar.enabled") {
+		var evErr error
+		eventCounts, evErr = h.Service.CountUpcomingSpaceEvents(ctx, ids)
+		if evErr != nil {
+			slog.Warn("spaces: failed to load upcoming event counts", "error", evErr)
+
+			eventCounts = nil
+		}
+	}
+
+	for _, m := range out {
+		id, _ := m["id"].(string)
+		m["member_avatars"] = avatars[id]
+		m["upcoming_event_count"] = eventCounts[id]
 	}
 
 	return out
@@ -650,8 +690,21 @@ func (h *Handlers) GetSpace(w http.ResponseWriter, r *http.Request) {
 	// 'private' and 'admin_only' presets produce visibility='members', so
 	// gating only 'private' leaked every members-only space by slug.
 	if space.Visibility != VisibilityPublic && !h.canViewRestrictedSpace(r, space.ID) {
-		errpkg.WriteError(w, http.StatusNotFound, "space_not_found", "Space not found")
-		return
+		// §05 hub-redesign: a pending space invite is the invitee's entry
+		// ticket — they may view the space profile (name/rules/counts) to
+		// decide, and the join route accepts on the same invite. Member
+		// content/membership surfaces stay gated (canViewRestrictedSpace
+		// still guards them), so an invite grants a profile preview, not
+		// indefinite read.
+		hasInvite := false
+		if user := auth.FromContext(r.Context()); user != nil && user.UserID.Valid {
+			_, found, ierr := h.Service.GetPendingSpaceInvite(r.Context(), space.ID, user.UserID)
+			hasInvite = ierr == nil && found
+		}
+		if !hasInvite {
+			errpkg.WriteError(w, http.StatusNotFound, "space_not_found", "Space not found")
+			return
+		}
 	}
 
 	// BUG-006: non-active spaces (suspended/archived/draft) are offline —
@@ -1426,6 +1479,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 		// by space_id would find nothing.
 		threadIDs, _ := h.Service.write.ListForumThreadIDsBySpace(r.Context(), id)
 		contentIDs, _ := h.Service.write.ListContentIDsBySpace(r.Context(), id)
+		wikiPageIDs, _ := h.Service.write.ListWikiPageIDsBySpace(r.Context(), id)
 
 		if err := h.Service.HardDeleteSpace(r.Context(), id); err != nil {
 			handleServiceError(w, err)
@@ -1433,7 +1487,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 		}
 
 		h.Service.EnqueueSearchIndex(r.Context(), id, "delete")
-		h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs)
+		h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs, wikiPageIDs)
 		h.purgeSpaceRAG(r.Context(), id)
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"status": "deleted", "force": "true"}})
 
@@ -1481,6 +1535,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 	// by space_id would find nothing.
 	threadIDs, _ := h.Service.write.ListForumThreadIDsBySpace(r.Context(), id)
 	contentIDs, _ := h.Service.write.ListContentIDsBySpace(r.Context(), id)
+	wikiPageIDs, _ := h.Service.write.ListWikiPageIDsBySpace(r.Context(), id)
 
 	if err := h.Service.DeleteSpace(r.Context(), id); err != nil {
 		handleServiceError(w, err)
@@ -1489,7 +1544,7 @@ func (h *Handlers) DeleteSpace(w http.ResponseWriter, r *http.Request) {
 
 	// Remove the space from the Meilisearch index (BL-004).
 	h.Service.EnqueueSearchIndex(r.Context(), id, "delete")
-	h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs)
+	h.Service.EnqueueSpaceEntitiesReindexByIDs(r.Context(), threadIDs, contentIDs, wikiPageIDs)
 
 	// RAG purge — fire-and-forget (§69/ADR-069 BUG-001 fix: deleted spaces
 	// must not be retrievable in RAG).

@@ -171,3 +171,55 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) lr ON true
 WHERE wp.id = @id AND wp.deleted_at IS NULL AND wp.is_active = true;
+
+-- name: GetToolStubGuideID :one
+-- The stub guide minted for a /tools/{slug} page — tool discussions
+-- anchor to the guide (content entity) rather than to the tool page
+-- itself, so /thread/{slug} embeds the guide card and the guide carries
+-- the CTA back to the tool. Linkage is the field_values.tool_slug key
+-- stamped at mint; deterministic because only one live guide may carry
+-- a given tool slug.
+SELECT c.id
+FROM contents c
+WHERE c.content_type = 'guide'
+  AND c.field_values->>'tool_slug' = CAST(@tool_slug AS text)
+  AND c.deleted_at IS NULL
+ORDER BY c.created_at ASC
+LIMIT 1;
+
+-- name: ListLegacyToolAnchors :many
+-- Pre-indirection anchor rows still typed entity_type='tool' — the
+-- conversion sweep re-points each at its tool's stub guide.
+SELECT a.entity_key, a.content_id, a.entity_title
+FROM thread_anchors a
+WHERE a.entity_type = 'tool';
+
+-- name: RepointThreadAnchor :exec
+-- Rebind a legacy tool anchor row to the tool's stub guide — the backing
+-- thread row (and its comments, votes and canonical /thread/{slug} URL)
+-- is untouched; only the entity coordinates change. Compare-and-swap on
+-- entity_type so a partially-applied conversion stays idempotent.
+UPDATE thread_anchors
+SET entity_type = 'content',
+    entity_key = @entity_key,
+    entity_url = @entity_url,
+    entity_title = @entity_title,
+    entity_summary = sqlc.narg(entity_summary)
+WHERE entity_type = 'tool' AND entity_key = @legacy_tool_slug;
+
+-- name: GetContentRowBasics :one
+-- Minimal live-row read for the conversion sweep: confirm the thread row
+-- is still alive before re-pointing its anchor at the guide.
+SELECT c.id, c.title, c.deleted_at, c.comment_count
+FROM contents c
+WHERE c.id = @id;
+
+-- name: DeleteThreadAnchorRow :exec
+-- Physically drop an anchor binding row — metadata only, never user
+-- content: the backing thread row itself is soft-deleted through the
+-- content service per Rule 11. Used by the legacy tool-anchor conversion
+-- to clear the empty auto-minted guide thread's binding before the
+-- legacy thread re-points at the same (entity_type, entity_key) pair —
+-- a soft-deleted thread's anchor row still occupies the unique index.
+DELETE FROM thread_anchors
+WHERE entity_type = @entity_type AND entity_key = @entity_key;

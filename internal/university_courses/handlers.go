@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -28,6 +27,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // SpacesResolver is the subset of spaces.Service the handlers need to resolve
@@ -129,19 +129,8 @@ func NewHandlers(svc *Service, spaces SpacesResolver) *Handlers {
 	return &Handlers{svc: svc, spaces: spaces}
 }
 
-var (
-	invalidSlugChars = regexp.MustCompile(`[^a-z0-9-]+`)
-	multipleHyphens  = regexp.MustCompile(`-{2,}`)
-	trimHyphens      = regexp.MustCompile(`^-+|-+$`)
-)
-
 func slugify(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = invalidSlugChars.ReplaceAllString(s, "-")
-	s = multipleHyphens.ReplaceAllString(s, "-")
-	s = trimHyphens.ReplaceAllString(s, "")
-
-	return s
+	return slugpkg.Slugify(s)
 }
 
 func parseIntDefault(s string, def int) int {

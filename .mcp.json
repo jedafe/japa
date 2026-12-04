@@ -4,7 +4,7 @@
       "type": "http",
       "url": "https://api.japa.to/api/v1/mcp",
       "headers": {
-        "X-API-Key": "jc_live_0f0ec24df5929637f415ed91518c0fdc"
+        "X-API-Key": "${JC_MCP_API_KEY}"
       }
     },
     "playwright": {

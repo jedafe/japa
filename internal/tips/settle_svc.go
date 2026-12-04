@@ -11,10 +11,25 @@ import (
 	"math"
 
 	"github.com/jedafe/japa/internal/db/gen"
+	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/wallet"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+type recoveryResolutionKey struct{}
+
+// WithRecoveryResolutionDisabled marks operator-driven retries. The wallet
+// recovery service then owns the resolve+audit write atomically instead of
+// this lower-level clawback path closing the case first.
+func WithRecoveryResolutionDisabled(ctx context.Context) context.Context {
+	return context.WithValue(ctx, recoveryResolutionKey{}, true)
+}
+
+func recoveryResolutionDisabled(ctx context.Context) bool {
+	v, _ := ctx.Value(recoveryResolutionKey{}).(bool)
+	return v
+}
 
 // NotificationCreator dispatches tip.received notifications — satisfied by
 // *notifications.Service.
@@ -41,6 +56,9 @@ func (s *Service) SettleFiatTip(ctx context.Context, tipID, paymentID pgtype.UUI
 	// succeeded — the donor paid — so the tip must settle, not strand as
 	// failed with money taken and no credits issued. 'settling' is the
 	// claim state a retried task re-enters through.
+	if tip.Status == StatusRefunded {
+		return nil // refund won the settlement hold; delayed task is cancelled
+	}
 	if tip.Status != StatusPending && tip.Status != StatusFailed && tip.Status != StatusSettling {
 		return ErrInvalidStatus
 	}
@@ -242,11 +260,35 @@ func (s *Service) ClawbackTip(ctx context.Context, tipID, paymentID pgtype.UUID)
 	if err != nil {
 		return err
 	}
+	// A fiat-backed tip already moved real USD-token value from treasury to
+	// the recipient wallet. There is no credits ledger entry to claw back;
+	// the refund instead opens a durable backed-recovery obligation that is
+	// satisfied by netting future platform-controlled inflows. Recording it
+	// before the status flip keeps the webhook retryable if persistence fails.
+	if tip.SettledVia == "backed" && fiatMethods[tip.Method] && tip.NetCredits > 0 {
+		if s.backedRecovery == nil {
+			return errors.New("tips: backed recovery seam not configured")
+		}
+		if err := s.backedRecovery.RecordBackedTipRefund(ctx, tipID, paymentID); err != nil {
+			return fmt.Errorf("recording backed tip recovery: %w", err)
+		}
+	}
 	if err := s.store.clawbackTip(ctx, tipID, walletOwner); err != nil {
+		// A blocked clawback must remain visible after the Asynq retry budget is
+		// exhausted. Persist/refresh the operator recovery case outside the
+		// rolled-back ledger transaction, keyed by the tip.
+		if walletOwner.Valid && tip.NetCredits > 0 && errors.Is(err, errpkg.ErrInsufficientBalance) && s.recovery != nil {
+			_ = s.recovery.RecordWalletRecoveryCase(ctx, walletOwner, "tip_clawback", tipID, tip.NetCredits,
+				"tip clawback exceeds recipient credit balance", map[string]any{"payment_id": paymentID.String(), "tip_id": tipID.String()})
+		}
 		return err
 	}
+	// A successful automatic retry closes any previously opened operator case.
+	if !recoveryResolutionDisabled(ctx) && s.recovery != nil {
+		_ = s.recovery.ResolveWalletRecoveryCaseBySource(ctx, "tip_clawback", tipID, pgtype.UUID{}, "reversal completed")
+	}
 	// The recipient's wallet was debited — they must know why, especially
-	// when the clawback pushes them negative (debt-style recovery).
+	// when the clawback reverses credits they may already have spent.
 	s.notifyClawback(ctx, tip, walletOwner)
 	return nil
 }

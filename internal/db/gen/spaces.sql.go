@@ -95,7 +95,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  COALESCE(u.username, '') AS owner,
  COALESCE(u.id::text, '') AS owner_id,
  COALESCE(st.name, '') AS space_type
@@ -152,34 +152,36 @@ type AdminListSpacesParams struct {
 }
 
 type AdminListSpacesRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	Owner          string             `json:"owner"`
-	OwnerID        interface{}        `json:"owner_id"`
-	SpaceType      string             `json:"space_type"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	Owner            string             `json:"owner"`
+	OwnerID          interface{}        `json:"owner_id"`
+	SpaceType        string             `json:"space_type"`
 }
 
 func (q *Queries) AdminListSpaces(ctx context.Context, arg AdminListSpacesParams) ([]AdminListSpacesRow, error) {
@@ -228,6 +230,8 @@ func (q *Queries) AdminListSpaces(ctx context.Context, arg AdminListSpacesParams
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 			&i.Owner,
 			&i.OwnerID,
 			&i.SpaceType,
@@ -419,12 +423,25 @@ SELECT
  SELECT COUNT(*) FROM follows f
  WHERE f.entity_type = 'space' AND f.entity_id = s.id
  )::int AS follower_count,
+ -- Discussion count mirrors the Discussions-tab feed basis (§05
+ -- hub-redesign): contents of the thread types (forum_thread rows back
+ -- POST /thread threads; discussion rows are the canonical anchors
+ -- tools/wiki mint) reachable via the content_spaces junction — the old
+ -- contents-space_id JOIN on forum_threads missed anchored discussions.
+ -- Anchored sub-threads (thread_anchors on 'content') are excluded, the
+ -- same rows the public feed hides from non-moderators.
  (
- SELECT COUNT(*) FROM contents c
- JOIN forum_threads ft ON ft.content_id = c.id
- WHERE c.space_id = s.id
- AND c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
+ SELECT COUNT(*) FROM content_spaces cs
+ JOIN contents c ON c.id = cs.content_id
+ WHERE cs.space_id = s.id
+ AND c.deleted_at IS NULL AND c.auto_hidden = false
+ AND c.status = 'published' AND c.visibility = 'public'
+ AND c.content_type = ANY(ARRAY['forum_thread','discussion']::text[])
  AND NOT (c.content_type = ANY(COALESCE($1::text[], '{}'::text[])))
+ AND NOT EXISTS (
+ SELECT 1 FROM thread_anchors ta
+ WHERE ta.content_id = c.id AND ta.entity_type = 'content'
+ )
  )::int AS discussion_count
 FROM spaces s
 WHERE s.id = ANY($2::uuid[])
@@ -511,9 +528,9 @@ WHERE s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = $9 AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = $9 AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = $9 AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($9) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($9) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($9) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
  -- §80 wiki-only types (attraction) are browsable through the wiki
  -- directory only — never the member-facing /spaces listing.
@@ -707,9 +724,9 @@ WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = $8 AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = $8 AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = $8 AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($8) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($8) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($8) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
 `
 
@@ -758,32 +775,73 @@ func (q *Queries) CountSpacesUsingType(ctx context.Context, spaceTypeID pgtype.U
 	return total, err
 }
 
+const countUpcomingSpaceEvents = `-- name: CountUpcomingSpaceEvents :many
+SELECT destination_space_id AS space_id, COUNT(*)::int AS upcoming_count
+FROM calendar_entries
+WHERE destination_space_id = ANY($1::uuid[])
+ AND status IN ('published', 'unverified')
+ AND deleted_at IS NULL
+ AND occurs_at >= now()
+GROUP BY destination_space_id
+`
+
+type CountUpcomingSpaceEventsRow struct {
+	SpaceID       pgtype.UUID `json:"space_id"`
+	UpcomingCount int32       `json:"upcoming_count"`
+}
+
+// Upcoming calendar entries per space — the directory card's "Upcoming
+// events" stat row (§05 hub-redesign). destination_space_id is the space
+// the event is attached to. Statuses mirror the public calendar list
+// (published + unverified — ADR-094 lists unverified entries with a
+// warning rather than removing them).
+func (q *Queries) CountUpcomingSpaceEvents(ctx context.Context, spaceIds []pgtype.UUID) ([]CountUpcomingSpaceEventsRow, error) {
+	rows, err := q.db.Query(ctx, countUpcomingSpaceEvents, spaceIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountUpcomingSpaceEventsRow
+	for rows.Next() {
+		var i CountUpcomingSpaceEventsRow
+		if err := rows.Scan(&i.SpaceID, &i.UpcomingCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createSpace = `-- name: CreateSpace :one
-INSERT INTO spaces (parent_id, space_type_id, name, slug, description, wiki_content, geo_code, level, visibility, posting_perm, replying_perm, commenting_perm, joining_perm, status, creator_user_id, federate_opt_out) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false))
+INSERT INTO spaces (parent_id, space_type_id, name, slug, description, wiki_content, geo_code, level, visibility, posting_perm, replying_perm, commenting_perm, joining_perm, status, creator_user_id, federate_opt_out, verified, verification_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false), CASE WHEN $8 IN ('country','state','city','university','global') THEN true ELSE COALESCE($17, false) END, CASE WHEN $8 IN ('country','state','city','university','global') THEN 'official' ELSE $18 END)
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
- federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 `
 
 type CreateSpaceParams struct {
-	ParentID       pgtype.UUID `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID `json:"space_type_id"`
-	Name           string      `json:"name"`
-	Slug           string      `json:"slug"`
-	Description    *string     `json:"description"`
-	WikiContent    []byte      `json:"wiki_content"`
-	GeoCode        *string     `json:"geo_code"`
-	Level          string      `json:"level"`
-	Visibility     string      `json:"visibility"`
-	PostingPerm    string      `json:"posting_perm"`
-	ReplyingPerm   string      `json:"replying_perm"`
-	CommentingPerm string      `json:"commenting_perm"`
-	JoiningPerm    string      `json:"joining_perm"`
-	Status         string      `json:"status"`
-	CreatorUserID  pgtype.UUID `json:"creator_user_id"`
-	FederateOptOut interface{} `json:"federate_opt_out"`
+	ParentID         pgtype.UUID `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID `json:"space_type_id"`
+	Name             string      `json:"name"`
+	Slug             string      `json:"slug"`
+	Description      *string     `json:"description"`
+	WikiContent      []byte      `json:"wiki_content"`
+	GeoCode          *string     `json:"geo_code"`
+	Level            string      `json:"level"`
+	Visibility       string      `json:"visibility"`
+	PostingPerm      string      `json:"posting_perm"`
+	ReplyingPerm     string      `json:"replying_perm"`
+	CommentingPerm   string      `json:"commenting_perm"`
+	JoiningPerm      string      `json:"joining_perm"`
+	Status           string      `json:"status"`
+	CreatorUserID    pgtype.UUID `json:"creator_user_id"`
+	FederateOptOut   interface{} `json:"federate_opt_out"`
+	Verified         interface{} `json:"verified"`
+	VerificationType interface{} `json:"verification_type"`
 }
 
 type CreateSpaceRow struct {
@@ -812,12 +870,17 @@ type CreateSpaceRow struct {
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
 	CurrencyCode     *string            `json:"currency_code"`
 	FederateOptOut   bool               `json:"federate_opt_out"`
-	FederateOptOut_2 bool               `json:"federate_opt_out_2"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // creator_user_id is the member-created discriminator (§05 amendment):
 // member creation paths (CreateSpaceWithOwner) set it; platform-seeded
 // paths (universities, geo, attractions) leave it NULL → is_primary.
+// §07/001236: primary levels (country/state/city/university/global —
+// spaces.IsPrimaryLevel) are born verified='official'; the INSERT enforces
+// it so every write path — spaces.Service, CreateCity, the intelligence
+// university promoter — produces the same state.
 func (q *Queries) CreateSpace(ctx context.Context, arg CreateSpaceParams) (CreateSpaceRow, error) {
 	row := q.db.QueryRow(ctx, createSpace,
 		arg.ParentID,
@@ -836,6 +899,8 @@ func (q *Queries) CreateSpace(ctx context.Context, arg CreateSpaceParams) (Creat
 		arg.Status,
 		arg.CreatorUserID,
 		arg.FederateOptOut,
+		arg.Verified,
+		arg.VerificationType,
 	)
 	var i CreateSpaceRow
 	err := row.Scan(
@@ -864,7 +929,39 @@ func (q *Queries) CreateSpace(ctx context.Context, arg CreateSpaceParams) (Creat
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
-		&i.FederateOptOut_2,
+		&i.Verified,
+		&i.VerificationType,
+	)
+	return i, err
+}
+
+const createSpaceInvite = `-- name: CreateSpaceInvite :one
+INSERT INTO space_invites (space_id, inviter_id, invitee_id)
+VALUES ($1, $2, $3)
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at
+`
+
+type CreateSpaceInviteParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	InviterID pgtype.UUID `json:"inviter_id"`
+	InviteeID pgtype.UUID `json:"invitee_id"`
+}
+
+// Member→user invitation to a custom space (§05 hub-redesign amendment).
+// The pending-unique index rejects a second pending row for the same
+// (space, invitee) pair — the handler pre-checks and 409s first.
+func (q *Queries) CreateSpaceInvite(ctx context.Context, arg CreateSpaceInviteParams) (SpaceInvite, error) {
+	row := q.db.QueryRow(ctx, createSpaceInvite, arg.SpaceID, arg.InviterID, arg.InviteeID)
+	var i SpaceInvite
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.InviterID,
+		&i.InviteeID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RespondedAt,
 	)
 	return i, err
 }
@@ -945,6 +1042,38 @@ func (q *Queries) CreateSpaceType(ctx context.Context, arg CreateSpaceTypeParams
 	return i, err
 }
 
+const declineSpaceInvite = `-- name: DeclineSpaceInvite :one
+UPDATE space_invites
+SET status = 'declined', responded_at = now(), updated_at = now()
+WHERE id = $1 AND invitee_id = $2 AND status = 'pending'
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at
+`
+
+type DeclineSpaceInviteParams struct {
+	ID        pgtype.UUID `json:"id"`
+	InviteeID pgtype.UUID `json:"invitee_id"`
+}
+
+// Invitee-scoped decline — the invitee (and only the invitee) flips their
+// pending invite to 'declined'. The invitee_id guard in WHERE makes the
+// scope check atomic with the update; a resolved or foreign row is a
+// no-op (pgx.ErrNoRows → found=false).
+func (q *Queries) DeclineSpaceInvite(ctx context.Context, arg DeclineSpaceInviteParams) (SpaceInvite, error) {
+	row := q.db.QueryRow(ctx, declineSpaceInvite, arg.ID, arg.InviteeID)
+	var i SpaceInvite
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.InviterID,
+		&i.InviteeID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RespondedAt,
+	)
+	return i, err
+}
+
 const deleteSpace = `-- name: DeleteSpace :exec
 UPDATE spaces SET deleted_at = now(), status = 'deleted'
 WHERE id = $1 AND deleted_at IS NULL
@@ -986,7 +1115,7 @@ const findCitySpaceByName = `-- name: FindCitySpaceByName :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE lower(name) = lower($1)
  AND level = 'city'
@@ -995,31 +1124,33 @@ LIMIT 1
 `
 
 type FindCitySpaceByNameRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // ADR-064a: Finds a city-level space by name within a country-level space.
@@ -1054,6 +1185,8 @@ func (q *Queries) FindCitySpaceByName(ctx context.Context, cityName string) (Fin
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -1187,7 +1320,7 @@ const findStateSpaceByName = `-- name: FindStateSpaceByName :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE lower(name) = lower($1)
  AND level = 'state'
@@ -1196,31 +1329,33 @@ LIMIT 1
 `
 
 type FindStateSpaceByNameRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // ADR-064a: Finds a state-level space by name. Used by the reverse-geocoding
@@ -1255,6 +1390,8 @@ func (q *Queries) FindStateSpaceByName(ctx context.Context, stateName string) (F
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -1264,7 +1401,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE sps.parent_space_id = $1 AND s.deleted_at IS NULL
@@ -1273,31 +1410,33 @@ ORDER BY s.name
 `
 
 type GetChildSpacesByParentIDRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 func (q *Queries) GetChildSpacesByParentID(ctx context.Context, parentSpaceID pgtype.UUID) ([]GetChildSpacesByParentIDRow, error) {
@@ -1335,6 +1474,8 @@ func (q *Queries) GetChildSpacesByParentID(ctx context.Context, parentSpaceID pg
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -1367,7 +1508,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.parent_space_id = s.id
 WHERE sps.space_id = $1 AND s.deleted_at IS NULL
@@ -1376,31 +1517,33 @@ ORDER BY s.name
 `
 
 type GetParentSpacesBySpaceIDRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 func (q *Queries) GetParentSpacesBySpaceID(ctx context.Context, spaceID pgtype.UUID) ([]GetParentSpacesBySpaceIDRow, error) {
@@ -1438,6 +1581,8 @@ func (q *Queries) GetParentSpacesBySpaceID(ctx context.Context, spaceID pgtype.U
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -1447,6 +1592,36 @@ func (q *Queries) GetParentSpacesBySpaceID(ctx context.Context, spaceID pgtype.U
 		return nil, err
 	}
 	return items, nil
+}
+
+const getPendingSpaceInvite = `-- name: GetPendingSpaceInvite :one
+SELECT id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at
+FROM space_invites
+WHERE space_id = $1 AND invitee_id = $2 AND status = 'pending'
+LIMIT 1
+`
+
+type GetPendingSpaceInviteParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	InviteeID pgtype.UUID `json:"invitee_id"`
+}
+
+// The pending invite for (space, invitee), if any — used by the join flow
+// to satisfy joining_perm='request'/'invite' gating and flip 'accepted'.
+func (q *Queries) GetPendingSpaceInvite(ctx context.Context, arg GetPendingSpaceInviteParams) (SpaceInvite, error) {
+	row := q.db.QueryRow(ctx, getPendingSpaceInvite, arg.SpaceID, arg.InviteeID)
+	var i SpaceInvite
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.InviterID,
+		&i.InviteeID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RespondedAt,
+	)
+	return i, err
 }
 
 const getPermissionPresetByName = `-- name: GetPermissionPresetByName :one
@@ -1477,7 +1652,7 @@ const getPublicSpaceByGeoCode = `-- name: GetPublicSpaceByGeoCode :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE geo_code = $1
  AND level = 'country'
@@ -1487,31 +1662,33 @@ WHERE geo_code = $1
 `
 
 type GetPublicSpaceByGeoCodeRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Public API (Section 47 extension digest): resolves a country-level space
@@ -1547,6 +1724,8 @@ func (q *Queries) GetPublicSpaceByGeoCode(ctx context.Context, geoCode *string) 
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -1555,42 +1734,44 @@ const getPublicSpaceBySlug = `-- name: GetPublicSpaceBySlug :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
-WHERE spaces.slug = $1
+WHERE LOWER(spaces.slug) = LOWER($1)
  AND spaces.visibility = 'public'
  AND spaces.status = 'active'
  AND spaces.deleted_at IS NULL
 `
 
 type GetPublicSpaceBySlugRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	IsPrimary      *bool              `json:"is_primary"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	IsPrimary        *bool              `json:"is_primary"`
 }
 
 // Public API (Section 47): returns a single space only if it is public,
@@ -1626,6 +1807,8 @@ func (q *Queries) GetPublicSpaceBySlug(ctx context.Context, slug string) (GetPub
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 		&i.IsPrimary,
 	)
 	return i, err
@@ -1635,38 +1818,40 @@ const getSpaceByGeoCode = `-- name: GetSpaceByGeoCode :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE geo_code = $1 AND level = 'country' AND deleted_at IS NULL
 LIMIT 1
 `
 
 type GetSpaceByGeoCodeRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Finds a country-level space by its geo_code for primary space auto-join (Section 05, ADR-005).
@@ -1699,6 +1884,8 @@ func (q *Queries) GetSpaceByGeoCode(ctx context.Context, geoCode *string) (GetSp
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -1707,39 +1894,41 @@ const getSpaceByID = `-- name: GetSpaceByID :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
 WHERE spaces.id = $1 AND spaces.deleted_at IS NULL
 `
 
 type GetSpaceByIDRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	IsPrimary      *bool              `json:"is_primary"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	IsPrimary        *bool              `json:"is_primary"`
 }
 
 func (q *Queries) GetSpaceByID(ctx context.Context, id pgtype.UUID) (GetSpaceByIDRow, error) {
@@ -1771,6 +1960,8 @@ func (q *Queries) GetSpaceByID(ctx context.Context, id pgtype.UUID) (GetSpaceByI
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 		&i.IsPrimary,
 	)
 	return i, err
@@ -1780,12 +1971,12 @@ const getSpaceBySlug = `-- name: GetSpaceBySlug :one
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
 WHERE spaces.deleted_at IS NULL
   AND (
-    spaces.slug = $1
+    LOWER(spaces.slug) = LOWER($1)
     OR spaces.id = CASE
         WHEN $1 ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
         THEN $1::uuid
@@ -1795,32 +1986,34 @@ WHERE spaces.deleted_at IS NULL
 `
 
 type GetSpaceBySlugRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	IsPrimary      *bool              `json:"is_primary"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	IsPrimary        *bool              `json:"is_primary"`
 }
 
 // The {slug} route param also accepts a space UUID — callers holding only
@@ -1856,6 +2049,8 @@ func (q *Queries) GetSpaceBySlug(ctx context.Context, slug string) (GetSpaceBySl
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 		&i.IsPrimary,
 	)
 	return i, err
@@ -1869,15 +2064,11 @@ WITH RECURSIVE walk AS (
     UNION ALL
     SELECT w.origin, par.id, w.depth + 1
     FROM walk w
-    JOIN (
-        SELECT j.space_id AS child, j.parent_space_id AS parent
-        FROM space_parent_spaces j
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
         UNION
-        SELECT s2.id, s2.parent_id
-        FROM spaces s2
-        WHERE s2.parent_id IS NOT NULL
-    ) e ON e.child = w.node
-    JOIN spaces par ON par.id = e.parent
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
     WHERE w.depth < 3
 )
 SELECT DISTINCT w.origin AS space_id, c.id AS country_id
@@ -1922,15 +2113,11 @@ WITH RECURSIVE walk AS (
     UNION ALL
     SELECT par.id, w.depth + 1
     FROM walk w
-    JOIN (
-        SELECT j.space_id AS child, j.parent_space_id AS parent
-        FROM space_parent_spaces j
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
         UNION
-        SELECT s2.id, s2.parent_id
-        FROM spaces s2
-        WHERE s2.parent_id IS NOT NULL
-    ) e ON e.child = w.node
-    JOIN spaces par ON par.id = e.parent
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
     WHERE w.depth < 3
 )
 SELECT c.currency_code
@@ -2021,6 +2208,24 @@ func (q *Queries) GetSpaceModerator(ctx context.Context, arg GetSpaceModeratorPa
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const getSpaceOwnerID = `-- name: GetSpaceOwnerID :one
+SELECT user_id FROM space_members
+WHERE space_id = $1 AND role = 'owner' AND status = 'approved'
+ORDER BY joined_at ASC
+LIMIT 1
+`
+
+// The space's owner (space_members.role='owner', approved) — the badge
+// grant/revoke notification recipient (§07 space verification, 001236).
+// Multiple owner rows are possible; the earliest joined_at wins, matching
+// the creator_user_id backfill convention (000969).
+func (q *Queries) GetSpaceOwnerID(ctx context.Context, spaceID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getSpaceOwnerID, spaceID)
+	var user_id pgtype.UUID
+	err := row.Scan(&user_id)
+	return user_id, err
 }
 
 const getSpacePrimaryGeoParents = `-- name: GetSpacePrimaryGeoParents :many
@@ -2440,7 +2645,7 @@ const listChildSpaces = `-- name: ListChildSpaces :many
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE s.deleted_at IS NULL
@@ -2464,31 +2669,33 @@ type ListChildSpacesParams struct {
 }
 
 type ListChildSpacesRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Returns all children of a parent space via the space_parent_spaces junction.
@@ -2528,6 +2735,8 @@ func (q *Queries) ListChildSpaces(ctx context.Context, arg ListChildSpacesParams
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -2544,7 +2753,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE sps.parent_space_id = $1 AND s.level = 'city'
@@ -2553,31 +2762,33 @@ ORDER BY s.name
 `
 
 type ListCitiesByStateIDRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Geo hierarchy (catalog: GET /geo/states/:id/cities). Cities are
@@ -2618,6 +2829,8 @@ func (q *Queries) ListCitiesByStateID(ctx context.Context, stateID pgtype.UUID) 
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -2732,7 +2945,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, sm.role AS member_role
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type, sm.role AS member_role
 FROM spaces s
 JOIN space_members sm ON sm.space_id = s.id
 WHERE sm.user_id = $1
@@ -2753,32 +2966,34 @@ type ListPublicSpacesByMemberUserParams struct {
 }
 
 type ListPublicSpacesByMemberUserRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	MemberRole     string             `json:"member_role"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	MemberRole       string             `json:"member_role"`
 }
 
 // =====================
@@ -2825,6 +3040,8 @@ func (q *Queries) ListPublicSpacesByMemberUser(ctx context.Context, arg ListPubl
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 			&i.MemberRole,
 		); err != nil {
 			return nil, err
@@ -2901,6 +3118,239 @@ func (q *Queries) ListSpaceAncestors(ctx context.Context, spaceID pgtype.UUID) (
 	return items, nil
 }
 
+const listSpaceContributors = `-- name: ListSpaceContributors :many
+SELECT
+    agg.user_id,
+    COALESCE(u.public_username, u.username, '') AS username,
+    COALESCE(up.display_name, u.public_username, u.username, '') AS display_name,
+    COALESCE(up.avatar_url, '') AS avatar_url,
+    COALESCE(u.verified, false) AS verified,
+    COALESCE(u.verification_type, '') AS verification_type,
+    agg.score
+FROM (
+    SELECT author AS user_id, COUNT(*)::bigint AS score
+    FROM (
+        SELECT c.author_id AS author
+        FROM contents c
+        JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = $1
+        WHERE c.deleted_at IS NULL AND c.status = 'published' AND c.author_id IS NOT NULL
+        UNION ALL
+        SELECT ft.author_user_id AS author
+        FROM forum_threads ft
+        WHERE ft.space_id = $1 AND ft.deleted_at IS NULL
+          AND ft.author_user_id IS NOT NULL AND ft.is_anonymous = false
+        UNION ALL
+        SELECT wr.submitted_by AS author
+        FROM wiki_revisions wr
+        JOIN wiki_pages wp ON wp.id = wr.wiki_page_id
+        WHERE wp.space_id = $1 AND wr.submitted_by IS NOT NULL
+          AND wr.status = 'approved'
+    ) contrib
+    GROUP BY author
+) agg
+JOIN users u ON u.id = agg.user_id AND u.status <> 'deleted'
+LEFT JOIN user_profiles up ON up.user_id = agg.user_id
+ORDER BY agg.score DESC, agg.user_id
+LIMIT $2
+`
+
+type ListSpaceContributorsParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	PageLimit int32       `json:"page_limit"`
+}
+
+type ListSpaceContributorsRow struct {
+	UserID           pgtype.UUID `json:"user_id"`
+	Username         string      `json:"username"`
+	DisplayName      string      `json:"display_name"`
+	AvatarUrl        string      `json:"avatar_url"`
+	Verified         bool        `json:"verified"`
+	VerificationType string      `json:"verification_type"`
+	Score            int64       `json:"score"`
+}
+
+// Top contributors to a space: published contents + non-anonymous forum
+// threads + approved wiki revisions, grouped by author. Powers the hub's
+// "Top contributors" card (§05 hub-redesign amendment). Anonymous threads
+// are excluded — counting them would unmask their authors.
+func (q *Queries) ListSpaceContributors(ctx context.Context, arg ListSpaceContributorsParams) ([]ListSpaceContributorsRow, error) {
+	rows, err := q.db.Query(ctx, listSpaceContributors, arg.SpaceID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpaceContributorsRow
+	for rows.Next() {
+		var i ListSpaceContributorsRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.Username,
+			&i.DisplayName,
+			&i.AvatarUrl,
+			&i.Verified,
+			&i.VerificationType,
+			&i.Score,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSpaceInvites = `-- name: ListSpaceInvites :many
+SELECT si.id, si.space_id, si.inviter_id, si.invitee_id, si.status,
+       si.created_at, si.updated_at, si.responded_at,
+       COALESCE(u.public_username, u.username, '') AS invitee_username,
+       COALESCE(up.display_name, u.public_username, u.username, '') AS invitee_display_name,
+       COALESCE(up.avatar_url, '') AS invitee_avatar_url,
+       COALESCE(iu.public_username, iu.username, '') AS inviter_username,
+       COALESCE(iup.display_name, iu.public_username, iu.username, '') AS inviter_display_name
+FROM space_invites si
+JOIN users u ON u.id = si.invitee_id
+LEFT JOIN user_profiles up ON up.user_id = si.invitee_id
+JOIN users iu ON iu.id = si.inviter_id
+LEFT JOIN user_profiles iup ON iup.user_id = si.inviter_id
+WHERE si.space_id = $1 AND si.status = 'pending'
+ORDER BY si.created_at DESC
+LIMIT $3 OFFSET $2
+`
+
+type ListSpaceInvitesParams struct {
+	SpaceID    pgtype.UUID `json:"space_id"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
+}
+
+type ListSpaceInvitesRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	SpaceID            pgtype.UUID        `json:"space_id"`
+	InviterID          pgtype.UUID        `json:"inviter_id"`
+	InviteeID          pgtype.UUID        `json:"invitee_id"`
+	Status             string             `json:"status"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	RespondedAt        pgtype.Timestamptz `json:"responded_at"`
+	InviteeUsername    string             `json:"invitee_username"`
+	InviteeDisplayName string             `json:"invitee_display_name"`
+	InviteeAvatarUrl   string             `json:"invitee_avatar_url"`
+	InviterUsername    string             `json:"inviter_username"`
+	InviterDisplayName string             `json:"inviter_display_name"`
+}
+
+// Pending invites on a space, newest first — owner/moderator admin list.
+func (q *Queries) ListSpaceInvites(ctx context.Context, arg ListSpaceInvitesParams) ([]ListSpaceInvitesRow, error) {
+	rows, err := q.db.Query(ctx, listSpaceInvites, arg.SpaceID, arg.PageOffset, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpaceInvitesRow
+	for rows.Next() {
+		var i ListSpaceInvitesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.SpaceID,
+			&i.InviterID,
+			&i.InviteeID,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RespondedAt,
+			&i.InviteeUsername,
+			&i.InviteeDisplayName,
+			&i.InviteeAvatarUrl,
+			&i.InviterUsername,
+			&i.InviterDisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSpaceInvitesByInvitee = `-- name: ListSpaceInvitesByInvitee :many
+SELECT si.id, si.space_id, si.inviter_id, si.invitee_id, si.status,
+       si.created_at, si.updated_at, si.responded_at,
+       s.name AS space_name,
+       COALESCE(s.slug, '') AS space_slug,
+       COALESCE(iu.public_username, iu.username, '') AS inviter_username,
+       COALESCE(iup.display_name, iu.public_username, iu.username, '') AS inviter_display_name,
+       COALESCE(iup.avatar_url, '') AS inviter_avatar_url
+FROM space_invites si
+JOIN spaces s ON s.id = si.space_id AND s.deleted_at IS NULL
+JOIN users iu ON iu.id = si.inviter_id
+LEFT JOIN user_profiles iup ON iup.user_id = si.inviter_id
+WHERE si.invitee_id = $1 AND si.status = 'pending'
+ORDER BY si.created_at DESC
+LIMIT $3 OFFSET $2
+`
+
+type ListSpaceInvitesByInviteeParams struct {
+	InviteeID  pgtype.UUID `json:"invitee_id"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
+}
+
+type ListSpaceInvitesByInviteeRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	SpaceID            pgtype.UUID        `json:"space_id"`
+	InviterID          pgtype.UUID        `json:"inviter_id"`
+	InviteeID          pgtype.UUID        `json:"invitee_id"`
+	Status             string             `json:"status"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	RespondedAt        pgtype.Timestamptz `json:"responded_at"`
+	SpaceName          string             `json:"space_name"`
+	SpaceSlug          string             `json:"space_slug"`
+	InviterUsername    string             `json:"inviter_username"`
+	InviterDisplayName string             `json:"inviter_display_name"`
+	InviterAvatarUrl   string             `json:"inviter_avatar_url"`
+}
+
+// The caller's pending space invites (GET /me/space-invites) — carries the
+// inviter + space display fields the notification/invite UI renders.
+func (q *Queries) ListSpaceInvitesByInvitee(ctx context.Context, arg ListSpaceInvitesByInviteeParams) ([]ListSpaceInvitesByInviteeRow, error) {
+	rows, err := q.db.Query(ctx, listSpaceInvitesByInvitee, arg.InviteeID, arg.PageOffset, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpaceInvitesByInviteeRow
+	for rows.Next() {
+		var i ListSpaceInvitesByInviteeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.SpaceID,
+			&i.InviterID,
+			&i.InviteeID,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RespondedAt,
+			&i.SpaceName,
+			&i.SpaceSlug,
+			&i.InviterUsername,
+			&i.InviterDisplayName,
+			&i.InviterAvatarUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSpaceJoinRequests = `-- name: ListSpaceJoinRequests :many
 
 
@@ -2956,6 +3406,150 @@ func (q *Queries) ListSpaceJoinRequests(ctx context.Context, arg ListSpaceJoinRe
 			&i.Verified,
 			&i.VerificationType,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSpaceLeaders = `-- name: ListSpaceLeaders :many
+SELECT leader.user_id, leader.role, COALESCE(u.public_username, u.username, '') AS username,
+ up.display_name, up.avatar_url, u.verified, u.verification_type
+FROM (
+    -- One row per leader — an owner who is also in space_moderators
+    -- collapses to their 'owner' row (GROUP BY + role preference).
+    SELECT user_id,
+           CASE WHEN bool_or(role = 'owner') THEN 'owner'::text ELSE 'moderator'::text END AS role,
+           MIN(since) AS since
+    FROM (
+        SELECT sm.user_id, 'owner'::text AS role, sm.joined_at AS since
+        FROM space_members sm
+        WHERE sm.space_id = $1 AND sm.role = 'owner' AND sm.status = 'approved'
+        UNION ALL
+        SELECT mo.user_id, 'moderator'::text AS role, mo.created_at AS since
+        FROM space_moderators mo
+        WHERE mo.space_id = $1
+    ) roles
+    GROUP BY user_id
+) leader
+JOIN users u ON u.id = leader.user_id AND u.status <> 'deleted'
+LEFT JOIN user_profiles up ON up.user_id = leader.user_id
+ORDER BY CASE leader.role WHEN 'owner' THEN 0 ELSE 1 END, leader.since
+LIMIT $2
+`
+
+type ListSpaceLeadersParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	PageLimit int32       `json:"page_limit"`
+}
+
+type ListSpaceLeadersRow struct {
+	UserID           pgtype.UUID `json:"user_id"`
+	Role             string      `json:"role"`
+	Username         string      `json:"username"`
+	DisplayName      *string     `json:"display_name"`
+	AvatarUrl        *string     `json:"avatar_url"`
+	Verified         bool        `json:"verified"`
+	VerificationType *string     `json:"verification_type"`
+}
+
+// Space leadership for the hub's "Space leaders" card (§05 hub-redesign):
+// owners (space_members.role='owner') UNION assigned moderators
+// (space_moderators), owners first then by tenure. Anonymous-friendly —
+// leadership of a public space is public data like the members roster.
+func (q *Queries) ListSpaceLeaders(ctx context.Context, arg ListSpaceLeadersParams) ([]ListSpaceLeadersRow, error) {
+	rows, err := q.db.Query(ctx, listSpaceLeaders, arg.SpaceID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpaceLeadersRow
+	for rows.Next() {
+		var i ListSpaceLeadersRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.Role,
+			&i.Username,
+			&i.DisplayName,
+			&i.AvatarUrl,
+			&i.Verified,
+			&i.VerificationType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSpaceMemberAvatarBatch = `-- name: ListSpaceMemberAvatarBatch :many
+SELECT s.id AS space_id,
+ ARRAY(
+ SELECT up.avatar_url
+ FROM space_members sm
+ JOIN users u ON u.id = sm.user_id AND u.status = 'active'
+ JOIN user_profiles up ON up.user_id = sm.user_id AND up.avatar_url <> ''
+ LEFT JOIN user_privacy_settings ups ON ups.user_id = sm.user_id
+ WHERE sm.space_id = s.id AND sm.status = 'approved'
+ AND (
+  COALESCE(ups.profile_visibility, 'public') = 'public'
+  OR ($1::uuid IS NOT NULL AND COALESCE(ups.profile_visibility, 'public') = 'members')
+  OR ($1::uuid IS NOT NULL AND COALESCE(ups.profile_visibility, 'public') = 'followers'
+      AND (sm.user_id = $1::uuid OR EXISTS (
+           SELECT 1 FROM follows vf
+           WHERE vf.follower_id = $1::uuid AND vf.entity_type = 'user' AND vf.entity_id = sm.user_id)))
+ )
+ AND (
+  $1::uuid IS NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM user_blocks ub
+    WHERE (ub.blocker_id = $1::uuid AND ub.blocked_id = sm.user_id)
+       OR (ub.blocker_id = sm.user_id AND ub.blocked_id = $1::uuid)
+  )
+ )
+ ORDER BY sm.joined_at DESC
+ LIMIT $2
+ )::text[] AS avatars
+FROM spaces s
+WHERE s.id = ANY($3::uuid[])
+`
+
+type ListSpaceMemberAvatarBatchParams struct {
+	ViewerID pgtype.UUID   `json:"viewer_id"`
+	PerSpace int32         `json:"per_space"`
+	SpaceIds []pgtype.UUID `json:"space_ids"`
+}
+
+type ListSpaceMemberAvatarBatchRow struct {
+	SpaceID pgtype.UUID `json:"space_id"`
+	Avatars []string    `json:"avatars"`
+}
+
+// Latest @per_space approved members' avatar URLs per space — the
+// /spaces directory card's avatar stack (§05 hub-redesign). One query
+// per page of spaces via a correlated ARRAY subselect; the frontend
+// renders member_count - shown as a "+N" overflow chip. Members with no
+// avatar are skipped so the cap isn't spent on empty slots. The
+// profile_visibility and user_blocks gates mirror
+// ListSpaceMembersWithProfile — the public card stack must respect the
+// same privacy rules as the roster (§19/§50, BLK-006).
+func (q *Queries) ListSpaceMemberAvatarBatch(ctx context.Context, arg ListSpaceMemberAvatarBatchParams) ([]ListSpaceMemberAvatarBatchRow, error) {
+	rows, err := q.db.Query(ctx, listSpaceMemberAvatarBatch, arg.ViewerID, arg.PerSpace, arg.SpaceIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpaceMemberAvatarBatchRow
+	for rows.Next() {
+		var i ListSpaceMemberAvatarBatchRow
+		if err := rows.Scan(&i.SpaceID, &i.Avatars); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -3331,7 +3925,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type, s.keywords,
  (s.creator_user_id IS NULL OR s.level <> 'custom') AS is_primary
 FROM spaces s
 WHERE s.deleted_at IS NULL
@@ -3350,32 +3944,35 @@ ORDER BY s.created_at DESC, s.id DESC
 `
 
 type ListSpacesRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	IsPrimary      *bool              `json:"is_primary"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	Keywords         []string           `json:"keywords"`
+	IsPrimary        *bool              `json:"is_primary"`
 }
 
 // =====================
@@ -3425,6 +4022,9 @@ func (q *Queries) ListSpaces(ctx context.Context, viewerUserID pgtype.UUID) ([]L
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
+			&i.Keywords,
 			&i.IsPrimary,
 		); err != nil {
 			return nil, err
@@ -3441,7 +4041,7 @@ const listSpacesByAncestorAndType = `-- name: ListSpacesByAncestorAndType :many
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  cfv.value_text AS initials
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
@@ -3477,32 +4077,34 @@ type ListSpacesByAncestorAndTypeParams struct {
 }
 
 type ListSpacesByAncestorAndTypeRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	Initials       *string            `json:"initials"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	Initials         *string            `json:"initials"`
 }
 
 // Returns spaces of a given space_type that are children of an ancestor
@@ -3552,6 +4154,8 @@ func (q *Queries) ListSpacesByAncestorAndType(ctx context.Context, arg ListSpace
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 			&i.Initials,
 		); err != nil {
 			return nil, err
@@ -3568,7 +4172,7 @@ const listSpacesByLevel = `-- name: ListSpacesByLevel :many
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE spaces.level = $1 AND deleted_at IS NULL
  AND status = 'active'
@@ -3591,31 +4195,33 @@ type ListSpacesByLevelParams struct {
 }
 
 type ListSpacesByLevelRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // SPACES-001: apply the same visibility filter as ListSpaces so
@@ -3657,6 +4263,8 @@ func (q *Queries) ListSpacesByLevel(ctx context.Context, arg ListSpacesByLevelPa
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -3871,7 +4479,7 @@ const listSpacesByParentAndLevel = `-- name: ListSpacesByParentAndLevel :many
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE s.deleted_at IS NULL
@@ -3897,31 +4505,33 @@ type ListSpacesByParentAndLevelParams struct {
 }
 
 type ListSpacesByParentAndLevelRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Returns spaces of a given level whose parent is linked via
@@ -3962,6 +4572,8 @@ func (q *Queries) ListSpacesByParentAndLevel(ctx context.Context, arg ListSpaces
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -3977,7 +4589,7 @@ const listSpacesByParentPaginated = `-- name: ListSpacesByParentPaginated :many
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  (s.creator_user_id IS NULL OR s.level <> 'custom') AS is_primary
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
@@ -4046,32 +4658,34 @@ type ListSpacesByParentPaginatedParams struct {
 }
 
 type ListSpacesByParentPaginatedRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	IsPrimary      *bool              `json:"is_primary"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	IsPrimary        *bool              `json:"is_primary"`
 }
 
 // Directory ?parent= branch — children of a parent space via the canonical
@@ -4126,6 +4740,8 @@ func (q *Queries) ListSpacesByParentPaginated(ctx context.Context, arg ListSpace
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 			&i.IsPrimary,
 		); err != nil {
 			return nil, err
@@ -4142,7 +4758,7 @@ const listSpacesByType = `-- name: ListSpacesByType :many
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE spaces.space_type_id = $1 AND spaces.deleted_at IS NULL
  AND status = 'active'
@@ -4165,31 +4781,33 @@ type ListSpacesByTypeParams struct {
 }
 
 type ListSpacesByTypeRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // SPACES-001: apply the same visibility filter as ListSpaces.
@@ -4228,6 +4846,8 @@ func (q *Queries) ListSpacesByType(ctx context.Context, arg ListSpacesByTypePara
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -4243,7 +4863,7 @@ const listSpacesByTypePaginated = `-- name: ListSpacesByTypePaginated :many
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  cfv.value_text AS initials
 FROM spaces s
 LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
@@ -4276,9 +4896,9 @@ WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = $8 AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = $8 AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = $8 AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($8) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($8) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($8) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
 ORDER BY
  CASE WHEN $9::text = 'name' THEN s.name ELSE NULL END ASC,
@@ -4309,32 +4929,34 @@ type ListSpacesByTypePaginatedParams struct {
 }
 
 type ListSpacesByTypePaginatedRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	Initials       *string            `json:"initials"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	Initials         *string            `json:"initials"`
 }
 
 // sort accepts: ” (default → newest), 'name' (A–Z), 'name_desc' (Z–A), 'created' (oldest
@@ -4395,6 +5017,8 @@ func (q *Queries) ListSpacesByTypePaginated(ctx context.Context, arg ListSpacesB
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 			&i.Initials,
 		); err != nil {
 			return nil, err
@@ -4412,7 +5036,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type, s.keywords,
  (s.creator_user_id IS NULL OR s.level <> 'custom') AS is_primary
 FROM spaces s
 WHERE s.deleted_at IS NULL
@@ -4448,9 +5072,9 @@ WHERE s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = $9 AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = $9 AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = $9 AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($9) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($9) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($9) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
  -- §80 wiki-only types (attraction) are browsable through the wiki
  -- directory only — never the member-facing /spaces listing.
@@ -4498,32 +5122,35 @@ type ListSpacesPaginatedParams struct {
 }
 
 type ListSpacesPaginatedRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
-	IsPrimary      *bool              `json:"is_primary"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	Keywords         []string           `json:"keywords"`
+	IsPrimary        *bool              `json:"is_primary"`
 }
 
 // SPACES-009/011: SQL-level paginated discovery list with search, geo,
@@ -4591,6 +5218,9 @@ func (q *Queries) ListSpacesPaginated(ctx context.Context, arg ListSpacesPaginat
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
+			&i.Keywords,
 			&i.IsPrimary,
 		); err != nil {
 			return nil, err
@@ -4608,7 +5238,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 JOIN spaces country ON country.id = sps.parent_space_id
@@ -4619,31 +5249,33 @@ ORDER BY s.name
 `
 
 type ListStatesByCountryGeoCodeRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Geo hierarchy (catalog: GET /geo/countries/:code/states). Countries and
@@ -4684,6 +5316,8 @@ func (q *Queries) ListStatesByCountryGeoCode(ctx context.Context, countryCode *s
 			&i.DeletedAt,
 			&i.CurrencyCode,
 			&i.FederateOptOut,
+			&i.Verified,
+			&i.VerificationType,
 		); err != nil {
 			return nil, err
 		}
@@ -4872,6 +5506,68 @@ func (q *Queries) RemoveSpaceModerator(ctx context.Context, arg RemoveSpaceModer
 	return err
 }
 
+const resolveSpaceInvite = `-- name: ResolveSpaceInvite :one
+UPDATE space_invites
+SET status = $1, responded_at = now(), updated_at = now()
+WHERE id = $2 AND status = 'pending'
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at
+`
+
+type ResolveSpaceInviteParams struct {
+	Status string      `json:"status"`
+	ID     pgtype.UUID `json:"id"`
+}
+
+// Flips a pending invite to its terminal status ('accepted' | 'declined' |
+// 'revoked') and stamps responded_at. The status='pending' guard makes a
+// double-resolve a no-op row rather than a silent overwrite.
+func (q *Queries) ResolveSpaceInvite(ctx context.Context, arg ResolveSpaceInviteParams) (SpaceInvite, error) {
+	row := q.db.QueryRow(ctx, resolveSpaceInvite, arg.Status, arg.ID)
+	var i SpaceInvite
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.InviterID,
+		&i.InviteeID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RespondedAt,
+	)
+	return i, err
+}
+
+const revokeSpaceInvite = `-- name: RevokeSpaceInvite :one
+UPDATE space_invites
+SET status = 'revoked', responded_at = now(), updated_at = now()
+WHERE id = $1 AND space_id = $2 AND status = 'pending'
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at
+`
+
+type RevokeSpaceInviteParams struct {
+	ID      pgtype.UUID `json:"id"`
+	SpaceID pgtype.UUID `json:"space_id"`
+}
+
+// Space-admin revoke — scoped by space_id so a moderator of one space
+// can't revoke another's invite. Pending-only guard keeps resolved rows
+// immutable.
+func (q *Queries) RevokeSpaceInvite(ctx context.Context, arg RevokeSpaceInviteParams) (SpaceInvite, error) {
+	row := q.db.QueryRow(ctx, revokeSpaceInvite, arg.ID, arg.SpaceID)
+	var i SpaceInvite
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.InviterID,
+		&i.InviteeID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RespondedAt,
+	)
+	return i, err
+}
+
 const spaceExists = `-- name: SpaceExists :one
 SELECT EXISTS(SELECT 1 FROM spaces WHERE id = $1) AS exists
 `
@@ -5045,6 +5741,23 @@ func (q *Queries) SumSpaceContentViews(ctx context.Context, spaceID pgtype.UUID)
 	return count, err
 }
 
+const unverifySpace = `-- name: UnverifySpace :execrows
+UPDATE spaces SET verified = false, verification_type = NULL, updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL AND verified
+`
+
+// §07 space badge revoke (DELETE /admin/spaces/{id}/verify) — clears the
+// type alongside the flag (same contract as UnverifyUser). AND verified
+// makes the revoke atomic-idempotent — a concurrent/repeat call matches
+// 0 rows and the service skips the webhook/email side effects.
+func (q *Queries) UnverifySpace(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, unverifySpace, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updatePermissionPreset = `-- name: UpdatePermissionPreset :one
 UPDATE space_permission_presets
 SET visibility = $1, posting_perm = $2, replying_perm = $3,
@@ -5098,8 +5811,7 @@ WHERE id = $12 AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
- federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 `
 
 type UpdateSpaceParams struct {
@@ -5143,7 +5855,8 @@ type UpdateSpaceRow struct {
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
 	CurrencyCode     *string            `json:"currency_code"`
 	FederateOptOut   bool               `json:"federate_opt_out"`
-	FederateOptOut_2 bool               `json:"federate_opt_out_2"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 func (q *Queries) UpdateSpace(ctx context.Context, arg UpdateSpaceParams) (UpdateSpaceRow, error) {
@@ -5188,7 +5901,8 @@ func (q *Queries) UpdateSpace(ctx context.Context, arg UpdateSpaceParams) (Updat
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
-		&i.FederateOptOut_2,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -5200,7 +5914,7 @@ WHERE id = $2 AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 `
 
 type UpdateSpaceHeaderImageIDParams struct {
@@ -5209,31 +5923,33 @@ type UpdateSpaceHeaderImageIDParams struct {
 }
 
 type UpdateSpaceHeaderImageIDRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Updates only the header_image_id on a space (banner image upload).
@@ -5266,6 +5982,8 @@ func (q *Queries) UpdateSpaceHeaderImageID(ctx context.Context, arg UpdateSpaceH
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -5314,7 +6032,7 @@ WHERE id = $2 AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 `
 
 type UpdateSpaceLogoMediaIDParams struct {
@@ -5323,31 +6041,33 @@ type UpdateSpaceLogoMediaIDParams struct {
 }
 
 type UpdateSpaceLogoMediaIDRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Updates only the logo_media_id on a space (used by university:fetch_logo task).
@@ -5380,6 +6100,8 @@ func (q *Queries) UpdateSpaceLogoMediaID(ctx context.Context, arg UpdateSpaceLog
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -5463,7 +6185,7 @@ WHERE id = $2 AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 `
 
 type UpdateSpaceSlugParams struct {
@@ -5472,31 +6194,33 @@ type UpdateSpaceSlugParams struct {
 }
 
 type UpdateSpaceSlugRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	ParentID       pgtype.UUID        `json:"parent_id"`
-	SpaceTypeID    pgtype.UUID        `json:"space_type_id"`
-	Name           string             `json:"name"`
-	Slug           string             `json:"slug"`
-	Description    *string            `json:"description"`
-	WikiContent    []byte             `json:"wiki_content"`
-	LogoMediaID    pgtype.UUID        `json:"logo_media_id"`
-	HeaderImageID  pgtype.UUID        `json:"header_image_id"`
-	GeoCode        *string            `json:"geo_code"`
-	Level          string             `json:"level"`
-	MemberCount    int32              `json:"member_count"`
-	PostCount      int32              `json:"post_count"`
-	FollowerCount  int32              `json:"follower_count"`
-	Visibility     string             `json:"visibility"`
-	PostingPerm    string             `json:"posting_perm"`
-	ReplyingPerm   string             `json:"replying_perm"`
-	CommentingPerm string             `json:"commenting_perm"`
-	JoiningPerm    string             `json:"joining_perm"`
-	Status         string             `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
-	CurrencyCode   *string            `json:"currency_code"`
-	FederateOptOut bool               `json:"federate_opt_out"`
+	ID               pgtype.UUID        `json:"id"`
+	ParentID         pgtype.UUID        `json:"parent_id"`
+	SpaceTypeID      pgtype.UUID        `json:"space_type_id"`
+	Name             string             `json:"name"`
+	Slug             string             `json:"slug"`
+	Description      *string            `json:"description"`
+	WikiContent      []byte             `json:"wiki_content"`
+	LogoMediaID      pgtype.UUID        `json:"logo_media_id"`
+	HeaderImageID    pgtype.UUID        `json:"header_image_id"`
+	GeoCode          *string            `json:"geo_code"`
+	Level            string             `json:"level"`
+	MemberCount      int32              `json:"member_count"`
+	PostCount        int32              `json:"post_count"`
+	FollowerCount    int32              `json:"follower_count"`
+	Visibility       string             `json:"visibility"`
+	PostingPerm      string             `json:"posting_perm"`
+	ReplyingPerm     string             `json:"replying_perm"`
+	CommentingPerm   string             `json:"commenting_perm"`
+	JoiningPerm      string             `json:"joining_perm"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CurrencyCode     *string            `json:"currency_code"`
+	FederateOptOut   bool               `json:"federate_opt_out"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
 }
 
 // Updates only the slug of a space. Separate from UpdateSpace (which does not
@@ -5533,6 +6257,8 @@ func (q *Queries) UpdateSpaceSlug(ctx context.Context, arg UpdateSpaceSlugParams
 		&i.DeletedAt,
 		&i.CurrencyCode,
 		&i.FederateOptOut,
+		&i.Verified,
+		&i.VerificationType,
 	)
 	return i, err
 }
@@ -5612,4 +6338,33 @@ func (q *Queries) UpdateSpaceType(ctx context.Context, arg UpdateSpaceTypeParams
 		&i.WikiOnly,
 	)
 	return i, err
+}
+
+const verifySpace = `-- name: VerifySpace :execrows
+UPDATE spaces SET verified = true,
+  verification_type = COALESCE(NULLIF($1::text, ''), verification_type),
+  updated_at = now()
+WHERE id = $2 AND deleted_at IS NULL
+  AND (verified = false
+       OR (NULLIF($1::text, '') IS NOT NULL
+           AND NULLIF($1::text, '') IS DISTINCT FROM verification_type))
+`
+
+type VerifySpaceParams struct {
+	VerificationType *string     `json:"verification_type"`
+	ID               pgtype.UUID `json:"id"`
+}
+
+// §07 space badge grant (POST /admin/spaces/{id}/verify) — two-step with the
+// verification-request review; verification_type carries the space-scope
+// taxonomy value (official|community|organization seeds). The WHERE
+// clause makes the grant atomic-idempotent: a concurrent/repeat grant
+// with no effective change matches 0 rows and the service skips the
+// owner email/webhook. NULLIF normalizes ” to NULL.
+func (q *Queries) VerifySpace(ctx context.Context, arg VerifySpaceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, verifySpace, arg.VerificationType, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

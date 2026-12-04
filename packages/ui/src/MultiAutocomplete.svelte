@@ -27,6 +27,12 @@
 		onchange?: (values: string[]) => void;
 		/** Allow committing a typed value not in the option list. */
 		allowFreeText?: boolean;
+		/** Optional maximum number of selected values. */
+		maxValues?: number | null;
+		/** Optional label for an empty/exact-miss action that creates a new option. */
+		addActionLabel?: string;
+		/** Create a new option from the current query. */
+		onAdd?: (query: string) => Promise<AutocompleteItem | null>;
 		/** Input id (for label association). */
 		id?: string;
 		/** Disable interaction. */
@@ -50,6 +56,9 @@
 		labels = {},
 		onchange,
 		allowFreeText = false,
+		maxValues = null,
+		addActionLabel,
+		onAdd,
 		id,
 		disabled = false,
 		class: wrapperClass = '',
@@ -70,6 +79,7 @@
 
 	function add(item: AutocompleteItem) {
 		if (disabled || values.includes(item.id)) return;
+		if (maxValues != null && values.length >= maxValues) return;
 		learnedLabels[item.id] = item.label;
 		onchange?.([...values, item.id]);
 	}
@@ -109,6 +119,8 @@
 		selectedLabel={null}
 		onSelect={add}
 		{allowFreeText}
+		{addActionLabel}
+		{onAdd}
 		{disabled}
 		{clearLabel}
 		{loadingLabel}

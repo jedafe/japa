@@ -126,9 +126,45 @@ export interface AgentCostReportRow {
 	total_cost_usd: number;
 }
 
+export interface AIPrivacyContentItem {
+	id: string;
+	title: string;
+	content_type: string;
+	status: string;
+	ai_exempt: boolean;
+	updated_at?: string;
+}
+
+export interface AIPrivacyCustomFieldValueItem {
+	id: string;
+	parent_entity_type: string;
+	parent_entity_id: string;
+	field_label: string;
+	field_key: string;
+	parent_title: string;
+	value_preview: string;
+	can_view?: boolean;
+	ai_exempt: boolean;
+	updated_at?: string;
+}
+
+export interface AIPrivacyInventoryMeta {
+	total: number;
+	page_size: number;
+	page_offset: number;
+	next_cursor?: string | null;
+}
+
+export interface AIPrivacyInventory<T> {
+	items: T[];
+	meta?: AIPrivacyInventoryMeta;
+}
+
 /** Privacy exemption status (GET /api/v1/me/ai-privacy → data). */
 export interface AIPrivacyStatus {
 	profile_ai_exempt: boolean;
+	content_exemptions?: AIPrivacyInventory<AIPrivacyContentItem>;
+	custom_field_value_exemptions?: AIPrivacyInventory<AIPrivacyCustomFieldValueItem>;
 }
 
 /** Privacy exemption update result (PUT /api/v1/me/ai-privacy → data). */

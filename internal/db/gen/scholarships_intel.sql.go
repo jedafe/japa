@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -148,40 +149,40 @@ INSERT INTO scholarships (intel_record_id, guide_id, source_url, source_type, tr
 `
 
 type CreateScholarshipParams struct {
-	IntelRecordID               pgtype.UUID    `json:"intel_record_id"`
-	GuideID                     pgtype.UUID    `json:"guide_id"`
-	SourceUrl                   string         `json:"source_url"`
-	SourceType                  string         `json:"source_type"`
-	TrustLevel                  int16          `json:"trust_level"`
-	Title                       string         `json:"title"`
-	Slug                        string         `json:"slug"`
-	Description                 *string        `json:"description"`
-	Country                     string         `json:"country"`
-	CountrySpaceID              pgtype.UUID    `json:"country_space_id"`
-	University                  *string        `json:"university"`
-	DegreeLevel                 *string        `json:"degree_level"`
-	FieldsOfStudy               []string       `json:"fields_of_study"`
-	EligibleCountries           []string       `json:"eligible_countries"`
-	Funding                     []byte         `json:"funding"`
-	Deadline                    pgtype.Date    `json:"deadline"`
-	ApplicationUrl              *string        `json:"application_url"`
-	RequiredDocuments           []string       `json:"required_documents"`
-	MinimumGpa                  pgtype.Numeric `json:"minimum_gpa"`
-	LanguageRequirements        []byte         `json:"language_requirements"`
-	ConfidenceOverall           float32        `json:"confidence_overall"`
-	VerificationStatus          string         `json:"verification_status"`
-	FreshnessScore              int32          `json:"freshness_score"`
-	OverrideSource              string         `json:"override_source"`
-	EditorialOverrides          []byte         `json:"editorial_overrides"`
-	ScholarshipType             *string        `json:"scholarship_type"`
-	StudyMode                   *string        `json:"study_mode"`
-	NumberOfAwards              *int32         `json:"number_of_awards"`
-	ApplicationFee              *string        `json:"application_fee"`
-	Renewable                   *bool          `json:"renewable"`
-	DurationYears               pgtype.Numeric `json:"duration_years"`
-	StartDate                   pgtype.Date    `json:"start_date"`
-	OpenToInternationalStudents *bool          `json:"open_to_international_students"`
-	ContactEmail                *string        `json:"contact_email"`
+	IntelRecordID               pgtype.UUID     `json:"intel_record_id"`
+	GuideID                     pgtype.UUID     `json:"guide_id"`
+	SourceUrl                   string          `json:"source_url"`
+	SourceType                  string          `json:"source_type"`
+	TrustLevel                  int16           `json:"trust_level"`
+	Title                       string          `json:"title"`
+	Slug                        string          `json:"slug"`
+	Description                 *string         `json:"description"`
+	Country                     string          `json:"country"`
+	CountrySpaceID              pgtype.UUID     `json:"country_space_id"`
+	University                  *string         `json:"university"`
+	DegreeLevel                 *string         `json:"degree_level"`
+	FieldsOfStudy               []string        `json:"fields_of_study"`
+	EligibleCountries           []string        `json:"eligible_countries"`
+	Funding                     json.RawMessage `json:"funding"`
+	Deadline                    pgtype.Date     `json:"deadline"`
+	ApplicationUrl              *string         `json:"application_url"`
+	RequiredDocuments           []string        `json:"required_documents"`
+	MinimumGpa                  pgtype.Numeric  `json:"minimum_gpa"`
+	LanguageRequirements        json.RawMessage `json:"language_requirements"`
+	ConfidenceOverall           float32         `json:"confidence_overall"`
+	VerificationStatus          string          `json:"verification_status"`
+	FreshnessScore              int32           `json:"freshness_score"`
+	OverrideSource              string          `json:"override_source"`
+	EditorialOverrides          json.RawMessage `json:"editorial_overrides"`
+	ScholarshipType             *string         `json:"scholarship_type"`
+	StudyMode                   *string         `json:"study_mode"`
+	NumberOfAwards              *int32          `json:"number_of_awards"`
+	ApplicationFee              *string         `json:"application_fee"`
+	Renewable                   *bool           `json:"renewable"`
+	DurationYears               pgtype.Numeric  `json:"duration_years"`
+	StartDate                   pgtype.Date     `json:"start_date"`
+	OpenToInternationalStudents *bool           `json:"open_to_international_students"`
+	ContactEmail                *string         `json:"contact_email"`
 }
 
 // internal/db/queries/scholarships_intel.sql
@@ -875,11 +876,11 @@ func (q *Queries) ListScholarshipsKeyset(ctx context.Context, arg ListScholarshi
 }
 
 const scholarshipSlugExists = `-- name: ScholarshipSlugExists :one
-SELECT EXISTS(SELECT 1 FROM scholarships WHERE slug = $1)::bool AS exists
+SELECT EXISTS(SELECT 1 FROM scholarships WHERE LOWER(slug) = LOWER($1))::bool AS exists
 `
 
-func (q *Queries) ScholarshipSlugExists(ctx context.Context, slug string) (bool, error) {
-	row := q.db.QueryRow(ctx, scholarshipSlugExists, slug)
+func (q *Queries) ScholarshipSlugExists(ctx context.Context, lower string) (bool, error) {
+	row := q.db.QueryRow(ctx, scholarshipSlugExists, lower)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -1013,39 +1014,39 @@ WHERE id = $1
 `
 
 type UpdateScholarshipParams struct {
-	ID                          pgtype.UUID    `json:"id"`
-	Title                       string         `json:"title"`
-	Description                 *string        `json:"description"`
-	Country                     string         `json:"country"`
-	CountrySpaceID              pgtype.UUID    `json:"country_space_id"`
-	University                  *string        `json:"university"`
-	DegreeLevel                 *string        `json:"degree_level"`
-	FieldsOfStudy               []string       `json:"fields_of_study"`
-	EligibleCountries           []string       `json:"eligible_countries"`
-	Funding                     []byte         `json:"funding"`
-	Deadline                    pgtype.Date    `json:"deadline"`
-	ApplicationUrl              *string        `json:"application_url"`
-	RequiredDocuments           []string       `json:"required_documents"`
-	MinimumGpa                  pgtype.Numeric `json:"minimum_gpa"`
-	LanguageRequirements        []byte         `json:"language_requirements"`
-	ConfidenceOverall           float32        `json:"confidence_overall"`
-	VerificationStatus          string         `json:"verification_status"`
-	FreshnessScore              int32          `json:"freshness_score"`
-	OverrideSource              string         `json:"override_source"`
-	EditorialOverrides          []byte         `json:"editorial_overrides"`
-	SourceUrl                   string         `json:"source_url"`
-	SourceType                  string         `json:"source_type"`
-	TrustLevel                  int16          `json:"trust_level"`
-	GuideID                     pgtype.UUID    `json:"guide_id"`
-	ScholarshipType             *string        `json:"scholarship_type"`
-	StudyMode                   *string        `json:"study_mode"`
-	NumberOfAwards              *int32         `json:"number_of_awards"`
-	ApplicationFee              *string        `json:"application_fee"`
-	Renewable                   *bool          `json:"renewable"`
-	DurationYears               pgtype.Numeric `json:"duration_years"`
-	StartDate                   pgtype.Date    `json:"start_date"`
-	OpenToInternationalStudents *bool          `json:"open_to_international_students"`
-	ContactEmail                *string        `json:"contact_email"`
+	ID                          pgtype.UUID     `json:"id"`
+	Title                       string          `json:"title"`
+	Description                 *string         `json:"description"`
+	Country                     string          `json:"country"`
+	CountrySpaceID              pgtype.UUID     `json:"country_space_id"`
+	University                  *string         `json:"university"`
+	DegreeLevel                 *string         `json:"degree_level"`
+	FieldsOfStudy               []string        `json:"fields_of_study"`
+	EligibleCountries           []string        `json:"eligible_countries"`
+	Funding                     json.RawMessage `json:"funding"`
+	Deadline                    pgtype.Date     `json:"deadline"`
+	ApplicationUrl              *string         `json:"application_url"`
+	RequiredDocuments           []string        `json:"required_documents"`
+	MinimumGpa                  pgtype.Numeric  `json:"minimum_gpa"`
+	LanguageRequirements        json.RawMessage `json:"language_requirements"`
+	ConfidenceOverall           float32         `json:"confidence_overall"`
+	VerificationStatus          string          `json:"verification_status"`
+	FreshnessScore              int32           `json:"freshness_score"`
+	OverrideSource              string          `json:"override_source"`
+	EditorialOverrides          json.RawMessage `json:"editorial_overrides"`
+	SourceUrl                   string          `json:"source_url"`
+	SourceType                  string          `json:"source_type"`
+	TrustLevel                  int16           `json:"trust_level"`
+	GuideID                     pgtype.UUID     `json:"guide_id"`
+	ScholarshipType             *string         `json:"scholarship_type"`
+	StudyMode                   *string         `json:"study_mode"`
+	NumberOfAwards              *int32          `json:"number_of_awards"`
+	ApplicationFee              *string         `json:"application_fee"`
+	Renewable                   *bool           `json:"renewable"`
+	DurationYears               pgtype.Numeric  `json:"duration_years"`
+	StartDate                   pgtype.Date     `json:"start_date"`
+	OpenToInternationalStudents *bool           `json:"open_to_international_students"`
+	ContactEmail                *string         `json:"contact_email"`
 }
 
 func (q *Queries) UpdateScholarship(ctx context.Context, arg UpdateScholarshipParams) error {
@@ -1100,8 +1101,8 @@ WHERE id = $1
 `
 
 type UpdateScholarshipEditorialOverridesParams struct {
-	ID                 pgtype.UUID `json:"id"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	ID                 pgtype.UUID     `json:"id"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateScholarshipEditorialOverrides(ctx context.Context, arg UpdateScholarshipEditorialOverridesParams) error {

@@ -1,6 +1,6 @@
 <script lang="ts">
 	/**
-	 * InteractAsPicker — compact "Interact as" chip for delegated authorship
+	 * InteractAsPicker — compact "Interact as" control for delegated authorship
 	 * (spec §1.8). Selecting a persona makes subsequent comments, replies,
 	 * votes, reactions, and follows record the persona as the actor; the
 	 * operator's session is unchanged. Hidden when the operator has no
@@ -8,35 +8,37 @@
 	 */
 	import { Bot } from 'lucide-svelte';
 	import { t } from '#lib/i18n/index.js';
+	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import { actAsPersona } from '#lib/stores/actAsPersona.svelte.js';
 
 	const personas = $derived(actAsPersona.items);
 	const selected = $derived(actAsPersona.selected);
+	const label = $derived(t('personas.interact_as', 'Interact as'));
+	const options = $derived([
+		{ value: '', label: t('personas.you', 'You') },
+		...personas.map((persona) => ({
+			value: persona.user_id,
+			label: persona.name,
+			sublabel: persona.geo_space_name ?? undefined
+		}))
+	]);
 
-	function onChange(e: Event) {
-		const id = (e.currentTarget as HTMLSelectElement).value;
+	function onValueChange(id: string) {
 		actAsPersona.select(personas.find((p) => p.user_id === id) ?? null);
 	}
 </script>
 
 {#if personas.length > 0}
-	<label
-		class="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-muted)]"
-	>
+	<div class="flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-muted)]">
 		<Bot size={12} aria-hidden="true" />
-		<span>{t('personas.interact_as', 'Interact as')}</span>
-		<select
+		<span class="shrink-0">{label}</span>
+		<AutocompleteSelect
 			value={selected?.user_id ?? ''}
-			onchange={onChange}
-			aria-label={t('personas.interact_as', 'Interact as')}
-			class="max-w-44 cursor-pointer bg-transparent text-xs font-medium text-[var(--color-text)] outline-none"
-		>
-			<option value="">{t('personas.you', 'You')}</option>
-			{#each personas as persona (persona.user_id)}
-				<option value={persona.user_id}>
-					{persona.name}{persona.geo_space_name ? ` · ${persona.geo_space_name}` : ''}
-				</option>
-			{/each}
-		</select>
-	</label>
+			{options}
+			{onValueChange}
+			ariaLabel={label}
+			compact
+			class="w-44 max-w-[52vw]"
+		/>
+	</div>
 {/if}

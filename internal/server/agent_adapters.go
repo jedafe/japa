@@ -88,6 +88,23 @@ func (a *agentCacheAdapter) Set(ctx context.Context, key, value string, ttlSecon
 	return a.rdb.Set(ctx, key, value, time.Duration(ttlSeconds)*time.Second).Err()
 }
 
+// SetNX atomically claims a key when it does not already exist. The ai
+// package consumes it through a narrow optional interface for abuse-control
+// dedupe keys (GET-then-SET is racy under concurrent requests).
+func (a *agentCacheAdapter) SetNX(ctx context.Context, key, value string, ttlSeconds int) (bool, error) {
+	return a.rdb.SetNX(ctx, key, value, time.Duration(ttlSeconds)*time.Second).Result()
+}
+
+// Incr atomically increments a numeric counter.
+func (a *agentCacheAdapter) Incr(ctx context.Context, key string) (int64, error) {
+	return a.rdb.Incr(ctx, key).Result()
+}
+
+// Expire applies a TTL to an existing key.
+func (a *agentCacheAdapter) Expire(ctx context.Context, key string, ttlSeconds int) error {
+	return a.rdb.Expire(ctx, key, time.Duration(ttlSeconds)*time.Second).Err()
+}
+
 // agentRAGAdapter adapts rag.Service to the ai.RAGService interface. The
 // ai package defines its own RAGChunk mirror type to avoid importing
 // internal/rag (which imports internal/ai for the embedder adapter).
@@ -510,6 +527,9 @@ func (a *agentComparisonAdapter) ListComparisons(ctx context.Context, f ai.Compa
 		typeIDs = []pgtype.UUID{f.TypeID}
 	}
 
+	// The agent acts on behalf of its user, so it inherits exactly that
+	// user's audience — ViewerID scopes members/private visibility the same
+	// way the HTTP directory does.
 	res, err := a.svc.ListJCEComparisons(ctx, comparison.JCEComparisonFilter{
 		SpaceID:    f.SpaceID,
 		TypeIDs:    typeIDs,
@@ -518,6 +538,7 @@ func (a *agentComparisonAdapter) ListComparisons(ctx context.Context, f ai.Compa
 		Visibility: f.Visibility,
 		Mine:       f.Mine,
 		UserID:     f.UserID,
+		ViewerID:   f.UserID,
 		Query:      f.Query,
 		Sort:       f.Sort,
 		Limit:      f.Limit,
@@ -1175,6 +1196,10 @@ func (a *agentUsersAdapter) GetProfile(ctx context.Context, userID pgtype.UUID) 
 		FollowerCount: p.FollowerCount,
 		CreatedAt:     p.CreatedAt,
 	}, nil
+}
+
+func (a *agentUsersAdapter) GetProfileID(ctx context.Context, userID pgtype.UUID) (pgtype.UUID, error) {
+	return a.svc.GetProfileID(ctx, userID)
 }
 
 func (a *agentUsersAdapter) UpdateProfile(ctx context.Context, userID pgtype.UUID, req *ai.UserProfileUpdateRequest) error {
@@ -2843,7 +2868,7 @@ func (a *agentForumAdapter) GetThreadBySlug(ctx context.Context, viewerID pgtype
 	return a.gateThreadRead(ctx, viewerID, thread)
 }
 
-func (a *agentForumAdapter) ListThreadsBySpace(ctx context.Context, viewerID, spaceID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error) {
+func (a *agentForumAdapter) ListThreadsBySpace(ctx context.Context, viewerID, spaceID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error) {
 	level, err := a.svc.SpaceAccessLevel(ctx, spaceID, viewerID)
 	if err != nil {
 		return nil, err
@@ -2852,7 +2877,7 @@ func (a *agentForumAdapter) ListThreadsBySpace(ctx context.Context, viewerID, sp
 		return nil, fmt.Errorf("%w: space", errpkg.ErrNotFound)
 	}
 
-	threads, err := a.svc.ListThreadsBySpace(ctx, spaceID, cursorCreatedAt, limit)
+	threads, err := a.svc.ListThreadsBySpace(ctx, spaceID, cursorCreatedAt, cursorID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -2864,8 +2889,8 @@ func (a *agentForumAdapter) ListThreadsBySpace(ctx context.Context, viewerID, sp
 	return threads, nil
 }
 
-func (a *agentForumAdapter) ListThreadsByPlatform(ctx context.Context, viewerID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error) {
-	threads, err := a.svc.ListThreadsByPlatform(ctx, cursorCreatedAt, limit)
+func (a *agentForumAdapter) ListThreadsByPlatform(ctx context.Context, viewerID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error) {
+	threads, err := a.svc.ListThreadsByPlatform(ctx, cursorCreatedAt, cursorID, limit)
 	if err != nil {
 		return nil, err
 	}

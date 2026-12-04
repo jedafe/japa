@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -99,10 +100,10 @@ RETURNING id, user_id, kind, draft_key, data, created_at, updated_at
 `
 
 type UpsertFormDraftParams struct {
-	UserID   pgtype.UUID `json:"user_id"`
-	Kind     string      `json:"kind"`
-	DraftKey string      `json:"draft_key"`
-	Data     []byte      `json:"data"`
+	UserID   pgtype.UUID     `json:"user_id"`
+	Kind     string          `json:"kind"`
+	DraftKey string          `json:"draft_key"`
+	Data     json.RawMessage `json:"data"`
 }
 
 func (q *Queries) UpsertFormDraft(ctx context.Context, arg UpsertFormDraftParams) (FormDraft, error) {

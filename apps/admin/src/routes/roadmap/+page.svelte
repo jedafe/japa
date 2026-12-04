@@ -481,7 +481,7 @@
 			// keywords (recent | votes | title) supplied via column sortKey.
 			const params = new URLSearchParams({
 				page_size: String(pageSize),
-				page_offset: String(page * pageSize),
+				page_offset: String((page - 1) * pageSize),
 				include_deleted: 'true'
 			});
 			if (q) params.set('q', q);

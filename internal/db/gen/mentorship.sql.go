@@ -12,6 +12,151 @@ import (
 	pgvector_go "github.com/pgvector/pgvector-go"
 )
 
+const approveMentorApplication = `-- name: ApproveMentorApplication :one
+UPDATE mentor_applications
+SET status = 'approved',
+    reviewer_user_id = $1,
+    reviewed_at = now(),
+    decline_reason = NULL,
+    updated_at = now()
+WHERE id = $2
+  AND status = 'pending'
+RETURNING id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at
+`
+
+type ApproveMentorApplicationParams struct {
+	ReviewerUserID pgtype.UUID `json:"reviewer_user_id"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+// pending → approved; records the reviewer + timestamp. The callers adds
+// the applicant to the mentors group in the same service call.
+func (q *Queries) ApproveMentorApplication(ctx context.Context, arg ApproveMentorApplicationParams) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, approveMentorApplication, arg.ReviewerUserID, arg.ID)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const countMentorApplications = `-- name: CountMentorApplications :one
+SELECT COUNT(*)
+FROM mentor_applications a
+JOIN users u ON u.id = a.user_id
+LEFT JOIN user_profiles up ON up.user_id = a.user_id
+WHERE ($1::text = '' OR a.status = $1)
+  AND ($2::text = ''
+       OR u.username ILIKE '%' || $2 || '%'
+       OR u.public_username ILIKE '%' || $2 || '%'
+       OR up.display_name ILIKE '%' || $2 || '%')
+`
+
+type CountMentorApplicationsParams struct {
+	Status string `json:"status"`
+	Q      string `json:"q"`
+}
+
+func (q *Queries) CountMentorApplications(ctx context.Context, arg CountMentorApplicationsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countMentorApplications, arg.Status, arg.Q)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const createMentorApplication = `-- name: CreateMentorApplication :one
+
+INSERT INTO mentor_applications (user_id, motivation, mentor_areas)
+VALUES ($1, $2, $3)
+RETURNING id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at
+`
+
+type CreateMentorApplicationParams struct {
+	UserID      pgtype.UUID `json:"user_id"`
+	Motivation  string      `json:"motivation"`
+	MentorAreas []string    `json:"mentor_areas"`
+}
+
+// =====================================================================
+// §102 2026-11-28 amendment — member mentor applications
+// =====================================================================
+// First submission — one live application row per member (UNIQUE user_id).
+// Resubmission after a decline goes through ResubmitMentorApplication.
+func (q *Queries) CreateMentorApplication(ctx context.Context, arg CreateMentorApplicationParams) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, createMentorApplication, arg.UserID, arg.Motivation, arg.MentorAreas)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const declineMentorApplication = `-- name: DeclineMentorApplication :one
+UPDATE mentor_applications
+SET status = 'declined',
+    reviewer_user_id = $1,
+    reviewed_at = now(),
+    decline_reason = $2,
+    updated_at = now()
+WHERE id = $3
+  AND status = $4
+RETURNING id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at
+`
+
+type DeclineMentorApplicationParams struct {
+	ReviewerUserID pgtype.UUID `json:"reviewer_user_id"`
+	DeclineReason  *string     `json:"decline_reason"`
+	ID             pgtype.UUID `json:"id"`
+	ExpectedStatus string      `json:"expected_status"`
+}
+
+// pending → declined (reject) or approved → declined (revoke — the
+// caller removes the mentors membership, firing the mentor-retire
+// sweep). The expected-status guard binds to the status the caller
+// loaded: a raced approve on a pending row (or resubmit on an approved
+// one) no longer matches, forcing a re-decision against fresh state —
+// otherwise the declined row could keep a grant the approve just added.
+func (q *Queries) DeclineMentorApplication(ctx context.Context, arg DeclineMentorApplicationParams) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, declineMentorApplication,
+		arg.ReviewerUserID,
+		arg.DeclineReason,
+		arg.ID,
+		arg.ExpectedStatus,
+	)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getLatestMenteeGoals = `-- name: GetLatestMenteeGoals :one
 SELECT COALESCE(sb.meta->>'goals', sb.note, '') AS goals
 FROM service_bookings sb
@@ -52,6 +197,79 @@ func (q *Queries) GetMenteeDestinationSpaceID(ctx context.Context, userID pgtype
 	row := q.db.QueryRow(ctx, getMenteeDestinationSpaceID, userID)
 	var i GetMenteeDestinationSpaceIDRow
 	err := row.Scan(&i.UserID, &i.DestinationSpaceID)
+	return i, err
+}
+
+const getMentorApplicationByID = `-- name: GetMentorApplicationByID :one
+SELECT id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at FROM mentor_applications
+WHERE id = $1
+`
+
+func (q *Queries) GetMentorApplicationByID(ctx context.Context, id pgtype.UUID) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, getMentorApplicationByID, id)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getMentorApplicationByIDForUpdate = `-- name: GetMentorApplicationByIDForUpdate :one
+SELECT id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at FROM mentor_applications
+WHERE id = $1
+FOR UPDATE
+`
+
+// Row lock taken inside the approve/decline transaction — serializes
+// concurrent transitions on the same application so grant + status
+// write commit atomically against state verified under the lock.
+func (q *Queries) GetMentorApplicationByIDForUpdate(ctx context.Context, id pgtype.UUID) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, getMentorApplicationByIDForUpdate, id)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getMentorApplicationByUser = `-- name: GetMentorApplicationByUser :one
+SELECT id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at FROM mentor_applications
+WHERE user_id = $1
+`
+
+func (q *Queries) GetMentorApplicationByUser(ctx context.Context, userID pgtype.UUID) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, getMentorApplicationByUser, userID)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
 	return i, err
 }
 
@@ -287,6 +505,37 @@ func (q *Queries) GetMentorProfile(ctx context.Context, userID pgtype.UUID) (Get
 	return i, err
 }
 
+const getMentorProfileUserFallback = `-- name: GetMentorProfileUserFallback :one
+SELECT u.id AS user_id,
+ COALESCE(u.public_username, u.username, '') AS username,
+ u.verified, u.verification_type
+FROM users u
+WHERE u.id = $1
+`
+
+type GetMentorProfileUserFallbackRow struct {
+	UserID           pgtype.UUID `json:"user_id"`
+	Username         string      `json:"username"`
+	Verified         bool        `json:"verified"`
+	VerificationType *string     `json:"verification_type"`
+}
+
+// users-only row for accounts WITHOUT a user_profiles row (migrated or
+// anomalous accounts). Lets /me/mentor-profile resolve the aliased
+// username + verification flags instead of 500ing; the UpdateMentorProfile
+// upsert creates the profile row lazily on first save.
+func (q *Queries) GetMentorProfileUserFallback(ctx context.Context, userID pgtype.UUID) (GetMentorProfileUserFallbackRow, error) {
+	row := q.db.QueryRow(ctx, getMentorProfileUserFallback, userID)
+	var i GetMentorProfileUserFallbackRow
+	err := row.Scan(
+		&i.UserID,
+		&i.Username,
+		&i.Verified,
+		&i.VerificationType,
+	)
+	return i, err
+}
+
 const getMentorsByIDs = `-- name: GetMentorsByIDs :many
 SELECT up.user_id, up.is_mentor, up.mentor_capacity,
  up.active_mentee_count, up.mentor_areas, up.mentor_bio, up.mentor_since,
@@ -439,6 +688,84 @@ func (q *Queries) GetUserEmbedding(ctx context.Context, userID pgtype.UUID) (Get
 	var i GetUserEmbeddingRow
 	err := row.Scan(&i.UserID, &i.MentorEmbedding)
 	return i, err
+}
+
+const listMentorApplications = `-- name: ListMentorApplications :many
+SELECT a.id, a.user_id, a.status, a.motivation, a.mentor_areas, a.reviewer_user_id, a.reviewed_at, a.decline_reason, a.created_at, a.updated_at, COALESCE(u.public_username, u.username, '') AS username,
+ COALESCE(up.display_name, '') AS display_name
+FROM mentor_applications a
+JOIN users u ON u.id = a.user_id
+LEFT JOIN user_profiles up ON up.user_id = a.user_id
+WHERE ($1::text = '' OR a.status = $1)
+  AND ($2::text = ''
+       OR u.username ILIKE '%' || $2 || '%'
+       OR u.public_username ILIKE '%' || $2 || '%'
+       OR up.display_name ILIKE '%' || $2 || '%')
+ORDER BY CASE WHEN a.status = 'pending' THEN 0 ELSE 1 END, a.created_at DESC
+LIMIT $4 OFFSET $3
+`
+
+type ListMentorApplicationsParams struct {
+	Status     string `json:"status"`
+	Q          string `json:"q"`
+	PageOffset int32  `json:"page_offset"`
+	PageLimit  int32  `json:"page_limit"`
+}
+
+type ListMentorApplicationsRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Status         string             `json:"status"`
+	Motivation     string             `json:"motivation"`
+	MentorAreas    []string           `json:"mentor_areas"`
+	ReviewerUserID pgtype.UUID        `json:"reviewer_user_id"`
+	ReviewedAt     pgtype.Timestamptz `json:"reviewed_at"`
+	DeclineReason  *string            `json:"decline_reason"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	Username       string             `json:"username"`
+	DisplayName    string             `json:"display_name"`
+}
+
+// Admin review queue (§102 2026-11-28). Pending-first ordering keeps the
+// actionable rows on top; ?status= narrows to one bucket, ?q= searches
+// username/public username/display name.
+func (q *Queries) ListMentorApplications(ctx context.Context, arg ListMentorApplicationsParams) ([]ListMentorApplicationsRow, error) {
+	rows, err := q.db.Query(ctx, listMentorApplications,
+		arg.Status,
+		arg.Q,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListMentorApplicationsRow
+	for rows.Next() {
+		var i ListMentorApplicationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Status,
+			&i.Motivation,
+			&i.MentorAreas,
+			&i.ReviewerUserID,
+			&i.ReviewedAt,
+			&i.DeclineReason,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Username,
+			&i.DisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listMentors = `-- name: ListMentors :many
@@ -822,6 +1149,56 @@ func (q *Queries) ListMentorsWithEmbeddings(ctx context.Context) ([]ListMentorsW
 	return items, nil
 }
 
+const resubmitMentorApplication = `-- name: ResubmitMentorApplication :one
+UPDATE mentor_applications
+SET motivation = $1,
+    mentor_areas = $2,
+    status = 'pending',
+    reviewer_user_id = NULL,
+    reviewed_at = NULL,
+    decline_reason = NULL,
+    updated_at = now()
+WHERE user_id = $3
+  AND status = $4
+RETURNING id, user_id, status, motivation, mentor_areas, reviewer_user_id, reviewed_at, decline_reason, created_at, updated_at
+`
+
+type ResubmitMentorApplicationParams struct {
+	Motivation     string      `json:"motivation"`
+	MentorAreas    []string    `json:"mentor_areas"`
+	UserID         pgtype.UUID `json:"user_id"`
+	ExpectedStatus string      `json:"expected_status"`
+}
+
+// Re-apply after a decline (or an approved-but-orphaned row whose group
+// grant was removed out-of-band): back to pending, reviewer fields and
+// decline_reason cleared, fresh motivation/areas. The expected-status
+// guard binds to the status the caller read — a raced admin transition
+// no longer matches (a resubmit must not silently overwrite a fresh
+// decline decision).
+func (q *Queries) ResubmitMentorApplication(ctx context.Context, arg ResubmitMentorApplicationParams) (MentorApplication, error) {
+	row := q.db.QueryRow(ctx, resubmitMentorApplication,
+		arg.Motivation,
+		arg.MentorAreas,
+		arg.UserID,
+		arg.ExpectedStatus,
+	)
+	var i MentorApplication
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Status,
+		&i.Motivation,
+		&i.MentorAreas,
+		&i.ReviewerUserID,
+		&i.ReviewedAt,
+		&i.DeclineReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const searchMentors = `-- name: SearchMentors :many
 SELECT up.user_id, up.is_mentor, up.mentor_capacity,
  up.active_mentee_count, up.mentor_areas, up.mentor_bio, up.mentor_since,
@@ -1010,26 +1387,34 @@ func (q *Queries) UpdateMentorEmbedding(ctx context.Context, arg UpdateMentorEmb
 }
 
 const updateMentorProfile = `-- name: UpdateMentorProfile :one
-UPDATE user_profiles
-SET is_mentor = $1,
- mentor_capacity = $2,
- mentor_areas = $3,
- mentor_bio = $4,
- -- 000829 mentor card fields — COALESCE so nil preserves the stored
- -- value; the service layer maps absent → nil, empty → empty value.
- mentor_title = COALESCE($5, mentor_title),
- mentor_response_time = COALESCE($6, mentor_response_time),
- mentor_availability = COALESCE($7, mentor_availability),
- mentor_session_type = COALESCE($8, mentor_session_type),
- mentor_languages = COALESCE($9, mentor_languages),
- mentor_session_formats = COALESCE($10, mentor_session_formats),
- mentor_countries = COALESCE($11, mentor_countries),
- mentor_credentials = COALESCE($12, mentor_credentials),
- mentor_years_experience = COALESCE($13, mentor_years_experience),
- mentor_success_label = COALESCE($14, mentor_success_label),
- mentor_since = CASE WHEN $1 = true AND mentor_since IS NULL THEN now() ELSE mentor_since END,
+INSERT INTO user_profiles (user_id, is_mentor, mentor_capacity, mentor_areas, mentor_bio,
+ mentor_title, mentor_response_time, mentor_availability, mentor_session_type,
+ mentor_languages, mentor_session_formats, mentor_countries, mentor_credentials,
+ mentor_years_experience, mentor_success_label, mentor_since)
+VALUES ($1, $2, $3, $4, $5,
+ $6, $7, $8, $9,
+ $10, $11, $12, $13,
+ $14, $15,
+ CASE WHEN $2 = true THEN now() ELSE NULL END)
+ON CONFLICT (user_id) DO UPDATE
+SET is_mentor = EXCLUDED.is_mentor,
+ mentor_capacity = EXCLUDED.mentor_capacity,
+ mentor_areas = EXCLUDED.mentor_areas,
+ mentor_bio = EXCLUDED.mentor_bio,
+ -- 000829 mentor card fields — COALESCE(EXCLUDED) so nil preserves the
+ -- stored value; the service layer maps absent → nil, empty → empty value.
+ mentor_title = COALESCE(EXCLUDED.mentor_title, user_profiles.mentor_title),
+ mentor_response_time = COALESCE(EXCLUDED.mentor_response_time, user_profiles.mentor_response_time),
+ mentor_availability = COALESCE(EXCLUDED.mentor_availability, user_profiles.mentor_availability),
+ mentor_session_type = COALESCE(EXCLUDED.mentor_session_type, user_profiles.mentor_session_type),
+ mentor_languages = COALESCE(EXCLUDED.mentor_languages, user_profiles.mentor_languages),
+ mentor_session_formats = COALESCE(EXCLUDED.mentor_session_formats, user_profiles.mentor_session_formats),
+ mentor_countries = COALESCE(EXCLUDED.mentor_countries, user_profiles.mentor_countries),
+ mentor_credentials = COALESCE(EXCLUDED.mentor_credentials, user_profiles.mentor_credentials),
+ mentor_years_experience = COALESCE(EXCLUDED.mentor_years_experience, user_profiles.mentor_years_experience),
+ mentor_success_label = COALESCE(EXCLUDED.mentor_success_label, user_profiles.mentor_success_label),
+ mentor_since = CASE WHEN EXCLUDED.is_mentor = true AND user_profiles.mentor_since IS NULL THEN now() ELSE user_profiles.mentor_since END,
  updated_at = now()
-WHERE user_id = $15
 RETURNING user_id, is_mentor, mentor_capacity, active_mentee_count,
  mentor_areas, mentor_bio, mentor_since, display_name, avatar_url,
  profession, website_url,
@@ -1040,6 +1425,7 @@ RETURNING user_id, is_mentor, mentor_capacity, active_mentee_count,
 `
 
 type UpdateMentorProfileParams struct {
+	UserID                pgtype.UUID `json:"user_id"`
 	IsMentor              *bool       `json:"is_mentor"`
 	MentorCapacity        *int16      `json:"mentor_capacity"`
 	MentorAreas           []string    `json:"mentor_areas"`
@@ -1054,7 +1440,6 @@ type UpdateMentorProfileParams struct {
 	MentorCredentials     []string    `json:"mentor_credentials"`
 	MentorYearsExperience *int16      `json:"mentor_years_experience"`
 	MentorSuccessLabel    *string     `json:"mentor_success_label"`
-	UserID                pgtype.UUID `json:"user_id"`
 }
 
 type UpdateMentorProfileRow struct {
@@ -1081,12 +1466,15 @@ type UpdateMentorProfileRow struct {
 	MentorSuccessLabel    *string            `json:"mentor_success_label"`
 }
 
-// Toggle is_mentor and set capacity/areas/bio. When is_mentor flips to true,
-// mentor_since is set to now() if not already recorded. mentor_since is
-// deliberately NOT cleared when is_mentor turns off — it records when the
-// user first mentored and is restored intact on re-enable.
+// Toggle is_mentor and set capacity/areas/bio — upsert so a missing
+// user_profiles row is created rather than erroring (audit GAP-01).
+// When is_mentor flips to true, mentor_since is set to now() if not
+// already recorded. mentor_since is deliberately NOT cleared when
+// is_mentor turns off — it records when the user first mentored and is
+// restored intact on re-enable.
 func (q *Queries) UpdateMentorProfile(ctx context.Context, arg UpdateMentorProfileParams) (UpdateMentorProfileRow, error) {
 	row := q.db.QueryRow(ctx, updateMentorProfile,
+		arg.UserID,
 		arg.IsMentor,
 		arg.MentorCapacity,
 		arg.MentorAreas,
@@ -1101,7 +1489,6 @@ func (q *Queries) UpdateMentorProfile(ctx context.Context, arg UpdateMentorProfi
 		arg.MentorCredentials,
 		arg.MentorYearsExperience,
 		arg.MentorSuccessLabel,
-		arg.UserID,
 	)
 	var i UpdateMentorProfileRow
 	err := row.Scan(

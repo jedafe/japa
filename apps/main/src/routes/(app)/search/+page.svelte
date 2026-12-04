@@ -3,11 +3,12 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { Search as SearchIcon, FileText, Users, MessageSquare, Building2, Hash, Layers, Loader2, BookOpen } from 'lucide-svelte';
+	import { Search as SearchIcon, FileText, Users, MessageSquare, Building2, Hash, Layers, Loader2, BookOpen, BookMarked } from 'lucide-svelte';
 	import { docsUrl } from '#lib/appOrigins.js';
 	import { t } from '#lib/i18n/index.js';
 	import { SearchInput, type SearchSuggestion } from '#lib/components/ui/index.js';
 	import { api } from '#lib/api/client.js';
+	import { contentHref } from '#lib/utils/contentLink.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
@@ -79,11 +80,18 @@
 		}
 	}
 
+	const discussionsContentTypes = 'discussion,forum_thread';
+
 	function filterByType(type: string) {
 		const q = query.trim();
 		const params = new URLSearchParams();
 		if (q) params.set('q', q);
-		if (type !== 'all') params.set('type', type);
+		if (type === 'discussions') {
+			params.set('type', 'content');
+			params.set('content_type', discussionsContentTypes);
+		} else if (type !== 'all') {
+			params.set('type', type);
+		}
 		loading = true;
 		goto(`/search?${params.toString()}`, { reset: false });
 	}
@@ -91,27 +99,44 @@
 	// DOC-006: the backend groups doc results as type `doc_page`, but the
 	// filter bar (and the ?type= param) uses `doc`.
 	function filterTypeForGroup(type: string): string {
-		return type === 'doc_page' ? 'doc' : type;
+		if (type === 'doc_page') return 'doc';
+		if (type === 'forum_thread') return 'discussions';
+		return type;
 	}
 
 	function activeForFilter(key: string): boolean {
+		const contentType = page.url.searchParams.get('content_type');
+		if (key === 'discussions') {
+			return activeType === 'content' && !!contentType && contentType.split(',').includes('discussion');
+		}
+		if (key === 'content') {
+			// A content_type-scoped view (Discussions, or a deep-linked
+			// ?content_type= filter) is not the unfiltered Posts view.
+			return activeType === 'content' && !contentType;
+		}
 		return activeType === key || (key === 'doc' && activeType === 'doc_page');
 	}
 
-	function autocompleteUrl(s: { type: string; url?: string; slug?: string }): string {
+	function autocompleteUrl(s: { type: string; url?: string; slug?: string; content_type?: string }): string {
 		if (s.url) return s.url;
-		switch (s.type) {
-			case 'user':
-				return s.slug ? `/u/${s.slug}` : '/search';
-			case 'space':
-				return s.slug ? `/spaces/${s.slug}` : '/search';
-			case 'doc_page':
-			// DOC-016: the backend should always provide a `url` for doc pages;
-			// fall back to search if it is missing.
-				return '/search';
-			default:
-				return s.slug ? `/${s.type}/${s.slug}` : '/search';
+		if (!s.slug) return '/search';
+		// Defensive fallback — index docs always carry url, but if one lacks
+		// it resolve through the same canonical routes the indexer writes:
+		// content items and threads via contentHref (§14, ADR-058), entities
+		// via their per-type prefix.
+		if (s.content_type || s.type === 'forum_thread') {
+			return contentHref({ slug: s.slug, content_type: s.content_type ?? 'forum_thread' });
 		}
+		const prefix =
+			s.type === 'user' ? 'u'
+			: s.type === 'space' ? 'spaces'
+			: s.type === 'organization' ? 'org'
+			: s.type === 'tag' ? 'tags'
+			: s.type === 'course' ? 'academy/catalog'
+			: '';
+		// doc_page/article URLs embed segments the slug alone can't rebuild
+		// (docs audience, RAG pipeline path) — fall back to search.
+		return prefix ? `/${prefix}/${s.slug}` : '/search';
 	}
 
 	async function autocompleteFetcher(q: string): Promise<SearchSuggestion[]> {
@@ -129,13 +154,19 @@
 	}
 
 	// Filter types — driven by the backend search index types.
+	// "Discussions" covers every thread-like page: anchored discussion
+	// containers (contents.content_type='discussion' — tool/wiki threads)
+	// and real forum threads (contents.content_type='forum_thread'). Both
+	// live in the posts index, so the chip filters on content_type rather
+	// than the forum_threads index — which would miss anchored containers.
 	const filterTypes = $derived([
 		{ key: 'all', label: t('search.filter_all', 'All'), icon: Layers },
 		{ key: 'content', label: t('search.filter_content', 'Posts'), icon: FileText },
 		{ key: 'user', label: t('search.filter_people', 'People'), icon: Users },
 		{ key: 'space', label: t('search.filter_spaces', 'Spaces'), icon: Hash },
-		{ key: 'forum_thread', label: t('search.filter_discussions', 'Discussions'), icon: MessageSquare },
+		{ key: 'discussions', label: t('search.filter_discussions', 'Discussions'), icon: MessageSquare },
 		{ key: 'doc', label: t('search.filter_docs', 'Docs'), icon: BookOpen },
+		{ key: 'wiki_page', label: t('search.filter_wiki', 'Wiki'), icon: BookMarked },
 		{ key: 'organization', label: t('search.filter_orgs', 'Organizations'), icon: Building2 }
 	]);
 
@@ -163,8 +194,10 @@
 		space: t('search.filter_spaces', 'Spaces'),
 		forum_thread: t('search.filter_discussions', 'Discussions'),
 		organization: t('search.filter_orgs', 'Organizations'),
-		course: t('search.filter_content', 'Courses'),
-		tag: t('search.filter_all', 'Tags'),
+		course: t('search.filter_courses', 'Courses'),
+		tag: t('search.filter_tags', 'Tags'),
+		article: t('search.filter_articles', 'Articles'),
+		wiki_page: t('search.filter_wiki', 'Wiki'),
 		doc_page: t('search.filter_docs', 'Docs'),
 		doc: t('search.filter_docs', 'Docs')
 	});
@@ -231,7 +264,7 @@
 							<span class="rounded-full bg-[var(--color-surface-subtle)] px-2 py-0.5 text-xs text-[var(--color-text-subtle)]">{groupLabels[result.type] ?? result.type}</span>
 						</div>
 					{/if}
-					<h3 class="flex items-center gap-1 font-medium text-[var(--color-text)]">{title}<VerifiedBadge verified={item.verified} type={item.verification_type} scope={hoverType === 'organization' ? 'organization' : 'user'} size={15} /></h3>
+					<h3 class="flex items-center gap-1 font-medium text-[var(--color-text)]">{title}<VerifiedBadge verified={item.verified} type={item.verification_type} scope={hoverType === 'organization' ? 'organization' : hoverType === 'space' ? 'space' : 'user'} size={15} /></h3>
 					{#if excerpt}<p class="mt-1 line-clamp-2 text-sm text-[var(--color-text-subtle)]">{excerpt}</p>{/if}
 				{/snippet}
 			</EntityHoverChip>
@@ -282,7 +315,7 @@
 		</div>
 
 		<p class="mb-4 text-sm text-[var(--color-text-subtle)]">
-			{t('search.results_for', 'Results for')} "<span class="font-medium text-[var(--color-text)]">{data.query}</span>"
+			{t('search.results_for', 'Results for')} "<span class="font-medium text-[var(--color-text)]">{data.query}</span>"{#if data.total > 0}<span class="text-[var(--color-muted)]"> · {t('search.results_count', '{n} results').replace('{n}', String(data.total))}</span>{/if}
 		</p>
 
 		{#if loading}

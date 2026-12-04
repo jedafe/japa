@@ -13,6 +13,11 @@
 	import type { ChecklistGuide, ChecklistItem, ChecklistSelector } from '#lib/types/index.js';
 	import type { PageData } from './$types';
 	import ToolHeader from '#lib/components/tools/ToolHeader.svelte';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -473,7 +478,7 @@
 <!-- Faceted canonical: ?guide_id= names a distinct checklist (indexable),
      ?route_id= only carries back-context — collapse it to the guide URL. -->
 <SeoHead title={title} description={description} ogTitle={title} jsonLd={jsonLd}
-	canonical={page.url.origin + '/tools/visa-checklist' + (page.url.searchParams.get('guide_id') ? `?guide_id=${encodeURIComponent(page.url.searchParams.get('guide_id')!)}` : '')}
+	canonical={siteOrigin + '/tools/visa-checklist' + (page.url.searchParams.get('guide_id') ? `?guide_id=${encodeURIComponent(page.url.searchParams.get('guide_id')!)}` : '')}
 	ogImage={toolOgCard(page.url.origin, page.url.pathname)}
 />
 

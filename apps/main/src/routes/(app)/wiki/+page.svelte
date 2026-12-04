@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import SeoHead from '#lib/seo/SeoHead.svelte';
 	import { ogCardUrl } from '#lib/seo/og.js';
 	import { breadcrumbJsonLd } from '#lib/seo/breadcrumbs.js';
@@ -16,18 +17,22 @@
 	import { goto } from '$app/navigation';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
-	import PaginationControls from '#lib/components/ui/PaginationControls.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
 	import type { WikiDestination, WikiTypeItem } from '#lib/types/index.js';
 	import { page } from '$app/state';
-	import { BookOpen, Globe, MapPin, MessageSquarePlus, Table2 } from 'lucide-svelte';
+	import { BookOpen, Globe, MapPin, MessageSquarePlus, Table2, Loader2 } from 'lucide-svelte';
 	import { ListPageBar } from '#lib/components/ui/index.js';
 	import { flagUrl, flagEmoji } from '#lib/utils/flags.js';
 	import { ExploreMapBlock, LandingRenderer } from '@japaconnect/landing-blocks';
 	import { browser } from '$app/env';
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	const fetchCtx = $derived(
 		browser ? { fetch, apiBase: apiBaseUrl, surface: 'main' as const } : undefined
@@ -47,12 +52,46 @@
 
 	// §80 Reader UX: read straight off `data` so ?page/?sort navigations
 	// (server re-load) update the grid without local bookkeeping.
-	const destinations = $derived(data.destinations ?? []);
+	// Accumulated destinations for "load more" pagination (page-based API —
+	// the next page derives from the accumulated count). Same pattern as
+	// /blog, /jobs, /stories, /guides.
+	let destinations = $state(untrack(() => data.destinations ?? []));
+	let loadingMore = $state(false);
+	let hasMore = $state(untrack(() => (data.destinations?.length ?? 0) < (data.total ?? 0)));
+
+	$effect(() => {
+		// Compute from the incoming payload, not the `destinations` signal —
+		// reading a signal this effect also writes re-schedules it forever.
+		const next = data.destinations ?? [];
+		destinations = next;
+		hasMore = next.length < (data.total ?? 0);
+	});
+
+	async function loadMore() {
+		if (loadingMore || !hasMore) return;
+		loadingMore = true;
+		const pageLimitNow = data.limit ?? 0;
+		const nextPage = pageLimitNow > 0 ? Math.floor(destinations.length / pageLimitNow) + 1 : 1;
+		const usp = new URLSearchParams({
+			has_wiki: 'false',
+			sort,
+			page: String(nextPage)
+		});
+		if (galleryType) usp.set('level', galleryType.space_type_slug);
+		if (data.hasContent) usp.set('has_content', 'true');
+		if (activeRegion) usp.set('region', activeRegion);
+		const res = await api.getEnvelope<WikiDestination[]>(`/wiki/destinations?${usp.toString()}`);
+		loadingMore = false;
+		if (res.data) {
+			destinations = [...destinations, ...res.data];
+			const env = res.envelope as { pagination?: { total?: number }; meta?: { total?: number } } | undefined;
+			const totalNow = env?.pagination?.total ?? env?.meta?.total ?? data.total ?? 0;
+			hasMore = destinations.length < totalNow;
+		}
+	}
 	const total = $derived(data.total ?? destinations.length);
-	const currentPage = $derived(data.page ?? 1);
 	const pageLimit = $derived(data.limit ?? 0);
 	const sort = $derived(data.sort ?? 'name');
-	const totalPages = $derived(pageLimit > 0 ? Math.max(1, Math.ceil(total / pageLimit)) : 1);
 
 	const wikiEnabled = $derived(data.features?.['wiki.enabled'] !== false);
 	// §80 community field ops — destination structured data is
@@ -119,11 +158,9 @@
 		).replace('{count}', String(n));
 	}
 
-	function gotoParams(next: { page?: number; sort?: string }) {
+	function gotoParams(next: { sort?: string }) {
 		const usp = new URLSearchParams();
-		const p = next.page ?? currentPage;
 		const s = next.sort ?? sort;
-		if (p > 1) usp.set('page', String(p));
 		if (s !== 'name') usp.set('sort', s);
 		if (activeRegion) usp.set('region', activeRegion);
 		const qs = usp.toString();
@@ -131,11 +168,7 @@
 	}
 
 	function onSortChange(v: string) {
-		gotoParams({ page: 1, sort: v });
-	}
-
-	function onPageChange(p: number) {
-		gotoParams({ page: p });
+		gotoParams({ sort: v });
 	}
 
 	const sortOptions = $derived([
@@ -149,12 +182,12 @@
 		'@type': 'CollectionPage',
 		name: t('wiki.heading', 'Wiki'),
 		description: t('wiki.landing_description', 'Explore destination wikis'),
-		url: `${page.url.origin}/wiki`
+		url: `${siteOrigin}/wiki`
 	});
 	const wikiHomeBreadcrumbJsonLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('wiki.heading', 'Wiki'), path: `${page.url.origin}/wiki` }
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` }
 		])
 	);
 </script>
@@ -187,6 +220,7 @@
 			blocks={data.builderBlocks}
 			fetchCtx={fetchCtx}
 			geoCountry={data.contentCountry}
+			features={data.features}
 		/>
 	{:else}
 		<ExploreMapBlock props={exploreProps} fetchCtx={fetchCtx} />
@@ -342,13 +376,21 @@
 						{/each}
 					</div>
 
-					{#if totalPages > 1}
+					{#if hasMore}
 						<div class="mt-4 flex justify-center">
-							<PaginationControls
-								page={currentPage}
-								totalPages={totalPages}
-								onPageChange={onPageChange}
-							/>
+							<button
+								type="button"
+								onclick={loadMore}
+								disabled={loadingMore}
+								class="inline-flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+							>
+								{#if loadingMore}
+									<Loader2 size={16} class="animate-spin" />
+									{t('common.loading', 'Loading…')}
+								{:else}
+									{t('wiki.load_more', 'Load more')}
+								{/if}
+							</button>
 						</div>
 					{/if}
 				{/if}

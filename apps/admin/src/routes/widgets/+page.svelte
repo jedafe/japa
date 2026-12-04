@@ -268,7 +268,7 @@
 			load: async ({ q, filter, page, pageSize }) => {
 				const params = new URLSearchParams();
 				params.set('page_size', String(pageSize));
-				params.set('page_offset', String(page * pageSize));
+				params.set('page_offset', String((page - 1) * pageSize));
 				if (filter.is_active) params.set('is_active', filter.is_active);
 				if (q) params.set('q', q);
 				const result = await apiRaw<{ data?: Widget[]; total?: number; total_pages?: number }>(

@@ -14,6 +14,7 @@
 	import MediaPickerModal from "#lib/components/ui/MediaPickerModal.svelte";
 	import { tagsAdminApi, tagsModeratorsAdminApi, api, apiRaw } from "#lib/api.js";
 	import { t } from "#lib/stores/i18n.svelte.js";
+	import { suggestSlug } from "@japaconnect/ui";
 	import { hasPermission } from "#lib/stores/permissions.svelte.js";
 	import { Shield, Eye, Pencil, Trash2, Image as ImageIcon, X } from "lucide-svelte";
 
@@ -71,9 +72,6 @@
 		};
 	}
 
-	function slugify(text: string): string {
-		return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-	}
 
 	// The native <input type="color"> only understands #rrggbb — stored values
 	// like #rgb (valid per the backend validator) or mid-typing text would
@@ -94,7 +92,7 @@
 	// chips always link to a resolvable /tags/{slug} route.
 	function parseTagSlugList(v: unknown): string[] {
 		const items = Array.isArray(v) ? v.map(String) : String(v ?? "").split(",");
-		return [...new Set(items.map((s) => slugify(s)).filter(Boolean))];
+		return [...new Set(items.map((s) => suggestSlug(s)).filter(Boolean))];
 	}
 
 	// Only apply a stored color to inline styles when it is a valid hex
@@ -225,7 +223,7 @@
 	function normalizeBody(formValue: Record<string, any>, isUpdate: boolean): Record<string, unknown> {
 		const body: Record<string, unknown> = {
 			name: String(formValue.name ?? "").trim(),
-			slug: slugify(String(formValue.slug ?? "").trim() || String(formValue.name ?? "")),
+			slug: suggestSlug(String(formValue.slug ?? "").trim() || String(formValue.name ?? "")),
 		};
 		const desc = String(formValue.description ?? "").trim();
 		if (desc) body.description = desc;
@@ -634,7 +632,7 @@
 				placeholder={t('tags.ph_eg_javascript', 'e.g. javascript')}
 				bind:value={value.name}
 				oninput={() => {
-					if (!editing) value.slug = slugify(String(value.name ?? ""));
+					if (!editing) value.slug = suggestSlug(String(value.name ?? ""));
 				}}
 			/>
 		</div>
@@ -649,7 +647,7 @@
 				style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
 				placeholder="javascript"
 				onblur={() => {
-					value.slug = slugify(String(value.slug ?? "").trim() || String(value.name ?? ""));
+					value.slug = suggestSlug(String(value.slug ?? "").trim() || String(value.name ?? ""));
 				}}
 				bind:value={value.slug}
 			/>

@@ -39,6 +39,11 @@
 	import { getEnabledToolsBySection, TOOL_SECTIONS, type MainToolMeta, type ToolSection } from '#lib/tools/registry.js';
 	import { FileCheck2, Wallet2, PenLine } from 'lucide-svelte';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -52,11 +57,11 @@
 			'@type': 'CollectionPage',
 			name: title,
 			description,
-			url: `${page.url.origin}/tools`
+			url: `${siteOrigin}/tools`
 		},
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('nav.tools', 'Tools'), path: `${page.url.origin}/tools` }
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('nav.tools', 'Tools'), path: `${siteOrigin}/tools` }
 		])
 	]);
 

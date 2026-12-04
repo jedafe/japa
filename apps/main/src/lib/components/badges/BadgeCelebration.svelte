@@ -167,7 +167,7 @@
 		></button>
 
 		<div
-			class="relative w-full max-w-sm animate-[badge-pop_.3s_ease-out] rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-8 text-center shadow-xl"
+			class="relative w-full max-w-sm animate-[badge-pop_.3s_ease-out] rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-6 text-center shadow-xl sm:p-8"
 		>
 			<button
 				onclick={dismiss}

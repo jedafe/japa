@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -55,13 +56,13 @@ RETURNING id, user_id, name, instructions, default_model, default_tone, default_
 `
 
 type CreateAIProjectParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	Name           string      `json:"name"`
-	Instructions   string      `json:"instructions"`
-	DefaultModel   string      `json:"default_model"`
-	DefaultTone    string      `json:"default_tone"`
-	DefaultVoiceID string      `json:"default_voice_id"`
-	DefaultTools   []byte      `json:"default_tools"`
+	UserID         pgtype.UUID     `json:"user_id"`
+	Name           string          `json:"name"`
+	Instructions   string          `json:"instructions"`
+	DefaultModel   string          `json:"default_model"`
+	DefaultTone    string          `json:"default_tone"`
+	DefaultVoiceID string          `json:"default_voice_id"`
+	DefaultTools   json.RawMessage `json:"default_tools"`
 }
 
 // ai_projects.sql — AI Projects (Section 103 amendment, 2026-10).
@@ -155,7 +156,7 @@ type ListAIProjectsForUserRow struct {
 	DefaultModel      string             `json:"default_model"`
 	DefaultTone       string             `json:"default_tone"`
 	DefaultVoiceID    string             `json:"default_voice_id"`
-	DefaultTools      []byte             `json:"default_tools"`
+	DefaultTools      json.RawMessage    `json:"default_tools"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
@@ -295,14 +296,14 @@ RETURNING id, user_id, name, instructions, default_model, default_tone, default_
 `
 
 type UpdateAIProjectForUserParams struct {
-	Name           string      `json:"name"`
-	Instructions   string      `json:"instructions"`
-	DefaultModel   string      `json:"default_model"`
-	DefaultTone    string      `json:"default_tone"`
-	DefaultVoiceID string      `json:"default_voice_id"`
-	DefaultTools   []byte      `json:"default_tools"`
-	ID             pgtype.UUID `json:"id"`
-	UserID         pgtype.UUID `json:"user_id"`
+	Name           string          `json:"name"`
+	Instructions   string          `json:"instructions"`
+	DefaultModel   string          `json:"default_model"`
+	DefaultTone    string          `json:"default_tone"`
+	DefaultVoiceID string          `json:"default_voice_id"`
+	DefaultTools   json.RawMessage `json:"default_tools"`
+	ID             pgtype.UUID     `json:"id"`
+	UserID         pgtype.UUID     `json:"user_id"`
 }
 
 // Full-row update; empty strings clear a field. RETURNING lets the

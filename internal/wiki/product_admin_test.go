@@ -30,7 +30,7 @@ func seedProviderDeal(t *testing.T, ctx context.Context, database *db.DB, uniq s
 		 VALUES (gen_random_uuid(),$1,$2,$3,'active','external') RETURNING id`,
 		"pp-deal-"+uniq, "PP Deal "+uniq, providerID)
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM coupons WHERE id = $1`, couponID)
 		database.Writer.Exec(cctx, `DELETE FROM affiliate_providers WHERE id = $1`, providerID)
 	})
@@ -54,7 +54,7 @@ func seedProductGroup(t *testing.T, ctx context.Context, database *db.DB, typeSl
 		 VALUES (gen_random_uuid(),$1,$2,NULL,0) RETURNING id`,
 		groupID, typeSlug)
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM custom_field_group_assignments WHERE group_id = $1`, groupID)
 		database.Writer.Exec(cctx, `DELETE FROM custom_fields WHERE group_id = $1`, groupID)
 		database.Writer.Exec(cctx, `DELETE FROM custom_field_groups WHERE id = $1`, groupID)
@@ -93,7 +93,7 @@ func TestCreateProductWithLinks(t *testing.T) {
 		t.Fatalf("product row: %v", err)
 	}
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM custom_field_values WHERE entity_type='product' AND entity_id = $1`, productID)
 		database.Writer.Exec(cctx, `DELETE FROM product_deals WHERE product_id = $1`, productID)
 		database.Writer.Exec(cctx, `DELETE FROM product_providers WHERE product_id = $1`, productID)
@@ -147,7 +147,7 @@ func TestUpdateProductReplaceLinks(t *testing.T) {
 		t.Fatalf("product row: %v", err)
 	}
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM custom_field_values WHERE entity_type='product' AND entity_id = $1`, productID)
 		database.Writer.Exec(cctx, `DELETE FROM product_deals WHERE product_id = $1`, productID)
 		database.Writer.Exec(cctx, `DELETE FROM product_providers WHERE product_id = $1`, productID)
@@ -203,7 +203,7 @@ func TestCreateProductTypeWritesAssignments(t *testing.T) {
 		t.Fatalf("CreateProductType: %v", err)
 	}
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx,
 			`DELETE FROM custom_field_group_assignments WHERE entity_class = $1`, slug)
 		database.Writer.Exec(cctx,
@@ -234,7 +234,7 @@ func TestUpdateProductTypeAppendsCategory(t *testing.T) {
 		t.Fatalf("CreateProductType: %v", err)
 	}
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx,
 			`DELETE FROM custom_field_group_assignments WHERE entity_class = $1`, slug)
 		database.Writer.Exec(cctx,
@@ -297,7 +297,7 @@ func TestDeleteProductTypeInUse(t *testing.T) {
 		t.Fatalf("CreateProduct: %v", err)
 	}
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM products WHERE slug = $1`, prodSlug)
 		database.Writer.Exec(cctx,
 			`DELETE FROM custom_field_group_assignments WHERE entity_class = $1`, typeSlug)
@@ -353,7 +353,7 @@ func TestAdminListProductsContract(t *testing.T) {
 	var productID pgtype.UUID
 	_ = database.Reader.QueryRow(ctx, `SELECT id FROM products WHERE slug = $1`, slug).Scan(&productID)
 	t.Cleanup(func() {
-		database.Writer.Exec(t.Context(), `DELETE FROM products WHERE id = $1`, productID)
+		database.Writer.Exec(context.WithoutCancel(t.Context()), `DELETE FROM products WHERE id = $1`, productID)
 	})
 
 	rows, total, err := svc.AdminListProducts(ctx, "saas", uniq, "active", "name:asc", 25, 0)
@@ -397,7 +397,7 @@ func TestSetProductDealUnlink(t *testing.T) {
 	var productID pgtype.UUID
 	_ = database.Reader.QueryRow(ctx, `SELECT id FROM products WHERE slug = $1`, slug).Scan(&productID)
 	t.Cleanup(func() {
-		cctx := t.Context()
+		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM product_deals WHERE product_id = $1`, productID)
 		database.Writer.Exec(cctx, `DELETE FROM products WHERE id = $1`, productID)
 	})

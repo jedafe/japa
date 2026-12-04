@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -16,14 +17,17 @@ const adminScholarshipReminderLog = `-- name: AdminScholarshipReminderLog :many
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
+ ss.scholarship_id,
  ss.last_reminded_at,
  ss.status,
- c.title AS guide_title,
+ COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  u.username AS username
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
 JOIN users u ON u.id = ss.user_id
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
 WHERE ss.last_reminded_at IS NOT NULL
 ORDER BY ss.last_reminded_at DESC
 LIMIT $2 OFFSET $1
@@ -38,6 +42,7 @@ type AdminScholarshipReminderLogRow struct {
 	ID             pgtype.UUID        `json:"id"`
 	UserID         pgtype.UUID        `json:"user_id"`
 	GuideID        pgtype.UUID        `json:"guide_id"`
+	ScholarshipID  pgtype.UUID        `json:"scholarship_id"`
 	LastRemindedAt pgtype.Timestamptz `json:"last_reminded_at"`
 	Status         string             `json:"status"`
 	GuideTitle     string             `json:"guide_title"`
@@ -60,6 +65,7 @@ func (q *Queries) AdminScholarshipReminderLog(ctx context.Context, arg AdminScho
 			&i.ID,
 			&i.UserID,
 			&i.GuideID,
+			&i.ScholarshipID,
 			&i.LastRemindedAt,
 			&i.Status,
 			&i.GuideTitle,
@@ -116,13 +122,15 @@ func (q *Queries) AdminScholarshipStatusDistribution(ctx context.Context) ([]Adm
 
 const adminScholarshipTopSaved = `-- name: AdminScholarshipTopSaved :many
 SELECT
- ss.guide_id,
- c.title AS guide_title,
+ COALESCE(s.id, legacy_s.id) AS scholarship_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
+ COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  COUNT(*) AS save_count
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
-
-GROUP BY ss.guide_id, c.title
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+GROUP BY 1, 2, 3
 ORDER BY save_count DESC
 LIMIT $2 OFFSET $1
 `
@@ -133,9 +141,10 @@ type AdminScholarshipTopSavedParams struct {
 }
 
 type AdminScholarshipTopSavedRow struct {
-	GuideID    pgtype.UUID `json:"guide_id"`
-	GuideTitle string      `json:"guide_title"`
-	SaveCount  int64       `json:"save_count"`
+	ScholarshipID pgtype.UUID `json:"scholarship_id"`
+	GuideID       pgtype.UUID `json:"guide_id"`
+	GuideTitle    string      `json:"guide_title"`
+	SaveCount     int64       `json:"save_count"`
 }
 
 func (q *Queries) AdminScholarshipTopSaved(ctx context.Context, arg AdminScholarshipTopSavedParams) ([]AdminScholarshipTopSavedRow, error) {
@@ -147,7 +156,12 @@ func (q *Queries) AdminScholarshipTopSaved(ctx context.Context, arg AdminScholar
 	var items []AdminScholarshipTopSavedRow
 	for rows.Next() {
 		var i AdminScholarshipTopSavedRow
-		if err := rows.Scan(&i.GuideID, &i.GuideTitle, &i.SaveCount); err != nil {
+		if err := rows.Scan(
+			&i.ScholarshipID,
+			&i.GuideID,
+			&i.GuideTitle,
+			&i.SaveCount,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -163,22 +177,37 @@ const adminScholarshipUpcomingDeadlines = `-- name: AdminScholarshipUpcomingDead
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
+ ss.scholarship_id,
  ss.status,
  ss.remind_before_days,
  ss.last_reminded_at,
- c.title AS guide_title,
+ COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  u.username AS username,
- cfv.value_text AS deadline_value
+ COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
 JOIN users u ON u.id = ss.user_id
-JOIN custom_field_values cfv ON cfv.entity_id = ss.guide_id
- AND cfv.entity_type = 'content'
-JOIN custom_fields cf ON cf.id = cfv.field_id
- AND cf.key = 'application_deadline'
-WHERE cfv.value_text IS NOT NULL
-ORDER BY cfv.value_text ASC
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+LEFT JOIN LATERAL (
+ SELECT COALESCE(cfv.value_date::date,
+   CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' THEN cfv.value_text::date END
+ ) AS deadline_date
+ FROM custom_field_values cfv
+ JOIN custom_fields cf ON cf.id = cfv.field_id
+ WHERE cfv.entity_type = 'content'
+  AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+  AND cf.key = 'application_deadline'
+  AND (
+   cfv.value_date IS NOT NULL
+   OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  )
+ ORDER BY (cfv.value_date IS NULL), cfv.updated_at DESC
+ LIMIT 1
+) legacy_deadline ON true
+WHERE COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) IS NOT NULL
+ORDER BY COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) ASC
 LIMIT $2 OFFSET $1
 `
 
@@ -191,18 +220,21 @@ type AdminScholarshipUpcomingDeadlinesRow struct {
 	ID               pgtype.UUID        `json:"id"`
 	UserID           pgtype.UUID        `json:"user_id"`
 	GuideID          pgtype.UUID        `json:"guide_id"`
+	ScholarshipID    pgtype.UUID        `json:"scholarship_id"`
 	Status           string             `json:"status"`
 	RemindBeforeDays int32              `json:"remind_before_days"`
 	LastRemindedAt   pgtype.Timestamptz `json:"last_reminded_at"`
 	GuideTitle       string             `json:"guide_title"`
 	Username         string             `json:"username"`
-	DeadlineValue    *string            `json:"deadline_value"`
+	DeadlineValue    string             `json:"deadline_value"`
 }
 
 // =====================================================================
-// Admin: upcoming deadline report — saved scholarships with deadlines
-// approaching within 30 days, joined with custom_field_values for the
-// application_deadline field.
+// Admin: upcoming deadline report. Deadlines come from the canonical
+// structured scholarships projection, with the legacy application_deadline
+// custom field retained only for pre-migration guide-only rows. Projection-only
+// saves are included; title falls back to the projection title when no
+// editorial contents row exists yet.
 // =====================================================================
 func (q *Queries) AdminScholarshipUpcomingDeadlines(ctx context.Context, arg AdminScholarshipUpcomingDeadlinesParams) ([]AdminScholarshipUpcomingDeadlinesRow, error) {
 	rows, err := q.db.Query(ctx, adminScholarshipUpcomingDeadlines, arg.PageOffset, arg.PageLimit)
@@ -217,6 +249,7 @@ func (q *Queries) AdminScholarshipUpcomingDeadlines(ctx context.Context, arg Adm
 			&i.ID,
 			&i.UserID,
 			&i.GuideID,
+			&i.ScholarshipID,
 			&i.Status,
 			&i.RemindBeforeDays,
 			&i.LastRemindedAt,
@@ -239,17 +272,27 @@ SELECT COUNT(*) AS count
 FROM saved_scholarships
 WHERE user_id = $1
  AND ($2::text = '' OR status = $2)
- AND ($3::uuid IS NULL OR guide_id = $3)
+ AND (
+   ($3::uuid IS NULL AND $4::uuid IS NULL)
+   OR ($3::uuid IS NOT NULL AND guide_id = $3)
+   OR ($4::uuid IS NOT NULL AND scholarship_id = $4)
+ )
 `
 
 type CountSavedScholarshipsParams struct {
-	UserID  pgtype.UUID `json:"user_id"`
-	Status  string      `json:"status"`
-	GuideID pgtype.UUID `json:"guide_id"`
+	UserID        pgtype.UUID `json:"user_id"`
+	Status        string      `json:"status"`
+	GuideID       pgtype.UUID `json:"guide_id"`
+	ScholarshipID pgtype.UUID `json:"scholarship_id"`
 }
 
 func (q *Queries) CountSavedScholarships(ctx context.Context, arg CountSavedScholarshipsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countSavedScholarships, arg.UserID, arg.Status, arg.GuideID)
+	row := q.db.QueryRow(ctx, countSavedScholarships,
+		arg.UserID,
+		arg.Status,
+		arg.GuideID,
+		arg.ScholarshipID,
+	)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -258,19 +301,24 @@ func (q *Queries) CountSavedScholarships(ctx context.Context, arg CountSavedScho
 const deleteSavedScholarship = `-- name: DeleteSavedScholarship :exec
 
 DELETE FROM saved_scholarships
-WHERE user_id = $1 AND guide_id = $2
+WHERE user_id = $1
+ AND (
+   ($2::uuid IS NOT NULL AND scholarship_id = $2)
+   OR ($3::uuid IS NOT NULL AND guide_id = $3)
+ )
 `
 
 type DeleteSavedScholarshipParams struct {
-	UserID  pgtype.UUID `json:"user_id"`
-	GuideID pgtype.UUID `json:"guide_id"`
+	UserID        pgtype.UUID `json:"user_id"`
+	ScholarshipID pgtype.UUID `json:"scholarship_id"`
+	GuideID       pgtype.UUID `json:"guide_id"`
 }
 
 // =====================================================================
 // Unsave (delete) a scholarship from the tracker.
 // =====================================================================
 func (q *Queries) DeleteSavedScholarship(ctx context.Context, arg DeleteSavedScholarshipParams) error {
-	_, err := q.db.Exec(ctx, deleteSavedScholarship, arg.UserID, arg.GuideID)
+	_, err := q.db.Exec(ctx, deleteSavedScholarship, arg.UserID, arg.ScholarshipID, arg.GuideID)
 	return err
 }
 
@@ -279,16 +327,39 @@ const findScholarshipsNeedingReminders = `-- name: FindScholarshipsNeedingRemind
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ CASE WHEN c.id IS NOT NULL THEN COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) ELSE NULL::uuid END AS guide_id,
+ ss.scholarship_id,
  ss.remind_before_days,
  ss.last_reminded_at,
- s.deadline::text AS deadline_value,
- c.title AS guide_title,
- c.slug AS guide_slug
+ COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value,
+ COALESCE(c.title, s.title, legacy_s.title, 'Scholarship') AS guide_title,
+ COALESCE(c.slug, '') AS guide_slug
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
-JOIN scholarships s ON s.guide_id = ss.guide_id
-WHERE s.deadline IS NOT NULL
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+LEFT JOIN LATERAL (
+ SELECT COALESCE(cfv.value_date::date,
+   CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' THEN cfv.value_text::date END
+ ) AS deadline_date
+ FROM custom_field_values cfv
+ JOIN custom_fields cf ON cf.id = cfv.field_id
+ WHERE cfv.entity_type = 'content'
+  AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+  AND cf.key = 'application_deadline'
+  AND (
+   cfv.value_date IS NOT NULL
+   OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  )
+ ORDER BY (cfv.value_date IS NULL), cfv.updated_at DESC
+ LIMIT 1
+) legacy_deadline ON true
+WHERE COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) IS NOT NULL
+ AND COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) >= CURRENT_DATE
+ AND COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) <= CURRENT_DATE + ss.remind_before_days
  AND (ss.last_reminded_at IS NULL OR ss.last_reminded_at < now() - interval '1 day')
 LIMIT $1
 `
@@ -297,6 +368,7 @@ type FindScholarshipsNeedingRemindersRow struct {
 	ID               pgtype.UUID        `json:"id"`
 	UserID           pgtype.UUID        `json:"user_id"`
 	GuideID          pgtype.UUID        `json:"guide_id"`
+	ScholarshipID    pgtype.UUID        `json:"scholarship_id"`
 	RemindBeforeDays int32              `json:"remind_before_days"`
 	LastRemindedAt   pgtype.Timestamptz `json:"last_reminded_at"`
 	DeadlineValue    string             `json:"deadline_value"`
@@ -309,11 +381,8 @@ type FindScholarshipsNeedingRemindersRow struct {
 // Returns records where the deadline is within remind_before_days and
 // no reminder has been sent yet (or was sent more than 1 day ago).
 //
-// The deadline is read from the structured `scholarships` table
-// (migration 429, ADR-112) via guide_id, replacing the previous
-// custom_field_values lookup. The `deadline` date column is cast to
-// text (YYYY-MM-DD) so the existing parseDeadlineValue/withinReminderWindow
-// logic in service.go continues to work unchanged.
+// The deadline is read from the canonical structured `scholarships` target,
+// with the legacy guide join retained only for pre-migration guide-only rows.
 // =====================================================================
 func (q *Queries) FindScholarshipsNeedingReminders(ctx context.Context, batchLimit int32) ([]FindScholarshipsNeedingRemindersRow, error) {
 	rows, err := q.db.Query(ctx, findScholarshipsNeedingReminders, batchLimit)
@@ -328,6 +397,7 @@ func (q *Queries) FindScholarshipsNeedingReminders(ctx context.Context, batchLim
 			&i.ID,
 			&i.UserID,
 			&i.GuideID,
+			&i.ScholarshipID,
 			&i.RemindBeforeDays,
 			&i.LastRemindedAt,
 			&i.DeadlineValue,
@@ -346,20 +416,25 @@ func (q *Queries) FindScholarshipsNeedingReminders(ctx context.Context, batchLim
 
 const getSavedScholarship = `-- name: GetSavedScholarship :one
 
-SELECT id, user_id, guide_id, status, notes, remind_before_days, last_reminded_at, created_at, updated_at FROM saved_scholarships
-WHERE user_id = $1 AND guide_id = $2
+SELECT id, user_id, guide_id, status, notes, remind_before_days, last_reminded_at, created_at, updated_at, scholarship_id FROM saved_scholarships
+WHERE user_id = $1
+ AND (
+   ($2::uuid IS NOT NULL AND scholarship_id = $2)
+   OR ($3::uuid IS NOT NULL AND guide_id = $3)
+ )
 `
 
 type GetSavedScholarshipParams struct {
-	UserID  pgtype.UUID `json:"user_id"`
-	GuideID pgtype.UUID `json:"guide_id"`
+	UserID        pgtype.UUID `json:"user_id"`
+	ScholarshipID pgtype.UUID `json:"scholarship_id"`
+	GuideID       pgtype.UUID `json:"guide_id"`
 }
 
 // =====================================================================
 // Get a single saved scholarship record.
 // =====================================================================
 func (q *Queries) GetSavedScholarship(ctx context.Context, arg GetSavedScholarshipParams) (SavedScholarship, error) {
-	row := q.db.QueryRow(ctx, getSavedScholarship, arg.UserID, arg.GuideID)
+	row := q.db.QueryRow(ctx, getSavedScholarship, arg.UserID, arg.ScholarshipID, arg.GuideID)
 	var i SavedScholarship
 	err := row.Scan(
 		&i.ID,
@@ -371,6 +446,7 @@ func (q *Queries) GetSavedScholarship(ctx context.Context, arg GetSavedScholarsh
 		&i.LastRemindedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ScholarshipID,
 	)
 	return i, err
 }
@@ -378,24 +454,33 @@ func (q *Queries) GetSavedScholarship(ctx context.Context, arg GetSavedScholarsh
 const listSavedScholarships = `-- name: ListSavedScholarships :many
 
 SELECT
- ss.id, ss.user_id, ss.guide_id, ss.status, ss.notes, ss.remind_before_days, ss.last_reminded_at, ss.created_at, ss.updated_at,
+ ss.id, ss.user_id, ss.guide_id, ss.status, ss.notes, ss.remind_before_days, ss.last_reminded_at, ss.created_at, ss.updated_at, ss.scholarship_id,
+ COALESCE(s.id, legacy_s.id) AS projection_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS effective_guide_id,
  c.title AS guide_title,
  c.slug AS guide_slug
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
 WHERE ss.user_id = $1
  AND ($2::text = '' OR ss.status = $2)
- AND ($3::uuid IS NULL OR ss.guide_id = $3)
+ AND (
+   ($3::uuid IS NULL AND $4::uuid IS NULL)
+   OR ($3::uuid IS NOT NULL AND ss.guide_id = $3)
+   OR ($4::uuid IS NOT NULL AND COALESCE(s.id, legacy_s.id) = $4)
+ )
 ORDER BY ss.created_at DESC
-LIMIT $5 OFFSET $4
+LIMIT $6 OFFSET $5
 `
 
 type ListSavedScholarshipsParams struct {
-	UserID     pgtype.UUID `json:"user_id"`
-	Status     string      `json:"status"`
-	GuideID    pgtype.UUID `json:"guide_id"`
-	PageOffset int32       `json:"page_offset"`
-	PageLimit  int32       `json:"page_limit"`
+	UserID        pgtype.UUID `json:"user_id"`
+	Status        string      `json:"status"`
+	GuideID       pgtype.UUID `json:"guide_id"`
+	ScholarshipID pgtype.UUID `json:"scholarship_id"`
+	PageOffset    int32       `json:"page_offset"`
+	PageLimit     int32       `json:"page_limit"`
 }
 
 type ListSavedScholarshipsRow struct {
@@ -408,18 +493,25 @@ type ListSavedScholarshipsRow struct {
 	LastRemindedAt   pgtype.Timestamptz `json:"last_reminded_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
-	GuideTitle       string             `json:"guide_title"`
-	GuideSlug        string             `json:"guide_slug"`
+	ScholarshipID    pgtype.UUID        `json:"scholarship_id"`
+	ProjectionID     pgtype.UUID        `json:"projection_id"`
+	EffectiveGuideID pgtype.UUID        `json:"effective_guide_id"`
+	GuideTitle       *string            `json:"guide_title"`
+	GuideSlug        *string            `json:"guide_slug"`
 }
 
 // =====================================================================
-// List a user's saved scholarships with guide titles.
+// List a user's saved scholarships. Canonical projection rows are joined
+// directly; legacy guide-only rows fall back through scholarships.guide_id.
+// The contents join is deliberately LEFT: projection-only opportunities must
+// remain visible before the Studio creates their editorial wrapper.
 // =====================================================================
 func (q *Queries) ListSavedScholarships(ctx context.Context, arg ListSavedScholarshipsParams) ([]ListSavedScholarshipsRow, error) {
 	rows, err := q.db.Query(ctx, listSavedScholarships,
 		arg.UserID,
 		arg.Status,
 		arg.GuideID,
+		arg.ScholarshipID,
 		arg.PageOffset,
 		arg.PageLimit,
 	)
@@ -440,8 +532,110 @@ func (q *Queries) ListSavedScholarships(ctx context.Context, arg ListSavedSchola
 			&i.LastRemindedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ScholarshipID,
+			&i.ProjectionID,
+			&i.EffectiveGuideID,
 			&i.GuideTitle,
 			&i.GuideSlug,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScholarshipDetailsByIDs = `-- name: ListScholarshipDetailsByIDs :many
+
+SELECT
+ s.id,
+ s.intel_record_id,
+ CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+ s.title,
+ c.slug,
+ c.meta_description,
+ s.country,
+ s.country_space_id,
+ s.degree_level,
+ s.fields_of_study,
+ s.deadline,
+ s.application_url,
+ s.university,
+ s.eligible_countries,
+ s.funding,
+ s.description,
+ (
+   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
+   FROM custom_field_values cfv
+   JOIN custom_fields cf ON cf.id = cfv.field_id
+   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+ )::jsonb AS field_values
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE s.id = ANY($1::uuid[])
+`
+
+type ListScholarshipDetailsByIDsRow struct {
+	ID                pgtype.UUID     `json:"id"`
+	IntelRecordID     pgtype.UUID     `json:"intel_record_id"`
+	GuideID           pgtype.UUID     `json:"guide_id"`
+	Title             string          `json:"title"`
+	Slug              *string         `json:"slug"`
+	MetaDescription   *string         `json:"meta_description"`
+	Country           string          `json:"country"`
+	CountrySpaceID    pgtype.UUID     `json:"country_space_id"`
+	DegreeLevel       *string         `json:"degree_level"`
+	FieldsOfStudy     []string        `json:"fields_of_study"`
+	Deadline          pgtype.Date     `json:"deadline"`
+	ApplicationUrl    *string         `json:"application_url"`
+	University        *string         `json:"university"`
+	EligibleCountries []string        `json:"eligible_countries"`
+	Funding           json.RawMessage `json:"funding"`
+	Description       *string         `json:"description"`
+	FieldValues       json.RawMessage `json:"field_values"`
+}
+
+// =====================================================================
+// Batch projection details keyed by scholarships.id. The contents join is
+// deliberately LEFT: saved projection-only rows must remain visible before
+// Studio creates their optional editorial wrapper. Editorial fields are joined
+// only when public so draft/unpublished guide data is never exposed through
+// the private tracker.
+// =====================================================================
+func (q *Queries) ListScholarshipDetailsByIDs(ctx context.Context, ids []pgtype.UUID) ([]ListScholarshipDetailsByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listScholarshipDetailsByIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListScholarshipDetailsByIDsRow
+	for rows.Next() {
+		var i ListScholarshipDetailsByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.IntelRecordID,
+			&i.GuideID,
+			&i.Title,
+			&i.Slug,
+			&i.MetaDescription,
+			&i.Country,
+			&i.CountrySpaceID,
+			&i.DegreeLevel,
+			&i.FieldsOfStudy,
+			&i.Deadline,
+			&i.ApplicationUrl,
+			&i.University,
+			&i.EligibleCountries,
+			&i.Funding,
+			&i.Description,
+			&i.FieldValues,
 		); err != nil {
 			return nil, err
 		}
@@ -472,15 +666,16 @@ func (q *Queries) MarkScholarshipReminderSent(ctx context.Context, id pgtype.UUI
 const saveScholarship = `-- name: SaveScholarship :one
 
 
-INSERT INTO saved_scholarships (user_id, guide_id, status, remind_before_days) VALUES ($1, $2, 'saved', $3)
-
-ON CONFLICT (user_id, guide_id) DO NOTHING
-RETURNING id, user_id, guide_id, status, notes, remind_before_days, last_reminded_at, created_at, updated_at
+INSERT INTO saved_scholarships (user_id, guide_id, scholarship_id, status, remind_before_days)
+VALUES ($1, $2, $3, 'saved', $4)
+ON CONFLICT DO NOTHING
+RETURNING id, user_id, guide_id, status, notes, remind_before_days, last_reminded_at, created_at, updated_at, scholarship_id
 `
 
 type SaveScholarshipParams struct {
 	UserID           pgtype.UUID `json:"user_id"`
 	GuideID          pgtype.UUID `json:"guide_id"`
+	ScholarshipID    pgtype.UUID `json:"scholarship_id"`
 	RemindBeforeDays int32       `json:"remind_before_days"`
 }
 
@@ -492,10 +687,17 @@ type SaveScholarshipParams struct {
 //	japaconnect-engineering/adr/ADR-073-scholarship-finder.md
 //
 // =====================================================================
-// Save a scholarship (insert into tracker).
+// Save a scholarship (insert into tracker). scholarship_id is the canonical
+// target for new rows; guide_id is retained when the projection already has
+// its editorial contents row so legacy guide-keyed reads keep working.
 // =====================================================================
 func (q *Queries) SaveScholarship(ctx context.Context, arg SaveScholarshipParams) (SavedScholarship, error) {
-	row := q.db.QueryRow(ctx, saveScholarship, arg.UserID, arg.GuideID, arg.RemindBeforeDays)
+	row := q.db.QueryRow(ctx, saveScholarship,
+		arg.UserID,
+		arg.GuideID,
+		arg.ScholarshipID,
+		arg.RemindBeforeDays,
+	)
 	var i SavedScholarship
 	err := row.Scan(
 		&i.ID,
@@ -507,6 +709,7 @@ func (q *Queries) SaveScholarship(ctx context.Context, arg SaveScholarshipParams
 		&i.LastRemindedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ScholarshipID,
 	)
 	return i, err
 }
@@ -519,8 +722,12 @@ SET
  notes = COALESCE($2, notes),
  remind_before_days = COALESCE($3, remind_before_days),
  updated_at = now()
-WHERE user_id = $4 AND guide_id = $5
-RETURNING id, user_id, guide_id, status, notes, remind_before_days, last_reminded_at, created_at, updated_at
+WHERE user_id = $4
+ AND (
+   ($5::uuid IS NOT NULL AND scholarship_id = $5)
+   OR ($6::uuid IS NOT NULL AND guide_id = $6)
+ )
+RETURNING id, user_id, guide_id, status, notes, remind_before_days, last_reminded_at, created_at, updated_at, scholarship_id
 `
 
 type UpdateSavedScholarshipParams struct {
@@ -528,11 +735,15 @@ type UpdateSavedScholarshipParams struct {
 	Notes            *string     `json:"notes"`
 	RemindBeforeDays *int32      `json:"remind_before_days"`
 	UserID           pgtype.UUID `json:"user_id"`
+	ScholarshipID    pgtype.UUID `json:"scholarship_id"`
 	GuideID          pgtype.UUID `json:"guide_id"`
 }
 
 // =====================================================================
-// Update a saved scholarship's status/notes/reminder_days.
+// Update a saved scholarship's status/notes/reminder_days. The target
+// predicate accepts the canonical projection id and/or its linked legacy
+// guide id so old guide-keyed clients and new projection-keyed clients
+// converge on the same row.
 // =====================================================================
 func (q *Queries) UpdateSavedScholarship(ctx context.Context, arg UpdateSavedScholarshipParams) (SavedScholarship, error) {
 	row := q.db.QueryRow(ctx, updateSavedScholarship,
@@ -540,6 +751,7 @@ func (q *Queries) UpdateSavedScholarship(ctx context.Context, arg UpdateSavedSch
 		arg.Notes,
 		arg.RemindBeforeDays,
 		arg.UserID,
+		arg.ScholarshipID,
 		arg.GuideID,
 	)
 	var i SavedScholarship
@@ -553,6 +765,7 @@ func (q *Queries) UpdateSavedScholarship(ctx context.Context, arg UpdateSavedSch
 		&i.LastRemindedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ScholarshipID,
 	)
 	return i, err
 }

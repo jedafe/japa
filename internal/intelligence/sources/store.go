@@ -104,7 +104,7 @@ func (s *Store) GetBySlug(ctx context.Context, slug string) (Source, error) {
 	row, err := s.queries.GetIntelSourceBySlug(
 		ctx,
 
-		&slug,
+		slug,
 	)
 	if err != nil {
 		return Source{}, fmt.Errorf("sources: get by slug: %w", err)

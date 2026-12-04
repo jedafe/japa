@@ -273,7 +273,7 @@ func buildCostOfLivingUpdateParams(existing gen.ComparisonItem, ext extractor.Ex
 	var changed []string
 
 	// intel_cost_data (extraction key: cost_data)
-	applyJSONFieldFn(overrides, "intel_cost_data", func() []byte { return jsonbField(ext, "cost_data") }, &params.IntelCostData, existing.IntelCostData, &changed)
+	applyJSONFieldFn(overrides, "intel_cost_data", func() json.RawMessage { return jsonbField(ext, "cost_data") }, &params.IntelCostData, existing.IntelCostData, &changed)
 
 	return params, changed
 }

@@ -851,7 +851,8 @@
 		z-index: 201;
 		display: flex;
 		max-height: 85vh;
-		width: 100%;
+		max-height: 85dvh;
+		width: calc(100% - 2rem);
 		max-width: 720px;
 		transform: translate(-50%, -50%);
 		flex-direction: column;

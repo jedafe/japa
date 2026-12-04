@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -25,8 +26,8 @@ SELECT key, value FROM system_settings WHERE is_public = true ORDER BY key
 `
 
 type GetPublicSettingsRow struct {
-	Key   string `json:"key"`
-	Value []byte `json:"value"`
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
 }
 
 func (q *Queries) GetPublicSettings(ctx context.Context) ([]GetPublicSettingsRow, error) {
@@ -55,9 +56,9 @@ SELECT value FROM system_settings WHERE key = $1
 `
 
 // System settings queries (global scope).
-func (q *Queries) GetSettingValue(ctx context.Context, key string) ([]byte, error) {
+func (q *Queries) GetSettingValue(ctx context.Context, key string) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, getSettingValue, key)
-	var value []byte
+	var value json.RawMessage
 	err := row.Scan(&value)
 	return value, err
 }
@@ -68,7 +69,7 @@ SELECT key, value, is_public, updated_at FROM system_settings ORDER BY key
 
 type ListSystemSettingsRow struct {
 	Key       string             `json:"key"`
-	Value     []byte             `json:"value"`
+	Value     json.RawMessage    `json:"value"`
 	IsPublic  bool               `json:"is_public"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
@@ -105,9 +106,9 @@ ON CONFLICT (key) DO UPDATE SET value = $2, is_public = $3, updated_at = now()
 `
 
 type UpsertSystemSettingParams struct {
-	Key      string `json:"key"`
-	Value    []byte `json:"value"`
-	IsPublic bool   `json:"is_public"`
+	Key      string          `json:"key"`
+	Value    json.RawMessage `json:"value"`
+	IsPublic bool            `json:"is_public"`
 }
 
 func (q *Queries) UpsertSystemSetting(ctx context.Context, arg UpsertSystemSettingParams) error {
@@ -122,8 +123,8 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
 `
 
 type UpsertSystemSettingPreservePublicParams struct {
-	Key   string `json:"key"`
-	Value []byte `json:"value"`
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
 }
 
 func (q *Queries) UpsertSystemSettingPreservePublic(ctx context.Context, arg UpsertSystemSettingPreservePublicParams) error {

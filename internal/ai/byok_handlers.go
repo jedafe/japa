@@ -41,6 +41,39 @@ type userAIKeyStore interface {
 	ResolveProvider(ctx context.Context, userID, keyID pgtype.UUID, model string) (Provider, error)
 }
 
+// Optional atomic cache operations. CacheClient is deliberately tiny for the
+// response cache; the server adapter implements these, while tests/simple
+// fakes fall back to the previous best-effort Get/Set behavior.
+type atomicSetNXCache interface {
+	SetNX(ctx context.Context, key, value string, ttlSeconds int) (bool, error)
+}
+
+type atomicCounterCache interface {
+	Incr(ctx context.Context, key string) (int64, error)
+	Expire(ctx context.Context, key string, ttlSeconds int) error
+}
+
+// claimCacheKey reports whether the key was already claimed. It uses SET NX
+// when available so concurrent clicks cannot both pass the dedupe check.
+func claimCacheKey(ctx context.Context, cache CacheClient, key string, ttlSeconds int) bool {
+	if cache == nil {
+		return false
+	}
+
+	if c, ok := cache.(atomicSetNXCache); ok {
+		if acquired, err := c.SetNX(ctx, key, "1", ttlSeconds); err == nil {
+			return !acquired
+		}
+	}
+
+	if v, err := cache.Get(ctx, key); err == nil && v != "" {
+		return true
+	}
+
+	_ = cache.Set(ctx, key, "1", ttlSeconds)
+	return false
+}
+
 // SetByokStores injects the BYOK stores. Nil-safe: handlers degrade to
 // empty lists / 503 when unset.
 func (h *Handlers) SetByokStores(bp byokProviderLister, uk userAIKeyStore) {
@@ -207,23 +240,16 @@ func (h *Handlers) HandleByokReferralClick(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if _, err := h.byokProviders.Get(r.Context(), id); err != nil {
+	provider, err := h.byokProviders.Get(r.Context(), id)
+	if err != nil || !provider.Enabled {
 		errpkg.WriteError(w, http.StatusNotFound, "byok_provider_not_found", "BYOK provider not found")
 		return
 	}
 
 	// One click per user per provider per day — raw spam would inflate the
 	// affiliate counter and distort reporting.
-	already := false
-	if h.cache != nil {
-		ck := fmt.Sprintf("jc:ai:byok:refclick:%s:%s", user.UserID.String(), id.String())
-
-		if v, gerr := h.cache.Get(r.Context(), ck); gerr == nil && v != "" {
-			already = true
-		} else {
-			_ = h.cache.Set(r.Context(), ck, "1", 86400)
-		}
-	}
+	ck := fmt.Sprintf("jc:ai:byok:refclick:%s:%s", user.UserID.String(), id.String())
+	already := claimCacheKey(r.Context(), h.cache, ck, 86400)
 
 	if !already {
 		if err := h.byokProviders.IncrementReferralClicks(r.Context(), id); err != nil {
@@ -318,23 +344,11 @@ func (h *Handlers) HandleCreateMyAIKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Reject throttle: repeated 401s look like key-probing/laundering
-	// (trying lists of credentials until one sticks). After
-	// ai.byok.max_reject_attempts within the hour the create endpoint is
-	// temporarily blocked for this user.
-	if h.cache != nil {
-		rejectKey := fmt.Sprintf("jc:ai:byok:rejects:%s", user.UserID.String())
-
-		if raw, gerr := h.cache.Get(r.Context(), rejectKey); gerr == nil && raw != "" {
-			maxRejects := 5
-			if h.Settings != nil {
-				maxRejects = h.Settings.GetIntOr(r.Context(), "ai.byok.max_reject_attempts", 5)
-			}
-
-			if n, perr := strconv.Atoi(raw); perr == nil && n >= maxRejects {
-				errpkg.WriteError(w, http.StatusTooManyRequests, "too_many_rejected_keys", "Too many rejected keys — try again later")
-				return
-			}
-		}
+	// (trying lists of credentials until one sticks). The same throttle is
+	// enforced before key rotation so PATCH cannot bypass it.
+	if h.byokRejectThrottleExceeded(r.Context(), user.UserID) {
+		errpkg.WriteError(w, http.StatusTooManyRequests, "too_many_rejected_keys", "Too many rejected keys — try again later")
+		return
 	}
 
 	// Verify-before-save: dead credentials are rejected instead of stored.
@@ -416,8 +430,13 @@ func (h *Handlers) HandleUpdateMyAIKey(w http.ResponseWriter, r *http.Request) {
 
 	// Rotating to a dead credential would silently flag 'active' again —
 	// re-verify before persisting, same as create. The probe throttle is
-	// shared so probing via rotate is covered too.
+	// enforced here too so PATCH cannot become an unthrottled probing oracle.
 	if input.APIKey != nil && *input.APIKey != "" {
+		if h.byokRejectThrottleExceeded(r.Context(), user.UserID) {
+			errpkg.WriteError(w, http.StatusTooManyRequests, "too_many_rejected_keys", "Too many rejected keys — try again later")
+			return
+		}
+
 		existing, gerr := h.userKeys.GetForUser(r.Context(), user.UserID, keyID)
 		if gerr != nil {
 			byokErrorStatus(w, gerr)
@@ -435,6 +454,10 @@ func (h *Handlers) HandleUpdateMyAIKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		byokErrorStatus(w, err)
 		return
+	}
+
+	if input.APIKey != nil && *input.APIKey != "" {
+		h.clearByokRejects(r.Context(), user.UserID)
 	}
 
 	slog.Info("ai: user api key updated", "user_id", user.UserID, "key_id", keyID)
@@ -498,6 +521,36 @@ func (h *Handlers) byokKeyRejected(ctx context.Context, providerID pgtype.UUID, 
 	return IsProviderKeyRejected(verr)
 }
 
+// byokRejectThrottleExceeded reports whether the user has hit the shared
+// create/rotate rejected-credential ceiling for the current one-hour window.
+func (h *Handlers) byokRejectThrottleExceeded(ctx context.Context, userID pgtype.UUID) bool {
+	if h.cache == nil {
+		return false
+	}
+
+	rejectKey := fmt.Sprintf("jc:ai:byok:rejects:%s", userID.String())
+	raw, err := h.cache.Get(ctx, rejectKey)
+	if err != nil || raw == "" {
+		return false
+	}
+
+	maxRejects := 5
+	if h.Settings != nil {
+		maxRejects = h.Settings.GetIntOr(ctx, "ai.byok.max_reject_attempts", 5)
+	}
+
+	n, perr := strconv.Atoi(raw)
+	return perr == nil && n >= maxRejects
+}
+
+// clearByokRejects resets the probe counter after a verified credential is
+// successfully persisted. The fixed-window key keeps its original expiry.
+func (h *Handlers) clearByokRejects(ctx context.Context, userID pgtype.UUID) {
+	if h.cache != nil {
+		_ = h.cache.Set(ctx, fmt.Sprintf("jc:ai:byok:rejects:%s", userID.String()), "0", 3600)
+	}
+}
+
 // bumpByokRejects increments the probe-throttle counter for a user.
 func (h *Handlers) bumpByokRejects(ctx context.Context, userID pgtype.UUID) {
 	if h.cache == nil {
@@ -505,8 +558,21 @@ func (h *Handlers) bumpByokRejects(ctx context.Context, userID pgtype.UUID) {
 	}
 
 	rk := fmt.Sprintf("jc:ai:byok:rejects:%s", userID.String())
-	n := 1
 
+	// INCR is atomic; apply the fixed one-hour window only when the key is
+	// first created so every rejection does not extend the throttle window.
+	if c, ok := h.cache.(atomicCounterCache); ok {
+		if n, err := c.Incr(ctx, rk); err == nil {
+			if n == 1 {
+				_ = c.Expire(ctx, rk, 3600)
+			}
+			return
+		}
+	}
+
+	// Fallback for small test fakes that only implement CacheClient. Production
+	// uses the atomic path above.
+	n := 1
 	if raw, gerr := h.cache.Get(ctx, rk); gerr == nil && raw != "" {
 		if v, perr := strconv.Atoi(raw); perr == nil {
 			n = v + 1

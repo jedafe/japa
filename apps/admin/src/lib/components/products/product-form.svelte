@@ -8,6 +8,7 @@
 	import { Loader2, Plus, Trash2, ImagePlus, X } from 'lucide-svelte';
 	import MediaPickerModal from '#lib/components/ui/MediaPickerModal.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
+	import { suggestSlug } from '@japaconnect/ui';
 
 	type Provider = { id: string; name: string; slug: string };
 	type Deal = { id: string; title: string; provider_name?: string | null; provider_id?: string | null };
@@ -158,16 +159,9 @@
 		schema = res.ok ? (((res.data as any)?.groups) ?? []) : [];
 	}
 
-	function slugify(s: string): string {
-		return s
-			.toLowerCase()
-			.trim()
-			.replace(/[^a-z0-9]+/g, '-')
-			.replace(/^-+|-+$/g, '');
-	}
 
 	function onNameInput() {
-		if (!slugTouched) slug = slugify(name);
+		if (!slugTouched) slug = suggestSlug(name);
 	}
 
 	// Deal options scoped to the chosen providers when any are picked.
@@ -244,61 +238,92 @@
 		if (!name.trim()) { saveErr = t('products.err_name', 'Name is required'); return; }
 		if (!slug.trim()) { saveErr = t('products.err_slug', 'Slug is required'); return; }
 		saving = true;
-		const custom_fields: any[] = [];
-		for (const g of schema) {
-			for (const f of g.fields) {
-				const v = fieldValues[f.id];
-				if (v === undefined || v === null || v === '') continue;
-				const entry: any = { field_id: f.id };
-				switch (fieldKind(f)) {
-					case 'number': entry.value_number = Number(v); break;
-					case 'bool': entry.value_bool = !!v; break;
-					case 'date': entry.value_date = new Date(v).toISOString(); break;
-					case 'image_multi':
-						entry.value_json = Array.isArray(v) ? v.map((x: any) => x?.id ?? x) : v; break;
-					case 'multiselect': case 'json':
-						entry.value_json = typeof v === 'string' ? JSON.parse(v || 'null') : v; break;
-					default: entry.value_text = String(v);
+		try {
+			const custom_fields: any[] = [];
+			for (const g of schema) {
+				for (const f of g.fields) {
+					const v = fieldValues[f.id];
+					if (v === undefined || v === null || v === '') continue;
+					const entry: any = { field_id: f.id };
+					switch (fieldKind(f)) {
+						case 'number': {
+							const n = Number(v);
+							if (Number.isNaN(n)) {
+								saveErr = t('products.err_field_number', '{field} must be a number').replace('{field}', f.label || f.key);
+								return;
+							}
+							entry.value_number = n;
+							break;
+						}
+						case 'bool': entry.value_bool = !!v; break;
+						case 'date': {
+							const d = new Date(v);
+							if (Number.isNaN(d.getTime())) {
+								saveErr = t('products.err_field_date', '{field} must be a valid date').replace('{field}', f.label || f.key);
+								return;
+							}
+							entry.value_date = d.toISOString();
+							break;
+						}
+						case 'image_multi':
+							entry.value_json = Array.isArray(v) ? v.map((x: any) => x?.id ?? x) : v;
+							break;
+						case 'multiselect':
+							entry.value_json = v;
+							break;
+						case 'json':
+							try {
+								entry.value_json = typeof v === 'string' ? JSON.parse(v) : v;
+							} catch {
+								saveErr = t('products.err_field_json', '{field} must be valid JSON').replace('{field}', f.label || f.key);
+								return;
+							}
+							break;
+						default: entry.value_text = String(v);
+					}
+					custom_fields.push(entry);
 				}
-				custom_fields.push(entry);
 			}
-		}
-		const body: Record<string, unknown> = {
-			type_slug: typeSlug,
-			name: name.trim(),
-			slug: slug.trim(),
-			tagline: mode === 'edit' ? tagline : tagline || null,
-			description: mode === 'edit' ? description : description || null,
-			website_url: mode === 'edit' ? websiteUrl : websiteUrl || null,
-			pricing_model: mode === 'edit' ? pricingModel : pricingModel || null,
-			gallery_media_ids: gallery.map((g) => g.media_id),
+			const body: Record<string, unknown> = {
+				type_slug: typeSlug,
+				name: name.trim(),
+				slug: slug.trim(),
+				tagline: mode === 'edit' ? tagline : tagline || null,
+				description: mode === 'edit' ? description : description || null,
+				website_url: mode === 'edit' ? websiteUrl : websiteUrl || null,
+				pricing_model: mode === 'edit' ? pricingModel : pricingModel || null,
+				gallery_media_ids: gallery.map((g) => g.media_id),
 
-			price_from: priceFrom !== '' ? Number(priceFrom) : null,
-			clear_fields: mode === 'edit' && priceFrom === '' ? ['price_from'] : [],
-			providers: providerRows.filter((r) => r.provider_id).map((r, i) => ({
-				provider_id: r.provider_id,
-				price_from: r.price_from,
-				offer_url: r.offer_url,
-				position: i
-			})),
-			deal_ids: dealIds,
-			custom_fields,
-			clear_field_ids: schema
-				.flatMap((g) => g.fields)
-				.filter((f) => !custom_fields.some((cf) => cf.field_id === f.id))
-				.map((f) => f.id)
-		};
-		if (mode === 'create' || logoTouched) body.logo_id = logoId ?? '';
-		const res =
-			mode === 'create'
-				? await productsAdminApi.create(body)
-				: await productsAdminApi.update(slug, body);
-		saving = false;
-		if (!res.ok) {
-			saveErr = res.error ?? t('products.err_save', 'Save failed');
-			return;
+				price_from: priceFrom !== '' ? Number(priceFrom) : null,
+				clear_fields: mode === 'edit' && priceFrom === '' ? ['price_from'] : [],
+				providers: providerRows.filter((r) => r.provider_id).map((r, i) => ({
+					provider_id: r.provider_id,
+					price_from: r.price_from,
+					offer_url: r.offer_url,
+					position: i
+				})),
+				deal_ids: dealIds,
+				custom_fields,
+				clear_field_ids: schema
+					.flatMap((g) => g.fields)
+					.filter((f) => !custom_fields.some((cf) => cf.field_id === f.id))
+					.map((f) => f.id)
+			};
+			if (mode === 'create' || logoTouched) body.logo_id = logoId ?? '';
+			const res =
+				mode === 'create'
+					? await productsAdminApi.create(body)
+					: await productsAdminApi.update(slug, body);
+			if (!res.ok) {
+				saveErr = res.error ?? t('products.err_save', 'Save failed');
+				return;
+			}
+			onsaved?.((res.data as any)?.slug ?? slug.trim());
+		} catch {
+			saveErr = t('products.err_save', 'Save failed');
+		} finally {
+			saving = false;
 		}
-		onsaved?.(slug.trim());
 	}
 </script>
 

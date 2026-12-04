@@ -161,6 +161,7 @@ import (
 	"github.com/jedafe/japa/internal/tickets"
 	"github.com/jedafe/japa/internal/tiers"
 	"github.com/jedafe/japa/internal/tips"
+	"github.com/jedafe/japa/internal/toollink"
 	"github.com/jedafe/japa/internal/travel"
 	"github.com/jedafe/japa/internal/trending"
 	"github.com/jedafe/japa/internal/umami"
@@ -184,6 +185,32 @@ import (
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
+// calendarProcessorAdapter adapts calendar.Service to the
+// worker.CalendarProcessor interface, converting the staleness sweep's
+// entry shape between the two packages (identical structs kept separate
+// because the calendar package transitively imports the worker package).
+type calendarProcessorAdapter struct {
+	svc *calendar.Service
+}
+
+func (a calendarProcessorAdapter) FlagStaleEntries(ctx context.Context) ([]worker.CalendarStaleEntry, error) {
+	stale, err := a.svc.FlagStaleEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]worker.CalendarStaleEntry, 0, len(stale))
+	for _, se := range stale {
+		out = append(out, worker.CalendarStaleEntry{ID: se.ID, Title: se.Title})
+	}
+
+	return out, nil
+}
+
+func (a calendarProcessorAdapter) SendReminders(ctx context.Context) (int, error) {
+	return a.svc.SendReminders(ctx)
+}
+
 // closers holds cleanup functions registered during NewServer that must be
 // invoked during application shutdown to release background goroutines
 // (e.g. the settings cache cleanup loop). Shutdown() drains them once.
@@ -195,6 +222,18 @@ var closers []func()
 var shutdownOnce sync.Once
 
 // Shutdown is an exported function.
+// oga9SyncAdapter adapts the sync service's result-returning PullSync to the
+// worker package's primitive interface (ADR-141) — worker must not import
+// feature packages, so the adaptation lives at the wiring site.
+type oga9SyncAdapter struct {
+	sync *communitylocator.SyncService
+}
+
+func (a oga9SyncAdapter) PullSync(ctx context.Context) error {
+	_, err := a.sync.PullSync(ctx)
+	return err
+}
+
 func Shutdown() {
 	shutdownOnce.Do(func() {
 		for _, fn := range closers {
@@ -437,6 +476,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		ApplePrivateKeyPEM: applePrivateKeyPEM,
 		FacebookAppID:      cfg.OAuthFacebookAppID,
 		FacebookAppSecret:  cfg.OAuthFacebookAppSecret,
+		OGA9ClientID:       cfg.OAuthOGA9ClientID,
+		OGA9ClientSecret:   cfg.OAuthOGA9ClientSecret,
+		OGA9BaseURL:        cfg.OAuthOGA9BaseURL,
 		RedirectBase:       cfg.OAuthRedirectBase,
 	}
 	oauthStore := auth.NewOAuthStore(database)
@@ -713,8 +755,17 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Federation, ADR-138). Public AP surface lives at root under
 	// /federation/* and /.well-known/*; member opt-in + admin management
 	// under /api/v1. feature.federation gates the whole surface.
+	//
+	// Federation identifiers and atproto DIDs must be absolute URLs. Prefer
+	// the dedicated public-API base; when it is unset, an explicitly configured
+	// §120 MCP public URL is the fallback — that variable is defined as the
+	// public origin of this same API host. Derived config defaults are not
+	// trusted with permanent identifiers. Without this fallback a stock
+	// docker-compose boot silently minted relative
+	// ActivityPub ids and left the mini-PDS permanently misconfigured.
+	apiPublicBase := effectiveAPIPublicBase(cfg)
 	federationService := federation.NewService(database, federation.Config{
-		APIBase:      cfg.APIPublicURL,
+		APIBase:      apiPublicBase,
 		SiteBase:     cfg.SiteURL,
 		HandleDomain: cfg.FederationDomain,
 		Version:      cfg.DeploymentVersion,
@@ -744,7 +795,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	atprotoService := atproto.NewService(database, atproto.Config{
 		PDSURL:                 cfg.ATProtoPDSURL,
-		APIBase:                cfg.APIPublicURL,
+		APIBase:                apiPublicBase,
 		SiteBase:               cfg.SiteURL,
 		HandleDomain:           cfg.ATProtoHandleDomain,
 		RelayURL:               cfg.ATProtoRelayURL,
@@ -811,6 +862,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		Subject:    cfg.VAPIDSubject,
 	})
 	notificationHandlers := notifications.NewHandlers(notificationService)
+	// §05 hub-redesign: space_invite notifications to invitees.
+	spaceHandlers.SetNotifier(notificationService)
 	// §14: resolve {{...}} literals embedded in notification titles/bodies.
 	notificationHandlers.SetLiteralResolver(literalsCatalog)
 	// C3: wire follow.received notification dispatch (Section 35). Fire-and-forget
@@ -901,6 +954,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	notificationService.SetSettings(settingsService)
 	notificationService.SetValkey(vkClient)
 	notificationService.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in live WS payloads
+	// §77: device token reader for notification:send_push mobile fan-out.
+	notificationService.SetDeviceTokenLister(gen.New(database.Reader))
 
 	// §127 A5 — Jetstream inbound: remote likes/follows/replies notify via
 	// the §35 pipeline; the consumer is a supervised daemon goroutine gated
@@ -1021,7 +1076,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// jceResolver is populated below once all backing services are available.
 
 	comparisonHandlers := comparison.NewHandlers(comparisonService)
+	comparisonHandlers.SiteURL = cfg.SiteURL
 	comparisonHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in comparison titles/descriptions
+	contentHandlers.SetComparisonJSONLDResolver(comparisonService)
 
 	// Organization system (Section 07).
 	orgService := organizations.NewServiceWithSettings(database, settingsService)
@@ -1073,6 +1130,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 			if in.ServiceListingID != "" {
 				input.ServiceListingID = &in.ServiceListingID
+			}
+
+			if in.SpaceID != "" {
+				input.SpaceID = &in.SpaceID
 			}
 
 			if in.RequestedType != "" {
@@ -1187,7 +1248,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// provider method returns ErrNotImplemented → 503 surfaces.
 	stablecoinService := stablecoin.NewService(
 		crossmint.NewClient(cfg.CrossmintAPIKey, cfg.CrossmintBaseURL, cfg.CrossmintWebhookSecret),
-		stablecoin.NewStore(gen.New(database.Writer)),
+		stablecoin.NewStore(gen.New(database.Writer), database.Writer),
 		settingsService,
 		stablecoinVK{vk: vkClient.Redis()},
 	)
@@ -1220,6 +1281,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// seams are wired as they become available; the settings/config surface
 	// works without them.
 	tipsService := tips.NewService(database)
+	tipsService.SetRecoveryManager(walletService)
+	tipsService.SetBackedRecovery(stablecoinService)
+	walletService.SetTipClawbacker(func(ctx context.Context, tipID, paymentID pgtype.UUID) error {
+		return tipsService.ClawbackTip(tips.WithRecoveryResolutionDisabled(ctx), tipID, paymentID)
+	})
 	stablecoinService.SetTipReader(stablecoinTipReader{svc: tipsService})
 	// §05: wire the tips-lookup so space PATCH can enforce tips-vs-paid
 	// mutual exclusivity (a space is either tips-funded or paid — never both).
@@ -1298,6 +1364,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	paymentService.SetSettings(settingsService)
 	paymentService.SetTierManager(tierService)
 	paymentService.SetSiteURL(cfg.SiteURL)
+	paymentService.SetSubscriptionLocker(vkClient.Redis())
 	worker.RegisterSubscriptionProcessor(paymentService)
 
 	// Wire wallet, payments, and settings into customfields so SubmitForm can
@@ -1409,6 +1476,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// tombstone commits while key custody still exists.
 	gdprService.SetAtprotoEraser(atprotoService)
 	gdprService.SetFederationEraser(federationService)
+	// §17: provider-side billing stops before erasure — an erased member
+	// must never keep being charged on a saved payment method.
+	gdprService.SetSubscriptionCanceller(paymentService)
 	// GAP-GDPR-A: explicit LocalStorage wiring so the data export file is
 	// persisted to data/gdpr-exports/{ID}/. Swap for an S3/SeaweedFS
 	// adapter (ADR-048) in production via gdprService.SetStorage(...).
@@ -1570,7 +1640,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// BUG-005: dm:notify_* tasks create in-app notification rows through the
 	// service (prefs honoured, WS broadcast, unread invalidation) instead of
 	// push-only delivery.
-	worker.RegisterDMNotificationCreator(notificationService)
+	worker.RegisterNotificationCreator(notificationService)
 
 	// Form submission triggers (Section 06, BUG-002): register the
 	// TriggerDispatcher so the form:fire_submission_triggers worker handler
@@ -1618,7 +1688,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Wire the create_ticket trigger (Section 06 → Section 38): form
 	// submissions with a create_ticket trigger create a support ticket
 	// via the ticket service. Without this hook the trigger silently skips.
-	formTriggerDispatcher.SetTicketCreator(func(ctx context.Context, subject, description string, submitterUserID *pgtype.UUID) error {
+	formTriggerDispatcher.SetTicketCreator(func(ctx context.Context, typeSlug, subject, description string, submitterUserID *pgtype.UUID) error {
 		input := tickets.CreateTicketInput{
 			Subject:     subject,
 			Description: description,
@@ -1628,7 +1698,24 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			input.SubmitterUserID = *submitterUserID
 		}
 
-		_, err := ticketService.CreateTicket(ctx, input)
+		// Resolve the filing ticket type — the trigger's config.type_slug
+		// wins; otherwise fall back to the default support type used by the
+		// inbound-mail bridge (JC_SUPPORT_TICKET_TYPE, seeded "General
+		// Support"). Tickets.type_id is NOT NULL, so there is no valid
+		// "no type" path.
+		if typeSlug == "" {
+			typeSlug = strings.TrimSpace(os.Getenv("JC_SUPPORT_TICKET_TYPE"))
+			if typeSlug == "" {
+				typeSlug = "demo-ticket-type-general"
+			}
+		}
+		tt, err := ticketService.GetTicketTypeBySlug(ctx, typeSlug)
+		if err != nil {
+			return fmt.Errorf("create_ticket: resolving ticket type %q: %w", typeSlug, err)
+		}
+		input.TypeID = tt.ID
+
+		_, err = ticketService.CreateTicket(ctx, input)
 
 		return err
 	})
@@ -1679,6 +1766,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	adminHandlers.SetSettings(settingsService)
 	adminHandlers.SetGDPR(gdprService)
 	adminHandlers.SetOrgVerifier(orgService)
+	adminHandlers.SetSpaceVerifier(spaceService)
 	adminHandlers.SetOrgClaimReviewer(orgService)
 	adminHandlers.SetTaskEnqueuer(taskEnqueuer)
 	adminHandlers.SetDefaultFolderProvider(defaultFolderResolver)
@@ -2010,8 +2098,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	})
 	// Same reconcile once at startup — flags already off before this hook
 	// existed leave stale threads behind; the sweep is an idempotent no-op
-	// when everything live is enabled.
-	go commentsService.ReconcileAnchorsWithFlags(context.Background())
+	// when everything live is enabled. Legacy tool anchors (pre tool-guide
+	// indirection) convert alongside — both sweeps are idempotent.
+	go func() {
+		commentsService.MigrateLegacyToolAnchors(context.Background())
+		commentsService.ReconcileAnchorsWithFlags(context.Background())
+	}()
 	// B4/B5: wire the reputation (points) checker and RBAC resolver so the
 	// wiki.edit submission gate can enforce wiki.min_reputation_to_edit and
 	// wiki.community_edits (§80 business-logic gates).
@@ -2105,12 +2197,15 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	calendarService.SetFeatureChecker(featureChecker) // calendar.enabled reads feature_flags
 	calendarService.SetRBAC(rbacResolver)
 	calendarService.SetNotifier(notificationService)
+	calendarService.SetValkey(vkClient) // reminder idempotency markers (jc:calendar:reminded:*)
 	calendarHandlers := calendar.NewHandlers(calendarService, settingsService)
 	calendarHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in event titles/descriptions
 	// Register the service as the calendar processor so the
 	// calendar:staleness_check / calendar:send_reminders Asynq tasks are
-	// handled (§86, ADR-094).
-	worker.RegisterCalendarProcessor(calendarService)
+	// handled (§86, ADR-094). The adapter converts calendar.StaleEntry to
+	// worker.CalendarStaleEntry — identical shapes in different packages,
+	// kept separate because calendar transitively imports worker.
+	worker.RegisterCalendarProcessor(calendarProcessorAdapter{svc: calendarService})
 
 	// Register the mutual aid service as the mutual_aid:expire processor
 	// so the nightly Asynq task is handled (§85, ADR-093).
@@ -2239,6 +2334,27 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	communityLocatorHandlers := communitylocator.NewHandlers(communityLocatorService, settingsService)
 	communityLocatorHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in communitylocator responses
 
+	// ADR-141 phase 1 — OGA9 federation sync: pull is canonical, push intake
+	// verifies against per-org pairing credentials resolved through env-backed
+	// references (never the database). The worker adapter drops the result
+	// struct — worker must not import feature packages (import-cycle rule).
+	communityLocatorSync := communitylocator.NewSyncService(communityLocatorStore, settingsService,
+		communitylocator.PairingSecretResolver(),
+		func(taskType string, payload []byte) error { return taskEnqueuer.Enqueue(taskType, payload) },
+		slog.Default())
+	worker.SetOGA9Syncer(oga9SyncAdapter{sync: communityLocatorSync})
+	communityLocatorIntake := communitylocator.NewIntakeHandlers(communityLocatorSync)
+	communityLocatorIntake.SetOAuthLookup(func(ctx context.Context, userID pgtype.UUID, provider string) (string, error) {
+		var sub string
+		err := database.Reader.QueryRow(ctx,
+			`SELECT provider_user_id FROM oauth_accounts WHERE user_id = $1 AND provider = $2`,
+			userID, provider).Scan(&sub)
+		if err != nil {
+			return "", err
+		}
+		return sub, nil
+	})
+
 	crsCalculatorStore := crscalculator.NewStore(database)
 	crsCalculatorService := crscalculator.NewService(crsCalculatorStore, settingsService)
 	crsCalculatorService.SetEnqueuer(taskEnqueuer)
@@ -2361,6 +2477,21 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		housingGuideService,
 	}})
 
+	// Guide↔tool reverse binding (conventions/guide-tool-binding.md):
+	// the same four services implement toollink.Binder — the read-time
+	// reverse of the publish hook — so guide detail responses carry the
+	// tool_links payload every surface consumes generically.
+	contentHandlers.SetToolLinker(toollink.Fanout{Binders: []toollink.Binder{
+		attestationGuideService,
+		ecaGuideService,
+		credentialCheckerService,
+		housingGuideService,
+		// Tool stub guides (the backing entities for /tools/{slug}
+		// discussions) bind their tool page as a landing-only link so
+		// the guide renders the generic CTA card into the tool.
+		&toollink.StubBinder{Enabled: featureChecker.IsEnabled},
+	}})
+
 	sopGeneratorStore := sopgenerator.NewStore(database)
 	sopGeneratorService := sopgenerator.NewService(sopGeneratorStore, settingsService)
 	sopGeneratorService.SetEnqueuer(taskEnqueuer)
@@ -2454,6 +2585,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	mentorshipService.SetBookingBackend(serviceDirService)
 	// Gamification v2 — role-aware mentorship activity emissions.
 	mentorshipService.SetActivityEmitter(walletService)
+	// §102 2026-11-28 — member mentor applications: eligibility probe,
+	// mentors-group grant seam (rbac.Store handles perm-cache invalidation
+	// + the mentor-retire sweep on revoke), and decision notifications.
+	mentorshipService.SetPermChecker(rbacResolver)
+	mentorshipService.SetPermCacheInvalidator(rbacStore)
+	mentorshipService.SetApplicationNotifier(notificationService)
 	mentorshipHandlers := mentorship.NewHandlers(mentorshipService)
 	mentorshipHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in mentorship responses
 
@@ -2548,6 +2685,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// §80 Tool Surface Hydration: housing_guide registered so wiki field ops
 	// and JCE comparisons can target housing_guides rows.
 	jceResolver.Register("housing_guide", resolver.NewHousingGuideResolver(housingGuideService, resolver.WithQueries(jceReadQueries)))
+	jceResolver.Register("attestation_guide", resolver.NewAttestationGuideResolver(attestationGuideService, resolver.WithQueries(jceReadQueries)))
+	jceResolver.Register("eca_guide", resolver.NewECAGuideResolver(ecaGuideService, resolver.WithQueries(jceReadQueries)))
+	jceResolver.Register("credential_pathway", resolver.NewCredentialPathwayResolver(credentialCheckerService, resolver.WithQueries(jceReadQueries)))
+	jceResolver.Register("pof_requirement", resolver.NewPOFRequirementResolver(pofCalculatorService))
+	jceResolver.Register("tax_guide", resolver.NewTaxGuideResolver(taxCalculatorService))
 	jceResolver.Register("remittance", resolver.NewDBResolver(database.Reader, resolver.DBConfig{
 		Entity: "remittance", Table: "remittance_providers", IDColumn: "id", TitleColumn: "name", SlugColumn: "slug",
 		DescColumn: "website_url", PlatformColumn: "", ActiveWhere: "t.is_active = true",
@@ -2810,7 +2952,6 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// into the wiki service/handlers. These are wired here because ragService
 	// is created above; the wiki handlers were created earlier at line ~1028.
 	wikiService.SetValkey(vkClient.Redis())
-	wikiHandlers.SetRAGIndexer(ragService)
 	// Service-level RAG injection registers the store's page lifecycle
 	// hook — the agent tool registry calls wikiStore.UpdatePage /
 	// DeleteWikiPage directly, so embedding sync must live below the
@@ -3051,6 +3192,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	agentHTTPHandlers := ai.NewAgentHTTPHandlers(
 		agentHandler, gen.New(database.Reader),
+		ai.WithAgentSessionWrites(gen.New(database.Writer)),
+		ai.WithAgentPrivacyReads(gen.New(database.Writer)),
 		ai.WithAgentRegistry(agentRegistry),
 		ai.WithAgentHTTPPerms(rbacResolver),
 		ai.WithAgentContentStore(gen.New(database.Writer)),
@@ -3272,6 +3415,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// because the WithTx callback type differs per domain (the TxStore
 	// interface is domain-specific). The underlying *stores.Store is
 	// shared; only the WithTx bridge differs.
+	// §43 substance gates for machine-promoted rows — one option instance
+	// shared across every GuideContentPromoter construction below.
+	guideSeoMinWordsOpt := promoter.WithGuideContentSeoMinWords(
+		settingsService.GetIntOr(context.Background(), "seo.sitemap.guide_min_words", content.DefaultGuideMinWords()),
+		settingsService.GetIntOr(context.Background(), "seo.sitemap.content_min_words", content.DefaultContentMinWords()),
+	)
+
 	intelPromoters := map[string]worker.IntelPromoterPort{
 		schemas.EntityTypeScholarship: &intelPromoterPortAdapter{
 			prom: promoter.NewScholarshipPromoter(
@@ -3281,6 +3431,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				promoter.WithConfidenceThresholds(
 					settingsService.GetFloatOr(context.Background(), "intel.extraction_confidence_auto", 0.85),
 					settingsService.GetFloatOr(context.Background(), "intel.extraction_confidence_review", 0.50),
+				),
+				// §43: machine-promoted guides derive seo_indexable from the
+				// same substance gate as editorial content.
+				promoter.WithGuideMinWords(
+					settingsService.GetIntOr(context.Background(), "seo.sitemap.guide_min_words", content.DefaultGuideMinWords()),
 				),
 			),
 		},
@@ -3304,31 +3459,31 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// GuideContentPromoter implementation with different entityType
 		// + guideCategory parameters.
 		schemas.EntityTypeTravelRoutes: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "travel_routes", "travel_routes", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "travel_routes", "travel_routes", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeGrants: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "grants", "grants", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "grants", "grants", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeAdmission: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "admission", "admission", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "admission", "admission", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeBanking: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "banking", "banking", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "banking", "banking", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeWorkCareer: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "work_career", "work_career", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "work_career", "work_career", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeHealthInsurance: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "health_insurance", "health_insurance", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "health_insurance", "health_insurance", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeCultureLifestyle: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "culture_lifestyle", "culture_lifestyle", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "culture_lifestyle", "culture_lifestyle", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeInternship: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "internship", "internship", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "internship", "internship", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeImportExport: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "import_export", "import_export", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "import_export", "import_export", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeWikiPage: &intelPromoterPortAdapter{
 			prom: promoter.NewWikiPromoter(&intelWikiPromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, promoter.WithWikiAIModel(intelExtractionModel)),
@@ -3357,7 +3512,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// through the review queue before approval — the promoter only runs
 		// once the publish gate or a moderator approves them.
 		schemas.EntityTypeNews: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "news", "", promoter.WithGuideContentType(content.TypeNews), promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "news", "", promoter.WithGuideContentType(content.TypeNews), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		// intel-channels Phase 1 curate-only types (spec §6): deterministic
 		// curator output promotes to contents rows like every other
@@ -3368,13 +3523,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// no-promoter branch would flip every curated record back to
 		// review_required after the trust gate already approved it.
 		schemas.EntityTypeArticle: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "article", "", promoter.WithGuideContentType(content.TypeArticle), promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "article", "", promoter.WithGuideContentType(content.TypeArticle), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeEvent: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "event", "", promoter.WithGuideContentType(content.TypeEvent), promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "event", "", promoter.WithGuideContentType(content.TypeEvent), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeDataset: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "dataset", "dataset", promoter.WithGuideContentAIModel(intelExtractionModel)),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "dataset", "dataset", promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 	}
 
@@ -3460,6 +3615,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// Admin Impersonation subsystem (Section 46).
 	impersonationStore := impersonation.NewStore(vkClient.Redis())
+	// Section 46 identity injection: route-level RequireAuth re-validates the
+	// JWT on every protected endpoint and would overwrite the swap applied by
+	// the impersonation middleware — the hook re-applies it at the point of
+	// validation so the target identity survives the whole chain.
+	auth.SetEffectiveUserHook(impersonation.EffectiveUserHook(impersonationStore))
 	impersonationService := impersonation.NewService(impersonationStore, database.Writer)
 	impersonationService.SetRBAC(rbacResolver) // SEC-009: no-admin-on-admin safety check (Section 46, ADR-047)
 	impersonationHandlers := impersonation.NewHandlers(impersonationService)
@@ -3831,6 +3991,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	searchHandlers := search.NewHandlers(searchEngine)
 	searchHandlers.SetQueries(gen.New(database.Reader))
+	searchHandlers.SetWriteQueries(gen.New(database.Writer))
 	searchHandlers.SetSettings(settingsService)
 	searchHandlers.SetCache(vkClient.Redis())          // BUG-010: jc:cache:search:* read-through cache
 	searchHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {{...}} in result titles/excerpts post-cache
@@ -3864,6 +4025,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// Config handlers for public settings endpoint.
 	configHandlers := config.NewHandlers(settingsService)
+	configHandlers.SiteURL = cfg.SiteURL
 
 	// Control panel handlers (super-admin).
 	controlHandlers := control.NewHandlers(database, featureChecker, spamStore, publicAPIHandlers)
@@ -4042,7 +4204,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// §42: sub-sitemaps for gated surfaces carry the same Gate as the
 		// routes they describe — a disabled feature must not keep public SEO
 		// entry points that all 404.
-		r.With(features.Gate(featureChecker, "service_coupons.enabled")).Get("/sitemap-deals.xml", sitemapHandler.ServeDealsSitemap)
+		r.With(features.Gate(featureChecker, "feature.products.deals")).Get("/sitemap-deals.xml", sitemapHandler.ServeDealsSitemap)
 		r.With(features.Gate(featureChecker, "feature.jce")).Get("/sitemap-products.xml", sitemapHandler.ServeProductsSitemap)
 		r.With(features.Gate(featureChecker, "roadmap.enabled")).Get("/sitemap-roadmap.xml", sitemapHandler.ServeRoadmapSitemap)
 		r.Get("/sitemap-universities.xml", sitemapHandler.ServeUniversitiesSitemap)
@@ -4090,6 +4252,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			"services":    {"service_directory.enabled"},
 			"video":       {"video.enabled"},
 			"list":        {"list.enabled"},
+			"review":      {"feature.jce"},
 		}
 		for _, tf := range rssmodel.TypeFeeds() {
 			feedHandler := rssHandlers.HandleTypeFeed(tf.Prefix)
@@ -4750,6 +4913,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), rbac.OptionalPermission(rbacResolver, "directory.spaces.view")).Get("/spaces/regions", spaceHandlers.ListDistinctRegions)
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), rbac.OptionalPermission(rbacResolver, "directory.spaces.view")).Get("/spaces/subregions", spaceHandlers.ListSubregionsByRegion)
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/spaces", spaceHandlers.ListMySpaces)
+			// §05 hub-redesign: the caller's pending space invites
+			// (notification action surface — accept via POST /spaces/{slug}/join).
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/space-invites", spaceHandlers.ListMySpaceInvites)
+			// Invitee-scoped decline — the scoped update enforces ownership.
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).Post("/me/space-invites/{id}/decline", spaceHandlers.DeclineMySpaceInvite)
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/spaces/moderated", spaceHandlers.ListMyModeratedSpaces)
 			// BUG-006: /me/spaces/owned — ownership is tracked via
 			// space_members.role='owner' (migration 000033), not a spaces
@@ -4814,6 +4982,28 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService), rbac.RequireSpacePermission(rbacResolver, "spaces.moderate")).
 				Delete("/spaces/{slug}/pinned/{content_id}", spaceHandlers.RemovePinned)
 
+			// Top contributors + member invites (§05 hub-redesign amendment).
+			// Contributors is public like the members roster; invites are a
+			// custom-space feature — the handler itself 403s primary spaces
+			// and non-member inviters.
+			r.With(auth.OptionalAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
+				Get("/spaces/{slug}/contributors", spaceHandlers.ListContributors)
+			// Leaders = owners ∪ moderators — one call for the sidebar card
+			// (a members list can't resolve role='owner' rows).
+			r.With(auth.OptionalAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
+				Get("/spaces/{slug}/leaders", spaceHandlers.ListLeaders)
+			// Rate-limited like the sibling write routes — an invite files a
+			// notification to another user, so it's a spam vector without a
+			// throttle.
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService), mw.RateLimit(vkClient.Redis(), "moderate")).
+				Post("/spaces/{slug}/invites", spaceHandlers.CreateInvite)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService), rbac.RequireSpacePermission(rbacResolver, "spaces.moderate")).
+				Get("/spaces/{slug}/invites", spaceHandlers.ListInvites)
+			// Space-admin revoke — frees the (space, invitee) pair; the
+			// space-scoped update can't touch another space's rows.
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService), rbac.RequireSpacePermission(rbacResolver, "spaces.moderate")).
+				Delete("/spaces/{slug}/invites/{id}", spaceHandlers.RevokeInvite)
+
 			// Dedicated leave (catalog: DELETE /spaces/:id/leave), split from
 			// the join/leave toggle above.
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
@@ -4848,7 +5038,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Post("/spaces/{slug}/moderators", spaceHandlers.AssignModerator)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService), rbac.RequireSpacePermission(rbacResolver, "spaces.moderator.assign")).
 				Delete("/spaces/{slug}/moderators/{userId}", spaceHandlers.RemoveModerator)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
+			// OptionalAuth (§05 hub-redesign amendment): community leadership is
+			// public data — the space hub's "Space leaders" card renders it to
+			// guests, matching the already-public members roster.
+			r.With(auth.OptionalAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
 				Get("/spaces/{slug}/moderators", spaceHandlers.ListModerators)
 
 			// Space parent spaces (many-to-many hierarchy)
@@ -4856,7 +5049,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Post("/spaces/{slug}/parents", spaceHandlers.AddParentSpace)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService), rbac.RequireSpacePermission(rbacResolver, "spaces.edit")).
 				Delete("/spaces/{slug}/parents/{parentId}", spaceHandlers.RemoveParentSpace)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
+			// OptionalAuth (§05 hub-redesign amendment): the hub's About-card
+			// location line resolves parent names for guests too.
+			r.With(auth.OptionalAuth(kr, vkClient.Redis()), spaces.SpaceResolver(spaceService)).
 				Get("/spaces/{slug}/parents", spaceHandlers.ListParentSpaces)
 
 			// Permission preset routes
@@ -4906,11 +5101,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// §42: ScopeMiddleware attaches the caller scope so gated content
 			// types are unreachable per-caller on the publish/schedule/view
 			// interaction paths, not just globally disabled.
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequirePermission(rbacResolver, "content.publish")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequireAnyPermission(rbacResolver, "content.publish", "story.verify")).
 				Post("/content/{id}/publish", contentHandlers.PublishContent)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "content.publish")).
 				Post("/content/{id}/archive", contentHandlers.ArchiveContent)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequirePermission(rbacResolver, "content.schedule")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.RequireAnyPermission(rbacResolver, "content.schedule", "story.verify")).
 				Post("/content/{id}/schedule", contentHandlers.ScheduleContent)
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), mw.RateLimit(vkClient.Redis(), "loose")).Post("/content/{id}/view", contentHandlers.RecordContentView)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker)).Get("/content/{id}/share-count", contentHandlers.GetContentShareCount)
@@ -5574,6 +5769,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			orgService.SetWebhookEmitter(webhookService)
 			verificationService.SetWebhooks(webhookService)
 			usersService.SetWebhookEmitter(webhookService)
+			spaceService.SetWebhookEmitter(webhookService)
 			forumService.SetSpaceBroadcaster(&forumSpaceBroadcaster{hub: wsHub})
 			// BUG-009/010: wire Valkey for distributed JSON-LD cache and
 			// view-count counters with periodic flush. Ref: valkey-keys-catalog.md.
@@ -5944,9 +6140,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			}
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), requireActiveOrgByID(orgService)).Get("/organizations/{id}/media", mediaHandlers.ListByOrganization)
 			// Organization deal submissions (§55) — org member-role gated inside the handler.
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate")).
+			// These are product-deal submissions, so they follow feature.products.deals
+			// rather than service_coupons.enabled (which gates service-listing coupons).
+			r.With(features.Gate(featureChecker, "feature.products.deals"), auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Post("/organizations/{id}/deals", couponHandlers.SubmitOrgDeal)
-			r.With(auth.RequireAuth(kr, vkClient.Redis())).
+			r.With(features.Gate(featureChecker, "feature.products.deals"), auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/organizations/{id}/deals", couponHandlers.ListOrgDeals)
 			// Org-owned service coupons (Services Marketplace) — member-role gated inside the handler.
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/organizations/{id}/coupons", couponHandlers.ListOrgCoupons)
@@ -5985,6 +6183,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// Org-scoped pending lookup — lets owner/admin members detect a
 			// pending request filed by ANOTHER admin before paying a fee.
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "verification.request")).Get("/organizations/{id}/verification-request", verificationHandlers.GetOrgPendingRequest)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "verification.request")).Get("/spaces/{id}/verification-request", verificationHandlers.GetSpacePendingRequest)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).Get("/admin/verification-requests", verificationHandlers.AdminListRequests)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).Get("/admin/verification-requests/{id}/submission", adminHandlers.GetVerificationRequestSubmission)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).Patch("/admin/verification-requests/{id}", verificationHandlers.ReviewRequest)
@@ -6168,7 +6367,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
 						Get("/me/wallet/withdrawals", walletHandlers.ListWithdrawals)
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
+						Get("/me/wallet/withdrawals/{id}", walletHandlers.GetWithdrawal)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
 						Get("/me/wallet/withdrawal-methods", walletHandlers.ListWithdrawalMethods)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
+						Patch("/me/wallet/withdrawal-methods/{id}", walletHandlers.UpdateWithdrawalMethod)
 					// Idempotency: the paystack branch makes external calls
 					// (resolve + recipient create) before insert — a retry
 					// without a key could orphan provider-side recipients.
@@ -6178,15 +6381,47 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					// SEC-W-NGN: bank_code picker for Paystack payout methods.
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw")).
 						Get("/me/wallet/banks", walletHandlers.ListNGNBanks)
+				})
 
-					// Admin withdrawal management (Section 58 Credit Withdrawal amendment).
+				// Admin withdrawal management (Section 58 Credit Withdrawal amendment).
+				// Control-plane operations stay available when feature.withdraw is off —
+				// the feature flag gates member withdrawal use, not the operators who
+				// must settle/refund existing withdrawals or reconfigure payout rails.
+				r.Group(func(r chi.Router) {
 					// wallet.withdraw.manage is the JEOS-catalogued super_admin
 					// node for this surface; wallet.withdraw.approve is the
 					// fine-grained operational node seeded alongside it.
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Get("/admin/wallet/withdrawals", walletHandlers.AdminListWithdrawals)
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
+						Get("/admin/wallet/withdrawals/{id}", walletHandlers.AdminGetWithdrawal)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Post("/admin/wallet/withdrawals/{id}/process", walletHandlers.ProcessWithdrawal)
+					// §58 payout-provider + fee-tier configuration. The
+					// backend already gates method creation/quotes on these
+					// tables; these routes expose the operational CRUD.
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.payout_provider.manage")).
+						Get("/admin/wallet/payout-providers", walletHandlers.AdminListPayoutProviders)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.payout_provider.manage")).
+						Post("/admin/wallet/payout-providers", walletHandlers.AdminCreatePayoutProvider)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.payout_provider.manage")).
+						Patch("/admin/wallet/payout-providers/{id}", walletHandlers.AdminUpdatePayoutProvider)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Get("/admin/wallet/withdrawal-fee-tiers", walletHandlers.AdminListWithdrawalFeeTiers)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Post("/admin/wallet/withdrawal-fee-tiers", walletHandlers.AdminCreateWithdrawalFeeTier)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Patch("/admin/wallet/withdrawal-fee-tiers/{id}", walletHandlers.AdminUpdateWithdrawalFeeTier)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
+						Delete("/admin/wallet/withdrawal-fee-tiers/{id}", walletHandlers.AdminDeleteWithdrawalFeeTier)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Get("/admin/wallet/recovery-cases", walletHandlers.AdminListWalletRecoveryCases)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Get("/admin/wallet/recovery-cases/{id}", walletHandlers.AdminGetWalletRecoveryCase)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Post("/admin/wallet/recovery-cases/{id}/retry", walletHandlers.AdminRetryWalletRecoveryCase)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Post("/admin/wallet/recovery-cases/{id}/write-off", walletHandlers.AdminWriteOffWalletRecoveryCase)
 					// SEC-W-NGN ops: provider float + Paystack OTP disable flow.
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Get("/admin/wallet/payout-float", walletHandlers.GetPayoutFloat)
@@ -6349,6 +6584,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/treasury/sweeps", stablecoinHandlers.AdminListSweeps)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.sweep_approve")).
 				Post("/admin/treasury/sweeps/{id}/approve", stablecoinHandlers.AdminDecideSweep)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.view")).
+				Get("/admin/stablecoin/recovery-cases", stablecoinHandlers.AdminListRecoveryCases)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.view")).
+				Get("/admin/stablecoin/recovery-cases/{id}", stablecoinHandlers.AdminGetRecoveryCase)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.recovery_manage")).
+				Post("/admin/stablecoin/recovery-cases/{id}/write-off", stablecoinHandlers.AdminWriteOffRecoveryCase)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
 				Post("/admin/escrows/{id}/arbitrate", stablecoinHandlers.AdminArbitrateEscrow)
 
@@ -6480,11 +6721,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// a banned user has no other recourse. The linked ticket is still
 			// created server-side (it just isn't listable while the portal
 			// feature is disabled).
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate"), rbac.RequirePermission(rbacResolver, "tickets.submit")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Post("/appeals", appealsHandlers.HandleSubmit)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "tickets.view_own")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/me/appeals", appealsHandlers.HandleListMine)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "tickets.view_own")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).
 				Get("/me/appeals/eligible", appealsHandlers.HandleListEligible)
 
 			// Public Product Roadmap routes (Section 113, ADR-127).
@@ -7007,7 +7248,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/organizations", orgHandlers.ListMyOrganizations)
 			// Delegated-authorship spec §1.8: slim active-persona list for the
 			// "Interact as" picker; gated inside on content.assign_author.
-			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/personas", personasHandlers.ListMyPersonas)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "content.assign_author")).Get("/me/personas", personasHandlers.ListMyPersonas)
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/bookmark-folders", bookmarkFoldersHandlers.ListFolders)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "bookmarks.manage")).Post("/me/bookmark-folders", bookmarkFoldersHandlers.CreateFolder)
 			// BUG-008: reorder route registered before the {id} route so chi
@@ -7284,7 +7525,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/me/ai-keys", aiHandlers.HandleListMyAIKeys)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok"), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Post("/me/ai-keys", aiHandlers.HandleCreateMyAIKey)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok"), mw.RateLimit(vkClient.Redis(), "moderate")).
 				Patch("/me/ai-keys/{id}", aiHandlers.HandleUpdateMyAIKey)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), features.Gate(featureChecker, "feature.ai_byok"), rbac.RequirePermission(rbacResolver, "ai.byok")).
 				Delete("/me/ai-keys/{id}", aiHandlers.HandleDeleteMyAIKey)
@@ -7365,6 +7606,18 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/me/ai-privacy", agentHTTPHandlers.HandleGetAIPrivacy)
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).
 				Put("/me/ai-privacy", agentHTTPHandlers.HandleSetAIPrivacy)
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).
+				Get("/me/ai-privacy/content", agentHTTPHandlers.HandleListAIPrivacyContent)
+			r.With(auth.RequireAuth(kr, vkClient.Redis())).
+				Get("/me/ai-privacy/custom-field-values", agentHTTPHandlers.HandleListAIPrivacyCustomFieldValues)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Put("/admin/ai-privacy", agentHTTPHandlers.HandleAdminSetAIPrivacy)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Get("/admin/ai-privacy/content", agentHTTPHandlers.HandleAdminListAIPrivacyContent)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Get("/admin/ai-privacy/custom-field-values", agentHTTPHandlers.HandleAdminListAIPrivacyCustomFieldValues)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "agent.privacy.manage")).
+				Get("/admin/ai-privacy/users", agentHTTPHandlers.HandleAdminListAIPrivacyUsers)
 
 			// AI Agent admin routes (Section 103 — Admin Observability).
 			// Session audit trail, tool usage statistics, and cost reporting.
@@ -7488,6 +7741,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 			// ── Redirects (ADR-056) ─────────────────────────────────────
 
+			// Public frontend-edge resolver (ADR-056 amendment): SvelteKit
+			// server hooks call this before rendering a public path because
+			// browser navigations never traverse the API-host middleware.
+			r.Get("/redirects/resolve", redirectsHandlers.ResolvePublic)
+
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "redirects.manage")).
 				Get("/admin/redirects", redirectsHandlers.ListRedirects)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "redirects.manage")).
@@ -7505,11 +7763,15 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 			// §80 Product Domain — dedicated public surface (de-wikied):
 			// products/providers/deals are comparison entities like mentors,
-			// not wiki kinds. Ungated like /coupons.
-			r.Get("/products", wikiHandlers.HandleListProducts)
-			r.Get("/products/types", wikiHandlers.HandleListProductTypes)
-			r.Get("/products/{slug}", wikiHandlers.HandleGetProduct)
-			r.Get("/products/{slug}/providers", wikiHandlers.HandleListProductProviders)
+			// not wiki kinds. The public directory follows the same feature.jce
+			// gate as /compare and the main app's /products routes.
+			r.With(features.Gate(featureChecker, "feature.jce")).Group(func(r chi.Router) {
+				r.Get("/products", wikiHandlers.HandleListProducts)
+				r.Get("/products/types", wikiHandlers.HandleListProductTypes)
+				r.Get("/products/{slug}", wikiHandlers.HandleGetProduct)
+				r.Get("/products/{slug}/providers", wikiHandlers.HandleListProductProviders)
+				r.With(mw.RateLimit(vkClient.Redis(), "loose")).Get("/products/{slug}/providers/{provider_id}/go", wikiHandlers.HandleProductProviderGo)
+			})
 
 			// §80 Product Domain — canonical admin CRUD under /admin/products*
 			// + /admin/product-types*, gated by the dedicated products.* /
@@ -7573,17 +7835,23 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wiki.manage")).
 				Delete("/admin/wiki/products/{slug}/providers/{provider_id}", wikiHandlers.HandleSetProductProvider)
 
-			// Public coupon routes
-			r.Get("/coupons", couponHandlers.ListPublicCoupons)
-			r.Get("/coupons/{id}", couponHandlers.GetCoupon)
-			r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Post("/coupons/{id}/click", couponHandlers.RecordCouponClick)
-
-			// Deal pages — slug-based public routes backing /deal/* on the
-			// main app (§55 Deal Pages).
+			// Public coupon/product-deal routes. These power /products/deals and
+			// /deal/*, so they gate on feature.products.deals — decoupled from
+			// service_coupons.enabled, which is only for service-listing coupons.
+			// Affiliate provider directory is shared with product create/edit
+			// pickers, so it stays reachable when only the public deal surface is off.
 			r.Get("/deals/partners", couponHandlers.ListDealPartners)
 			r.Get("/deals/partners/{slug}", couponHandlers.GetDealPartner)
-			r.Get("/deals/{slug}", couponHandlers.GetDealBySlug)
-			r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Get("/deals/{slug}/go", couponHandlers.DealGo)
+			r.With(features.Gate(featureChecker, "feature.products.deals")).Group(func(r chi.Router) {
+				r.Get("/coupons", couponHandlers.ListPublicCoupons)
+				r.Get("/coupons/{id}", couponHandlers.GetCoupon)
+				r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Post("/coupons/{id}/click", couponHandlers.RecordCouponClick)
+
+				// Deal pages — slug-based public routes backing /deal/* on the
+				// main app (§55 Deal Pages).
+				r.Get("/deals/{slug}", couponHandlers.GetDealBySlug)
+				r.With(mw.RateLimit(vkClient.Redis(), "moderate")).Get("/deals/{slug}/go", couponHandlers.DealGo)
+			})
 
 			// Render helpers (internal — called by Go renderer, AUDIT-BE-022).
 			// Gated by InternalGuard: only service-to-service calls or
@@ -7733,6 +8001,24 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					Get("/admin/mentorship/connections", mentorshipHandlers.ListAllConnections)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "mentorship.manage")).
 					Patch("/admin/mentorship/connections/{id}", mentorshipHandlers.AdminUpdateConnection)
+
+				// §102 2026-11-28 — member mentor applications. The /me
+				// routes accept either node: members carry mentorship.apply,
+				// elevated roles carry mentorship.become_mentor — the GET is
+				// the eligibility probe every become-mentor surface calls.
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "mentorship.apply", "mentorship.become_mentor")).
+					Get("/me/mentor-application", mentorshipHandlers.GetMyMentorApplication)
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "mentorship.apply", "mentorship.become_mentor"), mw.RateLimit(vkClient.Redis(), "moderate")).
+					Post("/me/mentor-application", mentorshipHandlers.ApplyForMentorship)
+
+				// Admin: mentor-application review queue (approve grants the
+				// mentors group; decline on an approved row revokes it).
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "mentorship.manage")).
+					Get("/admin/mentorship/applications", mentorshipHandlers.ListMentorApplications)
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "mentorship.manage")).
+					Post("/admin/mentorship/applications/{id}/approve", mentorshipHandlers.ApproveMentorApplication)
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "mentorship.manage")).
+					Post("/admin/mentorship/applications/{id}/decline", mentorshipHandlers.DeclineMentorApplication)
 			})
 
 			// Documentation System routes (Section 44)
@@ -8257,6 +8543,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Post("/admin/users/{id}/verify", adminHandlers.VerifyUser)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).
 				Delete("/admin/users/{id}/verify", adminHandlers.UnverifyUser)
+			// §07 space badge grant/revoke (same two-step flow — the
+			// verification-request review only approves; these grant).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).
+				Post("/admin/spaces/{id}/verify", adminHandlers.VerifySpace)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).
+				Delete("/admin/spaces/{id}/verify", adminHandlers.UnverifySpace)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).
 				Post("/admin/organizations/{id}/claim", adminHandlers.ClaimOrganization)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "admin.moderation")).
@@ -8939,6 +9231,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.With(auth.RequireAuth(kr, vkClient.Redis())).
 					Post("/wiki/e/{type_slug}/{entity}/{page_slug}/feedback", wikiHandlers.HandleSubmitEntityPageFeedback)
 				r.Get("/wiki/{space_slug}", wikiHandlers.HandleGetIndex)
+				// §80 Destination Guide Library Blend: static collection route
+				// registered before {page_slug} so it never resolves as a wiki page.
+				r.Get("/wiki/{space_slug}/guides", contentHandlers.HandleListWikiSpaceGuides)
 				r.Get("/wiki/{space_slug}/{page_slug}", wikiHandlers.HandleGetPage)
 				r.Get("/wiki/{space_slug}/{page_slug}/history", wikiHandlers.HandleGetHistory)
 				// §80 Reader UX: authenticated helpful-vote — any member
@@ -10084,6 +10379,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					Post("/admin/tax-calculator/treaties", taxCalculatorHandlers.HandleUpsertTreaty)
 			})
 
+			// ADR-141 — OGA9 push intake (machine route, no session auth;
+			// Bearer verified per-org inside the service). Outside the feature
+			// gate: federation infrastructure must accept receipts even while
+			// the user-facing locator is toggled off.
+			r.Post("/integrations/oga9/locator-sync", communityLocatorIntake.HandleLocatorSync)
+
 			// §101 — Diaspora Community Locator (ADR-109)
 			r.With(features.Gate(featureChecker, "community_locator.enabled")).Group(func(r chi.Router) {
 				r.Get("/community-locator", communityLocatorHandlers.HandleList)
@@ -10093,6 +10394,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.Get("/community-locator/{slug}", communityLocatorHandlers.HandleGet)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.submit")).
 					Post("/community-locator", communityLocatorHandlers.HandleSubmit)
+				r.With(auth.OptionalAuth(kr, vkClient.Redis())).
+					Get("/community-locator/{id}/join-link", communityLocatorIntake.HandleJoinLink)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.claim")).
 					Post("/community-locator/{id}/claim", communityLocatorHandlers.HandleClaim)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.review")).
@@ -10101,6 +10404,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 					Patch("/admin/community-locator/{id}/approve", communityLocatorHandlers.HandleAdminApprove)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
 					Patch("/admin/community-locator/{id}/verify", communityLocatorHandlers.HandleAdminVerify)
+				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
+					Post("/admin/community-locator/{id}/pairing", communityLocatorIntake.HandleGeneratePairing)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
 					Patch("/admin/community-locator/{id}/claim/{claim_id}", communityLocatorHandlers.HandleAdminResolveClaim)
 				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "community_locator.manage")).
@@ -10763,10 +11068,10 @@ func (a adsNotificationAdapter) DispatchNotification(
 	actorID pgtype.UUID,
 	subjectType string,
 	subjectID pgtype.UUID,
-	subjectURL, actorName, actorAvatar string,
+	subjectURL string,
 ) error {
 	_, err := a.svc.DispatchNotification(ctx, recipientID, nType, subjectTitle,
-		actorID, subjectType, subjectID, subjectURL, actorName, actorAvatar)
+		actorID, subjectType, subjectID, subjectURL)
 	return err
 }
 
@@ -10924,7 +11229,7 @@ func (a followNotificationAdapter) DispatchFollowNotification(
 		notifications.TypeNewFollower, "",
 		actorID,
 		entityType, entityID,
-		"", "", "",
+		"",
 	)
 }
 
@@ -10935,10 +11240,10 @@ func (a commentNotificationAdapter) DispatchNotification(
 	actorID pgtype.UUID,
 	subjectType string,
 	subjectID pgtype.UUID,
-	subjectURL, actorName, actorAvatar string,
+	subjectURL string,
 ) error {
 	_, err := a.svc.DispatchNotification(ctx, recipientID, nType, subjectTitle,
-		actorID, subjectType, subjectID, subjectURL, actorName, actorAvatar)
+		actorID, subjectType, subjectID, subjectURL)
 	return err
 }
 
@@ -11561,7 +11866,8 @@ func (a *mutualAidDMAdapter) SendMessage(
 	conversationID, senderID pgtype.UUID,
 	body string,
 ) error {
-	return a.dm.SendMessage(ctx, conversationID, senderID, body)
+	_, err := a.dm.SendMessage(ctx, conversationID, senderID, body)
+	return err
 }
 
 // personaActionDispatcher adapts the existing action services (comments,

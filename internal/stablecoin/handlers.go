@@ -51,6 +51,14 @@ func handleError(w http.ResponseWriter, err error) {
 		errpkg.WriteError(w, http.StatusConflict, "wallet_not_active", "Wallet is not fully set up yet")
 	case errors.Is(err, ErrWalletSuspended):
 		errpkg.WriteError(w, http.StatusForbidden, "wallet_suspended", "Wallet is suspended")
+	case errors.Is(err, ErrBackedRecoveryOpen):
+		errpkg.WriteError(w, http.StatusConflict, "backed_recovery_open", "An open recovery review temporarily restricts platform-mediated settlement")
+	case errors.Is(err, ErrRecoveryCaseNotFound):
+		errpkg.WriteError(w, http.StatusNotFound, "recovery_case_not_found", "Recovery case not found")
+	case errors.Is(err, ErrRecoveryCaseNotOpen):
+		errpkg.WriteError(w, http.StatusConflict, "recovery_case_closed", "Recovery case is already closed")
+	case errors.Is(err, ErrRecoverySettlementInProgress):
+		errpkg.WriteError(w, http.StatusConflict, "recovery_settlement_in_progress", "A settlement using this recovery case is in progress")
 	case errors.Is(err, ErrTreasuryNotFound):
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "feature_unavailable", "Treasury is not configured yet")
 	case errors.Is(err, ErrUnknownRecipient):

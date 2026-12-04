@@ -536,7 +536,7 @@
 			}, (a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name));
 			const total = data.length;
 			const totalPages = Math.max(1, Math.ceil(total / pageSize));
-			const start = page * pageSize;
+			const start = (page - 1) * pageSize;
 			return { data: data.slice(start, start + pageSize), total, totalPages };
 		},
 		create: async (body) => {
@@ -752,7 +752,7 @@
 			}, (a, b) => a.name.localeCompare(b.name));
 			const total = data.length;
 			const totalPages = Math.max(1, Math.ceil(total / pageSize));
-			const start = page * pageSize;
+			const start = (page - 1) * pageSize;
 			return { data: data.slice(start, start + pageSize), total, totalPages };
 		},
 		create: async (body) => {
@@ -956,7 +956,7 @@
 			}, (a, b) => (a.starts_at < b.starts_at ? 1 : -1));
 			const total = rows.length;
 			return {
-				data: rows.slice(page * pageSize, page * pageSize + pageSize),
+				data: rows.slice(page * pageSize, (page - 1) * pageSize + pageSize),
 				total,
 				totalPages: Math.max(1, Math.ceil(total / pageSize))
 			};
@@ -1019,7 +1019,7 @@
 			}, (a: any, b: any) => String(a.badge_group).localeCompare(String(b.badge_group)) || a.threshold - b.threshold);
 			const total = rows.length;
 			return {
-				data: rows.slice(page * pageSize, page * pageSize + pageSize),
+				data: rows.slice(page * pageSize, (page - 1) * pageSize + pageSize),
 				total,
 				totalPages: Math.max(1, Math.ceil(total / pageSize))
 			};

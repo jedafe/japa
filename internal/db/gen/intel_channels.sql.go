@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -34,11 +35,11 @@ VALUES ($1,$2,$3,$4,$5) RETURNING id, channel_id, payload, headers, content_type
 `
 
 type CreateIntelInboundEventParams struct {
-	ChannelID   pgtype.UUID `json:"channel_id"`
-	Payload     []byte      `json:"payload"`
-	Headers     []byte      `json:"headers"`
-	ContentType *string     `json:"content_type"`
-	ContentHash string      `json:"content_hash"`
+	ChannelID   pgtype.UUID     `json:"channel_id"`
+	Payload     []byte          `json:"payload"`
+	Headers     json.RawMessage `json:"headers"`
+	ContentType *string         `json:"content_type"`
+	ContentHash string          `json:"content_hash"`
 }
 
 func (q *Queries) CreateIntelInboundEvent(ctx context.Context, arg CreateIntelInboundEventParams) (IntelInboundEvent, error) {
@@ -76,19 +77,19 @@ RETURNING id, source_id, label, entry_url, crawl_method, entity_types, pipeline,
 `
 
 type CreateIntelSourceChannelParams struct {
-	SourceID             pgtype.UUID `json:"source_id"`
-	Label                string      `json:"label"`
-	EntryUrl             string      `json:"entry_url"`
-	CrawlMethod          string      `json:"crawl_method"`
-	EntityTypes          []string    `json:"entity_types"`
-	Pipeline             string      `json:"pipeline"`
-	ProviderConfig       []byte      `json:"provider_config"`
-	CrawlFrequencyMins   int32       `json:"crawl_frequency_mins"`
-	Enabled              bool        `json:"enabled"`
-	Origin               string      `json:"origin"`
-	RelevanceMode        string      `json:"relevance_mode"`
-	RelevanceTopics      []string    `json:"relevance_topics"`
-	RelevanceUrlPatterns []string    `json:"relevance_url_patterns"`
+	SourceID             pgtype.UUID     `json:"source_id"`
+	Label                string          `json:"label"`
+	EntryUrl             string          `json:"entry_url"`
+	CrawlMethod          string          `json:"crawl_method"`
+	EntityTypes          []string        `json:"entity_types"`
+	Pipeline             string          `json:"pipeline"`
+	ProviderConfig       json.RawMessage `json:"provider_config"`
+	CrawlFrequencyMins   int32           `json:"crawl_frequency_mins"`
+	Enabled              bool            `json:"enabled"`
+	Origin               string          `json:"origin"`
+	RelevanceMode        string          `json:"relevance_mode"`
+	RelevanceTopics      []string        `json:"relevance_topics"`
+	RelevanceUrlPatterns []string        `json:"relevance_url_patterns"`
 }
 
 // intel_channels.sql — queries for intel_source_channels and
@@ -368,9 +369,9 @@ ORDER BY retrieved_at DESC LIMIT 1
 // previous top-level capture — intelFetchChannel forwards
 // ETag/Last-Modified as If-None-Match/If-Modified-Since so an unchanged
 // upstream answers 304 (no body) instead of re-shipping the page.
-func (q *Queries) GetLatestIntelRawDocHTTPHeadersByChannel(ctx context.Context, channelID pgtype.UUID) ([]byte, error) {
+func (q *Queries) GetLatestIntelRawDocHTTPHeadersByChannel(ctx context.Context, channelID pgtype.UUID) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, getLatestIntelRawDocHTTPHeadersByChannel, channelID)
-	var http_headers []byte
+	var http_headers json.RawMessage
 	err := row.Scan(&http_headers)
 	return http_headers, err
 }
@@ -616,10 +617,35 @@ func (q *Queries) NoteIntelChannelError(ctx context.Context, arg NoteIntelChanne
 	return err
 }
 
+const noteIntelChannelFetchAttemptError = `-- name: NoteIntelChannelFetchAttemptError :exec
+UPDATE intel_source_channels SET
+  last_error_message = $2,
+  last_error_at = now(),
+  last_crawled_at = now()
+WHERE id = $1
+`
+
+type NoteIntelChannelFetchAttemptErrorParams struct {
+	ID               pgtype.UUID `json:"id"`
+	LastErrorMessage *string     `json:"last_error_message"`
+}
+
+// Surface a failed upstream fetch attempt without touching
+// consecutive_failures or last_success_at. Unlike NoteIntelChannelError
+// (used for non-fetch operational flags such as WebSub denials), this DOES
+// stamp last_crawled_at: the fetch was attempted, so once asynq retries are
+// exhausted the channel must wait for its configured interval instead of
+// remaining continuously due and retry-storming on every scheduler tick.
+func (q *Queries) NoteIntelChannelFetchAttemptError(ctx context.Context, arg NoteIntelChannelFetchAttemptErrorParams) error {
+	_, err := q.db.Exec(ctx, noteIntelChannelFetchAttemptError, arg.ID, arg.LastErrorMessage)
+	return err
+}
+
 const noteIntelChannelWall = `-- name: NoteIntelChannelWall :exec
 UPDATE intel_source_channels SET
   blocked_reason = $2,
   last_wall_at = now(),
+  last_crawled_at = now(),
   wall_seen_count = wall_seen_count + CASE
     WHEN last_wall_at IS NULL OR last_wall_at < now() - make_interval(secs => $3::int) THEN 1
     ELSE 0
@@ -637,13 +663,15 @@ type NoteIntelChannelWallParams struct {
 
 // Stamp a bot-wall sighting on the channel row: records the wall class as
 // blocked_reason and mirrors the message into last_error_* (a flag, not a
-// crawl result — consecutive_failures, last_crawled_at, and updated_at are
-// untouched, same contract as NoteIntelChannelError). wall_seen_count
-// counts wall EPISODES, not sightings: a continuously-walled channel
-// increments once per intel.wall_episode_secs window rather than once per
-// crawl, so the count means "distinct block events" instead of "schedule
-// ticks". A later successful crawl clears blocked_reason via
-// UpdateIntelChannelCrawlStatus.
+// crawl result — consecutive_failures and updated_at are untouched, same
+// contract as NoteIntelChannelError. last_crawled_at IS stamped: a wall is
+// still a scheduling attempt, and without that the due-channel query would
+// reselect a continuously walled channel on every scheduler tick instead of
+// waiting for its configured crawl interval. wall_seen_count counts wall
+// EPISODES, not sightings: a continuously-walled channel increments once per
+// intel.wall_episode_secs window rather than once per crawl, so the count
+// means "distinct block events" instead of "schedule ticks". A later
+// successful crawl clears blocked_reason via UpdateIntelChannelCrawlStatus.
 func (q *Queries) NoteIntelChannelWall(ctx context.Context, arg NoteIntelChannelWallParams) error {
 	_, err := q.db.Exec(ctx, noteIntelChannelWall, arg.ID, arg.BlockedReason, arg.EpisodeWindowSecs)
 	return err
@@ -948,14 +976,14 @@ WHERE id = $1 RETURNING id, source_id, label, entry_url, crawl_method, entity_ty
 `
 
 type UpdateIntelSourceChannelParams struct {
-	ID                 pgtype.UUID `json:"id"`
-	Label              *string     `json:"label"`
-	EntryUrl           *string     `json:"entry_url"`
-	CrawlMethod        *string     `json:"crawl_method"`
-	Pipeline           *string     `json:"pipeline"`
-	ProviderConfig     []byte      `json:"provider_config"`
-	CrawlFrequencyMins *int32      `json:"crawl_frequency_mins"`
-	Enabled            *bool       `json:"enabled"`
+	ID                 pgtype.UUID     `json:"id"`
+	Label              *string         `json:"label"`
+	EntryUrl           *string         `json:"entry_url"`
+	CrawlMethod        *string         `json:"crawl_method"`
+	Pipeline           *string         `json:"pipeline"`
+	ProviderConfig     json.RawMessage `json:"provider_config"`
+	CrawlFrequencyMins *int32          `json:"crawl_frequency_mins"`
+	Enabled            *bool           `json:"enabled"`
 }
 
 // NOTE: array columns are NOT here — COALESCE can't distinguish "don't
@@ -1011,9 +1039,9 @@ WHERE id = $1
 `
 
 type UpdateIntelSourceProbeParams struct {
-	ID              pgtype.UUID `json:"id"`
-	ProbeReport     []byte      `json:"probe_report"`
-	DetectedMethods []string    `json:"detected_methods"`
+	ID              pgtype.UUID     `json:"id"`
+	ProbeReport     json.RawMessage `json:"probe_report"`
+	DetectedMethods []string        `json:"detected_methods"`
 }
 
 func (q *Queries) UpdateIntelSourceProbe(ctx context.Context, arg UpdateIntelSourceProbeParams) error {

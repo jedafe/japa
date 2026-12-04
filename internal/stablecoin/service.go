@@ -170,21 +170,26 @@ type TreasurySweep struct {
 
 // Service is the stablecoin domain entry point.
 type Service struct {
-	provider    Provider
-	store       store
-	settings    settings
-	settingsW   settingsWriter
-	vk          valkey
-	enq         enqueuer
-	bonusLedger bonusLedger
-	tipReader   tipReader
-	creditRater creditRater
-	auditor     auditor
+	provider      Provider
+	store         store
+	settings      settings
+	settingsW     settingsWriter
+	vk            valkey
+	enq           enqueuer
+	bonusLedger   bonusLedger
+	tipReader     tipReader
+	creditRater   creditRater
+	recoveryStore recoveryStore
+	auditor       auditor
 }
 
 // NewService wires the stablecoin module.
 func NewService(p Provider, s store, st settings, vk valkey) *Service {
-	return &Service{provider: p, store: s, settings: st, vk: vk}
+	svc := &Service{provider: p, store: s, settings: st, vk: vk}
+	if rs, ok := s.(recoveryStore); ok {
+		svc.recoveryStore = rs
+	}
+	return svc
 }
 
 // SetEnqueuer injects the Asynq enqueuer for webhook fan-out (Rule 8).

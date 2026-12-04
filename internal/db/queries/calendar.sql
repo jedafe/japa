@@ -6,7 +6,7 @@
 -- Ref: japaconnect-engineering/sections/86-community-calendar.md
 
 -- name: CalendarCreateEntry :one
-INSERT INTO calendar_entries (title, description, category, destination_space_id, origin_space_id, occurs_at, ends_at, is_recurring, recurrence_pattern, source_url, status, submitted_by, staleness_check_due) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12)
+INSERT INTO calendar_entries (title, description, category, destination_space_id, origin_space_id, occurs_at, ends_at, is_recurring, recurrence_pattern, source_url, status, submitted_by, staleness_check_due, timezone) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12, $13)
 RETURNING id;
 
 -- name: CalendarSetStalenessCheckDue :exec
@@ -28,7 +28,7 @@ WHERE staleness_check_due IS NOT NULL
 -- name: CalendarGetEntry :one
 SELECT id, title, description, category,
  destination_space_id, origin_space_id,
- occurs_at, ends_at, is_recurring, recurrence_pattern,
+ occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
  source_url, status, submitted_by, reviewed_by, reviewed_at,
  staleness_check_due,
  ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
@@ -46,7 +46,7 @@ LIMIT 1;
 -- display a warning rather than being removed.
 SELECT id, title, description, category,
  destination_space_id, origin_space_id,
- occurs_at, ends_at, is_recurring, recurrence_pattern,
+ occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
  source_url, status, submitted_by, reviewed_by, reviewed_at,
  staleness_check_due,
  ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
@@ -75,7 +75,7 @@ WHERE user_id = $1 AND entry_id = $2;
 -- name: CalendarListSavedEntries :many
 SELECT e.id, e.title, e.description, e.category,
  e.destination_space_id, e.origin_space_id,
- e.occurs_at, e.ends_at, e.is_recurring, e.recurrence_pattern,
+ e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
  e.source_url, e.status, e.submitted_by, e.reviewed_by, e.reviewed_at,
  e.staleness_check_due,
  e.ai_generated, e.ai_model, e.hitl_reviewed_by, e.ai_generated_at,

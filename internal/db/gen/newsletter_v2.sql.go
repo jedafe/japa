@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -234,7 +235,7 @@ type CreateCampaignParams struct {
 	Subject     string             `json:"subject"`
 	Html        string             `json:"html"`
 	PreviewText *string            `json:"preview_text"`
-	Body        []byte             `json:"body"`
+	Body        json.RawMessage    `json:"body"`
 	Segment     string             `json:"segment"`
 	SegmentID   pgtype.UUID        `json:"segment_id"`
 	Status      string             `json:"status"`
@@ -452,7 +453,7 @@ type GetNewsletterCampaignForSendRow struct {
 	ID          pgtype.UUID        `json:"id"`
 	Subject     string             `json:"subject"`
 	Html        string             `json:"html"`
-	Body        []byte             `json:"body"`
+	Body        json.RawMessage    `json:"body"`
 	Segment     string             `json:"segment"`
 	SegmentID   pgtype.UUID        `json:"segment_id"`
 	Status      string             `json:"status"`
@@ -781,7 +782,7 @@ type UpdateCampaignParams struct {
 	Subject     *string            `json:"subject"`
 	Html        *string            `json:"html"`
 	PreviewText *string            `json:"preview_text"`
-	Body        []byte             `json:"body"`
+	Body        json.RawMessage    `json:"body"`
 	Segment     *string            `json:"segment"`
 	SegmentID   pgtype.UUID        `json:"segment_id"`
 	Status      *string            `json:"status"`

@@ -57,6 +57,20 @@ func rejectOversizedBody(w http.ResponseWriter, body []byte) bool {
 	return false
 }
 
+// rejectInvalidBody reports whether body is not valid JSON, writing the 400
+// response when it is not. The body arrives base64-encoded (the transport
+// contract — encoding/json has already decoded it into raw bytes) and must
+// be a valid TipTap JSON document: the jsonb column rejects anything else
+// with a SQLSTATE 22P02 that would otherwise surface as an opaque 500.
+func rejectInvalidBody(w http.ResponseWriter, body []byte) bool {
+	if !json.Valid(body) {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Body must be valid TipTap JSON")
+		return true
+	}
+
+	return false
+}
+
 // rejectOverlongField writes a 400 when s exceeds max runes, naming field.
 func rejectOverlongField(w http.ResponseWriter, field, s string, max int) bool {
 	if len([]rune(s)) > max {
@@ -86,7 +100,7 @@ type MentionNotifier interface {
 		actorID pgtype.UUID,
 		subjectType string,
 		subjectID pgtype.UUID,
-		subjectURL, actorName, actorAvatar string,
+		subjectURL string,
 	) error
 }
 
@@ -414,6 +428,10 @@ func handleServiceError(w http.ResponseWriter, err error) {
 		errpkg.WriteError(w, http.StatusForbidden, "edit_window_expired", err.Error())
 	case errors.Is(err, ErrMembersOnly):
 		errpkg.WriteError(w, http.StatusForbidden, "members_only", err.Error())
+	case errors.Is(err, content.ErrDuplicateContent):
+		errpkg.WriteError(w, http.StatusConflict, "duplicate_content", "A thread with this content already exists")
+	case errors.Is(err, ErrThreadSlugTaken):
+		errpkg.WriteError(w, http.StatusConflict, "already_exists", "A thread with this title already exists — please choose a different title")
 	default:
 		errpkg.HandleServiceError(w, err)
 	}
@@ -605,6 +623,10 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(input.Body) > 0 && rejectInvalidBody(w, input.Body) {
+		return
+	}
+
 	var spaceID, contentID, parentReplyID pgtype.UUID
 	if input.SpaceID != nil {
 		if err := spaceID.Scan(*input.SpaceID); err != nil {
@@ -625,6 +647,18 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 			errpkg.WriteError(w, http.StatusBadRequest, "invalid_parent_reply_id", "Invalid parent_reply_id format")
 			return
 		}
+	}
+
+	// Threads are space-scoped: §14/BUG-007 requires every published contents
+	// row to carry exactly one primary space, and embed-kind threads (content
+	// discussions) arrive with a content_id and inherit the anchor's space.
+	// Accepting a direct thread with neither produced rows that either
+	// stranded invisible as drafts or violated the primary-space invariant —
+	// reject up front with the same code the content API uses.
+	if !spaceID.Valid && !contentID.Valid {
+		errpkg.WriteError(w, http.StatusUnprocessableEntity, "missing_primary_space",
+			"Select a space for this discussion")
+		return
 	}
 
 	// Delegated authorship (spec §1.3): author_id attributes the thread (and
@@ -688,16 +722,15 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 	if h.content != nil && !contentID.Valid {
 		needsReview := spaceID.Valid && !h.isThreadModerator(r.Context(), effectiveID, spaceID)
 
-		status := content.StatusDraft
+		// Spaceless creation is rejected above, so every thread reaching this
+		// point is space-scoped: moderators publish immediately, everyone else
+		// is held for review.
+		status := content.StatusPublished
 
-		if spaceID.Valid {
-			if needsReview {
-				// Moderation-hold state is "in_review" per the contents
-				// CHECK constraint (there is no "pending_review" value).
-				status = content.StatusInReview
-			} else {
-				status = content.StatusPublished
-			}
+		if needsReview {
+			// Moderation-hold state is "in_review" per the contents
+			// CHECK constraint (there is no "pending_review" value).
+			status = content.StatusInReview
 		}
 
 		contentRow, err := h.content.CreateContent(r.Context(), content.CreateContentInput{
@@ -716,9 +749,10 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 			// §126: a forum_thread is federatable — the member's per-post
 			// "don't federate" flag must reach the contents row or the
 			// discussion publishes to the fediverse with no opt-out.
-			FederateOptOut:  input.FederateOptOut,
+			FederateOptOut: input.FederateOptOut,
 		})
 		if err != nil {
+			slog.Error("forum: CreateContent failed", "error", err)
 			handleServiceError(w, err)
 			return
 		}
@@ -747,6 +781,7 @@ func (h *Handlers) CreateThread(w http.ResponseWriter, r *http.Request) {
 		Poll:              pollInput,
 	})
 	if err != nil {
+		slog.Error("forum: CreateThread failed", "error", err)
 		// Roll back the backing content row so we don't leave an orphan.
 		if h.content != nil && contentID.Valid {
 			if delErr := h.content.DeleteContent(r.Context(), contentID); delErr != nil {
@@ -1350,7 +1385,7 @@ func (h *Handlers) dispatchMentionNotifications(
 			notificationType, "",
 			authorID,
 			"forum", subjectID,
-			"", "", "",
+			"",
 		); err != nil {
 			slog.Warn("forum: failed to dispatch mention notification", "user_id", m.ID.String(), "type", notificationType, "error", err)
 		}
@@ -1450,6 +1485,10 @@ func (h *Handlers) UpdateThread(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(input.Body) > 0 && rejectOversizedBody(w, input.Body) {
+		return
+	}
+
+	if len(input.Body) > 0 && rejectInvalidBody(w, input.Body) {
 		return
 	}
 
@@ -1632,6 +1671,10 @@ func (h *Handlers) CreateReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(input.Body) > 0 && rejectOversizedBody(w, input.Body) {
+		return
+	}
+
+	if len(input.Body) > 0 && rejectInvalidBody(w, input.Body) {
 		return
 	}
 
@@ -1860,6 +1903,10 @@ func (h *Handlers) UpdateReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(input.Body) > 0 && rejectOversizedBody(w, input.Body) {
+		return
+	}
+
+	if len(input.Body) > 0 && rejectInvalidBody(w, input.Body) {
 		return
 	}
 

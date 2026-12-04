@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // CreateSeriesInput holds parameters for creating a new blog series.
@@ -23,7 +27,8 @@ func (s *Service) CreateSeries(ctx context.Context, authorUserID pgtype.UUID, in
 		return gen.BlogSeries{}, errors.New("title is required")
 	}
 
-	if input.Slug == "" {
+	input.Slug = slugpkg.Slugify(input.Slug)
+	if input.Slug == "" || input.Slug == "untitled" {
 		return gen.BlogSeries{}, errors.New("slug is required")
 	}
 
@@ -50,6 +55,11 @@ func (s *Service) GetSeries(ctx context.Context, id pgtype.UUID) (gen.BlogSeries
 // with a computed cover_image_url.
 func (s *Service) GetSeriesBySlug(ctx context.Context, slug string) (Series, error) {
 	row, err := s.store.getBlogSeriesBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "blog_series", slug); ok {
+			row, err = s.store.getBlogSeriesBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return Series{}, err
 	}
@@ -120,10 +130,11 @@ func (s *Service) UpdateSeries(ctx context.Context, id pgtype.UUID, title, slug,
 
 	var slugPtr *string
 	if slug != "" {
-		slugPtr = &slug
+		normalized := slugpkg.Slugify(slug)
+		slugPtr = &normalized
 	}
 
-	return s.store.updateBlogSeries(ctx, gen.UpdateBlogSeriesParams{
+	updated, err := s.store.updateBlogSeries(ctx, gen.UpdateBlogSeriesParams{
 		ID: id,
 
 		Title:        title,
@@ -132,6 +143,10 @@ func (s *Service) UpdateSeries(ctx context.Context, id pgtype.UUID, title, slug,
 		CoverImageID: coverImageID,
 		Status:       status,
 	})
+	if err != nil {
+		return gen.BlogSeries{}, err
+	}
+	return updated, nil
 }
 
 // DeleteSeries deletes a blog series. force=true permanently removes an
@@ -262,6 +277,103 @@ func (s *Service) CreateReview(ctx context.Context, reviewerUserID pgtype.UUID, 
 		Status:         status,
 		Feedback:       feedback,
 	})
+}
+
+// EnsurePendingReview atomically inserts a pending editorial review for the
+// content unless one already exists — the advisory-locked transaction in the
+// store serializes concurrent callers on the same content_id, closing the
+// check-then-insert race. Returns (review, true) on insert or (existing,
+// false) when a live pending editorial review already exists.
+func (s *Service) EnsurePendingReview(ctx context.Context, contentID pgtype.UUID, feedback string) (gen.ContentReview, bool, error) {
+	var fb *string
+	if feedback != "" {
+		fb = &feedback
+	}
+
+	return s.store.createPendingEditorialReviewIfAbsent(ctx, gen.CreateContentReviewParams{
+		ContentID: contentID,
+		Status:    ReviewStatusPending,
+		Feedback:  fb,
+	})
+}
+
+// TransitionError wraps a post-transition failure after a won review
+// claim — the claim was already compensated back to pending inside the
+// decision lock, so callers surface Err to the client.
+type TransitionError struct{ Err error }
+
+func (e *TransitionError) Error() string { return e.Err.Error() }
+func (e *TransitionError) Unwrap() error { return e.Err }
+
+// DecideReviewAndTransition atomically claims a pending editorial review
+// into the given decided status and then runs transition — the claim, the
+// transition, and (on failure) the compensate all run under a per-review
+// session advisory lock, so a concurrent reopen or a second decider
+// cannot interleave into the critical section. Returns pgx.ErrNoRows
+// when the review is not pending — already decided or non-editorial —
+// and *TransitionError when the claim was won but the transition failed.
+func (s *Service) DecideReviewAndTransition(ctx context.Context, id, reviewerUserID pgtype.UUID, status, feedback string, transition func(context.Context) error) (gen.ContentReview, error) {
+	if status == "" {
+		return gen.ContentReview{}, errors.New("status is required")
+	}
+
+	var fb *string
+	if feedback != "" {
+		fb = &feedback
+	}
+
+	var review gen.ContentReview
+	err := s.store.withReviewLock(ctx, id, func() error {
+		r, err := s.store.decideContentReview(ctx, gen.DecideContentReviewParams{
+			ID:             id,
+			ReviewerUserID: reviewerUserID,
+			Status:         status,
+			Feedback:       fb,
+		})
+		if err != nil {
+			return err
+		}
+		review = r
+
+		if transition == nil {
+			return nil
+		}
+
+		if err := transition(ctx); err != nil {
+			// Compensate the claim back to pending so the review is never
+			// left decided on an untransitioned post (the BUG-BL-003/004
+			// invariant, preserved through the saga).
+			if _, rerr := s.store.reopenContentReview(ctx, id); rerr != nil {
+				slog.Error("blog: failed to reopen review after post-transition failure — review left decided on untransitioned post",
+					"review_id", id.String(), "error", rerr)
+			}
+
+			return &TransitionError{Err: err}
+		}
+
+		return nil
+	})
+
+	return review, err
+}
+
+// ReopenReview returns a decided editorial review to pending — for
+// PATCH→pending reopens and the decide saga's compensate path. Runs under
+// the same per-review advisory lock as DecideReviewAndTransition so a
+// reopen cannot revive a row while a decide is mid-transition on it.
+// Returns pgx.ErrNoRows when already pending or non-editorial.
+func (s *Service) ReopenReview(ctx context.Context, id pgtype.UUID) (gen.ContentReview, error) {
+	var review gen.ContentReview
+	err := s.store.withReviewLock(ctx, id, func() error {
+		r, err := s.store.reopenContentReview(ctx, id)
+		if err != nil {
+			return err
+		}
+		review = r
+		return nil
+	})
+
+	return review, err
 }
 
 // GetReview retrieves a content review by ID.

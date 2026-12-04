@@ -37,6 +37,8 @@ type SearchIndexer interface {
 	IndexCredentialPathway(ctx context.Context, pathwayID [16]byte) error
 	// §96 Housing Guide (ADR-104) — JapaBot RAG document.
 	IndexHousingGuide(ctx context.Context, guideID [16]byte) error
+	// §80 Destination Wiki — public wiki pages in universal site search.
+	IndexWikiPage(ctx context.Context, pageID [16]byte) error
 	DeleteDocument(ctx context.Context, indexName string, id [16]byte) error
 	// ReindexAll bulk-resyncs every managed entity type; the return is the
 	// indexer's summary struct exposed as `any` so this seam stays free of

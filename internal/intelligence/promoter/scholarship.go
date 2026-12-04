@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 	"github.com/jedafe/japa/internal/intelligence/services"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -93,6 +94,7 @@ type ScholarshipPromoter struct {
 	reviewThreshold      float64     // intel.extraction_confidence_review, set by WithConfidenceThresholds
 	thresholdsConfigured bool        // true once WithConfidenceThresholds has been applied
 	now                  func() time.Time
+	guideMinWords        int
 }
 
 // ScholarshipPromoterOption configures a ScholarshipPromoter.
@@ -120,6 +122,14 @@ func WithConfidenceThresholds(auto, review float64) ScholarshipPromoterOption {
 	}
 }
 
+// WithGuideMinWords sets the §43 guide substance gate (word count) used to
+// derive seo_indexable on created and refreshed rows — the server wires it
+// from seo.sitemap.guide_min_words. Unset falls back to the spec default,
+// matching the service-layer derivation's fallback chain.
+func WithGuideMinWords(n int) ScholarshipPromoterOption {
+	return func(p *ScholarshipPromoter) { p.guideMinWords = n }
+}
+
 // NewScholarshipPromoter creates a promoter backed by the given store. The
 // authorID identifies the system author used for review-log actor stamps on
 // the update path.
@@ -137,6 +147,13 @@ func NewScholarshipPromoter(store Store, authorID pgtype.UUID, opts ...Scholarsh
 	}
 
 	return p
+}
+
+func (p *ScholarshipPromoter) seoGuideMinWords() int {
+	if p.guideMinWords > 0 {
+		return p.guideMinWords
+	}
+	return content.DefaultGuideMinWords()
 }
 
 // Entity returns the entity_type this promoter handles.
@@ -205,6 +222,9 @@ func (p *ScholarshipPromoter) Promote(ctx context.Context, recordID uuid.UUID) (
 	if err == nil && result.ContentID != uuid.Nil &&
 		(result.Action == ActionCreated || result.Action == ActionUpdated) {
 		worker.EnqueueAtprotoPublishContent(ctx, uuidToPg(result.ContentID))
+	}
+	if err == nil && result.DomainID != uuid.Nil {
+		worker.EnqueueSearchIndexSync(ctx, "scholarship", uuidToPg(result.DomainID))
 	}
 	return result, err
 }
@@ -338,19 +358,23 @@ func (p *ScholarshipPromoter) createScholarshipGuide(ctx context.Context, tx TxS
 	}
 
 	contentParams := gen.CreateContentParams{
-		AuthorID:        resolveAuthorID(ctx, p.store, source, p.authorID),
-		ContentType:     "guide",
-		Title:           title,
-		Slug:            slug,
-		Body:            bodyText,
-		BodyHtml:        bodyHTML(bodyText),
-		FieldValues:     scholarshipFieldValues(ext),
-		ContentHash:     &hash,
-		GeoSpaceID:      countrySpaceID,
-		CanonicalUrl:    &canonicalURL,
-		Status:          statusPublished,
-		Visibility:      "public",
-		SeoIndexable:    true,
+		AuthorID:     resolveAuthorID(ctx, p.store, source, p.authorID),
+		ContentType:  "guide",
+		Title:        title,
+		Slug:         slug,
+		Body:         bodyText,
+		BodyHtml:     bodyHTML(bodyText),
+		FieldValues:  scholarshipFieldValues(ext),
+		ContentHash:  &hash,
+		GeoSpaceID:   countrySpaceID,
+		CanonicalUrl: &canonicalURL,
+		Status:       statusPublished,
+		Visibility:   "public",
+		// §43 derivation, not a hardcoded true: machine rows obey the same
+		// substance gate as editorial ones — thin extractions stay out of the
+		// index, substantial guides index. Born published+public, so the gate
+		// reduces to the word count.
+		SeoIndexable:    content.ProseSeoIndexable(statusPublished, "public", bodyText, p.seoGuideMinWords()),
 		ReadTimeMinutes: content.ComputeReadTime(bodyText),
 		GuideCategory:   ptr("scholarship"),
 		PublishAt:       pgtype.Timestamptz{Time: now, Valid: true},
@@ -548,19 +572,23 @@ func (p *ScholarshipPromoter) createGuideOnApprove(ctx context.Context, tx TxSto
 	}
 
 	contentParams := gen.CreateContentParams{
-		AuthorID:        resolveAuthorID(ctx, p.store, source, p.authorID),
-		ContentType:     "guide",
-		Title:           params.Title,
-		Slug:            slug,
-		Body:            bodyText,
-		BodyHtml:        bodyHTML(bodyText),
-		FieldValues:     scholarshipFieldValues(ext),
-		ContentHash:     &hash,
-		GeoSpaceID:      params.CountrySpaceID,
-		CanonicalUrl:    &canonicalURL,
-		Status:          statusPublished,
-		Visibility:      "public",
-		SeoIndexable:    true,
+		AuthorID:     resolveAuthorID(ctx, p.store, source, p.authorID),
+		ContentType:  "guide",
+		Title:        params.Title,
+		Slug:         slug,
+		Body:         bodyText,
+		BodyHtml:     bodyHTML(bodyText),
+		FieldValues:  scholarshipFieldValues(ext),
+		ContentHash:  &hash,
+		GeoSpaceID:   params.CountrySpaceID,
+		CanonicalUrl: &canonicalURL,
+		Status:       statusPublished,
+		Visibility:   "public",
+		// §43 derivation, not a hardcoded true: machine rows obey the same
+		// substance gate as editorial ones — thin extractions stay out of the
+		// index, substantial guides index. Born published+public, so the gate
+		// reduces to the word count.
+		SeoIndexable:    content.ProseSeoIndexable(statusPublished, "public", bodyText, p.seoGuideMinWords()),
 		ReadTimeMinutes: content.ComputeReadTime(bodyText),
 		GuideCategory:   ptr("scholarship"),
 		PublishAt:       pgtype.Timestamptz{Time: now, Valid: true},
@@ -608,7 +636,7 @@ func (p *ScholarshipPromoter) syncGuideContent(ctx context.Context, tx TxStore, 
 		return nil
 	}
 
-	updated, err := tx.UpdateContent(ctx, buildContentUpdateParams(contentRow, newTitle, newSlug, newBody, newHash))
+	updated, err := tx.UpdateContent(ctx, buildContentUpdateParams(contentRow, newTitle, newSlug, newBody, newHash, p.seoGuideMinWords()))
 	if err != nil {
 		return fmt.Errorf("promoter: update guide content: %w", err)
 	}
@@ -805,13 +833,13 @@ func applyStrSliceFieldFn(overrides map[string]struct{}, key string, get func() 
 }
 
 // applyJSONField applies a JSONB extraction field.
-func applyJSONField(overrides map[string]struct{}, ext extractor.Extraction, key string, dst *[]byte, current []byte, changed *[]string) {
-	applyJSONFieldFn(overrides, key, func() []byte { return jsonbField(ext, key) }, dst, current, changed)
+func applyJSONField(overrides map[string]struct{}, ext extractor.Extraction, key string, dst *json.RawMessage, current json.RawMessage, changed *[]string) {
+	applyJSONFieldFn(overrides, key, func() json.RawMessage { return jsonbField(ext, key) }, dst, current, changed)
 }
 
 // applyJSONFieldFn applies a JSONB extraction via a custom getter, used when
 // the extraction key differs from the override/column key.
-func applyJSONFieldFn(overrides map[string]struct{}, key string, get func() []byte, dst *[]byte, current []byte, changed *[]string) {
+func applyJSONFieldFn(overrides map[string]struct{}, key string, get func() json.RawMessage, dst *json.RawMessage, current json.RawMessage, changed *[]string) {
 	if _, ov := overrides[key]; ov {
 		return
 	}
@@ -1216,7 +1244,20 @@ func bodyFundingValue(existing gen.Scholarship, ext extractor.Extraction, overri
 
 // buildContentUpdateParams returns a contents row update that preserves
 // existing metadata and only replaces title, slug, body, body_html and hash.
-func buildContentUpdateParams(contentRow gen.GetContentByIDRow, title, slug, body, hash string) gen.UpdateContentParams {
+
+// seoForPromotedUpdate re-derives the flag on refresh: same gate as create,
+// except that a sticky editor override (the _seo_indexable_manual marker in
+// field_values) is respected — a machine refresh must not clobber a
+// deliberate editorial pin any more than a service write may.
+func seoForPromotedUpdate(contentRow gen.GetContentByIDRow, body string, guideMinWords int) *bool {
+	if content.SeoManualLocked(contentRow.FieldValues) {
+		return &contentRow.SeoIndexable
+	}
+	derived := content.ProseSeoIndexable(contentRow.Status, contentRow.Visibility, body, guideMinWords)
+	return &derived
+}
+
+func buildContentUpdateParams(contentRow gen.GetContentByIDRow, title, slug, body, hash string, guideMinWords int) gen.UpdateContentParams {
 	return gen.UpdateContentParams{
 		ID: contentRow.ID,
 
@@ -1233,7 +1274,7 @@ func buildContentUpdateParams(contentRow gen.GetContentByIDRow, title, slug, bod
 		MetaTitle:       contentRow.MetaTitle,
 		MetaDescription: contentRow.MetaDescription,
 		OgImageUrl:      contentRow.OgImageUrl,
-		SeoIndexable:    &contentRow.SeoIndexable,
+		SeoIndexable:    seoForPromotedUpdate(contentRow, body, guideMinWords),
 		Status:          contentRow.Status,
 		Visibility:      contentRow.Visibility,
 		ReadTimeMinutes: content.ComputeReadTime(body),
@@ -1828,7 +1869,7 @@ func (p *ScholarshipPromoter) ensureUniqueSlug(ctx context.Context, tx TxStore, 
 	for i := 2; i <= maxSlugAttempts+1; i++ {
 		candidate := base
 		if i > 2 {
-			candidate = fmt.Sprintf("%s-%d", base, i-1)
+			candidate = slugpkg.WithSuffix(base, i-1)
 		}
 
 		exists, err := tx.ContentSlugExists(ctx, candidate)
@@ -1893,7 +1934,7 @@ func (p *ScholarshipPromoter) ensureUniqueScholarshipSlug(ctx context.Context, t
 	for i := 2; i <= maxSlugAttempts+1; i++ {
 		candidate := base
 		if i > 2 {
-			candidate = fmt.Sprintf("%s-%d", base, i-1)
+			candidate = slugpkg.WithSuffix(base, i-1)
 		}
 
 		exists, err := tx.ScholarshipSlugExists(ctx, candidate)

@@ -3,7 +3,7 @@ import type { ServerLoadEvent } from '@sveltejs/kit';
 import { apiContext, apiGet, apiGetEnvelope, ApiError } from '#lib/server/api.js';
 import { hasPerm } from '#lib/server/auth.js';
 import type { ContentArticle, ContentAnalytics, SeriesPost } from '#lib/types/content.js';
-import type { Comment } from '#lib/types/index.js';
+import type { Comment, GuideToolLink } from '#lib/types/index.js';
 /**
  * Shared loader for the generic content single page — used by /content/[slug]
  * (fallback for types without a dedicated route) and /guide/[slug].
@@ -22,11 +22,13 @@ export async function loadContentArticle(event: ServerLoadEvent) {
 	let article: ContentArticle;
 	let jsonLd: unknown = null;
 	let deletedUserIds: string[] | null = null;
+	let toolLinks: GuideToolLink[] = [];
 	try {
 		const envelope = await apiGetEnvelope<ContentArticle>(ctx, `/content/${slug}`);
 		article = envelope.data;
 		jsonLd = envelope.json_ld ?? null;
 		deletedUserIds = envelope.deleted_user_ids ?? null;
+		toolLinks = (envelope.tool_links as GuideToolLink[] | undefined) ?? [];
 	} catch (err) {
 		if (err instanceof ApiError && err.status === 404) {
 			throw error(404, { code: 'not_found', message: 'Content not found' });
@@ -177,6 +179,7 @@ export async function loadContentArticle(event: ServerLoadEvent) {
 		seriesPosts,
 		jsonLd,
 		deletedUserIds,
+		toolLinks,
 		initiallyFollowing: isFollowing,
 		siteSettings
 	};

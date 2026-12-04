@@ -18,6 +18,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const university = $derived(data.university);
@@ -143,7 +148,7 @@
 
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/universities/${university.slug}`);
+	const canonical = $derived(`${siteOrigin}/universities/${university.slug}`);
 
 	// JSON-LD: EducationalOrganization + AggregateRating (H3 — audit finding).
 	// Uses the server-fetched aggregate when available so the rating reflects
@@ -688,6 +693,8 @@
 								slug={member.username}
 								name={member.display_name ?? member.username}
 								avatar={member.avatar_url}
+								verified={member.verified}
+								verificationType={member.verification_type}
 								class="inline-flex w-full min-w-0 max-w-full items-center gap-3 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3 text-start transition-colors hover:bg-[var(--color-surface-subtle)]"
 							>
 								{#snippet trigger()}
@@ -699,7 +706,7 @@
 										</span>
 									{/if}
 									<span class="min-w-0 flex-1">
-										<span class="block truncate text-sm font-medium text-[var(--color-text)]">{member.display_name ?? member.username}</span>
+										<span class="flex items-center gap-1 truncate text-sm font-medium text-[var(--color-text)]"><span class="truncate">{member.display_name ?? member.username}</span><VerifiedBadge verified={member.verified} type={member.verification_type} size={14} /></span>
 										<span class="block text-xs text-[var(--color-muted)]">@{member.username}</span>
 									</span>
 								{/snippet}

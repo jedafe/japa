@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -28,6 +29,20 @@ WHERE link_id IN (
 // warning but does not abort the erasure.
 func (q *Queries) AnonymizeAffiliateLinkEvents(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, anonymizeAffiliateLinkEvents, userID)
+	return err
+}
+
+const anonymizeAffiliateProviderClicks = `-- name: AnonymizeAffiliateProviderClicks :exec
+UPDATE affiliate_provider_clicks
+SET author_user_id = NULL, ip_hash = NULL, user_agent_hash = NULL
+WHERE author_user_id = $1
+`
+
+// Scrubs the erased user's product-provider click attribution and pseudonymous
+// tracking hashes during the GDPR retention window. Rows survive for aggregate
+// product/provider analytics; author linkage, ip hash, and user-agent hash do not.
+func (q *Queries) AnonymizeAffiliateProviderClicks(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, anonymizeAffiliateProviderClicks, userID)
 	return err
 }
 
@@ -227,6 +242,25 @@ func (q *Queries) AnonymizeInstructorPayoutsForInstructor(ctx context.Context, u
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const anonymizeMentorApplications = `-- name: AnonymizeMentorApplications :exec
+UPDATE mentor_applications
+SET motivation = '',
+    mentor_areas = '{}',
+    decline_reason = NULL,
+    updated_at = now()
+WHERE user_id = $1
+`
+
+// §102 2026-11-28: scrub the member-supplied application PII — motivation
+// text, proposed areas, and the decline reason — during the retention
+// window. status + linkage survive for the audit trail; the row itself
+// hard-deletes with the user (ON DELETE CASCADE) like user_journeys.
+// Best-effort: a failure logs a warning but does not abort the erasure.
+func (q *Queries) AnonymizeMentorApplications(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, anonymizeMentorApplications, userID)
+	return err
 }
 
 const anonymizeMentorshipShadowListings = `-- name: AnonymizeMentorshipShadowListings :exec
@@ -528,13 +562,13 @@ RETURNING id, actor_user_id, impersonated_user_id, action_type,
 `
 
 type CreateAuditLogParams struct {
-	ActorUserID        pgtype.UUID   `json:"actor_user_id"`
-	ImpersonatedUserID pgtype.UUID   `json:"impersonated_user_id"`
-	ActionType         string        `json:"action_type"`
-	TargetType         *string       `json:"target_type"`
-	TargetID           pgtype.UUID   `json:"target_id"`
-	Metadata           []byte        `json:"metadata"`
-	IpAddress          *netip.Prefix `json:"ip_address"`
+	ActorUserID        pgtype.UUID     `json:"actor_user_id"`
+	ImpersonatedUserID pgtype.UUID     `json:"impersonated_user_id"`
+	ActionType         string          `json:"action_type"`
+	TargetType         *string         `json:"target_type"`
+	TargetID           pgtype.UUID     `json:"target_id"`
+	Metadata           json.RawMessage `json:"metadata"`
+	IpAddress          *netip.Prefix   `json:"ip_address"`
 }
 
 // =====================
@@ -775,6 +809,59 @@ func (q *Queries) DeletePushSubscriptionsByUser(ctx context.Context, userID pgty
 	return err
 }
 
+const deleteSlugHistoryForUser = `-- name: DeleteSlugHistoryForUser :exec
+DELETE FROM slug_history sh
+WHERE (sh.entity_type = 'content' AND EXISTS (
+	SELECT 1 FROM contents c WHERE c.id = sh.entity_id AND c.author_id = $1
+)) OR (sh.entity_type = 'blog_series' AND EXISTS (
+	SELECT 1 FROM blog_series bs WHERE bs.id = sh.entity_id AND bs.author_user_id = $1
+)) OR (sh.entity_type = 'space' AND EXISTS (
+	SELECT 1 FROM spaces sp WHERE sp.id = sh.entity_id AND sp.creator_user_id = $1
+)) OR (sh.entity_type = 'video_source' AND EXISTS (
+	SELECT 1 FROM video_sources vs WHERE vs.id = sh.entity_id AND vs.author_user_id = $1
+)) OR (sh.entity_type = 'wiki_page' AND EXISTS (
+	SELECT 1 FROM wiki_pages wp WHERE wp.id = sh.entity_id AND wp.created_by = $1
+)) OR (sh.entity_type = 'doc_page' AND EXISTS (
+	SELECT 1 FROM doc_pages dp WHERE dp.id = sh.entity_id AND dp.created_by = $1
+)) OR (sh.entity_type = 'organization' AND EXISTS (
+	SELECT 1 FROM organizations o WHERE o.id = sh.entity_id AND o.owner_user_id = $1
+)) OR (sh.entity_type = 'academy_track' AND EXISTS (
+	SELECT 1 FROM academy_tracks at WHERE at.id = sh.entity_id AND at.instructor_id = $1
+)) OR (sh.entity_type = 'academy_module' AND EXISTS (
+	SELECT 1 FROM academy_modules am
+	JOIN academy_tracks at ON at.id = am.track_id
+	WHERE am.id = sh.entity_id AND at.instructor_id = $1
+)) OR (sh.entity_type = 'academy_lesson' AND EXISTS (
+	SELECT 1 FROM academy_lessons al
+	JOIN academy_modules am ON am.id = al.module_id
+	JOIN academy_tracks at ON at.id = am.track_id
+	WHERE al.id = sh.entity_id AND at.instructor_id = $1
+))
+`
+
+// §19 redirect cleanup: slug_history rows are redirects, not content, but
+// their old/new slugs can preserve a personal identifier after the visible
+// entity has been anonymized or reassigned. Remove user-owned redirect
+// history before AnonymizeUser, mirroring username_redirects cleanup.
+func (q *Queries) DeleteSlugHistoryForUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteSlugHistoryForUser, userID)
+	return err
+}
+
+const deleteSpaceInvitesByUser = `-- name: DeleteSpaceInvitesByUser :exec
+DELETE FROM space_invites WHERE inviter_id = $1 OR invitee_id = $1
+`
+
+// space_invites.inviter_id and .invitee_id both reference users(id) with
+// NO ON DELETE action — without this the final HardDeleteUser blocks on
+// the residual FK, and pending invite rows would keep the erased user's
+// id through the retention window. Ref: Section 05 (space_invites),
+// GDPR erasure coverage.
+func (q *Queries) DeleteSpaceInvitesByUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteSpaceInvitesByUser, userID)
+	return err
+}
+
 const deleteSpaceMutesByUser = `-- name: DeleteSpaceMutesByUser :exec
 DELETE FROM space_mutes
 WHERE user_id = $1
@@ -967,6 +1054,24 @@ DELETE FROM verification_requests WHERE requester_user_id = $1
 // (AnonymizeFormSubmissionsByUser).
 func (q *Queries) DeleteVerificationRequestsByRequester(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, deleteVerificationRequestsByRequester, userID)
+	return err
+}
+
+const endSubscriptionsForErasure = `-- name: EndSubscriptionsForErasure :exec
+UPDATE subscriptions
+SET status = 'canceled',
+    cancel_at_period_end = false,
+    cancelled_at = now(),
+    updated_at = now()
+WHERE user_id = $1
+  AND status IN ('active', 'trialing', 'past_due')
+`
+
+// Runs inside the erasure tx after provider-side cancel: ends live rows
+// so late-arriving provider webhooks short-circuit on the ended-status
+// guards instead of resurrecting or billing a nulled user.
+func (q *Queries) EndSubscriptionsForErasure(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, endSubscriptionsForErasure, userID)
 	return err
 }
 
@@ -1357,6 +1462,26 @@ func (q *Queries) GdprExportInstructorProfiles(ctx context.Context, userID pgtyp
 	return data, err
 }
 
+const gdprExportModerationAppeals = `-- name: GdprExportModerationAppeals :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (
+ SELECT id, user_id, entity_type, entity_id, reason, subject_label, status,
+        ticket_id, reviewed_by, resolution_note, created_at, updated_at, resolved_at
+ FROM moderation_appeals
+ WHERE user_id = $1
+ ORDER BY created_at DESC
+) t
+`
+
+// §22 appeals carry the appellant's free-text reason and resolution metadata;
+// portability export must include them even though erasure anonymizes the text.
+func (q *Queries) GdprExportModerationAppeals(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportModerationAppeals, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
 const gdprExportOwnedSpaceParents = `-- name: GdprExportOwnedSpaceParents :many
 SELECT sps.space_id, sps.parent_space_id
 FROM space_parent_spaces sps
@@ -1719,7 +1844,7 @@ SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (
  SELECT e.id, e.title, e.description, e.category,
  e.destination_space_id, e.origin_space_id,
- e.occurs_at, e.ends_at, e.is_recurring, e.recurrence_pattern,
+ e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
  e.source_url, e.status, e.created_at
  FROM calendar_entries e
  WHERE e.submitted_by = $1 AND e.deleted_at IS NULL
@@ -3084,6 +3209,42 @@ func (q *Queries) ListAuditLogs(ctx context.Context, arg ListAuditLogsParams) ([
 	return items, nil
 }
 
+const listBillableSubscriptionsForErasure = `-- name: ListBillableSubscriptionsForErasure :many
+SELECT id, provider, provider_sub_id FROM subscriptions
+WHERE user_id = $1
+  AND status IN ('active', 'trialing', 'past_due')
+  AND provider_sub_id IS NOT NULL
+`
+
+type ListBillableSubscriptionsForErasureRow struct {
+	ID            pgtype.UUID `json:"id"`
+	Provider      string      `json:"provider"`
+	ProviderSubID *string     `json:"provider_sub_id"`
+}
+
+// GDPR erasure pre-step: live subscriptions whose provider sub must be
+// canceled BEFORE the user row disappears — an erased member must never
+// keep being billed. provider_sub_id is the provider cancel handle.
+func (q *Queries) ListBillableSubscriptionsForErasure(ctx context.Context, userID pgtype.UUID) ([]ListBillableSubscriptionsForErasureRow, error) {
+	rows, err := q.db.Query(ctx, listBillableSubscriptionsForErasure, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListBillableSubscriptionsForErasureRow
+	for rows.Next() {
+		var i ListBillableSubscriptionsForErasureRow
+		if err := rows.Scan(&i.ID, &i.Provider, &i.ProviderSubID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listConsents = `-- name: ListConsents :many
 SELECT cr.id, cr.user_id, cr.consent_type, cr.granted, cr.policy_version,
  cr.ip_address, cr.user_agent, cr.created_at,
@@ -3199,9 +3360,9 @@ WHERE c.author_id = $1
 `
 
 type ListMentorshipShadowMediaFieldsRow struct {
-	ID          pgtype.UUID `json:"id"`
-	FieldValues []byte      `json:"field_values"`
-	OgImageUrl  *string     `json:"og_image_url"`
+	ID          pgtype.UUID     `json:"id"`
+	FieldValues json.RawMessage `json:"field_values"`
+	OgImageUrl  *string         `json:"og_image_url"`
 }
 
 // Companion to AnonymizeMentorshipShadowListings: returns the id and
@@ -3869,6 +4030,23 @@ func (q *Queries) RevokeConsent(ctx context.Context, arg RevokeConsentParams) er
 		arg.IpAddress,
 		arg.UserAgent,
 	)
+	return err
+}
+
+const scrubAppealTicketDescriptions = `-- name: ScrubAppealTicketDescriptions :exec
+UPDATE tickets SET description = '[erased]', updated_at = now()
+WHERE id IN (SELECT ticket_id FROM moderation_appeals
+             WHERE user_id = $1 AND ticket_id IS NOT NULL)
+`
+
+// §22 appeal tickets quote the appellant's free-text reason verbatim in the
+// description (see createAppealTicket). Erasure anonymizes
+// moderation_appeals.reason, so the ticket copy must be scrubbed in the same
+// pass or the personal data survives anonymization. The subject line is
+// staff-facing metadata derived from the moderated entity, not appellant
+// free text, so it is kept.
+func (q *Queries) ScrubAppealTicketDescriptions(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, scrubAppealTicketDescriptions, userID)
 	return err
 }
 

@@ -783,6 +783,28 @@ WHERE %s
 // guide_id or housing_guides.guide_id) before falling back to the
 // combination match.
 
+// PublishedGuideIDForContent resolves the canonical editorial reverse
+// link — the published, active guide whose guide_id points at this
+// content row (conventions/guide-tool-binding.md precedence step 1).
+// Returns pgx.ErrNoRows when nothing is canonically bound.
+func (s *Store) PublishedGuideIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
+	const q = `
+SELECT id FROM housing_guides
+WHERE guide_id = $1
+  AND status = 'published'
+  AND is_active = true
+ORDER BY created_at, id
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
 // SpaceIDByCountryGeoCode resolves a country-level geo space by its
 // geo_code (case-insensitive) — the reverse of the /geo/countries list
 // the editorial guide fields are sourced from.
@@ -859,10 +881,11 @@ LIMIT 1
 }
 
 // LinkGuideToContent stamps the bidirectional editorial link: the
-// housing_guides row's guide_id points at the guide content, and the
-// guide's field_values.guide_id is backfilled so the link becomes
-// explicit rather than computed (§97 precedent). field_values is
-// JSONB-merged, not rewritten — concurrent edits to other keys survive.
+// housing_guides row's guide_id points at the guide content (first-wins,
+// non-stealing per conventions/guide-tool-binding.md), and the guide's
+// field_values.guide_id is backfilled so the link becomes explicit rather
+// than computed (§97 precedent). field_values is JSONB-merged, not
+// rewritten — concurrent edits to other keys survive.
 func (s *Store) LinkGuideToContent(ctx context.Context, guideID, contentID pgtype.UUID) error {
 	// Both writes commit together (attestation tx precedent): a
 	// half-applied link would leave the housing row claiming a guide
@@ -873,10 +896,21 @@ func (s *Store) LinkGuideToContent(ctx context.Context, guideID, contentID pgtyp
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE housing_guides SET guide_id = $2, updated_at = now()
-		WHERE id = $1`, guideID, contentID); err != nil {
+	// Do not steal a guide row already canonically linked to another editorial
+	// guide. COALESCE keeps repeated publication idempotent and preserves the
+	// oldest claimed relationship — the same first-wins semantics as
+	// attestation, ECA, and credential (conventions/guide-tool-binding.md);
+	// the new content still carries its explicit mirror for fallback
+	// resolution, so neither claimant loses its deep link.
+	cmd, err := tx.Exec(ctx, `
+		UPDATE housing_guides
+		SET guide_id = COALESCE(guide_id, $2), updated_at = now()
+		WHERE id = $1`, guideID, contentID)
+	if err != nil {
 		return fmt.Errorf("housingguide: link guide to content: %w", err)
+	}
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -888,22 +922,6 @@ func (s *Store) LinkGuideToContent(ctx context.Context, guideID, contentID pgtyp
 		  AND guide_category = 'accommodation'
 		  AND deleted_at IS NULL`, contentID, guideID.String()); err != nil {
 		return fmt.Errorf("housingguide: backfill guide guide_id: %w", err)
-	}
-
-	// Re-claim hygiene: a previous guide that still holds this row in
-	// field_values.guide_id would keep matching the tool's slug resolver
-	// even though the row's own guide_id column now points here. Strip the
-	// stale field-side claim so exactly one guide owns the link.
-	if _, err := tx.Exec(ctx, `
-		UPDATE contents
-		SET field_values = field_values - 'guide_id',
-		    updated_at = now()
-		WHERE id != $1
-		  AND content_type = 'guide'
-		  AND guide_category = 'accommodation'
-		  AND deleted_at IS NULL
-		  AND field_values->>'guide_id' = $2`, contentID, guideID.String()); err != nil {
-		return fmt.Errorf("housingguide: clear stale guide_id claims: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

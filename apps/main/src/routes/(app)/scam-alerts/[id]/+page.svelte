@@ -15,6 +15,11 @@
 	import { breadcrumbJsonLd } from '#lib/seo/breadcrumbs.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const alert = $derived(data.alert);
@@ -27,7 +32,7 @@
 	const description = $derived(alert ? alert.description.slice(0, 160) : '');
 	// Section 26 — self-referencing canonical on the clean ID URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(alert ? `${page.url.origin}/scam-alerts/${alert.id}` : `${page.url.origin}/scam-alerts`);
+	const canonical = $derived(alert ? `${siteOrigin}/scam-alerts/${alert.id}` : `${siteOrigin}/scam-alerts`);
 	// SpecialAnnouncement JSON-LD (Section 26 — scam alerts are public-safety
 	// notices; the Article fallback carries the full report text).
 	const scamJsonLd = $derived(
@@ -108,8 +113,8 @@
 	{#if alert}
 		{@html safeJsonLdScript(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: t('scam_alerts.heading', 'Scam Alerts'), path: `${page.url.origin}/scam-alerts` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: t('scam_alerts.heading', 'Scam Alerts'), path: `${siteOrigin}/scam-alerts` },
 				{ name: title, path: canonical }
 			])
 		)}

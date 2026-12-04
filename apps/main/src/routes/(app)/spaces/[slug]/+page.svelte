@@ -1,20 +1,27 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { invalidateAll } from '$app/navigation';
 	import { t } from '#lib/i18n/index.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import { page } from '$app/state';
 	import {
-		Rss, MessageSquare, Users, Info, PenSquare, Search, BarChart3,
-		UserPlus, UserCheck, Loader2, BellOff, Bell, Flag, Pin, PinOff,
-		Check, X, Inbox, ChevronUp, ChevronDown, BookOpen, Star
+		Rss, MessageSquare, Users, Info, Search, BarChart3,
+		Loader2, Pin, PinOff,
+		Check, X, Inbox, ChevronUp, ChevronDown, BookOpen, Star,
+		CalendarDays, Layers, ArrowRight, UserPlus
 	, TriangleAlert, Radar } from 'lucide-svelte';
 	import ReportDialog from '#lib/components/profile/ReportDialog.svelte';
 	import SetSidebar from '#lib/components/shell/SetSidebar.svelte';
 	import SpaceSidebar from '#lib/components/spaces/SpaceSidebar.svelte';
+	import SpaceHeader from '#lib/components/spaces/SpaceHeader.svelte';
+	import QuickThreadComposer from '#lib/components/forum/QuickThreadComposer.svelte';
+	import SpaceCard from '#lib/components/spaces/SpaceCard.svelte';
 	import SpaceSettings from '#lib/components/spaces/SpaceSettings.svelte';
-	import ForumList from '#lib/components/forum/ForumList.svelte';
+	import SpaceCreationModal from '#lib/components/spaces/SpaceCreationModal.svelte';
+	import InviteModal from '#lib/components/spaces/InviteModal.svelte';
 	import { EmptyState, UrlTabs } from '#lib/components/ui/index.js';
+	import SpaceJoinButton from '#lib/components/ui/SpaceJoinButton.svelte';
 	import RadarItemRow from '#lib/components/RadarItemRow.svelte';
 	import type { UrlTab } from '#lib/components/ui/index.js';
 	import { api } from '#lib/api/client.js';
@@ -26,15 +33,22 @@
 	import NativeAd from '#lib/components/ads/NativeAd.svelte';
 	import DigestWidget from '#lib/components/digest/DigestWidget.svelte';
 	import { breadcrumbJsonLd } from '#lib/seo/breadcrumbs.js';
+	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
 	import type {
 		Space, SpaceContentItem, SpaceMember, SpaceModerator, SpaceRule,
-		SpacePermissionPreset, SpaceJoinRequest, WikiPageIndex, SpaceReview
+		SpacePermissionPreset, SpaceJoinRequest, WikiPageIndex, SpaceReview,
+		CalendarEntry, RadarItem, SpaceInvite, MySpaceInvite
 	} from '#lib/types/index.js';
 	import type { PageData } from './$types';
 import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 import { flagUrl } from '#lib/utils/flags.js';
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -73,15 +87,27 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		Math.max(0, Number(page.data.siteSettings?.['ads.native_feed_interval'] ?? 5) || 0)
 	);
 	const wikiEnabled = $derived(!!data.wikiEnabled);
+	const hasWiki = $derived(!!data.hasWiki);
 	const wikiPages = $derived<WikiPageIndex[]>(data.wikiPages ?? []);
 	const isUniversity = $derived(data.isUniversity ?? false);
-	// University spaces are typed via space_types.slug = 'university' (most
-	// carry level = 'custom'), so include isUniversity alongside the level set.
-	const isDestinationWiki = $derived(['country', 'state', 'city', 'university'].includes(space.level) || isUniversity);
-	// Geo spaces (country/state/city — ADR-005) are follow-only surfaces;
-	// the header Post CTA is hidden on them (posting lives on custom spaces).
-	const isGeoSpace = $derived(['country', 'state', 'city'].includes(space.level));
+	// §05 hub-redesign — tab gating mirrors the server load: geo covers
+	// country/state/city; primary = platform-run (geo ∪ university ∪
+	// explicitly marked); custom = member-created.
+	const isGeo = $derived(data.isGeo ?? false);
+	const isPrimary = $derived(data.isPrimary ?? false);
+	// Geo spaces are follow-only surfaces; the composer/Post CTA hide on them.
+	const isGeoSpace = $derived(isGeo);
 	const reviews = $derived<SpaceReview[]>(data.reviews ?? []);
+	const events = $derived<CalendarEntry[]>(data.events?.items ?? []);
+	const eventsTotal = $derived(data.events?.total ?? null);
+	const subspaces = $derived<Space[]>(data.subspaces ?? []);
+	const leaders = $derived(data.leaders ?? []);
+	const contributors = $derived(data.contributors ?? []);
+	// Header meta: "Lagos · Education" — space-type name (parents joined
+	// into locationLine further down, after the state declarations).
+	const typeName = $derived(
+		data.spaceTypes?.find((s) => s.id === space.space_type_id)?.name ?? ''
+	);
 
 	function formatWikiCategory(category: string): string {
 		return category.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase());
@@ -148,18 +174,34 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			slug: item.slug,
 			content_type: item.content_type,
 			author_id: item.author_id,
-			author_name: item.author_display_name || item.author_username || null,
+			author_name: item.author_name || item.author_display_name || item.author_username || null,
 			author_username: item.author_username ?? null,
 			author_avatar_url: item.author_avatar_url || null,
 			author_verified: item.author_verified,
 			author_verification_type: item.author_verification_type,
+			organization: item.organization ?? null,
 			created_at: item.published_at,
+			published_at: item.published_at,
+			excerpt: item.excerpt,
+			cover_image_url: item.cover_image_url ?? null,
 			view_count: item.view_count,
 			comment_count: item.comment_count,
+			reaction_count: item.reaction_count,
+			bookmark_count: item.bookmark_count,
+			vote_score: item.vote_score,
 			reading_time_minutes: item.read_time_minutes,
+			tags: item.tags,
+			journey_stage: item.journey_stage ?? null,
+			visa_route: item.visa_route ?? null,
+			source_country: item.source_country ?? null,
+			target_country: item.target_country ?? null,
+			guide_category: item.guide_category ?? null,
+			video_source_id: item.video_source_id ?? null,
+			duration_secs: item.video_duration_secs ?? null,
 			space_id: item.space_id,
-			space_name: space.name,
-			space_slug: space.slug
+			space_name: item.space_name ?? space.name,
+			space_slug: item.space_slug ?? space.slug,
+			space_avatar_url: item.space_avatar_url ?? null
 		};
 	}
 
@@ -175,7 +217,18 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			return null;
 		}
 	});
-	let activeTab = $state(untrack(() => page.url.searchParams.get('tab') ?? 'feed'));
+	// §05 hub-redesign — the tab set was renamed (feed→overview,
+	// forum→discussions, pinned folded into overview). Deep links carrying
+	// the old ?tab= values remap here so bookmarks keep working.
+	const LEGACY_TABS: Record<string, string> = {
+		feed: 'overview',
+		forum: 'discussions',
+		pinned: 'overview'
+	};
+	let activeTab = $state(untrack(() => {
+		const raw = page.url.searchParams.get('tab') ?? 'overview';
+		return LEGACY_TABS[raw] ?? raw;
+	}));
 	const canManage = $derived(data.isOwner || data.isModerator);
 
 	// Hydrate the Join button's initial state from the detail bundle's
@@ -247,28 +300,43 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	// data.pinned while mutations only touched feedItems (audit fix).
 	let pinnedItems = $state<SpaceContentItem[]>(untrack(() => data.pinned));
 
+	// §05 hub-redesign tab matrix — the canonical visible order is
+	// Overview | Discussion | Guide | Blog | Wiki | Stories | List |
+	// Events | Sub Spaces | Search | About; the remaining conditional/admin
+	// surfaces (Opportunities, Reviews, Requests, Analytics, Settings)
+	// append after About and drop into the "More" dropdown (UrlTabs
+	// autoOverflow) on narrow widths.
+	const hasEvents = $derived(data.calendarEnabled && (isGeo || isUniversity));
+	const hasSubspacesTab = $derived(isGeo);
 	const tabs = $derived<UrlTab[]>([
-		{ value: 'feed', label: t('space.tab.feed', 'Feed') },
-		...(space.level === 'country' ? [{ value: 'opportunities', label: t('space.tab.opportunities', 'Opportunities') }] : []),
-		...(pinnedItems.length > 0 ? [{ value: 'pinned', label: t('space.tab.pinned', 'Pinned') }] : []),
-		{ value: 'forum', label: t('space.tab.forum', 'Threads') },
+		{ value: 'overview', label: t('space.tab.overview', 'Overview') },
+		{ value: 'discussions', label: t('space.tab.discussions', 'Discussions') },
+		...(isPrimary ? [{ value: 'guides', label: t('space.tab.guides', 'Guides') }] : []),
+		...(isPrimary ? [{ value: 'blog', label: t('space.tab.blog', 'Blog') }] : []),
+		// Wiki is a primary-space surface (§05 hub matrix) — a custom space
+		// never shows the tab even if its space_type has a wiki config.
+		...(wikiEnabled && hasWiki && isPrimary
+			? [{ value: 'wiki', label: t('space.tab.wiki', 'Wiki') }]
+			: []),
+		...(isGeo ? [{ value: 'stories', label: t('space.tab.stories', 'Stories') }] : []),
+		{ value: 'members', label: t('space.tab.members', 'Members') },
+		...(hasEvents ? [{ value: 'events', label: t('space.tab.events', 'Events') }] : []),
+		...(hasSubspacesTab ? [{ value: 'subspaces', label: t('space.tab.subspaces', 'Subspaces') }] : []),
 		{ value: 'search', label: t('space.tab.search', 'Search') },
-		// §05 amendment — on follow-only primary spaces the members list is
-		// the follower set (join↔follow are coupled), so label it that way.
-		{ value: 'members', label: space.is_primary ? t('space.tab.followers', 'Followers') : t('space.tab.members', 'Members') },
-		...(isUniversity ? [{ value: 'reviews', label: t('space.tab.reviews', 'Reviews') }] : []),
 		{ value: 'about', label: t('space.tab.about', 'About') },
+		...(space.level === 'country' ? [{ value: 'opportunities', label: t('space.tab.opportunities', 'Opportunities') }] : []),
+		...(isUniversity ? [{ value: 'reviews', label: t('space.tab.reviews', 'Reviews') }] : []),
+		// Join requests — only shown for owner/moderator when joining_perm
+		// is 'request' (otherwise the tab is empty/irrelevant).
+		...(canManage && space.joining_perm === 'request'
+			? [{ value: 'requests', label: t('space.tab.requests', 'Requests') }]
+			: []),
 		// Analytics dashboard — space-admin only per JEOS §215 [auth,
 		// space-admin]. The server only returns analytics data to the space
 		// owner/moderators (403 → null otherwise), so the tab is hidden for
 		// guests and non-admin members.
 		...(authed && analytics
 			? [{ value: 'analytics', label: t('space.tab.analytics', 'Analytics') }]
-			: []),
-		// Join requests — only shown for owner/moderator when joining_perm
-		// is 'request' (otherwise the tab is empty/irrelevant).
-		...(canManage && space.joining_perm === 'request'
-			? [{ value: 'requests', label: t('space.tab.requests', 'Requests') }]
 			: []),
 		// Settings — visible only to the space owner or a moderator. The
 		// PATCH endpoint still enforces the same permission server-side.
@@ -278,11 +346,11 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	]);
 
 	// Clamp the active tab to the rendered set — an invalid ?tab= value (or a
-	// tab that disappears, e.g. 'pinned' after the last unpin) would
+	// tab that disappears, e.g. 'stories' on a custom space) would
 	// otherwise render a blank content area (audit fix).
 	$effect(() => {
 		if (!tabs.some((tab) => tab.value === activeTab)) {
-			activeTab = 'feed';
+			activeTab = 'overview';
 		}
 	});
 
@@ -291,6 +359,9 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	let searchResults = $state<SpaceContentItem[]>([]);
 	let searching = $state(false);
 	let searchError = $state('');
+	// True when results came from the ?q= content endpoint (full card rows)
+	// rather than Meilisearch's thin {id,title,slug,content_type} hits.
+	let searchResultsAreCards = $state(false);
 
 	async function runSearch() {
 		if (!searchQuery.trim()) {
@@ -321,11 +392,13 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					searchResults = [];
 				} else {
 					searchResults = fallback.data ?? [];
+					searchResultsAreCards = true;
 				}
 			} else {
 				searchResults = (res.data?.results ?? []).map(
 					(r) => r.item as unknown as SpaceContentItem
 				);
+				searchResultsAreCards = false;
 			}
 		} else {
 			// Guests: /spaces/{id}/search requires auth — fall back to the
@@ -337,6 +410,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				searchResults = [];
 			} else {
 				searchResults = res.data ?? [];
+				searchResultsAreCards = true;
 			}
 		}
 		searching = false;
@@ -346,14 +420,14 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	const description = $derived(space.description ?? `${space.name} on ${t('app.name')}`);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/spaces/${space.slug}`);
+	const canonical = $derived(`${siteOrigin}/spaces/${space.slug}`);
 
 	// BreadcrumbList JSON-LD (Section 26 — all pages with hierarchy).
 	const breadcrumbLd = $derived(
 		JSON.stringify(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: 'Spaces', path: `${page.url.origin}/spaces` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: 'Spaces', path: `${siteOrigin}/spaces` },
 				{ name: space.name, path: page.url.href }
 			])
 		)
@@ -371,6 +445,92 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	let membersLoading = $state(false);
 	let membersEnd = $derived(data.members.length < data.pageSize);
 
+	// Client-side load-more for the subspaces grid (page_offset paging on
+	// the same ?within=&member_created=1 query the SSR seeds — a geo space
+	// with more subspaces than one page would otherwise truncate silently).
+	let subspaceItems = $state<Space[]>(untrack(() => data.subspaces ?? []));
+	let subspacesLoading = $state(false);
+	let subspacesEnd = $derived(subspaces.length < data.pageSize);
+
+	// §05 hub-redesign — typed tab feeds (blog/stories/guides). Each keeps
+	// the SSR page + total and cursor-paginates on created_at like the
+	// overview feed.
+	interface TypedFeed {
+		items: SpaceContentItem[];
+		total: number | null;
+		loading: boolean;
+		end: boolean;
+		error: string;
+	}
+	function seedTypedFeed(feed: { items: SpaceContentItem[]; total: number | null }, pageSize = data.pageSize): TypedFeed {
+		return {
+			items: feed.items,
+			total: feed.total,
+			loading: false,
+			end: feed.items.length < pageSize,
+			error: ''
+		};
+	}
+	let blogFeed = $state<TypedFeed>(untrack(() => seedTypedFeed(data.blogFeed ?? { items: [], total: null })));
+	let storyFeed = $state<TypedFeed>(untrack(() => seedTypedFeed(data.storyFeed ?? { items: [], total: null })));
+	let guideFeed = $state<TypedFeed>(untrack(() => seedTypedFeed(data.guideFeed ?? { items: [], total: null })));
+	// Discussions tab — contents feed over the thread types (forum_thread +
+	// discussion anchor rows — §05 hub-redesign), seeded at forumPageSize.
+	let discussionFeed = $state<TypedFeed>(untrack(() => seedTypedFeed(data.discussionFeed ?? { items: [], total: null }, data.forumPageSize)));
+
+	function typedFeedFor(type: string): TypedFeed {
+		if (type === 'story') return storyFeed;
+		if (type === 'guide') return guideFeed;
+		if (type === 'forum_thread,discussion') return discussionFeed;
+		return blogFeed;
+	}
+
+	async function loadMoreTyped(type: 'blog_post' | 'story' | 'guide' | 'forum_thread,discussion') {
+		const feed = typedFeedFor(type);
+		if (feed.loading || feed.end) return;
+		const last = feed.items[feed.items.length - 1];
+		if (!last?.created_at) {
+			feed.end = true;
+			return;
+		}
+		feed.loading = true;
+		feed.error = '';
+		const pageSize = type === 'forum_thread,discussion' ? data.forumPageSize : data.pageSize;
+		const res = await api.get<SpaceContentItem[]>(
+			`/spaces/${space.slug}/content?type=${type}&page_size=${pageSize}&cursor=${encodeURIComponent(last.created_at)}&cursor_id=${encodeURIComponent(last.id)}`
+		);
+		if (res.error) {
+			// Surface the error and stay retryable — ending the feed on a
+			// transient failure would brick "Load more" until a reload.
+			feed.error = res.error.message;
+		} else if (res.data) {
+			feed.items = [...feed.items, ...res.data];
+			if (res.data.length < pageSize) feed.end = true;
+		}
+		feed.loading = false;
+	}
+
+	// Wiki tab — client-side title filter + popular list (featured first,
+	// then most recently updated — the index carries no view_count).
+	let wikiQuery = $state('');
+	const wikiFiltered = $derived.by(() => {
+		const q = wikiQuery.trim().toLowerCase();
+		if (!q) return wikiPages;
+		return wikiPages.filter((p) => p.title.toLowerCase().includes(q));
+	});
+	const popularWikiPages = $derived(
+		[...wikiPages]
+			.sort((a, b) =>
+				Number(b.is_featured) - Number(a.is_featured) ||
+				new Date(b.updated_at ?? 0).getTime() - new Date(a.updated_at ?? 0).getTime()
+			)
+			.slice(0, 5)
+	);
+
+	// Invite (custom spaces only) + create-subspace modals.
+	let inviteOpen = $state(false);
+	let createSubspaceOpen = $state(false);
+
 	// Moderators + rules + parent spaces — seeded from SSR, mutated client-side
 	// in the Settings tab. Re-seeds when the slug changes.
 	let moderators = $state<SpaceModerator[]>(untrack(() => data.moderators));
@@ -378,14 +538,80 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	let parentSpaces = $state<Space[]>(untrack(() => data.parentSpaces));
 
 	$effect(() => {
-		// Re-seed on SSR payload change (slug change).
+		// Re-seed on SSR payload change (slug change) — the page component
+		// persists across [slug] navigations, so every mutable that seeds
+		// from data must reset or the previous space's state bleeds over.
 		feedItems = data.content;
 		pinnedItems = data.pinned;
 		membersItems = data.members;
+		subspaceItems = data.subspaces ?? [];
 		moderators = data.moderators;
 		rules = data.rules;
 		parentSpaces = data.parentSpaces;
+		blogFeed = seedTypedFeed(data.blogFeed ?? { items: [], total: null });
+		storyFeed = seedTypedFeed(data.storyFeed ?? { items: [], total: null });
+		guideFeed = seedTypedFeed(data.guideFeed ?? { items: [], total: null });
+		discussionFeed = seedTypedFeed(data.discussionFeed ?? { items: [], total: null }, data.forumPageSize);
+		wikiQuery = '';
 		membersEnd = data.members.length < data.pageSize;
+		subspacesEnd = (data.subspaces ?? []).length < data.pageSize;
+		following = data.initiallyFollowing ?? false;
+		muted = data.isMuted ?? false;
+		feedError = '';
+		searchQuery = '';
+		searchResults = [];
+		searchResultsAreCards = false;
+		searching = false;
+		pinnedScamAlerts = [];
+		joinRequests = [];
+		requestsLoaded = false;
+		requestError = '';
+		requestActionId = null;
+		pendingInvites = [];
+		invitesLoaded = false;
+		invitesLoading = false;
+		invitesError = '';
+		inviteActionId = null;
+		myInvite = data.myInvite ?? null;
+		myInviteAction = null;
+		myInviteError = '';
+		inviteOpen = false;
+		createSubspaceOpen = false;
+		opportunitiesItems = data.opportunities;
+		opportunitiesLoaded = (data.opportunities ?? []).length > 0;
+		opportunitiesLoading = false;
+		opportunitiesError = '';
+		// Re-sync the tab to the URL on each new load — the component
+		// persists across [slug] navigations, so without this a carried-over
+		// ?tab= (or a stale in-state tab) renders a surface the URL doesn't
+		// ask for. untracked: UrlTabs' shallow ?tab= goto must NOT re-run
+		// this whole re-seed — only a fresh SSR payload (data.*) does.
+		const rawTab = untrack(() => page.url.searchParams.get('tab')) ?? 'overview';
+		activeTab = LEGACY_TABS[rawTab] ?? rawTab;
+	});
+
+	// Header meta line — parents joined ("Lagos · Delta State" for a city).
+	// Reads the mutable parentSpaces state so Settings edits reflect.
+	const locationLine = $derived(parentSpaces.map((p) => p.name).join(' · '));
+	// Stats strip over the cover — per-class set (§05 hub-redesign matrix).
+	const headerStats = $derived.by(() => {
+		const stats: { label: string; value: number }[] = [];
+		if (space.is_primary) {
+			stats.push({ label: t('space.stats.followers', 'Followers'), value: space.follower_count });
+		} else {
+			stats.push({ label: t('space.stats.members', 'Members'), value: space.member_count });
+		}
+		stats.push({ label: t('space.stats.discussions', 'Discussions'), value: space.discussion_count ?? 0 });
+		if (events.length > 0 || (eventsTotal ?? 0) > 0) {
+			stats.push({ label: t('space.stats.events', 'Events'), value: eventsTotal ?? events.length });
+		}
+		if ((guideFeed.total ?? 0) > 0) {
+			stats.push({ label: t('space.stats.guides', 'Guides'), value: guideFeed.total ?? 0 });
+		}
+		if (!space.is_primary) {
+			stats.push({ label: t('space.stats.posts', 'Posts'), value: space.post_count });
+		}
+		return stats;
 	});
 
 	async function loadMoreFeed() {
@@ -402,8 +628,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		feedLoading = true;
 		feedError = '';
 		try {
+			// Composite (created_at, id) cursor — items sharing the boundary
+			// timestamp (bulk-seeded rows) would otherwise be skipped.
 			const res = await api.get<SpaceContentItem[]>(
-				`/spaces/${space.slug}/content?page_size=${data.pageSize}&cursor=${encodeURIComponent(last.created_at)}`
+				`/spaces/${space.slug}/content?page_size=${data.pageSize}&cursor=${encodeURIComponent(last.created_at)}&cursor_id=${encodeURIComponent(last.id)}`
 			);
 			if (res.error) {
 				feedError = res.error.message;
@@ -447,6 +675,22 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			if (res.data.length < data.pageSize) membersEnd = true;
 		}
 		membersLoading = false;
+	}
+
+	async function loadMoreSubspaces() {
+		if (subspacesLoading || subspacesEnd) return;
+		subspacesLoading = true;
+		// Same ?within=&member_created=1 scope as the SSR fetch — offset by
+		// items already loaded, short page means the list is exhausted.
+		const res = await api.get<Space[]>(
+			`/spaces?within=${encodeURIComponent(space.slug)}&member_created=1&page_size=${data.pageSize}&page_offset=${subspaceItems.length}`
+		);
+		if (res.data) {
+			const seen = new Set(subspaceItems.map((s) => s.id));
+			subspaceItems = [...subspaceItems, ...res.data.filter((s) => !seen.has(s.id))];
+			if (res.data.length < data.pageSize) subspacesEnd = true;
+		}
+		subspacesLoading = false;
 	}
 
 	// --- Pinned post management (Ref: §05; POST/DELETE /spaces/{slug}/pinned) ---
@@ -573,6 +817,122 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			loadJoinRequests();
 		}
 	});
+
+	// Pending member invites — the Members-tab admin section that makes
+	// GET/DELETE /spaces/{slug}/invites reachable. Custom spaces only:
+	// primary spaces can't hold invites (§05), so the section stays off.
+	let pendingInvites = $state<SpaceInvite[]>([]);
+	let invitesLoading = $state(false);
+	let invitesLoaded = $state(false);
+	let invitesError = $state('');
+	let inviteActionId = $state<string | null>(null);
+
+	async function loadPendingInvites() {
+		if (invitesLoaded || invitesLoading) return;
+		invitesLoading = true;
+		invitesError = '';
+		const res = await api.get<SpaceInvite[]>(`/spaces/${space.slug}/invites?page_size=50`);
+		if (res.error) {
+			invitesError = res.error.message;
+		} else {
+			pendingInvites = res.data ?? [];
+		}
+		// Mark loaded even on failure — the effect re-fires whenever a
+		// tracked dep changes, so an uncached error would retry-storm.
+		// The error row's Retry button resets invitesLoaded instead.
+		invitesLoaded = true;
+		invitesLoading = false;
+	}
+
+	$effect(() => {
+		if (activeTab === 'members' && canManage && !isPrimary) {
+			loadPendingInvites();
+		}
+	});
+
+	async function revokeInvite(inviteId: string) {
+		if (inviteActionId) return;
+		inviteActionId = inviteId;
+		invitesError = '';
+		const res = await api.delete(`/spaces/${space.slug}/invites/${inviteId}`);
+		if (res.error) {
+			invitesError = res.error.message;
+		} else {
+			pendingInvites = pendingInvites.filter((i) => i.id !== inviteId);
+		}
+		inviteActionId = null;
+	}
+
+	// The viewer's own pending invite to THIS space — SSR-seeded; the
+	// space_invite notification's action_url lands here, so the banner is
+	// the decline surface the API can't otherwise reach. Accept runs the
+	// normal join flow (which resolves the invite server-side); decline
+	// flips it to 'declined' and frees the (space, invitee) pair.
+	let myInvite = $state<MySpaceInvite | null>(untrack(() => data.myInvite ?? null));
+	let myInviteAction = $state<'accept' | 'decline' | null>(null);
+	let myInviteError = $state('');
+
+	async function acceptInvite() {
+		if (!myInvite || myInviteAction) return;
+		myInviteAction = 'accept';
+		myInviteError = '';
+		const res = await api.post(`/spaces/${space.slug}/join`);
+		if (res.error) {
+			myInviteError = res.error.message;
+			myInviteAction = null;
+			return;
+		}
+		myInvite = null;
+		myInviteAction = null;
+		// Membership gates the composer, settings surface, and stats —
+		// re-run the load so the page reflects the new member state.
+		await invalidateAll();
+	}
+
+	async function declineInvite() {
+		if (!myInvite || myInviteAction) return;
+		myInviteAction = 'decline';
+		myInviteError = '';
+		const res = await api.post(`/me/space-invites/${myInvite.id}/decline`);
+		if (res.error) {
+			myInviteError = res.error.message;
+		} else {
+			myInvite = null;
+		}
+		myInviteAction = null;
+	}
+
+	// Opportunities (§73 intel radar, country spaces) — SSR-fetched only on
+	// a ?tab=opportunities deep link; UrlTabs switches shallowly (no load
+	// re-run), so a tab click lazy-fetches here instead.
+	let opportunitiesItems = $state<RadarItem[]>(untrack(() => data.opportunities));
+	let opportunitiesLoading = $state(false);
+	let opportunitiesLoaded = $state(untrack(() => (data.opportunities ?? []).length > 0));
+	let opportunitiesError = $state('');
+
+	$effect(() => {
+		if (
+			activeTab === 'opportunities' &&
+			space.level === 'country' &&
+			!opportunitiesLoaded &&
+			!opportunitiesLoading
+		) {
+			opportunitiesLoading = true;
+			opportunitiesError = '';
+			// The radar envelope is {items, next_cursor, …} — no data wrapper.
+			api.get<{ items?: RadarItem[] }>(
+				`/intel/radar?space_id=${space.id}&page_size=24`
+			).then((res) => {
+				if (res.error) {
+					opportunitiesError = res.error.message;
+				} else {
+					opportunitiesItems = res.data?.items ?? [];
+				}
+				opportunitiesLoaded = true;
+				opportunitiesLoading = false;
+			});
+		}
+	});
 </script>
 
 <svelte:head>
@@ -603,126 +963,86 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 </svelte:head>
 
 <SetSidebar>
-	<SpaceSidebar {space} rules={data.rules} {authed} logoUrl={spaceLogo} {initialJoined} {initialPending} isOwner={data.isOwner} following={data.initiallyFollowing} onFollowChange={(v) => (following = v)} achievements={data.achievements} members={data.members} />
+	<SpaceSidebar
+		{space}
+		rules={data.rules}
+		{authed}
+		logoUrl={spaceLogo}
+		{initialJoined}
+		{initialPending}
+		isOwner={data.isOwner}
+		following={data.initiallyFollowing}
+		onFollowChange={(v) => (following = v)}
+		achievements={data.achievements}
+		members={data.members}
+		{parentSpaces}
+		{typeName}
+		{events}
+		{leaders}
+		{contributors}
+		keywords={data.keywords}
+	/>
 </SetSidebar>
 
-<!-- Space header — cover banner + overlapping logo, follows ProfileHeader pattern -->
-<div class="mx-auto w-full max-w-3xl">
-<header class="border-b border-[var(--color-border)] bg-[var(--color-surface)]" use:imgLightbox>
-	<!-- Cover banner — image with dark fade at bottom, or gradient fallback.
-	     The dark fade at the bottom improves logo/title legibility. -->
-	<div class="relative h-32 overflow-hidden sm:h-40">
-		{#if data.headerUrl}
-			<img src={data.headerUrl} alt="" class="h-full w-full object-cover" />
-		{:else}
-			<!-- Visible gradient fallback — works in both light and dark mode -->
-			<div
-				class="h-full w-full"
-				style="background: linear-gradient(135deg, color-mix(in srgb, var(--color-primary) 30%, transparent) 0%, color-mix(in srgb, var(--color-primary) 8%, var(--color-surface-subtle)) 100%);"
-			></div>
-		{/if}
-		<!-- Dark fade at bottom — always applied, over both image and fallback -->
-		<div class="pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-black/70 via-black/30 to-transparent"></div>
-	</div>
-
-	<div class="relative px-4 pb-4">
-		<div class="-mt-12 flex flex-col gap-3 sm:-mt-16 sm:flex-row sm:items-end sm:gap-4">
-			<!-- Logo — overlaps the cover, falls back to first letter -->
-			{#if spaceLogo}
-				<img
-					src={spaceLogo}
-					alt={space.name}
-					class="h-24 w-24 shrink-0 rounded-[var(--radius-card)] border-4 border-[var(--color-surface)] bg-[var(--color-surface)] object-cover shadow-lg sm:h-28 sm:w-28"
-				/>
-			{:else}
-				<span
-					class="grid h-24 w-24 shrink-0 place-items-center rounded-[var(--radius-card)] border-4 border-[var(--color-surface)] bg-[var(--color-surface-subtle)] text-3xl font-bold text-[var(--color-primary-text)] shadow-lg sm:h-28 sm:w-28"
-				>
-					{space.name.charAt(0).toUpperCase()}
-				</span>
-			{/if}
-
-			<div class="flex-1 pb-1">
-				<div class="-translate-y-2">
-					<h1 class="text-xl font-bold text-white">{space.name}</h1>
-					<p class="text-sm font-medium capitalize text-white/80 dark:text-[var(--color-primary-text)]">{space.level} · {space.visibility}</p>
-				</div>
-				{#if space.description}
-					<p class="mt-1 line-clamp-2 text-sm text-[var(--color-text-subtle)]">{space.description}</p>
-				{/if}
-			</div>
-
-			<div class="flex shrink-0 items-center gap-2 pb-1">
-				{#if authed}
-				<button
-					type="button"
-					onclick={toggleMute}
-					disabled={mutePending}
-					aria-busy={mutePending}
-					title={muted ? t('space.unmute', 'Unmute') : t('space.mute', 'Mute')}
-					class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--color-border)] px-3 py-1.5 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
-				>
-					{#if mutePending}
-						<Loader2 size={16} class="animate-spin" />
-					{:else if muted}
-						<BellOff size={16} />
-					{:else}
-						<Bell size={16} />
-					{/if}
-				</button>
-				<button
-					type="button"
-					onclick={() => (reportOpen = true)}
-					title={t('space.report', 'Report')}
-					class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--color-border)] px-3 py-1.5 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)]"
-				>
-					<Flag size={16} />
-				</button>
-				{/if}
-				<!-- Follow renders for guests too — toggleFollow sends them to
-				     /login via requireAuthOrRedirect before touching the API. -->
-				<button
-					type="button"
-					onclick={toggleFollow}
-					disabled={followPending}
-					aria-busy={followPending}
-					class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition-colors disabled:opacity-50 {following
-						? 'border border-[var(--color-border)] text-[var(--color-text)] hover:bg-[var(--color-surface-subtle)]'
-						: 'bg-[var(--color-primary)] text-[var(--color-primary-contrast)] hover:bg-[var(--color-primary-hover)]'}"
-				>
-					{#if followPending}
-						<Loader2 size={16} class="animate-spin" />
-					{:else if following}
-						<UserCheck size={16} />
-						{t('profile.following_label', 'Following')}
-					{:else}
-						<UserPlus size={16} />
-						{t('profile.follow', 'Follow')}
-					{/if}
-				</button>
-				{#if wikiEnabled && isDestinationWiki}
-					<a
-						href="/wiki/{space.slug}"
-						class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--color-border)] px-4 py-1.5 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)]"
-					>
-						<BookOpen size={16} /> {t('space.wiki', 'Wiki')}
-					</a>
-				{/if}
-				{#if authed && !isGeoSpace}
-				<a
-					href="/create?type=blog_post&space={space.slug}"
-					class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--color-primary)] px-4 py-1.5 text-sm font-medium text-[var(--color-primary-contrast)] transition-colors hover:bg-[var(--color-primary-hover)]"
-				>
-					<PenSquare size={16} /> {t('space.post', 'Post')}
-				</a>
-				{/if}
-			</div>
-		</div>
-	</div>
-</header>
+<!-- Space header — mockup cover card w/ overlaid stats + actions -->
+<div class="mx-auto w-full max-w-3xl px-4 pt-4">
+	<SpaceHeader
+		{space}
+		logoUrl={spaceLogo}
+		headerUrl={data.headerUrl}
+		{locationLine}
+		{typeName}
+		stats={headerStats}
+		{authed}
+		{following}
+		{followPending}
+		{muted}
+		{mutePending}
+		showWikiLink={wikiEnabled && hasWiki && isPrimary}
+		canInvite={authed && !isPrimary}
+		onFollow={toggleFollow}
+		onMute={toggleMute}
+		onReport={() => (reportOpen = true)}
+		onInvite={() => (inviteOpen = true)}
+	/>
 </div>
 
-<div class="sticky top-0 z-[15] mx-auto w-full max-w-3xl"><UrlTabs {tabs} bind:value={activeTab} /></div>
+<!-- Pending-invite banner — the space_invite notification's action_url
+     lands on this page, so the banner is the invitee's accept/decline
+     surface (GET /me/space-invites seed, decline via /me/space-invites). -->
+{#if myInvite}
+	<div class="mx-auto w-full max-w-3xl px-4 pt-3">
+		<div class="flex flex-wrap items-center gap-3 rounded-[var(--radius-card)] border border-[var(--color-primary)]/30 bg-[var(--color-primary)]/5 px-4 py-3">
+			<UserPlus size={18} class="shrink-0 text-[var(--color-primary-text)]" />
+			<p class="min-w-0 flex-1 text-sm text-[var(--color-text)]">
+				{t('space.invited_banner', '{name} invited you to join this space', {
+					name: myInvite.inviter_display_name ?? myInvite.inviter_username ?? t('space.someone', 'Someone')
+				})}
+			</p>
+			{#if myInviteError}
+				<span class="text-xs text-red-600 dark:text-red-400">{myInviteError}</span>
+			{/if}
+			<button
+				type="button"
+				onclick={acceptInvite}
+				disabled={myInviteAction !== null}
+				class="shrink-0 rounded-[var(--radius)] bg-[var(--color-primary)] px-3.5 py-1.5 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90 disabled:opacity-50"
+			>
+				{myInviteAction === 'accept' ? t('common.loading') : t('space.invite_accept', 'Accept')}
+			</button>
+			<button
+				type="button"
+				onclick={declineInvite}
+				disabled={myInviteAction !== null}
+				class="shrink-0 rounded-[var(--radius)] border border-[var(--color-border)] px-3.5 py-1.5 text-sm font-medium text-[var(--color-text-subtle)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+			>
+				{myInviteAction === 'decline' ? t('common.loading') : t('space.invite_decline', 'Decline')}
+			</button>
+		</div>
+	</div>
+{/if}
+
+<div class="sticky top-0 z-[15] mx-auto w-full max-w-3xl"><UrlTabs {tabs} bind:value={activeTab} autoOverflow /></div>
 
 {#if pinnedScamAlerts.length > 0}
 	<div class="mx-auto w-full max-w-3xl px-4 pt-3">
@@ -744,15 +1064,76 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 
 <div class="isolate mx-auto w-full max-w-full" style="--page-gutter: 1rem">
 	<div class="mx-auto w-full max-w-3xl p-4">
-		{#if activeTab === 'feed'}
+		{#if activeTab === 'overview'}
+			<!-- Composer — custom/university spaces; geo hubs keep posting
+			     gated to their primary feed (§05 amendment). -->
+			{#if authed && !isGeoSpace}
+				<div class="mb-3">
+					<QuickThreadComposer {space} />
+				</div>
+			{/if}
 			<div class="mb-3">
 				<DigestWidget spaceId={space.id} digest={data.digest} />
 			</div>
-			{#if feedItems.length === 0}
+			<!-- Pinned fold-in (§05 hub-redesign): pinned items lead the
+			     overview stream, deduped from the feed below. -->
+			{#if pinnedItems.length > 0}
+				<div class="mb-3 flex flex-col gap-3">
+					{#each pinnedItems as item (item.id)}
+						<div class="group relative block">
+							<FeedCard item={toFeedItem(item)} style="daily" layout="stream" />
+							<span class="pointer-events-none absolute start-2 top-2 z-10 flex items-center gap-0.5 rounded-full bg-[var(--color-primary)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--color-primary-text)]">
+								<Pin size={10} /> {t('space.pinned', 'Pinned')}
+							</span>
+							{#if canManage}
+								<div class="absolute end-3 top-3 z-10 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+									<button
+										type="button"
+										disabled={reordering}
+										onclick={() => reorderPinned('up', item)}
+										class="grid h-7 w-7 place-items-center rounded-full text-[var(--color-muted)] hover:bg-[var(--color-surface)] disabled:opacity-50"
+										title={t('space.pinned_move_up', 'Move pinned up')}
+										aria-label={t('space.pinned_move_up', 'Move pinned up')}
+									>
+										<ChevronUp size={13} />
+									</button>
+									<button
+										type="button"
+										disabled={reordering}
+										onclick={() => reorderPinned('down', item)}
+										class="grid h-7 w-7 place-items-center rounded-full text-[var(--color-muted)] hover:bg-[var(--color-surface)] disabled:opacity-50"
+										title={t('space.pinned_move_down', 'Move pinned down')}
+										aria-label={t('space.pinned_move_down', 'Move pinned down')}
+									>
+										<ChevronDown size={13} />
+									</button>
+									<button
+										type="button"
+										disabled={pinningId === item.id}
+										onclick={() => togglePin(item)}
+										class="grid h-7 w-7 place-items-center rounded-full text-[var(--color-muted)] hover:bg-[var(--color-surface)] disabled:opacity-50"
+										title={t('space.unpin', 'Unpin')}
+										aria-label={t('space.unpin', 'Unpin')}
+									>
+										{#if pinningId === item.id}
+											<Loader2 size={13} class="animate-spin" />
+										{:else}
+											<PinOff size={13} />
+										{/if}
+									</button>
+								</div>
+							{/if}
+						</div>
+					{/each}
+				</div>
+			{/if}
+			{@const pinnedIds = new Set(pinnedItems.map((p) => p.id))}
+			{@const streamItems = feedItems.filter((f) => !pinnedIds.has(f.id))}
+			{#if feedItems.length === 0 && pinnedItems.length === 0}
 				<EmptyState icon={Rss} title={t('space.feed_empty', 'No posts yet')} />
-			{:else}
+			{:else if streamItems.length > 0}
 				<div class="flex flex-col gap-3">
-					{#each feedItems as item, i (item.id)}
+					{#each streamItems as item, i (item.id)}
 						{#if adInterval > 0 && i > 0 && i % adInterval === 0 && i / adInterval < 2 && i < feedItems.length - 1}
 							<NativeAd slot="native_space_feed" spaceId={space.id} pickIndex={Math.floor(i / adInterval) - 1} />
 						{/if}
@@ -826,70 +1207,318 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					</button>
 				{/if}
 			{/if}
-		{:else if activeTab === 'pinned'}
-			{#if pinnedItems.length === 0}
-				<EmptyState icon={Pin} title={t('space.pinned_empty', 'No pinned posts yet')} />
+		{:else if activeTab === 'events'}
+			<!-- Events tab (§86 calendar, geo + university) — upcoming entries
+			     for this destination with a link to the full calendar. -->
+			{#if events.length === 0}
+				<EmptyState icon={CalendarDays} title={t('space.events.empty', 'No upcoming events')} />
 			{:else}
-				<div class="flex flex-col gap-3">
-					{#each pinnedItems as item (item.id)}
-						<div class="group relative block">
-							<FeedCard
-								item={toFeedItem(item)}
-								style="daily"
-								layout="stream"
-							/>
-							<span class="pointer-events-none absolute start-2 top-2 z-10 flex items-center gap-0.5 rounded-full bg-[var(--color-primary)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--color-primary-text)]">
-								<Pin size={10} /> {t('space.pinned', 'Pinned')}
+				<ul class="divide-y divide-[var(--color-border)] rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)]">
+					{#each events as ev (ev.id)}
+						{@const dt = new Date(ev.occurs_at)}
+						<li class="flex items-center gap-3 p-3">
+							<span class="grid h-12 w-12 shrink-0 place-items-center rounded-[var(--radius)] bg-[var(--color-primary)]/10 text-[var(--color-primary-text)]">
+								<span class="text-center leading-tight">
+									<span class="block text-[10px] font-semibold uppercase">{dt.toLocaleDateString(undefined, { month: 'short', timeZone: ev.timezone || 'UTC' })}</span>
+									<span class="block text-lg font-bold">{dt.toLocaleDateString(undefined, { day: 'numeric', timeZone: ev.timezone || 'UTC' })}</span>
+								</span>
 							</span>
-							{#if canManage}
-								<div class="absolute end-3 top-3 z-10 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-									<button
-										type="button"
-										disabled={reordering}
-										onclick={() => reorderPinned('up', item)}
-										class="grid h-7 w-7 place-items-center rounded-full text-[var(--color-muted)] hover:bg-[var(--color-surface)] disabled:opacity-50"
-										title={t('space.pinned_move_up', 'Move pinned up')}
-										aria-label={t('space.pinned_move_up', 'Move pinned up')}
-									>
-										<ChevronUp size={13} />
-									</button>
-									<button
-										type="button"
-										disabled={reordering}
-										onclick={() => reorderPinned('down', item)}
-										class="grid h-7 w-7 place-items-center rounded-full text-[var(--color-muted)] hover:bg-[var(--color-surface)] disabled:opacity-50"
-										title={t('space.pinned_move_down', 'Move pinned down')}
-										aria-label={t('space.pinned_move_down', 'Move pinned down')}
-									>
-										<ChevronDown size={13} />
-									</button>
-									<button
-										type="button"
-										disabled={pinningId === item.id}
-										onclick={() => togglePin(item)}
-										class="grid h-7 w-7 place-items-center rounded-full text-[var(--color-muted)] hover:bg-[var(--color-surface)] disabled:opacity-50"
-										title={t('space.unpin', 'Unpin')}
-										aria-label={t('space.unpin', 'Unpin')}
-									>
-										{#if pinningId === item.id}
-											<Loader2 size={13} class="animate-spin" />
-										{:else}
-											<PinOff size={13} />
-										{/if}
-									</button>
-								</div>
+							<span class="min-w-0 flex-1">
+								<span class="block truncate text-sm font-medium text-[var(--color-text)]">{ev.title}</span>
+								<span class="block truncate text-xs text-[var(--color-muted)]">
+									{dt.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit', timeZone: ev.timezone || 'UTC' })}
+									{#if ev.category} · {ev.category.replace(/_/g, ' ')}{/if}
+								</span>
+							</span>
+							{#if ev.source_url}
+								<a
+									href={ev.source_url}
+									target="_blank"
+									rel="noopener noreferrer"
+									class="shrink-0 rounded-full border border-[var(--color-border)] px-3 py-1 text-xs font-medium text-[var(--color-text)] hover:bg-[var(--color-surface-subtle)]"
+								>
+									{t('space.events.source', 'Details')}
+								</a>
 							{/if}
-						</div>
+						</li>
 					{/each}
+				</ul>
+				<div class="mt-3 text-center">
+					<a href="/calendar?dest={space.id}" class="text-sm font-medium text-[var(--color-primary-text)] hover:underline">
+						{t('space.events.view_all', 'View all events')} →
+					</a>
 				</div>
 			{/if}
-		{:else if activeTab === 'forum'}
-			{#if data.forumThreads.length === 0}
+		{:else if activeTab === 'blog' || activeTab === 'stories' || activeTab === 'guides'}
+			<!-- Type-filtered feeds (§05 hub-redesign) — blog_post on primary,
+			     story on geo, guide on primary; each cursor-paginates. -->
+			{@const tf = activeTab === 'stories' ? storyFeed : activeTab === 'guides' ? guideFeed : blogFeed}
+			{@const tfType = activeTab === 'stories' ? 'story' : activeTab === 'guides' ? 'guide' : 'blog_post'}
+			{#if tf.items.length === 0}
+				<EmptyState
+					icon={BookOpen}
+					title={activeTab === 'stories'
+						? t('space.stories_empty', 'No stories yet')
+						: activeTab === 'guides'
+							? t('space.guides_empty', 'No guides yet')
+							: t('space.blog_empty', 'No posts yet')}
+				/>
+			{:else}
+				<div class="flex flex-col gap-3">
+					{#each tf.items as item (item.id)}
+						<FeedCard item={toFeedItem(item)} style="daily" layout="stream" />
+					{/each}
+				</div>
+				{#if !tf.end}
+					{#if tf.error}
+						<p class="mx-auto mt-3 text-center text-sm text-red-600 dark:text-red-400">{tf.error}</p>
+					{/if}
+					<button
+						type="button"
+						onclick={() => loadMoreTyped(tfType)}
+						disabled={tf.loading}
+						class="mx-auto mt-3 block rounded-[var(--radius)] border border-[var(--color-border)] px-4 py-2 text-sm text-[var(--color-text-subtle)] hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+					>
+						{tf.loading ? t('common.loading') : t('feed.load_more', 'Load more')}
+					</button>
+				{/if}
+			{/if}
+		{:else if activeTab === 'wiki'}
+			<!-- Wiki/Knowledge tab (§05 hub-redesign, primary spaces) — search,
+			     browse-by-category cards, popular articles, suggest CTA. -->
+			<section class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+				<div class="flex items-start justify-between gap-3">
+					<div>
+						<h2 class="text-base font-semibold text-[var(--color-text)]">
+							{t('space.wiki_tab.title', '{space} Community Wiki').replace('{space}', space.name)}
+						</h2>
+						<p class="mt-0.5 text-sm text-[var(--color-text-subtle)]">
+							{t('space.wiki_tab.subtitle', 'Everything you need to know, written and maintained by the community.')}
+						</p>
+					</div>
+					<a
+						href="/wiki/{encodeURIComponent(space.slug)}/create"
+						class="shrink-0 rounded-full border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] hover:bg-[var(--color-surface-subtle)]"
+					>
+						{t('space.wiki_tab.suggest', 'Suggest an article')}
+					</a>
+				</div>
+
+				<div class="mt-3 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 focus-within:border-[var(--color-primary)]">
+					<Search size={16} class="text-[var(--color-muted)]" />
+					<input
+						type="search"
+						bind:value={wikiQuery}
+						placeholder={t('space.wiki_tab.search_placeholder', 'Search the wiki…')}
+						class="w-full appearance-none border-0 bg-transparent text-sm text-[var(--color-text)] outline-none ring-0 placeholder:text-[var(--color-muted)]"
+					/>
+				</div>
+
+				{#if wikiQuery.trim()}
+					{#if wikiFiltered.length === 0}
+						<p class="py-6 text-center text-sm text-[var(--color-muted)]">{t('space.no_search_results', 'No results found')}</p>
+					{:else}
+						<ul class="mt-3 space-y-1.5">
+							{#each wikiFiltered as wikiPage (wikiPage.id)}
+								<li>
+									<a
+										href="/wiki/{encodeURIComponent(space.slug)}/{encodeURIComponent(wikiPage.slug)}"
+										class="flex items-center justify-between rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-sm transition-colors hover:border-[var(--color-primary)] hover:bg-[var(--color-surface)]"
+									>
+										<span class="font-medium text-[var(--color-text)]">{wikiPage.title}</span>
+										{#if wikiPage.is_featured}
+											<Star size={12} class="shrink-0 text-[var(--color-warning)]" role="img" aria-label={t('wiki.featured', 'Featured')} />
+										{/if}
+									</a>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				{:else}
+					{#if wikiGroups.length > 0}
+						<div class="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
+							{#each wikiGroups as group (group.category)}
+								{@const CatIcon = categoryIconResolved(group.category)}
+								{@const tint = categoryTint(group.category)}
+								<a
+									href={group.pageSlug
+										? `/wiki/${encodeURIComponent(space.slug)}/${encodeURIComponent(group.pageSlug)}`
+										: `/wiki/${encodeURIComponent(space.slug)}#${encodeURIComponent(group.category)}`}
+									class="rounded-[var(--radius)] border border-[var(--color-border)] p-3 transition-colors hover:border-[var(--color-primary)]"
+								>
+									<span
+										class="mb-2 grid h-8 w-8 place-items-center rounded-[var(--radius)]"
+										style="background:{tint.bg};color:{tint.fg}"
+									>
+										<CatIcon size={16} />
+									</span>
+									<span class="block text-sm font-medium text-[var(--color-text)]">{group.label}</span>
+									<span class="block text-xs text-[var(--color-muted)]">
+										{t('space.wiki_tab.pages_count', '{n} articles').replace('{n}', String(group.pages.length))}
+									</span>
+								</a>
+							{/each}
+						</div>
+					{/if}
+					{#if popularWikiPages.length > 0}
+						<h3 class="mt-4 text-xs font-semibold uppercase tracking-wide text-[var(--color-muted)]">
+							{t('space.wiki_tab.popular', 'Popular articles')}
+						</h3>
+						<ul class="mt-2 divide-y divide-[var(--color-border)]">
+							{#each popularWikiPages as wikiPage (wikiPage.id)}
+								<li>
+									<a
+										href="/wiki/{encodeURIComponent(space.slug)}/{encodeURIComponent(wikiPage.slug)}"
+										class="flex items-center justify-between py-2 text-sm transition-colors hover:text-[var(--color-primary-text)]"
+									>
+										<span class="font-medium text-[var(--color-text)]">{wikiPage.title}</span>
+										{#if wikiPage.is_featured}
+											<Star size={12} class="shrink-0 text-[var(--color-warning)]" role="img" aria-label={t('wiki.featured', 'Featured')} />
+										{/if}
+									</a>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+					<a
+						href="/wiki/{encodeURIComponent(space.slug)}"
+						class="mt-4 inline-flex items-center gap-1 text-sm font-medium text-[var(--color-primary-text)] hover:underline"
+					>
+						{t('space.wiki_tab.explore_all', 'Explore all wiki articles')}
+						<ArrowRight size={14} class="rtl:-scale-x-100" />
+					</a>
+				{/if}
+			</section>
+		{:else if activeTab === 'subspaces'}
+			<!-- Subspaces tab (§05 hub-redesign, geo only) — member-created
+			     communities under this destination + create CTA. -->
+			{#if subspaceItems.length === 0}
+				<EmptyState icon={Layers} title={t('space.subspaces_empty', 'No subspaces yet')} />
+			{:else}
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					{#each subspaceItems as sub (sub.id)}
+						<SpaceCard space={sub}>
+							{#snippet actions()}
+								<SpaceJoinButton
+									entityId={sub.id}
+									entitySlug={sub.slug}
+									initiallyJoined={sub.is_member ?? false}
+									initiallyPending={sub.is_pending ?? false}
+									initiallyFollowing={sub.is_following ?? false}
+									compact
+									followOnly={!!sub.is_primary}
+								/>
+							{/snippet}
+						</SpaceCard>
+					{/each}
+				</div>
+				{#if !subspacesEnd}
+					<button
+						type="button"
+						onclick={loadMoreSubspaces}
+						disabled={subspacesLoading}
+						class="mx-auto mt-3 block rounded-[var(--radius)] border border-[var(--color-border)] px-4 py-2 text-sm text-[var(--color-text-subtle)] hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+					>
+						{subspacesLoading ? t('common.loading') : t('feed.load_more', 'Load more')}
+					</button>
+				{/if}
+			{/if}
+			{#if authed}
+				<button
+					type="button"
+					onclick={() => (createSubspaceOpen = true)}
+					class="mt-4 flex w-full items-center justify-center gap-2 rounded-[var(--radius-card)] border border-dashed border-[var(--color-border)] px-4 py-3 text-sm font-medium text-[var(--color-text-subtle)] transition-colors hover:border-[var(--color-primary)] hover:text-[var(--color-text)]"
+				>
+					<Layers size={16} /> {t('space.subspaces_create', 'Create a new subspace')}
+				</button>
+			{:else}
+				<a
+					href="/login?redirect={encodeURIComponent(page.url.pathname)}"
+					class="mt-4 flex w-full items-center justify-center gap-2 rounded-[var(--radius-card)] border border-dashed border-[var(--color-border)] px-4 py-3 text-sm font-medium text-[var(--color-text-subtle)] transition-colors hover:border-[var(--color-primary)] hover:text-[var(--color-text)]"
+				>
+					<Layers size={16} /> {t('space.subspaces_create', 'Create a new subspace')}
+				</a>
+			{/if}
+		{:else if activeTab === 'discussions'}
+			<!-- §05 hub-redesign — contents feed over the thread types
+			     (forum_thread + discussion anchor rows); /thread?space_id=
+			     misses anchored discussions. -->
+			{#if discussionFeed.items.length === 0}
 				<EmptyState icon={MessageSquare} title={t('space.forum_empty', 'No discussions yet')} />
 			{:else}
-				<ForumList threads={data.forumThreads} pageSize={data.forumPageSize} loadError={false} />
+				<div class="flex flex-col gap-3">
+					{#each discussionFeed.items as item (item.id)}
+						<FeedCard item={toFeedItem(item)} style="daily" layout="stream" threadDefault voteRail />
+					{/each}
+				</div>
+				{#if !discussionFeed.end}
+					{#if discussionFeed.error}
+						<p class="mx-auto mt-3 text-center text-sm text-red-600 dark:text-red-400">{discussionFeed.error}</p>
+					{/if}
+					<button
+						type="button"
+						onclick={() => loadMoreTyped('forum_thread,discussion')}
+						disabled={discussionFeed.loading}
+						class="mx-auto mt-3 block rounded-[var(--radius)] border border-[var(--color-border)] px-4 py-2 text-sm text-[var(--color-text-subtle)] hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
+					>
+						{discussionFeed.loading ? t('common.loading') : t('feed.load_more', 'Load more')}
+					</button>
+				{/if}
 			{/if}
 		{:else if activeTab === 'members'}
+			<!-- Pending invites (custom spaces, owner/moderator only) — the
+			     admin surface for GET/DELETE /spaces/{slug}/invites. -->
+			{#if canManage && !isPrimary && (invitesLoading || invitesError || pendingInvites.length > 0)}
+				<div class="mb-4 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+					<h3 class="mb-3 flex items-center gap-2 text-sm font-semibold text-[var(--color-text)]">
+						<UserPlus size={15} />
+						{t('space.invites_pending', 'Pending invites')}
+					</h3>
+					{#if invitesError}
+						<p class="mb-2 flex items-center gap-2 text-sm text-red-600 dark:text-red-400">
+							<span class="min-w-0 flex-1">{invitesError}</span>
+							<button
+								type="button"
+								onclick={() => { invitesLoaded = false; loadPendingInvites(); }}
+								class="shrink-0 text-xs font-medium text-[var(--color-primary-text)] hover:underline"
+							>
+								{t('common.retry', 'Retry')}
+							</button>
+						</p>
+					{/if}
+					{#if invitesLoading}
+						<p class="py-2 text-sm text-[var(--color-muted)]">{t('common.loading', 'Loading…')}</p>
+					{:else}
+						<ul class="space-y-2">
+							{#each pendingInvites as invite (invite.id)}
+								<li class="flex items-center gap-3 rounded-[var(--radius)] border border-[var(--color-border)] p-2.5">
+									{#if invite.invitee_avatar_url}
+										<img src={remoteImageUrl(invite.invitee_avatar_url)} alt="" class="h-8 w-8 rounded-full object-cover" />
+									{:else}
+										<span class="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--color-surface-subtle)] text-xs font-medium text-[var(--color-text-subtle)]">
+											{(invite.invitee_display_name ?? invite.invitee_username ?? '?').charAt(0).toUpperCase()}
+										</span>
+									{/if}
+									<span class="min-w-0 flex-1">
+										<span class="block truncate text-sm font-medium text-[var(--color-text)]">{invite.invitee_display_name ?? invite.invitee_username}</span>
+										<span class="block text-xs text-[var(--color-muted)]">
+											{t('space.invited_by', 'Invited by {name}', { name: invite.inviter_display_name ?? invite.inviter_username ?? '' })}
+										</span>
+									</span>
+									<button
+										type="button"
+										onclick={() => revokeInvite(invite.id)}
+										disabled={inviteActionId === invite.id}
+										class="shrink-0 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1 text-xs font-medium text-[var(--color-text-subtle)] transition-colors hover:bg-[var(--color-surface-subtle)] hover:text-red-600 disabled:opacity-50"
+									>
+										{inviteActionId === invite.id ? t('common.loading') : t('space.invite_revoke', 'Revoke')}
+									</button>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+			{/if}
 			{#if membersItems.length === 0}
 				<EmptyState icon={Users} title={t('space.members_empty', 'No members yet')} />
 			{:else}
@@ -935,7 +1564,11 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			{/if}
 		{:else if activeTab === 'opportunities'}
 			<div class="p-4">
-				{#if data.opportunities.length === 0}
+				{#if opportunitiesLoading}
+					<p class="py-8 text-center text-sm text-[var(--color-muted)]">{t('common.loading', 'Loading…')}</p>
+				{:else if opportunitiesError}
+					<p class="py-8 text-center text-sm text-red-600 dark:text-red-400">{opportunitiesError}</p>
+				{:else if opportunitiesItems.length === 0}
 					<EmptyState
 						icon={Radar}
 						title={t('space.opportunities_empty', 'No opportunities for this destination yet')}
@@ -943,7 +1576,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					/>
 				{:else}
 					<div class="space-y-2">
-						{#each data.opportunities as item (item.id)}
+						{#each opportunitiesItems as item (item.id)}
 							<RadarItemRow {item} />
 						{/each}
 					</div>
@@ -965,55 +1598,8 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 					<EmptyState icon={Info} title={t('space.no_about', 'No description yet')} />
 				{/if}
 
-				{#if isDestinationWiki && wikiEnabled}
-					<div class="mt-4 border-t border-[var(--color-border)] pt-4">
-						<h2 class="mb-2 text-sm font-medium text-[var(--color-text)]">{t('space.community_wiki', 'Community Wiki')}</h2>
-						{#if wikiGroups.length > 0}
-							<div class="mb-3 space-y-3">
-								{#each wikiGroups as group (group.category)}
-									<div>
-										<h3 class="text-xs font-medium uppercase tracking-wide text-[var(--color-muted)]">{group.label}</h3>
-										{#if group.pages.length > 0}
-											<ul class="mt-1.5 space-y-2">
-												{#each group.pages as wikiPage (wikiPage.id)}
-													<li>
-														<a
-															href="/wiki/{encodeURIComponent(space.slug)}/{encodeURIComponent(wikiPage.slug)}"
-															class="flex items-center justify-between rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-sm transition-colors hover:border-[var(--color-primary)] hover:bg-[var(--color-surface)]"
-														>
-															<span class="font-medium text-[var(--color-text)]">{wikiPage.title}</span>
-															{#if wikiPage.is_featured}
-																<Star size={12} class="shrink-0 text-[var(--color-warning)]" role="img" aria-label={t('wiki.featured', 'Featured')} />
-															{/if}
-														</a>
-													</li>
-												{/each}
-											</ul>
-										{:else if group.pageSlug}
-											<a
-												href="/wiki/{encodeURIComponent(space.slug)}/{encodeURIComponent(group.pageSlug)}"
-												class="mt-1.5 inline-flex items-center gap-1 text-sm text-[var(--color-primary-text)] hover:underline"
-											>
-												{t('space.view_wiki_category', 'Browse {label}', { label: group.label })}
-												<span aria-hidden="true"><span class="inline-block rtl:-scale-x-100">→</span></span>
-											</a>
-										{/if}
-									</div>
-								{/each}
-							</div>
-						{:else}
-							<p class="mb-3 text-sm text-[var(--color-text-subtle)]">{t('space.no_wiki_pages', 'No community wiki pages yet.')}</p>
-						{/if}
-						<a
-							href="/wiki/{encodeURIComponent(space.slug)}"
-							class="inline-flex items-center gap-1 text-sm font-medium text-[var(--color-primary-text)] hover:underline"
-						>
-							{t('space.view_wiki', 'View wiki')}
-							<span aria-hidden="true"><span class="inline-block rtl:-scale-x-100">→</span></span>
-						</a>
-					</div>
-				{/if}
-
+				<!-- Community wiki moved to the dedicated Wiki tab (§05
+				     hub-redesign); About keeps the Wikipedia extract only. -->
 				{#if wikiData}
 					<div class="mt-4 border-t border-[var(--color-border)] pt-4" use:imgLightbox>
 						<h2 class="mb-2 text-sm font-medium text-[var(--color-text)]">{t('space.wiki_summary', 'From Wikipedia')}</h2>
@@ -1056,14 +1642,22 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			{:else if searchQuery.trim() && searchResults.length === 0}
 				<EmptyState icon={Search} title={t('space.no_search_results', 'No results found')} />
 			{:else if searchResults.length > 0}
-				<div class="divide-y divide-[var(--color-border)] overflow-hidden rounded-[var(--radius-card)] bg-[var(--color-surface)]">
-					{#each searchResults as item (item.id)}
-						<a href="/content/{item.slug}" class="block p-4 transition-colors hover:bg-[var(--color-surface-subtle)]">
-							<h3 class="text-sm font-medium text-[var(--color-text)]">{item.title}</h3>
-							<p class="mt-1 text-xs text-[var(--color-muted)]">{item.content_type}</p>
-						</a>
-					{/each}
-				</div>
+				{#if searchResultsAreCards}
+					<div class="flex flex-col gap-3">
+						{#each searchResults as item (item.id)}
+							<FeedCard item={toFeedItem(item)} style="daily" layout="stream" />
+						{/each}
+					</div>
+				{:else}
+					<div class="divide-y divide-[var(--color-border)] overflow-hidden rounded-[var(--radius-card)] bg-[var(--color-surface)]">
+						{#each searchResults as item (item.id)}
+							<a href="/content/{item.slug}" class="block p-4 transition-colors hover:bg-[var(--color-surface-subtle)]">
+								<h3 class="text-sm font-medium text-[var(--color-text)]">{item.title}</h3>
+								<p class="mt-1 text-xs text-[var(--color-muted)]">{item.content_type}</p>
+							</a>
+						{/each}
+					</div>
+				{/if}
 			{/if}
 		{:else if activeTab === 'analytics'}
 			<!-- Analytics tab (Phase 08.10) -->
@@ -1132,7 +1726,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 									</span>
 								{/if}
 								<a href="/u/{req.username}" class="min-w-0 flex-1">
-									<span class="block truncate text-sm font-medium text-[var(--color-text)]">{req.display_name ?? req.username}</span>
+									<span class="flex items-center gap-1 truncate text-sm font-medium text-[var(--color-text)]"><span class="truncate">{req.display_name ?? req.username}</span><VerifiedBadge verified={req.verified} type={req.verification_type} size={14} /></span>
 									<span class="block text-xs text-[var(--color-muted)]">@{req.username}</span>
 								</a>
 								<div class="flex shrink-0 items-center gap-2">
@@ -1176,7 +1770,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						{#each reviews as review (review.id)}
 							<article class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
 								<div class="mb-2 flex items-center justify-between">
-									<span class="text-sm font-medium text-[var(--color-text)]">{review.author_name}</span>
+									<span class="flex items-center gap-1 text-sm font-medium text-[var(--color-text)]"><span class="truncate">{review.author_name}</span><VerifiedBadge verified={review.author_verified} type={review.author_verification_type} size={14} /></span>
 									<span class="text-xs text-[var(--color-muted)]">{new Date(review.created_at).toLocaleDateString()}</span>
 								</div>
 								<div class="mb-2 flex items-center gap-0.5">
@@ -1214,3 +1808,14 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 
 <!-- Report space dialog — POST /spaces/{id}/report (Section 51) -->
 <ReportDialog bind:open={reportOpen} entityType="space" entityId={space.id} entityName={space.name} />
+
+<!-- Member-invite modal (§05 hub-redesign) — custom spaces only. -->
+{#if authed && !isPrimary}
+	<InviteModal bind:open={inviteOpen} {space} onsent={() => (invitesLoaded = false)} />
+{/if}
+
+<!-- Create-subspace modal (§05 hub-redesign) — geo parents pre-attach
+     via parent_space_ids. -->
+{#if authed && isGeo}
+	<SpaceCreationModal bind:open={createSubspaceOpen} presetParentSpace={{ id: space.id, name: space.name }} />
+{/if}

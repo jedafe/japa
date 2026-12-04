@@ -4,6 +4,8 @@
 	import { goto, invalidateAll } from '$app/navigation';
 	import { t, i18n } from '#lib/i18n/index.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
+	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
+	import ThreadSpaceChip from '#lib/components/thread/ThreadSpaceChip.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import { ArrowLeft, CheckCircle2, Eye, MessageSquare, Bookmark, Share2, Flag, Pencil, Save, Trash2, X, Loader2, Plus, MoreVertical } from 'lucide-svelte';
 	import { Menu, MenuItem, MenuSeparator } from '#lib/components/ui/index.js';
@@ -29,6 +31,11 @@ import { contentHref } from '#lib/utils/contentLink.js';
 
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	// /thread/{slug} forum-kind payload — identical to the former
 	// (app)/forum/[slug] page data (thread-rename spec: forum render
 	// unchanged).
@@ -75,12 +82,11 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			? t('forum.anonymous', 'Anonymous')
 			: thread.author_display_name || thread.author_username || t('forum.member', 'Member')
 	);
-	const spaceHref = $derived(thread.space_slug ? `/spaces/${thread.space_slug}` : null);
 
 	const title = $derived(`${thread.title} — ${t('forum.list_title', 'Threads')}`);
 	// Section 26 — self-referencing canonical on the clean slug URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/thread/${thread.slug}`);
+	const canonical = $derived(`${siteOrigin}/thread/${thread.slug}`);
 	const description = $derived(tiptapExcerpt(thread.body, 160));
 
 	// BUG-013: use the backend-provided JSON-LD (which includes the
@@ -113,14 +119,14 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			breadcrumbJsonLd(
 				thread.space_slug
 					? [
-							{ name: 'Home', path: page.url.origin },
-							{ name: 'Threads', path: `${page.url.origin}/thread` },
-							{ name: thread.space_name ?? thread.space_slug, path: `${page.url.origin}/spaces/${thread.space_slug}` },
+							{ name: 'Home', path: siteOrigin },
+							{ name: 'Threads', path: `${siteOrigin}/thread` },
+							{ name: thread.space_name ?? thread.space_slug, path: `${siteOrigin}/spaces/${thread.space_slug}` },
 							{ name: thread.title, path: canonical }
 						]
 					: [
-							{ name: 'Home', path: page.url.origin },
-							{ name: 'Threads', path: `${page.url.origin}/thread` },
+							{ name: 'Home', path: siteOrigin },
+							{ name: 'Threads', path: `${siteOrigin}/thread` },
 							{ name: thread.title, path: canonical }
 						]
 			)
@@ -507,6 +513,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	</a>
 
 	<article class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-6">
+		{#if thread.space_name}
+			<ThreadSpaceChip id={thread.space_id} slug={thread.space_slug} name={thread.space_name} />
+		{/if}
+
 		<!-- Header — author avatar in the left gutter (universal comment-style
 		     layout; thread voting lives in the footer action row). -->
 		<div class="flex items-start gap-3">
@@ -563,17 +573,11 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 							{/snippet}
 						</UserHoverCard>
 					{/if}
-					{#if thread.space_name}
-						<span>·</span>
-						<span class="text-[var(--color-text-subtle)]">
-							{#if spaceHref}<a href={spaceHref} class="hover:underline">{thread.space_name}</a>{:else}{thread.space_name}{/if}
-						</span>
-					{/if}
-					{#if time}<span>·</span><span>{time}</span>{/if}
-					{#if thread.is_edited}<span>·</span><span class="italic">{t('forum.edited', 'edited')}</span>{/if}
+					{#if time}<span class="hidden sm:inline">·</span><span class="hidden sm:inline">{time}</span>{/if}
+					{#if thread.is_edited}<span class="hidden sm:inline">·</span><span class="hidden italic sm:inline">{t('forum.edited', 'edited')}</span>{/if}
 					{#if thread.view_count != null}
-						<span>·</span>
-						<span class="flex items-center gap-1">
+						<span class="hidden sm:inline">·</span>
+						<span class="hidden items-center gap-1 sm:flex">
 							<Eye size={12} /> {thread.view_count} {t('content.views', 'views')}
 						</span>
 					{/if}
@@ -591,6 +595,35 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						</span>
 					</div>
 				</div>
+				<div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-muted)] sm:hidden">
+					{#if time}<span>{time}</span>{/if}
+					{#if thread.is_edited}<span>·</span><span class="italic">{t('forum.edited', 'edited')}</span>{/if}
+					{#if thread.view_count != null}
+						<span>·</span>
+						<span class="flex items-center gap-1">
+							<Eye size={12} /> {thread.view_count} {t('content.views', 'views')}
+						</span>
+					{/if}
+				</div>
+				{#if thread.space_name}
+					<div class="mt-0.5 hidden items-center gap-1 text-xs text-[var(--color-muted)] sm:flex">
+						<span>{t('forum.in_space', 'in')}</span>
+						{#if thread.space_slug && thread.space_id}
+							<EntityHoverChip
+								type="space"
+								id={thread.space_id}
+								slug={thread.space_slug}
+								name={thread.space_name}
+								class="font-medium text-[var(--color-text-subtle)] transition-colors hover:text-[var(--color-primary-text)] hover:underline"
+							>
+								{#snippet trigger()}{thread.space_name}{/snippet}
+							</EntityHoverChip>
+						{:else}
+							<span class="font-medium text-[var(--color-text-subtle)]">{thread.space_name}</span>
+						{/if}
+					</div>
+				{/if}
+
 				{#if deleteError}
 					<p class="mt-2 rounded-[var(--radius)] border border-[var(--color-error)]/30 bg-[color-mix(in_srgb,var(--color-error)_8%,transparent)] px-3 py-2 text-sm text-[var(--color-error)]">
 						{deleteError}
@@ -607,7 +640,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 						placeholder={t('forum.new.placeholder_title', 'Title')}
 					/>
 				{:else}
-					<h1 class="mt-2 text-balance text-2xl font-bold leading-tight tracking-tight text-[var(--color-text)] sm:text-3xl">
+					<h1 class="mt-4 text-balance text-2xl font-bold leading-tight tracking-tight text-[var(--color-text)] sm:text-3xl">
 						{thread.title}
 					</h1>
 				{/if}
@@ -790,7 +823,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		     The love/reaction slot is replaced by the forum vote group.
 		     Below sm it is the page's fixed bottom bar — this route is in
 		     gate.NO_TAB_BAR_ROUTES so the shell's mobile tab bar is absent. -->
-		<div class="fixed inset-x-0 bottom-0 z-50 flex w-full flex-row items-center gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface)]/95 px-3 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] text-[var(--color-muted)] backdrop-blur sm:relative sm:z-30 sm:mt-6 sm:rounded-[var(--radius-card)] sm:border sm:bg-[var(--color-surface)] sm:py-2 sm:pb-2 sm:backdrop-blur-none">
+		<div class="fixed inset-x-0 bottom-0 z-50 flex w-full flex-row items-center gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface)]/95 px-3 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] text-[var(--color-muted)] backdrop-blur sm:relative sm:z-20 sm:mt-6 sm:rounded-[var(--radius-card)] sm:border sm:bg-[var(--color-surface)] sm:py-2 sm:pb-2 sm:backdrop-blur-none">
 			<div class="flex flex-1 items-center justify-center">
 				<VoteRail
 					entityType="thread"

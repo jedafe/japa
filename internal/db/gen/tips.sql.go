@@ -1299,6 +1299,18 @@ func (q *Queries) ListTipsSent(ctx context.Context, arg ListTipsSentParams) ([]T
 	return items, nil
 }
 
+const markTipRefundedForRecoveryWriteoff = `-- name: MarkTipRefundedForRecoveryWriteoff :exec
+UPDATE tips SET status = 'refunded', updated_at = now()
+WHERE id = $1 AND status = 'completed'
+`
+
+// Operator write-off of a blocked clawback: the refund decision stands, but
+// the unrecovered recipient credits are accepted as a platform loss.
+func (q *Queries) MarkTipRefundedForRecoveryWriteoff(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, markTipRefundedForRecoveryWriteoff, id)
+	return err
+}
+
 const refundPendingTip = `-- name: RefundPendingTip :execrows
 UPDATE tips SET status = 'refunded', updated_at = now()
 WHERE id = $1 AND status = 'pending'

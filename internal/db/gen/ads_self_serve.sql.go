@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -41,7 +42,7 @@ type CreateSelfServeAdCampaignParams struct {
 	OrganizationID      pgtype.UUID        `json:"organization_id"`
 	Name                string             `json:"name"`
 	SlotTypeID          pgtype.UUID        `json:"slot_type_id"`
-	Content             []byte             `json:"content"`
+	Content             json.RawMessage    `json:"content"`
 	TargetUrl           *string            `json:"target_url"`
 	BudgetCredits       int32              `json:"budget_credits"`
 	FlatRate            int32              `json:"flat_rate"`
@@ -571,10 +572,10 @@ RETURNING id, name, slot_type_id, content, target_url, budget, spent, status, pr
 `
 
 type UpdateSelfServeAdCampaignCreativeParams struct {
-	Content        []byte      `json:"content"`
-	TargetUrl      *string     `json:"target_url"`
-	ID             pgtype.UUID `json:"id"`
-	OrganizationID pgtype.UUID `json:"organization_id"`
+	Content        json.RawMessage `json:"content"`
+	TargetUrl      *string         `json:"target_url"`
+	ID             pgtype.UUID     `json:"id"`
+	OrganizationID pgtype.UUID     `json:"organization_id"`
 }
 
 // =====================================================================

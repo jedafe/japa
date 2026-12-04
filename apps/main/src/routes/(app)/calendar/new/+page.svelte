@@ -41,6 +41,11 @@
 	let endsAt = $state('');
 	let isRecurring = $state(false);
 	let recurrencePattern = $state('');
+	// Default the pattern when recurring is toggled on — most institutional
+	// dates recur annually (§86), and an empty pattern is meaningless noise.
+	$effect(() => {
+		if (isRecurring && !recurrencePattern) recurrencePattern = 'yearly';
+	});
 	let sourceUrl = $state('');
 	let submitting = $state(false);
 	let errorMsg = $state('');
@@ -48,11 +53,13 @@
 	const inputClass =
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] outline-none transition focus:border-[var(--color-primary)] focus:ring-2 focus:ring-[var(--color-primary)]/20';
 
+	// §86/ADR-094 destination-tz modeling: the datetime-local value is wall
+	// time in the DESTINATION's timezone ("9am" means 9am there). It is sent
+	// verbatim — the API resolves the destination's IANA zone and converts
+	// authoritatively; the client must not interpret it in any local zone.
 	function toIso(value: string): string | null {
 		if (!value) return null;
-		// datetime-local values are already ISO-ish (no timezone); send as-is.
-		const d = new Date(value);
-		return isNaN(d.getTime()) ? null : d.toISOString();
+		return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) ? value : null;
 	}
 
 	const canSubmit = $derived(
@@ -278,6 +285,9 @@
 						{t('calendar.new.label_occurs_at', 'Starts')} <span class="text-red-500" aria-hidden="true">*</span>
 					</label>
 					<input id="occurs_at" type="datetime-local" bind:value={occursAt} class={inputClass} />
+					<p class="mt-1 text-xs text-[var(--color-muted)]">
+						{t('calendar.new.hint_timezone', 'Times are in the destination country’s local timezone.')}
+					</p>
 				</div>
 				<div>
 					<label for="ends_at" class="mb-1.5 block text-sm font-medium text-[var(--color-text)]">
@@ -294,12 +304,19 @@
 					{t('calendar.new.label_recurring', 'Recurring event')}
 				</label>
 				{#if isRecurring}
-					<input
-						type="text"
+					<!-- Backend allow-list is daily|weekly|monthly|yearly — a
+					     free-text input (old "e.g. annual" placeholder) guaranteed
+					     a 400 for users who typed the hinted value. -->
+					<select
 						bind:value={recurrencePattern}
-						placeholder={t('calendar.new.placeholder_recurrence', 'e.g. annual')}
 						class={inputClass}
-					/>
+						aria-label={t('calendar.new.label_recurrence_pattern', 'Recurrence pattern')}
+					>
+						<option value="daily">{t('calendar.new.recurrence_daily', 'Daily')}</option>
+						<option value="weekly">{t('calendar.new.recurrence_weekly', 'Weekly')}</option>
+						<option value="monthly">{t('calendar.new.recurrence_monthly', 'Monthly')}</option>
+						<option value="yearly">{t('calendar.new.recurrence_yearly', 'Yearly')}</option>
+					</select>
 				{/if}
 			</div>
 

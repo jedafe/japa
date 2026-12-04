@@ -23,6 +23,11 @@
 	import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const entry = $derived(data.entry);
@@ -34,7 +39,7 @@
 	const description = $derived(entry?.description ?? entry?.title ?? '');
 	// Section 26 — self-referencing canonical on the clean ID URL (never
 	// the query-string form) so filtered/paginated hits consolidate.
-	const canonical = $derived(`${page.url.origin}/calendar/${entry?.id ?? ''}`);
+	const canonical = $derived(`${siteOrigin}/calendar/${entry?.id ?? ''}`);
 
 	const categories: { value: string; label: string }[] = $derived(data.categories ?? []);
 
@@ -56,14 +61,16 @@
 		return 'bg-amber-500/10 text-amber-600';
 	}
 
-	function fmtDate(iso: string): string {
+	function fmtDate(iso: string, tz?: string): string {
 		try {
+			// §86/ADR-094 destination-tz modeling: render in the entry's zone.
 			return new Date(iso).toLocaleString(i18n.locale, {
 				year: 'numeric',
 				month: 'short',
 				day: 'numeric',
 				hour: '2-digit',
-				minute: '2-digit'
+				minute: '2-digit',
+				timeZone: tz || 'UTC'
 			});
 		} catch {
 			return iso;
@@ -89,12 +96,14 @@
 		if (!authed || !entry) return;
 		saving = true;
 		try {
-			if (saved) {
-				await api.delete(`/calendar/${entry.id}/save`);
-				savedOverride = false;
-			} else {
-				await api.post(`/calendar/${entry.id}/save`);
-				savedOverride = true;
+			// The api client never throws — res.error must be checked before
+			// applying the optimistic state, or a failed save renders as saved
+			// (Rule 16/§27: no local-only state mutation for server data).
+			const res = saved
+				? await api.delete(`/calendar/${entry.id}/save`)
+				: await api.post(`/calendar/${entry.id}/save`);
+			if (!res.error) {
+				savedOverride = !saved;
 			}
 		} finally {
 			saving = false;
@@ -200,7 +209,7 @@
 					<CalendarDays size={16} class="shrink-0 text-[var(--color-muted)]" />
 					<div class="min-w-0">
 						<dt class="text-xs text-[var(--color-muted)]">{t('calendar.occurs_at', 'Starts')}</dt>
-						<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.occurs_at)}</dd>
+						<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.occurs_at, entry.timezone)}</dd>
 					</div>
 				</div>
 				{#if entry.destination_space_name}
@@ -219,7 +228,7 @@
 						<CalendarDays size={16} class="shrink-0 text-[var(--color-muted)]" />
 						<div class="min-w-0">
 							<dt class="text-xs text-[var(--color-muted)]">{t('calendar.ends_at', 'Ends')}</dt>
-							<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.ends_at)}</dd>
+							<dd class="truncate text-sm font-medium text-[var(--color-text)]">{fmtDate(entry.ends_at, entry.timezone)}</dd>
 						</div>
 					</div>
 				{/if}

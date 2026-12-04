@@ -37,6 +37,7 @@ import (
 	"github.com/jedafe/japa/internal/ledger"
 	rssmodel "github.com/jedafe/japa/internal/rss/model"
 	"github.com/jedafe/japa/internal/seo"
+	"github.com/jedafe/japa/internal/seoderive"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 
@@ -159,6 +160,7 @@ type SubmissionLinkInput struct {
 	EntityType       string `json:"entity_type"`
 	OrganizationID   string `json:"organization_id"`
 	ServiceListingID string `json:"service_listing_id"`
+	SpaceID          string `json:"space_id"`
 	RequestedType    string `json:"requested_type"`
 }
 
@@ -741,9 +743,11 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 	var payload struct {
 		EventID string `json:"event_id"`
 
-		Status      string `json:"status"` // "succeeded", "failed", "refunded"
-		ProviderRef string `json:"provider_ref"`
-		Provider    string `json:"provider"`
+		Status               string `json:"status"` // "succeeded", "failed", "refunded", "disputed"
+		EventType            string `json:"event_type"`
+		ProviderRef          string `json:"provider_ref"`
+		AlternateProviderRef string `json:"alternate_provider_ref"`
+		Provider             string `json:"provider"`
 	}
 
 	if err := parsePayloadOrSkip(t, &payload); err != nil {
@@ -752,13 +756,26 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 	}
 
 	// Match the payment by provider_ref (BUG-002/BUG-019).
-	p, proceed, err := resolveWebhookPayment(ctx, queries, payload.ProviderRef, payload.EventID, payload.Status)
+	p, proceed, err := resolveWebhookPayment(ctx, queries, payload.ProviderRef, payload.AlternateProviderRef, payload.EventID, payload.Status, payload.EventType)
 	if err != nil {
 		return err
 	}
 
 	if !proceed {
 		return nil
+	}
+
+	// Stripe Checkout starts with the session id as provider_ref. Once the
+	// completed session reveals the payment intent, migrate to that canonical
+	// reference before status processing so later charge/refund/dispute events
+	// resolve the same payment. If a crash happens after this update, retries
+	// can still resolve through alternate_provider_ref.
+	if payload.AlternateProviderRef != "" && payload.AlternateProviderRef != payload.ProviderRef {
+		if _, err := queries.MigratePaymentProviderRefAfterCheckout(ctx, gen.MigratePaymentProviderRefAfterCheckoutParams{
+			ID: p.ID, ProviderRef: &payload.AlternateProviderRef,
+		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("migrating payment provider_ref: %w", err)
+		}
 	}
 
 	// Refund reversal (BUG-003): when a payment is marked refunded, reverse
@@ -769,18 +786,13 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 	// - pro_membership: refunds affect future renewal only (no reversal)
 	if payload.Status == "refunded" {
 		if err := reversePaymentSideEffects(ctx, p); err != nil {
-			// Non-fatal: still mark the payment as refunded so the status
-			// reflects the provider's state. The reversal can be retried.
-			slog.Error("task:payment:process_webhook: failed to reverse side effects", "payment_id", p.ID, "purpose_type", p.PurposeType, "error", err)
+			// Refund reversal is part of the financial transition, not a
+			// best-effort side effect. Returning the error keeps the payment
+			// in its pre-refund state and lets Asynq retry; marking the row
+			// refunded first would make resolveWebhookPayment ignore every
+			// retry and silently strand the recipient credit (balance inflation).
+			return fmt.Errorf("reverse payment side effects: %w", err)
 		}
-	}
-
-	// Enqueue affiliate commission BEFORE marking payment as succeeded
-	// so a failed enqueue doesn't lose the commission (AUDIT-BE-006).
-	if payload.Status == paymentStatusSucceeded && !enqueueAffiliateCommission(ctx, p) {
-		// Don't mark payment as succeeded if commission enqueue fails;
-		// the task will retry on the next Asynq attempt.
-		return nil
 	}
 
 	if _, err := queries.UpdatePaymentStatus(ctx, gen.UpdatePaymentStatusParams{
@@ -791,10 +803,30 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	if payload.Status == paymentStatusSucceeded {
-		onPaymentSucceeded(ctx, queries, p)
+	// A won/reinstated dispute restores the original accounting state without
+	// rerunning first-success fulfillment. Donation settlement is the exception:
+	// its risk-held task may have no-op'ed while the payment was disputed.
+	// Enqueue after the status write so the settlement worker cannot race ahead
+	// and still observe "disputed". Resolution retries may reach this branch
+	// with p.Status already succeeded if the first attempt failed only at the
+	// enqueue step; the transition table intentionally permits that retry.
+	if payload.Status == paymentStatusSucceeded && p.PurposeType == "donation" && p.PurposeID.Valid &&
+		(p.Status == "disputed" || (p.Status == paymentStatusSucceeded && isDisputeResolutionSuccessEvent(payload.EventType))) {
+		if err := enqueueTipsSettleFiatAfterDispute(p.PurposeID, p.ID); err != nil {
+			return fmt.Errorf("enqueue reinstated donation settlement: %w", err)
+		}
 	}
 
+	// Payment-success fulfillment is durable work, not a best-effort inline
+	// fan-out. Enqueue the idempotent settlement replay after the status write;
+	// same-state success retries are permitted below specifically so an enqueue
+	// failure can be repaired instead of losing enrollment/grants/tips.
+	if payload.Status == paymentStatusSucceeded && !isDisputeResolutionSuccessEvent(payload.EventType) && taskEnqueuer != nil {
+		sp, _ := json.Marshal(map[string]string{"payment_id": p.ID.String()})
+		if err := taskEnqueuer.Enqueue(TypePaymentSyncSettlement, sp); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
+			return fmt.Errorf("enqueue payment success settlement: %w", err)
+		}
+	}
 	// §125: a failed/expired donation payment marks the pending tip failed —
 	// there is no other terminal transition for it.
 	if (payload.Status == "failed" || payload.Status == "expired") &&
@@ -844,7 +876,7 @@ func onPaymentSucceeded(ctx context.Context, queries *gen.Queries, p gen.Payment
 	// §125: a succeeded donation payment settles the pending tip — the
 	// handler converts fiat to recipient credits and marks the tip complete.
 	if p.PurposeType == "donation" && p.PurposeID.Valid {
-		enqueueTipsSettleFiat(p.PurposeID, p.ID)
+		enqueueTipsSettleFiat(ctx, p.PurposeID, p.ID)
 	}
 }
 
@@ -908,12 +940,71 @@ func HandlePaymentReconcileCredit(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-// HandlePaymentSyncSettlement replays the full onPaymentSucceeded fan-out
-// for a payment that settled synchronously — credit-wallet debits and
-// zero-amount payments never traverse a provider webhook, so without this
-// task a wallet-paid course access, credit purchase, donation, or paid form
-// submission would mark the payment succeeded but silently skip enrollment,
-// credit grants, referral conversion, and purpose-specific settlement (C2).
+// HandlePaymentsExpirePendingCheckouts is the §17 abandoned-checkout sweep
+// (hourly, low tier): hosted providers expire their checkout sessions
+// within hours, so a paystack/stripe/nowpayments row still 'pending' past
+// payments.pending_checkout_ttl_hours (default 48h) can never settle —
+// mark it failed. Every use row whose payment is failed is then deleted,
+// releasing the consumed max_uses/per-user slots back to the code so a
+// declined or abandoned checkout can't permanently burn a discount. The
+// delete→release pair stays consistent by construction: each returned
+// code_id decrements codes.uses exactly once. Refunded/disputed payments
+// keep their use — the discount was consumed in a real settlement.
+func HandlePaymentsExpirePendingCheckouts(ctx context.Context, _ *asynq.Task) error {
+	slog.Info("task:payments:expire_pending_checkouts")
+
+	queries, err := requireDB()
+	if err != nil {
+		slog.Warn("task:payments:expire_pending_checkouts: no database, skipping", "error", err)
+		return nil
+	}
+
+	// TTL is admin-configurable via system_settings
+	// 'payments.pending_checkout_ttl_hours' (default 48h).
+	ttlHours := int64(48)
+	var raw string
+	if err := dbPool.Reader.QueryRow(ctx,
+		`SELECT value::text FROM system_settings WHERE key = $1`,
+		"payments.pending_checkout_ttl_hours").Scan(&raw); err == nil {
+		raw = strings.Trim(raw, `"`)
+		if n, cerr := strconv.ParseInt(raw, 10, 64); cerr == nil && n > 0 {
+			ttlHours = n
+		}
+	}
+
+	expired, err := queries.FailStalePendingCheckoutPayments(ctx,
+		pgtype.Timestamptz{Time: time.Now().Add(-time.Duration(ttlHours) * time.Hour), Valid: true})
+	if err != nil {
+		return fmt.Errorf("task:payments:expire_pending_checkouts: expire stale: %w", err)
+	}
+	if len(expired) > 0 {
+		slog.Info("task:payments:expire_pending_checkouts: expired stale checkouts", "count", len(expired))
+	}
+
+	// Reclaim discount uses attached to failed payments — covers both
+	// sweep-expired rows and provider-declined failures from the webhook
+	// path.
+	codeIDs, err := queries.DeleteDiscountUsesForFailedPayments(ctx)
+	if err != nil {
+		return fmt.Errorf("task:payments:expire_pending_checkouts: reclaim uses: %w", err)
+	}
+	for _, codeID := range codeIDs {
+		if _, rerr := queries.ReleaseDiscountCodeUse(ctx, codeID); rerr != nil {
+			slog.Error("task:payments:expire_pending_checkouts: release slot failed", "code_id", codeID, "error", rerr)
+		}
+	}
+	if len(codeIDs) > 0 {
+		slog.Info("task:payments:expire_pending_checkouts: reclaimed discount uses", "count", len(codeIDs))
+	}
+
+	return nil
+}
+
+// HandlePaymentSyncSettlement durably replays the full onPaymentSucceeded
+// fan-out. Provider webhook success, credit-wallet debits, and zero-amount
+// payments all use this task so enrollment, credit grants, referral conversion,
+// and purpose-specific settlement are retryable instead of depending on a
+// best-effort inline enqueue.
 // Enqueued by payments.Service at settle time; every downstream step is
 // idempotent (payment_id-keyed splits, deduped tasks) so it is safe even if
 // a provider webhook somehow fires later for the same payment.
@@ -949,13 +1040,22 @@ func HandlePaymentSyncSettlement(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("task:payment:sync_settlement: load payment: %w", err)
 	}
 
-	// Only replay success fan-out for payments that actually settled —
-	// protects against a stale/duplicate task firing side effects on a
-	// pending, failed, or refunded payment.
-	if p.Status != paymentStatusSucceeded {
+	// Only replay success fan-out for payments whose upstream checkout actually
+	// succeeded. A disputed payment still represents captured money until the
+	// dispute is decided, so a late original-success webhook may use this task
+	// to deliver the purchase without clearing the dispute state. Backed tip
+	// sending remains independently paused by the tips settlement guard.
+	if p.Status != paymentStatusSucceeded && p.Status != "disputed" {
 		slog.Info("task:payment:sync_settlement: payment not succeeded, skipping",
 			"payment_id", p.ID, "status", p.Status)
 		return nil
+	}
+
+	// Affiliate attribution is part of payment success but lives outside
+	// onPaymentSucceeded in the provider-webhook path. Include it in the replay
+	// too; the commission task itself is payment-id idempotent/deduped.
+	if !enqueueAffiliateCommission(ctx, p) {
+		return fmt.Errorf("task:payment:sync_settlement: enqueue affiliate commission")
 	}
 
 	onPaymentSucceeded(ctx, queries, p)
@@ -969,18 +1069,19 @@ func HandlePaymentSyncSettlement(ctx context.Context, t *asynq.Task) error {
 // Paystack reference, NOWPayments order_id); the event_id is the provider's
 // event ID (Stripe evt_...) and must not be used for matching. Returns
 // proceed=false for the soft-skip cases: empty provider_ref, no matching
-// payment, or a status-transition guard (never downgrade from succeeded
-// unless the new status is "refunded").
-func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRef, eventID, newStatus string) (gen.Payment, bool, error) {
+// payment, or a lifecycle transition that is a no-op/not permitted.
+func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRef, alternateRef, eventID, newStatus, eventType string) (gen.Payment, bool, error) {
 	if providerRef == "" {
 		slog.Warn("task:payment:process_webhook: no provider_ref in payload, cannot match", "event_id", eventID)
 		return gen.Payment{}, false, nil
 	}
 
-	p, err := queries.GetPaymentByProviderRef(ctx,
-
-		&providerRef,
-	)
+	p, err := queries.GetPaymentByProviderRef(ctx, &providerRef)
+	if errors.Is(err, pgx.ErrNoRows) && alternateRef != "" && alternateRef != providerRef {
+		// A retry can arrive after the checkout-session → payment-intent
+		// reference migration has already happened.
+		p, err = queries.GetPaymentByProviderRef(ctx, &alternateRef)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("task:payment:process_webhook: no matching payment found", "provider_ref", providerRef)
@@ -990,13 +1091,69 @@ func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRe
 		return gen.Payment{}, false, fmt.Errorf("task:payment:process_webhook: query payment by provider_ref: %w", err)
 	}
 
-	// Status-transition guard: prevent downgrading from succeeded.
-	if p.Status == paymentStatusSucceeded && newStatus != "refunded" {
-		slog.Info("task:payment:process_webhook: skipping — payment already succeeded", "payment_id", p.ID, "current_status", p.Status, "new_status", newStatus)
+	if !paymentWebhookTransitionProceeds(p.Status, newStatus, eventType) {
+		// If the original success event arrives after dispute creation, the
+		// payment must remain disputed, but the genuine upstream success still
+		// needs its one-time fulfillment fan-out. The replay task is deduped by
+		// payment_id and every downstream side effect is idempotent; backed tip
+		// settlement separately refuses to send while the dispute is open.
+		if p.Status == "disputed" && newStatus == paymentStatusSucceeded && taskEnqueuer != nil {
+			payload, _ := json.Marshal(map[string]string{"payment_id": p.ID.String()})
+			if err := taskEnqueuer.Enqueue(TypePaymentSyncSettlement, payload); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
+				return gen.Payment{}, false, fmt.Errorf("enqueue disputed success fulfillment replay: %w", err)
+			}
+		}
+		slog.Info("task:payment:process_webhook: skipping invalid/same transition", "payment_id", p.ID, "current_status", p.Status, "new_status", newStatus)
 		return gen.Payment{}, false, nil
 	}
 
 	return p, true, nil
+}
+
+func isDisputeResolutionSuccessEvent(eventType string) bool {
+	switch eventType {
+	case "charge.dispute.closed", "charge.dispute.funds_reinstated", "charge.dispute.resolve":
+		return true
+	}
+	return false
+}
+
+// paymentWebhookTransitionProceeds encodes the §17 dispute lifecycle.
+// Dispute creation is reversible evidence state, not a refund; only a lost
+// or merchant-accepted dispute follows the refunded reversal path.
+func paymentWebhookTransitionProceeds(current, next, eventType string) bool {
+	if current == next {
+		// Admin refunds are pre-marked refunded before their processing task is
+		// enqueued, so the same-state refunded transition must still run its
+		// idempotent reversal path. A same-state dispute-resolution success is
+		// also allowed so a worker retry can repair the post-update settlement
+		// enqueue if the first attempt crashed/failed after marking succeeded.
+		if next == "refunded" {
+			return true
+		}
+		return next == paymentStatusSucceeded
+	}
+	switch current {
+	case paymentStatusSucceeded:
+		return next == "refunded" || next == "disputed"
+	case "disputed":
+		if next == "refunded" {
+			return true
+		}
+		if next == paymentStatusSucceeded {
+			// Webhook delivery can be out of order: the original charge.success /
+			// payment_intent.succeeded event must not make an open dispute look
+			// won. Only dispute-resolution events restore succeeded.
+			return isDisputeResolutionSuccessEvent(eventType)
+		}
+		return false
+	case "refunded":
+		return false
+	default:
+		// pending/processing may complete or fail; failed/expired checkouts may
+		// still be revived by a genuine late success (notably manual transfer).
+		return true
+	}
 }
 
 // enqueueAffiliateCommission enqueues the affiliate commission task for a
@@ -1039,6 +1196,12 @@ func enqueueAffiliateCommission(ctx context.Context, p gen.Payment) bool {
 	})
 
 	if err := taskEnqueuer.Enqueue(TypeAffiliateCreditCommission, commissionPayload); err != nil {
+		// A uniqueness conflict means the desired payment-id-keyed commission
+		// task is already queued/executing; treating it as failure would make
+		// webhook/settlement retry loops impossible until the unique TTL expires.
+		if errors.Is(err, asynq.ErrDuplicateTask) {
+			return true
+		}
 		slog.Error("task:payment:process_webhook: failed to enqueue affiliate commission", "payment_id", p.ID, "error", err)
 
 		return false
@@ -1258,20 +1421,24 @@ func HandleFormExpirePendingSubmissions(ctx context.Context, _ *asynq.Task) erro
 func reversePaymentSideEffects(ctx context.Context, p gen.Payment) error {
 	switch p.PurposeType {
 	case "credit_purchase":
-		// Reverse the wallet credit grant by enqueueing a negative grant.
+		// Reverse the wallet credit grant by enqueueing a negative grant. The
+		// wallet task uses the original payment-linked ledger row as the amount
+		// authority; the payload magnitude is only a sign marker, so malformed
+		// or missing metadata must not silently skip the reversal.
 		if taskEnqueuer != nil {
 			creditsToGrant, currencyCode := parseCreditPurchaseMetadata(p.Metadata)
-			if creditsToGrant > 0 {
-				reversalPayload, _ := json.Marshal(map[string]any{
-					"payment_id": p.ID.String(),
+			if creditsToGrant <= 0 {
+				creditsToGrant = 1
+			}
+			reversalPayload, _ := json.Marshal(map[string]any{
+				"payment_id": p.ID.String(),
 
-					"user_id":          p.UserID.String(),
-					"credits_to_grant": -creditsToGrant, // negative = debit
-					"currency_code":    currencyCode,
-				})
-				if err := taskEnqueuer.Enqueue(TypeWalletProcessCreditPurchase, reversalPayload); err != nil {
-					return fmt.Errorf("enqueue credit reversal: %w", err)
-				}
+				"user_id":          p.UserID.String(),
+				"credits_to_grant": -creditsToGrant, // negative = debit
+				"currency_code":    currencyCode,
+			})
+			if err := taskEnqueuer.Enqueue(TypeWalletProcessCreditPurchase, reversalPayload); err != nil {
+				return fmt.Errorf("enqueue credit reversal: %w", err)
 			}
 		}
 	case "course_access":
@@ -2060,26 +2227,87 @@ func HandleSearchIndexSync(ctx context.Context, t *asynq.Task) error {
 		entityType = entityTypeContent
 	}
 
+	handled := false
+	var firstErr error
+
 	// Handle delete operation. An unmapped entity_type is skipped with a
 	// warning rather than written to a fallback index — silently targeting
 	// a nonexistent index is how deleted content stayed searchable (the
 	// old "contents" fallback was never a real index).
 	if payload.Operation == "delete" {
 		indexName := entityTypeIndexNames[entityType]
-		if indexName == "" {
-			slog.Warn("task:search:index_entity: delete for unmapped entity type, skipping", "entity_type", entityType)
-			return nil
+		if indexName != "" {
+			handled = true
+			firstErr = searchIndexer.DeleteDocument(ctx, indexName, entityID.Bytes)
 		}
-
-		return searchIndexer.DeleteDocument(ctx, indexName, entityID.Bytes)
+	} else if indexFn, ok := entityIndexers(searchIndexer)[entityType]; ok {
+		handled = true
+		firstErr = indexFn(ctx, entityID.Bytes)
 	}
 
-	if indexFn, ok := entityIndexers(searchIndexer)[entityType]; ok {
-		return indexFn(ctx, entityID.Bytes)
+	// Entity-bound wiki pages inherit the backing row's slug, liveness,
+	// discriminator, and host space. Most backing kinds are not searchable
+	// entities themselves, so this fan-out is the trigger that keeps their
+	// dependent wiki documents correct after promoter/admin lifecycle writes.
+	if wikiBackingEntityTypes[entityType] {
+		handled = true
+		if err := resyncWikiPagesForEntity(ctx, searchIndexer, entityType, entityID); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 
-	slog.Warn("task:search:index_entity: unknown entity type, skipping", "entity_type", entityType)
+	if !handled {
+		slog.Warn("task:search:index_entity: unknown entity type, skipping", "entity_type", entityType, "operation", payload.Operation)
+	}
 
+	return firstErr
+}
+
+// wikiBackingEntityTypes are the seeded wiki_entity_kinds whose rows can own
+// entity-bound wiki pages. They may or may not have a first-class public
+// search index; either way a lifecycle mutation must fan out to dependent
+// wiki pages because the wiki document denormalizes their canonical URL.
+var wikiBackingEntityTypes = map[string]bool{
+	"visa_route":   true,
+	"organization": true,
+	"bank":         true,
+	"embassy":      true,
+	"course":       true,
+	"program":      true,
+	"scholarship":  true,
+}
+
+// resyncWikiPagesForEntity resyncs every wiki page bound to one backing
+// entity. IndexWikiPage reapplies the live-entity gate, so both update and
+// delete operations converge here: live rows are corrected and dead rows are
+// evicted. Individual page failures are aggregated into one retryable error.
+func resyncWikiPagesForEntity(ctx context.Context, ix SearchIndexer, entityType string, entityID pgtype.UUID) error {
+	if dbPool == nil {
+		return fmt.Errorf("db pool not initialized")
+	}
+
+	ids, err := gen.New(dbPool.Writer).ListWikiPageIDsByEntity(ctx, gen.ListWikiPageIDsByEntityParams{
+		EntityType: &entityType,
+		EntityID:   entityID,
+	})
+	if err != nil {
+		return fmt.Errorf("listing wiki pages for %s %s: %w", entityType, entityID.String(), err)
+	}
+
+	failed := 0
+	var firstErr error
+	for _, id := range ids {
+		if err := ix.IndexWikiPage(ctx, id.Bytes); err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+
+	if firstErr != nil {
+		return fmt.Errorf("resyncing %d/%d dependent wiki pages for %s %s: %w", failed, len(ids), entityType, entityID.String(), firstErr)
+	}
 	return nil
 }
 
@@ -2102,6 +2330,7 @@ var entityTypeIndexNames = map[string]string{
 	"sop_sample":                "sop_samples",
 	"credential_pathway":        "credential_pathways",
 	"housing_guide":             "housing_guides",
+	"wiki_page":                 "wiki_pages",
 }
 
 // entityIndexers maps an entity_type to the matching index method on the
@@ -2124,6 +2353,7 @@ func entityIndexers(ix SearchIndexer) map[string]func(context.Context, [16]byte)
 		"sop_sample":                ix.IndexSopSample,
 		"credential_pathway":        ix.IndexCredentialPathway,
 		"housing_guide":             ix.IndexHousingGuide,
+		"wiki_page":                 ix.IndexWikiPage,
 	}
 }
 
@@ -2260,8 +2490,8 @@ func HandleSearchReindexAll(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-// HandleSearchReindexSpaceEntities resyncs every forum thread and content
-// row inside one space. Both inherit space visibility (§05): a space going
+// HandleSearchReindexSpaceEntities resyncs every forum thread, content
+// row, and wiki page inside one space. Both inherit space visibility (§05): a space going
 // private, deleted, suspended, or back to public changes what its entities
 // may expose in the index, so the owning paths enqueue this fan-out and the
 // per-entity index gates decide upsert vs. delete. The ID listings
@@ -2278,13 +2508,14 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 	}
 
 	// Two modes: {"space_id"} lists current entities (visibility/status
-	// changes — the space row still exists), or {"thread_ids","content_ids"}
+	// changes — the space row still exists), or {"thread_ids","content_ids","wiki_page_ids"}
 	// resyncs explicit sets (space deletion — space_id is SET NULL by the
 	// delete, so the caller must capture IDs beforehand).
 	var payload struct {
-		SpaceID    string   `json:"space_id"`
-		ThreadIDs  []string `json:"thread_ids"`
-		ContentIDs []string `json:"content_ids"`
+		SpaceID     string   `json:"space_id"`
+		ThreadIDs   []string `json:"thread_ids"`
+		ContentIDs  []string `json:"content_ids"`
+		WikiPageIDs []string `json:"wiki_page_ids"`
 	}
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		slog.Error("task:search:reindex_space_entities: invalid payload", "error", err)
@@ -2303,8 +2534,8 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 		return ids, nil
 	}
 
-	var threadIDs, contentIDs []pgtype.UUID
-	if len(payload.ThreadIDs) > 0 || len(payload.ContentIDs) > 0 {
+	var threadIDs, contentIDs, wikiPageIDs []pgtype.UUID
+	if len(payload.ThreadIDs) > 0 || len(payload.ContentIDs) > 0 || len(payload.WikiPageIDs) > 0 {
 		var err error
 		threadIDs, err = parseIDs(payload.ThreadIDs, "thread_id")
 		if err != nil {
@@ -2312,6 +2543,11 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 			return err
 		}
 		contentIDs, err = parseIDs(payload.ContentIDs, "content_id")
+		if err != nil {
+			slog.Error("task:search:reindex_space_entities", "error", err)
+			return err
+		}
+		wikiPageIDs, err = parseIDs(payload.WikiPageIDs, "wiki_page_id")
 		if err != nil {
 			slog.Error("task:search:reindex_space_entities", "error", err)
 			return err
@@ -2332,6 +2568,10 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 		contentIDs, err = q.ListContentIDsBySpace(ctx, spaceID)
 		if err != nil {
 			return fmt.Errorf("listing space content: %w", err)
+		}
+		wikiPageIDs, err = q.ListWikiPageIDsBySpace(ctx, spaceID)
+		if err != nil {
+			return fmt.Errorf("listing space wiki pages: %w", err)
 		}
 	}
 
@@ -2356,14 +2596,17 @@ func HandleSearchReindexSpaceEntities(ctx context.Context, t *asynq.Task) error 
 	for _, id := range contentIDs {
 		sync("content", id, searchIndexer.IndexContent)
 	}
+	for _, id := range wikiPageIDs {
+		sync("wiki_page", id, searchIndexer.IndexWikiPage)
+	}
 
 	slog.Info("task:search:reindex_space_entities: completed",
 		"space_id", payload.SpaceID,
-		"threads", len(threadIDs), "contents", len(contentIDs),
+		"threads", len(threadIDs), "contents", len(contentIDs), "wiki_pages", len(wikiPageIDs),
 		"resynced", resynced, "failed", failed)
 
 	if firstErr != nil {
-		return fmt.Errorf("resyncing %d/%d entities: %w", failed, len(threadIDs)+len(contentIDs), firstErr)
+		return fmt.Errorf("resyncing %d/%d entities: %w", failed, len(threadIDs)+len(contentIDs)+len(wikiPageIDs), firstErr)
 	}
 	return nil
 }
@@ -2652,6 +2895,72 @@ func HandleModerationScan(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
+var errInvalidScheduledReview = errors.New("scheduled review is incomplete or invalid")
+
+// validateScheduledReviewPublishable re-checks the §14 structured contract at
+// the moment a scheduled review goes live. Product/provider links can change
+// after scheduling, so schedule-time validation alone is insufficient. This
+// mirrors content.validateReviewFieldValues without importing internal/content
+// (content already imports worker for enqueue hooks).
+func validateScheduledReviewPublishable(ctx context.Context, q *gen.Queries, contentID pgtype.UUID) error {
+	row, err := q.GetContentByID(ctx, contentID)
+	if err != nil || row.ContentType != "review" {
+		return nil
+	}
+	var fv map[string]any
+	if json.Unmarshal(row.FieldValues, &fv) != nil || fv == nil {
+		return errInvalidScheduledReview
+	}
+	productText, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(strings.TrimSpace(productText)) != nil || !productID.Valid {
+		return errInvalidScheduledReview
+	}
+	product, err := q.GetProductByID(ctx, productID)
+	if err != nil {
+		return errInvalidScheduledReview
+	}
+	if typeSlug, _ := fv["product_type_slug"].(string); strings.TrimSpace(typeSlug) != "" && product.TypeSlug != strings.TrimSpace(typeSlug) {
+		return errInvalidScheduledReview
+	}
+	rating, _ := fv["rating"].(float64)
+	if rating != float64(int(rating)) || rating < 1 || rating > 5 {
+		return errInvalidScheduledReview
+	}
+	providers, _ := fv["providers"].([]any)
+	if len(providers) == 0 {
+		return errInvalidScheduledReview
+	}
+	seen := map[string]bool{}
+	for _, item := range providers {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			return errInvalidScheduledReview
+		}
+		providerText, _ := obj["provider_id"].(string)
+		var providerID pgtype.UUID
+		if providerID.Scan(strings.TrimSpace(providerText)) != nil || seen[providerText] {
+			return errInvalidScheduledReview
+		}
+		seen[providerText] = true
+		if _, err := q.GetProductProviderClickTarget(ctx, gen.GetProductProviderClickTargetParams{Slug: product.Slug, ProviderID: providerID}); err != nil {
+			return errInvalidScheduledReview
+		}
+	}
+	return nil
+}
+
+// publishScheduledRow flips one due scheduled row after revalidating any
+// review structured contract. Invalid reviews stay scheduled rather than
+// going live with broken product/provider CTAs.
+func publishScheduledRow(ctx context.Context, contentID pgtype.UUID) (int64, error) {
+	q := gen.New(dbPool.Writer)
+	if err := validateScheduledReviewPublishable(ctx, q, contentID); err != nil {
+		return 0, err
+	}
+	return q.PublishScheduledContent(ctx, contentID)
+}
+
 // HandleScheduledPublish publishes content that has reached its scheduled publish time.
 func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 	slog.Info("task:content:publish_scheduled")
@@ -2677,9 +2986,7 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 
 	// Re-validate: only publish if still scheduled and publish_at has passed.
 	// Prevents force-publishing canceled or already-published content.
-	rowsAffected, err := gen.New(dbPool.Writer).PublishScheduledContent(ctx,
-		contentID,
-	)
+	rowsAffected, err := publishScheduledRow(ctx, contentID)
 	if err != nil {
 		slog.Error("task:content:publish_scheduled: failed to publish", "content_id", payload.ContentID, "error", err)
 		return err
@@ -2697,10 +3004,28 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 	// rows. Status stays 'published'; the CASE in the query preserves the
 	// published_at stamp PublishScheduledContent just set.
 	rederiveComparisonSeoIndexable(ctx, contentID, "task:content:publish_scheduled")
+	rederiveProseSeoIndexable(ctx, contentID, "task:content:publish_scheduled")
 
 	runScheduledPublishSideEffects(ctx, contentID, "task:content:publish_scheduled")
 
 	return nil
+}
+
+func syncScheduledProductReviewStats(ctx context.Context, contentID pgtype.UUID) {
+	row, err := gen.New(dbPool.Writer).GetContentByID(ctx, contentID)
+	if err != nil || row.ContentType != "review" {
+		return
+	}
+	var fv map[string]any
+	if err := json.Unmarshal(row.FieldValues, &fv); err != nil {
+		return
+	}
+	text, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(text) != nil {
+		return
+	}
+	EnqueueProductReviewStats(ctx, productID)
 }
 
 // runScheduledPublishSideEffects runs the post-publish effect set shared by
@@ -2710,6 +3035,8 @@ func HandleScheduledPublish(ctx context.Context, t *asynq.Task) error {
 // without a score row, /thread anchor, fan-out, search index, or PDS record.
 // Effects are fire-and-forget — individual failures are logged, not fatal.
 func runScheduledPublishSideEffects(ctx context.Context, contentID pgtype.UUID, logPrefix string) {
+	syncScheduledProductReviewStats(ctx, contentID)
+
 	// Ensure a content_scores row exists so the published content is not
 	// excluded from INNER JOIN feed queries (explore/top/rising/space/profile).
 	// Ref: Section 32, Guide §21.
@@ -2751,6 +3078,41 @@ func runScheduledPublishSideEffects(ctx context.Context, contentID pgtype.UUID, 
 // derivation — this restores the invariant. No-op for non-comparison rows.
 // Reads go off Writer — a replica can lag the just-committed flip and hand
 // back a stale status, writing a wrong durable flag.
+
+// rederiveProseSeoIndexable mirrors rederiveComparisonSeoIndexable for the
+// prose types the §43 word-count derivation governs. Rows born scheduled
+// derive false at create (status != published); when this raw publish path
+// flips them live, the substantial ones must promote — otherwise a
+// perfectly good guide stays out of the index until its first edit.
+// Manual overrides are respected exactly like the service write paths.
+func rederiveProseSeoIndexable(ctx context.Context, contentID pgtype.UUID, logPrefix string) {
+	row, rerr := gen.New(dbPool.Writer).GetContentByID(ctx, contentID)
+	if rerr != nil || row.ContentType == "comparison" || !seoderive.DerivableContentType(row.ContentType) {
+		return
+	}
+	if seoderive.ManualLocked(row.FieldValues) {
+		return
+	}
+
+	lookup := func(key string, def int) int { return def }
+	if appSettings != nil {
+		lookup = func(key string, def int) int { return appSettings.GetIntOr(ctx, key, def) }
+	}
+	indexable := seoderive.ProseIndexable(row.Status, row.Visibility, row.Body,
+		seoderive.MinWordsForType(lookup, row.ContentType))
+	if indexable == row.SeoIndexable {
+		return
+	}
+	if _, werr := gen.New(dbPool.Writer).UpdateContentStatus(ctx, gen.UpdateContentStatusParams{
+		Status:       row.Status,
+		SeoIndexable: &indexable,
+		ID:           contentID,
+	}); werr != nil {
+		slog.Warn(logPrefix+": prose seo_indexable derive failed",
+			"content_id", contentID.String(), "error", werr)
+	}
+}
+
 func rederiveComparisonSeoIndexable(ctx context.Context, contentID pgtype.UUID, logPrefix string) {
 	row, rerr := gen.New(dbPool.Writer).GetContentByID(ctx, contentID)
 	if rerr != nil || row.ContentType != "comparison" {
@@ -4407,10 +4769,15 @@ func HandleDigestEmail(ctx context.Context, t *asynq.Task) error {
 	// Bulk cron path: when feature.newsletter is live, §62 owns digest
 	// delivery (newsletter:digest, weekly — matching the "Weekly digest"
 	// settings toggle). This legacy daily task then skips so the same
-	// subscriber pool isn't double-mailed (audit NL-15). It only still
-	// serves platforms where the newsletter feature is disabled.
-	if featureChecker != nil && featureChecker.IsEnabled(ctx, "feature.newsletter") {
-		slog.Info("task:email:send_digest: feature.newsletter enabled, skipping bulk pass")
+	// subscriber pool isn't double-mailed (audit NL-15). The §84 Community
+	// Digest (digest.enabled → digest:send_email, platform-wide editions)
+	// mails that same subscriber pool, so it supersedes the legacy pass
+	// identically (audit BUG-022). The task only still serves platforms
+	// where both successor pipelines are disabled.
+	if featureChecker != nil &&
+		(featureChecker.IsEnabled(ctx, "feature.newsletter") ||
+			featureChecker.IsEnabled(ctx, "digest.enabled")) {
+		slog.Info("task:email:send_digest: successor digest pipeline enabled, skipping bulk pass")
 		return nil
 	}
 
@@ -5194,17 +5561,37 @@ func HandleMaintenanceCheckSLABreaches(ctx context.Context, t *asynq.Task) error
 			actorType := "system"
 			subjectType := "ticket"
 
-			if _, nErr := gen.New(dbPool.Writer).InsertNotification(ctx, gen.InsertNotificationParams{
+			// The sweep runs every 15 minutes — dedup on the breach itself:
+			// skip when an alert for this ticket already exists inside the
+			// window since sla_breach_at (an sla_breach_at update starts a
+			// new window → a fresh breach re-alerts). Days=ceil(age), min 1.
+			daysSinceBreach := int32(math.Ceil(time.Since(b.SlaBreachAt.Time).Hours() / 24))
+			if daysSinceBreach < 1 {
+				daysSinceBreach = 1
+			}
+
+			notified, nErr := gen.New(dbPool.Reader).ExistsRecentNotificationBySubject(ctx, gen.ExistsRecentNotificationBySubjectParams{
 				RecipientID:      b.AssignedTo,
 				NotificationType: "ticket_sla_breached",
-				ActorType:        &actorType,
 				SubjectType:      &subjectType,
 				SubjectID:        b.ID,
-				Title:            title,
-				Body:             &bodyStr,
-				ActionUrl:        &actionURL,
-			}); nErr != nil {
-				slog.Error("task:maintenance:check_sla_breaches: failed to create notification", "ticket_id", b.ID.String(), "error", nErr)
+				Days:             daysSinceBreach,
+			})
+			if nErr != nil {
+				slog.Error("task:maintenance:check_sla_breaches: dedup check failed", "ticket_id", b.ID.String(), "error", nErr)
+			} else if notified {
+				continue
+			}
+
+			// BUG-030: route through NotificationCreator so the effective
+			// preference gate, WS event, badge invalidation, and push/email
+			// fan-out apply — a bare insert silently delivered none of them.
+			if notificationCreator != nil {
+				if nErr := notificationCreator.CreateNotification(ctx, b.AssignedTo,
+					"ticket_sla_breached", actorType, pgtype.UUID{},
+					subjectType, b.ID, title, bodyStr, actionURL); nErr != nil {
+					slog.Error("task:maintenance:check_sla_breaches: failed to create notification", "ticket_id", b.ID.String(), "error", nErr)
+				}
 			}
 		}
 	}
@@ -5889,7 +6276,7 @@ func HandleDMNotifyRequest(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	if dmNotificationCreator == nil {
+	if notificationCreator == nil {
 		slog.Warn("task:dm:notify_request: no notification creator registered, skipping")
 		return nil
 	}
@@ -5911,13 +6298,13 @@ func HandleDMNotifyRequest(ctx context.Context, t *asynq.Task) error {
 
 	// Dedup: an unread dm.request for this conversation already covers the
 	// alert — deliver push only, don't stack a second in-app row.
-	if has, err := dmNotificationCreator.HasUnreadNotification(ctx, recipientID,
+	if has, err := notificationCreator.HasUnreadNotification(ctx, recipientID,
 		"dm.request", "dm_conversation", convID); err == nil && has {
-		dmPushOnly(payload.RecipientID, title, body, "/messages/requests")
+		dmPushOnly(ctx, payload.RecipientID, title, body, "/messages/requests")
 		return nil
 	}
 
-	if err := dmNotificationCreator.CreateNotification(ctx, recipientID,
+	if err := notificationCreator.CreateNotification(ctx, recipientID,
 		"dm.request", "user", senderID,
 		"dm_conversation", convID,
 		title, body, "/messages/requests"); err != nil {
@@ -5951,7 +6338,7 @@ func HandleDMNotifyMessage(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	if dmNotificationCreator == nil {
+	if notificationCreator == nil {
 		slog.Warn("task:dm:notify_message: no notification creator registered, skipping")
 		return nil
 	}
@@ -5983,13 +6370,13 @@ func HandleDMNotifyMessage(ctx context.Context, t *asynq.Task) error {
 	// Dedup: an unread dm.message for this conversation already covers the
 	// alert — deliver push only so an active chat doesn't flood the
 	// notification centre with one row per message.
-	if has, err := dmNotificationCreator.HasUnreadNotification(ctx, recipientID,
+	if has, err := notificationCreator.HasUnreadNotification(ctx, recipientID,
 		"dm.message", "dm_conversation", convID); err == nil && has {
-		dmPushOnly(payload.RecipientID, title, body, actionURL)
+		dmPushOnly(ctx, payload.RecipientID, title, body, actionURL)
 		return nil
 	}
 
-	if err := dmNotificationCreator.CreateNotification(ctx, recipientID,
+	if err := notificationCreator.CreateNotification(ctx, recipientID,
 		"dm.message", "user", senderID,
 		"dm_conversation", convID,
 		title, body, actionURL); err != nil {
@@ -6002,9 +6389,11 @@ func HandleDMNotifyMessage(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-// dmPushOnly enqueues a bare web push for a DM event whose in-app row already
+// dmPushOnly enqueues push delivery for a DM event whose in-app row already
 // exists unread — keeps per-message push delivery without stacking rows.
-func dmPushOnly(recipientID, title, body, actionURL string) {
+// Covers web push (push:deliver) and §77 mobile push (notification:send_push
+// with inline content — the covering row's id isn't needed).
+func dmPushOnly(ctx context.Context, recipientID, title, body, actionURL string) {
 	if taskEnqueuer == nil {
 		return
 	}
@@ -6017,6 +6406,30 @@ func dmPushOnly(recipientID, title, body, actionURL string) {
 	})
 	if err := taskEnqueuer.Enqueue(TypePushDelivery, pushPayload); err != nil {
 		slog.Warn("task:dm: push-only enqueue failed", "error", err)
+	}
+
+	if dbPool == nil {
+		return
+	}
+
+	uid, err := scanUUID(recipientID)
+	if err != nil {
+		return
+	}
+
+	tokens, err := gen.New(dbPool.Reader).GetActiveDeviceTokensForUser(ctx, uid)
+	if err != nil || len(tokens) == 0 {
+		return
+	}
+
+	mobilePayload, _ := json.Marshal(map[string]string{
+		"device_token_id": tokens[0].ID.String(),
+		"title":           title,
+		"body":            body,
+		"action_url":      actionURL,
+	})
+	if err := taskEnqueuer.Enqueue(TypeNotificationSendPush, mobilePayload); err != nil {
+		slog.Warn("task:dm: mobile push-only enqueue failed", "error", err)
 	}
 }
 
@@ -6048,7 +6461,7 @@ func HandleScheduledPublishSweep(ctx context.Context, _ *asynq.Task) error {
 	published := 0
 
 	for _, pc := range pending {
-		rowsAffected, err := gen.New(dbPool.Writer).PublishScheduledContent(ctx, pc)
+		rowsAffected, err := publishScheduledRow(ctx, pc)
 		if err != nil {
 			slog.Error("task:content:publish_sweep: failed to publish", "content_id", pc.String(), "error", err)
 			continue
@@ -6066,12 +6479,39 @@ func HandleScheduledPublishSweep(ctx context.Context, _ *asynq.Task) error {
 		// is indistinguishable from a task-published one (score row, /thread
 		// anchor, fan-out, scholarship sync, search index, PDS record).
 		rederiveComparisonSeoIndexable(ctx, pc, "task:content:publish_sweep")
+		rederiveProseSeoIndexable(ctx, pc, "task:content:publish_sweep")
 		runScheduledPublishSideEffects(ctx, pc, "task:content:publish_sweep")
 
 		slog.Info("task:content:publish_sweep: content published", "content_id", pc.String())
 	}
 
 	slog.Info("task:content:publish_sweep: sweep complete", "published", published, "total", len(pending))
+
+	return nil
+}
+
+// HandleBlogReconcileDecidedReviews reopens decided blog reviews whose post
+// is still in_review — the decide saga's crash-window safety net (§24). A
+// kill between the won pending→decided claim and the post transition leaves
+// the review decided on an untransitioned post; the sweep returns it to
+// pending so the queue (and a human) can re-decide. The reopen is
+// idempotent — decided posts that legitimately moved on never sit at
+// in_review, so the UPDATE only catches crashed or failed decides.
+func HandleBlogReconcileDecidedReviews(ctx context.Context, _ *asynq.Task) error {
+	if dbPool == nil {
+		slog.Warn("task:blog:reconcile_decided_reviews: no database, skipping")
+		return nil
+	}
+
+	ids, err := gen.New(dbPool.Writer).ReopenStaleDecidedBlogReviews(ctx)
+	if err != nil {
+		slog.Error("task:blog:reconcile_decided_reviews: sweep failed", "error", err)
+		return err
+	}
+
+	if len(ids) > 0 {
+		slog.Info("task:blog:reconcile_decided_reviews: reopened stale decided reviews", "count", len(ids), "review_ids", ids)
+	}
 
 	return nil
 }
@@ -6141,17 +6581,15 @@ func HandleOnboardingReminderSweep(ctx context.Context, _ *asynq.Task) error {
 			continue // already marked by a concurrent sweep — no duplicate send
 		}
 
-		if _, err := wq.InsertNotification(ctx, gen.InsertNotificationParams{
-			RecipientID:      userID,
-			NotificationType: "onboarding_reminder",
-			ActorType:        &actorType,
-			ActorID:          pgtype.UUID{},
-			SubjectType:      &subjectType,
-			SubjectID:        userID,
-			Title:            title,
-			Body:             &body,
-			ActionUrl:        &actionURL,
-		}); err != nil {
+		// BUG-030: full §35 pipeline (pref gate, WS, badge, channels).
+		if notificationCreator == nil {
+			slog.Warn("task:onboarding:reminder_sweep: no notification creator registered, skipping")
+			continue
+		}
+
+		if err := notificationCreator.CreateNotification(ctx, userID,
+			"onboarding_reminder", actorType, pgtype.UUID{},
+			subjectType, userID, title, body, actionURL); err != nil {
 			slog.Error("task:onboarding:reminder_sweep: insert failed", "user_id", userID.String(), "error", err)
 			continue
 		}
@@ -6938,40 +7376,22 @@ func HandleReportNotifyAdmin(ctx context.Context, t *asynq.Task) error {
 	subjectType := "content_report"
 	actorType := "system"
 
-	wq := gen.New(dbPool.Writer)
-
 	for _, recipientID := range recipients {
-		bodyPtr := &body
-		actionURLPtr := &actionURL
-		subjectTypePtr := &subjectType
-		actorTypePtr := &actorType
-
-		if _, err := wq.InsertNotification(ctx, gen.InsertNotificationParams{
-			RecipientID:      recipientID,
-			NotificationType: "report.new",
-			ActorType:        actorTypePtr,
-			ActorID:          pgtype.UUID{},
-			SubjectType:      subjectTypePtr,
-			SubjectID:        reportID,
-			Title:            title,
-			Body:             bodyPtr,
-			ActionUrl:        actionURLPtr,
-		}); err != nil {
-			slog.Error("task:report:notify_admin: failed to insert notification", "error", err, "recipient_id", recipientID.String())
-			continue
+		// BUG-030: route the in-app row through NotificationCreator — the
+		// effective pref gate, WS event, badge invalidation, and pref-gated
+		// web+mobile push all apply. The hand-rolled push:deliver enqueue
+		// below was removed: it duplicated the service's push for pref-on
+		// reviewers and pushed to reviewers who disabled the channel.
+		if notificationCreator == nil {
+			slog.Warn("task:report:notify_admin: no notification creator registered, skipping")
+			break
 		}
 
-		// Enqueue a push notification for this recipient (best-effort).
-		if taskEnqueuer != nil {
-			pushPayload, _ := json.Marshal(map[string]string{
-				"user_id":    recipientID.String(),
-				"title":      title,
-				"body":       body,
-				"action_url": actionURL,
-			})
-			if err := taskEnqueuer.Enqueue(TypePushDelivery, pushPayload); err != nil {
-				slog.Warn("task:report:notify_admin: failed to enqueue push", "error", err, "recipient_id", recipientID.String())
-			}
+		if err := notificationCreator.CreateNotification(ctx, recipientID,
+			"report.new", actorType, pgtype.UUID{},
+			subjectType, reportID, title, body, actionURL); err != nil {
+			slog.Error("task:report:notify_admin: failed to insert notification", "error", err, "recipient_id", recipientID.String())
+			continue
 		}
 
 		// ADR-055: admin_content_reported email alert for this reviewer.
@@ -7593,13 +8013,53 @@ func HandleWikiFieldsPropagate(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-// HandleBroadcastDispatchScheduled sweeps admin_broadcasts for rows whose
-// scheduled_at is due and delivers them: a system_announcement notification
-// for every user in the stored target scope, then sent_at + recipient_count
-// stamped. §35 — runs every minute via the Asynq scheduler.
-func HandleBroadcastDispatchScheduled(ctx context.Context, _ *asynq.Task) error {
+// HandleBroadcastDispatchScheduled dispatches due admin_broadcasts rows:
+// a broadcast notification for every user in the stored target scope,
+// then sent_at + recipient_count stamped. §35 — runs every minute via
+// the Asynq scheduler (empty payload = sweep all due rows) and is also
+// enqueued with {broadcast_id} by the immediate-send paths (POST
+// /admin/broadcast without a schedule, POST /admin/broadcasts/:id/send)
+// to kick a targeted dispatch — Rule 8 keeps the per-recipient fan-out
+// off the request path.
+func HandleBroadcastDispatchScheduled(ctx context.Context, t *asynq.Task) error {
 	if dbPool == nil {
 		slog.Warn("task:broadcast:dispatch_scheduled: no database, skipping")
+		return nil
+	}
+
+	var p struct {
+		BroadcastID string `json:"broadcast_id"`
+	}
+	if len(t.Payload()) > 0 {
+		_ = json.Unmarshal(t.Payload(), &p)
+	}
+
+	q := gen.New(dbPool.Writer)
+
+	// Targeted kick: dispatch one due row (the immediate-send paths make
+	// the row due before enqueueing, so the same due/claim semantics
+	// apply — a row that's already sent, claimed, or not yet due is a
+	// no-op). Writer pool avoids replica lag: the row was just written.
+	if p.BroadcastID != "" {
+		var id pgtype.UUID
+		if err := id.Scan(p.BroadcastID); err != nil {
+			return fmt.Errorf("task:broadcast:dispatch_scheduled: bad broadcast_id: %w: %w", err, asynq.SkipRetry)
+		}
+
+		b, err := q.GetAdminBroadcastByID(ctx, id)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil // row deleted between enqueue and dispatch
+			}
+			return fmt.Errorf("task:broadcast:dispatch_scheduled: load broadcast: %w", err)
+		}
+
+		if b.SentAt.Valid || !b.ScheduledAt.Valid || b.ScheduledAt.Time.After(time.Now()) {
+			return nil
+		}
+
+		dispatchBroadcast(ctx, q, b.ID, b.Title, b.Body, b.Target, b.TargetID)
+
 		return nil
 	}
 
@@ -7609,70 +8069,194 @@ func HandleBroadcastDispatchScheduled(ctx context.Context, _ *asynq.Task) error 
 		return err
 	}
 
-	if len(due) == 0 {
-		return nil
-	}
-
-	q := gen.New(dbPool.Writer)
-
 	for _, b := range due {
-		// Claim the row atomically before dispatch — closes the race where a
-		// manual send (or a second worker) could double-insert notifications
-		// for a due scheduled broadcast. 0 rows = already claimed/sent.
-		claimed, err := q.ClaimBroadcast(ctx, b.ID)
-		if err != nil {
-			slog.Error("task:broadcast:dispatch_scheduled: claim failed", "id", b.ID, "error", err)
-			continue
-		}
-
-		if claimed == 0 {
-			continue
-		}
-
-		var recipients []pgtype.UUID
-
-		switch b.Target {
-		case "geo_space":
-			recipients, err = q.ListActiveUserIDsByGeoSpace(ctx, b.TargetID)
-		case "user_group":
-			recipients, err = q.ListActiveUserIDsByGroup(ctx, b.TargetID)
-		case "all", "":
-			recipients, err = q.ListActiveUserIDs(ctx)
-		default:
-			// Unknown scope — never fall through to "all" (BUG-031): a bad
-			// stored row must not mass-notify every active user.
-			err = fmt.Errorf("invalid broadcast target: %q", b.Target)
-		}
-		if err != nil {
-			slog.Error("task:broadcast:dispatch_scheduled: scope resolve failed", "id", b.ID, "error", err)
-			_ = q.UnclaimBroadcast(ctx, b.ID)
-			continue
-		}
-
-		if len(recipients) > 0 {
-			// BUG-001: param order — Column1 is the recipients array.
-			if err := q.CreateBroadcastNotifications(ctx, gen.CreateBroadcastNotificationsParams{
-				Column1:   recipients,
-				Title:     b.Title,
-				Body:      &b.Body,
-				CreatedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
-			}); err != nil {
-				slog.Error("task:broadcast:dispatch_scheduled: notify failed", "id", b.ID, "error", err)
-				_ = q.UnclaimBroadcast(ctx, b.ID)
-				continue
-			}
-		}
-
-		// #nosec G115 // recipient count bounded by user table size
-		if err := q.MarkBroadcastSent(ctx, gen.MarkBroadcastSentParams{ID: b.ID, RecipientCount: int32(len(recipients))}); err != nil {
-			slog.Error("task:broadcast:dispatch_scheduled: mark sent failed", "id", b.ID, "error", err)
-			continue
-		}
-
-		slog.Info("task:broadcast:dispatch_scheduled: sent", "id", b.ID, "recipients", len(recipients))
+		dispatchBroadcast(ctx, q, b.ID, b.Title, b.Body, b.Target, b.TargetID)
 	}
 
 	return nil
+}
+
+// dispatchBroadcast delivers one due admin_broadcasts row: claim → scope
+// resolve → pref-filtered insert → unread invalidation → channel fan-out
+// → mark sent. Transient failures roll the claim back for retry; a
+// stored target outside {all, user_group, geo_space} is a permanent data
+// error and reverts the row to draft (otherwise the sweep would retry it
+// every minute forever — reachable only via direct DB writes since the
+// API whitelists targets).
+func dispatchBroadcast(ctx context.Context, q *gen.Queries, id pgtype.UUID, title, body, target string, targetID pgtype.UUID) {
+	// Claim the row atomically before dispatch — closes the race where a
+	// manual send (or a second worker) could double-insert notifications
+	// for a due scheduled broadcast. 0 rows = already claimed/sent.
+	claimed, err := q.ClaimBroadcast(ctx, id)
+	if err != nil {
+		slog.Error("task:broadcast:dispatch_scheduled: claim failed", "id", id, "error", err)
+		return
+	}
+
+	if claimed == 0 {
+		return
+	}
+
+	var recipients []pgtype.UUID
+
+	switch target {
+	case "geo_space":
+		recipients, err = q.ListActiveUserIDsByGeoSpace(ctx, targetID)
+	case "user_group":
+		recipients, err = q.ListActiveUserIDsByGroup(ctx, targetID)
+	case "all", "":
+		recipients, err = q.ListActiveUserIDs(ctx)
+	default:
+		// Unknown scope — never fall through to "all" (BUG-031): a bad
+		// stored row must not mass-notify every active user.
+		slog.Error("task:broadcast:dispatch_scheduled: invalid target — reverted to draft", "id", id, "target", target)
+		_ = q.ResetBroadcastToDraft(ctx, id)
+		return
+	}
+	if err != nil {
+		slog.Error("task:broadcast:dispatch_scheduled: scope resolve failed", "id", id, "error", err)
+		_ = q.UnclaimBroadcast(ctx, id)
+		return
+	}
+
+	delivered := 0
+
+	if len(recipients) > 0 {
+		// BUG-001: param order — Column1 is the recipients array.
+		// BUG-027: the INSERT filters on each recipient's effective
+		// in-app preference for 'broadcast' and returns the delivered
+		// (id, recipient_id) set.
+		inserted, err := q.CreateBroadcastNotifications(ctx, gen.CreateBroadcastNotificationsParams{
+			Column1:   recipients,
+			Title:     title,
+			Body:      &body,
+			CreatedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
+		})
+		if err != nil {
+			slog.Error("task:broadcast:dispatch_scheduled: notify failed", "id", id, "error", err)
+			_ = q.UnclaimBroadcast(ctx, id)
+			return
+		}
+
+		// BUG-027: invalidate the unread-count cache for inserted
+		// recipients so the badge reflects the broadcast.
+		if rdb != nil {
+			for _, row := range inserted {
+				if err := rdb.Del(ctx, valkey.MustKey("notif_unread:%s", row.RecipientID.String())).Err(); err != nil {
+					slog.Warn("task:broadcast:dispatch_scheduled: unread invalidation failed", "user_id", row.RecipientID.String(), "error", err)
+				}
+			}
+		}
+
+		// BUG-027: fan out email/web-push/mobile-push to recipients
+		// whose effective preferences enable them (the 'broadcast'
+		// type seeds default_email=true). recipient_count is the
+		// distinct set reached on any channel.
+		delivered = enqueueBroadcastChannels(ctx, q, recipients, title, body, inserted)
+	}
+
+	// #nosec G115 // recipient count bounded by user table size
+	if err := q.MarkBroadcastSent(ctx, gen.MarkBroadcastSentParams{ID: id, RecipientCount: int32(delivered)}); err != nil {
+		slog.Error("task:broadcast:dispatch_scheduled: mark sent failed", "id", id, "error", err)
+		return
+	}
+
+	slog.Info("task:broadcast:dispatch_scheduled: sent", "id", id, "recipients", delivered)
+}
+
+// enqueueBroadcastChannels fans out the non-in-app broadcast channels —
+// email, web push, and §77 mobile push — to every targeted recipient
+// whose effective preference enables them. inserted carries the
+// (notification_id, recipient_id) rows actually created; recipients
+// without a row (in-app pref off) get inline-content send_push payloads
+// instead. Returns the distinct set of users reached on ANY channel for
+// the broadcast record.
+// BUG-027: previously broadcasts were in-app only regardless of the
+// 'broadcast' type's default_email=true and any per-user overrides.
+func enqueueBroadcastChannels(ctx context.Context, q *gen.Queries, recipients []pgtype.UUID, title, body string, inserted []gen.CreateBroadcastNotificationsRow) int {
+	notifByUser := make(map[pgtype.UUID]pgtype.UUID, len(inserted))
+	reached := make(map[pgtype.UUID]struct{}, len(inserted))
+	for _, row := range inserted {
+		notifByUser[row.RecipientID] = row.ID
+		reached[row.RecipientID] = struct{}{}
+	}
+
+	if taskEnqueuer == nil || len(recipients) == 0 {
+		return len(reached)
+	}
+
+	channels, err := q.ListBroadcastChannelRecipients(ctx, recipients)
+	if err != nil {
+		slog.Error("broadcast: resolve channel recipients failed", "error", err)
+		return len(reached)
+	}
+
+	for _, r := range channels {
+		if r.WantsEmail {
+			payload, mErr := json.Marshal(map[string]any{
+				"to":            r.Email,
+				"subject":       title,
+				"body":          body,
+				"type":          "broadcast",
+				"template_slug": "notification",
+				"template_data": map[string]any{"title": title, "body": body},
+			})
+			if mErr == nil {
+				if err := taskEnqueuer.Enqueue(TypeEmailSend, payload); err != nil {
+					slog.Warn("broadcast: enqueue email failed", "user_id", r.UserID.String(), "error", err)
+				} else {
+					reached[r.UserID] = struct{}{}
+				}
+			}
+		}
+
+		if r.WantsPush {
+			payload, mErr := json.Marshal(map[string]string{
+				"user_id": r.UserID.String(),
+				"title":   title,
+				"body":    body,
+			})
+			if mErr == nil {
+				if err := taskEnqueuer.Enqueue(TypePushDelivery, payload); err != nil {
+					slog.Warn("broadcast: enqueue push failed", "user_id", r.UserID.String(), "error", err)
+				} else {
+					reached[r.UserID] = struct{}{}
+				}
+			}
+		}
+	}
+
+	// §77 mobile push: one notification:send_push per push-enabled
+	// recipient with an active FCM/APNs device token (PushAdapter fans
+	// out to all tokens). Recipients that got an in-app row key the push
+	// on notification_id; push-only recipients (in-app pref off) carry
+	// inline title/body — the send_push contract accepts either.
+	pushTargets, err := q.ListBroadcastPushTargets(ctx, recipients)
+	if err != nil {
+		slog.Error("broadcast: resolve push targets failed", "error", err)
+		return len(reached)
+	}
+
+	for _, t := range pushTargets {
+		p := map[string]string{"device_token_id": t.DeviceTokenID.String()}
+		if notifID, ok := notifByUser[t.UserID]; ok {
+			p["notification_id"] = notifID.String()
+		} else {
+			p["title"] = title
+			p["body"] = body
+		}
+
+		payload, mErr := json.Marshal(p)
+		if mErr == nil {
+			if err := taskEnqueuer.Enqueue(TypeNotificationSendPush, payload); err != nil {
+				slog.Warn("broadcast: enqueue mobile push failed", "user_id", t.UserID.String(), "error", err)
+			} else {
+				reached[t.UserID] = struct{}{}
+			}
+		}
+	}
+
+	return len(reached)
 }
 
 // HandleHonchoRetentionSweep prunes Honcho context entries older than
@@ -7797,5 +8381,87 @@ func HandleGeoPopulateScope(ctx context.Context, t *asynq.Task) error {
 		n++
 	}
 	slog.Info("geo:populate_scope complete", "geo_code", p.GeoCode, "level", p.Level, "enqueued", n)
+	return nil
+}
+
+// HandleProductSyncReviewStats recomputes the denormalized product review
+// rollup from live published review rows (§14 review amendment). Returning the
+// DB error keeps the task retryable; a malformed payload is a data bug and is
+// surfaced through Asynq's normal retry/DLQ path.
+func HandleProductSyncReviewStats(ctx context.Context, t *asynq.Task) error {
+	var payload map[string]string
+	if err := parsePayload(t, &payload); err != nil {
+		return err
+	}
+	if _, err := requireDB(); err != nil {
+		return err
+	}
+	var productID pgtype.UUID
+	if err := productID.Scan(payload["product_id"]); err != nil {
+		return fmt.Errorf("product:sync_review_stats: invalid product_id: %w", err)
+	}
+	if !productID.Valid {
+		return fmt.Errorf("product:sync_review_stats: missing product_id")
+	}
+	if err := gen.New(dbPool.Writer).SyncProductReviewStats(ctx, productID); err != nil {
+		slog.Error("product:sync_review_stats failed", "product_id", productID.String(), "error", err)
+		return err
+	}
+	return nil
+}
+
+// HandleAffiliateRecordProviderClick persists a product/provider CTA click
+// (ADR-142). Payload ip/ua values are already SHA-256 hashes from the public
+// redirect; raw clicker PII never transits Asynq.
+func HandleAffiliateRecordProviderClick(ctx context.Context, t *asynq.Task) error {
+	var payload map[string]string
+	if err := parsePayload(t, &payload); err != nil {
+		slog.Error("affiliate:record_provider_click: invalid payload", "error", err)
+		return err
+	}
+	if _, err := requireDB(); err != nil {
+		return err
+	}
+	if payload["destination_url"] == "" {
+		return fmt.Errorf("affiliate:record_provider_click: missing destination_url")
+	}
+	var productID, providerID, contentID, authorID pgtype.UUID
+	if err := productID.Scan(payload["product_id"]); err != nil {
+		return fmt.Errorf("affiliate:record_provider_click: invalid product_id: %w", err)
+	}
+	if err := providerID.Scan(payload["provider_id"]); err != nil {
+		return fmt.Errorf("affiliate:record_provider_click: invalid provider_id: %w", err)
+	}
+	if payload["content_id"] != "" {
+		if err := contentID.Scan(payload["content_id"]); err != nil {
+			return fmt.Errorf("affiliate:record_provider_click: invalid content_id: %w", err)
+		}
+	}
+	if payload["author_user_id"] != "" {
+		if err := authorID.Scan(payload["author_user_id"]); err != nil {
+			return fmt.Errorf("affiliate:record_provider_click: invalid author_user_id: %w", err)
+		}
+	}
+	var referrer, ipHash, uaHash *string
+	if payload["referrer_url"] != "" {
+		v := payload["referrer_url"]
+		referrer = &v
+	}
+	if payload["ip_hash"] != "" {
+		v := payload["ip_hash"]
+		ipHash = &v
+	}
+	if payload["ua_hash"] != "" {
+		v := payload["ua_hash"]
+		uaHash = &v
+	}
+	if err := gen.New(dbPool.Writer).InsertAffiliateProviderClick(ctx, gen.InsertAffiliateProviderClickParams{
+		ProductID: productID, ProviderID: providerID, ContentID: contentID,
+		AuthorUserID: authorID, DestinationUrl: payload["destination_url"],
+		ReferrerUrl: referrer, IpHash: ipHash, UserAgentHash: uaHash,
+	}); err != nil {
+		slog.Error("affiliate:record_provider_click failed", "error", err)
+		return err
+	}
 	return nil
 }

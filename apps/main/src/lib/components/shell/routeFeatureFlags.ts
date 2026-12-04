@@ -60,17 +60,19 @@ export const routeFeatureFlags: Map<string, RouteFeatureFlag> = new Map<
 	['/settings/wallet', 'feature.points'],
 	['/dashboard/affiliate', 'feature.affiliate_program'],
 	['/dashboard/tickets', 'feature.tickets'],
+	['/messages/support', 'feature.tickets'],
 	['/jobs', 'jobs.enabled'],
 	['/me/applications', 'jobs.enabled'],
 	['/donate', 'tips.enabled'],
 	['/me/tips', 'tips.enabled'],
-	// Coupons & deals surfaces — all backed by the service_coupons feature.
-	// The deals index moved under /products (/products/deals); the legacy
-	// entries stay so older nav items still hide with the flag.
+	// Coupons & deals surfaces — product deals are decoupled from service
+	// listing coupons and gated by feature.products.deals. The deals index moved
+	// under /products (/products/deals); the legacy entries stay so older nav
+	// items still hide with the flag.
 	['/products/deals', 'feature.products.deals'],
-	['/deals', 'service_coupons.enabled'],
-	['/deal', 'service_coupons.enabled'],
-	['/coupons', 'service_coupons.enabled'],
+	['/deals', 'feature.products.deals'],
+	['/deal', 'feature.products.deals'],
+	['/coupons', 'feature.products.deals'],
 	// /me surfaces: service bookings are the buyer-side bookings inbox —
 	// OR-gated like /messages/bookings; saved items are calendar entries.
 	['/me/service-bookings', ['service_directory.enabled', 'mentorship.enabled']],
@@ -143,7 +145,9 @@ export const routeFeatureFlags: Map<string, RouteFeatureFlag> = new Map<
 	['/services', 'service_directory.enabled'],
 	// Mentorship — /mentors 308-redirects into /services?kind=mentorship;
 	// keep the nav item hidden unless mentorship itself is enabled.
+	// /become-mentor is the §102 member-application wizard (2026-11-28).
 	['/mentors', 'mentorship.enabled'],
+	['/become-mentor', 'mentorship.enabled'],
 	// Blog series detail pages share the blog gate.
 	['/series', 'feature.blog'],
 	// Academy — '/learn' is the legacy alias still present in older seeded
@@ -154,7 +158,7 @@ export const routeFeatureFlags: Map<string, RouteFeatureFlag> = new Map<
 	// Top-level visa-checklist alias (canonical tool lives at
 	// /tools/visa-checklist).
 	['/visa-checklist', 'checklist.enabled'],
-	// Newsletter
+	// Notifications
 	['/me/notifications', 'feature.notifications']
 ]);
 

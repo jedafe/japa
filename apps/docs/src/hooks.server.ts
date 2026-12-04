@@ -1,4 +1,4 @@
-import { error } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
 import { building } from '$app/env';
 import { JC_ENV, PUBLIC_JC_ENV } from '$app/env/private';
@@ -89,6 +89,53 @@ function resolveAudiences(
 	});
 }
 
+
+/** ADR-056 frontend-edge redirect resolution (see the main app hook for the
+ * full rationale). Browser navigations never traverse API-host middleware. */
+interface RedirectResolution { target_url: string | null; http_status: number | null }
+const redirectCache = new Map<string, { value: RedirectResolution; expiresAt: number }>();
+const STATIC_OR_INFRA_PATH = /^\/(?:api(?:\/|$)|_app(?:\/|$)|\.well-known(?:\/|$)|sitemap[^/]*\.xml$|robots\.txt$|favicon\.)/;
+function appendOriginalQuery(target: string, search: string): string {
+	return search ? target + (target.includes('?') ? '&' : '?') + search.slice(1) : target;
+}
+async function resolveBrowserRedirect(event: Parameters<Handle>[0]['event'], lookupPath: string): Promise<RedirectResolution | null> {
+	const key = `${event.locals.requestHost}|${lookupPath}`;
+	const now = Date.now();
+	const cached = redirectCache.get(key);
+	if (cached && cached.expiresAt > now) return cached.value;
+	try {
+		const value = await apiGet<RedirectResolution>(apiContext(event), `/redirects/resolve?path=${encodeURIComponent(lookupPath)}`) ?? { target_url: null, http_status: null };
+		if (redirectCache.size >= 5000) redirectCache.clear();
+		redirectCache.set(key, { value, expiresAt: now + (value.target_url ? 15 * 60_000 : 60_000) });
+		return value;
+	} catch {
+		return null;
+	}
+}
+async function throwBrowserRedirect(event: Parameters<Handle>[0]['event'], enabledLanguages: string[], pathLocale: string | null): Promise<void> {
+	if (building || (event.request.method !== 'GET' && event.request.method !== 'HEAD') || STATIC_OR_INFRA_PATH.test(event.url.pathname)) return;
+	const originalPath = event.url.pathname;
+	const lowerPath = originalPath.toLowerCase();
+	if (lowerPath !== originalPath) throw redirect(301, appendOriginalQuery(lowerPath, event.url.search));
+	let lookupPath = originalPath;
+	let localePrefix = '';
+	if (pathLocale && enabledLanguages.includes(pathLocale)) localePrefix = `/${pathLocale}`;
+	let resolved = await resolveBrowserRedirect(event, lookupPath);
+	let strippedLocaleLookup = false;
+	if (!resolved?.target_url && localePrefix) {
+		lookupPath = originalPath.slice(localePrefix.length) || '/';
+		resolved = await resolveBrowserRedirect(event, lookupPath);
+		strippedLocaleLookup = true;
+	}
+	if (!resolved?.target_url || resolved.target_url === lookupPath) return;
+	let target = resolved.target_url;
+	if (strippedLocaleLookup && target.startsWith('/') && !target.startsWith('//') && !target.startsWith(`${localePrefix}/`)) target = localePrefix + target;
+	if (target !== originalPath) {
+		const status = resolved.http_status === 302 || resolved.http_status === 307 ? resolved.http_status : 301;
+		throw redirect(status, appendOriginalQuery(target, event.url.search));
+	}
+}
+
 // Environments that must never be indexed (fail-open: unset/unrecognized
 // env is treated as indexable so misconfigured prod can't deindex itself).
 const BLOCKS_INDEXING = new Set(['development', 'dev', 'staging', 'stage', 'test', 'preview', 'local']);
@@ -158,6 +205,8 @@ export const handle: Handle = async ({ event, resolve }) => {
 	// unprefixed page tree. Browser URL stays /fr/docs; page renders French.
 	// Ref: §18, conventions/system-settings-catalog.md (i18n.enabled_languages)
 	const enabledLanguages = (settings['i18n.enabled_languages'] as string | undefined ?? 'en,fr').split(',').map((l) => l.trim()).filter(Boolean);
+
+	await throwBrowserRedirect(event, enabledLanguages, pathLocale);
 
 	// A 2-letter prefix that is not an enabled language is not a docs route
 	// (the reroute hook stripped it for route matching) — return a real 404

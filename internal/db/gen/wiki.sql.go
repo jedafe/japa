@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -16,7 +17,7 @@ SELECT COUNT(*)
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
 WHERE ($1::uuid IS NULL OR wp.space_id = $1::uuid)
-  AND ($2::text = '' OR sp.slug = $2)
+  AND ($2::text = '' OR (LOWER(sp.slug) = LOWER($2) AND sp.deleted_at IS NULL))
   AND ($3::text = '' OR wp.category = $3)
   AND ($4::bool IS NULL OR wp.is_locked = $4::bool)
   AND ($5::bool IS NULL OR wp.is_featured = $5::bool)
@@ -135,7 +136,7 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) lr ON true
 WHERE ($1::uuid IS NULL OR wp.space_id = $1::uuid)
-  AND ($2::text = '' OR sp.slug = $2)
+  AND ($2::text = '' OR (LOWER(sp.slug) = LOWER($2) AND sp.deleted_at IS NULL))
   AND ($3::text = '' OR wp.category = $3)
   AND ($4::bool IS NULL OR wp.is_locked = $4::bool)
   AND ($5::bool IS NULL OR wp.is_featured = $5::bool)
@@ -336,10 +337,10 @@ type AdminListWikiRevisionsParams struct {
 type AdminListWikiRevisionsRow struct {
 	ID               pgtype.UUID        `json:"id"`
 	WikiPageID       pgtype.UUID        `json:"wiki_page_id"`
-	Content          []byte             `json:"content"`
+	Content          json.RawMessage    `json:"content"`
 	Summary          *string            `json:"summary"`
 	Kind             string             `json:"kind"`
-	Ops              []byte             `json:"ops"`
+	Ops              json.RawMessage    `json:"ops"`
 	TargetEntityType *string            `json:"target_entity_type"`
 	TargetEntityID   pgtype.UUID        `json:"target_entity_id"`
 	Status           string             `json:"status"`
@@ -432,9 +433,9 @@ type ApproveWikiRevisionParams struct {
 // Page-scoped approve (legacy route): flips a pending revision, stamps the
 // reviewer, returns the content for RAG indexing. The page's updated_at is
 // bumped by UpdateWikiPageTouched in the same tx.
-func (q *Queries) ApproveWikiRevision(ctx context.Context, arg ApproveWikiRevisionParams) ([]byte, error) {
+func (q *Queries) ApproveWikiRevision(ctx context.Context, arg ApproveWikiRevisionParams) (json.RawMessage, error) {
 	row := q.db.QueryRow(ctx, approveWikiRevision, arg.ReviewedBy, arg.HitlReviewNotes, arg.ID)
-	var content []byte
+	var content json.RawMessage
 	err := row.Scan(&content)
 	return content, err
 }
@@ -464,10 +465,10 @@ type ApproveWikiRevisionByIDParams struct {
 type ApproveWikiRevisionByIDRow struct {
 	ID               pgtype.UUID        `json:"id"`
 	WikiPageID       pgtype.UUID        `json:"wiki_page_id"`
-	Content          []byte             `json:"content"`
+	Content          json.RawMessage    `json:"content"`
 	Summary          *string            `json:"summary"`
 	Kind             string             `json:"kind"`
-	Ops              []byte             `json:"ops"`
+	Ops              json.RawMessage    `json:"ops"`
 	TargetEntityType *string            `json:"target_entity_type"`
 	TargetEntityID   pgtype.UUID        `json:"target_entity_id"`
 	Status           string             `json:"status"`
@@ -555,23 +556,24 @@ func (q *Queries) CountPendingRevisionsByTarget(ctx context.Context, arg CountPe
 
 const countWikiDestinations = `-- name: CountWikiDestinations :one
 WITH RECURSIVE subtree AS (
-    SELECT e.cid AS id, 1 AS depth
-    FROM (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    SELECT kid.id, 1 AS depth
+    FROM spaces t
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = t.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e
-    JOIN spaces t ON t.id = e.pid AND t.slug = $5 AND t.deleted_at IS NULL
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = t.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER($5) AND t.deleted_at IS NULL
     UNION ALL
-    SELECT e.cid, st.depth + 1
+    SELECT kid.id, st.depth + 1
     FROM subtree st
-    JOIN (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = st.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e ON e.pid = st.id
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = st.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
     WHERE st.depth < 3
 )
 SELECT COUNT(*) FROM (
@@ -579,15 +581,15 @@ SELECT COUNT(*) FROM (
     FROM spaces sp
     JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
     LEFT JOIN space_types st ON st.id = sp.space_type_id
-    LEFT JOIN wiki_pages wp ON wp.space_id = sp.id
+    LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
     WHERE sp.status = 'active'
       AND sp.deleted_at IS NULL
       AND (st.slug <> 'education' OR sp.level = 'university')
       AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
       AND ($2::text = '' OR sp.region = $2)
       AND ($3::text = '' OR sp.name ILIKE '%' || $3 || '%')
-      AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE p.slug = $4))
-      AND ($5::text = '' OR sp.slug <> $5)
+      AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
+      AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
       AND ($5::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
     GROUP BY sp.id
     HAVING (NOT $6::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
@@ -852,19 +854,19 @@ RETURNING id, slug, label, icon, is_enabled, config
 `
 
 type CreateProductTypeParams struct {
-	Slug   string  `json:"slug"`
-	Label  string  `json:"label"`
-	Icon   *string `json:"icon"`
-	Config []byte  `json:"config"`
+	Slug   string          `json:"slug"`
+	Label  string          `json:"label"`
+	Icon   *string         `json:"icon"`
+	Config json.RawMessage `json:"config"`
 }
 
 type CreateProductTypeRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Slug      string      `json:"slug"`
-	Label     string      `json:"label"`
-	Icon      *string     `json:"icon"`
-	IsEnabled bool        `json:"is_enabled"`
-	Config    []byte      `json:"config"`
+	ID        pgtype.UUID     `json:"id"`
+	Slug      string          `json:"slug"`
+	Label     string          `json:"label"`
+	Icon      *string         `json:"icon"`
+	IsEnabled bool            `json:"is_enabled"`
+	Config    json.RawMessage `json:"config"`
 }
 
 func (q *Queries) CreateProductType(ctx context.Context, arg CreateProductTypeParams) (CreateProductTypeRow, error) {
@@ -1061,7 +1063,7 @@ func (q *Queries) CreateWikiPage(ctx context.Context, arg CreateWikiPageParams) 
 }
 
 const deleteProduct = `-- name: DeleteProduct :execrows
-UPDATE products SET deleted_at = now() WHERE slug = $1 AND deleted_at IS NULL
+UPDATE products SET deleted_at = now() WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL
 `
 
 func (q *Queries) DeleteProduct(ctx context.Context, slug string) (int64, error) {
@@ -1091,7 +1093,7 @@ const entityWikiPageRowExists = `-- name: EntityWikiPageRowExists :one
 SELECT EXISTS (
     SELECT 1 FROM wiki_pages wp
     WHERE wp.entity_type = $1 AND wp.entity_id = $2
-      AND wp.slug = $3
+      AND LOWER(wp.slug) = LOWER($3)
 ) AS exists
 `
 
@@ -1157,10 +1159,10 @@ LIMIT 1
 type GetApprovedWikiRevisionRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -1221,7 +1223,7 @@ func (q *Queries) GetApprovedWikiRevision(ctx context.Context, pageID pgtype.UUI
 const getBankBySlug = `-- name: GetBankBySlug :one
 SELECT id, slug
 FROM banks
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1240,7 +1242,7 @@ func (q *Queries) GetBankBySlug(ctx context.Context, slug string) (GetBankBySlug
 const getBankForWiki = `-- name: GetBankForWiki :one
 SELECT id, slug, name, geo_space_id
 FROM banks
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1268,7 +1270,7 @@ SELECT o.id, o.slug, o.university_id, o.course_id,
        c.title AS name, c.slug AS program_slug
 FROM university_course_offerings o
 JOIN university_course_catalog c ON c.id = o.course_id
-WHERE o.slug = $1 AND o.deleted_at IS NULL AND o.is_published = true
+WHERE LOWER(o.slug) = LOWER($1) AND o.deleted_at IS NULL AND o.is_published = true
 LIMIT 1
 `
 
@@ -1341,7 +1343,7 @@ SELECT c.id, c.slug, c.title, c.coupon_type, c.discount_type, c.discount_value,
        c.currency, c.status, c.expires_at, c.referral_url, ap.name AS provider_name
 FROM coupons c
 LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
-WHERE c.slug = $1 AND c.status = 'active'
+WHERE LOWER(c.slug) = LOWER($1) AND c.status = 'active'
 `
 
 type GetDealBySlugRow struct {
@@ -1380,7 +1382,7 @@ func (q *Queries) GetDealBySlug(ctx context.Context, slug string) (GetDealBySlug
 const getEmbassyForWiki = `-- name: GetEmbassyForWiki :one
 SELECT id, slug, name, host_space_id
 FROM embassies
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1410,7 +1412,7 @@ SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title, wp.c
        wp.data_entity_type, wp.page_template_id, wp.field_group_id, wp.position
 FROM wiki_pages wp
 WHERE wp.entity_type = $1 AND wp.entity_id = $2
-  AND wp.slug = $3
+  AND LOWER(wp.slug) = LOWER($3)
   AND wp.is_active = true AND wp.deleted_at IS NULL
 LIMIT 1
 `
@@ -1471,7 +1473,7 @@ func (q *Queries) GetEntityWikiPage(ctx context.Context, arg GetEntityWikiPagePa
 const getOrganizationForWiki = `-- name: GetOrganizationForWiki :one
 SELECT id, slug, name, geo_space_id, org_type
 FROM organizations
-WHERE slug = $1 AND deleted_at IS NULL AND status = 'active'
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL AND status = 'active'
 LIMIT 1
 `
 
@@ -1548,7 +1550,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
        p.geo_space_id, t.slug AS type_slug
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE p.slug = $1 AND p.deleted_at IS NULL
+WHERE LOWER(p.slug) = LOWER($1) AND p.deleted_at IS NULL
 `
 
 type GetProductBySlugRow struct {
@@ -1591,16 +1593,16 @@ func (q *Queries) GetProductBySlug(ctx context.Context, slug string) (GetProduct
 const getProductTypeBySlug = `-- name: GetProductTypeBySlug :one
 SELECT id, slug, label, icon, is_enabled, config
 FROM product_types
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetProductTypeBySlugRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Slug      string      `json:"slug"`
-	Label     string      `json:"label"`
-	Icon      *string     `json:"icon"`
-	IsEnabled bool        `json:"is_enabled"`
-	Config    []byte      `json:"config"`
+	ID        pgtype.UUID     `json:"id"`
+	Slug      string          `json:"slug"`
+	Label     string          `json:"label"`
+	Icon      *string         `json:"icon"`
+	IsEnabled bool            `json:"is_enabled"`
+	Config    json.RawMessage `json:"config"`
 }
 
 func (q *Queries) GetProductTypeBySlug(ctx context.Context, slug string) (GetProductTypeBySlugRow, error) {
@@ -1620,7 +1622,7 @@ func (q *Queries) GetProductTypeBySlug(ctx context.Context, slug string) (GetPro
 const getProgramForWiki = `-- name: GetProgramForWiki :one
 SELECT id, slug, title AS name
 FROM university_course_catalog
-WHERE slug = $1 AND deleted_at IS NULL AND is_published = true
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NULL AND is_published = true
 LIMIT 1
 `
 
@@ -1678,7 +1680,7 @@ const getProviderBySlug = `-- name: GetProviderBySlug :one
 SELECT id, slug, name, provider_type, logo_media_id, base_url, category,
        commission_rate, is_featured
 FROM affiliate_providers
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 `
 
 type GetProviderBySlugRow struct {
@@ -1713,7 +1715,7 @@ func (q *Queries) GetProviderBySlug(ctx context.Context, slug string) (GetProvid
 const getScholarshipForWiki = `-- name: GetScholarshipForWiki :one
 SELECT id, slug, title, country_space_id
 FROM scholarships
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetScholarshipForWikiRow struct {
@@ -1738,7 +1740,7 @@ func (q *Queries) GetScholarshipForWiki(ctx context.Context, slug string) (GetSc
 const getSpaceBySlugKind = `-- name: GetSpaceBySlugKind :one
 SELECT s.id FROM spaces s
 JOIN space_types st ON st.id = s.space_type_id
-WHERE s.slug = $1 AND st.slug = $2 AND s.deleted_at IS NULL
+WHERE LOWER(s.slug) = LOWER($1) AND LOWER(st.slug) = LOWER($2) AND s.deleted_at IS NULL
 `
 
 type GetSpaceBySlugKindParams struct {
@@ -1778,7 +1780,7 @@ const getVisaRouteForWiki = `-- name: GetVisaRouteForWiki :one
 
 SELECT id, slug, name, destination_space_id, visa_category
 FROM visa_routes
-WHERE slug = $1 AND is_active = true
+WHERE LOWER(slug) = LOWER($1) AND is_active = true
 LIMIT 1
 `
 
@@ -1846,7 +1848,8 @@ SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        sp.slug AS space_slug, sp.name AS space_name
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
-WHERE sp.slug = $1 AND wp.slug = $2
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.deleted_at IS NULL
+  AND LOWER(wp.slug) = LOWER($2)
   AND wp.is_active = true AND wp.deleted_at IS NULL
 LIMIT 1
 `
@@ -1969,6 +1972,86 @@ func (q *Queries) GetWikiPageIndexState(ctx context.Context, pageID pgtype.UUID)
 	return i, err
 }
 
+const getWikiPageSearchDocument = `-- name: GetWikiPageSearchDocument :one
+
+
+
+SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title,
+       wp.category, wp.is_active, wp.is_locked, wp.deleted_at, wp.created_at,
+       COALESCE(sp.slug, '') AS space_slug,
+       COALESCE(sp.name, '') AS space_name,
+       COALESCE(sp.status, '') AS space_status,
+       COALESCE(sp.visibility, '') AS space_visibility,
+       COALESCE(sp.deleted_at::text, '') AS space_deleted,
+       COALESCE(rev.content::text, '')::text AS approved_content
+FROM wiki_pages wp
+LEFT JOIN spaces sp ON sp.id = wp.space_id
+LEFT JOIN LATERAL (
+    SELECT wr.content
+    FROM wiki_revisions wr
+    WHERE wr.wiki_page_id = wp.id
+      AND wr.status = 'approved'
+      AND wr.kind IN ('content', 'mixed')
+      AND wr.deleted_at IS NULL
+    ORDER BY wr.created_at DESC
+    LIMIT 1
+) rev ON true
+WHERE wp.id = $1
+`
+
+type GetWikiPageSearchDocumentRow struct {
+	ID              pgtype.UUID        `json:"id"`
+	SpaceID         pgtype.UUID        `json:"space_id"`
+	EntityType      *string            `json:"entity_type"`
+	EntityID        pgtype.UUID        `json:"entity_id"`
+	Slug            string             `json:"slug"`
+	Title           string             `json:"title"`
+	Category        string             `json:"category"`
+	IsActive        bool               `json:"is_active"`
+	IsLocked        bool               `json:"is_locked"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	SpaceSlug       string             `json:"space_slug"`
+	SpaceName       string             `json:"space_name"`
+	SpaceStatus     string             `json:"space_status"`
+	SpaceVisibility string             `json:"space_visibility"`
+	SpaceDeleted    interface{}        `json:"space_deleted"`
+	ApprovedContent string             `json:"approved_content"`
+}
+
+// Wiki (§80) queries — consolidated from internal/wiki/store.go.
+// Ref: japaconnect-engineering/sections/80-destination-wiki.md
+// =====================
+// Pages
+// =====================
+// Search-index projection (§13/§80): one wiki page plus its parent space and
+// latest approved prose revision. Fields-only revisions never satisfy the
+// approved-prose gate; empty approved_content means the page must not index.
+func (q *Queries) GetWikiPageSearchDocument(ctx context.Context, id pgtype.UUID) (GetWikiPageSearchDocumentRow, error) {
+	row := q.db.QueryRow(ctx, getWikiPageSearchDocument, id)
+	var i GetWikiPageSearchDocumentRow
+	err := row.Scan(
+		&i.ID,
+		&i.SpaceID,
+		&i.EntityType,
+		&i.EntityID,
+		&i.Slug,
+		&i.Title,
+		&i.Category,
+		&i.IsActive,
+		&i.IsLocked,
+		&i.DeletedAt,
+		&i.CreatedAt,
+		&i.SpaceSlug,
+		&i.SpaceName,
+		&i.SpaceStatus,
+		&i.SpaceVisibility,
+		&i.SpaceDeleted,
+		&i.ApprovedContent,
+	)
+	return i, err
+}
+
 const getWikiPageViewerVote = `-- name: GetWikiPageViewerVote :one
 SELECT vote FROM wiki_page_feedback
 WHERE wiki_page_id = $1 AND user_id = $2
@@ -2006,10 +2089,10 @@ WHERE wr.id = $1
 type GetWikiRevisionRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -2089,7 +2172,7 @@ const getWikiSpaceBySlug = `-- name: GetWikiSpaceBySlug :one
 SELECT sp.id, sp.name
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
-WHERE sp.slug = $1 AND sp.status = 'active'
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.status = 'active' AND sp.deleted_at IS NULL
  -- §05 amendment — education-typed spaces need level='university' for wiki.
  AND (sp.level = 'university' OR NOT EXISTS (
  SELECT 1 FROM space_types st WHERE st.id = sp.space_type_id AND st.slug = 'education'))
@@ -2120,13 +2203,13 @@ WHERE st.slug = $1 AND wtc.enabled = true
 `
 
 type GetWikiTypeConfigForKindRow struct {
-	SpaceTypeID         pgtype.UUID `json:"space_type_id"`
-	Enabled             bool        `json:"enabled"`
-	Label               *string     `json:"label"`
-	EntityKind          *string     `json:"entity_kind"`
-	EntityDiscriminator []byte      `json:"entity_discriminator"`
-	TypeSlug            string      `json:"type_slug"`
-	TypeName            string      `json:"type_name"`
+	SpaceTypeID         pgtype.UUID     `json:"space_type_id"`
+	Enabled             bool            `json:"enabled"`
+	Label               *string         `json:"label"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	TypeSlug            string          `json:"type_slug"`
+	TypeName            string          `json:"type_name"`
 }
 
 // Resolve the wiki type config backing an entity-bound type key slug
@@ -2238,11 +2321,11 @@ RETURNING id
 `
 
 type InsertInitialWikiRevisionParams struct {
-	WikiPageID  pgtype.UUID `json:"wiki_page_id"`
-	Content     []byte      `json:"content"`
-	Summary     *string     `json:"summary"`
-	SubmittedBy pgtype.UUID `json:"submitted_by"`
-	ContentHash *string     `json:"content_hash"`
+	WikiPageID  pgtype.UUID     `json:"wiki_page_id"`
+	Content     json.RawMessage `json:"content"`
+	Summary     *string         `json:"summary"`
+	SubmittedBy pgtype.UUID     `json:"submitted_by"`
+	ContentHash *string         `json:"content_hash"`
 }
 
 // Initial pending revision for a page created with content
@@ -2299,18 +2382,18 @@ RETURNING id
 `
 
 type InsertWikiRevisionParams struct {
-	WikiPageID       pgtype.UUID `json:"wiki_page_id"`
-	Kind             string      `json:"kind"`
-	Content          []byte      `json:"content"`
-	Ops              []byte      `json:"ops"`
-	Summary          *string     `json:"summary"`
-	TargetEntityType *string     `json:"target_entity_type"`
-	TargetEntityID   pgtype.UUID `json:"target_entity_id"`
-	SubmittedBy      pgtype.UUID `json:"submitted_by"`
-	AiGenerated      bool        `json:"ai_generated"`
-	AiModel          *string     `json:"ai_model"`
-	AiPromptHash     *string     `json:"ai_prompt_hash"`
-	ContentHash      *string     `json:"content_hash"`
+	WikiPageID       pgtype.UUID     `json:"wiki_page_id"`
+	Kind             string          `json:"kind"`
+	Content          json.RawMessage `json:"content"`
+	Ops              json.RawMessage `json:"ops"`
+	Summary          *string         `json:"summary"`
+	TargetEntityType *string         `json:"target_entity_type"`
+	TargetEntityID   pgtype.UUID     `json:"target_entity_id"`
+	SubmittedBy      pgtype.UUID     `json:"submitted_by"`
+	AiGenerated      bool            `json:"ai_generated"`
+	AiModel          *string         `json:"ai_model"`
+	AiPromptHash     *string         `json:"ai_prompt_hash"`
+	ContentHash      *string         `json:"content_hash"`
 }
 
 // Shared INSERT for SubmitRevision/SubmitAIRevision. content_hash is
@@ -2339,7 +2422,7 @@ const isUniversitySpaceBySlug = `-- name: IsUniversitySpaceBySlug :one
 SELECT (sp.level = 'university') AS is_university
 FROM spaces sp
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-WHERE sp.slug = $1 AND sp.status = 'active'
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.status = 'active' AND sp.deleted_at IS NULL
 LIMIT 1
 `
 
@@ -2575,10 +2658,10 @@ ORDER BY wtc.position, st.slug
 `
 
 type ListEntityWikiTypesByKindRow struct {
-	Slug                string `json:"slug"`
-	TypeName            string `json:"type_name"`
-	EntityDiscriminator []byte `json:"entity_discriminator"`
-	Position            int32  `json:"position"`
+	Slug                string          `json:"slug"`
+	TypeName            string          `json:"type_name"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	Position            int32           `json:"position"`
 }
 
 // All enabled entity-bound wiki types of a kind — used to resolve the
@@ -2657,8 +2740,16 @@ func (q *Queries) ListOrganizationsForWiki(ctx context.Context, arg ListOrganiza
 }
 
 const listProductProviders = `-- name: ListProductProviders :many
-SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, pp.price_from, pp.offer_url,
-       EXISTS (SELECT 1 FROM coupons c WHERE c.provider_id = pp.provider_id AND c.status = 'active') AS has_deal
+SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, ap.is_active, pp.price_from, pp.offer_url,
+       EXISTS (
+           SELECT 1 FROM coupons c
+           WHERE c.provider_id = pp.provider_id
+             AND c.status = 'active'
+             AND c.organization_id IS NULL
+             AND ap.is_active
+             AND (c.valid_from IS NULL OR c.valid_from <= now())
+             AND (c.expires_at IS NULL OR c.expires_at > now())
+       ) AS has_deal
 FROM product_providers pp
 JOIN affiliate_providers ap ON ap.id = pp.provider_id
 WHERE pp.product_id = $1
@@ -2669,6 +2760,8 @@ type ListProductProvidersRow struct {
 	ProviderID   pgtype.UUID    `json:"provider_id"`
 	Name         string         `json:"name"`
 	ProviderSlug string         `json:"provider_slug"`
+	BaseUrl      *string        `json:"base_url"`
+	IsActive     bool           `json:"is_active"`
 	PriceFrom    pgtype.Numeric `json:"price_from"`
 	OfferUrl     *string        `json:"offer_url"`
 	HasDeal      bool           `json:"has_deal"`
@@ -2687,6 +2780,8 @@ func (q *Queries) ListProductProviders(ctx context.Context, productID pgtype.UUI
 			&i.ProviderID,
 			&i.Name,
 			&i.ProviderSlug,
+			&i.BaseUrl,
+			&i.IsActive,
 			&i.PriceFrom,
 			&i.OfferUrl,
 			&i.HasDeal,
@@ -2813,7 +2908,7 @@ JOIN university_course_offerings o2
  AND o2.deleted_at IS NULL AND o2.is_published = true
 JOIN spaces s ON s.id = o2.university_id
  AND s.deleted_at IS NULL AND s.status = 'active'
-WHERE o.slug = $1 AND o.deleted_at IS NULL AND o.is_published = true
+WHERE LOWER(o.slug) = LOWER($1) AND o.deleted_at IS NULL AND o.is_published = true
 GROUP BY s.id, s.slug, s.name, s.geo_code
 ORDER BY s.name
 LIMIT 200
@@ -2863,7 +2958,7 @@ JOIN university_course_offerings o
   ON o.course_id = c.id AND o.deleted_at IS NULL AND o.is_published = true
 JOIN spaces s ON s.id = o.university_id
  AND s.deleted_at IS NULL AND s.status = 'active'
-WHERE c.slug = $1 AND c.deleted_at IS NULL AND c.is_published = true
+WHERE LOWER(c.slug) = LOWER($1) AND c.deleted_at IS NULL AND c.is_published = true
 GROUP BY s.id, s.slug, s.name, s.geo_code
 ORDER BY s.name
 LIMIT 200
@@ -2953,27 +3048,28 @@ func (q *Queries) ListVisaRoutesForWiki(ctx context.Context, arg ListVisaRoutesF
 
 const listWikiDestinations = `-- name: ListWikiDestinations :many
 WITH RECURSIVE subtree AS (
-    -- Non-recursive: direct children of the target over both edge kinds.
-    -- One unified edge list keeps a single self-reference term — Postgres
-    -- rejects mixed multi-branch shapes (SQLSTATE 42P19).
-    SELECT e.cid AS id, 1 AS depth
-    FROM (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    -- Non-recursive: direct children of the target over both edge kinds,
+    -- correlated via LATERAL so each step hits the space_id/parent_id
+    -- indexes instead of materializing the full edge set per iteration.
+    SELECT kid.id, 1 AS depth
+    FROM spaces t
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = t.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e
-    JOIN spaces t ON t.id = e.pid AND t.slug = $5 AND t.deleted_at IS NULL
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = t.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER($5) AND t.deleted_at IS NULL
     UNION ALL
     -- Recursive: children of any node already in the subtree.
-    SELECT e.cid, st.depth + 1
+    SELECT kid.id, st.depth + 1
     FROM subtree st
-    JOIN (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = st.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e ON e.pid = st.id
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = st.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
     WHERE st.depth < 3
 )
 SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
@@ -2993,7 +3089,7 @@ SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-LEFT JOIN wiki_pages wp ON wp.space_id = sp.id
+LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
 WHERE sp.status = 'active'
   -- Soft-deleted spaces stay active-status in some rows — exclude them
   -- (ancestor hops were already deleted-checked; the candidate itself
@@ -3005,10 +3101,10 @@ WHERE sp.status = 'active'
   AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
   AND ($2::text = '' OR sp.region = $2)
   AND ($3::text = '' OR sp.name ILIKE '%' || $3 || '%')
-  AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE p.slug = $4))
+  AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
   -- would otherwise let the target match its own ancestor walk.
-  AND ($5::text = '' OR sp.slug <> $5)
+  AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
   -- §80 directories: ?within= membership is the subtree CTE above — the
   -- same ≤3-hop edges over space_parent_spaces ∪ parent_id as
   -- ListWikiDirectoryChildren descends, resolved once for the whole scan.
@@ -3160,9 +3256,116 @@ func (q *Queries) ListWikiEntityKinds(ctx context.Context) ([]ListWikiEntityKind
 	return items, nil
 }
 
+const listWikiPageIDsByEntity = `-- name: ListWikiPageIDsByEntity :many
+SELECT id
+FROM wiki_pages
+WHERE entity_type = $1 AND entity_id = $2
+ORDER BY id
+`
+
+type ListWikiPageIDsByEntityParams struct {
+	EntityType *string     `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+// Unfiltered dependent-page listing for backing-entity lifecycle fan-outs.
+// IndexWikiPage decides whether each page still qualifies; missing/inactive
+// backing entities must purge stale documents rather than filter here.
+func (q *Queries) ListWikiPageIDsByEntity(ctx context.Context, arg ListWikiPageIDsByEntityParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listWikiPageIDsByEntity, arg.EntityType, arg.EntityID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiPageIDsBySpace = `-- name: ListWikiPageIDsBySpace :many
+SELECT id
+FROM wiki_pages
+WHERE space_id = $1
+ORDER BY id
+`
+
+// Unfiltered ID listing for search fan-outs. Visibility/status/delete
+// decisions belong to IndexWikiPage; deletion paths must include inactive
+// and tombstoned rows so their stale documents are purged too.
+func (q *Queries) ListWikiPageIDsBySpace(ctx context.Context, spaceID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listWikiPageIDsBySpace, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiPageSearchIDs = `-- name: ListWikiPageSearchIDs :many
+SELECT wp.id, wp.created_at
+FROM wiki_pages wp
+WHERE ($1::timestamptz IS NULL
+       OR wp.created_at < $1::timestamptz
+       OR (wp.created_at = $1::timestamptz AND wp.id < $2::uuid))
+ORDER BY wp.created_at DESC, wp.id DESC
+LIMIT $3
+`
+
+type ListWikiPageSearchIDsParams struct {
+	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
+	PageLimit       int32              `json:"page_limit"`
+}
+
+type ListWikiPageSearchIDsRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+// Keyset pagination for the bulk wiki reindex sweep. Rows are intentionally
+// unfiltered: IndexWikiPage applies the public readability gate and deletes
+// stale documents for rows that no longer qualify.
+func (q *Queries) ListWikiPageSearchIDs(ctx context.Context, arg ListWikiPageSearchIDsParams) ([]ListWikiPageSearchIDsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiPageSearchIDs, arg.CursorCreatedAt, arg.CursorID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiPageSearchIDsRow
+	for rows.Next() {
+		var i ListWikiPageSearchIDsRow
+		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWikiPageSiblings = `-- name: ListWikiPageSiblings :many
-
-
 SELECT wp.id, wp.slug, wp.title, wp.position, wp.created_at
 FROM wiki_pages wp
 WHERE wp.space_id = $1 AND wp.category = $2
@@ -3183,11 +3386,6 @@ type ListWikiPageSiblingsRow struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
-// Wiki (§80) queries — consolidated from internal/wiki/store.go.
-// Ref: japaconnect-engineering/sections/80-destination-wiki.md
-// =====================
-// Pages
-// =====================
 // Ordered sibling pages within a space+category — the Prev/Next set (§80
 // Hierarchical UX amendment). position ASC, then created_at for stability.
 // Soft-deleted pages are excluded like every other wiki_pages read.
@@ -3297,7 +3495,7 @@ SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        sp.slug AS space_slug, sp.name AS space_name
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
-WHERE sp.slug = $1 AND wp.is_active = true
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.deleted_at IS NULL AND wp.is_active = true
 ORDER BY wp.category, wp.title
 `
 
@@ -3389,10 +3587,10 @@ type ListWikiRevisionsParams struct {
 type ListWikiRevisionsRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -3489,10 +3687,10 @@ type ListWikiRevisionsByTargetParams struct {
 type ListWikiRevisionsByTargetRow struct {
 	ID                          pgtype.UUID        `json:"id"`
 	WikiPageID                  pgtype.UUID        `json:"wiki_page_id"`
-	Content                     []byte             `json:"content"`
+	Content                     json.RawMessage    `json:"content"`
 	Summary                     *string            `json:"summary"`
 	Kind                        string             `json:"kind"`
-	Ops                         []byte             `json:"ops"`
+	Ops                         json.RawMessage    `json:"ops"`
 	TargetEntityType            *string            `json:"target_entity_type"`
 	TargetEntityID              pgtype.UUID        `json:"target_entity_id"`
 	Status                      string             `json:"status"`
@@ -3658,6 +3856,57 @@ func (q *Queries) RemoveProductProvider(ctx context.Context, arg RemoveProductPr
 	return err
 }
 
+const resolveWikiEntityRefByID = `-- name: ResolveWikiEntityRefByID :one
+SELECT COALESCE((
+    CASE
+        WHEN $1::text = 'visa_route' THEN (SELECT slug FROM visa_routes vr WHERE vr.id = $2 AND is_active = true)
+        WHEN $1::text = 'organization' THEN (SELECT slug FROM organizations org WHERE org.id = $2 AND deleted_at IS NULL AND status = 'active')
+        WHEN $1::text = 'bank' THEN (SELECT slug FROM banks b WHERE b.id = $2 AND is_active = true)
+        WHEN $1::text = 'embassy' THEN (SELECT slug FROM embassies e WHERE e.id = $2 AND is_active = true)
+        WHEN $1::text = 'course' THEN (SELECT slug FROM university_course_offerings uco WHERE uco.id = $2 AND deleted_at IS NULL AND is_published = true)
+        WHEN $1::text = 'program' THEN (SELECT slug FROM university_course_catalog ucc WHERE ucc.id = $2 AND deleted_at IS NULL AND is_published = true)
+        WHEN $1::text = 'scholarship' THEN (SELECT slug FROM scholarships sc WHERE sc.id = $2)
+    END)::text, '') AS entity_slug,
+COALESCE((
+    CASE
+        WHEN $1::text = 'visa_route' THEN (SELECT visa_category FROM visa_routes vr WHERE vr.id = $2 AND is_active = true)
+        WHEN $1::text = 'organization' THEN (SELECT org_type FROM organizations org WHERE org.id = $2 AND deleted_at IS NULL AND status = 'active')
+    END)::text, '') AS discriminator,
+(
+    CASE
+        WHEN $1::text = 'visa_route' THEN (SELECT destination_space_id FROM visa_routes vr WHERE vr.id = $2 AND is_active = true)
+        WHEN $1::text = 'organization' THEN (SELECT geo_space_id FROM organizations org WHERE org.id = $2 AND deleted_at IS NULL AND status = 'active')
+        WHEN $1::text = 'bank' THEN (SELECT geo_space_id FROM banks b WHERE b.id = $2 AND is_active = true)
+        WHEN $1::text = 'embassy' THEN (SELECT host_space_id FROM embassies e WHERE e.id = $2 AND is_active = true)
+        WHEN $1::text = 'course' THEN (SELECT university_id FROM university_course_offerings uco WHERE uco.id = $2 AND deleted_at IS NULL AND is_published = true)
+        WHEN $1::text = 'scholarship' THEN (SELECT country_space_id FROM scholarships sc WHERE sc.id = $2)
+        ELSE NULL
+    END
+)::uuid AS parent_space_id
+`
+
+type ResolveWikiEntityRefByIDParams struct {
+	EntityKind string      `json:"entity_kind"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+type ResolveWikiEntityRefByIDRow struct {
+	EntitySlug    interface{} `json:"entity_slug"`
+	Discriminator interface{} `json:"discriminator"`
+	ParentSpaceID pgtype.UUID `json:"parent_space_id"`
+}
+
+// Static kind-specific entity lookup for search indexing. Dynamic table
+// resolution is unsafe in sqlc, so each seeded wiki_entity_kind is resolved
+// explicitly. Empty entity_slug means the backing row is missing or no
+// longer publicly live; the indexer must evict the wiki document.
+func (q *Queries) ResolveWikiEntityRefByID(ctx context.Context, arg ResolveWikiEntityRefByIDParams) (ResolveWikiEntityRefByIDRow, error) {
+	row := q.db.QueryRow(ctx, resolveWikiEntityRefByID, arg.EntityKind, arg.EntityID)
+	var i ResolveWikiEntityRefByIDRow
+	err := row.Scan(&i.EntitySlug, &i.Discriminator, &i.ParentSpaceID)
+	return i, err
+}
+
 const searchDeals = `-- name: SearchDeals :many
 SELECT c.id, c.slug, c.title, ap.name AS provider_name
 FROM coupons c
@@ -3710,12 +3959,12 @@ const searchProducts = `-- name: SearchProducts :many
 SELECT p.id, p.slug, p.name, p.tagline, t.slug AS type_slug, t.label AS type_label,
        p.price_from, p.rating_avg, p.review_count,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket,
-       (SELECT count(*) FROM product_providers pp WHERE pp.product_id = p.id) AS provider_count
+       (SELECT count(*) FROM product_providers pp JOIN affiliate_providers pap ON pap.id = pp.provider_id AND pap.is_active WHERE pp.product_id = p.id) AS provider_count
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
 WHERE p.deleted_at IS NULL
-  AND ($1::text = '' OR t.slug = $1)
+  AND ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\')
 ORDER BY p.name, p.id
 LIMIT $4 OFFSET $3
@@ -3882,19 +4131,21 @@ func (q *Queries) SoftDeleteWikiRevision(ctx context.Context, id pgtype.UUID) (i
 const updateProduct = `-- name: UpdateProduct :exec
 UPDATE products SET
     name = COALESCE($1, name),
-    product_type_id = COALESCE($2, product_type_id),
-    tagline = CASE WHEN 'tagline' = ANY($3::text[]) THEN NULL ELSE COALESCE($4, tagline) END,
-    description = CASE WHEN 'description' = ANY($3::text[]) THEN NULL ELSE COALESCE($5, description) END,
-    logo_id = CASE WHEN 'logo_id' = ANY($3::text[]) THEN NULL ELSE COALESCE($6, logo_id) END,
-    website_url = CASE WHEN 'website_url' = ANY($3::text[]) THEN NULL ELSE COALESCE($7, website_url) END,
-    pricing_model = CASE WHEN 'pricing_model' = ANY($3::text[]) THEN NULL ELSE COALESCE($8, pricing_model) END,
-    price_from = CASE WHEN 'price_from' = ANY($3::text[]) THEN NULL ELSE COALESCE($9, price_from) END,
+    slug = COALESCE($2, slug),
+    product_type_id = COALESCE($3, product_type_id),
+    tagline = CASE WHEN 'tagline' = ANY($4::text[]) THEN NULL ELSE COALESCE($5, tagline) END,
+    description = CASE WHEN 'description' = ANY($4::text[]) THEN NULL ELSE COALESCE($6, description) END,
+    logo_id = CASE WHEN 'logo_id' = ANY($4::text[]) THEN NULL ELSE COALESCE($7, logo_id) END,
+    website_url = CASE WHEN 'website_url' = ANY($4::text[]) THEN NULL ELSE COALESCE($8, website_url) END,
+    pricing_model = CASE WHEN 'pricing_model' = ANY($4::text[]) THEN NULL ELSE COALESCE($9, pricing_model) END,
+    price_from = CASE WHEN 'price_from' = ANY($4::text[]) THEN NULL ELSE COALESCE($10, price_from) END,
     updated_at = now()
-WHERE slug = $10 AND deleted_at IS NULL
+WHERE id = $11
 `
 
 type UpdateProductParams struct {
 	Name          *string        `json:"name"`
+	NewSlug       *string        `json:"new_slug"`
 	ProductTypeID pgtype.UUID    `json:"product_type_id"`
 	ClearFields   []string       `json:"clear_fields"`
 	Tagline       *string        `json:"tagline"`
@@ -3903,7 +4154,7 @@ type UpdateProductParams struct {
 	WebsiteUrl    *string        `json:"website_url"`
 	PricingModel  *string        `json:"pricing_model"`
 	PriceFrom     pgtype.Numeric `json:"price_from"`
-	Slug          string         `json:"slug"`
+	ID            pgtype.UUID    `json:"id"`
 }
 
 // COALESCE keeps omitted (NULL) params; clear_fields[] explicitly nulls
@@ -3911,6 +4162,7 @@ type UpdateProductParams struct {
 func (q *Queries) UpdateProduct(ctx context.Context, arg UpdateProductParams) error {
 	_, err := q.db.Exec(ctx, updateProduct,
 		arg.Name,
+		arg.NewSlug,
 		arg.ProductTypeID,
 		arg.ClearFields,
 		arg.Tagline,
@@ -3919,7 +4171,7 @@ func (q *Queries) UpdateProduct(ctx context.Context, arg UpdateProductParams) er
 		arg.WebsiteUrl,
 		arg.PricingModel,
 		arg.PriceFrom,
-		arg.Slug,
+		arg.ID,
 	)
 	return err
 }
@@ -4012,12 +4264,12 @@ RETURNING space_type_id, entity_kind
 `
 
 type UpsertWikiEntityTypeConfigParams struct {
-	SpaceTypeID         pgtype.UUID `json:"space_type_id"`
-	Label               *string     `json:"label"`
-	Icon                *string     `json:"icon"`
-	EntityKind          *string     `json:"entity_kind"`
-	EntityDiscriminator []byte      `json:"entity_discriminator"`
-	Position            int32       `json:"position"`
+	SpaceTypeID         pgtype.UUID     `json:"space_type_id"`
+	Label               *string         `json:"label"`
+	Icon                *string         `json:"icon"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	Position            int32           `json:"position"`
 }
 
 type UpsertWikiEntityTypeConfigRow struct {
@@ -4085,7 +4337,8 @@ const wikiPageRowExistsBySlug = `-- name: WikiPageRowExistsBySlug :one
 SELECT EXISTS (
     SELECT 1 FROM wiki_pages wp
     JOIN spaces sp ON sp.id = wp.space_id
-    WHERE sp.slug = $1 AND wp.slug = $2
+    WHERE LOWER(sp.slug) = LOWER($1) AND sp.deleted_at IS NULL
+      AND LOWER(wp.slug) = LOWER($2)
 ) AS exists
 `
 
@@ -4105,7 +4358,7 @@ func (q *Queries) WikiPageRowExistsBySlug(ctx context.Context, arg WikiPageRowEx
 }
 
 const wikiPageSlugExists = `-- name: WikiPageSlugExists :one
-SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = $1 AND slug = $2 AND deleted_at IS NULL) AS exists
+SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL) AS exists
 `
 
 type WikiPageSlugExistsParams struct {

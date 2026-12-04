@@ -39,9 +39,18 @@ var banExemptExact = map[string]bool{
 	"/api/v1/auth/logout":  true,
 }
 
-func isBanExemptPath(path string) bool {
+func isBanExemptPath(method, path string) bool {
 	if banExemptExact[path] {
 		return true
+	}
+
+	// Banned users may READ their tickets and converse on existing threads
+	// (the §22 appeal channel), but opening a brand-new non-appeal ticket is
+	// not part of that channel — appeal tickets are created server-side by
+	// the appeals service, so nothing legitimate is lost by blocking
+	// user-initiated POST /me/tickets here.
+	if method == http.MethodPost && path == "/api/v1/me/tickets" {
+		return false
 	}
 
 	for _, p := range banExemptPrefixes {
@@ -69,7 +78,7 @@ func BanEnforcement(rdb valkeycompat.Cmdable, isBanned func(ctx context.Context,
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user := auth.FromContext(r.Context())
-			if user == nil || !user.UserID.Valid || isBanExemptPath(r.URL.Path) {
+			if user == nil || !user.UserID.Valid || isBanExemptPath(r.Method, r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}

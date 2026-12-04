@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -95,11 +96,11 @@ RETURNING id, alert_type, severity, title, description, status, meta, created_at
 `
 
 type CreateModerationAlertParams struct {
-	AlertType   string  `json:"alert_type"`
-	Severity    string  `json:"severity"`
-	Title       string  `json:"title"`
-	Description *string `json:"description"`
-	Meta        []byte  `json:"meta"`
+	AlertType   string          `json:"alert_type"`
+	Severity    string          `json:"severity"`
+	Title       string          `json:"title"`
+	Description *string         `json:"description"`
+	Meta        json.RawMessage `json:"meta"`
 }
 
 // Moderation alert queries (audit A13).

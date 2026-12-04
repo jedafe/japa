@@ -34,7 +34,7 @@ import (
 type ContentService interface {
 	// ListContents returns a platform-wide text-filtered page of content.
 	// cursor is a zero/invalid pgtype.Timestamptz for the first page.
-	ListContents(ctx context.Context, q string, cursor pgtype.Timestamptz, limit int32, filter visibility.VisibilityFilter) ([]gen.ListContentsRow, error)
+	ListContents(ctx context.Context, q string, cursor pgtype.Timestamptz, cursorID pgtype.UUID, limit int32, filter visibility.VisibilityFilter) ([]gen.ListContentsRow, error)
 	// SearchContentsBySpace returns content within a space whose title
 	// matches the query.
 	SearchContentsBySpace(ctx context.Context, spaceID pgtype.UUID, query string, limit, offset int32, filter visibility.VisibilityFilter) ([]gen.SearchContentsBySpaceRow, error)
@@ -617,6 +617,7 @@ type MenusUpdateMenuItemInput struct {
 // // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (User tools).
 type UsersService interface {
 	GetProfile(ctx context.Context, userID pgtype.UUID) (*UserProfile, error)
+	GetProfileID(ctx context.Context, userID pgtype.UUID) (pgtype.UUID, error)
 	UpdateProfile(ctx context.Context, userID pgtype.UUID, req *UserProfileUpdateRequest) error
 }
 
@@ -886,8 +887,8 @@ type ForumService interface {
 	CreateThread(ctx context.Context, authorUserID pgtype.UUID, input ForumThreadInput) (gen.ForumThread, error)
 	GetThread(ctx context.Context, viewerID, id pgtype.UUID) (gen.ForumThread, error)
 	GetThreadBySlug(ctx context.Context, viewerID pgtype.UUID, slug string) (gen.ForumThread, error)
-	ListThreadsBySpace(ctx context.Context, viewerID, spaceID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error)
-	ListThreadsByPlatform(ctx context.Context, viewerID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, limit int32) ([]gen.ForumThread, error)
+	ListThreadsBySpace(ctx context.Context, viewerID, spaceID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error)
+	ListThreadsByPlatform(ctx context.Context, viewerID pgtype.UUID, cursorCreatedAt pgtype.Timestamptz, cursorID pgtype.UUID, limit int32) ([]gen.ForumThread, error)
 	UpdateThread(ctx context.Context, id, userID pgtype.UUID, title string, body []byte, isAnonymous bool) (gen.ForumThread, error)
 	DeleteThread(ctx context.Context, id, userID pgtype.UUID) error
 	SolveThread(ctx context.Context, id, solverUserID, acceptedReplyID pgtype.UUID) error

@@ -188,6 +188,12 @@ func (s *Store) gdprExportUserBookmarks(ctx context.Context, userID pgtype.UUID)
 	return exportJSONSlice(ctx, s.read.GdprExportUserBookmarks, userID)
 }
 
+// gdprExportModerationAppeals exports the user's §22 appeal records — the
+// free-text reason is personal data and the ticket link completes the record.
+func (s *Store) gdprExportModerationAppeals(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportModerationAppeals, userID)
+}
+
 func (s *Store) gdprExportUserBookmarkFolders(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
 	return exportJSONSlice(ctx, s.read.GdprExportUserBookmarkFolders, userID)
 }
@@ -803,6 +809,9 @@ func (s *Store) anonymizeUser(ctx context.Context, userID pgtype.UUID) error {
 	if err := s.write.DeleteUsernameRedirectsForUser(ctx, userID); err != nil {
 		return fmt.Errorf("clearing username redirects: %w", err)
 	}
+	if err := s.write.DeleteSlugHistoryForUser(ctx, userID); err != nil {
+		return fmt.Errorf("clearing slug redirect history: %w", err)
+	}
 
 	if err := s.write.AnonymizeUser(ctx, userID); err != nil {
 		return fmt.Errorf("anonymizing user: %w", err)
@@ -833,6 +842,16 @@ func (s *Store) anonymizeAffiliateLinkEvents(ctx context.Context, userID pgtype.
 		return fmt.Errorf("anonymizing affiliate link events: %w", err)
 	}
 
+	return nil
+}
+
+// anonymizeAffiliateProviderClicks scrubs author linkage and pseudonymous
+// tracking hashes from product-provider click rows during the GDPR retention
+// window. Rows survive only as aggregate product/provider analytics.
+func (s *Store) anonymizeAffiliateProviderClicks(ctx context.Context, userID pgtype.UUID) error {
+	if err := s.write.AnonymizeAffiliateProviderClicks(ctx, userID); err != nil {
+		return fmt.Errorf("anonymizing affiliate provider clicks: %w", err)
+	}
 	return nil
 }
 

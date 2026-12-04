@@ -90,13 +90,30 @@ export function computeSeoScore(input: SeoScoreInput): SeoScoreResult {
 			? 'noindex,follow'
 			: 'index,follow';
 
-	// json_ld_type fallback by content type (Section 26 schema mapping).
+	// json_ld_type by content type (Section 26 schema mapping). Only types
+	// with a template-backed backend emission map here — the universal
+	// Article fallback is gone because it made missing_json_ld_type
+	// unreachable while types without templates genuinely emit nothing.
+	// Untemplated types yield '' so the scorer flags them.
 	const jsonLDType =
 		contentType === 'blog_post'
 			? 'BlogPosting'
-			: contentType === 'discussion' || contentType === 'question'
-				? 'QAPage'
-				: 'Article';
+			: contentType === 'comparison'
+				? 'WebPage'
+				: contentType === 'discussion' || contentType === 'question'
+					? 'QAPage'
+					: contentType === 'forum_thread'
+						? 'DiscussionForumPosting'
+						: contentType === 'news'
+							? 'NewsArticle'
+							: contentType === 'video'
+								? 'VideoObject'
+								: contentType === 'guide' ||
+										contentType === 'story' ||
+										contentType === 'list' ||
+										contentType === 'roadmap'
+									? 'Article'
+									: '';
 
 	// Build issues list — each missing/empty resolved field is one issue,
 	// and each present-but-too-short field is a separate issue.

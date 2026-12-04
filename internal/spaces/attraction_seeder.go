@@ -18,8 +18,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 const (
@@ -459,6 +461,7 @@ func (a *ProcessorAdapter) upsertAttractionTextField(ctx context.Context, spaceI
 		EntityType: "space",
 		EntityID:   spaceID,
 		ValueText:  &value,
+		Source:     "seed",
 	}); err != nil {
 		slog.Warn("spaces: attraction field upsert failed", "space_id", spaceID.String(), "field", fieldUUID, "error", err)
 	}
@@ -475,11 +478,15 @@ func (a *ProcessorAdapter) uniqueAttractionSlug(ctx context.Context, name string
 	for i := range 20 {
 		candidate := base
 		if i > 0 {
-			candidate = fmt.Sprintf("%s-%d", base, i+1)
+			candidate = slugpkg.WithSuffix(base, i+1)
 		}
 
-		if _, err := a.svc.GetSpaceBySlug(ctx, candidate); err != nil {
+		_, err := a.svc.read.GetSpaceBySlug(ctx, candidate)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return candidate, nil
+		}
+		if err != nil {
+			return "", err
 		}
 	}
 

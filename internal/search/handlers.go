@@ -44,6 +44,11 @@ const maxSearchLimit = 100
 // popular queries (BUG-010).
 const searchCacheTTL = 2 * time.Minute
 
+// maxSearchPageDepth mirrors the engine's pagination.maxTotalHits
+// (Meilisearch default 1000): the deepest offset+limit window a query
+// may request. Requests past it are downgraded, never an engine error.
+const maxSearchPageDepth = 1000
+
 // indexTypeByUID maps a search index UID to the result type label
 // returned in the API response. Only indexes queried by the search endpoint
 // appear here.
@@ -57,6 +62,7 @@ var indexTypeByUID = map[string]string{
 	IndexAcademyTracks:     "course",
 	IndexDocPages:          "doc_page",
 	IndexOrganizations:     "organization",
+	IndexWikiPages:         "wiki_page",
 }
 
 // searchAttributesToRetrieve limits each hit to the fields the response needs,
@@ -67,7 +73,8 @@ var searchAttributesToRetrieve = []string{
 	"id", "title", "excerpt", "url",
 	"content_type", "slug", "avatar_url",
 	"username", "display_name", "name", "level",
-	"member_count", "content_count",
+	"member_count", "content_count", "category", "space_slug", "space_name",
+	"entity_type", "entity_slug",
 	// §07: verified flag + managed badge type surface on user/org results.
 	"verified", "verification_type",
 	// §41: author_user_id feeds the post-cache mutual-block filter — it is
@@ -81,6 +88,7 @@ var searchAttributesToRetrieve = []string{
 var indexesWithRelevantCountries = map[string]bool{
 	IndexPosts:         true,
 	IndexAcademyTracks: true,
+	IndexWikiPages:     true,
 }
 
 // hasRelevantCountries returns true when the given index UID has a
@@ -127,12 +135,13 @@ type searchFeatureChecker interface {
 }
 
 type Handlers struct {
-	engine   Engine
-	queries  *gen.Queries
-	settings searchSettingsReader
-	cache    valkeycompat.Cmdable // nil disables caching (tests)
-	lit      literalResolver      // nil disables literal resolution (§14)
-	flags    searchFeatureChecker // nil disables flag filtering (§42)
+	engine       Engine
+	queries      *gen.Queries
+	writeQueries *gen.Queries // nil falls back to queries (tests); prod wires Writer
+	settings     searchSettingsReader
+	cache        valkeycompat.Cmdable // nil disables caching (tests)
+	lit          literalResolver      // nil disables literal resolution (§14)
+	flags        searchFeatureChecker // nil disables flag filtering (§42)
 }
 
 // NewHandlers creates Handlers backed by the given search engine.
@@ -148,9 +157,16 @@ func (h *Handlers) SetFeatureChecker(c searchFeatureChecker) {
 	h.flags = c
 }
 
-// SetQueries injects the database queries for analytics logging.
+// SetQueries injects the database queries for reads (block checks,
+// analytics summaries). Bound to the reader pool in production.
 func (h *Handlers) SetQueries(q *gen.Queries) {
 	h.queries = q
+}
+
+// SetWriteQueries injects the writer-pool queries for search_analytics
+// INSERTs — LogSearchQuery cannot run on the reader pool.
+func (h *Handlers) SetWriteQueries(q *gen.Queries) {
+	h.writeQueries = q
 }
 
 // SetSettings injects the hot-reloadable settings reader (AUDIT-BE-009).
@@ -185,14 +201,20 @@ func (h *Handlers) resolveLiterals(r *http.Request, v any) {
 	h.lit.ResolveFields(r.Context(), v, literals.NewRequestContext(r, ""))
 }
 
-// searchCacheKey builds jc:cache:search:{}:{query_hash}:{type}:{geo}:{limit}:{page}:{sort}.
+// searchCacheKey builds jc:cache:search:{}:{query_hash}:{type}:{geo}:{limit}:{page}:{sort}:{auth}:{posts_filter_hash}.
 // The query is SHA-256 hashed to keep keys short and avoid storing raw user
 // input in Valkey keys. geoCountry is included so visitors from different
 // countries don't share a cached result set (ADR-064 geo-boost). page and sort
 // are included so different pages/sort orders don't share a cached result set.
-func searchCacheKey(query, typeFilter, geoCountry string, limit, offset int, sortExpr string, authenticated bool) string {
+// The posts-filter params (content_type, space_id, tag_slug) are hashed into
+// the key too — without them a ?content_type= request would be served the
+// unfiltered cached set (different filters must never share an entry).
+func searchCacheKey(query, typeFilter, geoCountry string, limit, offset int, sortExpr string, authenticated bool, postsFilter string) string {
 	h := sha256.Sum256([]byte(query))
 	queryHash := hex.EncodeToString(h[:16]) // 32-char hex, enough for uniqueness
+
+	filterHash := sha256.Sum256([]byte(postsFilter))
+	postsFilterHash := hex.EncodeToString(filterHash[:8]) // 16-char hex suffix
 
 	// authenticated feeds the key: authed queries include users-index hits
 	// while guest queries strip them, so sharing one entry would leak user
@@ -202,7 +224,7 @@ func searchCacheKey(query, typeFilter, geoCountry string, limit, offset int, sor
 		authBit = "1"
 	}
 
-	return vkcache.MustKey("cache:search:%s:%s:%s:%s:%d:%d:%s:%s", "", queryHash, typeFilter, geoCountry, limit, offset, sortExpr, authBit)
+	return vkcache.MustKey("cache:search:%s:%s:%s:%s:%d:%d:%s:%s:%s", "", queryHash, typeFilter, geoCountry, limit, offset, sortExpr, authBit, postsFilterHash)
 }
 
 // SearchResultItem holds the type-specific fields for a search result. Per
@@ -227,9 +249,12 @@ type SearchResultItem struct {
 	Level        string `json:"level,omitempty"`
 	MemberCount  *int32 `json:"member_count,omitempty"`
 	ContentCount *int32 `json:"content_count,omitempty"`
-	// §07 verification — populated on user/organization hits only.
+	// §07 verification — populated on user/organization/space hits.
 	Verified         bool   `json:"verified,omitempty"`
 	VerificationType string `json:"verification_type,omitempty"`
+	// §80 wiki metadata — populated only for wiki_page results.
+	Category  string `json:"category,omitempty"`
+	SpaceName string `json:"space_name,omitempty"`
 }
 
 // SearchResult represents a single search result. Per §54 the response shape
@@ -256,6 +281,16 @@ type SearchResponse struct { //nolint:revive // stuttering type name preserved f
 	Groups  []ResultGroup  `json:"groups,omitempty"`
 	Total   int            `json:"total"`
 	TookMs  int64          `json:"took_ms"`
+}
+
+// searchPayload is the cacheable form of a multi-search response: the flat
+// result list plus the per-type estimated totals. Totals are viewer-agnostic
+// engine estimates so they are safe to share in the read-through cache —
+// post-cache filters (§41 blocks, §42 feature flags) only shrink the result
+// list, never the underlying match count.
+type searchPayload struct {
+	Results []SearchResult   `json:"results"`
+	Totals  map[string]int64 `json:"totals"`
 }
 
 // Search handles GET /api/v1/search?q=...&type=...&limit=20.
@@ -322,15 +357,23 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Read-through Valkey cache (jc:cache:search:*, BUG-010). The cache key
-	// includes the platform, query hash, type filter, and limit so identical
-	// queries from the same platform are served from cache. Uses distributed
-	// lock stampede protection (BUG-008) to prevent thundering herd on
-	// popular queries.
-	cacheKey := searchCacheKey(query, typeFilter, geoCountry, limit, offset, r.URL.Query().Get("sort"), authenticated)
+	// includes the query hash, type filter, geo, limit, offset, sort, auth
+	// flag, and posts-filter hash so identical queries are served from
+	// cache. Uses distributed lock stampede protection (BUG-008) to
+	// prevent thundering herd on popular queries.
+	postsFilterKey := strings.Join([]string{ // \x1f (unit separator) cannot appear in user input, so joined values can never collide the way a "|" join could (e.g. "a|b"+"c" vs "a"+"b|c")
+		r.URL.Query().Get("content_type"),
+		r.URL.Query().Get("space_id"),
+		r.URL.Query().Get("tag_slug"),
+	}, "\x1f")
+	// The canonical sort expression feeds the key, not the raw param —
+	// ?sort=relevant, ?sort=, and ?sort=<garbage> all resolve to nil and
+	// must share one cache entry rather than duplicate it.
+	cacheKey := searchCacheKey(query, typeFilter, geoCountry, limit, offset, strings.Join(sortExprs, ","), authenticated, postsFilterKey)
 
 	searchStart := time.Now()
 
-	results, err := vkcache.GetOrComputeCompat(r.Context(), h.cache, cacheKey, searchCacheTTL, func(ctx context.Context) ([]SearchResult, error) {
+	payload, err := vkcache.GetOrComputeCompat(r.Context(), h.cache, cacheKey, searchCacheTTL, func(ctx context.Context) (searchPayload, error) {
 		indexes := searchTypeIndexes(typeFilter)
 		// §54: guests cannot search the users index — strip it after type
 		// resolution so no ?type= combination can smuggle it back in.
@@ -338,13 +381,23 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 			indexes = slices.DeleteFunc(indexes, func(uid string) bool { return uid == IndexUsers })
 		}
 
-		return h.runMultiSearchFiltered(ctx, query, limit, offset, sortExprs, indexes, geoCountry, extraPostFilter)
+		results, totals, err := h.runMultiSearchFiltered(ctx, query, limit, offset, sortExprs, indexes, geoCountry, extraPostFilter)
+		if err != nil {
+			return searchPayload{}, err
+		}
+
+		return searchPayload{Results: results, Totals: totals}, nil
 	})
 	if err != nil {
 		slog.Warn("search query failed", "query", query, "error", err)
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "search_unavailable", "Search is temporarily unavailable")
 
 		return
+	}
+
+	results := payload.Results
+	if results == nil {
+		results = []SearchResult{}
 	}
 
 	// §41 (BLK-006): drop results authored by users with a mutual block
@@ -363,14 +416,22 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 
 	// ADR-017: when no type filter is active, group results by type (top 2-3
 	// per category) instead of returning a flat cross-index merge. When a
-	// specific type is requested, return a flat results list.
+	// specific type is requested, return a flat results list. `total` is the
+	// engine's estimated match count (sum of per-index estimatedTotalHits),
+	// not the fetched hit count — clients use it for "See all N" links and
+	// pagination, so it must reflect the true match size.
+	total := 0
+	for _, n := range payload.Totals {
+		total += int(n)
+	}
+
 	resp := SearchResponse{
 		Results: results,
-		Total:   len(results),
+		Total:   total,
 		TookMs:  tookMs,
 	}
 	if typeFilter == "" {
-		resp.Groups = groupResults(results)
+		resp.Groups = groupResults(results, payload.Totals)
 		// When grouping, results is still populated for clients that prefer
 		// the flat view, but groups is the canonical field per ADR-017.
 	}
@@ -390,7 +451,11 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 		userID = user.UserID
 	}
 
-	h.logSearchAsync(r.Context(), query, len(results), userID, typeFilter)
+	// §54: results_count is the match count (TotalHits), not the fetched
+	// slice length — a paginated request past the last page must not log
+	// results_count=0 or the admin zero-result report fills with false
+	// positives.
+	h.logSearchAsync(r.Context(), query, total, userID, typeFilter)
 }
 
 // SearchSpaces handles GET /api/v1/spaces/search — the same multi-search
@@ -420,7 +485,7 @@ func (h *Handlers) SearchSpaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := h.runMultiSearchFiltered(r.Context(), query, limit, offset, sortExprs, []string{IndexSpaces}, "", nil)
+	results, totals, err := h.runMultiSearchFiltered(r.Context(), query, limit, offset, sortExprs, []string{IndexSpaces}, "", nil)
 	if err != nil {
 		slog.Warn("space search query failed", "query", query, "error", err)
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "search_unavailable", "Search is temporarily unavailable")
@@ -430,11 +495,37 @@ func (h *Handlers) SearchSpaces(w http.ResponseWriter, r *http.Request) {
 
 	h.resolveLiterals(r, &results)
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": SearchResponse{Results: results}})
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": SearchResponse{Results: results, Total: int(totals["space"])}})
 
-	// Analytics logging — skip for guests (nil or zero UUID).
+	// Analytics logging — skip for guests (nil or zero UUID). Match count,
+	// not fetched-slice length (same §54 results_count rule as Search).
 	if user != nil && user.UserID != (pgtype.UUID{}) {
-		h.logSearchAsync(r.Context(), query, len(results), user.UserID, "space")
+		h.logSearchAsync(r.Context(), query, int(totals["space"]), user.UserID, "space")
+	}
+}
+
+// contentTypeFilterExpr builds the posts-index content_type filter. §54
+// shows single values, but comma-separated content_type is a natural
+// extension — e.g. "discussion,forum_thread" covers both anchored
+// discussion containers and real forum threads (both are contents rows
+// in the posts index). Multiple values become an IN. Returns nil when
+// every segment is blank.
+func contentTypeFilterExpr(contentType string) FilterExpr {
+	values := make([]string, 0, 4)
+
+	for _, p := range strings.Split(contentType, ",") {
+		if v := strings.TrimSpace(p); v != "" {
+			values = append(values, v)
+		}
+	}
+
+	switch len(values) {
+	case 0:
+		return nil
+	case 1:
+		return Eq{Field: "content_type", Value: values[0]}
+	default:
+		return In{Field: "content_type", Values: values}
 	}
 }
 
@@ -444,8 +535,8 @@ func (h *Handlers) SearchSpaces(w http.ResponseWriter, r *http.Request) {
 // membership on array fields.
 func buildPostFilter(contentType, spaceID, tagSlug string) FilterExpr {
 	var parts []FilterExpr
-	if contentType != "" {
-		parts = append(parts, Eq{Field: "content_type", Value: contentType})
+	if f := contentTypeFilterExpr(contentType); f != nil {
+		parts = append(parts, f)
 	}
 
 	if spaceID != "" {
@@ -467,13 +558,13 @@ func buildPostFilter(contentType, spaceID, tagSlug string) FilterExpr {
 // (supports §54 ?content_type, ?space_id, ?tag_slug params). offset is the
 // zero-based pagination offset (§54 ?page=). sortExprs, when non-nil, is
 // passed to the engine as the sort expression (§54 ?sort=).
-func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, limit, offset int, sortExprs []string, indexes []string, geoCountry string, extraPostFilter FilterExpr) ([]SearchResult, error) {
+func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, limit, offset int, sortExprs []string, indexes []string, geoCountry string, extraPostFilter FilterExpr) ([]SearchResult, map[string]int64, error) {
 	// A type filter with no backing index (e.g. "organization" before its
 	// index is provisioned) yields no queries. Short-circuit to empty
 	// results instead of issuing a zero-query multi-search, which engines
 	// may reject.
 	if len(indexes) == 0 {
-		return []SearchResult{}, nil
+		return []SearchResult{}, map[string]int64{}, nil
 	}
 
 	queries := make([]Query, len(indexes))
@@ -494,9 +585,9 @@ func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, lim
 			filters = append(filters, Eq{Field: "status", Value: "published"})
 		}
 
-		// Organizations index: suspended and pending_verification orgs are
-		// removed at index time; the filter also hides stale docs.
-		if idx == IndexOrganizations {
+		// Organizations and wiki pages remove ineligible rows at index time;
+		// the filter also hides stale docs indexed before lifecycle changes.
+		if idx == IndexOrganizations || idx == IndexWikiPages {
 			filters = append(filters, Eq{Field: "status", Value: "active"})
 		}
 
@@ -514,6 +605,18 @@ func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, lim
 		// posts index only. These attributes don't exist on other indexes.
 		if idx == IndexPosts && extraPostFilter != nil {
 			filters = append(filters, extraPostFilter)
+		}
+
+		// A real forum thread is indexed twice — its contents row lands in
+		// the posts index (content_type='forum_thread') and its dedicated
+		// document in forum_threads. When both indexes are queried, exclude
+		// the posts copy at the engine so the thread surfaces once under
+		// the forum_thread group — keeping totals and page counts honest
+		// (post-hoc suppression would inflate totals["content"] and shrink
+		// the effective page). Anchored 'discussion' containers have no
+		// thread document and are unaffected.
+		if idx == IndexPosts && slices.Contains(indexes, IndexForumThreads) {
+			filters = append(filters, Ne{Field: "content_type", Value: "forum_thread"})
 		}
 		// ADR-064 + ADR-064a: for indexes that carry a relevant_countries
 		// filterable attribute (posts, academy_tracks), boost results
@@ -547,26 +650,58 @@ func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, lim
 		}
 	}
 
-	results, err := h.engine.MultiSearch(ctx, queries)
-	if err != nil {
-		return nil, fmt.Errorf("multi-search: %w", err)
+	// Meilisearch rejects offset+limit beyond pagination.maxTotalHits
+	// (default 1000) with a 400, which would surface as a misleading 503
+	// "search_unavailable". Deep pages instead degrade gracefully: the
+	// tail window (offset<depth<offset+limit) is capped to what the engine
+	// can serve, and past-depth pages fetch the cheapest window then drop
+	// the hits — a true limit=0 never reaches the engine (the SDK tags it
+	// omitempty) — so the response is an honest empty page with real totals.
+	pastDepth := offset >= maxSearchPageDepth
+	for i := range queries {
+		switch {
+		case pastDepth:
+			queries[i].Offset = 0
+			queries[i].Limit = 1
+		case offset+limit > maxSearchPageDepth:
+			queries[i].Limit = maxSearchPageDepth - offset
+		}
 	}
 
-	return mapSearchResults(results), nil
+	results, err := h.engine.MultiSearch(ctx, queries)
+	if err != nil {
+		return nil, nil, fmt.Errorf("multi-search: %w", err)
+	}
+
+	if pastDepth {
+		for i := range results {
+			results[i].Hits = nil
+		}
+	}
+
+	mapped, totals := mapSearchResults(results)
+
+	return mapped, totals, nil
 }
 
 // mapSearchResults flattens an engine multi-search response into a single
-// type-tagged result list. Results from unknown indexes are skipped so a
-// misconfigured engine cannot corrupt the response shape. Per §54, each result
-// includes a nested item with type-specific fields.
-func mapSearchResults(indexResults []IndexResult) []SearchResult {
+// type-tagged result list plus a per-type map of estimated total hits.
+// Results from unknown indexes are skipped so a misconfigured engine cannot
+// corrupt the response shape. Per §54, each result includes a nested item
+// with type-specific fields. The totals map keys are the result-type labels
+// (indexTypeByUID is 1:1 with indexes today; the += keeps the map correct if
+// a type is ever backed by two indexes again).
+func mapSearchResults(indexResults []IndexResult) ([]SearchResult, map[string]int64) {
 	results := []SearchResult{}
+	totals := make(map[string]int64, len(indexResults))
 
 	for _, sr := range indexResults {
 		resultType, ok := indexTypeByUID[sr.IndexUID]
 		if !ok {
 			continue
 		}
+
+		totals[resultType] += sr.EstimatedTotalHits
 
 		for _, hit := range sr.Hits {
 			results = append(results, SearchResult{
@@ -576,7 +711,7 @@ func mapSearchResults(indexResults []IndexResult) []SearchResult {
 		}
 	}
 
-	return results
+	return results, totals
 }
 
 // mapHitToItem builds a SearchResultItem from a search hit, populating
@@ -624,6 +759,10 @@ func mapHitToItem(resultType string, hit Hit) SearchResultItem {
 			item.MemberCount = mc
 		}
 
+		// §07 space verification badge (001236).
+		item.Verified = boolField(hit, "verified")
+		item.VerificationType = stringField(hit, "verification_type")
+
 		item.Title = ""
 	case "tag":
 		// Tag documents store name in "title" for backward compatibility.
@@ -647,6 +786,10 @@ func mapHitToItem(resultType string, hit Hit) SearchResultItem {
 		item.Verified = boolField(hit, "verified")
 		item.VerificationType = stringField(hit, "verification_type")
 		item.Title = ""
+	case "wiki_page":
+		item.Category = stringField(hit, "category")
+		item.SpaceName = stringField(hit, "space_name")
+		item.Slug = stringField(hit, "slug")
 	case "course":
 		// indexTypeByUID maps the academy_tracks index to the "course"
 		// result type — this case must match that label.
@@ -704,10 +847,10 @@ const maxPerGroup = 3
 // canonicalTypeOrder is the display order for grouped results.
 var canonicalTypeOrder = []string{
 	"content", "forum_thread", "space", "user", "tag",
-	"organization", "course", "article", "doc_page",
+	"organization", "wiki_page", "course", "article", "doc_page",
 }
 
-func groupResults(flat []SearchResult) []ResultGroup {
+func groupResults(flat []SearchResult, totals map[string]int64) []ResultGroup {
 	buckets := make(map[string][]SearchResult)
 	for _, r := range flat {
 		buckets[r.Type] = append(buckets[r.Type], r)
@@ -721,8 +864,14 @@ func groupResults(flat []SearchResult) []ResultGroup {
 			continue
 		}
 
+		// Group total is the engine's estimated match count for the type's
+		// backing index(es) — the fetched hit count is capped by the request
+		// limit and must not be presented as the total (§54).
 		total := len(rs)
-		if total > maxPerGroup {
+		if totals != nil && totals[t] > 0 {
+			total = int(totals[t])
+		}
+		if len(rs) > maxPerGroup {
 			rs = rs[:maxPerGroup]
 		}
 
@@ -825,9 +974,12 @@ type AutocompleteSuggestion struct {
 	Name         string `json:"name,omitempty"`
 	MemberCount  *int32 `json:"member_count,omitempty"`
 	ContentCount *int32 `json:"content_count,omitempty"`
-	// §07 verification — populated on user/organization suggestions only.
+	// §07 verification — populated on user/organization/space suggestions.
 	Verified         bool   `json:"verified,omitempty"`
 	VerificationType string `json:"verification_type,omitempty"`
+	// §80 wiki metadata — populated only for wiki_page results.
+	Category  string `json:"category,omitempty"`
+	SpaceName string `json:"space_name,omitempty"`
 }
 
 // AutocompleteResponse is the API response for autocomplete.
@@ -855,6 +1007,17 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	cap := maxAutocompleteLimit
 	if h.settings != nil {
 		cap = h.settings.GetIntOr(r.Context(), "search.autocomplete_max", maxAutocompleteLimit)
+		// §54/autocomplete settings catalog: the configured cap is valid only
+		// in the inclusive 0–8 range. Clamp invalid values rather than letting
+		// a negative setting reach slicing below (which panics) or a large
+		// setting exceed the API's hard maximum. Zero intentionally disables
+		// autocomplete.
+		if cap < 0 {
+			cap = 0
+		}
+		if cap > maxAutocompleteLimit {
+			cap = maxAutocompleteLimit
+		}
 	}
 
 	if limit > cap {
@@ -866,7 +1029,7 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	// to all indexes.
 	typeFilter := r.URL.Query().Get("type")
 
-	if h.engine == nil {
+	if limit == 0 || h.engine == nil {
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 			"data": AutocompleteResponse{Suggestions: []AutocompleteSuggestion{}},
 		})
@@ -877,7 +1040,9 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 	autocompleteUser := auth.FromContext(r.Context())
 	authenticated := autocompleteUser != nil && autocompleteUser.UserID != (pgtype.UUID{})
 
-	suggestions, err := h.runAutocomplete(r.Context(), query, limit, typeFilter, authenticated)
+	callerScope := features.ScopeForRequest(h.flags, r)
+
+	suggestions, err := h.runAutocomplete(r.Context(), query, limit, typeFilter, authenticated, callerScope)
 	if err != nil {
 		slog.Warn("autocomplete query failed", "query", query, "error", err)
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "search_unavailable", "Search is temporarily unavailable")
@@ -887,15 +1052,22 @@ func (h *Handlers) Autocomplete(w http.ResponseWriter, r *http.Request) {
 
 	// Section 41 — filter out blocked users from @mention autocomplete
 	// suggestions. A user should not see (and therefore @mention) someone
-	// who has blocked them or whom they have blocked. Best-effort: a
-	// database error degrades to unfiltered results.
-	if autocompleteUser != nil && h.queries != nil {
-		suggestions = h.filterBlockedUsers(r.Context(), autocompleteUser.UserID, suggestions)
-		suggestions = h.filterBlockedSuggestionAuthors(r.Context(), autocompleteUser.UserID, suggestions)
+	// who has blocked them or whom they have blocked — and a blocked
+	// user's content must not surface as a suggestion either (BLK-006).
+	// Best-effort: a database error degrades to unfiltered results.
+	if authenticated && h.queries != nil {
+		suggestions = h.filterBlockedSuggestions(r.Context(), autocompleteUser.UserID, suggestions)
 	}
 
 	// §42: drop suggestions belonging to disabled features.
-	suggestions = h.filterDisabledFeatureSuggestions(r.Context(), features.ScopeForRequest(h.flags, r), suggestions)
+	suggestions = h.filterDisabledFeatureSuggestions(r.Context(), callerScope, suggestions)
+
+	// §54: the response cap applies after visibility, feature-flag, and block
+	// filtering. Applying it inside runAutocomplete would let filtered-out hits
+	// consume slots even though later eligible hits were already fetched.
+	if len(suggestions) > limit {
+		suggestions = suggestions[:limit]
+	}
 
 	h.resolveLiterals(r, &suggestions)
 
@@ -915,6 +1087,16 @@ var searchTypeFeatureFlag = map[string]string{
 	"forum_thread": "feature.forum",
 	"article":      "feature.academy",
 	"course":       "feature.academy",
+	"wiki_page":    "wiki.enabled",
+}
+
+// searchIndexFeatureFlag is the index-level form of searchTypeFeatureFlag,
+// used to prune disabled feature indexes before autocomplete queries.
+var searchIndexFeatureFlag = map[string]string{
+	IndexForumThreads:      "feature.forum",
+	IndexKnowledgeArticles: "feature.academy",
+	IndexAcademyTracks:     "feature.academy",
+	IndexWikiPages:         "wiki.enabled",
 }
 
 // featureResultDisabled reports whether a search hit should be suppressed
@@ -973,40 +1155,74 @@ func (h *Handlers) filterDisabledFeatureSuggestions(ctx context.Context, sc feat
 	return filtered
 }
 
-// filterBlockedUsers removes user-type suggestions where a block relationship
-// exists between the current user and the suggested user (either direction).
-// Non-user suggestions are passed through unchanged. Best-effort: on database
-// error the suggestion is kept (fail-open for visibility).
-func (h *Handlers) filterBlockedUsers(ctx context.Context, currentUserID pgtype.UUID, suggestions []AutocompleteSuggestion) []AutocompleteSuggestion {
-	filtered := suggestions[:0]
+// filterBlockedSuggestions removes suggestions a blocked user should
+// never see: user-type suggestions for someone with a block relationship
+// to the viewer, and content/thread suggestions authored by one (§41,
+// BLK-006). One batch query resolves all candidate ids — the suggested
+// users and every suggestion's author — so the filter never degrades
+// into per-suggestion IsBlocked lookups.
+func (h *Handlers) filterBlockedSuggestions(ctx context.Context, viewerID pgtype.UUID, suggestions []AutocompleteSuggestion) []AutocompleteSuggestion {
+	if h.queries == nil || len(suggestions) == 0 {
+		return suggestions
+	}
 
-	for _, s := range suggestions {
-		if s.Type != "user" {
-			filtered = append(filtered, s)
-			continue
+	var candidates []pgtype.UUID
+	seen := map[pgtype.UUID]struct{}{}
+
+	collect := func(raw string) {
+		if raw == "" {
+			return
 		}
 
 		var uid pgtype.UUID
-		if err := uid.Scan(s.ID); err != nil {
-			filtered = append(filtered, s)
+		if err := uid.Scan(raw); err != nil {
+			return
+		}
+		if _, dup := seen[uid]; dup {
+			return
+		}
+
+		seen[uid] = struct{}{}
+		candidates = append(candidates, uid)
+	}
+
+	for _, s := range suggestions {
+		if s.Type == "user" {
+			collect(s.ID)
+		}
+		collect(s.AuthorID)
+	}
+
+	blockedSet := h.blockedAuthorSet(ctx, viewerID, candidates)
+	if blockedSet == nil {
+		return suggestions
+	}
+
+	isBlocked := func(raw string) bool {
+		if raw == "" {
+			return false
+		}
+
+		var uid pgtype.UUID
+		if err := uid.Scan(raw); err != nil {
+			return false
+		}
+
+		_, blocked := blockedSet[uid.String()]
+
+		return blocked
+	}
+
+	filtered := suggestions[:0]
+	for _, s := range suggestions {
+		if s.Type == "user" && isBlocked(s.ID) {
+			continue
+		}
+		if isBlocked(s.AuthorID) {
 			continue
 		}
 
-		blocked, err := h.queries.IsBlocked(ctx, gen.IsBlockedParams{
-			BlockerID: currentUserID,
-			BlockedID: uid,
-		})
-		if err != nil {
-			slog.Warn("autocomplete: IsBlocked check failed", "user_id", uid.String(), "error", err)
-
-			filtered = append(filtered, s)
-
-			continue
-		}
-
-		if !blocked {
-			filtered = append(filtered, s)
-		}
+		filtered = append(filtered, s)
 	}
 
 	return filtered
@@ -1045,54 +1261,18 @@ func (h *Handlers) filterBlockedAuthors(ctx context.Context, viewerID pgtype.UUI
 	filtered := results[:0]
 	for _, r := range results {
 		if r.Item.AuthorID != "" {
-			if _, isBlocked := blockedSet[r.Item.AuthorID]; isBlocked {
-				continue
+			// Normalize to the canonical UUID form before lookup —
+			// blockedAuthorSet keys by uid.String(), so a raw hit value
+			// in a different representation would silently pass through.
+			var uid pgtype.UUID
+			if err := uid.Scan(r.Item.AuthorID); err == nil {
+				if _, isBlocked := blockedSet[uid.String()]; isBlocked {
+					continue
+				}
 			}
 		}
 
 		filtered = append(filtered, r)
-	}
-
-	return filtered
-}
-
-// filterBlockedSuggestionAuthors is the autocomplete counterpart of
-// filterBlockedAuthors — a blocked user's post or thread must not surface
-// as a ⌘K suggestion either (§41). Suggestions without an author id pass.
-func (h *Handlers) filterBlockedSuggestionAuthors(ctx context.Context, viewerID pgtype.UUID, suggestions []AutocompleteSuggestion) []AutocompleteSuggestion {
-	if h.queries == nil || len(suggestions) == 0 {
-		return suggestions
-	}
-
-	var candidates []pgtype.UUID
-
-	for _, s := range suggestions {
-		if s.AuthorID == "" {
-			continue
-		}
-
-		var uid pgtype.UUID
-		if err := uid.Scan(s.AuthorID); err != nil {
-			continue
-		}
-
-		candidates = append(candidates, uid)
-	}
-
-	blockedSet := h.blockedAuthorSet(ctx, viewerID, candidates)
-	if blockedSet == nil {
-		return suggestions
-	}
-
-	filtered := suggestions[:0]
-	for _, s := range suggestions {
-		if s.AuthorID != "" {
-			if _, isBlocked := blockedSet[s.AuthorID]; isBlocked {
-				continue
-			}
-		}
-
-		filtered = append(filtered, s)
 	}
 
 	return filtered
@@ -1122,12 +1302,12 @@ func (h *Handlers) blockedAuthorSet(ctx context.Context, viewerID pgtype.UUID, c
 	return blockedSet
 }
 
-// runAutocomplete queries the users, spaces, tags, and posts indexes with
-// a small limit for typeahead suggestions. typeFilter (§54: user|space|tag|
-// content) restricts which indexes are queried; empty means all four.
-func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int, typeFilter string, authenticated bool) ([]AutocompleteSuggestion, error) {
-	// Build the index list from the type filter. Default: all four
-	// autocomplete indexes (users, spaces, tags, posts).
+// runAutocomplete queries the omnibox indexes (users, spaces, tags, posts,
+// doc_pages, organizations, wiki_pages) with a small limit for typeahead suggestions.
+// typeFilter restricts which indexes are queried; empty means the full set.
+func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int, typeFilter string, authenticated bool, sc features.CallerScope) ([]AutocompleteSuggestion, error) {
+	// Build the index list from the type filter. Default: the full omnibox
+	// index set (users, spaces, tags, posts, doc_pages, organizations, wiki_pages).
 	var indexes []string
 
 	switch typeFilter {
@@ -1139,17 +1319,40 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		indexes = []string{IndexTags}
 	case "content":
 		indexes = []string{IndexPosts}
+	case "forum_thread":
+		indexes = []string{IndexForumThreads}
+	case "organization":
+		indexes = []string{IndexOrganizations}
+	case "wiki_page":
+		indexes = []string{IndexWikiPages}
+	case "article":
+		indexes = []string{IndexKnowledgeArticles}
+	case "course":
+		indexes = []string{IndexAcademyTracks}
 	case "doc", "doc_page":
 		indexes = []string{IndexDocPages}
 	default:
-		// DOC-016: include doc_pages in omnibox autocomplete.
-		indexes = []string{IndexUsers, IndexSpaces, IndexTags, IndexPosts, IndexDocPages}
+		// DOC-016: include doc_pages in omnibox autocomplete; organizations
+		// are a first-class result type on the /search page, so the omnibox
+		// must surface them too.
+		indexes = []string{IndexUsers, IndexSpaces, IndexTags, IndexPosts, IndexDocPages, IndexOrganizations, IndexWikiPages}
 	}
 
 	// The users index is authenticated-only (§54): strip it AFTER type
 	// resolution so a guest cannot reach it via ?type=user either.
 	if !authenticated {
 		indexes = slices.DeleteFunc(indexes, func(uid string) bool { return uid == IndexUsers })
+	}
+
+	// §42: prune whole indexes whose feature is disabled before querying the
+	// engine. Post-query filtering remains as defense in depth, but excluding
+	// them here keeps disabled types from consuming the small per-index
+	// candidate window needed to fill the final omnibox cap.
+	if h.flags != nil {
+		indexes = slices.DeleteFunc(indexes, func(idx string) bool {
+			flag, ok := searchIndexFeatureFlag[idx]
+			return ok && !featureVisible(ctx, h.flags, flag, sc)
+		})
 	}
 
 	// A type filter with no backing index after gating (guest ?type=user)
@@ -1167,7 +1370,20 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		var filter FilterExpr
 		switch idx {
 		case IndexPosts:
-			filter = Eq{Field: "status", Value: "published"}
+			postFilters := []FilterExpr{Eq{Field: "status", Value: "published"}}
+			if h.flags != nil {
+				hiddenTypes := make([]string, 0, len(contentTypeFeatureFlag))
+				for contentType, flag := range contentTypeFeatureFlag {
+					if !featureVisible(ctx, h.flags, flag, sc) {
+						hiddenTypes = append(hiddenTypes, contentType)
+					}
+				}
+				slices.Sort(hiddenTypes)
+				for _, contentType := range hiddenTypes {
+					postFilters = append(postFilters, Ne{Field: "content_type", Value: contentType})
+				}
+			}
+			filter = andAll(postFilters...)
 		case IndexSpaces:
 			filter = Eq{Field: "status", Value: "active"}
 		case IndexDocPages:
@@ -1177,6 +1393,10 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 				Eq{Field: "review_status", Value: "published"},
 				In{Field: "audience", Values: publicDocAudiences},
 			)
+		case IndexOrganizations, IndexWikiPages:
+			// Same gating as runMultiSearchFiltered: ineligible rows are
+			// removed at index time, but stale docs must not surface either.
+			filter = Eq{Field: "status", Value: "active"}
 		}
 
 		queries[i] = Query{
@@ -1193,7 +1413,12 @@ func (h *Handlers) runAutocomplete(ctx context.Context, query string, limit int,
 		return nil, fmt.Errorf("autocomplete multi-search: %w", err)
 	}
 
-	return mapAutocompleteResults(results), nil
+	suggestions := mapAutocompleteResults(results)
+	// The final response cap is applied by Autocomplete after post-query
+	// filtering (§41/§42); runAutocomplete intentionally returns the full
+	// diversity-aware candidate window so filtered-out hits do not starve
+	// later eligible suggestions.
+	return suggestions, nil
 }
 
 // mapAutocompleteResults flattens multi-search response into suggestions.
@@ -1212,6 +1437,10 @@ func mapAutocompleteResults(indexResults []IndexResult) []AutocompleteSuggestion
 				ID:       stringField(hit, "id"),
 				URL:      stringField(hit, "url"),
 				AuthorID: stringField(hit, "author_user_id"),
+				// Slug feeds the client-side href fallback for any type
+				// whose url is missing — populate it uniformly instead of
+				// only on tag/org/course.
+				Slug: stringField(hit, "slug"),
 			}
 
 			// §54: populate type-specific fields per suggestion type.
@@ -1233,25 +1462,29 @@ func mapAutocompleteResults(indexResults []IndexResult) []AutocompleteSuggestion
 			case "space":
 				s.Name = stringField(hit, "title")
 				s.Level = stringField(hit, "level")
+				s.Verified = boolField(hit, "verified")
+				s.VerificationType = stringField(hit, "verification_type")
 
 				if mc := int32Field(hit, "member_count"); mc != nil {
 					s.MemberCount = mc
 				}
 			case "tag":
 				s.Name = stringField(hit, "title")
-				s.Slug = stringField(hit, "slug")
 
 				if cc := int32Field(hit, "content_count"); cc != nil {
 					s.ContentCount = cc
 				}
 			case "organization":
 				s.Name = stringField(hit, "title")
-				s.Slug = stringField(hit, "slug")
 				s.Verified = boolField(hit, "verified")
 				s.VerificationType = stringField(hit, "verification_type")
+			case "wiki_page":
+				s.Title = stringField(hit, "title")
+				s.Excerpt = stringField(hit, "excerpt")
+				s.Category = stringField(hit, "category")
+				s.SpaceName = stringField(hit, "space_name")
 			case "course":
 				s.Title = stringField(hit, "title")
-				s.Slug = stringField(hit, "slug")
 			default:
 				// forum_thread, article, doc_page — use the uniform
 				// title/excerpt shape.
@@ -1263,23 +1496,83 @@ func mapAutocompleteResults(indexResults []IndexResult) []AutocompleteSuggestion
 		}
 	}
 
-	// §54 omnibus — contents surface first in the omnibox: content-type
-	// suggestions lead, followed by users, spaces, tags, and doc pages,
-	// preserving relative order within each group.
-	ordered := make([]AutocompleteSuggestion, 0, len(suggestions))
-	for _, s := range suggestions {
-		if s.Type == "content" {
-			ordered = append(ordered, s)
-		}
-	}
-	for _, s := range suggestions {
-		if s.Type != "content" {
-			ordered = append(ordered, s)
-		}
-	}
-	suggestions = ordered
+	// §54 omnibus — merge type-first rounds rather than whole-type groups:
+	// canonical read destinations lead each round, but no type may consume
+	// every low-cap omnibox slot before the other types contribute their
+	// top hit. Engine ranking is preserved within each type bucket.
+	suggestions = orderAutocompleteSuggestions(suggestions)
 
 	return suggestions
+}
+
+// autocompleteTypePriority is the §54 type order used for each round of the
+// omnibox merge. Content and wiki pages lead as canonical read destinations;
+// forum threads and knowledge articles are last because the default omnibox
+// does not query those indexes today, but keeping them explicit makes the
+// merge deterministic if they are added.
+var autocompleteTypePriority = []string{
+	"content",
+	"wiki_page",
+	"user",
+	"space",
+	"tag",
+	"doc_page",
+	"organization",
+	"course",
+	"forum_thread",
+	"article",
+}
+
+// orderAutocompleteSuggestions interleaves suggestions one type at a time in
+// autocompleteTypePriority order. Round zero takes the top hit from every
+// available type, round one takes the second hit in the same type order, and
+// so on. This keeps canonical destinations first while preserving type
+// diversity when the response cap is smaller than the number of content hits.
+func orderAutocompleteSuggestions(suggestions []AutocompleteSuggestion) []AutocompleteSuggestion {
+	if len(suggestions) < 2 {
+		return suggestions
+	}
+
+	byType := make(map[string][]AutocompleteSuggestion, len(autocompleteTypePriority))
+	typeOrder := make([]string, 0, len(autocompleteTypePriority))
+	seenType := make(map[string]bool, len(autocompleteTypePriority))
+	maxDepth := 0
+	for _, s := range suggestions {
+		byType[s.Type] = append(byType[s.Type], s)
+		if !seenType[s.Type] {
+			seenType[s.Type] = true
+			typeOrder = append(typeOrder, s.Type)
+		}
+		if len(byType[s.Type]) > maxDepth {
+			maxDepth = len(byType[s.Type])
+		}
+	}
+
+	prioritized := make(map[string]bool, len(autocompleteTypePriority))
+	for _, resultType := range autocompleteTypePriority {
+		prioritized[resultType] = true
+	}
+
+	ordered := make([]AutocompleteSuggestion, 0, len(suggestions))
+	for depth := 0; depth < maxDepth; depth++ {
+		for _, resultType := range autocompleteTypePriority {
+			bucket := byType[resultType]
+			if depth < len(bucket) {
+				ordered = append(ordered, bucket[depth])
+			}
+		}
+		for _, resultType := range typeOrder {
+			if prioritized[resultType] {
+				continue
+			}
+			bucket := byType[resultType]
+			if depth < len(bucket) {
+				ordered = append(ordered, bucket[depth])
+			}
+		}
+	}
+
+	return ordered
 }
 
 // SearchSpace handles GET /api/v1/spaces/:id/search?q=...&content_type=.
@@ -1321,8 +1614,8 @@ func (h *Handlers) SearchSpace(w http.ResponseWriter, r *http.Request) {
 		Eq{Field: "status", Value: "published"},
 	}
 
-	if ct := r.URL.Query().Get("content_type"); ct != "" {
-		filters = append(filters, Eq{Field: "content_type", Value: ct})
+	if f := contentTypeFilterExpr(r.URL.Query().Get("content_type")); f != nil {
+		filters = append(filters, f)
 	}
 
 	resp, err := h.engine.Search(r.Context(), IndexPosts, Query{
@@ -1354,7 +1647,7 @@ func (h *Handlers) SearchSpace(w http.ResponseWriter, r *http.Request) {
 	h.resolveLiterals(r, &results)
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": SearchResponse{Results: results},
+		"data": SearchResponse{Results: results, Total: int(resp.EstimatedTotalHits)},
 	})
 }
 
@@ -1485,7 +1778,7 @@ func (h *Handlers) SearchTag(w http.ResponseWriter, r *http.Request) {
 	h.resolveLiterals(r, &results)
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": SearchResponse{Results: results},
+		"data": SearchResponse{Results: results, Total: int(resp.EstimatedTotalHits)},
 	})
 }
 
@@ -1594,7 +1887,11 @@ func (h *Handlers) SearchAdminAnalytics(w http.ResponseWriter, r *http.Request) 
 // logSearchAsync logs a search query to search_analytics asynchronously.
 // Fire-and-forget — failures are logged but never block the response.
 func (h *Handlers) logSearchAsync(ctx context.Context, query string, resultsCount int, userID pgtype.UUID, contentType string) {
-	if h.queries == nil {
+	pool := h.writeQueries
+	if pool == nil {
+		pool = h.queries
+	}
+	if pool == nil {
 		return
 	}
 
@@ -1607,7 +1904,7 @@ func (h *Handlers) logSearchAsync(ctx context.Context, query string, resultsCoun
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		if err := h.queries.LogSearchQuery(bgCtx, gen.LogSearchQueryParams{
+		if err := pool.LogSearchQuery(bgCtx, gen.LogSearchQueryParams{
 			Query:        query,
 			ResultsCount: int32(resultsCount), // #nosec G115 -- search result count, bounded by page size
 			UserID:       userID,
@@ -1636,10 +1933,15 @@ func typeFromParam(raw string) string {
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		switch p {
-		case "content", "user", "space", "tag", "doc", "doc_page", "course", "forum_thread", "organization", "article":
+		case "content", "user", "space", "tag", "doc", "doc_page", "course", "forum_thread", "organization", "article", "wiki_page":
 			valid = append(valid, p)
 		}
 	}
+
+	// Sort so type=a,b and type=b,a resolve to one canonical filter — the
+	// raw string feeds the cache key, and order permutations must share an
+	// entry rather than duplicate the same index set under two keys.
+	slices.Sort(valid)
 
 	return strings.Join(valid, ",")
 }
@@ -1654,7 +1956,7 @@ func searchTypeIndexes(typeFilter string) []string {
 	if typeFilter == "" || strings.Contains(typeFilter, ",") {
 		// Comma-separated: merge index sets for each type.
 		if typeFilter == "" {
-			return []string{IndexPosts, IndexForumThreads, IndexSpaces, IndexUsers, IndexTags, IndexKnowledgeArticles, IndexAcademyTracks, IndexDocPages, IndexOrganizations}
+			return []string{IndexPosts, IndexForumThreads, IndexSpaces, IndexUsers, IndexTags, IndexKnowledgeArticles, IndexAcademyTracks, IndexDocPages, IndexOrganizations, IndexWikiPages}
 		}
 
 		seen := map[string]bool{}
@@ -1681,7 +1983,10 @@ func searchTypeIndexes(typeFilter string) []string {
 func singleTypeIndexes(typeFilter string) []string {
 	switch typeFilter {
 	case "content":
-		return []string{IndexPosts, IndexForumThreads}
+		// Posts index only — every real forum thread already has a contents
+		// row (forum_threads.content_id) indexed into posts, so querying the
+		// forum_threads index here would surface the same thread twice.
+		return []string{IndexPosts}
 	case "user":
 		return []string{IndexUsers}
 	case "space":
@@ -1696,6 +2001,8 @@ func singleTypeIndexes(typeFilter string) []string {
 		return []string{IndexForumThreads}
 	case "organization":
 		return []string{IndexOrganizations}
+	case "wiki_page":
+		return []string{IndexWikiPages}
 	case "article":
 		return []string{IndexKnowledgeArticles}
 	case "all_no_users":

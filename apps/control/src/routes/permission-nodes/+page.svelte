@@ -22,7 +22,7 @@
 	let messageType = $state<'success' | 'error' | 'info'>('info');
 	let search = $state('');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -100,7 +100,7 @@
 	let totalRows = $derived(sortedNodes.length);
 
 	let paginatedNodes = $derived.by(() => {
-		const start = page * pageSize;
+		const start = (page - 1) * pageSize;
 		return sortedNodes.slice(start, start + pageSize);
 	});
 </script>

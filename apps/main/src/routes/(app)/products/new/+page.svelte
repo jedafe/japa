@@ -10,7 +10,7 @@
 	import { api } from '#lib/api/client.js';
 	import MediaLibraryModal from '#lib/components/media/MediaLibraryModal.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
-	import { MultiAutocomplete } from '@japaconnect/ui';
+	import { MultiAutocomplete, normalizeSlugInput, suggestSlug } from '@japaconnect/ui';
 	import { staticAutocompleteFetcher } from '#lib/autocomplete.js';
 	import type { PageData } from './$types';
 
@@ -123,11 +123,8 @@
 		loadSchema(typeSlug);
 	});
 
-	function slugify(s: string) {
-		return s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-	}
 	function onName() {
-		if (!slugTouched) slug = slugify(name);
+		if (!slugTouched) slug = suggestSlug(name);
 	}
 
 	const dealOptions = $derived.by(() => {
@@ -300,7 +297,7 @@
 					id="np-slug"
 					class={inp}
 					bind:value={slug}
-					oninput={() => (slugTouched = true)}
+					oninput={(e) => { slug = normalizeSlugInput(e.currentTarget.value); slugTouched = true; }}
 					required
 					pattern="[a-z0-9]+(-[a-z0-9]+)*"
 					title={t('products.slug_hint', 'Lowercase letters, numbers and hyphens only')}

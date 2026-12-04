@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -120,31 +121,31 @@ func (q *Queries) CountIntelRadarByType(ctx context.Context, dollar_1 pgtype.UUI
 
 const createCommunityOrganisationIntel = `-- name: CreateCommunityOrganisationIntel :one
 
-INSERT INTO community_organisations (name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, status, is_active, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at
+INSERT INTO community_organisations (name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, status, is_active, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at, sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count, pairing_credential_ref, pairing_verified_at
 `
 
 type CreateCommunityOrganisationIntelParams struct {
-	Name               string         `json:"name"`
-	Slug               string         `json:"slug"`
-	OrgType            string         `json:"org_type"`
-	OriginCommunity    string         `json:"origin_community"`
-	DestinationSpaceID pgtype.UUID    `json:"destination_space_id"`
-	CitySpaceID        pgtype.UUID    `json:"city_space_id"`
-	Address            *string        `json:"address"`
-	Latitude           pgtype.Numeric `json:"latitude"`
-	Longitude          pgtype.Numeric `json:"longitude"`
-	WebsiteUrl         *string        `json:"website_url"`
-	MeetingFrequency   *string        `json:"meeting_frequency"`
-	ContactInfo        *string        `json:"contact_info"`
-	Status             string         `json:"status"`
-	IsActive           bool           `json:"is_active"`
-	IntelRecordID      pgtype.UUID    `json:"intel_record_id"`
-	GuideID            pgtype.UUID    `json:"guide_id"`
-	ConfidenceOverall  float32        `json:"confidence_overall"`
-	VerificationStatus string         `json:"verification_status"`
-	FreshnessScore     int32          `json:"freshness_score"`
-	OverrideSource     string         `json:"override_source"`
-	EditorialOverrides []byte         `json:"editorial_overrides"`
+	Name               string          `json:"name"`
+	Slug               string          `json:"slug"`
+	OrgType            string          `json:"org_type"`
+	OriginCommunity    *string         `json:"origin_community"`
+	DestinationSpaceID pgtype.UUID     `json:"destination_space_id"`
+	CitySpaceID        pgtype.UUID     `json:"city_space_id"`
+	Address            *string         `json:"address"`
+	Latitude           pgtype.Numeric  `json:"latitude"`
+	Longitude          pgtype.Numeric  `json:"longitude"`
+	WebsiteUrl         *string         `json:"website_url"`
+	MeetingFrequency   *string         `json:"meeting_frequency"`
+	ContactInfo        *string         `json:"contact_info"`
+	Status             string          `json:"status"`
+	IsActive           bool            `json:"is_active"`
+	IntelRecordID      pgtype.UUID     `json:"intel_record_id"`
+	GuideID            pgtype.UUID     `json:"guide_id"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -218,6 +219,14 @@ func (q *Queries) CreateCommunityOrganisationIntel(ctx context.Context, arg Crea
 		&i.EditorialOverrides,
 		&i.ClaimedByUserID,
 		&i.ClaimRejectedAt,
+		&i.SyncSource,
+		&i.Oga9OrgID,
+		&i.Oga9Slug,
+		&i.SyncMeta,
+		&i.LastSyncedAt,
+		&i.SyncMissingCount,
+		&i.PairingCredentialRef,
+		&i.PairingVerifiedAt,
 	)
 	return i, err
 }
@@ -228,17 +237,17 @@ INSERT INTO comparison_items (title, geo_space_id, type_id, position, intel_reco
 `
 
 type CreateComparisonItemIntelParams struct {
-	Title              string      `json:"title"`
-	GeoSpaceID         pgtype.UUID `json:"geo_space_id"`
-	TypeID             pgtype.UUID `json:"type_id"`
-	Position           int32       `json:"position"`
-	IntelRecordID      pgtype.UUID `json:"intel_record_id"`
-	IntelCostData      []byte      `json:"intel_cost_data"`
-	ConfidenceOverall  float32     `json:"confidence_overall"`
-	VerificationStatus string      `json:"verification_status"`
-	FreshnessScore     int32       `json:"freshness_score"`
-	OverrideSource     string      `json:"override_source"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	Title              string          `json:"title"`
+	GeoSpaceID         pgtype.UUID     `json:"geo_space_id"`
+	TypeID             pgtype.UUID     `json:"type_id"`
+	Position           int32           `json:"position"`
+	IntelRecordID      pgtype.UUID     `json:"intel_record_id"`
+	IntelCostData      json.RawMessage `json:"intel_cost_data"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -315,7 +324,7 @@ type CreateCredentialPathwayIntelParams struct {
 	VerificationStatus     string             `json:"verification_status"`
 	FreshnessScore         int32              `json:"freshness_score"`
 	OverrideSource         string             `json:"override_source"`
-	EditorialOverrides     []byte             `json:"editorial_overrides"`
+	EditorialOverrides     json.RawMessage    `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -393,23 +402,23 @@ INSERT INTO housing_guides (destination_space_id, city_space_id, accommodation_t
 `
 
 type CreateHousingGuideIntelParams struct {
-	DestinationSpaceID   pgtype.UUID `json:"destination_space_id"`
-	CitySpaceID          pgtype.UUID `json:"city_space_id"`
-	AccommodationType    *string     `json:"accommodation_type"`
-	SearchPlatforms      []byte      `json:"search_platforms"`
-	LandlordRequirements *string     `json:"landlord_requirements"`
-	RentRanges           []byte      `json:"rent_ranges"`
-	ScamCategories       []string    `json:"scam_categories"`
-	Tips                 *string     `json:"tips"`
-	Status               string      `json:"status"`
-	IsActive             bool        `json:"is_active"`
-	IntelRecordID        pgtype.UUID `json:"intel_record_id"`
-	ConfidenceOverall    float32     `json:"confidence_overall"`
-	VerificationStatus   string      `json:"verification_status"`
-	FreshnessScore       int32       `json:"freshness_score"`
-	OverrideSource       string      `json:"override_source"`
-	EditorialOverrides   []byte      `json:"editorial_overrides"`
-	GuideID              pgtype.UUID `json:"guide_id"`
+	DestinationSpaceID   pgtype.UUID     `json:"destination_space_id"`
+	CitySpaceID          pgtype.UUID     `json:"city_space_id"`
+	AccommodationType    *string         `json:"accommodation_type"`
+	SearchPlatforms      json.RawMessage `json:"search_platforms"`
+	LandlordRequirements *string         `json:"landlord_requirements"`
+	RentRanges           json.RawMessage `json:"rent_ranges"`
+	ScamCategories       []string        `json:"scam_categories"`
+	Tips                 *string         `json:"tips"`
+	Status               string          `json:"status"`
+	IsActive             bool            `json:"is_active"`
+	IntelRecordID        pgtype.UUID     `json:"intel_record_id"`
+	ConfidenceOverall    float32         `json:"confidence_overall"`
+	VerificationStatus   string          `json:"verification_status"`
+	FreshnessScore       int32           `json:"freshness_score"`
+	OverrideSource       string          `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
+	GuideID              pgtype.UUID     `json:"guide_id"`
 }
 
 // ===========================================================================
@@ -476,38 +485,38 @@ INSERT INTO intel_jobs (intel_record_id, guide_id, source_url, source_type, trus
 `
 
 type CreateIntelJobParams struct {
-	IntelRecordID        pgtype.UUID    `json:"intel_record_id"`
-	GuideID              pgtype.UUID    `json:"guide_id"`
-	SourceUrl            string         `json:"source_url"`
-	SourceType           string         `json:"source_type"`
-	TrustLevel           int16          `json:"trust_level"`
-	Title                string         `json:"title"`
-	Description          *string        `json:"description"`
-	Country              string         `json:"country"`
-	CountrySpaceID       pgtype.UUID    `json:"country_space_id"`
-	City                 *string        `json:"city"`
-	Employer             *string        `json:"employer"`
-	JobType              *string        `json:"job_type"`
-	ExperienceLevel      *string        `json:"experience_level"`
-	SalaryMin            pgtype.Numeric `json:"salary_min"`
-	SalaryMax            pgtype.Numeric `json:"salary_max"`
-	Currency             *string        `json:"currency"`
-	Skills               []string       `json:"skills"`
-	ApplicationUrl       *string        `json:"application_url"`
-	Deadline             pgtype.Date    `json:"deadline"`
-	Remote               *string        `json:"remote"`
-	ConfidenceOverall    float32        `json:"confidence_overall"`
-	VerificationStatus   string         `json:"verification_status"`
-	FreshnessScore       int32          `json:"freshness_score"`
-	OverrideSource       string         `json:"override_source"`
-	EditorialOverrides   []byte         `json:"editorial_overrides"`
-	VisaSponsorship      *bool          `json:"visa_sponsorship"`
-	RelocationAssistance *bool          `json:"relocation_assistance"`
-	Benefits             []string       `json:"benefits"`
-	EducationRequired    *string        `json:"education_required"`
-	LanguagesRequired    []string       `json:"languages_required"`
-	PostedDate           pgtype.Date    `json:"posted_date"`
-	WorkSchedule         *string        `json:"work_schedule"`
+	IntelRecordID        pgtype.UUID     `json:"intel_record_id"`
+	GuideID              pgtype.UUID     `json:"guide_id"`
+	SourceUrl            string          `json:"source_url"`
+	SourceType           string          `json:"source_type"`
+	TrustLevel           int16           `json:"trust_level"`
+	Title                string          `json:"title"`
+	Description          *string         `json:"description"`
+	Country              string          `json:"country"`
+	CountrySpaceID       pgtype.UUID     `json:"country_space_id"`
+	City                 *string         `json:"city"`
+	Employer             *string         `json:"employer"`
+	JobType              *string         `json:"job_type"`
+	ExperienceLevel      *string         `json:"experience_level"`
+	SalaryMin            pgtype.Numeric  `json:"salary_min"`
+	SalaryMax            pgtype.Numeric  `json:"salary_max"`
+	Currency             *string         `json:"currency"`
+	Skills               []string        `json:"skills"`
+	ApplicationUrl       *string         `json:"application_url"`
+	Deadline             pgtype.Date     `json:"deadline"`
+	Remote               *string         `json:"remote"`
+	ConfidenceOverall    float32         `json:"confidence_overall"`
+	VerificationStatus   string          `json:"verification_status"`
+	FreshnessScore       int32           `json:"freshness_score"`
+	OverrideSource       string          `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
+	VisaSponsorship      *bool           `json:"visa_sponsorship"`
+	RelocationAssistance *bool           `json:"relocation_assistance"`
+	Benefits             []string        `json:"benefits"`
+	EducationRequired    *string         `json:"education_required"`
+	LanguagesRequired    []string        `json:"languages_required"`
+	PostedDate           pgtype.Date     `json:"posted_date"`
+	WorkSchedule         *string         `json:"work_schedule"`
 }
 
 // internal/db/queries/intelligence_domains.sql
@@ -610,22 +619,22 @@ INSERT INTO language_test_requirements (destination_space_id, visa_category, tes
 `
 
 type CreateLanguageTestRequirementIntelParams struct {
-	DestinationSpaceID pgtype.UUID `json:"destination_space_id"`
-	VisaCategory       *string     `json:"visa_category"`
-	TestID             pgtype.UUID `json:"test_id"`
-	MinimumScore       string      `json:"minimum_score"`
-	ScoreBreakdown     []byte      `json:"score_breakdown"`
-	Notes              *string     `json:"notes"`
-	SourceUrl          *string     `json:"source_url"`
-	Status             string      `json:"status"`
-	IsActive           bool        `json:"is_active"`
-	IntelRecordID      pgtype.UUID `json:"intel_record_id"`
-	GuideID            pgtype.UUID `json:"guide_id"`
-	ConfidenceOverall  float32     `json:"confidence_overall"`
-	VerificationStatus string      `json:"verification_status"`
-	FreshnessScore     int32       `json:"freshness_score"`
-	OverrideSource     string      `json:"override_source"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	DestinationSpaceID pgtype.UUID     `json:"destination_space_id"`
+	VisaCategory       *string         `json:"visa_category"`
+	TestID             pgtype.UUID     `json:"test_id"`
+	MinimumScore       string          `json:"minimum_score"`
+	ScoreBreakdown     json.RawMessage `json:"score_breakdown"`
+	Notes              *string         `json:"notes"`
+	SourceUrl          *string         `json:"source_url"`
+	Status             string          `json:"status"`
+	IsActive           bool            `json:"is_active"`
+	IntelRecordID      pgtype.UUID     `json:"intel_record_id"`
+	GuideID            pgtype.UUID     `json:"guide_id"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -688,20 +697,20 @@ INSERT INTO remittance_rates (provider_id, send_currency, receive_currency, rate
 `
 
 type CreateRemittanceRateIntelParams struct {
-	ProviderID         pgtype.UUID    `json:"provider_id"`
-	SendCurrency       string         `json:"send_currency"`
-	ReceiveCurrency    string         `json:"receive_currency"`
-	Rate               pgtype.Numeric `json:"rate"`
-	FeeFlat            pgtype.Numeric `json:"fee_flat"`
-	FeePct             pgtype.Numeric `json:"fee_pct"`
-	TransferTime       *string        `json:"transfer_time"`
-	SourceUrl          *string        `json:"source_url"`
-	IntelRecordID      pgtype.UUID    `json:"intel_record_id"`
-	ConfidenceOverall  float32        `json:"confidence_overall"`
-	VerificationStatus string         `json:"verification_status"`
-	FreshnessScore     int32          `json:"freshness_score"`
-	OverrideSource     string         `json:"override_source"`
-	EditorialOverrides []byte         `json:"editorial_overrides"`
+	ProviderID         pgtype.UUID     `json:"provider_id"`
+	SendCurrency       string          `json:"send_currency"`
+	ReceiveCurrency    string          `json:"receive_currency"`
+	Rate               pgtype.Numeric  `json:"rate"`
+	FeeFlat            pgtype.Numeric  `json:"fee_flat"`
+	FeePct             pgtype.Numeric  `json:"fee_pct"`
+	TransferTime       *string         `json:"transfer_time"`
+	SourceUrl          *string         `json:"source_url"`
+	IntelRecordID      pgtype.UUID     `json:"intel_record_id"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -753,22 +762,22 @@ INSERT INTO tax_obligation_guides (origin_space_id, destination_space_id, employ
 `
 
 type CreateTaxObligationGuideIntelParams struct {
-	OriginSpaceID        pgtype.UUID `json:"origin_space_id"`
-	DestinationSpaceID   pgtype.UUID `json:"destination_space_id"`
-	EmploymentStatus     string      `json:"employment_status"`
-	ResidencyTrigger     *string     `json:"residency_trigger"`
-	WorldwideIncomeTaxed *bool       `json:"worldwide_income_taxed"`
-	FirstYearObligations *string     `json:"first_year_obligations"`
-	ActionChecklist      []byte      `json:"action_checklist"`
-	Status               string      `json:"status"`
-	IsActive             bool        `json:"is_active"`
-	IntelRecordID        pgtype.UUID `json:"intel_record_id"`
-	GuideID              pgtype.UUID `json:"guide_id"`
-	ConfidenceOverall    float32     `json:"confidence_overall"`
-	VerificationStatus   string      `json:"verification_status"`
-	FreshnessScore       int32       `json:"freshness_score"`
-	OverrideSource       string      `json:"override_source"`
-	EditorialOverrides   []byte      `json:"editorial_overrides"`
+	OriginSpaceID        pgtype.UUID     `json:"origin_space_id"`
+	DestinationSpaceID   pgtype.UUID     `json:"destination_space_id"`
+	EmploymentStatus     string          `json:"employment_status"`
+	ResidencyTrigger     *string         `json:"residency_trigger"`
+	WorldwideIncomeTaxed *bool           `json:"worldwide_income_taxed"`
+	FirstYearObligations *string         `json:"first_year_obligations"`
+	ActionChecklist      json.RawMessage `json:"action_checklist"`
+	Status               string          `json:"status"`
+	IsActive             bool            `json:"is_active"`
+	IntelRecordID        pgtype.UUID     `json:"intel_record_id"`
+	GuideID              pgtype.UUID     `json:"guide_id"`
+	ConfidenceOverall    float32         `json:"confidence_overall"`
+	VerificationStatus   string          `json:"verification_status"`
+	FreshnessScore       int32           `json:"freshness_score"`
+	OverrideSource       string          `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -835,7 +844,7 @@ type CreateVisaRouteIntelParams struct {
 	Name               string             `json:"name"`
 	Slug               string             `json:"slug"`
 	EligibilitySummary *string            `json:"eligibility_summary"`
-	RequirementsJson   []byte             `json:"requirements_json"`
+	RequirementsJson   json.RawMessage    `json:"requirements_json"`
 	TypicalFeeUsd      pgtype.Numeric     `json:"typical_fee_usd"`
 	PathToPr           *string            `json:"path_to_pr"`
 	RenewalTerms       *string            `json:"renewal_terms"`
@@ -850,7 +859,7 @@ type CreateVisaRouteIntelParams struct {
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 	GuideID            pgtype.UUID        `json:"guide_id"`
 }
 
@@ -925,21 +934,21 @@ INSERT INTO wiki_pages (space_id, slug, title, category, is_active, is_featured,
 `
 
 type CreateWikiPageIntelParams struct {
-	SpaceID            pgtype.UUID `json:"space_id"`
-	Slug               string      `json:"slug"`
-	Title              string      `json:"title"`
-	Category           string      `json:"category"`
-	IsActive           bool        `json:"is_active"`
-	IsFeatured         bool        `json:"is_featured"`
-	IsLocked           bool        `json:"is_locked"`
-	CreatedBy          pgtype.UUID `json:"created_by"`
-	IntelRecordID      pgtype.UUID `json:"intel_record_id"`
-	GuideID            pgtype.UUID `json:"guide_id"`
-	ConfidenceOverall  float32     `json:"confidence_overall"`
-	VerificationStatus string      `json:"verification_status"`
-	FreshnessScore     int32       `json:"freshness_score"`
-	OverrideSource     string      `json:"override_source"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	SpaceID            pgtype.UUID     `json:"space_id"`
+	Slug               string          `json:"slug"`
+	Title              string          `json:"title"`
+	Category           string          `json:"category"`
+	IsActive           bool            `json:"is_active"`
+	IsFeatured         bool            `json:"is_featured"`
+	IsLocked           bool            `json:"is_locked"`
+	CreatedBy          pgtype.UUID     `json:"created_by"`
+	IntelRecordID      pgtype.UUID     `json:"intel_record_id"`
+	GuideID            pgtype.UUID     `json:"guide_id"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 // ===========================================================================
@@ -996,7 +1005,7 @@ func (q *Queries) CreateWikiPageIntel(ctx context.Context, arg CreateWikiPageInt
 }
 
 const getCommunityOrganisationByIntelRecord = `-- name: GetCommunityOrganisationByIntelRecord :one
-SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at FROM community_organisations WHERE intel_record_id = $1
+SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at, sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count, pairing_credential_ref, pairing_verified_at FROM community_organisations WHERE intel_record_id = $1
 `
 
 func (q *Queries) GetCommunityOrganisationByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (CommunityOrganisation, error) {
@@ -1045,6 +1054,14 @@ func (q *Queries) GetCommunityOrganisationByIntelRecord(ctx context.Context, int
 		&i.EditorialOverrides,
 		&i.ClaimedByUserID,
 		&i.ClaimRejectedAt,
+		&i.SyncSource,
+		&i.Oga9OrgID,
+		&i.Oga9Slug,
+		&i.SyncMeta,
+		&i.LastSyncedAt,
+		&i.SyncMissingCount,
+		&i.PairingCredentialRef,
+		&i.PairingVerifiedAt,
 	)
 	return i, err
 }
@@ -1722,7 +1739,7 @@ type GetWikiPageByIntelRecordWithSpaceRow struct {
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 	DataEntityType     *string            `json:"data_entity_type"`
 	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
 	PageTemplateID     pgtype.UUID        `json:"page_template_id"`
@@ -1769,7 +1786,7 @@ func (q *Queries) GetWikiPageByIntelRecordWithSpace(ctx context.Context, intelRe
 }
 
 const listCommunityOrganisationsIntelKeyset = `-- name: ListCommunityOrganisationsIntelKeyset :many
-SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at FROM community_organisations
+SELECT id, name, slug, org_type, origin_community, destination_space_id, city_space_id, address, latitude, longitude, website_url, meeting_frequency, contact_info, japaconnect_space_id, japaconnect_org_id, claim_status, is_verified, is_active, is_community_submitted, status, submitted_by, reviewed_by, reviewed_at, created_at, updated_at, deleted_at, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, is_japabot_indexed, intel_record_id, guide_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, claimed_by_user_id, claim_rejected_at, sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count, pairing_credential_ref, pairing_verified_at FROM community_organisations
 WHERE intel_record_id IS NOT NULL
  AND ($1::timestamptz IS NULL
  OR created_at < $1
@@ -1836,6 +1853,14 @@ func (q *Queries) ListCommunityOrganisationsIntelKeyset(ctx context.Context, arg
 			&i.EditorialOverrides,
 			&i.ClaimedByUserID,
 			&i.ClaimRejectedAt,
+			&i.SyncSource,
+			&i.Oga9OrgID,
+			&i.Oga9Slug,
+			&i.SyncMeta,
+			&i.LastSyncedAt,
+			&i.SyncMissingCount,
+			&i.PairingCredentialRef,
+			&i.PairingVerifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2447,8 +2472,8 @@ const listRemittanceRatesIntelKeyset = `-- name: ListRemittanceRatesIntelKeyset 
 SELECT id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct, transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides FROM remittance_rates
 WHERE intel_record_id IS NOT NULL
  AND ($1::timestamptz IS NULL
- OR created_at < $1
- OR (created_at = $1 AND id < $2))
+ OR fetched_at < $1
+ OR (fetched_at = $1 AND id < $2))
  AND ($3::timestamptz IS NULL OR fetched_at >= $3)
 ORDER BY fetched_at DESC, id DESC
 LIMIT $4
@@ -2807,23 +2832,23 @@ WHERE id = $1
 `
 
 type UpdateCommunityOrganisationIntelParams struct {
-	ID                 pgtype.UUID    `json:"id"`
-	Name               string         `json:"name"`
-	OrgType            string         `json:"org_type"`
-	OriginCommunity    string         `json:"origin_community"`
-	Address            *string        `json:"address"`
-	Latitude           pgtype.Numeric `json:"latitude"`
-	Longitude          pgtype.Numeric `json:"longitude"`
-	WebsiteUrl         *string        `json:"website_url"`
-	MeetingFrequency   *string        `json:"meeting_frequency"`
-	ContactInfo        *string        `json:"contact_info"`
-	Status             string         `json:"status"`
-	IsActive           bool           `json:"is_active"`
-	ConfidenceOverall  float32        `json:"confidence_overall"`
-	VerificationStatus string         `json:"verification_status"`
-	FreshnessScore     int32          `json:"freshness_score"`
-	OverrideSource     string         `json:"override_source"`
-	EditorialOverrides []byte         `json:"editorial_overrides"`
+	ID                 pgtype.UUID     `json:"id"`
+	Name               string          `json:"name"`
+	OrgType            string          `json:"org_type"`
+	OriginCommunity    *string         `json:"origin_community"`
+	Address            *string         `json:"address"`
+	Latitude           pgtype.Numeric  `json:"latitude"`
+	Longitude          pgtype.Numeric  `json:"longitude"`
+	WebsiteUrl         *string         `json:"website_url"`
+	MeetingFrequency   *string         `json:"meeting_frequency"`
+	ContactInfo        *string         `json:"contact_info"`
+	Status             string          `json:"status"`
+	IsActive           bool            `json:"is_active"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateCommunityOrganisationIntel(ctx context.Context, arg UpdateCommunityOrganisationIntelParams) error {
@@ -2859,13 +2884,13 @@ WHERE id = $1
 `
 
 type UpdateComparisonItemIntelParams struct {
-	ID                 pgtype.UUID `json:"id"`
-	IntelCostData      []byte      `json:"intel_cost_data"`
-	ConfidenceOverall  float32     `json:"confidence_overall"`
-	VerificationStatus string      `json:"verification_status"`
-	FreshnessScore     int32       `json:"freshness_score"`
-	OverrideSource     string      `json:"override_source"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	ID                 pgtype.UUID     `json:"id"`
+	IntelCostData      json.RawMessage `json:"intel_cost_data"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateComparisonItemIntel(ctx context.Context, arg UpdateComparisonItemIntelParams) error {
@@ -2920,7 +2945,7 @@ type UpdateCredentialPathwayIntelParams struct {
 	VerificationStatus     string             `json:"verification_status"`
 	FreshnessScore         int32              `json:"freshness_score"`
 	OverrideSource         string             `json:"override_source"`
-	EditorialOverrides     []byte             `json:"editorial_overrides"`
+	EditorialOverrides     json.RawMessage    `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateCredentialPathwayIntel(ctx context.Context, arg UpdateCredentialPathwayIntelParams) error {
@@ -2965,18 +2990,18 @@ WHERE id = $1
 `
 
 type UpdateHousingGuideIntelParams struct {
-	ID                   pgtype.UUID `json:"id"`
-	AccommodationType    *string     `json:"accommodation_type"`
-	SearchPlatforms      []byte      `json:"search_platforms"`
-	LandlordRequirements *string     `json:"landlord_requirements"`
-	RentRanges           []byte      `json:"rent_ranges"`
-	ScamCategories       []string    `json:"scam_categories"`
-	Tips                 *string     `json:"tips"`
-	ConfidenceOverall    float32     `json:"confidence_overall"`
-	VerificationStatus   string      `json:"verification_status"`
-	FreshnessScore       int32       `json:"freshness_score"`
-	OverrideSource       string      `json:"override_source"`
-	EditorialOverrides   []byte      `json:"editorial_overrides"`
+	ID                   pgtype.UUID     `json:"id"`
+	AccommodationType    *string         `json:"accommodation_type"`
+	SearchPlatforms      json.RawMessage `json:"search_platforms"`
+	LandlordRequirements *string         `json:"landlord_requirements"`
+	RentRanges           json.RawMessage `json:"rent_ranges"`
+	ScamCategories       []string        `json:"scam_categories"`
+	Tips                 *string         `json:"tips"`
+	ConfidenceOverall    float32         `json:"confidence_overall"`
+	VerificationStatus   string          `json:"verification_status"`
+	FreshnessScore       int32           `json:"freshness_score"`
+	OverrideSource       string          `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateHousingGuideIntel(ctx context.Context, arg UpdateHousingGuideIntelParams) error {
@@ -3013,34 +3038,34 @@ WHERE id = $1
 `
 
 type UpdateIntelJobParams struct {
-	ID                   pgtype.UUID    `json:"id"`
-	Title                string         `json:"title"`
-	Description          *string        `json:"description"`
-	Country              string         `json:"country"`
-	CountrySpaceID       pgtype.UUID    `json:"country_space_id"`
-	City                 *string        `json:"city"`
-	Employer             *string        `json:"employer"`
-	JobType              *string        `json:"job_type"`
-	ExperienceLevel      *string        `json:"experience_level"`
-	SalaryMin            pgtype.Numeric `json:"salary_min"`
-	SalaryMax            pgtype.Numeric `json:"salary_max"`
-	Currency             *string        `json:"currency"`
-	Skills               []string       `json:"skills"`
-	ApplicationUrl       *string        `json:"application_url"`
-	Deadline             pgtype.Date    `json:"deadline"`
-	Remote               *string        `json:"remote"`
-	ConfidenceOverall    float32        `json:"confidence_overall"`
-	VerificationStatus   string         `json:"verification_status"`
-	FreshnessScore       int32          `json:"freshness_score"`
-	OverrideSource       string         `json:"override_source"`
-	EditorialOverrides   []byte         `json:"editorial_overrides"`
-	VisaSponsorship      *bool          `json:"visa_sponsorship"`
-	RelocationAssistance *bool          `json:"relocation_assistance"`
-	Benefits             []string       `json:"benefits"`
-	EducationRequired    *string        `json:"education_required"`
-	LanguagesRequired    []string       `json:"languages_required"`
-	PostedDate           pgtype.Date    `json:"posted_date"`
-	WorkSchedule         *string        `json:"work_schedule"`
+	ID                   pgtype.UUID     `json:"id"`
+	Title                string          `json:"title"`
+	Description          *string         `json:"description"`
+	Country              string          `json:"country"`
+	CountrySpaceID       pgtype.UUID     `json:"country_space_id"`
+	City                 *string         `json:"city"`
+	Employer             *string         `json:"employer"`
+	JobType              *string         `json:"job_type"`
+	ExperienceLevel      *string         `json:"experience_level"`
+	SalaryMin            pgtype.Numeric  `json:"salary_min"`
+	SalaryMax            pgtype.Numeric  `json:"salary_max"`
+	Currency             *string         `json:"currency"`
+	Skills               []string        `json:"skills"`
+	ApplicationUrl       *string         `json:"application_url"`
+	Deadline             pgtype.Date     `json:"deadline"`
+	Remote               *string         `json:"remote"`
+	ConfidenceOverall    float32         `json:"confidence_overall"`
+	VerificationStatus   string          `json:"verification_status"`
+	FreshnessScore       int32           `json:"freshness_score"`
+	OverrideSource       string          `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
+	VisaSponsorship      *bool           `json:"visa_sponsorship"`
+	RelocationAssistance *bool           `json:"relocation_assistance"`
+	Benefits             []string        `json:"benefits"`
+	EducationRequired    *string         `json:"education_required"`
+	LanguagesRequired    []string        `json:"languages_required"`
+	PostedDate           pgtype.Date     `json:"posted_date"`
+	WorkSchedule         *string         `json:"work_schedule"`
 }
 
 func (q *Queries) UpdateIntelJob(ctx context.Context, arg UpdateIntelJobParams) error {
@@ -3088,19 +3113,19 @@ WHERE id = $1
 `
 
 type UpdateLanguageTestRequirementIntelParams struct {
-	ID                 pgtype.UUID `json:"id"`
-	VisaCategory       *string     `json:"visa_category"`
-	MinimumScore       string      `json:"minimum_score"`
-	ScoreBreakdown     []byte      `json:"score_breakdown"`
-	Notes              *string     `json:"notes"`
-	SourceUrl          *string     `json:"source_url"`
-	Status             string      `json:"status"`
-	IsActive           bool        `json:"is_active"`
-	ConfidenceOverall  float32     `json:"confidence_overall"`
-	VerificationStatus string      `json:"verification_status"`
-	FreshnessScore     int32       `json:"freshness_score"`
-	OverrideSource     string      `json:"override_source"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	ID                 pgtype.UUID     `json:"id"`
+	VisaCategory       *string         `json:"visa_category"`
+	MinimumScore       string          `json:"minimum_score"`
+	ScoreBreakdown     json.RawMessage `json:"score_breakdown"`
+	Notes              *string         `json:"notes"`
+	SourceUrl          *string         `json:"source_url"`
+	Status             string          `json:"status"`
+	IsActive           bool            `json:"is_active"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateLanguageTestRequirementIntel(ctx context.Context, arg UpdateLanguageTestRequirementIntelParams) error {
@@ -3132,16 +3157,16 @@ WHERE id = $1
 `
 
 type UpdateRemittanceRateIntelParams struct {
-	ID                 pgtype.UUID    `json:"id"`
-	Rate               pgtype.Numeric `json:"rate"`
-	FeeFlat            pgtype.Numeric `json:"fee_flat"`
-	FeePct             pgtype.Numeric `json:"fee_pct"`
-	TransferTime       *string        `json:"transfer_time"`
-	ConfidenceOverall  float32        `json:"confidence_overall"`
-	VerificationStatus string         `json:"verification_status"`
-	FreshnessScore     int32          `json:"freshness_score"`
-	OverrideSource     string         `json:"override_source"`
-	EditorialOverrides []byte         `json:"editorial_overrides"`
+	ID                 pgtype.UUID     `json:"id"`
+	Rate               pgtype.Numeric  `json:"rate"`
+	FeeFlat            pgtype.Numeric  `json:"fee_flat"`
+	FeePct             pgtype.Numeric  `json:"fee_pct"`
+	TransferTime       *string         `json:"transfer_time"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateRemittanceRateIntel(ctx context.Context, arg UpdateRemittanceRateIntelParams) error {
@@ -3171,19 +3196,19 @@ WHERE id = $1
 `
 
 type UpdateTaxObligationGuideIntelParams struct {
-	ID                   pgtype.UUID `json:"id"`
-	EmploymentStatus     string      `json:"employment_status"`
-	ResidencyTrigger     *string     `json:"residency_trigger"`
-	WorldwideIncomeTaxed *bool       `json:"worldwide_income_taxed"`
-	FirstYearObligations *string     `json:"first_year_obligations"`
-	ActionChecklist      []byte      `json:"action_checklist"`
-	Status               string      `json:"status"`
-	IsActive             bool        `json:"is_active"`
-	ConfidenceOverall    float32     `json:"confidence_overall"`
-	VerificationStatus   string      `json:"verification_status"`
-	FreshnessScore       int32       `json:"freshness_score"`
-	OverrideSource       string      `json:"override_source"`
-	EditorialOverrides   []byte      `json:"editorial_overrides"`
+	ID                   pgtype.UUID     `json:"id"`
+	EmploymentStatus     string          `json:"employment_status"`
+	ResidencyTrigger     *string         `json:"residency_trigger"`
+	WorldwideIncomeTaxed *bool           `json:"worldwide_income_taxed"`
+	FirstYearObligations *string         `json:"first_year_obligations"`
+	ActionChecklist      json.RawMessage `json:"action_checklist"`
+	Status               string          `json:"status"`
+	IsActive             bool            `json:"is_active"`
+	ConfidenceOverall    float32         `json:"confidence_overall"`
+	VerificationStatus   string          `json:"verification_status"`
+	FreshnessScore       int32           `json:"freshness_score"`
+	OverrideSource       string          `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateTaxObligationGuideIntel(ctx context.Context, arg UpdateTaxObligationGuideIntelParams) error {
@@ -3222,7 +3247,7 @@ type UpdateVisaRouteIntelParams struct {
 	Name                 string             `json:"name"`
 	VisaCategory         string             `json:"visa_category"`
 	EligibilitySummary   *string            `json:"eligibility_summary"`
-	RequirementsJson     []byte             `json:"requirements_json"`
+	RequirementsJson     json.RawMessage    `json:"requirements_json"`
 	TypicalFeeUsd        pgtype.Numeric     `json:"typical_fee_usd"`
 	PathToPr             *string            `json:"path_to_pr"`
 	RenewalTerms         *string            `json:"renewal_terms"`
@@ -3233,7 +3258,7 @@ type UpdateVisaRouteIntelParams struct {
 	VerificationStatus   string             `json:"verification_status"`
 	FreshnessScore       int32              `json:"freshness_score"`
 	OverrideSource       string             `json:"override_source"`
-	EditorialOverrides   []byte             `json:"editorial_overrides"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
 	HitlReviewedBy       pgtype.UUID        `json:"hitl_reviewed_by"`
 	HitlReviewedAt       pgtype.Timestamptz `json:"hitl_reviewed_at"`
 }
@@ -3272,17 +3297,17 @@ WHERE id = $1
 `
 
 type UpdateWikiPageIntelParams struct {
-	ID                 pgtype.UUID `json:"id"`
-	Title              string      `json:"title"`
-	Category           string      `json:"category"`
-	IsActive           bool        `json:"is_active"`
-	IsFeatured         bool        `json:"is_featured"`
-	IsLocked           bool        `json:"is_locked"`
-	ConfidenceOverall  float32     `json:"confidence_overall"`
-	VerificationStatus string      `json:"verification_status"`
-	FreshnessScore     int32       `json:"freshness_score"`
-	OverrideSource     string      `json:"override_source"`
-	EditorialOverrides []byte      `json:"editorial_overrides"`
+	ID                 pgtype.UUID     `json:"id"`
+	Title              string          `json:"title"`
+	Category           string          `json:"category"`
+	IsActive           bool            `json:"is_active"`
+	IsFeatured         bool            `json:"is_featured"`
+	IsLocked           bool            `json:"is_locked"`
+	ConfidenceOverall  float32         `json:"confidence_overall"`
+	VerificationStatus string          `json:"verification_status"`
+	FreshnessScore     int32           `json:"freshness_score"`
+	OverrideSource     string          `json:"override_source"`
+	EditorialOverrides json.RawMessage `json:"editorial_overrides"`
 }
 
 func (q *Queries) UpdateWikiPageIntel(ctx context.Context, arg UpdateWikiPageIntelParams) error {

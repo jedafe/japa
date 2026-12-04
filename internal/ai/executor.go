@@ -83,20 +83,32 @@ type PrivacyTargetFunc func(ctx context.Context, args json.RawMessage) (PrivacyE
 // Tool config (parsed from ai_tools.config JSONB)
 // ---------------------------------------------------------------------------
 
+// ToolMCPAnnotations carries optional per-tool MCP annotation overrides in
+// ai_tools.config. Nil fields fall back to the §119 compatibility defaults.
+// These values are connector metadata only; they do not affect executor
+// authorization, HITL, or privacy enforcement.
+type ToolMCPAnnotations struct {
+	ReadOnlyHint    *bool `json:"read_only_hint,omitempty"`
+	DestructiveHint *bool `json:"destructive_hint,omitempty"`
+	IdempotentHint  *bool `json:"idempotent_hint,omitempty"`
+	OpenWorldHint   *bool `json:"open_world_hint,omitempty"`
+}
+
 // ToolConfig is the parsed shape of the ai_tools.config JSONB column per §103
 // "Tool Catalog Expansion". The function_name matches the key the LLM emits
 // in a ToolCall; handler is the registry key used to look up the Go handler.
 // Behavioral flags (requires_hitl, is_blocked, reads_user_data,
 // writes_user_data) drive executor decisions.
 type ToolConfig struct {
-	FunctionName   string         `json:"function_name"`
-	Description    string         `json:"description,omitempty"`
-	Parameters     map[string]any `json:"parameters,omitempty"`
-	Handler        string         `json:"handler,omitempty"`
-	ReadsUserData  bool           `json:"reads_user_data,omitempty"`
-	WritesUserData bool           `json:"writes_user_data,omitempty"`
-	RequiresHITL   bool           `json:"requires_hitl,omitempty"`
-	IsBlocked      bool           `json:"is_blocked,omitempty"`
+	FunctionName   string              `json:"function_name"`
+	Description    string              `json:"description,omitempty"`
+	Parameters     map[string]any      `json:"parameters,omitempty"`
+	Handler        string              `json:"handler,omitempty"`
+	ReadsUserData  bool                `json:"reads_user_data,omitempty"`
+	WritesUserData bool                `json:"writes_user_data,omitempty"`
+	RequiresHITL   bool                `json:"requires_hitl,omitempty"`
+	IsBlocked      bool                `json:"is_blocked,omitempty"`
+	MCPAnnotations *ToolMCPAnnotations `json:"mcp_annotations,omitempty"`
 }
 
 // requiredFields returns the top-level "required" property names from the

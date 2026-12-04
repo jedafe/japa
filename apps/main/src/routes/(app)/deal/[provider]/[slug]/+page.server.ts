@@ -17,6 +17,10 @@ import { dealPath, type Coupon, type DealPartnerRef } from '#lib/types/index.js'
  * Ref: japaconnect-engineering/sections/55-coupons-external-affiliates.md (Deal Pages)
  */
 export const load: PageServerLoad = async (event) => {
+	const { features } = await event.parent();
+	if (!features?.['feature.products.deals']) {
+		throw error(404, { code: 'feature_disabled', message: 'Deals are not available' });
+	}
 	const ctx = apiContext(event);
 	try {
 		const canManage = hasPerm(event.locals.user?.permissions, 'coupons.manage');

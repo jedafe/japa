@@ -73,7 +73,7 @@
 	     --current-nav-width / --sidebar-width vars (inherited from .shell).
 	     Falls back to full width on tablet/mobile where the nav/sidebar drop. -->
 	<div
-		class="composer-sheet fixed bottom-0 start-[var(--current-nav-width)] end-[var(--sidebar-width)] z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-[var(--color-border)] bg-[var(--color-surface)] shadow-2xl"
+		class="composer-sheet fixed bottom-0 start-[var(--current-nav-width)] end-[var(--sidebar-width)] z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-[var(--color-border)] bg-[var(--color-surface)] shadow-2xl supports-[height:100dvh]:max-h-[85dvh]"
 		transition:slide={{ duration: 250, axis: 'y' }}
 	>
 		<!-- Drag handle -->
@@ -94,6 +94,10 @@
 				<DiscussionComposer
 					onClose={() => compose.close()}
 					initialIsQuestion={compose.isQuestion}
+					presetSpace={compose.presetSpace}
+					initialTitle={compose.initialTitle}
+					initialPoll={compose.initialPoll}
+					initialSpace={compose.initialSpace}
 				/>
 			{:else}
 				<h2 class="mb-4 text-base font-medium text-[var(--color-text)]">
@@ -104,7 +108,7 @@
 					<div class="flex items-stretch gap-2">
 						<button
 							type="button"
-							onclick={() => compose.openDiscussion(false)}
+							onclick={() => compose.openDiscussion({ isQuestion: false })}
 							class="flex flex-1 items-center gap-3 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-bg)] px-4 py-3 text-start text-sm text-[var(--color-text)] hover:border-[var(--color-primary)] hover:bg-[var(--color-surface-subtle)]"
 						>
 							<MessageSquare size={20} class="text-[var(--color-primary-text)]" />
@@ -112,7 +116,7 @@
 						</button>
 						<button
 							type="button"
-							onclick={() => compose.openDiscussion(true)}
+							onclick={() => compose.openDiscussion({ isQuestion: true })}
 							class="flex flex-1 items-center justify-end gap-3 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-bg)] px-4 py-3 text-end text-sm text-[var(--color-text)] hover:border-[var(--color-primary)] hover:bg-[var(--color-surface-subtle)]"
 						>
 							<span>{t('create.question', 'Question')}</span>

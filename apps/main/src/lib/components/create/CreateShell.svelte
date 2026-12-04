@@ -6,7 +6,8 @@
 	import { contentHref } from '#lib/utils/contentLink.js';
 	import { t } from '#lib/i18n/index.js';
 	import { ComposerState, type ComposerDeps } from './composerState.svelte';
-	import { evaluatePublish } from './gate';
+	import { evaluatePublish, hasRequiredFieldValue } from './gate';
+	import { firstTagSourcedRepeaterKey, stringArrayValue, uniqueStrings } from './customFieldSources.js';
 	import { resolveType } from './contentTypeRegistry';
 	import * as createApi from '#lib/api/create.js';
 	import { classifyError } from '#lib/api/create.js';
@@ -31,7 +32,7 @@
 	import type { TypeEntry } from './contentTypeRegistry';
 	import SaveBar from './SaveBar.svelte';
 	import TitleField from './TitleField.svelte';
-	import { suggestSlug } from './slug';
+	import { normalizeSlugInput, suggestSlug } from './slug';
 	import PostEditor from './editors/PostEditor.svelte';
 	import type { EditorMode } from './editors/PostEditor.svelte';
 	import ComparisonBuilder from './editors/ComparisonBuilder.svelte';
@@ -94,6 +95,7 @@
 		/** Space ID resolved from ?space — used to preselect the space
 		 *  when creating new content. Ignored when restoring a draft. */
 		initialSpaceId?: string | null;
+		initialSpaceSlug?: string | null;
 		/** §124 share_target — title/text/url from an OS share (via /create)
 		 *  seed a fresh composer. Ignored when restoring a draft. */
 		initialTitle?: string | null;
@@ -110,7 +112,7 @@
 		assessmentDimensions: string[];
 	}
 
-	let { types, spaces, fieldGroups, series = $bindable(), organizations, botAuthors = [], draft, draftTags = [], comparisonDetail = null, comparisonTypes = [], dimensionTypes = [], coverMedia = null, draftSeriesId = null, draftSpaces = [], videoSource = null, initialType = null, initialCategory = null, initialSpaceId = null, initialTitle = null, initialBody = null, user, defaultEditor = 'block', visibilityOptions = [], maxTags = 5, features = {}, assessmentDimensions }: Props = $props();
+	let { types, spaces, fieldGroups, series = $bindable(), organizations, botAuthors = [], draft, draftTags = [], comparisonDetail = null, comparisonTypes = [], dimensionTypes = [], coverMedia = null, draftSeriesId = null, draftSpaces = [], videoSource = null, initialType = null, initialCategory = null, initialSpaceId = null, initialSpaceSlug = null, initialTitle = null, initialBody = null, user, defaultEditor = 'block', visibilityOptions = [], maxTags = 5, features = {}, assessmentDimensions }: Props = $props();
 
 	// ---- form state ----
 	let selectedType = $state<TypeEntry>(
@@ -126,6 +128,52 @@
 			return types[0] ?? resolveType('blog_post');
 		})
 	);
+	// §80 join-and-create — the wiki library's "New guide" passes a space slug
+	// the author may not have joined. Membership is re-checked first because
+	// POST /spaces/{slug}/join is a TOGGLE — posting while already a member
+	// would leave the space. A pending (request-perm) join is not membership,
+	// so it degrades to manual selection like any failure — composition is
+	// never blocked on a membership write. The lookup uses member_only only:
+	// searchSpaces adds member_created=1, which deliberately excludes system
+	// geo spaces — the exact destinations this flow targets. The joined space
+	// object is pushed into the shared spaces array so the selector can
+	// resolve its label.
+	$effect(() => {
+		if (!initialSpaceSlug) return;
+		const slug = initialSpaceSlug;
+		let cancelled = false;
+		void (async () => {
+			try {
+				const before = await api.get<{ id: string; slug: string }[]>(
+					`/me/spaces?q=${encodeURIComponent(slug)}&member_only=1&page_size=5`
+				);
+				let joined = before.data?.find((sp) => sp.slug === slug);
+				if (!joined) {
+					const res = await api.post<{ joined?: boolean; pending?: boolean }>(
+						`/spaces/${encodeURIComponent(slug)}/join`
+					);
+					if (res.error || res.data?.pending || res.data?.joined === false) return;
+					const after = await api.get<{ id: string; slug: string }[]>(
+						`/me/spaces?q=${encodeURIComponent(slug)}&member_only=1&page_size=5`
+					);
+					joined = after.data?.find((sp) => sp.slug === slug);
+				}
+				if (!joined || cancelled) return;
+				if (!spaces.some((sp) => sp.id === joined.id)) {
+					spaces.push(joined as (typeof spaces)[number]);
+				}
+				if (!spaceIds.includes(joined.id)) {
+					spaceIds = [joined.id, ...spaceIds];
+				}
+			} catch {
+				// ineligible space or network failure — manual selection fallback
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	});
+
 	let title = $state(untrack(() => draft?.title ?? initialTitle ?? ''));
 	// §124 — a shared title (initialTitle) never fires handleTitle, so the
 	// slug is seeded too; slugTouched stays false so later title edits still
@@ -145,6 +193,7 @@
 			if (initialSpaceId && spaces.some((s) => s.id === initialSpaceId)) return [initialSpaceId];
 			const primary = spaces.find((s) => s.is_primary);
 			return primary ? [primary.id] : [];
+
 		})
 	);
 	// Post-as-org (ADR-062): null = personal post; an org id = post on behalf of
@@ -180,9 +229,17 @@
 	// draft.publish_at is a zoned ISO instant (timestamptz) — convert to the
 	// browser-local "YYYY-MM-DDTHH:mm" the datetime-local input requires.
 	let publishAt = $state<string | null>(untrack(() => isoToLocalDateTime(draft?.publish_at)));
-	let tags = $state<string[]>(untrack(() => draftTags ?? []));
+	const initialTagSync = untrack(() => {
+		const values = { ...(draft?.field_values ?? {}) } as Record<string, unknown>;
+		const key = firstTagSourcedRepeaterKey(fieldGroups.filter((g) => g.slug === `${selectedType.value}_fields`));
+		if (!key) return { values, tags: draftTags ?? [] };
+		const merged = uniqueStrings([...(draftTags ?? []), ...stringArrayValue(values[key])]);
+		if (merged.length > 0 || key in values) values[key] = merged;
+		return { values, tags: merged };
+	});
+	let tags = $state<string[]>(initialTagSync.tags);
 	let seriesId = $state<string | null>(untrack(() => draftSeriesId ?? null));
-	let fieldValues = $state<Record<string, unknown>>(untrack(() => draft?.field_values ?? {}));
+	let fieldValues = $state<Record<string, unknown>>(initialTagSync.values);
 	let coverMediaId = $state<string | null>(untrack(() => coverMedia?.id ?? null));
 	let coverPreviewUrl = $state<string | null>(untrack(() => coverMedia?.url ?? null));
 	// SEO + feature image fields (migration 000165).
@@ -288,6 +345,8 @@
 		return merged;
 	});
 
+	const canonicalTagFieldKey = $derived(firstTagSourcedRepeaterKey(allFieldGroups));
+
 	// Only persist field_values for the custom field groups that are active
 	// for the current content type. Prevents guide category field values from
 	// leaking into other content types.
@@ -317,9 +376,21 @@
 	});
 
 	const isGuide = $derived(selectedType.value === 'guide');
+	const isReview = $derived(selectedType.value === 'review');
+	const reviewValidationError = $derived.by(() => {
+		if (!isReview) return '';
+		const productID = typeof reviewFieldValues.product_id === 'string' ? reviewFieldValues.product_id.trim() : '';
+		const rating = Number(reviewFieldValues.rating ?? 0);
+		const providers = Array.isArray(reviewFieldValues.providers) ? reviewFieldValues.providers : [];
+		if (!productID) return 'review.validation_product';
+		if (!Number.isInteger(rating) || rating < 1 || rating > 5) return 'review.validation_rating';
+		if (providers.length === 0) return 'review.validation_providers';
+		return '';
+	});
+
+	const isStory = $derived(selectedType.value === 'story');
 	const isVideo = $derived(selectedType.value === 'video');
 	const isList = $derived(selectedType.value === 'list');
-	const isReview = $derived(selectedType.value === 'review');
 	const snapshot = $derived({
 		content_type: selectedType.value,
 		title,
@@ -341,7 +412,12 @@
 		meta_title: metaTitle,
 		meta_description: metaDescription,
 		og_image_url: ogImageUrl,
-		seo_indexable: seoIndexable,
+		// Send only when the editor actually flipped the toggle: on create
+		// (no draft) the choice is always real, but on edit an unchanged
+		// value is just the loaded state echoing back — the backend's
+		// substance derivation must not read it as a deliberate override.
+		// undefined keys drop out of the JSON payload entirely.
+		seo_indexable: !draft?.id || seoIndexable !== draft?.seo_indexable ? seoIndexable : undefined,
 		// '' (not null) when no org is selected — the backend PATCH treats
 		// null as "keep" and "" as ClearOrganizationID, so switching a
 		// draft's post-as to "yourself" actually detaches the org.
@@ -386,10 +462,10 @@
 	const requiredFieldsFilled = $derived(
 		allFieldGroups
 			.flatMap((g) => g.fields)
-			.every((f) => !f.is_required || fieldValues[f.key] != null)
+			.every((f) => !f.is_required || hasRequiredFieldValue(f.key, fieldValues[f.key], { story: isStory, journeyTarget: targetCountry }))
 	);
 
-	const gate = $derived(
+	const baseGate = $derived(
 		evaluatePublish({
 			title,
 			primarySpaceId: spaceIds[0] ?? null,
@@ -402,6 +478,7 @@
 			personaIncomplete: !draft?.id && postAsPersona && !authorId
 		})
 	);
+	const gate = $derived(baseGate.ok && reviewValidationError ? { ok: false, reason: reviewValidationError } : baseGate);
 
 	onMount(() => {
 		// Mobile editor/config swap always re-opens on the editor column.
@@ -511,6 +588,34 @@
 		composer?.markDirty();
 	}
 
+	function sameStringList(a: string[], b: string[]): boolean {
+		return a.length === b.length && a.every((value, index) => value === b[index]);
+	}
+
+	function applyCustomFieldValues(next: Record<string, unknown>) {
+		const key = canonicalTagFieldKey;
+		if (!key) {
+			fieldValues = next;
+			return;
+		}
+		const nextTags = uniqueStrings(stringArrayValue(next[key]));
+		const rawTags = stringArrayValue(next[key]);
+		fieldValues = sameStringList(rawTags, nextTags) ? next : { ...next, [key]: nextTags };
+		if (!sameStringList(tags, nextTags)) tags = nextTags;
+	}
+
+	function setCanonicalTags(next: string[]) {
+		const deduped = uniqueStrings(next);
+		tags = deduped;
+		const key = canonicalTagFieldKey;
+		if (key) fieldValues = { ...fieldValues, [key]: deduped };
+	}
+
+	function handleCustomFieldValues(next: Record<string, unknown>) {
+		applyCustomFieldValues(next);
+		markDirty();
+	}
+
 	// Shared by the header type Autocomplete and the studio layout's mobile
 	// content-type modal — both keep the ?type= param and dirty state in sync.
 	function selectTypeByValue(value: string) {
@@ -526,6 +631,8 @@
 			url.searchParams.delete('category');
 		}
 		goto(url, { shallow: true, replace: true });
+		const tagKey = firstTagSourcedRepeaterKey(fieldGroups.filter((g) => g.slug === `${selectedType.value}_fields`));
+		if (tagKey) fieldValues = { ...fieldValues, [tagKey]: tags };
 		markDirty();
 	}
 
@@ -562,7 +669,7 @@
 
 	function handleSlug(v: string) {
 		slugTouched = true;
-		slug = suggestSlug(v);
+		slug = normalizeSlugInput(v);
 		markDirty();
 	}
 
@@ -584,8 +691,17 @@
 		}
 	}
 
+	function adoptServerSlug() {
+		// Only overwrite the input when the response belongs to the newest
+		// revision. A dirty state means the user edited again mid-flight.
+		if ((composer?.status === 'saved' || composer?.status === 'published' || composer?.status === 'scheduled') && composer.serverSlug && composer.serverSlug !== slug) {
+			slug = composer.serverSlug;
+		}
+	}
+
 	async function saveDraft() {
 		await composer?.flush();
+		adoptServerSlug();
 		await saveSpaces();
 	}
 
@@ -602,14 +718,21 @@
 			// re-saving publish_at through /schedule (a no-op-looking resched).
 			if (draft?.status === 'scheduled' && publishAt) publishAt = null;
 			await composer?.flush();
+			adoptServerSlug();
 			await saveSpaces();
 			const ok = await composer?.publish();
+			adoptServerSlug();
 		// Land on the published piece instead of silently staying in the
 		// composer — the reader now expects to see it live. Only on an
 		// actual publish: scheduled content isn't served on the canonical
 		// route yet, and a missing slug means the href can't be trusted.
 			if (ok && composer?.status === 'published' && slug) {
-				await goto(contentHref({ slug, content_type: selectedType.value }));
+				await goto(contentHref({ slug: composer.serverSlug ?? slug, content_type: selectedType.value }));
+			} else if (composer?.lastPublishStatus === 'in_review') {
+				// §79: story submissions clamp publish/schedule to in_review —
+				// the canonical route would 404, so land on the content
+				// manager's In Review tab where the row is visible.
+				await goto('/studio/contents?status=in_review');
 			}
 		} finally {
 			publishing = false;
@@ -624,6 +747,7 @@
 		if (!composer) return null;
 		if (composer.contentId) return composer.contentId;
 		await composer.flush();
+		adoptServerSlug();
 		await saveSpaces();
 		return composer.contentId;
 	}
@@ -758,6 +882,7 @@
 		{:else if selectedType.formKind === 'review'}
 			<ReviewForm
 				initial={draft?.content_type === 'review' ? draft.field_values : null}
+				html={bodyHtml}
 				defaultEditor={defaultEditor}
 				onvalues={(fv: Record<string, unknown>) => { reviewFieldValues = fv; }}
 				onhtml={(v: string) => { bodyHtml = v; }}
@@ -800,7 +925,7 @@
 					bodyHtml = payload.body;
 				}
 				if (payload.fieldValues) {
-					fieldValues = { ...fieldValues, ...payload.fieldValues };
+					applyCustomFieldValues({ ...fieldValues, ...payload.fieldValues });
 				}
 				// §20 assist actions: summarize→meta description, og→meta
 				// title+description, generate-tags→merge into the tag field
@@ -808,7 +933,7 @@
 				if (payload.metaTitle) metaTitle = payload.metaTitle;
 				if (payload.metaDescription) metaDescription = payload.metaDescription;
 				if (payload.tags && payload.tags.length > 0) {
-					tags = [...new Set([...tags, ...payload.tags])].slice(0, maxTags);
+					setCanonicalTags([...new Set([...tags, ...payload.tags])].slice(0, maxTags));
 				}
 				markDirty();
 			}}
@@ -823,7 +948,8 @@
 						<CustomFieldGroupCmp
 							fields={group.fields}
 							values={fieldValues}
-							onvalues={(v) => { fieldValues = v; markDirty(); }}
+							maxTagItems={maxTags}
+							onvalues={handleCustomFieldValues}
 							onedit={markDirty}
 						/>
 					</div>
@@ -906,6 +1032,7 @@
 			spaceIds={spaceIds}
 			tags={tags}
 			maxTags={maxTags}
+			hideTags={!!canonicalTagFieldKey}
 			coverMediaId={coverMediaId}
 			coverPreviewUrl={coverPreviewUrl}
 			metaTitle={metaTitle}
@@ -934,7 +1061,7 @@
 			}}
 			onspacefocus={() => focusedField = 'space'}
 			ontags={(next) => {
-				tags = next;
+				setCanonicalTags(next);
 				markDirty();
 			}}
 			ontagsfocus={() => focusedField = 'tags'}

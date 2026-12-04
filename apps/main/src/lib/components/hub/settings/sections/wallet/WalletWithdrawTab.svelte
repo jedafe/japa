@@ -2,7 +2,8 @@
 	import { t } from '#lib/i18n/index.js';
 	import { invalidateAll } from '$app/navigation';
 	import { api } from '#lib/api/client.js';
-	import { calculateWithdrawal, createWithdrawal, createWithdrawalMethod } from '#lib/api/hub.js';
+	import { calculateWithdrawal, createWithdrawal, createWithdrawalMethod, updateWithdrawalMethod, requestStepUp, createIdemKeys } from '#lib/api/hub.js';
+	import { fiatDisplay } from '#lib/api/tips.js';
 	import type { WalletData, Withdrawal } from './types';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import AppealButton from '#lib/components/appeals/AppealButton.svelte';
@@ -24,6 +25,7 @@
 	let withdrawalsHasMore = $state(false);
 	let withdrawalsLoading = $state(false);
 	let withdrawalsError = $state<string | null>(null);
+	const idem = createIdemKeys();
 	// Reads only data.withdrawals so appended pages don't retrigger a reset.
 	$effect(() => {
 		const incoming = data.withdrawals ?? [];
@@ -77,8 +79,19 @@
 	let calculating = $state(false);
 	let submitting = $state(false);
 	let addingMethod = $state(false);
+	let updatingMethodId = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let success = $state<string | null>(null);
+
+	// SEC-W-015: withdrawals and new payout methods require a fresh,
+	// single-use step-up token. Keep the pending intent type only — the
+	// token is consumed immediately by the action that requested it.
+	type StepUpIntent = 'withdraw' | 'method';
+	let stepUpIntent = $state<StepUpIntent | null>(null);
+	let stepUpPassword = $state('');
+	let stepUpCode = $state('');
+	let stepUpBusy = $state(false);
+	let stepUpError = $state<string | null>(null);
 
 	// New payout method form.
 	let newProvider = $state<string>('');
@@ -99,7 +112,7 @@
 	function formatFiat(minor: number, code: string): string {
 		const currency = currencies.find((c) => c.code === code);
 		const symbol = currency?.symbol ?? '';
-		return `${symbol}${(minor / 100).toFixed(2)} ${code}`;
+		return `${symbol}${fiatDisplay(minor, code)}`;
 	}
 
 	async function calculate() {
@@ -136,6 +149,38 @@
 		selectedCurrency = res.data.currency_code;
 	}
 
+	function beginStepUp(intent: StepUpIntent) {
+		error = null;
+		success = null;
+		stepUpError = null;
+		stepUpPassword = '';
+		stepUpCode = '';
+		stepUpIntent = intent;
+	}
+
+	async function confirmStepUp() {
+		if (!stepUpIntent || stepUpBusy) return;
+		if (!stepUpPassword && !stepUpCode) {
+			stepUpError = t('wallet.withdraw.step_up_required', 'Enter your password or 2FA code.');
+			return;
+		}
+		stepUpBusy = true;
+		stepUpError = null;
+		const res = await requestStepUp({ password: stepUpPassword || undefined, code: stepUpCode || undefined });
+		stepUpBusy = false;
+		if (res.error || !res.data?.step_up_token) {
+			stepUpError = res.error?.message ?? t('wallet.withdraw.step_up_failed', 'Verification failed.');
+			return;
+		}
+		const intent = stepUpIntent;
+		const token = res.data.step_up_token;
+		stepUpPassword = '';
+		stepUpCode = '';
+		stepUpIntent = null;
+		if (intent === 'withdraw') await executeWithdrawal(token);
+		else await executeAddMethod(token);
+	}
+
 	async function submitWithdrawal() {
 		if (!calcResult) {
 			error = t('wallet.withdraw.calculate_first', 'Calculate the withdrawal first.');
@@ -149,23 +194,28 @@
 			error = t('wallet.withdraw.select_method', 'Select a payout method.');
 			return;
 		}
+		beginStepUp('withdraw');
+	}
 
+	async function executeWithdrawal(stepUpToken: string) {
+		if (!calcResult) return;
 		error = null;
 		success = null;
 		submitting = true;
-
+		const scope = `withdraw|${calcResult.credit_amount}|${calcResult.currency_code}|${selectedMethodId}`;
 		const res = await createWithdrawal({
 			credit_amount: calcResult.credit_amount,
 			currency_code: calcResult.currency_code,
-			payout_method_id: selectedMethodId || undefined
-		});
-
+			payout_method_id: selectedMethodId || undefined,
+			step_up_token: stepUpToken
+		}, idem.for(scope));
 		submitting = false;
 		if (res.error || !res.data) {
+			if (res.error?.code === 'step_up_required') beginStepUp('withdraw');
 			error = res.error?.message ?? t('wallet.withdraw.submit_failed', 'Withdrawal failed.');
 			return;
 		}
-
+		idem.drop(scope);
 		success = t('wallet.withdraw.submitted', 'Withdrawal submitted. Status: {status}').replace('{status}', res.data.status);
 		amount = '';
 		calcResult = null;
@@ -178,29 +228,48 @@
 			error = t('wallet.withdraw.method_required', 'Provider, account and currency are required.');
 			return;
 		}
+		beginStepUp('method');
+	}
 
+	async function executeAddMethod(stepUpToken: string) {
 		error = null;
 		success = null;
 		addingMethod = true;
-
+		const account = newAccount.trim();
+		const currency = newCurrency.trim();
+		const scope = `withdrawal-method|${newProvider}|${account}|${currency}`;
 		const res = await createWithdrawalMethod({
 			provider: newProvider,
-			account: newAccount.trim(),
-			currency_code: newCurrency.trim(),
+			account,
+			currency_code: currency,
 			label: newLabel.trim() || undefined,
-			is_default: true
-		});
-
+			is_default: true,
+			step_up_token: stepUpToken
+		}, idem.for(scope));
 		addingMethod = false;
 		if (res.error) {
+			if (res.error.code === 'step_up_required') beginStepUp('method');
 			error = res.error.message;
 			return;
 		}
-
+		idem.drop(scope);
 		success = t('wallet.withdraw.method_added', 'Payout method added.');
 		newAccount = '';
 		newCurrency = '';
 		newLabel = '';
+		await invalidateAll();
+	}
+
+	async function patchMethod(id: string, patch: { is_default?: boolean; is_active?: boolean }) {
+		updatingMethodId = id;
+		error = null;
+		const res = await updateWithdrawalMethod(id, patch);
+		updatingMethodId = null;
+		if (res.error) {
+			error = res.error.message;
+			return;
+		}
+		success = t('wallet.withdraw.method_updated', 'Payout method updated.');
 		await invalidateAll();
 	}
 
@@ -225,6 +294,40 @@
 		<p class="text-sm text-[var(--color-muted)]">{t('wallet.withdraw.credits_balance', 'Credits Balance')}</p>
 		<p class="text-2xl font-bold text-[var(--color-text)]">{creditsBalance.toLocaleString()}</p>
 	</div>
+
+	{#if stepUpIntent}
+		<div class="rounded-[var(--radius-card)] border border-[var(--color-primary)]/30 bg-[var(--color-primary)]/5 p-4" role="dialog" aria-label={t('wallet.withdraw.verify_title', 'Verify it is you')}>
+			<h2 class="text-sm font-medium text-[var(--color-text)]">{t('wallet.withdraw.verify_title', 'Verify it is you')}</h2>
+			<p class="mt-1 text-sm text-[var(--color-muted)]">
+				{t('wallet.withdraw.verify_desc', 'For security, enter your password or a current 2FA code before moving money or adding a payout method.')}
+			</p>
+			<div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+				<label class="block">
+					<span class="mb-1 block text-xs font-medium text-[var(--color-muted)]">{t('wallet.withdraw.password', 'Password')}</span>
+					<input bind:value={stepUpPassword} type="password" autocomplete="current-password"
+						class="w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)]" />
+				</label>
+				<label class="block">
+					<span class="mb-1 block text-xs font-medium text-[var(--color-muted)]">{t('wallet.withdraw.otp', '2FA code')}</span>
+					<input bind:value={stepUpCode} type="text" inputmode="numeric" autocomplete="one-time-code"
+						class="w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)]" />
+				</label>
+			</div>
+			{#if stepUpError}
+				<p class="mt-3 rounded-[var(--radius)] bg-[var(--color-danger)]/10 px-3 py-2 text-sm text-[var(--color-danger)]" role="alert">{stepUpError}</p>
+			{/if}
+			<div class="mt-4 flex gap-2">
+				<button type="button" onclick={confirmStepUp} disabled={stepUpBusy}
+					class="rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-semibold text-[var(--color-primary-contrast)] disabled:opacity-50">
+					{stepUpBusy ? t('wallet.withdraw.verifying', 'Verifying...') : t('wallet.withdraw.verify_continue', 'Verify and continue')}
+				</button>
+				<button type="button" onclick={() => (stepUpIntent = null)} disabled={stepUpBusy}
+					class="rounded-[var(--radius)] border border-[var(--color-border)] px-4 py-2 text-sm font-medium text-[var(--color-text)] disabled:opacity-50">
+					{t('cancel', 'Cancel')}
+				</button>
+			</div>
+		</div>
+	{/if}
 
 	{#if currencies.length === 0}
 		<p class="rounded-[var(--radius)] bg-[var(--color-warning)]/10 px-3 py-2 text-sm text-[var(--color-warning)]">
@@ -353,14 +456,25 @@
 		{#if methods.length > 0}
 			<ul class="mb-4 space-y-2">
 				{#each methods as m (m.id)}
-					<li class="flex items-center justify-between rounded-[var(--radius)] border border-[var(--color-border)] p-3 text-sm">
+					<li class="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--color-border)] p-3 text-sm">
 						<div>
 							<p class="font-medium text-[var(--color-text)]">{m.label || m.provider}</p>
 							<p class="text-[var(--color-muted)]">{m.account}{m.currency_code ? ` (${m.currency_code})` : ''}</p>
 						</div>
-						{#if m.is_default}
-							<span class="rounded-full bg-[var(--color-primary)]/10 px-2 py-0.5 text-xs font-medium text-[var(--color-primary-text)]">{t('wallet.withdraw.default', 'Default')}</span>
-						{/if}
+						<div class="flex items-center gap-2">
+							{#if m.is_default}
+								<span class="rounded-full bg-[var(--color-primary)]/10 px-2 py-0.5 text-xs font-medium text-[var(--color-primary-text)]">{t('wallet.withdraw.default', 'Default')}</span>
+							{:else}
+								<button type="button" disabled={updatingMethodId === m.id} onclick={() => patchMethod(m.id, { is_default: true })}
+									class="rounded-full border border-[var(--color-border)] px-2 py-0.5 text-xs font-medium text-[var(--color-text)] disabled:opacity-50">
+									{t('wallet.withdraw.make_default', 'Make default')}
+								</button>
+							{/if}
+							<button type="button" disabled={updatingMethodId === m.id} onclick={() => patchMethod(m.id, { is_active: !m.is_active, ...(m.is_default && m.is_active ? { is_default: false } : {}) })}
+								class="rounded-full border border-[var(--color-border)] px-2 py-0.5 text-xs font-medium text-[var(--color-text)] disabled:opacity-50">
+								{m.is_active ? t('wallet.withdraw.deactivate', 'Deactivate') : t('wallet.withdraw.activate', 'Activate')}
+							</button>
+						</div>
 					</li>
 				{/each}
 			</ul>

@@ -188,6 +188,31 @@ func actorIsSuperAdmin(ctx context.Context, deps *ToolDeps, userID pgtype.UUID) 
 	return ok && sa.IsSuperAdmin(ctx, userID)
 }
 
+// adminCapabilityChecker is satisfied by the concrete RBAC resolver wired as
+// deps.Permission and exposes the broad privileged-user check.
+type adminCapabilityChecker interface {
+	HasAdminCapability(ctx context.Context, userID pgtype.UUID) bool
+}
+
+// cfvActorProvenance derives the CFV provenance label for an agent-executed
+// write from the invoking actor — the agent acts on the user's behalf, so the
+// write carries the user's privilege grade, not a tool-specific label.
+// Admin-capable actors write 'admin'; everyone else writes 'community'. Both
+// are propagation-protected: a deliberate actor-driven correction must never
+// be silently overwritten by the next editorial republish, which the
+// unprotected 'editorial' label allowed. When the permission dep does not
+// expose HasAdminCapability the super-admin check is the fallback; failing
+// that, 'community' is the honest conservative label for an unknown actor.
+func cfvActorProvenance(ctx context.Context, deps *ToolDeps, userID pgtype.UUID) string {
+	if ac, ok := deps.Permission.(adminCapabilityChecker); ok && ac.HasAdminCapability(ctx, userID) {
+		return "admin"
+	}
+	if actorIsSuperAdmin(ctx, deps, userID) {
+		return "admin"
+	}
+	return "community"
+}
+
 // CFVSetHandler returns a ToolHandler that sets a single custom field value.
 // The executor's RBAC gate checks the required_permission; the privacy gate
 // checks the target entity's ai_exempt flag. The handler itself performs a
@@ -224,6 +249,7 @@ func CFVSetHandler(deps *ToolDeps) ToolHandler {
 			EntityID:   entityID,
 			ValueText:  a.ValueText,
 			ValueBool:  a.ValueBool,
+			Source:     cfvActorProvenance(ctx, deps, userID),
 		}
 
 		if a.ValueNumber != nil {
@@ -361,6 +387,7 @@ func CFVBulkSetHandler(deps *ToolDeps) ToolHandler {
 
 		results := make([]map[string]any, 0, len(a.Values))
 		succeeded := 0
+		provenance := cfvActorProvenance(ctx, deps, userID)
 
 		for _, v := range a.Values {
 			fieldID, err := scanUUID(v.FieldID)
@@ -380,6 +407,7 @@ func CFVBulkSetHandler(deps *ToolDeps) ToolHandler {
 				EntityID:   entityID,
 				ValueText:  v.ValueText,
 				ValueBool:  v.ValueBool,
+				Source:     provenance,
 			}
 
 			if v.ValueNumber != nil {

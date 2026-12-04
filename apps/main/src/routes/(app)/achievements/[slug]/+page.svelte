@@ -8,6 +8,7 @@
 	import { t, i18n } from '#lib/i18n/index.js';
 	import { relativeTime } from '#lib/feed/time.js';
 	import { api } from '#lib/api/client.js';
+	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import { confirmDialog } from '@japaconnect/ui';
 	import { requireAuthOrRedirect } from '#lib/auth/guest.js';
 	import {
@@ -34,6 +35,11 @@
 	import type { PageData } from './$types';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	const achievement = $derived(data.achievement);
@@ -129,8 +135,8 @@
 	<meta property="og:title" content={achievement.title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:type" content="article" />
-	<link rel="canonical" href={`${page.url.origin}${page.url.pathname}`} />
-	<meta property="og:url" content={`${page.url.origin}${page.url.pathname}`} />
+	<link rel="canonical" href={`${siteOrigin}${page.url.pathname}`} />
+	<meta property="og:url" content={`${siteOrigin}${page.url.pathname}`} />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:title" content={achievement.title} />
@@ -180,7 +186,7 @@
 							{(achievement.author_name ?? 'M').charAt(0)}
 						</span>
 					{/if}
-					<span class="font-medium text-[var(--color-text)]">{achievement.author_name ?? t('achievements.member', 'Member')}</span>
+					<span class="flex items-center gap-1 font-medium text-[var(--color-text)]">{achievement.author_name ?? t('achievements.member', 'Member')}<VerifiedBadge verified={achievement.author_verified} type={achievement.author_verification_type} size={15} /></span>
 				</span>
 			{/if}
 			<span>·</span>

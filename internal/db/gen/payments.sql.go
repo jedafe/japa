@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -15,15 +16,18 @@ const cancelSubscription = `-- name: CancelSubscription :one
 UPDATE subscriptions
 SET cancel_at_period_end = true, cancelled_at = now(), updated_at = now()
 WHERE id = $1
- AND status = 'active'
+ AND status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text])
 RETURNING id, user_id, plan, provider, provider_ref, status, current_period_start, current_period_end, cancel_at, created_at, updated_at, provider_sub_id, cancel_at_period_end, cancelled_at
 `
 
 // JEOS §17: POST /me/subscription/cancel cancels at period end — the user
 // keeps access until current_period_end, then the subscription ends. We set
 // cancel_at_period_end = true and cancelled_at = now() but leave status
-// 'active' so entitlements remain until the period ends. A scheduled job
+// unchanged so entitlements remain until the period ends. A scheduled job
 // transitions to 'canceled' at current_period_end (BUG-002).
+// Applies to every status with a live provider subscription: trialing and
+// past_due rows must also schedule the provider-side cancel, not just
+// 'active' (DELETE /subscriptions/{id} routes them through this path).
 func (q *Queries) CancelSubscription(ctx context.Context, id pgtype.UUID) (Subscription, error) {
 	row := q.db.QueryRow(ctx, cancelSubscription, id)
 	var i Subscription
@@ -173,19 +177,19 @@ RETURNING id, user_id, provider, provider_ref, purpose_type, purpose_id, amount,
 `
 
 type CreatePaymentParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	Provider       string      `json:"provider"`
-	ProviderRef    *string     `json:"provider_ref"`
-	PurposeType    string      `json:"purpose_type"`
-	PurposeID      pgtype.UUID `json:"purpose_id"`
-	Amount         int64       `json:"amount"`
-	Currency       string      `json:"currency"`
-	Status         string      `json:"status"`
-	Metadata       []byte      `json:"metadata"`
-	SubscriptionID pgtype.UUID `json:"subscription_id"`
-	DiscountCodeID pgtype.UUID `json:"discount_code_id"`
-	DiscountAmount int64       `json:"discount_amount"`
-	IdempotencyKey *string     `json:"idempotency_key"`
+	UserID         pgtype.UUID     `json:"user_id"`
+	Provider       string          `json:"provider"`
+	ProviderRef    *string         `json:"provider_ref"`
+	PurposeType    string          `json:"purpose_type"`
+	PurposeID      pgtype.UUID     `json:"purpose_id"`
+	Amount         int64           `json:"amount"`
+	Currency       string          `json:"currency"`
+	Status         string          `json:"status"`
+	Metadata       json.RawMessage `json:"metadata"`
+	SubscriptionID pgtype.UUID     `json:"subscription_id"`
+	DiscountCodeID pgtype.UUID     `json:"discount_code_id"`
+	DiscountAmount int64           `json:"discount_amount"`
+	IdempotencyKey *string         `json:"idempotency_key"`
 }
 
 // Payment Core — payments, subscriptions, discount codes, refunds.
@@ -332,6 +336,40 @@ func (q *Queries) DeleteDiscountCode(ctx context.Context, id pgtype.UUID) error 
 	return err
 }
 
+const deleteDiscountUsesForFailedPayments = `-- name: DeleteDiscountUsesForFailedPayments :many
+DELETE FROM discount_code_uses u
+USING payments p
+WHERE u.payment_id = p.id
+  AND p.status = 'failed'
+RETURNING u.code_id
+`
+
+// Checkout-expiry sweep: a discount use recorded for a payment that
+// failed (declined, or stale-pending → expired) consumed a max_uses slot
+// and a per-user slot it never earned. Deleting the use row lets the
+// buyer retry the code; each returned code_id decrements codes.uses once
+// via ReleaseDiscountCodeUse. Refunded/disputed payments keep their use
+// — the discount was consumed in a real settlement.
+func (q *Queries) DeleteDiscountUsesForFailedPayments(ctx context.Context) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, deleteDiscountUsesForFailedPayments)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var code_id pgtype.UUID
+		if err := rows.Scan(&code_id); err != nil {
+			return nil, err
+		}
+		items = append(items, code_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const expireSubscription = `-- name: ExpireSubscription :one
 UPDATE subscriptions
 SET status = 'expired', updated_at = now()
@@ -361,15 +399,54 @@ func (q *Queries) ExpireSubscription(ctx context.Context, id pgtype.UUID) (Subsc
 	return i, err
 }
 
+const failStalePendingCheckoutPayments = `-- name: FailStalePendingCheckoutPayments :many
+UPDATE payments
+SET status = 'failed', updated_at = now()
+WHERE status = 'pending'
+  AND provider IN ('paystack', 'stripe', 'nowpayments')
+  AND created_at < $1
+RETURNING id
+`
+
+// Abandoned-checkout sweep (payments:expire_pending_checkouts): hosted
+// providers expire their sessions within hours, so a row still 'pending'
+// past the configured TTL can never settle — mark it failed. Include-list
+// on purpose: 'credit' has its own reconcile sweep and 'manual_transfer'
+// rows legitimately stay pending awaiting admin bank confirmation.
+func (q *Queries) FailStalePendingCheckoutPayments(ctx context.Context, cutoff pgtype.Timestamptz) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, failStalePendingCheckoutPayments, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getActiveSubscriptionByUser = `-- name: GetActiveSubscriptionByUser :one
 SELECT id, user_id, plan, provider, provider_ref, status, current_period_start, current_period_end, cancel_at, created_at, updated_at, provider_sub_id, cancel_at_period_end, cancelled_at FROM subscriptions
 WHERE user_id = $1
- AND status = 'active'
+ AND status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text])
  AND current_period_end > now()
 ORDER BY created_at DESC
 LIMIT 1
 `
 
+// "Active" for callers means a live subscription: trialing and past_due
+// rows still carry entitlement and a running provider subscription.
+// Without them, POST /subscriptions allowed a second checkout on top of a
+// trialing/past_due sub, /me/subscription 404'd a paying user, and
+// CancelMySubscription could not find the row.
 func (q *Queries) GetActiveSubscriptionByUser(ctx context.Context, userID pgtype.UUID) (Subscription, error) {
 	row := q.db.QueryRow(ctx, getActiveSubscriptionByUser, userID)
 	var i Subscription
@@ -649,10 +726,10 @@ RETURNING id, provider, event_id, raw_payload, processed_at, created_at, event_t
 `
 
 type InsertWebhookEventParams struct {
-	Provider   string `json:"provider"`
-	EventID    string `json:"event_id"`
-	EventType  string `json:"event_type"`
-	RawPayload []byte `json:"raw_payload"`
+	Provider   string          `json:"provider"`
+	EventID    string          `json:"event_id"`
+	EventType  string          `json:"event_type"`
+	RawPayload json.RawMessage `json:"raw_payload"`
 }
 
 // =====================
@@ -1085,7 +1162,7 @@ func (q *Queries) ListSubscriptionsByUser(ctx context.Context, arg ListSubscript
 
 const listSubscriptionsDueForExpiry = `-- name: ListSubscriptionsDueForExpiry :many
 SELECT id, user_id, plan, provider, provider_ref, status, current_period_start, current_period_end, cancel_at, created_at, updated_at, provider_sub_id, cancel_at_period_end, cancelled_at FROM subscriptions
-WHERE (status = 'active' AND cancel_at_period_end = true AND current_period_end <= now())
+WHERE (status = ANY (ARRAY['active'::text, 'trialing'::text]) AND cancel_at_period_end = true AND current_period_end <= now())
    OR (status = 'past_due' AND current_period_end <= $1)
 ORDER BY current_period_end
 LIMIT $2
@@ -1096,9 +1173,11 @@ type ListSubscriptionsDueForExpiryParams struct {
 	PageLimit   int32              `json:"page_limit"`
 }
 
-// Expiry sweep (§17): active rows whose cancel_at_period_end has reached
-// period end, plus past_due rows past period end + the grace window the
-// caller subtracts into @grace_cutoff before querying.
+// Expiry sweep (§17): live rows whose cancel_at_period_end has reached
+// period end (trialing included — a pending-cancel trial would otherwise
+// never expire if the provider status event is missed), plus past_due rows
+// past period end + the grace window the caller subtracts into
+// @grace_cutoff before querying.
 func (q *Queries) ListSubscriptionsDueForExpiry(ctx context.Context, arg ListSubscriptionsDueForExpiryParams) ([]Subscription, error) {
 	rows, err := q.db.Query(ctx, listSubscriptionsDueForExpiry, arg.GraceCutoff, arg.PageLimit)
 	if err != nil {
@@ -1138,9 +1217,12 @@ const markSubscriptionPastDue = `-- name: MarkSubscriptionPastDue :one
 UPDATE subscriptions
 SET status = 'past_due', updated_at = now()
 WHERE id = $1
+ AND status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text])
 RETURNING id, user_id, plan, provider, provider_ref, status, current_period_start, current_period_end, cancel_at, created_at, updated_at, provider_sub_id, cancel_at_period_end, cancelled_at
 `
 
+// Guard on live statuses — a stale/out-of-order invoice.payment_failed
+// must not resurrect a canceled or expired row.
 func (q *Queries) MarkSubscriptionPastDue(ctx context.Context, id pgtype.UUID) (Subscription, error) {
 	row := q.db.QueryRow(ctx, markSubscriptionPastDue, id)
 	var i Subscription
@@ -1180,13 +1262,54 @@ func (q *Queries) MarkWebhookEventProcessed(ctx context.Context, arg MarkWebhook
 	return err
 }
 
+const migratePaymentProviderRefAfterCheckout = `-- name: MigratePaymentProviderRefAfterCheckout :one
+UPDATE payments
+SET provider_ref = $1, updated_at = now()
+WHERE id = $2
+RETURNING id, user_id, provider, provider_ref, purpose_type, purpose_id, amount, currency, status, metadata, subscription_id, discount_code_id, discount_amount, created_at, updated_at, idempotency_key
+`
+
+type MigratePaymentProviderRefAfterCheckoutParams struct {
+	ProviderRef *string     `json:"provider_ref"`
+	ID          pgtype.UUID `json:"id"`
+}
+
+// Stripe Checkout webhook reconciliation: the row starts with the checkout
+// session id while it is payable, then migrates to the canonical payment
+// intent before the success transition so later charge/refund/dispute events
+// resolve the same payment. It is keyed by payment id rather than current
+// status so retries and late success webhook deliveries remain repairable.
+func (q *Queries) MigratePaymentProviderRefAfterCheckout(ctx context.Context, arg MigratePaymentProviderRefAfterCheckoutParams) (Payment, error) {
+	row := q.db.QueryRow(ctx, migratePaymentProviderRefAfterCheckout, arg.ProviderRef, arg.ID)
+	var i Payment
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Provider,
+		&i.ProviderRef,
+		&i.PurposeType,
+		&i.PurposeID,
+		&i.Amount,
+		&i.Currency,
+		&i.Status,
+		&i.Metadata,
+		&i.SubscriptionID,
+		&i.DiscountCodeID,
+		&i.DiscountAmount,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.IdempotencyKey,
+	)
+	return i, err
+}
+
 const reactivateSubscription = `-- name: ReactivateSubscription :one
 UPDATE subscriptions
 SET status = 'active', cancel_at = NULL, cancel_at_period_end = false, cancelled_at = NULL, updated_at = now()
 WHERE id = (
  SELECT s.id FROM subscriptions s
  WHERE s.user_id = $1
- AND (s.status = 'canceled' OR (s.status = 'active' AND s.cancel_at_period_end = true))
+ AND (s.status = 'canceled' OR (s.status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text]) AND s.cancel_at_period_end = true))
  ORDER BY s.updated_at DESC
  LIMIT 1
 )
@@ -1194,9 +1317,9 @@ RETURNING id, user_id, plan, provider, provider_ref, status, current_period_star
 `
 
 // Reactivates the caller's most recently canceled or scheduled-for-cancellation
-// subscription. Matches both 'canceled' rows and 'active' rows with
-// cancel_at_period_end = true so a user can undo a period-end cancel before
-// the period ends (BUG-002).
+// subscription. Matches both 'canceled' rows and live-status rows
+// (active/trialing/past_due) with cancel_at_period_end = true so a user can
+// undo a period-end cancel before the period ends (BUG-002).
 func (q *Queries) ReactivateSubscription(ctx context.Context, userID pgtype.UUID) (Subscription, error) {
 	row := q.db.QueryRow(ctx, reactivateSubscription, userID)
 	var i Subscription
@@ -1326,13 +1449,34 @@ func (q *Queries) SetSubscriptionCancelAtPeriodEnd(ctx context.Context, arg SetS
 
 const softDeleteSubscription = `-- name: SoftDeleteSubscription :exec
 UPDATE subscriptions
-SET status = 'canceled', cancel_at = now(), cancel_at_period_end = true, cancelled_at = now(), updated_at = now()
+SET status = CASE WHEN status = 'expired' THEN 'expired' ELSE 'canceled' END,
+    cancel_at = now(), cancel_at_period_end = true, cancelled_at = now(), updated_at = now()
 WHERE id = $1
 `
 
+// Preserve the 'expired' marker — rewriting it to 'canceled' loses how the
+// subscription actually ended (sweep expiry vs user cancel).
 func (q *Queries) SoftDeleteSubscription(ctx context.Context, id pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, softDeleteSubscription, id)
 	return err
+}
+
+const sumSettledRefundAmountForPayment = `-- name: SumSettledRefundAmountForPayment :one
+SELECT COALESCE(SUM(amount), 0)::bigint
+FROM payment_refunds
+WHERE payment_id = $1
+  AND status IN ('pending', 'succeeded')
+`
+
+// Cumulative refund cap: counts refunds that consumed (or will consume)
+// provider budget — pending rows await provider confirmation (incl. the
+// manual-review arm), succeeded already settled. 'failed' rows moved no
+// money and are excluded.
+func (q *Queries) SumSettledRefundAmountForPayment(ctx context.Context, paymentID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, sumSettledRefundAmountForPayment, paymentID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const updateDiscountCode = `-- name: UpdateDiscountCode :one

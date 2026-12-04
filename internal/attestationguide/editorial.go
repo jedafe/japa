@@ -86,7 +86,7 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 		var id pgtype.UUID
 		if err := id.Scan(pid); err == nil {
 			if _, err := s.store.GetPathwayByID(ctx, id); err == nil {
-				return nil
+				return s.store.BackfillGuidePathwayID(ctx, contentID, id)
 			}
 		}
 	}

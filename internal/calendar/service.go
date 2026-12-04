@@ -22,6 +22,9 @@ import (
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/valkey"
+
+	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
 // Notifier is the interface used by the calendar service to dispatch
@@ -46,6 +49,10 @@ type CalendarEntryDTO struct {
 	OriginSpaceName      string `json:"origin_space_name,omitempty"`
 	OccursAt             string `json:"occurs_at"`
 	EndsAt               string `json:"ends_at,omitempty"`
+	// Timezone is the IANA zone the wall time was entered against — render
+	// occurs_at/ends_at in this zone so every viewer sees the destination-
+	// local wall time (§86/ADR-094 destination-tz modeling).
+	Timezone             string `json:"timezone,omitempty"`
 	IsRecurring          bool   `json:"is_recurring"`
 	RecurrencePattern    string `json:"recurrence_pattern,omitempty"`
 	SourceURL            string `json:"source_url,omitempty"`
@@ -105,9 +112,34 @@ type SubscribeInput struct {
 }
 
 // AdminUpdateEntryInput is the request body for PATCH /admin/calendar/:id.
+// Status is the moderation transition (published|archived|unverified); the
+// content fields are an optional moderation edit path — reviewers must be
+// able to correct an entry before publication, because AI drafts are
+// created with an empty source_url and the HITL gate (correctly) refuses
+// to publish until a verifiable official source is filled in. Without this
+// path AI drafts could never be published (dead-end). Any content field
+// present triggers a full validated entry update BEFORE the status gate.
 type AdminUpdateEntryInput struct {
-	Status string `json:"status"`
-	Reason string `json:"reason"`
+	Status             string  `json:"status"`
+	Reason             string  `json:"reason"`
+	Title              *string `json:"title"`
+	Description        *string `json:"description"`
+	Category           *string `json:"category"`
+	DestinationSpaceID *string `json:"destination_space_id"`
+	OriginSpaceID      *string `json:"origin_space_id"`
+	OccursAt           *string `json:"occurs_at"`
+	EndsAt             *string `json:"ends_at"`
+	IsRecurring        *bool   `json:"is_recurring"`
+	RecurrencePattern  *string `json:"recurrence_pattern"`
+	SourceURL          *string `json:"source_url"`
+}
+
+// HasContentEdit reports whether any moderation content field is set.
+func (in AdminUpdateEntryInput) HasContentEdit() bool {
+	return in.Title != nil || in.Description != nil || in.Category != nil ||
+		in.DestinationSpaceID != nil || in.OriginSpaceID != nil || in.OccursAt != nil ||
+		in.EndsAt != nil || in.IsRecurring != nil || in.RecurrencePattern != nil ||
+		in.SourceURL != nil
 }
 
 // UpdateEntryInput is the request body for PATCH /calendar/:id.
@@ -162,6 +194,7 @@ type Service struct {
 	notifier   Notifier
 	dispatcher AIDispatcher
 	rbac       permissionChecker
+	vk         *valkey.Client
 }
 
 // NewService creates a calendar service.
@@ -178,6 +211,21 @@ func (s *Service) SetNotifier(n Notifier) {
 
 // SetDispatcher injects the AI Gateway dispatcher for draft generation.
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// SetValkey injects the Valkey client used for reminder idempotency
+// markers (jc:calendar:reminded:{entry}:{user}:{mark}, catalog-conventions).
+// Optional: when nil (or degraded), reminder dispatch proceeds best-effort.
+func (s *Service) SetValkey(vk *valkey.Client) { s.vk = vk }
+
+// valkeyCompat returns the go-redis-compatible adapter or nil when Valkey
+// is absent/degraded — reminder idempotency is best-effort either way.
+func (s *Service) valkeyCompat() valkeycompat.Cmdable {
+	if s.vk == nil {
+		return nil
+	}
+
+	return s.vk.Redis()
+}
 
 // SetRBAC injects the permission resolver used for edit authorization
 // (calendar.edit_own / calendar.edit_any).
@@ -463,6 +511,21 @@ func (s *Service) Update(ctx context.Context, id, callerID pgtype.UUID, input Up
 		return CalendarEntryDTO{}, fmt.Errorf("calendar: update: %w", err)
 	}
 
+	// ADR-094: publication is moderator-verified. An owner edit to a live
+	// (published/unverified) entry rewrites exactly the verified content —
+	// dates, source URL, category — so leaving the status untouched would
+	// let anyone bypass moderation by submitting a benign entry, getting it
+	// published, then editing it into something else. Owner edits reset the
+	// entry to pending for re-moderation; edit_any callers are moderators
+	// themselves, so their edits keep the current status.
+	if !editAny && (existing.Status == "published" || existing.Status == "unverified") {
+		if err := s.store.ResetStatusToPending(ctx, id); err != nil {
+			slog.Warn("calendar: update: failed to reset status to pending", "entry_id", id, "error", err)
+		} else {
+			updated.Status = "pending"
+		}
+	}
+
 	return entryToDTO(updated), nil
 }
 
@@ -479,6 +542,46 @@ var validRecurrencePatterns = map[string]bool{
 
 func isValidRecurrencePattern(pattern string) bool {
 	return validRecurrencePatterns[strings.ToLower(strings.TrimSpace(pattern))]
+}
+
+// parseEntryTimestamp parses a datetime write value under the §86/ADR-094
+// destination-tz contract: a full RFC3339 timestamp with an offset is an
+// instant and used as-is (backward compatible with API clients that convert
+// themselves), while a wall time without offset ("2006-01-02T15:04" or a
+// bare date) is interpreted in the destination's timezone — the user means
+// "9am in the destination", not 9am UTC or 9am in their own timezone.
+func parseEntryTimestamp(v string, loc *time.Location) (pgtype.Timestamptz, error) {
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return pgtype.Timestamptz{Time: t, Valid: true}, nil
+	}
+
+	if loc == nil {
+		loc = time.UTC
+	}
+
+	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02T15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, v, loc); err == nil {
+			return pgtype.Timestamptz{Time: t.UTC(), Valid: true}, nil
+		}
+	}
+
+	return pgtype.Timestamptz{}, fmt.Errorf("invalid timestamp: %s", v)
+}
+
+// resolveEntryTimezone loads the IANA location for a timezone name, falling
+// back to UTC when the name is empty or unknown — resolution data comes from
+// migration 001261 country seeds and a bad value must never reject a write.
+func resolveEntryLocation(tz string) *time.Location {
+	if tz == "" {
+		return time.UTC
+	}
+
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return time.UTC
+	}
+
+	return loc
 }
 
 // buildEntry validates a submit/update input and converts it into a
@@ -513,25 +616,10 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 		return CalendarEntry{}, validationErr("source_url must be a valid http or https URL")
 	}
 
-	occursAt, err := parseTimestamp(input.OccursAt)
-	if err != nil {
-		return CalendarEntry{}, validationErr("invalid occurs_at: %v", err)
-	}
-
-	var endsAt pgtype.Timestamptz
-	if input.EndsAt != "" {
-		endsAt, err = parseTimestamp(input.EndsAt)
-		if err != nil {
-			return CalendarEntry{}, validationErr("invalid ends_at: %v", err)
-		}
-		// An end date before the start date is always a data-entry error.
-		if endsAt.Valid && endsAt.Time.Before(occursAt.Time) {
-			return CalendarEntry{}, validationErr("ends_at must not be before occurs_at")
-		}
-	}
-
 	// §86 Geo Awareness: destination country is the primary data axis —
-	// every entry requires a destination (spec column is NOT NULL).
+	// every entry requires a destination (spec column is NOT NULL). The
+	// destination must be resolved before the temporal fields because wall
+	// times are interpreted in the destination's timezone.
 	var destSpaceID pgtype.UUID
 
 	if input.DestinationSpaceID == "" {
@@ -540,6 +628,31 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 
 	if err := destSpaceID.Scan(input.DestinationSpaceID); err != nil {
 		return CalendarEntry{}, validationErr("invalid destination_space_id: %v", err)
+	}
+
+	// §86/ADR-094 destination-tz modeling: resolve the destination's IANA
+	// timezone by walking its parent chain to the country ancestor. Wall
+	// times without an offset are interpreted in this zone; the zone is
+	// stored on the entry so rendering converts the instant back into the
+	// destination-local wall time for every viewer.
+	tzName := s.store.ResolveSpaceTimezone(ctx, destSpaceID)
+	loc := resolveEntryLocation(tzName)
+
+	occursAt, err := parseEntryTimestamp(input.OccursAt, loc)
+	if err != nil {
+		return CalendarEntry{}, validationErr("invalid occurs_at: %v", err)
+	}
+
+	var endsAt pgtype.Timestamptz
+	if input.EndsAt != "" {
+		endsAt, err = parseEntryTimestamp(input.EndsAt, loc)
+		if err != nil {
+			return CalendarEntry{}, validationErr("invalid ends_at: %v", err)
+		}
+		// An end date before the start date is always a data-entry error.
+		if endsAt.Valid && endsAt.Time.Before(occursAt.Time) {
+			return CalendarEntry{}, validationErr("ends_at must not be before occurs_at")
+		}
 	}
 
 	var originSpaceID pgtype.UUID
@@ -557,6 +670,7 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 		OccursAt:           occursAt,
 		EndsAt:             endsAt,
 		IsRecurring:        input.IsRecurring,
+		Timezone:           tzName,
 		SourceURL:          input.SourceURL,
 	}
 
@@ -569,7 +683,12 @@ func (s *Service) buildEntry(ctx context.Context, input SubmitEntryInput) (Calen
 			return CalendarEntry{}, validationErr("recurrence_pattern must be one of: daily, weekly, monthly, yearly")
 		}
 
-		entry.RecurrencePattern = &input.RecurrencePattern
+		// A pattern on a non-recurring entry is contradictory data — it
+		// implies recurrence treatment the staleness logic will never apply
+		// (that keys off is_recurring). Store it only when recurring.
+		if input.IsRecurring {
+			entry.RecurrencePattern = &input.RecurrencePattern
+		}
 	}
 
 	// BUG-002: compute staleness_check_due BEFORE the write. For recurring
@@ -714,6 +833,110 @@ func (s *Service) AdminList(ctx context.Context, destSpaceID, originSpaceID pgty
 	return dtos, total, nil
 }
 
+// AdminEditContent applies a moderation content correction to a calendar
+// entry (calendar.review). Fields left nil in the input keep their existing
+// values; provided fields are overlaid and the merged entry goes through
+// the same validation as a public submit/edit (buildEntry). This is the
+// moderation edit path the review queue needs to fix entries before
+// publication — without it, AI drafts (created with an empty source_url)
+// could never satisfy the HITL gate and be published.
+func (s *Service) AdminEditContent(ctx context.Context, id pgtype.UUID, input AdminUpdateEntryInput) error {
+	existing, err := s.store.GetEntryForUpdate(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+
+		return fmt.Errorf("calendar: admin edit: %w", err)
+	}
+
+	// Merge: start from the existing row, overlay provided fields.
+	merged := SubmitEntryInput{
+		Title:       existing.Title,
+		Category:    existing.Category,
+		IsRecurring: existing.IsRecurring,
+		SourceURL:   existing.SourceURL,
+	}
+	if existing.OccursAt.Valid {
+		merged.OccursAt = existing.OccursAt.Time.UTC().Format(time.RFC3339)
+	}
+
+	if existing.EndsAt.Valid {
+		merged.EndsAt = existing.EndsAt.Time.UTC().Format(time.RFC3339)
+	}
+
+	if existing.Description != nil {
+		merged.Description = *existing.Description
+	}
+
+	if existing.DestinationSpaceID.Valid {
+		merged.DestinationSpaceID = existing.DestinationSpaceID.String()
+	}
+
+	if existing.OriginSpaceID.Valid {
+		merged.OriginSpaceID = existing.OriginSpaceID.String()
+	}
+
+	if existing.RecurrencePattern != nil {
+		merged.RecurrencePattern = *existing.RecurrencePattern
+	}
+
+	if input.Title != nil {
+		merged.Title = *input.Title
+	}
+
+	if input.Description != nil {
+		merged.Description = *input.Description
+	}
+
+	if input.Category != nil {
+		merged.Category = *input.Category
+	}
+
+	if input.DestinationSpaceID != nil {
+		merged.DestinationSpaceID = *input.DestinationSpaceID
+	}
+
+	if input.OriginSpaceID != nil {
+		merged.OriginSpaceID = *input.OriginSpaceID
+	}
+
+	if input.OccursAt != nil {
+		merged.OccursAt = *input.OccursAt
+	}
+
+	if input.EndsAt != nil {
+		merged.EndsAt = *input.EndsAt
+	}
+
+	if input.IsRecurring != nil {
+		merged.IsRecurring = *input.IsRecurring
+	}
+
+	if input.RecurrencePattern != nil {
+		merged.RecurrencePattern = *input.RecurrencePattern
+	}
+
+	if input.SourceURL != nil {
+		merged.SourceURL = *input.SourceURL
+	}
+
+	entry, err := s.buildEntry(ctx, merged)
+	if err != nil {
+		return err
+	}
+
+	if _, err := s.store.UpdateEntry(ctx, id, entry); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+
+		return fmt.Errorf("calendar: admin edit: %w", err)
+	}
+
+	return nil
+}
+
 // AdminUpdate updates the status of a calendar entry (moderator+).
 // Valid statuses: published, archived, unverified.
 // BUG-003 / ADR-088: AI-generated entries must pass HITL review before
@@ -798,13 +1021,16 @@ func (s *Service) AdminHardDelete(ctx context.Context, id pgtype.UUID) error {
 }
 
 // FlagStaleEntries is called by the calendar:staleness_check Asynq task.
-func (s *Service) FlagStaleEntries(ctx context.Context) (int64, error) {
-	n, err := s.store.FlagStaleEntries(ctx)
+// Returns the entries flipped to 'unverified' so the worker can fan
+// re-verification notifications out to calendar.review holders (§86
+// Staleness Management: "admin notified to re-verify").
+func (s *Service) FlagStaleEntries(ctx context.Context) ([]StaleEntry, error) {
+	out, err := s.store.FlagStaleEntries(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("calendar: flag stale: %w", err)
+		return nil, fmt.Errorf("calendar: flag stale: %w", err)
 	}
 
-	return n, nil
+	return out, nil
 }
 
 // SendReminders is called by the calendar:send_reminders Asynq task.
@@ -827,10 +1053,18 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 	dispatched := 0
 
 	for _, e := range entries {
-		// Calculate whole days until the event for the notification body.
-		now := time.Now().UTC()
+		// Calculate whole CALENDAR days until the event for the notification
+		// body in the ENTRY's timezone — the same zone the SQL window matched
+		// against, so daysUntil is always the exact day-mark that fired (and
+		// keys the idempotency marker below). UTC-anchored math would
+		// undercount by a day for destinations ahead of Greenwich.
+		loc := resolveEntryLocation(e.Timezone)
+		now := time.Now().In(loc)
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+		occursLocal := e.OccursAt.Time.In(loc)
+		occursDay := time.Date(occursLocal.Year(), occursLocal.Month(), occursLocal.Day(), 0, 0, 0, 0, loc)
 
-		daysUntil := int(e.OccursAt.Time.UTC().Sub(now).Hours() / 24)
+		daysUntil := int(occursDay.Sub(today).Hours() / 24)
 		if daysUntil < 0 {
 			daysUntil = 0
 		}
@@ -856,6 +1090,27 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 				break
 			}
 
+			// Guide §10 idempotency: a same-day retry or manual re-run of the
+			// task must not re-notify. Check-then-dispatch-then-mark per
+			// (entry, user, day-mark) — the mark can only match on one
+			// calendar day ever, so a 48h TTL is ample. The marker must be
+			// written AFTER a successful dispatch, never before: reserving
+			// it up front would convert a transient CreateNotification
+			// failure into a permanently lost reminder (the retry would skip
+			// the user). The check-then-set race between concurrent runs is
+			// benign by comparison — its failure mode is a duplicate, the
+			// same behaviour as having no marker at all.
+			rdb := s.valkeyCompat()
+			markKey := valkey.MustKey("calendar:reminded:%s:%s:%d", e.ID.String(), userID.String(), daysUntil)
+			if rdb != nil {
+				exists, gerr := rdb.Exists(ctx, markKey).Result()
+				if gerr != nil {
+					slog.Warn("calendar: reminder idempotency check failed, dispatching anyway", "entry_id", e.ID.String(), "user_id", userID.String(), "error", gerr)
+				} else if exists > 0 {
+					continue
+				}
+			}
+
 			if err := s.notifier.CreateNotification(
 				ctx,
 
@@ -871,6 +1126,12 @@ func (s *Service) SendReminders(ctx context.Context) (int, error) {
 			); err != nil {
 				slog.Warn("calendar: failed to dispatch reminder notification", "entry_id", e.ID.String(), "user_id", userID.String(), "error", err)
 				continue
+			}
+
+			if rdb != nil {
+				if _, serr := rdb.SetNX(ctx, markKey, "1", 48*time.Hour).Result(); serr != nil {
+					slog.Warn("calendar: reminder idempotency marker write failed", "entry_id", e.ID.String(), "user_id", userID.String(), "error", serr)
+				}
 			}
 
 			dispatched++
@@ -889,6 +1150,7 @@ func entryToDTO(e CalendarEntry) CalendarEntryDTO {
 		IsRecurring: e.IsRecurring,
 		Status:      e.Status,
 		OccursAt:    formatTs(e.OccursAt),
+		Timezone:    e.Timezone,
 		CreatedAt:   formatTs(e.CreatedAt),
 		// ADR-088 AI generation columns.
 		AiGenerated: e.AiGenerated,

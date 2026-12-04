@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // Document types (§97) — kept in sync with the
@@ -164,6 +165,29 @@ func (s *Store) GuideSlugForPathway(ctx context.Context, p PathwayRow) (string, 
 		return "", nil
 	}
 
+	// Canonical editorial link first (§97 CFV/four-surface integration).
+	// Legacy mirror/natural-key matching below is fallback resolution only.
+	const canonicalQ = `
+SELECT c.slug
+FROM attestation_pathways p
+JOIN contents c ON c.id = p.guide_content_id
+WHERE p.id = $1
+  AND c.content_type = 'guide'
+  AND c.guide_category = 'attestation'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+LIMIT 1
+`
+
+	var canonicalSlug string
+	err := s.pool.Reader.QueryRow(ctx, canonicalQ, p.ID).Scan(&canonicalSlug)
+	if err == nil {
+		return canonicalSlug, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("attestationguide: canonical guide slug for pathway: %w", err)
+	}
+
 	var issGeo, destGeo *string
 	if p.IssuingSpaceCode != nil && *p.IssuingSpaceCode != "" {
 		issGeo = p.IssuingSpaceCode
@@ -195,7 +219,7 @@ LIMIT 1
 `
 
 	var slug string
-	err := s.pool.Reader.QueryRow(ctx, q, p.ID.String(), p.DocumentType, issGeo, destGeo).Scan(&slug)
+	err = s.pool.Reader.QueryRow(ctx, q, p.ID.String(), p.DocumentType, issGeo, destGeo).Scan(&slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
@@ -205,6 +229,28 @@ LIMIT 1
 	}
 
 	return slug, nil
+}
+
+// PublishedPathwayIDForContent resolves the canonical editorial reverse
+// link — the published, active pathway whose guide_content_id points at
+// this content row (conventions/guide-tool-binding.md precedence step 1).
+// Returns pgx.ErrNoRows when nothing is canonically bound.
+func (s *Store) PublishedPathwayIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
+	const q = `
+SELECT id FROM attestation_pathways
+WHERE guide_content_id = $1
+  AND status = 'published'
+  AND is_active = true
+ORDER BY created_at, id
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
 }
 
 // SpaceIDByCountryGeoCode resolves a country-level geo space by its
@@ -253,12 +299,18 @@ LIMIT 1
 	return id, nil
 }
 
-// BackfillGuidePathwayID stamps field_values.pathway_id onto an editorial
-// guide so an auto-resolved link becomes explicit (§97). field_values is
-// JSONB-merged, not rewritten — concurrent edits to other keys are
-// preserved. content_hash is untouched (Rule 12 covers body only).
+// BackfillGuidePathwayID links an editorial guide to a pathway. The
+// first-class attestation_pathways.guide_content_id column is canonical;
+// field_values.pathway_id is still JSONB-merged as a compatibility mirror for
+// older readers. content_hash is untouched (Rule 12 covers body only).
 func (s *Store) BackfillGuidePathwayID(ctx context.Context, contentID, pathwayID pgtype.UUID) error {
-	const q = `
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("attestationguide: backfill guide link: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const mirrorQ = `
 UPDATE contents
 SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('pathway_id', $2::text),
     updated_at = now()
@@ -268,8 +320,30 @@ WHERE id = $1
   AND deleted_at IS NULL
 `
 
-	if _, err := s.pool.Writer.Exec(ctx, q, contentID, pathwayID.String()); err != nil {
-		return fmt.Errorf("attestationguide: backfill guide pathway_id: %w", err)
+	if _, err := tx.Exec(ctx, mirrorQ, contentID, pathwayID.String()); err != nil {
+		return fmt.Errorf("attestationguide: backfill guide pathway_id mirror: %w", err)
+	}
+
+	// Do not steal a pathway already canonically linked to another guide.
+	// COALESCE makes repeated publication idempotent while preserving the
+	// oldest claimed editorial relationship.
+	const linkQ = `
+UPDATE attestation_pathways
+SET guide_content_id = COALESCE(guide_content_id, $2),
+    updated_at = now()
+WHERE id = $1
+`
+
+	cmd, err := tx.Exec(ctx, linkQ, pathwayID, contentID)
+	if err != nil {
+		return fmt.Errorf("attestationguide: backfill canonical guide link: %w", err)
+	}
+	if cmd.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("attestationguide: backfill guide link: commit: %w", err)
 	}
 
 	return nil
@@ -313,10 +387,14 @@ type PathwayRow struct {
 // ListCommunityUpdates (the admin moderation queue needs pathway context to
 // review a submission without a second lookup).
 type CommunityUpdate struct {
-	ID             pgtype.UUID
-	PathwayID      pgtype.UUID
-	UserID         pgtype.UUID
-	StepIndex      *int32
+	ID        pgtype.UUID
+	PathwayID pgtype.UUID
+	UserID    pgtype.UUID
+	StepIndex *int32
+	// StepID is the authoritative locator for step-targeted submissions
+	// (guide-tool-binding.md — stable step identity); StepIndex is display
+	// context only. NULL on legacy rows, which fall back to index patching.
+	StepID         *string
 	FeeEstimate    *string
 	TurnaroundDays *int32
 	Note           *string
@@ -575,15 +653,24 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 	if steps == nil {
 		steps = []byte("[]")
 	}
+	// Stable step identity (guide-tool-binding.md) — creation is a write
+	// chokepoint for every pipeline (admin, generation, provisioning).
+	steps, _ = repeater.EnsureIDs(steps)
 
 	status := p.Status
 	if status == "" {
 		status = PathwayStatusPublished
 	}
 
+	tx, err := s.pool.Writer.Begin(ctx)
+	if err != nil {
+		return Pathway{}, fmt.Errorf("attestationguide: create pathway: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var out Pathway
 
-	err := s.pool.Writer.QueryRow(
+	err = tx.QueryRow(
 		ctx, q,
 		p.DocumentType, p.IssuingSpaceID, p.DestinationSpaceID,
 		p.ApostilleRequired, steps, p.CommunityLastVerified, status,
@@ -598,6 +685,17 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 	)
 	if err != nil {
 		return Pathway{}, fmt.Errorf("attestationguide: create pathway: %w", err)
+	}
+
+	// New tool rows seed the CFV copy in the same transaction. Thereafter CFV
+	// can win on public reads without risking a stale backfill shadowing later
+	// admin edits — MutatePathway keeps the two write paths convergent.
+	if err := syncPathwayStepsCFV(ctx, tx, out.ID, steps, "seed"); err != nil {
+		return Pathway{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Pathway{}, fmt.Errorf("attestationguide: create pathway: commit: %w", err)
 	}
 
 	return out, nil
@@ -656,6 +754,9 @@ func updatePathwayExec(ctx context.Context, ex pgxExec, id pgtype.UUID, p Pathwa
 	if steps == nil {
 		steps = []byte("[]")
 	}
+	// Stable step identity — new steps introduced by an admin replacement
+	// gain ids here; existing ids are never rewritten.
+	steps, _ = repeater.EnsureIDs(steps)
 
 	const q = `
 UPDATE attestation_pathways
@@ -697,8 +798,10 @@ WHERE id = $1
 // MutatePathway locks a pathway row FOR UPDATE, applies fn to it, writes
 // it back, and commits — one atomic read-modify-write. fn mutates the
 // locked row in place; a fn error rolls the transaction back untouched.
-// pgx.ErrNoRows propagates for a missing id.
-func (s *Store) MutatePathway(ctx context.Context, id pgtype.UUID, fn func(*Pathway) error) error {
+// syncStepsToCFV must be true only when the caller intentionally edited
+// pathway_steps; lifecycle-only patches must not overwrite community CFV
+// with the stale admin-authored base. pgx.ErrNoRows propagates for a missing id.
+func (s *Store) MutatePathway(ctx context.Context, id pgtype.UUID, syncStepsToCFV bool, fn func(*Pathway) error) error {
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("attestationguide: mutate pathway: begin tx: %w", err)
@@ -721,6 +824,16 @@ func (s *Store) MutatePathway(ctx context.Context, id pgtype.UUID, fn func(*Path
 
 	if err := s.UpdatePathwayInTx(ctx, tx, id, p); err != nil {
 		return err
+	}
+
+	if syncStepsToCFV {
+		steps := p.PathwaySteps
+		if steps == nil {
+			steps = []byte("[]")
+		}
+		if err := syncPathwayStepsCFV(ctx, tx, id, steps, "admin"); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -769,9 +882,9 @@ WHERE id = $1 AND status != 'published'
 func (s *Store) CreateCommunityUpdate(ctx context.Context, u CommunityUpdate) (CommunityUpdate, error) {
 	const q = `
 INSERT INTO attestation_community_updates (
-    pathway_id, user_id, step_index, fee_estimate, turnaround_days, note, status
-) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, 'pending'))
-RETURNING id, pathway_id, user_id, step_index, fee_estimate, turnaround_days,
+    pathway_id, user_id, step_index, step_id, fee_estimate, turnaround_days, note, status
+) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, 'pending'))
+RETURNING id, pathway_id, user_id, step_index, step_id, fee_estimate, turnaround_days,
           note, status, reviewed_by, created_at
 `
 
@@ -779,9 +892,9 @@ RETURNING id, pathway_id, user_id, step_index, fee_estimate, turnaround_days,
 
 	err := s.pool.Writer.QueryRow(
 		ctx, q,
-		u.PathwayID, u.UserID, u.StepIndex, u.FeeEstimate, u.TurnaroundDays, u.Note, u.Status,
+		u.PathwayID, u.UserID, u.StepIndex, u.StepID, u.FeeEstimate, u.TurnaroundDays, u.Note, u.Status,
 	).Scan(
-		&out.ID, &out.PathwayID, &out.UserID, &out.StepIndex, &out.FeeEstimate,
+		&out.ID, &out.PathwayID, &out.UserID, &out.StepIndex, &out.StepID, &out.FeeEstimate,
 		&out.TurnaroundDays, &out.Note, &out.Status, &out.ReviewedBy, &out.CreatedAt,
 	)
 	if err != nil {
@@ -821,12 +934,82 @@ WHERE u.id = $1
 	return nil
 }
 
+// pathwayStepsFieldID resolves the shared guide_attestation_fields schema
+// field used for the tool entity's pathway_steps CFV row.
+func pathwayStepsFieldID(ctx context.Context, tx pgx.Tx) (pgtype.UUID, error) {
+	const q = `
+SELECT f.id
+FROM custom_fields f
+JOIN custom_field_groups g ON g.id = f.group_id
+WHERE g.slug = 'guide_attestation_fields'
+  AND f.key = 'pathway_steps'
+LIMIT 1
+`
+
+	var id pgtype.UUID
+	if err := tx.QueryRow(ctx, q).Scan(&id); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
+// syncPathwayStepsCFV mirrors the pathway steps into CFV when the shared
+// schema is installed. A missing field definition means the wiki/custom-field
+// surface is not configured; the typed base write still succeeds rather than
+// making tool administration depend on removable seed data.
+func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, steps []byte, source string) error {
+	fieldID, err := pathwayStepsFieldID(ctx, tx)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+
+	return upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps, source)
+}
+
+// upsertPathwayStepsCFV writes the canonical tool-entity custom field value
+// in the same transaction as the compatibility projection update. The insert
+// leaves the typed value columns NULL; conflict updates clear them so a
+// repeater value can never split across storage slots.
+func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte, source string) error {
+	const q = `
+INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_json, source, created_at, updated_at
+) VALUES ($1, 'attestation_guide', $2, $3, NULLIF($4, ''), now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = NULL,
+    value_number = NULL,
+    value_bool = NULL,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
+    updated_at = now()
+`
+
+	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps, source); err != nil {
+		return fmt.Errorf("attestationguide: upsert pathway_steps cfv: %w", err)
+	}
+
+	return nil
+}
+
 // ApplyApprovedUpdateToPathway patches the parent pathway's pathway_steps
 // JSONB with the approved community update values (fee_estimate /
-// turnaround_days at the given step_index) and bumps community_last_verified
-// to today (BUG-003 + BUG-004). If stepIndex is nil the steps are not patched
-// (general note update) but community_last_verified is still bumped.
-func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgtype.UUID, stepIndex *int32, feeEstimate *string, turnaroundDays *int32) error {
+// turnaround_days at the given step) and bumps community_last_verified
+// to today (BUG-003 + BUG-004). If both locators are absent the steps are
+// not patched (general note update) but community_last_verified is still
+// bumped.
+//
+// stepID is the authoritative locator (guide-tool-binding.md — stable step
+// identity): it is resolved to an array position HERE, under the row lock
+// on the effective patch base, so an admin reorder anywhere in the pipeline
+// cannot redirect the patch to the wrong step. An id that no longer
+// resolves is a visible error. stepIndex is the legacy fallback for rows
+// recorded before ids existed.
+func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgtype.UUID, stepID string, stepIndex *int32, feeEstimate *string, turnaroundDays *int32) error {
 	// Read-modify-write inside a writer transaction with FOR UPDATE so a
 	// concurrent approval cannot clobber an in-flight steps patch.
 	tx, err := s.pool.Writer.Begin(ctx)
@@ -845,18 +1028,53 @@ func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgty
 		return fmt.Errorf("attestationguide: apply update: load steps: %w", err)
 	}
 
-	if stepIndex != nil {
+	fieldID, err := pathwayStepsFieldID(ctx, tx)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("attestationguide: apply update: pathway_steps field lookup: %w", err)
+	}
+
+	// CFV is canonical for community-editable pathway steps. Use it as the
+	// patch base when present so a wiki/field-ops change is not overwritten by
+	// a stale compatibility projection.
+	var cfvSteps []byte
+	const cfvLoadQ = `
+SELECT value_json
+FROM custom_field_values
+WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2
+`
+	if fieldID.Valid {
+		if err := tx.QueryRow(ctx, cfvLoadQ, fieldID, pathwayID).Scan(&cfvSteps); err == nil {
+			if isJSONArray(cfvSteps) {
+				steps = cfvSteps
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("attestationguide: apply update: load pathway_steps cfv: %w", err)
+		}
+	}
+
+	if stepID != "" || stepIndex != nil {
 		var arr []map[string]any
 		if err := json.Unmarshal(steps, &arr); err != nil {
 			return fmt.Errorf("attestationguide: apply update: decode steps: %w", err)
 		}
 
-		idx := int(*stepIndex)
-		if idx < 0 || idx >= len(arr) {
-			// Submit-side validation covers this, but a step list can shrink
-			// between submission and review — fail visibly rather than bump
-			// community_last_verified on a no-op patch.
-			return fmt.Errorf("attestationguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+		idx := -1
+		if stepID != "" {
+			// Resolve against the effective patch base inside this tx — the
+			// array may have been reordered or edited since submission.
+			raw, _ := json.Marshal(arr)
+			idx = repeater.IndexOfID(raw, stepID)
+			if idx < 0 {
+				return fmt.Errorf("attestationguide: apply update: step_id %q no longer exists in this pathway", stepID)
+			}
+		} else {
+			idx = int(*stepIndex)
+			if idx < 0 || idx >= len(arr) {
+				// Submit-side validation covers this, but a step list can shrink
+				// between submission and review — fail visibly rather than bump
+				// community_last_verified on a no-op patch.
+				return fmt.Errorf("attestationguide: apply update: step_index %d out of range (%d steps)", idx, len(arr))
+			}
 		}
 
 		// A JSON null element decodes as a nil map — assigning into it would
@@ -898,6 +1116,12 @@ WHERE id = $1`
 		return pgx.ErrNoRows
 	}
 
+	if fieldID.Valid {
+		if err := upsertPathwayStepsCFV(ctx, tx, fieldID, pathwayID, steps, "community"); err != nil {
+			return err
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("attestationguide: apply update: commit: %w", err)
 	}
@@ -909,7 +1133,7 @@ WHERE id = $1`
 // row by its id, scoped through the parent pathway's platform.
 func (s *Store) GetCommunityUpdateByID(ctx context.Context, id pgtype.UUID) (CommunityUpdate, error) {
 	const q = `
-SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.fee_estimate,
+SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.step_id, u.fee_estimate,
        u.turnaround_days, u.note, u.status, u.reviewed_by, u.created_at,
        p.document_type, iss.name, ds.name,
        COALESCE(up.display_name, usr.username) AS submitter_name,
@@ -929,7 +1153,7 @@ LIMIT 1
 	var u CommunityUpdate
 
 	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.FeeEstimate,
+		&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.StepID, &u.FeeEstimate,
 		&u.TurnaroundDays, &u.Note, &u.Status, &u.ReviewedBy, &u.CreatedAt,
 		&u.PathwayDocumentType, &u.IssuingSpaceName, &u.DestinationSpaceName,
 		&u.SubmitterName, &u.ReviewerName,
@@ -989,7 +1213,7 @@ func (s *Store) ListCommunityUpdates(ctx context.Context, f ListCommunityUpdates
 	}
 
 	listQuery := fmt.Sprintf(`
-SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.fee_estimate,
+SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.step_id, u.fee_estimate,
        u.turnaround_days, u.note, u.status, u.reviewed_by, u.created_at,
        p.document_type, iss.name, ds.name,
        COALESCE(up.display_name, usr.username) AS submitter_name,
@@ -1020,7 +1244,7 @@ LIMIT $%d OFFSET $%d
 	for rows.Next() {
 		var u CommunityUpdate
 		if err := rows.Scan(
-			&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.FeeEstimate,
+			&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.StepID, &u.FeeEstimate,
 			&u.TurnaroundDays, &u.Note, &u.Status, &u.ReviewedBy, &u.CreatedAt,
 			&u.PathwayDocumentType, &u.IssuingSpaceName, &u.DestinationSpaceName,
 			&u.SubmitterName, &u.ReviewerName,

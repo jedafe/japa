@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -173,9 +174,9 @@ RETURNING id, user_id, secret_encrypted, enabled_at, backup_codes, created_at, u
 `
 
 type CreateTOTPCredentialsParams struct {
-	UserID          pgtype.UUID `json:"user_id"`
-	SecretEncrypted string      `json:"secret_encrypted"`
-	BackupCodes     []byte      `json:"backup_codes"`
+	UserID          pgtype.UUID     `json:"user_id"`
+	SecretEncrypted string          `json:"secret_encrypted"`
+	BackupCodes     json.RawMessage `json:"backup_codes"`
 }
 
 func (q *Queries) CreateTOTPCredentials(ctx context.Context, arg CreateTOTPCredentialsParams) (TotpCredential, error) {

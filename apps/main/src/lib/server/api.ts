@@ -4,7 +4,8 @@ import { redirect, type RequestEvent } from '@sveltejs/kit';
 import type { ApiErr, ApiOk, ListMeta } from '#lib/types/index.js';
 
 /** Server-only base URL for the Go backend (no /api/v1 suffix). */
-export const API_BASE = PRIVATE_API_BASE_URL ?? 'http://localhost:8080';
+export const API_BASE =
+	process.env.PRIVATE_API_BASE_URL || PRIVATE_API_BASE_URL || 'http://localhost:8080';
 export const API_V1 = `${API_BASE}/api/v1`;
 
 /**
@@ -306,19 +307,28 @@ async function requestUncached<T>(
 	// Abort the fetch after REQUEST_TIMEOUT_MS so a slow/stuck backend cannot
 	// hang the SSR critical path. The controller + timer are cleaned up via
 	// the finally block below to avoid leaking a pending timer per request.
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	let res: Response;
-	try {
-		res = await ctx.fetch(buildApiUrl(path, API_BASE), {
-			method,
-			headers,
-			body: body === undefined ? undefined : JSON.stringify(body),
-			signal: controller.signal
-		});
-	} finally {
-		clearTimeout(timer);
+	// Idempotent GETs retry once on a thrown fetch (timeout abort / network
+	// error) — a single transient blip must not 500 the whole page load.
+	let res: Response | undefined;
+	let fetchErr: unknown;
+	const maxAttempts = method === 'GET' ? 2 : 1;
+	for (let attempt = 0; attempt < maxAttempts && res === undefined; attempt++) {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		try {
+			res = await ctx.fetch(buildApiUrl(path, API_BASE), {
+				method,
+				headers,
+				body: body === undefined ? undefined : JSON.stringify(body),
+				signal: controller.signal
+			});
+		} catch (err) {
+			fetchErr = err;
+		} finally {
+			clearTimeout(timer);
+		}
 	}
+	if (res === undefined) throw fetchErr;
 
 	let payload: unknown = null;
 	try {
@@ -383,7 +393,10 @@ export async function apiList<T>(
 	// callers can use `meta` uniformly — without this, `total_pages` is
 	// dropped and paginated pages never render their controls.
 	const raw = payload as unknown as {
-		data: T[] | null;
+		// Most list endpoints emit a bare array under `data`, but some nest
+		// the page as {data:{items:[...], meta?}} (e.g. GET /ticket-types) —
+		// normalize below so callers always get an array back.
+		data: T[] | { items?: T[]; meta?: ListMeta } | null;
 		meta?: ListMeta;
 		pagination?: { total?: number; page?: number; limit?: number; page_size?: number; page_offset?: number };
 		total?: number;
@@ -397,8 +410,23 @@ export async function apiList<T>(
 	// into the same ListMeta shape so callers can read meta.total/page/limit
 	// uniformly. The wiki endpoints emit {page, limit, total}; older ones emit
 	// {page_size, page_offset} — cover both spellings.
+	const nestedData =
+		raw.data !== null && typeof raw.data === 'object' && !Array.isArray(raw.data)
+			? (raw.data as {
+					items?: T[];
+					meta?: ListMeta;
+					next_cursor?: string | null;
+					has_more?: boolean;
+				})
+			: undefined;
+	const items = Array.isArray(raw.data)
+		? raw.data
+		: Array.isArray(nestedData?.items)
+			? nestedData.items
+			: [];
 	let meta =
 		raw.meta ??
+		nestedData?.meta ??
 		(raw.pagination?.total !== undefined
 		? {
 			total: raw.pagination.total,
@@ -410,14 +438,16 @@ export async function apiList<T>(
 			: undefined);
 	// Cursor-paginated endpoints (§48 DM lists) emit next_cursor/has_more as
 	// top-level sidecars — surface them through meta so callers can resume.
-	if (raw.next_cursor !== undefined || raw.has_more !== undefined) {
+	const nextCursor = raw.next_cursor ?? nestedData?.next_cursor;
+	const hasMore = raw.has_more ?? nestedData?.has_more;
+	if (nextCursor !== undefined || hasMore !== undefined) {
 		meta = {
 			...meta ?? {},
-			next_cursor: raw.next_cursor ?? meta?.next_cursor,
-			has_more: raw.has_more
+			next_cursor: nextCursor ?? meta?.next_cursor,
+			has_more: hasMore
 		};
 	}
-	return { items: raw.data ?? [], meta };
+	return { items, meta };
 }
 
 /**

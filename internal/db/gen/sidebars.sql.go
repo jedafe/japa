@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -66,14 +67,14 @@ RETURNING id, app, position, slug, name, page_pattern, visibility,
 `
 
 type CreateSidebarParams struct {
-	App              string `json:"app"`
-	Position         string `json:"position"`
-	Slug             string `json:"slug"`
-	Name             string `json:"name"`
-	PagePattern      string `json:"page_pattern"`
-	Visibility       string `json:"visibility"`
-	RequiredGroupIds []byte `json:"required_group_ids"`
-	Status           string `json:"status"`
+	App              string          `json:"app"`
+	Position         string          `json:"position"`
+	Slug             string          `json:"slug"`
+	Name             string          `json:"name"`
+	PagePattern      string          `json:"page_pattern"`
+	Visibility       string          `json:"visibility"`
+	RequiredGroupIds json.RawMessage `json:"required_group_ids"`
+	Status           string          `json:"status"`
 }
 
 func (q *Queries) CreateSidebar(ctx context.Context, arg CreateSidebarParams) (Sidebar, error) {
@@ -113,15 +114,15 @@ RETURNING id, sidebar_id, widget_type, label, props, sort_order,
 `
 
 type CreateSidebarWidgetParams struct {
-	SidebarID        pgtype.UUID `json:"sidebar_id"`
-	WidgetType       string      `json:"widget_type"`
-	Label            string      `json:"label"`
-	Props            []byte      `json:"props"`
-	SortOrder        int32       `json:"sort_order"`
-	Visibility       string      `json:"visibility"`
-	RequiredGroupIds []byte      `json:"required_group_ids"`
-	PermissionNode   *string     `json:"permission_node"`
-	Status           string      `json:"status"`
+	SidebarID        pgtype.UUID     `json:"sidebar_id"`
+	WidgetType       string          `json:"widget_type"`
+	Label            string          `json:"label"`
+	Props            json.RawMessage `json:"props"`
+	SortOrder        int32           `json:"sort_order"`
+	Visibility       string          `json:"visibility"`
+	RequiredGroupIds json.RawMessage `json:"required_group_ids"`
+	PermissionNode   *string         `json:"permission_node"`
+	Status           string          `json:"status"`
 }
 
 func (q *Queries) CreateSidebarWidget(ctx context.Context, arg CreateSidebarWidgetParams) (SidebarWidget, error) {
@@ -425,7 +426,7 @@ type ListSidebarsRow struct {
 	Name             string             `json:"name"`
 	PagePattern      string             `json:"page_pattern"`
 	Visibility       string             `json:"visibility"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
@@ -487,12 +488,12 @@ RETURNING id, app, position, slug, name, page_pattern, visibility,
 `
 
 type UpdateSidebarParams struct {
-	Name             string      `json:"name"`
-	PagePattern      string      `json:"page_pattern"`
-	Visibility       string      `json:"visibility"`
-	RequiredGroupIds []byte      `json:"required_group_ids"`
-	Status           string      `json:"status"`
-	ID               pgtype.UUID `json:"id"`
+	Name             string          `json:"name"`
+	PagePattern      string          `json:"page_pattern"`
+	Visibility       string          `json:"visibility"`
+	RequiredGroupIds json.RawMessage `json:"required_group_ids"`
+	Status           string          `json:"status"`
+	ID               pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateSidebar(ctx context.Context, arg UpdateSidebarParams) (Sidebar, error) {
@@ -535,15 +536,15 @@ RETURNING id, sidebar_id, widget_type, label, props, sort_order,
 `
 
 type UpdateSidebarWidgetParams struct {
-	Label            string      `json:"label"`
-	WidgetType       string      `json:"widget_type"`
-	Props            []byte      `json:"props"`
-	SortOrder        int32       `json:"sort_order"`
-	Visibility       string      `json:"visibility"`
-	RequiredGroupIds []byte      `json:"required_group_ids"`
-	PermissionNode   *string     `json:"permission_node"`
-	Status           string      `json:"status"`
-	ID               pgtype.UUID `json:"id"`
+	Label            string          `json:"label"`
+	WidgetType       string          `json:"widget_type"`
+	Props            json.RawMessage `json:"props"`
+	SortOrder        int32           `json:"sort_order"`
+	Visibility       string          `json:"visibility"`
+	RequiredGroupIds json.RawMessage `json:"required_group_ids"`
+	PermissionNode   *string         `json:"permission_node"`
+	Status           string          `json:"status"`
+	ID               pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateSidebarWidget(ctx context.Context, arg UpdateSidebarWidgetParams) (SidebarWidget, error) {

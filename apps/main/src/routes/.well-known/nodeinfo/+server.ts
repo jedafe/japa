@@ -1,6 +1,5 @@
-import { PRIVATE_API_BASE_URL } from '$app/env/private';
 import { buildApiUrl } from '@japaconnect/api-url';
-import { JC_SURFACE, forwardingHeaders } from '#lib/server/api.js';
+import { API_BASE, JC_SURFACE, forwardingHeaders } from '#lib/server/api.js';
 import type { RequestHandler } from './$types';
 
 /**
@@ -10,8 +9,8 @@ import type { RequestHandler } from './$types';
  *
  * Ref: japaconnect-engineering/sections/126-activitypub-federation.md
  */
-export const GET: RequestHandler = async ({ fetch, url, getClientAddress }) => {
-	const apiBase = PRIVATE_API_BASE_URL ?? 'http://localhost:8080';
+export const GET: RequestHandler = async ({ fetch, url, request, getClientAddress }) => {
+	const apiBase = API_BASE;
 	const headers: Record<string, string> = {
 		'x-forwarded-host': url.host,
 		host: url.host,

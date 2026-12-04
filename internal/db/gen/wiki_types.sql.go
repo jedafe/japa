@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -181,15 +182,15 @@ RETURNING id, space_type_id, slug, category, label, field_group_id, position, is
 `
 
 type CreateWikiTypeCategoryParams struct {
-	SpaceTypeID  pgtype.UUID `json:"space_type_id"`
-	Slug         string      `json:"slug"`
-	Category     string      `json:"category"`
-	Label        string      `json:"label"`
-	FieldGroupID pgtype.UUID `json:"field_group_id"`
-	Position     int32       `json:"position"`
-	IsSystem     bool        `json:"is_system"`
-	Rollup       []byte      `json:"rollup"`
-	Icon         *string     `json:"icon"`
+	SpaceTypeID  pgtype.UUID     `json:"space_type_id"`
+	Slug         string          `json:"slug"`
+	Category     string          `json:"category"`
+	Label        string          `json:"label"`
+	FieldGroupID pgtype.UUID     `json:"field_group_id"`
+	Position     int32           `json:"position"`
+	IsSystem     bool            `json:"is_system"`
+	Rollup       json.RawMessage `json:"rollup"`
+	Icon         *string         `json:"icon"`
 }
 
 type CreateWikiTypeCategoryRow struct {
@@ -201,7 +202,7 @@ type CreateWikiTypeCategoryRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	Position     int32              `json:"position"`
 	IsSystem     bool               `json:"is_system"`
-	Rollup       []byte             `json:"rollup"`
+	Rollup       json.RawMessage    `json:"rollup"`
 	Icon         *string            `json:"icon"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
@@ -342,7 +343,7 @@ type GetWikiCategoryForSpaceRow struct {
 	FieldGroupID   pgtype.UUID        `json:"field_group_id"`
 	Position       int32              `json:"position"`
 	IsSystem       bool               `json:"is_system"`
-	Rollup         []byte             `json:"rollup"`
+	Rollup         json.RawMessage    `json:"rollup"`
 	Icon           *string            `json:"icon"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	FieldGroupSlug *string            `json:"field_group_slug"`
@@ -592,7 +593,7 @@ type GetWikiTypeCategoryRow struct {
 	FieldGroupID pgtype.UUID        `json:"field_group_id"`
 	Position     int32              `json:"position"`
 	IsSystem     bool               `json:"is_system"`
-	Rollup       []byte             `json:"rollup"`
+	Rollup       json.RawMessage    `json:"rollup"`
 	Icon         *string            `json:"icon"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
@@ -681,16 +682,16 @@ ORDER BY wtc.position, wtc.slug, st.slug
 `
 
 type ListAllWikiCategoriesRow struct {
-	Slug           string      `json:"slug"`
-	Category       string      `json:"category"`
-	Label          string      `json:"label"`
-	FieldGroupID   pgtype.UUID `json:"field_group_id"`
-	Position       int32       `json:"position"`
-	IsSystem       bool        `json:"is_system"`
-	Rollup         []byte      `json:"rollup"`
-	Icon           *string     `json:"icon"`
-	SpaceTypeSlug  string      `json:"space_type_slug"`
-	FieldGroupSlug *string     `json:"field_group_slug"`
+	Slug           string          `json:"slug"`
+	Category       string          `json:"category"`
+	Label          string          `json:"label"`
+	FieldGroupID   pgtype.UUID     `json:"field_group_id"`
+	Position       int32           `json:"position"`
+	IsSystem       bool            `json:"is_system"`
+	Rollup         json.RawMessage `json:"rollup"`
+	Icon           *string         `json:"icon"`
+	SpaceTypeSlug  string          `json:"space_type_slug"`
+	FieldGroupSlug *string         `json:"field_group_slug"`
 }
 
 // Deterministic tiebreak: the handler dedupes the union by category token,
@@ -794,12 +795,12 @@ ORDER BY wtc.position
 `
 
 type ListEntityWikiTypesForParentRow struct {
-	TypeSlug            string  `json:"type_slug"`
-	TypeName            string  `json:"type_name"`
-	Icon                *string `json:"icon"`
-	EntityKind          *string `json:"entity_kind"`
-	EntityDiscriminator []byte  `json:"entity_discriminator"`
-	Position            int32   `json:"position"`
+	TypeSlug            string          `json:"type_slug"`
+	TypeName            string          `json:"type_name"`
+	Icon                *string         `json:"icon"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+	Position            int32           `json:"position"`
 }
 
 // Entity-bound wiki types parented to a host space type (JCE ↔ wiki
@@ -874,22 +875,22 @@ FROM wiki_type_categories wtc
 JOIN spaces sp ON sp.space_type_id = wtc.space_type_id
 JOIN space_types st ON st.id = wtc.space_type_id
 LEFT JOIN custom_field_groups fg ON fg.id = wtc.field_group_id
-WHERE sp.slug = $1 AND sp.status = 'active'
+WHERE LOWER(sp.slug) = LOWER($1) AND sp.status = 'active' AND sp.deleted_at IS NULL
 ORDER BY wtc.position, wtc.slug
 `
 
 type ListWikiCategoriesBySpaceSlugRow struct {
-	ID             pgtype.UUID `json:"id"`
-	Slug           string      `json:"slug"`
-	Category       string      `json:"category"`
-	Label          string      `json:"label"`
-	FieldGroupID   pgtype.UUID `json:"field_group_id"`
-	Position       int32       `json:"position"`
-	IsSystem       bool        `json:"is_system"`
-	Rollup         []byte      `json:"rollup"`
-	Icon           *string     `json:"icon"`
-	SpaceTypeSlug  string      `json:"space_type_slug"`
-	FieldGroupSlug *string     `json:"field_group_slug"`
+	ID             pgtype.UUID     `json:"id"`
+	Slug           string          `json:"slug"`
+	Category       string          `json:"category"`
+	Label          string          `json:"label"`
+	FieldGroupID   pgtype.UUID     `json:"field_group_id"`
+	Position       int32           `json:"position"`
+	IsSystem       bool            `json:"is_system"`
+	Rollup         json.RawMessage `json:"rollup"`
+	Icon           *string         `json:"icon"`
+	SpaceTypeSlug  string          `json:"space_type_slug"`
+	FieldGroupSlug *string         `json:"field_group_slug"`
 }
 
 // Public category list for a space (replaces the hardcoded geo/university
@@ -1119,10 +1120,10 @@ WHERE wtc.space_type_id = ANY($1::uuid[])
 `
 
 type ListWikiEntityTypesForIDsRow struct {
-	SpaceTypeID         pgtype.UUID `json:"space_type_id"`
-	TypeSlug            string      `json:"type_slug"`
-	EntityKind          *string     `json:"entity_kind"`
-	EntityDiscriminator []byte      `json:"entity_discriminator"`
+	SpaceTypeID         pgtype.UUID     `json:"space_type_id"`
+	TypeSlug            string          `json:"type_slug"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
 }
 
 // Entity-bound wiki types among a resolved descendant-type id set —
@@ -1372,7 +1373,7 @@ type ListWikiTypeCategoriesRow struct {
 	FieldGroupID   pgtype.UUID        `json:"field_group_id"`
 	Position       int32              `json:"position"`
 	IsSystem       bool               `json:"is_system"`
-	Rollup         []byte             `json:"rollup"`
+	Rollup         json.RawMessage    `json:"rollup"`
 	Icon           *string            `json:"icon"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	FieldGroupSlug *string            `json:"field_group_slug"`
@@ -1652,15 +1653,15 @@ WHERE id = $9
 `
 
 type UpdateWikiTypeCategoryParams struct {
-	Label            *string     `json:"label"`
-	UpdateFieldGroup bool        `json:"update_field_group"`
-	FieldGroupID     pgtype.UUID `json:"field_group_id"`
-	Position         *int32      `json:"position"`
-	UpdateRollup     bool        `json:"update_rollup"`
-	Rollup           []byte      `json:"rollup"`
-	UpdateIcon       bool        `json:"update_icon"`
-	Icon             *string     `json:"icon"`
-	ID               pgtype.UUID `json:"id"`
+	Label            *string         `json:"label"`
+	UpdateFieldGroup bool            `json:"update_field_group"`
+	FieldGroupID     pgtype.UUID     `json:"field_group_id"`
+	Position         *int32          `json:"position"`
+	UpdateRollup     bool            `json:"update_rollup"`
+	Rollup           json.RawMessage `json:"rollup"`
+	UpdateIcon       bool            `json:"update_icon"`
+	Icon             *string         `json:"icon"`
+	ID               pgtype.UUID     `json:"id"`
 }
 
 // Slug is immutable (page URLs are /wiki/{entity}/{slug}); label, bound

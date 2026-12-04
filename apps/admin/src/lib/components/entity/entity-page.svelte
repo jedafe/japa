@@ -247,7 +247,10 @@
 		try {
 			const loadFn = untrack(() => config.load);
 			const result = await loadFn({
-				page: currentPage,
+				// Unified pagination contract: load() receives the 1-indexed
+				// page exactly as the API expects it (api-response-format.md).
+				// currentPage stays 0-indexed internally for slice math.
+				page: currentPage + 1,
 				pageSize,
 				q: searchQuery,
 				sort: sortKey ? `${sortKey}:${sortDir}` : '',
@@ -670,7 +673,7 @@
 		error = '';
 		try {
 			const allRows: any[] = [];
-			let page = 0;
+			let page = 1; // 1-indexed — the unified load() contract
 			const exportPageSize = 100;
 			// Paginate through all filtered rows using the current search/sort/filter state.
 			for (;;) {
@@ -687,7 +690,7 @@
 				}
 				allRows.push(...result.data ?? []);
 				const tp = result.totalPages ?? 1;
-				if (page + 1 >= tp) break;
+				if (page >= tp) break;
 				page++;
 			}
 			// Build CSV from visible columns. Label-less columns are UI-only

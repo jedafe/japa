@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -497,8 +498,11 @@ func parsePageOffset(r *http.Request) int32 {
 	if err != nil || n < 0 {
 		return 0
 	}
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
 
-	return int32(n) // #nosec G109 G115 -- bounded by non-negative check above
+	return int32(n) // #nosec G109 G115 -- bounded by MaxInt32 check above
 }
 
 // allowedContextKeys is the allowlist of keys a client may supply in the

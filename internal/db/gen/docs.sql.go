@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -32,7 +33,7 @@ type CreateDocPageParams struct {
 	Title          string             `json:"title"`
 	Slug           string             `json:"slug"`
 	Audience       string             `json:"audience"`
-	Content        []byte             `json:"content"`
+	Content        json.RawMessage    `json:"content"`
 	AiGenerated    bool               `json:"ai_generated"`
 	AiModel        *string            `json:"ai_model"`
 	AiGeneratedAt  pgtype.Timestamptz `json:"ai_generated_at"`
@@ -134,7 +135,7 @@ type GetDocPageByIDRow struct {
 	Title              string             `json:"title"`
 	Slug               string             `json:"slug"`
 	Audience           string             `json:"audience"`
-	Content            []byte             `json:"content"`
+	Content            json.RawMessage    `json:"content"`
 	AiGenerated        bool               `json:"ai_generated"`
 	AiModel            *string            `json:"ai_model"`
 	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
@@ -200,7 +201,7 @@ SELECT p.id, p.title, p.slug, p.audience, p.content, p.ai_generated, p.review_st
  p.created_at, p.updated_at
 FROM doc_pages p
 LEFT JOIN media m ON m.id = p.feature_image_id
-WHERE p.audience = $1 AND p.slug = $2 AND p.review_status = 'published'
+WHERE p.audience = $1 AND LOWER(p.slug) = LOWER($2) AND p.review_status = 'published'
   AND p.deleted_at IS NULL
   AND (p.lang_code = $3 OR p.lang_code = 'en')
 ORDER BY (p.lang_code = $3) DESC
@@ -218,7 +219,7 @@ type GetDocPageBySlugRow struct {
 	Title              string             `json:"title"`
 	Slug               string             `json:"slug"`
 	Audience           string             `json:"audience"`
-	Content            []byte             `json:"content"`
+	Content            json.RawMessage    `json:"content"`
 	AiGenerated        bool               `json:"ai_generated"`
 	ReviewStatus       string             `json:"review_status"`
 	LastReviewedBy     pgtype.UUID        `json:"last_reviewed_by"`
@@ -278,7 +279,7 @@ SELECT p.id, p.title, p.slug, p.audience, p.content, p.ai_generated, p.ai_model,
  p.created_at, p.updated_at
 FROM doc_pages p
 LEFT JOIN media m ON m.id = p.feature_image_id
-WHERE p.audience = $1 AND p.slug = $2 AND p.deleted_at IS NULL
+WHERE p.audience = $1 AND LOWER(p.slug) = LOWER($2) AND p.deleted_at IS NULL
   AND (p.lang_code = $3 OR p.lang_code = 'en')
 ORDER BY (p.lang_code = $3) DESC
 LIMIT 1
@@ -295,7 +296,7 @@ type GetDocPageBySlugAnyStatusRow struct {
 	Title              string             `json:"title"`
 	Slug               string             `json:"slug"`
 	Audience           string             `json:"audience"`
-	Content            []byte             `json:"content"`
+	Content            json.RawMessage    `json:"content"`
 	AiGenerated        bool               `json:"ai_generated"`
 	AiModel            *string            `json:"ai_model"`
 	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
@@ -357,7 +358,7 @@ const getDocPageFeedback = `-- name: GetDocPageFeedback :one
 SELECT p.id AS page_id, p.helpful_yes, p.helpful_no, v.vote AS my_vote
 FROM doc_pages p
 LEFT JOIN doc_page_votes v ON v.page_id = p.id AND v.user_id = $1::uuid
-WHERE p.audience = $2 AND p.slug = $3 AND p.review_status = 'published'
+WHERE p.audience = $2 AND LOWER(p.slug) = LOWER($3) AND p.review_status = 'published'
   AND p.lang_code = 'en' AND p.deleted_at IS NULL
 `
 
@@ -473,7 +474,7 @@ const incrementDocPageHelpful = `-- name: IncrementDocPageHelpful :exec
 UPDATE doc_pages
 SET helpful_yes = helpful_yes + CASE WHEN $1 = 'up' THEN 1 ELSE 0 END,
  helpful_no = helpful_no + CASE WHEN $1 = 'down' THEN 1 ELSE 0 END
-WHERE audience = $2 AND slug = $3 AND lang_code = 'en' AND deleted_at IS NULL
+WHERE audience = $2 AND LOWER(slug) = LOWER($3) AND lang_code = 'en' AND deleted_at IS NULL
 `
 
 type IncrementDocPageHelpfulParams struct {
@@ -498,12 +499,12 @@ RETURNING id, version
 `
 
 type InsertDocPageRevisionParams struct {
-	DocPageID      pgtype.UUID `json:"doc_page_id"`
-	Title          string      `json:"title"`
-	Content        []byte      `json:"content"`
-	FeatureImageID pgtype.UUID `json:"feature_image_id"`
-	Summary        *string     `json:"summary"`
-	CreatedBy      pgtype.UUID `json:"created_by"`
+	DocPageID      pgtype.UUID     `json:"doc_page_id"`
+	Title          string          `json:"title"`
+	Content        json.RawMessage `json:"content"`
+	FeatureImageID pgtype.UUID     `json:"feature_image_id"`
+	Summary        *string         `json:"summary"`
+	CreatedBy      pgtype.UUID     `json:"created_by"`
 }
 
 type InsertDocPageRevisionRow struct {
@@ -793,7 +794,7 @@ type ListDocPagesByAudienceRow struct {
 	FeatureImageBucket *string            `json:"feature_image_bucket"`
 	FeatureImagePath   *string            `json:"feature_image_path"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
-	Content            []byte             `json:"content"`
+	Content            json.RawMessage    `json:"content"`
 }
 
 // content is selected so the service can derive a plain-text excerpt for
@@ -911,7 +912,7 @@ type ListDocSummariesRow struct {
 	FeatureImageBucket *string            `json:"feature_image_bucket"`
 	FeatureImagePath   *string            `json:"feature_image_path"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
-	Content            []byte             `json:"content"`
+	Content            json.RawMessage    `json:"content"`
 }
 
 // Single aggregate for the docs landing changelog — replaces the
@@ -1072,7 +1073,7 @@ type SearchDocPagesRow struct {
 	Title       string             `json:"title"`
 	Slug        string             `json:"slug"`
 	Audience    string             `json:"audience"`
-	Content     []byte             `json:"content"`
+	Content     json.RawMessage    `json:"content"`
 	ParentID    pgtype.UUID        `json:"parent_id"`
 	Position    int32              `json:"position"`
 	Category    *string            `json:"category"`
@@ -1134,7 +1135,7 @@ type SearchDocPagesInAudiencesRow struct {
 	Title       string             `json:"title"`
 	Slug        string             `json:"slug"`
 	Audience    string             `json:"audience"`
-	Content     []byte             `json:"content"`
+	Content     json.RawMessage    `json:"content"`
 	ParentID    pgtype.UUID        `json:"parent_id"`
 	Position    int32              `json:"position"`
 	Category    *string            `json:"category"`
@@ -1274,7 +1275,7 @@ WHERE id = $12
 
 type UpdateDocPageParams struct {
 	Title             string             `json:"title"`
-	Content           []byte             `json:"content"`
+	Content           json.RawMessage    `json:"content"`
 	ReviewStatus      string             `json:"review_status"`
 	Slug              string             `json:"slug"`
 	ParentID          pgtype.UUID        `json:"parent_id"`

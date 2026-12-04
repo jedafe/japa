@@ -23,7 +23,7 @@
 	// DataTable runs in remote mode (rows render as-is, footer shows server
 	// total). searchApplied snapshots `search` after the debounce so the
 	// page/sort effect never tracks raw keystrokes.
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -171,7 +171,7 @@
 		loading = true;
 		try {
 			const [r, s] = await Promise.all([
-				listRules({ q, sort: sortKey, sort_dir: sortDirection, page_offset: page * pageSize, page_size: pageSize }),
+				listRules({ q, sort: sortKey, sort_dir: sortDirection, page_offset: (page - 1) * pageSize, page_size: pageSize }),
 				getStats()
 			]);
 			if (!r.ok) {
@@ -207,7 +207,7 @@
 		const seq = ++searchSeq;
 		const t = setTimeout(() => {
 			if (seq !== searchSeq) return;
-			page = 0;
+			page = 1;
 			searchApplied = q;
 		}, 250);
 		return () => clearTimeout(t);

@@ -18,6 +18,11 @@
 	import { loadCurrencies, type CurrencyInfo } from '#lib/utils/currency.js';
 	import { ChevronRight, Plus, Search, Table2, X } from 'lucide-svelte';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 	let items = $derived(data.items ?? []);
@@ -33,14 +38,14 @@
 		'@type': 'CollectionPage',
 		name: label,
 		description,
-		url: page.url.origin + page.url.pathname
+		url: siteOrigin + page.url.pathname
 	});
 	const typeBreadcrumbJsonLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('wiki.heading', 'Wiki'), path: `${page.url.origin}/wiki` },
-			{ name: t('wiki.entities.title', 'Entity Wiki'), path: `${page.url.origin}/wiki/e` },
-			{ name: label, path: page.url.origin + page.url.pathname }
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` },
+			{ name: t('wiki.entities.title', 'Entity Wiki'), path: `${siteOrigin}/wiki/e` },
+			{ name: label, path: siteOrigin + page.url.pathname }
 		])
 	);
 	let pageCount = $derived(Math.max(1, Math.ceil(total / data.limit)));

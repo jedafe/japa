@@ -1,22 +1,25 @@
 <script lang="ts">
 	import SeoHead from '#lib/seo/SeoHead.svelte';
-	import { PenSquare, Tag, X, Filter } from 'lucide-svelte';
+	import { Tag, X, Filter } from 'lucide-svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ListPageBar, Modal, UrlTabs, type UrlTab, PageAction } from '#lib/components/ui/index.js';
-	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
-	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
-	import { staticAutocompleteFetcher } from '#lib/autocomplete.js';
+	import { ListPageBar, Modal, UrlTabs, type UrlTab } from '#lib/components/ui/index.js';
 	import ForumList from '#lib/components/forum/ForumList.svelte';
+	import QuickThreadComposer from '#lib/components/forum/QuickThreadComposer.svelte';
 	import FeedCard from '#lib/components/feed/FeedCard.svelte';
+	import FeedGeoControl from '#lib/components/feed/FeedGeoControl.svelte';
 	import { api } from '#lib/api/client.js';
 	import { Loader2 } from 'lucide-svelte';
-	import { compose } from '#lib/components/shell/compose.svelte.js';
 	import { t } from '#lib/i18n/index.js';
 	import { tiptapJsonFirstImageSrc } from '#lib/tiptap/serialize.js';
 	import type { FeedItem } from '#lib/types/index.js';
 	import type { GuideListItem } from '#lib/types/content.js';
 	import type { PageData } from './$types';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -35,7 +38,7 @@
 	);
 	const robots = $derived(isFiltered ? '' : 'noindex,follow');
 	const canonical = $derived.by(() => {
-		if (!isFiltered) return `${page.url.origin}/explore`;
+		if (!isFiltered) return `${siteOrigin}/explore`;
 		const params = new URLSearchParams();
 		if (data.sort !== 'latest') params.set('sort', data.sort);
 		if (data.sort !== 'featured') {
@@ -44,7 +47,7 @@
 			if (data.authorId) params.set('author_id', data.authorId);
 		}
 		const qs = params.toString();
-		return `${page.url.origin}/thread${qs ? `?${qs}` : ''}`;
+		return `${siteOrigin}/thread${qs ? `?${qs}` : ''}`;
 	});
 
 	function buildUrl(sort: string, status: string) {
@@ -127,11 +130,19 @@
 		exhausted = false;
 	});
 
+	// Geo re-weight forwarded on load-more so paginated results match the
+	// SSR fetch — same derivation as FeedList (ADR-064).
+	const geo = $derived(
+		page.url.searchParams.get('geo') ??
+			page.data.user?.content_country_preference ??
+			undefined
+	);
+
 	async function loadMore() {
 		if (loadingMore) return;
 		loadingMore = true;
 		const res = await api.get<FeedItem[]>(
-			`/explore?sort=${data.sort === 'top' ? 'top' : 'latest'}&page_size=${data.pageSize}&page_offset=${allItems.length}`
+			`/explore?sort=${data.sort === 'top' ? 'top' : 'latest'}&page_size=${data.pageSize}&page_offset=${allItems.length}${geo ? `&geo=${encodeURIComponent(geo)}` : ''}`
 		);
 		loadingMore = false;
 		const next = res.data ?? [];
@@ -141,14 +152,11 @@
 
 	const hasActiveFilters = $derived(data.status !== 'all' || !!data.tagSlug);
 
-	const statusOptions = $derived<AutocompleteItem[]>([
-		{ id: 'solved', label: t('forum.solved', 'Solved') },
-		{ id: 'open', label: t('forum.open', 'Open') }
+	const statusOptions = $derived([
+		{ id: 'all', label: t('common.all', 'All') },
+		{ id: 'open', label: t('forum.open', 'Open') },
+		{ id: 'solved', label: t('forum.solved', 'Solved') }
 	]);
-	const statusFetcher = $derived(staticAutocompleteFetcher(statusOptions));
-	const selectedStatusLabel = $derived(
-		statusOptions.find((o) => o.id === data.status)?.label ?? null
-	);
 
 	let filtersModalOpen = $state(false);
 	// A modal left open across a switch to featured sort (no filters there) must not linger.
@@ -169,6 +177,11 @@
 			class="!border-b-0 !bg-transparent"
 		/>
 		{#snippet actions()}
+			{#if data.authed}
+				<!-- ADR-064 — the geo re-weight override the old home Thread
+				     tab carried; only the default /explore list consumes it. -->
+				<FeedGeoControl />
+			{/if}
 			{#if data.sort !== 'featured'}
 				<button
 					type="button"
@@ -182,41 +195,36 @@
 					<Filter size={16} />
 				</button>
 			{/if}
-			{#if data.authed}
-				<PageAction
-					onclick={() => compose.openDiscussion()}
-					icon={PenSquare}
-					label={t('forum.new_discussion', 'New discussion')}
-				/>
-			{:else}
-				<PageAction
-					href="/login?redirect=/thread"
-					icon={PenSquare}
-					label={t('forum.new_discussion', 'New discussion')}
-				/>
-			{/if}
 		{/snippet}
 	</ListPageBar>
 
+	<div class="mx-auto w-full max-w-3xl px-4 pt-4">
+		<!-- Quick thread composer — Ask|Discuss|Poll switch; Ask/Discuss hand
+		     the typed title to the compose sheet, Poll builds inline. -->
+		<QuickThreadComposer />
+	</div>
+
 	{#if data.sort !== 'featured'}
-		<Modal bind:open={filtersModalOpen} title={t('common.filters', 'Filters')} icon={Filter} size="lg">
+		<Modal bind:open={filtersModalOpen} title={t('common.filters', 'Filters')} icon={Filter} size="sm">
 			{#snippet children()}
 			<div class="flex flex-wrap items-center gap-3">
-				<div class="flex items-center gap-2 text-xs text-[var(--color-text-subtle)]">
-					<div class="w-44">
-						<Autocomplete
-							id="forum-status"
-							placeholder={t('forum.status', 'Status')}
-							ariaLabel={t('forum.status', 'Status')}
-							emptyMessage={t('common.no_results', 'No results found')}
-							fetcher={statusFetcher}
-							initialFetcher={statusFetcher}
-							selectedId={data.status !== 'all' ? data.status : null}
-							selectedLabel={selectedStatusLabel}
-							onSelect={(item) => applyFilter('status', item.id)}
-							onClear={() => applyFilter('status', 'all')}
-						/>
-					</div>
+				<div class="flex items-center gap-2" role="group" aria-label={t('forum.status', 'Status')}>
+					{#each statusOptions as opt (opt.id)}
+						{@const active = data.status === opt.id}
+						<button
+							type="button"
+							aria-pressed={active}
+							onclick={() => {
+								applyFilter('status', opt.id);
+								filtersModalOpen = false;
+							}}
+							class="inline-flex items-center rounded-[var(--radius)] px-4 py-2 text-sm font-medium transition-colors {active
+								? 'bg-[var(--color-surface-subtle)] text-[var(--color-text)]'
+								: 'text-[var(--color-text-subtle)] hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text)]'}"
+						>
+							{opt.label}
+						</button>
+					{/each}
 				</div>
 				{#if data.tagSlug}
 					<div class="flex items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-1.5 text-xs text-[var(--color-text-subtle)]">

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 )
 
@@ -755,6 +757,13 @@ func (s *Service) ValidateFieldValueWriteForUser(ctx context.Context, fieldID, u
 // UpsertFieldValue inserts or updates the stored value for a field on a given
 // entity. The conflict target is (field_id, entity_type, entity_id).
 func (s *Service) UpsertFieldValue(ctx context.Context, params gen.UpsertCustomFieldValueParams) (gen.CustomFieldValue, error) {
+	// The generic write API is an administrative/write-trust path. Callers with
+	// more specific provenance (wiki, seed, community) set Source explicitly;
+	// otherwise admin is the safest protection grade because editorial
+	// propagation must not overwrite a deliberate correction.
+	if strings.TrimSpace(params.Source) == "" {
+		params.Source = "admin"
+	}
 	value, err := s.write.UpsertCustomFieldValue(ctx, params)
 	if err != nil {
 		return gen.CustomFieldValue{}, fmt.Errorf("upserting custom field value: %w", err)
@@ -819,9 +828,12 @@ func (s *Service) GetForm(ctx context.Context, id pgtype.UUID) (gen.GetFormByIDR
 // GetFormBySlug returns the form matching the given slug, scoped to the
 // platform.
 func (s *Service) GetFormBySlug(ctx context.Context, slug string) (gen.GetFormBySlugRow, error) {
-	form, err := s.read.GetFormBySlug(ctx,
-		slug,
-	)
+	form, err := s.read.GetFormBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "form", slug); ok {
+			form, err = s.read.GetFormBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetFormBySlugRow{}, fmt.Errorf("getting form by slug: %w", err)
 	}

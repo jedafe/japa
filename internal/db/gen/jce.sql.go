@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -36,15 +37,15 @@ RETURNING id, entity_type, entity_id, dimension_slug, source_name, source_url, s
 `
 
 type CreateDataSourceParams struct {
-	EntityType    *string     `json:"entity_type"`
-	EntityID      pgtype.UUID `json:"entity_id"`
-	DimensionSlug *string     `json:"dimension_slug"`
-	SourceName    string      `json:"source_name"`
-	SourceUrl     *string     `json:"source_url"`
-	SourceKind    string      `json:"source_kind"`
-	TrustLevel    int32       `json:"trust_level"`
-	Config        []byte      `json:"config"`
-	SourceID      pgtype.UUID `json:"source_id"`
+	EntityType    *string         `json:"entity_type"`
+	EntityID      pgtype.UUID     `json:"entity_id"`
+	DimensionSlug *string         `json:"dimension_slug"`
+	SourceName    string          `json:"source_name"`
+	SourceUrl     *string         `json:"source_url"`
+	SourceKind    string          `json:"source_kind"`
+	TrustLevel    int32           `json:"trust_level"`
+	Config        json.RawMessage `json:"config"`
+	SourceID      pgtype.UUID     `json:"source_id"`
 }
 
 // =====================
@@ -404,7 +405,7 @@ type UpdateDataSourceParams struct {
 	TrustLevel     int32              `json:"trust_level"`
 	FreshnessScore *int32             `json:"freshness_score"`
 	LastVerifiedAt pgtype.Timestamptz `json:"last_verified_at"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	SourceID       pgtype.UUID        `json:"source_id"`
 	ID             pgtype.UUID        `json:"id"`
 }

@@ -733,8 +733,37 @@ func (h *Handlers) HandleAdminUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if input.Status == "" && !input.HasContentEdit() {
+		errpkg.WriteError(w, http.StatusBadRequest, "missing_status", "status or a content edit is required")
+		return
+	}
+
+	// Moderation content edit (optional): reviewers correct the entry before
+	// publication — required for AI drafts whose source_url starts empty.
+	// Applied BEFORE the status transition so the HITL/source gates below
+	// evaluate the corrected row.
+	if input.HasContentEdit() {
+		if err := h.service.AdminEditContent(r.Context(), entryID, input); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				errpkg.WriteError(w, http.StatusNotFound, "entry_not_found", "Calendar entry not found")
+				return
+			}
+
+			var ve *ValidationError
+			if errors.As(err, &ve) {
+				errpkg.WriteError(w, http.StatusBadRequest, "invalid_input", ve.Error())
+				return
+			}
+
+			slog.Error("calendar: admin content edit failed", "error", err)
+			errpkg.WriteError(w, http.StatusInternalServerError, "update_failed", "Failed to update calendar entry")
+
+			return
+		}
+	}
+
 	if input.Status == "" {
-		errpkg.WriteError(w, http.StatusBadRequest, "missing_status", "status is required")
+		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"updated": true}})
 		return
 	}
 

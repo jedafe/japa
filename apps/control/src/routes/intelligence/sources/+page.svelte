@@ -96,7 +96,7 @@
 	let filter = $state('');
 	let filterCategory = $state('all');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -125,7 +125,7 @@
 		const params = new URLSearchParams();
 		params.set('include_disabled', 'true');
 		params.set('page_size', String(pageSize));
-		params.set('page', String(page + 1)); // backend pagination is 1-based
+		params.set('page', String(page));
 		if (debouncedFilter) params.set('q', debouncedFilter);
 		if (filterCategory !== 'all') params.set('category', filterCategory);
 		if (sortKey) {

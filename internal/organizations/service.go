@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/httpx"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -72,20 +72,14 @@ func (s *Service) validateOrgType(ctx context.Context, orgType string) error {
 	return nil
 }
 
-var (
-	invalidOrgSlugChars = regexp.MustCompile(`[^a-z0-9-]+`)
-	multiOrgSlugHyphens = regexp.MustCompile(`-{2,}`)
-	trimOrgSlugHyphens  = regexp.MustCompile(`^-+|-+$`)
-)
-
-// slugifyOrgSlug normalizes a caller-supplied slug to lowercase
-// [a-z0-9-] (same convention as universities/pagebuilder slugs). Returns ""
-// when nothing valid remains — the caller enforces "slug is required".
+// slugifyOrgSlug normalizes a caller-supplied slug with the platform
+// canonicalizer. Blank input stays blank so the caller enforces "slug is
+// required" instead of minting an "untitled" organization.
 func slugifyOrgSlug(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = invalidOrgSlugChars.ReplaceAllString(s, "-")
-	s = multiOrgSlugHyphens.ReplaceAllString(s, "-")
-	return trimOrgSlugHyphens.ReplaceAllString(s, "")
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return slugpkg.Slugify(s)
 }
 
 // CreateOrganizationInput is the input for creating an organization.
@@ -1060,8 +1054,15 @@ func (s *Service) VerifyOrganization(ctx context.Context, id, adminID pgtype.UUI
 		return fmt.Errorf("%w: organization must be claimed before it can be verified", errpkg.ErrInvalid)
 	}
 
-	if err := s.store.VerifyOrganization(ctx, id, vtype); err != nil {
+	rows, err := s.store.VerifyOrganization(ctx, id, vtype)
+	if err != nil {
 		return fmt.Errorf("verifying organization: %w", err)
+	}
+	if rows == 0 {
+		// Already in the requested state (or a concurrent grant won the
+		// race) — the UPDATE's atomic predicate is the authority, not the
+		// possibly-stale replica read above. Skip the email/webhook.
+		return nil
 	}
 
 	s.InvalidateOrgCache(ctx)
@@ -1070,10 +1071,18 @@ func (s *Service) VerifyOrganization(ctx context.Context, id, adminID pgtype.UUI
 	// resync so search results reflect the badge grant immediately.
 	worker.EnqueueSearchIndexSync(ctx, "organization", id)
 
+	// Effective type = supplied value, else what the COALESCE preserved —
+	// matching the user.verified/space.verified payload contract.
+	effectiveType := vtype
+	if effectiveType == nil {
+		effectiveType = org.VerificationType
+	}
+
 	s.emitWebhook(ctx, "organization.verified", map[string]any{
-		"organization_id": id,
-		"name":            org.Name,
-		"verified_by":     adminID,
+		"organization_id":   id,
+		"name":              org.Name,
+		"verification_type": effectiveType,
+		"verified_by":       adminID,
 	})
 
 	// Notify the org owner that the badge was granted — the terminal outcome
@@ -1088,8 +1097,21 @@ func (s *Service) VerifyOrganization(ctx context.Context, id, adminID pgtype.UUI
 // verification_type as well (BUG-016). adminID is the administrator who
 // performed the unverification (for the webhook payload).
 func (s *Service) UnverifyOrganization(ctx context.Context, id, adminID pgtype.UUID) error {
-	if err := s.store.UnverifyOrganization(ctx, id); err != nil {
+	// Existence check — the UPDATE matches 0 rows on a missing/deleted id,
+	// which would otherwise emit organization.unverified for a phantom org.
+	if _, err := s.store.GetOrganizationByID(ctx, id); err != nil {
+		return fmt.Errorf("fetching organization for unverify: %w", err)
+	}
+
+	rows, err := s.store.UnverifyOrganization(ctx, id)
+	if err != nil {
 		return fmt.Errorf("unverifying organization: %w", err)
+	}
+	if rows == 0 {
+		// Already unverified — the UPDATE's AND verified predicate is the
+		// atomic authority (a stale replica could show verified=false while
+		// the primary still holds the badge). Skip the webhook.
+		return nil
 	}
 
 	s.InvalidateOrgCache(ctx)
@@ -1367,6 +1389,7 @@ func (s *Service) setDestinationCountry(ctx context.Context, userID pgtype.UUID,
 		EntityType: "user_profile",
 		EntityID:   profileID,
 		ValueText:  &code,
+		Source:     "community",
 	}); err != nil {
 		return fmt.Errorf("upserting destination_country custom field value: %w", err)
 	}

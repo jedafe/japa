@@ -10,10 +10,12 @@
 package errors
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -36,7 +38,9 @@ type errorBody struct {
 // to application/json. If serialization fails it logs the error so a
 // truncated response is diagnosable. A nil value produces no body — this
 // is correct for 204 No Content and other nil-body responses, avoiding
-// the incorrect "null" payload that json.Encode would emit.
+// the incorrect "null" payload that json.Encode would emit. Nil slices
+// anywhere in the payload are normalized to empty arrays so list readers
+// always see [] rather than null (see NormalizeJSON).
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -45,9 +49,135 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 		return
 	}
 
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	if err := json.NewEncoder(w).Encode(NormalizeJSON(v)); err != nil {
 		slog.Error("encoding JSON response", "error", err, "status", status)
 	}
+}
+
+// NormalizeJSON rewrites nil slices as empty slices anywhere in a JSON
+// response payload so list fields serialize as [] rather than null. Without
+// this, zero-row queries surface "data": null — indistinguishable from a
+// missing payload — because Go marshals nil slices to null. It is exported
+// for the few specialized writers (MCP, AI tools, exports) that cannot use
+// WriteJSON because they control their own headers or protocol envelope.
+//
+// The traversal handles the shapes response payloads actually contain:
+// slices at any depth, structs (so NULL Postgres array columns scanned into
+// nil slice fields of sqlc rows become []), string-keyed maps including
+// map[string]any envelopes, and pointers to composites. Two kinds of values
+// are deliberately opaque:
+//
+//   - types implementing json.Marshaler or encoding.TextMarshaler (or whose
+//     pointer does) control their own serialization — this keeps nil
+//     json.RawMessage marshaling as null instead of corrupting it into an
+//     invalid empty document, and leaves pgtype/time internals untouched;
+//   - structs with any unexported field, because reflection cannot rebuild
+//     those without zeroing the hidden state (time.Time would be destroyed);
+//   - byte slices, which are binary payloads rather than semantic lists.
+//
+// Normalization is type-preserving throughout, so reflection Set calls are
+// always assignable. Real nulls (nil pointers, nil interfaces, nil maps) are
+// never rewritten — only nil slices.
+func NormalizeJSON(v any) any {
+	return normalizeJSONValue(v, 0)
+}
+
+var (
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+)
+
+func isOpaqueType(typ reflect.Type) bool {
+	return typ.Implements(jsonMarshalerType) ||
+		reflect.PointerTo(typ).Implements(jsonMarshalerType) ||
+		typ.Implements(textMarshalerType) ||
+		reflect.PointerTo(typ).Implements(textMarshalerType)
+}
+
+func normalizeJSONValue(v any, depth int) any {
+	if v == nil || depth > 12 {
+		return v
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return v
+		}
+		switch rv.Type().Elem().Kind() {
+		case reflect.Struct, reflect.Slice, reflect.Map, reflect.Interface:
+			nv := normalizeJSONValue(rv.Elem().Interface(), depth+1)
+			if nv == nil {
+				return v
+			}
+			np := reflect.New(rv.Type().Elem())
+			np.Elem().Set(reflect.ValueOf(nv))
+			return np.Interface()
+		}
+		return v
+
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 || isOpaqueType(rv.Type()) {
+			return v
+		}
+		if rv.IsNil() {
+			return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			el := normalizeJSONValue(rv.Index(i).Interface(), depth+1)
+			if el == nil {
+				out.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+			} else {
+				out.Index(i).Set(reflect.ValueOf(el))
+			}
+		}
+		return out.Interface()
+
+	case reflect.Map:
+		if rv.IsNil() || rv.Type().Key().Kind() != reflect.String {
+			return v
+		}
+		switch rv.Type().Elem().Kind() {
+		case reflect.Struct, reflect.Slice, reflect.Map, reflect.Interface, reflect.Pointer:
+			out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				nv := normalizeJSONValue(iter.Value().Interface(), depth+1)
+				if nv == nil {
+					out.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				} else {
+					out.SetMapIndex(iter.Key(), reflect.ValueOf(nv))
+				}
+			}
+			return out.Interface()
+		}
+		return v
+
+	case reflect.Struct:
+		typ := rv.Type()
+		if isOpaqueType(typ) {
+			return v
+		}
+		for i := 0; i < typ.NumField(); i++ {
+			if typ.Field(i).PkgPath != "" {
+				return v
+			}
+		}
+		out := reflect.New(typ).Elem()
+		for i := 0; i < typ.NumField(); i++ {
+			nv := normalizeJSONValue(rv.Field(i).Interface(), depth+1)
+			if nv == nil {
+				out.Field(i).Set(reflect.Zero(typ.Field(i).Type))
+			} else {
+				out.Field(i).Set(reflect.ValueOf(nv))
+			}
+		}
+		return out.Interface()
+	}
+
+	return v
 }
 
 // WriteError writes a JSON error response following the JapaConnect API

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -260,7 +261,7 @@ type UpdatePlatformDataImportStatusParams struct {
 	TotalRows    int32              `json:"total_rows"`
 	ImportedRows int32              `json:"imported_rows"`
 	FailedRows   int32              `json:"failed_rows"`
-	ErrorLog     []byte             `json:"error_log"`
+	ErrorLog     json.RawMessage    `json:"error_log"`
 	CompletedAt  pgtype.Timestamptz `json:"completed_at"`
 	ID           pgtype.UUID        `json:"id"`
 }

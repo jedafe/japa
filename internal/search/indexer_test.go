@@ -1,6 +1,7 @@
 package search
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -84,5 +85,55 @@ func TestAdminListSpacesZeroUUIDSentinel(t *testing.T) {
 
 	if len(nullFiltered) != 0 {
 		t.Fatal("NULL space_type_id unexpectedly matched rows — the sentinel semantics changed; check ReindexAll")
+	}
+}
+
+func TestContentURLCanonicalRouteFamilies(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"blog_post":    "/blog/x",
+		"forum_thread": "/thread/x",
+		"guide":        "/guide/x",
+		"story":        "/story/x",
+		"list":         "/list/x",
+		"news":         "/news/x",
+		"page":         "/x",
+		"unknown":      "/content/x",
+	}
+	for contentType, want := range cases {
+		if got := contentURL(contentType, "x"); got != want {
+			t.Errorf("contentURL(%q) = %q, want %q", contentType, got, want)
+		}
+	}
+}
+
+func TestCanonicalWikiTypeSlug(t *testing.T) {
+	t.Parallel()
+
+	types := []gen.ListEntityWikiTypesByKindRow{
+		{Slug: "visa_route", EntityDiscriminator: json.RawMessage(`{}`), Position: 1},
+		{Slug: "student_visa", EntityDiscriminator: json.RawMessage(`{"visa_category":"student"}`), Position: 2},
+	}
+
+	if got := canonicalWikiTypeSlug("student", types); got != "student_visa" {
+		t.Fatalf("discriminator match = %q, want student_visa", got)
+	}
+	if got := canonicalWikiTypeSlug("work", types); got != "visa_route" {
+		t.Fatalf("generic fallback = %q, want visa_route", got)
+	}
+}
+
+func TestWikiSpaceDeletedProjection(t *testing.T) {
+	t.Parallel()
+
+	if wikiSpaceDeleted("") {
+		t.Fatal("empty space_deleted projection must mean live parent space")
+	}
+	if !wikiSpaceDeleted("2026-04-24 00:00:00+00") {
+		t.Fatal("non-empty timestamp projection must mean tombstoned parent space")
+	}
+	if !wikiSpaceDeleted([]byte("2026-04-24 00:00:00+00")) {
+		t.Fatal("byte timestamp projection must mean tombstoned parent space")
 	}
 }

@@ -65,6 +65,54 @@ func (q *Queries) CreateThreadAnchor(ctx context.Context, arg CreateThreadAnchor
 	return i, err
 }
 
+const deleteThreadAnchorRow = `-- name: DeleteThreadAnchorRow :exec
+DELETE FROM thread_anchors
+WHERE entity_type = $1 AND entity_key = $2
+`
+
+type DeleteThreadAnchorRowParams struct {
+	EntityType string `json:"entity_type"`
+	EntityKey  string `json:"entity_key"`
+}
+
+// Physically drop an anchor binding row — metadata only, never user
+// content: the backing thread row itself is soft-deleted through the
+// content service per Rule 11. Used by the legacy tool-anchor conversion
+// to clear the empty auto-minted guide thread's binding before the
+// legacy thread re-points at the same (entity_type, entity_key) pair —
+// a soft-deleted thread's anchor row still occupies the unique index.
+func (q *Queries) DeleteThreadAnchorRow(ctx context.Context, arg DeleteThreadAnchorRowParams) error {
+	_, err := q.db.Exec(ctx, deleteThreadAnchorRow, arg.EntityType, arg.EntityKey)
+	return err
+}
+
+const getContentRowBasics = `-- name: GetContentRowBasics :one
+SELECT c.id, c.title, c.deleted_at, c.comment_count
+FROM contents c
+WHERE c.id = $1
+`
+
+type GetContentRowBasicsRow struct {
+	ID           pgtype.UUID        `json:"id"`
+	Title        string             `json:"title"`
+	DeletedAt    pgtype.Timestamptz `json:"deleted_at"`
+	CommentCount int32              `json:"comment_count"`
+}
+
+// Minimal live-row read for the conversion sweep: confirm the thread row
+// is still alive before re-pointing its anchor at the guide.
+func (q *Queries) GetContentRowBasics(ctx context.Context, id pgtype.UUID) (GetContentRowBasicsRow, error) {
+	row := q.db.QueryRow(ctx, getContentRowBasics, id)
+	var i GetContentRowBasicsRow
+	err := row.Scan(
+		&i.ID,
+		&i.Title,
+		&i.DeletedAt,
+		&i.CommentCount,
+	)
+	return i, err
+}
+
 const getThreadAnchorByContentID = `-- name: GetThreadAnchorByContentID :one
 SELECT a.id, a.content_id, a.entity_type, a.entity_key, a.entity_url, a.entity_title, a.entity_summary, a.created_at
 FROM thread_anchors a
@@ -211,6 +259,29 @@ func (q *Queries) GetThreadParentByThreadID(ctx context.Context, threadID pgtype
 		&i.RoadmapItemSlug,
 	)
 	return i, err
+}
+
+const getToolStubGuideID = `-- name: GetToolStubGuideID :one
+SELECT c.id
+FROM contents c
+WHERE c.content_type = 'guide'
+  AND c.field_values->>'tool_slug' = CAST($1 AS text)
+  AND c.deleted_at IS NULL
+ORDER BY c.created_at ASC
+LIMIT 1
+`
+
+// The stub guide minted for a /tools/{slug} page — tool discussions
+// anchor to the guide (content entity) rather than to the tool page
+// itself, so /thread/{slug} embeds the guide card and the guide carries
+// the CTA back to the tool. Linkage is the field_values.tool_slug key
+// stamped at mint; deterministic because only one live guide may carry
+// a given tool slug.
+func (q *Queries) GetToolStubGuideID(ctx context.Context, toolSlug string) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getToolStubGuideID, toolSlug)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getWikiPageAnchorInfo = `-- name: GetWikiPageAnchorInfo :one
@@ -369,6 +440,40 @@ func (q *Queries) ListContentAnchorsBySpace(ctx context.Context, spaceID pgtype.
 	return items, nil
 }
 
+const listLegacyToolAnchors = `-- name: ListLegacyToolAnchors :many
+SELECT a.entity_key, a.content_id, a.entity_title
+FROM thread_anchors a
+WHERE a.entity_type = 'tool'
+`
+
+type ListLegacyToolAnchorsRow struct {
+	EntityKey   string      `json:"entity_key"`
+	ContentID   pgtype.UUID `json:"content_id"`
+	EntityTitle string      `json:"entity_title"`
+}
+
+// Pre-indirection anchor rows still typed entity_type='tool' — the
+// conversion sweep re-points each at its tool's stub guide.
+func (q *Queries) ListLegacyToolAnchors(ctx context.Context) ([]ListLegacyToolAnchorsRow, error) {
+	rows, err := q.db.Query(ctx, listLegacyToolAnchors)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLegacyToolAnchorsRow
+	for rows.Next() {
+		var i ListLegacyToolAnchorsRow
+		if err := rows.Scan(&i.EntityKey, &i.ContentID, &i.EntityTitle); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWikiAnchorsBySpace = `-- name: ListWikiAnchorsBySpace :many
 SELECT a.entity_key
 FROM thread_anchors a
@@ -398,6 +503,39 @@ func (q *Queries) ListWikiAnchorsBySpace(ctx context.Context, spaceID pgtype.UUI
 		return nil, err
 	}
 	return items, nil
+}
+
+const repointThreadAnchor = `-- name: RepointThreadAnchor :exec
+UPDATE thread_anchors
+SET entity_type = 'content',
+    entity_key = $1,
+    entity_url = $2,
+    entity_title = $3,
+    entity_summary = $4
+WHERE entity_type = 'tool' AND entity_key = $5
+`
+
+type RepointThreadAnchorParams struct {
+	EntityKey      string  `json:"entity_key"`
+	EntityUrl      string  `json:"entity_url"`
+	EntityTitle    string  `json:"entity_title"`
+	EntitySummary  *string `json:"entity_summary"`
+	LegacyToolSlug string  `json:"legacy_tool_slug"`
+}
+
+// Rebind a legacy tool anchor row to the tool's stub guide — the backing
+// thread row (and its comments, votes and canonical /thread/{slug} URL)
+// is untouched; only the entity coordinates change. Compare-and-swap on
+// entity_type so a partially-applied conversion stays idempotent.
+func (q *Queries) RepointThreadAnchor(ctx context.Context, arg RepointThreadAnchorParams) error {
+	_, err := q.db.Exec(ctx, repointThreadAnchor,
+		arg.EntityKey,
+		arg.EntityUrl,
+		arg.EntityTitle,
+		arg.EntitySummary,
+		arg.LegacyToolSlug,
+	)
+	return err
 }
 
 const restoreThreadRow = `-- name: RestoreThreadRow :one

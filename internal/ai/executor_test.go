@@ -601,3 +601,26 @@ func contains(ss []string, s string) bool {
 
 	return false
 }
+
+func TestToolConfigUnmarshalsMCPAnnotations(t *testing.T) {
+	var cfg ToolConfig
+	err := json.Unmarshal([]byte(`{
+		"function_name":"external.fetch",
+		"writes_user_data":false,
+		"mcp_annotations":{
+			"read_only_hint":true,
+			"destructive_hint":false,
+			"idempotent_hint":true,
+			"open_world_hint":true
+		}
+	}`), &cfg)
+	if err != nil {
+		t.Fatalf("unmarshal tool config: %v", err)
+	}
+	if cfg.MCPAnnotations == nil || cfg.MCPAnnotations.OpenWorldHint == nil || !*cfg.MCPAnnotations.OpenWorldHint {
+		t.Fatalf("mcp annotations did not unmarshal: %#v", cfg.MCPAnnotations)
+	}
+	if cfg.MCPAnnotations.ReadOnlyHint == nil || !*cfg.MCPAnnotations.ReadOnlyHint || cfg.MCPAnnotations.DestructiveHint == nil || *cfg.MCPAnnotations.DestructiveHint {
+		t.Fatalf("unexpected mcp annotation values: %#v", cfg.MCPAnnotations)
+	}
+}

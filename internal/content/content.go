@@ -40,6 +40,12 @@ var ErrOrgPostForbidden = errors.New("not authorized to post as this organizatio
 // 23505 violation.
 var ErrDuplicateContent = errors.New("duplicate content: a post with this content already exists")
 
+// ErrDuplicateReview enforces the §14/§29 one-review-per-author-per-product
+// rule. The partial unique index idx_contents_review_author_product_unique is
+// the race-safe guard; service pre-checks produce the same sentinel for a
+// clean 409 duplicate_review response.
+var ErrDuplicateReview = errors.New("duplicate review: you already have a review for this product")
+
 // ErrEditWindowExpired is returned when the original author tries to edit
 // content after the `content.edit_window_minutes` window has elapsed
 // (BL-008 / Section 49). Moderators/admins editing someone else's post
@@ -78,6 +84,11 @@ var ErrMissingRequiredFields = errors.New("missing required custom fields")
 // body under content.min_length (§14 / BUG-CE-011). Drafts may be stubs,
 // live content may not.
 var ErrBodyTooShort = errors.New("content body below minimum length")
+
+// ErrInvalidStoryMetadata is returned when structured story metadata is
+// present but outside the §79 contract (currently relocation_year). Drafts
+// may be incomplete; malformed values may not be projected or published.
+var ErrInvalidStoryMetadata = errors.New("invalid story metadata")
 
 // ErrInvalidGuideCategory is returned when a create or update carries a
 // guide_category that either does not exist in the admin-configured set
@@ -121,6 +132,7 @@ const (
 // V1 types plus V2 types per §14 and V2 community types per §§79/88/98.
 const (
 	TypeBlogPost   = "blog_post"
+	TypeReview     = "review"
 	TypeDiscussion = "discussion"
 	TypePage       = "page"
 	TypeComparison = "comparison"
@@ -181,6 +193,7 @@ var validVisibilities = map[string]bool{
 // supports, but rejects clearly invalid values.
 var validContentTypes = map[string]bool{
 	TypeBlogPost:       true,
+	TypeReview:         true,
 	TypeDiscussion:     true,
 	TypePage:           true,
 	TypeComparison:     true,
@@ -233,6 +246,7 @@ func ContentTypes() []string {
 // Ref: japaconnect-engineering/sections/14-content-type-system.md.
 var ContentTypeLabels = map[string]string{
 	TypeBlogPost:       "Blog Post",
+	TypeReview:         "Review",
 	TypeDiscussion:     "Discussion",
 	TypePage:           "Page",
 	TypeComparison:     "Comparison",

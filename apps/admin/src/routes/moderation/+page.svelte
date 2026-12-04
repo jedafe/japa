@@ -368,18 +368,19 @@
 		load: async ({ page, pageSize, q, filter }) => {
 			const params = new URLSearchParams({
 				page_size: String(pageSize),
-				page_offset: String(page * pageSize)
+				page_offset: String((page - 1) * pageSize)
 			});
 			if (q) params.set("q", q);
 			if (filter.status) params.set("status", filter.status);
 			if (filter.content_type) params.set("content_type", filter.content_type);
 			const result = await moderationAdminApi.getQueue(params.toString());
 			if (result.ok) {
-				const d = result.data as { items: ModItem[]; total?: number; page: number; total_pages: number } | null;
+				// Unified envelope: bare data array + meta sibling.
+				const d = result.data as { data?: ModItem[]; meta?: { total?: number; total_pages?: number } } | null;
 				return {
-					data: d?.items ?? [],
-					total: d?.total ?? (d?.items ?? []).length,
-					totalPages: d?.total_pages ?? 1
+					data: d?.data ?? [],
+					total: d?.meta?.total ?? (d?.data ?? []).length,
+					totalPages: d?.meta?.total_pages ?? 1
 				};
 			}
 			throw new Error(result.error ?? t("common.error", "Failed to load moderation queue"));

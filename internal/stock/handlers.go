@@ -5,12 +5,12 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/crypto"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/rbac"
 )
 
@@ -97,15 +97,11 @@ func (h *StockHandlers) Search(w http.ResponseWriter, r *http.Request) {
 
 	provider := r.URL.Query().Get("provider")
 
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	if page <= 0 {
-		page = 1
-	}
-
-	perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
-	if perPage <= 0 || perPage > 80 {
-		perPage = 20
-	}
+	// Unified pagination parse (conventions/api-response-format.md);
+	// page stays 1-indexed — it is forwarded verbatim to the provider APIs.
+	pg := pagination.Parse(r, 20, 80)
+	page := int(pg.Page)
+	perPage := int(pg.PageSize)
 
 	// RBAC filter: if user doesn't have media.stock.providers, only allow openverse.
 	hasProviders := hasPermission(r, "media.stock.providers")

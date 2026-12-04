@@ -13,7 +13,7 @@
 	import { Building2, Plus, ShieldCheck, Loader2, X } from 'lucide-svelte';
 	import { api } from '#lib/api/client.js';
 	import { invalidateAll, goto } from '$app/navigation';
-	import { suggestSlug } from '#lib/components/create/slug.js';
+	import { normalizeSlugInput, suggestSlug } from '#lib/components/create/slug.js';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
@@ -74,6 +74,7 @@
 	}
 
 	function onSlugInput() {
+		slug = normalizeSlugInput(slug);
 		slugTouched = true;
 	}
 

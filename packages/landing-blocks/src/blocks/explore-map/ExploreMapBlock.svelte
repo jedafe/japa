@@ -83,15 +83,21 @@
     })();
   });
 
-  // FX data — keyed only on the configured base currency.
+  // FX data — keyed only on the configured base currency. `/fx/currencies`
+  // intersects picker rows with matrix coverage, so an empty list means no
+  // matrix has been fetched yet; probing `/fx/rates` in that state only
+  // produces the spec'd 503 noise for an optional visualization feature.
   $effect(() => {
     const base = ctx.P.default_currency ?? 'USD';
     void (async () => {
-      const [fxCur, fx] = await Promise.all([
-        ctx.api<{ data: FxCurrency[] }>('/fx/currencies'),
-        ctx.api<{ data: { rates: Record<string, number> } }>(`/fx/rates?base=${encodeURIComponent(base)}`),
-      ]);
-      ctx.currencies = fxCur?.data ?? [];
+      const fxCur = await ctx.api<{ data: FxCurrency[] | null }>('/fx/currencies');
+      const currencies = Array.isArray(fxCur?.data) ? fxCur.data : [];
+      ctx.currencies = currencies;
+      if (currencies.length === 0) {
+        ctx.fxRates = {};
+        return;
+      }
+      const fx = await ctx.api<{ data: { rates: Record<string, number> } }>(`/fx/rates?base=${encodeURIComponent(base)}`);
       ctx.fxRates = fx?.data?.rates ?? {};
     })();
   });

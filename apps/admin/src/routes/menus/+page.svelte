@@ -174,7 +174,7 @@
 		load: async ({ page, pageSize, q, sort, filter }) => {
 			const params = new URLSearchParams({
 				page_size: String(pageSize),
-				page_offset: String(page * pageSize)
+				page_offset: String((page - 1) * pageSize)
 			});
 			if (q) params.set('q', q);
 			if (filter.placement) params.set('placement', filter.placement);

@@ -45,6 +45,22 @@ WHERE c.user_id = @user_id
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
+-- name: CountMergedLedgerEntriesByUser :one
+-- Total row count for the merged-history contract above — same union
+-- semantics, no LIMIT/OFFSET. Drives the admin ledger endpoint's meta
+-- envelope (total / total_pages) for DataTable pagination.
+SELECT (
+ (SELECT count(*) FROM wallet_ledger w
+  WHERE w.user_id = @user_id
+    AND (w.ledger_type = 'points'
+         OR NOT EXISTS (SELECT 1 FROM credits_ledger m WHERE m.id = w.id))
+    AND (@ledger_type = '' OR w.ledger_type = @ledger_type))
+ +
+ (SELECT count(*) FROM credits_ledger c
+  WHERE c.user_id = @user_id
+    AND (@ledger_type = '' OR 'credits' = @ledger_type))
+)::bigint;
+
 -- name: GetMergedLedgerEntryByID :one
 -- Finds a ledger row across both streams (admin tooling / error
 -- semantics). Mirrored wallet_ledger credits rows are hidden once their
@@ -84,6 +100,13 @@ ORDER BY seq DESC LIMIT 1;
 -- refund path (split plan: credits reversal design).
 SELECT * FROM credits_ledger
 WHERE id = @id;
+
+-- name: GetCreditLedgerEntryByPaymentID :one
+-- Original purchase grant linked to a payment — the refund webhook reversal
+-- starts here so compensating rows can carry reverses_id linkage.
+SELECT * FROM credits_ledger
+WHERE payment_id = @payment_id AND operation = 'purchase'
+ORDER BY seq ASC LIMIT 1;
 
 -- name: GetCreditRefundedTotal :one
 -- Total already refunded against an original credits entry (refund linkage
@@ -362,3 +385,58 @@ FROM credits_ledger cl
 WHERE cl.operation = 'admin_adjust'
  AND cl.amount > 0
  AND cl.actor_user_id IS NULL;
+
+-- name: UpsertWalletRecoveryCase :one
+INSERT INTO wallet_recovery_cases (user_id, kind, source_id, amount, reason, metadata)
+VALUES (@user_id, @kind, @source_id, @amount, @reason, @metadata)
+ON CONFLICT (kind, source_id) DO UPDATE SET
+ amount = EXCLUDED.amount,
+ reason = EXCLUDED.reason,
+ metadata = EXCLUDED.metadata,
+ updated_at = now()
+RETURNING *;
+
+-- name: ListWalletRecoveryCases :many
+SELECT w.*, u.username, u.email
+FROM wallet_recovery_cases w
+JOIN users u ON u.id = w.user_id
+WHERE (sqlc.narg(status)::text IS NULL OR w.status = sqlc.narg(status))
+ AND (sqlc.narg(user_id)::uuid IS NULL OR w.user_id = sqlc.narg(user_id))
+ AND (sqlc.narg(q)::text IS NULL OR w.kind ILIKE '%' || sqlc.narg(q) || '%' OR w.reason ILIKE '%' || sqlc.narg(q) || '%' OR w.user_id::text = sqlc.narg(q) OR w.source_id::text = sqlc.narg(q) OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%')
+ORDER BY
+ CASE WHEN @sort = 'created_at:asc' THEN w.created_at END ASC NULLS LAST,
+ CASE WHEN @sort = 'created_at:desc' THEN w.created_at END DESC NULLS LAST,
+ CASE WHEN @sort = 'amount:asc' THEN w.amount END ASC NULLS LAST,
+ CASE WHEN @sort = 'amount:desc' THEN w.amount END DESC NULLS LAST,
+ CASE WHEN @sort = 'kind:asc' THEN w.kind END ASC NULLS LAST,
+ CASE WHEN @sort = 'kind:desc' THEN w.kind END DESC NULLS LAST,
+ CASE WHEN @sort = 'status:asc' THEN w.status END ASC NULLS LAST,
+ CASE WHEN @sort = 'status:desc' THEN w.status END DESC NULLS LAST,
+ CASE WHEN @sort = 'username:asc' THEN u.username END ASC NULLS LAST,
+ CASE WHEN @sort = 'username:desc' THEN u.username END DESC NULLS LAST,
+ w.created_at DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountWalletRecoveryCases :one
+SELECT COUNT(*) FROM wallet_recovery_cases w
+JOIN users u ON u.id = w.user_id
+WHERE (sqlc.narg(status)::text IS NULL OR w.status = sqlc.narg(status))
+ AND (sqlc.narg(user_id)::uuid IS NULL OR w.user_id = sqlc.narg(user_id))
+ AND (sqlc.narg(q)::text IS NULL OR w.kind ILIKE '%' || sqlc.narg(q) || '%' OR w.reason ILIKE '%' || sqlc.narg(q) || '%' OR w.user_id::text = sqlc.narg(q) OR w.source_id::text = sqlc.narg(q) OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%');
+
+-- name: GetWalletRecoveryCase :one
+SELECT * FROM wallet_recovery_cases WHERE id = @id;
+
+-- name: GetOpenWalletRecoveryCaseBySource :one
+SELECT * FROM wallet_recovery_cases
+WHERE kind = @kind AND source_id = @source_id AND status = 'open';
+
+-- name: ResolveWalletRecoveryCase :one
+UPDATE wallet_recovery_cases
+SET status = @status, resolved_by = @resolved_by, resolved_at = now(), resolution_note = sqlc.narg(resolution_note), updated_at = now()
+WHERE id = @id AND status = 'open'
+RETURNING *;
+
+-- name: GetWalletRecoveryCaseBySource :one
+SELECT * FROM wallet_recovery_cases
+WHERE kind = @kind AND source_id = @source_id;

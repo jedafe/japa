@@ -11,6 +11,9 @@ WHERE c.status = 'published'
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -23,6 +26,9 @@ WHERE c.status = 'published'
  AND c.visibility = 'public'
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -33,9 +39,12 @@ JOIN users u ON c.author_id = u.id
 JOIN spaces s ON c.space_id = s.id
 WHERE c.status = 'published'
  AND c.visibility = 'public'
- AND s.slug = @slug
+ AND LOWER(s.slug) = LOWER(@slug)
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -47,9 +56,12 @@ JOIN content_tags ct ON ct.content_id = c.id
 JOIN tags t ON ct.tag_id = t.id
 WHERE c.status = 'published'
  AND c.visibility = 'public'
- AND t.slug = @slug
+ AND LOWER(t.slug) = LOWER(@slug)
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 
@@ -70,6 +82,9 @@ WHERE c.status = 'published'
                                         OR lower(ux.public_username) = lower(@username))))
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
+ AND NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ -- ^ thin tool stub guides don't feed: derivation-keyed, self-clears
+ -- when a stub is fleshed out past the §43 substance gate.
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
 

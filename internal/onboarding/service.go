@@ -1335,6 +1335,7 @@ func (s *Service) setProfileCustomField(ctx context.Context, userID pgtype.UUID,
 		EntityType: "user_profile",
 		EntityID:   profileID,
 		ValueText:  &value,
+		Source:     "community",
 	}); err != nil {
 		return fmt.Errorf("upserting %s custom field value: %w", key, err)
 	}

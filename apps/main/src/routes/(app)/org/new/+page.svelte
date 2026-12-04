@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { normalizeSlugInput, suggestSlug } from '#lib/components/create/slug.js';
 	import SeoHead from '#lib/seo/SeoHead.svelte';
 	import { untrack } from 'svelte';
 	import { t } from '#lib/i18n/index.js';
@@ -62,16 +63,6 @@
 		'w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text)] outline-none focus:border-[var(--color-primary)]';
 
 	// Auto-suggest slug from name unless the user has manually edited the slug.
-	function suggestSlug(value: string): string {
-		return value
-			.toLowerCase()
-			.trim()
-			.replace(/[^a-z0-9\s-]/g, '')
-			.replace(/\s+/g, '-')
-			.replace(/-+/g, '-')
-			.replace(/^-|-$/g, '');
-	}
-
 	function onNameInput() {
 		if (!slugTouched) {
 			slug = suggestSlug(name);
@@ -79,6 +70,7 @@
 	}
 
 	function onSlugInput() {
+		slug = normalizeSlugInput(slug);
 		slugTouched = true;
 	}
 </script>

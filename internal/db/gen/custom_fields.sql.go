@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -102,23 +103,23 @@ RETURNING id, group_id, label, key, field_type, options, embed_platforms,
 `
 
 type CreateCustomFieldParams struct {
-	GroupID        pgtype.UUID `json:"group_id"`
-	Label          string      `json:"label"`
-	Key            string      `json:"key"`
-	FieldType      string      `json:"field_type"`
-	Options        []byte      `json:"options"`
-	EmbedPlatforms []string    `json:"embed_platforms"`
-	Placeholder    *string     `json:"placeholder"`
-	DefaultValue   *string     `json:"default_value"`
-	IsRequired     bool        `json:"is_required"`
-	IsSystem       bool        `json:"is_system"`
-	ShowInFrontend bool        `json:"show_in_frontend"`
-	Filterable     bool        `json:"filterable"`
-	Sortable       bool        `json:"sortable"`
-	Searchable     bool        `json:"searchable"`
-	Position       int32       `json:"position"`
-	Section        *string     `json:"section"`
-	Config         interface{} `json:"config"`
+	GroupID        pgtype.UUID     `json:"group_id"`
+	Label          string          `json:"label"`
+	Key            string          `json:"key"`
+	FieldType      string          `json:"field_type"`
+	Options        json.RawMessage `json:"options"`
+	EmbedPlatforms []string        `json:"embed_platforms"`
+	Placeholder    *string         `json:"placeholder"`
+	DefaultValue   *string         `json:"default_value"`
+	IsRequired     bool            `json:"is_required"`
+	IsSystem       bool            `json:"is_system"`
+	ShowInFrontend bool            `json:"show_in_frontend"`
+	Filterable     bool            `json:"filterable"`
+	Sortable       bool            `json:"sortable"`
+	Searchable     bool            `json:"searchable"`
+	Position       int32           `json:"position"`
+	Section        *string         `json:"section"`
+	Config         interface{}     `json:"config"`
 }
 
 type CreateCustomFieldRow struct {
@@ -127,7 +128,7 @@ type CreateCustomFieldRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -139,7 +140,7 @@ type CreateCustomFieldRow struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	Section        *string            `json:"section"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -336,7 +337,7 @@ type GetCustomFieldByGroupAndKeyRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -394,7 +395,7 @@ type GetCustomFieldByIDRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -449,7 +450,7 @@ type GetCustomFieldByKeyRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -537,7 +538,7 @@ const getCustomFieldValue = `-- name: GetCustomFieldValue :one
 
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.field_id = $1 AND cfv.entity_type = $2 AND cfv.entity_id = $3
@@ -571,6 +572,7 @@ func (q *Queries) GetCustomFieldValue(ctx context.Context, arg GetCustomFieldVal
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AiExempt,
+		&i.Source,
 	)
 	return i, err
 }
@@ -590,7 +592,7 @@ type ListAllCustomFieldsRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -728,11 +730,11 @@ WHERE options ? 'computed'
 `
 
 type ListComputedFieldDefsRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Key       string      `json:"key"`
-	FieldType string      `json:"field_type"`
-	Options   []byte      `json:"options"`
-	GroupID   pgtype.UUID `json:"group_id"`
+	ID        pgtype.UUID     `json:"id"`
+	Key       string          `json:"key"`
+	FieldType string          `json:"field_type"`
+	Options   json.RawMessage `json:"options"`
+	GroupID   pgtype.UUID     `json:"group_id"`
 }
 
 // Returns every field whose options declare a computed spec (§80 page
@@ -838,7 +840,7 @@ func (q *Queries) ListCustomFieldGroupsAndEntityClass(ctx context.Context, entit
 const listCustomFieldValuesByEntity = `-- name: ListCustomFieldValuesByEntity :many
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.entity_type = $1 AND cfv.entity_id = $2
@@ -872,6 +874,7 @@ func (q *Queries) ListCustomFieldValuesByEntity(ctx context.Context, arg ListCus
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AiExempt,
+			&i.Source,
 		); err != nil {
 			return nil, err
 		}
@@ -886,7 +889,7 @@ func (q *Queries) ListCustomFieldValuesByEntity(ctx context.Context, arg ListCus
 const listCustomFieldValuesByEntityForUser = `-- name: ListCustomFieldValuesByEntityForUser :many
 SELECT cfv.id, cfv.field_id, cfv.entity_type, cfv.entity_id, cfv.value_text,
  cfv.value_number, cfv.value_bool, cfv.value_date, cfv.value_json,
- cfv.created_at, cfv.updated_at, cfv.ai_exempt
+ cfv.created_at, cfv.updated_at, cfv.ai_exempt, cfv.source
 FROM custom_field_values cfv
 JOIN custom_fields cf ON cfv.field_id = cf.id
 WHERE cfv.entity_type = $1 AND cfv.entity_id = $2
@@ -925,6 +928,7 @@ func (q *Queries) ListCustomFieldValuesByEntityForUser(ctx context.Context, arg 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AiExempt,
+			&i.Source,
 		); err != nil {
 			return nil, err
 		}
@@ -964,13 +968,13 @@ type ListCustomFieldValuesWithDefsByEntityRow struct {
 	ValueNumber   pgtype.Numeric     `json:"value_number"`
 	ValueBool     *bool              `json:"value_bool"`
 	ValueDate     pgtype.Timestamptz `json:"value_date"`
-	ValueJson     []byte             `json:"value_json"`
+	ValueJson     json.RawMessage    `json:"value_json"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	FieldLabel    string             `json:"field_label"`
 	FieldKey      string             `json:"field_key"`
 	FieldType     string             `json:"field_type"`
-	FieldOptions  []byte             `json:"field_options"`
+	FieldOptions  json.RawMessage    `json:"field_options"`
 	FieldPosition int32              `json:"field_position"`
 	FieldGroupID  pgtype.UUID        `json:"field_group_id"`
 	FieldSection  *string            `json:"field_section"`
@@ -1050,13 +1054,13 @@ type ListCustomFieldValuesWithDefsForEntitiesRow struct {
 	ValueNumber   pgtype.Numeric     `json:"value_number"`
 	ValueBool     *bool              `json:"value_bool"`
 	ValueDate     pgtype.Timestamptz `json:"value_date"`
-	ValueJson     []byte             `json:"value_json"`
+	ValueJson     json.RawMessage    `json:"value_json"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	FieldLabel    string             `json:"field_label"`
 	FieldKey      string             `json:"field_key"`
 	FieldType     string             `json:"field_type"`
-	FieldOptions  []byte             `json:"field_options"`
+	FieldOptions  json.RawMessage    `json:"field_options"`
 	FieldPosition int32              `json:"field_position"`
 	FieldGroupID  pgtype.UUID        `json:"field_group_id"`
 	FieldSection  *string            `json:"field_section"`
@@ -1121,7 +1125,7 @@ type ListCustomFieldsByGroupRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -1133,7 +1137,7 @@ type ListCustomFieldsByGroupRow struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	Section        *string            `json:"section"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1214,7 +1218,7 @@ func (q *Queries) ListEditableFieldIDsForUser(ctx context.Context, userID pgtype
 
 const listPermissionsByField = `-- name: ListPermissionsByField :many
 
-SELECT field_id, user_group_id, can_view, can_edit
+SELECT field_id, user_group_id, can_view, can_edit, source
 FROM custom_field_permissions
 WHERE field_id = $1
 `
@@ -1236,6 +1240,7 @@ func (q *Queries) ListPermissionsByField(ctx context.Context, fieldID pgtype.UUI
 			&i.UserGroupID,
 			&i.CanView,
 			&i.CanEdit,
+			&i.Source,
 		); err != nil {
 			return nil, err
 		}
@@ -1311,12 +1316,13 @@ func (q *Queries) ListVisibleFieldIDsForUser(ctx context.Context, userID pgtype.
 }
 
 const seedFieldPermissions = `-- name: SeedFieldPermissions :exec
-INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit)
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
 SELECT $1::uuid, ug.id, true,
        ug.slug <> 'guest'
            AND EXISTS (SELECT 1
                        FROM custom_field_group_assignments a
-                       WHERE a.group_id = $2::uuid)
+                       WHERE a.group_id = $2::uuid),
+       'runtime:field_create'
 FROM user_groups ug
 ON CONFLICT (field_id, user_group_id) DO NOTHING
 `
@@ -1335,6 +1341,42 @@ type SeedFieldPermissionsParams struct {
 // pre-existing grants or denials.
 func (q *Queries) SeedFieldPermissions(ctx context.Context, arg SeedFieldPermissionsParams) error {
 	_, err := q.db.Exec(ctx, seedFieldPermissions, arg.FieldID, arg.GroupID)
+	return err
+}
+
+const seedFieldPermissionsForGroup = `-- name: SeedFieldPermissionsForGroup :exec
+INSERT INTO custom_field_permissions (field_id, user_group_id, can_view, can_edit, source)
+SELECT cf.id, ug.id, true,
+       (ug.slug <> 'guest' AND EXISTS (
+           SELECT 1 FROM custom_field_group_assignments a
+           WHERE a.group_id = cf.group_id
+       )),
+       'runtime:group_create'
+FROM custom_fields cf
+CROSS JOIN user_groups ug
+WHERE ug.id = $1::uuid
+  AND (
+      cf.is_system = false
+      OR EXISTS (
+          SELECT 1 FROM custom_field_group_assignments a2
+          WHERE a2.group_id = cf.group_id
+      )
+  )
+ON CONFLICT (field_id, user_group_id) DO NOTHING
+`
+
+// §06 runtime twin of the 000743 bootstrap, group-creation arm: a newly
+// created user group receives the full field-permission matrix in one
+// set-based insert so the "every non-guest user group" invariant cannot
+// drift when admins create groups after bootstrap. Mirrors the field
+// matrix exactly: fields in groups assigned to an entity class get
+// can_view+can_edit for non-guest groups (assignment is the opt-in,
+// regardless of is_system); all other non-system fields are view-only;
+// unassigned system fields get no row (fail-closed, manage-only).
+// source carries runtime provenance; ON CONFLICT preserves anything
+// pre-existing.
+func (q *Queries) SeedFieldPermissionsForGroup(ctx context.Context, groupID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, seedFieldPermissionsForGroup, groupID)
 	return err
 }
 
@@ -1362,33 +1404,33 @@ RETURNING id, group_id, label, key, field_type, options, embed_platforms,
 `
 
 type UpdateCustomFieldParams struct {
-	Label                string      `json:"label"`
-	FieldType            string      `json:"field_type"`
-	UpdateOptions        bool        `json:"update_options"`
-	Options              []byte      `json:"options"`
-	UpdateEmbedPlatforms bool        `json:"update_embed_platforms"`
-	EmbedPlatforms       []string    `json:"embed_platforms"`
-	UpdatePlaceholder    bool        `json:"update_placeholder"`
-	Placeholder          *string     `json:"placeholder"`
-	UpdateDefaultValue   bool        `json:"update_default_value"`
-	DefaultValue         *string     `json:"default_value"`
-	UpdateIsRequired     bool        `json:"update_is_required"`
-	IsRequired           bool        `json:"is_required"`
-	UpdateShowInFrontend bool        `json:"update_show_in_frontend"`
-	ShowInFrontend       bool        `json:"show_in_frontend"`
-	UpdateFilterable     bool        `json:"update_filterable"`
-	Filterable           bool        `json:"filterable"`
-	UpdateSortable       bool        `json:"update_sortable"`
-	Sortable             bool        `json:"sortable"`
-	UpdateSearchable     bool        `json:"update_searchable"`
-	Searchable           bool        `json:"searchable"`
-	UpdatePosition       bool        `json:"update_position"`
-	Position             int32       `json:"position"`
-	UpdateSection        bool        `json:"update_section"`
-	Section              string      `json:"section"`
-	UpdateConfig         bool        `json:"update_config"`
-	Config               []byte      `json:"config"`
-	ID                   pgtype.UUID `json:"id"`
+	Label                string          `json:"label"`
+	FieldType            string          `json:"field_type"`
+	UpdateOptions        bool            `json:"update_options"`
+	Options              json.RawMessage `json:"options"`
+	UpdateEmbedPlatforms bool            `json:"update_embed_platforms"`
+	EmbedPlatforms       []string        `json:"embed_platforms"`
+	UpdatePlaceholder    bool            `json:"update_placeholder"`
+	Placeholder          *string         `json:"placeholder"`
+	UpdateDefaultValue   bool            `json:"update_default_value"`
+	DefaultValue         *string         `json:"default_value"`
+	UpdateIsRequired     bool            `json:"update_is_required"`
+	IsRequired           bool            `json:"is_required"`
+	UpdateShowInFrontend bool            `json:"update_show_in_frontend"`
+	ShowInFrontend       bool            `json:"show_in_frontend"`
+	UpdateFilterable     bool            `json:"update_filterable"`
+	Filterable           bool            `json:"filterable"`
+	UpdateSortable       bool            `json:"update_sortable"`
+	Sortable             bool            `json:"sortable"`
+	UpdateSearchable     bool            `json:"update_searchable"`
+	Searchable           bool            `json:"searchable"`
+	UpdatePosition       bool            `json:"update_position"`
+	Position             int32           `json:"position"`
+	UpdateSection        bool            `json:"update_section"`
+	Section              string          `json:"section"`
+	UpdateConfig         bool            `json:"update_config"`
+	Config               json.RawMessage `json:"config"`
+	ID                   pgtype.UUID     `json:"id"`
 }
 
 type UpdateCustomFieldRow struct {
@@ -1397,7 +1439,7 @@ type UpdateCustomFieldRow struct {
 	Label          string             `json:"label"`
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -1409,7 +1451,7 @@ type UpdateCustomFieldRow struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	Section        *string            `json:"section"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -1513,7 +1555,7 @@ func (q *Queries) UpdateCustomFieldPosition(ctx context.Context, arg UpdateCusto
 }
 
 const upsertCustomFieldValue = `-- name: UpsertCustomFieldValue :one
-INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, value_number, value_bool, value_date, value_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, value_number, value_bool, value_date, value_json, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9::text, ''))
 
 ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
 SET value_text = EXCLUDED.value_text,
@@ -1521,9 +1563,10 @@ SET value_text = EXCLUDED.value_text,
  value_bool = EXCLUDED.value_bool,
  value_date = EXCLUDED.value_date,
  value_json = EXCLUDED.value_json,
+ source = COALESCE(EXCLUDED.source, custom_field_values.source),
  updated_at = now()
 RETURNING id, field_id, entity_type, entity_id, value_text, value_number,
- value_bool, value_date, value_json, created_at, updated_at, ai_exempt
+ value_bool, value_date, value_json, created_at, updated_at, ai_exempt, source
 `
 
 type UpsertCustomFieldValueParams struct {
@@ -1534,7 +1577,8 @@ type UpsertCustomFieldValueParams struct {
 	ValueNumber pgtype.Numeric     `json:"value_number"`
 	ValueBool   *bool              `json:"value_bool"`
 	ValueDate   pgtype.Timestamptz `json:"value_date"`
-	ValueJson   []byte             `json:"value_json"`
+	ValueJson   json.RawMessage    `json:"value_json"`
+	Source      string             `json:"source"`
 }
 
 // Scoping for upsert is enforced at the handler layer via a GetField
@@ -1551,6 +1595,7 @@ func (q *Queries) UpsertCustomFieldValue(ctx context.Context, arg UpsertCustomFi
 		arg.ValueBool,
 		arg.ValueDate,
 		arg.ValueJson,
+		arg.Source,
 	)
 	var i CustomFieldValue
 	err := row.Scan(
@@ -1566,6 +1611,7 @@ func (q *Queries) UpsertCustomFieldValue(ctx context.Context, arg UpsertCustomFi
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AiExempt,
+		&i.Source,
 	)
 	return i, err
 }

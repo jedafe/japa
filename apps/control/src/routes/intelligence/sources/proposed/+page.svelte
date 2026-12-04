@@ -90,7 +90,7 @@
 	// machine-discovered rows so discovery noise can't bury the user queue.
 	let originFilter = $state('');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('proposed_at');
 	let sortDirection = $state<'asc' | 'desc'>('desc');
@@ -143,7 +143,7 @@
 		refreshing = true;
 		const params = new URLSearchParams();
 		params.set('page_size', String(pageSize));
-		params.set('page', String(page + 1)); // backend pagination is 1-based
+		params.set('page', String(page));
 		if (debouncedFilter) params.set('q', debouncedFilter);
 		if (originFilter) params.set('origin', originFilter);
 		const result = await apiList<ProposedSource[]>(

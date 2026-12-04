@@ -6,6 +6,7 @@
 	 * Ref: japaconnect-engineering/sections/27-page-builder.md
 	 */
 	import { page } from '$app/state';
+	import { browser } from '$app/env';
 	import { t } from '#lib/i18n/index.js';
 	import { FileText } from 'lucide-svelte';
 	import { EmptyState } from '#lib/components/ui/index.js';
@@ -16,7 +17,14 @@
 	import { scanDomToc, tocHidden, type TocItem } from '#lib/utils/toc.js';
 	import type { PageBuilderPage } from '#lib/types/index.js';
 
-import { ogCardUrl } from '#lib/seo/og.js';
+	import { ogCardUrl } from '#lib/seo/og.js';
+	import { apiBaseUrl } from '#lib/api/client.js';
+	import { getCsrfToken } from '#lib/api/csrf.svelte.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	interface Props {
 		page: PageBuilderPage;
 		guestHome?: GuestHomeData;
@@ -107,6 +115,23 @@ import { ogCardUrl } from '#lib/seo/og.js';
 
 	const tocItems = $derived(tocHidden(pageData) ? [] : domTocItems);
 	const showToc = $derived(tocItems.length >= 3);
+
+	// Fetch context for blocks that hit the API (guest_newsletter signup,
+	// entity collections). Browser-only — blocks fetch during init and
+	// SvelteKit forbids relative fetch() during SSR (same guard as the
+	// landing page). Without it, newsletter forms on published pages POST
+	// to the frontend origin and 404.
+	const fetchCtx = $derived(
+		browser
+			? {
+					fetch,
+					apiBase: apiBaseUrl,
+					csrfToken: getCsrfToken() ?? null,
+					surface: 'main',
+					features: (page.data.features ?? {}) as Record<string, boolean>
+			  }
+			: undefined
+	);
 </script>
 
 <svelte:head>
@@ -115,8 +140,8 @@ import { ogCardUrl } from '#lib/seo/og.js';
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:type" content="website" />
-	<link rel="canonical" href={`${page.url.origin}${page.url.pathname}`} />
-	<meta property="og:url" content={`${page.url.origin}${page.url.pathname}`} />
+	<link rel="canonical" href={`${siteOrigin}${page.url.pathname}`} />
+	<meta property="og:url" content={`${siteOrigin}${page.url.pathname}`} />
 	<meta property="og:image" content={seoOgImage} />
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:image" content={seoOgImage} />
@@ -140,7 +165,12 @@ import { ogCardUrl } from '#lib/seo/og.js';
 			</div>
 		{/if}
 		<div bind:this={contentEl}>
-			<LandingRenderer blocks={normalizedBlocks} {guestHome} />
+			<LandingRenderer
+				blocks={normalizedBlocks}
+				{guestHome}
+				fetchCtx={fetchCtx}
+				features={(page.data.features ?? {}) as Record<string, boolean>}
+			/>
 		</div>
 	</div>
 {/if}

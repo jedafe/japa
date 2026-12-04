@@ -3,17 +3,16 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t } from '#lib/i18n/index.js';
-	import { Filter, Layers, Users, MessageSquare, Plus, ShieldX, ChevronDown, ChevronRight, X, Search, Globe } from 'lucide-svelte';
-	import { EmptyState, EntityHero, SpaceJoinButton, SearchInput, DirectoryCard, ListPageBar, SelectField, UrlTabs, type SearchSuggestion, type CardMetaItem, type UrlTab } from '#lib/components/ui/index.js';
+	import { Filter, Layers, Plus, ShieldX, ChevronDown, ChevronRight, X, Search, Globe } from 'lucide-svelte';
+	import { EmptyState, EntityHero, SpaceJoinButton, SearchInput, ListPageBar, SelectField, UrlTabs, type SearchSuggestion, type UrlTab } from '#lib/components/ui/index.js';
 	import { GuideSlideOver, Modal, type GuideContent } from '#lib/components/ui/index.js';
 	import HeroArtSpaces from '#lib/components/heroes/HeroArtSpaces.svelte';
 	import { formatMetric } from '#lib/components/hub/charts/format.js';
 	import { api } from '#lib/api/client.js';
 	import SpaceCreationModal from '#lib/components/spaces/SpaceCreationModal.svelte';
+	import SpaceCard from '#lib/components/spaces/SpaceCard.svelte';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
-	import { decodeBase64Text } from '#lib/tiptap/serialize.js';
-	import { flagUrl } from '#lib/utils/flags.js';
 	import type { Space } from '#lib/types/index.js';
 	import type { PageData } from './$types';
 
@@ -68,7 +67,7 @@
 		!!selectedCountry || !!selectedState || !!selectedCity || !!selectedSort ||
 		// Legacy URL params still resolve server-side — light the dot so the
 		// clear control appears on hand-crafted links too.
-		!!data.type || !!data.level || !!data.geo || !!data.region ||
+		!!data.type || !!data.geo || !!data.region ||
 		!!data.subregion || !!data.parent
 	);
 	let filtersModalOpen = $state(false);
@@ -155,8 +154,6 @@
 		{ value: 'joined', label: t('spaces.joined_only', 'My spaces') }
 	]);
 
-	const followingSpaceIdSet = $derived(new Set(data.followingSpaceIds ?? []));
-
 	async function loadMoreSpaces() {
 		if (loadingMore || allSpaces.length >= visibleTotal) return;
 		loadingMore = true;
@@ -172,7 +169,6 @@
 			params.set('member_created', '1');
 			if (data.q) params.set('q', data.q);
 			if (data.type) params.set('type', data.type);
-			if (data.level) params.set('level', data.level);
 			if (data.sort) params.set('sort', data.sort);
 			if (data.geo) params.set('geo', data.geo);
 			if (data.region) params.set('region', data.region);
@@ -227,30 +223,17 @@
 		data.spaceTypes.reduce((m, t) => { m[t.id] = t.name; return m; }, {} as Record<string, string>)
 	);
 
-	// Extract a short description for space cards: prefer space.description,
-	// fall back to the Wikipedia extract from wiki_content (base64-encoded JSON).
-	function cardExcerpt(space: Space): string {
-		if (space.description) return space.description;
-		if (!space.wiki_content) return '';
-		try {
-			const json = typeof space.wiki_content === 'string'
-				? JSON.parse(decodeBase64Text(space.wiki_content))
-				: space.wiki_content;
-			return json?.extract ?? '';
-		} catch {
-			return '';
-		}
-	}
-
 	// Suggestions are scoped to member-created spaces — the same
 	// member_created=1 filter the directory list uses (§05 amendment):
 	// primary/geo spaces are reachable via /wiki and /universities, not here.
 	async function spaceSearchFetcher(q: string): Promise<SearchSuggestion[]> {
-		const res = await api.get<{ items: { id: string; name: string; slug: string; description?: string }[] }>(
+		// GET /spaces wraps items in {data:[...],meta} — api.get unwraps the
+		// envelope, so res.data IS the array (a nested `.items` never exists).
+		const res = await api.get<{ id: string; name: string; slug: string; description?: string }[]>(
 			`/spaces?q=${encodeURIComponent(q)}&member_created=1&page_size=8`
 		);
 		if (res.error || !res.data) return [];
-		return (res.data.items ?? []).map((s) => ({
+		return res.data.map((s) => ({
 			id: s.id,
 			title: s.name,
 			url: `/spaces/${s.slug}`,
@@ -470,50 +453,35 @@
 		{:else if visibleSpaces.length === 0}
 			<EmptyState icon={Layers} title={t('spaces.empty', 'No spaces yet.')} />
 		{:else}
-			<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+			<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 				{#each visibleSpaces as space (space.id)}
-					{@const cardMeta: CardMetaItem[] = [
-						{ icon: Users, text: t('meta.members', '{n} members').replace('{n}', String(space.member_count)) },
-						{ icon: MessageSquare, text: t('discover.posts', '{n} posts').replace('{n}', String(space.post_count)) }
-					]}
-					<DirectoryCard
-						href="/spaces/{space.slug}"
-						title={space.name}
-						subtitle={spaceTypeMap[space.space_type_id] ?? 'Space'}
-						description={cardExcerpt(space) || null}
-						imageUrl={(space.level === 'country' && flagUrl(space.geo_code)) || space.logo_url}
-						fallback={space.name.charAt(0).toUpperCase()}
-						hueSeed={space.id}
-						meta={cardMeta}
-						entityType="space"
-						entityId={space.id}
-						entitySlug={space.slug}
-						entityCount={space.member_count}
+					<SpaceCard
+						{space}
+						typeName={spaceTypeMap[space.space_type_id] ?? ''}
 					>
 						{#snippet actions()}
-							{#if page.data.user}
-								<SpaceJoinButton
-									entityId={space.id}
-									entitySlug={space.slug}
-									initiallyJoined={space.is_member ?? false}
-									initiallyPending={space.is_pending ?? false}
-									initiallyFollowing={space.is_following ?? followingSpaceIdSet.has(space.id)}
-									compact
-									followOnly={!!space.is_primary}
-								/>
-							{/if}
+							<SpaceJoinButton
+								entityId={space.id}
+								entitySlug={space.slug}
+								initiallyJoined={space.is_member ?? false}
+								initiallyPending={space.is_pending ?? false}
+								initiallyFollowing={space.is_following ?? false}
+								compact
+								followOnly={!!space.is_primary}
+							/>
 						{/snippet}
-					</DirectoryCard>
+					</SpaceCard>
 				{/each}
 			</div>
 
-			<!-- Load more -->
-			{#if visibleTotal > 0}
+			<!-- Load more — only when the result set exceeds 10 items and
+			     more remain to fetch; hidden while everything is loaded. -->
+			{#if visibleTotal > 10 && allSpaces.length < visibleTotal}
 				<div class="mt-4 flex justify-center">
 					<button
 						type="button"
 						onclick={loadMoreSpaces}
-						disabled={loadingMore || allSpaces.length >= visibleTotal}
+						disabled={loadingMore}
 						class="inline-flex items-center gap-1.5 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)] disabled:opacity-50"
 					>
 						{loadingMore ? t('common.loading', 'Loading…') : t('common.load_more', 'Load more')}

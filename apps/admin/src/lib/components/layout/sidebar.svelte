@@ -25,7 +25,7 @@
 		FileCheck, Globe2, Calculator, MapPin,
 		CalendarClock, ClipboardCheck, Gauge, PiggyBank, Timer,
 		ScanSearch, Video, Inbox, Rss, Tags,
-		TrendingUp, Map as MapIcon
+		TrendingUp, Map as MapIcon, UserCheck, RotateCcw
 	} from "lucide-svelte";
 	import { clsx } from "clsx";
 	import { sidebarCollapsed } from "#lib/stores/sidebar.svelte.js";
@@ -172,7 +172,8 @@
 		{ path: "/academy/categories", label: t("nav.academy_categories", "Track Categories"), icon: Tag, permission: "academy.category.manage" },
 			{ path: "/academy/payouts", label: t("nav.academy_payouts", "Academy Payouts"), icon: DollarSign, permission: "academy.payout.process" },
 		{ path: "/academy/revenue-splits", label: t("nav.academy_revenue_splits", "Revenue Splits"), icon: DollarSign, permission: "academy.revenue.list" },
-		{ path: "/mentorship", label: t("nav.mentorship", "Mentorship"), icon: Users2, permission: "mentorship.admin" },
+		{ path: "/mentorship", label: t("nav.mentorship", "Mentorship"), icon: Users2, permission: "mentorship.manage" },
+		{ path: "/mentorship/applications", label: t("nav.mentorship_applications", "Mentor Applications"), icon: UserCheck, permission: "mentorship.manage" },
 		{ path: "/onboarding/templates", label: t("nav.onboarding_templates", "Onboarding Templates"), icon: FileText, permission: "admin.settings.view" },
 		{ path: "/gamification", label: t("nav.gamification", "Gamification"), icon: Trophy, permission: ["gamification.manage_badges", "gamification.manage_challenges", "gamification.award_badge"] },
 		{ path: "/jobs", label: t("nav.jobs", "Jobs Board"), icon: Briefcase, permission: "jobs.manage" }
@@ -235,8 +236,11 @@
 			{ path: "/wallet/credit-packs", label: t("nav.credit_packs", "Credit Packs"), icon: Package, permission: "wallet.credit_pack.manage" },
 			{ path: "/wallet/purchases", label: t("nav.credit_purchases", "Credit Purchases"), icon: Receipt, permission: "wallet.purchases.view_any" },
 			{ path: "/wallet/withdrawals", label: t("nav.withdrawals", "Withdrawals"), icon: ArrowRightLeft, permission: "wallet.withdraw.approve" },
+			{ path: "/wallet/payout-config", label: t("nav.payout_config", "Payout Config"), icon: Settings, permission: "wallet.payout_provider.manage" },
+			{ path: "/wallet/recovery-cases", label: t("nav.recovery_cases", "Recovery Cases"), icon: RotateCcw, permission: "wallet.admin.credits_refund" },
 			{ path: "/stablecoin-wallets", label: t("nav.stablecoin_wallets", "Stablecoin Wallets"), icon: Wallet, permission: "stablecoin.wallet.view" },
 			{ path: "/treasury", label: t("nav.treasury", "Treasury"), icon: PiggyBank, permission: "treasury.view" },
+			{ path: "/treasury/recovery-cases", label: t("nav.backed_recovery", "Backed Recovery"), icon: ShieldAlert, permission: "treasury.view" },
 			{ path: "/deals", label: t("nav.deals", "Deals"), icon: Tag, permission: "coupons.manage" },
 			{ path: "/coupon-feeds", label: t("nav.coupon_feeds", "Deal Feeds"), icon: Rss, permission: "coupons.manage" },
 			{ path: "/products", label: t("nav.products", "Products"), icon: Package, permission: "products.list" },
@@ -257,6 +261,7 @@
 			label: t("nav.section.automation", "Automation"),
 			items: [
 				{ path: "/ai", label: t("nav.ai", "AI Tools"), icon: Bot, permission: "admin.ai.view" },
+				{ path: "/ai/privacy", label: t("nav.ai_privacy", "AI Privacy"), icon: Shield, permission: "agent.privacy.manage" },
 				{ path: "/personas", label: t("nav.personas", "AI Personas"), icon: Bot, permission: "persona.view" },
 			{ path: "/persona-voices", label: t("nav.persona_voices", "Persona Voices"), icon: Bot, permission: "persona.view" },
 				{ path: "/studio", label: t("nav.studio", "Content Studio"), icon: Wand, permission: "studio.view" },

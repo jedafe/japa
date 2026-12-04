@@ -72,7 +72,7 @@ type OrgRow struct {
 	Name               string
 	Slug               string
 	OrgType            string
-	OriginCommunity    string
+	OriginCommunity    *string // nullable — OGA9-synced rows carry no origin concept
 	DestinationSpaceID pgtype.UUID
 	DestSpaceName      *string
 	DestSpaceCode      *string
@@ -114,6 +114,10 @@ type OrgRow struct {
 	ClaimedByUserID pgtype.UUID
 	ClaimRejectedAt pgtype.Timestamptz
 	DeletedAt       pgtype.Timestamptz
+
+	// ADR-141 federation provenance — empty/invalid for native rows.
+	SyncSource        *string
+	PairingVerifiedAt pgtype.Timestamptz
 }
 
 // CreateOrgInput holds the fields for inserting a new community
@@ -559,7 +563,8 @@ SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
        co.is_japabot_indexed,
        co.created_at, co.updated_at,
        co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at
+       co.deleted_at,
+       co.sync_source, co.pairing_verified_at
 FROM community_organisations co
 LEFT JOIN spaces ds ON ds.id = co.destination_space_id
 LEFT JOIN spaces cs ON cs.id = co.city_space_id
@@ -598,6 +603,7 @@ LIMIT $%d OFFSET $%d
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.ClaimedByUserID, &r.ClaimRejectedAt,
 			&r.DeletedAt,
+			&r.SyncSource, &r.PairingVerifiedAt,
 		); err != nil {
 			return nil, 0, fmt.Errorf("communitylocator: scan org row: %w", err)
 		}
@@ -646,7 +652,8 @@ SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
        co.is_japabot_indexed,
        co.created_at, co.updated_at,
        co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at
+       co.deleted_at,
+       co.sync_source, co.pairing_verified_at
 FROM community_organisations co
 LEFT JOIN spaces ds ON ds.id = co.destination_space_id
 LEFT JOIN spaces cs ON cs.id = co.city_space_id
@@ -678,6 +685,7 @@ LIMIT 1
 		&r.CreatedAt, &r.UpdatedAt,
 		&r.ClaimedByUserID, &r.ClaimRejectedAt,
 		&r.DeletedAt,
+		&r.SyncSource, &r.PairingVerifiedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -707,7 +715,8 @@ SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
        co.is_japabot_indexed,
        co.created_at, co.updated_at,
        co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at
+       co.deleted_at,
+       co.sync_source, co.pairing_verified_at
 FROM community_organisations co
 LEFT JOIN spaces ds ON ds.id = co.destination_space_id
 LEFT JOIN spaces cs ON cs.id = co.city_space_id
@@ -735,6 +744,7 @@ LIMIT 1
 		&r.CreatedAt, &r.UpdatedAt,
 		&r.ClaimedByUserID, &r.ClaimRejectedAt,
 		&r.DeletedAt,
+		&r.SyncSource, &r.PairingVerifiedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -898,7 +908,8 @@ SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
        co.is_japabot_indexed,
        co.created_at, co.updated_at,
        co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at
+       co.deleted_at,
+       co.sync_source, co.pairing_verified_at
 FROM community_organisations co
 LEFT JOIN spaces ds ON ds.id = co.destination_space_id
 LEFT JOIN spaces cs ON cs.id = co.city_space_id
@@ -937,6 +948,7 @@ LIMIT $%d OFFSET $%d
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.ClaimedByUserID, &r.ClaimRejectedAt,
 			&r.DeletedAt,
+			&r.SyncSource, &r.PairingVerifiedAt,
 		); err != nil {
 			return nil, 0, fmt.Errorf("communitylocator: admin scan org row: %w", err)
 		}

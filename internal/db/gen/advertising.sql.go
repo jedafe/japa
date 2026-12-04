@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -103,7 +104,7 @@ RETURNING id, name, slot_type_id, content, target_url, budget, spent, status, pr
 type CreateAdCampaignParams struct {
 	Name                string             `json:"name"`
 	SlotTypeID          pgtype.UUID        `json:"slot_type_id"`
-	Content             []byte             `json:"content"`
+	Content             json.RawMessage    `json:"content"`
 	TargetUrl           *string            `json:"target_url"`
 	Budget              *int64             `json:"budget"`
 	Status              string             `json:"status"`
@@ -172,14 +173,14 @@ RETURNING id, provider, name, client_id, api_key_encrypted, slot_mapping, config
 `
 
 type CreateAdNetworkParams struct {
-	Provider        string  `json:"provider"`
-	Name            string  `json:"name"`
-	ClientID        *string `json:"client_id"`
-	ApiKeyEncrypted *string `json:"api_key_encrypted"`
-	SlotMapping     []byte  `json:"slot_mapping"`
-	Config          []byte  `json:"config"`
-	IsActive        bool    `json:"is_active"`
-	Priority        int32   `json:"priority"`
+	Provider        string          `json:"provider"`
+	Name            string          `json:"name"`
+	ClientID        *string         `json:"client_id"`
+	ApiKeyEncrypted *string         `json:"api_key_encrypted"`
+	SlotMapping     json.RawMessage `json:"slot_mapping"`
+	Config          json.RawMessage `json:"config"`
+	IsActive        bool            `json:"is_active"`
+	Priority        int32           `json:"priority"`
 }
 
 // =====================
@@ -925,7 +926,7 @@ type ListAdCampaignsRow struct {
 	ID                  pgtype.UUID        `json:"id"`
 	Name                string             `json:"name"`
 	SlotTypeID          pgtype.UUID        `json:"slot_type_id"`
-	Content             []byte             `json:"content"`
+	Content             json.RawMessage    `json:"content"`
 	TargetUrl           *string            `json:"target_url"`
 	Budget              *int64             `json:"budget"`
 	Spent               int64              `json:"spent"`
@@ -1247,7 +1248,7 @@ RETURNING id, name, slot_type_id, content, target_url, budget, spent, status, pr
 
 type UpdateAdCampaignParams struct {
 	Name                string             `json:"name"`
-	Content             []byte             `json:"content"`
+	Content             json.RawMessage    `json:"content"`
 	TargetUrl           *string            `json:"target_url"`
 	Budget              *int64             `json:"budget"`
 	FrequencyCapPerUser *int32             `json:"frequency_cap_per_user"`
@@ -1404,14 +1405,14 @@ WHERE id = $8 RETURNING id, provider, name, client_id, api_key_encrypted, slot_m
 `
 
 type UpdateAdNetworkParams struct {
-	Name            string      `json:"name"`
-	ClientID        *string     `json:"client_id"`
-	ApiKeyEncrypted *string     `json:"api_key_encrypted"`
-	SlotMapping     []byte      `json:"slot_mapping"`
-	Config          []byte      `json:"config"`
-	IsActive        bool        `json:"is_active"`
-	Priority        int32       `json:"priority"`
-	ID              pgtype.UUID `json:"id"`
+	Name            string          `json:"name"`
+	ClientID        *string         `json:"client_id"`
+	ApiKeyEncrypted *string         `json:"api_key_encrypted"`
+	SlotMapping     json.RawMessage `json:"slot_mapping"`
+	Config          json.RawMessage `json:"config"`
+	IsActive        bool            `json:"is_active"`
+	Priority        int32           `json:"priority"`
+	ID              pgtype.UUID     `json:"id"`
 }
 
 func (q *Queries) UpdateAdNetwork(ctx context.Context, arg UpdateAdNetworkParams) (AdNetwork, error) {

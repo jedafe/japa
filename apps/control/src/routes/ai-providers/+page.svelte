@@ -29,7 +29,7 @@
 	let errorMessage = $state('');
 	let filter = $state('');
 
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let sortKey = $state('priority');
 	let sortDirection = $state<'asc' | 'desc'>('asc');
@@ -271,7 +271,7 @@ const providerPresets: ProviderPreset[] = [
 		})
 	);
 
-	let paged = $derived(sorted.slice(page * pageSize, (page + 1) * pageSize));
+	let paged = $derived(sorted.slice(page * pageSize, (page - 1) * pageSize));
 
 	const columns: DataTableColumn[] = [
 		{

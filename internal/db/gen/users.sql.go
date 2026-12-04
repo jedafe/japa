@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -379,7 +380,7 @@ type GetContentByIDForEditorRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -751,20 +752,22 @@ func (q *Queries) GetUserAccountForUpdate(ctx context.Context, id pgtype.UUID) (
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, email, username, profile_type, status, follower_count, created_at, updated_at
+SELECT id, email, username, profile_type, status, verified, verification_type, follower_count, created_at, updated_at
 FROM users
 WHERE id = $1
 `
 
 type GetUserByIDRow struct {
-	ID            pgtype.UUID        `json:"id"`
-	Email         string             `json:"email"`
-	Username      string             `json:"username"`
-	ProfileType   string             `json:"profile_type"`
-	Status        string             `json:"status"`
-	FollowerCount int32              `json:"follower_count"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	ID               pgtype.UUID        `json:"id"`
+	Email            string             `json:"email"`
+	Username         string             `json:"username"`
+	ProfileType      string             `json:"profile_type"`
+	Status           string             `json:"status"`
+	Verified         bool               `json:"verified"`
+	VerificationType *string            `json:"verification_type"`
+	FollowerCount    int32              `json:"follower_count"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) GetUserByID(ctx context.Context, userID pgtype.UUID) (GetUserByIDRow, error) {
@@ -776,6 +779,8 @@ func (q *Queries) GetUserByID(ctx context.Context, userID pgtype.UUID) (GetUserB
 		&i.Username,
 		&i.ProfileType,
 		&i.Status,
+		&i.Verified,
+		&i.VerificationType,
 		&i.FollowerCount,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -916,7 +921,7 @@ type GetUserContentRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1283,7 +1288,7 @@ type GetUserDraftRow struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -3016,15 +3021,21 @@ func (q *Queries) SoftDeleteUser(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
-const unverifyUser = `-- name: UnverifyUser :exec
+const unverifyUser = `-- name: UnverifyUser :execrows
 UPDATE users SET verified = false, verification_type = NULL, updated_at = now()
-WHERE id = $1
+WHERE id = $1 AND verified
 `
 
 // Revokes the profile verification badge and clears verification_type.
-func (q *Queries) UnverifyUser(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, unverifyUser, id)
-	return err
+// AND verified makes the revoke atomic-idempotent — a concurrent/repeat
+// call matches 0 rows and the service skips the webhook/email side
+// effects instead of emitting user.unverified for a badge-less account.
+func (q *Queries) UnverifyUser(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, unverifyUser, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateLastLoginAt = `-- name: UpdateLastLoginAt :exec
@@ -3309,9 +3320,15 @@ func (q *Queries) UsernameExists(ctx context.Context, arg UsernameExistsParams) 
 	return count, err
 }
 
-const verifyUser = `-- name: VerifyUser :exec
-UPDATE users SET verified = true, verification_type = $2, updated_at = now()
+const verifyUser = `-- name: VerifyUser :one
+UPDATE users SET verified = true,
+  verification_type = COALESCE(NULLIF($2::text, ''), verification_type),
+  updated_at = now()
 WHERE id = $1
+  AND (verified = false
+       OR (NULLIF($2::text, '') IS NOT NULL
+           AND NULLIF($2::text, '') IS DISTINCT FROM verification_type))
+RETURNING verification_type
 `
 
 type VerifyUserParams struct {
@@ -3321,8 +3338,17 @@ type VerifyUserParams struct {
 
 // Admin grant of the §07 profile verification badge. verification_type is
 // optional; nil preserves any existing value (same contract as orgs).
+// RETURNING feeds the user.verified webhook payload with the effective
+// (post-COALESCE) type rather than the request's nil.
+// The WHERE clause makes the grant atomic-idempotent: a concurrent or
+// repeated grant with no effective change (already verified, nil/empty/
+// same type) matches 0 rows — the service treats ErrNoRows as a no-op
+// rather than re-firing email+webhook. NULLIF normalizes ” to NULL so
+// an empty type can never be written.
 // Ref: sections/07-organization-profiles-claim-ownership.md (Verification Requests)
-func (q *Queries) VerifyUser(ctx context.Context, arg VerifyUserParams) error {
-	_, err := q.db.Exec(ctx, verifyUser, arg.ID, arg.VerificationType)
-	return err
+func (q *Queries) VerifyUser(ctx context.Context, arg VerifyUserParams) (*string, error) {
+	row := q.db.QueryRow(ctx, verifyUser, arg.ID, arg.VerificationType)
+	var verification_type *string
+	err := row.Scan(&verification_type)
+	return verification_type, err
 }

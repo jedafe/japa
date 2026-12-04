@@ -23,7 +23,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -47,12 +50,21 @@ type stubAgentSessions struct {
 	cfvExempt     bool
 	// CFV entity ownership lookup (keyed by CFV ID).
 	cfvEntities map[string]gen.GetCustomFieldValueEntityRow
+	// Privacy inventory rows returned by the ownership-scoped queries.
+	privacyContent []gen.ListAIPrivacyContentForUserRow
+	privacyCFVs    []gen.ListAIPrivacyCustomFieldValuesForUserRow
 	// Admin aggregates.
 	toolStats  []gen.GetAgentToolStatsRow
 	costReport []gen.GetAgentCostReportRow
 	// Tracking.
 	cancelledID *pgtype.UUID
 	cancelRace  bool // if true, CancelAgentSession returns ErrNoRows even for running sessions
+	// Last inventory params let tests verify pagination/can_view propagation.
+	lastContentListParams gen.ListAIPrivacyContentForUserParams
+	lastCFVListParams     gen.ListAIPrivacyCustomFieldValuesForUserParams
+	userExemptReads       int
+	contentListCalls      int
+	cfvListCalls          int
 }
 
 func newStubAgentSessions() *stubAgentSessions {
@@ -176,7 +188,126 @@ func (s *stubAgentSessions) GetCustomFieldValueEntity(_ context.Context, id pgty
 
 func (s *stubAgentSessions) GetUserAIExempt(_ context.Context, id pgtype.UUID) (bool, error) {
 	_ = id
+	s.userExemptReads++
 	return s.userExempt, nil
+}
+
+func privacyFilterMatches(exemptFilter *bool, exempt bool, q *string, haystacks ...string) bool {
+	if exemptFilter != nil && exempt != *exemptFilter {
+		return false
+	}
+	if q != nil {
+		needle := strings.ToLower(*q)
+		matched := false
+		for _, value := range haystacks {
+			if strings.Contains(strings.ToLower(value), needle) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *stubAgentSessions) filteredPrivacyContent(arg gen.ListAIPrivacyContentForUserParams) []gen.ListAIPrivacyContentForUserRow {
+	out := make([]gen.ListAIPrivacyContentForUserRow, 0, len(s.privacyContent))
+	for _, row := range s.privacyContent {
+		if privacyFilterMatches(arg.Exempt, row.AiExempt, arg.Q, row.Title, row.ContentType) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func testPageSlice[T any](rows []T, offset, limit int32) []T {
+	if offset >= int32(len(rows)) {
+		return []T{}
+	}
+	end := int(offset) + int(limit)
+	if end > len(rows) {
+		end = len(rows)
+	}
+	return rows[int(offset):end]
+}
+
+func (s *stubAgentSessions) ListAIPrivacyContentForUser(_ context.Context, arg gen.ListAIPrivacyContentForUserParams) ([]gen.ListAIPrivacyContentForUserRow, error) {
+	s.lastContentListParams = arg
+	s.contentListCalls++
+	return testPageSlice(s.filteredPrivacyContent(arg), arg.PageOffset, arg.PageLimit), nil
+}
+
+func (s *stubAgentSessions) CountAIPrivacyContentForUser(_ context.Context, arg gen.CountAIPrivacyContentForUserParams) (int64, error) {
+	rows := s.filteredPrivacyContent(gen.ListAIPrivacyContentForUserParams{Exempt: arg.Exempt, Q: arg.Q})
+	return int64(len(rows)), nil
+}
+
+func (s *stubAgentSessions) filteredPrivacyCFVs(arg gen.ListAIPrivacyCustomFieldValuesForUserParams) []gen.ListAIPrivacyCustomFieldValuesForUserRow {
+	out := make([]gen.ListAIPrivacyCustomFieldValuesForUserRow, 0, len(s.privacyCFVs))
+	for _, row := range s.privacyCFVs {
+		if privacyFilterMatches(arg.Exempt, row.AiExempt, arg.Q, row.FieldLabel, row.FieldKey, row.ParentTitle) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (s *stubAgentSessions) ListAIPrivacyCustomFieldValuesForUser(_ context.Context, arg gen.ListAIPrivacyCustomFieldValuesForUserParams) ([]gen.ListAIPrivacyCustomFieldValuesForUserRow, error) {
+	s.lastCFVListParams = arg
+	s.cfvListCalls++
+	return testPageSlice(s.filteredPrivacyCFVs(arg), arg.PageOffset, arg.PageLimit), nil
+}
+
+func (s *stubAgentSessions) CountAIPrivacyCustomFieldValuesForUser(_ context.Context, arg gen.CountAIPrivacyCustomFieldValuesForUserParams) (int64, error) {
+	rows := s.filteredPrivacyCFVs(gen.ListAIPrivacyCustomFieldValuesForUserParams{Exempt: arg.Exempt, Q: arg.Q})
+	return int64(len(rows)), nil
+}
+
+// Admin privacy inventory stubs — platform-wide rows reuse the same in-memory
+// fixtures; admin filtering is handler-agnostic so no extra logic is needed.
+func (s *stubAgentSessions) AdminListAIPrivacyContent(_ context.Context, arg gen.AdminListAIPrivacyContentParams) ([]gen.AdminListAIPrivacyContentRow, error) {
+	out := make([]gen.AdminListAIPrivacyContentRow, 0, len(s.privacyContent))
+	for _, row := range s.filteredPrivacyContent(gen.ListAIPrivacyContentForUserParams{Exempt: arg.Exempt, Q: arg.Q}) {
+		out = append(out, gen.AdminListAIPrivacyContentRow{
+			ID: row.ID, Title: row.Title, ContentType: row.ContentType, Status: row.Status,
+			AiExempt: row.AiExempt, UpdatedAt: row.UpdatedAt, CreatedAt: row.CreatedAt,
+			OwnerUsername: "owner",
+		})
+	}
+	return testPageSlice(out, arg.PageOffset, arg.PageLimit), nil
+}
+
+func (s *stubAgentSessions) AdminCountAIPrivacyContent(_ context.Context, arg gen.AdminCountAIPrivacyContentParams) (int64, error) {
+	rows := s.filteredPrivacyContent(gen.ListAIPrivacyContentForUserParams{Exempt: arg.Exempt, Q: arg.Q})
+	return int64(len(rows)), nil
+}
+
+func (s *stubAgentSessions) AdminListAIPrivacyCustomFieldValues(_ context.Context, arg gen.AdminListAIPrivacyCustomFieldValuesParams) ([]gen.AdminListAIPrivacyCustomFieldValuesRow, error) {
+	out := make([]gen.AdminListAIPrivacyCustomFieldValuesRow, 0, len(s.privacyCFVs))
+	for _, row := range s.filteredPrivacyCFVs(gen.ListAIPrivacyCustomFieldValuesForUserParams{Exempt: arg.Exempt, Q: arg.Q}) {
+		out = append(out, gen.AdminListAIPrivacyCustomFieldValuesRow{
+			ID: row.ID, ParentEntityType: row.ParentEntityType, ParentEntityID: row.ParentEntityID,
+			FieldLabel: row.FieldLabel, FieldKey: row.FieldKey, ParentTitle: row.ParentTitle,
+			ValuePreview: row.ValuePreview, AiExempt: row.AiExempt, UpdatedAt: row.UpdatedAt,
+			CreatedAt: row.CreatedAt, OwnerUsername: "owner",
+		})
+	}
+	return testPageSlice(out, arg.PageOffset, arg.PageLimit), nil
+}
+
+func (s *stubAgentSessions) AdminCountAIPrivacyCustomFieldValues(_ context.Context, arg gen.AdminCountAIPrivacyCustomFieldValuesParams) (int64, error) {
+	rows := s.filteredPrivacyCFVs(gen.ListAIPrivacyCustomFieldValuesForUserParams{Exempt: arg.Exempt, Q: arg.Q})
+	return int64(len(rows)), nil
+}
+
+func (s *stubAgentSessions) AdminListAIPrivacyUsers(_ context.Context, arg gen.AdminListAIPrivacyUsersParams) ([]gen.AdminListAIPrivacyUsersRow, error) {
+	return []gen.AdminListAIPrivacyUsersRow{}, nil
+}
+
+func (s *stubAgentSessions) AdminCountAIPrivacyUsers(_ context.Context, arg gen.AdminCountAIPrivacyUsersParams) (int64, error) {
+	return 0, nil
 }
 
 func (s *stubAgentSessions) SetContentAIExempt(_ context.Context, arg gen.SetContentAIExemptParams) (gen.SetContentAIExemptRow, error) {
@@ -188,6 +319,30 @@ func (s *stubAgentSessions) SetCustomFieldValueAIExempt(_ context.Context, arg g
 }
 
 func (s *stubAgentSessions) SetUserAIExempt(_ context.Context, arg gen.SetUserAIExemptParams) (gen.SetUserAIExemptRow, error) {
+	return gen.SetUserAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
+}
+
+// trackingPrivacyWrites records which privacy-write surface the handler used.
+// It guards the split-pool wiring regression where mutations were sent to the
+// reader pool (read-only replicas reject UPDATE).
+type trackingPrivacyWrites struct {
+	userCalls    int
+	contentCalls int
+	cfvCalls     int
+}
+
+func (s *trackingPrivacyWrites) SetContentAIExempt(_ context.Context, arg gen.SetContentAIExemptParams) (gen.SetContentAIExemptRow, error) {
+	s.contentCalls++
+	return gen.SetContentAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
+}
+
+func (s *trackingPrivacyWrites) SetCustomFieldValueAIExempt(_ context.Context, arg gen.SetCustomFieldValueAIExemptParams) (gen.SetCustomFieldValueAIExemptRow, error) {
+	s.cfvCalls++
+	return gen.SetCustomFieldValueAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
+}
+
+func (s *trackingPrivacyWrites) SetUserAIExempt(_ context.Context, arg gen.SetUserAIExemptParams) (gen.SetUserAIExemptRow, error) {
+	s.userCalls++
 	return gen.SetUserAIExemptRow{ID: arg.ID, AiExempt: arg.AiExempt}, nil
 }
 
@@ -942,6 +1097,194 @@ func TestHandleGetAIPrivacy_Success(t *testing.T) {
 	}
 }
 
+func TestHandleGetAIPrivacy_IncludesExemptInventory(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	sessions.userExempt = true
+
+	exemptContentID := randomUUID()
+	visibleContentID := randomUUID()
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: exemptContentID, Title: "Private visa notes", ContentType: "post", Status: "published", AiExempt: true},
+		{ID: visibleContentID, Title: "Public guide", ContentType: "guide", Status: "published", AiExempt: false},
+	}
+	exemptCFVID := randomUUID()
+	sessions.privacyCFVs = []gen.ListAIPrivacyCustomFieldValuesForUserRow{
+		{
+			ID:               exemptCFVID,
+			ParentEntityType: "user_profile",
+			ParentEntityID:   randomUUID(),
+			FieldLabel:       "Medical notes",
+			FieldKey:         "medical_notes",
+			ParentTitle:      "Profile",
+			ValuePreview:     "private",
+			AiExempt:         true,
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleGetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	var resp struct {
+		Data struct {
+			ProfileAIExempt bool `json:"profile_ai_exempt"`
+			Content         struct {
+				Items []struct {
+					ID       string `json:"id"`
+					Title    string `json:"title"`
+					AIExempt bool   `json:"ai_exempt"`
+				} `json:"items"`
+				Meta struct {
+					Total int64 `json:"total"`
+				} `json:"meta"`
+			} `json:"content_exemptions"`
+			CFVs struct {
+				Items []struct {
+					ID          string `json:"id"`
+					FieldLabel  string `json:"field_label"`
+					ParentTitle string `json:"parent_title"`
+				} `json:"items"`
+				Meta struct {
+					Total int64 `json:"total"`
+				} `json:"meta"`
+			} `json:"custom_field_value_exemptions"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if !resp.Data.ProfileAIExempt {
+		t.Error("profile_ai_exempt = false, want true")
+	}
+	if resp.Data.Content.Meta.Total != 1 || len(resp.Data.Content.Items) != 1 {
+		t.Fatalf("content inventory total/items = %d/%d, want 1/1", resp.Data.Content.Meta.Total, len(resp.Data.Content.Items))
+	}
+	if got := resp.Data.Content.Items[0].ID; got != exemptContentID.String() {
+		t.Errorf("exempt content id = %q, want %q", got, exemptContentID.String())
+	}
+	if resp.Data.CFVs.Meta.Total != 1 || len(resp.Data.CFVs.Items) != 1 {
+		t.Fatalf("cfv inventory total/items = %d/%d, want 1/1", resp.Data.CFVs.Meta.Total, len(resp.Data.CFVs.Items))
+	}
+	if got := resp.Data.CFVs.Items[0].ID; got != exemptCFVID.String() {
+		t.Errorf("exempt cfv id = %q, want %q", got, exemptCFVID.String())
+	}
+}
+
+func TestHandleListAIPrivacyContent_Filters(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	matchID := randomUUID()
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: matchID, Title: "Family sponsorship notes", ContentType: "post", AiExempt: true},
+		{ID: randomUUID(), Title: "Public housing guide", ContentType: "guide", AiExempt: false},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?exempt=true&q=sponsorship&page_size=10", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	var resp struct {
+		Data []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Meta.Total != 1 || len(resp.Data) != 1 || resp.Data[0].ID != matchID.String() {
+		t.Fatalf("filtered content inventory = %+v total %d, want only %s", resp.Data, resp.Meta.Total, matchID.String())
+	}
+}
+
+func TestHandleListAIPrivacyContent_InvalidExempt(t *testing.T) {
+	t.Parallel()
+	h, _, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?exempt=maybe", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	if got := decodeError(t, w.Body)["code"]; got != "validation_error" {
+		t.Errorf("error code = %q, want validation_error", got)
+	}
+}
+
+func TestHandleListAIPrivacyCustomFieldValues_Filters(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	matchID := randomUUID()
+	sessions.privacyCFVs = []gen.ListAIPrivacyCustomFieldValuesForUserRow{
+		{
+			ID:               matchID,
+			ParentEntityType: "content",
+			ParentEntityID:   randomUUID(),
+			FieldLabel:       "Case number",
+			FieldKey:         "case_number",
+			ParentTitle:      "Visa application",
+			ValuePreview:     "RC123",
+			AiExempt:         false,
+		},
+		{
+			ID:               randomUUID(),
+			ParentEntityType: "user_profile",
+			ParentEntityID:   randomUUID(),
+			FieldLabel:       "Medical notes",
+			FieldKey:         "medical_notes",
+			ParentTitle:      "Profile",
+			ValuePreview:     "private",
+			AiExempt:         true,
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/custom-field-values?exempt=false&q=case", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyCustomFieldValues(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	var resp struct {
+		Data []struct {
+			ID               string `json:"id"`
+			ParentEntityType string `json:"parent_entity_type"`
+			FieldLabel       string `json:"field_label"`
+		} `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Meta.Total != 1 || len(resp.Data) != 1 || resp.Data[0].ID != matchID.String() {
+		t.Fatalf("filtered cfv inventory = %+v total %d, want only %s", resp.Data, resp.Meta.Total, matchID.String())
+	}
+}
+
 func TestHandleSetAIPrivacy_Profile(t *testing.T) {
 	t.Parallel()
 	h, _, _, _ := newTestAgentHTTPHandlers(t)
@@ -955,6 +1298,31 @@ func TestHandleSetAIPrivacy_Profile(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+}
+
+func TestHandleSetAIPrivacy_UsesInjectedWriteQueries(t *testing.T) {
+	t.Parallel()
+
+	provider := &mockAgentProvider{name: "mock"}
+	agent := newTestAgentHandler(t, provider)
+	sessions := newStubAgentSessions()
+	writes := &trackingPrivacyWrites{}
+	h := NewAgentHTTPHandlers(agent, sessions, WithAgentSessionWrites(writes))
+	user, tn := testUserAndPlatform()
+
+	body := bytes.NewBufferString(`{"entity_type":"profile","entity_id":"` + user.UserID.String() + `","ai_exempt":true}`)
+	req := httptest.NewRequest(http.MethodPut, "/me/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleSetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	if writes.userCalls != 1 {
+		t.Fatalf("injected writer calls = %d, want 1", writes.userCalls)
 	}
 }
 
@@ -1011,8 +1379,9 @@ func TestHandleSetAIPrivacy_CFV_UserEntityOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "user",
-		EntityID:   user.UserID, // owned by the user
+		EntityType:  "user",
+		EntityID:    user.UserID, // owned by the user
+		OwnerUserID: user.UserID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1034,8 +1403,9 @@ func TestHandleSetAIPrivacy_CFV_UserEntityNotOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "user",
-		EntityID:   otherUID, // owned by someone else
+		EntityType:  "user",
+		EntityID:    otherUID, // owned by someone else
+		OwnerUserID: otherUID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1068,8 +1438,9 @@ func TestHandleSetAIPrivacy_CFV_ContentEntityOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "content",
-		EntityID:   contentID,
+		EntityType:  "content",
+		EntityID:    contentID,
+		OwnerUserID: user.UserID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1098,8 +1469,9 @@ func TestHandleSetAIPrivacy_CFV_ContentEntityNotOwner(t *testing.T) {
 
 	cfvID := randomUUID()
 	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
-		EntityType: "content",
-		EntityID:   contentID,
+		EntityType:  "content",
+		EntityID:    contentID,
+		OwnerUserID: otherUID,
 	}
 
 	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
@@ -1110,6 +1482,33 @@ func TestHandleSetAIPrivacy_CFV_ContentEntityNotOwner(t *testing.T) {
 
 	if w.Code != http.StatusForbidden {
 		t.Errorf("status = %d, want %d (not owner)", w.Code, http.StatusForbidden)
+	}
+}
+
+func TestHandleSetAIPrivacy_CFV_UserProfileEntityOwner(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	// Regression coverage for ADR-064a: profile custom-field values attach to
+	// user_profiles.id, so entity_id intentionally differs from users.id. The
+	// SQL ownership lookup resolves the profile owner through user_profiles.
+	profileID := randomUUID()
+	cfvID := randomUUID()
+	sessions.cfvEntities[cfvID.String()] = gen.GetCustomFieldValueEntityRow{
+		EntityType:  "user_profile",
+		EntityID:    profileID,
+		OwnerUserID: user.UserID,
+	}
+
+	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
+	req := httptest.NewRequest(http.MethodPut, "/me/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleSetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
 	}
 }
 
@@ -1558,5 +1957,337 @@ func TestToInt64(t *testing.T) {
 		if got := toInt64(tt.input); got != tt.want {
 			t.Errorf("toInt64(%v) = %v, want %v", tt.input, got, tt.want)
 		}
+	}
+}
+
+type stubPrivacyAdminPerms struct{ super bool }
+
+func (s stubPrivacyAdminPerms) HasPermission(context.Context, pgtype.UUID, string) bool { return false }
+func (s stubPrivacyAdminPerms) IsSuperAdmin(context.Context, pgtype.UUID) bool {
+	return s.super
+}
+
+func TestHandleListAIPrivacyContent_PaginationParamsAndPages(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: randomUUID(), Title: "one"},
+		{ID: randomUUID(), Title: "two"},
+		{ID: randomUUID(), Title: "three"},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?page_size=1&page_offset=1", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data []struct {
+			Title string `json:"title"`
+		} `json:"data"`
+		Meta struct {
+			Total      int64 `json:"total"`
+			PageSize   int32 `json:"page_size"`
+			PageOffset int32 `json:"page_offset"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 1 || resp.Data[0].Title != "two" {
+		t.Fatalf("page rows = %+v, want only second row", resp.Data)
+	}
+	if resp.Meta.Total != 3 || resp.Meta.PageSize != 1 || resp.Meta.PageOffset != 1 {
+		t.Errorf("meta = %+v, want total=3 page_size=1 page_offset=1", resp.Meta)
+	}
+	// The handler fetches limit+1 rows to detect whether next_cursor applies.
+	if sessions.lastContentListParams.PageLimit != 2 || sessions.lastContentListParams.PageOffset != 1 {
+		t.Errorf("backend params = %+v, want limit/offset 2/1", sessions.lastContentListParams)
+	}
+}
+
+func TestHandleListAIPrivacyContent_RejectsOversizedQuery(t *testing.T) {
+	t.Parallel()
+	h, _, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?q="+strings.Repeat("a", maxAIPrivacySearchLength+1), nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestHandleListAIPrivacyCFVs_SuperAdminCanViewAllPropagates(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	h.perms = stubPrivacyAdminPerms{super: true}
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/custom-field-values", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyCustomFieldValues(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if !sessions.lastCFVListParams.CanViewAll {
+		t.Error("CanViewAll = false, want true for super-admin")
+	}
+}
+
+func TestAIPrivacyQueriesUseInjectedPrimaryReadSurface(t *testing.T) {
+	t.Parallel()
+	provider := &mockAgentProvider{name: "mock"}
+	agent := newTestAgentHandler(t, provider)
+	replica := newStubAgentSessions()
+	primary := newStubAgentSessions()
+	h := NewAgentHTTPHandlers(agent, replica, WithAgentPrivacyReads(primary))
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleGetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if primary.userExemptReads == 0 || primary.contentListCalls == 0 || primary.cfvListCalls == 0 {
+		t.Errorf("primary privacy reads not used: %+v", primary)
+	}
+	if replica.userExemptReads != 0 || replica.contentListCalls != 0 || replica.cfvListCalls != 0 {
+		t.Errorf("replica privacy reads used: user=%d content=%d cfv=%d", replica.userExemptReads, replica.contentListCalls, replica.cfvListCalls)
+	}
+}
+
+func TestAIPrivacySQLUsesStableOrderingAndCFVTimestamp(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("../db/queries/ai_agent.sql")
+	if err != nil {
+		t.Fatalf("read ai_agent.sql: %v", err)
+	}
+	querySQL := string(raw)
+	if !strings.Contains(querySQL, "ORDER BY created_at DESC, id DESC") {
+		t.Error("privacy inventory must use stable created_at ordering")
+	}
+	if !strings.Contains(querySQL, "SET ai_exempt = @ai_exempt, updated_at = now()") {
+		t.Error("CFV exemption mutation must update updated_at")
+	}
+	if !strings.Contains(querySQL, "JOIN custom_field_values cfv ON cfv.entity_type = oe.entity_type AND cfv.entity_id = oe.entity_id") {
+		t.Error("CFV inventory must look up owned entity coordinates directly")
+	}
+}
+
+func TestHandleAdminSetAIPrivacy_BypassesOwnership(t *testing.T) {
+	t.Parallel()
+	h, _, contentStore, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	otherOwner := randomUUID()
+	contentID := randomUUID()
+	contentStore.contents[contentID.String()] = gen.GetContentByIDRow{ID: contentID, AuthorID: otherOwner}
+
+	body := bytes.NewBufferString(`{"entity_type":"content","entity_id":"` + contentID.String() + `","ai_exempt":true}`)
+	req := httptest.NewRequest(http.MethodPut, "/admin/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleAdminSetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	body = bytes.NewBufferString(`{"entity_type":"content","entity_id":"` + contentID.String() + `","ai_exempt":true}`)
+	req = httptest.NewRequest(http.MethodPut, "/me/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w = httptest.NewRecorder()
+	h.HandleSetAIPrivacy(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("user status = %d, want 403", w.Code)
+	}
+}
+
+func TestHandleAdminSetAIPrivacy_CFVUnknownParentAllowed(t *testing.T) {
+	t.Parallel()
+	h, _, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	cfvID := randomUUID()
+
+	body := bytes.NewBufferString(`{"entity_type":"custom_field_value","entity_id":"` + cfvID.String() + `","ai_exempt":true}`)
+	req := httptest.NewRequest(http.MethodPut, "/admin/ai-privacy", body)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleAdminSetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAIPrivacyCursorRoundTrip(t *testing.T) {
+	t.Parallel()
+	ts := pgtype.Timestamptz{}
+	if err := ts.Scan(time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.UTC)); err != nil {
+		t.Fatalf("scan ts: %v", err)
+	}
+	id := randomUUID()
+	encoded := encodeAIPrivacyCursor(ts, id)
+	if encoded == "" {
+		t.Fatal("empty cursor")
+	}
+	gotTS, gotID, ok := decodeAIPrivacyCursor(encoded)
+	if !ok {
+		t.Fatal("decode failed")
+	}
+	if gotID != id {
+		t.Errorf("id = %v, want %v", gotID, id)
+	}
+	if !gotTS.Time.Equal(ts.Time) {
+		t.Errorf("ts = %v, want %v", gotTS.Time, ts.Time)
+	}
+}
+
+func TestAIPrivacyCursorRejectsGarbage(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"not-base64!!", "aGVsbG8", "MTIzfA=="} {
+		if _, _, ok := decodeAIPrivacyCursor(raw); ok {
+			t.Errorf("decoded garbage cursor %q", raw)
+		}
+	}
+}
+
+func TestHandleListAIPrivacyContent_InvalidCursor400(t *testing.T) {
+	t.Parallel()
+	h, _, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?cursor=garbage!!", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestHandleListAIPrivacyContent_EmitsNextCursorOnlyWhenMoreRows(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	now := pgtype.Timestamptz{}
+	_ = now.Scan(time.Now())
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: randomUUID(), Title: "one", CreatedAt: now},
+		{ID: randomUUID(), Title: "two", CreatedAt: now},
+		{ID: randomUUID(), Title: "three", CreatedAt: now},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?page_size=2", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data []struct{ Title string } `json:"data"`
+		Meta struct {
+			NextCursor *string `json:"next_cursor"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Data) != 2 {
+		t.Fatalf("rows = %d, want 2 (limit+1 probe row must be trimmed)", len(resp.Data))
+	}
+	if resp.Meta.NextCursor == nil || *resp.Meta.NextCursor == "" {
+		t.Fatal("next_cursor missing despite more rows")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/me/ai-privacy/content?page_size=3", nil)
+	req = withAuthContext(req, user, tn)
+	w = httptest.NewRecorder()
+	h.HandleListAIPrivacyContent(w, req)
+	resp.Meta.NextCursor = nil
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Meta.NextCursor != nil {
+		t.Errorf("next_cursor = %v, want null when exhausted", *resp.Meta.NextCursor)
+	}
+}
+
+func TestHandleGetAIPrivacy_IncludeInventoriesFalse(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/me/ai-privacy?include_inventories=false", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleGetAIPrivacy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	if sessions.contentListCalls != 0 || sessions.cfvListCalls != 0 {
+		t.Errorf("inventory queries ran despite include_inventories=false: content=%d cfv=%d",
+			sessions.contentListCalls, sessions.cfvListCalls)
+	}
+}
+
+func TestHandleAdminListAIPrivacyContent_ReturnsOwnerRows(t *testing.T) {
+	t.Parallel()
+	h, sessions, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+	sessions.privacyContent = []gen.ListAIPrivacyContentForUserRow{
+		{ID: randomUUID(), Title: "other-user-post", AiExempt: true},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/ai-privacy/content", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleAdminListAIPrivacyContent(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data []struct {
+			Title         string `json:"title"`
+			OwnerUsername string `json:"owner_username"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Data) != 1 || resp.Data[0].OwnerUsername != "owner" {
+		t.Errorf("unexpected rows: %+v", resp.Data)
+	}
+}
+
+func TestHandleAdminListAIPrivacyUsers_Shape(t *testing.T) {
+	t.Parallel()
+	h, _, _, _ := newTestAgentHTTPHandlers(t)
+	user, tn := testUserAndPlatform()
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/ai-privacy/users", nil)
+	req = withAuthContext(req, user, tn)
+	w := httptest.NewRecorder()
+	h.HandleAdminListAIPrivacyUsers(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
 	}
 }

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -79,14 +80,14 @@ RETURNING id, content_id, space_id, author_user_id, parent_reply_id,
 `
 
 type CreateAMAParams struct {
-	SpaceID           pgtype.UUID `json:"space_id"`
-	AuthorUserID      pgtype.UUID `json:"author_user_id"`
-	Title             string      `json:"title"`
-	Slug              string      `json:"slug"`
-	Body              []byte      `json:"body"`
-	IsAnonymous       bool        `json:"is_anonymous"`
-	EditWindowMinutes int32       `json:"edit_window_minutes"`
-	AmaConfig         []byte      `json:"ama_config"`
+	SpaceID           pgtype.UUID     `json:"space_id"`
+	AuthorUserID      pgtype.UUID     `json:"author_user_id"`
+	Title             string          `json:"title"`
+	Slug              string          `json:"slug"`
+	Body              []byte          `json:"body"`
+	IsAnonymous       bool            `json:"is_anonymous"`
+	EditWindowMinutes int32           `json:"edit_window_minutes"`
+	AmaConfig         json.RawMessage `json:"ama_config"`
 }
 
 type CreateAMARow struct {
@@ -111,7 +112,7 @@ type CreateAMARow struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig         []byte             `json:"ama_config"`
+	AmaConfig         json.RawMessage    `json:"ama_config"`
 }
 
 // Ask an Expat (§88, ADR-096) — AMA queries on forum_threads.
@@ -186,7 +187,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_threads ft
 LEFT JOIN users u ON u.id = ft.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
@@ -216,11 +217,11 @@ type GetAMAByIDRow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 // =====================
@@ -327,7 +328,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_threads ft
 LEFT JOIN users u ON u.id = ft.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
@@ -339,16 +340,20 @@ WHERE ft.ama_config IS NOT NULL
  OR ft.ama_config->>'host_dest_country_id' = $1)
  AND ($2::text IS NULL
  OR ft.ama_config->>'host_profession' ILIKE '%' || $2 || '%')
- AND ($3::timestamptz IS NULL
- OR ft.created_at < $3)
+ AND (
+ ($3::timestamptz IS NULL)
+ OR (ft.created_at < $3)
+ OR (ft.created_at = $3 AND ($4::uuid IS NULL OR ft.id < $4))
+ )
 ORDER BY ft.created_at DESC, ft.id DESC
-LIMIT $4
+LIMIT $5
 `
 
 type ListActiveAMAsParams struct {
 	Dest            *string            `json:"dest"`
 	Profession      *string            `json:"profession"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
 }
 
@@ -374,11 +379,11 @@ type ListActiveAMAsRow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 func (q *Queries) ListActiveAMAs(ctx context.Context, arg ListActiveAMAsParams) ([]ListActiveAMAsRow, error) {
@@ -386,6 +391,7 @@ func (q *Queries) ListActiveAMAs(ctx context.Context, arg ListActiveAMAsParams) 
 		arg.Dest,
 		arg.Profession,
 		arg.CursorCreatedAt,
+		arg.CursorID,
 		arg.PageLimit,
 	)
 	if err != nil {
@@ -442,7 +448,7 @@ SELECT ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 FROM forum_threads ft
 LEFT JOIN users u ON u.id = ft.author_user_id
 LEFT JOIN user_profiles up ON up.user_id = ft.author_user_id
@@ -453,16 +459,20 @@ WHERE ft.ama_config IS NOT NULL
  OR ft.ama_config->>'host_dest_country_id' = $1)
  AND ($2::text IS NULL
  OR ft.ama_config->>'host_profession' ILIKE '%' || $2 || '%')
- AND ($3::timestamptz IS NULL
- OR ft.created_at < $3)
+ AND (
+ ($3::timestamptz IS NULL)
+ OR (ft.created_at < $3)
+ OR (ft.created_at = $3 AND ($4::uuid IS NULL OR ft.id < $4))
+ )
 ORDER BY ft.created_at DESC, ft.id DESC
-LIMIT $4
+LIMIT $5
 `
 
 type ListClosedAMAsParams struct {
 	Dest            *string            `json:"dest"`
 	Profession      *string            `json:"profession"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        pgtype.UUID        `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
 }
 
@@ -488,11 +498,11 @@ type ListClosedAMAsRow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 func (q *Queries) ListClosedAMAs(ctx context.Context, arg ListClosedAMAsParams) ([]ListClosedAMAsRow, error) {
@@ -500,6 +510,7 @@ func (q *Queries) ListClosedAMAs(ctx context.Context, arg ListClosedAMAsParams) 
 		arg.Dest,
 		arg.Profession,
 		arg.CursorCreatedAt,
+		arg.CursorID,
 		arg.PageLimit,
 	)
 	if err != nil {
@@ -586,7 +597,7 @@ RETURNING ft.id, ft.content_id, ft.space_id, ft.author_user_id,
  CASE WHEN ft.is_anonymous THEN NULL ELSE COALESCE(u.public_username, u.username) END AS author_username,
  CASE WHEN ft.is_anonymous THEN NULL ELSE up.avatar_url END AS author_avatar_url,
  (CASE WHEN ft.is_anonymous THEN false ELSE COALESCE(u.verified, false) END)::bool AS author_verified,
- (CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END)::text AS author_verification_type
+ CASE WHEN ft.is_anonymous THEN NULL ELSE u.verification_type END AS author_verification_type
 `
 
 type UpdateAMAParams struct {
@@ -618,11 +629,11 @@ type UpdateAMARow struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt              pgtype.Timestamptz `json:"deleted_at"`
-	AmaConfig              []byte             `json:"ama_config"`
+	AmaConfig              json.RawMessage    `json:"ama_config"`
 	AuthorUsername         interface{}        `json:"author_username"`
 	AuthorAvatarUrl        interface{}        `json:"author_avatar_url"`
 	AuthorVerified         bool               `json:"author_verified"`
-	AuthorVerificationType string             `json:"author_verification_type"`
+	AuthorVerificationType interface{}        `json:"author_verification_type"`
 }
 
 // =====================

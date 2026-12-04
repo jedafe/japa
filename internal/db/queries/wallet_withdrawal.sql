@@ -32,6 +32,10 @@ RETURNING *;
 SELECT * FROM wallet_withdrawals
 WHERE id = @id;
 
+-- name: GetWithdrawalByIdempotencyKey :one
+SELECT * FROM wallet_withdrawals
+WHERE idempotency_key = @idempotency_key;
+
 -- name: ListWithdrawalsByUser :many
 SELECT * FROM wallet_withdrawals
 WHERE user_id = @user_id
@@ -118,6 +122,13 @@ WHERE id = @id;
 -- name: ListWithdrawalFeeTiers :many
 SELECT * FROM wallet_withdrawal_fee_tiers
 WHERE is_active = true
+ORDER BY position, min_amount;
+
+-- name: ListAllWithdrawalFeeTiers :many
+-- Admin CRUD list — includes inactive rows so deactivated tiers remain
+-- inspectable and can be reactivated. Quote calculation uses the active-only
+-- ListWithdrawalFeeTiers query above.
+SELECT * FROM wallet_withdrawal_fee_tiers
 ORDER BY position, min_amount;
 
 -- name: InsertWithdrawalFeeTier :one

@@ -81,7 +81,7 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 		var id pgtype.UUID
 		if err := id.Scan(pid); err == nil {
 			if _, err := s.store.GetPathwayByID(ctx, id); err == nil {
-				return s.store.LinkPathwayToContent(ctx, id, contentID)
+				return s.linkAndPropagate(ctx, id, contentID, fieldValues)
 			}
 		}
 	}
@@ -126,7 +126,7 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 			return fmt.Errorf("credentialchecker: combination lookup: %w", err)
 		}
 	} else if id.Valid {
-		return s.store.LinkPathwayToContent(ctx, id, contentID)
+		return s.linkAndPropagate(ctx, id, contentID, fieldValues)
 	}
 
 	// A malformed steps field must not fail provisioning — a draft with
@@ -173,12 +173,24 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 		// concurrent auto-create lose with a 23505 — link the winner's
 		// row instead of reporting a failure for a settled outcome.
 		if id, lerr := s.store.PathwayIDForCombination(ctx, profID, issSpace, destSpace); lerr == nil && id.Valid {
-			return s.store.LinkPathwayToContent(ctx, id, contentID)
+			return s.linkAndPropagate(ctx, id, contentID, fieldValues)
 		}
 		return fmt.Errorf("credentialchecker: auto-create pathway for guide %s: %w", contentID, err)
 	}
 
 	return s.store.LinkPathwayToContent(ctx, created, contentID)
+}
+
+// linkAndPropagate stamps the canonical link, then runs editorial scalar
+// propagation for the republished guide (guide-tool-binding.md rules 2–3).
+// Newly provisioned rows skip propagation — creation seeded from the same
+// editorial values.
+func (s *Service) linkAndPropagate(ctx context.Context, pathwayID, contentID pgtype.UUID, fieldValues []byte) error {
+	if err := s.store.LinkPathwayToContent(ctx, pathwayID, contentID); err != nil {
+		return err
+	}
+
+	return s.store.PropagateEditorial(ctx, pathwayID, fieldValues)
 }
 
 // normalizeEditorialSteps converts the guide's pathway_steps repeater

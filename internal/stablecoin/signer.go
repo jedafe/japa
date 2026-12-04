@@ -178,6 +178,18 @@ func (s *Service) BuildMemberWithdrawal(ctx context.Context, userID pgtype.UUID,
 	if w == nil || w.Status != WalletStatusActive {
 		return SignableOp{}, ErrWalletNotSettleable
 	}
+	// §128.12: open backed-recovery obligations restrict only platform-mediated
+	// settlement paths. They never freeze or debit existing self-custody funds;
+	// the member can always move those externally with their passkey.
+	if rs := s.recovery(); rs != nil {
+		open, err := rs.HasOpenRecoveryCase(ctx, userID)
+		if err != nil {
+			return SignableOp{}, fmt.Errorf("stablecoin: recovery gate: %w", err)
+		}
+		if open {
+			return SignableOp{}, ErrBackedRecoveryOpen
+		}
+	}
 
 	// Withdrawal fee — gross-up is wrong here (member controls the send);
 	// the fee leg is carved out of the signed amount (§128.6).

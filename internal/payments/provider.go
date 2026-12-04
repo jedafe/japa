@@ -64,12 +64,13 @@ type PaymentResponse struct {
 
 // WebhookEvent represents a parsed webhook event from a payment provider.
 type WebhookEvent struct {
-	Provider    string
-	EventID     string
-	EventType   string // provider event type (charge.succeeded, payment_intent.succeeded, etc.)
-	ProviderRef string // transaction reference matching payments.provider_ref
-	Payload     map[string]interface{}
-	RawPayload  []byte
+	Provider             string
+	EventID              string
+	EventType            string // provider event type (charge.succeeded, payment_intent.succeeded, etc.)
+	ProviderRef          string // transaction reference matching payments.provider_ref
+	AlternateProviderRef string // canonical successor reference (Stripe checkout session → payment intent)
+	Payload              map[string]interface{}
+	RawPayload           []byte
 }
 
 // SubscriptionProvider is the subset of Provider capabilities needed for
@@ -224,7 +225,7 @@ func (p *PaystackProvider) CreateSubscriptionCheckout(ctx context.Context, req S
 		Email:       req.Email,
 		Currency:    req.Currency,
 		Plan:        req.PriceCode,
-		CallbackURL: req.ReturnURL,
+		CallbackURL: subscribedReturnURL(req.ReturnURL),
 		Metadata:    req.Metadata,
 	}
 	if payload.Currency == "" {
@@ -269,6 +270,22 @@ func (p *PaystackProvider) CreateSubscriptionCheckout(ctx context.Context, req S
 		CheckoutURL: apiResp.Data.AuthorizationURL,
 		Reference:   apiResp.Data.Reference,
 	}, nil
+}
+
+// subscribedReturnURL appends subscribed=1 to a post-checkout return URL.
+// The settings UI keys off this flag to show the "activation pending" notice
+// while the provider's first-charge webhook lands (§17 hosted checkout).
+func subscribedReturnURL(returnURL string) string {
+	if returnURL == "" {
+		return ""
+	}
+
+	sep := "?"
+	if strings.Contains(returnURL, "?") {
+		sep = "&"
+	}
+
+	return returnURL + sep + "subscribed=1"
 }
 
 // paystackSubscriptionResponse is the subset of GET /subscription/{code}
@@ -329,6 +346,12 @@ func (p *PaystackProvider) paystackEmailToken(ctx context.Context, code string) 
 func (p *PaystackProvider) paystackSubscriptionAction(ctx context.Context, code, action string) error {
 	token, err := p.paystackEmailToken(ctx, code)
 	if err != nil {
+		// Disabling a subscription Paystack no longer knows is already the
+		// goal state — swallow the not-found so the caller doesn't loop
+		// retries. Enable must still fail: a missing sub can't reactivate.
+		if action == "disable" && paystackErrIsNotFound(err) {
+			return nil
+		}
 		return err
 	}
 
@@ -367,10 +390,26 @@ func (p *PaystackProvider) paystackSubscriptionAction(ctx context.Context, code,
 	}
 
 	if !apiResp.Status {
+		// Same not-found goal-state swallow on the action call itself.
+		if action == "disable" && (resp.StatusCode == http.StatusNotFound || paystackMessageIsNotFound(apiResp.Message)) {
+			return nil
+		}
 		return fmt.Errorf("paystack error: %s", apiResp.Message)
 	}
 
 	return nil
+}
+
+// paystackErrIsNotFound reports whether a Paystack call error means the
+// referenced object is gone. Paystack signals this only via the message
+// text (status=false), occasionally an HTTP 404.
+func paystackErrIsNotFound(err error) bool {
+	return err != nil && paystackMessageIsNotFound(err.Error())
+}
+
+func paystackMessageIsNotFound(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "not found") || strings.Contains(m, "does not exist") || strings.Contains(m, "invalid subscription")
 }
 
 // CancelSubscription stops Paystack renewals. Paystack has no native
@@ -595,7 +634,7 @@ func (p *StripeProvider) CreateSubscriptionCheckout(ctx context.Context, req Sub
 	}
 
 	if req.ReturnURL != "" {
-		form += "&success_url=" + url.QueryEscape(req.ReturnURL+"?subscribed=1")
+		form += "&success_url=" + url.QueryEscape(subscribedReturnURL(req.ReturnURL))
 		form += "&cancel_url=" + url.QueryEscape(req.ReturnURL)
 	}
 
@@ -666,6 +705,13 @@ func (p *StripeProvider) stripeSetCancelAtPeriodEnd(ctx context.Context, subID s
 	}
 
 	if resp.StatusCode >= 400 {
+		// Canceling a subscription Stripe no longer knows (deleted after an
+		// expiry/cancel race) is already the goal state — swallow 404 so the
+		// caller doesn't loop retries. Reactivate must still fail: a missing
+		// sub can't be reactivated.
+		if resp.StatusCode == http.StatusNotFound && cancel {
+			return nil
+		}
 		return fmt.Errorf("stripe error (status %d): %s", resp.StatusCode, string(respBody))
 	}
 

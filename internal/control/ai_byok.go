@@ -200,6 +200,15 @@ func (h *Handlers) UpdateByokProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if input.DisplayName != nil {
+		trimmed := strings.TrimSpace(*input.DisplayName)
+		if trimmed == "" {
+			errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "display_name cannot be empty")
+			return
+		}
+		input.DisplayName = &trimmed
+	}
+
 	if input.Models != nil && !validateByokModels(*input.Models) {
 		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "models entries require a non-empty id")
 		return
@@ -222,6 +231,12 @@ func (h *Handlers) UpdateByokProvider(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ai.ErrByokProviderNotFound) {
 			errpkg.WriteError(w, http.StatusNotFound, "not_found", "BYOK provider not found")
+			return
+		}
+
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			errpkg.WriteError(w, http.StatusConflict, "duplicate_provider_type", "A BYOK provider for this type already exists")
 			return
 		}
 

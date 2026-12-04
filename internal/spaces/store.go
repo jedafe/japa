@@ -5,15 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/brand"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/rbac"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/wallet"
 )
 
@@ -793,9 +795,12 @@ func (s *Service) GetSpace(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByI
 // GetSpaceBySlug returns the space matching the given slug, scoped to the
 // platform.
 func (s *Service) GetSpaceBySlug(ctx context.Context, slug string) (gen.GetSpaceBySlugRow, error) {
-	space, err := s.read.GetSpaceBySlug(ctx,
-		slug,
-	)
+	space, err := s.read.GetSpaceBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "space", slug); ok {
+			space, err = s.read.GetSpaceBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetSpaceBySlugRow{}, fmt.Errorf("getting space by slug: %w", err)
 	}
@@ -807,6 +812,11 @@ func (s *Service) GetSpaceBySlug(ctx context.Context, slug string) (gen.GetSpace
 // it is public, active, and not soft-deleted (Section 47 public surface).
 func (s *Service) GetPublicSpaceBySlug(ctx context.Context, slug string) (gen.GetPublicSpaceBySlugRow, error) {
 	space, err := s.read.GetPublicSpaceBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "space", slug); ok {
+			space, err = s.read.GetPublicSpaceBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return gen.GetPublicSpaceBySlugRow{}, fmt.Errorf("getting public space by slug: %w", err)
 	}
@@ -830,7 +840,9 @@ func (s *Service) GetPublicSpaceByGeoCode(ctx context.Context, geoCode string) (
 // CreateSpace creates a new space. The caller is responsible for validating
 // the level and permission axes before calling this method.
 func (s *Service) CreateSpace(ctx context.Context, params gen.CreateSpaceParams) (gen.CreateSpaceRow, error) {
+	params.Slug = slugify(params.Slug)
 	s.coerceWikiOnlyAxes(ctx, &params)
+	s.coercePrimaryVerification(&params)
 
 	space, err := s.write.CreateSpace(ctx, params)
 	if err != nil {
@@ -853,7 +865,9 @@ func (s *Service) CreateSpaceWithOwner(
 	creatorUserID pgtype.UUID,
 	parentSpaceIDs []pgtype.UUID,
 ) (gen.CreateSpaceRow, error) {
+	params.Slug = slugify(params.Slug)
 	s.coerceWikiOnlyAxes(ctx, &params)
+	s.coercePrimaryVerification(&params)
 
 	// §05 amendment — member-created spaces stamp creator_user_id (the
 	// primary/member discriminator). Platform-seeded callers use plain
@@ -941,20 +955,14 @@ func (s *Service) maybeCreateSourceForSpace(ctx context.Context, space gen.Creat
 	}
 }
 
-var (
-	slugReplaceRe = regexp.MustCompile(`[^\w\s-]+`)
-	slugSpaceRe   = regexp.MustCompile(`[\s_]+`)
-	slugHyphenRe  = regexp.MustCompile(`-{2,}`)
-)
-
-// slugify converts a human-readable name to a URL-friendly slug.
+// slugify converts a human-readable name to the platform's canonical public
+// slug form. Blank input stays blank so required-field validation can reject
+// it instead of minting an "untitled" space.
 func slugify(name string) string {
-	s := strings.ToLower(strings.TrimSpace(name))
-	s = slugReplaceRe.ReplaceAllString(s, "")
-	s = slugSpaceRe.ReplaceAllString(s, "-")
-	s = slugHyphenRe.ReplaceAllString(s, "-")
-
-	return strings.Trim(s, "-")
+	if strings.TrimSpace(name) == "" {
+		return ""
+	}
+	return slugpkg.Slugify(name)
 }
 
 // CreateCity creates a city-level geo space under the given state. It is
@@ -1197,6 +1205,10 @@ func (s *Service) UpdateSpace(ctx context.Context, params gen.UpdateSpaceParams)
 // The caller is responsible for mapping a unique-violation (pgcode 23505)
 // to a 409. Ref: sections/39-space-types-university.md (admin slug rename).
 func (s *Service) UpdateSpaceSlug(ctx context.Context, id pgtype.UUID, slug string) (gen.UpdateSpaceSlugRow, error) {
+	slug = slugify(slug)
+	if slug == "" {
+		return gen.UpdateSpaceSlugRow{}, errors.New("slug is required")
+	}
 	space, err := s.write.UpdateSpaceSlug(ctx, gen.UpdateSpaceSlugParams{
 		ID: id,
 
@@ -1205,7 +1217,6 @@ func (s *Service) UpdateSpaceSlug(ctx context.Context, id pgtype.UUID, slug stri
 	if err != nil {
 		return gen.UpdateSpaceSlugRow{}, fmt.Errorf("updating space slug: %w", err)
 	}
-
 	return space, nil
 }
 
@@ -1440,6 +1451,95 @@ func (s *Service) IsOwner(ctx context.Context, spaceID, userID pgtype.UUID) (boo
 	return isOwner, nil
 }
 
+// VerifySpace marks a space verified (admin grant, POST
+// /admin/spaces/{id}/verify) and emits the space.verified webhook event
+// (Section 12). adminID is the administrator who granted the badge; vtype is
+// the space-scope taxonomy value (official|community|organization seeds) —
+// nil preserves any existing value.
+// Ref: sections/07-organization-profiles-claim-ownership.md (Verification Requests).
+func (s *Service) VerifySpace(ctx context.Context, id, adminID pgtype.UUID, vtype *string) error {
+	space, err := s.read.GetSpaceByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("fetching space for verify: %w", err)
+	}
+
+	rows, err := s.write.VerifySpace(ctx, gen.VerifySpaceParams{ID: id, VerificationType: vtype})
+	if err != nil {
+		return fmt.Errorf("verifying space: %w", err)
+	}
+	if rows == 0 {
+		// Already in the requested state (or a concurrent grant won the
+		// race) — the UPDATE's atomic predicate is the authority, not the
+		// possibly-stale replica read above. Skip the email/webhook.
+		return nil
+	}
+
+	// §07: the spaces index carries verified/verification_type — resync so
+	// search results reflect the badge grant immediately.
+	s.EnqueueSearchIndex(ctx, id, "index")
+
+	// Effective type = supplied value, else what the COALESCE preserved —
+	// the payload must not claim null while the row keeps its type.
+	effectiveType := vtype
+	if effectiveType == nil {
+		effectiveType = space.VerificationType
+	}
+
+	s.emitWebhook(ctx, "space.verified", map[string]any{
+		"space_id":          id,
+		"name":              space.Name,
+		"verification_type": effectiveType,
+		"verified_by":       adminID,
+	})
+
+	// Notify the space owner the badge was granted — §07 parity with the
+	// user/org grant emails (fire-and-forget, Rule 8).
+	s.enqueueVerifyEmail(ctx, id, space.Name, space.Slug, "space_verification_granted",
+		fmt.Sprintf("%s has been verified on %s", space.Name, brand.Get()),
+		"Your space \""+space.Name+"\" has been verified — the badge is now shown publicly on the space.\n")
+
+	return nil
+}
+
+// UnverifySpace revokes a space's verification badge, clears its type, and
+// emits the space.unverified webhook event (Section 12).
+// Ref: sections/07-organization-profiles-claim-ownership.md (Verification Requests).
+func (s *Service) UnverifySpace(ctx context.Context, id, adminID pgtype.UUID) error {
+	// Existence check — the UPDATE matches 0 rows on a missing/deleted id,
+	// which would otherwise emit space.unverified for a phantom space.
+	space, err := s.read.GetSpaceByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("fetching space for unverify: %w", err)
+	}
+
+	rows, err := s.write.UnverifySpace(ctx, id)
+	if err != nil {
+		return fmt.Errorf("unverifying space: %w", err)
+	}
+	if rows == 0 {
+		// Already unverified — the UPDATE's AND verified predicate is the
+		// atomic authority (a stale replica could show verified=false while
+		// the primary still holds the badge). Skip the webhook/email.
+		return nil
+	}
+
+	s.EnqueueSearchIndex(ctx, id, "index")
+
+	s.emitWebhook(ctx, "space.unverified", map[string]any{
+		"space_id":      id,
+		"name":          space.Name,
+		"unverified_by": adminID,
+	})
+
+	// Notify the space owner the badge was revoked — §07 parity with
+	// verification_revoked (fire-and-forget, Rule 8).
+	s.enqueueVerifyEmail(ctx, id, space.Name, space.Slug, "space_verification_revoked",
+		fmt.Sprintf("Verification removed from %s on %s", space.Name, brand.Get()),
+		"The verification badge on your space \""+space.Name+"\" has been removed by our review team.\n")
+
+	return nil
+}
+
 // Join adds the user as a member of the space.
 func (s *Service) Join(ctx context.Context, spaceID, userID pgtype.UUID) error {
 	if _, err := s.write.AddSpaceMember(ctx, gen.AddSpaceMemberParams{
@@ -1575,6 +1675,57 @@ func (s *Service) CountSpaceStats(ctx context.Context, spaceIDs []pgtype.UUID, g
 	return stats, nil
 }
 
+// ListSpaceMemberAvatars returns up to perSpace latest approved members'
+// avatar URLs per space — the /spaces directory card's avatar stack (§05
+// hub-redesign). One batched query per page of spaces. viewerID carries
+// the roster's profile_visibility/user_blocks gates (BLK-006); pass an
+// invalid UUID for guests.
+func (s *Service) ListSpaceMemberAvatars(ctx context.Context, viewerID pgtype.UUID, spaceIDs []pgtype.UUID, perSpace int32) (map[string][]string, error) {
+	out := make(map[string][]string, len(spaceIDs))
+	if len(spaceIDs) == 0 {
+		return out, nil
+	}
+	if perSpace <= 0 || perSpace > 20 {
+		perSpace = 4
+	}
+
+	rows, err := s.read.ListSpaceMemberAvatarBatch(ctx, gen.ListSpaceMemberAvatarBatchParams{
+		ViewerID: viewerID,
+		SpaceIds: spaceIDs,
+		PerSpace: perSpace,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing space member avatars: %w", err)
+	}
+
+	for _, r := range rows {
+		out[r.SpaceID.String()] = r.Avatars
+	}
+
+	return out, nil
+}
+
+// CountUpcomingSpaceEvents returns published, upcoming calendar entry
+// counts per space — the directory card's "Upcoming events" stat row (§05
+// hub-redesign).
+func (s *Service) CountUpcomingSpaceEvents(ctx context.Context, spaceIDs []pgtype.UUID) (map[string]int32, error) {
+	out := make(map[string]int32, len(spaceIDs))
+	if len(spaceIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.read.CountUpcomingSpaceEvents(ctx, spaceIDs)
+	if err != nil {
+		return nil, fmt.Errorf("counting upcoming space events: %w", err)
+	}
+
+	for _, r := range rows {
+		out[r.SpaceID.String()] = r.UpcomingCount
+	}
+
+	return out, nil
+}
+
 // SpaceMemberRow represents a space member with user profile information.
 type SpaceMemberRow struct {
 	UserID           pgtype.UUID        `json:"user_id"`
@@ -1660,6 +1811,21 @@ func (s *Service) RemoveModerator(ctx context.Context, spaceID, userID pgtype.UU
 	}
 
 	return nil
+}
+
+// UserExists reports whether a user id resolves to a live account —
+// the invitee check for POST /spaces/{slug}/invites' user_id path (a
+// non-existent id would otherwise fail the FK on insert; a deleted
+// account shouldn't receive invites).
+func (s *Service) UserExists(ctx context.Context, userID pgtype.UUID) (bool, error) {
+	row, err := s.read.GetUserByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("getting user by id: %w", err)
+	}
+	return row.Status != "deleted", nil
 }
 
 // GetUserIDByUsername resolves a username to a user ID within the platform.
@@ -1872,4 +2038,166 @@ func (s *Service) SpaceIndexSignals(ctx context.Context, spaceID pgtype.UUID) (m
 	}
 
 	return int(row.MemberCount), int(row.PostCount), int(row.ForumCount), int(row.QuestionCount), nil
+}
+
+// ---------------------------------------------------------------------------
+// Space Contributors (§05 hub-redesign amendment — "Top contributors" card)
+// ---------------------------------------------------------------------------
+
+// ListSpaceContributors returns the top contributors to a space — authors
+// of published contents, non-anonymous forum threads, and approved wiki
+// revisions grouped by author and ordered by contribution count.
+func (s *Service) ListSpaceContributors(ctx context.Context, spaceID pgtype.UUID, limit int32) ([]gen.ListSpaceContributorsRow, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 5
+	}
+	rows, err := s.read.ListSpaceContributors(ctx, gen.ListSpaceContributorsParams{
+		SpaceID:   spaceID,
+		PageLimit: limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing space contributors: %w", err)
+	}
+	return rows, nil
+}
+
+// ---------------------------------------------------------------------------
+// Space Invites (§05 hub-redesign amendment — custom spaces only)
+// ---------------------------------------------------------------------------
+
+// CreateSpaceInvite records a pending member→user invite. The caller-side
+// checks (member inviter, custom space, invitee not a member, no pending
+// dupe) happen in the handler — this is the raw insert.
+func (s *Service) CreateSpaceInvite(ctx context.Context, spaceID, inviterID, inviteeID pgtype.UUID) (gen.SpaceInvite, error) {
+	row, err := s.write.CreateSpaceInvite(ctx, gen.CreateSpaceInviteParams{
+		SpaceID:   spaceID,
+		InviterID: inviterID,
+		InviteeID: inviteeID,
+	})
+	if err != nil {
+		return gen.SpaceInvite{}, fmt.Errorf("creating space invite: %w", err)
+	}
+	return row, nil
+}
+
+// GetPendingSpaceInvite returns the pending invite for (space, invitee) —
+// pgx.ErrNoRows maps to found=false so callers can branch without importing
+// pgx.
+func (s *Service) GetPendingSpaceInvite(ctx context.Context, spaceID, inviteeID pgtype.UUID) (gen.SpaceInvite, bool, error) {
+	row, err := s.read.GetPendingSpaceInvite(ctx, gen.GetPendingSpaceInviteParams{
+		SpaceID:   spaceID,
+		InviteeID: inviteeID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.SpaceInvite{}, false, nil
+		}
+		return gen.SpaceInvite{}, false, fmt.Errorf("getting pending space invite: %w", err)
+	}
+	return row, true, nil
+}
+
+// ListSpaceInvites returns pending invites on a space (owner/moderator view).
+func (s *Service) ListSpaceInvites(ctx context.Context, spaceID pgtype.UUID, limit, offset int32) ([]gen.ListSpaceInvitesRow, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.read.ListSpaceInvites(ctx, gen.ListSpaceInvitesParams{
+		SpaceID:    spaceID,
+		PageLimit:  limit,
+		PageOffset: offset,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing space invites: %w", err)
+	}
+	return rows, nil
+}
+
+// ListSpaceInvitesByInvitee returns a user's pending invites across spaces.
+func (s *Service) ListSpaceInvitesByInvitee(ctx context.Context, inviteeID pgtype.UUID, limit, offset int32) ([]gen.ListSpaceInvitesByInviteeRow, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.read.ListSpaceInvitesByInvitee(ctx, gen.ListSpaceInvitesByInviteeParams{
+		InviteeID:  inviteeID,
+		PageLimit:  limit,
+		PageOffset: offset,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing space invites by invitee: %w", err)
+	}
+	return rows, nil
+}
+
+// DeclineSpaceInvite flips a pending invite to 'declined' — invitee-scoped,
+// so a caller can only decline their own invite. found=false means no
+// pending invite for (id, invitee).
+func (s *Service) DeclineSpaceInvite(ctx context.Context, id, inviteeID pgtype.UUID) (gen.SpaceInvite, bool, error) {
+	row, err := s.write.DeclineSpaceInvite(ctx, gen.DeclineSpaceInviteParams{
+		ID:        id,
+		InviteeID: inviteeID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.SpaceInvite{}, false, nil
+		}
+		return gen.SpaceInvite{}, false, fmt.Errorf("declining space invite: %w", err)
+	}
+	return row, true, nil
+}
+
+// RevokeSpaceInvite flips a pending invite to 'revoked' — space-scoped so
+// an admin of one space can't revoke another's. found=false means no
+// pending invite for (id, space).
+func (s *Service) RevokeSpaceInvite(ctx context.Context, id, spaceID pgtype.UUID) (gen.SpaceInvite, bool, error) {
+	row, err := s.write.RevokeSpaceInvite(ctx, gen.RevokeSpaceInviteParams{
+		ID:      id,
+		SpaceID: spaceID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.SpaceInvite{}, false, nil
+		}
+		return gen.SpaceInvite{}, false, fmt.Errorf("revoking space invite: %w", err)
+	}
+	return row, true, nil
+}
+
+// ResolveSpaceInvite flips a pending invite to a terminal status
+// ('accepted'|'declined'|'revoked'). found=false means the invite was not
+// pending (already resolved or unknown id).
+func (s *Service) ResolveSpaceInvite(ctx context.Context, id pgtype.UUID, status string) (gen.SpaceInvite, bool, error) {
+	row, err := s.write.ResolveSpaceInvite(ctx, gen.ResolveSpaceInviteParams{
+		ID:     id,
+		Status: status,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.SpaceInvite{}, false, nil
+		}
+		return gen.SpaceInvite{}, false, fmt.Errorf("resolving space invite: %w", err)
+	}
+	return row, true, nil
+}
+
+// ListSpaceLeaders returns the space's leadership — owners first, then
+// moderators — for the hub's "Space leaders" sidebar card.
+func (s *Service) ListSpaceLeaders(ctx context.Context, spaceID pgtype.UUID, limit int32) ([]gen.ListSpaceLeadersRow, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 10
+	}
+	rows, err := s.read.ListSpaceLeaders(ctx, gen.ListSpaceLeadersParams{
+		SpaceID:   spaceID,
+		PageLimit: limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing space leaders: %w", err)
+	}
+	return rows, nil
 }

@@ -2,6 +2,7 @@ package university_courses
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -10,6 +11,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // Store wraps the sqlc-generated queries for university course catalog and
@@ -135,9 +137,12 @@ func (s *Store) GetOfferingByID(ctx context.Context, id pgtype.UUID) (CourseOffe
 
 // GetOfferingBySlug returns a course offering by its platform-scoped slug.
 func (s *Store) GetOfferingBySlug(ctx context.Context, slug string) (CourseOffering, error) {
-	row, err := s.read.GetCourseOfferingBySlug(ctx,
-		slug,
-	)
+	row, err := s.read.GetCourseOfferingBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "university_course_offering", slug); ok {
+			row, err = s.read.GetCourseOfferingBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return CourseOffering{}, fmt.Errorf("university_courses: get offering by slug: %w", err)
 	}
@@ -164,10 +169,29 @@ func (s *Store) CountOfferingsByUniversity(ctx context.Context, universityID, an
 // GetPublishedOfferingBySlugs returns a published offering scoped to a
 // university slug — the canonical nested-route lookup.
 func (s *Store) GetPublishedOfferingBySlugs(ctx context.Context, universitySlug, offeringSlug string) (CourseOffering, error) {
-	row, err := s.read.GetPublishedCourseOfferingBySlugs(ctx, gen.GetPublishedCourseOfferingBySlugsParams{
+	params := gen.GetPublishedCourseOfferingBySlugsParams{
 		UniversitySlug: universitySlug,
 		OfferingSlug:   offeringSlug,
-	})
+	}
+	row, err := s.read.GetPublishedCourseOfferingBySlugs(ctx, params)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		resolvedUniversity, universityRenamed := slugredirect.Resolve(ctx, s.read, "space", universitySlug)
+		resolvedOffering, offeringRenamed := slugredirect.Resolve(ctx, s.read, "university_course_offering", offeringSlug)
+		for _, candidate := range [][2]string{
+			{resolvedUniversity, resolvedOffering},
+			{resolvedUniversity, offeringSlug},
+			{universitySlug, resolvedOffering},
+		} {
+			if (!universityRenamed || candidate[0] == universitySlug) && (!offeringRenamed || candidate[1] == offeringSlug) {
+				continue
+			}
+			params.UniversitySlug, params.OfferingSlug = candidate[0], candidate[1]
+			row, err = s.read.GetPublishedCourseOfferingBySlugs(ctx, params)
+			if err == nil || !errors.Is(err, pgx.ErrNoRows) {
+				break
+			}
+		}
+	}
 	if err != nil {
 		return CourseOffering{}, fmt.Errorf("university_courses: get published offering: %w", err)
 	}

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -349,7 +350,7 @@ type ListJobApplicationsByJobRow struct {
 	ApplicantEmail            string             `json:"applicant_email"`
 	ApplicantVerified         bool               `json:"applicant_verified"`
 	ApplicantVerificationType *string            `json:"applicant_verification_type"`
-	SubmissionFields          []byte             `json:"submission_fields"`
+	SubmissionFields          json.RawMessage    `json:"submission_fields"`
 }
 
 // =====================================================================

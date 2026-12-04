@@ -78,7 +78,7 @@ var ValidWidgetTypes = []string{
 	"academy_tracks",          // academy_tracks table
 	"community_digest",        // digest_editions table (§84)
 	"reviews",                 // reviews table (§29)
-	"comparisons",             // comparison_items table (§30)
+	"comparisons",             // published public comparison articles, contents+comparison_content_metadata (§30)
 	"community_organisations", // community_organisations table (§07/§101)
 	"mentor_spotlight",        // mentorship_profiles table (§102)
 	// --- Extended: form/widget types ---

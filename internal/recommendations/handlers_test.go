@@ -242,7 +242,11 @@ func TestContentURL(t *testing.T) {
 	}{
 		{"blog_post", "my-post", "/blog/my-post"},
 		{"forum_thread", "my-thread", "/thread/my-thread"},
-		{"story", "my-story", "/content/my-story"},
+		{"story", "my-story", "/story/my-story"},
+		{"guide", "my-guide", "/guide/my-guide"},
+		{"list", "my-list", "/list/my-list"},
+		{"news", "my-news", "/news/my-news"},
+		{"page", "about", "/about"},
 		{"", "no-type", "/content/no-type"},
 	}
 	for _, c := range cases {

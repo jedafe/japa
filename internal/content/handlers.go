@@ -39,6 +39,7 @@ import (
 	rssmodel "github.com/jedafe/japa/internal/rss/model"
 	"github.com/jedafe/japa/internal/spam"
 	"github.com/jedafe/japa/internal/timeparse"
+	"github.com/jedafe/japa/internal/toollink"
 	"github.com/jedafe/japa/internal/visitor"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -71,7 +72,7 @@ type MentionNotifier interface {
 		actorID pgtype.UUID,
 		subjectType string,
 		subjectID pgtype.UUID,
-		subjectURL, actorName, actorAvatar string,
+		subjectURL string,
 	) error
 }
 
@@ -86,13 +87,23 @@ type Handlers struct {
 	AsynqClient         TaskEnqueueClient
 	SpamPipeline        *spam.SpamPipeline
 	settings            *config.Settings
-	checker             FeatureChecker       // nil falls back to system_settings
-	notifier            MentionNotifier      // nil disables mention notifications (test-only)
-	spaceChecker        SpacePostChecker     // nil disables space posting-perm checks (BUG-003)
-	spaceMatcher        SpaceKeywordMatcher  // nil disables auto-assign by keyword matching
-	tagResolver         TagSlugResolver      // nil disables bulk tag_slugs resolution (BUG-006)
-	mentionCheckers     *mentions.DBCheckers // nil disables privacy filtering (BUG-004)
-	guideCategoryLister GuideCategoryLister  // nil disables guide category listing
+	checker             FeatureChecker           // nil falls back to system_settings
+	notifier            MentionNotifier          // nil disables mention notifications (test-only)
+	spaceChecker        SpacePostChecker         // nil disables space posting-perm checks (BUG-003)
+	spaceMatcher        SpaceKeywordMatcher      // nil disables auto-assign by keyword matching
+	tagResolver         TagSlugResolver          // nil disables bulk tag_slugs resolution (BUG-006)
+	mentionCheckers     *mentions.DBCheckers     // nil disables privacy filtering (BUG-004)
+	guideCategoryLister GuideCategoryLister      // nil disables guide category listing
+	toolLinker          toollink.Binder          // nil disables guide tool_links emission
+	comparisonJSONLD    ComparisonJSONLDResolver // nil leaves comparison rows on the generic template path
+}
+
+// ComparisonJSONLDResolver produces the dynamic matrix JSON-LD document for
+// a comparison content row. Implemented by comparison.Service through the
+// server composition root so content does not import comparison (comparison
+// already imports content).
+type ComparisonJSONLDResolver interface {
+	ResolveComparisonJSONLDByContentID(ctx context.Context, contentID pgtype.UUID, canonicalURL string) (json.RawMessage, error)
 }
 
 // TagSlugResolver resolves tag slugs to tag IDs within a platform (Section 14).
@@ -263,6 +274,13 @@ func (h *Handlers) SetGuideCategoryLister(l GuideCategoryLister) {
 	h.guideCategoryLister = l
 }
 
+// SetToolLinker injects the guide↔tool reverse binder (fan-out over the
+// per-tool implementations, wired in server.go —
+// conventions/guide-tool-binding.md). Nil disables tool_links emission.
+func (h *Handlers) SetToolLinker(b toollink.Binder) {
+	h.toolLinker = b
+}
+
 // NewHandlers creates Handlers with the given Service.
 func NewHandlers(service *Service) *Handlers {
 	return &Handlers{Service: service}
@@ -271,6 +289,12 @@ func NewHandlers(service *Service) *Handlers {
 // SetSpamPipeline injects the spam detection pipeline for content safety checks.
 func (h *Handlers) SetSpamPipeline(p *spam.SpamPipeline) {
 	h.SpamPipeline = p
+}
+
+// SetComparisonJSONLDResolver wires the dynamic comparison matrix JSON-LD
+// provider used for comparison content rows.
+func (h *Handlers) SetComparisonJSONLDResolver(r ComparisonJSONLDResolver) {
+	h.comparisonJSONLD = r
 }
 
 // SetSettings injects the settings service for reading content.max_tags.
@@ -344,6 +368,11 @@ func canModifyContent(r *http.Request, userID, authorID, createdByID pgtype.UUID
 	return false
 }
 
+func hasContentPermission(r *http.Request, userID pgtype.UUID, perm string) bool {
+	resolver := rbac.FromContext(r.Context())
+	return resolver != nil && resolver.HasPermission(r.Context(), userID, perm)
+}
+
 // resolveBotAuthor validates an author_id override supplied on create/update
 // requests. Returns the resolved bot user ID, or writes the error response
 // and returns ok=false. The override is bots-only: authorship as a real
@@ -380,6 +409,8 @@ func isStoryModerator(r *http.Request, userID pgtype.UUID) bool {
 func handleServiceError(w http.ResponseWriter, err error) {
 	// §80 wiki-only space types reject community writes with 409.
 	var wikiOnly interface{ WikiOnlySpace() bool }
+	var reviewErr *reviewValidationError
+	isReviewValidation := errors.As(err, &reviewErr)
 
 	switch {
 	case errors.As(err, &wikiOnly):
@@ -390,6 +421,10 @@ func handleServiceError(w http.ResponseWriter, err error) {
 			"This content was modified by someone else. Reload and retry.")
 	case errors.Is(err, ErrDuplicateContent):
 		errpkg.WriteError(w, http.StatusConflict, "duplicate_content", "Content with this body already exists")
+	case errors.Is(err, ErrDuplicateReview):
+		errpkg.WriteError(w, http.StatusConflict, "duplicate_review", "You already have a review for this product — edit the existing review instead")
+	case isReviewValidation:
+		errpkg.WriteError(w, http.StatusBadRequest, reviewErr.Error(), "Invalid review product, rating, or providers")
 	case errors.Is(err, ErrOrgPostForbidden):
 		errpkg.WriteError(w, http.StatusForbidden, "org_post_forbidden", "Your organization role doesn't allow posting on its behalf")
 	case errors.Is(err, ErrEditWindowExpired):
@@ -408,6 +443,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
 			"One or more space IDs do not belong to this platform")
 	case errors.Is(err, ErrMissingRequiredFields):
 		errpkg.WriteError(w, http.StatusBadRequest, "missing_required_fields", err.Error())
+	case errors.Is(err, ErrInvalidStoryMetadata):
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_story_metadata", err.Error())
 	case errors.Is(err, ErrInvalidGuideCategory):
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_guide_category", err.Error())
 	case errors.Is(err, ErrInvalidMediaReference):
@@ -804,7 +841,7 @@ func (h *Handlers) dispatchMentionNotifications(ctx context.Context, authorID, c
 			"mention.content", "",
 			authorID,
 			"content", contentID,
-			"", "", "",
+			"",
 		); err != nil {
 			slog.Warn("content: failed to dispatch mention.content notification", "user_id", m.ID.String(), "error", err)
 		}
@@ -1086,6 +1123,22 @@ func (h *Handlers) CreateContent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// §80/001073: review creation carries its own review.create node in
+	// addition to the route's generic content.create grant (same pattern as
+	// story.create/list.create — the composer must not bypass RBAC).
+	if input.ContentType == TypeReview {
+		allowed := false
+		if resolver := rbac.FromContext(r.Context()); resolver != nil {
+			allowed = resolver.IsSuperAdmin(r.Context(), user.UserID) ||
+				resolver.HasPermission(r.Context(), user.UserID, "review.create")
+		}
+		if !allowed {
+			errpkg.WriteError(w, http.StatusForbidden, "review_permission_required",
+				"Your account isn't allowed to create reviews — contact an administrator if you need access")
+			return
+		}
+	}
+
 	// §42: a flagged-off content type can't be created — generalized from
 	// the U17 list.enabled killswitch to every mapped type. The
 	// list_feature_disabled error code stays stable for lists.
@@ -1127,6 +1180,13 @@ func (h *Handlers) CreateContent(w http.ResponseWriter, r *http.Request) {
 		}
 
 		input.FieldValues = fv
+	}
+
+	if input.ContentType == TypeReview {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, input.FieldValues, reviewStatusRequiresComplete(input.Status)); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
+			return
+		}
 	}
 
 	if !IsValidStatus(input.Status) {
@@ -1525,6 +1585,10 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if content.ContentType == TypeReview {
+		content.FieldValues = hydrateReviewFieldValues(r.Context(), h.Service.read, content.FieldValues)
+	}
+
 	// Enriched response DTO — mirrors GET /blog/{slug} (author name, avatar,
 	// space, tags, excerpt, featured image URL, series navigation) so the
 	// shared /content/[slug] page can render every CPT single the same way.
@@ -1584,8 +1648,8 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 		"author_ai_disclosed": content.AuthorPersonaDisclosure != nil && *content.AuthorPersonaDisclosure == "disclosed",
 		"space_name":          content.SpaceName,
 		"space_slug":          content.SpaceSlug,
-		"space_avatar_url":    mediaURL(content.SpaceAvatarStorageBucket, content.SpaceAvatarStoragePath),
-		"organization":        orgRefFrom(content.OrganizationID, content.OrganizationName, content.OrganizationSlug, content.OrganizationLogoStorageBucket, content.OrganizationLogoStoragePath, content.OrganizationVerified, content.OrganizationVerificationType),
+		"space_avatar_url":    MediaURL(content.SpaceAvatarStorageBucket, content.SpaceAvatarStoragePath),
+		"organization":        OrgRefFrom(content.OrganizationID, content.OrganizationName, content.OrganizationSlug, content.OrganizationLogoStorageBucket, content.OrganizationLogoStoragePath, content.OrganizationVerified, content.OrganizationVerificationType),
 		"excerpt":             ExcerptFromBody(content.Body, content.BodyHtml, 160),
 		// §43 page-level gate — the frontend emits noindex when false so
 		// thin/unpublished content can't be indexed via discovered URLs;
@@ -1724,6 +1788,22 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 		resp["deleted_user_ids"] = erasedIDs
 	}
 
+	// Guide↔tool reverse binding (conventions/guide-tool-binding.md):
+	// tool-category guides carry the bound tool entities plus their
+	// effective projection values so every surface resolves the link
+	// identically instead of re-implementing per-category lookups.
+	// Best-effort — a binder failure degrades to no tool_links rather
+	// than failing the content read.
+	if content.ContentType == TypeGuide && h.toolLinker != nil && (content.GuideCategory != nil || guideHasToolSlug(content.FieldValues)) {
+		if links, lErr := h.toolLinker.GuideToolLinks(r.Context(), content.ID, guideCategoryOrEmpty(content.GuideCategory), content.FieldValues); lErr == nil {
+			if len(links) > 0 {
+				resp["tool_links"] = links
+			}
+		} else {
+			slog.Warn("content: tool link resolution failed", "slug", slug, "guide_category", guideCategoryOrEmpty(content.GuideCategory), "error", lErr)
+		}
+	}
+
 	// JSON-LD structured data (Section 14 / Section 26). Resolve the
 	// admin-managed template for the content's schema type (seeded template
 	// keys are schema.org names — Article, JobPosting, ... — so the
@@ -1731,7 +1811,25 @@ func (h *Handlers) GetContent(w http.ResponseWriter, r *http.Request) {
 	// values plus any scalar custom_fields (EAV) it carries. Best-effort: a
 	// missing template or resolution error degrades to no json_ld field.
 	// Emitted as a sibling of `data` for frontend consumption.
-	if jsonLd, jErr := h.Service.ResolveJSONLD(r.Context(), jsonldTemplateKey(content.ContentType), contentJSONLDFields(content)); jErr == nil {
+	var jsonLd json.RawMessage
+	var jErr error
+	if content.ContentType == TypeComparison && h.comparisonJSONLD != nil {
+		// §30: comparison JSON-LD is dynamic — the provider resolves the
+		// WebPage/ItemList template and injects every populated matrix cell.
+		// The URL is the canonical public comparisons route even when this
+		// payload was requested through the generic content endpoint.
+		baseURL := strings.TrimRight(h.SiteURL, "/")
+		if baseURL == "" {
+			baseURL = strings.TrimRight(clientip.ForwardedBaseURL(r, ""), "/")
+		}
+		jsonLd, jErr = h.comparisonJSONLD.ResolveComparisonJSONLDByContentID(
+			r.Context(), content.ID, baseURL+"/comparisons/"+content.Slug,
+		)
+	} else {
+		jsonLd, jErr = h.Service.ResolveJSONLD(r.Context(), jsonldTemplateKey(content.ContentType), contentJSONLDFields(content))
+	}
+
+	if jErr == nil {
 		// §14 list amendment: the {{field}} interpolator only emits strings,
 		// so itemListElement/numberOfItems are injected from
 		// field_values.items after template resolution.
@@ -1937,7 +2035,11 @@ func (h *Handlers) ListContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		contents, err = h.Service.ListContentsBySpace(r.Context(), spaceID, cursor, limit, filter)
+		var contentTypes []string
+		if contentType != "" {
+			contentTypes = []string{contentType}
+		}
+		contents, err = h.Service.ListContentsBySpace(r.Context(), spaceID, cursor, cursorID, limit, contentTypes, filter)
 	} else if contentType != "" {
 		// §14: ?sort=popular orders by view_count (offset pagination);
 		// ?sort=roadmap ranks by the resolved VisitorContext journey signals
@@ -1956,12 +2058,12 @@ func (h *Handlers) ListContent(w http.ResponseWriter, r *http.Request) {
 		results, searchErr := h.Service.SearchContents(r.Context(), q, limit, filter)
 		if searchErr != nil {
 			slog.Warn("content: Meilisearch search failed, falling back to ILIKE", "error", searchErr, "query", q)
-			contents, err = h.Service.ListContents(r.Context(), q, cursor, limit, filter)
+			contents, err = h.Service.ListContents(r.Context(), q, cursor, cursorID, limit, filter)
 		} else {
 			contents = results
 		}
 	} else {
-		contents, err = h.Service.ListContents(r.Context(), q, cursor, limit, filter)
+		contents, err = h.Service.ListContents(r.Context(), q, cursor, cursorID, limit, filter)
 	}
 
 	if err != nil {
@@ -2120,6 +2222,26 @@ func (h *Handlers) UpdateContent(w http.ResponseWriter, r *http.Request) {
 		}
 
 		input.FieldValues = fv
+	}
+
+	if prevContent.ContentType == TypeReview {
+		effectiveStatus := prevContent.Status
+		if input.Status != "" {
+			effectiveStatus = input.Status
+		}
+		if len(input.FieldValues) > 0 || reviewStatusRequiresComplete(effectiveStatus) {
+			// Unlike listicles (§14 list amendment), review field_values PATCHes
+			// replace the object wholesale; validating a merged object here would
+			// bless a write that drops product/providers from the stored row.
+			effectiveReviewFields := prevContent.FieldValues
+			if len(input.FieldValues) > 0 {
+				effectiveReviewFields = input.FieldValues
+			}
+			if err := validateReviewFieldValues(r.Context(), h.Service.read, effectiveReviewFields, reviewStatusRequiresComplete(effectiveStatus)); err != nil {
+				errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Invalid review product, rating, or providers")
+				return
+			}
+		}
 	}
 
 	// Derive plain-text body from body_html when the client sends only
@@ -2626,11 +2748,44 @@ func (h *Handlers) PublishContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The route accepts either content.publish or story.verify so story
+	// moderators can approve stories. Keep non-story publishes scoped to
+	// content.publish — story.verify must not become a generic publish grant.
+	if prevContent.ContentType != TypeStory && !hasContentPermission(r, user.UserID, "content.publish") {
+		errpkg.WriteError(w, http.StatusForbidden, "forbidden", "You do not have permission to publish content")
+		return
+	}
+
 	// BUG-003: only the author, super-admins, or content.edit_any holders
-	// may publish this content.
-	if !canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any") {
+	// may publish this content. §79 adds story.verify as a publication
+	// approval node for stories — otherwise the story review queue could
+	// verify a submission but never approve it live.
+	canPublish := canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any")
+	if !canPublish && prevContent.ContentType == TypeStory {
+		canPublish = isStoryModerator(r, user.UserID)
+	}
+	if !canPublish {
 		errpkg.WriteError(w, http.StatusForbidden, "not_author", "You can only publish your own content")
 		return
+	}
+
+	if prevContent.ContentType == TypeReview {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, prevContent.FieldValues, true); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Review product, rating, and providers are required before publishing")
+			return
+		}
+	}
+
+	// §79: a story's destination country is structural — without it the
+	// story_meta row cannot exist and the post would vanish from the wall.
+	// Drafts may be incomplete, but a publish/review transition must reject
+	// the row instead of clamping it into an unrecoverable queue state.
+	if prevContent.ContentType == TypeStory {
+		_, target := effectiveStoryJourney(prevContent.FieldValues, prevContent.SourceCountry, prevContent.TargetCountry)
+		if target == nil || *target == "" {
+			errpkg.WriteError(w, http.StatusBadRequest, "missing_destination", "Destination country is required before publishing a story")
+			return
+		}
 	}
 
 	// §79: author-facing publish of a story lands in in_review (moderation
@@ -2804,9 +2959,27 @@ func (h *Handlers) ScheduleContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any") {
+	// Same route widening rule as publish: story.verify may schedule stories,
+	// but non-story scheduling still requires content.schedule.
+	if prevContent.ContentType != TypeStory && !hasContentPermission(r, user.UserID, "content.schedule") {
+		errpkg.WriteError(w, http.StatusForbidden, "forbidden", "You do not have permission to schedule content")
+		return
+	}
+
+	canSchedule := canModifyContent(r, user.UserID, prevContent.AuthorID, prevContent.CreatedByUserID, "content.edit_any")
+	if !canSchedule && prevContent.ContentType == TypeStory {
+		canSchedule = isStoryModerator(r, user.UserID)
+	}
+	if !canSchedule {
 		errpkg.WriteError(w, http.StatusForbidden, "not_author", "You can only schedule your own content")
 		return
+	}
+
+	if prevContent.ContentType == TypeReview {
+		if err := validateReviewFieldValues(r.Context(), h.Service.read, prevContent.FieldValues, true); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, err.Error(), "Review product, rating, and providers are required before scheduling")
+			return
+		}
 	}
 
 	// BUG-CE-011: scheduling is a publish transition — the body must meet
@@ -3255,7 +3428,7 @@ func (h *Handlers) dispatchReactionNotification(ctx context.Context, content gen
 		"content.reaction", content.Title,
 		actorID,
 		"content", content.ID,
-		"", "", "",
+		"",
 	); err != nil {
 		slog.Warn("content: failed to dispatch content.reaction notification", "content_id", content.ID.String(), "error", err)
 	}
@@ -4368,7 +4541,15 @@ func (h *Handlers) UpdateContentSpaces(w http.ResponseWriter, r *http.Request) {
 		AdditionalSpaceIDs []string `json:"additional_space_ids"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	// This decoder is deliberately strict — the only endpoint in the
+	// platform where DisallowUnknownFields applies. The empty-decode state
+	// (no primary, no additionals) IS the destructive clear-all contract
+	// below, so a wrong-shaped body (e.g. {"spaces":[...]}) would otherwise
+	// decode to all-empty fields and silently unbind every space with a
+	// 200. Unknown keys must reject, never clear.
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
 		return
 	}

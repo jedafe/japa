@@ -391,7 +391,7 @@ func (h *Handlers) ImportSubscribers(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if _, err := h.Service.CreateSubscriberDirect(r.Context(), email, nil, SourceImport); err != nil {
-			slog.Warn("newsletter import: skip email", "email", email, "error", err)
+			slog.Warn("newsletter import: skip email", "error", err)
 
 			skipped++
 
@@ -475,13 +475,14 @@ func (h *Handlers) DeleteSubscriber(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 // ListCampaigns returns newsletter campaigns for the platform with pagination.
-// GET /admin/newsletter/campaigns?page_size=&offset=&status=
+// GET /admin/newsletter/campaigns?page_size=&offset=&status=&search=
 // Returns the standard paginated envelope {items, total, total_pages} so the
 // admin DataTable can render serverSide pagination (§22, ADR-080 §3).
 func (h *Handlers) ListCampaigns(w http.ResponseWriter, r *http.Request) {
 	limit := int(parsePageSize(r))
 	offset := int(parseOffset(r))
 	status := r.URL.Query().Get("status")
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
 
 	// Validate the status filter against the allowed enum if provided.
 	if status != "" {
@@ -500,7 +501,7 @@ func (h *Handlers) ListCampaigns(w http.ResponseWriter, r *http.Request) {
 		page = (offset / limit) + 1
 	}
 
-	campaigns, total, err := h.Service.AdminListCampaigns(r.Context(), status, page, limit)
+	campaigns, total, err := h.Service.AdminListCampaigns(r.Context(), status, search, page, limit)
 	if err != nil {
 		slog.Error("listing newsletter campaigns", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list campaigns")
@@ -578,6 +579,14 @@ func (h *Handlers) CreateCampaign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// §62: scheduled_at must be in the future — a past date isn't a
+	// schedule, it's a typo that would fire immediately via ProcessAt.
+	if scheduledInPast(input.ScheduledAt, time.Now()) {
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error",
+			"scheduled_at must be in the future")
+		return
+	}
+
 	// If body is not provided but html is, wrap html in a jsonb body.
 	if len(input.Body) == 0 && input.HTML != "" {
 		input.Body = json.RawMessage(`{"html":` + jsonString(input.HTML) + `}`)
@@ -606,6 +615,58 @@ func (h *Handlers) CreateCampaign(w http.ResponseWriter, r *http.Request) {
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// patchEffectiveStatus decides which status a PATCH applies. An explicit
+// non-empty status wins; otherwise a scheduled_at on a draft auto-promotes
+// to 'scheduled' — §62, mirroring CreateCampaign so the delayed-queue
+// enqueue actually fires (a draft carrying a date silently never sends).
+func patchEffectiveStatus(existingStatus string, status *string, scheduledAt *time.Time) *string {
+	if status != nil && *status != "" {
+		return status
+	}
+	if scheduledAt != nil && existingStatus == CampaignDraft {
+		s := CampaignScheduled
+		return &s
+	}
+	return status
+}
+
+// scheduledMissingTime reports whether a PATCH leaves the campaign in
+// 'scheduled' with no scheduled_at — a §62 violation: the delayed-queue
+// claim (ClaimNewsletterScheduledSend) matches on scheduled_at, so a NULL
+// row can never fire. The effective time may come from the request body
+// or from a date already stored on the row.
+func scheduledMissingTime(resulting string, patchTime *time.Time, existingValid bool) bool {
+	return resulting == CampaignScheduled && patchTime == nil && !existingValid
+}
+
+// scheduledInPast reports whether a supplied scheduled_at is not in the
+// future. A past time isn't "scheduled" — ProcessAt fires it immediately,
+// so a typo'd date would silently send the campaign NOW. Reject at the
+// boundary instead; only the request-supplied time is checked (a stored
+// past time on an unrelated PATCH must not block edits).
+func scheduledInPast(t *time.Time, now time.Time) bool {
+	return t != nil && !t.After(now)
+}
+
+// segmentPatchError validates the RESULTING campaign segment for a PATCH,
+// mirroring CreateCampaign's checks (§62/ADR-080 §3): unknown values and
+// scoped segments ('space'/'tag') without segment_id are rejected — the
+// send worker can only fail on them loudly at send time. Returns "" when
+// the resulting state is valid.
+func segmentPatchError(segment string, segmentIDValid bool) string {
+	switch segment {
+	case SegmentAll, SegmentProSubscribers:
+		return ""
+	case SegmentSpace, SegmentTag:
+		if segmentIDValid {
+			return ""
+		}
+		return "segment_id is required when segment is 'space' or 'tag'"
+	default:
+		return "segment must be one of: all, space, tag, pro_subscribers"
+	}
 }
 
 // UpdateCampaign updates an existing newsletter campaign.
@@ -658,6 +719,12 @@ func (h *Handlers) UpdateCampaign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// §62: supplying scheduled_at on a draft is a schedule request —
+	// promote it to 'scheduled' (mirrors CreateCampaign) so the post-update
+	// enqueue fires. Without this the row stayed 'draft' carrying a date
+	// the delayed queue never claims — a schedule that silently never sent.
+	body.Status = patchEffectiveStatus(existing.Status, body.Status, body.ScheduledAt)
+
 	if body.Status != nil && *body.Status != "" {
 		next := *body.Status
 		allowed := false
@@ -698,6 +765,71 @@ func (h *Handlers) UpdateCampaign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	// §62 invariant: a 'scheduled' campaign must carry scheduled_at —
+	// otherwise ClaimNewsletterScheduledSend can never match it and the
+	// send silently never fires. The effective time may come from this
+	// request or from a date already stored on the row.
+	if scheduledMissingTime(resulting, body.ScheduledAt, existing.ScheduledAt.Valid) {
+		errpkg.WriteError(w, http.StatusBadRequest, "scheduled_at_required",
+			"Scheduling a campaign requires scheduled_at")
+		return
+	}
+
+	// §62: a supplied scheduled_at must be in the future — ProcessAt fires
+	// a past date immediately, so a typo'd date would silently send NOW.
+	if scheduledInPast(body.ScheduledAt, time.Now()) {
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error",
+			"scheduled_at must be in the future")
+		return
+	}
+
+	// §62/ADR-080 §3: validate the RESULTING segment the way CreateCampaign
+	// does. An unknown value or a scoped segment without segment_id would
+	// store a campaign the send worker can only fail on (loudly) at send
+	// time — reject it here instead.
+	effectiveSegment := existing.Segment
+	if body.Segment != nil && *body.Segment != "" {
+		effectiveSegment = *body.Segment
+	}
+
+	effectiveSegmentID := existing.SegmentID
+	if body.SegmentID != nil && *body.SegmentID != "" {
+		effectiveSegmentID = pgtype.UUID{}
+		if err := effectiveSegmentID.Scan(*body.SegmentID); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "validation_error",
+				"segment_id must be a UUID")
+			return
+		}
+	}
+	if msg := segmentPatchError(effectiveSegment, effectiveSegmentID.Valid); msg != "" {
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", msg)
+		return
+	}
+
+	// Empty strings are semantically "unset" for the COALESCE'd fields — a
+	// non-nil "" pointer writes '' past COALESCE, bypassing the enums above
+	// ({segment:""} → worker "unknown segment" failure; {status:""} → CHECK
+	// violation → 500; {name:""} → blank campaign row).
+	if body.Segment != nil && *body.Segment == "" {
+		body.Segment = nil
+	}
+	if body.SegmentID != nil && *body.SegmentID == "" {
+		body.SegmentID = nil
+	}
+	if body.Status != nil && *body.Status == "" {
+		body.Status = nil
+	}
+	if body.Name != nil && *body.Name == "" {
+		body.Name = nil
+	}
+	if body.Subject != nil && *body.Subject == "" {
+		body.Subject = nil
+	}
+	if body.HTML != nil && *body.HTML == "" {
+		body.HTML = nil
+	}
+	// preview_text is exempt: '' is a legitimate clear (it renders blank).
 
 	campaign, err := h.Service.UpdateCampaign(r.Context(), id, UpdateCampaignInput{
 		Name:        body.Name,
@@ -885,7 +1017,7 @@ func (h *Handlers) HandleUnsubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub, err := h.Service.GetPreferencesByUserID(r.Context(), u.UserID)
+	sub, err := h.Service.GetPreferencesForUser(r.Context(), u.UserID)
 	if err != nil || !strings.EqualFold(sub.Email, email) {
 		errpkg.WriteError(w, http.StatusForbidden, "forbidden", "You can only unsubscribe your own address without a token")
 		return
@@ -909,7 +1041,7 @@ func (h *Handlers) HandleGetPreferences(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	subscriber, err := h.Service.GetPreferencesByUserID(r.Context(), u.UserID)
+	subscriber, err := h.Service.GetPreferencesForUser(r.Context(), u.UserID)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusNotFound, "not_found", "No subscription found")
 		return
@@ -929,7 +1061,7 @@ func (h *Handlers) HandleUpdatePreferences(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	subscriber, err := h.Service.GetPreferencesByUserID(r.Context(), u.UserID)
+	subscriber, err := h.Service.GetPreferencesForUser(r.Context(), u.UserID)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusNotFound, "not_found", "No subscription found")
 		return
@@ -1061,7 +1193,7 @@ func (h *Handlers) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	case "bounce":
 		if err := h.Service.MarkBounced(r.Context(), payload.Email); err != nil {
 			releaseDedupe()
-			slog.Error("newsletter webhook: mark bounced", "email", payload.Email, "error", err)
+			slog.Error("newsletter webhook: mark bounced", "error", err)
 			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to mark bounced")
 
 			return
@@ -1069,7 +1201,7 @@ func (h *Handlers) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	case "complaint":
 		if err := h.Service.MarkComplained(r.Context(), payload.Email); err != nil {
 			releaseDedupe()
-			slog.Error("newsletter webhook: mark complained", "email", payload.Email, "error", err)
+			slog.Error("newsletter webhook: mark complained", "error", err)
 			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to mark complained")
 
 			return
@@ -1079,7 +1211,7 @@ func (h *Handlers) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		// analytics (§62 schema). campaign_id must reference an existing
 		// campaign — arbitrary IDs would poison counters.
 		if payload.CampaignID == "" {
-			slog.Warn("newsletter webhook: "+payload.EventType+" event missing campaign_id", "email", payload.Email)
+			slog.Warn("newsletter webhook: " + payload.EventType + " event missing campaign_id")
 			break
 		}
 		var cid pgtype.UUID

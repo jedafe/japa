@@ -28,6 +28,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/features"
+	rssmodel "github.com/jedafe/japa/internal/rss/model"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/visitor"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -601,18 +602,14 @@ func (h *Handlers) serveFromCache(ctx context.Context, key string, limit int, w 
 	return true
 }
 
-// contentURL builds the frontend URL for a trending content item. Blog posts
-// use /blog/{slug}, forum threads use /thread/{slug}, everything else uses
-// /content/{slug} (matches apps/main OverviewView.contentUrl).
+// contentURL builds the frontend URL for a trending content item through the
+// shared ADR-058 route-prefix map. Page Builder pages keep their canonical
+// root-level /{slug} form; unknown types fall back to /content/{slug}.
 func contentURL(contentType, slug string) string {
-	switch contentType {
-	case "blog_post":
-		return "/blog/" + slug
-	case "forum_thread":
-		return "/thread/" + slug
-	default:
-		return "/content/" + slug
+	if contentType == "page" {
+		return "/" + slug
 	}
+	return rssmodel.LinkPathFor(contentType) + slug
 }
 
 // loadToolMap loads a JSON slug→string map from system_settings. Returns

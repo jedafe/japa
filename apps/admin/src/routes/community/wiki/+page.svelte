@@ -12,6 +12,7 @@
 	import { useCountries } from '#lib/utils/countries.svelte.js';
 	import { initTabParam } from '#lib/utils/url-sync.svelte.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
+	import { normalizeSlugInput, suggestSlug } from '@japaconnect/ui';
 	import { hasPermission, isPermissionsLoaded } from '#lib/stores/permissions.svelte.js';
 	import { Eye, CheckCircle, XCircle, Sparkles, Lock, LockOpen, Star, StarOff, FileDiff, Trash2 , History } from 'lucide-svelte';
 	import type { ActionItem, BulkAction, FilterDef } from '#lib/components/ui/data-table/index.js';
@@ -601,22 +602,15 @@
 	let genCategories = $state<Array<{ value: string; label: string }>>([]);
 	let generating = $state(false);
 
-	function slugify(s: string): string {
-		return s
-			.toLowerCase()
-			.trim()
-			.replace(/[^a-z0-9]+/g, '-')
-			.replace(/^-+|-+$/g, '');
-	}
 
 	function onGenTitleInput(e: Event) {
 		genPageTitle = (e.currentTarget as HTMLInputElement).value;
-		if (!genSlugTouched) genPageSlug = slugify(genPageTitle);
+		if (!genSlugTouched) genPageSlug = suggestSlug(genPageTitle);
 	}
 
 	function onGenSlugInput(e: Event) {
 		genSlugTouched = true;
-		genPageSlug = slugify((e.currentTarget as HTMLInputElement).value);
+		genPageSlug = normalizeSlugInput((e.currentTarget as HTMLInputElement).value);
 	}
 
 	// Canonical category list for the space (university spaces get a
@@ -1004,7 +998,7 @@
 		load: async (params) => {
 			const qs = new URLSearchParams();
 			// EntityPage's params.page is 0-based; the backend page param is 1-based.
-			qs.set('page', String(params.page + 1));
+			qs.set('page', String(params.page));
 			if (params.pageSize) qs.set('limit', String(params.pageSize));
 			if (params.q) qs.set('q', params.q);
 			if (params.sort) qs.set('sort', params.sort);
@@ -1223,7 +1217,7 @@
 		load: async (params) => {
 			const qs = new URLSearchParams();
 			// EntityPage's params.page is 0-based; the backend page param is 1-based.
-			qs.set('page', String(params.page + 1));
+			qs.set('page', String(params.page));
 			if (params.pageSize) qs.set('limit', String(params.pageSize));
 			if (params.q) qs.set('q', params.q);
 			if (params.sort) qs.set('sort', params.sort);

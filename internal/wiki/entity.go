@@ -24,6 +24,7 @@ import (
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // EntityRef identifies an entity row: slug for most kinds, id for kinds
@@ -854,6 +855,11 @@ func (s *Store) createEntityPageBound(ctx context.Context, kind string, entityID
 // template/category page on first write — shared by the prose and ops
 // submit paths.
 func (s *Service) ensureEntityPage(ctx context.Context, userID pgtype.UUID, cfg gen.GetWikiTypeConfigForKindRow, ref EntityRef, typeSlug, pageSlug string) (gen.GetEntityWikiPageRow, error) {
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return gen.GetEntityWikiPageRow{}, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
+	}
+
 	kind := ref.Kind
 	page, err := s.store.read.GetEntityWikiPage(ctx, gen.GetEntityWikiPageParams{
 		EntityType: &kind, EntityID: ref.ID, PageSlug: pageSlug,

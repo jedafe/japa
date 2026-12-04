@@ -319,9 +319,16 @@ var defaultWebhookEventCatalog = []map[string]string{
 	// Organizations (§07)
 	{"key": "organization.verified", "label": "Organization Verified", "description": "When an organization is verified"},
 	{"key": "organization.unverified", "label": "Organization Unverified", "description": "When an organization's verification is revoked"},
+	// Spaces (§05/§07)
+	{"key": "space.verified", "label": "Space Verified", "description": "When a space is verified"},
+	{"key": "space.unverified", "label": "Space Unverified", "description": "When a space's verification is revoked"},
 	// Payments (§17)
 	{"key": "payment.succeeded", "label": "Payment Succeeded", "description": "When a payment succeeds"},
 	{"key": "payment.failed", "label": "Payment Failed", "description": "When a payment fails"},
+	// Subscriptions (§17 lifecycle — emitted by webhook handlers + expiry sweep)
+	{"key": "subscription.created", "label": "Subscription Created", "description": "When a subscription is activated by a provider webhook"},
+	{"key": "subscription.canceled", "label": "Subscription Canceled", "description": "When the provider ends a subscription"},
+	{"key": "subscription.expired", "label": "Subscription Expired", "description": "When the expiry sweep ends a subscription past its entitlement window"},
 	// Forum (§08) — non-PII
 	{"key": "forum.thread.created", "label": "Forum Thread Created", "description": "When a new forum thread is created"},
 	{"key": "forum.thread.updated", "label": "Forum Thread Updated", "description": "When a forum thread is updated"},

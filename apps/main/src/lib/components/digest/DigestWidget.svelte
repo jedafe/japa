@@ -30,7 +30,6 @@
 
 	let clientDigest = $state<DigestEdition | null | undefined>(undefined);
 	let clientResolved = $state(false);
-	let errored = $state(false);
 
 	const enabled = $derived(!!page.data.features?.['digest.enabled']);
 	const digest = $derived(ssrDigest !== undefined ? ssrDigest : clientDigest);
@@ -44,7 +43,6 @@
 	$effect(() => {
 		const id = spaceId;
 		clientDigest = undefined;
-		errored = false;
 		if (!enabled || ssrDigest !== undefined) {
 			// Feature off, or SSR provided the digest — no client fetch needed.
 			clientResolved = true;
@@ -58,14 +56,13 @@
 				if (cancelled) return;
 				if (res.data) {
 					clientDigest = res.data;
-				} else if (res.error?.code === 'no_digest' || res.status === 404) {
-					// No published digest for this destination yet — not a real error.
+				} else {
+					// no_digest 404 or any fetch failure — render nothing
+					// (a dead empty card is noise; BUG-016).
 					clientDigest = null;
-				} else if (res.error) {
-					errored = true;
 				}
 			} catch {
-				if (!cancelled) errored = true;
+				if (!cancelled) clientDigest = null;
 			} finally {
 				if (!cancelled) clientResolved = true;
 			}
@@ -108,16 +105,7 @@
 			{/if}
 		</p>
 	</a>
-{:else if !errored}
-	<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-		<div class="flex items-center gap-2">
-			<Newspaper size={18} class="text-[var(--color-muted)]" />
-			<span class="text-sm font-semibold text-[var(--color-foreground)]">
-				{t('digest.widget_title', 'Community Digest')}
-			</span>
-		</div>
-		<p class="mt-2 text-xs text-[var(--color-text-subtle)]">
-			{t('digest.widget_empty', 'No digest available yet')}
-		</p>
-	</div>
 {/if}
+<!-- No digest yet (or a fetch error) renders nothing — a dead
+     "No digest available yet" card on every space feed is noise;
+     the widget appears once a published edition exists (audit BUG-016). -->

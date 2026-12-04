@@ -31,7 +31,8 @@
 		AlertCircle,
 		ArrowLeft,
 		CheckCircle2,
-		MapPin
+		MapPin,
+		PanelRight
 	} from 'lucide-svelte';
 	import { RelativeTime, Modal } from '#lib/components/ui/index.js';
 	import type { ServiceBooking } from '#lib/types/index.js';
@@ -58,6 +59,9 @@
 		packagesEnabled: boolean;
 		/** Clear the ?b= selection (mobile back). */
 		onClose: () => void;
+		/** Toggle the conversation-details rail/drawer (the workbenches own
+		 *  the rail — when omitted, the header stays mobile-only). */
+		onToggleDetails?: () => void;
 	}
 
 	let {
@@ -67,7 +71,8 @@
 		packagesEnabled,
 		viewerId,
 		viewerEmail = '',
-		onClose
+		onClose,
+		onToggleDetails
 	}: Props = $props();
 	const b = $derived(booking);
 
@@ -152,11 +157,21 @@
 	}
 
 	// Every booking mutation carries an idempotency key (Rule 9 — the
-	// cancel/complete/respond/dispute routes replay on retry). One key per
-	// attempt so a failure followed by a retry replays instead of
-	// double-firing the transition + fee-settle tasks.
-	function idemHeaders(): Record<string, string> {
-		return { 'Idempotency-Key': crypto.randomUUID() };
+	// cancel/complete/respond/dispute routes sit behind
+	// mw.IdempotencyMiddleware, which dedupes BY key). The key must stay
+	// stable across retries of the same action — a fresh key per request
+	// makes a response-lost retry re-execute and double-enqueue the
+	// fee-settle tasks. Memoize per booking+action; a different action
+	// mints its own key.
+	const idemKeys = new Map<string, string>();
+	function idemHeaders(action: string): Record<string, string> {
+		const k = `${b.id}:${action}`;
+		let key = idemKeys.get(k);
+		if (!key) {
+			key = crypto.randomUUID();
+			idemKeys.set(k, key);
+		}
+		return { 'Idempotency-Key': key };
 	}
 
 	// Svelte 5: $state must not be set in finally (no re-render) — set
@@ -203,7 +218,7 @@
 		actionError = '';
 		const res = await api.post(`/me/service-bookings/${b.id}/cancel`, {
 			reason: cancelNote.trim()
-		}, idemHeaders());
+		}, idemHeaders('cancel'));
 		if (res.error) {
 			busy = false;
 			actionError = res.error.message ?? t('bookings.action_failed', 'Action failed');
@@ -221,7 +236,7 @@
 		actionError = '';
 		const res = await api.post(`/me/service-bookings/${b.id}/dispute`, {
 			reason: disputeReason.trim()
-		}, idemHeaders());
+		}, idemHeaders('dispute'));
 		if (res.error) {
 			busy = false;
 			actionError = res.error.message ?? t('bookings.action_failed', 'Action failed');
@@ -243,7 +258,7 @@
 		const res = await api.post<ServiceBooking>(`/me/service-bookings/${b.id}/respond`, {
 			action,
 			...(note.trim() ? { note: note.trim() } : {})
-		}, idemHeaders());
+		}, idemHeaders(`respond:${action}`));
 		if (res.error) {
 			busy = false;
 			actionError = res.error.message ?? t('bookings.action_failed', 'Action failed');
@@ -271,7 +286,7 @@
 	async function completeBooking() {
 		busy = true;
 		actionError = '';
-		const res = await api.post<ServiceBooking>(`/me/service-bookings/${b.id}/complete`, {}, idemHeaders());
+		const res = await api.post<ServiceBooking>(`/me/service-bookings/${b.id}/complete`, {}, idemHeaders('complete'));
 		if (res.error) {
 			busy = false;
 			actionError = res.error.message ?? t('bookings.action_failed', 'Action failed');
@@ -283,14 +298,29 @@
 	}
 </script>
 
-<div class="flex items-center gap-2 border-b border-[var(--color-border)] px-4 py-2 sm:hidden">
+<div
+	class="flex items-center gap-2 border-b border-[var(--color-border)] px-4 py-2 {onToggleDetails
+		? ''
+		: 'sm:hidden'}"
+>
 	<button
 		type="button"
 		onclick={onClose}
-		class="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-muted)] hover:text-[var(--color-text)]"
+		class="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-muted)] hover:text-[var(--color-text)] sm:hidden"
 	>
 		<ArrowLeft class="rtl:-scale-x-100" size={14} /> {t('messages.back', 'Back')}
 	</button>
+	{#if onToggleDetails}
+		<button
+			type="button"
+			onclick={onToggleDetails}
+			class="ms-auto grid h-8 w-8 place-items-center rounded-[var(--radius)] text-[var(--color-muted)] hover:bg-[var(--color-surface-subtle)]"
+			aria-label={t('hub.details_toggle', 'Conversation details')}
+			title={t('hub.details_toggle', 'Conversation details')}
+		>
+			<PanelRight size={16} />
+		</button>
+	{/if}
 </div>
 
 <div class="space-y-4 p-4">

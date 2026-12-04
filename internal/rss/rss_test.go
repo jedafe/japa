@@ -322,3 +322,46 @@ func TestHTMLToTextExcerpt(t *testing.T) {
 		})
 	}
 }
+
+func TestTypeFeedsIncludesNewsRouteFamily(t *testing.T) {
+	t.Parallel()
+
+	var found bool
+	for _, feed := range model.TypeFeeds() {
+		if feed.Prefix == "news" {
+			found = true
+			if feed.ContentType != "news" || feed.Label != "News" {
+				t.Fatalf("news feed registration = %+v, want content type news and label News", feed)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("TypeFeeds missing the /news/feed.xml registration")
+	}
+	if got := model.LinkPathFor("news"); got != "/news/" {
+		t.Fatalf("LinkPathFor(news) = %q, want /news/", got)
+	}
+}
+
+func TestTypeFeedsIncludesReviewRouteFamily(t *testing.T) {
+	t.Parallel()
+
+	var found bool
+	for _, feed := range model.TypeFeeds() {
+		if feed.Prefix == "review" {
+			found = true
+			if feed.ContentType != "review" || feed.Label != "Reviews" {
+				t.Fatalf("review feed registration = %+v, want content type review and label Reviews", feed)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("TypeFeeds missing the /review/feed.xml registration")
+	}
+	if got := model.LinkPathFor("review"); got != "/review/" {
+		t.Fatalf("LinkPathFor(review) = %q, want /review/", got)
+	}
+	if got := model.ContentTypeFeatureFlag["review"]; got != "feature.jce" {
+		t.Fatalf("review feature flag = %q, want feature.jce", got)
+	}
+}

@@ -1,6 +1,6 @@
 import { apiGet, apiList, ApiError, type ApiContext } from '#lib/server/api.js';
 import type { MeProfile, PrivacySettings, AffiliateEarnings, GeoCountry, NotificationPreference, MentorProfile, Payment, DeviceInfo } from '#lib/types/index.js';
-import type { AIPrivacyStatus } from '#lib/ai/agentTypes.js';
+import type { AgentCapabilities, AIPrefs, AIPrivacyContentItem, AIPrivacyCustomFieldValueItem, AIPrivacyStatus } from '#lib/ai/agentTypes.js';
 
 /**
  * Server-only loader registry — one entry per settings section that needs
@@ -12,6 +12,15 @@ import type { AIPrivacyStatus } from '#lib/ai/agentTypes.js';
  *
  * Ref: japaconnect-engineering/sections/23-main-site-frontend.md (Settings hub)
  */
+async function privacyInventory<T>(ctx: ApiContext, path: string): Promise<{ items: T[]; meta?: import('#lib/types/index.js').ListMeta; error: boolean }> {
+	try {
+		const result = await apiList<T>(ctx, path);
+		return { ...result, error: false };
+	} catch {
+		return { items: [], meta: undefined, error: true };
+	}
+}
+
 export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unknown>> = {
 	profile: (ctx) => apiGet<MeProfile>(ctx, '/me').catch(() => null),
 	account: (ctx) => apiGet<MeProfile>(ctx, '/me').catch(() => null),
@@ -77,12 +86,22 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 	// PUT /me/ai-privacy).
 	ai: async (ctx) => ({
 		privacy: {
-			privacy: await apiGet<AIPrivacyStatus>(ctx, '/me/ai-privacy').catch(() => ({ profile_ai_exempt: false })),
-			profile: await apiGet<MeProfile>(ctx, '/me').catch(() => ({ id: '' }))
+			// include_inventories=false: the embedded first pages are exempt-only
+			// while the management UI needs all rows via the dedicated routes —
+			// skipping them avoids four duplicate inventory queries per load.
+			privacy: await apiGet<AIPrivacyStatus>(ctx, '/me/ai-privacy?include_inventories=false').catch(() => ({ profile_ai_exempt: false })),
+			profile: await apiGet<MeProfile>(ctx, '/me').catch(() => ({ id: '' })),
+			contentInventory: await privacyInventory<AIPrivacyContentItem>(ctx, '/me/ai-privacy/content?page_size=10'),
+			cfvInventory: await privacyInventory<AIPrivacyCustomFieldValueItem>(ctx, '/me/ai-privacy/custom-field-values?page_size=10')
 		},
 		keys: {
 			providers: await apiGet<unknown>(ctx, '/ai/byok/providers').catch(() => []),
 			keys: await apiGet<unknown>(ctx, '/me/ai-keys').catch(() => [])
+		},
+		preferences: {
+			prefs: await apiGet<AIPrefs>(ctx, '/me/ai-preferences').catch(() => ({})),
+			capabilities: await apiGet<AgentCapabilities>(ctx, '/ai/agent/capabilities')
+				.catch(() => ({ tools: [], categories: [], geo_context: null }))
 		}
 	}),
 	// Section 77 / ADR-074 — registered mobile push devices (Devices settings section).
@@ -267,23 +286,24 @@ export const SETTINGS_LOADERS: Record<string, (ctx: ApiContext) => Promise<unkno
 	// §127 / ADR-139: member ATProto state — {enabled, status, did, handle,
 	// created_at} plus app passwords and OAuth grants. The list routes 404
 	// on a member with no atproto account, so they're only fetched once the
-	// status reports enabled — and each leg still degrades independently.
+	// status reports an existing account — credentials remain manageable
+	// while the identity is disabled — and each leg still degrades independently.
 	atproto: async (ctx) => {
 		// The profile's username drives the enable-form handle preview —
 		// enable fails 400 invalid_handle when it can't be a DNS-legal
 		// local part, so the section needs it up front (§127 validHandle).
 		const [status, profile] = await Promise.all([
-			apiGet<{ enabled?: boolean }>(ctx, '/me/atproto').catch(() => null),
+			apiGet<{ enabled?: boolean; status?: string }>(ctx, '/me/atproto').catch(() => null),
 			apiGet<MeProfile>(ctx, '/me').catch(() => null)
 		]);
-		const enabled = status?.enabled === true;
+		const hasAccount = status?.status != null && status.status !== 'none' && status.status !== 'tombstone';
 		return {
 			status,
 			username: profile?.username ?? '',
-			appPasswords: enabled
+			appPasswords: hasAccount
 				? await apiGet<unknown[]>(ctx, '/me/atproto/app-passwords').catch(() => [] as unknown[])
 				: [],
-			oauthSessions: enabled
+			oauthSessions: hasAccount
 				? await apiGet<unknown[]>(ctx, '/me/atproto/oauth-sessions').catch(() => [] as unknown[])
 				: []
 		};

@@ -401,6 +401,7 @@ func (a *ProcessorAdapter) PopulateWikiFacts(ctx context.Context, spaceID string
 			FieldID:    fieldID,
 			EntityType: "space",
 			EntityID:   space.ID,
+			Source:     "seed",
 		}
 		switch ft {
 		case "number":

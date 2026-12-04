@@ -5,7 +5,7 @@
 //
 //   - user.read_profile    — read a user's public profile + public custom fields
 //   - user.update_profile  — update own profile fields (self only)
-//   - user.read_own_fields — read own private fields (self only)
+//   - user.read_own_fields — read own non-exempt fields (self only)
 //
 // Privacy: user.read_profile targets a user entity, so it registers a
 // PrivacyTargetFunc that extracts the user_id. The executor's privacy gate
@@ -178,17 +178,14 @@ type userReadOwnFieldsArgs struct {
 }
 
 // UserReadOwnFieldsHandler returns a ToolHandler that reads the calling
-// user's own custom field values (including private/ai_exempt fields that
-// would normally be filtered). This is self-only: the user_id in the
-// arguments MUST match the calling user's ID.
-//
-// Unlike custom_field_values.read (which filters ai_exempt values), this
-// tool shows the user their own private fields — the user has the right to
-// see their own data. The privacy gate is not registered because the
-// target is always self.
+// user's own non-exempt custom field values. This is self-only: the user_id
+// in the arguments MUST match the calling user's ID. The executor privacy
+// gate blocks the call when the caller's users row is ai_exempt, and
+// individual ai_exempt values are filtered here — owning data does not
+// create an exception to sending it to an external AI provider.
 func UserReadOwnFieldsHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
-		if deps == nil || deps.CustomFields == nil {
+		if deps == nil || deps.CustomFields == nil || deps.Users == nil {
 			return errorToolResult("custom_fields_unavailable", "custom fields service is not configured"), nil
 		}
 
@@ -207,44 +204,30 @@ func UserReadOwnFieldsHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("not_self", "user.read_own_fields can only read the calling user's own fields"), nil
 		}
 
-		// Read the user's own field values. Unlike the generic
-		// custom_field_values.read handler, this does NOT filter
-		// ai_exempt values — the user can see their own private data.
-		cfvs, err := deps.CustomFields.ListFieldValuesByEntity(ctx, "user_profile", userID)
+		// ADR-064a: user_profile CFVs key entity_id to user_profiles.id, not
+		// users.id. Resolve the profile row before reading values.
+		profileID, err := deps.Users.GetProfileID(ctx, userID)
+		if err != nil {
+			return errorToolResult("profile_not_found", err.Error()), nil
+		}
+
+		cfvs, err := deps.CustomFields.ListFieldValuesByEntity(ctx, "user_profile", profileID)
+		if err != nil {
+			return errorToolResult("own_fields_read_failed", err.Error()), nil
+		}
+		// Include values attached directly to the users row as well as the
+		// normal ADR-064a profile-row attachment shape.
+		direct, err := deps.CustomFields.ListFieldValuesByEntity(ctx, "user", userID)
 		if err != nil {
 			return errorToolResult("own_fields_read_failed", err.Error()), nil
 		}
 
-		results := make([]map[string]any, 0, len(cfvs))
-
-		for _, cfv := range cfvs {
-			entry := map[string]any{
-				"field_id":  uuidString(cfv.FieldID),
-				"entity_id": uuidString(cfv.EntityID),
-			}
-			if cfv.ValueText != nil {
-				entry["value_text"] = *cfv.ValueText
-			}
-
-			if cfv.ValueBool != nil {
-				entry["value_bool"] = *cfv.ValueBool
-			}
-
-			if cfv.ValueJson != nil {
-				entry["value_json"] = json.RawMessage(cfv.ValueJson)
-			}
-
-			if cfv.ValueDate.Valid {
-				entry["value_date"] = timestampString(cfv.ValueDate)
-			}
-
-			results = append(results, entry)
-		}
+		filtered := filterNonExemptFieldValues(append(cfvs, direct...))
 
 		return successToolResult(map[string]any{
 			"user_id":      uuidString(userID),
-			"field_values": results,
-			"total":        len(results),
+			"field_values": filtered,
+			"total":        len(filtered),
 		}), nil
 	}
 }

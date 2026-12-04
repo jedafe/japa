@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -243,6 +244,9 @@ const countPublicSources = `-- name: CountPublicSources :one
 SELECT COUNT(*) FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -268,15 +272,15 @@ RETURNING id, source_id, url, http_status, http_headers, content_type, body, con
 `
 
 type CreateIntelRawDocumentParams struct {
-	SourceID         pgtype.UUID `json:"source_id"`
-	Url              string      `json:"url"`
-	HttpStatus       int32       `json:"http_status"`
-	HttpHeaders      []byte      `json:"http_headers"`
-	ContentType      *string     `json:"content_type"`
-	Body             []byte      `json:"body"`
-	ContentHash      string      `json:"content_hash"`
-	ChannelID        pgtype.UUID `json:"channel_id"`
-	ParentDocumentID pgtype.UUID `json:"parent_document_id"`
+	SourceID         pgtype.UUID     `json:"source_id"`
+	Url              string          `json:"url"`
+	HttpStatus       int32           `json:"http_status"`
+	HttpHeaders      json.RawMessage `json:"http_headers"`
+	ContentType      *string         `json:"content_type"`
+	Body             []byte          `json:"body"`
+	ContentHash      string          `json:"content_hash"`
+	ChannelID        pgtype.UUID     `json:"channel_id"`
+	ParentDocumentID pgtype.UUID     `json:"parent_document_id"`
 }
 
 func (q *Queries) CreateIntelRawDocument(ctx context.Context, arg CreateIntelRawDocumentParams) (IntelRawDocument, error) {
@@ -315,15 +319,15 @@ RETURNING id, source_id, raw_document_id, entity_type, external_key, extracted, 
 `
 
 type CreateIntelRecordParams struct {
-	SourceID          pgtype.UUID   `json:"source_id"`
-	RawDocumentID     pgtype.UUID   `json:"raw_document_id"`
-	EntityType        string        `json:"entity_type"`
-	ExternalKey       string        `json:"external_key"`
-	Extracted         []byte        `json:"extracted"`
-	Confidence        []byte        `json:"confidence"`
-	Evidence          []byte        `json:"evidence"`
-	ConfidenceOverall float32       `json:"confidence_overall"`
-	GeoSpaceIds       []pgtype.UUID `json:"geo_space_ids"`
+	SourceID          pgtype.UUID     `json:"source_id"`
+	RawDocumentID     pgtype.UUID     `json:"raw_document_id"`
+	EntityType        string          `json:"entity_type"`
+	ExternalKey       string          `json:"external_key"`
+	Extracted         json.RawMessage `json:"extracted"`
+	Confidence        json.RawMessage `json:"confidence"`
+	Evidence          json.RawMessage `json:"evidence"`
+	ConfidenceOverall float32         `json:"confidence_overall"`
+	GeoSpaceIds       []pgtype.UUID   `json:"geo_space_ids"`
 }
 
 func (q *Queries) CreateIntelRecord(ctx context.Context, arg CreateIntelRecordParams) (IntelRecord, error) {
@@ -364,11 +368,11 @@ INSERT INTO intel_review_log (intel_record_id, actor_user_id, action, field_chan
 `
 
 type CreateIntelReviewLogParams struct {
-	IntelRecordID pgtype.UUID `json:"intel_record_id"`
-	ActorUserID   pgtype.UUID `json:"actor_user_id"`
-	Action        string      `json:"action"`
-	FieldChanges  []byte      `json:"field_changes"`
-	Note          *string     `json:"note"`
+	IntelRecordID pgtype.UUID     `json:"intel_record_id"`
+	ActorUserID   pgtype.UUID     `json:"actor_user_id"`
+	Action        string          `json:"action"`
+	FieldChanges  json.RawMessage `json:"field_changes"`
+	Note          *string         `json:"note"`
 }
 
 func (q *Queries) CreateIntelReviewLog(ctx context.Context, arg CreateIntelReviewLogParams) error {
@@ -399,11 +403,11 @@ type CreateIntelSourceParams struct {
 	CrawlMethod         string             `json:"crawl_method"`
 	CrawlFrequency      string             `json:"crawl_frequency"`
 	CrawlFrequencyMins  int32              `json:"crawl_frequency_mins"`
-	RobotsPolicy        []byte             `json:"robots_policy"`
+	RobotsPolicy        json.RawMessage    `json:"robots_policy"`
 	SourceLicense       *string            `json:"source_license"`
 	AttributionRequired bool               `json:"attribution_required"`
 	UsageRestriction    *string            `json:"usage_restriction"`
-	ProviderConfig      []byte             `json:"provider_config"`
+	ProviderConfig      json.RawMessage    `json:"provider_config"`
 	Enabled             bool               `json:"enabled"`
 	Slug                *string            `json:"slug"`
 	Description         *string            `json:"description"`
@@ -417,7 +421,7 @@ type CreateIntelSourceParams struct {
 	ApprovedAt          pgtype.Timestamptz `json:"approved_at"`
 	PersonaID           pgtype.UUID        `json:"persona_id"`
 	Categories          []string           `json:"categories"`
-	ProbeReport         []byte             `json:"probe_report"`
+	ProbeReport         json.RawMessage    `json:"probe_report"`
 }
 
 // internal/db/queries/intelligence.sql
@@ -754,11 +758,11 @@ func (q *Queries) GetIntelSource(ctx context.Context, id pgtype.UUID) (IntelSour
 }
 
 const getIntelSourceBySlug = `-- name: GetIntelSourceBySlug :one
-SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources WHERE slug = $1
+SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources WHERE LOWER(slug) = LOWER($1)
 `
 
-func (q *Queries) GetIntelSourceBySlug(ctx context.Context, slug *string) (IntelSource, error) {
-	row := q.db.QueryRow(ctx, getIntelSourceBySlug, slug)
+func (q *Queries) GetIntelSourceBySlug(ctx context.Context, lower string) (IntelSource, error) {
+	row := q.db.QueryRow(ctx, getIntelSourceBySlug, lower)
 	var i IntelSource
 	err := row.Scan(
 		&i.ID,
@@ -818,7 +822,7 @@ LEFT JOIN spaces sp ON sp.source_id = s.id
 LEFT JOIN organizations o ON o.source_id = s.id
 LEFT JOIN users u ON u.source_id = s.id
 LEFT JOIN user_profiles up ON up.user_id = u.id
-WHERE s.slug = $1 AND s.enabled = true AND s.status = 'active'
+WHERE LOWER(s.slug) = LOWER($1) AND s.enabled = true AND s.status = 'active' AND s.source_type <> 'system'
 `
 
 type GetIntelSourceBySlugWithLinkedEntityRow struct {
@@ -832,11 +836,11 @@ type GetIntelSourceBySlugWithLinkedEntityRow struct {
 	CrawlMethod         string             `json:"crawl_method"`
 	CrawlFrequency      string             `json:"crawl_frequency"`
 	CrawlFrequencyMins  int32              `json:"crawl_frequency_mins"`
-	RobotsPolicy        []byte             `json:"robots_policy"`
+	RobotsPolicy        json.RawMessage    `json:"robots_policy"`
 	SourceLicense       *string            `json:"source_license"`
 	AttributionRequired bool               `json:"attribution_required"`
 	UsageRestriction    *string            `json:"usage_restriction"`
-	ProviderConfig      []byte             `json:"provider_config"`
+	ProviderConfig      json.RawMessage    `json:"provider_config"`
 	Enabled             bool               `json:"enabled"`
 	LastCrawledAt       pgtype.Timestamptz `json:"last_crawled_at"`
 	LastSuccessAt       pgtype.Timestamptz `json:"last_success_at"`
@@ -860,7 +864,7 @@ type GetIntelSourceBySlugWithLinkedEntityRow struct {
 	SourceKind          string             `json:"source_kind"`
 	Keywords            []string           `json:"keywords"`
 	Categories          []string           `json:"categories"`
-	ProbeReport         []byte             `json:"probe_report"`
+	ProbeReport         json.RawMessage    `json:"probe_report"`
 	DetectedMethods     []string           `json:"detected_methods"`
 	LastProbedAt        pgtype.Timestamptz `json:"last_probed_at"`
 	RejectedBy          pgtype.UUID        `json:"rejected_by"`
@@ -873,8 +877,8 @@ type GetIntelSourceBySlugWithLinkedEntityRow struct {
 	UserName            string             `json:"user_name"`
 }
 
-func (q *Queries) GetIntelSourceBySlugWithLinkedEntity(ctx context.Context, slug *string) (GetIntelSourceBySlugWithLinkedEntityRow, error) {
-	row := q.db.QueryRow(ctx, getIntelSourceBySlugWithLinkedEntity, slug)
+func (q *Queries) GetIntelSourceBySlugWithLinkedEntity(ctx context.Context, lower string) (GetIntelSourceBySlugWithLinkedEntityRow, error) {
+	row := q.db.QueryRow(ctx, getIntelSourceBySlugWithLinkedEntity, lower)
 	var i GetIntelSourceBySlugWithLinkedEntityRow
 	err := row.Scan(
 		&i.ID,
@@ -2052,11 +2056,11 @@ type ListProposedIntelSourcesRow struct {
 	CrawlMethod         string             `json:"crawl_method"`
 	CrawlFrequency      string             `json:"crawl_frequency"`
 	CrawlFrequencyMins  int32              `json:"crawl_frequency_mins"`
-	RobotsPolicy        []byte             `json:"robots_policy"`
+	RobotsPolicy        json.RawMessage    `json:"robots_policy"`
 	SourceLicense       *string            `json:"source_license"`
 	AttributionRequired bool               `json:"attribution_required"`
 	UsageRestriction    *string            `json:"usage_restriction"`
-	ProviderConfig      []byte             `json:"provider_config"`
+	ProviderConfig      json.RawMessage    `json:"provider_config"`
 	Enabled             bool               `json:"enabled"`
 	LastCrawledAt       pgtype.Timestamptz `json:"last_crawled_at"`
 	LastSuccessAt       pgtype.Timestamptz `json:"last_success_at"`
@@ -2080,7 +2084,7 @@ type ListProposedIntelSourcesRow struct {
 	SourceKind          string             `json:"source_kind"`
 	Keywords            []string           `json:"keywords"`
 	Categories          []string           `json:"categories"`
-	ProbeReport         []byte             `json:"probe_report"`
+	ProbeReport         json.RawMessage    `json:"probe_report"`
 	DetectedMethods     []string           `json:"detected_methods"`
 	LastProbedAt        pgtype.Timestamptz `json:"last_probed_at"`
 	RejectedBy          pgtype.UUID        `json:"rejected_by"`
@@ -2168,6 +2172,9 @@ const listPublicSourcesPopular = `-- name: ListPublicSourcesPopular :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2257,6 +2264,9 @@ const listPublicSourcesRecent = `-- name: ListPublicSourcesRecent :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2346,6 +2356,9 @@ const listPublicSourcesRising = `-- name: ListPublicSourcesRising :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2439,6 +2452,9 @@ const listPublicSourcesTrending = `-- name: ListPublicSourcesTrending :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
  AND status = 'active'
+ -- Platform-internal system rows (currently the shared user-oneshot
+ -- aggregate) are routing containers, not public publishers.
+ AND source_type <> 'system'
  AND ($1::text IS NULL OR $1 = '' OR category = $1 OR $1 = ANY(categories))
  AND ($2::text IS NULL OR $2 = '' OR source_kind = $2)
  AND ($3::text IS NULL OR $3 = '' OR name ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR domain ILIKE '%' || $3 || '%' OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE '%' || $3 || '%'))
@@ -2532,6 +2548,9 @@ SELECT
 FROM source_collection_items i
 JOIN intel_sources s ON s.id = i.source_id
 WHERE i.collection_id = $1
+ -- Manual collections are still public surface: internal system routing
+ -- containers must not become visible by being curated into a collection.
+ AND s.source_type <> 'system'
 ORDER BY i.position, i.source_id
 `
 
@@ -2547,11 +2566,11 @@ type ListSourceCollectionItemsRow struct {
 	CrawlMethod         string             `json:"crawl_method"`
 	CrawlFrequency      string             `json:"crawl_frequency"`
 	CrawlFrequencyMins  int32              `json:"crawl_frequency_mins"`
-	RobotsPolicy        []byte             `json:"robots_policy"`
+	RobotsPolicy        json.RawMessage    `json:"robots_policy"`
 	SourceLicense       *string            `json:"source_license"`
 	AttributionRequired bool               `json:"attribution_required"`
 	UsageRestriction    *string            `json:"usage_restriction"`
-	ProviderConfig      []byte             `json:"provider_config"`
+	ProviderConfig      json.RawMessage    `json:"provider_config"`
 	Enabled             bool               `json:"enabled"`
 	LastCrawledAt       pgtype.Timestamptz `json:"last_crawled_at"`
 	LastSuccessAt       pgtype.Timestamptz `json:"last_success_at"`
@@ -2575,7 +2594,7 @@ type ListSourceCollectionItemsRow struct {
 	SourceKind          string             `json:"source_kind"`
 	Keywords            []string           `json:"keywords"`
 	Categories          []string           `json:"categories"`
-	ProbeReport         []byte             `json:"probe_report"`
+	ProbeReport         json.RawMessage    `json:"probe_report"`
 	DetectedMethods     []string           `json:"detected_methods"`
 	LastProbedAt        pgtype.Timestamptz `json:"last_probed_at"`
 	RejectedBy          pgtype.UUID        `json:"rejected_by"`
@@ -2982,8 +3001,8 @@ UPDATE intel_records SET extracted = $2, last_verified_at = now() WHERE id = $1
 `
 
 type UpdateIntelRecordExtractedParams struct {
-	ID        pgtype.UUID `json:"id"`
-	Extracted []byte      `json:"extracted"`
+	ID        pgtype.UUID     `json:"id"`
+	Extracted json.RawMessage `json:"extracted"`
 }
 
 // Merges reviewer-edited fields into the record's extracted payload. Used by
@@ -3249,8 +3268,8 @@ UPDATE intel_sources SET provider_config = $2, updated_at = now() WHERE id = $1
 `
 
 type UpdateIntelSourceProviderConfigParams struct {
-	ID             pgtype.UUID `json:"id"`
-	ProviderConfig []byte      `json:"provider_config"`
+	ID             pgtype.UUID     `json:"id"`
+	ProviderConfig json.RawMessage `json:"provider_config"`
 }
 
 func (q *Queries) UpdateIntelSourceProviderConfig(ctx context.Context, arg UpdateIntelSourceProviderConfigParams) error {
@@ -3263,8 +3282,8 @@ UPDATE intel_sources SET robots_policy = $2, updated_at = now() WHERE id = $1
 `
 
 type UpdateIntelSourceRobotsPolicyParams struct {
-	ID           pgtype.UUID `json:"id"`
-	RobotsPolicy []byte      `json:"robots_policy"`
+	ID           pgtype.UUID     `json:"id"`
+	RobotsPolicy json.RawMessage `json:"robots_policy"`
 }
 
 func (q *Queries) UpdateIntelSourceRobotsPolicy(ctx context.Context, arg UpdateIntelSourceRobotsPolicyParams) error {

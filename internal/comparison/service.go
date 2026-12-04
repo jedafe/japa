@@ -1234,7 +1234,7 @@ func (s *Service) UpdateComparisonItem(ctx context.Context, id pgtype.UUID, inpu
 		description = &input.Description
 	}
 
-	return s.store.updateComparisonItem(ctx, gen.UpdateComparisonItemParams{
+	row, err := s.store.updateComparisonItem(ctx, gen.UpdateComparisonItemParams{
 		ID: id,
 
 		Title:       input.Title,
@@ -1244,11 +1244,29 @@ func (s *Service) UpdateComparisonItem(ctx context.Context, id pgtype.UUID, inpu
 		Position:    input.Position,
 		ItemRef:     ensureItemRef(input.ItemRef),
 	})
+	if err != nil {
+		return row, err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, row.ContentID)
+
+	return row, nil
 }
 
 // DeleteComparisonItem removes a comparison item.
 func (s *Service) DeleteComparisonItem(ctx context.Context, id pgtype.UUID) error {
-	return s.store.deleteComparisonItem(ctx, id)
+	item, err := s.store.getComparisonItemByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("getting comparison item for delete: %w", err)
+	}
+
+	if err := s.store.deleteComparisonItem(ctx, id); err != nil {
+		return err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, item.ContentID)
+
+	return nil
 }
 
 // ReorderComparisonItem changes the position of a comparison item.
@@ -1427,7 +1445,7 @@ func (s *Service) UpdateComparisonDimension(ctx context.Context, id pgtype.UUID,
 		return gen.UpdateComparisonDimensionRow{}, err
 	}
 
-	return s.store.updateComparisonDimension(ctx, gen.UpdateComparisonDimensionParams{
+	row, err := s.store.updateComparisonDimension(ctx, gen.UpdateComparisonDimensionParams{
 		ID: id,
 
 		Label:         input.Label,
@@ -1435,16 +1453,34 @@ func (s *Service) UpdateComparisonDimension(ctx context.Context, id pgtype.UUID,
 		Position:      input.Position,
 		SourceFieldID: existing.SourceFieldID,
 	})
+	if err != nil {
+		return row, err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, row.ContentID)
+
+	return row, nil
 }
 
 // DeleteComparisonDimension removes a comparison dimension and its values.
 func (s *Service) DeleteComparisonDimension(ctx context.Context, id pgtype.UUID) error {
+	dim, err := s.store.getComparisonDimensionByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("getting comparison dimension for delete: %w", err)
+	}
+
 	// Delete values first (FK cascade handles this, but explicit for clarity).
 	if err := s.store.deleteComparisonValuesByDimension(ctx, id); err != nil {
 		return fmt.Errorf("deleting dimension values: %w", err)
 	}
 
-	return s.store.deleteComparisonDimension(ctx, id)
+	if err := s.store.deleteComparisonDimension(ctx, id); err != nil {
+		return err
+	}
+
+	s.DeleteJCEComparisonCaches(ctx, dim.ContentID)
+
+	return nil
 }
 
 // ReorderComparisonDimension changes the position of a dimension.
@@ -1511,6 +1547,23 @@ func (s *Service) BatchUpsertComparisonValues(ctx context.Context, dimensionID p
 	dim, err := s.store.getComparisonDimensionByID(ctx, dimensionID)
 	if err != nil {
 		return nil, fmt.Errorf("getting comparison dimension: %w", err)
+	}
+
+	// Values pair this dimension with items of the SAME comparison — the
+	// (dimension_id, item_id) FKs do not enforce it, and cross-comparison
+	// pairs would persist as junk rows no matrix can render.
+	items, err := s.store.listComparisonItemsByContent(ctx, dim.ContentID)
+	if err != nil {
+		return nil, fmt.Errorf("listing comparison items: %w", err)
+	}
+	validItems := make(map[[16]byte]struct{}, len(items))
+	for _, it := range items {
+		validItems[it.ID.Bytes] = struct{}{}
+	}
+	for _, input := range inputs {
+		if _, ok := validItems[input.ItemID.Bytes]; !ok {
+			return nil, fmt.Errorf("%w: item_id %s does not belong to this comparison", errpkg.ErrInvalid, input.ItemID.String())
+		}
 	}
 
 	const upsertSQL = `INSERT INTO comparison_values (
@@ -1652,6 +1705,7 @@ type ComparisonMatrixItem struct { //nolint:revive // stuttering type name prese
 type ComparisonMatrixItemVisual struct {
 	EntityName string `json:"entity_name,omitempty"`
 	AvatarURL  string `json:"avatar_url,omitempty"`
+	URL        string `json:"url,omitempty"`
 	GeoCode    string `json:"geo_code,omitempty"`
 	GeoLabel   string `json:"geo_label,omitempty"`
 }
@@ -1896,9 +1950,8 @@ func (s *Service) assembleComparisonMatrix(
 				md.Value = val.Value
 
 				if val.ValueRating.Valid {
-					var r float64
-					if err := val.ValueRating.Scan(&r); err == nil {
-						md.ValueRating = &r
+					if f, err := val.ValueRating.Float64Value(); err == nil && f.Valid {
+						md.ValueRating = &f.Float64
 					}
 				}
 
@@ -2062,16 +2115,19 @@ func (s *Service) hydrateMatrixItemVisuals(
 		item := matrix[i].Item
 		v := &matrix[i].Visual
 
-		if resolved := resolveItem(item); resolved != nil && resolved.Metadata != nil {
-			// Anchor entity name — course items name their host university;
-			// other entities display under their own title.
-			if name, _ := resolved.Metadata["university_name"].(string); name != "" {
-				v.EntityName = name
-			} else {
-				v.EntityName = resolved.Title
-			}
-			if c, _ := resolved.Metadata["geo_code"].(string); c != "" {
-				v.GeoCode = c
+		if resolved := resolveItem(item); resolved != nil {
+			v.URL = resolved.URL
+			if resolved.Metadata != nil {
+				// Anchor entity name — course items name their host university;
+				// other entities display under their own title.
+				if name, _ := resolved.Metadata["university_name"].(string); name != "" {
+					v.EntityName = name
+				} else {
+					v.EntityName = resolved.Title
+				}
+				if c, _ := resolved.Metadata["geo_code"].(string); c != "" {
+					v.GeoCode = c
+				}
 			}
 		}
 		if gp, ok := geoBySpace[spaceByIdx[i].Bytes]; ok {
@@ -2346,14 +2402,15 @@ func (s *Service) ListComparisonsAdmin(ctx context.Context, f ListComparisonsFil
 	}
 
 	res, err := s.ListJCEComparisons(ctx, JCEComparisonFilter{
-		SpaceID:    f.SpaceID,
-		TypeIDs:    typeIDs,
-		Depth:      f.Depth,
-		Status:     f.Status,
-		Visibility: f.Visibility,
-		Deleted:    f.Deleted,
-		Limit:      f.Limit,
-		Offset:     f.Offset,
+		SpaceID:        f.SpaceID,
+		TypeIDs:        typeIDs,
+		Depth:          f.Depth,
+		Status:         f.Status,
+		Visibility:     f.Visibility,
+		Deleted:        f.Deleted,
+		Limit:          f.Limit,
+		Offset:         f.Offset,
+		BypassAudience: true,
 	})
 	if err != nil {
 		return nil, err

@@ -33,6 +33,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/features"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // Application status constants — match the CHECK constraint on
@@ -1239,8 +1240,14 @@ func (s *Service) CreateJobListing(ctx context.Context, orgID, authorID pgtype.U
 		return JobDetail{}, err
 	}
 
-	if slug == "" {
+	if strings.TrimSpace(slug) == "" {
 		slug = generateJobSlug(title)
+	} else {
+		var slugErr error
+		slug, slugErr = normalizeJobSlugInput(slug)
+		if slugErr != nil {
+			return JobDetail{}, slugErr
+		}
 	}
 
 	var publishedExpr any = "now()"
@@ -1280,7 +1287,7 @@ func (s *Service) CreateJobListing(ctx context.Context, orgID, authorID pgtype.U
 	for attempt := 0; attempt < 3; attempt++ {
 		trySlug := slug
 		if attempt > 0 {
-			trySlug = fmt.Sprintf("%s-%s", slug, uuid.NewString()[:8])
+			trySlug = slugpkg.WithSuffixText(slug, uuid.NewString()[:8])
 		}
 
 		err = s.store.pool.Writer.QueryRow(ctx, `
@@ -1455,7 +1462,11 @@ func (s *Service) UpdateJobListing(ctx context.Context, orgID, jobID, callerID p
 
 	slug := existing.Slug
 	if input.Slug != nil && *input.Slug != "" {
-		slug = *input.Slug
+		var slugErr error
+		slug, slugErr = normalizeJobSlugInput(*input.Slug)
+		if slugErr != nil {
+			return JobDetail{}, slugErr
+		}
 	}
 
 	body := existing.Body
@@ -1535,20 +1546,6 @@ func (s *Service) UpdateJobListing(ctx context.Context, orgID, jobID, callerID p
 		}
 	}
 
-	// ADR-134: this path writes contents directly (no content.Service), so
-	// the slug-history record and edge purge must fire here — a rename
-	// otherwise leaves the old URL cached with no 301 to follow.
-	if slug != existing.Slug {
-		if _, err := gen.New(s.store.pool.Writer).CreateSlugHistory(ctx, gen.CreateSlugHistoryParams{
-			EntityType: content.EntityContent,
-			EntityID:   jobID,
-			OldSlug:    existing.Slug,
-			NewSlug:    slug,
-		}); err != nil {
-			slog.Error("jobs: failed to record slug history",
-				"error", err, "job_id", jobID.String(), "old_slug", existing.Slug, "new_slug", slug)
-		}
-	}
 	cdn.PurgeContentDetail(ctx, jobID.String(), "job_listing", existing.Slug, slug)
 
 	// Re-fetch from the writer to avoid read-replica lag.
@@ -1557,24 +1554,18 @@ func (s *Service) UpdateJobListing(ctx context.Context, orgID, jobID, callerID p
 
 // generateJobSlug creates a URL-safe slug from a title.
 func generateJobSlug(title string) string {
-	slug := strings.ToLower(strings.TrimSpace(title))
-	slug = strings.ReplaceAll(slug, " ", "-")
-	slug = strings.ReplaceAll(slug, "/", "-")
-	// Remove non-alphanumeric characters except hyphens.
-	var b strings.Builder
-
-	for _, r := range slug {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			b.WriteRune(r)
-		}
+	if slug := slugpkg.Slugify(title); slug != "" && slug != "untitled" {
+		return slug
 	}
+	return "job-listing"
+}
 
-	result := b.String()
-	if result == "" {
-		return "job-listing"
+func normalizeJobSlugInput(slug string) (string, error) {
+	normalized := slugpkg.Normalize(slug)
+	if normalized == "" {
+		return "", fmt.Errorf("%w: slug has no URL-safe characters", ErrInvalidFieldValue)
 	}
-
-	return result
+	return normalized, nil
 }
 
 // jobListingFieldScope scopes every custom_field_values read/write to the
@@ -1829,8 +1820,8 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 	case fieldTypeBoolean:
 		b := parseJobBool(value)
 		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool)
-			SELECT cf.id, 'content', $1, $3
+			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool, source)
+			SELECT cf.id, 'content', $1, $3, 'community'
 			FROM custom_fields cf
 			WHERE cf.key = $2
 			  AND EXISTS (
@@ -1838,15 +1829,15 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 				WHERE c.id = $1 AND c.content_type = 'job_listing'
 			  )
 			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_bool = $3, updated_at = now()`,
+			DO UPDATE SET value_bool = $3, source = EXCLUDED.source, updated_at = now()`,
 			contentID, key, b); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
 	case fieldTypeNumber:
 		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_number)
-			SELECT cf.id, 'content', $1, $3::numeric
+			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_number, source)
+			SELECT cf.id, 'content', $1, $3::numeric, 'community'
 			FROM custom_fields cf
 			WHERE cf.key = $2
 			  AND EXISTS (
@@ -1854,15 +1845,15 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 				WHERE c.id = $1 AND c.content_type = 'job_listing'
 			  )
 			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_number = $3::numeric, updated_at = now()`,
+			DO UPDATE SET value_number = $3::numeric, source = EXCLUDED.source, updated_at = now()`,
 			contentID, key, value); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
 	default:
 		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text)
-			SELECT cf.id, 'content', $1, $3
+			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, source)
+			SELECT cf.id, 'content', $1, $3, 'community'
 			FROM custom_fields cf
 			WHERE cf.key = $2
 			  AND EXISTS (
@@ -1870,7 +1861,7 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 				WHERE c.id = $1 AND c.content_type = 'job_listing'
 			  )
 			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_text = $3, updated_at = now()`,
+			DO UPDATE SET value_text = $3, source = EXCLUDED.source, updated_at = now()`,
 			contentID, key, value); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
@@ -2480,14 +2471,14 @@ func (s *Service) ToggleFeature(ctx context.Context, jobID pgtype.UUID) (bool, e
 	}
 
 	_, err = s.store.pool.Writer.Exec(ctx, `
-		INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool)
-		SELECT $1, 'content', $2, $3
+		INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool, source)
+		SELECT $1, 'content', $2, $3, 'admin'
 		WHERE EXISTS (
 			SELECT 1 FROM contents c
 			WHERE c.id = $2 AND c.content_type = 'job_listing'
 		)
 		ON CONFLICT (field_id, entity_type, entity_id)
-		DO UPDATE SET value_bool = $3`,
+		DO UPDATE SET value_bool = $3, source = EXCLUDED.source, updated_at = now()`,
 		fieldID, jobID, newVal)
 	if err != nil {
 		return false, fmt.Errorf("jobs: toggle feature: upsert: %w", err)

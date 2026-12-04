@@ -51,7 +51,7 @@
 			const res = await api.delete(`/intel/radar/save/${item.id}`);
 			ok = !res.error;
 		} else {
-			const res = await api.post(`/intel/radar/save`, { item_id: item.id });
+			const res = await api.post(`/intel/radar/save`, { item_id: item.id, item_type: 'scholarship' });
 			ok = !res.error;
 		}
 		if (!ok) saved = wasSaved; // rollback
@@ -125,7 +125,8 @@
 			{t('radar.back')}
 		</a>
 		<!-- v1: only scholarships are savable (spec §763 reserves saved_jobs
-		     for later); the save endpoint 404s for other item types. -->
+		     for later). The tracker is keyed by scholarships.id, so
+		     projection-only rows are savable before editorial content exists. -->
 		{#if item.type === 'scholarship'}
 			<button
 				onclick={toggleSave}

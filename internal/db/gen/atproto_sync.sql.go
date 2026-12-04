@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -99,9 +100,9 @@ RETURNING seq
 `
 
 type InsertAtprotoRepoEventParams struct {
-	Did     string `json:"did"`
-	Kind    string `json:"kind"`
-	Payload []byte `json:"payload"`
+	Did     string          `json:"did"`
+	Kind    string          `json:"kind"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 func (q *Queries) InsertAtprotoRepoEvent(ctx context.Context, arg InsertAtprotoRepoEventParams) (int64, error) {

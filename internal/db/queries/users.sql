@@ -57,7 +57,7 @@ WHERE u.id = @user_id
 ORDER BY u.id, CASE WHEN ug.slug = 'super_admin' THEN 0 ELSE 1 END;
 
 -- name: GetUserByID :one
-SELECT id, email, username, profile_type, status, follower_count, created_at, updated_at
+SELECT id, email, username, profile_type, status, verified, verification_type, follower_count, created_at, updated_at
 FROM users
 WHERE id = @user_id;
 
@@ -1175,17 +1175,33 @@ WHERE (username = @handle OR lower(public_username) = lower(@handle))
 -- against JC_OWNER_EMAIL for owner-protected paths.
 SELECT email FROM users WHERE id = @user_id;
 
--- name: VerifyUser :exec
+-- name: VerifyUser :one
 -- Admin grant of the §07 profile verification badge. verification_type is
 -- optional; nil preserves any existing value (same contract as orgs).
+-- RETURNING feeds the user.verified webhook payload with the effective
+-- (post-COALESCE) type rather than the request's nil.
+-- The WHERE clause makes the grant atomic-idempotent: a concurrent or
+-- repeated grant with no effective change (already verified, nil/empty/
+-- same type) matches 0 rows — the service treats ErrNoRows as a no-op
+-- rather than re-firing email+webhook. NULLIF normalizes '' to NULL so
+-- an empty type can never be written.
 -- Ref: sections/07-organization-profiles-claim-ownership.md (Verification Requests)
-UPDATE users SET verified = true, verification_type = sqlc.narg(verification_type), updated_at = now()
-WHERE id = $1;
+UPDATE users SET verified = true,
+  verification_type = COALESCE(NULLIF(sqlc.narg(verification_type)::text, ''), verification_type),
+  updated_at = now()
+WHERE id = $1
+  AND (verified = false
+       OR (NULLIF(sqlc.narg(verification_type)::text, '') IS NOT NULL
+           AND NULLIF(sqlc.narg(verification_type)::text, '') IS DISTINCT FROM verification_type))
+RETURNING verification_type;
 
--- name: UnverifyUser :exec
+-- name: UnverifyUser :execrows
 -- Revokes the profile verification badge and clears verification_type.
+-- AND verified makes the revoke atomic-idempotent — a concurrent/repeat
+-- call matches 0 rows and the service skips the webhook/email side
+-- effects instead of emitting user.unverified for a badge-less account.
 UPDATE users SET verified = false, verification_type = NULL, updated_at = now()
-WHERE id = $1;
+WHERE id = $1 AND verified;
 
 -- name: GetUserVerified :one
 -- Eligibility probe for POST /verification-requests (entity_type='user').

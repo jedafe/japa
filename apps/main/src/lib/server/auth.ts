@@ -516,17 +516,17 @@ export function sanitizePostLoginTarget(target: string | null): string {
 		return '/';
 	}
 	if (u.protocol !== 'https:' && u.protocol !== 'http:') return '/';
+	// §120 rejects userinfo-bearing absolute targets even when the host is
+	// otherwise correct — `https://user@api.example/...` is a phishing shape.
+	// Inspect the original authority as well as the parsed fields: an empty
+	// userinfo delimiter (`https://@host/...`) is normalized away by URL but
+	// is still a userinfo-bearing input under the §120 contract.
+	const authority = target.match(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\/([^/?#]*)/)?.[1];
+	if ((authority && authority.includes('@')) || u.username || u.password) return '/';
 	try {
 		if (u.origin === new URL(API_PUBLIC_ORIGIN).origin) return u.toString();
 	} catch {
-		// Misconfigured API origin — the sibling check below still applies.
-	}
-	// Sibling surfaces (docs./academy./admin.{base}) share the
-	// SESSION_COOKIE_DOMAIN session — a login bounce returning there
-	// keeps the user in the same authenticated session.
-	const siblingBase = SESSION_COOKIE_DOMAIN.replace(/^\./, '');
-	if (siblingBase && (u.hostname === siblingBase || u.hostname.endsWith('.' + siblingBase))) {
-		return u.toString();
+		// Misconfigured API origin — fail closed below.
 	}
 	return '/';
 }

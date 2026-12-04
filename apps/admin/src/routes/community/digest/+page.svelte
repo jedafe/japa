@@ -2,12 +2,13 @@
 	// /community/digest — admin HITL review queue for community digests (§84).
 	// Lists digest editions with server-side pagination, filter, and sort.
 	// Admin can publish drafts/reviews and trigger manual generation.
+	import { page } from '$app/state';
 	import { EntityPage, type EntityPageConfig, type EntityPageController, type FieldDef } from '#lib/components/entity/index.js';
 	import { Modal } from '#lib/components/ui/modal/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
-	import { digestAdminApi, adminCatalogApi, type CatalogOption } from '#lib/api.js';
+	import { digestAdminApi, adminCatalogApi, spacesAdminApi, type CatalogOption } from '#lib/api.js';
 	import { JsonValueEditor } from '@japaconnect/ui';
-	import { useCountries } from '#lib/utils/countries.svelte.js';
+	import SpaceAutocomplete from '#lib/components/ui/SpaceAutocomplete.svelte';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { hasPermission } from '#lib/stores/permissions.svelte.js';
 	import { Eye, CheckCircle, Sparkles, Pencil, XCircle, Clock } from 'lucide-svelte';
@@ -19,6 +20,8 @@
 	type DigestItem = {
 		id: string;
 		space_id?: string;
+		space_name?: string;
+		space_slug?: string;
 		cadence: string;
 		status: string;
 		scheduled_for?: string;
@@ -26,15 +29,49 @@
 		email_sent: boolean;
 		generated_by?: string;
 		reviewed_by?: string;
+		reviewer_name?: string;
 		created_at: string;
 	};
 
 	const canManage = $derived(hasPermission('digest.manage'));
 
-	// ── Country selector (250 primary geo space countries) ───────────────────
-	const countryUtils = useCountries();
+	// ── Destination filter — API-backed space autocomplete ──────────────────
+	// §84 digests can be scoped to ANY space level (a city, university, or
+	// custom space may carry its own digest), so the country-only selector
+	// was too narrow (audit BUG-015). GET /admin/spaces supports server-
+	// side ?q search; the label cache backs getSelectedLabel for ids chosen
+	// before their row was fetched (e.g. URL-restored filters).
+	const spaceLabelById = $state<Record<string, string>>({});
+	async function spaceDestFetcher(q: string): Promise<{ id: string; label: string; sublabel?: string }[]> {
+		const params = new URLSearchParams({ page_size: '20' });
+		if (q.trim()) params.set('q', q.trim());
+		try {
+			const res = await spacesAdminApi.list(params.toString());
+			const data = res.ok ? (res.data as { items?: { id: string; name: string; level?: string }[] }) : null;
+			return (data?.items ?? []).map((s) => {
+				spaceLabelById[s.id] = s.name;
+				return { id: s.id, label: s.name, sublabel: s.level };
+			});
+		} catch {
+			return [];
+		}
+	}
+	const spaceDestInitialFetcher = () => spaceDestFetcher('');
+	const spaceDestGetLabel = (id: string) => spaceLabelById[id] ?? id;
+
+	// URL-restored filter: resolve the dest UUID to a name once so the
+	// filter chip shows the space name instead of the raw id.
 	$effect(() => {
-		countryUtils.load();
+		const dest = page.url.searchParams.get('dest');
+		if (dest && !spaceLabelById[dest]) {
+			void spacesAdminApi
+				.get(dest)
+				.then((res) => {
+					const space = res.ok ? (res.data as { name?: string } | null) : null;
+					if (space?.name) spaceLabelById[dest] = space.name;
+				})
+				.catch(() => {});
+		}
 	});
 
 	// ── State ────────────────────────────────────────────────────────────────
@@ -57,7 +94,7 @@
 	let pageError = $state('');
 	let acting = $state(false);
 	let showGenerateModal = $state(false);
-	let generateSpaceId = $state('');
+	let generateSpaceIds = $state<string[]>([]);
 
 	// ── View detail + edit (consume GET/PATCH /admin/digest/:id, §84) ─────────
 	let viewDetail = $state<(DigestItem & { content?: Record<string, unknown> }) | null>(null);
@@ -161,7 +198,7 @@
 	}
 
 	function openGenerate() {
-		generateSpaceId = '';
+		generateSpaceIds = [];
 		showGenerateModal = true;
 	}
 
@@ -169,7 +206,7 @@
 		acting = true;
 		pageError = '';
 		try {
-			const result = await digestAdminApi.generate(generateSpaceId.trim() || undefined);
+			const result = await digestAdminApi.generate(generateSpaceIds[0] || undefined);
 			if (result.ok) {
 				showGenerateModal = false;
 				entityController?.reload();
@@ -255,26 +292,23 @@
 		{ key: 'status', label: t('app.digest.col_status', 'Status'), type: 'text' }
 	];
 
-	const filters = $derived.by<FilterDef[]>(() => {
-		countryUtils.ready;
-		return [
-			{
-				key: 'status',
-				label: t('app.digest.col_status', 'Status'),
-				options: digestStatusOptions
-			},
-			{
-				key: 'dest',
-				label: t('app.digest.col_destination', 'Destination'),
-				type: 'autocomplete',
-				placeholder: t('app.tools.country_placeholder', 'Search country…'),
-				emptyMessage: t('common.no_results', 'No results found'),
-				fetcher: countryUtils.fetcher,
-				initialFetcher: countryUtils.initialFetcher,
-				getSelectedLabel: countryUtils.getSelectedLabel
-			}
-		];
-	});
+	const filters = $derived.by<FilterDef[]>(() => [
+		{
+			key: 'status',
+			label: t('app.digest.col_status', 'Status'),
+			options: digestStatusOptions
+		},
+		{
+			key: 'dest',
+			label: t('app.digest.col_destination', 'Destination'),
+			type: 'autocomplete',
+			placeholder: t('app.digest.destination_placeholder', 'Search space…'),
+			emptyMessage: t('common.no_results', 'No results found'),
+			fetcher: spaceDestFetcher,
+			initialFetcher: spaceDestInitialFetcher,
+			getSelectedLabel: spaceDestGetLabel
+		}
+	]);
 
 	const config = $derived<EntityPageConfig>({
 		title: t('app.digest.review_queue_heading', 'Digest Review Queue'),
@@ -313,7 +347,7 @@
 		fields,
 		load: async (params) => {
 			// EntityPage passes a 0-based page; the backend expects 1-based.
-			const queryParts: string[] = [`page=${params.page + 1}`, `limit=${params.pageSize}`];
+			const queryParts: string[] = [`page=${params.page}`, `limit=${params.pageSize}`];
 			if (params.q) queryParts.push(`q=${encodeURIComponent(params.q)}`);
 			if (params.sort) {
 				// EntityPage passes sort as "key:dir" (e.g. "created_at:desc").
@@ -369,16 +403,17 @@
 			{t('app.digest.generate_desc', 'Generate a new community digest draft from recent activity. The edition enters a 1-hour review window before auto-publish.')}
 		</p>
 		<div>
-			<label for="generate-space-id" class="mb-1 block text-sm font-medium" style="color: var(--color-foreground)">
-				{t('app.digest.generate_space_id', 'Space ID (optional — per-space edition)')}
+			<label for="generate-space" class="mb-1 block text-sm font-medium" style="color: var(--color-foreground)">
+				{t('app.digest.generate_space_id', 'Space (optional — per-space edition)')}
 			</label>
-			<input
-				id="generate-space-id"
-				type="text"
-				bind:value={generateSpaceId}
-				placeholder="UUID — leave blank for platform-wide"
-				class="h-10 w-full rounded-lg border border bg-surface px-3 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-primary"
+			<SpaceAutocomplete
+				bind:selectedIds={generateSpaceIds}
+				placeholder={t('app.digest.generate_space_placeholder', 'Search space…')}
+				id="generate-space"
 			/>
+			<p class="mt-1 text-xs" style="color: var(--color-muted)">
+				{t('app.digest.generate_space_hint', 'Leave blank for the platform-wide edition + per-space fan-out.')}
+			</p>
 		</div>
 	</div>
 	<div class="mt-4 flex justify-end gap-2">
@@ -442,13 +477,15 @@
 		{#if row.reviewed_by}
 			<div>
 				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('app.digest.col_reviewed_by', 'Reviewed By')}</p>
-				<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.reviewed_by}</p>
+				<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.reviewer_name || row.reviewed_by}</p>
 			</div>
 		{/if}
 		{#if row.space_id}
 			<div>
 				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('app.digest.col_space_id', 'Space')}</p>
-				<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">{row.space_id}</p>
+				<p class="mt-1 text-sm font-medium" style="color: var(--color-foreground)">
+					{row.space_name || row.space_id}{#if row.space_slug}&nbsp;<span style="color: var(--color-muted)">({row.space_slug})</span>{/if}
+				</p>
 			</div>
 		{/if}
 		<div>

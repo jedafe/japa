@@ -294,6 +294,82 @@ func TestImpersonationMiddleware_InjectsContext(t *testing.T) {
 	}
 }
 
+func TestImpersonationMiddleware_InjectsTargetIdentity(t *testing.T) {
+	t.Parallel()
+	store, _ := newTestStore(t)
+	adminID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	targetID := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+
+	_ = store.SetImpersonation(t.Context(), adminID, targetID, DefaultImpersonationTTL)
+
+	// Section 46 identity injection: during an active session downstream
+	// handlers must resolve the impersonated target from auth.FromContext —
+	// not the admin — so /me routes act as the target. Admin API routes are
+	// exempt (covered by the pass-through test below).
+	var capturedUser *auth.AuthenticatedUser
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedUser = auth.FromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+
+	handler := ImpersonationMiddleware(store)(inner)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/me/notifications", nil)
+	ctx := context.WithValue(req.Context(), auth.UserContextKey, &auth.AuthenticatedUser{
+		UserID:    adminID,
+		SessionID: "admin-session-jti",
+	})
+	req = req.WithContext(ctx)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if capturedUser == nil {
+		t.Fatal("auth.FromContext() returned nil inside handler")
+	}
+	if capturedUser.UserID != targetID {
+		t.Errorf("injected UserID = %v, want target %v", capturedUser.UserID, targetID)
+	}
+	if capturedUser.SessionID != "admin-session-jti" {
+		t.Errorf("SessionID = %q, want admin session preserved", capturedUser.SessionID)
+	}
+}
+
+func TestImpersonationMiddleware_AdminRoutesKeepRealIdentity(t *testing.T) {
+	t.Parallel()
+	store, _ := newTestStore(t)
+	adminID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	targetID := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+
+	_ = store.SetImpersonation(t.Context(), adminID, targetID, DefaultImpersonationTTL)
+
+	var capturedUser *auth.AuthenticatedUser
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedUser = auth.FromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+
+	handler := ImpersonationMiddleware(store)(inner)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/impersonate/status", nil)
+	ctx := context.WithValue(req.Context(), auth.UserContextKey, &auth.AuthenticatedUser{
+		UserID: adminID,
+	})
+	req = req.WithContext(ctx)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if capturedUser == nil {
+		t.Fatal("auth.FromContext() returned nil inside handler")
+	}
+	if capturedUser.UserID != adminID {
+		t.Errorf("admin route UserID = %v, want real admin %v", capturedUser.UserID, adminID)
+	}
+}
+
 func TestImpersonationMiddleware_NoImpersonationPassesThrough(t *testing.T) {
 	t.Parallel()
 	store, _ := newTestStore(t)
@@ -491,5 +567,37 @@ func TestServiceGetImpersonationStatusWithStore(t *testing.T) {
 
 	if gotTargetID == "" {
 		t.Error("GetImpersonationStatus() targetID is empty")
+	}
+}
+
+func TestEffectiveUserHook_SwapsIdentity(t *testing.T) {
+	t.Parallel()
+	store, _ := newTestStore(t)
+	adminID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	targetID := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+	_ = store.SetImpersonation(t.Context(), adminID, targetID, DefaultImpersonationTTL)
+
+	hook := EffectiveUserHook(store)
+
+	// non-admin path — swapped to target
+	got := hook(t.Context(), "/api/v1/me/notifications", &auth.AuthenticatedUser{UserID: adminID, SessionID: "jti"})
+	if got.UserID != targetID {
+		t.Errorf("hook UserID = %v, want target %v", got.UserID, targetID)
+	}
+	if got.SessionID != "jti" {
+		t.Errorf("SessionID = %q, want preserved", got.SessionID)
+	}
+
+	// admin path — real identity retained for session management
+	got = hook(t.Context(), "/api/v1/admin/impersonate/status", &auth.AuthenticatedUser{UserID: adminID})
+	if got.UserID != adminID {
+		t.Errorf("admin path UserID = %v, want real admin %v", got.UserID, adminID)
+	}
+
+	// no active session — passes through
+	otherID := pgtype.UUID{Bytes: [16]byte{9}, Valid: true}
+	got = hook(t.Context(), "/api/v1/me", &auth.AuthenticatedUser{UserID: otherID})
+	if got.UserID != otherID {
+		t.Errorf("no-session UserID = %v, want unchanged %v", got.UserID, otherID)
 	}
 }

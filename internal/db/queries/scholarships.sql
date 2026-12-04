@@ -5,17 +5,22 @@
 --      japaconnect-engineering/adr/ADR-073-scholarship-finder.md
 
 -- =====================================================================
--- Save a scholarship (insert into tracker).
+-- Save a scholarship (insert into tracker). scholarship_id is the canonical
+-- target for new rows; guide_id is retained when the projection already has
+-- its editorial contents row so legacy guide-keyed reads keep working.
 -- =====================================================================
 
 -- name: SaveScholarship :one
-INSERT INTO saved_scholarships (user_id, guide_id, status, remind_before_days) VALUES (@user_id, @guide_id, 'saved', @remind_before_days)
-
-ON CONFLICT (user_id, guide_id) DO NOTHING
+INSERT INTO saved_scholarships (user_id, guide_id, scholarship_id, status, remind_before_days)
+VALUES (@user_id, @guide_id, @scholarship_id, 'saved', @remind_before_days)
+ON CONFLICT DO NOTHING
 RETURNING *;
 
 -- =====================================================================
--- Update a saved scholarship's status/notes/reminder_days.
+-- Update a saved scholarship's status/notes/reminder_days. The target
+-- predicate accepts the canonical projection id and/or its linked legacy
+-- guide id so old guide-keyed clients and new projection-keyed clients
+-- converge on the same row.
 -- =====================================================================
 
 -- name: UpdateSavedScholarship :one
@@ -25,7 +30,11 @@ SET
  notes = COALESCE(sqlc.narg(notes), notes),
  remind_before_days = COALESCE(sqlc.narg(remind_before_days), remind_before_days),
  updated_at = now()
-WHERE user_id = @user_id AND guide_id = @guide_id
+WHERE user_id = @user_id
+ AND (
+   (@scholarship_id::uuid IS NOT NULL AND scholarship_id = @scholarship_id)
+   OR (@guide_id::uuid IS NOT NULL AND guide_id = @guide_id)
+ )
 RETURNING *;
 
 -- =====================================================================
@@ -34,7 +43,11 @@ RETURNING *;
 
 -- name: DeleteSavedScholarship :exec
 DELETE FROM saved_scholarships
-WHERE user_id = @user_id AND guide_id = @guide_id;
+WHERE user_id = @user_id
+ AND (
+   (@scholarship_id::uuid IS NOT NULL AND scholarship_id = @scholarship_id)
+   OR (@guide_id::uuid IS NOT NULL AND guide_id = @guide_id)
+ );
 
 -- =====================================================================
 -- Get a single saved scholarship record.
@@ -42,22 +55,77 @@ WHERE user_id = @user_id AND guide_id = @guide_id;
 
 -- name: GetSavedScholarship :one
 SELECT * FROM saved_scholarships
-WHERE user_id = @user_id AND guide_id = @guide_id;
+WHERE user_id = @user_id
+ AND (
+   (@scholarship_id::uuid IS NOT NULL AND scholarship_id = @scholarship_id)
+   OR (@guide_id::uuid IS NOT NULL AND guide_id = @guide_id)
+ );
 
 -- =====================================================================
--- List a user's saved scholarships with guide titles.
+-- Batch projection details keyed by scholarships.id. The contents join is
+-- deliberately LEFT: saved projection-only rows must remain visible before
+-- Studio creates their optional editorial wrapper. Editorial fields are joined
+-- only when public so draft/unpublished guide data is never exposed through
+-- the private tracker.
+-- =====================================================================
+
+-- name: ListScholarshipDetailsByIDs :many
+SELECT
+ s.id,
+ s.intel_record_id,
+ CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+ s.title,
+ c.slug,
+ c.meta_description,
+ s.country,
+ s.country_space_id,
+ s.degree_level,
+ s.fields_of_study,
+ s.deadline,
+ s.application_url,
+ s.university,
+ s.eligible_countries,
+ s.funding,
+ s.description,
+ (
+   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
+   FROM custom_field_values cfv
+   JOIN custom_fields cf ON cf.id = cfv.field_id
+   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+ )::jsonb AS field_values
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE s.id = ANY(@ids::uuid[]);
+
+-- =====================================================================
+-- List a user's saved scholarships. Canonical projection rows are joined
+-- directly; legacy guide-only rows fall back through scholarships.guide_id.
+-- The contents join is deliberately LEFT: projection-only opportunities must
+-- remain visible before the Studio creates their editorial wrapper.
 -- =====================================================================
 
 -- name: ListSavedScholarships :many
 SELECT
  ss.*,
+ COALESCE(s.id, legacy_s.id) AS projection_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS effective_guide_id,
  c.title AS guide_title,
  c.slug AS guide_slug
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
 WHERE ss.user_id = @user_id
  AND (@status::text = '' OR ss.status = @status)
- AND (@guide_id::uuid IS NULL OR ss.guide_id = @guide_id)
+ AND (
+   (@guide_id::uuid IS NULL AND @scholarship_id::uuid IS NULL)
+   OR (@guide_id::uuid IS NOT NULL AND ss.guide_id = @guide_id)
+   OR (@scholarship_id::uuid IS NOT NULL AND COALESCE(s.id, legacy_s.id) = @scholarship_id)
+ )
 ORDER BY ss.created_at DESC
 LIMIT @page_limit OFFSET @page_offset;
 
@@ -66,7 +134,11 @@ SELECT COUNT(*) AS count
 FROM saved_scholarships
 WHERE user_id = @user_id
  AND (@status::text = '' OR status = @status)
- AND (@guide_id::uuid IS NULL OR guide_id = @guide_id);
+ AND (
+   (@guide_id::uuid IS NULL AND @scholarship_id::uuid IS NULL)
+   OR (@guide_id::uuid IS NOT NULL AND guide_id = @guide_id)
+   OR (@scholarship_id::uuid IS NOT NULL AND scholarship_id = @scholarship_id)
+ );
 
 -- =====================================================================
 -- Admin: save counts + status distribution.
@@ -83,42 +155,61 @@ ORDER BY count DESC;
 
 -- name: AdminScholarshipTopSaved :many
 SELECT
- ss.guide_id,
- c.title AS guide_title,
+ COALESCE(s.id, legacy_s.id) AS scholarship_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
+ COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  COUNT(*) AS save_count
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
-
-GROUP BY ss.guide_id, c.title
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+GROUP BY 1, 2, 3
 ORDER BY save_count DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- =====================================================================
--- Admin: upcoming deadline report — saved scholarships with deadlines
--- approaching within 30 days, joined with custom_field_values for the
--- application_deadline field.
+-- Admin: upcoming deadline report. Deadlines come from the canonical
+-- structured scholarships projection, with the legacy application_deadline
+-- custom field retained only for pre-migration guide-only rows. Projection-only
+-- saves are included; title falls back to the projection title when no
+-- editorial contents row exists yet.
 -- =====================================================================
 
 -- name: AdminScholarshipUpcomingDeadlines :many
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
+ ss.scholarship_id,
  ss.status,
  ss.remind_before_days,
  ss.last_reminded_at,
- c.title AS guide_title,
+ COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  u.username AS username,
- cfv.value_text AS deadline_value
+ COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
 JOIN users u ON u.id = ss.user_id
-JOIN custom_field_values cfv ON cfv.entity_id = ss.guide_id
- AND cfv.entity_type = 'content'
-JOIN custom_fields cf ON cf.id = cfv.field_id
- AND cf.key = 'application_deadline'
-WHERE cfv.value_text IS NOT NULL
-ORDER BY cfv.value_text ASC
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+LEFT JOIN LATERAL (
+ SELECT COALESCE(cfv.value_date::date,
+   CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' THEN cfv.value_text::date END
+ ) AS deadline_date
+ FROM custom_field_values cfv
+ JOIN custom_fields cf ON cf.id = cfv.field_id
+ WHERE cfv.entity_type = 'content'
+  AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+  AND cf.key = 'application_deadline'
+  AND (
+   cfv.value_date IS NOT NULL
+   OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  )
+ ORDER BY (cfv.value_date IS NULL), cfv.updated_at DESC
+ LIMIT 1
+) legacy_deadline ON true
+WHERE COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) IS NOT NULL
+ORDER BY COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) ASC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- =====================================================================
@@ -126,27 +217,47 @@ LIMIT @page_limit OFFSET @page_offset;
 -- Returns records where the deadline is within remind_before_days and
 -- no reminder has been sent yet (or was sent more than 1 day ago).
 --
--- The deadline is read from the structured `scholarships` table
--- (migration 429, ADR-112) via guide_id, replacing the previous
--- custom_field_values lookup. The `deadline` date column is cast to
--- text (YYYY-MM-DD) so the existing parseDeadlineValue/withinReminderWindow
--- logic in service.go continues to work unchanged.
+-- The deadline is read from the canonical structured `scholarships` target,
+-- with the legacy guide join retained only for pre-migration guide-only rows.
 -- =====================================================================
 
 -- name: FindScholarshipsNeedingReminders :many
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ CASE WHEN c.id IS NOT NULL THEN COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) ELSE NULL::uuid END AS guide_id,
+ ss.scholarship_id,
  ss.remind_before_days,
  ss.last_reminded_at,
- s.deadline::text AS deadline_value,
- c.title AS guide_title,
- c.slug AS guide_slug
+ COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value,
+ COALESCE(c.title, s.title, legacy_s.title, 'Scholarship') AS guide_title,
+ COALESCE(c.slug, '') AS guide_slug
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
-JOIN scholarships s ON s.guide_id = ss.guide_id
-WHERE s.deadline IS NOT NULL
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+LEFT JOIN LATERAL (
+ SELECT COALESCE(cfv.value_date::date,
+   CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' THEN cfv.value_text::date END
+ ) AS deadline_date
+ FROM custom_field_values cfv
+ JOIN custom_fields cf ON cf.id = cfv.field_id
+ WHERE cfv.entity_type = 'content'
+  AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+  AND cf.key = 'application_deadline'
+  AND (
+   cfv.value_date IS NOT NULL
+   OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  )
+ ORDER BY (cfv.value_date IS NULL), cfv.updated_at DESC
+ LIMIT 1
+) legacy_deadline ON true
+WHERE COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) IS NOT NULL
+ AND COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) >= CURRENT_DATE
+ AND COALESCE(s.deadline, legacy_s.deadline, legacy_deadline.deadline_date) <= CURRENT_DATE + ss.remind_before_days
  AND (ss.last_reminded_at IS NULL OR ss.last_reminded_at < now() - interval '1 day')
 LIMIT @batch_limit;
 
@@ -168,14 +279,17 @@ WHERE id = @id;
 SELECT
  ss.id,
  ss.user_id,
- ss.guide_id,
+ COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id) AS guide_id,
+ ss.scholarship_id,
  ss.last_reminded_at,
  ss.status,
- c.title AS guide_title,
+ COALESCE(c.title, s.title, legacy_s.title, 'Untitled scholarship') AS guide_title,
  u.username AS username
 FROM saved_scholarships ss
-JOIN contents c ON c.id = ss.guide_id
 JOIN users u ON u.id = ss.user_id
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
 WHERE ss.last_reminded_at IS NOT NULL
 ORDER BY ss.last_reminded_at DESC
 LIMIT @page_limit OFFSET @page_offset;

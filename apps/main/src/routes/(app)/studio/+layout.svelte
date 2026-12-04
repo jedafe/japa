@@ -68,7 +68,9 @@
 
 <div class="studio-surface" class:is-composer={isCreateTab}>
 	<header class="studio-header">
-		<h1 class="studio-title">{t('studio.heading', 'Studio')}</h1>
+		<a href="/" class="studio-title-link" title={t('studio.back_home', 'Back to the main site')}>
+			<h1 class="studio-title">{t('studio.heading', 'Studio')}</h1>
+		</a>
 		<nav class="studio-tabs" aria-label={t('studio.tabs.label', 'Studio sections')}>
 			{#each tabs as tab (tab.href)}
 				{#if tab.disabled}
@@ -210,6 +212,14 @@
 		justify-content: space-between;
 		gap: 1rem;
 		flex-wrap: wrap;
+	}
+
+	.studio-title-link {
+		text-decoration: none;
+		border-radius: var(--radius);
+	}
+	.studio-title-link:hover .studio-title {
+		color: var(--color-primary-text);
 	}
 
 	.studio-title {

@@ -1441,7 +1441,7 @@ func (h *Handlers) HandleRadarItemDetail(w http.ResponseWriter, r *http.Request)
 	// for authenticated users; guests get nil (omitted).
 	if item.Type == "scholarship" && h.scholarSvc != nil {
 		if uid, ok := optionalUser(w, r); ok {
-			saved, serr := h.scholarSvc.IsSavedScholarship(r.Context(), uid, guideID)
+			saved, serr := h.scholarSvc.IsSavedScholarship(r.Context(), uid, item.ID)
 			if serr != nil {
 				slog.Warn("intel: radar item saved-status check failed", "item_id", itemID.String(), "error", serr)
 			} else {
@@ -1530,8 +1530,8 @@ func (h *Handlers) HandleRadarSaved(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleRadarSave saves a radar opportunity to the caller's tracker. The body
-// carries the item_id (scholarship projection row id); the handler resolves
-// the backing guide_id and delegates to the scholarships service. The spec
+// carries the item_id (scholarship projection row id) and delegates to the
+// projection-keyed scholarships tracker service. The spec
 // body also carries item_type — in v1 only scholarships are savable (spec
 // §763 reserves saved_jobs for later), so a non-scholarship item_type gets a
 // clear 422 rather than a misleading not_found.
@@ -1573,8 +1573,8 @@ func (h *Handlers) HandleRadarSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve the scholarship projection row to get its guide_id — the
-	// saved-scholarship tracker keys on guide_id, not scholarship.id.
+	// Resolve the scholarship projection row — scholarships.id is the canonical
+	// saved-tracker target, including rows not yet linked to editorial content.
 	s, err := h.intelStores.GetScholarship(r.Context(), itemID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1588,7 +1588,7 @@ func (h *Handlers) HandleRadarSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, err := h.scholarSvc.SaveScholarship(r.Context(), userID, s.GuideID)
+	saved, err := h.scholarSvc.SaveScholarship(r.Context(), userID, s.ID)
 	if err != nil {
 		if errors.Is(err, scholarships.ErrGuideNotFound) {
 			errpkg.WriteError(w, http.StatusNotFound, "guide_not_found", "Guide not found for this opportunity")
@@ -1605,6 +1605,7 @@ func (h *Handlers) HandleRadarSave(w http.ResponseWriter, r *http.Request) {
 		"data": map[string]interface{}{
 			"id":                 pgUUIDString(saved.ID),
 			"guide_id":           pgUUIDString(saved.GuideID),
+			"scholarship_id":     pgUUIDString(saved.ScholarshipID),
 			"status":             saved.Status,
 			"remind_before_days": saved.RemindBeforeDays,
 		},
@@ -1613,7 +1614,7 @@ func (h *Handlers) HandleRadarSave(w http.ResponseWriter, r *http.Request) {
 
 // HandleRadarUnsave removes a radar opportunity from the caller's tracker.
 // The item_id path parameter is the scholarship projection row id; the
-// handler resolves the guide_id and delegates to the scholarships service.
+// scholarships tracker service keys the save on that canonical projection.
 // // DELETE /api/v1/intel/radar/save/{item_id}.
 func (h *Handlers) HandleRadarUnsave(w http.ResponseWriter, r *http.Request) {
 	if h.scholarSvc == nil || h.intelStores == nil {
@@ -1644,7 +1645,7 @@ func (h *Handlers) HandleRadarUnsave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.scholarSvc.DeleteSavedScholarship(r.Context(), userID, s.GuideID); err != nil {
+	if err := h.scholarSvc.DeleteSavedScholarship(r.Context(), userID, s.ID); err != nil {
 		slog.Error("intel: radar unsave failed", "item_id", itemID.String(), "error", err)
 		errpkg.WriteError(w, http.StatusBadRequest, "unsave_failed", "Failed to unsave opportunity")
 

@@ -64,6 +64,15 @@ type FederationEraser interface {
 	EraseFederation(ctx context.Context, userID pgtype.UUID) error
 }
 
+// SubscriptionCanceller stops provider-side billing before the user row
+// is erased — *payments.Service satisfies it. Same custody argument as
+// AtprotoEraser: once the row's provider_sub_id is unreachable the
+// subscription can never be canceled, and an erased member must never
+// keep being charged. A nil seam skips the step (payments not wired).
+type SubscriptionCanceller interface {
+	CancelProviderSubscriptionByRef(ctx context.Context, provider, providerSubID string) error
+}
+
 // Service provides GDPR operations with reader/writer pool separation.
 type Service struct {
 	store            *Store
@@ -74,6 +83,7 @@ type Service struct {
 	sessionDeleter   SessionDeleter
 	atprotoEraser    AtprotoEraser
 	federationEraser FederationEraser
+	subCanceller     SubscriptionCanceller
 	siteName         string
 	settings         SettingsProvider
 	storage          Storage
@@ -151,6 +161,13 @@ func (s *Service) SetAtprotoEraser(e AtprotoEraser) {
 // is off, so nothing exists to retract.
 func (s *Service) SetFederationEraser(e FederationEraser) {
 	s.federationEraser = e
+}
+
+// SetSubscriptionCanceller injects the payments service used to stop
+// provider-side billing before erasure (§17). When nil, hardDeleteUser
+// skips the step — subscriptions can't exist without a wired provider.
+func (s *Service) SetSubscriptionCanceller(c SubscriptionCanceller) {
+	s.subCanceller = c
 }
 
 // SetSettings injects the system settings provider for hard-delete configuration.
@@ -688,12 +705,26 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 		); err != nil {
 			slog.Warn("failed to anonymize user journeys during deletion", "user_id", request.UserID.String(), "error", err)
 		}
+		// Scrub PII from mentor_applications (§102 2026-11-28) — motivation,
+		// proposed areas, decline reason. Status + linkage survive for the
+		// audit trail; rows cascade with the user at hard-delete.
+		// Best-effort like the sibling scrubs.
+		if err := s.store.write.AnonymizeMentorApplications(ctx,
+			request.UserID,
+		); err != nil {
+			slog.Warn("failed to anonymize mentor applications during deletion", "user_id", request.UserID.String(), "error", err)
+		}
 		// Scrub PII (ip_hash, user_agent_hash) from affiliate_link_events
 		// owned by the user's affiliate links (Section 56, ADR-014). The
 		// events are retained for commission audit; only tracking hashes are
 		// cleared. Best-effort: a failure logs a warning but does not abort.
 		if err := s.store.anonymizeAffiliateLinkEvents(ctx, request.UserID); err != nil {
 			slog.Warn("failed to anonymize affiliate link events during deletion", "user_id", request.UserID.String(), "error", err)
+		}
+		// Scrub user linkage and pseudonymous hashes from product-provider
+		// click rows attributed to the erased author's reviews (ADR-142/ADR-014).
+		if err := s.store.anonymizeAffiliateProviderClicks(ctx, request.UserID); err != nil {
+			slog.Warn("failed to anonymize affiliate provider clicks during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 		// Scrub user_id from coupon_events recorded by the deleted user
 		// (Section 55, ADR-014). The events are retained for aggregate
@@ -1171,6 +1202,29 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		}
 	}
 
+	// §17 lifecycle: cancel every live provider subscription BEFORE the
+	// erasure tx. The row survives for the financial audit trail but its
+	// user_id is nulled — leaving the provider sub running would keep
+	// billing a deleted member's saved payment method forever, and once
+	// user_id is unreachable the cancel handle is unrecoverable. A
+	// provider failure aborts the delete (retryable) for the same reason
+	// as atproto: proceeding would orphan live billing. Runs outside the
+	// tx below — external API calls must not hold row locks (§6.2).
+	if s.subCanceller != nil {
+		liveSubs, err := s.store.read.ListBillableSubscriptionsForErasure(ctx, userID)
+		if err != nil {
+			return fmt.Errorf("hard delete blocked: listing billable subscriptions for user %s: %w", userID, err)
+		}
+		for _, sub := range liveSubs {
+			if sub.ProviderSubID == nil {
+				continue
+			}
+			if err := s.subCanceller.CancelProviderSubscriptionByRef(ctx, sub.Provider, *sub.ProviderSubID); err != nil {
+				return fmt.Errorf("hard delete blocked: subscription cancel failed for user %s (sub %s): %w", userID, sub.ID, err)
+			}
+		}
+	}
+
 	// All four steps run in one transaction so a failure cannot leave the user
 	// half-erased (e.g. authorship reassigned but the user row still present).
 	if err := db.WithTxHandle(ctx, s.db.Writer, func(tx pgx.Tx, q *gen.Queries) error {
@@ -1264,7 +1318,15 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 			return fmt.Errorf("nullifying payment user refs: %w", err)
 		}
 
-		// 2a. Nullify subscription user references (BUG-020).
+		// 2a. Nullify subscription user references (BUG-020). Live rows are
+		// ended first — the provider cancel ran before this tx, so marking
+		// them canceled keeps late-arriving provider webhooks on the
+		// ended-row guards instead of resurrecting/billing a nulled user.
+		if err := q.EndSubscriptionsForErasure(ctx,
+			userID,
+		); err != nil {
+			return fmt.Errorf("ending subscriptions for erasure: %w", err)
+		}
 		if err := q.NullifySubscriptionUserRefs(ctx,
 			userID,
 		); err != nil {
@@ -1290,6 +1352,16 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 			userID,
 		); err != nil {
 			return fmt.Errorf("nullifying ticket submitter: %w", err)
+		}
+
+		// 3a. Scrub the §22 appeal-ticket descriptions — they quote the
+		// appellant's reason verbatim, which AnonymizeModerationAppeals
+		// erases from moderation_appeals; without this the same personal
+		// data survives anonymization inside the linked ticket.
+		if err := q.ScrubAppealTicketDescriptions(ctx,
+			userID,
+		); err != nil {
+			return fmt.Errorf("scrubbing appeal ticket descriptions: %w", err)
 		}
 
 		// 3b. Anonymize comparison_items authored by the user (BUG-029).
@@ -1441,6 +1513,13 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// space_pinned_posts.pinned_by has no CASCADE; remove pins made by the user.
 		if err := q.DeleteSpacePinnedPostsByUser(ctx, userID); err != nil {
 			return fmt.Errorf("deleting space pinned posts: %w", err)
+		}
+
+		// space_invites.inviter_id/.invitee_id have no CASCADE (Section 05
+		// hub-redesign, migration 001233) — drop the user's invite rows in
+		// both directions or HardDeleteUser blocks on the residual FK.
+		if err := q.DeleteSpaceInvitesByUser(ctx, userID); err != nil {
+			return fmt.Errorf("deleting space invites: %w", err)
 		}
 
 		// forum_tags.moderator_user_id is nullable; clear it so the tag survives.
@@ -2145,13 +2224,19 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// HardDeleteUser would nullify user_id but leave the email row behind.
 		// Delete the user's subscriber row explicitly so the PII email is
 		// removed. newsletter_unsubscribe_tokens cascade via subscriber_id.
+		// The email match also covers guest-subscribed rows whose user_id
+		// stayed NULL (the subscribe upserts never set user_id on conflict)
+		// and rows linked to a recycled/deleted account.
 		// Ref: japaconnect-engineering/sections/62-newsletter-digest.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
 		// japaconnect-engineering/adr/ADR-080-newsletter-digest.md
+		var newsletterEmail string
+		_ = s.db.Reader.QueryRow(ctx,
+			`SELECT email FROM users WHERE id = $1`, userID).Scan(&newsletterEmail)
 		if _, err := s.db.Writer.Exec(ctx, `
 			DELETE FROM newsletter_subscribers
-			WHERE user_id = $1
-		`, userID); err != nil {
+			WHERE user_id = $1 OR lower(email) = lower($2)
+		`, userID, newsletterEmail); err != nil {
 			return fmt.Errorf("deleting newsletter_subscribers for user: %w", err)
 		}
 
@@ -2169,25 +2254,32 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		`, userID).Scan(&digestUname, &digestDname)
 
 		if digestUname != "" {
-			if _, err := s.db.Writer.Exec(ctx, `
-				UPDATE digest_editions
-				SET content = jsonb_set(
-					content, '{new_members}',
-					COALESCE((
-						SELECT jsonb_agg(elem)
-						FROM jsonb_array_elements(content->'new_members') elem
-						WHERE elem->>'username' <> $1
-						  AND ($2 = '' OR elem->>'display_name' <> $2)
-					), '[]'::jsonb)
-				)
-				WHERE content ? 'new_members'
-				  AND EXISTS (
-					SELECT 1 FROM jsonb_array_elements(content->'new_members') elem
-					WHERE elem->>'username' = $1
-					   OR ($2 <> '' AND elem->>'display_name' = $2)
-				  )
-			`, digestUname, digestDname); err != nil {
-				return fmt.Errorf("scrubbing digest_editions new_members for user: %w", err)
+			// Scrub BOTH the canonical 'new_members' key and the legacy
+			// 'members' spelling — NormalizeContent maps members→new_members
+			// at read time but the stored blob keeps the old key, so a
+			// legacy-keyed edition would retain the erased member's PII
+			// (audit BUG-021).
+			for _, sectionKey := range []string{"new_members", "members"} {
+				if _, err := s.db.Writer.Exec(ctx, fmt.Sprintf(`
+					UPDATE digest_editions
+					SET content = jsonb_set(
+						content, '{%s}',
+						COALESCE((
+							SELECT jsonb_agg(elem)
+							FROM jsonb_array_elements(content->'%s') elem
+							WHERE elem->>'username' <> $1
+							  AND ($2 = '' OR elem->>'display_name' <> $2)
+						), '[]'::jsonb)
+					)
+					WHERE jsonb_typeof(content->'%s') = 'array'
+					  AND EXISTS (
+						SELECT 1 FROM jsonb_array_elements(content->'%s') elem
+						WHERE elem->>'username' = $1
+						   OR ($2 <> '' AND elem->>'display_name' = $2)
+					  )
+				`, sectionKey, sectionKey, sectionKey, sectionKey), digestUname, digestDname); err != nil {
+					return fmt.Errorf("scrubbing digest_editions %s for user: %w", sectionKey, err)
+				}
 			}
 		}
 
@@ -2661,6 +2753,7 @@ type UserDataExport struct {
 	UserMutes                   []map[string]interface{} `json:"user_mutes"`
 	SpaceMutes                  []map[string]interface{} `json:"space_mutes"`
 	TicketComments              []map[string]interface{} `json:"ticket_comments"`
+	ModerationAppeals           []map[string]interface{} `json:"moderation_appeals"`
 	AcademyInstructorProfiles   []map[string]interface{} `json:"academy_instructor_profiles"`
 	RevenueSplits               []map[string]interface{} `json:"revenue_splits"`
 	AcademyInstructorPayouts    []map[string]interface{} `json:"academy_instructor_payouts"`
@@ -3221,6 +3314,14 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 		export.TicketComments = rows
 	} else {
 		slog.Warn("failed to collect ticket_comments for export", "user_id", userID.String(), "error", err)
+	}
+
+	// §22 moderation appeals — the reason and resolution note are user-supplied
+	// personal data and must be portable even though erasure anonymizes them.
+	if rows, err := s.store.gdprExportModerationAppeals(ctx, userID); err == nil {
+		export.ModerationAppeals = rows
+	} else {
+		slog.Warn("failed to collect moderation_appeals for export", "user_id", userID.String(), "error", err)
 	}
 
 	// Comparison data authored by the user (BUG-004). The parent content rows

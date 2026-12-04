@@ -14,6 +14,34 @@ export interface PublishInput {
 	personaIncomplete?: boolean;
 }
 
+
+/** A required custom field is filled only when it carries a non-empty leaf
+ * value. The composer writes "" when an autocomplete is cleared, repeaters
+ * emit arrays/objects, and null means absent — a bare != null check lets all
+ * three through. */
+export function hasRequiredValue(value: unknown): boolean {
+	if (value == null) return false;
+	if (typeof value === 'string') return value.trim().length > 0;
+	if (typeof value === 'number') return Number.isFinite(value);
+	if (Array.isArray(value)) return value.some((v) => hasRequiredValue(v));
+	if (typeof value === 'object') {
+		return Object.values(value as Record<string, unknown>).some((v) => hasRequiredValue(v));
+	}
+	return true;
+}
+
+/** Required custom-field check with §79's duplicate destination inputs
+ * canonicalized: the Journey target satisfies destination_country even when
+ * the story_fields autocomplete itself was not filled. */
+export function hasRequiredFieldValue(
+	key: string,
+	value: unknown,
+	opts: { story?: boolean; journeyTarget?: string | null } = {}
+): boolean {
+	if (opts.story && key === 'destination_country' && hasRequiredValue(opts.journeyTarget)) return true;
+	return hasRequiredValue(value);
+}
+
 export function evaluatePublish(i: PublishInput): { ok: boolean; reason: string | null } {
 	if (i.title.trim().length === 0) return { ok: false, reason: 'create.gate.title' };
 	if (!i.primarySpaceId) return { ok: false, reason: 'create.gate.space' };
@@ -51,7 +79,7 @@ export function isExceptionRoute(routeId: string | null): boolean {
 	// full-bleed surface in composer chrome — no left rail, no right
 	// sidebar, no mobile tab bar. (The /create route 308-redirects to
 	// /studio/create but is kept here for safety.)
-	return routeId === '/(app)/create' || routeId === '/(app)/blog/[slug]' || routeId === '/(app)/content/[slug]' || routeId === '/(app)/guide/[slug]' || routeId === '/(app)/story/[slug]' || routeId === '/(app)/comparisons/[slug]' || routeId === '/(app)/video/[slug]' || routeId === '/(app)/list/[slug]' || routeId?.startsWith('/(app)/studio') === true;
+	return routeId === '/(app)/create' || routeId === '/(app)/blog/[slug]' || routeId === '/(app)/content/[slug]' || routeId === '/(app)/guide/[slug]' || routeId === '/(app)/story/[slug]' || routeId === '/(app)/comparisons/[slug]' || routeId === '/(app)/video/[slug]' || routeId === '/(app)/list/[slug]' || routeId === '/(app)/news/[slug]' || routeId?.startsWith('/(app)/studio') === true;
 }
 
 // Routes that render without the right sidebar but keep the left nav and
@@ -65,6 +93,15 @@ const NO_RIGHT_SIDEBAR_ROUTES = new Set([
 	'/(app)/tools/readiness',
 	'/(app)/japa-stage',
 	'/(app)/tools/travel',
+	// Communications Hub — the hub's own Conversation-details rail owns the
+	// right edge (reference mockup); the global widget sidebar is dropped.
+	// The bookings/mentorship sub-routes share the same full-height
+	// two-pane workbench pattern.
+	'/(app)/messages',
+	'/(app)/messages/bookings',
+	'/(app)/messages/mentorship',
+	'/(app)/messages/requests',
+	'/(app)/messages/support',
 	// Compare hub directory pages — the discovery grids use the widened
 	// center column like the readiness workbench.
 	'/(app)/compare',
@@ -88,4 +125,21 @@ const NO_TAB_BAR_ROUTES = new Set(['/(app)/thread/[slug]', '/(app)/services/[slu
 
 export function isNoTabBarRoute(routeId: string | null): boolean {
 	return routeId !== null && NO_TAB_BAR_ROUTES.has(routeId);
+}
+
+// Routes that render an exact-height, non-scrolling workbench column —
+// height computed off 100dvh minus the shell chrome, panes scroll
+// internally. The tab bar's scroll-clearance spacer must be suppressed
+// here: it leaves a dead scrollable strip under the page's bottom edge
+// (and lets the composer/chat bottom slide behind the fixed tab bar).
+const EXACT_HEIGHT_ROUTES = new Set([
+	'/(app)/ai',
+	'/(app)/messages',
+	'/(app)/messages/bookings',
+	'/(app)/messages/mentorship',
+	'/(app)/messages/support'
+]);
+
+export function isExactHeightRoute(routeId: string | null): boolean {
+	return routeId !== null && EXACT_HEIGHT_ROUTES.has(routeId);
 }

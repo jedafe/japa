@@ -5,6 +5,77 @@
 -- Pages
 -- =====================
 
+
+-- name: GetWikiPageSearchDocument :one
+-- Search-index projection (§13/§80): one wiki page plus its parent space and
+-- latest approved prose revision. Fields-only revisions never satisfy the
+-- approved-prose gate; empty approved_content means the page must not index.
+SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title,
+       wp.category, wp.is_active, wp.is_locked, wp.deleted_at, wp.created_at,
+       COALESCE(sp.slug, '') AS space_slug,
+       COALESCE(sp.name, '') AS space_name,
+       COALESCE(sp.status, '') AS space_status,
+       COALESCE(sp.visibility, '') AS space_visibility,
+       COALESCE(sp.deleted_at::text, '') AS space_deleted,
+       COALESCE(rev.content::text, '')::text AS approved_content
+FROM wiki_pages wp
+LEFT JOIN spaces sp ON sp.id = wp.space_id
+LEFT JOIN LATERAL (
+    SELECT wr.content
+    FROM wiki_revisions wr
+    WHERE wr.wiki_page_id = wp.id
+      AND wr.status = 'approved'
+      AND wr.kind IN ('content', 'mixed')
+      AND wr.deleted_at IS NULL
+    ORDER BY wr.created_at DESC
+    LIMIT 1
+) rev ON true
+WHERE wp.id = @id;
+
+-- name: ListWikiPageSearchIDs :many
+-- Keyset pagination for the bulk wiki reindex sweep. Rows are intentionally
+-- unfiltered: IndexWikiPage applies the public readability gate and deletes
+-- stale documents for rows that no longer qualify.
+SELECT wp.id, wp.created_at
+FROM wiki_pages wp
+WHERE (@cursor_created_at::timestamptz IS NULL
+       OR wp.created_at < @cursor_created_at::timestamptz
+       OR (wp.created_at = @cursor_created_at::timestamptz AND wp.id < @cursor_id::uuid))
+ORDER BY wp.created_at DESC, wp.id DESC
+LIMIT @page_limit;
+
+-- name: ResolveWikiEntityRefByID :one
+-- Static kind-specific entity lookup for search indexing. Dynamic table
+-- resolution is unsafe in sqlc, so each seeded wiki_entity_kind is resolved
+-- explicitly. Empty entity_slug means the backing row is missing or no
+-- longer publicly live; the indexer must evict the wiki document.
+SELECT COALESCE((
+    CASE
+        WHEN @entity_kind::text = 'visa_route' THEN (SELECT slug FROM visa_routes vr WHERE vr.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'organization' THEN (SELECT slug FROM organizations org WHERE org.id = @entity_id AND deleted_at IS NULL AND status = 'active')
+        WHEN @entity_kind::text = 'bank' THEN (SELECT slug FROM banks b WHERE b.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'embassy' THEN (SELECT slug FROM embassies e WHERE e.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'course' THEN (SELECT slug FROM university_course_offerings uco WHERE uco.id = @entity_id AND deleted_at IS NULL AND is_published = true)
+        WHEN @entity_kind::text = 'program' THEN (SELECT slug FROM university_course_catalog ucc WHERE ucc.id = @entity_id AND deleted_at IS NULL AND is_published = true)
+        WHEN @entity_kind::text = 'scholarship' THEN (SELECT slug FROM scholarships sc WHERE sc.id = @entity_id)
+    END)::text, '') AS entity_slug,
+COALESCE((
+    CASE
+        WHEN @entity_kind::text = 'visa_route' THEN (SELECT visa_category FROM visa_routes vr WHERE vr.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'organization' THEN (SELECT org_type FROM organizations org WHERE org.id = @entity_id AND deleted_at IS NULL AND status = 'active')
+    END)::text, '') AS discriminator,
+(
+    CASE
+        WHEN @entity_kind::text = 'visa_route' THEN (SELECT destination_space_id FROM visa_routes vr WHERE vr.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'organization' THEN (SELECT geo_space_id FROM organizations org WHERE org.id = @entity_id AND deleted_at IS NULL AND status = 'active')
+        WHEN @entity_kind::text = 'bank' THEN (SELECT geo_space_id FROM banks b WHERE b.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'embassy' THEN (SELECT host_space_id FROM embassies e WHERE e.id = @entity_id AND is_active = true)
+        WHEN @entity_kind::text = 'course' THEN (SELECT university_id FROM university_course_offerings uco WHERE uco.id = @entity_id AND deleted_at IS NULL AND is_published = true)
+        WHEN @entity_kind::text = 'scholarship' THEN (SELECT country_space_id FROM scholarships sc WHERE sc.id = @entity_id)
+        ELSE NULL
+    END
+)::uuid AS parent_space_id;
+
 -- name: ListWikiPageSiblings :many
 -- Ordered sibling pages within a space+category — the Prev/Next set (§80
 -- Hierarchical UX amendment). position ASC, then created_at for stability.
@@ -24,7 +95,8 @@ SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        sp.slug AS space_slug, sp.name AS space_name
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
-WHERE sp.slug = @space_slug AND wp.slug = @page_slug
+WHERE LOWER(sp.slug) = LOWER(@space_slug) AND sp.deleted_at IS NULL
+  AND LOWER(wp.slug) = LOWER(@page_slug)
   AND wp.is_active = true AND wp.deleted_at IS NULL
 LIMIT 1;
 
@@ -35,7 +107,8 @@ LIMIT 1;
 SELECT EXISTS (
     SELECT 1 FROM wiki_pages wp
     JOIN spaces sp ON sp.id = wp.space_id
-    WHERE sp.slug = @space_slug AND wp.slug = @page_slug
+    WHERE LOWER(sp.slug) = LOWER(@space_slug) AND sp.deleted_at IS NULL
+      AND LOWER(wp.slug) = LOWER(@page_slug)
 ) AS exists;
 
 -- name: ListWikiPagesBySpaceSlug :many
@@ -46,8 +119,27 @@ SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
        sp.slug AS space_slug, sp.name AS space_name
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
-WHERE sp.slug = @space_slug AND wp.is_active = true
+WHERE LOWER(sp.slug) = LOWER(@space_slug) AND sp.deleted_at IS NULL AND wp.is_active = true
 ORDER BY wp.category, wp.title;
+
+
+-- name: ListWikiPageIDsBySpace :many
+-- Unfiltered ID listing for search fan-outs. Visibility/status/delete
+-- decisions belong to IndexWikiPage; deletion paths must include inactive
+-- and tombstoned rows so their stale documents are purged too.
+SELECT id
+FROM wiki_pages
+WHERE space_id = @space_id
+ORDER BY id;
+
+-- name: ListWikiPageIDsByEntity :many
+-- Unfiltered dependent-page listing for backing-entity lifecycle fan-outs.
+-- IndexWikiPage decides whether each page still qualifies; missing/inactive
+-- backing entities must purge stale documents rather than filter here.
+SELECT id
+FROM wiki_pages
+WHERE entity_type = @entity_type AND entity_id = @entity_id
+ORDER BY id;
 
 -- name: ListWikiPagesBySpaceID :many
 SELECT wp.id, wp.space_id, wp.slug, wp.title, wp.category,
@@ -70,27 +162,28 @@ ORDER BY wp.category, wp.title;
 -- space_parent_spaces ∪ parent_id) once — the old form ran a 3-level
 -- correlated ancestor EXISTS per candidate row (~2s on a full scan).
 WITH RECURSIVE subtree AS (
-    -- Non-recursive: direct children of the target over both edge kinds.
-    -- One unified edge list keeps a single self-reference term — Postgres
-    -- rejects mixed multi-branch shapes (SQLSTATE 42P19).
-    SELECT e.cid AS id, 1 AS depth
-    FROM (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    -- Non-recursive: direct children of the target over both edge kinds,
+    -- correlated via LATERAL so each step hits the space_id/parent_id
+    -- indexes instead of materializing the full edge set per iteration.
+    SELECT kid.id, 1 AS depth
+    FROM spaces t
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = t.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e
-    JOIN spaces t ON t.id = e.pid AND t.slug = @within AND t.deleted_at IS NULL
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = t.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER(@within) AND t.deleted_at IS NULL
     UNION ALL
     -- Recursive: children of any node already in the subtree.
-    SELECT e.cid, st.depth + 1
+    SELECT kid.id, st.depth + 1
     FROM subtree st
-    JOIN (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = st.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e ON e.pid = st.id
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = st.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
     WHERE st.depth < 3
 )
 SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
@@ -110,7 +203,7 @@ SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-LEFT JOIN wiki_pages wp ON wp.space_id = sp.id
+LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
 WHERE sp.status = 'active'
   -- Soft-deleted spaces stay active-status in some rows — exclude them
   -- (ancestor hops were already deleted-checked; the candidate itself
@@ -122,10 +215,10 @@ WHERE sp.status = 'active'
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
   AND (@search::text = '' OR sp.name ILIKE '%' || @search || '%')
-  AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE p.slug = @parent))
+  AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER(@parent) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
   -- would otherwise let the target match its own ancestor walk.
-  AND (@within::text = '' OR sp.slug <> @within)
+  AND (@within::text = '' OR LOWER(sp.slug) <> LOWER(@within))
   -- §80 directories: ?within= membership is the subtree CTE above — the
   -- same ≤3-hop edges over space_parent_spaces ∪ parent_id as
   -- ListWikiDirectoryChildren descends, resolved once for the whole scan.
@@ -167,23 +260,24 @@ LIMIT NULLIF(@page_limit::int, 0) OFFSET @page_offset;
 -- pagination) so the response can carry `total` for "Showing N" counts
 -- and numbered pagination. Same predicates, same within-CTE.
 WITH RECURSIVE subtree AS (
-    SELECT e.cid AS id, 1 AS depth
-    FROM (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    SELECT kid.id, 1 AS depth
+    FROM spaces t
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = t.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e
-    JOIN spaces t ON t.id = e.pid AND t.slug = @within AND t.deleted_at IS NULL
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = t.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER(@within) AND t.deleted_at IS NULL
     UNION ALL
-    SELECT e.cid, st.depth + 1
+    SELECT kid.id, st.depth + 1
     FROM subtree st
-    JOIN (
-        SELECT sps.parent_space_id AS pid, sps.space_id AS cid FROM space_parent_spaces sps
+    JOIN LATERAL (
+        SELECT sps.space_id AS id FROM space_parent_spaces sps WHERE sps.parent_space_id = st.id
         UNION ALL
-        SELECT c.parent_id, c.id FROM spaces c WHERE c.parent_id IS NOT NULL
-    ) e ON e.pid = st.id
-    JOIN spaces dc ON dc.id = e.cid AND dc.deleted_at IS NULL
+        SELECT c.id FROM spaces c WHERE c.parent_id = st.id
+    ) kid ON true
+    JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
     WHERE st.depth < 3
 )
 SELECT COUNT(*) FROM (
@@ -191,15 +285,15 @@ SELECT COUNT(*) FROM (
     FROM spaces sp
     JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
     LEFT JOIN space_types st ON st.id = sp.space_type_id
-    LEFT JOIN wiki_pages wp ON wp.space_id = sp.id
+    LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
     WHERE sp.status = 'active'
       AND sp.deleted_at IS NULL
       AND (st.slug <> 'education' OR sp.level = 'university')
       AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
       AND (@region::text = '' OR sp.region = @region)
       AND (@search::text = '' OR sp.name ILIKE '%' || @search || '%')
-      AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE p.slug = @parent))
-      AND (@within::text = '' OR sp.slug <> @within)
+      AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER(@parent) AND p.deleted_at IS NULL))
+      AND (@within::text = '' OR LOWER(sp.slug) <> LOWER(@within))
       AND (@within::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
     GROUP BY sp.id
     HAVING (NOT @has_wiki::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
@@ -505,7 +599,7 @@ WHERE wp.id = @page_id;
 SELECT sp.id, sp.name
 FROM spaces sp
 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
-WHERE sp.slug = @slug AND sp.status = 'active'
+WHERE LOWER(sp.slug) = LOWER(@slug) AND sp.status = 'active' AND sp.deleted_at IS NULL
  -- §05 amendment — education-typed spaces need level='university' for wiki.
  AND (sp.level = 'university' OR NOT EXISTS (
  SELECT 1 FROM space_types st WHERE st.id = sp.space_type_id AND st.slug = 'education'))
@@ -536,7 +630,7 @@ WHERE s.status = 'active' AND s.deleted_at IS NULL
 SELECT (sp.level = 'university') AS is_university
 FROM spaces sp
 LEFT JOIN space_types st ON st.id = sp.space_type_id
-WHERE sp.slug = @slug AND sp.status = 'active'
+WHERE LOWER(sp.slug) = LOWER(@slug) AND sp.status = 'active' AND sp.deleted_at IS NULL
 LIMIT 1;
 
 -- name: CreateWikiPage :one
@@ -604,7 +698,7 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) lr ON true
 WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
-  AND (@dest_slug::text = '' OR sp.slug = @dest_slug)
+  AND (@dest_slug::text = '' OR (LOWER(sp.slug) = LOWER(@dest_slug) AND sp.deleted_at IS NULL))
   AND (@category::text = '' OR wp.category = @category)
   AND (sqlc.narg(is_locked)::bool IS NULL OR wp.is_locked = sqlc.narg(is_locked)::bool)
   AND (sqlc.narg(is_featured)::bool IS NULL OR wp.is_featured = sqlc.narg(is_featured)::bool)
@@ -648,7 +742,7 @@ SELECT COUNT(*)
 FROM wiki_pages wp
 JOIN spaces sp ON sp.id = wp.space_id
 WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
-  AND (@dest_slug::text = '' OR sp.slug = @dest_slug)
+  AND (@dest_slug::text = '' OR (LOWER(sp.slug) = LOWER(@dest_slug) AND sp.deleted_at IS NULL))
   AND (@category::text = '' OR wp.category = @category)
   AND (sqlc.narg(is_locked)::bool IS NULL OR wp.is_locked = sqlc.narg(is_locked)::bool)
   AND (sqlc.narg(is_featured)::bool IS NULL OR wp.is_featured = sqlc.narg(is_featured)::bool)
@@ -675,7 +769,7 @@ WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
 -- promoter's suffix loop before inserting a promoted page (§80 Intel
 -- ingestion → wiki_pages). Mirrors the partial unique index: soft-deleted
 -- pages no longer occupy their slug (000744).
-SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = @space_id AND slug = @slug AND deleted_at IS NULL) AS exists;
+SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE space_id = @space_id AND LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL) AS exists;
 
 -- =====================
 -- Page Feedback (§80 Reader UX)
@@ -744,7 +838,7 @@ SELECT wp.id, wp.space_id, wp.entity_type, wp.entity_id, wp.slug, wp.title, wp.c
        wp.data_entity_type, wp.page_template_id, wp.field_group_id, wp.position
 FROM wiki_pages wp
 WHERE wp.entity_type = @entity_type AND wp.entity_id = @entity_id
-  AND wp.slug = @page_slug
+  AND LOWER(wp.slug) = LOWER(@page_slug)
   AND wp.is_active = true AND wp.deleted_at IS NULL
 LIMIT 1;
 
@@ -760,7 +854,7 @@ ORDER BY wp.category, wp.title;
 SELECT EXISTS (
     SELECT 1 FROM wiki_pages wp
     WHERE wp.entity_type = @entity_type AND wp.entity_id = @entity_id
-      AND wp.slug = @page_slug
+      AND LOWER(wp.slug) = LOWER(@page_slug)
 ) AS exists;
 
 -- name: CreateEntityWikiPage :one
@@ -778,7 +872,7 @@ RETURNING id, entity_type, entity_id, slug, title, category;
 -- name: GetVisaRouteForWiki :one
 SELECT id, slug, name, destination_space_id, visa_category
 FROM visa_routes
-WHERE slug = @slug AND is_active = true
+WHERE LOWER(slug) = LOWER(@slug) AND is_active = true
 LIMIT 1;
 
 -- name: ListVisaRoutesForWiki :many
@@ -792,7 +886,7 @@ ORDER BY name;
 -- name: GetOrganizationForWiki :one
 SELECT id, slug, name, geo_space_id, org_type
 FROM organizations
-WHERE slug = @slug AND deleted_at IS NULL AND status = 'active'
+WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL AND status = 'active'
 LIMIT 1;
 
 -- name: ListOrganizationsForWiki :many
@@ -806,7 +900,7 @@ ORDER BY name;
 -- name: GetBankForWiki :one
 SELECT id, slug, name, geo_space_id
 FROM banks
-WHERE slug = @slug AND is_active = true
+WHERE LOWER(slug) = LOWER(@slug) AND is_active = true
 LIMIT 1;
 
 -- name: ListBanksForWiki :many
@@ -819,13 +913,13 @@ ORDER BY name;
 -- name: GetBankBySlug :one
 SELECT id, slug
 FROM banks
-WHERE slug = @slug AND is_active = true
+WHERE LOWER(slug) = LOWER(@slug) AND is_active = true
 LIMIT 1;
 
 -- name: GetEmbassyForWiki :one
 SELECT id, slug, name, host_space_id
 FROM embassies
-WHERE slug = @slug AND is_active = true
+WHERE LOWER(slug) = LOWER(@slug) AND is_active = true
 LIMIT 1;
 
 -- name: ListEmbassiesForWiki :many
@@ -839,7 +933,7 @@ SELECT o.id, o.slug, o.university_id, o.course_id,
        c.title AS name, c.slug AS program_slug
 FROM university_course_offerings o
 JOIN university_course_catalog c ON c.id = o.course_id
-WHERE o.slug = @slug AND o.deleted_at IS NULL AND o.is_published = true
+WHERE LOWER(o.slug) = LOWER(@slug) AND o.deleted_at IS NULL AND o.is_published = true
 LIMIT 1;
 
 -- name: ListCourseOfferingsForWiki :many
@@ -853,7 +947,7 @@ ORDER BY c.title;
 -- Canonical catalog course (program wiki entity) by slug.
 SELECT id, slug, title AS name
 FROM university_course_catalog
-WHERE slug = @slug AND deleted_at IS NULL AND is_published = true
+WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL AND is_published = true
 LIMIT 1;
 
 -- name: ListUniversitiesForCourseOffering :many
@@ -867,7 +961,7 @@ JOIN university_course_offerings o2
  AND o2.deleted_at IS NULL AND o2.is_published = true
 JOIN spaces s ON s.id = o2.university_id
  AND s.deleted_at IS NULL AND s.status = 'active'
-WHERE o.slug = @slug AND o.deleted_at IS NULL AND o.is_published = true
+WHERE LOWER(o.slug) = LOWER(@slug) AND o.deleted_at IS NULL AND o.is_published = true
 GROUP BY s.id, s.slug, s.name, s.geo_code
 ORDER BY s.name
 LIMIT 200;
@@ -881,7 +975,7 @@ JOIN university_course_offerings o
   ON o.course_id = c.id AND o.deleted_at IS NULL AND o.is_published = true
 JOIN spaces s ON s.id = o.university_id
  AND s.deleted_at IS NULL AND s.status = 'active'
-WHERE c.slug = @slug AND c.deleted_at IS NULL AND c.is_published = true
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.deleted_at IS NULL AND c.is_published = true
 GROUP BY s.id, s.slug, s.name, s.geo_code
 ORDER BY s.name
 LIMIT 200;
@@ -889,7 +983,7 @@ LIMIT 200;
 -- name: GetScholarshipForWiki :one
 SELECT id, slug, title, country_space_id
 FROM scholarships
-WHERE slug = @slug;
+WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: ListScholarshipsForWiki :many
 SELECT id, slug, title
@@ -963,7 +1057,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
        p.geo_space_id, t.slug AS type_slug
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE p.slug = @slug AND p.deleted_at IS NULL;
+WHERE LOWER(p.slug) = LOWER(@slug) AND p.deleted_at IS NULL;
 
 -- name: GetProductByID :one
 SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
@@ -977,19 +1071,27 @@ WHERE p.id = @id AND p.deleted_at IS NULL;
 SELECT p.id, p.slug, p.name, p.tagline, t.slug AS type_slug, t.label AS type_label,
        p.price_from, p.rating_avg, p.review_count,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket,
-       (SELECT count(*) FROM product_providers pp WHERE pp.product_id = p.id) AS provider_count
+       (SELECT count(*) FROM product_providers pp JOIN affiliate_providers pap ON pap.id = pp.provider_id AND pap.is_active WHERE pp.product_id = p.id) AS provider_count
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
 WHERE p.deleted_at IS NULL
-  AND ($1::text = '' OR t.slug = $1)
+  AND ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\')
 ORDER BY p.name, p.id
 LIMIT @limit_count OFFSET @offset_count;
 
 -- name: ListProductProviders :many
-SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, pp.price_from, pp.offer_url,
-       EXISTS (SELECT 1 FROM coupons c WHERE c.provider_id = pp.provider_id AND c.status = 'active') AS has_deal
+SELECT pp.provider_id, ap.name, ap.slug AS provider_slug, ap.base_url, ap.is_active, pp.price_from, pp.offer_url,
+       EXISTS (
+           SELECT 1 FROM coupons c
+           WHERE c.provider_id = pp.provider_id
+             AND c.status = 'active'
+             AND c.organization_id IS NULL
+             AND ap.is_active
+             AND (c.valid_from IS NULL OR c.valid_from <= now())
+             AND (c.expires_at IS NULL OR c.expires_at > now())
+       ) AS has_deal
 FROM product_providers pp
 JOIN affiliate_providers ap ON ap.id = pp.provider_id
 WHERE pp.product_id = @product_id
@@ -999,7 +1101,7 @@ ORDER BY pp.position, ap.name;
 SELECT id, slug, name, provider_type, logo_media_id, base_url, category,
        commission_rate, is_featured
 FROM affiliate_providers
-WHERE slug = @slug AND is_active = true;
+WHERE LOWER(slug) = LOWER(@slug) AND is_active = true;
 
 -- name: GetProviderByID :one
 SELECT id, slug, name, provider_type, logo_media_id, base_url, category,
@@ -1020,7 +1122,7 @@ SELECT c.id, c.slug, c.title, c.coupon_type, c.discount_type, c.discount_value,
        c.currency, c.status, c.expires_at, c.referral_url, ap.name AS provider_name
 FROM coupons c
 LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
-WHERE c.slug = @slug AND c.status = 'active';
+WHERE LOWER(c.slug) = LOWER(@slug) AND c.status = 'active';
 
 -- name: GetDealByID :one
 SELECT c.id, c.slug, c.title, c.coupon_type, c.discount_type, c.discount_value,
@@ -1046,7 +1148,7 @@ RETURNING id, slug, label, icon, is_enabled, config;
 -- name: GetProductTypeBySlug :one
 SELECT id, slug, label, icon, is_enabled, config
 FROM product_types
-WHERE slug = @slug;
+WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: ListProductTypes :many
 SELECT slug, label FROM product_types WHERE is_enabled = true ORDER BY label;
@@ -1067,6 +1169,7 @@ RETURNING id, slug, name;
 -- a named field — so a PATCH can both preserve and clear per key.
 UPDATE products SET
     name = COALESCE(sqlc.narg(name), name),
+    slug = COALESCE(sqlc.narg(new_slug), slug),
     product_type_id = COALESCE(sqlc.narg(product_type_id), product_type_id),
     tagline = CASE WHEN 'tagline' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(tagline), tagline) END,
     description = CASE WHEN 'description' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(description), description) END,
@@ -1075,10 +1178,10 @@ UPDATE products SET
     pricing_model = CASE WHEN 'pricing_model' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(pricing_model), pricing_model) END,
     price_from = CASE WHEN 'price_from' = ANY(@clear_fields::text[]) THEN NULL ELSE COALESCE(sqlc.narg(price_from), price_from) END,
     updated_at = now()
-WHERE slug = @slug AND deleted_at IS NULL;
+WHERE id = @id;
 
 -- name: DeleteProduct :execrows
-UPDATE products SET deleted_at = now() WHERE slug = @slug AND deleted_at IS NULL;
+UPDATE products SET deleted_at = now() WHERE LOWER(slug) = LOWER(@slug) AND deleted_at IS NULL;
 
 -- name: UpsertProductProvider :exec
 INSERT INTO product_providers (product_id, provider_id, price_from, offer_url, position)
@@ -1123,7 +1226,7 @@ RETURNING slug;
 -- Resolve a hosting space by slug + type slug (university for offerings).
 SELECT s.id FROM spaces s
 JOIN space_types st ON st.id = s.space_type_id
-WHERE s.slug = @slug AND st.slug = @type_slug AND s.deleted_at IS NULL;
+WHERE LOWER(s.slug) = LOWER(@slug) AND LOWER(st.slug) = LOWER(@type_slug) AND s.deleted_at IS NULL;
 
 -- name: CreateOfferingForWiki :one
 -- Mirrors the admin CreateCourseOffering field set (§39) — the wiki create

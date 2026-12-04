@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +41,12 @@ type Service struct {
 	// discovery paths working while connection calls fail fast.
 	bookings BookingBackend
 	activity ActivityEmitter // nil = gamification activity emissions skipped
+	// §102 2026-11-28 — member mentor applications.
+	permChecker  PermChecker          // nil = eligibility probes fail closed
+	permCache    PermCacheInvalidator // nil = post-commit cache eviction skipped
+	appNotifier  ApplicationNotifier  // nil = decision dispatch logs only
+	groupMu      sync.Mutex           // guards mentorsGroup memoization
+	mentorsGroup pgtype.UUID          // cached `mentors` system group id
 }
 
 // ActivityEmitter records wallet activity events for gamification v2 —
@@ -407,6 +414,32 @@ func (s *Service) trackEvent(ctx context.Context, userID pgtype.UUID, eventType,
 	}
 }
 
+// mentorProfileFallbackRow synthesizes the read/merge row for an account
+// whose user_profiles row is missing (migrated/anomalous accounts —
+// registration normally creates it). is_mentor off, the schema-default
+// capacity (NULL capacity reads as uncapped in the booking probe — never
+// synthesize nil), and the aliased username so a first opt-in still gets a
+// well-formed mentor-<username> shadow slug. ErrNoRows propagates when the
+// user itself is gone.
+func (s *Service) mentorProfileFallbackRow(ctx context.Context, userID pgtype.UUID) (gen.GetMentorProfileRow, error) {
+	u, err := s.read.GetMentorProfileUserFallback(ctx, userID)
+	if err != nil {
+		return gen.GetMentorProfileRow{}, err
+	}
+
+	isMentor := false
+	capacity := int16(3) // user_profiles mentor_capacity column DEFAULT
+
+	return gen.GetMentorProfileRow{
+		UserID:           u.UserID,
+		IsMentor:         &isMentor,
+		MentorCapacity:   &capacity,
+		Username:         u.Username,
+		Verified:         u.Verified,
+		VerificationType: u.VerificationType,
+	}, nil
+}
+
 // GetMentorProfile returns the current user's mentor profile settings.
 // GET /api/v1/me/mentor-profile.
 func (s *Service) GetMentorProfile(ctx context.Context, userID pgtype.UUID) (MentorProfile, error) {
@@ -415,7 +448,13 @@ func (s *Service) GetMentorProfile(ctx context.Context, userID pgtype.UUID) (Men
 		userID,
 	)
 	if err != nil {
-		return MentorProfile{}, fmt.Errorf("getting mentor profile: %w", err)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return MentorProfile{}, fmt.Errorf("getting mentor profile: %w", err)
+		}
+
+		if row, err = s.mentorProfileFallbackRow(ctx, userID); err != nil {
+			return MentorProfile{}, fmt.Errorf("getting mentor profile: %w", err)
+		}
 	}
 
 	// 000829: the settings editor needs the shadow listing's page content
@@ -466,13 +505,21 @@ func (s *Service) GetMentorProfile(ctx context.Context, userID pgtype.UUID) (Men
 // PATCH /api/v1/me/mentor-profile
 // When mentor_bio changes, enqueues the mentor:generate_embedding task.
 func (s *Service) UpdateMentorProfile(ctx context.Context, userID pgtype.UUID, isMentor *bool, capacity *int16, areas []string, bio *string, card MentorCardInput) (MentorProfile, error) {
-	// Fetch current values for merge.
+	// Fetch current values for merge — a missing user_profiles row
+	// (migrated/anomalous account) resolves to schema defaults; the write
+	// below is an upsert that creates the row.
 	current, err := s.read.GetMentorProfile(ctx,
 
 		userID,
 	)
 	if err != nil {
-		return MentorProfile{}, fmt.Errorf("loading current mentor profile: %w", err)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return MentorProfile{}, fmt.Errorf("loading current mentor profile: %w", err)
+		}
+
+		if current, err = s.mentorProfileFallbackRow(ctx, userID); err != nil {
+			return MentorProfile{}, fmt.Errorf("loading current mentor profile: %w", err)
+		}
 	}
 
 	// Load the platform-wide cap once for validation and the response.
@@ -1011,10 +1058,9 @@ func (s *Service) CreateConnection(ctx context.Context, mentorID, menteeID pgtyp
 		return Connection{}, fmt.Errorf("parsing booking id: %w", err)
 	}
 
-	// §102 analytics: mentorship_request_sent { mentor_id }
-	// The mentee (menteeID) is the actor; the mentor is the entity.
-	s.trackEvent(ctx, menteeID, "mentorship_request_sent", "mentorship_connection", bookingID,
-		map[string]any{"mentor_id": mentorID.String()})
+	// §102 analytics: mentorship_request_sent is emitted inside
+	// servicedir.CreateBooking (createMentorshipBooking) — the compat layer
+	// must not re-emit or platform_events double-counts (audit BUG-01).
 
 	row, err := s.bookingRow(ctx, bookingID)
 	if err != nil {
@@ -1146,10 +1192,9 @@ func (s *Service) AcceptConnection(ctx context.Context, mentorID, connID pgtype.
 	// active_mentee_count moved via the booking trigger — servicedir
 	// already enqueued the mentor Meilisearch reindex on accept.
 
-	// §102 analytics: mentorship_accepted { mentee_id }
-	// The mentor (mentorID) is the actor.
-	s.trackEvent(ctx, mentorID, "mentorship_accepted", "mentorship_connection", row.ID,
-		map[string]any{"mentee_id": updated.BookerUserID.String()})
+	// §102 analytics: mentorship_accepted is emitted inside
+	// servicedir.RespondToBooking on the accept arm — re-emitting here
+	// would double-count platform_events (audit BUG-01).
 
 	// Gamification v2 — both parties earn "connected" (Match Made,
 	// Guidance Found, mentor tracks). Dedupe ref: the connection.
@@ -1230,8 +1275,9 @@ func (s *Service) CompleteConnection(ctx context.Context, userID, connID pgtype.
 		return Connection{}, mapBookingErr(err)
 	}
 
-	// §102 analytics: mentorship_completed { connection_id }
-	s.trackEvent(ctx, userID, "mentorship_completed", "mentorship_connection", row.ID, nil)
+	// §102 analytics: mentorship_completed is emitted inside servicedir
+	// (RespondToBooking's complete arm / CompleteMyBooking's mentee arm) —
+	// re-emitting here would double-count platform_events (audit BUG-01).
 
 	// Gamification v2 — role-aware emissions: the mentee earns
 	// mentorship.completed (Guided Journey), the mentor earns

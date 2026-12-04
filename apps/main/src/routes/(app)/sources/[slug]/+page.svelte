@@ -16,6 +16,11 @@
 	import type { Source, SourceItemEnvelope } from '#lib/types/sources.js';
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	// svelte-ignore state_referenced_locally
@@ -105,14 +110,14 @@
 
 	// Section 26 — self-referencing canonical on the clean slug URL (the
 	// backend resolves UUIDs too, but the load() 301 already canonicalizes).
-	const canonical = $derived(`${page.url.origin}/sources/${source.slug}`);
+	const canonical = $derived(`${siteOrigin}/sources/${source.slug}`);
 
 	// BreadcrumbList JSON-LD (Section 26 — all pages with hierarchy).
 	const breadcrumbLd = $derived(
 		JSON.stringify(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: t('sources.heading', 'Sources'), path: `${page.url.origin}/sources` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: t('sources.heading', 'Sources'), path: `${siteOrigin}/sources` },
 				{ name: source.name, path: canonical }
 			])
 		)

@@ -247,6 +247,17 @@ func NewService(database *db.DB) *Service {
 	}
 }
 
+// GetProfileID resolves the user_profiles.id for a user (ADR-064a). AI and
+// custom-field integrations need this because user_profile custom field
+// values key entity_id to the profile row, not the users row.
+func (s *Service) GetProfileID(ctx context.Context, userID pgtype.UUID) (pgtype.UUID, error) {
+	profileID, err := s.store.read.GetUserProfileID(ctx, userID)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("getting user profile id: %w", err)
+	}
+	return profileID, nil
+}
+
 // GetProfile returns the user profile for the given user within a platform.
 func (s *Service) GetProfile(ctx context.Context, userID pgtype.UUID) (*UserProfileResponse, error) {
 	p, err := s.store.getProfile(ctx, userID)
@@ -1795,6 +1806,7 @@ func (s *Service) GetUserDraft(ctx context.Context, userID, contentID pgtype.UUI
 		return nil, fmt.Errorf("getting user draft: %w", err)
 	}
 
+	row.FieldValues = hydrateReviewComposerFieldValues(ctx, s.store.read, row.ContentType, row.FieldValues)
 	var fieldValues json.RawMessage
 	if len(row.FieldValues) > 0 {
 		fieldValues = json.RawMessage(row.FieldValues)
@@ -1839,6 +1851,35 @@ func (s *Service) GetUserDraft(ctx context.Context, userID, contentID pgtype.UUI
 	}, nil
 }
 
+// hydrateReviewComposerFieldValues projects the current product slug/type
+// onto review field_values for composer edit reads. product_id remains the
+// authoritative key; the denormalized values are only selector/render aids.
+func hydrateReviewComposerFieldValues(ctx context.Context, q *gen.Queries, contentType string, raw []byte) []byte {
+	if contentType != "review" || len(raw) == 0 {
+		return raw
+	}
+	var fv map[string]any
+	if json.Unmarshal(raw, &fv) != nil || fv == nil {
+		return raw
+	}
+	text, _ := fv["product_id"].(string)
+	var productID pgtype.UUID
+	if productID.Scan(strings.TrimSpace(text)) != nil || !productID.Valid {
+		return raw
+	}
+	product, err := q.GetProductByID(ctx, productID)
+	if err != nil {
+		return raw
+	}
+	fv["product_slug"] = product.Slug
+	fv["product_type_slug"] = product.TypeSlug
+	out, err := json.Marshal(fv)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // GetUserContent returns the caller's own content by ID (any status) for the
 // /create composer to restore published, scheduled, or draft content for
 // editing. Returns pgx.ErrNoRows (→ 404) when the content is missing or owned
@@ -1850,6 +1891,7 @@ func (s *Service) GetUserContent(ctx context.Context, userID, contentID pgtype.U
 		return nil, fmt.Errorf("getting user content: %w", err)
 	}
 
+	row.FieldValues = hydrateReviewComposerFieldValues(ctx, s.store.read, row.ContentType, row.FieldValues)
 	return draftResponseFromRow(row.ID, row.Slug, row.ContentType, row.Title, row.Body, row.BodyHtml, row.FieldValues, row.CanonicalUrl, row.HeaderImageID, row.FeaturedImageID, row.VideoSourceID, row.MetaTitle, row.MetaDescription, row.OgImageUrl, row.SeoIndexable, row.OrganizationID, row.Status, row.Visibility, row.SpaceID, row.GeoSpaceID, row.GuideCategory, row.JourneyStage, row.VisaRoute, row.SourceCountry, row.TargetCountry, row.PublishAt, row.PublishedAt, row.CreatedAt, row.UpdatedAt), nil
 }
 
@@ -1865,6 +1907,7 @@ func (s *Service) GetContentForEditor(ctx context.Context, contentID pgtype.UUID
 		return nil, fmt.Errorf("getting content for editor: %w", err)
 	}
 
+	row.FieldValues = hydrateReviewComposerFieldValues(ctx, s.store.read, row.ContentType, row.FieldValues)
 	return draftResponseFromRow(row.ID, row.Slug, row.ContentType, row.Title, row.Body, row.BodyHtml, row.FieldValues, row.CanonicalUrl, row.HeaderImageID, row.FeaturedImageID, row.VideoSourceID, row.MetaTitle, row.MetaDescription, row.OgImageUrl, row.SeoIndexable, row.OrganizationID, row.Status, row.Visibility, row.SpaceID, row.GeoSpaceID, row.GuideCategory, row.JourneyStage, row.VisaRoute, row.SourceCountry, row.TargetCountry, row.PublishAt, row.PublishedAt, row.CreatedAt, row.UpdatedAt), nil
 }
 
@@ -2812,8 +2855,21 @@ func (s *Service) VerifyUser(ctx context.Context, id, adminID pgtype.UUID, vtype
 		return fmt.Errorf("%w: verification_type must be an active user verification type", errpkg.ErrInvalid)
 	}
 
-	if err := s.store.VerifyUser(ctx, id, vtype); err != nil {
+	// Existence check — the atomic-idempotent UPDATE returns 0 rows for a
+	// no-op, which is indistinguishable from a missing id without it.
+	if _, err := s.store.read.GetUserByID(ctx, id); err != nil {
+		return fmt.Errorf("fetching user for verify: %w", err)
+	}
+
+	effectiveType, changed, err := s.store.VerifyUser(ctx, id, vtype)
+	if err != nil {
 		return fmt.Errorf("verifying user: %w", err)
+	}
+	if !changed {
+		// Already in the requested state (or a concurrent grant won the
+		// race) — the UPDATE's atomic predicate, not the possibly-stale
+		// replica read, is the authority on "nothing changed".
+		return nil
 	}
 
 	// §07: the users index carries verified/verification_type — resync so
@@ -2822,7 +2878,7 @@ func (s *Service) VerifyUser(ctx context.Context, id, adminID pgtype.UUID, vtype
 
 	s.emitWebhook(ctx, "user.verified", map[string]any{
 		"user_id":           id,
-		"verification_type": vtype,
+		"verification_type": effectiveType,
 		"verified_by":       adminID,
 	})
 
@@ -2836,8 +2892,21 @@ func (s *Service) VerifyUser(ctx context.Context, id, adminID pgtype.UUID, vtype
 // UnverifyUser revokes the profile verification badge, clears its type, and
 // emits the user.unverified webhook event (Section 12).
 func (s *Service) UnverifyUser(ctx context.Context, id, adminID pgtype.UUID) error {
-	if err := s.store.UnverifyUser(ctx, id); err != nil {
+	// Existence check — the UPDATE matches 0 rows on a missing id, which
+	// would otherwise emit user.unverified for a phantom account.
+	if _, err := s.store.read.GetUserByID(ctx, id); err != nil {
+		return fmt.Errorf("fetching user for unverify: %w", err)
+	}
+
+	rows, err := s.store.UnverifyUser(ctx, id)
+	if err != nil {
 		return fmt.Errorf("unverifying user: %w", err)
+	}
+	if rows == 0 {
+		// Already unverified — the UPDATE's AND verified predicate is the
+		// atomic authority (a stale replica could show verified=false while
+		// the primary still holds the badge). Skip the webhook/email.
+		return nil
 	}
 
 	s.enqueueUserSearchIndex(id)

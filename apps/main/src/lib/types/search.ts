@@ -22,6 +22,9 @@ export interface SearchResultItem {
 	/** §07 verification — populated on user/organization hits only. */
 	verified?: boolean;
 	verification_type?: string | null;
+	/** §80 wiki metadata — populated on wiki_page hits only. */
+	category?: string;
+	space_name?: string;
 }
 
 export interface SearchResult {
@@ -61,4 +64,7 @@ export interface AutocompleteSuggestion {
 	/** §07 verification — populated on user/organization suggestions only. */
 	verified?: boolean;
 	verification_type?: string | null;
+	/** §80 wiki metadata — populated on wiki_page suggestions only. */
+	category?: string;
+	space_name?: string;
 }

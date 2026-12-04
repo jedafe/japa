@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -459,12 +460,22 @@ func (r *Renderer) renderUserLeaderboard(ctx context.Context, w Widget) (json.Ra
 func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
+	// §86/ADR-094: calendar_entries has no slug/start_time/end_time columns —
+	// the temporal columns are occurs_at/ends_at and entries are keyed by id.
+	// Live statuses are published|unverified (unverified renders with a
+	// warning but stays public per ADR-094); 'approved' died in migration
+	// 000378. Key names mirror the client-side fetch in
+	// SidebarWidgetRenderer (starts_at) so SSR and CSR render the same shape.
+	// The upcoming window is anchored to CURRENT_DATE, not now(): entries are
+	// floating wall times (ADR-094), so a same-day entry stays "upcoming" all
+	// day rather than vanishing the instant its wall time passes.
 	rows, err := r.reader.Query(ctx, `
-		SELECT id, title, slug, start_time, end_time
+		SELECT id, title, occurs_at, ends_at, status, COALESCE(timezone, 'UTC')
 		FROM calendar_entries
-		WHERE status = 'approved' AND start_time >= now()
+		WHERE status IN ('published', 'unverified')
+		  AND (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (now() AT TIME ZONE COALESCE(timezone, 'UTC'))::date
 		  AND deleted_at IS NULL
-		ORDER BY start_time ASC
+		ORDER BY occurs_at ASC
 		LIMIT $1
 	`, limit)
 	if err != nil {
@@ -478,19 +489,28 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 	for rows.Next() {
 		var id pgtype.UUID
 
-		var title, slug string
+		var title string
 
-		var startTime, endTime interface{}
-		if err := rows.Scan(&id, &title, &slug, &startTime, &endTime); err != nil {
+		var occursAt, endsAt interface{}
+
+		var status string
+
+		var timezone string
+
+		if err := rows.Scan(&id, &title, &occursAt, &endsAt, &status, &timezone); err != nil {
 			return nil, fmt.Errorf("scanning upcoming_events: %w", err)
 		}
 
 		items = append(items, map[string]any{
-			"id":         id,
-			"title":      title,
-			"slug":       slug,
-			"start_time": startTime,
-			"end_time":   endTime,
+			"id":        id,
+			"title":     title,
+			"url":       "/calendar/" + id.String(),
+			"starts_at": occursAt,
+			"ends_at":   endsAt,
+			"timezone":  timezone,
+			// ADR-094: unverified entries stay visible but must carry the
+			// warning affordance — the widget badge keys off this field.
+			"status": status,
 		})
 	}
 
@@ -1077,21 +1097,26 @@ func (r *Renderer) renderCommunityDigest(ctx context.Context, w Widget) (json.Ra
 	limit := widgetConfigLimit(w.Config)
 	spaceID := widgetConfigSpaceID(w.Config)
 
-	query := `SELECT id, space_id, cadence, status, scheduled_for, published_at,
-	                 content, email_sent
+	query := `SELECT id, space_id, cadence, published_at
 	          FROM digest_editions
 	          WHERE status = 'published'`
 	args := []any{}
 
 	argIdx := 1
 	if spaceID != nil {
-		query += fmt.Sprintf(" AND space_id = $%d", argIdx)
+		// Mirror GET /digest/latest semantics (§84): prefer the Space's
+		// own edition, fall back to the platform-wide one when the space
+		// has none yet (audit BUG-010 — exact-match used to return an
+		// empty widget).
+		query += fmt.Sprintf(" AND (space_id = $%d OR space_id IS NULL)", argIdx)
 
 		args = append(args, *spaceID)
 		argIdx++
 	}
 
-	query += fmt.Sprintf(" ORDER BY published_at DESC LIMIT $%d", argIdx)
+	// space-specific rows sort first (space_id IS NULL → false before
+	// true); recency decides within each scope.
+	query += fmt.Sprintf(" ORDER BY space_id IS NULL, published_at DESC LIMIT $%d", argIdx)
 
 	args = append(args, limit)
 
@@ -1108,32 +1133,33 @@ func (r *Renderer) renderCommunityDigest(ctx context.Context, w Widget) (json.Ra
 
 		var spaceID pgtype.UUID
 
-		var cadence, status string
+		var cadence string
 
-		var emailSent bool
-
-		var scheduledFor, publishedAt interface{}
-
-		var content []byte
-		if err := rows.Scan(&id, &spaceID, &cadence, &status, &scheduledFor,
-			&publishedAt, &content, &emailSent); err != nil {
+		var publishedAt interface{}
+		if err := rows.Scan(&id, &spaceID, &cadence, &publishedAt); err != nil {
 			return nil, fmt.Errorf("scanning community_digest: %w", err)
 		}
 
-		var contentJSON map[string]any
-		if len(content) > 0 {
-			_ = json.Unmarshal(content, &contentJSON)
+		// The sidebar item renderer reads item.title for the row label
+		// (item.title ?? item.name ?? item.tag ?? item.username) — a digest
+		// edition has none, so rows rendered blank labels (audit BUG-010).
+		// The compact sidebar widget only needs id + title + url: the full
+		// content payload, mail state, and scheduling metadata stay server-
+		// side (audit BUG-016 — slim widget payload).
+		label := "Weekly Community Digest"
+		if cadence == "monthly" {
+			label = "Monthly Community Digest"
+		}
+		if ts, ok := publishedAt.(time.Time); ok && !ts.IsZero() {
+			label += " — " + ts.Format("2 Jan 2006")
 		}
 
 		items = append(items, map[string]any{
-			"id":            id,
-			"space_id":      spaceID,
-			"cadence":       cadence,
-			"status":        status,
-			"scheduled_for": scheduledFor,
-			"published_at":  publishedAt,
-			"content":       contentJSON,
-			"email_sent":    emailSent,
+			"id":           id,
+			"title":        label,
+			"space_id":     spaceID,
+			"published_at": publishedAt,
+			"url":          "/digest/" + id.String(),
 		})
 	}
 
@@ -1205,20 +1231,31 @@ func (r *Renderer) renderReviews(ctx context.Context, w Widget) (json.RawMessage
 	return json.Marshal(items)
 }
 
-// renderComparisons returns recent comparison items.
+// renderComparisons returns recent published public comparison articles.
+// Comparison items (the entities inside a matrix) have no standalone public
+// route, so the widget lists the comparisons themselves — each row carries
+// content_type/depth/slug so renderers deep-link quick workspaces to
+// /compare/{slug} and detailed articles to /comparisons/{slug}. Quick
+// comparisons never appear: they are private drafts by construction (§30).
 // Ref: §30 Generic Comparison System.
 func (r *Renderer) renderComparisons(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
 	rows, err := r.reader.Query(ctx, `
-		SELECT ci.id, ci.content_id, ci.title, ci.description, ci.image_id,
-		       ci.geo_space_id, ci.position, ci.created_at,
-		       m.storage_bucket AS image_storage_bucket,
-		       m.storage_path AS image_storage_path
-		FROM comparison_items ci
-		LEFT JOIN media m ON m.id = ci.image_id AND m.deleted_at IS NULL
-		WHERE ci.deleted_at IS NULL
-		ORDER BY ci.created_at DESC
+		SELECT c.id, c.title, c.slug, c.published_at, cm.depth,
+		       u.username AS author_username,
+		       m.storage_bucket AS cover_storage_bucket,
+		       m.storage_path AS cover_storage_path
+		FROM contents c
+		JOIN comparison_content_metadata cm ON cm.content_id = c.id
+		LEFT JOIN users u ON u.id = c.author_id
+		LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+		  AND m.deleted_at IS NULL
+		WHERE c.deleted_at IS NULL
+		  AND c.status = 'published'
+		  AND c.content_type = 'comparison'
+		  AND c.visibility = 'public'
+		ORDER BY c.published_at DESC
 		LIMIT $1
 	`, limit)
 	if err != nil {
@@ -1229,36 +1266,33 @@ func (r *Renderer) renderComparisons(ctx context.Context, w Widget) (json.RawMes
 	items := make([]map[string]any, 0)
 
 	for rows.Next() {
-		var id, contentID pgtype.UUID
+		var id pgtype.UUID
 
-		var title string
+		var title, slug, depth string
 
-		var description *string
+		var publishedAt interface{}
 
-		var imageID, geoSpaceID pgtype.UUID
+		var authorUsername *string
 
-		var position int32
-
-		var createdAt interface{}
-
-		var imageBucket, imagePath *string
-		if err := rows.Scan(&id, &contentID, &title, &description, &imageID,
-			&geoSpaceID, &position, &createdAt, &imageBucket, &imagePath); err != nil {
+		var coverBucket, coverPath *string
+		if err := rows.Scan(&id, &title, &slug, &publishedAt, &depth,
+			&authorUsername, &coverBucket, &coverPath); err != nil {
 			return nil, fmt.Errorf("scanning comparisons: %w", err)
 		}
 
 		item := map[string]any{
 			"id":           id,
-			"content_id":   contentID,
 			"title":        title,
-			"description":  description,
-			"image_id":     imageID,
-			"geo_space_id": geoSpaceID,
-			"position":     position,
-			"created_at":   createdAt,
+			"slug":         slug,
+			"content_type": "comparison",
+			"depth":        depth,
+			"published_at": publishedAt,
 		}
-		if url := coverImageURL(imageBucket, imagePath); url != "" {
-			item["image_url"] = url
+		if authorUsername != nil && *authorUsername != "" {
+			item["author_username"] = *authorUsername
+		}
+		if url := coverImageURL(coverBucket, coverPath); url != "" {
+			item["cover_image_url"] = url
 		}
 
 		items = append(items, item)

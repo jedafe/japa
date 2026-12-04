@@ -9,7 +9,10 @@ import {
 	Briefcase,
 	Wrench,
 	Trophy,
-	MessageCircle
+	MessageCircle,
+	ListOrdered,
+	Newspaper,
+	Star
 } from 'lucide-svelte';
 import type { IconComponent } from '#lib/components/ui/icons.js';
 import { t } from '#lib/i18n/index.js';
@@ -72,6 +75,24 @@ const META: Record<string, ContentTypeMeta> = {
 		accentVar: '--color-content-video',
 		readKey: 'feed.watch_video',
 		readFallback: 'Watch video'
+	},
+	list: {
+		icon: ListOrdered,
+		accentVar: '--color-content-list',
+		readKey: 'feed.view_list',
+		readFallback: 'View List'
+	},
+	news: {
+		icon: Newspaper,
+		accentVar: '--color-content-news',
+		readKey: 'feed.read_news',
+		readFallback: 'Read news'
+	},
+	review: {
+		icon: Star,
+		accentVar: '--color-content-news',
+		readKey: 'feed.read_review',
+		readFallback: 'Read review'
 	},
 	comparison: {
 		icon: Scale,

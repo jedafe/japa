@@ -78,6 +78,7 @@ const adminRoutes: string[] = [
 	'/ads/new',
 	'/affiliate',
 	'/ai',
+	'/ai/privacy',
 	'/ai/tools',
 	'/analytics',
 	'/blog',
@@ -169,6 +170,10 @@ const adminRoutes: string[] = [
 	'/wallet',
 	'/wallet/credit-packs',
 	'/wallet/purchases',
+	'/wallet/payout-config',
+	'/wallet/recovery-cases',
+	'/wallet/withdrawals',
+	'/treasury/recovery-cases',
 	'/webhooks',
 	'/widgets',
 ];

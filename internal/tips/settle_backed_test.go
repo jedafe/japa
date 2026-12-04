@@ -265,3 +265,55 @@ func TestSettleFiatTip_RetryFromSettling(t *testing.T) {
 		t.Fatalf("settledVia = %v, want [backed]", fs.settledVia)
 	}
 }
+
+type fakeBackedRecoveryRecorder struct {
+	calls      int
+	gotTip     pgtype.UUID
+	gotPayment pgtype.UUID
+	err        error
+}
+
+func (f *fakeBackedRecoveryRecorder) RecordBackedTipRefund(_ context.Context, tipID, paymentID pgtype.UUID) error {
+	f.calls++
+	f.gotTip = tipID
+	f.gotPayment = paymentID
+	return f.err
+}
+
+// §128.12: a refund after backed settlement opens the durable recovery
+// obligation before the tip status flips. There is no credits ledger row to
+// reverse, so without this seam the treasury loss would be invisible.
+func TestClawbackTip_BackedRefundRecordsRecoveryCase(t *testing.T) {
+	fs := newFakeStore()
+	tip := fiatTip()
+	tip.Status = StatusCompleted
+	tip.SettledVia = "backed"
+	paymentID := pgtype.UUID{Valid: true, Bytes: [16]byte{4}}
+	tip.PaymentID = paymentID
+	fs.tip, fs.hasTip = tip, true
+	rec := &fakeBackedRecoveryRecorder{}
+	svc := &Service{store: fs, backedRecovery: rec}
+
+	if err := svc.ClawbackTip(context.Background(), tip.ID, paymentID); err != nil {
+		t.Fatalf("clawback: %v", err)
+	}
+	if rec.calls != 1 || rec.gotTip != tip.ID || rec.gotPayment != paymentID {
+		t.Fatalf("recovery recorder calls=%d tip=%v payment=%v", rec.calls, rec.gotTip, rec.gotPayment)
+	}
+}
+
+func TestClawbackTip_BackedRecoveryFailureBlocksStatusFlip(t *testing.T) {
+	fs := newFakeStore()
+	tip := fiatTip()
+	tip.Status = StatusCompleted
+	tip.SettledVia = "backed"
+	paymentID := pgtype.UUID{Valid: true, Bytes: [16]byte{4}}
+	tip.PaymentID = paymentID
+	fs.tip, fs.hasTip = tip, true
+	rec := &fakeBackedRecoveryRecorder{err: errors.New("database unavailable")}
+	svc := &Service{store: fs, backedRecovery: rec}
+
+	if err := svc.ClawbackTip(context.Background(), tip.ID, paymentID); err == nil {
+		t.Fatal("expected recovery persistence error")
+	}
+}

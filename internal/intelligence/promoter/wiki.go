@@ -13,6 +13,8 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // WikiStore is the persistence surface the WikiPromoter needs.
@@ -106,7 +108,7 @@ var ErrNotWikiPage = errors.New("promoter: intel record is not a wiki_page")
 // projection row, creating it or updating it in place while respecting
 // editorial overrides.
 func (p *WikiPromoter) Promote(ctx context.Context, recordID uuid.UUID) (PromoteResult, error) {
-	return promoteDomain(ctx, p.store, recordID, domainPromoteOps[gen.WikiPage]{
+	result, err := promoteDomain(ctx, p.store, recordID, domainPromoteOps[gen.WikiPage]{
 		entityType: p.Entity(),
 		notErr:     ErrNotWikiPage,
 		loadLabel:  "wiki page",
@@ -116,6 +118,13 @@ func (p *WikiPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Promote
 		createPath: p.wikiCreatePath,
 		updatePath: p.wikiUpdatePath,
 	})
+	if err == nil && result.DomainID != uuid.Nil {
+		// The promoter writes wiki_pages directly, bypassing the wiki service
+		// lifecycle hook; resync search after every successful create/update
+		// so title/category/is_active changes cannot leave a stale document.
+		worker.EnqueueSearchIndexSync(ctx, "wiki_page", uuidToPg(result.DomainID))
+	}
+	return result, err
 }
 
 // wikiCreatePath inserts the wiki_pages projection row and flips the intel
@@ -450,7 +459,7 @@ func ensureUniqueWikiSlug(ctx context.Context, tx WikiTxStore, spaceID pgtype.UU
 	for i := 1; i <= maxSlugAttempts; i++ {
 		candidate := slug
 		if i > 1 {
-			candidate = fmt.Sprintf("%s-%d", slug, i)
+			candidate = slugpkg.WithSuffix(slug, i)
 		}
 
 		exists, err := tx.WikiPageSlugExists(ctx, gen.WikiPageSlugExistsParams{
@@ -536,28 +545,7 @@ func boolField(ext extractor.Extraction, key string) *bool {
 	return nil
 }
 
-// slugify converts a title into a URL-safe slug. It lowercases, replaces
-// non-alphanumeric runs with a single hyphen, and trims leading/trailing
-// hyphens.
+// slugify converts a title into the platform's canonical public slug form.
 func slugify(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-
-	var b strings.Builder
-
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('-')
-		}
-	}
-
-	out := strings.Trim(b.String(), "-")
-	// Collapse runs of hyphens.
-	for strings.Contains(out, "--") {
-		out = strings.ReplaceAll(out, "--", "-")
-	}
-
-	return out
+	return slugpkg.Slugify(title)
 }

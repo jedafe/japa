@@ -22,6 +22,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/organizations"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/rbac"
 	"github.com/jedafe/japa/internal/verification"
 	"github.com/jedafe/japa/internal/worker"
@@ -58,24 +59,10 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse pagination params.
-	limit := int32(20)
-	offset := int32(0)
-
-	if s := r.URL.Query().Get("page_size"); s != "" {
-		if n, err := strconv.ParseInt(s, 10, 32); err == nil && n > 0 {
-			limit = int32(n)
-			if limit > 100 {
-				limit = 100
-			}
-		}
-	}
-
-	if s := r.URL.Query().Get("page_offset"); s != "" {
-		if n, err := strconv.ParseInt(s, 10, 32); err == nil && n >= 0 {
-			offset = int32(n)
-		}
-	}
+	// Unified pagination (conventions/api-response-format.md) — accepts
+	// 1-indexed ?page= + ?page_size= as well as explicit ?page_offset=.
+	pg := pagination.Parse(r, 20, 100)
+	limit, offset := pg.PageSize, pg.Offset
 
 	// Parse filter params.
 	filterStatus := r.URL.Query().Get("status")
@@ -90,7 +77,7 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 	// campaigns cannot live there; the pending_review status IS the
 	// review-queue entry.
 	if filterContentType == "ad_campaign" {
-		h.listAdCampaignModeration(w, r, ctx, limit, offset, filterStatus, filterSearch)
+		h.listAdCampaignModeration(w, r, ctx, pg, filterStatus, filterSearch)
 		return
 	}
 
@@ -303,11 +290,6 @@ SELECT COALESCE(SUM(cnt), 0)::int FROM (
 		slog.Warn("moderation: counting unified queue", "error", err)
 	}
 
-	totalPages := int32(0)
-	if limit > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
 	items := make([]ModerationItem, 0, len(rawRows))
 
 	for _, row := range rawRows {
@@ -337,12 +319,8 @@ SELECT COALESCE(SUM(cnt), 0)::int FROM (
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       items,
-			"total":       total,
-			"page":        offset / limit,
-			"total_pages": totalPages,
-		},
+		"data": items,
+		"meta": pg.Meta(int64(total)),
 	})
 }
 
@@ -456,8 +434,9 @@ func (h *Handlers) GetModerationOptions(w http.ResponseWriter, r *http.Request) 
 func (h *Handlers) listAdCampaignModeration(
 	w http.ResponseWriter, r *http.Request,
 	ctx context.Context,
-	limit, offset int32, filterStatus, filterSearch string,
+	pg pagination.Params, filterStatus, filterSearch string,
 ) {
+	limit, offset := pg.PageSize, pg.Offset
 	where := "ac.organization_id IS NOT NULL"
 	args := []interface{}{}
 	argIdx := 1
@@ -537,11 +516,6 @@ func (h *Handlers) listAdCampaignModeration(
 		slog.Warn("moderation: counting ad_campaigns", "error", err)
 	}
 
-	totalPages := int32(0)
-	if limit > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
 	items := make([]ModerationItem, 0, len(rawRows))
 
 	for _, row := range rawRows {
@@ -573,12 +547,8 @@ func (h *Handlers) listAdCampaignModeration(
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       items,
-			"total":       total,
-			"page":        offset / limit,
-			"total_pages": totalPages,
-		},
+		"data": items,
+		"meta": pg.Meta(int64(total)),
 	})
 }
 
@@ -764,9 +734,10 @@ func (h *Handlers) Broadcast(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// Reject unknown scopes up front — broadcastToScopedUsers errors on an
-	// unrecognized target, but a client that sent "unverified"/"pro_members"
-	// (or a typo) must get a 400, not a 500 — and never silently "all".
+	// Reject unknown scopes up front — the worker's dispatchBroadcast
+	// errors on an unrecognized target, but a client that sent
+	// "unverified"/"pro_members" (or a typo) must get a 400, not a
+	// silently-reverted draft — and never silently "all".
 	target := req.Target
 	if target == "" {
 		target = "all"
@@ -775,6 +746,14 @@ func (h *Handlers) Broadcast(w http.ResponseWriter, r *http.Request) {
 	if target != "all" && target != "user_group" && target != "geo_space" {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_target", "target must be one of: all, user_group, geo_space")
 		return
+	}
+
+	var targetID pgtype.UUID
+	if req.TargetID != "" {
+		if scanErr := targetID.Scan(req.TargetID); scanErr != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_target_id", "target_id must be a UUID")
+			return
+		}
 	}
 
 	// Scheduled broadcast (§35): persist a pending row; the
@@ -790,14 +769,6 @@ func (h *Handlers) Broadcast(w http.ResponseWriter, r *http.Request) {
 		if scheduledAt.Before(time.Now()) {
 			errpkg.WriteError(w, http.StatusBadRequest, "past_schedule", "schedule time must be in the future")
 			return
-		}
-
-		var targetID pgtype.UUID
-		if req.TargetID != "" {
-			if scanErr := targetID.Scan(req.TargetID); scanErr != nil {
-				errpkg.WriteError(w, http.StatusBadRequest, "invalid_target_id", "target_id must be a UUID")
-				return
-			}
 		}
 
 		row, schedErr := h.Queries.CreateScheduledBroadcast(ctx, gen.CreateScheduledBroadcastParams{
@@ -826,114 +797,57 @@ func (h *Handlers) Broadcast(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Immediate broadcast: insert a notification for every active user in the
-	// target scope (all, a user group, or a geo space).
-	sent, err := h.broadcastToScopedUsers(ctx, user.UserID, req.Subject, req.Body, req.Target, req.TargetID)
+	// Immediate broadcast (Rule 8): persist a due row and kick the
+	// broadcast:dispatch_scheduled worker — the per-recipient insert,
+	// badge invalidation, and email/push fan-out run off the request
+	// path. The every-minute cron sweep is the safety net if the kick
+	// enqueue fails, so a dropped kick degrades to ≤60s delivery rather
+	// than losing the broadcast.
+	row, err := h.Queries.CreateScheduledBroadcast(ctx, gen.CreateScheduledBroadcastParams{
+		Title:       req.Subject,
+		Body:        req.Body,
+		SentBy:      user.UserID,
+		ScheduledAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
+		Target:      target,
+		TargetID:    targetID,
+	})
 	if err != nil {
-		slog.Error("broadcast: failed to send", "error", err)
+		slog.Error("broadcast: failed to create", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "broadcast_error", "Failed to send broadcast")
 
 		return
 	}
 
-	slog.Info("broadcast sent", "user_id", user.UserID.String(), "recipients", sent, "target", req.Target, "subject", req.Subject)
+	h.enqueueBroadcastDispatch(row.ID)
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+	slog.Info("broadcast queued", "user_id", user.UserID.String(), "id", row.ID.String(), "target", target, "subject", req.Subject)
+
+	errpkg.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"data": map[string]any{
-			"sent":      sent,
+			"id":        row.ID.String(),
+			"queued":    true,
 			"scheduled": false,
 		},
 	})
 }
 
-// broadcastToAllUsers inserts a system_announcement notification for every
-// active user in the platform. Returns the count of notifications created.
-func (h *Handlers) broadcastToAllUsers(ctx context.Context, senderID pgtype.UUID, title, body string) (int, error) {
-	return h.broadcastToScopedUsers(ctx, senderID, title, body, "all", "")
-}
-
-// broadcastToScopedUsers inserts a system_announcement notification for every
-// active user in the target scope. When target is "user_group" or "geo_space",
-// only users in the specified group or space receive the notification.
-func (h *Handlers) broadcastToScopedUsers(ctx context.Context, senderID pgtype.UUID, title, body, target, targetID string) (int, error) {
-	var rows []pgtype.UUID
-
-	var err error
-
-	switch target {
-	case "geo_space":
-		if targetID == "" {
-			return 0, errors.New("target_id is required for geo_space targeting")
-		}
-
-		var spaceID pgtype.UUID
-		if scanErr := spaceID.Scan(targetID); scanErr != nil {
-			return 0, fmt.Errorf("invalid target_id: %w", scanErr)
-		}
-
-		rows, err = h.Queries.ListActiveUserIDsByGeoSpace(ctx,
-
-			spaceID,
-		)
-	case "user_group":
-		if targetID == "" {
-			return 0, errors.New("target_id is required for user_group targeting")
-		}
-
-		var groupID pgtype.UUID
-		if scanErr := groupID.Scan(targetID); scanErr != nil {
-			return 0, fmt.Errorf("invalid target_id: %w", scanErr)
-		}
-
-		rows, err = h.Queries.ListActiveUserIDsByGroup(ctx,
-
-			groupID,
-		)
-	case "all", "":
-		rows, err = h.Queries.ListActiveUserIDs(ctx)
-	default:
-		// An unrecognized target must NOT fall through to "all" — a typo'd
-		// scope would otherwise mass-notify every active user. ("unverified"
-		// and "pro_members" were once planned scopes; they are not valid
-		// targets today.)
-		return 0, fmt.Errorf("invalid broadcast target: %q", target)
+// enqueueBroadcastDispatch kicks the broadcast:dispatch_scheduled worker
+// to deliver one due row immediately. Fire-and-forget per Rule 8: the
+// every-minute cron sweep is the delivery guarantee, the kick is only a
+// latency optimization.
+func (h *Handlers) enqueueBroadcastDispatch(broadcastID pgtype.UUID) {
+	if h.Tasks == nil {
+		return
 	}
 
+	payload, err := json.Marshal(map[string]string{"broadcast_id": broadcastID.String()})
 	if err != nil {
-		return 0, err
+		return
 	}
 
-	if len(rows) == 0 {
-		return 0, nil
+	if err := h.Tasks.Enqueue(worker.TypeBroadcastDispatch, payload); err != nil {
+		slog.Warn("broadcast: dispatch kick enqueue failed — cron sweep will deliver", "id", broadcastID.String(), "error", err)
 	}
-
-	// Batch insert notifications using unnest for a single round-trip.
-	// BUG-001: param order fixed — Column1 is the recipients array; the
-	// previous mapping wrote the sender into recipient_id and UUIDs into
-	// notification_type so every broadcast INSERT failed.
-	err = h.Queries.CreateBroadcastNotifications(ctx, gen.CreateBroadcastNotificationsParams{
-		Column1:   rows,
-		Title:     title,
-		Body:      &body,
-		CreatedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	// Record the broadcast in admin_broadcasts.
-	err = h.Queries.CreateAdminBroadcastRecord(ctx, gen.CreateAdminBroadcastRecordParams{
-		Title:  title,
-		Body:   body,
-		SentBy: senderID,
-		// #nosec G115 // value bounded by caller
-		RecipientCount: int32(len(rows)),
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	return len(rows), nil
 }
 
 // ─── User Moderation ──────────────────────────────────────────────────────
@@ -1345,7 +1259,14 @@ func (h *Handlers) UpdateUserGroup(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) isValidOrgVerificationType(ctx context.Context, scope, value string) bool {
 	ok, err := h.Queries.VerificationTypeExists(ctx, gen.VerificationTypeExistsParams{Scope: scope, Value: value})
 	if err != nil {
-		return verification.IsValidType(value)
+		// Fallback vocabulary is scope-aware — 'space' and 'service_listing'
+		// types are not in the org/user VerificationTypes list.
+		for _, v := range verification.FallbackTypeValues(scope) {
+			if v == value {
+				return true
+			}
+		}
+		return false
 	}
 	return ok
 }
@@ -1393,7 +1314,7 @@ func (h *Handlers) VerifyOrganization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		err := h.Queries.VerifyOrganization(r.Context(), gen.VerifyOrganizationParams{
+		_, err := h.Queries.VerifyOrganization(r.Context(), gen.VerifyOrganizationParams{
 			ID:               oid,
 			VerificationType: body.VerificationType,
 		})
@@ -1432,7 +1353,7 @@ func (h *Handlers) UnverifyOrganization(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	} else {
-		err := h.Queries.UnverifyOrganization(r.Context(), oid)
+		_, err := h.Queries.UnverifyOrganization(r.Context(), oid)
 		if err != nil {
 			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to unverify organization")
 			return
@@ -1523,6 +1444,87 @@ func (h *Handlers) UnverifyUser(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"id": userID, "verified": false}})
 }
 
+// VerifySpace handles POST /admin/spaces/:id/verify — grants the §07 space
+// verification badge. Routed through the spaces service so the
+// space.verified webhook event is emitted (Section 12) and the search index
+// resyncs.
+// Ref: sections/07-organization-profiles-claim-ownership.md (Verification Requests).
+func (h *Handlers) VerifySpace(w http.ResponseWriter, r *http.Request) {
+	spaceID := chi.URLParam(r, "id")
+
+	var sid pgtype.UUID
+
+	if err := sid.Scan(spaceID); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid space ID")
+		return
+	}
+
+	user, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+
+	var body struct {
+		VerificationType *string `json:"verification_type"`
+	}
+
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid request body")
+			return
+		}
+	}
+
+	if body.VerificationType != nil && !h.isValidOrgVerificationType(r.Context(), verification.ScopeSpace, *body.VerificationType) {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_verification_type",
+			"verification_type must be an active verification type for this entity")
+		return
+	}
+
+	if h.Spaces == nil {
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Verification service unavailable")
+		return
+	}
+
+	if err := h.Spaces.VerifySpace(r.Context(), sid, user.UserID, body.VerificationType); err != nil {
+		errpkg.HandleServiceError(w, err)
+		return
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"id": spaceID, "verified": true}})
+}
+
+// UnverifySpace handles DELETE /admin/spaces/:id/verify — revokes the space
+// verification badge and emits space.unverified (Section 12).
+// Ref: sections/07-organization-profiles-claim-ownership.md (Verification Requests).
+func (h *Handlers) UnverifySpace(w http.ResponseWriter, r *http.Request) {
+	spaceID := chi.URLParam(r, "id")
+
+	var sid pgtype.UUID
+
+	if err := sid.Scan(spaceID); err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid space ID")
+		return
+	}
+
+	user, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+
+	if h.Spaces == nil {
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Verification service unavailable")
+		return
+	}
+
+	if err := h.Spaces.UnverifySpace(r.Context(), sid, user.UserID); err != nil {
+		errpkg.HandleServiceError(w, err)
+		return
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"id": spaceID, "verified": false}})
+}
+
 // ─── Appeals ──────────────────────────────────────────────────────────────
 
 // ListAppeals handles GET /admin/appeals.
@@ -1537,25 +1539,21 @@ func (h *Handlers) ListAppeals(w http.ResponseWriter, r *http.Request) {
 		status = &s
 	}
 
-	pageSize := int32(25)
-	if v := r.URL.Query().Get("page_size"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
-			pageSize = int32(n) // #nosec
-		}
-	}
+	pg := pagination.Parse(r, 25, 100)
 
-	var pageOffset int32
-	if v := r.URL.Query().Get("page_offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			pageOffset = int32(n) // #nosec
-		}
+	sortDir := r.URL.Query().Get("sort_dir")
+	if sortDir != "" && sortDir != "asc" && sortDir != "desc" {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_filter", "sort_dir must be 'asc' or 'desc'")
+		return
 	}
 
 	rows, err := h.Queries.ListModerationAppeals(r.Context(), gen.ListModerationAppealsParams{
 		Status:     status,
 		Search:     search,
-		PageLimit:  pageSize,
-		PageOffset: pageOffset,
+		Sort:       r.URL.Query().Get("sort"),
+		SortDir:    sortDir,
+		PageLimit:  pg.PageSize,
+		PageOffset: pg.Offset,
 	})
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list appeals")
@@ -1605,19 +1603,9 @@ func (h *Handlers) ListAppeals(w http.ResponseWriter, r *http.Request) {
 		appeals = append(appeals, entry)
 	}
 
-	totalPages := int64(1)
-	if total > 0 {
-		totalPages = (total + int64(pageSize) - 1) / int64(pageSize)
-	}
-
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"items":       appeals,
-			"total":       total,
-			"total_pages": totalPages,
-			"page_size":   pageSize,
-			"page_offset": pageOffset,
-		},
+		"data": appeals,
+		"meta": pg.Meta(total),
 	})
 }
 
@@ -2661,8 +2649,10 @@ func (h *Handlers) ListBroadcasts(w http.ResponseWriter, r *http.Request) {
 // SendBroadcast handles POST /admin/broadcasts/{id}/send.
 // BUG-010: the route previously shared the create handler — {id} was ignored
 // and a fresh broadcast was built from the request body, so sending a stored
-// draft was impossible. Now loads the row and dispatches its stored
-// scope/title/body, then stamps sent_at + recipient_count.
+// draft was impossible. Now marks the stored row due and kicks the
+// broadcast:dispatch_scheduled worker — Rule 8 keeps the per-recipient
+// fan-out off the request path (identical delivery path to the cron sweep
+// and the immediate POST /admin/broadcast).
 func (h *Handlers) SendBroadcast(w http.ResponseWriter, r *http.Request) {
 	user, ok := requireUser(w, r)
 	if !ok {
@@ -2686,47 +2676,27 @@ func (h *Handlers) SendBroadcast(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Claim before dispatch — atomic with the sweep's claimant check so a
-	// manual send and a due sweep can't double-deliver (0 rows = in-flight).
-	claimed, err := h.Queries.ClaimBroadcast(r.Context(), bid)
-	if err != nil {
-		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to claim broadcast")
-		return
-	}
-
-	if claimed == 0 {
-		errpkg.WriteError(w, http.StatusConflict, "already_sent", "Broadcast already sent or dispatch in progress")
-		return
-	}
-
-	target := b.Target
-	if target == "" {
-		target = "all"
-	}
-
-	targetID := ""
-	if b.TargetID.Valid {
-		targetID = b.TargetID.String()
-	}
-
-	sent, err := h.broadcastToScopedUsers(r.Context(), b.SentBy, b.Title, b.Body, target, targetID)
+	// Make the row due — the claim-lease predicate mirrors ClaimBroadcast
+	// so a send and an in-flight dispatch can't double-deliver (0 rows =
+	// sent elsewhere or claimed).
+	due, err := h.Queries.MakeBroadcastDue(r.Context(), bid)
 	if err != nil {
 		slog.Error("broadcast: send-by-id failed", "id", bid.String(), "error", err)
-		_ = h.Queries.UnclaimBroadcast(r.Context(), bid)
 		errpkg.WriteError(w, http.StatusInternalServerError, "broadcast_error", "Failed to send broadcast")
 		return
 	}
 
-	if err := h.Queries.MarkBroadcastSent(r.Context(), gen.MarkBroadcastSentParams{
-		ID: bid, RecipientCount: int32(sent), // #nosec G115 -- bounded by user table
-	}); err != nil {
-		slog.Warn("broadcast: failed to mark sent", "id", bid.String(), "error", err)
+	if due == 0 {
+		errpkg.WriteError(w, http.StatusConflict, "already_sent", "Broadcast already sent or dispatch in progress")
+		return
 	}
 
-	slog.Info("broadcast sent by id", "user_id", user.UserID.String(), "id", bid.String(), "recipients", sent)
+	h.enqueueBroadcastDispatch(bid)
 
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{"sent": sent, "id": bid.String()},
+	slog.Info("broadcast queued by id", "user_id", user.UserID.String(), "id", bid.String())
+
+	errpkg.WriteJSON(w, http.StatusAccepted, map[string]any{
+		"data": map[string]any{"id": bid.String(), "queued": true},
 	})
 }
 

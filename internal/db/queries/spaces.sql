@@ -91,7 +91,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type, s.keywords,
  (s.creator_user_id IS NULL OR s.level <> 'custom') AS is_primary
 FROM spaces s
 WHERE s.deleted_at IS NULL
@@ -129,7 +129,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type, s.keywords,
  (s.creator_user_id IS NULL OR s.level <> 'custom') AS is_primary
 FROM spaces s
 WHERE s.deleted_at IS NULL
@@ -165,9 +165,9 @@ WHERE s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = @within AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = @within AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = @within AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER(@within) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER(@within) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER(@within) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
  -- §80 wiki-only types (attraction) are browsable through the wiki
  -- directory only — never the member-facing /spaces listing.
@@ -232,9 +232,9 @@ WHERE s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = @within AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = @within AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = @within AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER(@within) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER(@within) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER(@within) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
  -- §80 wiki-only types (attraction) are browsable through the wiki
  -- directory only — never the member-facing /spaces listing.
@@ -260,7 +260,7 @@ WHERE s.deleted_at IS NULL
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE spaces.level = @level AND deleted_at IS NULL
  AND status = 'active'
@@ -281,7 +281,7 @@ ORDER BY created_at DESC, id DESC;
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE spaces.space_type_id = @space_type_id AND spaces.deleted_at IS NULL
  AND status = 'active'
@@ -312,7 +312,7 @@ ORDER BY created_at DESC, id DESC;
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  cfv.value_text AS initials
 FROM spaces s
 LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
@@ -345,9 +345,9 @@ WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = @within AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = @within AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = @within AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER(@within) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER(@within) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER(@within) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
 ORDER BY
  CASE WHEN @sort::text = 'name' THEN s.name ELSE NULL END ASC,
@@ -394,9 +394,9 @@ WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (g.slug = @within AND g.level IN ('country', 'state', 'city', 'region'))
- OR (gp.slug = @within AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (ggp.slug = @within AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER(@within) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER(@within) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER(@within) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ));
 
 -- name: ListSpacesByParentPaginated :many
@@ -407,7 +407,7 @@ WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  (s.creator_user_id IS NULL OR s.level <> 'custom') AS is_primary
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
@@ -532,7 +532,7 @@ GROUP BY r.space_id;
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE s.deleted_at IS NULL
@@ -556,7 +556,7 @@ ORDER BY s.name ASC;
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE s.deleted_at IS NULL
@@ -583,7 +583,7 @@ ORDER BY s.name ASC;
 SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description, s.wiki_content,
  s.logo_media_id, s.header_image_id, s.geo_code, s.level, s.member_count, s.post_count,
  s.follower_count, s.visibility, s.posting_perm, s.replying_perm, s.commenting_perm,
- s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.joining_perm, s.status, s.created_at, s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  cfv.value_text AS initials
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
@@ -642,7 +642,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out,
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type,
  COALESCE(u.username, '') AS owner,
  COALESCE(u.id::text, '') AS owner_id,
  COALESCE(st.name, '') AS space_type
@@ -793,7 +793,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 JOIN spaces country ON country.id = sps.parent_space_id
@@ -810,7 +810,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE sps.parent_space_id = @state_id AND s.level = 'city'
@@ -821,7 +821,7 @@ ORDER BY s.name;
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
 WHERE spaces.id = @id AND spaces.deleted_at IS NULL;
@@ -831,7 +831,7 @@ WHERE spaces.id = @id AND spaces.deleted_at IS NULL;
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE geo_code = $1 AND level = 'country' AND deleted_at IS NULL
 LIMIT 1;
@@ -870,15 +870,11 @@ WITH RECURSIVE walk AS (
     UNION ALL
     SELECT w.origin, par.id, w.depth + 1
     FROM walk w
-    JOIN (
-        SELECT j.space_id AS child, j.parent_space_id AS parent
-        FROM space_parent_spaces j
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
         UNION
-        SELECT s2.id, s2.parent_id
-        FROM spaces s2
-        WHERE s2.parent_id IS NOT NULL
-    ) e ON e.child = w.node
-    JOIN spaces par ON par.id = e.parent
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
     WHERE w.depth < 3
 )
 SELECT DISTINCT w.origin AS space_id, c.id AS country_id
@@ -930,15 +926,11 @@ WITH RECURSIVE walk AS (
     UNION ALL
     SELECT par.id, w.depth + 1
     FROM walk w
-    JOIN (
-        SELECT j.space_id AS child, j.parent_space_id AS parent
-        FROM space_parent_spaces j
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
         UNION
-        SELECT s2.id, s2.parent_id
-        FROM spaces s2
-        WHERE s2.parent_id IS NOT NULL
-    ) e ON e.child = w.node
-    JOIN spaces par ON par.id = e.parent
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
     WHERE w.depth < 3
 )
 SELECT c.currency_code
@@ -955,7 +947,7 @@ LIMIT 1;
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE lower(name) = lower(@city_name)
  AND level = 'city'
@@ -969,7 +961,7 @@ LIMIT 1;
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE lower(name) = lower(@state_name)
  AND level = 'state'
@@ -984,12 +976,12 @@ LIMIT 1;
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
 WHERE spaces.deleted_at IS NULL
   AND (
-    spaces.slug = @slug
+    LOWER(spaces.slug) = LOWER(@slug)
     OR spaces.id = CASE
         WHEN @slug ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
         THEN @slug::uuid
@@ -1005,10 +997,10 @@ WHERE spaces.deleted_at IS NULL
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type,
  (spaces.creator_user_id IS NULL OR spaces.level <> 'custom') AS is_primary
 FROM spaces
-WHERE spaces.slug = @slug
+WHERE LOWER(spaces.slug) = LOWER(@slug)
  AND spaces.visibility = 'public'
  AND spaces.status = 'active'
  AND spaces.deleted_at IS NULL;
@@ -1021,7 +1013,7 @@ WHERE spaces.slug = @slug
 SELECT id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type
 FROM spaces
 WHERE geo_code = @geo_code
  AND level = 'country'
@@ -1033,12 +1025,15 @@ WHERE geo_code = @geo_code
 -- creator_user_id is the member-created discriminator (§05 amendment):
 -- member creation paths (CreateSpaceWithOwner) set it; platform-seeded
 -- paths (universities, geo, attractions) leave it NULL → is_primary.
-INSERT INTO spaces (parent_id, space_type_id, name, slug, description, wiki_content, geo_code, level, visibility, posting_perm, replying_perm, commenting_perm, joining_perm, status, creator_user_id, federate_opt_out) VALUES (sqlc.narg(parent_id), @space_type_id, @name, @slug, sqlc.narg(description), sqlc.narg(wiki_content), sqlc.narg(geo_code), @level, @visibility, @posting_perm, @replying_perm, @commenting_perm, @joining_perm, @status, sqlc.narg(creator_user_id), COALESCE(sqlc.narg(federate_opt_out), false))
+-- §07/001236: primary levels (country/state/city/university/global —
+-- spaces.IsPrimaryLevel) are born verified='official'; the INSERT enforces
+-- it so every write path — spaces.Service, CreateCity, the intelligence
+-- university promoter — produces the same state.
+INSERT INTO spaces (parent_id, space_type_id, name, slug, description, wiki_content, geo_code, level, visibility, posting_perm, replying_perm, commenting_perm, joining_perm, status, creator_user_id, federate_opt_out, verified, verification_type) VALUES (sqlc.narg(parent_id), @space_type_id, @name, @slug, sqlc.narg(description), sqlc.narg(wiki_content), sqlc.narg(geo_code), @level, @visibility, @posting_perm, @replying_perm, @commenting_perm, @joining_perm, @status, sqlc.narg(creator_user_id), COALESCE(sqlc.narg(federate_opt_out), false), CASE WHEN @level IN ('country','state','city','university','global') THEN true ELSE COALESCE(sqlc.narg(verified), false) END, CASE WHEN @level IN ('country','state','city','university','global') THEN 'official' ELSE sqlc.narg(verification_type) END)
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
- federate_opt_out;
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type;
 
 -- name: UpdateSpace :one
 UPDATE spaces
@@ -1051,8 +1046,7 @@ WHERE id = @id AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out,
- federate_opt_out;
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type;
 
 -- name: UpdateSpaceSlug :one
 -- Updates only the slug of a space. Separate from UpdateSpace (which does not
@@ -1065,7 +1059,30 @@ WHERE id = @id AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out;
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type;
+
+-- name: VerifySpace :execrows
+-- §07 space badge grant (POST /admin/spaces/{id}/verify) — two-step with the
+-- verification-request review; verification_type carries the space-scope
+-- taxonomy value (official|community|organization seeds). The WHERE
+-- clause makes the grant atomic-idempotent: a concurrent/repeat grant
+-- with no effective change matches 0 rows and the service skips the
+-- owner email/webhook. NULLIF normalizes '' to NULL.
+UPDATE spaces SET verified = true,
+  verification_type = COALESCE(NULLIF(sqlc.narg(verification_type)::text, ''), verification_type),
+  updated_at = now()
+WHERE id = @id AND deleted_at IS NULL
+  AND (verified = false
+       OR (NULLIF(sqlc.narg(verification_type)::text, '') IS NOT NULL
+           AND NULLIF(sqlc.narg(verification_type)::text, '') IS DISTINCT FROM verification_type));
+
+-- name: UnverifySpace :execrows
+-- §07 space badge revoke (DELETE /admin/spaces/{id}/verify) — clears the
+-- type alongside the flag (same contract as UnverifyUser). AND verified
+-- makes the revoke atomic-idempotent — a concurrent/repeat call matches
+-- 0 rows and the service skips the webhook/email side effects.
+UPDATE spaces SET verified = false, verification_type = NULL, updated_at = now()
+WHERE id = @id AND deleted_at IS NULL AND verified;
 
 -- name: UpdateSpaceKeywords :exec
 -- Updates only the keywords array on a space. Separate from UpdateSpace so
@@ -1169,6 +1186,16 @@ SELECT EXISTS(
  WHERE space_id = @space_id AND user_id = @user_id
  AND role = 'owner' AND status = 'approved'
 ) AS is_owner;
+
+-- name: GetSpaceOwnerID :one
+-- The space's owner (space_members.role='owner', approved) — the badge
+-- grant/revoke notification recipient (§07 space verification, 001236).
+-- Multiple owner rows are possible; the earliest joined_at wins, matching
+-- the creator_user_id backfill convention (000969).
+SELECT user_id FROM space_members
+WHERE space_id = @space_id AND role = 'owner' AND status = 'approved'
+ORDER BY joined_at ASC
+LIMIT 1;
 
 -- name: AddSpaceMember :execrows
 INSERT INTO space_members (space_id, user_id, role) VALUES (@space_id, @user_id, 'member')
@@ -1313,7 +1340,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.parent_space_id = s.id
 WHERE sps.space_id = @space_id AND s.deleted_at IS NULL
@@ -1325,7 +1352,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type
 FROM spaces s
 JOIN space_parent_spaces sps ON sps.space_id = s.id
 WHERE sps.parent_space_id = @parent_space_id AND s.deleted_at IS NULL
@@ -1446,7 +1473,7 @@ SELECT s.id, s.parent_id, s.space_type_id, s.name, s.slug, s.description,
  s.wiki_content, s.logo_media_id, s.header_image_id, s.geo_code, s.level,
  s.member_count, s.post_count, s.follower_count, s.visibility, s.posting_perm,
  s.replying_perm, s.commenting_perm, s.joining_perm, s.status, s.created_at,
- s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, sm.role AS member_role
+ s.updated_at, s.deleted_at, s.currency_code, s.federate_opt_out, s.verified, s.verification_type, sm.role AS member_role
 FROM spaces s
 JOIN space_members sm ON sm.space_id = s.id
 WHERE sm.user_id = @user_id
@@ -1476,7 +1503,7 @@ WHERE id = @id AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out;
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type;
 
 -- name: UpdateSpaceHeaderImageID :one
 -- Updates only the header_image_id on a space (banner image upload).
@@ -1486,7 +1513,7 @@ WHERE id = @id AND deleted_at IS NULL
 RETURNING id, parent_id, space_type_id, name, slug, description, wiki_content,
  logo_media_id, header_image_id, geo_code, level, member_count, post_count,
  follower_count, visibility, posting_perm, replying_perm, commenting_perm,
- joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out;
+ joining_perm, status, created_at, updated_at, deleted_at, currency_code, federate_opt_out, verified, verification_type;
 
 -- name: FindSpacesByKeywords :many
 -- Find primary (country/state/city) and public education spaces (including
@@ -1610,15 +1637,81 @@ SELECT
  SELECT COUNT(*) FROM follows f
  WHERE f.entity_type = 'space' AND f.entity_id = s.id
  )::int AS follower_count,
+ -- Discussion count mirrors the Discussions-tab feed basis (§05
+ -- hub-redesign): contents of the thread types (forum_thread rows back
+ -- POST /thread threads; discussion rows are the canonical anchors
+ -- tools/wiki mint) reachable via the content_spaces junction — the old
+ -- contents-space_id JOIN on forum_threads missed anchored discussions.
+ -- Anchored sub-threads (thread_anchors on 'content') are excluded, the
+ -- same rows the public feed hides from non-moderators.
  (
- SELECT COUNT(*) FROM contents c
- JOIN forum_threads ft ON ft.content_id = c.id
- WHERE c.space_id = s.id
- AND c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
+ SELECT COUNT(*) FROM content_spaces cs
+ JOIN contents c ON c.id = cs.content_id
+ WHERE cs.space_id = s.id
+ AND c.deleted_at IS NULL AND c.auto_hidden = false
+ AND c.status = 'published' AND c.visibility = 'public'
+ AND c.content_type = ANY(ARRAY['forum_thread','discussion']::text[])
  AND NOT (c.content_type = ANY(COALESCE(@gated_types::text[], '{}'::text[])))
+ AND NOT EXISTS (
+ SELECT 1 FROM thread_anchors ta
+ WHERE ta.content_id = c.id AND ta.entity_type = 'content'
+ )
  )::int AS discussion_count
 FROM spaces s
 WHERE s.id = ANY(@space_ids::uuid[]);
+
+-- name: ListSpaceMemberAvatarBatch :many
+-- Latest @per_space approved members' avatar URLs per space — the
+-- /spaces directory card's avatar stack (§05 hub-redesign). One query
+-- per page of spaces via a correlated ARRAY subselect; the frontend
+-- renders member_count - shown as a "+N" overflow chip. Members with no
+-- avatar are skipped so the cap isn't spent on empty slots. The
+-- profile_visibility and user_blocks gates mirror
+-- ListSpaceMembersWithProfile — the public card stack must respect the
+-- same privacy rules as the roster (§19/§50, BLK-006).
+SELECT s.id AS space_id,
+ ARRAY(
+ SELECT up.avatar_url
+ FROM space_members sm
+ JOIN users u ON u.id = sm.user_id AND u.status = 'active'
+ JOIN user_profiles up ON up.user_id = sm.user_id AND up.avatar_url <> ''
+ LEFT JOIN user_privacy_settings ups ON ups.user_id = sm.user_id
+ WHERE sm.space_id = s.id AND sm.status = 'approved'
+ AND (
+  COALESCE(ups.profile_visibility, 'public') = 'public'
+  OR (@viewer_id::uuid IS NOT NULL AND COALESCE(ups.profile_visibility, 'public') = 'members')
+  OR (@viewer_id::uuid IS NOT NULL AND COALESCE(ups.profile_visibility, 'public') = 'followers'
+      AND (sm.user_id = @viewer_id::uuid OR EXISTS (
+           SELECT 1 FROM follows vf
+           WHERE vf.follower_id = @viewer_id::uuid AND vf.entity_type = 'user' AND vf.entity_id = sm.user_id)))
+ )
+ AND (
+  @viewer_id::uuid IS NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM user_blocks ub
+    WHERE (ub.blocker_id = @viewer_id::uuid AND ub.blocked_id = sm.user_id)
+       OR (ub.blocker_id = sm.user_id AND ub.blocked_id = @viewer_id::uuid)
+  )
+ )
+ ORDER BY sm.joined_at DESC
+ LIMIT @per_space
+ )::text[] AS avatars
+FROM spaces s
+WHERE s.id = ANY(@space_ids::uuid[]);
+
+-- name: CountUpcomingSpaceEvents :many
+-- Upcoming calendar entries per space — the directory card's "Upcoming
+-- events" stat row (§05 hub-redesign). destination_space_id is the space
+-- the event is attached to. Statuses mirror the public calendar list
+-- (published + unverified — ADR-094 lists unverified entries with a
+-- warning rather than removing them).
+SELECT destination_space_id AS space_id, COUNT(*)::int AS upcoming_count
+FROM calendar_entries
+WHERE destination_space_id = ANY(@space_ids::uuid[])
+ AND status IN ('published', 'unverified')
+ AND deleted_at IS NULL
+ AND occurs_at >= now()
+GROUP BY destination_space_id;
 
 -- =====================
 -- §80 Attractions — wikidata_id dedup for the bulk seeder
@@ -1720,3 +1813,151 @@ WHERE space_type_id = @space_type_id AND deleted_at IS NULL;
 SELECT id, visibility, status, deleted_at
 FROM spaces
 WHERE id = ANY(@space_ids::uuid[]);
+
+-- name: ListSpaceContributors :many
+-- Top contributors to a space: published contents + non-anonymous forum
+-- threads + approved wiki revisions, grouped by author. Powers the hub's
+-- "Top contributors" card (§05 hub-redesign amendment). Anonymous threads
+-- are excluded — counting them would unmask their authors.
+SELECT
+    agg.user_id,
+    COALESCE(u.public_username, u.username, '') AS username,
+    COALESCE(up.display_name, u.public_username, u.username, '') AS display_name,
+    COALESCE(up.avatar_url, '') AS avatar_url,
+    COALESCE(u.verified, false) AS verified,
+    COALESCE(u.verification_type, '') AS verification_type,
+    agg.score
+FROM (
+    SELECT author AS user_id, COUNT(*)::bigint AS score
+    FROM (
+        SELECT c.author_id AS author
+        FROM contents c
+        JOIN content_spaces cs ON cs.content_id = c.id AND cs.space_id = @space_id
+        WHERE c.deleted_at IS NULL AND c.status = 'published' AND c.author_id IS NOT NULL
+        UNION ALL
+        SELECT ft.author_user_id AS author
+        FROM forum_threads ft
+        WHERE ft.space_id = @space_id AND ft.deleted_at IS NULL
+          AND ft.author_user_id IS NOT NULL AND ft.is_anonymous = false
+        UNION ALL
+        SELECT wr.submitted_by AS author
+        FROM wiki_revisions wr
+        JOIN wiki_pages wp ON wp.id = wr.wiki_page_id
+        WHERE wp.space_id = @space_id AND wr.submitted_by IS NOT NULL
+          AND wr.status = 'approved'
+    ) contrib
+    GROUP BY author
+) agg
+JOIN users u ON u.id = agg.user_id AND u.status <> 'deleted'
+LEFT JOIN user_profiles up ON up.user_id = agg.user_id
+ORDER BY agg.score DESC, agg.user_id
+LIMIT @page_limit;
+
+-- name: CreateSpaceInvite :one
+-- Member→user invitation to a custom space (§05 hub-redesign amendment).
+-- The pending-unique index rejects a second pending row for the same
+-- (space, invitee) pair — the handler pre-checks and 409s first.
+INSERT INTO space_invites (space_id, inviter_id, invitee_id)
+VALUES (@space_id, @inviter_id, @invitee_id)
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at;
+
+-- name: GetPendingSpaceInvite :one
+-- The pending invite for (space, invitee), if any — used by the join flow
+-- to satisfy joining_perm='request'/'invite' gating and flip 'accepted'.
+SELECT id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at
+FROM space_invites
+WHERE space_id = @space_id AND invitee_id = @invitee_id AND status = 'pending'
+LIMIT 1;
+
+-- name: ListSpaceInvites :many
+-- Pending invites on a space, newest first — owner/moderator admin list.
+SELECT si.id, si.space_id, si.inviter_id, si.invitee_id, si.status,
+       si.created_at, si.updated_at, si.responded_at,
+       COALESCE(u.public_username, u.username, '') AS invitee_username,
+       COALESCE(up.display_name, u.public_username, u.username, '') AS invitee_display_name,
+       COALESCE(up.avatar_url, '') AS invitee_avatar_url,
+       COALESCE(iu.public_username, iu.username, '') AS inviter_username,
+       COALESCE(iup.display_name, iu.public_username, iu.username, '') AS inviter_display_name
+FROM space_invites si
+JOIN users u ON u.id = si.invitee_id
+LEFT JOIN user_profiles up ON up.user_id = si.invitee_id
+JOIN users iu ON iu.id = si.inviter_id
+LEFT JOIN user_profiles iup ON iup.user_id = si.inviter_id
+WHERE si.space_id = @space_id AND si.status = 'pending'
+ORDER BY si.created_at DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: ListSpaceInvitesByInvitee :many
+-- The caller's pending space invites (GET /me/space-invites) — carries the
+-- inviter + space display fields the notification/invite UI renders.
+SELECT si.id, si.space_id, si.inviter_id, si.invitee_id, si.status,
+       si.created_at, si.updated_at, si.responded_at,
+       s.name AS space_name,
+       COALESCE(s.slug, '') AS space_slug,
+       COALESCE(iu.public_username, iu.username, '') AS inviter_username,
+       COALESCE(iup.display_name, iu.public_username, iu.username, '') AS inviter_display_name,
+       COALESCE(iup.avatar_url, '') AS inviter_avatar_url
+FROM space_invites si
+JOIN spaces s ON s.id = si.space_id AND s.deleted_at IS NULL
+JOIN users iu ON iu.id = si.inviter_id
+LEFT JOIN user_profiles iup ON iup.user_id = si.inviter_id
+WHERE si.invitee_id = @invitee_id AND si.status = 'pending'
+ORDER BY si.created_at DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: ResolveSpaceInvite :one
+-- Flips a pending invite to its terminal status ('accepted' | 'declined' |
+-- 'revoked') and stamps responded_at. The status='pending' guard makes a
+-- double-resolve a no-op row rather than a silent overwrite.
+UPDATE space_invites
+SET status = @status, responded_at = now(), updated_at = now()
+WHERE id = @id AND status = 'pending'
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at;
+
+-- name: ListSpaceLeaders :many
+-- Space leadership for the hub's "Space leaders" card (§05 hub-redesign):
+-- owners (space_members.role='owner') UNION assigned moderators
+-- (space_moderators), owners first then by tenure. Anonymous-friendly —
+-- leadership of a public space is public data like the members roster.
+SELECT leader.user_id, leader.role, COALESCE(u.public_username, u.username, '') AS username,
+ up.display_name, up.avatar_url, u.verified, u.verification_type
+FROM (
+    -- One row per leader — an owner who is also in space_moderators
+    -- collapses to their 'owner' row (GROUP BY + role preference).
+    SELECT user_id,
+           CASE WHEN bool_or(role = 'owner') THEN 'owner'::text ELSE 'moderator'::text END AS role,
+           MIN(since) AS since
+    FROM (
+        SELECT sm.user_id, 'owner'::text AS role, sm.joined_at AS since
+        FROM space_members sm
+        WHERE sm.space_id = @space_id AND sm.role = 'owner' AND sm.status = 'approved'
+        UNION ALL
+        SELECT mo.user_id, 'moderator'::text AS role, mo.created_at AS since
+        FROM space_moderators mo
+        WHERE mo.space_id = @space_id
+    ) roles
+    GROUP BY user_id
+) leader
+JOIN users u ON u.id = leader.user_id AND u.status <> 'deleted'
+LEFT JOIN user_profiles up ON up.user_id = leader.user_id
+ORDER BY CASE leader.role WHEN 'owner' THEN 0 ELSE 1 END, leader.since
+LIMIT @page_limit;
+
+-- name: DeclineSpaceInvite :one
+-- Invitee-scoped decline — the invitee (and only the invitee) flips their
+-- pending invite to 'declined'. The invitee_id guard in WHERE makes the
+-- scope check atomic with the update; a resolved or foreign row is a
+-- no-op (pgx.ErrNoRows → found=false).
+UPDATE space_invites
+SET status = 'declined', responded_at = now(), updated_at = now()
+WHERE id = @id AND invitee_id = @invitee_id AND status = 'pending'
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at;
+
+-- name: RevokeSpaceInvite :one
+-- Space-admin revoke — scoped by space_id so a moderator of one space
+-- can't revoke another's invite. Pending-only guard keeps resolved rows
+-- immutable.
+UPDATE space_invites
+SET status = 'revoked', responded_at = now(), updated_at = now()
+WHERE id = @id AND space_id = @space_id AND status = 'pending'
+RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at;

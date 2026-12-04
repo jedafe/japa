@@ -105,8 +105,11 @@ type AdsSelfServeProcessor interface {
 }
 
 // PushProcessor handles mobile push delivery (§77, ADR-074).
+// notificationID keys the canonical path — title/body load from the
+// notifications row. When invalid (push-only prefs, dedup'd alerts, no
+// persisted row), the inline title/body/actionURL carry the content.
 type PushProcessor interface {
-	SendPush(ctx context.Context, notificationID, deviceTokenID pgtype.UUID) error
+	SendPush(ctx context.Context, notificationID, deviceTokenID pgtype.UUID, title, body, actionURL string) error
 }
 
 // PersonaProcessor handles participation orchestration tasks (§76, ADR-077).
@@ -167,6 +170,9 @@ type AgentDraftPayload struct {
 type MentorProcessor interface {
 	GenerateEmbedding(ctx context.Context, userID pgtype.UUID) error
 	UpdateMeilisearch(ctx context.Context, userID pgtype.UUID) error
+	// NotifyApplicationDecisionDispatch sends the in-app notification for
+	// a decided mentor application (§102 2026-11-28 member applications).
+	NotifyApplicationDecisionDispatch(ctx context.Context, applicationID pgtype.UUID) error
 }
 
 // EmbassyAlerterProcessor handles Embassy Appointment Alerter background
@@ -187,8 +193,17 @@ type EmbassyAlerterProcessor interface {
 // staleness_check_due date has passed (nightly). SendReminders dispatches
 // notifications to subscribers at 90/30/7-day marks before each entry (daily).
 // Ref: japaconnect-engineering/sections/86-community-calendar.md.
+// CalendarStaleEntry is one entry flipped to 'unverified' by the staleness
+// sweep. Declared here rather than reusing calendar.StaleEntry because the
+// calendar package transitively imports this one (calendar → ai → worker),
+// so the registration site adapts between the two identical shapes.
+type CalendarStaleEntry struct {
+	ID    pgtype.UUID
+	Title string
+}
+
 type CalendarProcessor interface {
-	FlagStaleEntries(ctx context.Context) (int64, error)
+	FlagStaleEntries(ctx context.Context) ([]CalendarStaleEntry, error)
 	SendReminders(ctx context.Context) (int, error)
 }
 
@@ -431,6 +446,9 @@ const (
 	// TypeMentorGenerateEmbedding — §102 Mentorship Matching (ADR-110).
 	TypeMentorGenerateEmbedding = "mentor:generate_embedding"
 	TypeMentorUpdateMeilisearch = "mentor:update_meilisearch"
+	// TypeMentorshipNotifyApplicationDecision — §102 2026-11-28 member
+	// mentor applications: in-app notification on admin approve/decline.
+	TypeMentorshipNotifyApplicationDecision = "mentorship:notify_application_decision"
 
 	// TypeEmbassyPoll — §91 Embassy Appointment Alerter (ADR-099).
 	// The asynq-tasks catalog lists `embassy:poll_{slug}` as the logical
@@ -826,11 +844,42 @@ func HandleAdsNotifyCampaignStatus(ctx context.Context, t *asynq.Task) error {
 }
 
 // HandleNotificationSendPush dispatches a push notification to FCM/APNs (§77).
+// Payload: device_token_id required (anchor token — the adapter resolves the
+// user and fans out to all their active tokens), plus either notification_id
+// (content loaded from the row) or inline title/body/action_url for row-less
+// pushes (§11 payload contract). Malformed payloads SkipRetry — a missing
+// required field is permanent, not transient.
 func HandleNotificationSendPush(ctx context.Context, t *asynq.Task) error {
-	return procTask(ctx, t, "notification:send_push", pushProcessor != nil, []string{"notification_id", "device_token_id"},
-		func(ctx context.Context, ids []pgtype.UUID, _ map[string]string) error {
-			return pushProcessor.SendPush(ctx, ids[0], ids[1])
-		})
+	if pushProcessor == nil {
+		slog.Warn("task:notification:send_push: no processor registered, skipping")
+		return nil
+	}
+
+	var p map[string]string
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
+		return fmt.Errorf("task:notification:send_push: invalid payload: %w: %w", err, asynq.SkipRetry)
+	}
+
+	var tokenID, notifID pgtype.UUID
+	if err := tokenID.Scan(p["device_token_id"]); err != nil {
+		return fmt.Errorf("task:notification:send_push: bad device_token_id: %w: %w", err, asynq.SkipRetry)
+	}
+
+	if s := p["notification_id"]; s != "" {
+		if err := notifID.Scan(s); err != nil {
+			return fmt.Errorf("task:notification:send_push: bad notification_id: %w: %w", err, asynq.SkipRetry)
+		}
+	}
+
+	if !notifID.Valid && p["title"] == "" {
+		return fmt.Errorf("task:notification:send_push: payload has neither notification_id nor title: %w", asynq.SkipRetry)
+	}
+
+	if err := pushProcessor.SendPush(ctx, notifID, tokenID, p["title"], p["body"], p["action_url"]); err != nil {
+		return fmt.Errorf("task:notification:send_push: %w", err)
+	}
+
+	return nil
 }
 
 // HandlePersonaRunActivity runs a scheduled persona activity cycle (§76).
@@ -923,6 +972,15 @@ func HandleMentorUpdateMeilisearch(ctx context.Context, t *asynq.Task) error {
 		})
 }
 
+// HandleMentorshipNotifyApplicationDecision sends the applicant an in-app
+// notification after an admin approve/decline (§102 2026-11-28).
+func HandleMentorshipNotifyApplicationDecision(ctx context.Context, t *asynq.Task) error {
+	return procTask(ctx, t, "mentorship:notify_application_decision", mentorProcessor != nil, []string{"application_id"},
+		func(ctx context.Context, ids []pgtype.UUID, _ map[string]string) error {
+			return mentorProcessor.NotifyApplicationDecisionDispatch(ctx, ids[0])
+		})
+}
+
 // HandleEmbassyPoll polls a monitored embassy's booking page for open
 // appointment slots (§91, ADR-099). When availability is detected the
 // processor enqueues embassy:dispatch_alerts for the matching slug.
@@ -973,10 +1031,87 @@ func HandleEmbassySchedulePolls(ctx context.Context, _ *asynq.Task) error {
 
 // HandleCalendarStalenessCheck marks recurring calendar entries as
 // 'unverified' when their staleness_check_due date has passed (§86, ADR-094).
-// Nightly sweep on the low queue.
+// Nightly sweep on the low queue. §86 Staleness Management: "admin notified
+// to re-verify" — each flipped entry fans a calendar_stale_review
+// notification out to every calendar.review holder, deduped per entry for
+// 30 days so a stuck entry reminds monthly rather than nightly.
 func HandleCalendarStalenessCheck(ctx context.Context, _ *asynq.Task) error {
-	return countTask(ctx, "calendar:staleness_check", "flagged stale entries", calendarProcessor != nil,
-		func(ctx context.Context) (int64, error) { return calendarProcessor.FlagStaleEntries(ctx) })
+	if calendarProcessor == nil {
+		slog.Warn("task:calendar:staleness_check: no processor registered, skipping")
+		return nil
+	}
+
+	stale, err := calendarProcessor.FlagStaleEntries(ctx)
+	if err != nil {
+		return fmt.Errorf("task:calendar:staleness_check: %w", err)
+	}
+
+	slog.Info("task:calendar:staleness_check: flagged stale entries", "count", len(stale))
+
+	if len(stale) > 0 {
+		notifyStaleCalendarEntries(ctx, stale)
+	}
+
+	return nil
+}
+
+// notifyStaleCalendarEntries fans the re-verification alert out to every
+// holder of calendar.review. Best-effort per recipient, mirroring
+// notifyBrokenLinks: failures are logged and never fail the sweep.
+func notifyStaleCalendarEntries(ctx context.Context, stale []CalendarStaleEntry) {
+	if notificationCreator == nil {
+		slog.Warn("task:calendar:staleness_check: no notification creator registered, skipping admin alerts")
+		return
+	}
+
+	q := gen.New(dbPool.Reader)
+
+	recipients, err := q.ListUserIDsByPermissionKey(ctx, "calendar.review")
+	if err != nil {
+		slog.Error("task:calendar:staleness_check: list notify recipients failed", "error", err)
+		return
+	}
+
+	if len(recipients) == 0 {
+		slog.Info("task:calendar:staleness_check: no calendar.review holders to notify")
+		return
+	}
+
+	const staleReminderDays = int32(30)
+	subjectType := "calendar_entry"
+
+	for _, se := range stale {
+		title := "Calendar entry needs re-verification"
+		body := fmt.Sprintf("Recurring entry %q has passed its staleness check date and is now showing as unverified. Re-verify it against the official source.", se.Title)
+
+		for _, recipientID := range recipients {
+			notified, err := q.ExistsRecentNotificationBySubject(ctx, gen.ExistsRecentNotificationBySubjectParams{
+				RecipientID:      recipientID,
+				NotificationType: "calendar_stale_review",
+				SubjectType:      &subjectType,
+				SubjectID:        se.ID,
+				Days:             staleReminderDays,
+			})
+			if err != nil {
+				slog.Error("task:calendar:staleness_check: notification dedup check failed", "error", err)
+			} else if notified {
+				continue
+			}
+
+			// The notification centre only navigates in-app paths (starts
+			// with '/'), and the admin panel is a separate app/domain — an
+			// admin-prefixed path would be a dead link in the main app.
+			// Following the visa-routes broken-link precedent, link to the
+			// public surface where the unverified entry displays its
+			// warning; moderators reach the review queue from there.
+			if err := notificationCreator.CreateNotification(ctx, recipientID,
+				"calendar_stale_review", "system", pgtype.UUID{},
+				subjectType, se.ID, title, body, "/calendar"); err != nil {
+				slog.Error("task:calendar:staleness_check: stale-entry notification insert failed", "error", err, "recipient_id", recipientID.String())
+				continue
+			}
+		}
+	}
 }
 
 // HandleCalendarSendReminders dispatches notifications to subscribers at
@@ -1152,8 +1287,6 @@ func notifyBrokenLinks(ctx context.Context, taskName string, spec linkCheckSpec,
 		return
 	}
 
-	wq := gen.New(dbPool.Writer)
-
 	// The sweep runs weekly but a link can stay broken for months —
 	// remind monthly, don't spam weekly. A recipient with a notification
 	// for this subject younger than brokenLinkReminderDays is skipped.
@@ -1182,17 +1315,14 @@ func notifyBrokenLinks(ctx context.Context, taskName string, spec linkCheckSpec,
 				continue
 			}
 
-			if _, err := wq.InsertNotification(ctx, gen.InsertNotificationParams{
-				RecipientID:      recipientID,
-				NotificationType: spec.notifyType,
-				ActorType:        &actorType,
-				ActorID:          pgtype.UUID{},
-				SubjectType:      &subjectType,
-				SubjectID:        it.id,
-				Title:            title,
-				Body:             &body,
-				ActionUrl:        &spec.notifyActionURL,
-			}); err != nil {
+			// BUG-030: full §35 pipeline (pref gate, WS, badge, channels).
+			if notificationCreator == nil {
+				return
+			}
+
+			if err := notificationCreator.CreateNotification(ctx, recipientID,
+				spec.notifyType, actorType, pgtype.UUID{},
+				subjectType, it.id, title, body, spec.notifyActionURL); err != nil {
 				slog.Error("task:"+taskName+": broken-link notification insert failed", "error", err, "recipient_id", recipientID.String())
 				continue
 			}
@@ -1335,6 +1465,7 @@ func HandleDigestGenerate(ctx context.Context, t *asynq.Task) error {
 
 	var p struct {
 		SpaceID string `json:"space_id"`
+		Manual  string `json:"manual"`
 	}
 
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
@@ -1345,6 +1476,44 @@ func HandleDigestGenerate(ctx context.Context, t *asynq.Task) error {
 	if p.SpaceID != "" {
 		if err := spaceID.Scan(p.SpaceID); err != nil {
 			return fmt.Errorf("task:digest:generate: bad space_id: %w", err)
+		}
+	}
+
+	// fullRun = platform-wide edition + per-space fan-out (empty space_id).
+	// Admin manual triggers send the same empty payload but carry
+	// manual=true — they bypass the cron leader lock and cadence gate so a
+	// deliberate admin command is never silently skipped.
+	fullRun := p.SpaceID == ""
+	cronRun := fullRun && p.Manual != "true"
+	if cronRun {
+		// §84: digest.cadence (weekly|monthly). The cron still fires weekly;
+		// a monthly cadence only generates in the first calendar week of the
+		// month. Checked BEFORE the leader lock so a gated-out run does not
+		// consume the day's lock (e.g. an operator flipping cadence to
+		// weekly and re-dispatching the same day must not be blocked).
+		cadence := "weekly"
+		if appSettings != nil {
+			cadence = appSettings.GetStringOr(ctx, "digest.cadence", "weekly")
+		}
+		if cadence == "monthly" && time.Now().UTC().Day() > 7 {
+			slog.Info("task:digest:generate: monthly cadence — skipping outside first week of month")
+			return nil
+		}
+
+		// §84/§10: jc:digest_cron_lock:{YYYY-MM-DD} leader lock (25h TTL,
+		// valkey-keys-catalog.md) — a duplicate cron dispatch across
+		// instances must not regenerate the day's editions. On a Valkey
+		// error we proceed anyway: generation is idempotent per the
+		// upsert-on-draft behaviour, so availability beats strictness.
+		if rdb != nil {
+			lockKey := "jc:digest_cron_lock:" + time.Now().UTC().Format("2006-01-02")
+			ok, err := rdb.SetNX(ctx, lockKey, "1", 25*time.Hour).Result()
+			if err != nil {
+				slog.Warn("task:digest:generate: cron lock check failed — proceeding", "error", err)
+			} else if !ok {
+				slog.Info("task:digest:generate: cron lock held — skipping duplicate run")
+				return nil
+			}
 		}
 	}
 
@@ -1359,19 +1528,26 @@ func HandleDigestGenerate(ctx context.Context, t *asynq.Task) error {
 	// only the platform-wide edition ever existed and the space widget
 	// stayed permanently empty (audit DG-01). "Active" = published content
 	// or forum threads in the digest window; bounded at 100 spaces per run.
-	// Admin-triggered runs carry an explicit space_id and skip this fan-out.
-	if p.SpaceID == "" && dbPool != nil {
+	// The window comes from digest.recent_window_days (audit BUG-006 — the
+	// 7-day literal was hardcoded). Runs carrying an explicit space_id skip
+	// this fan-out.
+	if fullRun && dbPool != nil {
+		recentDays := 7
+		if appSettings != nil {
+			recentDays = appSettings.GetIntOr(ctx, "digest.recent_window_days", recentDays)
+		}
 		rows, err := dbPool.Reader.Query(ctx, `
-SELECT DISTINCT space_id FROM (
+SELECT DISTINCT active_spaces.space_id FROM (
 	SELECT space_id FROM contents
 	 WHERE space_id IS NOT NULL AND status = 'published' AND deleted_at IS NULL
-	   AND created_at >= now() - interval '7 days'
+	   AND created_at >= now() - make_interval(days => $1)
 	UNION
 	SELECT space_id FROM forum_threads
 	 WHERE space_id IS NOT NULL AND deleted_at IS NULL
-	   AND created_at >= now() - interval '7 days'
+	   AND created_at >= now() - make_interval(days => $1)
 ) active_spaces
-LIMIT 100`)
+JOIN spaces sp ON sp.id = active_spaces.space_id AND sp.deleted_at IS NULL
+LIMIT 100`, recentDays)
 		if err != nil {
 			slog.Warn("task:digest:generate: active space scan failed", "error", err)
 			return nil

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +34,15 @@ func extractedFieldValues(ext extractor.Extraction) []byte {
 	out := make(map[string]any, len(ext))
 	for name, fe := range ext {
 		if fe.Value != nil {
+			// article_url becomes both an external source link and the row's
+			// canonical_url. Never persist non-http(s) schemes — a hostile feed
+			// must not be able to smuggle javascript:/data: into a rendered href.
+			if name == "article_url" {
+				str, ok := fe.Value.(string)
+				if !ok || !isValidHTTPURL(str) {
+					continue
+				}
+			}
 			out[name] = fe.Value
 		}
 	}
@@ -94,6 +105,9 @@ type GuideContentPromoter struct {
 	contentType   string  // contents.content_type to write; default "guide"
 	aiModel       *string // AI model used for extraction (ADR-088, INTEL-003)
 	now           func() time.Time
+
+	seoGuideMinWords   int // §43 gate for guide rows — wired from seo.sitemap.guide_min_words
+	seoContentMinWords int // §43 fallback for other prose types (news) — seo.sitemap.content_min_words
 }
 
 // GuideContentPromoterOption configures a GuideContentPromoter.
@@ -112,9 +126,36 @@ func WithGuideContentAIModel(model string) GuideContentPromoterOption {
 // WithGuideContentType overrides the contents.content_type written on
 // promotion. Used by non-guide domains that still project to a contents row —
 // e.g. the 'news' entity_type promotes to content_type='news' so
-// extracted articles surface on the source feed and /content/{slug}.
+// extracted articles surface on the source feed and /news/{slug}.
 func WithGuideContentType(contentType string) GuideContentPromoterOption {
 	return func(p *GuideContentPromoter) { p.contentType = contentType }
+}
+
+// WithGuideContentSeoMinWords wires the §43 substance gates used to derive
+// seo_indexable on created and refreshed rows — from
+// seo.sitemap.guide_min_words / seo.sitemap.content_min_words. Unset values
+// fall back to the spec defaults, matching the service-layer derivation.
+func WithGuideContentSeoMinWords(guide, fallback int) GuideContentPromoterOption {
+	return func(p *GuideContentPromoter) {
+		p.seoGuideMinWords = guide
+		p.seoContentMinWords = fallback
+	}
+}
+
+// seoMinWords picks the §43 gate for the row's content type: guides use
+// their own key, other prose types (news) the content fallback — the same
+// dispatch the service derivation performs.
+func (p *GuideContentPromoter) seoMinWords() int {
+	if p.contentType == "" || p.contentType == content.TypeGuide {
+		if p.seoGuideMinWords > 0 {
+			return p.seoGuideMinWords
+		}
+		return content.DefaultGuideMinWords()
+	}
+	if p.seoContentMinWords > 0 {
+		return p.seoContentMinWords
+	}
+	return content.DefaultContentMinWords()
 }
 
 // NewGuideContentPromoter creates a promoter for the given guide content
@@ -224,13 +265,13 @@ func guideTitle(ext extractor.Extraction, source gen.IntelSource) string {
 // promotion — shared by the create path and the update path's
 // recreate-when-missing branch.
 func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, title string) gen.CreateContentParams {
-	body := guideBodyFromExtraction(ext, title)
+	body := p.bodyFromExtraction(ext, title)
 	hash := content.ComputeContentHash(body)
 	// Prefer the extraction's own article link (news schema carries
 	// article_url — the per-item URL is a better canonical than the feed
 	// URL); fall back to the source URL when absent.
 	canonicalURL := source.SourceUrl
-	if u := stringField(ext, "article_url"); u != "" {
+	if u := httpURLField(ext, "article_url"); u != "" {
 		canonicalURL = u
 	}
 
@@ -242,18 +283,20 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 	}
 
 	params := gen.CreateContentParams{
-		AuthorID:        resolveAuthorID(ctx, p.store, source, p.authorID),
-		FieldValues:     extractedFieldValues(ext),
-		ContentType:     p.contentType,
-		Title:           title,
-		Slug:            content.Slugify(title),
-		Body:            body,
-		BodyHtml:        "<p>" + html.EscapeString(body) + "</p>",
-		ContentHash:     &hash,
-		CanonicalUrl:    &canonicalURL,
-		Status:          "published",
-		Visibility:      "public",
-		SeoIndexable:    true,
+		AuthorID:     resolveAuthorID(ctx, p.store, source, p.authorID),
+		FieldValues:  extractedFieldValues(ext),
+		ContentType:  p.contentType,
+		Title:        title,
+		Slug:         content.Slugify(title),
+		Body:         body,
+		BodyHtml:     p.bodyHTMLFromExtraction(ext, body),
+		ContentHash:  &hash,
+		CanonicalUrl: &canonicalURL,
+		Status:       "published",
+		Visibility:   "public",
+		// §43 derivation — machine rows obey the same substance gate as
+		// editorial ones; thin extractions stay out of the index.
+		SeoIndexable:    content.ProseSeoIndexable(statusPublished, "public", body, p.seoMinWords()),
 		ReadTimeMinutes: content.ComputeReadTime(body),
 		GuideCategory:   guideCategory,
 		PublishAt:       pgtype.Timestamptz{Time: p.now(), Valid: true},
@@ -275,11 +318,11 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 
 func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction) (PromoteResult, error) {
 	title := guideTitle(ext, source)
-	body := guideBodyFromExtraction(ext, title)
+	body := p.bodyFromExtraction(ext, title)
 	hash := content.ComputeContentHash(body)
 	fieldValues := extractedFieldValues(ext)
 	canonicalURL := source.SourceUrl
-	if u := stringField(ext, "article_url"); u != "" {
+	if u := httpURLField(ext, "article_url"); u != "" {
 		canonicalURL = u
 	}
 
@@ -351,7 +394,10 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 			return nil
 		}
 
-		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash)
+		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash, p.seoMinWords())
+		if p.contentType == content.TypeNews {
+			params.BodyHtml = p.bodyHTMLFromExtraction(ext, body)
+		}
 		params.FieldValues = updateFieldValues
 		params.CanonicalUrl = &canonicalURL
 		params.AiGeneratedAt = pgtype.Timestamptz{Time: p.now(), Valid: true}
@@ -484,6 +530,141 @@ func diffFieldValues(oldJSON, newJSON []byte, changes []fieldChange, changed []s
 	}
 
 	return changes, changed
+}
+
+// bodyFromExtraction picks the user-facing plain-text projection for the
+// promoted content type. Guide domains historically serialize every extracted
+// key so reviewers can trace the projection; news is a reading surface, so it
+// gets an article-shaped summary + key-points body instead of a raw JSON
+// debug dump.
+func (p *GuideContentPromoter) bodyFromExtraction(ext extractor.Extraction, title string) string {
+	if p.contentType == content.TypeNews {
+		return newsBodyFromExtraction(ext, title)
+	}
+
+	return guideBodyFromExtraction(ext, title)
+}
+
+// bodyHTMLFromExtraction renders the matching HTML projection. News writes
+// real paragraphs and a bullet list; other guide projections keep the legacy
+// single-paragraph serialization.
+func (p *GuideContentPromoter) bodyHTMLFromExtraction(ext extractor.Extraction, body string) string {
+	if p.contentType == content.TypeNews {
+		return newsBodyHTMLFromExtraction(ext, body)
+	}
+
+	return "<p>" + html.EscapeString(body) + "</p>"
+}
+
+// httpURLField returns a validated http(s) extraction URL, or "" when the
+// model/feed supplied a missing, malformed, or dangerous-scheme value.
+func httpURLField(ext extractor.Extraction, key string) string {
+	u := stringField(ext, key)
+	if !isValidHTTPURL(u) {
+		return ""
+	}
+	return u
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+// extractionStrings returns a trimmed string slice for text_array /
+// country_array extraction fields. The extractor normally validates these
+// into []any, but accepting []string keeps the projection tolerant of older
+// rows and unit-test fixtures.
+func extractionStrings(ext extractor.Extraction, key string) []string {
+	f, ok := ext[key]
+	if !ok || f.Value == nil {
+		return nil
+	}
+
+	var raw []any
+	switch v := f.Value.(type) {
+	case []any:
+		raw = v
+	case []string:
+		raw = make([]any, 0, len(v))
+		for _, s := range v {
+			raw = append(raw, s)
+		}
+	case string:
+		if strings.TrimSpace(v) != "" {
+			raw = []any{v}
+		}
+	}
+
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || seen[strings.ToLower(s)] {
+			continue
+		}
+		seen[strings.ToLower(s)] = true
+		out = append(out, s)
+	}
+
+	return out
+}
+
+// newsBodyFromExtraction renders the news schema as article copy rather than
+// exposing extraction internals. Summary leads, key points follow as readable
+// lines, and sparse records fall back to the generic projection so a real
+// extraction never produces an empty contents.body.
+func newsBodyFromExtraction(ext extractor.Extraction, title string) string {
+	var parts []string
+	if summary := stringField(ext, "summary"); summary != "" {
+		parts = append(parts, summary)
+	}
+
+	if points := extractionStrings(ext, "key_points"); len(points) > 0 {
+		parts = append(parts, "Key points:\n- "+strings.Join(points, "\n- "))
+	}
+
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n\n")
+	}
+
+	// Sparse extraction fallback — keeps the row substantive and preserves
+	// the old evidence trail when the feed item carried no summary/key points.
+	return guideBodyFromExtraction(ext, title)
+}
+
+// newsBodyHTMLFromExtraction renders semantic HTML for the news projection.
+// When the sparse fallback was used, the plain body is still wrapped safely
+// paragraph-by-paragraph rather than embedded as raw extraction JSON.
+func newsBodyHTMLFromExtraction(ext extractor.Extraction, fallbackBody string) string {
+	var b strings.Builder
+	if summary := stringField(ext, "summary"); summary != "" {
+		b.WriteString("<p>" + html.EscapeString(summary) + "</p>")
+	}
+
+	if points := extractionStrings(ext, "key_points"); len(points) > 0 {
+		b.WriteString("<ul>")
+		for _, point := range points {
+			b.WriteString("<li>" + html.EscapeString(point) + "</li>")
+		}
+		b.WriteString("</ul>")
+	}
+
+	if b.Len() > 0 {
+		return b.String()
+	}
+
+	paras := strings.Split(strings.TrimSpace(fallbackBody), "\n\n")
+	for i, para := range paras {
+		escaped := html.EscapeString(para)
+		escaped = strings.ReplaceAll(escaped, "\n", "<br>")
+		paras[i] = "<p>" + escaped + "</p>"
+	}
+	return strings.Join(paras, "")
 }
 
 // guideBodyFromExtraction serializes the extraction as a JSON body for

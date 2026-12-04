@@ -77,6 +77,66 @@ func (r *Registry) Register(entityType string, resolver Resolver) {
 	r.resolvers[entityType] = resolver
 }
 
+// searchScanPageSize is the per-fetch page size for corpus scans. It must
+// stay within what the backing stores honor — several clamp oversized
+// limits to 100 — because a fetch that returns fewer rows than requested
+// is how the scan detects the final partial page.
+const searchScanPageSize int32 = 100
+
+// maxScanRows bounds the total rows one query search will scan. Curated
+// tool corpora are inherently small (dozens to low hundreds per filter
+// combination), so 2000 rows — twenty paginated fetches — is far beyond
+// any realistic catalog while capping worst-case cost per search. Beyond
+// the budget, matches degrade gracefully to the scanned prefix rather
+// than amplifying cost with corpus growth.
+const maxScanRows = 2000
+
+// fetchAllPagesForQuery pages through a SQL-paginated service list so a
+// free-text query filters the entire filter-narrowed corpus rather than
+// only the first page — items ranked beyond it would otherwise be
+// invisible to search. Termination is driven by the service's exact total
+// count plus the empty-page guard, never by comparing page length against
+// the requested size: stores may clamp oversized limits, which would make
+// a short-page check against the nominal size fire on every page. The
+// scan budget is the outer bound regardless of what the total claims.
+func fetchAllPagesForQuery[T any](fetch func(page, limit int32) ([]T, int64, error)) ([]T, error) {
+	var out []T
+	for page := int32(1); ; page++ {
+		rows, total, err := fetch(page, searchScanPageSize)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+		if len(rows) == 0 || int64(len(out)) >= total || len(out) >= maxScanRows {
+			return out, nil
+		}
+	}
+}
+
+// paginateResolved applies offset/limit to an in-memory result set. An
+// out-of-range offset is an empty page, not a repeat of page one.
+func paginateResolved(out []ResolvedItem, limit, offset int32) []ResolvedItem {
+	if offset < 0 {
+		offset = 0
+	}
+	if int(offset) >= len(out) {
+		return out[:0]
+	}
+	if offset > 0 {
+		out = out[offset:]
+	}
+	if limit > 0 && int(limit) < len(out) {
+		out = out[:limit]
+	}
+	return out
+}
+
+// resolvedMatchesQuery applies the same free-text title/description matching
+// used by the content resolvers to tool entity projections.
+func resolvedMatchesQuery(item ResolvedItem, query string) bool {
+	return query == "" || containsQuery(item.Title, "", item.Description, query)
+}
+
 // Resolve resolves an item_ref for the type declared in ref["type"].
 func (r *Registry) Resolve(ctx context.Context, ref map[string]any) (ResolvedItem, error) {
 	if r == nil || r.resolvers == nil {

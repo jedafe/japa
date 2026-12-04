@@ -318,6 +318,48 @@ WHERE link_id IN (
  WHERE ual.user_id = @user_id
 );
 
+
+-- name: DeleteSlugHistoryForUser :exec
+-- §19 redirect cleanup: slug_history rows are redirects, not content, but
+-- their old/new slugs can preserve a personal identifier after the visible
+-- entity has been anonymized or reassigned. Remove user-owned redirect
+-- history before AnonymizeUser, mirroring username_redirects cleanup.
+DELETE FROM slug_history sh
+WHERE (sh.entity_type = 'content' AND EXISTS (
+	SELECT 1 FROM contents c WHERE c.id = sh.entity_id AND c.author_id = @user_id
+)) OR (sh.entity_type = 'blog_series' AND EXISTS (
+	SELECT 1 FROM blog_series bs WHERE bs.id = sh.entity_id AND bs.author_user_id = @user_id
+)) OR (sh.entity_type = 'space' AND EXISTS (
+	SELECT 1 FROM spaces sp WHERE sp.id = sh.entity_id AND sp.creator_user_id = @user_id
+)) OR (sh.entity_type = 'video_source' AND EXISTS (
+	SELECT 1 FROM video_sources vs WHERE vs.id = sh.entity_id AND vs.author_user_id = @user_id
+)) OR (sh.entity_type = 'wiki_page' AND EXISTS (
+	SELECT 1 FROM wiki_pages wp WHERE wp.id = sh.entity_id AND wp.created_by = @user_id
+)) OR (sh.entity_type = 'doc_page' AND EXISTS (
+	SELECT 1 FROM doc_pages dp WHERE dp.id = sh.entity_id AND dp.created_by = @user_id
+)) OR (sh.entity_type = 'organization' AND EXISTS (
+	SELECT 1 FROM organizations o WHERE o.id = sh.entity_id AND o.owner_user_id = @user_id
+)) OR (sh.entity_type = 'academy_track' AND EXISTS (
+	SELECT 1 FROM academy_tracks at WHERE at.id = sh.entity_id AND at.instructor_id = @user_id
+)) OR (sh.entity_type = 'academy_module' AND EXISTS (
+	SELECT 1 FROM academy_modules am
+	JOIN academy_tracks at ON at.id = am.track_id
+	WHERE am.id = sh.entity_id AND at.instructor_id = @user_id
+)) OR (sh.entity_type = 'academy_lesson' AND EXISTS (
+	SELECT 1 FROM academy_lessons al
+	JOIN academy_modules am ON am.id = al.module_id
+	JOIN academy_tracks at ON at.id = am.track_id
+	WHERE al.id = sh.entity_id AND at.instructor_id = @user_id
+));
+
+-- name: AnonymizeAffiliateProviderClicks :exec
+-- Scrubs the erased user's product-provider click attribution and pseudonymous
+-- tracking hashes during the GDPR retention window. Rows survive for aggregate
+-- product/provider analytics; author linkage, ip hash, and user-agent hash do not.
+UPDATE affiliate_provider_clicks
+SET author_user_id = NULL, ip_hash = NULL, user_agent_hash = NULL
+WHERE author_user_id = @user_id;
+
 -- name: AnonymizeCouponEvents :exec
 -- Scrubs user_id PII from coupon_events recorded by the deleted user during
 -- the GDPR retention window (Section 55, ADR-014). The events themselves are
@@ -472,6 +514,27 @@ WHERE uploader_user_id = @user_id;
 UPDATE payments SET user_id = NULL
 WHERE user_id = @user_id;
 
+-- name: ListBillableSubscriptionsForErasure :many
+-- GDPR erasure pre-step: live subscriptions whose provider sub must be
+-- canceled BEFORE the user row disappears — an erased member must never
+-- keep being billed. provider_sub_id is the provider cancel handle.
+SELECT id, provider, provider_sub_id FROM subscriptions
+WHERE user_id = @user_id
+  AND status IN ('active', 'trialing', 'past_due')
+  AND provider_sub_id IS NOT NULL;
+
+-- name: EndSubscriptionsForErasure :exec
+-- Runs inside the erasure tx after provider-side cancel: ends live rows
+-- so late-arriving provider webhooks short-circuit on the ended-status
+-- guards instead of resurrecting or billing a nulled user.
+UPDATE subscriptions
+SET status = 'canceled',
+    cancel_at_period_end = false,
+    cancelled_at = now(),
+    updated_at = now()
+WHERE user_id = @user_id
+  AND status IN ('active', 'trialing', 'past_due');
+
 -- name: NullifySubscriptionUserRefs :exec
 -- Nulls subscription user references for GDPR erasure (BUG-020).
 -- Preserves subscription history for financial audit while removing PII.
@@ -494,6 +557,17 @@ WHERE user_id = @user_id;
 -- Nulls ticket submitter reference.
 UPDATE tickets SET submitter_user_id = NULL
 WHERE submitter_user_id = @user_id;
+
+-- name: ScrubAppealTicketDescriptions :exec
+-- §22 appeal tickets quote the appellant's free-text reason verbatim in the
+-- description (see createAppealTicket). Erasure anonymizes
+-- moderation_appeals.reason, so the ticket copy must be scrubbed in the same
+-- pass or the personal data survives anonymization. The subject line is
+-- staff-facing metadata derived from the moderated entity, not appellant
+-- free text, so it is kept.
+UPDATE tickets SET description = '[erased]', updated_at = now()
+WHERE id IN (SELECT ticket_id FROM moderation_appeals
+             WHERE user_id = @user_id AND ticket_id IS NOT NULL);
 
 -- =====================
 -- Audit Logs
@@ -597,6 +671,14 @@ DELETE FROM content_revisions WHERE edited_by = @user_id;
 -- name: DeleteSpacePinnedPostsByUser :exec
 -- space_pinned_posts.pinned_by has no CASCADE; remove pins made by the user.
 DELETE FROM space_pinned_posts WHERE pinned_by = @user_id;
+
+-- name: DeleteSpaceInvitesByUser :exec
+-- space_invites.inviter_id and .invitee_id both reference users(id) with
+-- NO ON DELETE action — without this the final HardDeleteUser blocks on
+-- the residual FK, and pending invite rows would keep the erased user's
+-- id through the retention window. Ref: Section 05 (space_invites),
+-- GDPR erasure coverage.
+DELETE FROM space_invites WHERE inviter_id = @user_id OR invitee_id = @user_id;
 
 -- name: NullifyForumTagModerator :exec
 -- forum_tags.moderator_user_id is nullable; clear it so the tag survives without the user.
@@ -1467,7 +1549,7 @@ SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (
  SELECT e.id, e.title, e.description, e.category,
  e.destination_space_id, e.origin_space_id,
- e.occurs_at, e.ends_at, e.is_recurring, e.recurrence_pattern,
+ e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
  e.source_url, e.status, e.created_at
  FROM calendar_entries e
  WHERE e.submitted_by = @user_id AND e.deleted_at IS NULL
@@ -1601,6 +1683,18 @@ FROM (
  ORDER BY created_at DESC
 ) t;
 
+-- name: GdprExportModerationAppeals :one
+-- §22 appeals carry the appellant's free-text reason and resolution metadata;
+-- portability export must include them even though erasure anonymizes the text.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (
+ SELECT id, user_id, entity_type, entity_id, reason, subject_label, status,
+        ticket_id, reviewed_by, resolution_note, created_at, updated_at, resolved_at
+ FROM moderation_appeals
+ WHERE user_id = @user_id
+ ORDER BY created_at DESC
+) t;
+
 -- name: AnonymizeModerationAppeals :exec
 UPDATE moderation_appeals
 SET reason = '[erased]', resolution_note = NULL, updated_at = now()
@@ -1719,3 +1813,16 @@ WHERE created_by_user_id = @user_id;
 -- Delegated-authorship spec: same operator-linkage erasure for forum replies.
 UPDATE forum_replies SET created_by_user_id = NULL
 WHERE created_by_user_id = @user_id;
+
+-- name: AnonymizeMentorApplications :exec
+-- §102 2026-11-28: scrub the member-supplied application PII — motivation
+-- text, proposed areas, and the decline reason — during the retention
+-- window. status + linkage survive for the audit trail; the row itself
+-- hard-deletes with the user (ON DELETE CASCADE) like user_journeys.
+-- Best-effort: a failure logs a warning but does not abort the erasure.
+UPDATE mentor_applications
+SET motivation = '',
+    mentor_areas = '{}',
+    decline_reason = NULL,
+    updated_at = now()
+WHERE user_id = @user_id;

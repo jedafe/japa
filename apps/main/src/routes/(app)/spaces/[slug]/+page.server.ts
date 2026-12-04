@@ -9,11 +9,15 @@ import type {
 	SpaceModerator,
 	SpaceContentItem,
 	SpacePermissionPreset,
-	ForumThread,
 	DigestEdition,
 	WikiPageIndex,
 	Achievement,
-	SpaceReview
+	SpaceReview,
+	CalendarEntry,
+	SpaceLeader,
+	SpaceContributor,
+	SpaceTypeOption,
+	MySpaceInvite
 } from '#lib/types/index.js';
 
 /**
@@ -104,12 +108,19 @@ export const load: PageServerLoad = async (event) => {
 	// level is the discriminator for the Reviews tab.
 	const isUniversity = space.level === 'university';
 
-	// Fetch reviews for university spaces; the route is public and returns an
-	// empty list for non-university spaces, but the tab is only rendered when
-	// the type matches.
-	const reviews = isUniversity
-		? await apiGet<SpaceReview[]>(ctx, `/spaces/${spaceId}/reviews?page_size=20`).catch(() => [])
-		: [];
+	// §05 hub-redesign (2026-11-27) — tab gating by space class:
+	// is_primary marks platform-run spaces (geo + universities); geo
+	// covers country/state/city; custom = member-created community.
+	const isGeo = ['country', 'state', 'city'].includes(space.level);
+	const isPrimary = space.is_primary === true || isGeo || isUniversity;
+
+	// Feature flags + result shapes needed by the batch below — resolved
+	// once so each promise can gate on them without extra awaits.
+	const wikiEnabled = !!features['wiki.enabled'];
+	// Phase 08.10 — analytics fetch result: data on success, an error
+	// sentinel on 403/unavailable (space-admin only per JEOS §215).
+	type AnalyticsResult = { data: unknown } | { error: string };
+	type WikiTypeRow = { space_type_id: string; enabled: boolean };
 
 	// Viewer-scoped management flags from the detail bundle (Ref: §05 lines
 	// 198-224). is_owner gates the moderator assignment UI; is_moderator is
@@ -131,24 +142,32 @@ export const load: PageServerLoad = async (event) => {
 	const canManage = isOwner || isModerator;
 
 	const [
-		content, pinned, members, forumThreads, moderators, isFollowing,
-		isMuted, presets, parentSpaces, achievements
+		contentRes, pinned, members, discussionFeed, moderators, isFollowing,
+		isMuted, presets, parentSpaces, achievements, digest,
+		blogFeed, storyFeed, guideFeed, events, subspaces, leaders, contributors, spaceTypes,
+		reviews, analyticsResult, wikiTypes, opportunities, myInvite
 	] = await Promise.all([
+		// items + meta.total (§05 hub-redesign — the header stats row shows
+		// real counts without paginating the full list).
 		apiList<SpaceContentItem>(ctx, `/spaces/${slug}/content?page_size=${pageSize}`)
-			.then((r) => r.items)
-			.catch(() => []),
+			.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
+			.catch(() => ({ items: [] as SpaceContentItem[], total: null })),
 		apiList<SpaceContentItem>(ctx, `/spaces/${slug}/pinned`)
 			.then((r) => r.items)
 			.catch(() => []),
 		apiList<SpaceMember>(ctx, `/spaces/${slug}/members?page_size=${pageSize}`)
 			.then((r) => r.items)
 			.catch(() => []),
-		apiList<ForumThread>(ctx, `/thread?space_id=${spaceId}&page_size=${forumPageSize}`)
-			.then((r) => r.items)
-			.catch(() => []),
+		// §05 hub-redesign — the Discussions tab is a contents feed over the
+		// thread types: forum_thread (POST /thread backing rows) + discussion
+		// (canonical anchor threads for tools/wiki). /thread?space_id= alone
+		// would miss every anchored discussion row.
+		apiList<SpaceContentItem>(ctx, `/spaces/${slug}/content?type=forum_thread,discussion&page_size=${forumPageSize}`)
+			.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
+			.catch(() => ({ items: [] as SpaceContentItem[], total: null })),
 		// Moderators list — only fetched for the owner/moderator so the
-		// assignment panel has data to render. The GET route is public, but
-		// we avoid the extra request for viewers who can't manage moderators.
+		// assignment panel has data to render. The sidebar's leaders card
+		// uses the public /leaders route instead.
 		canManage
 			? apiList<SpaceModerator>(ctx, `/spaces/${slug}/moderators`)
 					.then((r) => r.items)
@@ -163,45 +182,122 @@ export const load: PageServerLoad = async (event) => {
 					.then((r) => r.items)
 					.catch(() => [])
 			: Promise.resolve([] as SpacePermissionPreset[]),
-		// Parent spaces — only fetched for custom spaces (primary spaces have
-		// no parents) and only when the viewer is the owner (who can manage
-		// parents). Non-owners don't need this data.
-		(isOwner && space.level === 'custom')
-			? apiList<Space>(ctx, `/spaces/${slug}/parents`)
-					.then((r) => r.items)
-					.catch(() => [])
-			: Promise.resolve([] as Space[]),
+		// Parent spaces — OptionalAuth since the hub-redesign amendment:
+		// the About card's location line resolves ancestors for guests too.
+		apiList<Space>(ctx, `/spaces/${slug}/parents`)
+			.then((r) => r.items)
+			.catch(() => []),
 		// Sidebar achievement widget — fetch server-side so SSR and client
 		// render the same DOM and avoid a hydration mismatch (HYDRATION-001).
 		apiList<Achievement>(ctx, `/spaces/${slug}/achievements?limit=5`)
 			.then((r) => r.items)
-			.catch(() => [])
+			.catch(() => []),
+		// Latest digest for this destination (§84, flag-gated). Both
+		// inputs — spaceId and the flag — are already resolved, so the
+		// fetch rides the same batch instead of a sequential round-trip
+		// (audit BUG-019). A 404/no_digest is expected when none has been
+		// published yet.
+		features['digest.enabled']
+			? apiGet<DigestEdition>(ctx, `/digest/latest?dest=${encodeURIComponent(spaceId)}`).catch(
+					() => null
+				)
+			: Promise.resolve(null),
+		// §05 hub-redesign — type-filtered feeds for the Blog/Stories/Guides
+		// tabs. Each rides the same ?type= listing and keeps meta.total for
+		// the tab count + header stats. Primary-only except Stories (geo).
+		isPrimary
+			? apiList<SpaceContentItem>(ctx, `/spaces/${slug}/content?type=blog_post&page_size=${pageSize}`)
+					.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
+					.catch(() => ({ items: [] as SpaceContentItem[], total: null }))
+			: Promise.resolve({ items: [] as SpaceContentItem[], total: null }),
+		isGeo
+			? apiList<SpaceContentItem>(ctx, `/spaces/${slug}/content?type=story&page_size=${pageSize}`)
+					.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
+					.catch(() => ({ items: [] as SpaceContentItem[], total: null }))
+			: Promise.resolve({ items: [] as SpaceContentItem[], total: null }),
+		isPrimary
+			? apiList<SpaceContentItem>(ctx, `/spaces/${slug}/content?type=guide&page_size=${pageSize}`)
+					.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
+					.catch(() => ({ items: [] as SpaceContentItem[], total: null }))
+			: Promise.resolve({ items: [] as SpaceContentItem[], total: null }),
+		// Events tab + sidebar "Upcoming events" (§86) — geo + university
+		// destinations only; customs have no calendar surface.
+		features['calendar.enabled'] && (isGeo || isUniversity)
+			? apiList<CalendarEntry>(
+					ctx,
+					`/calendar?dest=${encodeURIComponent(spaceId)}&view=list&from=${encodeURIComponent(new Date(new Date().setUTCHours(0, 0, 0, 0)).toISOString())}&page_size=5`
+				)
+					.then((r) => ({ items: r.items, total: r.meta?.total ?? null }))
+					.catch(() => ({ items: [] as CalendarEntry[], total: null }))
+			: Promise.resolve({ items: [] as CalendarEntry[], total: null }),
+		// Subspaces tab — member-created communities under this geo parent
+		// (custom spaces can't be parents, SPACES-008; universities don't
+		// get the tab either).
+		isGeo
+			? apiList<Space>(ctx, `/spaces?within=${encodeURIComponent(slug)}&member_created=1&page_size=${pageSize}`)
+					.then((r) => r.items)
+					.catch(() => [])
+			: Promise.resolve([] as Space[]),
+		// Sidebar "Space leaders" card — owners ∪ moderators, OptionalAuth.
+		apiList<SpaceLeader>(ctx, `/spaces/${slug}/leaders?page_size=10`)
+			.then((r) => r.items)
+			.catch(() => []),
+		// Wiki-tab "Top contributors" card.
+		apiList<SpaceContributor>(ctx, `/spaces/${slug}/contributors?page_size=5`)
+			.then((r) => r.items)
+			.catch(() => []),
+		// Space types catalog — resolves the About card's Category line
+		// (space_type_id → name). Public route.
+		apiList<SpaceTypeOption>(ctx, `/space-types`)
+			.then((r) => r.items)
+			.catch(() => []),
+		// Reviews tab — university spaces only; the route is public and
+		// returns an empty list otherwise, but the fetch is gated to keep
+		// non-university spaces from paying for it.
+		isUniversity
+			? apiGet<SpaceReview[]>(ctx, `/spaces/${spaceId}/reviews?page_size=20`).catch(() => [])
+			: Promise.resolve([] as SpaceReview[]),
+		// Analytics dashboard — space-admin only per JEOS §215 [auth,
+		// space-admin]. Only fetched for authenticated viewers; the route
+		// 403s for non-admins (degrades to the error sentinel → tab hidden).
+		event.locals.user
+			? apiGet<unknown>(ctx, `/spaces/${spaceId}/analytics`)
+					.then((data): AnalyticsResult => ({ data }))
+					.catch((err: any): AnalyticsResult => {
+						if (err?.status === 403 || err?.code === 'forbidden') {
+							return { error: 'permission_denied' };
+						}
+						return { error: 'unavailable' };
+					})
+			: Promise.resolve({ data: null } as AnalyticsResult),
+		// §80 Wiki Types probe — resolves hasWiki: a space has a wiki when
+		// its space_type has an enabled wiki_type_configs row. Primary-only
+		// surface (§05 hub matrix), so custom spaces skip the round-trip
+		// entirely; the index fetch below is the only dependent wait.
+		wikiEnabled && isPrimary && space.space_type_id
+			? apiGetEnvelope<WikiTypeRow[]>(ctx, '/wiki/types').catch(
+					() => ({ data: [] as WikiTypeRow[] })
+				)
+			: Promise.resolve({ data: [] as WikiTypeRow[] }),
+		// Opportunities tab — geo-filtered intel radar feed. Only fetched
+		// when the URL deep-links ?tab=opportunities; UrlTabs switches
+		// shallowly otherwise, so the tab lazy-fetches client-side on
+		// activation. Public for guests; degrades to an empty list.
+		event.url.searchParams.get('tab') === 'opportunities'
+			? apiRadarList<RadarItem>(ctx, `/intel/radar?space_id=${space.id}&page_size=24`)
+					.then((r) => r?.items ?? [])
+					.catch(() => [] as RadarItem[])
+			: Promise.resolve([] as RadarItem[]),
+		// The viewer's pending invite to THIS space — feeds the accept/
+		// decline banner that space_invite notifications link to. Custom
+		// spaces only (primary spaces have no invites) and only for authed
+		// non-members; a member's resolved invite can't be pending.
+		event.locals.user && !(detail.is_member ?? false) && !isPrimary
+			? apiList<MySpaceInvite>(ctx, `/me/space-invites?page_size=50`)
+					.then((r) => r.items.find((i) => i.space_id === space.id) ?? null)
+					.catch(() => null)
+			: Promise.resolve(null)
 	]);
-
-	// Phase 08.10 — space analytics dashboard, space-admin only per JEOS
-	// §215 [auth, space-admin]. Only fetch for authenticated viewers; the
-	// route 403s for non-admins (degrades to null → tab hidden). Guests
-	// never see the tab and never trigger the request.
-	type AnalyticsResult = { data: unknown } | { error: string };
-	const analyticsResult: AnalyticsResult = event.locals.user
-		? await apiGet<unknown>(ctx, `/spaces/${spaceId}/analytics`)
-				.then((data): AnalyticsResult => ({ data }))
-				.catch((err: any): AnalyticsResult => {
-					if (err?.status === 403 || err?.code === 'forbidden') {
-						return { error: 'permission_denied' };
-					}
-					return { error: 'unavailable' };
-				})
-		: { data: null };
-
-	// Latest digest for this destination, gated by the §84 feature flag.
-	// A 404/no_digest is expected when none has been published yet.
-	let digest: DigestEdition | null = null;
-	if (features['digest.enabled']) {
-		digest = await apiGet<DigestEdition>(ctx, `/digest/latest?dest=${encodeURIComponent(spaceId)}`).catch(
-			() => null
-		);
-	}
 
 	// Destination wiki index for this space, gated by the wiki feature flag.
 	// §80 Wiki Types amendment: a space has a wiki when its space_type has an
@@ -211,18 +307,15 @@ export const load: PageServerLoad = async (event) => {
 	// no wiki yet.
 	let wikiPages: WikiPageIndex[] | null = null;
 	let wikiCategories: WikiApiCategory[] = [];
-	const wikiEnabled = !!features['wiki.enabled'];
-	let hasWiki = false;
-	if (wikiEnabled && space.space_type_id) {
-		const wikiTypes = await apiGetEnvelope<Array<{ space_type_id: string; enabled: boolean }>>(
-			ctx,
-			'/wiki/types'
-		).catch(() => ({ data: [] as Array<{ space_type_id: string; enabled: boolean }> }));
-		hasWiki = (wikiTypes.data ?? []).some(
-			(wt) => wt.enabled && wt.space_type_id === space.space_type_id
-		);
-	}
-	if (wikiEnabled && hasWiki) {
+	const hasWiki =
+		wikiEnabled && isPrimary && !!space.space_type_id
+			? (wikiTypes.data ?? []).some(
+					(wt) => wt.enabled && wt.space_type_id === space.space_type_id
+				)
+			: false;
+	// Wiki is a primary-space surface (§05 hub matrix) — skip the index
+	// fetch for custom spaces even when their type has a wiki config.
+	if (hasWiki) {
 		[wikiPages, wikiCategories] = await Promise.all([
 			apiList<WikiPageIndex>(ctx, `/wiki/${slug}`)
 				.then((r) => r.items)
@@ -238,19 +331,6 @@ export const load: PageServerLoad = async (event) => {
 		]);
 	}
 
-	// Opportunities tab — geo-filtered intel radar feed for this space.
-	// Public for guests (same ?space_id= endpoint the /radar geo view uses);
-	// degrades to an empty list when the intel service is unavailable.
-	const opportunities =
-		event.url.searchParams.get('tab') === 'opportunities'
-			? (
-					await apiRadarList<RadarItem>(
-						ctx,
-						`/intel/radar?space_id=${space.id}&page_size=24`
-					).catch(() => null)
-				)?.items ?? []
-			: [];
-
 	return {
 		space,
 		opportunities,
@@ -260,6 +340,8 @@ export const load: PageServerLoad = async (event) => {
 		logoUrl: detail.logo_url ?? '',
 		headerUrl: detail.header_url ?? '',
 		isUniversity,
+		isGeo,
+		isPrimary,
 		reviews,
 		isOwner,
 		isModerator,
@@ -268,10 +350,11 @@ export const load: PageServerLoad = async (event) => {
 		moderators,
 		presets,
 		parentSpaces,
-		content,
+		content: contentRes.items,
+		contentTotal: contentRes.total,
 		pinned,
 		members,
-		forumThreads,
+		discussionFeed,
 		analytics: 'data' in analyticsResult ? analyticsResult.data : null,
 		analyticsError: 'error' in analyticsResult ? analyticsResult.error : null,
 		isMuted,
@@ -281,7 +364,19 @@ export const load: PageServerLoad = async (event) => {
 		achievements,
 		digest,
 		wikiEnabled,
+		hasWiki,
 		wikiPages,
-		wikiCategories
+		wikiCategories,
+		// §05 hub-redesign — typed tab feeds + sidebar card data.
+		blogFeed,
+		storyFeed,
+		guideFeed,
+		events,
+		subspaces,
+		leaders,
+		contributors,
+		spaceTypes,
+		myInvite,
+		calendarEnabled: !!features['calendar.enabled']
 	};
 };

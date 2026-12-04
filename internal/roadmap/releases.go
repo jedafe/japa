@@ -29,6 +29,8 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	jcvalkey "github.com/jedafe/japa/internal/valkey"
 )
 
@@ -408,6 +410,11 @@ func (s *Service) ListPublicReleases(ctx context.Context) (ReleaseListResponse, 
 // entry linkage).
 func (s *Service) GetReleaseBySlug(ctx context.Context, slug, scope string) (ReleaseDetail, error) {
 	r, err := s.store.read.GetRoadmapReleaseBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.store.read, "roadmap_release", slug); ok {
+			r, err = s.store.read.GetRoadmapReleaseBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ReleaseDetail{}, ErrNotFound
@@ -966,7 +973,7 @@ func (s *Service) uniqueReleaseSlug(ctx context.Context, base string) (string, e
 		if i > content.MaxSlugAttempts {
 			return "", fmt.Errorf("%w: could not find unique slug for %q", errpkg.ErrInvalid, base)
 		}
-		candidate = fmt.Sprintf("%s-%d", base, i)
+		candidate = slugpkg.WithSuffix(base, i)
 	}
 }
 

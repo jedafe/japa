@@ -22,6 +22,8 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/media"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
@@ -127,16 +129,24 @@ func (s *Service) GetDocPageBySlug(ctx context.Context, audience, slug, lang str
 		}
 	}
 
-	page, err := s.store.getBySlug(ctx, audience, slug, lang)
+	lookupSlug := slug
+	page, err := s.store.getBySlug(ctx, audience, lookupSlug, lang)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.ResolveScoped(ctx, s.store.read, "doc_page", slug, "audience="+audience+";lang="+lang); ok {
+			lookupSlug = renamed
+			page, err = s.store.getBySlug(ctx, audience, lookupSlug, lang)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	result := toDocPage(page)
 	if s.cache != nil {
+		canonicalKey := valkey.MustKey("cache:page:docs:%s:%s:%s:", audience, lookupSlug, lang)
 		if data, jsonErr := json.Marshal(result); jsonErr == nil {
-			if err := s.cache.Set(ctx, cacheKey, string(data), docPageCacheTTL).Err(); err != nil {
-				slog.Warn("docs: failed to cache page", "key", cacheKey, "error", err)
+			if err := s.cache.Set(ctx, canonicalKey, string(data), docPageCacheTTL).Err(); err != nil {
+				slog.Warn("docs: failed to cache page", "key", canonicalKey, "error", err)
 			}
 		}
 	}
@@ -318,7 +328,7 @@ func (s *Service) ListDocSummaries(ctx context.Context, audiences []string) ([]D
 			ParentID:        uuidPtr(r.ParentID),
 			Position:        r.Position,
 			Category:        r.Category,
-			Subcategory:    r.Subcategory,
+			Subcategory:     r.Subcategory,
 			CreatedAt:       r.CreatedAt.Time.Format(time.RFC3339Nano),
 			FeatureImageID:  uuidPtr(r.FeatureImageID),
 			FeatureImageURL: docMediaURL(r.FeatureImageBucket, r.FeatureImagePath),
@@ -904,6 +914,9 @@ func (s *Service) CreateDocPage(ctx context.Context, req CreateDocPageRequest) (
 		return pgtype.UUID{}, fmt.Errorf("%w: pages cannot be created with status %q — use approve/publish", errpkg.ErrInvalidStatusTransition, status)
 	}
 
+	if strings.TrimSpace(req.Slug) != "" {
+		req.Slug = slugify(req.Slug)
+	}
 	if err := validateDocSlug(req.Audience, req.Slug); err != nil {
 		return pgtype.UUID{}, err
 	}
@@ -1066,12 +1079,15 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 	// reserved list) against the target audience.
 	slug := existing.Slug
 
-	if req.Slug != nil && *req.Slug != "" && *req.Slug != existing.Slug {
-		if err := validateDocSlug(audience, *req.Slug); err != nil {
-			return err
-		}
+	if req.Slug != nil && strings.TrimSpace(*req.Slug) != "" {
+		candidate := slugify(*req.Slug)
+		if candidate != existing.Slug {
+			if err := validateDocSlug(audience, candidate); err != nil {
+				return err
+			}
 
-		slug = *req.Slug
+			slug = candidate
+		}
 	}
 
 	position := existing.Position
@@ -1502,7 +1518,7 @@ var nonSlugChars = regexp.MustCompile(`[^a-z0-9]+`)
 // slugify converts a title into a URL-safe slug: lowercase alphanumeric
 // segments joined by single dashes (the docSlugRe shape).
 func slugify(s string) string {
-	return strings.Trim(nonSlugChars.ReplaceAllString(strings.ToLower(strings.TrimSpace(s)), "-"), "-")
+	return slugpkg.Slugify(s)
 }
 
 // GenerateDraft creates a doc page draft via the Content Agent (ADR-088).

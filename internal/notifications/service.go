@@ -55,7 +55,7 @@ type DispatchResult struct {
 // subjectTitle/subjectURL ride on the window so DispatchBatch can build a
 // deep-linkable notification row (BUG-009).
 // Returns whether a new notification was created or batch was extended.
-func (s *Service) DispatchNotification(ctx context.Context, recipientID pgtype.UUID, nType, subjectTitle string, actorID pgtype.UUID, subjectType string, subjectID pgtype.UUID, subjectURL, _, _ string) (DispatchResult, error) {
+func (s *Service) DispatchNotification(ctx context.Context, recipientID pgtype.UUID, nType, subjectTitle string, actorID pgtype.UUID, subjectType string, subjectID pgtype.UUID, subjectURL string) (DispatchResult, error) {
 	// §41 (BLK-008): a user block in either direction suppresses the
 	// notification entirely — the blocked party's actions must not reach
 	// the other side. Central check so every dispatch path (comments,
@@ -220,9 +220,11 @@ func (s *Service) DispatchBatch(ctx context.Context, windowID pgtype.UUID) error
 			if err := s.store.markBatchWindowDispatched(ctx, windowID); err != nil {
 				return fmt.Errorf("marking batch window dispatched: %w", err)
 			}
-			// Still honour push/email if the user enabled them.
+			// Still honour push/email if the user enabled them. No row
+			// exists → mobile push carries the content inline.
 			if ep.Push {
 				s.enqueuePushDeliveryWithCtx(ctx, window.RecipientID, title, body, actionURL, windowID.String())
+				s.enqueueMobilePushInline(ctx, window.RecipientID, title, body, actionURL)
 			}
 
 			if ep.Email {
@@ -285,6 +287,7 @@ func (s *Service) DispatchBatch(ctx context.Context, windowID pgtype.UUID) error
 		if ep, ok := prefs[window.NotificationType]; ok {
 			if ep.Push {
 				s.enqueuePushDeliveryWithCtx(ctx, window.RecipientID, title, body, actionURL, notifID.String())
+				s.enqueueMobilePush(ctx, window.RecipientID, notifID)
 			}
 
 			if ep.Email {
@@ -370,9 +373,11 @@ func (s *Service) CreateNotification(ctx context.Context, recipientID pgtype.UUI
 	}
 
 	if prefErr == nil && havePref && !ep.InApp {
-		// in-app off — no row, but push/email still honoured.
+		// in-app off — no row, but push/email still honoured. Mobile
+		// push carries the content inline (no notification id to key on).
 		if ep.Push {
 			s.enqueuePushDeliveryWithCtx(ctx, recipientID, title, body, actionURL, "")
+			s.enqueueMobilePushInline(ctx, recipientID, title, body, actionURL)
 		}
 
 		if ep.Email {
@@ -449,6 +454,7 @@ func (s *Service) CreateNotification(ctx context.Context, recipientID pgtype.UUI
 		if havePref {
 			if ep.Push {
 				s.enqueuePushDeliveryWithCtx(ctx, recipientID, title, body, actionURL, notifID.String())
+				s.enqueueMobilePush(ctx, recipientID, notifID)
 			}
 
 			if ep.Email {
@@ -777,6 +783,17 @@ func (s *Service) UpdatePreferencesBulk(ctx context.Context, userID pgtype.UUID,
 	// instead of N.
 	prefs, _ := s.resolveEffectivePreferences(ctx, userID)
 
+	// BUG-031: hoist the user's existing override rows too — disabled or
+	// unseeded types are absent from effective prefs, and without this
+	// fallback a partial PATCH would clobber the unpatched channels back
+	// to defaults instead of preserving the saved row (same class of bug
+	// as the one UpdatePreferencePartial already guards against).
+	userRows, _ := s.store.getNotificationPreferences(ctx, userID)
+	existing := make(map[string]effectivePref, len(userRows))
+	for _, row := range userRows {
+		existing[row.NotificationType] = effectivePref{InApp: row.InApp, Email: row.Email, Push: row.Push}
+	}
+
 	for _, p := range items {
 		if _, err := s.store.getNotificationTypeLabel(ctx, p.Type); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -790,6 +807,8 @@ func (s *Service) UpdatePreferencesBulk(ctx context.Context, userID pgtype.UUID,
 
 		if ep, ok := prefs[p.Type]; ok {
 			base = ep
+		} else if row, ok := existing[p.Type]; ok {
+			base = row
 		}
 
 		if p.InApp != nil {

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -170,12 +171,12 @@ RETURNING id, user_id, submission_id, total_score, dimension_scores, threshold_l
 `
 
 type CreateAssessmentResultParams struct {
-	UserID          pgtype.UUID `json:"user_id"`
-	SubmissionID    pgtype.UUID `json:"submission_id"`
-	TotalScore      int32       `json:"total_score"`
-	DimensionScores []byte      `json:"dimension_scores"`
-	ThresholdLabel  string      `json:"threshold_label"`
-	RoadmapContent  []byte      `json:"roadmap_content"`
+	UserID          pgtype.UUID     `json:"user_id"`
+	SubmissionID    pgtype.UUID     `json:"submission_id"`
+	TotalScore      int32           `json:"total_score"`
+	DimensionScores json.RawMessage `json:"dimension_scores"`
+	ThresholdLabel  string          `json:"threshold_label"`
+	RoadmapContent  json.RawMessage `json:"roadmap_content"`
 }
 
 // =====================================================================
@@ -212,9 +213,9 @@ RETURNING id, form_id, user_id, ip_address, field_values, status, created_at, pa
 `
 
 type CreateAssessmentSubmissionParams struct {
-	FormID      pgtype.UUID `json:"form_id"`
-	UserID      pgtype.UUID `json:"user_id"`
-	FieldValues []byte      `json:"field_values"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	FieldValues json.RawMessage `json:"field_values"`
 }
 
 // =====================================================================
@@ -448,11 +449,11 @@ LIMIT 1
 `
 
 type GetLatestAssessmentJourneyContextRow struct {
-	RoadmapContent   []byte             `json:"roadmap_content"`
-	DimensionScores  []byte             `json:"dimension_scores"`
+	RoadmapContent   json.RawMessage    `json:"roadmap_content"`
+	DimensionScores  json.RawMessage    `json:"dimension_scores"`
 	ThresholdLabel   string             `json:"threshold_label"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	SubmissionValues []byte             `json:"submission_values"`
+	SubmissionValues json.RawMessage    `json:"submission_values"`
 }
 
 // =====================================================================
@@ -529,8 +530,8 @@ RETURNING id, name, slug, description, is_multi_step, submit_label, success_mess
 `
 
 type UpdateAssessmentFormScoringParams struct {
-	ScoringConfig []byte      `json:"scoring_config"`
-	ID            pgtype.UUID `json:"id"`
+	ScoringConfig json.RawMessage `json:"scoring_config"`
+	ID            pgtype.UUID     `json:"id"`
 }
 
 // =====================================================================

@@ -18,17 +18,18 @@ import (
 const (
 	// ---- Critical tier (immediate processing, highest concurrency) ----.
 
-	TypeNotificationDispatchBatch  = "notification:dispatch_batch"
-	TypeWebhookDelivery            = "webhook:deliver"
-	TypePaymentWebhookProcess      = "payment:process_webhook"
-	TypePaymentSyncSettlement      = "payment:sync_settlement"      // replay onPaymentSucceeded fan-out for synchronous (credit/zero-amount) settlements
-	TypePaymentReconcileCredit     = "payments:reconcile_credit"    // §17 — recover credit payments stuck pending between debit and status update
-	TypeSubscriptionWebhookProcess = "subscription:webhook_process" // §17 recurring billing lifecycle
-	TypePaymentRefundProcess       = "payment:process_refund"       // §17 provider refund retry (kept pending until provider confirms)
-	TypeTicketSendConfirmation     = "ticket:send_confirmation"
-	TypePushDelivery               = "push:deliver"
-	TypeDMNotifyRequest            = "dm:notify_request"
-	TypeDMNotifyMessage            = "dm:notify_message"
+	TypeNotificationDispatchBatch      = "notification:dispatch_batch"
+	TypeWebhookDelivery                = "webhook:deliver"
+	TypePaymentWebhookProcess          = "payment:process_webhook"
+	TypePaymentSyncSettlement          = "payment:sync_settlement"           // replay onPaymentSucceeded fan-out for synchronous (credit/zero-amount) settlements
+	TypePaymentReconcileCredit         = "payments:reconcile_credit"         // §17 — recover credit payments stuck pending between debit and status update
+	TypePaymentsExpirePendingCheckouts = "payments:expire_pending_checkouts" // §17 — expire abandoned hosted-checkout pendings + reclaim discount uses
+	TypeSubscriptionWebhookProcess     = "subscription:webhook_process"      // §17 recurring billing lifecycle
+	TypePaymentRefundProcess           = "payment:process_refund"            // §17 provider refund retry (kept pending until provider confirms)
+	TypeTicketSendConfirmation         = "ticket:send_confirmation"
+	TypePushDelivery                   = "push:deliver"
+	TypeDMNotifyRequest                = "dm:notify_request"
+	TypeDMNotifyMessage                = "dm:notify_message"
 
 	// ---- Default tier (standard background processing) ----.
 
@@ -156,6 +157,8 @@ const (
 	TypeCouponSyncFeeds                 = "coupon:sync_feeds"
 	TypeCouponImportFeed                = "coupon:import_feed"
 	TypeAffiliateRecordClick            = "affiliate:record_click"
+	TypeAffiliateRecordProviderClick    = "affiliate:record_provider_click"
+	TypeProductSyncReviewStats          = "product:sync_review_stats"
 	TypeAffiliateCreditCommission       = "affiliate:credit_commission"
 	TypeAffiliateExpireCheck            = "affiliate:expire_check"
 	TypeAffiliateCreditAuthorCommission = "affiliate:credit_author_commission"
@@ -177,15 +180,20 @@ const (
 
 	// ---- Periodic sweep tasks (enqueued by scheduler, not API) ----.
 
-	TypeScheduledPublishSweep   = "content:publish_sweep"
-	TypeBroadcastDispatch       = "broadcast:dispatch_scheduled" // §35 scheduled admin broadcasts
-	TypeHonchoRetentionSweep    = "honcho:retention_sweep"       // daily Honcho memory retention
-	TypeGeoPopulateScope        = "geo:populate_scope"           // Control → Seeds fan-out
-	TypeGdprRetentionSweep      = "gdpr:retention_sweep"
-	TypeJceRefreshStale         = "jce:refresh_stale"
-	TypeSubscriptionExpirySweep = "subscription:expiry_sweep" // §17 webhook-miss safety net
-	TypeOnboardingReminderSweep = "onboarding:reminder_sweep" // §09: nudge users who haven't finished onboarding
-	TypeNextActionsSweep        = "nextactions:sweep"         // §122: materialize suggestions + §35 dispatch
+	TypeScheduledPublishSweep = "content:publish_sweep"
+	TypeBroadcastDispatch     = "broadcast:dispatch_scheduled" // §35 scheduled admin broadcasts
+	// TypeBlogReconcileDecidedReviews reopens decided blog reviews whose
+	// post is still in_review — the decide saga's crash-window safety net
+	// (§24): a kill between the won claim and the post transition leaves
+	// the review decided on an untransitioned post.
+	TypeBlogReconcileDecidedReviews = "blog:reconcile_decided_reviews"
+	TypeHonchoRetentionSweep        = "honcho:retention_sweep" // daily Honcho memory retention
+	TypeGeoPopulateScope            = "geo:populate_scope"     // Control → Seeds fan-out
+	TypeGdprRetentionSweep          = "gdpr:retention_sweep"
+	TypeJceRefreshStale             = "jce:refresh_stale"
+	TypeSubscriptionExpirySweep     = "subscription:expiry_sweep" // §17 webhook-miss safety net
+	TypeOnboardingReminderSweep     = "onboarding:reminder_sweep" // §09: nudge users who haven't finished onboarding
+	TypeNextActionsSweep            = "nextactions:sweep"         // §122: materialize suggestions + §35 dispatch
 
 	// ---- Intelligence System (Section INTEL) ----.
 
@@ -233,6 +241,10 @@ const (
 	TypeFederationProcessInbound  = "federation:process_inbound"  // default (§126 M2: verified inbox activity → dispatch)
 	TypeFederationResolveActor    = "federation:resolve_actor"    // low (§126 M2: fetch + upsert a remote_actors row)
 	TypeFederationPruneDeliveries = "federation:prune_deliveries" // low (§126 M2: daily delivered/dead sweep, 30d)
+
+	// ADR-141 — OGA9 federation (§101). Catalogued in §11 before use (Rule 7).
+	TypeOGA9LocatorPull = "integrations:oga9_locator_pull" // low (ADR-141: scheduled directory pull + reconcile)
+	TypeOGA9ProcessPing = "integrations:oga9_process_ping" // default (ADR-141: verified push triggers refresh)
 )
 
 // RegisterHandlers wires every task type constant to its handler function.
@@ -358,6 +370,8 @@ var handlerRegistry = []struct {
 	{TypeCouponImportFeed, HandleCouponImportFeed},
 	{TypeSubscriptionExpirySweep, HandleSubscriptionExpirySweep},
 	{TypeAffiliateRecordClick, HandleAffiliateRecordClick},
+	{TypeAffiliateRecordProviderClick, HandleAffiliateRecordProviderClick},
+	{TypeProductSyncReviewStats, HandleProductSyncReviewStats},
 	{TypeAffiliateCreditCommission, HandleAffiliateCreditCommission},
 	{TypeAffiliateExpireCheck, HandleAffiliateExpireCheck},
 	{TypeAffiliateCreditAuthorCommission, HandleAffiliateCreditAuthorCommission},
@@ -369,6 +383,7 @@ var handlerRegistry = []struct {
 	{TypeWikiPopulateFacts, HandleWikiPopulateFacts},
 	// Periodic sweep handlers
 	{TypeScheduledPublishSweep, HandleScheduledPublishSweep},
+	{TypeBlogReconcileDecidedReviews, HandleBlogReconcileDecidedReviews},
 	{TypeBroadcastDispatch, HandleBroadcastDispatchScheduled},
 	{TypeHonchoRetentionSweep, HandleHonchoRetentionSweep},
 	{TypeGeoPopulateScope, HandleGeoPopulateScope},
@@ -395,6 +410,7 @@ var handlerRegistry = []struct {
 	{TypeReferralReviewFlagged, HandleReferralReviewFlagged},
 	{TypePaymentSyncSettlement, HandlePaymentSyncSettlement},
 	{TypePaymentReconcileCredit, HandlePaymentReconcileCredit},
+	{TypePaymentsExpirePendingCheckouts, HandlePaymentsExpirePendingCheckouts},
 	{TypeAdsRefundCampaignCredits, HandleAdsRefundCampaignCredits},
 	{TypeAdsNotifyCampaignStatus, HandleAdsNotifyCampaignStatus},
 	{TypeAdsAccrueSpend, HandleAdsAccrueSpendDaily},
@@ -406,6 +422,7 @@ var handlerRegistry = []struct {
 	// §102 Mentorship Matching handlers (ADR-110).
 	{TypeMentorGenerateEmbedding, HandleMentorGenerateEmbedding},
 	{TypeMentorUpdateMeilisearch, HandleMentorUpdateMeilisearch},
+	{TypeMentorshipNotifyApplicationDecision, HandleMentorshipNotifyApplicationDecision},
 	// §91 Embassy Appointment Alerter handlers (ADR-099).
 	{TypeEmbassyPoll, HandleEmbassyPoll},
 	{TypeEmbassyDispatchAlerts, HandleEmbassyDispatchAlerts},
@@ -481,6 +498,8 @@ var handlerRegistry = []struct {
 	{TypeFederationProcessInbound, HandleFederationProcessInbound},
 	{TypeFederationResolveActor, HandleFederationResolveActor},
 	{TypeFederationPruneDeliveries, HandleFederationPruneDeliveries},
+	{TypeOGA9LocatorPull, HandleOGA9LocatorPull},
+	{TypeOGA9ProcessPing, HandleOGA9ProcessPing},
 	// §128 stablecoin wallets
 	{TypeStablecoinProvisionWallet, handleStablecoinProvisionWallet},
 	{TypeStablecoinSyncActivity, handleStablecoinSyncActivity},

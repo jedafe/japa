@@ -24,6 +24,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/customfields"
+	"github.com/jedafe/japa/internal/db"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -37,36 +39,39 @@ type ProfessionDTO struct {
 
 // PathwayDTO is the API response shape for a single credential pathway.
 type PathwayDTO struct {
-	ID                     string          `json:"id"`
-	ProfessionID           pgtype.UUID     `json:"profession_id"`
-	ProfessionSlug         string          `json:"profession_slug"`
-	ProfessionName         string          `json:"profession_name"`
-	ProfessionCategory     string          `json:"profession_category,omitempty"`
-	IssuingSpaceID         string          `json:"issuing_space_id"`
-	IssuingSpaceName       string          `json:"issuing_space_name,omitempty"`
-	IssuingSpaceCode       string          `json:"issuing_space_code,omitempty"`
-	DestinationSpaceID     string          `json:"destination_space_id"`
-	DestinationSpaceName   string          `json:"destination_space_name,omitempty"`
-	DestinationSpaceCode   string          `json:"destination_space_code,omitempty"`
-	RegulatoryBody         string          `json:"regulatory_body"`
-	RegulatoryBodyURL      string          `json:"regulatory_body_url,omitempty"`
-	PathwayType            string          `json:"pathway_type"`
-	TimelineEstimate       string          `json:"timeline_estimate,omitempty"`
-	CostEstimateUSD        string          `json:"cost_estimate_usd,omitempty"`
-	PathwayDescription     string          `json:"pathway_description"`
-	PathwaySteps           json.RawMessage `json:"pathway_steps,omitempty"`
-	OfficialApplicationURL string          `json:"official_application_url,omitempty"`
-	SourceURLLastChecked   string          `json:"source_url_last_checked,omitempty"`
-	Status                 string          `json:"status"`
-	IsActive               bool            `json:"is_active"`
-	AIGenerated            bool            `json:"ai_generated"`
-	AIModel                string          `json:"ai_model,omitempty"`
-	AIPromptHash           string          `json:"ai_prompt_hash,omitempty"`
-	HITLReviewedBy         string          `json:"hitl_reviewed_by,omitempty"`
-	HITLReviewedByName     string          `json:"hitl_reviewed_by_name,omitempty"`
-	HITLReviewedAt         string          `json:"hitl_reviewed_at,omitempty"`
-	HITLReviewNotes        string          `json:"hitl_review_notes,omitempty"`
-	IsJapabotIndexed       bool            `json:"is_japabot_indexed"`
+	ID                   string          `json:"id"`
+	ProfessionID         pgtype.UUID     `json:"profession_id"`
+	ProfessionSlug       string          `json:"profession_slug"`
+	ProfessionName       string          `json:"profession_name"`
+	ProfessionCategory   string          `json:"profession_category,omitempty"`
+	IssuingSpaceID       string          `json:"issuing_space_id"`
+	IssuingSpaceName     string          `json:"issuing_space_name,omitempty"`
+	IssuingSpaceCode     string          `json:"issuing_space_code,omitempty"`
+	DestinationSpaceID   string          `json:"destination_space_id"`
+	DestinationSpaceName string          `json:"destination_space_name,omitempty"`
+	DestinationSpaceCode string          `json:"destination_space_code,omitempty"`
+	RegulatoryBody       string          `json:"regulatory_body"`
+	RegulatoryBodyURL    string          `json:"regulatory_body_url,omitempty"`
+	PathwayType          string          `json:"pathway_type"`
+	TimelineEstimate     string          `json:"timeline_estimate,omitempty"`
+	CostEstimateUSD      string          `json:"cost_estimate_usd,omitempty"`
+	PathwayDescription   string          `json:"pathway_description"`
+	PathwaySteps         json.RawMessage `json:"pathway_steps,omitempty"`
+	// FieldValues carries the schema-keyed CFV map for comparison/editorial
+	// surfaces; pathway_steps inside it is the effective CFV-overlaid value.
+	FieldValues            map[string]any `json:"field_values,omitempty"`
+	OfficialApplicationURL string         `json:"official_application_url,omitempty"`
+	SourceURLLastChecked   string         `json:"source_url_last_checked,omitempty"`
+	Status                 string         `json:"status"`
+	IsActive               bool           `json:"is_active"`
+	AIGenerated            bool           `json:"ai_generated"`
+	AIModel                string         `json:"ai_model,omitempty"`
+	AIPromptHash           string         `json:"ai_prompt_hash,omitempty"`
+	HITLReviewedBy         string         `json:"hitl_reviewed_by,omitempty"`
+	HITLReviewedByName     string         `json:"hitl_reviewed_by_name,omitempty"`
+	HITLReviewedAt         string         `json:"hitl_reviewed_at,omitempty"`
+	HITLReviewNotes        string         `json:"hitl_review_notes,omitempty"`
+	IsJapabotIndexed       bool           `json:"is_japabot_indexed"`
 	// GuideSlug is populated on the detail payload only — the editorial
 	// guide (guide_category='credential') that claims this pathway, so
 	// the public page can link back (§94 editorial integration).
@@ -83,6 +88,8 @@ type CommunityNoteDTO struct {
 	PathwayID            string `json:"pathway_id"`
 	UserID               string `json:"user_id,omitempty"`
 	UserName             string `json:"user_name,omitempty"`
+	UserVerified         bool   `json:"user_verified,omitempty"`
+	UserVerificationType string `json:"user_verification_type,omitempty"`
 	Note                 string `json:"note"`
 	Upvotes              int32  `json:"upvotes"`
 	Status               string `json:"status"`
@@ -415,6 +422,49 @@ func (s *Service) DeleteProfession(ctx context.Context, id pgtype.UUID) error {
 
 // ListPathways returns a paginated, filtered list of published credential
 // pathways. The destination/profession/issuing filters are optional.
+// pathwayCFV returns batched display-ready custom field values for tool
+// entities. The read is best-effort: a CFV lookup failure never fails the
+// underlying pathway read (§80 Tool Surface Hydration).
+func (s *Service) pathwayCFV(ctx context.Context, ids []pgtype.UUID) map[pgtype.UUID]map[string]any {
+	if s == nil || s.store == nil || s.store.pool == nil || s.store.pool.Reader == nil || len(ids) == 0 {
+		return nil
+	}
+
+	return customfields.EntityFieldValuesForEntities(ctx, db.NewQueries(s.store.pool.Reader), "credential_pathway", ids)
+}
+
+// mergePathwayCFV projects CFV onto the public pathway DTO. pathway_steps is
+// field-shaped JSONB, so a valid CFV repeater value overlays the stored base;
+// typed identity/lifecycle columns are never shadowed. The full CFV map is
+// also exposed for comparison consumers that need schema-keyed values.
+func mergePathwayCFV(dto *PathwayDTO, cfv map[string]any) {
+	if dto == nil || len(cfv) == 0 {
+		return
+	}
+
+	values := make(map[string]any, len(cfv))
+	for k, v := range cfv {
+		values[k] = v
+	}
+	dto.FieldValues = values
+
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			dto.PathwaySteps = json.RawMessage(raw)
+		}
+	}
+}
+
+// pathwayRowIDs extracts row ids for batched CFV reads.
+func pathwayRowIDs(rows []PathwayRow) []pgtype.UUID {
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+
+	return ids
+}
+
 func (s *Service) ListPathways(ctx context.Context, destSpaceID, issuingSpaceID, professionID pgtype.UUID, page, limit int32) ([]PathwayDTO, int64, error) {
 	if limit <= 0 {
 		limit = 20
@@ -438,9 +488,12 @@ func (s *Service) ListPathways(ctx context.Context, destSpaceID, issuingSpaceID,
 		return nil, 0, fmt.Errorf("credentialchecker: list pathways: %w", err)
 	}
 
+	cfvByID := s.pathwayCFV(ctx, pathwayRowIDs(rows))
 	dtos := make([]PathwayDTO, 0, len(rows))
 	for _, r := range rows {
-		dtos = append(dtos, pathwayRowToDTO(r))
+		d := pathwayRowToDTO(r)
+		mergePathwayCFV(&d, cfvByID[r.ID])
+		dtos = append(dtos, d)
 	}
 
 	return dtos, total, nil
@@ -482,6 +535,7 @@ func (s *Service) GetPathway(ctx context.Context, id pgtype.UUID) (PathwayDetail
 	}
 
 	dto := pathwayRowToDTO(row)
+	mergePathwayCFV(&dto, s.pathwayCFV(ctx, []pgtype.UUID{row.ID})[row.ID])
 	// Slug resolution is best-effort — a lookup failure must not sink the
 	// detail payload the way a missing slug silently skips the back-link.
 	if slug, serr := s.store.GuideSlugForPathway(ctx, row); serr == nil {
@@ -1283,6 +1337,14 @@ func noteRowToDTO(r CommunityNoteRow) CommunityNoteDTO {
 	}
 	if r.UserName != nil {
 		dto.UserName = *r.UserName
+	}
+
+	if r.UserVerified != nil {
+		dto.UserVerified = *r.UserVerified
+	}
+
+	if r.UserVerificationType != nil {
+		dto.UserVerificationType = *r.UserVerificationType
 	}
 
 	if r.ProfessionName != nil {

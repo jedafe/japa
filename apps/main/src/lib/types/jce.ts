@@ -165,6 +165,8 @@ export interface MatrixItem {
 	 *  logo avatar, ISO flag code, and locality label for "City, Country". */
 	entity_name?: string;
 	avatar_url?: string;
+	/** Canonical URL of the resolved compared entity, when its resolver knows one. */
+	url?: string;
 	geo_code?: string;
 	geo_label?: string;
 	dimensions: MatrixDimension[];

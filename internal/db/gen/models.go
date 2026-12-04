@@ -110,17 +110,17 @@ type AcademyInstructorPayout struct {
 
 // Japa Academy creator identity; gated application/approval (ADR-063).
 type AcademyInstructorProfile struct {
-	ID          pgtype.UUID `json:"id"`
-	UserID      pgtype.UUID `json:"user_id"`
-	DisplayName string      `json:"display_name"`
-	Headline    *string     `json:"headline"`
-	Bio         *string     `json:"bio"`
-	SocialLinks []byte      `json:"social_links"`
-	Tier        string      `json:"tier"`
-	Status      string      `json:"status"`
+	ID          pgtype.UUID     `json:"id"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	DisplayName string          `json:"display_name"`
+	Headline    *string         `json:"headline"`
+	Bio         *string         `json:"bio"`
+	SocialLinks json.RawMessage `json:"social_links"`
+	Tier        string          `json:"tier"`
+	Status      string          `json:"status"`
 	// Creator revenue % override; NULL falls back to tier/system default.
 	CommissionPctOverride pgtype.Numeric     `json:"commission_pct_override"`
-	PayoutMethod          []byte             `json:"payout_method"`
+	PayoutMethod          json.RawMessage    `json:"payout_method"`
 	KycStatus             string             `json:"kyc_status"`
 	ApplicationNote       *string            `json:"application_note"`
 	ReviewedBy            pgtype.UUID        `json:"reviewed_by"`
@@ -259,7 +259,7 @@ type ActivityEvent struct {
 	UserID      pgtype.UUID        `json:"user_id"`
 	ActivityKey string             `json:"activity_key"`
 	Reference   string             `json:"reference"`
-	Payload     []byte             `json:"payload"`
+	Payload     json.RawMessage    `json:"payload"`
 	Processed   *bool              `json:"processed"`
 	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -294,7 +294,7 @@ type AdCampaign struct {
 	ID                  pgtype.UUID        `json:"id"`
 	Name                string             `json:"name"`
 	SlotTypeID          pgtype.UUID        `json:"slot_type_id"`
-	Content             []byte             `json:"content"`
+	Content             json.RawMessage    `json:"content"`
 	TargetUrl           *string            `json:"target_url"`
 	Budget              *int64             `json:"budget"`
 	Spent               int64              `json:"spent"`
@@ -333,8 +333,8 @@ type AdNetwork struct {
 	Name            string             `json:"name"`
 	ClientID        *string            `json:"client_id"`
 	ApiKeyEncrypted *string            `json:"api_key_encrypted"`
-	SlotMapping     []byte             `json:"slot_mapping"`
-	Config          []byte             `json:"config"`
+	SlotMapping     json.RawMessage    `json:"slot_mapping"`
+	Config          json.RawMessage    `json:"config"`
 	IsActive        bool               `json:"is_active"`
 	Priority        int32              `json:"priority"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
@@ -417,7 +417,7 @@ type AffiliateProgramMember struct {
 }
 
 type AffiliateProgramSetting struct {
-	CommissionRates []byte             `json:"commission_rates"`
+	CommissionRates json.RawMessage    `json:"commission_rates"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
@@ -440,6 +440,19 @@ type AffiliateProvider struct {
 	AuthorCommissionPct pgtype.Numeric `json:"author_commission_pct"`
 	Category            *string        `json:"category"`
 	OrganizationID      pgtype.UUID    `json:"organization_id"`
+}
+
+type AffiliateProviderClick struct {
+	ID             pgtype.UUID        `json:"id"`
+	ProductID      pgtype.UUID        `json:"product_id"`
+	ProviderID     pgtype.UUID        `json:"provider_id"`
+	ContentID      pgtype.UUID        `json:"content_id"`
+	AuthorUserID   pgtype.UUID        `json:"author_user_id"`
+	DestinationUrl string             `json:"destination_url"`
+	ReferrerUrl    *string            `json:"referrer_url"`
+	IpHash         *string            `json:"ip_hash"`
+	UserAgentHash  *string            `json:"user_agent_hash"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
 type AiAgentSession struct {
@@ -466,8 +479,8 @@ type AiAgentToolCall struct {
 	ID             pgtype.UUID        `json:"id"`
 	SessionID      pgtype.UUID        `json:"session_id"`
 	ToolName       string             `json:"tool_name"`
-	Arguments      []byte             `json:"arguments"`
-	Result         []byte             `json:"result"`
+	Arguments      json.RawMessage    `json:"arguments"`
+	Result         json.RawMessage    `json:"result"`
 	Status         string             `json:"status"`
 	ErrorMessage   *string            `json:"error_message"`
 	LatencyMs      *int32             `json:"latency_ms"`
@@ -481,7 +494,7 @@ type AiByokProvider struct {
 	ID             pgtype.UUID        `json:"id"`
 	ProviderType   string             `json:"provider_type"`
 	DisplayName    string             `json:"display_name"`
-	Models         []byte             `json:"models"`
+	Models         json.RawMessage    `json:"models"`
 	SignupUrl      string             `json:"signup_url"`
 	Enabled        bool               `json:"enabled"`
 	ReferralClicks int32              `json:"referral_clicks"`
@@ -506,8 +519,8 @@ type AiHitlReview struct {
 	ID            pgtype.UUID        `json:"id"`
 	ContentID     pgtype.UUID        `json:"content_id"`
 	ContentType   string             `json:"content_type"`
-	AiOutput      []byte             `json:"ai_output"`
-	HumanFeedback []byte             `json:"human_feedback"`
+	AiOutput      json.RawMessage    `json:"ai_output"`
+	HumanFeedback json.RawMessage    `json:"human_feedback"`
 	Status        string             `json:"status"`
 	ReviewerID    pgtype.UUID        `json:"reviewer_id"`
 	Reason        *string            `json:"reason"`
@@ -537,7 +550,7 @@ type AiPersona struct {
 	DisclosureMode string             `json:"disclosure_mode"`
 	AutonomyMode   string             `json:"autonomy_mode"`
 	VoicePrompt    *string            `json:"voice_prompt"`
-	ActivityPolicy []byte             `json:"activity_policy"`
+	ActivityPolicy json.RawMessage    `json:"activity_policy"`
 	Status         string             `json:"status"`
 	CreatedBy      pgtype.UUID        `json:"created_by"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
@@ -553,7 +566,7 @@ type AiProject struct {
 	DefaultModel   string             `json:"default_model"`
 	DefaultTone    string             `json:"default_tone"`
 	DefaultVoiceID string             `json:"default_voice_id"`
-	DefaultTools   []byte             `json:"default_tools"`
+	DefaultTools   json.RawMessage    `json:"default_tools"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
@@ -566,7 +579,7 @@ type AiProvider struct {
 	ApiKeyEncrypted string             `json:"api_key_encrypted"`
 	BaseUrl         string             `json:"base_url"`
 	Model           string             `json:"model"`
-	Categories      []byte             `json:"categories"`
+	Categories      json.RawMessage    `json:"categories"`
 	Priority        int32              `json:"priority"`
 	Enabled         bool               `json:"enabled"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
@@ -578,7 +591,7 @@ type AiTool struct {
 	Name               string             `json:"name"`
 	Description        string             `json:"description"`
 	Category           string             `json:"category"`
-	Config             []byte             `json:"config"`
+	Config             json.RawMessage    `json:"config"`
 	IsEnabled          bool               `json:"is_enabled"`
 	RequiredPermission *string            `json:"required_permission"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
@@ -680,7 +693,7 @@ type ArrivalChecklistItem struct {
 	Title                 string             `json:"title"`
 	Description           *string            `json:"description"`
 	OfficialLink          *string            `json:"official_link"`
-	OriginCountryModifier []byte             `json:"origin_country_modifier"`
+	OriginCountryModifier json.RawMessage    `json:"origin_country_modifier"`
 	SortOrder             int32              `json:"sort_order"`
 	IsFlagged             bool               `json:"is_flagged"`
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
@@ -691,9 +704,9 @@ type AssessmentResult struct {
 	UserID          pgtype.UUID        `json:"user_id"`
 	SubmissionID    pgtype.UUID        `json:"submission_id"`
 	TotalScore      int32              `json:"total_score"`
-	DimensionScores []byte             `json:"dimension_scores"`
+	DimensionScores json.RawMessage    `json:"dimension_scores"`
 	ThresholdLabel  string             `json:"threshold_label"`
-	RoadmapContent  []byte             `json:"roadmap_content"`
+	RoadmapContent  json.RawMessage    `json:"roadmap_content"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -743,7 +756,7 @@ type AtprotoConformanceRun struct {
 	ID        pgtype.UUID        `json:"id"`
 	Actor     string             `json:"actor"`
 	Did       string             `json:"did"`
-	Checks    []byte             `json:"checks"`
+	Checks    json.RawMessage    `json:"checks"`
 	Passed    bool               `json:"passed"`
 	RunBy     pgtype.UUID        `json:"run_by"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
@@ -756,7 +769,7 @@ type AtprotoInbound struct {
 	Did        string             `json:"did"`
 	Collection string             `json:"collection"`
 	Operation  string             `json:"operation"`
-	Payload    []byte             `json:"payload"`
+	Payload    json.RawMessage    `json:"payload"`
 	Status     string             `json:"status"`
 	Error      *string            `json:"error"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
@@ -862,7 +875,7 @@ type AtprotoRepoEvent struct {
 	Seq       int64              `json:"seq"`
 	Did       string             `json:"did"`
 	Kind      string             `json:"kind"`
-	Payload   []byte             `json:"payload"`
+	Payload   json.RawMessage    `json:"payload"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -890,6 +903,7 @@ type AttestationCommunityUpdate struct {
 	ReviewedBy     pgtype.UUID        `json:"reviewed_by"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+	StepID         *string            `json:"step_id"`
 }
 
 type AttestationPathway struct {
@@ -898,7 +912,7 @@ type AttestationPathway struct {
 	IssuingSpaceID        pgtype.UUID        `json:"issuing_space_id"`
 	DestinationSpaceID    pgtype.UUID        `json:"destination_space_id"`
 	ApostilleRequired     bool               `json:"apostille_required"`
-	PathwaySteps          []byte             `json:"pathway_steps"`
+	PathwaySteps          json.RawMessage    `json:"pathway_steps"`
 	CommunityLastVerified pgtype.Date        `json:"community_last_verified"`
 	Status                string             `json:"status"`
 	IsActive              bool               `json:"is_active"`
@@ -911,6 +925,7 @@ type AttestationPathway struct {
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 	IsJapabotIndexed      *bool              `json:"is_japabot_indexed"`
+	GuideContentID        pgtype.UUID        `json:"guide_content_id"`
 }
 
 type AuditLog struct {
@@ -920,7 +935,7 @@ type AuditLog struct {
 	ActionType         string             `json:"action_type"`
 	TargetType         *string            `json:"target_type"`
 	TargetID           pgtype.UUID        `json:"target_id"`
-	Metadata           []byte             `json:"metadata"`
+	Metadata           json.RawMessage    `json:"metadata"`
 	IpAddress          *netip.Prefix      `json:"ip_address"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 }
@@ -1001,7 +1016,7 @@ type Bank struct {
 	Website     *string            `json:"website"`
 	GeoSpaceID  pgtype.UUID        `json:"geo_space_id"`
 	CountryCode *string            `json:"country_code"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	IsActive    bool               `json:"is_active"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
@@ -1092,6 +1107,7 @@ type CalendarEntry struct {
 	AiPromptHash       *string            `json:"ai_prompt_hash"`
 	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
 	HitlReviewNotes    *string            `json:"hitl_review_notes"`
+	Timezone           *string            `json:"timezone"`
 }
 
 type CalendarSafe struct {
@@ -1193,7 +1209,7 @@ type CommunityOrganisation struct {
 	Name                 string             `json:"name"`
 	Slug                 string             `json:"slug"`
 	OrgType              string             `json:"org_type"`
-	OriginCommunity      string             `json:"origin_community"`
+	OriginCommunity      *string            `json:"origin_community"`
 	DestinationSpaceID   pgtype.UUID        `json:"destination_space_id"`
 	CitySpaceID          pgtype.UUID        `json:"city_space_id"`
 	Address              *string            `json:"address"`
@@ -1228,9 +1244,17 @@ type CommunityOrganisation struct {
 	VerificationStatus   string             `json:"verification_status"`
 	FreshnessScore       int32              `json:"freshness_score"`
 	OverrideSource       string             `json:"override_source"`
-	EditorialOverrides   []byte             `json:"editorial_overrides"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
 	ClaimedByUserID      pgtype.UUID        `json:"claimed_by_user_id"`
 	ClaimRejectedAt      pgtype.Timestamptz `json:"claim_rejected_at"`
+	SyncSource           string             `json:"sync_source"`
+	Oga9OrgID            pgtype.UUID        `json:"oga9_org_id"`
+	Oga9Slug             *string            `json:"oga9_slug"`
+	SyncMeta             json.RawMessage    `json:"sync_meta"`
+	LastSyncedAt         pgtype.Timestamptz `json:"last_synced_at"`
+	SyncMissingCount     int32              `json:"sync_missing_count"`
+	PairingCredentialRef *string            `json:"pairing_credential_ref"`
+	PairingVerifiedAt    pgtype.Timestamptz `json:"pairing_verified_at"`
 }
 
 type ComparisonContentMetadatum struct {
@@ -1238,7 +1262,7 @@ type ComparisonContentMetadatum struct {
 	Depth          string             `json:"depth"`
 	PromotedFromID pgtype.UUID        `json:"promoted_from_id"`
 	PromotedAt     pgtype.Timestamptz `json:"promoted_at"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 }
@@ -1267,7 +1291,7 @@ type ComparisonDataSource struct {
 	TrustLevel      int32              `json:"trust_level"`
 	FreshnessScore  int32              `json:"freshness_score"`
 	LastVerifiedAt  pgtype.Timestamptz `json:"last_verified_at"`
-	Config          []byte             `json:"config"`
+	Config          json.RawMessage    `json:"config"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 	CreatedByUserID pgtype.UUID        `json:"created_by_user_id"`
@@ -1301,13 +1325,13 @@ type ComparisonItem struct {
 	IsBaseline         bool               `json:"is_baseline"`
 	LastUpdatedAt      pgtype.Timestamptz `json:"last_updated_at"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	IntelCostData      []byte             `json:"intel_cost_data"`
+	IntelCostData      json.RawMessage    `json:"intel_cost_data"`
 	ConfidenceOverall  float32            `json:"confidence_overall"`
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
-	ItemRef            []byte             `json:"item_ref"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
+	ItemRef            json.RawMessage    `json:"item_ref"`
 }
 
 type ComparisonTypeAccess struct {
@@ -1329,7 +1353,7 @@ type ComparisonTypeDefinition struct {
 	ItemLabel    string             `json:"item_label"`
 	IsSystem     bool               `json:"is_system"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 }
 
 type ComparisonTypeFieldGroup struct {
@@ -1348,7 +1372,7 @@ type ComparisonValue struct {
 	ValueRating  pgtype.Numeric     `json:"value_rating"`
 	ValueBoolean *bool              `json:"value_boolean"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	Metadata     []byte             `json:"metadata"`
+	Metadata     json.RawMessage    `json:"metadata"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 	DataSourceID pgtype.UUID        `json:"data_source_id"`
 }
@@ -1373,7 +1397,7 @@ type Content struct {
 	Slug            string             `json:"slug"`
 	Body            string             `json:"body"`
 	BodyHtml        string             `json:"body_html"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	ContentHash     *string            `json:"content_hash"`
 	GeoSpaceID      pgtype.UUID        `json:"geo_space_id"`
 	HeaderImageID   pgtype.UUID        `json:"header_image_id"`
@@ -1448,7 +1472,7 @@ type ContentCampaign struct {
 	AutoAssign            bool               `json:"auto_assign"`
 	TargetSpaceID         pgtype.UUID        `json:"target_space_id"`
 	TargetTags            []string           `json:"target_tags"`
-	PlanJson              []byte             `json:"plan_json"`
+	PlanJson              json.RawMessage    `json:"plan_json"`
 	CreatedBy             pgtype.UUID        `json:"created_by"`
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
@@ -1516,7 +1540,7 @@ type ContentImport struct {
 	TotalItems    int32              `json:"total_items"`
 	ImportedCount int32              `json:"imported_count"`
 	FailedCount   int32              `json:"failed_count"`
-	ErrorLog      []byte             `json:"error_log"`
+	ErrorLog      json.RawMessage    `json:"error_log"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	CompletedAt   pgtype.Timestamptz `json:"completed_at"`
 }
@@ -1557,13 +1581,13 @@ type ContentReview struct {
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	Source         string             `json:"source"`
-	PersonaPayload []byte             `json:"persona_payload"`
+	PersonaPayload json.RawMessage    `json:"persona_payload"`
 }
 
 type ContentRevision struct {
 	ID          pgtype.UUID        `json:"id"`
 	ContentID   pgtype.UUID        `json:"content_id"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Title       string             `json:"title"`
 	Body        string             `json:"body"`
 	BodyHtml    string             `json:"body_html"`
@@ -1616,7 +1640,7 @@ type ContentThreadLink struct {
 type ContentTypeJsonldTemplate struct {
 	ID          pgtype.UUID        `json:"id"`
 	ContentType string             `json:"content_type"`
-	Template    []byte             `json:"template"`
+	Template    json.RawMessage    `json:"template"`
 	IsActive    bool               `json:"is_active"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
@@ -1692,7 +1716,7 @@ type CouponFeedSource struct {
 	LastSyncedAt      pgtype.Timestamptz `json:"last_synced_at"`
 	LastStatus        *string            `json:"last_status"`
 	LastError         *string            `json:"last_error"`
-	Stats             []byte             `json:"stats"`
+	Stats             json.RawMessage    `json:"stats"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
@@ -1749,8 +1773,8 @@ type CredentialPathway struct {
 	VerificationStatus     string             `json:"verification_status"`
 	FreshnessScore         int32              `json:"freshness_score"`
 	OverrideSource         string             `json:"override_source"`
-	EditorialOverrides     []byte             `json:"editorial_overrides"`
-	PathwaySteps           []byte             `json:"pathway_steps"`
+	EditorialOverrides     json.RawMessage    `json:"editorial_overrides"`
+	PathwaySteps           json.RawMessage    `json:"pathway_steps"`
 }
 
 type CredentialProfession struct {
@@ -1810,15 +1834,15 @@ type CrsDraw struct {
 }
 
 type CrsFactorPoint struct {
-	ID               pgtype.UUID `json:"id"`
-	RulesetID        pgtype.UUID `json:"ruleset_id"`
-	FactorGroup      string      `json:"factor_group"`
-	FactorKey        string      `json:"factor_key"`
-	InputDescriptor  []byte      `json:"input_descriptor"`
-	Label            string      `json:"label"`
-	PointsSingle     int32       `json:"points_single"`
-	PointsWithSpouse *int32      `json:"points_with_spouse"`
-	SortOrder        *int32      `json:"sort_order"`
+	ID               pgtype.UUID     `json:"id"`
+	RulesetID        pgtype.UUID     `json:"ruleset_id"`
+	FactorGroup      string          `json:"factor_group"`
+	FactorKey        string          `json:"factor_key"`
+	InputDescriptor  json.RawMessage `json:"input_descriptor"`
+	Label            string          `json:"label"`
+	PointsSingle     int32           `json:"points_single"`
+	PointsWithSpouse *int32          `json:"points_with_spouse"`
+	SortOrder        *int32          `json:"sort_order"`
 }
 
 type CrsRuleset struct {
@@ -1844,9 +1868,9 @@ type CrsScoreHistory struct {
 	ID        pgtype.UUID        `json:"id"`
 	UserID    pgtype.UUID        `json:"user_id"`
 	RulesetID pgtype.UUID        `json:"ruleset_id"`
-	Inputs    []byte             `json:"inputs"`
+	Inputs    json.RawMessage    `json:"inputs"`
 	Score     int32              `json:"score"`
-	Breakdown []byte             `json:"breakdown"`
+	Breakdown json.RawMessage    `json:"breakdown"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
 }
@@ -1869,7 +1893,7 @@ type CustomField struct {
 	// destination_country: ISO 3166-1 alpha-2 code of the country the user is relocating to (ADR-064 VisitorContext).
 	Key            string             `json:"key"`
 	FieldType      string             `json:"field_type"`
-	Options        []byte             `json:"options"`
+	Options        json.RawMessage    `json:"options"`
 	EmbedPlatforms []string           `json:"embed_platforms"`
 	Placeholder    *string            `json:"placeholder"`
 	DefaultValue   *string            `json:"default_value"`
@@ -1881,7 +1905,7 @@ type CustomField struct {
 	Searchable     bool               `json:"searchable"`
 	Position       int32              `json:"position"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	Config         []byte             `json:"config"`
+	Config         json.RawMessage    `json:"config"`
 	Section        *string            `json:"section"`
 }
 
@@ -1918,6 +1942,7 @@ type CustomFieldPermission struct {
 	UserGroupID pgtype.UUID `json:"user_group_id"`
 	CanView     bool        `json:"can_view"`
 	CanEdit     bool        `json:"can_edit"`
+	Source      *string     `json:"source"`
 }
 
 type CustomFieldTemplate struct {
@@ -1938,10 +1963,11 @@ type CustomFieldValue struct {
 	ValueNumber pgtype.Numeric     `json:"value_number"`
 	ValueBool   *bool              `json:"value_bool"`
 	ValueDate   pgtype.Timestamptz `json:"value_date"`
-	ValueJson   []byte             `json:"value_json"`
+	ValueJson   json.RawMessage    `json:"value_json"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
 	AiExempt    bool               `json:"ai_exempt"`
+	Source      *string            `json:"source"`
 }
 
 type CvFormatSession struct {
@@ -2016,7 +2042,7 @@ type DigestEdition struct {
 	Status       string             `json:"status"`
 	ScheduledFor pgtype.Timestamptz `json:"scheduled_for"`
 	PublishedAt  pgtype.Timestamptz `json:"published_at"`
-	Content      []byte             `json:"content"`
+	Content      json.RawMessage    `json:"content"`
 	EmailSent    bool               `json:"email_sent"`
 	EmailSentAt  pgtype.Timestamptz `json:"email_sent_at"`
 	GeneratedBy  string             `json:"generated_by"`
@@ -2100,7 +2126,7 @@ type DocPage struct {
 	Title          string             `json:"title"`
 	Slug           string             `json:"slug"`
 	Audience       string             `json:"audience"`
-	Content        []byte             `json:"content"`
+	Content        json.RawMessage    `json:"content"`
 	AiGenerated    bool               `json:"ai_generated"`
 	ReviewStatus   string             `json:"review_status"`
 	LastReviewedBy pgtype.UUID        `json:"last_reviewed_by"`
@@ -2128,7 +2154,7 @@ type DocPageRevision struct {
 	DocPageID      pgtype.UUID        `json:"doc_page_id"`
 	Version        int32              `json:"version"`
 	Title          string             `json:"title"`
-	Content        []byte             `json:"content"`
+	Content        json.RawMessage    `json:"content"`
 	FeatureImageID pgtype.UUID        `json:"feature_image_id"`
 	Summary        *string            `json:"summary"`
 	CreatedBy      pgtype.UUID        `json:"created_by"`
@@ -2156,6 +2182,7 @@ type EcaCommunityUpdate struct {
 	ReviewedBy     pgtype.UUID        `json:"reviewed_by"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+	StepID         *string            `json:"step_id"`
 }
 
 type EcaGuide struct {
@@ -2163,12 +2190,12 @@ type EcaGuide struct {
 	DestinationSpaceID   pgtype.UUID        `json:"destination_space_id"`
 	ProviderID           pgtype.UUID        `json:"provider_id"`
 	Purpose              string             `json:"purpose"`
-	PathwaySteps         []byte             `json:"pathway_steps"`
+	PathwaySteps         json.RawMessage    `json:"pathway_steps"`
 	FeeEstimate          *string            `json:"fee_estimate"`
 	Currency             *string            `json:"currency"`
 	TimelineEstimate     *string            `json:"timeline_estimate"`
-	DocumentsRequired    []byte             `json:"documents_required"`
-	AcceptedFor          []byte             `json:"accepted_for"`
+	DocumentsRequired    json.RawMessage    `json:"documents_required"`
+	AcceptedFor          json.RawMessage    `json:"accepted_for"`
 	OfficialUrl          *string            `json:"official_url"`
 	SourceUrlLastChecked pgtype.Date        `json:"source_url_last_checked"`
 	Status               string             `json:"status"`
@@ -2183,6 +2210,7 @@ type EcaGuide struct {
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 	IsJapabotIndexed     *bool              `json:"is_japabot_indexed"`
 	AssignedTo           pgtype.UUID        `json:"assigned_to"`
+	GuideID              pgtype.UUID        `json:"guide_id"`
 }
 
 type EcaProvider struct {
@@ -2209,8 +2237,8 @@ type EmailProvider struct {
 	ProviderType    string             `json:"provider_type"`
 	ApiKeyEncrypted string             `json:"api_key_encrypted"`
 	BaseUrl         string             `json:"base_url"`
-	Config          []byte             `json:"config"`
-	Categories      []byte             `json:"categories"`
+	Config          json.RawMessage    `json:"config"`
+	Categories      json.RawMessage    `json:"categories"`
 	Priority        int32              `json:"priority"`
 	Enabled         bool               `json:"enabled"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
@@ -2224,7 +2252,7 @@ type EmailTemplate struct {
 	Subject       string             `json:"subject"`
 	HtmlBody      string             `json:"html_body"`
 	PlainTextBody string             `json:"plain_text_body"`
-	Variables     []byte             `json:"variables"`
+	Variables     json.RawMessage    `json:"variables"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	Slug          string             `json:"slug"`
@@ -2271,7 +2299,7 @@ type ExternalDataSource struct {
 type FeatureFlag struct {
 	Key       string             `json:"key"`
 	Enabled   bool               `json:"enabled"`
-	Config    []byte             `json:"config"`
+	Config    json.RawMessage    `json:"config"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 	UpdatedBy pgtype.UUID        `json:"updated_by"`
 }
@@ -2303,7 +2331,7 @@ type FederationDelivery struct {
 	ID            pgtype.UUID        `json:"id"`
 	ActivityApID  string             `json:"activity_ap_id"`
 	ActivityType  string             `json:"activity_type"`
-	ActivityJson  []byte             `json:"activity_json"`
+	ActivityJson  json.RawMessage    `json:"activity_json"`
 	LocalActorID  pgtype.UUID        `json:"local_actor_id"`
 	InboxUrl      string             `json:"inbox_url"`
 	RemoteActorID pgtype.UUID        `json:"remote_actor_id"`
@@ -2333,7 +2361,7 @@ type FederationInbound struct {
 	ActorUrl       *string            `json:"actor_url"`
 	KeyID          *string            `json:"key_id"`
 	SignatureValid bool               `json:"signature_valid"`
-	Payload        []byte             `json:"payload"`
+	Payload        json.RawMessage    `json:"payload"`
 	Status         string             `json:"status"`
 	Error          *string            `json:"error"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
@@ -2439,7 +2467,7 @@ type Form struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	SpaceID              pgtype.UUID        `json:"space_id"`
 	FormType             string             `json:"form_type"`
-	ScoringConfig        []byte             `json:"scoring_config"`
+	ScoringConfig        json.RawMessage    `json:"scoring_config"`
 	SubmissionFeeCredits int32              `json:"submission_fee_credits"`
 }
 
@@ -2448,17 +2476,17 @@ type FormDraft struct {
 	UserID    pgtype.UUID        `json:"user_id"`
 	Kind      string             `json:"kind"`
 	DraftKey  string             `json:"draft_key"`
-	Data      []byte             `json:"data"`
+	Data      json.RawMessage    `json:"data"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
 type FormStep struct {
-	ID       pgtype.UUID `json:"id"`
-	FormID   pgtype.UUID `json:"form_id"`
-	Title    string      `json:"title"`
-	Position int32       `json:"position"`
-	Config   []byte      `json:"config"`
+	ID       pgtype.UUID     `json:"id"`
+	FormID   pgtype.UUID     `json:"form_id"`
+	Title    string          `json:"title"`
+	Position int32           `json:"position"`
+	Config   json.RawMessage `json:"config"`
 }
 
 type FormSubmission struct {
@@ -2466,18 +2494,18 @@ type FormSubmission struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 }
 
 type FormSubmissionTrigger struct {
-	ID          pgtype.UUID `json:"id"`
-	FormID      pgtype.UUID `json:"form_id"`
-	TriggerType string      `json:"trigger_type"`
-	Config      []byte      `json:"config"`
-	Position    int32       `json:"position"`
+	ID          pgtype.UUID     `json:"id"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	TriggerType string          `json:"trigger_type"`
+	Config      json.RawMessage `json:"config"`
+	Position    int32           `json:"position"`
 }
 
 type ForumBookmark struct {
@@ -2566,7 +2594,7 @@ type ForumThread struct {
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
 	ParentReplyID     pgtype.UUID        `json:"parent_reply_id"`
-	AmaConfig         []byte             `json:"ama_config"`
+	AmaConfig         json.RawMessage    `json:"ama_config"`
 	CreatedByUserID   pgtype.UUID        `json:"created_by_user_id"`
 }
 
@@ -2608,14 +2636,21 @@ type GroupRole struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
+type HousingDedupKeeper struct {
+	ID                 pgtype.UUID `json:"id"`
+	DestinationSpaceID pgtype.UUID `json:"destination_space_id"`
+	CitySpaceID        pgtype.UUID `json:"city_space_id"`
+	AccommodationType  *string     `json:"accommodation_type"`
+}
+
 type HousingGuide struct {
 	ID                   pgtype.UUID        `json:"id"`
 	DestinationSpaceID   pgtype.UUID        `json:"destination_space_id"`
 	CitySpaceID          pgtype.UUID        `json:"city_space_id"`
 	AccommodationType    *string            `json:"accommodation_type"`
-	SearchPlatforms      []byte             `json:"search_platforms"`
+	SearchPlatforms      json.RawMessage    `json:"search_platforms"`
 	LandlordRequirements *string            `json:"landlord_requirements"`
-	RentRanges           []byte             `json:"rent_ranges"`
+	RentRanges           json.RawMessage    `json:"rent_ranges"`
 	ScamCategories       []string           `json:"scam_categories"`
 	Tips                 *string            `json:"tips"`
 	Status               string             `json:"status"`
@@ -2635,7 +2670,7 @@ type HousingGuide struct {
 	VerificationStatus   string             `json:"verification_status"`
 	FreshnessScore       int32              `json:"freshness_score"`
 	OverrideSource       string             `json:"override_source"`
-	EditorialOverrides   []byte             `json:"editorial_overrides"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
 	GuideID              pgtype.UUID        `json:"guide_id"`
 }
 
@@ -2643,7 +2678,7 @@ type IntelInboundEvent struct {
 	ID          pgtype.UUID        `json:"id"`
 	ChannelID   pgtype.UUID        `json:"channel_id"`
 	Payload     []byte             `json:"payload"`
-	Headers     []byte             `json:"headers"`
+	Headers     json.RawMessage    `json:"headers"`
 	ContentType *string            `json:"content_type"`
 	ContentHash string             `json:"content_hash"`
 	ReceivedAt  pgtype.Timestamptz `json:"received_at"`
@@ -2678,7 +2713,7 @@ type IntelJob struct {
 	VerificationStatus   string             `json:"verification_status"`
 	FreshnessScore       int32              `json:"freshness_score"`
 	OverrideSource       string             `json:"override_source"`
-	EditorialOverrides   []byte             `json:"editorial_overrides"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
 	LastVerifiedAt       pgtype.Timestamptz `json:"last_verified_at"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
@@ -2696,7 +2731,7 @@ type IntelRawDocument struct {
 	SourceID         pgtype.UUID        `json:"source_id"`
 	Url              string             `json:"url"`
 	HttpStatus       int32              `json:"http_status"`
-	HttpHeaders      []byte             `json:"http_headers"`
+	HttpHeaders      json.RawMessage    `json:"http_headers"`
 	ContentType      *string            `json:"content_type"`
 	Body             []byte             `json:"body"`
 	ContentHash      string             `json:"content_hash"`
@@ -2711,9 +2746,9 @@ type IntelRecord struct {
 	RawDocumentID     pgtype.UUID        `json:"raw_document_id"`
 	EntityType        string             `json:"entity_type"`
 	ExternalKey       string             `json:"external_key"`
-	Extracted         []byte             `json:"extracted"`
-	Confidence        []byte             `json:"confidence"`
-	Evidence          []byte             `json:"evidence"`
+	Extracted         json.RawMessage    `json:"extracted"`
+	Confidence        json.RawMessage    `json:"confidence"`
+	Evidence          json.RawMessage    `json:"evidence"`
 	ConfidenceOverall float32            `json:"confidence_overall"`
 	Status            string             `json:"status"`
 	FreshnessScore    int32              `json:"freshness_score"`
@@ -2728,7 +2763,7 @@ type IntelReviewLog struct {
 	IntelRecordID pgtype.UUID        `json:"intel_record_id"`
 	ActorUserID   pgtype.UUID        `json:"actor_user_id"`
 	Action        string             `json:"action"`
-	FieldChanges  []byte             `json:"field_changes"`
+	FieldChanges  json.RawMessage    `json:"field_changes"`
 	Note          *string            `json:"note"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
@@ -2744,11 +2779,11 @@ type IntelSource struct {
 	CrawlMethod         string             `json:"crawl_method"`
 	CrawlFrequency      string             `json:"crawl_frequency"`
 	CrawlFrequencyMins  int32              `json:"crawl_frequency_mins"`
-	RobotsPolicy        []byte             `json:"robots_policy"`
+	RobotsPolicy        json.RawMessage    `json:"robots_policy"`
 	SourceLicense       *string            `json:"source_license"`
 	AttributionRequired bool               `json:"attribution_required"`
 	UsageRestriction    *string            `json:"usage_restriction"`
-	ProviderConfig      []byte             `json:"provider_config"`
+	ProviderConfig      json.RawMessage    `json:"provider_config"`
 	Enabled             bool               `json:"enabled"`
 	LastCrawledAt       pgtype.Timestamptz `json:"last_crawled_at"`
 	LastSuccessAt       pgtype.Timestamptz `json:"last_success_at"`
@@ -2773,7 +2808,7 @@ type IntelSource struct {
 	SourceKind      string             `json:"source_kind"`
 	Keywords        []string           `json:"keywords"`
 	Categories      []string           `json:"categories"`
-	ProbeReport     []byte             `json:"probe_report"`
+	ProbeReport     json.RawMessage    `json:"probe_report"`
 	DetectedMethods []string           `json:"detected_methods"`
 	LastProbedAt    pgtype.Timestamptz `json:"last_probed_at"`
 	RejectedBy      pgtype.UUID        `json:"rejected_by"`
@@ -2788,7 +2823,7 @@ type IntelSourceChannel struct {
 	CrawlMethod          string             `json:"crawl_method"`
 	EntityTypes          []string           `json:"entity_types"`
 	Pipeline             string             `json:"pipeline"`
-	ProviderConfig       []byte             `json:"provider_config"`
+	ProviderConfig       json.RawMessage    `json:"provider_config"`
 	CrawlFrequencyMins   int32              `json:"crawl_frequency_mins"`
 	Enabled              bool               `json:"enabled"`
 	Origin               string             `json:"origin"`
@@ -2881,7 +2916,7 @@ type LanguageTestRequirement struct {
 	VisaCategory       *string            `json:"visa_category"`
 	TestID             pgtype.UUID        `json:"test_id"`
 	MinimumScore       string             `json:"minimum_score"`
-	ScoreBreakdown     []byte             `json:"score_breakdown"`
+	ScoreBreakdown     json.RawMessage    `json:"score_breakdown"`
 	Notes              *string            `json:"notes"`
 	SourceUrl          *string            `json:"source_url"`
 	Status             string             `json:"status"`
@@ -2901,7 +2936,7 @@ type LanguageTestRequirement struct {
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 }
 
 type LanguageTestResource struct {
@@ -2953,6 +2988,19 @@ type Medium struct {
 	MissingAt     pgtype.Timestamptz `json:"missing_at"`
 }
 
+type MentorApplication struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Status         string             `json:"status"`
+	Motivation     string             `json:"motivation"`
+	MentorAreas    []string           `json:"mentor_areas"`
+	ReviewerUserID pgtype.UUID        `json:"reviewer_user_id"`
+	ReviewedAt     pgtype.Timestamptz `json:"reviewed_at"`
+	DeclineReason  *string            `json:"decline_reason"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type MentorReview struct {
 	ID         pgtype.UUID        `json:"id"`
 	SessionID  pgtype.UUID        `json:"session_id"`
@@ -2984,8 +3032,8 @@ type MentorshipProfile struct {
 	ID           pgtype.UUID        `json:"id"`
 	UserID       pgtype.UUID        `json:"user_id"`
 	Bio          *string            `json:"bio"`
-	Skills       []byte             `json:"skills"`
-	Goals        []byte             `json:"goals"`
+	Skills       json.RawMessage    `json:"skills"`
+	Goals        json.RawMessage    `json:"goals"`
 	IsMentor     bool               `json:"is_mentor"`
 	IsAvailable  bool               `json:"is_available"`
 	RatingAvg    pgtype.Numeric     `json:"rating_avg"`
@@ -3016,11 +3064,11 @@ type MenuItem struct {
 	Visibility       string             `json:"visibility"`
 	Target           string             `json:"target"`
 	IsAdSlot         bool               `json:"is_ad_slot"`
-	AdSlotConfig     []byte             `json:"ad_slot_config"`
+	AdSlotConfig     json.RawMessage    `json:"ad_slot_config"`
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	// Optional feature flag key (feature_flags.key). If set, the item is shown only when the flag is enabled.
 	FeatureFlag *string `json:"feature_flag"`
 }
@@ -3032,7 +3080,7 @@ type ModerationAlert struct {
 	Title          string             `json:"title"`
 	Description    *string            `json:"description"`
 	Status         string             `json:"status"`
-	Meta           []byte             `json:"meta"`
+	Meta           json.RawMessage    `json:"meta"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	AcknowledgedAt pgtype.Timestamptz `json:"acknowledged_at"`
@@ -3163,7 +3211,7 @@ type NewsletterCampaign struct {
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	PreviewText    *string            `json:"preview_text"`
-	Body           []byte             `json:"body"`
+	Body           json.RawMessage    `json:"body"`
 	Segment        string             `json:"segment"`
 	SegmentID      pgtype.UUID        `json:"segment_id"`
 	ScheduledAt    pgtype.Timestamptz `json:"scheduled_at"`
@@ -3223,12 +3271,12 @@ type NextActionRule struct {
 	Description      string             `json:"description"`
 	Enabled          bool               `json:"enabled"`
 	Priority         int32              `json:"priority"`
-	Audience         []byte             `json:"audience"`
-	Conditions       []byte             `json:"conditions"`
-	Payload          []byte             `json:"payload"`
-	Channels         []byte             `json:"channels"`
-	CompletionSignal []byte             `json:"completion_signal"`
-	Frequency        []byte             `json:"frequency"`
+	Audience         json.RawMessage    `json:"audience"`
+	Conditions       json.RawMessage    `json:"conditions"`
+	Payload          json.RawMessage    `json:"payload"`
+	Channels         json.RawMessage    `json:"channels"`
+	CompletionSignal json.RawMessage    `json:"completion_signal"`
+	Frequency        json.RawMessage    `json:"frequency"`
 	ValidFrom        pgtype.Timestamptz `json:"valid_from"`
 	ValidUntil       pgtype.Timestamptz `json:"valid_until"`
 	CreatedBy        pgtype.UUID        `json:"created_by"`
@@ -3333,16 +3381,26 @@ type OauthToken struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+type Oga9SyncReceipt struct {
+	ID          pgtype.UUID        `json:"id"`
+	Oga9OrgID   pgtype.UUID        `json:"oga9_org_id"`
+	PairedOrgID pgtype.UUID        `json:"paired_org_id"`
+	Raw         json.RawMessage    `json:"raw"`
+	BearerOk    bool               `json:"bearer_ok"`
+	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
 type OnboardingState struct {
 	ID             pgtype.UUID        `json:"id"`
 	UserID         pgtype.UUID        `json:"user_id"`
 	CurrentStep    int32              `json:"current_step"`
 	Completed      bool               `json:"completed"`
-	StepData       []byte             `json:"step_data"`
+	StepData       json.RawMessage    `json:"step_data"`
 	TourDismissed  bool               `json:"tour_dismissed"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	TourDismissals []byte             `json:"tour_dismissals"`
+	TourDismissals json.RawMessage    `json:"tour_dismissals"`
 	ReminderCount  int32              `json:"reminder_count"`
 	LastReminderAt pgtype.Timestamptz `json:"last_reminder_at"`
 }
@@ -3351,7 +3409,7 @@ type OnboardingTemplate struct {
 	ID          pgtype.UUID        `json:"id"`
 	Name        string             `json:"name"`
 	Description *string            `json:"description"`
-	Steps       []byte             `json:"steps"`
+	Steps       json.RawMessage    `json:"steps"`
 	IsActive    bool               `json:"is_active"`
 	IsSystem    bool               `json:"is_system"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -3376,7 +3434,7 @@ type Organization struct {
 	FollowerCount    int32              `json:"follower_count"`
 	MemberCount      int32              `json:"member_count"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
@@ -3435,8 +3493,8 @@ type Page struct {
 	Description *string            `json:"description"`
 	TemplateID  pgtype.UUID        `json:"template_id"`
 	ThemeID     pgtype.UUID        `json:"theme_id"`
-	Blocks      []byte             `json:"blocks"`
-	Meta        []byte             `json:"meta"`
+	Blocks      json.RawMessage    `json:"blocks"`
+	Meta        json.RawMessage    `json:"meta"`
 	Status      string             `json:"status"`
 	PublishedAt pgtype.Timestamptz `json:"published_at"`
 	CreatedBy   pgtype.UUID        `json:"created_by"`
@@ -3450,7 +3508,7 @@ type PageBuilderPage struct {
 	Title       string             `json:"title"`
 	Slug        string             `json:"slug"`
 	Description *string            `json:"description"`
-	LayoutData  []byte             `json:"layout_data"`
+	LayoutData  json.RawMessage    `json:"layout_data"`
 	Status      string             `json:"status"`
 	CreatedBy   pgtype.UUID        `json:"created_by"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -3463,8 +3521,8 @@ type PagebuilderBlock struct {
 	Slug          string             `json:"slug"`
 	Category      string             `json:"category"`
 	Component     string             `json:"component"`
-	DefaultConfig []byte             `json:"default_config"`
-	ConfigSchema  []byte             `json:"config_schema"`
+	DefaultConfig json.RawMessage    `json:"default_config"`
+	ConfigSchema  json.RawMessage    `json:"config_schema"`
 	PreviewImage  *string            `json:"preview_image"`
 	IsSystem      bool               `json:"is_system"`
 	IsEnabled     bool               `json:"is_enabled"`
@@ -3478,7 +3536,7 @@ type PagebuilderTemplate struct {
 	Slug             string             `json:"slug"`
 	Description      *string            `json:"description"`
 	PageType         string             `json:"page_type"`
-	Blocks           []byte             `json:"blocks"`
+	Blocks           json.RawMessage    `json:"blocks"`
 	IsSystem         bool               `json:"is_system"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
@@ -3493,9 +3551,9 @@ type PagebuilderTheme struct {
 	Name        string             `json:"name"`
 	Slug        string             `json:"slug"`
 	Description *string            `json:"description"`
-	Colors      []byte             `json:"colors"`
-	Typography  []byte             `json:"typography"`
-	Spacing     []byte             `json:"spacing"`
+	Colors      json.RawMessage    `json:"colors"`
+	Typography  json.RawMessage    `json:"typography"`
+	Spacing     json.RawMessage    `json:"spacing"`
 	IsDefault   bool               `json:"is_default"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
@@ -3527,7 +3585,7 @@ type Payment struct {
 	Amount         int64              `json:"amount"`
 	Currency       string             `json:"currency"`
 	Status         string             `json:"status"`
-	Metadata       []byte             `json:"metadata"`
+	Metadata       json.RawMessage    `json:"metadata"`
 	SubscriptionID pgtype.UUID        `json:"subscription_id"`
 	DiscountCodeID pgtype.UUID        `json:"discount_code_id"`
 	DiscountAmount int64              `json:"discount_amount"`
@@ -3550,7 +3608,7 @@ type PaymentWebhookEvent struct {
 	ID          pgtype.UUID        `json:"id"`
 	Provider    string             `json:"provider"`
 	EventID     string             `json:"event_id"`
-	RawPayload  []byte             `json:"raw_payload"`
+	RawPayload  json.RawMessage    `json:"raw_payload"`
 	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	EventType   string             `json:"event_type"`
@@ -3562,7 +3620,7 @@ type PayoutProvider struct {
 	Name                string             `json:"name"`
 	IsActive            bool               `json:"is_active"`
 	IsDefault           bool               `json:"is_default"`
-	Config              []byte             `json:"config"`
+	Config              json.RawMessage    `json:"config"`
 	SupportedCurrencies []string           `json:"supported_currencies"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
@@ -3654,7 +3712,7 @@ type PlatformDataImport struct {
 	TotalRows    int32              `json:"total_rows"`
 	ImportedRows int32              `json:"imported_rows"`
 	FailedRows   int32              `json:"failed_rows"`
-	ErrorLog     []byte             `json:"error_log"`
+	ErrorLog     json.RawMessage    `json:"error_log"`
 	Mode         string             `json:"mode"`
 	CreatedBy    pgtype.UUID        `json:"created_by"`
 	CompletedAt  pgtype.Timestamptz `json:"completed_at"`
@@ -3667,7 +3725,7 @@ type PlatformEvent struct {
 	UserID      pgtype.UUID        `json:"user_id"`
 	EntityType  *string            `json:"entity_type"`
 	EntityID    pgtype.UUID        `json:"entity_id"`
-	Meta        []byte             `json:"meta"`
+	Meta        json.RawMessage    `json:"meta"`
 	CountryCode *string            `json:"country_code"`
 	SessionID   *string            `json:"session_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -3679,10 +3737,10 @@ type PofRequirement struct {
 	DestinationSpaceID   pgtype.UUID        `json:"destination_space_id"`
 	VisaType             string             `json:"visa_type"`
 	ProgramLabel         string             `json:"program_label"`
-	AmountSchedule       []byte             `json:"amount_schedule"`
+	AmountSchedule       json.RawMessage    `json:"amount_schedule"`
 	Currency             string             `json:"currency"`
 	FundsMustBeLiquid    bool               `json:"funds_must_be_liquid"`
-	AcceptedProof        []byte             `json:"accepted_proof"`
+	AcceptedProof        json.RawMessage    `json:"accepted_proof"`
 	Notes                *string            `json:"notes"`
 	EffectiveDate        pgtype.Date        `json:"effective_date"`
 	SourceUrl            *string            `json:"source_url"`
@@ -3750,7 +3808,7 @@ type ProductType struct {
 	Label     string             `json:"label"`
 	Icon      *string            `json:"icon"`
 	IsEnabled bool               `json:"is_enabled"`
-	Config    []byte             `json:"config"`
+	Config    json.RawMessage    `json:"config"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
@@ -3911,7 +3969,7 @@ type RemittanceProvider struct {
 	LogoMediaID  pgtype.UUID        `json:"logo_media_id"`
 	WebsiteUrl   *string            `json:"website_url"`
 	DataSource   string             `json:"data_source"`
-	ApiConfig    []byte             `json:"api_config"`
+	ApiConfig    json.RawMessage    `json:"api_config"`
 	IsActive     bool               `json:"is_active"`
 	DisplayOrder int32              `json:"display_order"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
@@ -3935,7 +3993,7 @@ type RemittanceRate struct {
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 }
 
 type RemittanceRateAlert struct {
@@ -4108,6 +4166,7 @@ type SavedScholarship struct {
 	LastRemindedAt   pgtype.Timestamptz `json:"last_reminded_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	ScholarshipID    pgtype.UUID        `json:"scholarship_id"`
 }
 
 type ScamAlertSubscription struct {
@@ -4164,17 +4223,17 @@ type Scholarship struct {
 	DegreeLevel                 *string            `json:"degree_level"`
 	FieldsOfStudy               []string           `json:"fields_of_study"`
 	EligibleCountries           []string           `json:"eligible_countries"`
-	Funding                     []byte             `json:"funding"`
+	Funding                     json.RawMessage    `json:"funding"`
 	Deadline                    pgtype.Date        `json:"deadline"`
 	ApplicationUrl              *string            `json:"application_url"`
 	RequiredDocuments           []string           `json:"required_documents"`
 	MinimumGpa                  pgtype.Numeric     `json:"minimum_gpa"`
-	LanguageRequirements        []byte             `json:"language_requirements"`
+	LanguageRequirements        json.RawMessage    `json:"language_requirements"`
 	ConfidenceOverall           float32            `json:"confidence_overall"`
 	VerificationStatus          string             `json:"verification_status"`
 	FreshnessScore              int32              `json:"freshness_score"`
 	OverrideSource              string             `json:"override_source"`
-	EditorialOverrides          []byte             `json:"editorial_overrides"`
+	EditorialOverrides          json.RawMessage    `json:"editorial_overrides"`
 	LastVerifiedAt              pgtype.Timestamptz `json:"last_verified_at"`
 	CreatedAt                   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                   pgtype.Timestamptz `json:"updated_at"`
@@ -4204,7 +4263,7 @@ type SecurityScanResult struct {
 	ScanType   string             `json:"scan_type"`
 	Severity   string             `json:"severity"`
 	Finding    string             `json:"finding"`
-	Meta       []byte             `json:"meta"`
+	Meta       json.RawMessage    `json:"meta"`
 	ResolvedAt pgtype.Timestamptz `json:"resolved_at"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
@@ -4217,7 +4276,7 @@ type ServiceBooking struct {
 	OrgID              pgtype.UUID        `json:"org_id"`
 	Intent             string             `json:"intent"`
 	PartySize          int32              `json:"party_size"`
-	PreferredDates     []byte             `json:"preferred_dates"`
+	PreferredDates     json.RawMessage    `json:"preferred_dates"`
 	Note               *string            `json:"note"`
 	Status             string             `json:"status"`
 	PurchaseMode       string             `json:"purchase_mode"`
@@ -4245,7 +4304,7 @@ type ServiceBooking struct {
 	TierPriceAmount    *int64             `json:"tier_price_amount"`
 	ProviderUserID     pgtype.UUID        `json:"provider_user_id"`
 	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
-	Meta               []byte             `json:"meta"`
+	Meta               json.RawMessage    `json:"meta"`
 }
 
 type ServiceCategory struct {
@@ -4275,7 +4334,7 @@ type ServiceEscrow struct {
 	FundedSig            *string            `json:"funded_sig"`
 	ReleaseSig           *string            `json:"release_sig"`
 	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
-	ArbiterDecision      []byte             `json:"arbiter_decision"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
@@ -4285,7 +4344,7 @@ type ServiceListingCoupon struct {
 	CouponID      pgtype.UUID        `json:"coupon_id"`
 	ListingMetaID pgtype.UUID        `json:"listing_meta_id"`
 	Position      int32              `json:"position"`
-	Overrides     []byte             `json:"overrides"`
+	Overrides     json.RawMessage    `json:"overrides"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -4317,13 +4376,13 @@ type ServiceListingMetum struct {
 	Capacity           *int32             `json:"capacity"`
 	AvailableFrom      pgtype.Date        `json:"available_from"`
 	AvailableUntil     pgtype.Date        `json:"available_until"`
-	Faqs               []byte             `json:"faqs"`
-	Steps              []byte             `json:"steps"`
-	SellingPoints      []byte             `json:"selling_points"`
-	Facts              []byte             `json:"facts"`
-	Highlights         []byte             `json:"highlights"`
-	Audience           []byte             `json:"audience"`
-	Included           []byte             `json:"included"`
+	Faqs               json.RawMessage    `json:"faqs"`
+	Steps              json.RawMessage    `json:"steps"`
+	SellingPoints      json.RawMessage    `json:"selling_points"`
+	Facts              json.RawMessage    `json:"facts"`
+	Highlights         json.RawMessage    `json:"highlights"`
+	Audience           json.RawMessage    `json:"audience"`
+	Included           json.RawMessage    `json:"included"`
 }
 
 type ServicePackageDeparture struct {
@@ -4387,7 +4446,7 @@ type Sidebar struct {
 	Name             string             `json:"name"`
 	PagePattern      string             `json:"page_pattern"`
 	Visibility       string             `json:"visibility"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
@@ -4398,10 +4457,10 @@ type SidebarWidget struct {
 	SidebarID        pgtype.UUID        `json:"sidebar_id"`
 	WidgetType       string             `json:"widget_type"`
 	Label            string             `json:"label"`
-	Props            []byte             `json:"props"`
+	Props            json.RawMessage    `json:"props"`
 	SortOrder        int32              `json:"sort_order"`
 	Visibility       string             `json:"visibility"`
-	RequiredGroupIds []byte             `json:"required_group_ids"`
+	RequiredGroupIds json.RawMessage    `json:"required_group_ids"`
 	PermissionNode   *string            `json:"permission_node"`
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
@@ -4410,6 +4469,15 @@ type SidebarWidget struct {
 
 type SlugHistory struct {
 	ID         pgtype.UUID        `json:"id"`
+	EntityType string             `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	OldSlug    string             `json:"old_slug"`
+	NewSlug    string             `json:"new_slug"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	ScopeKey   string             `json:"scope_key"`
+}
+
+type SlugRepairBackup001281 struct {
 	EntityType string             `json:"entity_type"`
 	EntityID   pgtype.UUID        `json:"entity_id"`
 	OldSlug    string             `json:"old_slug"`
@@ -4425,7 +4493,7 @@ type SopDraft struct {
 	Program            *string            `json:"program"`
 	Institution        *string            `json:"institution"`
 	Title              *string            `json:"title"`
-	Inputs             []byte             `json:"inputs"`
+	Inputs             json.RawMessage    `json:"inputs"`
 	GeneratedText      *string            `json:"generated_text"`
 	Status             string             `json:"status"`
 	AiGenerated        bool               `json:"ai_generated"`
@@ -4472,7 +4540,7 @@ type SopTemplate struct {
 	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
 	Purpose            string             `json:"purpose"`
 	Title              string             `json:"title"`
-	Structure          []byte             `json:"structure"`
+	Structure          json.RawMessage    `json:"structure"`
 	Status             string             `json:"status"`
 	IsActive           bool               `json:"is_active"`
 	AiGenerated        bool               `json:"ai_generated"`
@@ -4492,7 +4560,7 @@ type SourceCollection struct {
 	Name           string             `json:"name"`
 	Description    *string            `json:"description"`
 	CollectionType string             `json:"collection_type"`
-	QueryJson      []byte             `json:"query_json"`
+	QueryJson      json.RawMessage    `json:"query_json"`
 	Sort           *string            `json:"sort"`
 	Limit          int32              `json:"limit"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
@@ -4536,6 +4604,21 @@ type Space struct {
 	Subregion      *string            `json:"subregion"`
 	SourceID       pgtype.UUID        `json:"source_id"`
 	FederateOptOut bool               `json:"federate_opt_out"`
+	Verified       bool               `json:"verified"`
+	// official|community|organization — set via POST /admin/spaces/{id}/verify; primary (geo/university/global) spaces default to official
+	VerificationType *string `json:"verification_type"`
+	Timezone         *string `json:"timezone"`
+}
+
+type SpaceInvite struct {
+	ID          pgtype.UUID        `json:"id"`
+	SpaceID     pgtype.UUID        `json:"space_id"`
+	InviterID   pgtype.UUID        `json:"inviter_id"`
+	InviteeID   pgtype.UUID        `json:"invitee_id"`
+	Status      string             `json:"status"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+	RespondedAt pgtype.Timestamptz `json:"responded_at"`
 }
 
 type SpaceMember struct {
@@ -4628,7 +4711,53 @@ type StablecoinActivity struct {
 	Slot               *int64             `json:"slot"`
 	Status             string             `json:"status"`
 	OccurredAt         pgtype.Timestamptz `json:"occurred_at"`
-	Raw                []byte             `json:"raw"`
+	Raw                json.RawMessage    `json:"raw"`
+}
+
+type StablecoinRecoveryApplication struct {
+	ID          pgtype.UUID        `json:"id"`
+	CaseID      pgtype.UUID        `json:"case_id"`
+	SourceType  string             `json:"source_type"`
+	SourceID    pgtype.UUID        `json:"source_id"`
+	AmountMinor int64              `json:"amount_minor"`
+	Status      string             `json:"status"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	AppliedAt   pgtype.Timestamptz `json:"applied_at"`
+}
+
+type StablecoinRecoveryCase struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	SourceType     string             `json:"source_type"`
+	SourceID       pgtype.UUID        `json:"source_id"`
+	PaymentID      pgtype.UUID        `json:"payment_id"`
+	Chain          string             `json:"chain"`
+	Asset          string             `json:"asset"`
+	AmountMinor    int64              `json:"amount_minor"`
+	RecoveredMinor int64              `json:"recovered_minor"`
+	Status         string             `json:"status"`
+	Reason         string             `json:"reason"`
+	Metadata       json.RawMessage    `json:"metadata"`
+	ResolvedBy     pgtype.UUID        `json:"resolved_by"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	ResolutionNote *string            `json:"resolution_note"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+type StablecoinTipSettlement struct {
+	TipID           pgtype.UUID        `json:"tip_id"`
+	RecipientUserID pgtype.UUID        `json:"recipient_user_id"`
+	WalletID        pgtype.UUID        `json:"wallet_id"`
+	Chain           string             `json:"chain"`
+	Asset           string             `json:"asset"`
+	AmountMinor     int64              `json:"amount_minor"`
+	TransferMinor   int64              `json:"transfer_minor"`
+	RecoveryMinor   int64              `json:"recovery_minor"`
+	Status          string             `json:"status"`
+	TxSignature     *string            `json:"tx_signature"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
 type StablecoinWallet struct {
@@ -4638,8 +4767,8 @@ type StablecoinWallet struct {
 	Address         string             `json:"address"`
 	Locator         string             `json:"locator"`
 	Status          string             `json:"status"`
-	RecoveryMethods []byte             `json:"recovery_methods"`
-	DelegatedSigner []byte             `json:"delegated_signer"`
+	RecoveryMethods json.RawMessage    `json:"recovery_methods"`
+	DelegatedSigner json.RawMessage    `json:"delegated_signer"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
@@ -4733,7 +4862,7 @@ type SubscriptionPlan struct {
 	Slug          string             `json:"slug"`
 	Name          string             `json:"name"`
 	Description   string             `json:"description"`
-	Features      []byte             `json:"features"`
+	Features      json.RawMessage    `json:"features"`
 	MonthlyAmount int64              `json:"monthly_amount"`
 	YearlyAmount  int64              `json:"yearly_amount"`
 	Currency      string             `json:"currency"`
@@ -4748,7 +4877,7 @@ type SubscriptionPlan struct {
 type SystemSetting struct {
 	ID        pgtype.UUID        `json:"id"`
 	Key       string             `json:"key"`
-	Value     []byte             `json:"value"`
+	Value     json.RawMessage    `json:"value"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 	IsPublic  bool               `json:"is_public"`
@@ -4768,7 +4897,7 @@ type Tag struct {
 	CoverMediaID  pgtype.UUID        `json:"cover_media_id"`
 	ContentCount  int32              `json:"content_count"`
 	IsSystem      bool               `json:"is_system"`
-	FieldValues   []byte             `json:"field_values"`
+	FieldValues   json.RawMessage    `json:"field_values"`
 }
 
 type TagModerator struct {
@@ -4788,7 +4917,7 @@ type TaxObligationGuide struct {
 	ResidencyTrigger     *string            `json:"residency_trigger"`
 	WorldwideIncomeTaxed *bool              `json:"worldwide_income_taxed"`
 	FirstYearObligations *string            `json:"first_year_obligations"`
-	ActionChecklist      []byte             `json:"action_checklist"`
+	ActionChecklist      json.RawMessage    `json:"action_checklist"`
 	Status               string             `json:"status"`
 	IsActive             bool               `json:"is_active"`
 	AiGenerated          bool               `json:"ai_generated"`
@@ -4805,7 +4934,7 @@ type TaxObligationGuide struct {
 	VerificationStatus   string             `json:"verification_status"`
 	FreshnessScore       int32              `json:"freshness_score"`
 	OverrideSource       string             `json:"override_source"`
-	EditorialOverrides   []byte             `json:"editorial_overrides"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
 }
 
 type TaxTreatyPair struct {
@@ -4858,7 +4987,7 @@ type Ticket struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -4993,7 +5122,7 @@ type TotpCredential struct {
 	UserID          pgtype.UUID        `json:"user_id"`
 	SecretEncrypted string             `json:"secret_encrypted"`
 	EnabledAt       pgtype.Timestamptz `json:"enabled_at"`
-	BackupCodes     []byte             `json:"backup_codes"`
+	BackupCodes     json.RawMessage    `json:"backup_codes"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
@@ -5048,7 +5177,7 @@ type TravelFlightOffer struct {
 	ArriveTs     pgtype.Timestamptz `json:"arrive_ts"`
 	Duration     *string            `json:"duration"`
 	BookingUrl   string             `json:"booking_url"`
-	Raw          []byte             `json:"raw"`
+	Raw          json.RawMessage    `json:"raw"`
 	FetchedAt    pgtype.Timestamptz `json:"fetched_at"`
 	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
 	AirlineKey   *string            `json:"airline_key"`
@@ -5085,7 +5214,7 @@ type TravelHotelOffer struct {
 	Address    *string            `json:"address"`
 	ImageUrl   *string            `json:"image_url"`
 	BookingUrl string             `json:"booking_url"`
-	Raw        []byte             `json:"raw"`
+	Raw        json.RawMessage    `json:"raw"`
 	FetchedAt  pgtype.Timestamptz `json:"fetched_at"`
 	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
 }
@@ -5095,8 +5224,8 @@ type TravelProvider struct {
 	Name            string             `json:"name"`
 	Slug            string             `json:"slug"`
 	ProviderType    string             `json:"provider_type"`
-	ApiConfig       []byte             `json:"api_config"`
-	AffiliateConfig []byte             `json:"affiliate_config"`
+	ApiConfig       json.RawMessage    `json:"api_config"`
+	AffiliateConfig json.RawMessage    `json:"affiliate_config"`
 	IsActive        bool               `json:"is_active"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 }
@@ -5121,8 +5250,8 @@ type TravelSearchResult struct {
 	ID         pgtype.UUID        `json:"id"`
 	SearchType string             `json:"search_type"`
 	QueryHash  string             `json:"query_hash"`
-	Params     []byte             `json:"params"`
-	Results    []byte             `json:"results"`
+	Params     json.RawMessage    `json:"params"`
+	Results    json.RawMessage    `json:"results"`
 	ProviderID pgtype.UUID        `json:"provider_id"`
 	FetchedAt  pgtype.Timestamptz `json:"fetched_at"`
 	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
@@ -5201,13 +5330,13 @@ type UniversityCourseOffering struct {
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 }
 
 type UniversityIntelLink struct {
 	SpaceID            pgtype.UUID        `json:"space_id"`
 	IntelRecordID      pgtype.UUID        `json:"intel_record_id"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
@@ -5335,7 +5464,7 @@ type UserGroupPromotion struct {
 	SourceGroupID pgtype.UUID        `json:"source_group_id"`
 	TargetGroupID pgtype.UUID        `json:"target_group_id"`
 	TriggerType   string             `json:"trigger_type"`
-	TriggerValue  []byte             `json:"trigger_value"`
+	TriggerValue  json.RawMessage    `json:"trigger_value"`
 	IsActive      bool               `json:"is_active"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
@@ -5351,7 +5480,7 @@ type UserJourney struct {
 	TravelEnd          pgtype.Date        `json:"travel_end"`
 	Status             string             `json:"status"`
 	IsPublic           bool               `json:"is_public"`
-	History            []byte             `json:"history"`
+	History            json.RawMessage    `json:"history"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
@@ -5420,7 +5549,7 @@ type UserPreference struct {
 	Language  string             `json:"language"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
-	AiPrefs   []byte             `json:"ai_prefs"`
+	AiPrefs   json.RawMessage    `json:"ai_prefs"`
 }
 
 type UserPrivacySetting struct {
@@ -5444,7 +5573,7 @@ type UserProfile struct {
 	Timezone           *string            `json:"timezone"`
 	BusinessName       *string            `json:"business_name"`
 	RegistrationNumber *string            `json:"registration_number"`
-	OperatingHours     []byte             `json:"operating_hours"`
+	OperatingHours     json.RawMessage    `json:"operating_hours"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	// User override for geo content weighting (ISO country code). NULL = use resolved VisitorContext (ADR-064).
@@ -5457,7 +5586,7 @@ type UserProfile struct {
 	JapaStageDestSpaceID     pgtype.UUID         `json:"japa_stage_dest_space_id"`
 	JapaStageUpdatedAt       pgtype.Timestamptz  `json:"japa_stage_updated_at"`
 	JapaStageIsPublic        bool                `json:"japa_stage_is_public"`
-	JapaStageHistory         []byte              `json:"japa_stage_history"`
+	JapaStageHistory         json.RawMessage     `json:"japa_stage_history"`
 	IsMentor                 *bool               `json:"is_mentor"`
 	MentorCapacity           *int16              `json:"mentor_capacity"`
 	ActiveMenteeCount        *int16              `json:"active_mentee_count"`
@@ -5523,6 +5652,7 @@ type VerificationRequest struct {
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	ReviewedAt       pgtype.Timestamptz `json:"reviewed_at"`
 	ServiceListingID pgtype.UUID        `json:"service_listing_id"`
+	SpaceID          pgtype.UUID        `json:"space_id"`
 }
 
 type VerificationType struct {
@@ -5565,7 +5695,7 @@ type VideoImportJob struct {
 	TotalItems         int32              `json:"total_items"`
 	ImportedCount      int32              `json:"imported_count"`
 	FailedCount        int32              `json:"failed_count"`
-	ErrorLog           []byte             `json:"error_log"`
+	ErrorLog           json.RawMessage    `json:"error_log"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	CompletedAt        pgtype.Timestamptz `json:"completed_at"`
 	AutoPublish        bool               `json:"auto_publish"`
@@ -5585,7 +5715,7 @@ type VideoSource struct {
 	ThumbnailMediaID pgtype.UUID        `json:"thumbnail_media_id"`
 	DurationSecs     *int32             `json:"duration_secs"`
 	Status           string             `json:"status"`
-	FieldValues      []byte             `json:"field_values"`
+	FieldValues      json.RawMessage    `json:"field_values"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	SourceID         pgtype.UUID        `json:"source_id"`
@@ -5614,7 +5744,7 @@ type VisaRoute struct {
 	Name                 string             `json:"name"`
 	Slug                 string             `json:"slug"`
 	EligibilitySummary   *string            `json:"eligibility_summary"`
-	RequirementsJson     []byte             `json:"requirements_json"`
+	RequirementsJson     json.RawMessage    `json:"requirements_json"`
 	TypicalFeeUsd        pgtype.Numeric     `json:"typical_fee_usd"`
 	PathToPr             *string            `json:"path_to_pr"`
 	RenewalTerms         *string            `json:"renewal_terms"`
@@ -5637,7 +5767,7 @@ type VisaRoute struct {
 	VerificationStatus   string             `json:"verification_status"`
 	FreshnessScore       int32              `json:"freshness_score"`
 	OverrideSource       string             `json:"override_source"`
-	EditorialOverrides   []byte             `json:"editorial_overrides"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
 	GuideID              pgtype.UUID        `json:"guide_id"`
 }
 
@@ -5689,6 +5819,22 @@ type WalletLedgerMutationAudit struct {
 	RowID      *string            `json:"row_id"`
 	DbUser     string             `json:"db_user"`
 	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+}
+
+type WalletRecoveryCase struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Kind           string             `json:"kind"`
+	SourceID       pgtype.UUID        `json:"source_id"`
+	Amount         int64              `json:"amount"`
+	Status         string             `json:"status"`
+	Reason         string             `json:"reason"`
+	Metadata       json.RawMessage    `json:"metadata"`
+	ResolvedBy     pgtype.UUID        `json:"resolved_by"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	ResolutionNote *string            `json:"resolution_note"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 }
 
 type WalletSetting struct {
@@ -5745,7 +5891,7 @@ type WalletWithdrawalMethod struct {
 	IsVerified   bool               `json:"is_verified"`
 	IsDefault    bool               `json:"is_default"`
 	IsActive     bool               `json:"is_active"`
-	Metadata     []byte             `json:"metadata"`
+	Metadata     json.RawMessage    `json:"metadata"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
@@ -5755,7 +5901,7 @@ type WebhookDelivery struct {
 	EndpointID       pgtype.UUID        `json:"endpoint_id"`
 	EventID          pgtype.UUID        `json:"event_id"`
 	EventType        string             `json:"event_type"`
-	Payload          []byte             `json:"payload"`
+	Payload          json.RawMessage    `json:"payload"`
 	Status           string             `json:"status"`
 	Attempts         int32              `json:"attempts"`
 	LastError        *string            `json:"last_error"`
@@ -5785,7 +5931,7 @@ type WidgetConfiguration struct {
 	ID           pgtype.UUID        `json:"id"`
 	Name         string             `json:"name"`
 	WidgetType   string             `json:"widget_type"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CacheTtlSecs int32              `json:"cache_ttl_secs"`
 	IsActive     bool               `json:"is_active"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
@@ -5820,7 +5966,7 @@ type WikiPage struct {
 	VerificationStatus string             `json:"verification_status"`
 	FreshnessScore     int32              `json:"freshness_score"`
 	OverrideSource     string             `json:"override_source"`
-	EditorialOverrides []byte             `json:"editorial_overrides"`
+	EditorialOverrides json.RawMessage    `json:"editorial_overrides"`
 	DataEntityType     *string            `json:"data_entity_type"`
 	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
 	PageTemplateID     pgtype.UUID        `json:"page_template_id"`
@@ -5842,7 +5988,7 @@ type WikiPageFeedback struct {
 type WikiRevision struct {
 	ID               pgtype.UUID        `json:"id"`
 	WikiPageID       pgtype.UUID        `json:"wiki_page_id"`
-	Content          []byte             `json:"content"`
+	Content          json.RawMessage    `json:"content"`
 	Summary          *string            `json:"summary"`
 	Status           string             `json:"status"`
 	SubmittedBy      pgtype.UUID        `json:"submitted_by"`
@@ -5857,7 +6003,7 @@ type WikiRevision struct {
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	ContentHash      *string            `json:"content_hash"`
 	Kind             string             `json:"kind"`
-	Ops              []byte             `json:"ops"`
+	Ops              json.RawMessage    `json:"ops"`
 	TargetEntityType *string            `json:"target_entity_type"`
 	TargetEntityID   pgtype.UUID        `json:"target_entity_id"`
 	ApplyError       *string            `json:"apply_error"`
@@ -5874,7 +6020,7 @@ type WikiTypeCategory struct {
 	Position     int32              `json:"position"`
 	IsSystem     bool               `json:"is_system"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	Rollup       []byte             `json:"rollup"`
+	Rollup       json.RawMessage    `json:"rollup"`
 	Icon         *string            `json:"icon"`
 }
 
@@ -5889,7 +6035,7 @@ type WikiTypeConfig struct {
 	// NULL = space-bound wiki type. Set = pages bind entity rows of this kind
 	EntityKind *string `json:"entity_kind"`
 	// {column: value} equality filter selecting the source-table slice for this type (e.g. {"visa_category":"student"})
-	EntityDiscriminator []byte `json:"entity_discriminator"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
 }
 
 type WikiTypePageTemplate struct {
@@ -5920,10 +6066,10 @@ type WsTicket struct {
 }
 
 type XlinkCatSeed struct {
-	TypeSlug *string `json:"type_slug"`
-	Slug     *string `json:"slug"`
-	Category *string `json:"category"`
-	Label    *string `json:"label"`
-	Position *int32  `json:"position"`
-	Rollup   []byte  `json:"rollup"`
+	TypeSlug *string         `json:"type_slug"`
+	Slug     *string         `json:"slug"`
+	Category *string         `json:"category"`
+	Label    *string         `json:"label"`
+	Position *int32          `json:"position"`
+	Rollup   json.RawMessage `json:"rollup"`
 }

@@ -31,6 +31,11 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 
 	let comparison = $derived(data.comparison);
@@ -123,8 +128,8 @@
 	// Section 26 — full head tags for the quick-compare surface: title,
 	// description (body excerpt with title fallback so it is never empty),
 	// self-referencing canonical on the clean slug URL, OG/Twitter tags.
-	// Section 26 deliberately assigns comparison pages no JSON-LD — there is
-	// no clean schema.org fit for this content shape.
+	// The quick workspace stays noindex and canonicalizes to /comparisons/{slug};
+	// the canonical detailed page carries the full comparison matrix JSON-LD.
 	const headTitle = $derived(`${comparison.content.title} — ${t('jce.compare.title', 'Compare')}`);
 	const headDescription = $derived(
 		(comparison.content.body_html ?? comparison.content.body ?? '')
@@ -135,7 +140,7 @@
 	);
 	// The JCE workspace is a tool view, not content — consolidate ranking on
 	// the canonical /comparisons/{slug} route and stay out of the index.
-	const canonical = $derived(`${page.url.origin}/comparisons/${comparison.content.slug}`);
+	const canonical = $derived(`${siteOrigin}/comparisons/${comparison.content.slug}`);
 
 	function cellFor(item: MatrixItem, dim: JCEDimension): MatrixDimension | undefined {
 		return item.dimensions.find((d: MatrixDimension) => d.dimension_id === dim.id);
@@ -177,8 +182,8 @@
 	<meta name="twitter:description" content={headDescription} />
 	{@html safeJsonLdScript(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: 'Compare', path: `${page.url.origin}/compare` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: 'Compare', path: `${siteOrigin}/compare` },
 			{ name: comparison.content.title, path: canonical }
 		])
 	)}

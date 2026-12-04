@@ -71,6 +71,31 @@ SET provider_ref = @provider_ref, updated_at = now()
 WHERE id = @id AND status = 'pending'
 RETURNING *;
 
+
+-- name: MigratePaymentProviderRefAfterCheckout :one
+-- Stripe Checkout webhook reconciliation: the row starts with the checkout
+-- session id while it is payable, then migrates to the canonical payment
+-- intent before the success transition so later charge/refund/dispute events
+-- resolve the same payment. It is keyed by payment id rather than current
+-- status so retries and late success webhook deliveries remain repairable.
+UPDATE payments
+SET provider_ref = @provider_ref, updated_at = now()
+WHERE id = @id
+RETURNING *;
+
+-- name: FailStalePendingCheckoutPayments :many
+-- Abandoned-checkout sweep (payments:expire_pending_checkouts): hosted
+-- providers expire their sessions within hours, so a row still 'pending'
+-- past the configured TTL can never settle — mark it failed. Include-list
+-- on purpose: 'credit' has its own reconcile sweep and 'manual_transfer'
+-- rows legitimately stay pending awaiting admin bank confirmation.
+UPDATE payments
+SET status = 'failed', updated_at = now()
+WHERE status = 'pending'
+  AND provider IN ('paystack', 'stripe', 'nowpayments')
+  AND created_at < @cutoff
+RETURNING id;
+
 -- =====================
 -- Payment Webhook Events
 -- =====================
@@ -124,9 +149,12 @@ WHERE id = @id
 RETURNING *;
 
 -- name: MarkSubscriptionPastDue :one
+-- Guard on live statuses — a stale/out-of-order invoice.payment_failed
+-- must not resurrect a canceled or expired row.
 UPDATE subscriptions
 SET status = 'past_due', updated_at = now()
 WHERE id = @id
+ AND status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text])
 RETURNING *;
 
 -- name: SetSubscriptionCancelAtPeriodEnd :one
@@ -144,11 +172,13 @@ WHERE id = @id
 RETURNING *;
 
 -- name: ListSubscriptionsDueForExpiry :many
--- Expiry sweep (§17): active rows whose cancel_at_period_end has reached
--- period end, plus past_due rows past period end + the grace window the
--- caller subtracts into @grace_cutoff before querying.
+-- Expiry sweep (§17): live rows whose cancel_at_period_end has reached
+-- period end (trialing included — a pending-cancel trial would otherwise
+-- never expire if the provider status event is missed), plus past_due rows
+-- past period end + the grace window the caller subtracts into
+-- @grace_cutoff before querying.
 SELECT * FROM subscriptions
-WHERE (status = 'active' AND cancel_at_period_end = true AND current_period_end <= now())
+WHERE (status = ANY (ARRAY['active'::text, 'trialing'::text]) AND cancel_at_period_end = true AND current_period_end <= now())
    OR (status = 'past_due' AND current_period_end <= @grace_cutoff)
 ORDER BY current_period_end
 LIMIT @page_limit;
@@ -165,9 +195,14 @@ WHERE id = @id
 RETURNING *;
 
 -- name: GetActiveSubscriptionByUser :one
+-- "Active" for callers means a live subscription: trialing and past_due
+-- rows still carry entitlement and a running provider subscription.
+-- Without them, POST /subscriptions allowed a second checkout on top of a
+-- trialing/past_due sub, /me/subscription 404'd a paying user, and
+-- CancelMySubscription could not find the row.
 SELECT * FROM subscriptions
 WHERE user_id = @user_id
- AND status = 'active'
+ AND status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text])
  AND current_period_end > now()
 ORDER BY created_at DESC
 LIMIT 1;
@@ -194,30 +229,36 @@ RETURNING *;
 -- JEOS §17: POST /me/subscription/cancel cancels at period end — the user
 -- keeps access until current_period_end, then the subscription ends. We set
 -- cancel_at_period_end = true and cancelled_at = now() but leave status
--- 'active' so entitlements remain until the period ends. A scheduled job
+-- unchanged so entitlements remain until the period ends. A scheduled job
 -- transitions to 'canceled' at current_period_end (BUG-002).
+-- Applies to every status with a live provider subscription: trialing and
+-- past_due rows must also schedule the provider-side cancel, not just
+-- 'active' (DELETE /subscriptions/{id} routes them through this path).
 UPDATE subscriptions
 SET cancel_at_period_end = true, cancelled_at = now(), updated_at = now()
 WHERE id = @id
- AND status = 'active'
+ AND status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text])
 RETURNING *;
 
 -- name: SoftDeleteSubscription :exec
+-- Preserve the 'expired' marker — rewriting it to 'canceled' loses how the
+-- subscription actually ended (sweep expiry vs user cancel).
 UPDATE subscriptions
-SET status = 'canceled', cancel_at = now(), cancel_at_period_end = true, cancelled_at = now(), updated_at = now()
+SET status = CASE WHEN status = 'expired' THEN 'expired' ELSE 'canceled' END,
+    cancel_at = now(), cancel_at_period_end = true, cancelled_at = now(), updated_at = now()
 WHERE id = @id;
 
 -- name: ReactivateSubscription :one
 -- Reactivates the caller's most recently canceled or scheduled-for-cancellation
--- subscription. Matches both 'canceled' rows and 'active' rows with
--- cancel_at_period_end = true so a user can undo a period-end cancel before
--- the period ends (BUG-002).
+-- subscription. Matches both 'canceled' rows and live-status rows
+-- (active/trialing/past_due) with cancel_at_period_end = true so a user can
+-- undo a period-end cancel before the period ends (BUG-002).
 UPDATE subscriptions
 SET status = 'active', cancel_at = NULL, cancel_at_period_end = false, cancelled_at = NULL, updated_at = now()
 WHERE id = (
  SELECT s.id FROM subscriptions s
  WHERE s.user_id = @user_id
- AND (s.status = 'canceled' OR (s.status = 'active' AND s.cancel_at_period_end = true))
+ AND (s.status = 'canceled' OR (s.status = ANY (ARRAY['active'::text, 'trialing'::text, 'past_due'::text]) AND s.cancel_at_period_end = true))
  ORDER BY s.updated_at DESC
  LIMIT 1
 )
@@ -307,6 +348,19 @@ WHERE code_id = @code_id
 ORDER BY used_at DESC
 LIMIT @page_limit OFFSET @page_offset;
 
+-- name: DeleteDiscountUsesForFailedPayments :many
+-- Checkout-expiry sweep: a discount use recorded for a payment that
+-- failed (declined, or stale-pending → expired) consumed a max_uses slot
+-- and a per-user slot it never earned. Deleting the use row lets the
+-- buyer retry the code; each returned code_id decrements codes.uses once
+-- via ReleaseDiscountCodeUse. Refunded/disputed payments keep their use
+-- — the discount was consumed in a real settlement.
+DELETE FROM discount_code_uses u
+USING payments p
+WHERE u.payment_id = p.id
+  AND p.status = 'failed'
+RETURNING u.code_id;
+
 -- =====================
 -- Payment Refunds
 -- =====================
@@ -314,6 +368,16 @@ LIMIT @page_limit OFFSET @page_offset;
 -- name: CreateRefund :one
 INSERT INTO payment_refunds (payment_id, amount, reason, status, provider_ref) VALUES (@payment_id, @amount, sqlc.narg(reason), @status, sqlc.narg(provider_ref))
 RETURNING *;
+
+-- name: SumSettledRefundAmountForPayment :one
+-- Cumulative refund cap: counts refunds that consumed (or will consume)
+-- provider budget — pending rows await provider confirmation (incl. the
+-- manual-review arm), succeeded already settled. 'failed' rows moved no
+-- money and are excluded.
+SELECT COALESCE(SUM(amount), 0)::bigint
+FROM payment_refunds
+WHERE payment_id = @payment_id
+  AND status IN ('pending', 'succeeded');
 
 -- name: GetRefundByID :one
 SELECT id, payment_id, amount, reason, status, provider_ref, created_at FROM payment_refunds

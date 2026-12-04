@@ -28,7 +28,7 @@ WHERE id = @id;
 -- resolve via GetVideoSourceByID).
 SELECT *
 FROM video_sources
-WHERE slug = @slug;
+WHERE LOWER(slug) = LOWER(@slug);
 
 -- name: GetVideoSourceByURL :one
 SELECT *

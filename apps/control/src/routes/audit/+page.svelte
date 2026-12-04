@@ -4,7 +4,7 @@
 	import ConfirmModal from '#lib/components/ui/ConfirmModal.svelte';
 
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
-	import { api } from '#lib/api.js';
+	import { api, apiList } from '#lib/api.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { actionColorClass } from '#lib/constants/audit.js';
 	import { escapeHtml } from '#lib/utils.js';
@@ -13,7 +13,7 @@
 
 
 	let entries = $state<AuditLogEntry[]>([]);
-	let page = $state(0);
+	let page = $state(1);
 	let pageSize = $state(10);
 	let totalRows = $state(0);
 	let loading = $state(true);
@@ -248,7 +248,7 @@
 	function buildQuery() {
 		const params = new URLSearchParams({
 			page: String(page),
-			per_page: String(pageSize)
+			page_size: String(pageSize)
 		});
 		if (filterActor) params.set('actor', filterActor);
 		if (filterAction !== 'all') params.set('action_type', filterAction);
@@ -265,18 +265,14 @@
 	async function load() {
 		loading = true;
 		try {
-			const result = await api<PaginatedResponse<AuditLogEntry> | AuditLogEntry[]>(
+			// Unified envelope (api-response-format.md): data is the bare
+			// array, totals live in the meta sibling — apiList exposes both.
+			const result = await apiList<AuditLogEntry[]>(
 				`/control/audit-logs?${buildQuery()}`
 			);
 			if (result.ok) {
-				const raw = result.data;
-				if (Array.isArray(raw)) {
-					entries = raw;
-					totalRows = raw.length;
-				} else {
-					entries = raw.data ?? [];
-					totalRows = raw.total ?? entries.length;
-				}
+				entries = Array.isArray(result.data) ? result.data : [];
+				totalRows = result.meta.total ?? entries.length;
 				apiAvailable = true;
 			} else {
 				apiAvailable = false;
@@ -289,7 +285,7 @@
 	}
 
 	function applyFilters() {
-		page = 0;
+		page = 1;
 		selectedIds = new Set();
 		load();
 	}
@@ -298,7 +294,7 @@
 		if (e.key === 'Enter') applyFilters();
 	}
 
-	let prevPage = $state(0);
+	let prevPage = $state(1);
 	let prevPageSize = $state(10);
 	let prevSortKey = $state('timestamp');
 	let prevSortDirection = $state<'asc' | 'desc'>('desc');

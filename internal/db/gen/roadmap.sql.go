@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -371,9 +372,9 @@ SELECT key, enabled, config FROM feature_flags WHERE key = $1
 `
 
 type GetFeatureFlagRowByKeyRow struct {
-	Key     string `json:"key"`
-	Enabled bool   `json:"enabled"`
-	Config  []byte `json:"config"`
+	Key     string          `json:"key"`
+	Enabled bool            `json:"enabled"`
+	Config  json.RawMessage `json:"config"`
 }
 
 // Flag row existence + config read for link validation, delete detection,
@@ -454,7 +455,7 @@ func (q *Queries) GetRoadmapCategoryByID(ctx context.Context, id pgtype.UUID) (R
 }
 
 const getRoadmapCategoryIDBySlug = `-- name: GetRoadmapCategoryIDBySlug :one
-SELECT id FROM roadmap_categories WHERE slug = $1
+SELECT id FROM roadmap_categories WHERE LOWER(slug) = LOWER($1)
 `
 
 // Existence check ignoring soft deletes — the slug UNIQUE constraint covers
@@ -544,7 +545,7 @@ FROM roadmap_items i
 LEFT JOIN roadmap_categories c ON c.id = i.category_id AND c.deleted_at IS NULL
 LEFT JOIN contents sc ON sc.id = i.content_id AND sc.deleted_at IS NULL
 LEFT JOIN roadmap_votes v ON v.item_id = i.id AND v.user_id = $1
-WHERE i.slug = $2 AND i.deleted_at IS NULL
+WHERE LOWER(i.slug) = LOWER($2) AND i.deleted_at IS NULL
 `
 
 type GetRoadmapItemBySlugParams struct {
@@ -617,7 +618,7 @@ func (q *Queries) GetRoadmapItemBySlug(ctx context.Context, arg GetRoadmapItemBy
 }
 
 const getRoadmapItemIDBySlug = `-- name: GetRoadmapItemIDBySlug :one
-SELECT id FROM roadmap_items WHERE slug = $1
+SELECT id FROM roadmap_items WHERE LOWER(slug) = LOWER($1)
 `
 
 // Existence check ignoring soft deletes — the slug UNIQUE constraint covers
@@ -672,7 +673,7 @@ func (q *Queries) GetRoadmapReleaseByID(ctx context.Context, id pgtype.UUID) (Ro
 
 const getRoadmapReleaseBySlug = `-- name: GetRoadmapReleaseBySlug :one
 SELECT id, surface, version, slug, title, summary, body, status, is_esr, released_at, eol_at, sort_order, created_at, updated_at, deleted_at FROM roadmap_releases
-WHERE slug = $1 AND status IN ('published','yanked') AND deleted_at IS NULL
+WHERE LOWER(slug) = LOWER($1) AND status IN ('published','yanked') AND deleted_at IS NULL
 `
 
 // Plain row fetch — superseded_at is only needed by the timeline list
@@ -701,7 +702,7 @@ func (q *Queries) GetRoadmapReleaseBySlug(ctx context.Context, slug string) (Roa
 }
 
 const getRoadmapReleaseIDBySlug = `-- name: GetRoadmapReleaseIDBySlug :one
-SELECT id FROM roadmap_releases WHERE slug = $1
+SELECT id FROM roadmap_releases WHERE LOWER(slug) = LOWER($1)
 `
 
 // Existence check ignoring soft deletes — the slug UNIQUE covers deleted
@@ -1078,7 +1079,7 @@ FROM roadmap_items i
 LEFT JOIN roadmap_categories c ON c.id = i.category_id AND c.deleted_at IS NULL
 LEFT JOIN roadmap_votes v ON v.item_id = i.id AND v.user_id = $1
 WHERE i.status = ANY($2::text[]) AND i.deleted_at IS NULL
-  AND ($3::text = '' OR c.slug = $3::text)
+  AND ($3::text = '' OR LOWER(c.slug) = LOWER($3::text))
   AND (i.status <> 'shipped' OR i.shipped_at > now() - make_interval(days => $4))
 ORDER BY i.is_flagship DESC, i.sort_order ASC, i.vote_count DESC, i.created_at DESC
 `

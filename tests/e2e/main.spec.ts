@@ -47,4 +47,20 @@ test.describe('Main App — Smoke Tests', () => {
 			await expect(page.locator('html')).toBeVisible();
 		});
 	}
+
+	test('/wiki hydrates without a runaway effect or console errors', async ({ page }) => {
+		const errors: string[] = [];
+		page.on('console', (msg) => {
+			if (msg.type() === 'error') errors.push(msg.text());
+		});
+		page.on('pageerror', (err) => errors.push(err.message));
+
+		const response = await page.goto('/wiki', { waitUntil: 'domcontentloaded' });
+		expect(response?.status()).toBe(200);
+		await expect(page).toHaveTitle(/Wiki/);
+		// Give hydration and the explorer-map client fetches time to settle.
+		await page.waitForTimeout(1500);
+		await expect(page).toHaveTitle(/Wiki/);
+		expect(errors, `console errors: ${errors.join('\n')}`).toEqual([]);
+	});
 });

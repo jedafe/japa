@@ -35,6 +35,31 @@ export const load: PageServerLoad = async (event) => {
 	// ADR-127: on the roadmap host the root path is the roadmap board.
 	if (event.locals.isRoadmapHost) redirect(302, '/roadmap');
 
+	// The home "Thread" tab links out to the /thread index — it is not a
+	// feed of its own. ?tab=thread is the legacy alias for that surface;
+	// redirect so home never renders a second thread list. Every param
+	// /thread understands survives the hop: sort (top|featured — latest is
+	// the default), the forum filters status/tag/author_id, and the geo
+	// re-weight override (ADR-064). Feed-only params (relevant|rising
+	// sorts) have no meaning there and drop.
+	if (event.url.searchParams.get('tab') === 'thread') {
+		const params = new URLSearchParams();
+		const sort = event.url.searchParams.get('sort');
+		if (sort === 'top' || sort === 'featured') params.set('sort', sort);
+		const status = event.url.searchParams.get('status');
+		if (status === 'solved' || status === 'open') params.set('status', status);
+		for (const key of ['tag', 'author_id']) {
+			const v = event.url.searchParams.get(key);
+			if (v) params.set(key, v);
+		}
+		const geo = event.url.searchParams.get('geo')?.trim();
+		if (geo && (/^[a-z]{2}$/i.test(geo) || geo.toLowerCase() === 'all')) {
+			params.set('geo', geo);
+		}
+		const qs = params.toString();
+		redirect(302, `/thread${qs ? `?${qs}` : ''}`);
+	}
+
 	const ctx = apiContext(event);
 	const authed = !!event.locals.user;
 

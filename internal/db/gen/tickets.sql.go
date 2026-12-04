@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -194,7 +195,7 @@ type CreateTicketParams struct {
 	SubmitterEmail  *string            `json:"submitter_email"`
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 }
 
@@ -504,7 +505,7 @@ type GetTicketByIDRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -566,7 +567,7 @@ type GetTicketByNumberRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -602,6 +603,27 @@ func (q *Queries) GetTicketByNumber(ctx context.Context, ticketNumber *int64) (G
 		&i.UpdatedAt,
 		&i.TypeName,
 		&i.TypeSlug,
+	)
+	return i, err
+}
+
+const getTicketComment = `-- name: GetTicketComment :one
+SELECT id, ticket_id, user_id, body, is_internal, created_at, updated_at
+FROM ticket_comments
+WHERE id = $1
+`
+
+func (q *Queries) GetTicketComment(ctx context.Context, id pgtype.UUID) (TicketComment, error) {
+	row := q.db.QueryRow(ctx, getTicketComment, id)
+	var i TicketComment
+	err := row.Scan(
+		&i.ID,
+		&i.TicketID,
+		&i.UserID,
+		&i.Body,
+		&i.IsInternal,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -712,6 +734,43 @@ ORDER BY created_at ASC
 
 func (q *Queries) ListTicketAttachments(ctx context.Context, ticketID pgtype.UUID) ([]TicketAttachment, error) {
 	rows, err := q.db.Query(ctx, listTicketAttachments, ticketID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TicketAttachment
+	for rows.Next() {
+		var i TicketAttachment
+		if err := rows.Scan(
+			&i.ID,
+			&i.TicketID,
+			&i.CommentID,
+			&i.MediaID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTicketAttachmentsPublic = `-- name: ListTicketAttachmentsPublic :many
+SELECT a.id, a.ticket_id, a.comment_id, a.media_id, a.created_at
+FROM ticket_attachments a
+LEFT JOIN ticket_comments c ON c.id = a.comment_id
+WHERE a.ticket_id = $1
+  AND (a.comment_id IS NULL OR c.is_internal = false)
+ORDER BY a.created_at ASC
+`
+
+// Submitter-visible variant — drops attachments bound to internal staff
+// notes so /me surfaces never expose internal-note media ids.
+func (q *Queries) ListTicketAttachmentsPublic(ctx context.Context, ticketID pgtype.UUID) ([]TicketAttachment, error) {
+	rows, err := q.db.Query(ctx, listTicketAttachmentsPublic, ticketID)
 	if err != nil {
 		return nil, err
 	}
@@ -900,7 +959,7 @@ type ListTicketsRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`
@@ -993,7 +1052,7 @@ type ListTicketsBySubmitterRow struct {
 	AssignedTo      pgtype.UUID        `json:"assigned_to"`
 	AssignedGroupID pgtype.UUID        `json:"assigned_group_id"`
 	ResolutionNote  *string            `json:"resolution_note"`
-	FieldValues     []byte             `json:"field_values"`
+	FieldValues     json.RawMessage    `json:"field_values"`
 	SlaBreachAt     pgtype.Timestamptz `json:"sla_breach_at"`
 	ResolvedAt      pgtype.Timestamptz `json:"resolved_at"`
 	ClosedAt        pgtype.Timestamptz `json:"closed_at"`

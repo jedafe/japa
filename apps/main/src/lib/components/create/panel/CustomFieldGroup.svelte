@@ -2,6 +2,7 @@
 	import type { CustomFieldDef, GeoCountry, MediaAsset } from '#lib/types/index.js';
 	import Autocomplete from '../Autocomplete.svelte';
 	import type { AutocompleteItem } from '../Autocomplete.svelte';
+	import { MultiAutocomplete } from '@japaconnect/ui';
 	import MediaLibraryModal from '#lib/components/media/MediaLibraryModal.svelte';
 	import { ImagePlus, X } from 'lucide-svelte';
 	import { staticAutocompleteFetcher } from '#lib/autocomplete.js';
@@ -12,6 +13,7 @@
 	import { page } from '$app/state';
 	import { currencyName, currencySymbol, type CurrencyInfo } from '#lib/utils/currency.js';
 	import { t } from '#lib/i18n/index.js';
+	import { customFieldOptionSource as optionSource, tagSlugify } from '../customFieldSources.js';
 
 	interface Props {
 		fields: CustomFieldDef[];
@@ -22,9 +24,12 @@
 		 *  page's space currency); denomination fallback for
 		 *  currency/price_range fields with no options.currency_code. */
 		contextCurrencyCode?: string;
+		/** content.max_tags — enforced when a sourced repeater is the
+		 *  canonical tag editor (§06/§14). */
+		maxTagItems?: number;
 	}
 
-	let { fields, values, onvalues, onedit, contextCurrencyCode = '' }: Props = $props();
+	let { fields, values, onvalues, onedit, contextCurrencyCode = '', maxTagItems }: Props = $props();
 
 	function setField(key: string, val: unknown) {
 		onvalues({ ...values, [key]: val });
@@ -389,18 +394,6 @@
 		return Array.isArray(field.options) ? field.options : [];
 	}
 
-	// §06 'suggest'/'select' fields can declare a named option source instead
-	// of a static list — {"source":"geo_countries"} pulls the platform's
-	// countries from GET /geo/countries, {"source":"wallet_currencies"} pulls
-	// the managed currency list from GET /currencies (Rule 16, §58).
-	function optionSource(field: CustomFieldDef): string | null {
-		const o = field.options;
-		if (o && !Array.isArray(o) && typeof (o as { source?: unknown }).source === 'string') {
-			return (o as { source: string }).source;
-		}
-		return null;
-	}
-
 	// §06/§58 'currency'/'price_range' fields are denominated by the field's
 	// {currency_code} option, else the host entity's resolved country
 	// currency — show the managed symbol/code as an adornment so the
@@ -420,7 +413,7 @@
 	$effect(() => {
 		if (
 			geoCountries === null &&
-			fields.some((f) => f.field_type === 'suggest' && optionSource(f) === 'geo_countries')
+			fields.some((f) => (f.field_type === 'suggest' || f.field_type === 'repeater') && optionSource(f) === 'geo_countries')
 		) {
 			geoCountries = [];
 			listCountries()
@@ -436,6 +429,7 @@
 	// convention). A flagged-off tool's endpoint 404s — the field degrades
 	// to an empty suggest the way a missing country list would.
 	type SlugOption = { slug: string; name: string };
+	type TagOption = { slug: string; name: string };
 	let ecaProviders = $state<SlugOption[] | null>(null);
 	$effect(() => {
 		if (
@@ -460,6 +454,37 @@
 				.catch(() => (credentialProfessions = []));
 		}
 	});
+
+	// Tags are server-searched because the directory can be large. The initial
+	// page seeds chip labels for restored drafts; query results are merged into
+	// the same cache as the user searches.
+	let tagOptions = $state<TagOption[] | null>(null);
+	$effect(() => {
+		if (
+			tagOptions === null &&
+			fields.some((f) => (f.field_type === 'suggest' || f.field_type === 'repeater') && optionSource(f) === 'tags')
+		) {
+			tagOptions = [];
+			api.get<TagOption[]>('/tags?page_size=100&sort=name')
+				.then((r) => (tagOptions = r.data ?? []))
+				.catch(() => (tagOptions = []));
+		}
+	});
+
+	function rememberTags(rows: TagOption[]) {
+		const bySlug = new Map((tagOptions ?? []).map((tag) => [tag.slug, tag]));
+		for (const row of rows) bySlug.set(row.slug, row);
+		tagOptions = [...bySlug.values()];
+	}
+
+	function addTagOption(query: string): Promise<AutocompleteItem | null> {
+		const slug = tagSlugify(query);
+		if (!slug) return Promise.resolve(null);
+		const existing = (tagOptions ?? []).find((tag) => tag.slug === slug);
+		const name = existing?.name ?? query.trim();
+		if (!existing) rememberTags([{ slug, name }]);
+		return Promise.resolve({ id: slug, label: name, sublabel: `#${slug}` });
+	}
 
 	// Managed currency list (Control → Currencies). Fetched lazily when a
 	// field declares options {"source":"wallet_currencies"} OR a repeater
@@ -512,6 +537,20 @@
 		if (optionSource(field) === 'wallet_currencies') {
 			return Promise.resolve(currencyItems(q));
 		}
+		if (optionSource(field) === 'tags') {
+			return api
+				.get<TagOption[]>(`/tags?q=${encodeURIComponent(q)}&page_size=20&sort=name`)
+				.then((r) => {
+					const rows = r.data ?? [];
+					rememberTags(rows);
+					return rows.map((tag): AutocompleteItem => ({
+						id: tag.slug,
+						label: tag.name,
+						sublabel: `#${tag.slug}`
+					}));
+				})
+				.catch(() => []);
+		}
 		if (optionSource(field) === 'eca_providers' || optionSource(field) === 'credential_professions') {
 			const rows = optionSource(field) === 'eca_providers' ? ecaProviders : credentialProfessions;
 			const items = (rows ?? []).map((p): AutocompleteItem => ({
@@ -544,11 +583,36 @@
 		if (optionSource(field) === 'wallet_currencies') {
 			return currencyName(val, walletCurrencies) || val;
 		}
+		if (optionSource(field) === 'tags') {
+			return tagOptions?.find((tag) => tag.slug === val)?.name ?? val;
+		}
 		if (optionSource(field) === 'eca_providers' || optionSource(field) === 'credential_professions') {
 			const rows = optionSource(field) === 'eca_providers' ? ecaProviders : credentialProfessions;
 			return rows?.find((p) => p.slug === val)?.name ?? val;
 		}
 		return val;
+	}
+
+	function sourceLabels(field: CustomFieldDef): Record<string, string> {
+		if (optionSource(field) === 'geo_countries') {
+			return Object.fromEntries((geoCountries ?? []).map((c) => [c.geo_code, c.name]));
+		}
+		if (optionSource(field) === 'tags') {
+			return Object.fromEntries((tagOptions ?? []).map((tag) => [tag.slug, tag.name]));
+		}
+		if (optionSource(field) === 'wallet_currencies') {
+			return Object.fromEntries((walletCurrencies ?? []).map((c) => [c.code, c.name ? `${c.code} — ${c.name}` : c.code]));
+		}
+		if (optionSource(field) === 'eca_providers' || optionSource(field) === 'credential_professions') {
+			const rows = optionSource(field) === 'eca_providers' ? ecaProviders : credentialProfessions;
+			return Object.fromEntries((rows ?? []).map((row) => [row.slug, row.name]));
+		}
+		return {};
+	}
+
+	function repeaterStrings(key: string): string[] {
+		const value = values[key];
+		return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 	}
 
 	// 'select' fields render via the shared Autocomplete too — a closed
@@ -635,11 +699,10 @@
 				onClear={() => setField(field.key, '')}
 			/>
 		{:else if field.field_type === 'suggest'}
-			<!-- Managed sources (geo_countries, wallet_currencies) store the
-			     canonical item.id (geo_code / currency code) — storing the label
-			     would write "Nigeria"/"NGN — Nigerian Naira" as the value and
-			     break downstream lookups. Option-list suggests keep the
-			     label, which is their value. -->
+			<!-- Managed sources (geo_countries, tags, wallet_currencies) store
+			     the canonical item.id (geo_code / tag slug / currency code) —
+			     storing the label would break downstream lookups. Option-list
+			     suggests keep the label, which is their value. -->
 			<label class="cf-label" for={field.key}>{field.label}{#if field.is_required}<span class="cf-required">*</span>{/if}</label>
 			<Autocomplete
 				id={field.key}
@@ -814,6 +877,24 @@
 			{@const itemFields = repeaterItemFields(field)}
 			<span class="cf-label">{field.label}{#if field.is_required}<span class="cf-required">*</span>{/if}</span>
 			<div class="cf-repeater">
+				{#if !itemFields.length && optionSource(field)}
+					<MultiAutocomplete
+						id={field.key}
+						placeholder={field.placeholder ?? field.label}
+						emptyMessage={t('common.no_results', 'No results found')}
+						fetcher={(q) => suggestItems(field, q)}
+						initialFetcher={() => suggestItems(field, '')}
+						values={repeaterStrings(field.key)}
+						labels={sourceLabels(field)}
+						onchange={(items) => setField(field.key, items)}
+						clearLabel={t('common.clear', 'Clear')}
+						loadingLabel={t('common.loading', 'Loading...')}
+						removeLabel={t('common.remove', 'Remove')}
+						maxValues={optionSource(field) === 'tags' ? maxTagItems : undefined}
+						addActionLabel={optionSource(field) === 'tags' ? t('create.action.add_tag', 'Add tag "{query}"') : undefined}
+						onAdd={optionSource(field) === 'tags' ? addTagOption : undefined}
+					/>
+				{:else}
 				{#each (Array.isArray(values[field.key]) ? (values[field.key] as unknown[]) : []) as item, idx (idx)}
 					{#if itemFields.length}
 						<!-- Structured item: labeled card, sub-fields in a
@@ -928,6 +1009,7 @@
 					{/if}
 				{/each}
 				<button type="button" class="cf-repeater-add" onclick={() => repeaterAdd(field.key, itemFields)}>+ {t('common.add', 'Add')}</button>
+				{/if}
 			</div>
 		{:else if field.field_type === 'group'}
 			<!-- Group: a labelled container for sub-fields. The sub-fields are

@@ -328,6 +328,15 @@ export const api = {
 			body: body ? JSON.stringify(body) : undefined,
 			headers
 		}),
+	/** Like post() but also returns the raw envelope. Needed for endpoints
+	 *  whose contract intentionally returns top-level fields rather than the
+	 *  standard { data } wrapper (e.g. POST /auth/step-up). */
+	postEnvelope: <T>(path: string, body?: unknown, headers?: Record<string, string>): Promise<ClientEnvelopeResult<T>> =>
+		clientFetchRaw<T>(path, {
+			method: 'POST',
+			body: body ? JSON.stringify(body) : undefined,
+			headers
+		}),
 	postMultipart: <T>(path: string, formData: FormData) =>
 		clientFetch<T>(path, {
 			method: 'POST',

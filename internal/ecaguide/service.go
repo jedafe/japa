@@ -22,7 +22,10 @@ import (
 
 	"github.com/jedafe/japa/internal/brand"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/customfields"
+	"github.com/jedafe/japa/internal/db"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // ProviderDTO is the API shape for an ECA provider.
@@ -44,6 +47,9 @@ type GuideDTO struct {
 	ProviderName         string          `json:"provider_name,omitempty"`
 	Purpose              string          `json:"purpose"`
 	PathwaySteps         json.RawMessage `json:"pathway_steps"`
+	// FieldValues carries the schema-keyed CFV map for comparison/edition
+	// surfaces; pathway_steps inside it is the effective CFV-overlaid value.
+	FieldValues          map[string]any  `json:"field_values,omitempty"`
 	FeeEstimate          string          `json:"fee_estimate,omitempty"`
 	Currency             string          `json:"currency,omitempty"`
 	TimelineEstimate     string          `json:"timeline_estimate,omitempty"`
@@ -70,7 +76,10 @@ type UpdateDTO struct {
 	ID                   string `json:"id"`
 	GuideID              string `json:"guide_id"`
 	UserName             string `json:"user_name,omitempty"`
+	UserVerified         bool   `json:"user_verified,omitempty"`
+	UserVerificationType string `json:"user_verification_type,omitempty"`
 	StepIndex            *int32 `json:"step_index,omitempty"`
+	StepID               string `json:"step_id,omitempty"`
 	FeeEstimate          string `json:"fee_estimate,omitempty"`
 	TurnaroundDays       *int32 `json:"turnaround_days,omitempty"`
 	Note                 string `json:"note,omitempty"`
@@ -106,7 +115,11 @@ type GuideRequest struct {
 
 // UpdateRequest is the community-update submission body.
 type UpdateRequest struct {
-	StepIndex      *int32 `json:"step_index"`
+	StepIndex *int32 `json:"step_index"`
+	// StepID is the authoritative step locator (guide-tool-binding.md —
+	// stable step identity). When present it wins over StepIndex, which
+	// survives as display context for the moderation queue.
+	StepID         string `json:"step_id"`
 	FeeEstimate    string `json:"fee_estimate"`
 	TurnaroundDays *int32 `json:"turnaround_days"`
 	Note           string `json:"note"`
@@ -246,13 +259,64 @@ func providerDTOAdmin(p ProviderRow) ProviderDTO {
 }
 
 // ListGuides returns published guides.
+// guideCFV returns batched display-ready custom field values for tool
+// entities. The read is best-effort: a CFV lookup failure never fails the
+// underlying guide read (§80 Tool Surface Hydration).
+func (s *Service) guideCFV(ctx context.Context, ids []pgtype.UUID) map[pgtype.UUID]map[string]any {
+	if s == nil || s.store == nil || s.store.pool == nil || s.store.pool.Reader == nil || len(ids) == 0 {
+		return nil
+	}
+
+	return customfields.EntityFieldValuesForEntities(ctx, db.NewQueries(s.store.pool.Reader), "eca_guide", ids)
+}
+
+// mergeGuideCFV projects CFV onto the public guide DTO. pathway_steps is
+// field-shaped JSONB, so a valid CFV repeater value overlays the stored base;
+// typed identity/lifecycle columns are never shadowed. The full CFV map is
+// also exposed for comparison consumers that need schema-keyed values.
+func mergeGuideCFV(dto *GuideDTO, cfv map[string]any) {
+	if dto == nil || len(cfv) == 0 {
+		return
+	}
+
+	values := make(map[string]any, len(cfv))
+	for k, v := range cfv {
+		values[k] = v
+	}
+	dto.FieldValues = values
+
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			dto.PathwaySteps = json.RawMessage(raw)
+		}
+	}
+}
+
+// guideIDs extracts row ids for batched CFV reads.
+func guideIDs(rows []GuideRow) []pgtype.UUID {
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+
+	return ids
+}
+
 func (s *Service) ListGuides(ctx context.Context, destSpaceID pgtype.UUID, purpose, provider string) ([]GuideDTO, error) {
 	rows, err := s.store.ListGuides(ctx, destSpaceID, purpose, provider)
 	if err != nil {
 		return nil, err
 	}
 
-	return guideDTOs(rows), nil
+	cfvByID := s.guideCFV(ctx, guideIDs(rows))
+	out := make([]GuideDTO, 0, len(rows))
+	for _, r := range rows {
+		d := guideDTO(r)
+		mergeGuideCFV(&d, cfvByID[r.ID])
+		out = append(out, d)
+	}
+
+	return out, nil
 }
 
 // GetGuide returns a guide detail plus approved community updates. The
@@ -270,6 +334,7 @@ func (s *Service) GetGuide(ctx context.Context, id pgtype.UUID) (*GuideDetailDTO
 	}
 
 	dto := guideDTO(g)
+	mergeGuideCFV(&dto, s.guideCFV(ctx, []pgtype.UUID{g.ID})[g.ID])
 	// Slug resolution is best-effort — a lookup failure must not sink the
 	// detail payload the way a missing slug silently skips the back-link.
 	if slug, serr := s.store.GuideSlugForGuide(ctx, g); serr == nil {
@@ -296,7 +361,15 @@ func (s *Service) CompareGuides(ctx context.Context, destSpaceID pgtype.UUID, pr
 		return nil, err
 	}
 
-	return guideDTOs(rows), nil
+	cfvByID := s.guideCFV(ctx, guideIDs(rows))
+	out := make([]GuideDTO, 0, len(rows))
+	for _, r := range rows {
+		d := guideDTO(r)
+		mergeGuideCFV(&d, cfvByID[r.ID])
+		out = append(out, d)
+	}
+
+	return out, nil
 }
 
 // CreateCommunityUpdate queues a member-submitted fee/timeline report.
@@ -322,24 +395,39 @@ func (s *Service) CreateCommunityUpdate(ctx context.Context, guideID, userID pgt
 	}
 
 	// step_index must reference a real step in the target guide — bound it
-	// against the published guide's pathway_steps length.
-	if in.StepIndex != nil {
+	// against the published guide's pathway_steps length. step_id is the
+	// authoritative locator when present — it must resolve in the current
+	// steps, and the index bounds check is skipped (the index is display
+	// context only).
+	stepID := strings.TrimSpace(in.StepID)
+	if stepID != "" || in.StepIndex != nil {
 		guide, err := s.store.GetGuide(ctx, guideID)
 		if err != nil {
 			return "", err
 		}
 
-		var steps []json.RawMessage
-		if len(guide.PathwaySteps) > 0 {
-			_ = json.Unmarshal(guide.PathwaySteps, &steps)
-		}
+		// Validate against the effective public steps — CFV wins over the typed
+		// compatibility projection, so a user-submitted step_id always comes
+		// from the CFV-overlaid array.
+		effectiveSteps := effectivePathwaySteps(guide.PathwaySteps, s.guideCFV(ctx, []pgtype.UUID{guideID})[guideID])
 
-		if int(*in.StepIndex) >= len(steps) {
-			return "", fmt.Errorf("%w: step_index out of range for this guide", errpkg.ErrInvalid)
+		if stepID != "" {
+			if repeater.IndexOfID(effectiveSteps, stepID) < 0 {
+				return "", fmt.Errorf("%w: step_id does not match any step in this guide", errpkg.ErrInvalid)
+			}
+		} else {
+			var steps []json.RawMessage
+			if len(effectiveSteps) > 0 {
+				_ = json.Unmarshal(effectiveSteps, &steps)
+			}
+
+			if int(*in.StepIndex) >= len(steps) {
+				return "", fmt.Errorf("%w: step_index out of range for this guide", errpkg.ErrInvalid)
+			}
 		}
 	}
 
-	id, err := s.store.CreateCommunityUpdate(ctx, guideID, userID, in.StepIndex, in.FeeEstimate, in.TurnaroundDays, in.Note)
+	id, err := s.store.CreateCommunityUpdate(ctx, guideID, userID, in.StepIndex, stepID, in.FeeEstimate, in.TurnaroundDays, in.Note)
 	if err != nil {
 		return "", err
 	}
@@ -527,7 +615,70 @@ func (s *Service) ModerateUpdate(ctx context.Context, id, reviewerID pgtype.UUID
 		return fmt.Errorf("%w: status must be approved or rejected", errpkg.ErrInvalid)
 	}
 
-	return s.store.ModerateUpdate(ctx, id, reviewerID, status)
+	// Load the row first: only a pending update may transition — re-approving
+	// would re-apply the patch, and rejecting an already-approved update
+	// would mark it rejected while the patch stays applied to the guide.
+	pending, err := s.store.GetUpdateByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+
+		return fmt.Errorf("ecaguide: moderate update: preload: %w", err)
+	}
+
+	if pending.Status != StatusPending {
+		return fmt.Errorf("%w: update is already %s", errpkg.ErrInvalid, pending.Status)
+	}
+
+	if status == StatusApproved {
+		// Validate the step index is still in range BEFORE the apply — a
+		// stale index must fail here or the guide gets a patch against the
+		// wrong step list shape. Submissions carrying a step_id skip this
+		// check: the store re-resolves the id against the locked patch base
+		// at apply time, so a stale display-context index cannot block a
+		// valid patch.
+		if pending.StepIndex.Valid && !pending.StepID.Valid {
+			g, err := s.store.GetGuideAnyStatus(ctx, pending.GuideID)
+			if err != nil {
+				return fmt.Errorf("ecaguide: moderate update: guide lookup: %w", err)
+			}
+
+			var steps []json.RawMessage
+			if len(g.PathwaySteps) > 0 {
+				_ = json.Unmarshal(g.PathwaySteps, &steps)
+			}
+
+			if pending.StepIndex.Int32 < 0 || int(pending.StepIndex.Int32) >= len(steps) {
+				return fmt.Errorf("%w: step_index out of range (guide has %d steps)", errpkg.ErrInvalid, len(steps))
+			}
+		}
+
+		// Apply BEFORE flipping the row to approved: if the apply fails the
+		// row stays pending and the review can be retried. A status-write
+		// failure instead leaves an applied-but-pending update that a retry
+		// simply re-applies (the patch writes absolute values, so it is
+		// idempotent).
+		stepID := ""
+		if pending.StepID.Valid {
+			stepID = pending.StepID.String
+		}
+		if err := s.store.ApplyApprovedUpdateToGuide(ctx, pending.GuideID, stepID, pending.StepIndex, pending.FeeEstimate, pending.TurnaroundDays); err != nil {
+			return fmt.Errorf("ecaguide: moderate update: apply: %w", err)
+		}
+	}
+
+	if err := s.store.ModerateUpdate(ctx, id, reviewerID, status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// The WHERE's status='pending' predicate lost a concurrent
+			// review race — the row exists but was already decided.
+			return fmt.Errorf("%w: update was already reviewed", errpkg.ErrInvalid)
+		}
+
+		return err
+	}
+
+	return nil
 }
 
 // ---------------------------------------------------------------------
@@ -619,9 +770,20 @@ func updateDTOs(rows []UpdateRow) []UpdateDTO {
 			d.UserName = *u.UserName
 		}
 
+		if u.UserVerified != nil {
+			d.UserVerified = *u.UserVerified
+		}
+
+		if u.UserVerificationType != nil {
+			d.UserVerificationType = *u.UserVerificationType
+		}
+
 		if u.StepIndex.Valid {
 			v := u.StepIndex.Int32
 			d.StepIndex = &v
+		}
+		if u.StepID.Valid {
+			d.StepID = u.StepID.String
 		}
 
 		if u.FeeEstimate != nil {
@@ -703,6 +865,21 @@ func purposeList() string {
 func isJSONArray(raw json.RawMessage) bool {
 	var arr []json.RawMessage
 	return json.Unmarshal(raw, &arr) == nil
+}
+
+// effectivePathwaySteps resolves the steps array a public reader — and
+// therefore a submitting user — actually sees: the CFV repeater value when
+// it marshals back to a valid array, the typed compatibility projection
+// otherwise. Submission validation must run against this projection, never
+// the raw typed column: legacy rows carried mismatched step locators across
+// the two copies (reconciled in 001254), and CFV is canonical on reads.
+func effectivePathwaySteps(typed json.RawMessage, cfv map[string]any) json.RawMessage {
+	if steps, ok := cfv["pathway_steps"]; ok {
+		if raw, err := json.Marshal(steps); err == nil && isJSONArray(raw) {
+			return raw
+		}
+	}
+	return typed
 }
 
 func orDefault(v, def string) string {

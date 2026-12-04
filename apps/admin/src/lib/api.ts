@@ -280,6 +280,26 @@ export const walletApi = {
 	processWithdrawal: (id: string, body?: { action?: string; admin_note?: string; step_up_token?: string }) =>
 		api(`/admin/wallet/withdrawals/${id}/process`, { method: 'POST', body }),
 
+	// §58 withdrawal configuration — payout providers + fee tiers.
+	listPayoutProviders: () => api<any[]>('/admin/wallet/payout-providers'),
+	createPayoutProvider: (body: { type: string; name: string; is_active: boolean; is_default: boolean; config?: Record<string, unknown>; supported_currencies?: string[] }) =>
+		api('/admin/wallet/payout-providers', { method: 'POST', body }),
+	updatePayoutProvider: (id: string, body: { name?: string; is_active?: boolean; is_default?: boolean; config?: Record<string, unknown>; supported_currencies?: string[] }) =>
+		api(`/admin/wallet/payout-providers/${id}`, { method: 'PATCH', body }),
+	listWithdrawalFeeTiers: () => api<any[]>('/admin/wallet/withdrawal-fee-tiers'),
+	createWithdrawalFeeTier: (body: { min_amount: number; max_amount?: number | null; fee_type: string; fee_value: number; tier_mode: string; is_active: boolean; position: number }) =>
+		api('/admin/wallet/withdrawal-fee-tiers', { method: 'POST', body }),
+	updateWithdrawalFeeTier: (id: string, body: { min_amount: number; max_amount?: number | null; fee_type: string; fee_value: number; tier_mode: string; is_active: boolean; position: number }) =>
+		api(`/admin/wallet/withdrawal-fee-tiers/${id}`, { method: 'PATCH', body }),
+	deleteWithdrawalFeeTier: (id: string) => api(`/admin/wallet/withdrawal-fee-tiers/${id}`, { method: 'DELETE' }),
+
+	// Wallet recovery cases — blocked refund/clawback reversals requiring operator action.
+	listWalletRecoveryCases: (params?: string) =>
+		apiRaw<{ data: any[]; meta: { total: number; total_pages: number } }>(`/admin/wallet/recovery-cases${params ? `?${params}` : ''}`),
+	getWalletRecoveryCase: (id: string) => api<any>(`/admin/wallet/recovery-cases/${id}`),
+	retryWalletRecoveryCase: (id: string) => api(`/admin/wallet/recovery-cases/${id}/retry`, { method: 'POST' }),
+	writeOffWalletRecoveryCase: (id: string, note: string) => api(`/admin/wallet/recovery-cases/${id}/write-off`, { method: 'POST', body: { note } }),
+
 	// Currencies — for currency symbol lookup (Rule 16, BUG-022).
 	// Uses the public /currencies reference list (Section 58).
 	getCurrencies: () => api<{ code: string; symbol: string; name?: string }[]>('/currencies'),
@@ -302,6 +322,11 @@ export const treasuryApi = {
 		api<any[]>(`/admin/treasury/sweeps${params ? `?${params}` : ''}`),
 	decideSweep: (id: string, body: { decision: 'approve' | 'reject'; squads_proposal_id?: string }) =>
 		api(`/admin/treasury/sweeps/${id}/approve`, { method: 'POST', body }),
+	listRecoveryCases: (params?: string) =>
+		apiRaw<{ data: any[]; meta: { total: number; total_pages: number } }>(`/admin/stablecoin/recovery-cases${params ? `?${params}` : ''}`),
+	getRecoveryCase: (id: string) => api<{ case: any; applications: any[] }>(`/admin/stablecoin/recovery-cases/${id}`),
+	writeOffRecoveryCase: (id: string, note: string) =>
+		api(`/admin/stablecoin/recovery-cases/${id}/write-off`, { method: 'POST', body: { note } }),
 };
 
 export const authApi = {
@@ -879,6 +904,11 @@ export const spacesAdminApi = {
 		api(`/admin/spaces/${id}/status`, { method: 'PATCH', body }),
 	assignModerator: (id: string, body: { username: string }) =>
 		api(`/admin/spaces/${id}/moderators`, { method: 'POST', body }),
+	// §07 space badge grant/revoke (two-step with the verification-request review).
+	verify: (id: string, body: { verification_type?: string } = {}) =>
+		api(`/admin/spaces/${id}/verify`, { method: 'POST', body }),
+	unverify: (id: string) =>
+		api(`/admin/spaces/${id}/verify`, { method: 'DELETE' }),
 };
 
 export const tagsAdminApi = {
@@ -1285,7 +1315,7 @@ export const blogAdminApi = {
 	approvePost: (id: string) => api<unknown>(`/admin/blog/review-queue/${id}/approve`, { method: 'POST', body: {} }),
 	rejectPost: (id: string, body: { reason?: string }) =>
 		api<unknown>(`/admin/blog/review-queue/${id}/reject`, { method: 'POST', body }),
-	createPost: (body: { title: string; slug?: string; body?: string; body_html?: string; status?: string; visibility?: string }) =>
+	createPost: (body: { title: string; slug?: string; body?: string; body_html?: string; status?: string; visibility?: string; space_id?: string }) =>
 		api<unknown>('/admin/blog', { method: 'POST', body }),
 	updatePost: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/blog/${id}`, { method: 'PATCH', body }),
@@ -1390,7 +1420,10 @@ export interface ModerationOptions {
 }
 
 export const moderationAdminApi = {
-	getQueue: (params?: string) => api<unknown>(`/admin/moderation-queue${params ? `?${params}` : ''}`),
+	getQueue: (params?: string) =>
+		apiRaw<{ data?: unknown[]; meta?: { total?: number; total_pages?: number } }>(
+			`/admin/moderation-queue${params ? `?${params}` : ''}`
+		),
 	// Rule 16: moderation filter options loaded from the backend.
 	getOptions: () => api<ModerationOptions>('/admin/moderation/options'),
 	getAlerts: (params?: string) => api<unknown>(`/admin/moderation/alerts${params ? `?${params}` : ''}`),
@@ -1404,12 +1437,16 @@ export const moderationAdminApi = {
 	acknowledgeAlert: (id: string) => api<unknown>(`/admin/moderation/alerts/${id}/acknowledge`, { method: 'POST', body: {} }),
 	resolveAlert: (id: string, body: { resolution: string }) =>
 		api<unknown>(`/admin/moderation/alerts/${id}/resolve`, { method: 'POST', body }),
-	listReports: (params?: string) => api<unknown>(`/admin/reports${params ? `?${params}` : ''}`),
+	listReports: (params?: string) =>
+		apiRaw<{ data: unknown[]; meta?: { total?: number; total_pages?: number } }>(
+			`/admin/reports${params ? `?${params}` : ''}`
+		),
 	getReport: (id: string) => api<unknown>(`/admin/reports/${id}`),
 	updateReport: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/reports/${id}`, { method: 'PATCH', body }),
 	deleteReport: (id: string) => api<{ deleted: boolean }>(`/admin/reports/${id}`, { method: 'DELETE' }),
-	listAppeals: (params?: string) => api<unknown>(`/admin/appeals${params ? `?${params}` : ''}`),
+	listAppeals: (params?: string) =>
+		apiRaw<{ data?: unknown[]; meta?: { total?: number; total_pages?: number } }>(`/admin/appeals${params ? `?${params}` : ''}`),
 	getAppeal: (id: string) => api<unknown>(`/admin/appeals/${id}`),
 	updateAppeal: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/appeals/${id}`, { method: 'PATCH', body }),
@@ -1712,6 +1749,19 @@ export const mentorshipAdminApiExtended = {
 		),
 	updateConnection: (id: string, body: Record<string, unknown>) =>
 		api<unknown>(`/admin/mentorship/connections/${id}`, { method: 'PATCH', body }),
+	// §102 2026-11-28 member mentor applications — admin review queue.
+	// apiRaw: the list endpoint returns meta.total for server-side paging.
+	listApplications: (params?: string) =>
+		apiRaw<{ data: unknown[]; meta: { page: number; page_size: number; total: number } }>(
+			`/admin/mentorship/applications${params ? `?${params}` : ''}`
+		),
+	approveApplication: (id: string) =>
+		api<unknown>(`/admin/mentorship/applications/${id}/approve`, { method: 'POST', body: {} }),
+	declineApplication: (id: string, reason?: string) =>
+		api<unknown>(`/admin/mentorship/applications/${id}/decline`, {
+			method: 'POST',
+			body: { reason: reason ?? null }
+		}),
 };
 
 export const pageBuilderAdminApiExtended = {
@@ -2675,6 +2725,10 @@ export const communityLocatorAdminApi = {
 		api<unknown>(`/admin/community-locator/generate`, { method: 'POST', body }),
 	archive: (id: string) =>
 		api<unknown>(`/admin/community-locator/${id}/archive`, { method: 'PATCH', body: {} }),
+	// ADR-141 phase 2 — generates the OGA9 pairing credential. The response
+	// carries the raw credential exactly once; it is never retrievable again.
+	generatePairing: (id: string) =>
+		api<{ pairing_credential: string; display_once: boolean }>(`/admin/community-locator/${id}/pairing`, { method: 'POST', body: {} }),
 	delete: (id: string) =>
 		api<unknown>(`/admin/community-locator/${id}`, { method: 'DELETE' }),
 };

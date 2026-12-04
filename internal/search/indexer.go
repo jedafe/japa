@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/features"
+	rssmodel "github.com/jedafe/japa/internal/rss/model"
 )
 
 // maxExcerptRunes caps the excerpt stored in the search document so the
@@ -81,9 +82,14 @@ type contentDocument struct {
 	SpaceID           string   `json:"space_id"`
 	TagSlugs          []string `json:"tag_slugs"`
 	RelevantCountries []string `json:"relevant_countries"`
-	AuthorID          string   `json:"author_user_id"`   // §41 mutual-block filter (never serialized)
-	CreatedAt         int64    `json:"created_at"`       // unix timestamp for §54 ?sort=latest
-	EngagementScore   int64    `json:"engagement_score"` // weighted engagement for §54 ?sort=top
+	// §79 — story origin/destination axes, populated only for
+	// content_type=story rows so the axes are exposed for Meilisearch
+	// faceting (empty for every other content type).
+	OriginSpaceID      string `json:"origin_space_id,omitempty"`
+	DestinationSpaceID string `json:"destination_space_id,omitempty"`
+	AuthorID           string `json:"author_user_id"`   // §41 mutual-block filter (never serialized)
+	CreatedAt          int64  `json:"created_at"`       // unix timestamp for §54 ?sort=latest
+	EngagementScore    int64  `json:"engagement_score"` // weighted engagement for §54 ?sort=top
 }
 
 // IndexContent fetches the content row identified by contentID+ID and
@@ -165,6 +171,16 @@ func (ix *Indexer) IndexContent(ctx context.Context, contentID [16]byte) error {
 		EngagementScore:   int64(row.ViewCount) + int64(row.CommentCount)*3 + int64(row.ShareCount)*5 + int64(row.ReshareCount)*2,
 	}
 
+	// §79: story rows carry their canonical origin/destination axes from
+	// story_meta so filtered search can facet on them. Best-effort like the
+	// tag-slug resolution — a story whose meta row is missing still indexes,
+	// just without the facet attributes.
+	if row.ContentType == "story" {
+		origin, dest := ix.resolveStoryAxes(ctx, row.ID)
+		doc.OriginSpaceID = origin
+		doc.DestinationSpaceID = dest
+	}
+
 	if err := ix.engine.UpsertDocuments(ctx, IndexPosts, []contentDocument{doc}); err != nil {
 		return fmt.Errorf("indexing content %s: %w", doc.ID, err)
 	}
@@ -206,6 +222,30 @@ func (ix *Indexer) resolveRelevantCountries(ctx context.Context, geoSpaceID pgty
 	}
 
 	return []string{}
+}
+
+// resolveStoryAxes reads the canonical origin/destination space axes for a
+// story from story_meta (§79) through the sqlc query set — the same path as
+// resolveContentTagSlugs, so it works in both event-driven indexing and the
+// cmd/reindex bulk sweep (which never injects a pool). Best-effort: any error
+// or missing row resolves to empty strings so indexing never fails over
+// facet data.
+func (ix *Indexer) resolveStoryAxes(ctx context.Context, contentID pgtype.UUID) (string, string) {
+	meta, err := ix.latest.GetStoryMetaByContent(ctx, contentID)
+	if err != nil {
+		return "", ""
+	}
+
+	originStr, destStr := "", ""
+	if meta.OriginSpaceID.Valid {
+		originStr = meta.OriginSpaceID.String()
+	}
+
+	if meta.DestinationSpaceID.Valid {
+		destStr = meta.DestinationSpaceID.String()
+	}
+
+	return originStr, destStr
 }
 
 // resolveContentTagSlugs returns the slugs of all tags attached to the given
@@ -374,16 +414,12 @@ func stripHTMLTags(s string) string {
 // should open. Unknown types fall back to the generic content path so a new
 // type never produces a broken link — it just routes to the content viewer.
 func contentURL(contentType, slug string) string {
-	switch contentType {
-	case "blog_post":
-		return "/blog/" + slug
-	case "discussion", "forum_thread":
-		return "/thread/" + slug
-	case "page":
+	// Page Builder pages are canonical at the root-level /{slug}; every
+	// other type resolves through the shared ADR-058 route-prefix map.
+	if contentType == "page" {
 		return "/" + slug
-	default:
-		return "/content/" + slug
 	}
+	return rssmodel.LinkPathFor(contentType) + slug
 }
 
 // ---------------------------------------------------------------------------
@@ -490,14 +526,17 @@ func (ix *Indexer) IndexForumThread(ctx context.Context, threadID [16]byte) erro
 type spaceDocument struct {
 	ID string `json:"id"`
 
-	Name        string `json:"title"`
-	Slug        string `json:"slug"`
-	Description string `json:"excerpt"`
-	Level       string `json:"level"`
-	Status      string `json:"status"`
-	ParentID    string `json:"parent_id"`
-	URL         string `json:"url"`
-	CreatedAt   int64  `json:"created_at"` // unix timestamp for §54 ?sort=latest
+	Name             string `json:"title"`
+	Slug             string `json:"slug"`
+	Description      string `json:"excerpt"`
+	Level            string `json:"level"`
+	Status           string `json:"status"`
+	ParentID         string `json:"parent_id"`
+	MemberCount      int32  `json:"member_count"`
+	Verified         bool   `json:"verified"`
+	VerificationType string `json:"verification_type,omitempty"`
+	URL              string `json:"url"`
+	CreatedAt        int64  `json:"created_at"` // unix timestamp for §54 ?sort=latest
 }
 
 // IndexSpace fetches a space and upserts it into the spaces index.
@@ -529,17 +568,25 @@ func (ix *Indexer) IndexSpace(ctx context.Context, spaceID [16]byte) error {
 		desc = *row.Description
 	}
 
+	vtype := ""
+	if row.VerificationType != nil {
+		vtype = *row.VerificationType
+	}
+
 	doc := spaceDocument{
 		ID: row.ID.String(),
 
-		Name:        row.Name,
-		Slug:        row.Slug,
-		Description: desc,
-		Level:       row.Level,
-		Status:      row.Status,
-		ParentID:    row.ParentID.String(),
-		URL:         "/spaces/" + row.Slug,
-		CreatedAt:   row.CreatedAt.Time.Unix(),
+		Name:             row.Name,
+		Slug:             row.Slug,
+		Description:      desc,
+		Level:            row.Level,
+		Status:           row.Status,
+		ParentID:         row.ParentID.String(),
+		MemberCount:      row.MemberCount,
+		Verified:         row.Verified,
+		VerificationType: vtype,
+		URL:              "/spaces/" + row.Slug,
+		CreatedAt:        row.CreatedAt.Time.Unix(),
 	}
 
 	docs := []spaceDocument{doc}
@@ -1210,6 +1257,194 @@ func (ix *Indexer) IndexDocPage(ctx context.Context, pageID [16]byte) error {
 }
 
 // ---------------------------------------------------------------------------
+// Wiki Page Indexer (§80, §13)
+// ---------------------------------------------------------------------------
+
+// wikiPageDocument is the shape stored in the wiki_pages index. Field names
+// deliberately mirror the shared search mapper contract (title/excerpt/url)
+// while carrying wiki-specific category/space labels for filtering and display.
+type wikiPageDocument struct {
+	ID                string   `json:"id"`
+	Title             string   `json:"title"`
+	Slug              string   `json:"slug"`
+	Excerpt           string   `json:"excerpt"`
+	URL               string   `json:"url"`
+	Status            string   `json:"status"`
+	Category          string   `json:"category"`
+	SpaceID           string   `json:"space_id"`
+	SpaceSlug         string   `json:"space_slug"`
+	SpaceName         string   `json:"space_name"`
+	EntityType        string   `json:"entity_type,omitempty"`
+	EntitySlug        string   `json:"entity_slug,omitempty"`
+	RelevantCountries []string `json:"relevant_countries"`
+	CreatedAt         int64    `json:"created_at"`
+}
+
+// IndexWikiPage fetches one wiki page plus its latest approved prose and
+// upserts it into the wiki_pages index. Public readability is enforced here
+// rather than in the listing query so every lifecycle path converges on the
+// same delete-on-ineligible behavior. Unlike RAG, is_locked is not a
+// visibility gate: locked pages are still readable, just not community-editable.
+func (ix *Indexer) IndexWikiPage(ctx context.Context, pageID [16]byte) error {
+	if ix.engine == nil {
+		slog.Warn("search:index: no search engine, skipping")
+		return nil
+	}
+
+	id := pgtype.UUID{Bytes: pageID, Valid: true}
+	row, err := ix.latest.GetWikiPageSearchDocument(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ix.DeleteDocument(ctx, IndexWikiPages, pageID)
+		}
+		return fmt.Errorf("fetching wiki page for index: %w", err)
+	}
+
+	deleteStale := func() error { return ix.DeleteDocument(ctx, IndexWikiPages, pageID) }
+
+	// §13/§80: only materialized pages with approved prose are searchable.
+	// Empty shells and fields-only revisions remain useful wiki pages, but
+	// must not flood universal search with contentless hits.
+	if !row.IsActive || row.DeletedAt.Valid || strings.TrimSpace(row.ApprovedContent) == "" {
+		return deleteStale()
+	}
+
+	excerpt := buildExcerpt(row.ApprovedContent)
+	if excerpt == "" {
+		return deleteStale()
+	}
+
+	doc := wikiPageDocument{
+		ID:        row.ID.String(),
+		Title:     row.Title,
+		Slug:      row.Slug,
+		Excerpt:   excerpt,
+		Status:    "active",
+		Category:  row.Category,
+		CreatedAt: row.CreatedAt.Time.Unix(),
+	}
+
+	// Space-bound pages are the common destination-wiki form. Entity-bound
+	// pages canonicalize through /wiki/e/{type}/{entity}/{page}.
+	if row.SpaceID.Valid {
+		if row.SpaceSlug == "" || row.SpaceStatus != "active" || row.SpaceVisibility != "public" || wikiSpaceDeleted(row.SpaceDeleted) {
+			return deleteStale()
+		}
+		doc.URL = "/wiki/" + row.SpaceSlug + "/" + row.Slug
+		doc.SpaceID = row.SpaceID.String()
+		doc.SpaceSlug = row.SpaceSlug
+		doc.SpaceName = row.SpaceName
+		doc.RelevantCountries = ix.resolveRelevantCountries(ctx, row.SpaceID)
+	} else if row.EntityType != nil && row.EntityID.Valid {
+		url, entitySlug, parentSpaceID, ok := ix.resolveWikiEntityURL(ctx, *row.EntityType, row.EntityID, row.Slug)
+		if !ok {
+			return deleteStale()
+		}
+		doc.URL = url
+		doc.EntityType = *row.EntityType
+		doc.EntitySlug = entitySlug
+		doc.RelevantCountries = ix.resolveRelevantCountries(ctx, parentSpaceID)
+	} else {
+		return deleteStale()
+	}
+
+	if err := ix.engine.UpsertDocuments(ctx, IndexWikiPages, []wikiPageDocument{doc}); err != nil {
+		return fmt.Errorf("indexing wiki page %s: %w", doc.ID, err)
+	}
+
+	slog.Info("search:index: wiki page indexed", "wiki_page_id", doc.ID, "title", doc.Title)
+	return nil
+}
+
+// resolveWikiEntityURL resolves the canonical public URL for an entity-bound
+// wiki page. The backing entity must still be live; the type key follows the
+// same discriminator-aware canonicalization as the wiki/sitemap resolver.
+func (ix *Indexer) resolveWikiEntityURL(ctx context.Context, kind string, entityID pgtype.UUID, pageSlug string) (url, entitySlug string, parentSpaceID pgtype.UUID, ok bool) {
+	ref, err := ix.latest.ResolveWikiEntityRefByID(ctx, gen.ResolveWikiEntityRefByIDParams{
+		EntityKind: kind,
+		EntityID:   entityID,
+	})
+	if err != nil {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	entitySlug = searchInterfaceString(ref.EntitySlug)
+	if entitySlug == "" {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	types, err := ix.latest.ListEntityWikiTypesByKind(ctx, &kind)
+	if err != nil || len(types) == 0 {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	typeSlug := canonicalWikiTypeSlug(searchInterfaceString(ref.Discriminator), types)
+	if typeSlug == "" {
+		return "", "", pgtype.UUID{}, false
+	}
+
+	return "/wiki/e/" + typeSlug + "/" + entitySlug + "/" + pageSlug, entitySlug, ref.ParentSpaceID, true
+}
+
+// canonicalWikiTypeSlug picks the discriminator-specific wiki type when it
+// matches, then the generic undiscriminated type, then the first seeded type.
+func canonicalWikiTypeSlug(entityDiscriminator string, types []gen.ListEntityWikiTypesByKindRow) string {
+	generic := ""
+	for _, typ := range types {
+		disc := wikiDiscriminatorValue(typ.EntityDiscriminator)
+		if disc == "" {
+			if generic == "" {
+				generic = typ.Slug
+			}
+			continue
+		}
+		if entityDiscriminator != "" && disc == entityDiscriminator {
+			return typ.Slug
+		}
+	}
+	if generic != "" {
+		return generic
+	}
+	if len(types) > 0 {
+		return types[0].Slug
+	}
+	return ""
+}
+
+func wikiDiscriminatorValue(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	for _, v := range m {
+		return v
+	}
+	return ""
+}
+
+func searchInterfaceString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	default:
+		return ""
+	}
+}
+
+// wikiSpaceDeleted interprets the text projection of spaces.deleted_at in
+// GetWikiPageSearchDocument. sqlc cannot infer the COALESCE text type through
+// the LEFT JOIN, so the row reaches us as any; any non-empty timestamp means
+// the parent space is tombstoned.
+func wikiSpaceDeleted(v any) bool {
+	return searchInterfaceString(v) != ""
+}
+
+// ---------------------------------------------------------------------------
 // Bulk Reindex
 // ---------------------------------------------------------------------------
 
@@ -1230,6 +1465,7 @@ type ReindexSummary struct {
 	AcademyTrack int `json:"academy_track"`
 	DocPage      int `json:"doc_page"`
 	Organization int `json:"organization"`
+	WikiPage     int `json:"wiki_page"`
 	Errors       int `json:"errors"`
 }
 
@@ -1246,6 +1482,7 @@ var reindexManagedIndexes = []string{
 	IndexAcademyTracks,
 	IndexDocPages,
 	IndexOrganizations,
+	IndexWikiPages,
 }
 
 // ReindexAll iterates every entity for the given platform and upserts it into
@@ -1270,13 +1507,16 @@ func (ix *Indexer) ReindexAll(ctx context.Context) (any, error) {
 
 	summary := &ReindexSummary{}
 
-	// Contents — cursor-paginated by created_at.
+	// Contents — composite (created_at, id) cursor-paginated; rows sharing a
+	// batch-boundary timestamp would otherwise be skipped from the index.
 	contentCursor := pgtype.Timestamptz{}
+	contentCursorID := pgtype.UUID{}
 
 	for {
 		rows, err := ix.read.ListContents(ctx, gen.ListContentsParams{
 			Q:               "",
 			CursorCreatedAt: contentCursor,
+			CursorID:        contentCursorID,
 			PageLimit:       reindexBatchSize,
 		})
 		if err != nil {
@@ -1300,18 +1540,21 @@ func (ix *Indexer) ReindexAll(ctx context.Context) (any, error) {
 		if len(rows) < reindexBatchSize {
 			break
 		}
-		// Advance cursor — the last row's created_at (if present) drives the
-		// next page. ListContents orders by created_at DESC.
+		// Advance the composite cursor — the last row's (created_at, id)
+		// drives the next page. ListContents orders by created_at DESC, id DESC.
 		last := rows[len(rows)-1]
 		contentCursor = last.CreatedAt
+		contentCursorID = last.ID
 	}
 
-	// Forum threads — cursor-paginated by created_at.
+	// Forum threads — composite (created_at, id) cursor, same as contents.
 	threadCursor := pgtype.Timestamptz{}
+	threadCursorID := pgtype.UUID{}
 
 	for {
 		rows, err := ix.read.ListForumThreads(ctx, gen.ListForumThreadsParams{
 			CursorCreatedAt: threadCursor,
+			CursorID:        threadCursorID,
 			PageLimit:       reindexBatchSize,
 		})
 		if err != nil {
@@ -1338,6 +1581,7 @@ func (ix *Indexer) ReindexAll(ctx context.Context) (any, error) {
 
 		last := rows[len(rows)-1]
 		threadCursor = last.CreatedAt
+		threadCursorID = last.ID
 	}
 
 	// Tags (/tags surface) — offset-paginated. Forum tags share the same
@@ -1490,6 +1734,44 @@ func (ix *Indexer) ReindexAll(ctx context.Context) (any, error) {
 				summary.DocPage++
 			}
 		}
+	}
+
+	// Wiki pages — composite (created_at, id) cursor, unfiltered because
+	// IndexWikiPage owns the public readability/delete-on-ineligible gate.
+	wikiCursor := pgtype.Timestamptz{}
+	wikiCursorID := pgtype.UUID{}
+
+	for {
+		rows, err := ix.read.ListWikiPageSearchIDs(ctx, gen.ListWikiPageSearchIDsParams{
+			CursorCreatedAt: wikiCursor,
+			CursorID:        wikiCursorID,
+			PageLimit:       reindexBatchSize,
+		})
+		if err != nil {
+			slog.Warn("search:reindex: listing wiki pages failed", "error", err)
+
+			summary.Errors++
+
+			break
+		}
+
+		for _, row := range rows {
+			if err := ix.IndexWikiPage(ctx, row.ID.Bytes); err != nil {
+				slog.Warn("search:reindex: wiki page failed", "id", row.ID, "error", err)
+
+				summary.Errors++
+			} else {
+				summary.WikiPage++
+			}
+		}
+
+		if len(rows) < reindexBatchSize {
+			break
+		}
+
+		last := rows[len(rows)-1]
+		wikiCursor = last.CreatedAt
+		wikiCursorID = last.ID
 	}
 
 	// Organizations — offset-paginated via ListOrganizations with empty filters.

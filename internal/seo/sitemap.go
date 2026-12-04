@@ -1303,7 +1303,7 @@ func (h *SitemapHandler) ValidateSEO(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	_ = json.NewEncoder(w).Encode(errpkg.NormalizeJSON(map[string]any{
 		"data": map[string]any{
 			"id":               contentID,
 			"type":             contentType,
@@ -1320,7 +1320,7 @@ func (h *SitemapHandler) ValidateSEO(w http.ResponseWriter, r *http.Request) {
 			"issues":           issues,
 			"score":            score,
 		},
-	})
+	}))
 }
 
 // excerpt returns the first n characters of body with HTML/markdown noise

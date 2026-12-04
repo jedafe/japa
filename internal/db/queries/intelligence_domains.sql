@@ -192,8 +192,8 @@ WHERE id = $1;
 SELECT * FROM remittance_rates
 WHERE intel_record_id IS NOT NULL
  AND ($1::timestamptz IS NULL
- OR created_at < $1
- OR (created_at = $1 AND id < $2))
+ OR fetched_at < $1
+ OR (fetched_at = $1 AND id < $2))
  AND ($3::timestamptz IS NULL OR fetched_at >= $3)
 ORDER BY fetched_at DESC, id DESC
 LIMIT $4;

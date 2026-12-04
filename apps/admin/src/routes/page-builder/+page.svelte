@@ -181,7 +181,7 @@
 			const params = new URLSearchParams();
 			params.set('page_size', String(pageSize));
 			// EntityPage's page is 0-based; the API's `page` is 1-based.
-			params.set('page', String(page + 1));
+			params.set('page', String(page));
 			if (sort) {
 				const [key, dir] = sort.split(':');
 				params.set('sort', key);

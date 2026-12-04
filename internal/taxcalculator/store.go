@@ -169,7 +169,7 @@ FROM tax_obligation_guides g
 LEFT JOIN spaces os ON os.id = g.origin_space_id
 LEFT JOIN spaces ds ON ds.id = g.destination_space_id
 WHERE %s
-ORDER BY g.updated_at DESC
+ORDER BY g.updated_at DESC, g.id
 LIMIT $%d OFFSET $%d
 `, whereClause, argIdx, argIdx+1)
 

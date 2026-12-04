@@ -34,6 +34,11 @@
 	import { extractToc, tocHidden, type TocItem } from '#lib/utils/toc.js';
 	import { imgLightbox } from '#lib/lightbox.svelte.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	let { data }: { data: PageData } = $props();
 
@@ -213,7 +218,7 @@
 		return c && typeof c === 'object' ? tiptapDocFirstImageSrc(c as TipTapDoc) : undefined;
 	});
 	const ogImage = $derived.by(() => {
-		const o = page.url.origin;
+		const o = siteOrigin;
 		return (
 			ogMediaUrl(o, data.spaceDetail?.header_url) ||
 			ogMediaUrl(o, firstImg) ||
@@ -221,7 +226,7 @@
 			(data.page?.id ? ogCardUrl(o, data.page.id) : ogCardUrl(o, `wiki-space:${data.spaceSlug}`))
 		);
 	});
-	const canonicalUrl = $derived(page.url.origin + page.url.pathname);
+	const canonicalUrl = $derived(siteOrigin + page.url.pathname);
 	// Article + BreadcrumbList JSON-LD (Section 26 — wiki pages are
 	// hierarchical articles under their destination space index).
 	const wikiArticleJsonLd = $derived(
@@ -235,7 +240,7 @@
 					image: ogImage || undefined,
 					dateModified: data.page.updated_at || undefined,
 					author: { '@type': 'Organization', name: siteName() },
-					publisher: { '@type': 'Organization', name: siteName(), url: page.url.origin },
+					publisher: { '@type': 'Organization', name: siteName(), url: siteOrigin },
 					mainEntityOfPage: { '@type': 'WebPage', '@id': canonicalUrl },
 					about: { '@type': 'Place', name: spaceName }
 				}
@@ -246,19 +251,19 @@
 	// rather than a flat Home → space → page triple.
 	const wikiBreadcrumbJsonLd = $derived(
 		breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: t('wiki.heading', 'Wiki'), path: `${page.url.origin}/wiki` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` },
 			...(data.page?.ancestors ?? []).map((anc) => ({
 				name: anc.name,
-				path: `${page.url.origin}/wiki/${encodeURIComponent(anc.slug)}`
+				path: `${siteOrigin}/wiki/${encodeURIComponent(anc.slug)}`
 			})),
 			{
 				name: spaceName,
-				path: `${page.url.origin}/wiki/${encodeURIComponent(data.spaceSlug)}`
+				path: `${siteOrigin}/wiki/${encodeURIComponent(data.spaceSlug)}`
 			},
 			...(data.page?.parents ?? []).map((par) => ({
 				name: par.title,
-				path: `${page.url.origin}/wiki/${encodeURIComponent(data.spaceSlug)}/${encodeURIComponent(par.slug)}`
+				path: `${siteOrigin}/wiki/${encodeURIComponent(data.spaceSlug)}/${encodeURIComponent(par.slug)}`
 			})),
 			{ name: data.page?.title ?? data.pageSlug, path: canonicalUrl }
 		])
@@ -468,6 +473,7 @@
 		spaceId={spaceId}
 		spaceLevel={spaceLevel}
 		pages={sidebarPages}
+		guides={data.guideSample}
 		currentPageSlug={data.pageSlug}
 		toc={sidebarToc}
 		wikiOnly={data.spaceDetail?.wiki_only ?? false}

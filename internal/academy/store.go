@@ -15,6 +15,7 @@ import (
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/media"
+	"github.com/jedafe/japa/internal/slugredirect"
 )
 
 // Store provides direct pgx CRUD for learning tracks, modules, lessons,
@@ -239,10 +240,12 @@ LIMIT $2
 
 // GetTrackBySlug retrieves a track by its slug.
 func (s *Store) GetTrackBySlug(ctx context.Context, slug string) (*Track, error) {
-	r, err := s.read.GetAcademyTrackBySlug(ctx,
-
-		slug,
-	)
+	r, err := s.read.GetAcademyTrackBySlug(ctx, slug)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "academy_track", slug); ok {
+			r, err = s.read.GetAcademyTrackBySlug(ctx, renamed)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get track by slug: %w", err)
 	}
@@ -692,10 +695,14 @@ func formatTrackDuration(totalMinutes int) (label, iso string) {
 
 // GetModuleBySlug retrieves a module by its slug.
 func (s *Store) GetModuleBySlug(ctx context.Context, trackID pgtype.UUID, slug string) (*Module, error) {
-	r, err := s.read.GetAcademyModuleBySlug(ctx, gen.GetAcademyModuleBySlugParams{
-		TrackID: trackID,
-		Slug:    slug,
-	})
+	params := gen.GetAcademyModuleBySlugParams{TrackID: trackID, Slug: slug}
+	r, err := s.read.GetAcademyModuleBySlug(ctx, params)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "academy_module", slug); ok {
+			params.Slug = renamed
+			r, err = s.read.GetAcademyModuleBySlug(ctx, params)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get module by slug: %w", err)
 	}
@@ -962,10 +969,14 @@ func (s *Store) ListLessonsByModule(ctx context.Context, moduleID pgtype.UUID) (
 
 // GetLessonBySlug retrieves a lesson by its slug.
 func (s *Store) GetLessonBySlug(ctx context.Context, moduleID pgtype.UUID, slug string) (*Lesson, error) {
-	r, err := s.read.GetAcademyLessonBySlug(ctx, gen.GetAcademyLessonBySlugParams{
-		ModuleID: moduleID,
-		Slug:     slug,
-	})
+	params := gen.GetAcademyLessonBySlugParams{ModuleID: moduleID, Slug: slug}
+	r, err := s.read.GetAcademyLessonBySlug(ctx, params)
+	if err != nil && errors.Is(err, pgx.ErrNoRows) {
+		if renamed, ok := slugredirect.Resolve(ctx, s.read, "academy_lesson", slug); ok {
+			params.Slug = renamed
+			r, err = s.read.GetAcademyLessonBySlug(ctx, params)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get lesson by slug: %w", err)
 	}

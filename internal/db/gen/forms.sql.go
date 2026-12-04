@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -103,10 +104,10 @@ RETURNING id, form_id, title, position, config
 `
 
 type CreateFormStepParams struct {
-	FormID   pgtype.UUID `json:"form_id"`
-	Title    string      `json:"title"`
-	Position int32       `json:"position"`
-	Config   []byte      `json:"config"`
+	FormID   pgtype.UUID     `json:"form_id"`
+	Title    string          `json:"title"`
+	Position int32           `json:"position"`
+	Config   json.RawMessage `json:"config"`
 }
 
 func (q *Queries) CreateFormStep(ctx context.Context, arg CreateFormStepParams) (FormStep, error) {
@@ -134,12 +135,12 @@ RETURNING id, form_id, user_id, ip_address, field_values, status, payment_id, cr
 `
 
 type CreateFormSubmissionParams struct {
-	FormID      pgtype.UUID   `json:"form_id"`
-	UserID      pgtype.UUID   `json:"user_id"`
-	IpAddress   *netip.Prefix `json:"ip_address"`
-	FieldValues []byte        `json:"field_values"`
-	Status      string        `json:"status"`
-	PaymentID   pgtype.UUID   `json:"payment_id"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	UserID      pgtype.UUID     `json:"user_id"`
+	IpAddress   *netip.Prefix   `json:"ip_address"`
+	FieldValues json.RawMessage `json:"field_values"`
+	Status      string          `json:"status"`
+	PaymentID   pgtype.UUID     `json:"payment_id"`
 }
 
 type CreateFormSubmissionRow struct {
@@ -147,7 +148,7 @@ type CreateFormSubmissionRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -183,10 +184,10 @@ RETURNING id, form_id, trigger_type, config, position
 `
 
 type CreateFormSubmissionTriggerParams struct {
-	FormID      pgtype.UUID `json:"form_id"`
-	TriggerType string      `json:"trigger_type"`
-	Config      []byte      `json:"config"`
-	Position    int32       `json:"position"`
+	FormID      pgtype.UUID     `json:"form_id"`
+	TriggerType string          `json:"trigger_type"`
+	Config      json.RawMessage `json:"config"`
+	Position    int32           `json:"position"`
 }
 
 func (q *Queries) CreateFormSubmissionTrigger(ctx context.Context, arg CreateFormSubmissionTriggerParams) (FormSubmissionTrigger, error) {
@@ -278,7 +279,7 @@ type GetFormByIDRow struct {
 	IsSystem             bool               `json:"is_system"`
 	FormType             string             `json:"form_type"`
 	SubmissionFeeCredits int32              `json:"submission_fee_credits"`
-	ScoringConfig        []byte             `json:"scoring_config"`
+	ScoringConfig        json.RawMessage    `json:"scoring_config"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -309,7 +310,7 @@ SELECT id, space_id, name, slug, description, is_multi_step,
  submit_label, success_message, status, is_system, form_type,
  submission_fee_credits, created_at
 FROM forms
-WHERE slug = $1
+WHERE LOWER(slug) = LOWER($1)
 `
 
 type GetFormBySlugRow struct {
@@ -360,7 +361,7 @@ type GetFormSubmissionByIDRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -393,7 +394,7 @@ type GetFormSubmissionByPaymentIDRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -514,7 +515,7 @@ type ListFormSubmissionsByFormRow struct {
 	FormID      pgtype.UUID        `json:"form_id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	IpAddress   *netip.Prefix      `json:"ip_address"`
-	FieldValues []byte             `json:"field_values"`
+	FieldValues json.RawMessage    `json:"field_values"`
 	Status      string             `json:"status"`
 	PaymentID   pgtype.UUID        `json:"payment_id"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
@@ -762,12 +763,12 @@ RETURNING id, form_id, title, position, config
 `
 
 type UpdateFormStepParams struct {
-	Title        string      `json:"title"`
-	Position     int32       `json:"position"`
-	UpdateConfig bool        `json:"update_config"`
-	Config       []byte      `json:"config"`
-	ID           pgtype.UUID `json:"id"`
-	FormID       pgtype.UUID `json:"form_id"`
+	Title        string          `json:"title"`
+	Position     int32           `json:"position"`
+	UpdateConfig bool            `json:"update_config"`
+	Config       json.RawMessage `json:"config"`
+	ID           pgtype.UUID     `json:"id"`
+	FormID       pgtype.UUID     `json:"form_id"`
 }
 
 func (q *Queries) UpdateFormStep(ctx context.Context, arg UpdateFormStepParams) (FormStep, error) {
@@ -849,11 +850,11 @@ RETURNING id, form_id, trigger_type, config, position
 `
 
 type UpdateFormSubmissionTriggerParams struct {
-	TriggerType string      `json:"trigger_type"`
-	Config      []byte      `json:"config"`
-	Position    int32       `json:"position"`
-	ID          pgtype.UUID `json:"id"`
-	FormID      pgtype.UUID `json:"form_id"`
+	TriggerType string          `json:"trigger_type"`
+	Config      json.RawMessage `json:"config"`
+	Position    int32           `json:"position"`
+	ID          pgtype.UUID     `json:"id"`
+	FormID      pgtype.UUID     `json:"form_id"`
 }
 
 func (q *Queries) UpdateFormSubmissionTrigger(ctx context.Context, arg UpdateFormSubmissionTriggerParams) (FormSubmissionTrigger, error) {

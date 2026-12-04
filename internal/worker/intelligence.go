@@ -33,6 +33,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/sources"
 	"github.com/jedafe/japa/internal/intelligence/stores"
 	"github.com/jedafe/japa/internal/intelligence/textprep"
+	rssmodel "github.com/jedafe/japa/internal/rss/model"
 )
 
 // ---------------------------------------------------------------------------
@@ -1164,7 +1165,7 @@ func classifyChannelFetchFailure(ctx context.Context, logPrefix string, ch gen.I
 	intelReleaseChannelLock(ctx, channelIDStr, "")
 
 	noteErr := func() {
-		_ = intelSourcesStore.NoteChannelError(ctx, gen.NoteIntelChannelErrorParams{
+		_ = intelSourcesStore.NoteChannelFetchAttemptError(ctx, gen.NoteIntelChannelFetchAttemptErrorParams{
 			ID:               ch.ID,
 			LastErrorMessage: strPtr(fetchErr.Error()),
 		})
@@ -3734,7 +3735,7 @@ func HandleIntelDiscoveryFanout(ctx context.Context, t *asynq.Task) error {
 		if cid, cerr := scanUUID(p.ContentID); cerr == nil {
 			if row, rerr := intelDiscoveryDeps.GetContentByID(ctx, cid); rerr == nil {
 				if row.Slug != "" {
-					actionURL = "/content/" + row.Slug
+					actionURL = rssmodel.LinkPathFor(row.ContentType) + row.Slug
 				}
 
 				if !spaceID.Valid && row.GeoSpaceID.Valid {

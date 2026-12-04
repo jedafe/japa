@@ -54,12 +54,29 @@ func TestSlugify(t *testing.T) {
 		{"   ", "untitled"},
 		{"Numbers 123 and Text", "numbers-123-and-text"},
 		{"Nigerian-Job-Postings", "nigerian-job-postings"},
+		{"Côte d'Ivoire", "cote-divoire"},
+		{"Sant Julià de Lòria", "sant-julia-de-loria"},
+		{"under_score and/slash", "under-score-and-slash"},
 	}
 	for _, tt := range tests {
 		got := Slugify(tt.input)
 		if got != tt.want {
 			t.Errorf("Slugify(%q) = %q, want %q", tt.input, got, tt.want)
 		}
+	}
+}
+
+func TestSlugifyMaxLength(t *testing.T) {
+	t.Parallel()
+
+	got := Slugify(repeat("a", 100))
+	if len(got) != MaxSlugLength {
+		t.Fatalf("len(Slugify(100 chars)) = %d, want %d", len(got), MaxSlugLength)
+	}
+
+	got = Slugify(repeat("a", MaxSlugLength) + "-tail")
+	if len(got) > MaxSlugLength || got[len(got)-1] == '-' {
+		t.Fatalf("truncated slug %q (len %d) exceeds limit or ends in hyphen", got, len(got))
 	}
 }
 

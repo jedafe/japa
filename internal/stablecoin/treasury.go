@@ -95,39 +95,78 @@ func (s *Service) SettleTipBacked(ctx context.Context, tipID, recipientUserID pg
 	if assets := s.assetList(ctx); len(assets) > 0 {
 		asset = assets[0] // configured rail asset — the hot wallet must hold it
 	}
-	res, err := s.provider.Transfer(ctx, hot.Locator, TransferInput{
-		Asset:         asset,
-		RecipientAddr: w.Address,
-		AmountMinor:   minor,
-		Idempotency:   "tip:fiat:" + tipID.String(),
-		Reference:     "tip:" + tipID.String(),
-		// Empty Signer — the treasury hot wallet is platform-custodial;
-		// the API key signs directly (no delegated scope needed).
-		Signer: "",
-	})
-	if err != nil {
-		return false, fmt.Errorf("stablecoin: treasury tip send: %w", err)
+	transferMinor := minor
+	var settlement *BackedTipSettlement
+	if rs := s.recovery(); rs != nil {
+		var walletID pgtype.UUID
+		if err := walletID.Scan(w.ID); err != nil {
+			return false, fmt.Errorf("stablecoin: recipient wallet id: %w", err)
+		}
+		settlement, err = rs.PrepareTipSettlement(ctx, PrepareTipSettlementInput{
+			TipID: tipID, RecipientUserID: recipientUserID, WalletID: walletID,
+			Chain: w.Chain, Asset: asset, AmountMinor: minor,
+		})
+		if err != nil {
+			return false, fmt.Errorf("stablecoin: prepare backed tip settlement: %w", err)
+		}
+		if settlement.Status == recoverySettlementSubmitted {
+			return true, nil // idempotent retry after the send was already accepted
+		}
+		transferMinor = settlement.TransferMinor
 	}
 
-	// Mirror the inbound leg now so the member's feed shows it immediately;
-	// the webhook/reconcile path confirms it onchain-side (dedupe by sig).
-	// A signature-less submission mirrors nothing — a NULL-sig row can
-	// never transition by sig and would duplicate the webhook's insert.
-	if res.TxSignature == "" {
+	txSig := ""
+	if transferMinor > 0 {
+		res, err := s.provider.Transfer(ctx, hot.Locator, TransferInput{
+			Asset:         asset,
+			RecipientAddr: w.Address,
+			AmountMinor:   transferMinor,
+			Idempotency:   "tip:fiat:" + tipID.String(),
+			Reference:     "tip:" + tipID.String(),
+			// Empty Signer — the treasury hot wallet is platform-custodial;
+			// the API key signs directly (no delegated scope needed).
+			Signer: "",
+		})
+		if err != nil {
+			return false, fmt.Errorf("stablecoin: treasury tip send: %w", err)
+		}
+		txSig = res.TxSignature
+	}
+
+	if settlement != nil {
+		// Provider acceptance (or a fully netted zero-transfer settlement) is
+		// the point at which the recipient has received economic value. Apply
+		// reserved netting exactly once before marking the plan submitted; a
+		// failure here retries safely through the provider idempotency key.
+		if settlement.RecoveryMinor > 0 {
+			if err := s.recovery().FinalizeTipRecoveryApplications(ctx, tipID); err != nil {
+				return false, fmt.Errorf("stablecoin: finalize tip recovery: %w", err)
+			}
+		}
+		if err := s.recovery().MarkTipSettlementSubmitted(ctx, tipID, txSig); err != nil {
+			return false, fmt.Errorf("stablecoin: mark tip settlement submitted: %w", err)
+		}
+	}
+
+	// Mirror the actual onchain inbound leg now so the member's feed shows it
+	// immediately; netted recovery never leaves treasury and therefore is not
+	// an onchain inflow. A zero-transfer fully netted settlement mirrors no row.
+	if txSig == "" || transferMinor == 0 {
 		return true, nil
 	}
+	creditsIn := int64(math.Round(float64(transferMinor) * rate / 1_000_000))
 	if _, err := s.store.InsertActivity(ctx, Activity{
 		WalletID:      w.ID,
 		Direction:     "in",
 		Kind:          ActivityTipIn,
-		Asset:         AssetUSDC,
-		AmountMinor:   minor,
-		CreditsAmount: netCredits,
-		TxSignature:   res.TxSignature,
+		Asset:         asset,
+		AmountMinor:   transferMinor,
+		CreditsAmount: creditsIn,
+		TxSignature:   txSig,
 		Status:        "pending",
 		OccurredAt:    time.Now().UTC(),
 	}); err != nil {
-		slog.Warn("stablecoin: tip mirror insert failed", "tip_id", tipID, "sig", res.TxSignature, "error", err)
+		slog.Warn("stablecoin: tip mirror insert failed", "tip_id", tipID, "sig", txSig, "error", err)
 	}
 	return true, nil
 }

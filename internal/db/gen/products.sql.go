@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -27,7 +28,7 @@ const adminCountProducts = `-- name: AdminCountProducts :one
 SELECT count(*)
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
-WHERE ($1::text = '' OR t.slug = $1)
+WHERE ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\' OR p.slug ILIKE '%' || $2 || '%' ESCAPE '\')
   AND ($3::text = 'all'
        OR ($3 = 'deleted' AND p.deleted_at IS NOT NULL)
@@ -68,7 +69,7 @@ SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.description,
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE p.slug = $1
+WHERE LOWER(p.slug) = LOWER($1)
 `
 
 type AdminGetProductBySlugRow struct {
@@ -145,7 +146,7 @@ type AdminListProductTypesRow struct {
 	Label        string             `json:"label"`
 	Icon         *string            `json:"icon"`
 	IsEnabled    bool               `json:"is_enabled"`
-	Config       []byte             `json:"config"`
+	Config       json.RawMessage    `json:"config"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 	ProductCount int64              `json:"product_count"`
@@ -194,7 +195,7 @@ SELECT p.id, p.slug, p.name, p.tagline, p.website_url, p.pricing_model,
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE ($1::text = '' OR t.slug = $1)
+WHERE ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\' OR p.slug ILIKE '%' || $2 || '%' ESCAPE '\')
   AND ($3::text = 'all'
        OR ($3 = 'deleted' AND p.deleted_at IS NOT NULL)
@@ -290,7 +291,7 @@ SELECT count(*)
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 WHERE p.deleted_at IS NULL
-  AND ($1::text = '' OR t.slug = $1)
+  AND ($1::text = '' OR LOWER(t.slug) = LOWER($1))
   AND ($2::text = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\')
 `
 
@@ -340,7 +341,7 @@ func (q *Queries) DeleteProductGalleryNotIn(ctx context.Context, arg DeleteProdu
 }
 
 const deleteProductType = `-- name: DeleteProductType :execrows
-DELETE FROM product_types WHERE slug = $1
+DELETE FROM product_types WHERE LOWER(slug) = LOWER($1)
 `
 
 func (q *Queries) DeleteProductType(ctx context.Context, slug string) (int64, error) {
@@ -351,15 +352,69 @@ func (q *Queries) DeleteProductType(ctx context.Context, slug string) (int64, er
 	return result.RowsAffected(), nil
 }
 
+const getProductProviderClickTarget = `-- name: GetProductProviderClickTarget :one
+SELECT p.id AS product_id, p.slug AS product_slug, p.website_url AS product_website_url,
+       pt.slug AS product_type_slug, pp.offer_url,
+       ap.id AS provider_id, ap.base_url, ap.tracking_param, ap.tracking_value,
+       ap.is_active AS provider_is_active
+FROM products p
+JOIN product_providers pp ON pp.product_id = p.id
+JOIN product_types pt ON pt.id = p.product_type_id
+JOIN affiliate_providers ap ON ap.id = pp.provider_id
+WHERE LOWER(p.slug) = LOWER($1)
+  AND pp.provider_id = $2
+  AND p.deleted_at IS NULL
+  AND ap.is_active
+`
+
+type GetProductProviderClickTargetParams struct {
+	Slug       string      `json:"slug"`
+	ProviderID pgtype.UUID `json:"provider_id"`
+}
+
+type GetProductProviderClickTargetRow struct {
+	ProductID         pgtype.UUID `json:"product_id"`
+	ProductSlug       string      `json:"product_slug"`
+	ProductWebsiteUrl *string     `json:"product_website_url"`
+	ProductTypeSlug   string      `json:"product_type_slug"`
+	OfferUrl          *string     `json:"offer_url"`
+	ProviderID        pgtype.UUID `json:"provider_id"`
+	BaseUrl           *string     `json:"base_url"`
+	TrackingParam     *string     `json:"tracking_param"`
+	TrackingValue     *string     `json:"tracking_value"`
+	ProviderIsActive  bool        `json:"provider_is_active"`
+}
+
+// Product provider CTA click-through (§80/ADR-142). Joins the product,
+// provider link, and affiliate provider registry in one read so the redirect
+// can choose the most specific safe destination and apply click-time tracking.
+func (q *Queries) GetProductProviderClickTarget(ctx context.Context, arg GetProductProviderClickTargetParams) (GetProductProviderClickTargetRow, error) {
+	row := q.db.QueryRow(ctx, getProductProviderClickTarget, arg.Slug, arg.ProviderID)
+	var i GetProductProviderClickTargetRow
+	err := row.Scan(
+		&i.ProductID,
+		&i.ProductSlug,
+		&i.ProductWebsiteUrl,
+		&i.ProductTypeSlug,
+		&i.OfferUrl,
+		&i.ProviderID,
+		&i.BaseUrl,
+		&i.TrackingParam,
+		&i.TrackingValue,
+		&i.ProviderIsActive,
+	)
+	return i, err
+}
+
 const getPublicProductBySlug = `-- name: GetPublicProductBySlug :one
-SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.website_url,
+SELECT p.id, p.product_type_id, p.slug, p.name, p.tagline, p.description, p.website_url,
        p.pricing_model, p.price_from, p.rating_avg, p.review_count,
        p.geo_space_id, t.slug AS type_slug, t.label AS type_label,
        m.storage_path AS logo_storage_path, m.storage_bucket AS logo_storage_bucket
 FROM products p
 JOIN product_types t ON t.id = p.product_type_id
 LEFT JOIN media m ON m.id = p.logo_id
-WHERE p.slug = $1 AND p.deleted_at IS NULL
+WHERE LOWER(p.slug) = LOWER($1) AND p.deleted_at IS NULL
 `
 
 type GetPublicProductBySlugRow struct {
@@ -368,6 +423,7 @@ type GetPublicProductBySlugRow struct {
 	Slug              string         `json:"slug"`
 	Name              string         `json:"name"`
 	Tagline           *string        `json:"tagline"`
+	Description       *string        `json:"description"`
 	WebsiteUrl        *string        `json:"website_url"`
 	PricingModel      *string        `json:"pricing_model"`
 	PriceFrom         pgtype.Numeric `json:"price_from"`
@@ -389,6 +445,7 @@ func (q *Queries) GetPublicProductBySlug(ctx context.Context, slug string) (GetP
 		&i.Slug,
 		&i.Name,
 		&i.Tagline,
+		&i.Description,
 		&i.WebsiteUrl,
 		&i.PricingModel,
 		&i.PriceFrom,
@@ -403,8 +460,54 @@ func (q *Queries) GetPublicProductBySlug(ctx context.Context, slug string) (GetP
 	return i, err
 }
 
+const getPublishedReviewAttribution = `-- name: GetPublishedReviewAttribution :one
+SELECT c.id, c.author_id
+FROM contents c
+WHERE c.id = $1
+  AND c.content_type = 'review'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND (
+    btrim(lower(c.field_values->>'product_id')) = lower(btrim(CAST($2 AS text)))
+    OR c.field_values->>'product_slug' = CAST($3 AS text)
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(c.field_values->'providers') AS provider_row
+    WHERE provider_row->>'provider_id' = CAST($4 AS text)
+  )
+`
+
+type GetPublishedReviewAttributionParams struct {
+	ContentID   pgtype.UUID `json:"content_id"`
+	ProductID   string      `json:"product_id"`
+	ProductSlug string      `json:"product_slug"`
+	ProviderID  string      `json:"provider_id"`
+}
+
+type GetPublishedReviewAttributionRow struct {
+	ID       pgtype.UUID `json:"id"`
+	AuthorID pgtype.UUID `json:"author_id"`
+}
+
+// Validate optional review attribution on a product provider click. The review
+// must be published, live, reference the same product, and include the clicked
+// provider in its selected providers repeater. product_slug is accepted for
+// rows written before the form carried product_id (§14/ADR-142).
+func (q *Queries) GetPublishedReviewAttribution(ctx context.Context, arg GetPublishedReviewAttributionParams) (GetPublishedReviewAttributionRow, error) {
+	row := q.db.QueryRow(ctx, getPublishedReviewAttribution,
+		arg.ContentID,
+		arg.ProductID,
+		arg.ProductSlug,
+		arg.ProviderID,
+	)
+	var i GetPublishedReviewAttributionRow
+	err := row.Scan(&i.ID, &i.AuthorID)
+	return i, err
+}
+
 const hardDeleteProduct = `-- name: HardDeleteProduct :execrows
-DELETE FROM products WHERE slug = $1 AND deleted_at IS NOT NULL
+DELETE FROM products WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NOT NULL
 `
 
 func (q *Queries) HardDeleteProduct(ctx context.Context, slug string) (int64, error) {
@@ -413,6 +516,41 @@ func (q *Queries) HardDeleteProduct(ctx context.Context, slug string) (int64, er
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const insertAffiliateProviderClick = `-- name: InsertAffiliateProviderClick :exec
+INSERT INTO affiliate_provider_clicks (
+    product_id, provider_id, content_id, author_user_id,
+    destination_url, referrer_url, ip_hash, user_agent_hash
+) VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7, $8
+)
+`
+
+type InsertAffiliateProviderClickParams struct {
+	ProductID      pgtype.UUID `json:"product_id"`
+	ProviderID     pgtype.UUID `json:"provider_id"`
+	ContentID      pgtype.UUID `json:"content_id"`
+	AuthorUserID   pgtype.UUID `json:"author_user_id"`
+	DestinationUrl string      `json:"destination_url"`
+	ReferrerUrl    *string     `json:"referrer_url"`
+	IpHash         *string     `json:"ip_hash"`
+	UserAgentHash  *string     `json:"user_agent_hash"`
+}
+
+func (q *Queries) InsertAffiliateProviderClick(ctx context.Context, arg InsertAffiliateProviderClickParams) error {
+	_, err := q.db.Exec(ctx, insertAffiliateProviderClick,
+		arg.ProductID,
+		arg.ProviderID,
+		arg.ContentID,
+		arg.AuthorUserID,
+		arg.DestinationUrl,
+		arg.ReferrerUrl,
+		arg.IpHash,
+		arg.UserAgentHash,
+	)
+	return err
 }
 
 const listCouponsForProviders = `-- name: ListCouponsForProviders :many
@@ -583,20 +721,20 @@ ORDER BY cfga.position, g.created_at, f.position, f.created_at
 `
 
 type ListProductTypeGroupsWithFieldsRow struct {
-	GroupID       pgtype.UUID `json:"group_id"`
-	GroupSlug     string      `json:"group_slug"`
-	GroupName     string      `json:"group_name"`
-	GroupPosition int32       `json:"group_position"`
-	FieldID       pgtype.UUID `json:"field_id"`
-	Key           *string     `json:"key"`
-	Label         *string     `json:"label"`
-	FieldType     *string     `json:"field_type"`
-	Options       []byte      `json:"options"`
-	Placeholder   *string     `json:"placeholder"`
-	DefaultValue  *string     `json:"default_value"`
-	IsRequired    *bool       `json:"is_required"`
-	FieldPosition *int32      `json:"field_position"`
-	Section       *string     `json:"section"`
+	GroupID       pgtype.UUID     `json:"group_id"`
+	GroupSlug     string          `json:"group_slug"`
+	GroupName     string          `json:"group_name"`
+	GroupPosition int32           `json:"group_position"`
+	FieldID       pgtype.UUID     `json:"field_id"`
+	Key           *string         `json:"key"`
+	Label         *string         `json:"label"`
+	FieldType     *string         `json:"field_type"`
+	Options       json.RawMessage `json:"options"`
+	Placeholder   *string         `json:"placeholder"`
+	DefaultValue  *string         `json:"default_value"`
+	IsRequired    *bool           `json:"is_required"`
+	FieldPosition *int32          `json:"field_position"`
+	Section       *string         `json:"section"`
 }
 
 // Field schema for a product type: groups bound via
@@ -694,7 +832,7 @@ func (q *Queries) RemoveProductDeal(ctx context.Context, arg RemoveProductDealPa
 
 const restoreProduct = `-- name: RestoreProduct :execrows
 UPDATE products SET deleted_at = NULL, updated_at = now()
-WHERE slug = $1 AND deleted_at IS NOT NULL
+WHERE LOWER(slug) = LOWER($1) AND deleted_at IS NOT NULL
 `
 
 func (q *Queries) RestoreProduct(ctx context.Context, slug string) (int64, error) {
@@ -705,6 +843,33 @@ func (q *Queries) RestoreProduct(ctx context.Context, slug string) (int64, error
 	return result.RowsAffected(), nil
 }
 
+const syncProductReviewStats = `-- name: SyncProductReviewStats :exec
+WITH stats AS (
+    SELECT AVG((c.field_values->>'rating')::numeric) AS rating_avg,
+           count(*)::integer AS review_count
+    FROM contents c
+    WHERE c.content_type = 'review'
+      AND c.status = 'published'
+      AND c.deleted_at IS NULL
+      AND btrim(lower(c.field_values->>'product_id')) = lower(btrim(CAST($1 AS text)))
+      AND c.field_values->>'rating' ~ '^[1-5](\.0+)?$'
+)
+UPDATE products p
+SET rating_avg = stats.rating_avg,
+    review_count = stats.review_count,
+    updated_at = now()
+FROM stats
+WHERE p.id = $1
+`
+
+// Recompute the denormalized product review rollup after a review lifecycle
+// write. Only live published rows count; malformed legacy ratings are ignored
+// rather than breaking the rollup. product_id is the authoritative §14 key.
+func (q *Queries) SyncProductReviewStats(ctx context.Context, productID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, syncProductReviewStats, productID)
+	return err
+}
+
 const updateProductType = `-- name: UpdateProductType :one
 UPDATE product_types SET
     label = COALESCE($1, label),
@@ -712,26 +877,26 @@ UPDATE product_types SET
     is_enabled = COALESCE($4, is_enabled),
     config = COALESCE($5, config),
     updated_at = now()
-WHERE slug = $6
+WHERE LOWER(slug) = LOWER($6)
 RETURNING id, slug, label, icon, is_enabled, config
 `
 
 type UpdateProductTypeParams struct {
-	Label       *string  `json:"label"`
-	ClearFields []string `json:"clear_fields"`
-	Icon        *string  `json:"icon"`
-	IsEnabled   *bool    `json:"is_enabled"`
-	Config      []byte   `json:"config"`
-	Slug        string   `json:"slug"`
+	Label       *string         `json:"label"`
+	ClearFields []string        `json:"clear_fields"`
+	Icon        *string         `json:"icon"`
+	IsEnabled   *bool           `json:"is_enabled"`
+	Config      json.RawMessage `json:"config"`
+	Slug        string          `json:"slug"`
 }
 
 type UpdateProductTypeRow struct {
-	ID        pgtype.UUID `json:"id"`
-	Slug      string      `json:"slug"`
-	Label     string      `json:"label"`
-	Icon      *string     `json:"icon"`
-	IsEnabled bool        `json:"is_enabled"`
-	Config    []byte      `json:"config"`
+	ID        pgtype.UUID     `json:"id"`
+	Slug      string          `json:"slug"`
+	Label     string          `json:"label"`
+	Icon      *string         `json:"icon"`
+	IsEnabled bool            `json:"is_enabled"`
+	Config    json.RawMessage `json:"config"`
 }
 
 func (q *Queries) UpdateProductType(ctx context.Context, arg UpdateProductTypeParams) (UpdateProductTypeRow, error) {

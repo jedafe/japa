@@ -7,9 +7,9 @@ func TestAnchorThreadTitle(t *testing.T) {
 	cases := []struct {
 		entityType, title, want string
 	}{
-		{"content", "My Post", "My Post (A Thread)"},
-		{"wiki_page", "Argentina Cost of Living", "Argentina Cost of Living (A Thread)"},
-		{"tool", "Visa Routes", "Visa Routes Tool (A Thread)"},
+		{"content", "My Post", "My Post"},
+		{"wiki_page", "Argentina Cost of Living", "Argentina Cost of Living"},
+		{"tool", "Visa Routes", "Visa Routes Tool"},
 	}
 	for _, tc := range cases {
 		if got := anchorThreadTitle(tc.entityType, tc.title); got != tc.want {

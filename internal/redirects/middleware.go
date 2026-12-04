@@ -37,7 +37,26 @@ func Middleware(service *Service, store any) func(http.Handler) http.Handler {
 				return
 			}
 
+			// Public slugs are canonical lowercase. Redirect mixed/uppercase
+			// non-API paths before rule lookup so /Some-Slug and /some-slug
+			// share one canonical URL. Paths carrying case-sensitive bearer-like
+			// tokens or referral codes are explicitly exempt.
+			if lower := strings.ToLower(path); lower != path && !isCaseSensitivePath(path) {
+				target := lower
+				if r.URL.RawQuery != "" {
+					target += "?" + r.URL.RawQuery
+				}
+				http.Redirect(w, r, target, http.StatusMovedPermanently)
+				return
+			}
+
 			targetURL, httpStatus := service.ResolveRedirect(r.Context(), path)
+			if targetURL == "" || httpStatus == 0 {
+				targetURL, httpStatus = service.ResolveSlugPathRedirect(r.Context(), path)
+				if targetURL != "" && r.URL.RawQuery != "" {
+					targetURL += "?" + r.URL.RawQuery
+				}
+			}
 			if targetURL == "" || httpStatus == 0 {
 				next.ServeHTTP(w, r)
 				return
@@ -54,6 +73,10 @@ func Middleware(service *Service, store any) func(http.Handler) http.Handler {
 }
 
 // shouldSkipPath returns true for paths that must never be redirected.
+func isCaseSensitivePath(path string) bool {
+	return len(path) >= 3 && strings.EqualFold(path[:3], "/r/") || len(path) >= 12 && strings.EqualFold(path[:12], "/org/invite/")
+}
+
 func shouldSkipPath(path string) bool {
 	if path == "" {
 		return true

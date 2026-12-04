@@ -16,6 +16,8 @@
 		spaceIds: string[];
 		tags: string[];
 		maxTags?: number;
+		/** Hide when a tag-sourced custom field is the canonical tag editor. */
+		hideTags?: boolean;
 		coverMediaId: string | null;
 		coverPreviewUrl: string | null;
 		onseries: (id: string | null) => void;
@@ -40,6 +42,7 @@
 		spaceIds,
 		tags,
 		maxTags = 5,
+		hideTags = false,
 		coverMediaId,
 		coverPreviewUrl,
 		onseries,
@@ -74,15 +77,17 @@
 				onRemove={oncoverremove}
 			/>
 		</div>
-		<div class="footer-section">
-			<span class="footer-label">{t('create.label.tags')}</span>
-			<TagInput
-				{tags}
-				{maxTags}
-				onTags={(next) => { ontags(next); onedit(); }}
-				onfocus={ontagsfocus}
-			/>
-		</div>
+		{#if !hideTags}
+			<div class="footer-section">
+				<span class="footer-label">{t('create.label.tags')}</span>
+				<TagInput
+					{tags}
+					{maxTags}
+					onTags={(next) => { ontags(next); onedit(); }}
+					onfocus={ontagsfocus}
+				/>
+			</div>
+		{/if}
 		{#if supportsSeries}
 			<div class="footer-section">
 				<span class="footer-label">{t('create.label.series')}</span>

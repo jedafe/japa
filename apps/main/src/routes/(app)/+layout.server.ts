@@ -68,7 +68,15 @@ export const load: LayoutServerLoad = async (event) => {
 		rid === '/(app)/roadmap' ||
 		// /tools/travel renders its discovery rails in-page (§67 mockups) —
 		// same reclaim-the-column path as /roadmap, so skip the resolve.
-		rid === '/(app)/tools/travel';
+		rid === '/(app)/tools/travel' ||
+		// /messages — the Communications Hub's details rail owns the right
+		// edge (reference mockup); skip the global sidebar resolve. The
+		// bookings/mentorship workbench sub-routes get the same treatment.
+		rid === '/(app)/messages' ||
+		rid === '/(app)/messages/bookings' ||
+		rid === '/(app)/messages/mentorship' ||
+		rid === '/(app)/messages/requests' ||
+		rid === '/(app)/messages/support';
 	const hideLeft =
 		rid.startsWith('/(app)/studio') ||
 		rid === '/(app)/create' ||
@@ -110,7 +118,8 @@ export const load: LayoutServerLoad = async (event) => {
 		rid === '/(app)/story/[slug]' ||
 		rid === '/(app)/comparisons/[slug]' ||
 		rid === '/(app)/video/[slug]' ||
-		rid === '/(app)/list/[slug]';
+		rid === '/(app)/list/[slug]' ||
+		rid === '/(app)/news/[slug]';
 	const skipRightResolve = hideRight || (shellHideSidebar && !inPageAsideRoute);
 	const skipLeftResolve = hideLeft || shellHideSidebar;
 

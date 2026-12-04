@@ -5,6 +5,11 @@
 	import type { PageData } from './$types';
 	import SeoHead from '#lib/seo/SeoHead.svelte';
 	import { toolOgCard } from '#lib/seo/og.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 
 	/**
 	 * Visa Route detail page — Section 90, ADR-098.
@@ -19,7 +24,7 @@
 	const description = $derived(route.eligibility_summary ?? t('visa_routes.subtitle', 'Compare visa routes side by side.'));
 	// Section 26 — self-referencing canonical on the clean ID URL (origin +
 	// pathname, never the query-string form) so filtered hits consolidate.
-	const canonical = $derived(`${page.url.origin}/tools/visa-routes/${route.id}`);
+	const canonical = $derived(`${siteOrigin}/tools/visa-routes/${route.id}`);
 	// HowTo JSON-LD built from the route requirements (Section 26 — visa
 	// detail pages expose application steps); FAQPage covers the
 	// eligibility summary when no stepwise requirements exist.

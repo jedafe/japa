@@ -43,7 +43,7 @@
 
 	type StatusDistEntry = { status: string; count: number };
 
-	type TopSavedItem = { guide_id: string; guide_title?: string; save_count: number };
+	type TopSavedItem = { scholarship_id?: string; guide_id?: string; guide_title?: string; save_count: number };
 
 	const canManage = $derived(hasPermission('scholarship.manage'));
 
@@ -449,7 +449,7 @@
 		</p>
 		{#if topSavedEntries.length > 0}
 			<ul class="mt-3 space-y-2">
-				{#each topSavedEntries as s (s.guide_id)}
+				{#each topSavedEntries as s (s.scholarship_id || s.guide_id)}
 					<li class="flex items-center justify-between flex-wrap gap-2">
 						<span class="truncate text-sm font-medium" style="color: var(--color-foreground)">
 							{s.guide_title || '—'}

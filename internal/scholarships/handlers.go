@@ -230,6 +230,7 @@ func (h *Handlers) HandleSaveScholarship(w http.ResponseWriter, r *http.Request)
 		"data": map[string]interface{}{
 			"id":                 pgtypeUUIDString(saved.ID),
 			"guide_id":           pgtypeUUIDString(saved.GuideID),
+			"scholarship_id":     pgtypeUUIDString(saved.ScholarshipID),
 			"status":             saved.Status,
 			"remind_before_days": saved.RemindBeforeDays,
 		},
@@ -334,20 +335,24 @@ func (h *Handlers) HandleListSavedScholarships(w http.ResponseWriter, r *http.Re
 	}
 
 	status := r.URL.Query().Get("status")
-	// Optional guide_id filter — lets the detail page check saved state for a
-	// single scholarship without paging through the whole tracker.
-	guideID := r.URL.Query().Get("guide_id")
-	if guideID != "" {
+	// Optional target_id filter — lets a detail page check saved state for a
+	// single scholarship without paging through the whole tracker. guide_id is
+	// accepted as the legacy alias; either a projection id or a guide id works.
+	targetID := r.URL.Query().Get("target_id")
+	if targetID == "" {
+		targetID = r.URL.Query().Get("guide_id")
+	}
+	if targetID != "" {
 		var probe pgtype.UUID
-		if err := probe.Scan(guideID); err != nil {
-			errpkg.WriteError(w, http.StatusBadRequest, "invalid_uuid", "Invalid guide_id")
+		if err := probe.Scan(targetID); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_uuid", "Invalid target_id")
 			return
 		}
 	}
 
 	page, limit := parsePagination(r)
 
-	rows, total, err := h.svc.ListSavedScholarships(r.Context(), userID, status, guideID, page, limit)
+	rows, total, err := h.svc.ListSavedScholarships(r.Context(), userID, status, targetID, page, limit)
 	if err != nil {
 		slog.Error("scholarships: list_failed", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "list_failed", "The server encountered an error — please try again")

@@ -95,6 +95,19 @@ func TestSubmitOneshot(t *testing.T) {
 		t.Fatalf("scheme-less resubmit created=%v id=%s, want dedupe to %s", created, ch3.ID, ch1.ID)
 	}
 
+	// A bare share-target submission has no categories or hint. It must still
+	// create a curate channel, defaulting to the generic article schema —
+	// otherwise the primary bookmarklet/share-target use case is unusable.
+	bareCh, bareCreated, barePending, err := svc.SubmitOneshot(ctx, "https://example.com/oneshot-bare-test", nil, "")
+	if err != nil {
+		t.Fatalf("SubmitOneshot bare URL: %v", err)
+	}
+
+	if !bareCreated || barePending || !bareCh.Enabled || len(bareCh.EntityTypes) != 1 || bareCh.EntityTypes[0] != "article" {
+		t.Fatalf("bare submission = created %v pending %v enabled %v entity_types %v, want created/not-pending/enabled/[article]",
+			bareCreated, barePending, bareCh.Enabled, bareCh.EntityTypes)
+	}
+
 	// A channel the consecutive-failures breaker disabled is re-armed by
 	// an explicit resubmission — otherwise the queued fetch would skip
 	// silently while the caller saw 202.

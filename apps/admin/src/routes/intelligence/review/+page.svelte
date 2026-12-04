@@ -438,7 +438,7 @@
 				if (sortKey) params.set('sort', sortKey);
 				if (sortDir === 'desc') params.set('dir', 'desc');
 			}
-			params.set('page_offset', String(page * pageSize));
+			params.set('page_offset', String((page - 1) * pageSize));
 			params.set('page_size', String(pageSize));
 			// /intel/records (not /intel/review/queue) — the status filter needs
 			// arbitrary statuses; the endpoint defaults to review_required when

@@ -15,14 +15,25 @@
 
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+	import { apiBaseUrl } from '#lib/api/client.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data }: { data: PageData } = $props();
 	let product = $derived(data.product);
 
+	function canShowProviderCta(p: ProductProvider): boolean {
+		return !!safeHttpUrl(p.offer_url) || !!safeHttpUrl(p.base_url) || !!safeHttpUrl(product.website_url);
+	}
+
 	const canonicalUrl = $derived(
-		`${page.url.origin}/product/${encodeURIComponent(product.slug)}`
+		`${siteOrigin}/product/${encodeURIComponent(product.slug)}`
 	);
 	const metaDescription = $derived(
 		product.tagline ||
+			product.description?.slice(0, 160) ||
 			t('product.description_fallback', '{name} — {type} on {site}.', {
 				name: product.name,
 				type: product.type_label
@@ -50,8 +61,8 @@
 	const crumbsJsonLd = $derived(
 		JSON.stringify(
 			breadcrumbJsonLd([
-				{ name: 'Home', path: page.url.origin },
-				{ name: t('products.heading', 'Products'), path: `${page.url.origin}/products` },
+				{ name: 'Home', path: siteOrigin },
+				{ name: t('products.heading', 'Products'), path: `${siteOrigin}/products` },
 				{ name: product.name, path: canonicalUrl }
 			])
 		)
@@ -140,6 +151,33 @@
 			{/if}
 		</div>
 
+		{#if product.description}
+			<section class="rounded-lg border border-[var(--color-border)] px-4 py-3">
+				<h2 class="mb-2 text-sm font-semibold uppercase tracking-wide text-[var(--color-muted)]">
+					{t('product.about', 'About')}
+				</h2>
+				<p class="whitespace-pre-line text-sm leading-6 text-[var(--color-text)]">{product.description}</p>
+			</section>
+		{/if}
+
+		{#if product.gallery?.length}
+			<section class="space-y-2">
+				<h2 class="text-sm font-semibold uppercase tracking-wide text-[var(--color-muted)]">
+					{t('product.gallery', 'Gallery')}
+				</h2>
+				<div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
+					{#each product.gallery as image (image.media_id)}
+						<img
+							src={remoteImageUrl(image.url)}
+							alt={image.filename || product.name}
+							class="aspect-video w-full rounded-lg border border-[var(--color-border)] object-cover"
+							loading="lazy"
+						/>
+					{/each}
+				</div>
+			</section>
+		{/if}
+
 		{#if product.providers.length > 0}
 			<section class="space-y-2">
 				<h2 class="text-sm font-semibold uppercase tracking-wide text-[var(--color-muted)]">
@@ -164,15 +202,15 @@
 								{/if}
 							</div>
 							<span class="text-sm tabular-nums text-[var(--color-text)]">{fmtPrice(p)}</span>
-							{#if safeHttpUrl(p.offer_url)}
-								<a
-									href={safeHttpUrl(p.offer_url)}
-									target="_blank"
-									rel="noopener noreferrer"
-									class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]"
-								>
-									{t('product.get_it', 'Get it')} <ExternalLink size={12} />
-								</a>
+							{#if canShowProviderCta(p)}
+							<a
+								href={`${apiBaseUrl}/products/${encodeURIComponent(product.slug)}/providers/${encodeURIComponent(p.provider_id)}/go`}
+								target="_blank"
+								rel="noopener noreferrer"
+								class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]"
+							>
+								{t('product.get_it', 'Get it')} <ExternalLink size={12} />
+							</a>
 							{/if}
 						</div>
 					{/each}

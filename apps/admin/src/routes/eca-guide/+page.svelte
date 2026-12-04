@@ -95,7 +95,7 @@
 
 	async function loadProviders(p: { page: number; pageSize: number; q: string; sort: string; filter: Record<string, string> }) {
 		const params = new URLSearchParams();
-		params.set('page', String(p.page + 1));
+		params.set('page', String(p.page));
 		params.set('limit', String(p.pageSize));
 		if (p.q) params.set('q', p.q);
 		if (p.sort) params.set('sort', p.sort);
@@ -187,7 +187,7 @@
 
 	async function loadGuides(p: { page: number; pageSize: number; q: string; sort: string; filter: Record<string, string> }) {
 		const params = new URLSearchParams();
-		params.set('page', String(p.page + 1));
+		params.set('page', String(p.page));
 		params.set('limit', String(p.pageSize));
 		if (p.q) params.set('q', p.q);
 		if (p.sort) params.set('sort', p.sort);
@@ -342,7 +342,7 @@
 
 	async function loadUpdates(p: { page: number; pageSize: number; q: string; sort: string; filter: Record<string, string> }) {
 		const params = new URLSearchParams();
-		params.set('page', String(p.page + 1));
+		params.set('page', String(p.page));
 		params.set('limit', String(p.pageSize));
 		if (p.q) params.set('q', p.q);
 		if (p.sort) params.set('sort', p.sort);

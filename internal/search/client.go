@@ -30,6 +30,7 @@ const (
 	IndexSopSamples         = "sop_samples"                // §110 published SOP samples (JapaBot RAG)
 	IndexCredentialPathways = "credential_pathways"        // §94 credential pathways (JapaBot RAG)
 	IndexHousingGuides      = "housing_guides"             // §96 housing orientation guides (JapaBot RAG)
+	IndexWikiPages          = "wiki_pages"                 // §80 destination/entity wiki pages (§13 site search)
 )
 
 // PrimaryKey is the primary key used by every Meilisearch index. All
@@ -53,14 +54,15 @@ var allIndexes = []string{
 	IndexSopSamples,
 	IndexCredentialPathways,
 	IndexHousingGuides,
+	IndexWikiPages,
 }
 
 // filterableAttributesByIndex declares which attributes each index exposes
 // for filtering.
 var filterableAttributesByIndex = map[string][]string{
-	IndexPosts:              {"content_type", "status", "relevant_countries", "space_id", "tag_slugs"},
+	IndexPosts:              {"content_type", "status", "relevant_countries", "space_id", "tag_slugs", "origin_space_id", "destination_space_id"},
 	IndexForumThreads:       {"space_id", "solved"},
-	IndexSpaces:             {"level", "status"},
+	IndexSpaces:             {"level", "status", "verified"},
 	IndexUsers:              {"status"},
 	IndexTags:               {},
 	IndexKnowledgeArticles:  {"status"},
@@ -73,6 +75,7 @@ var filterableAttributesByIndex = map[string][]string{
 	IndexSopSamples:         {"destination_space_id", "program_level", "field_of_study", "is_japabot_indexed"},
 	IndexCredentialPathways: {"destination_space_id", "issuing_space_id", "profession_slug", "is_japabot_indexed"},
 	IndexHousingGuides:      {"destination_space_id", "city_space_id", "accommodation_type", "is_japabot_indexed"},
+	IndexWikiPages:          {"status", "space_id", "category", "relevant_countries"},
 }
 
 // sortableAttributesByIndex declares which attributes each index exposes for
@@ -95,6 +98,7 @@ var sortableAttributesByIndex = map[string][]string{
 	IndexSopSamples:         {"created_at"},
 	IndexCredentialPathways: {"created_at"},
 	IndexHousingGuides:      {"created_at"},
+	IndexWikiPages:          {"created_at"},
 }
 
 // NewEngine creates the configured search engine and ensures every search

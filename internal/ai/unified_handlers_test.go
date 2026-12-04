@@ -239,6 +239,52 @@ func TestAIPrefsHandlers(t *testing.T) {
 	}
 }
 
+func TestAIPrefsHandlers_MergeOmittedFields(t *testing.T) {
+	h := &Handlers{Convos: NewConversationService(newStubConvoStore(), nil)}
+
+	// Seed chat templates as one writer surface (the /ai composer).
+	r := authedRequest(t, http.MethodPut, "/api/v1/me/ai-preferences",
+		`{"chat_templates":[{"id":"t1","name":"Guide","values":{"content_type":"guide"}}]}`, 1)
+	w := httptest.NewRecorder()
+	h.HandlePutAIPrefs(w, r)
+	if w.Result().StatusCode != http.StatusOK {
+		t.Fatalf("seed PUT status %d: %s", w.Result().StatusCode, w.Body.String())
+	}
+
+	// A settings-surface write that only carries mode/tool defaults must not
+	// wipe the composer-owned template list.
+	r = authedRequest(t, http.MethodPut, "/api/v1/me/ai-preferences",
+		`{"default_mode":"agent","disabled_categories":["forum"]}`, 1)
+	w = httptest.NewRecorder()
+	h.HandlePutAIPrefs(w, r)
+	if w.Result().StatusCode != http.StatusOK {
+		t.Fatalf("merge PUT status %d: %s", w.Result().StatusCode, w.Body.String())
+	}
+
+	body := w.Body.String()
+	if !strings.Contains(body, `"chat_templates"`) || !strings.Contains(body, `"id":"t1"`) {
+		t.Fatalf("omitted chat_templates were not preserved: %s", body)
+	}
+	if !strings.Contains(body, `"default_mode":"agent"`) {
+		t.Fatalf("default_mode was not updated: %s", body)
+	}
+
+	// An explicit empty array still clears the field — merge semantics must
+	// distinguish omission from an intentional clear.
+	r = authedRequest(t, http.MethodPut, "/api/v1/me/ai-preferences", `{"chat_templates":[]}`, 1)
+	w = httptest.NewRecorder()
+	h.HandlePutAIPrefs(w, r)
+	if w.Result().StatusCode != http.StatusOK {
+		t.Fatalf("clear PUT status %d: %s", w.Result().StatusCode, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"id":"t1"`) {
+		t.Fatalf("explicit empty chat_templates did not clear: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"default_mode":"agent"`) {
+		t.Fatalf("clearing templates must preserve default_mode: %s", w.Body.String())
+	}
+}
+
 func TestAIPrefsChatTemplates(t *testing.T) {
 	h := &Handlers{Convos: NewConversationService(newStubConvoStore(), nil)}
 
@@ -284,6 +330,17 @@ func TestAIPrefsChatTemplates(t *testing.T) {
 
 	if w.Result().StatusCode != http.StatusBadRequest {
 		t.Fatalf("array values should 400, got %d", w.Result().StatusCode)
+	}
+
+	// JSON null is not an object either — it must not pass validation merely
+	// because unmarshalling null into a map succeeds.
+	r = authedRequest(t, http.MethodPut, "/api/v1/me/ai-preferences",
+		`{"chat_templates":[{"id":"t1","name":"x","values":null}]}`, 1)
+	w = httptest.NewRecorder()
+	h.HandlePutAIPrefs(w, r)
+
+	if w.Result().StatusCode != http.StatusBadRequest {
+		t.Fatalf("null values should 400, got %d", w.Result().StatusCode)
 	}
 
 	// Over the 32-template cap → 400.

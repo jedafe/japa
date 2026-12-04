@@ -4,8 +4,8 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t, i18n } from '#lib/i18n/index.js';
-	import { ArrowLeft, Bot, Clock, Eye, ExternalLink, Pencil, GraduationCap, Maximize2, Stamp, House } from 'lucide-svelte';
-	import { api } from '#lib/api/client.js';
+	import { ArrowLeft, BookOpen, Bot, Clock, Eye, ExternalLink, Pencil, GraduationCap, Maximize2, Stamp, House } from 'lucide-svelte';
+	import { api, apiBaseUrl } from '#lib/api/client.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
 	import EntityHoverChip from '#lib/components/ui/EntityHoverChip.svelte';
@@ -24,7 +24,7 @@
 	import TocBlock from '#lib/components/toc/TocBlock.svelte';
 	import TocFloat from '#lib/components/toc/TocFloat.svelte';
 	import { extractToc, tocHidden } from '#lib/utils/toc.js';
-	import { safeJsonLdScript, sanitizeContentHtml } from '#lib/utils/safeHtml.js';
+	import { safeHttpUrl, safeJsonLdScript, sanitizeContentHtml } from '#lib/utils/safeHtml.js';
 	import {
 		splitListItems,
 		clampListPage,
@@ -38,10 +38,15 @@
 	import { docTypeLabel, isStepObject, safeUrl, stepFields, stepHeadline, stepValueText } from '#lib/attestation/steps.js';
 	import { housingTypeLabel } from '#lib/utils/housing.js';
 	import type { ContentArticle, ContentAnalytics, SeriesPost } from '#lib/types/content.js';
-	import type { SessionUser, TrendingTag, SpaceSuggestion, VideoSource } from '#lib/types/index.js';
+	import type { SessionUser, TrendingTag, SpaceSuggestion, VideoSource, GuideToolLink } from '#lib/types/index.js';
 
 import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	// Mirrors the loadContentArticle() return shape ($lib/server/content-article.ts).
 	// Type-only imports from $lib/server are avoided so the component stays
 	// outside SvelteKit's server-module boundary.
@@ -66,17 +71,16 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		/** §73 scholarship integration — set by /guide/[slug] when the guide
 		 *  is also a scholarship in the finder. */
 		scholarship?: { guide_id: string; slug: string; title: string } | null;
-		/** §97 attestation integration — set by /guide/[slug] for
-		 *  guide_category 'attestation': geo countries resolve geo-countries
-		 *  field values into names, and attestationToolHref is the validated
-		 *  deep link into the interactive tool (null when the feature is
-		 *  off or the pathway can't be reached). §109/§94 carry the same
-		 *  href pair for eca/credential guides. */
+		/** Tool-bound guide integration (conventions/guide-tool-binding.md):
+		 *  geo countries resolve geo-countries field values into names, and
+		 *  toolLinks carries the backend-resolved bindings — each entry's
+		 *  tool_path is the validated deep link or pre-filtered landing into
+		 *  the interactive tool. Generic for every tool category: adding a
+		 *  new binding never touches this component. */
 		geoCountries?: { geo_code: string | null; name: string }[];
-		attestationToolHref?: string | null;
-		ecaToolHref?: string | null;
-		credentialToolHref?: string | null;
-		housingToolHref?: string | null;
+		/** §80 guide-library blend — resolved country wiki context for guides. */
+		destinationWiki?: { slug: string; name: string; geo_code?: string | null } | null;
+		toolLinks?: GuideToolLink[];
 	}
 
 	type PageData = ContentArticlePageData;
@@ -102,6 +106,9 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	const sidebarSuggestedSpaces = $derived((page.data.suggestedSpaces as SpaceSuggestion[] | undefined) ?? []);
 	const sidebarLanguages = $derived(
 		(page.data.siteSettings?.['i18n.enabled_languages'] as string | undefined) ?? 'en,fr'
+	);
+	const wikiEnabled = $derived(
+		((page.data.features as Record<string, boolean> | undefined)?.['wiki.enabled'] ?? true) !== false
 	);
 
 	// Humanize a slug-style field key (e.g. 'visa_fee_usd' → 'Visa Fee Usd')
@@ -144,7 +151,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		if (article.content_type !== 'guide' || !article.field_values) return [] as { key: string; label: string; value: string }[];
 		const out: { key: string; label: string; value: string }[] = [];
 		for (const [k, v] of Object.entries(article.field_values)) {
-			if (k.startsWith('_') || k === 'pathway_id' || k === 'guide_id' || v == null || v === '' || typeof v === 'function') continue;
+			if (k.startsWith('_') || k === 'pathway_id' || k === 'guide_id' || k === 'tool_slug' || v == null || v === '' || typeof v === 'function') continue;
 			let text = '';
 			if (Array.isArray(v)) {
 				text = v.filter((x) => x != null && typeof x !== 'object').map(String).join(', ');
@@ -170,15 +177,101 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		return out;
 	});
 
+	// §14 news content type — structured fields shared by user-authored
+	// posts (news_fields composer group) and intelligence-promoted records.
+	// The body already carries pipeline summaries/key points, so duplicate
+	// text is filtered out; metadata always renders as scannable facts.
+	function fieldStrings(value: unknown): string[] {
+		if (!Array.isArray(value)) return typeof value === 'string' && value.trim() ? [value.trim()] : [];
+		return [...new Set(value.filter((v): v is string => typeof v === 'string').map((v) => v.trim()).filter(Boolean))];
+	}
+	const newsDetails = $derived.by(() => {
+		if (article.content_type !== 'news' || !article.field_values) return [] as { key: string; label: string; value: string }[];
+		const fv = article.field_values;
+		const rows: { key: string; label: string; value: string }[] = [];
+		const add = (key: string, label: string, value: unknown) => {
+			const text = Array.isArray(value) ? fieldStrings(value).join(', ') : typeof value === 'string' ? value.trim() : '';
+			if (text) rows.push({ key, label, value: text });
+		};
+		add('published_date', t('news.published_date', 'Published'), fv.published_date);
+		add('countries', t('news.countries', 'Countries'), fv.countries);
+		add('topics', t('news.topics', 'Topics'), fv.topics);
+		add('author', t('news.source_author', 'Source author'), fv.author);
+		add('article_url', t('news.original_article', 'Original article'), safeHttpUrl(typeof fv.article_url === 'string' ? fv.article_url : ''));
+		return rows;
+	});
+	const newsKeyPoints = $derived.by(() => {
+		if (article.content_type !== 'news') return [] as string[];
+		const bodyText = `${article.body_html ?? ''} ${article.body ?? ''}`;
+		return fieldStrings(article.field_values?.key_points).filter((point) => !bodyText.includes(point));
+	});
+	const newsSummary = $derived.by(() => {
+		if (article.content_type !== 'news') return '';
+		const summary = typeof article.field_values?.summary === 'string' ? article.field_values.summary.trim() : '';
+		const bodyText = `${article.body_html ?? ''} ${article.body ?? ''}`;
+		return summary && !bodyText.includes(summary) ? summary : '';
+	});
+
+	// §14 review CTAs — providers selected in the review composer render through
+	// the first-party click-through endpoint. content_id lets the backend validate
+	// that attribution belongs to this published review/product pair (ADR-142).
+	const reviewProductSlug = $derived.by(() => {
+		if (article.content_type !== 'review') return '';
+		const v = article.field_values?.product_slug;
+		return typeof v === 'string' ? v.trim() : '';
+	});
+	const reviewPros = $derived.by(() => {
+		if (article.content_type !== 'review') return '';
+		const v = article.field_values?.pros;
+		return typeof v === 'string' ? v.trim() : '';
+	});
+	const reviewCons = $derived.by(() => {
+		if (article.content_type !== 'review') return '';
+		const v = article.field_values?.cons;
+		return typeof v === 'string' ? v.trim() : '';
+	});
+	const reviewProviders = $derived.by(() => {
+		if (article.content_type !== 'review' || !reviewProductSlug) return [] as { provider_id: string; name: string; price_from?: number | string }[];
+		const raw = article.field_values?.providers;
+		if (!Array.isArray(raw)) return [];
+		return raw.filter((p): p is { provider_id: string; name: string; price_from?: number | string } =>
+			!!p && typeof p === 'object' &&
+			typeof (p as Record<string, unknown>).provider_id === 'string' &&
+			typeof (p as Record<string, unknown>).name === 'string'
+		);
+	});
+	function reviewProviderHref(providerID: string): string {
+		return `${apiBaseUrl}/products/${encodeURIComponent(reviewProductSlug)}/providers/${encodeURIComponent(providerID)}/go?content_id=${encodeURIComponent(article.id)}`;
+	}
+
 	// §97 attestation-category guides — the structured pathway_steps repeater
 	// renders as an ordered card (the generic details card skips object
 	// arrays), and a CTA deep-links into the interactive tool. The href is
 	// resolved server-side (pathway_id validated, feature-gated). §109/§94
 	// eca + credential categories reuse the same repeater/CTA treatment.
-	const attestationToolHref = $derived(data.attestationToolHref ?? null);
-	const ecaToolHref = $derived(data.ecaToolHref ?? null);
-	const credentialToolHref = $derived(data.credentialToolHref ?? null);
-	const housingToolHref = $derived(data.housingToolHref ?? null);
+	const toolLinks = $derived(data.toolLinks ?? []);
+	// Per-tool CTA presentation — display-only knowledge keyed by the
+	// binding's `tool` stem (icon choice + English fallback copy when the
+	// locale file lacks the `<tool>.open_tool` keys). Unknown tools render
+	// with the generic fallback, so new bindings need no component change.
+	const toolCtaCopy: Record<string, { title: string; desc: string }> = {
+		attestation_guide: {
+			title: 'Open the interactive attestation tool',
+			desc: 'Check live fees, turnaround times, and community-verified updates for your corridor.'
+		},
+		eca_guide: {
+			title: 'Open the interactive ECA guide',
+			desc: 'Compare provider fees, timelines, and community-verified reports for your destination.'
+		},
+		credential_checker: {
+			title: 'Open the interactive credential checker',
+			desc: 'Check the regulator, licensing steps, costs, and community notes for your corridor.'
+		},
+		housing_guide: {
+			title: 'Open the interactive housing guide',
+			desc: 'See search platforms, landlord requirements, rent ranges, and scam warnings for this destination.'
+		}
+	};
 	const attestationSteps = $derived.by((): unknown[] => {
 		if (!isToolGuide) return [];
 		const raw = article.field_values?.pathway_steps;
@@ -296,7 +389,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	// (§14) are the exception: each ?page=N is structural content and
 	// self-canonicalizes so every page stays indexable.
 	const listPageUrl = (n: number): string =>
-		`${page.url.origin}${contentHref(article)}` + (n > 1 ? `?page=${n}` : '');
+		`${siteOrigin}${contentHref(article)}` + (n > 1 ? `?page=${n}` : '');
 	const canonical = $derived(listPageUrl(listPageNo));
 	// Pager links keep unrelated query params (utm etc.) but normalize
 	// page=1 away so it shares the clean canonical. When no params remain
@@ -324,7 +417,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		blog_post: { name: 'Blog', path: '/blog' },
 		story: { name: 'Stories', path: '/stories' },
 		comparison: { name: 'Comparisons', path: '/comparisons' },
-		news: { name: 'Explore', path: '/explore' },
+		news: { name: 'News', path: '/news' },
 		video: { name: 'Explore', path: '/explore' }
 	};
 	// The visible back link and the BreadcrumbList share the same hub so the
@@ -334,8 +427,8 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	const breadcrumbLd = $derived.by(() => {
 		const hub = typeHub;
 		return breadcrumbJsonLd([
-			{ name: 'Home', path: page.url.origin },
-			{ name: hub.name, path: `${page.url.origin}${hub.path}` },
+			{ name: 'Home', path: siteOrigin },
+			{ name: hub.name, path: `${siteOrigin}${hub.path}` },
 			{ name: article.title, path: canonical }
 		]);
 	});
@@ -344,8 +437,8 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	// resolves the admin-managed template (matching the content's
 	// content_type) server-side and returns it in the `json_ld` sidecar.
 	// Fall back to a basic Article schema when absent.
-	// comparison pages intentionally get no JSON-LD (Section 26 — no clean
-	// schema.org fit), so the generic Article fallback skips them.
+	// comparison pages use their own WebPage/ItemList matrix schema (§30),
+	// so the generic Article fallback skips them.
 	// mergeJsonLd keeps the fallback alongside a standalone FAQPage payload
 	// (backend emits one when no template resolves but the body carries a
 	// §45 editor faq block).
@@ -386,7 +479,10 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		{#if listPageNo < listPageCount}<link rel="next" href={listPageUrl(listPageNo + 1)} />{/if}
 	{/if}
 	{#if article?.seo_indexable === false || article?.indexable === false}
-		<meta name="robots" content="noindex,nofollow" />
+		<meta
+			name="robots"
+			content={article?.visibility === 'private' ? 'noindex,nofollow' : 'noindex,follow'}
+		/>
 	{/if}
 	<meta property="og:url" content={canonical} />
 	<meta property="og:image" content={seoOgImage} />
@@ -486,6 +582,32 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				{#each journeyChips as chip (chip)}
 					<span class="rounded-full border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-1 text-xs text-[var(--color-text-subtle)]">{chip}</span>
 				{/each}
+			</div>
+		{/if}
+
+		{#if article.content_type === 'guide' && data.destinationWiki && wikiEnabled}
+			<div class="mt-5 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+				<div class="flex items-start gap-3">
+					<span class="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--color-primary)]/10 text-[var(--color-primary-text)]">
+						<BookOpen size={17} aria-hidden="true" />
+					</span>
+					<div class="min-w-0 flex-1">
+						<p class="text-sm font-semibold text-[var(--color-text)]">
+							{t('wiki.destination_context_title', 'Part of the {name} knowledge hub', { name: data.destinationWiki.name })}
+						</p>
+						<p class="mt-0.5 text-xs leading-relaxed text-[var(--color-muted)]">
+							{t('wiki.destination_context_body', 'Check the community-maintained reference wiki while you follow this guide.')}
+						</p>
+						<div class="mt-3 flex flex-wrap items-center gap-2">
+							<a href="/wiki/{encodeURIComponent(data.destinationWiki.slug)}" class="inline-flex items-center rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)]">
+								{t('wiki.destination_reference', '{name} reference wiki', { name: data.destinationWiki.name })}
+							</a>
+							<a href="/wiki/{encodeURIComponent(data.destinationWiki.slug)}/guides" class="inline-flex items-center rounded-[var(--radius)] bg-[var(--color-primary)]/10 px-3 py-1.5 text-xs font-medium text-[var(--color-primary-text)] transition-colors hover:bg-[var(--color-primary)]/20">
+								{t('wiki.destination_more_guides', 'More {name} guides', { name: data.destinationWiki.name })}
+							</a>
+						</div>
+					</div>
+				</div>
 			</div>
 		{/if}
 
@@ -590,6 +712,75 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			</dl>
 		{/if}
 
+		{#if article.content_type === 'news' && (newsSummary || newsKeyPoints.length > 0 || newsDetails.length > 0)}
+			<section class="mt-6 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4" aria-labelledby="news-details-heading">
+				<h2 id="news-details-heading" class="text-sm font-semibold text-[var(--color-text)]">{t('news.details', 'News details')}</h2>
+				{#if newsSummary}
+					<p class="mt-3 text-sm leading-relaxed text-[var(--color-text-subtle)]">{newsSummary}</p>
+				{/if}
+				{#if newsKeyPoints.length > 0}
+					<div class="mt-4">
+						<h3 class="text-xs font-medium uppercase text-[var(--color-muted)]">{t('news.key_points', 'Key points')}</h3>
+						<ul class="mt-2 list-disc space-y-1 ps-5 text-sm text-[var(--color-text)]">
+							{#each newsKeyPoints as point (point)}
+								<li>{point}</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
+				{#if newsDetails.length > 0}
+					<dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
+						{#each newsDetails as field (field.key)}
+							<div class="min-w-0">
+								<dt class="text-xs font-medium uppercase text-[var(--color-muted)]">{field.label}</dt>
+								<dd class="mt-0.5 truncate text-sm text-[var(--color-text)]" title={field.value}>
+									{#if field.key === 'article_url'}
+										<a href={field.value} target="_blank" rel="noopener noreferrer" class="text-[var(--color-primary-text)] hover:underline">{field.value}</a>
+									{:else}
+										{field.value}
+									{/if}
+								</dd>
+							</div>
+						{/each}
+					</dl>
+				{/if}
+			</section>
+		{/if}
+
+		{#if reviewPros || reviewCons}
+			<section class="mt-6 grid gap-3 sm:grid-cols-2" aria-label={t('review.pros_cons', 'Pros and cons')}>
+				{#if reviewPros}
+					<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+						<h2 class="text-sm font-semibold text-[var(--color-text)]">{t('review.pros', 'Pros')}</h2>
+						<p class="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-subtle)]">{reviewPros}</p>
+					</div>
+				{/if}
+				{#if reviewCons}
+					<div class="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+						<h2 class="text-sm font-semibold text-[var(--color-text)]">{t('review.cons', 'Cons')}</h2>
+						<p class="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-subtle)]">{reviewCons}</p>
+					</div>
+				{/if}
+			</section>
+		{/if}
+
+		{#if reviewProviders.length > 0}
+			<section class="mt-6 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4" aria-labelledby="review-providers-heading">
+				<h2 id="review-providers-heading" class="text-sm font-semibold text-[var(--color-text)]">{t('review.providers_heading', 'Where to get it')}</h2>
+				<div class="mt-3 divide-y divide-[var(--color-border)]">
+					{#each reviewProviders as provider (provider.provider_id)}
+						<div class="flex items-center gap-3 py-2.5">
+							<span class="min-w-0 flex-1 truncate text-sm font-medium text-[var(--color-text)]">{provider.name}</span>
+							{#if provider.price_from}<span class="text-sm tabular-nums text-[var(--color-muted)]">{provider.price_from}</span>{/if}
+							<a href={reviewProviderHref(provider.provider_id)} target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]">
+								{t('product.get_it', 'Get it')} <ExternalLink size={12} />
+							</a>
+						</div>
+					{/each}
+				</div>
+			</section>
+		{/if}
+
 		<!-- Series navigation (Phase 06.10) — dev.to style part list, same as
 		     the blog single; part links stay inside this route family. -->
 		{#if article.series_id && article.series_title && article.series_slug}
@@ -665,69 +856,29 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 			</div>
 		{/if}
 
-		<!-- §97 editorial→tool cross-link: attestation guides carry a CTA into
-		     the interactive pathway tool, deep-linked via pathway_id or the
-		     corridor fields. It sits after the body, leading into the
-		     pathway steps card below. -->
-		{#if attestationToolHref}
+		<!-- Editorial→tool cross-link (conventions/guide-tool-binding.md):
+		     tool-category guides carry a CTA into the interactive tool,
+		     deep-linked to the bound entity or the pre-filtered landing.
+		     One generic block for every tool — the backend owns resolution. -->
+		{#each toolLinks as link (link.tool)}
+			{@const copy = toolCtaCopy[link.tool]}
 			<div class="mt-8">
 				<a
-					href={attestationToolHref}
+					href={link.tool_path}
 					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
 				>
-					<Stamp size={18} />
-					{t('attestation_guide.open_tool', 'Open the interactive attestation tool')}
+					{#if link.tool === 'housing_guide'}
+						<House size={18} />
+					{:else}
+						<Stamp size={18} />
+					{/if}
+					{t(`${link.tool}.open_tool`, copy?.title ?? 'Open the interactive tool')}
 				</a>
 				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('attestation_guide.open_tool_desc', 'Check live fees, turnaround times, and community-verified updates for your corridor.')}
+					{t(`${link.tool}.open_tool_desc`, copy?.desc ?? '')}
 				</p>
 			</div>
-		{/if}
-
-		{#if ecaToolHref}
-			<div class="mt-8">
-				<a
-					href={ecaToolHref}
-					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
-				>
-					<Stamp size={18} />
-					{t('eca_guide.open_tool', 'Open the interactive ECA guide')}
-				</a>
-				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('eca_guide.open_tool_desc', 'Compare provider fees, timelines, and community-verified reports for your destination.')}
-				</p>
-			</div>
-		{/if}
-
-		{#if credentialToolHref}
-			<div class="mt-8">
-				<a
-					href={credentialToolHref}
-					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
-				>
-					<Stamp size={18} />
-					{t('credential_checker.open_tool', 'Open the interactive credential checker')}
-				</a>
-				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('credential_checker.open_tool_desc', 'Check the regulator, licensing steps, costs, and community notes for your corridor.')}
-				</p>
-			</div>
-		{/if}
-
-		{#if housingToolHref}
-			<div class="mt-8">
-				<a
-					href={housingToolHref}
-					class="inline-flex items-center gap-2 rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-primary-contrast)] transition-opacity hover:opacity-90"
-				>
-					<House size={18} />
-					{t('housing_guide.open_tool', 'Open the interactive housing guide')}
-				</a>
-				<p class="mt-1.5 text-xs text-[var(--color-muted)]">
-					{t('housing_guide.open_tool_desc', 'See search platforms, landlord requirements, rent ranges, and scam warnings for this destination.')}
-				</p>
-			</div>
-		{/if}
+		{/each}
 
 		<!-- §97 attestation guides — the pathway_steps repeater renders as an
 		     ordered card using the same step helpers as the interactive tool.

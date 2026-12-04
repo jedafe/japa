@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
+	"github.com/jedafe/japa/internal/slugredirect"
 	"github.com/jedafe/japa/internal/worker"
 	valkeycompat "github.com/valkey-io/valkey-go/valkeycompat"
 )
@@ -318,6 +320,80 @@ func (s *Service) ResolveRedirect(ctx context.Context, path string) (string, int
 	}
 
 	return s.resolveFromDB(ctx, path)
+}
+
+type slugPathSegment struct {
+	index  int
+	entity string
+}
+
+type slugPathRule struct {
+	prefix   string
+	segments []slugPathSegment
+}
+
+// Public frontend paths whose variable segment is a canonical slug. Order
+// matters: nested prefixes must precede their parent prefix.
+var slugPathRules = []slugPathRule{
+	{prefix: "/blog/series/", segments: []slugPathSegment{{index: 2, entity: "blog_series"}}},
+	{prefix: "/series/", segments: []slugPathSegment{{index: 1, entity: "blog_series"}}},
+	{prefix: "/deal/", segments: []slugPathSegment{{index: 2, entity: "coupon"}}},
+	{prefix: "/content/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/blog/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/guides/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/guide/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/story/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/stories/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/news/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/thread/", segments: []slugPathSegment{{index: 1, entity: "content"}}},
+	{prefix: "/tracks/", segments: []slugPathSegment{
+		{index: 1, entity: "academy_track"},
+		{index: 2, entity: "academy_module"},
+		{index: 3, entity: "academy_lesson"},
+	}},
+	{prefix: "/universities/", segments: []slugPathSegment{
+		{index: 1, entity: "space"},
+		{index: 3, entity: "university_course_offering"},
+	}},
+	{prefix: "/roadmap/releases/", segments: []slugPathSegment{{index: 2, entity: "roadmap_release"}}},
+	{prefix: "/roadmap/", segments: []slugPathSegment{{index: 1, entity: "roadmap_item"}}},
+	{prefix: "/spaces/", segments: []slugPathSegment{{index: 1, entity: "space"}}},
+	{prefix: "/forms/", segments: []slugPathSegment{{index: 1, entity: "form"}}},
+	{prefix: "/tags/", segments: []slugPathSegment{{index: 1, entity: "tag"}}},
+	{prefix: "/video/", segments: []slugPathSegment{{index: 1, entity: "video_source"}}},
+	{prefix: "/org/", segments: []slugPathSegment{{index: 1, entity: "organization"}}},
+	{prefix: "/product/", segments: []slugPathSegment{{index: 1, entity: "product"}}},
+	{prefix: "/sources/", segments: []slugPathSegment{{index: 1, entity: "intel_source"}}},
+}
+
+// ResolveSlugPathRedirect resolves a renamed public slug through
+// slug_history when no admin-managed exact redirect rule exists. It preserves
+// any nested suffix after the slug segment (for example /tags/old/feed.xml).
+func (s *Service) ResolveSlugPathRedirect(ctx context.Context, path string) (string, int) {
+	for _, rule := range slugPathRules {
+		if !strings.HasPrefix(path, rule.prefix) {
+			continue
+		}
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		changed := false
+		for _, segment := range rule.segments {
+			if len(parts) <= segment.index || parts[segment.index] == "" {
+				continue
+			}
+			oldSlug := parts[segment.index]
+			newSlug, ok := slugredirect.Resolve(ctx, s.store.read, segment.entity, oldSlug)
+			if !ok || newSlug == "" || newSlug == oldSlug || slugpkg.Normalize(newSlug) != newSlug {
+				continue
+			}
+			parts[segment.index] = newSlug
+			changed = true
+		}
+		if changed {
+			return "/" + strings.Join(parts, "/"), 301
+		}
+	}
+
+	return "", 0
 }
 
 func (s *Service) resolveFromDB(ctx context.Context, path string) (string, int) {

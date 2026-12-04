@@ -44,8 +44,9 @@ type ConversationStore interface {
 	AIConversationExistsIncludingDeleted(ctx context.Context, arg gen.AIConversationExistsIncludingDeletedParams) (bool, error)
 	GetAIConversationByLegacyRef(ctx context.Context, arg gen.GetAIConversationByLegacyRefParams) (gen.AiConversation, error)
 	ListAIConversationLegacyRefsForUser(ctx context.Context, userID pgtype.UUID) ([]string, error)
-	GetAIPreferences(ctx context.Context, userID pgtype.UUID) ([]byte, error)
+	GetAIPreferences(ctx context.Context, userID pgtype.UUID) (json.RawMessage, error)
 	UpsertAIPreferences(ctx context.Context, arg gen.UpsertAIPreferencesParams) error
+	MergeAIPreferences(ctx context.Context, arg gen.MergeAIPreferencesParams) (json.RawMessage, error)
 }
 
 // ErrConversationNotFound is returned by owner-scoped lookups/deletes when
@@ -420,4 +421,24 @@ func (s *ConversationService) SavePrefs(ctx context.Context, userID pgtype.UUID,
 		UserID:  userID,
 		AiPrefs: raw,
 	})
+}
+
+// MergePrefs atomically applies a sparse top-level JSONB patch. Independent
+// writers (settings mode/tools and composer templates) can therefore update
+// disjoint fields concurrently without a read-merge-write lost update.
+func (s *ConversationService) MergePrefs(ctx context.Context, userID pgtype.UUID, patch map[string]any) (AIPrefs, error) {
+	raw, err := json.Marshal(patch)
+	if err != nil {
+		return AIPrefs{}, fmt.Errorf("encoding ai prefs patch: %w", err)
+	}
+
+	merged, err := s.store.MergeAIPreferences(ctx, gen.MergeAIPreferencesParams{
+		UserID:  userID,
+		AiPrefs: raw,
+	})
+	if err != nil {
+		return AIPrefs{}, fmt.Errorf("merging ai prefs: %w", err)
+	}
+
+	return ParseAIPrefs(merged), nil
 }

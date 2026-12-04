@@ -327,7 +327,7 @@
 			}
 			const filteredTotal = filtered.length;
 			const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(filteredTotal / pageSize)) : 1;
-			const start = page * pageSize;
+			const start = (page - 1) * pageSize;
 			return { data: filtered.slice(start, start + pageSize), total: filteredTotal, totalPages };
 		},
 		create: async (body) => {

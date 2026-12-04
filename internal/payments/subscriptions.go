@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -116,10 +117,17 @@ func planBillingCycle(plan string) (slug, cycle string, ok bool) {
 
 // priceSettingsKey returns the system_settings key holding the provider-side
 // price/plan code for a (provider, plan) pair (settings catalog, Payment).
+// The catalog documents *_yearly keys only; pro_annual/business_annual are
+// accepted plan codes (same cycle per planBillingCycle) and must resolve to
+// the same key or checkout fails plan_not_configured on a configured plan.
 func priceSettingsKey(provider, plan string) string {
 	kind := "plan"
 	if provider == ProviderStripe {
 		kind = "price"
+	}
+
+	if strings.HasSuffix(plan, "_annual") {
+		plan = strings.TrimSuffix(plan, "_annual") + "_yearly"
 	}
 
 	return fmt.Sprintf("payments.%s.%s.%s", provider, kind, plan)
@@ -174,6 +182,13 @@ func planPeriodBounds(plan string, now time.Time) (start, end time.Time) {
 // mode=subscription Checkout Session, or Paystack initialize-with-plan) and
 // returns the redirect URL. Per §17, no subscriptions row is created here —
 // the provider's first-charge webhook creates it (deferred creation).
+//
+// TOCTOU: the no-active-subscription gate below and the row creation are
+// separated by the whole checkout round-trip — two simultaneous requests
+// could both clear it and open two provider subscriptions (double
+// billing). The jc:sub_checkout:{user} Valkey lock serializes the window
+// until the first-charge webhook lands; a conflicting request resumes the
+// in-flight session (idempotent — provider sessions can't be paid twice).
 func (s *Service) CreateSubscription(ctx context.Context, userID pgtype.UUID, input CreateSubscriptionInput) (SubscriptionCheckoutResult, error) {
 	if input.Plan == "" {
 		return SubscriptionCheckoutResult{}, fmt.Errorf("%w: plan", errpkg.ErrRequired)
@@ -197,6 +212,34 @@ func (s *Service) CreateSubscription(ctx context.Context, userID pgtype.UUID, in
 		return SubscriptionCheckoutResult{}, fmt.Errorf("%w: cancel the current subscription before starting a new one", ErrAlreadySubscribed)
 	}
 
+	lockKey := subscriptionCheckoutLockKey(userID)
+	lockHeld := false
+	if s.subLock != nil {
+		if acquired, err := s.subLock.SetNX(ctx, lockKey, subCheckoutLockInflight, 15*time.Minute).Result(); err != nil {
+			slog.WarnContext(ctx, "subscription checkout lock unavailable — continuing unlocked", "error", err)
+		} else if !acquired {
+			if v, gerr := s.subLock.Get(ctx, lockKey).Result(); gerr == nil && strings.HasPrefix(v, "http") {
+				return SubscriptionCheckoutResult{CheckoutURL: v}, nil
+			}
+			return SubscriptionCheckoutResult{}, ErrSubscriptionCheckoutInProgress
+		} else {
+			lockHeld = true
+		}
+	}
+
+	// Success stores the checkout URL on the key so a concurrent request
+	// resumes the same session; the first-charge webhook's row create
+	// releases it. Any failure before delivery releases immediately so a
+	// retry isn't blocked.
+	delivered := false
+	defer func() {
+		if lockHeld && !delivered {
+			if err := s.subLock.Del(context.Background(), lockKey).Err(); err != nil {
+				slog.WarnContext(ctx, "subscription checkout lock release failed", "error", err)
+			}
+		}
+	}()
+
 	// Resolve the provider-side price/plan code from settings — missing means
 	// the plan isn't configured for this provider: fail loud, never grant.
 	priceCode := s.providerPriceCode(ctx, input.Provider, input.Plan)
@@ -212,6 +255,12 @@ func (s *Service) CreateSubscription(ctx context.Context, userID pgtype.UUID, in
 	var currency string
 
 	if planRow, err := s.store.getSubscriptionPlanBySlug(ctx, slug); err == nil {
+		// An admin-deactivated plan must not stay purchasable via the API —
+		// the public list hides it, but a direct POST could still check out.
+		if planRow.Status != "active" {
+			return SubscriptionCheckoutResult{}, fmt.Errorf("%w: plan %s is not active", ErrPlanNotConfigured, slug)
+		}
+
 		if cycle == "yearly" {
 			amount = planRow.YearlyAmount
 		} else {
@@ -264,6 +313,13 @@ func (s *Service) CreateSubscription(ctx context.Context, userID pgtype.UUID, in
 
 	if resp.CheckoutURL == "" {
 		return SubscriptionCheckoutResult{}, fmt.Errorf("%w: empty checkout URL", ErrProviderFailure)
+	}
+
+	if lockHeld {
+		if err := s.subLock.SetEX(ctx, lockKey, resp.CheckoutURL, 15*time.Minute).Err(); err != nil {
+			slog.WarnContext(ctx, "subscription checkout lock value-refresh failed", "error", err)
+		}
+		delivered = true
 	}
 
 	return SubscriptionCheckoutResult{CheckoutURL: resp.CheckoutURL}, nil
@@ -386,6 +442,12 @@ func (s *Service) stripeActivate(ctx context.Context, obj map[string]interface{}
 		return err
 	}
 
+	// Stale replay on an ended row — upsert returned it untouched; do not
+	// re-grant entitlement for a subscription the provider already ended.
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil
+	}
+
 	return s.grantPlanTier(ctx, sub.UserID, sub.Plan)
 }
 
@@ -399,8 +461,14 @@ func (s *Service) stripeInvoicePaid(ctx context.Context, obj map[string]interfac
 
 	sub, err := s.store.getSubscriptionByProviderSubID(ctx, subID)
 	if err != nil {
+		// Money moved — returning an error lets asynq retry: the create
+		// event for this sub may simply not have landed yet (ordering is
+		// not guaranteed). A never-created sub dead-letters after retries.
 		slog.Warn("subscription webhook: invoice.paid for unknown sub", "sub", subID)
-		return nil
+		return fmt.Errorf("invoice.paid for unknown subscription %s", subID)
+	}
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // stale replay on an ended row — must not resurrect bounds/tier
 	}
 	// Renewal period bounds: invoice line item period → fallback to plan cycle.
 	now := time.Now()
@@ -443,7 +511,11 @@ func (s *Service) stripeSyncSubscription(ctx context.Context, obj map[string]int
 
 	sub, err := s.store.getSubscriptionByProviderSubID(ctx, subID)
 	if err != nil {
-		return nil // unknown sub — nothing to sync
+		// Retry — an updated event can precede the create event's landing.
+		return fmt.Errorf("subscription.updated for unknown subscription %s: %w", subID, err)
+	}
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // ended row — stale replay must not shift bounds or re-notify
 	}
 
 	start, end := unixTs(obj, "current_period_start"), unixTs(obj, "current_period_end")
@@ -451,6 +523,16 @@ func (s *Service) stripeSyncSubscription(ctx context.Context, obj map[string]int
 
 	if err := s.store.updateSubscriptionPeriodBounds(ctx, sub.ID, start, end, cancelAtEnd); err != nil {
 		return err
+	}
+
+	// Provider-truth status drift: subscription.updated also carries status
+	// (e.g. trialing→active when a trial converts, or provider-side pause).
+	// Sync only within the live set — a stale 'active' on a canceled/expired
+	// row must never resurrect it.
+	if st := str(obj, "status"); isLiveSubscriptionStatus(st) && isLiveSubscriptionStatus(sub.Status) && st != sub.Status {
+		if _, err := s.store.updateSubscriptionStatus(ctx, sub.ID, st); err != nil {
+			return err
+		}
 	}
 
 	// ADR-055: provider confirms a pending-cancel → subscription_expiring.
@@ -477,7 +559,11 @@ func (s *Service) stripeCancelNow(ctx context.Context, obj map[string]interface{
 
 	sub, err := s.store.getSubscriptionByProviderSubID(ctx, subID)
 	if err != nil {
-		return nil
+		// Retry — a deleted event can precede a late create/activate.
+		return fmt.Errorf("subscription.deleted for unknown subscription %s: %w", subID, err)
+	}
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // already ended — replay must not re-email/re-emit/re-revoke
 	}
 
 	if _, err := s.store.updateSubscriptionStatus(ctx, sub.ID, SubscriptionStatusCanceled); err != nil {
@@ -493,6 +579,12 @@ func (s *Service) stripeCancelNow(ctx context.Context, obj map[string]interface{
 		cancelledData["access_until"] = sub.CurrentPeriodEnd.Time.Format("2006-01-02")
 	}
 	s.notifyPaymentEmail(ctx, sub.UserID, "subscription_cancelled", cancelledData)
+
+	s.emitWebhook(ctx, "subscription.canceled", map[string]any{
+		"subscription_id": sub.ID.String(),
+		"user_id":         sub.UserID.String(),
+		"plan":            sub.Plan,
+	})
 
 	return s.revokePlanTier(ctx, sub.UserID, sub.Plan)
 }
@@ -580,6 +672,10 @@ func (s *Service) paystackActivate(ctx context.Context, data map[string]interfac
 		return err
 	}
 
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // stale replay on an ended row — see stripeActivate
+	}
+
 	return s.grantPlanTier(ctx, sub.UserID, sub.Plan)
 }
 
@@ -591,7 +687,12 @@ func (s *Service) paystackRenewal(ctx context.Context, subCode string, data map[
 
 	sub, err := s.store.getSubscriptionByProviderSubID(ctx, subCode)
 	if err != nil {
-		return nil // may be the first charge before subscription.create landed
+		// Money moved — retry: the first charge often precedes
+		// subscription.create. Dead-letters if the sub is never created.
+		return fmt.Errorf("charge.success for unknown subscription %s: %w", subCode, err)
+	}
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // stale replay on an ended row — see stripeInvoicePaid
 	}
 
 	now := time.Now()
@@ -621,7 +722,9 @@ func (s *Service) paystackDisabled(ctx context.Context, data map[string]interfac
 // planFromPaystackCode reverse-maps a Paystack plan_code to a local plan by
 // scanning the configured payments.paystack.plan.* settings keys.
 func (s *Service) planFromPaystackCode(ctx context.Context, planCode string) string {
-	if s.settings == nil {
+	if s.settings == nil || planCode == "" {
+		// An empty planCode must never match — unconfigured keys also
+		// resolve to "" and would false-match the first scanned plan.
 		return ""
 	}
 
@@ -643,6 +746,12 @@ func (s *Service) planFromPaystackCode(ctx context.Context, planCode string) str
 // created it (events can arrive out of order).
 func (s *Service) upsertSubscriptionByRef(ctx context.Context, userID pgtype.UUID, plan, provider, subID, status string, start, end time.Time, cancelAtEnd bool) (gen.Subscription, error) {
 	if existing, err := s.store.getSubscriptionByProviderSubID(ctx, subID); err == nil {
+		// Out-of-order/stale replay guard: a resurrected activation event on
+		// a canceled or expired row must not flip it back to a live status
+		// and re-grant entitlement — the provider sub is already dead.
+		if !isLiveSubscriptionStatus(existing.Status) {
+			return existing, nil
+		}
 		_ = s.store.updateSubscriptionPeriodBounds(ctx, existing.ID, start, end, cancelAtEnd)
 		return s.store.updateSubscriptionStatus(ctx, existing.ID, status)
 	}
@@ -660,12 +769,28 @@ func (s *Service) upsertSubscriptionByRef(ctx context.Context, userID pgtype.UUI
 		return sub, err
 	}
 
+	// The subscriptions row now exists — release the checkout in-flight lock
+	// so subsequent requests hit the active-subscription gate instead of
+	// resuming this session.
+	if s.subLock != nil {
+		if err := s.subLock.Del(ctx, subscriptionCheckoutLockKey(userID)).Err(); err != nil {
+			slog.WarnContext(ctx, "subscription checkout lock release failed", "error", err)
+		}
+	}
+
 	// ADR-055: subscription_created notification (only on row creation —
 	// the update path above covers out-of-order lifecycle events).
 	s.notifyPaymentEmail(ctx, userID, "subscription_created", map[string]any{
 		"plan_name":         plan,
 		"next_billing_date": end.Format("2006-01-02"),
 		"site_url":          s.siteURL,
+	})
+
+	s.emitWebhook(ctx, "subscription.created", map[string]any{
+		"subscription_id": sub.ID.String(),
+		"user_id":         userID.String(),
+		"plan":            plan,
+		"provider":        provider,
 	})
 
 	return sub, nil
@@ -682,6 +807,12 @@ func (s *Service) recordRenewalPayment(ctx context.Context, sub gen.Subscription
 		currency = "NGN"
 	}
 
+	// Deterministic idempotency key — the same charge re-delivered under a
+	// different event id (manual resend, cross-region replay) must not
+	// insert a second revenue row. The payments.idempotency_key UNIQUE
+	// constraint rejects the duplicate; the warn log below records it.
+	idemKey := "sub-renewal:" + providerRef
+
 	subID := sub.ID
 	if _, err := s.store.createPayment(ctx, gen.CreatePaymentParams{
 		UserID:         sub.UserID,
@@ -694,6 +825,7 @@ func (s *Service) recordRenewalPayment(ctx context.Context, sub gen.Subscription
 		Status:         PaymentStatusSucceeded,
 		Metadata:       []byte(`{"source":"subscription_renewal"}`),
 		SubscriptionID: subID,
+		IdempotencyKey: &idemKey,
 	}); err != nil {
 		slog.Warn("subscription webhook: renewal payment row failed", "sub", providerRef, "error", err)
 	}
@@ -744,10 +876,17 @@ func (s *Service) markSubPastDueByRef(ctx context.Context, subID string) error {
 
 	sub, err := s.store.getSubscriptionByProviderSubID(ctx, subID)
 	if err != nil {
-		return nil
+		// Retry — a failed renewal invoice can precede the create event.
+		return fmt.Errorf("invoice.payment_failed for unknown subscription %s: %w", subID, err)
+	}
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // ended row — stale payment_failed must not error (retry loop) or re-email
 	}
 
 	_, err = s.store.markSubscriptionPastDue(ctx, sub.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // transitioned to ended between the check and the write
+	}
 	if err != nil {
 		return err
 	}
@@ -768,7 +907,11 @@ func (s *Service) setSubCancelFlagByRef(ctx context.Context, subID string, flag 
 
 	sub, err := s.store.getSubscriptionByProviderSubID(ctx, subID)
 	if err != nil {
-		return nil
+		// Retry — disable/not_renew can precede the create event's landing.
+		return fmt.Errorf("subscription cancel-flag event for unknown sub %s: %w", subID, err)
+	}
+	if !isLiveSubscriptionStatus(sub.Status) {
+		return nil // ended row — stale disable/not_renew must not re-notify
 	}
 
 	if err := s.store.setSubscriptionCancelAtPeriodEnd(ctx, sub.ID, flag); err != nil {
@@ -794,6 +937,22 @@ func (s *Service) setSubCancelFlagByRef(ctx context.Context, subID string, flag 
 // ---------------------------------------------------------------------------
 // Cancel / reactivate — provider first, then local (§17)
 // ---------------------------------------------------------------------------
+
+// CancelProviderSubscriptionByRef cancels a provider-side subscription by
+// its provider id — used by the GDPR erasure pipeline, which holds no
+// subscription row context and must stop billing before the user row is
+// erased. Returns ErrProviderFailure when the provider is unregistered or
+// the call fails — callers treat that as abort-worthy, not skippable.
+func (s *Service) CancelProviderSubscriptionByRef(ctx context.Context, provider, providerSubID string) error {
+	sp, ok := s.providers[provider].(SubscriptionProvider)
+	if !ok {
+		return fmt.Errorf("%w: provider %q not registered", ErrProviderFailure, provider)
+	}
+	if err := sp.CancelSubscription(ctx, providerSubID); err != nil {
+		return fmt.Errorf("%w: %w", ErrProviderFailure, err)
+	}
+	return nil
+}
 
 // CancelSubscription schedules cancellation at the provider, then marks the
 // local row. Provider failure aborts before any local change.
@@ -829,23 +988,66 @@ func (s *Service) CancelSubscription(ctx context.Context, id pgtype.UUID) (gen.S
 	return updated, nil
 }
 
+// isReactivatableSub mirrors the ReactivateSubscription query predicate —
+// canceled rows, or live-status rows carrying the pending-cancel flag.
+func isReactivatableSub(s gen.Subscription) bool {
+	if s.Status == SubscriptionStatusCanceled {
+		return true
+	}
+	switch s.Status {
+	case SubscriptionStatusActive, SubscriptionStatusTrialing, SubscriptionStatusPastDue:
+		return s.CancelAtPeriodEnd
+	}
+	return false
+}
+
+// subCheckoutLockInflight is the placeholder stored on
+// jc:sub_checkout:{user_id} while the provider checkout call runs — before
+// the resumable URL is known.
+const subCheckoutLockInflight = "inflight"
+
+// subscriptionCheckoutLockKey — §17 checkout in-flight lock, one per user
+// (valkey-keys catalog `jc:sub_checkout:{user_id}`).
+func subscriptionCheckoutLockKey(userID pgtype.UUID) string {
+	return "jc:sub_checkout:" + userID.String()
+}
+
+// isLiveSubscriptionStatus reports whether a status carries a running
+// provider subscription / entitlement (never resurrect ended rows).
+func isLiveSubscriptionStatus(status string) bool {
+	switch status {
+	case SubscriptionStatusActive, SubscriptionStatusTrialing, SubscriptionStatusPastDue:
+		return true
+	}
+	return false
+}
+
 // ReactivateSubscription undoes a pending cancel at the provider, then
 // reactivates the caller's local row.
 func (s *Service) ReactivateSubscription(ctx context.Context, userID pgtype.UUID) (gen.Subscription, error) {
 	// Resolve the row that reactivateSubscription will target — the most
-	// recently updated canceled / pending-cancel row for this user.
-	subs, err := s.store.listSubscriptionsByUser(ctx, userID, 10, 0)
+	// recently updated canceled / pending-cancel row for this user. Wide
+	// window so the provider-call target and the SQL's updated_at pick
+	// agree even with many historical rows.
+	subs, err := s.store.listSubscriptionsByUser(ctx, userID, 100, 0)
 	if err != nil {
 		return gen.Subscription{}, err
 	}
 
+	// Mirror the SQL predicate + ordering exactly: 'canceled', or a
+	// live-status row (active/trialing/past_due) with the pending-cancel
+	// flag — most recently updated wins. A mismatch would reactivate the
+	// provider-side sub on one row while the local UPDATE lands on another.
 	var target *gen.Subscription
 
 	for i := range subs {
 		s := subs[i]
-		if s.Status == SubscriptionStatusCanceled || (s.Status == SubscriptionStatusActive && s.CancelAtPeriodEnd) {
-			target = &s
-			break
+		if !isReactivatableSub(s) {
+			continue
+		}
+		if target == nil || s.UpdatedAt.Time.After(target.UpdatedAt.Time) {
+			candidate := s
+			target = &candidate
 		}
 	}
 

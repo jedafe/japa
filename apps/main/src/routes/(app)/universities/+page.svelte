@@ -33,6 +33,11 @@
 
 import { ogCardUrl } from '#lib/seo/og.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { canonicalOrigin } from '#lib/utils/siteUrl.js';
+
+	// Stable canonical origin — the backend-configured public site origin wins over
+	// the request host so canonicals/og:url/JSON-LD URLs don't split across aliases.
+	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	let { data, form }: { data: PageData; form?: ActionData } = $props();
 
 	const title = $derived(t('universities.title', 'Universities — {site}'));
@@ -271,7 +276,7 @@ import { ogCardUrl } from '#lib/seo/og.js';
 				item: {
 					'@type': 'EducationalOrganization',
 					name: uni.name,
-					url: `${page.url.origin}/universities/${uni.slug}`
+					url: `${siteOrigin}/universities/${uni.slug}`
 				}
 			}))
 		})

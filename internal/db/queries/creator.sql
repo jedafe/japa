@@ -184,7 +184,7 @@ FROM academy_tracks lt
 LEFT JOIN academy_instructor_profiles ip ON ip.id = lt.instructor_id
 LEFT JOIN review_aggregates ra ON ra.entity_type = 'academy_track'
  AND ra.entity_id = lt.id
-WHERE lt.slug = @slug
+WHERE LOWER(lt.slug) = LOWER(@slug)
  AND lt.is_published_to_academy = true;
 
 -- name: CreateInstructorTrack :one

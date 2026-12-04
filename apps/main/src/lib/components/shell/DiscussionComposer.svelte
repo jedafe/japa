@@ -12,6 +12,7 @@
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
 	import PostEditor from '#lib/components/create/editors/PostEditor.svelte';
 	import TagInput from '#lib/components/create/TagInput.svelte';
+	import type { ComposePollSeed, ComposeSpacePreset } from '#lib/components/shell/compose.svelte.js';
 	import type { ForumThread, MeSpace } from '#lib/types/index.js';
 
 	/**
@@ -26,17 +27,33 @@
 		onClose: () => void;
 		/** Whether the composer starts in question mode (set by the menu). */
 		initialIsQuestion?: boolean;
+		/** Space-hub preset (§05 hub-redesign) — when set, the composer is
+		 *  locked to this space: no picker, no "join a space" gate. */
+		presetSpace?: { spaceId: string; spaceName: string } | null;
+		/** Title typed into a quick composer before the handoff. */
+		initialTitle?: string;
+		/** Poll drafted in a quick composer — opens the poll builder prefilled. */
+		initialPoll?: ComposePollSeed | null;
+		/** Space picked in a quick composer — preselected but changeable. */
+		initialSpace?: ComposeSpacePreset | null;
 	}
 
-	let { onClose, initialIsQuestion = false }: Props = $props();
+	let {
+		onClose,
+		initialIsQuestion = false,
+		presetSpace = null,
+		initialTitle = '',
+		initialPoll = null,
+		initialSpace = null
+	}: Props = $props();
 
 	// ---- form state ----
-	let title = $state('');
+	let title = $state(untrack(() => initialTitle));
 	let bodyHtml = $state('');
 	/** TipTap JSON document — base64-encoded for the forum API. */
 	let bodyJson = $state<Record<string, unknown>>({ type: 'doc', content: [] });
 	let spaces = $state<MeSpace[]>([]);
-	let spaceId = $state<string>('');
+	let spaceId = $state<string>(untrack(() => presetSpace?.spaceId ?? initialSpace?.spaceId ?? ''));
 	let isAnonymous = $state(false);
 	// §126: forum_thread is federatable — the member's per-post "don't
 	// federate" flag rides the create. Hidden when no federation feature
@@ -59,12 +76,14 @@
 	// endpoint get-or-creates missing slugs server-side (BUG-006).
 	let tags = $state<string[]>([]);
 
-	// Poll builder state.
-	let showPoll = $state(false);
-	let pollQuestion = $state('');
-	let pollOptions = $state<string[]>(['', '']);
-	let pollAllowMultiple = $state(false);
-	let pollExpiresAt = $state('');
+	// Poll builder state — seeded when a quick composer hands a drafted poll over.
+	let showPoll = $state(untrack(() => !!initialPoll));
+	let pollQuestion = $state(untrack(() => initialPoll?.question ?? ''));
+	let pollOptions = $state<string[]>(
+		untrack(() => (initialPoll?.options.length ? [...initialPoll.options] : ['', '']))
+	);
+	let pollAllowMultiple = $state(untrack(() => initialPoll?.isMultiSelect ?? false));
+	let pollExpiresAt = $state(untrack(() => initialPoll?.expiresAt ?? ''));
 
 	function addPollOption() {
 		pollOptions = [...pollOptions, ''];
@@ -107,13 +126,19 @@
 
 	// Fetch the user's joined spaces on mount so the space selector is
 	// populated. The sheet is client-side, so this uses the client API.
+	// Skipped when a preset locks the target space (hub composer) — the
+	// picker never renders and the member list is irrelevant.
 	onMount(async () => {
+		if (presetSpace) return;
 		// member_only — the picker means "spaces I belong to"; without it
 		// super admins get every platform space (~10k rows / 1.7MB).
 		const res = await api.get<MeSpace[]>('/me/spaces?member_only=1&page_size=50');
 		if (!res.error && res.data) {
 			spaces = res.data;
-			spaceId = untrack(() => spaces.find((s) => s.is_primary)?.id ?? spaces[0]?.id ?? '');
+			// Don't clobber a seeded pick (initialSpace handoff) with the primary default.
+			if (!untrack(() => spaceId)) {
+				spaceId = spaces.find((s) => s.is_primary)?.id ?? spaces[0]?.id ?? '';
+			}
 		}
 	});
 
@@ -204,10 +229,16 @@
 		</p>
 	{/if}
 
-	{#if spaces.length === 0}
-		<p class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-3 text-sm text-[var(--color-text-subtle)]">
-			{t('forum.new.no_spaces', 'Join a space before starting a discussion.')}
-		</p>
+	{#if spaces.length === 0 && !presetSpace}
+		<div class="rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-3 text-sm text-[var(--color-text-subtle)]">
+			<p>{t('forum.new.no_spaces', 'Join a space before starting a discussion.')}</p>
+			<a
+				href="/spaces"
+				class="mt-2 inline-flex items-center gap-1.5 rounded-[var(--radius)] bg-[var(--color-primary)] px-3 py-1.5 text-sm font-medium text-[var(--color-primary-contrast)] transition-colors hover:bg-[var(--color-primary-hover)]"
+			>
+				{t('forum.new.browse_spaces', 'Browse spaces')}
+			</a>
+		</div>
 	{:else}
 		<!-- Title -->
 		<input
@@ -222,17 +253,25 @@
 		<!-- Space + Tags on the same row -->
 		<div class="flex flex-wrap items-start gap-2">
 			<div class="min-w-[160px] flex-1">
-				<Autocomplete
-					placeholder={t('create.placeholder.space_search', 'Search spaces…')}
-					emptyMessage={t('create.placeholder.space_no_results', 'No spaces found')}
-					fetcher={spaceFetcher}
-					initialFetcher={spaceInitialFetcher}
-					selectedId={spaceId || null}
-					selectedLabel={selectedSpace?.name ?? null}
-					selectedBadge={selectedSpace?.is_primary ? '★' : null}
-					onSelect={(item) => (spaceId = item.id)}
-					onClear={() => (spaceId = '')}
-				/>
+				{#if presetSpace}
+					<!-- Hub composer: the target space is fixed — a labelled chip
+					     replaces the picker (§05 hub-redesign). -->
+					<span class="flex items-center gap-1.5 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-sm font-medium text-[var(--color-text)]">
+						<span class="truncate">{presetSpace.spaceName}</span>
+					</span>
+				{:else}
+					<Autocomplete
+						placeholder={t('create.placeholder.space_search', 'Search spaces…')}
+						emptyMessage={t('create.placeholder.space_no_results', 'No spaces found')}
+						fetcher={spaceFetcher}
+						initialFetcher={spaceInitialFetcher}
+						selectedId={spaceId || null}
+						selectedLabel={selectedSpace?.name ?? initialSpace?.spaceName ?? null}
+						selectedBadge={selectedSpace?.is_primary ? '★' : null}
+						onSelect={(item) => (spaceId = item.id)}
+						onClear={() => (spaceId = '')}
+					/>
+				{/if}
 			</div>
 			<div class="min-w-[180px] flex-1">
 				<TagInput {tags} onTags={(next) => (tags = next)} />
