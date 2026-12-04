@@ -210,7 +210,7 @@
 	</div>
 
 	<div class="sticky top-0 z-[15] mx-auto w-full max-w-3xl px-1 sm:px-3">
-		<WikiTabs spaceSlug={data.spaceSlug} categories={data.apiCategories} pages={data.index} active="guides" />
+		<WikiTabs spaceSlug={data.spaceSlug} categories={data.apiCategories} pages={data.index} active="guides" showGuides={data.wikiScope === 'geo'} />
 	</div>
 
 	<div class="mx-auto w-full max-w-3xl px-4 pb-8">

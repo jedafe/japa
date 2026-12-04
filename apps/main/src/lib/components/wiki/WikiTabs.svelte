@@ -41,6 +41,8 @@
 		/** Slug of the page currently being viewed (detail pages) — a tab only
 		 *  gets aria-current="page" when its href targets this exact page. */
 		currentPageSlug?: string;
+		/** §80 guide-library blend — geo destination wikis only. */
+		showGuides?: boolean;
 	}
 
 	let {
@@ -48,7 +50,8 @@
 		categories,
 		pages,
 		active = 'overview',
-		currentPageSlug = ''
+		currentPageSlug = '',
+		showGuides = false
 	}: Props = $props();
 
 	interface Tab {
@@ -112,12 +115,14 @@
 		// a destination tab alongside the wiki categories, but it is not itself
 		// a wiki category/page. It stays visible even when empty so readers can
 		// discover the procedural half of the knowledge hub.
-		list.push({
-			slug: 'guides',
-			label: t('wiki.guides_tab', 'Guides'),
-			href: `${base}/guides`,
-			icon: categoryIcon('guides')
-		});
+		if (showGuides) {
+			list.push({
+				slug: 'guides',
+				label: t('wiki.guides_tab', 'Guides'),
+				href: `${base}/guides`,
+				icon: categoryIcon('guides')
+			});
+		}
 		// Pages whose category isn't in the canonical set still get a tab —
 		// otherwise they'd be unreachable from the strip (data drift between
 		// the categories endpoint and stored page categories).
