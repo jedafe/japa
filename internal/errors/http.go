@@ -14,6 +14,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -36,7 +37,9 @@ type errorBody struct {
 // to application/json. If serialization fails it logs the error so a
 // truncated response is diagnosable. A nil value produces no body — this
 // is correct for 204 No Content and other nil-body responses, avoiding
-// the incorrect "null" payload that json.Encode would emit.
+// the incorrect "null" payload that json.Encode would emit. Nil slices
+// anywhere in the payload are normalized to empty arrays so list readers
+// always see [] rather than null (see normalizeNilSlices).
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -45,9 +48,57 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 		return
 	}
 
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	if err := json.NewEncoder(w).Encode(normalizeNilSlices(v, 0)); err != nil {
 		slog.Error("encoding JSON response", "error", err, "status", status)
 	}
+}
+
+// normalizeNilSlices rewrites nil slices as empty slices so list responses
+// serialize as [] rather than null. Without this, a zero-row query surfaces
+// "data": null — indistinguishable from a missing payload — because Go
+// marshals nil slices to null. The rewrite covers the shapes list endpoints
+// actually produce: a top-level rows slice, and slices nested inside
+// map[string]any envelopes at any depth (recursing through interface-typed
+// maps and slices). Structs are deliberately not traversed: reconstructing
+// them by reflection would zero the unexported fields of stdlib types
+// (time.Time) nested inside, and sqlc row structs carry scalar fields.
+func normalizeNilSlices(v any, depth int) any {
+	if v == nil || depth > 8 {
+		return v
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.IsNil() {
+			return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+		}
+		// Only interface-element slices ([]any) can themselves contain nil
+		// slices; typed row slices hold structs/scalars.
+		if rv.Type().Elem().Kind() == reflect.Interface && rv.Len() > 0 {
+			out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				el := normalizeNilSlices(rv.Index(i).Interface(), depth+1)
+				if el == nil {
+					out.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+				} else {
+					out.Index(i).Set(reflect.ValueOf(el))
+				}
+			}
+			return out.Interface()
+		}
+	case reflect.Map:
+		if !rv.IsNil() && rv.Type().Key().Kind() == reflect.String && rv.Type().Elem().Kind() == reflect.Interface {
+			out := make(map[string]any, rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				out[iter.Key().String()] = normalizeNilSlices(iter.Value().Interface(), depth+1)
+			}
+			return out
+		}
+	}
+
+	return v
 }
 
 // WriteError writes a JSON error response following the JapaConnect API

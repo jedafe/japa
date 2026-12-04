@@ -2877,7 +2877,7 @@
 	"japa_stage.filter_dest": "Destination",
 	"japa_stage.filter_stage": "Stage",
 	"japa_stage.filter_stages": "Stages",
-	"japa_stage.guide_body": "",
+	"japa_stage.guide_body": "Japa Stage is the member directory organized by where people are in their relocation journey.\n\n1. **Browse by stage** — filter members from \"considering\" all the way to \"settled\".\n2. **Narrow your search** — filter by destination, gender, or purpose to find people like you.\n3. **Connect** — reach out to members at your stage, or learn from those ahead of you.\n4. **Update your own stage** — set yours so others can find and connect with you.",
 	"japa_stage.heading": "Japa Stage",
 	"japa_stage.hero_desc": "Discover members at every step of their relocation journey. Connect. Learn. Grow.",
 	"japa_stage.history": "Stage history",
@@ -8040,6 +8040,5 @@
 	"wiki.guest_empty_body": "Community guides for {name} are being written. Check back soon, or sign in to contribute.",
 	"content.ai_persona": "AI",
 	"content.ai_persona_byline": "AI-authored by a disclosed persona",
-	"wiki.type_noun_university": "university",
-	"wiki.type_noun_attraction": "attraction"
+	"wiki.guides_meta_description_entity": "Step-by-step playbooks and practical guides for {name}."
 }

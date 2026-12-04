@@ -49,17 +49,13 @@
 	const displayLogo = $derived(spaceLevel === 'country' ? flagUrl(space?.geo_code) ?? logoUrl : logoUrl);
 	const feedItems = $derived(items.map(guideToFeedItem));
 	const title = $derived(t('wiki.guides_meta_title', '{name} Guides — {site}', { name: spaceName, site: siteName() }));
-	// §80 type-aware wording — "settling in Canada" fits geo destinations but
-	// "settling in University of Lagos" reads as nonsense, so non-geo libraries
-	// substitute the localized wiki-type noun for the space name.
-	const typeNoun = $derived.by(() => {
-		const scope = (data.wikiTypeScope ?? '').trim();
-		if (!scope) return spaceName;
-		return t(`wiki.type_noun_${scope}`, scope.replace(/_/g, ' '));
-	});
-	const placeLabel = $derived(data.wikiScope === 'geo' ? spaceName : typeNoun);
+	// §80 type-aware wording — the relocation verb chain fits geo destinations
+	// but is meaningless for institutions/entities, so non-geo libraries use a
+	// plain institutional template with the space name.
 	const description = $derived(
-		t('wiki.guides_meta_description', 'Step-by-step playbooks for studying, working, moving, and settling in {name}.', { name: placeLabel })
+		data.wikiScope === 'geo'
+			? t('wiki.guides_meta_description', 'Step-by-step playbooks for studying, working, moving, and settling in {name}.', { name: spaceName })
+			: t('wiki.guides_meta_description_entity', 'Step-by-step playbooks and practical guides for {name}.', { name: spaceName })
 	);
 	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	const canonicalUrl = $derived(siteOrigin + page.url.pathname);

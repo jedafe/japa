@@ -2817,7 +2817,7 @@
 	"japa_stage.filter_dest": "Destination",
 	"japa_stage.filter_stage": "Étape",
 	"japa_stage.filter_stages": "Étapes",
-	"japa_stage.guide_body": "",
+	"japa_stage.guide_body": "Japa Stage est l'annuaire des membres organisé selon leur étape dans le parcours de relocalisation.\n\n1. **Parcourez par étape** — filtrez les membres de « en réflexion » jusqu'à « installé ».\n2. **Affinez votre recherche** — filtrez par destination, genre ou objectif pour trouver des personnes comme vous.\n3. **Connectez-vous** — échangez avec des membres à votre étape ou apprenez de ceux qui sont plus avancés.\n4. **Mettez à jour votre propre étape** — renseignez-la pour que les autres puissent vous trouver et échanger avec vous.",
 	"japa_stage.heading": "Japa Stage",
 	"japa_stage.hero_desc": "Découvrez des membres à chaque étape de leur parcours de relocalisation. Connectez-vous. Apprenez. Grandissez.",
 	"japa_stage.history": "Historique des étapes",
@@ -7945,6 +7945,5 @@
 	"wiki.guest_empty_body": "Les guides communautaires pour {name} sont en cours de rédaction. Revenez bientôt ou connectez-vous pour contribuer.",
 	"content.ai_persona": "IA",
 	"content.ai_persona_byline": "Rédigé par une IA via un persona déclaré",
-	"wiki.type_noun_university": "université",
-	"wiki.type_noun_attraction": "attraction"
+	"wiki.guides_meta_description_entity": "Des guides pratiques et pas-à-pas pour {name}."
 }
