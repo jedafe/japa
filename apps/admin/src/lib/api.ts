@@ -293,6 +293,13 @@ export const walletApi = {
 		api(`/admin/wallet/withdrawal-fee-tiers/${id}`, { method: 'PATCH', body }),
 	deleteWithdrawalFeeTier: (id: string) => api(`/admin/wallet/withdrawal-fee-tiers/${id}`, { method: 'DELETE' }),
 
+	// Wallet recovery cases — blocked refund/clawback reversals requiring operator action.
+	listWalletRecoveryCases: (params?: string) =>
+		apiRaw<{ data: any[]; meta: { total: number; total_pages: number } }>(`/admin/wallet/recovery-cases${params ? `?${params}` : ''}`),
+	getWalletRecoveryCase: (id: string) => api<any>(`/admin/wallet/recovery-cases/${id}`),
+	retryWalletRecoveryCase: (id: string) => api(`/admin/wallet/recovery-cases/${id}/retry`, { method: 'POST' }),
+	writeOffWalletRecoveryCase: (id: string, note: string) => api(`/admin/wallet/recovery-cases/${id}/write-off`, { method: 'POST', body: { note } }),
+
 	// Currencies — for currency symbol lookup (Rule 16, BUG-022).
 	// Uses the public /currencies reference list (Section 58).
 	getCurrencies: () => api<{ code: string; symbol: string; name?: string }[]>('/currencies'),

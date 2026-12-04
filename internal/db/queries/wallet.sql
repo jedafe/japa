@@ -385,3 +385,47 @@ FROM credits_ledger cl
 WHERE cl.operation = 'admin_adjust'
  AND cl.amount > 0
  AND cl.actor_user_id IS NULL;
+
+-- name: UpsertWalletRecoveryCase :one
+INSERT INTO wallet_recovery_cases (user_id, kind, source_id, amount, reason, metadata)
+VALUES (@user_id, @kind, @source_id, @amount, @reason, @metadata)
+ON CONFLICT (kind, source_id) DO UPDATE SET
+ amount = EXCLUDED.amount,
+ reason = EXCLUDED.reason,
+ metadata = EXCLUDED.metadata,
+ updated_at = now()
+RETURNING *;
+
+-- name: ListWalletRecoveryCases :many
+SELECT w.*, u.username, u.email
+FROM wallet_recovery_cases w
+JOIN users u ON u.id = w.user_id
+WHERE (sqlc.narg(status)::text IS NULL OR w.status = sqlc.narg(status))
+ AND (sqlc.narg(user_id)::uuid IS NULL OR w.user_id = sqlc.narg(user_id))
+ AND (sqlc.narg(q)::text IS NULL OR w.kind ILIKE '%' || sqlc.narg(q) || '%' OR w.reason ILIKE '%' || sqlc.narg(q) || '%' OR w.user_id::text = sqlc.narg(q) OR w.source_id::text = sqlc.narg(q) OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%')
+ORDER BY w.created_at DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountWalletRecoveryCases :one
+SELECT COUNT(*) FROM wallet_recovery_cases w
+JOIN users u ON u.id = w.user_id
+WHERE (sqlc.narg(status)::text IS NULL OR w.status = sqlc.narg(status))
+ AND (sqlc.narg(user_id)::uuid IS NULL OR w.user_id = sqlc.narg(user_id))
+ AND (sqlc.narg(q)::text IS NULL OR w.kind ILIKE '%' || sqlc.narg(q) || '%' OR w.reason ILIKE '%' || sqlc.narg(q) || '%' OR w.user_id::text = sqlc.narg(q) OR w.source_id::text = sqlc.narg(q) OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%');
+
+-- name: GetWalletRecoveryCase :one
+SELECT * FROM wallet_recovery_cases WHERE id = @id;
+
+-- name: GetOpenWalletRecoveryCaseBySource :one
+SELECT * FROM wallet_recovery_cases
+WHERE kind = @kind AND source_id = @source_id AND status = 'open';
+
+-- name: ResolveWalletRecoveryCase :one
+UPDATE wallet_recovery_cases
+SET status = @status, resolved_by = @resolved_by, resolved_at = now(), resolution_note = sqlc.narg(resolution_note), updated_at = now()
+WHERE id = @id AND status = 'open'
+RETURNING *;
+
+-- name: GetWalletRecoveryCaseBySource :one
+SELECT * FROM wallet_recovery_cases
+WHERE kind = @kind AND source_id = @source_id;

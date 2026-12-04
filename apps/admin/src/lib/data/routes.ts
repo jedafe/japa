@@ -171,6 +171,8 @@ const adminRoutes: string[] = [
 	'/wallet/credit-packs',
 	'/wallet/purchases',
 	'/wallet/payout-config',
+	'/wallet/recovery-cases',
+	'/wallet/withdrawals',
 	'/webhooks',
 	'/widgets',
 ];

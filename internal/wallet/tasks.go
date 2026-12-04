@@ -108,6 +108,10 @@ func (s *Service) ProcessCreditPurchaseTask(ctx context.Context, payload []byte)
 // balance is retryable: the database forbids negative credit balances, so the
 // refund needs operator intervention rather than a silent skipped reversal.
 func (s *Service) reverseCreditsFromPurchase(ctx context.Context, userID pgtype.UUID, p ProcessCreditPurchasePayload) error {
+	return s.reverseCreditsFromPurchaseWithResolution(ctx, userID, p, true)
+}
+
+func (s *Service) reverseCreditsFromPurchaseWithResolution(ctx context.Context, userID pgtype.UUID, p ProcessCreditPurchasePayload, autoResolve bool) error {
 	var paymentID pgtype.UUID
 	if err := paymentID.Scan(p.PaymentID); err != nil {
 		return fmt.Errorf("invalid payment_id: %w", err)
@@ -123,6 +127,10 @@ func (s *Service) reverseCreditsFromPurchase(ctx context.Context, userID pgtype.
 	lockKey := "wallet::" + userID.String()
 	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
+	}
+
+	if rc, rcErr := s.store.read.GetWalletRecoveryCaseBySource(ctx, gen.GetWalletRecoveryCaseBySourceParams{Kind: RecoveryKindCreditPurchaseRefund, SourceID: paymentID}); rcErr == nil && rc.Status == "written_off" {
+		return nil
 	}
 
 	original, err := qtx.GetCreditLedgerEntryByPaymentID(ctx, paymentID)
@@ -164,7 +172,9 @@ func (s *Service) reverseCreditsFromPurchase(ctx context.Context, userID pgtype.
 	}
 	newBalance := currentBalance - debit
 	if newBalance < 0 {
-		return fmt.Errorf("%w: credit purchase refund exceeds remaining balance (current=%d, reversal=%d)", errpkg.ErrInsufficientBalance, currentBalance, debit)
+		reason := fmt.Sprintf("credit purchase refund exceeds remaining balance (current=%d, reversal=%d)", currentBalance, debit)
+		_ = s.RecordWalletRecoveryCase(ctx, userID, RecoveryKindCreditPurchaseRefund, paymentID, debit, reason, map[string]any{"payment_id": paymentID.String()})
+		return fmt.Errorf("%w: %s", errpkg.ErrInsufficientBalance, reason)
 	}
 
 	idempotencyKey := "credit_purchase_refund:" + paymentID.String()
@@ -204,7 +214,13 @@ func (s *Service) reverseCreditsFromPurchase(ctx context.Context, userID pgtype.
 		return fmt.Errorf("writing credit purchase refund audit log: %w", err)
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if autoResolve {
+		_ = s.ResolveWalletRecoveryCaseBySource(ctx, RecoveryKindCreditPurchaseRefund, paymentID, pgtype.UUID{}, "reversal completed")
+	}
+	return nil
 }
 
 // grantCreditsFromPurchase inserts a credits ledger entry for a successful

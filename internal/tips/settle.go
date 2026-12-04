@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/ledger"
 )
 
@@ -291,6 +292,9 @@ func (s *Store) clawbackTip(ctx context.Context, tipID pgtype.UUID, walletOwnerI
 		bal, err := latestBalance(ctx, qtx, walletOwnerID, clawLedger)
 		if err != nil {
 			return fmt.Errorf("reading recipient balance: %w", err)
+		}
+		if bal < clawAmount {
+			return fmt.Errorf("%w: tip clawback exceeds recipient credit balance (current=%d, clawback=%d)", errpkg.ErrInsufficientBalance, bal, clawAmount)
 		}
 		source := LedgerSourceTip
 		ref := tipID.String()

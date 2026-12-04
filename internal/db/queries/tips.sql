@@ -275,3 +275,9 @@ WHERE owner_type = @owner_type AND owner_id = @owner_id;
 
 -- name: ListTipSettingsWithBMCToken :many
 SELECT * FROM tip_settings WHERE bmc_api_token_encrypted IS NOT NULL;
+
+-- name: MarkTipRefundedForRecoveryWriteoff :exec
+-- Operator write-off of a blocked clawback: the refund decision stands, but
+-- the unrecovered recipient credits are accepted as a platform loss.
+UPDATE tips SET status = 'refunded', updated_at = now()
+WHERE id = @id AND status = 'completed';

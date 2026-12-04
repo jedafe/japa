@@ -1281,6 +1281,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// seams are wired as they become available; the settings/config surface
 	// works without them.
 	tipsService := tips.NewService(database)
+	tipsService.SetRecoveryManager(walletService)
+	walletService.SetTipClawbacker(func(ctx context.Context, tipID, paymentID pgtype.UUID) error {
+		return tipsService.ClawbackTip(tips.WithRecoveryResolutionDisabled(ctx), tipID, paymentID)
+	})
 	stablecoinService.SetTipReader(stablecoinTipReader{svc: tipsService})
 	// §05: wire the tips-lookup so space PATCH can enforce tips-vs-paid
 	// mutual exclusivity (a space is either tips-funded or paid — never both).
@@ -6409,6 +6413,14 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 						Patch("/admin/wallet/withdrawal-fee-tiers/{id}", walletHandlers.AdminUpdateWithdrawalFeeTier)
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.withdraw.manage")).
 						Delete("/admin/wallet/withdrawal-fee-tiers/{id}", walletHandlers.AdminDeleteWithdrawalFeeTier)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Get("/admin/wallet/recovery-cases", walletHandlers.AdminListWalletRecoveryCases)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Get("/admin/wallet/recovery-cases/{id}", walletHandlers.AdminGetWalletRecoveryCase)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Post("/admin/wallet/recovery-cases/{id}/retry", walletHandlers.AdminRetryWalletRecoveryCase)
+					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "wallet.admin.credits_refund")).
+						Post("/admin/wallet/recovery-cases/{id}/write-off", walletHandlers.AdminWriteOffWalletRecoveryCase)
 					// SEC-W-NGN ops: provider float + Paystack OTP disable flow.
 					r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "wallet.withdraw.approve", "wallet.withdraw.manage")).
 						Get("/admin/wallet/payout-float", walletHandlers.GetPayoutFloat)

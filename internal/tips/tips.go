@@ -387,10 +387,20 @@ type tipEnqueuer interface {
 	Enqueue(taskType string, payload []byte, opts ...interface{}) error
 }
 
+type tipRecoveryManager interface {
+	RecordWalletRecoveryCase(ctx context.Context, userID pgtype.UUID, kind string, sourceID pgtype.UUID, amount int64, reason string, metadata map[string]any) error
+	ResolveWalletRecoveryCaseBySource(ctx context.Context, kind string, sourceID pgtype.UUID, actor pgtype.UUID, note string) error
+}
+
+// SetRecoveryManager wires the wallet recovery-case owner without giving the
+// tips service direct access to wallet tables.
+func (s *Service) SetRecoveryManager(recovery tipRecoveryManager) { s.recovery = recovery }
+
 // Service coordinates tip settings, settlement, and history. Transactional
 // boundaries (wallet ledger pairs) live inside *Store; tests fake tipStore.
 type Service struct {
 	store        tipStore
+	recovery     tipRecoveryManager
 	settings     SettingsReader
 	perms        PermChecker
 	payments     PaymentCreator

@@ -25,7 +25,7 @@
 		FileCheck, Globe2, Calculator, MapPin,
 		CalendarClock, ClipboardCheck, Gauge, PiggyBank, Timer,
 		ScanSearch, Video, Inbox, Rss, Tags,
-		TrendingUp, Map as MapIcon, UserCheck
+		TrendingUp, Map as MapIcon, UserCheck, RotateCcw
 	} from "lucide-svelte";
 	import { clsx } from "clsx";
 	import { sidebarCollapsed } from "#lib/stores/sidebar.svelte.js";
@@ -237,6 +237,7 @@
 			{ path: "/wallet/purchases", label: t("nav.credit_purchases", "Credit Purchases"), icon: Receipt, permission: "wallet.purchases.view_any" },
 			{ path: "/wallet/withdrawals", label: t("nav.withdrawals", "Withdrawals"), icon: ArrowRightLeft, permission: "wallet.withdraw.approve" },
 			{ path: "/wallet/payout-config", label: t("nav.payout_config", "Payout Config"), icon: Settings, permission: "wallet.payout_provider.manage" },
+			{ path: "/wallet/recovery-cases", label: t("nav.recovery_cases", "Recovery Cases"), icon: RotateCcw, permission: "wallet.admin.credits_refund" },
 			{ path: "/stablecoin-wallets", label: t("nav.stablecoin_wallets", "Stablecoin Wallets"), icon: Wallet, permission: "stablecoin.wallet.view" },
 			{ path: "/treasury", label: t("nav.treasury", "Treasury"), icon: PiggyBank, permission: "treasury.view" },
 			{ path: "/deals", label: t("nav.deals", "Deals"), icon: Tag, permission: "coupons.manage" },

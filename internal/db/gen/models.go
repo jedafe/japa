@@ -5775,6 +5775,22 @@ type WalletLedgerMutationAudit struct {
 	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
 }
 
+type WalletRecoveryCase struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Kind           string             `json:"kind"`
+	SourceID       pgtype.UUID        `json:"source_id"`
+	Amount         int64              `json:"amount"`
+	Status         string             `json:"status"`
+	Reason         string             `json:"reason"`
+	Metadata       json.RawMessage    `json:"metadata"`
+	ResolvedBy     pgtype.UUID        `json:"resolved_by"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	ResolutionNote *string            `json:"resolution_note"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type WalletSetting struct {
 	ID              pgtype.UUID        `json:"id"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`

@@ -332,6 +332,27 @@ func (q *Queries) CountUserPointsEarned(ctx context.Context, arg CountUserPoints
 	return points, err
 }
 
+const countWalletRecoveryCases = `-- name: CountWalletRecoveryCases :one
+SELECT COUNT(*) FROM wallet_recovery_cases w
+JOIN users u ON u.id = w.user_id
+WHERE ($1::text IS NULL OR w.status = $1)
+ AND ($2::uuid IS NULL OR w.user_id = $2)
+ AND ($3::text IS NULL OR w.kind ILIKE '%' || $3 || '%' OR w.reason ILIKE '%' || $3 || '%' OR w.user_id::text = $3 OR w.source_id::text = $3 OR u.username ILIKE '%' || $3 || '%' OR u.email ILIKE '%' || $3 || '%')
+`
+
+type CountWalletRecoveryCasesParams struct {
+	Status *string     `json:"status"`
+	UserID pgtype.UUID `json:"user_id"`
+	Q      *string     `json:"q"`
+}
+
+func (q *Queries) CountWalletRecoveryCases(ctx context.Context, arg CountWalletRecoveryCasesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWalletRecoveryCases, arg.Status, arg.UserID, arg.Q)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteActivityRule = `-- name: DeleteActivityRule :exec
 DELETE FROM activity_point_rules
 WHERE id = $1
@@ -712,6 +733,37 @@ func (q *Queries) GetMergedLedgerEntryByID(ctx context.Context, id pgtype.UUID) 
 	return i, err
 }
 
+const getOpenWalletRecoveryCaseBySource = `-- name: GetOpenWalletRecoveryCaseBySource :one
+SELECT id, user_id, kind, source_id, amount, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at FROM wallet_recovery_cases
+WHERE kind = $1 AND source_id = $2 AND status = 'open'
+`
+
+type GetOpenWalletRecoveryCaseBySourceParams struct {
+	Kind     string      `json:"kind"`
+	SourceID pgtype.UUID `json:"source_id"`
+}
+
+func (q *Queries) GetOpenWalletRecoveryCaseBySource(ctx context.Context, arg GetOpenWalletRecoveryCaseBySourceParams) (WalletRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, getOpenWalletRecoveryCaseBySource, arg.Kind, arg.SourceID)
+	var i WalletRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SourceID,
+		&i.Amount,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getUserCreditEarnsSince = `-- name: GetUserCreditEarnsSince :one
 SELECT COALESCE(SUM(amount), 0)::bigint
 FROM credits_ledger
@@ -732,6 +784,62 @@ func (q *Queries) GetUserCreditEarnsSince(ctx context.Context, arg GetUserCredit
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const getWalletRecoveryCase = `-- name: GetWalletRecoveryCase :one
+SELECT id, user_id, kind, source_id, amount, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at FROM wallet_recovery_cases WHERE id = $1
+`
+
+func (q *Queries) GetWalletRecoveryCase(ctx context.Context, id pgtype.UUID) (WalletRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, getWalletRecoveryCase, id)
+	var i WalletRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SourceID,
+		&i.Amount,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getWalletRecoveryCaseBySource = `-- name: GetWalletRecoveryCaseBySource :one
+SELECT id, user_id, kind, source_id, amount, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at FROM wallet_recovery_cases
+WHERE kind = $1 AND source_id = $2
+`
+
+type GetWalletRecoveryCaseBySourceParams struct {
+	Kind     string      `json:"kind"`
+	SourceID pgtype.UUID `json:"source_id"`
+}
+
+func (q *Queries) GetWalletRecoveryCaseBySource(ctx context.Context, arg GetWalletRecoveryCaseBySourceParams) (WalletRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, getWalletRecoveryCaseBySource, arg.Kind, arg.SourceID)
+	var i WalletRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SourceID,
+		&i.Amount,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const getWalletSettings = `-- name: GetWalletSettings :one
@@ -1190,6 +1298,85 @@ func (q *Queries) ListUserActivityEvents(ctx context.Context, arg ListUserActivi
 	return items, nil
 }
 
+const listWalletRecoveryCases = `-- name: ListWalletRecoveryCases :many
+SELECT w.id, w.user_id, w.kind, w.source_id, w.amount, w.status, w.reason, w.metadata, w.resolved_by, w.resolved_at, w.resolution_note, w.created_at, w.updated_at, u.username, u.email
+FROM wallet_recovery_cases w
+JOIN users u ON u.id = w.user_id
+WHERE ($1::text IS NULL OR w.status = $1)
+ AND ($2::uuid IS NULL OR w.user_id = $2)
+ AND ($3::text IS NULL OR w.kind ILIKE '%' || $3 || '%' OR w.reason ILIKE '%' || $3 || '%' OR w.user_id::text = $3 OR w.source_id::text = $3 OR u.username ILIKE '%' || $3 || '%' OR u.email ILIKE '%' || $3 || '%')
+ORDER BY w.created_at DESC
+LIMIT $5 OFFSET $4
+`
+
+type ListWalletRecoveryCasesParams struct {
+	Status     *string     `json:"status"`
+	UserID     pgtype.UUID `json:"user_id"`
+	Q          *string     `json:"q"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
+}
+
+type ListWalletRecoveryCasesRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Kind           string             `json:"kind"`
+	SourceID       pgtype.UUID        `json:"source_id"`
+	Amount         int64              `json:"amount"`
+	Status         string             `json:"status"`
+	Reason         string             `json:"reason"`
+	Metadata       json.RawMessage    `json:"metadata"`
+	ResolvedBy     pgtype.UUID        `json:"resolved_by"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	ResolutionNote *string            `json:"resolution_note"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	Username       string             `json:"username"`
+	Email          string             `json:"email"`
+}
+
+func (q *Queries) ListWalletRecoveryCases(ctx context.Context, arg ListWalletRecoveryCasesParams) ([]ListWalletRecoveryCasesRow, error) {
+	rows, err := q.db.Query(ctx, listWalletRecoveryCases,
+		arg.Status,
+		arg.UserID,
+		arg.Q,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWalletRecoveryCasesRow
+	for rows.Next() {
+		var i ListWalletRecoveryCasesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Kind,
+			&i.SourceID,
+			&i.Amount,
+			&i.Status,
+			&i.Reason,
+			&i.Metadata,
+			&i.ResolvedBy,
+			&i.ResolvedAt,
+			&i.ResolutionNote,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Username,
+			&i.Email,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markEventProcessed = `-- name: MarkEventProcessed :exec
 UPDATE activity_events
 SET processed = true, processed_at = now(), outcome = $1
@@ -1204,6 +1391,46 @@ type MarkEventProcessedParams struct {
 func (q *Queries) MarkEventProcessed(ctx context.Context, arg MarkEventProcessedParams) error {
 	_, err := q.db.Exec(ctx, markEventProcessed, arg.Outcome, arg.ID)
 	return err
+}
+
+const resolveWalletRecoveryCase = `-- name: ResolveWalletRecoveryCase :one
+UPDATE wallet_recovery_cases
+SET status = $1, resolved_by = $2, resolved_at = now(), resolution_note = $3, updated_at = now()
+WHERE id = $4 AND status = 'open'
+RETURNING id, user_id, kind, source_id, amount, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at
+`
+
+type ResolveWalletRecoveryCaseParams struct {
+	Status         string      `json:"status"`
+	ResolvedBy     pgtype.UUID `json:"resolved_by"`
+	ResolutionNote *string     `json:"resolution_note"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) ResolveWalletRecoveryCase(ctx context.Context, arg ResolveWalletRecoveryCaseParams) (WalletRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, resolveWalletRecoveryCase,
+		arg.Status,
+		arg.ResolvedBy,
+		arg.ResolutionNote,
+		arg.ID,
+	)
+	var i WalletRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SourceID,
+		&i.Amount,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const toggleActivityRule = `-- name: ToggleActivityRule :one
@@ -1325,6 +1552,54 @@ func (q *Queries) UpsertActivityRule(ctx context.Context, arg UpsertActivityRule
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.OneTime,
+	)
+	return i, err
+}
+
+const upsertWalletRecoveryCase = `-- name: UpsertWalletRecoveryCase :one
+INSERT INTO wallet_recovery_cases (user_id, kind, source_id, amount, reason, metadata)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (kind, source_id) DO UPDATE SET
+ amount = EXCLUDED.amount,
+ reason = EXCLUDED.reason,
+ metadata = EXCLUDED.metadata,
+ updated_at = now()
+RETURNING id, user_id, kind, source_id, amount, status, reason, metadata, resolved_by, resolved_at, resolution_note, created_at, updated_at
+`
+
+type UpsertWalletRecoveryCaseParams struct {
+	UserID   pgtype.UUID     `json:"user_id"`
+	Kind     string          `json:"kind"`
+	SourceID pgtype.UUID     `json:"source_id"`
+	Amount   int64           `json:"amount"`
+	Reason   string          `json:"reason"`
+	Metadata json.RawMessage `json:"metadata"`
+}
+
+func (q *Queries) UpsertWalletRecoveryCase(ctx context.Context, arg UpsertWalletRecoveryCaseParams) (WalletRecoveryCase, error) {
+	row := q.db.QueryRow(ctx, upsertWalletRecoveryCase,
+		arg.UserID,
+		arg.Kind,
+		arg.SourceID,
+		arg.Amount,
+		arg.Reason,
+		arg.Metadata,
+	)
+	var i WalletRecoveryCase
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SourceID,
+		&i.Amount,
+		&i.Status,
+		&i.Reason,
+		&i.Metadata,
+		&i.ResolvedBy,
+		&i.ResolvedAt,
+		&i.ResolutionNote,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }

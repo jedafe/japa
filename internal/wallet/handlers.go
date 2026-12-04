@@ -1358,3 +1358,99 @@ func (h *Handlers) FinalizePaystackOTP(w http.ResponseWriter, r *http.Request) {
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"status": "otp_disabled"}})
 }
+
+// AdminListWalletRecoveryCases handles GET /api/v1/admin/wallet/recovery-cases.
+func (h *Handlers) AdminListWalletRecoveryCases(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	pageSize := parsePageSize(r)
+	offset := parsePageSizeOffset(r)
+	page := int32(1)
+	if p := r.URL.Query().Get("page"); p != "" {
+		if n, e := strconv.Atoi(p); e == nil && n > 0 {
+			page = int32(n)
+			offset = (page - 1) * pageSize
+		}
+	}
+	var userID pgtype.UUID
+	if raw := r.URL.Query().Get("user_id"); raw != "" {
+		if err := userID.Scan(raw); err != nil {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_user_id", "Invalid user ID")
+			return
+		}
+	}
+	status := r.URL.Query().Get("status")
+	if status != "" && status != "open" && status != "resolved" && status != "written_off" {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_status", "Invalid recovery case status")
+		return
+	}
+	res, err := h.Service.AdminListWalletRecoveryCases(r.Context(), status, r.URL.Query().Get("q"), userID, pageSize, offset)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	totalPages := int32((res.Total + int64(pageSize) - 1) / int64(pageSize))
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": res.Cases, "meta": map[string]any{"page": page, "page_size": pageSize, "total": res.Total, "total_pages": totalPages}})
+}
+
+// AdminGetWalletRecoveryCase handles GET /api/v1/admin/wallet/recovery-cases/{id}.
+func (h *Handlers) AdminGetWalletRecoveryCase(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUser(w, r); !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, 400, "invalid_id", "Invalid recovery case ID")
+		return
+	}
+	c, err := h.Service.AdminGetWalletRecoveryCase(r.Context(), id)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": c})
+}
+
+// AdminRetryWalletRecoveryCase handles POST /api/v1/admin/wallet/recovery-cases/{id}/retry.
+func (h *Handlers) AdminRetryWalletRecoveryCase(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, 400, "invalid_id", "Invalid recovery case ID")
+		return
+	}
+	if err := h.Service.AdminRetryWalletRecoveryCase(r.Context(), user.UserID, id); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]bool{"ok": true}})
+}
+
+// AdminWriteOffWalletRecoveryCase handles POST /api/v1/admin/wallet/recovery-cases/{id}/write-off.
+func (h *Handlers) AdminWriteOffWalletRecoveryCase(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, 400, "invalid_id", "Invalid recovery case ID")
+		return
+	}
+	var input struct {
+		Note string `json:"note"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&input)
+	if err := h.Service.AdminWriteOffWalletRecoveryCase(r.Context(), user.UserID, id, input.Note); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]bool{"ok": true}})
+}
