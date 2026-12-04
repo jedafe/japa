@@ -16,7 +16,7 @@ func TestPaymentWebhookTransitionProceedsDisputeLifecycle(t *testing.T) {
 		{"disputed", "succeeded", "charge.success", false},           // late original success is not a win
 		{"disputed", "succeeded", "payment_intent.succeeded", false}, // out-of-order delivery stays disputed
 		{"succeeded", "refunded", "charge.refunded", true},
-		{"succeeded", "succeeded", "charge.succeeded", false},
+		{"succeeded", "succeeded", "charge.succeeded", true},      // retry repairs durable settlement enqueue
 		{"succeeded", "succeeded", "charge.dispute.closed", true}, // retry repairs post-update settlement enqueue
 		{"refunded", "refunded", "admin_refund", true},            // admin refund pre-marks before reversal processing
 		{"refunded", "succeeded", "charge.succeeded", false},

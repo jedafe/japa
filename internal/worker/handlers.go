@@ -795,14 +795,6 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 		}
 	}
 
-	// Enqueue affiliate commission BEFORE marking payment as succeeded
-	// so a failed enqueue doesn't lose the commission (AUDIT-BE-006).
-	if payload.Status == paymentStatusSucceeded && p.Status != paymentStatusSucceeded && p.Status != "disputed" && !enqueueAffiliateCommission(ctx, p) {
-		// Don't mark payment as succeeded if commission enqueue fails;
-		// the task will retry on the next Asynq attempt.
-		return nil
-	}
-
 	if _, err := queries.UpdatePaymentStatus(ctx, gen.UpdatePaymentStatusParams{
 		Status: payload.Status,
 		ID:     p.ID,
@@ -825,8 +817,15 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 		}
 	}
 
-	if payload.Status == paymentStatusSucceeded && p.Status != paymentStatusSucceeded && p.Status != "disputed" {
-		onPaymentSucceeded(ctx, queries, p)
+	// Payment-success fulfillment is durable work, not a best-effort inline
+	// fan-out. Enqueue the idempotent settlement replay after the status write;
+	// same-state success retries are permitted below specifically so an enqueue
+	// failure can be repaired instead of losing enrollment/grants/tips.
+	if payload.Status == paymentStatusSucceeded && !isDisputeResolutionSuccessEvent(payload.EventType) && taskEnqueuer != nil {
+		sp, _ := json.Marshal(map[string]string{"payment_id": p.ID.String()})
+		if err := taskEnqueuer.Enqueue(TypePaymentSyncSettlement, sp); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
+			return fmt.Errorf("enqueue payment success settlement: %w", err)
+		}
 	}
 	// §125: a failed/expired donation payment marks the pending tip failed —
 	// there is no other terminal transition for it.
@@ -1001,12 +1000,11 @@ func HandlePaymentsExpirePendingCheckouts(ctx context.Context, _ *asynq.Task) er
 	return nil
 }
 
-// HandlePaymentSyncSettlement replays the full onPaymentSucceeded fan-out
-// for a payment that settled synchronously — credit-wallet debits and
-// zero-amount payments never traverse a provider webhook, so without this
-// task a wallet-paid course access, credit purchase, donation, or paid form
-// submission would mark the payment succeeded but silently skip enrollment,
-// credit grants, referral conversion, and purpose-specific settlement (C2).
+// HandlePaymentSyncSettlement durably replays the full onPaymentSucceeded
+// fan-out. Provider webhook success, credit-wallet debits, and zero-amount
+// payments all use this task so enrollment, credit grants, referral conversion,
+// and purpose-specific settlement are retryable instead of depending on a
+// best-effort inline enqueue.
 // Enqueued by payments.Service at settle time; every downstream step is
 // idempotent (payment_id-keyed splits, deduped tasks) so it is safe even if
 // a provider webhook somehow fires later for the same payment.
@@ -1133,7 +1131,7 @@ func paymentWebhookTransitionProceeds(current, next, eventType string) bool {
 		if next == "refunded" {
 			return true
 		}
-		return next == paymentStatusSucceeded && isDisputeResolutionSuccessEvent(eventType)
+		return next == paymentStatusSucceeded
 	}
 	switch current {
 	case paymentStatusSucceeded:
