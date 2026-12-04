@@ -43,6 +43,12 @@
 
 	const space = $derived(data.spaceDetail?.space ?? null);
 	const spaceName = $derived(data.spaceDetail?.space?.name ?? data.index[0]?.space_name ?? data.spaceSlug);
+	// The composer pre-selects the space from ?space=<slug> when the author
+	// has joined it; non-members fall back to manual selection there.
+	const createHref = $derived(
+		`/studio/create?type=guide&space=${encodeURIComponent(data.spaceSlug)}`
+	);
+	const loginHref = $derived(`/login?redirect=${encodeURIComponent(createHref)}`);
 	const spaceLevel = $derived(data.spaceDetail?.space?.level ?? '');
 	const spaceId = $derived(data.spaceDetail?.space?.id ?? data.index[0]?.space_id ?? '');
 	const logoUrl = $derived(data.spaceDetail?.logo_url ?? data.spaceDetail?.space?.logo_url ?? '');
@@ -232,9 +238,9 @@
 					<Filter size={16} />
 				</button>
 				{#if data.authed}
-					<PageAction href="/studio/create?type=guide" icon={PenSquare} label={t('guides.new_guide', 'New guide')} />
+					<PageAction href={createHref} icon={PenSquare} label={t('guides.new_guide', 'New guide')} />
 				{:else}
-					<PageAction href="/login?redirect=/studio%2Fcreate%3Ftype%3Dguide" icon={PenSquare} label={t('guides.new_guide', 'New guide')} />
+					<PageAction href={loginHref} icon={PenSquare} label={t('guides.new_guide', 'New guide')} />
 				{/if}
 			{/snippet}
 		</ListPageBar>
