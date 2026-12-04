@@ -102,6 +102,11 @@ export const load: PageServerLoad = async (event) => {
 	const initialSpaceId = requestedSpaceSlug
 		? (spaces.find((s) => s.slug === requestedSpaceSlug)?.id ?? null)
 		: null;
+	// §80 join-and-create — a wiki library's "New guide" targets a space the
+	// author may not have joined. When resolution against joined spaces fails,
+	// hand the raw slug to the composer, which joins the space on mount and
+	// then selects it; join failures degrade to manual selection.
+	const initialSpaceSlug = requestedSpaceSlug && !initialSpaceId ? requestedSpaceSlug : null;
 
 	// §124 share_target — the manifest declares /create as the OS share target;
 	// shared title/text/url arrive as query params and prefill the composer.
@@ -408,6 +413,7 @@ export const load: PageServerLoad = async (event) => {
 		draftSpaces,
 		initialType: effectiveType,
 		initialCategory,
+		initialSpaceSlug,
 		initialSpaceId,
 		initialTitle: sharedTitle,
 		initialBody: sharedBody,

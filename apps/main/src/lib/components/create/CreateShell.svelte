@@ -95,6 +95,7 @@
 		/** Space ID resolved from ?space — used to preselect the space
 		 *  when creating new content. Ignored when restoring a draft. */
 		initialSpaceId?: string | null;
+		initialSpaceSlug?: string | null;
 		/** §124 share_target — title/text/url from an OS share (via /create)
 		 *  seed a fresh composer. Ignored when restoring a draft. */
 		initialTitle?: string | null;
@@ -111,7 +112,7 @@
 		assessmentDimensions: string[];
 	}
 
-	let { types, spaces, fieldGroups, series = $bindable(), organizations, botAuthors = [], draft, draftTags = [], comparisonDetail = null, comparisonTypes = [], dimensionTypes = [], coverMedia = null, draftSeriesId = null, draftSpaces = [], videoSource = null, initialType = null, initialCategory = null, initialSpaceId = null, initialTitle = null, initialBody = null, user, defaultEditor = 'block', visibilityOptions = [], maxTags = 5, features = {}, assessmentDimensions }: Props = $props();
+	let { types, spaces, fieldGroups, series = $bindable(), organizations, botAuthors = [], draft, draftTags = [], comparisonDetail = null, comparisonTypes = [], dimensionTypes = [], coverMedia = null, draftSeriesId = null, draftSpaces = [], videoSource = null, initialType = null, initialCategory = null, initialSpaceId = null, initialSpaceSlug = null, initialTitle = null, initialBody = null, user, defaultEditor = 'block', visibilityOptions = [], maxTags = 5, features = {}, assessmentDimensions }: Props = $props();
 
 	// ---- form state ----
 	let selectedType = $state<TypeEntry>(
@@ -146,6 +147,38 @@
 			if (initialSpaceId && spaces.some((s) => s.id === initialSpaceId)) return [initialSpaceId];
 			const primary = spaces.find((s) => s.is_primary);
 			return primary ? [primary.id] : [];
+	// §80 join-and-create — the wiki library's "New guide" passes a space slug
+	// the author may not have joined. Join it once on mount, then select it.
+	// The spaces prop array is shared by reference, so the joined space object
+	// is pushed for the selector's label resolution. Any failure degrades to
+	// manual selection — never block composition on a membership write.
+	$effect(() => {
+		if (!initialSpaceSlug) return;
+		const slug = initialSpaceSlug;
+		let cancelled = false;
+		void (async () => {
+			try {
+				await api.post(`/spaces/${encodeURIComponent(slug)}/join`, {});
+				const res = await api.get<{ items?: { id: string; slug: string }[] }>(
+					`/me/spaces?member_only=1&q=${encodeURIComponent(slug)}`
+				);
+				const joined = res.data?.items?.find((sp) => sp.slug === slug);
+				if (!joined || cancelled) return;
+				if (!spaces.some((sp) => sp.id === joined.id)) {
+					spaces.push(joined as (typeof spaces)[number]);
+				}
+				if (!spaceIds.includes(joined.id)) {
+					spaceIds = [joined.id, ...spaceIds];
+				}
+			} catch {
+				// non-member/ineligible space — composer falls back to manual selection
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	});
+
 		})
 	);
 	// Post-as-org (ADR-062): null = personal post; an org id = post on behalf of
