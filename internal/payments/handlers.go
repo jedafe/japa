@@ -652,6 +652,7 @@ func (h *Handlers) HandleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	event.RawPayload = body
 	event.EventID = extractStripeEventID(event.Payload)
 	event.ProviderRef = extractStripeProviderRef(event.Payload)
+	event.AlternateProviderRef = extractStripePaymentIntentRef(event.Payload)
 	event.EventType, _ = event.Payload["type"].(string)
 
 	// Resolve payment status from the Stripe event type.
@@ -744,6 +745,23 @@ func resolvePaystackStatus(event WebhookEvent) string {
 		return "succeeded"
 	case "refund.processed":
 		return "refunded"
+	case "charge.dispute.create", "charge.dispute.remind":
+		return "disputed"
+	case "charge.dispute.resolve":
+		if data, ok := event.Payload["data"].(map[string]interface{}); ok {
+			switch data["resolution"] {
+			case "merchant-accepted":
+				return "refunded"
+			case "declined":
+				// Paystack uses "declined" for the merchant's evidence response.
+				// Treat it as a win only when the dispute object itself is final;
+				// an awaiting-bank-feedback response keeps the payment disputed.
+				if data["status"] == "resolved" {
+					return "succeeded"
+				}
+			}
+		}
+		return "disputed"
 	case "not.processed", "transfer.failed", "charge.failed":
 		return "failed"
 	}
@@ -763,6 +781,38 @@ func resolveStripeStatus(event WebhookEvent) string {
 		return "failed"
 	case "charge.refunded":
 		return "refunded"
+	case "checkout.session.completed":
+		// Checkout completion is only a payment success when the session is
+		// actually paid; async methods can complete checkout before funds move.
+		if data, ok := event.Payload["data"].(map[string]interface{}); ok {
+			if obj, ok := data["object"].(map[string]interface{}); ok {
+				switch obj["payment_status"] {
+				case "paid", "no_payment_required":
+					return "succeeded"
+				}
+			}
+		}
+		return "processing"
+	case "checkout.session.async_payment_succeeded":
+		return "succeeded"
+	case "checkout.session.async_payment_failed", "checkout.session.expired":
+		return "failed"
+	case "charge.dispute.created", "charge.dispute.updated", "charge.dispute.funds_withdrawn":
+		return "disputed"
+	case "charge.dispute.funds_reinstated":
+		return "succeeded"
+	case "charge.dispute.closed":
+		if data, ok := event.Payload["data"].(map[string]interface{}); ok {
+			if obj, ok := data["object"].(map[string]interface{}); ok {
+				switch obj["status"] {
+				case "lost":
+					return "refunded"
+				case "won", "warning_closed":
+					return "succeeded"
+				}
+			}
+		}
+		return "disputed"
 	}
 
 	return "processing"
@@ -850,6 +900,13 @@ func extractPaystackProviderRef(payload map[string]interface{}) string {
 		if ref, ok := data["reference"].(string); ok && ref != "" {
 			return ref
 		}
+		// Dispute payloads wrap the original transaction; the dispute row
+		// itself has no reference matching payments.provider_ref.
+		if tx, ok := data["transaction"].(map[string]interface{}); ok {
+			if ref, ok := tx["reference"].(string); ok && ref != "" {
+				return ref
+			}
+		}
 	}
 
 	return ""
@@ -871,14 +928,39 @@ func extractStripeEventID(payload map[string]interface{}) string {
 func extractStripeProviderRef(payload map[string]interface{}) string {
 	if data, ok := payload["data"].(map[string]interface{}); ok {
 		if obj, ok := data["object"].(map[string]interface{}); ok {
+			objectKind, _ := obj["object"].(string)
+			id, _ := obj["id"].(string)
+			// Dispute and charge objects point at the payment intent; the
+			// dp_/ch_ object id itself never matches payments.provider_ref.
+			// A checkout session is different: its own cs_ id is the initial
+			// provider_ref until the worker migrates the row to the payment intent.
+			if objectKind != "checkout.session" && !strings.HasPrefix(id, "cs_") {
+				if pi, ok := obj["payment_intent"].(string); ok && pi != "" {
+					return pi
+				}
+			}
 			// For payment_intent.succeeded, object.id is the payment intent ID.
 			// For checkout.session.completed, object.id is the checkout session ID.
-			if id, ok := obj["id"].(string); ok && id != "" {
+			if id != "" {
 				return id
 			}
 		}
 	}
 
+	return ""
+}
+
+// extractStripePaymentIntentRef returns the canonical payment-intent reference
+// carried by a Checkout Session. The worker uses it as a retry-safe alternate
+// while migrating the payment row from the checkout-session reference.
+func extractStripePaymentIntentRef(payload map[string]interface{}) string {
+	if data, ok := payload["data"].(map[string]interface{}); ok {
+		if obj, ok := data["object"].(map[string]interface{}); ok {
+			if pi, ok := obj["payment_intent"].(string); ok {
+				return pi
+			}
+		}
+	}
 	return ""
 }
 

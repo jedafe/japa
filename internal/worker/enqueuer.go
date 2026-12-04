@@ -81,6 +81,7 @@ var idempotentTasks = map[string]bool{
 	TypeWalletProcessActivityEvent:      true,
 	TypeWalletAwardPoints:               true,
 	TypePaymentWebhookProcess:           true,
+	TypePaymentSyncSettlement:           true, // §17 — collapse duplicate success fan-out replays per payment_id
 	TypeSubscriptionWebhookProcess:      true,
 	TypeAcademyProcessEnrollment:        true, // AUDIT-BE-005: double-credit guard
 	TypeWalletProcessCreditPurchase:     true, // Section 58: double-credit guard

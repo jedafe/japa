@@ -743,9 +743,11 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 	var payload struct {
 		EventID string `json:"event_id"`
 
-		Status      string `json:"status"` // "succeeded", "failed", "refunded"
-		ProviderRef string `json:"provider_ref"`
-		Provider    string `json:"provider"`
+		Status               string `json:"status"` // "succeeded", "failed", "refunded", "disputed"
+		EventType            string `json:"event_type"`
+		ProviderRef          string `json:"provider_ref"`
+		AlternateProviderRef string `json:"alternate_provider_ref"`
+		Provider             string `json:"provider"`
 	}
 
 	if err := parsePayloadOrSkip(t, &payload); err != nil {
@@ -754,13 +756,26 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 	}
 
 	// Match the payment by provider_ref (BUG-002/BUG-019).
-	p, proceed, err := resolveWebhookPayment(ctx, queries, payload.ProviderRef, payload.EventID, payload.Status)
+	p, proceed, err := resolveWebhookPayment(ctx, queries, payload.ProviderRef, payload.AlternateProviderRef, payload.EventID, payload.Status, payload.EventType)
 	if err != nil {
 		return err
 	}
 
 	if !proceed {
 		return nil
+	}
+
+	// Stripe Checkout starts with the session id as provider_ref. Once the
+	// completed session reveals the payment intent, migrate to that canonical
+	// reference before status processing so later charge/refund/dispute events
+	// resolve the same payment. If a crash happens after this update, retries
+	// can still resolve through alternate_provider_ref.
+	if payload.AlternateProviderRef != "" && payload.AlternateProviderRef != payload.ProviderRef {
+		if _, err := queries.MigratePaymentProviderRefAfterCheckout(ctx, gen.MigratePaymentProviderRefAfterCheckoutParams{
+			ID: p.ID, ProviderRef: &payload.AlternateProviderRef,
+		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("migrating payment provider_ref: %w", err)
+		}
 	}
 
 	// Refund reversal (BUG-003): when a payment is marked refunded, reverse
@@ -782,7 +797,7 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 
 	// Enqueue affiliate commission BEFORE marking payment as succeeded
 	// so a failed enqueue doesn't lose the commission (AUDIT-BE-006).
-	if payload.Status == paymentStatusSucceeded && !enqueueAffiliateCommission(ctx, p) {
+	if payload.Status == paymentStatusSucceeded && p.Status != paymentStatusSucceeded && p.Status != "disputed" && !enqueueAffiliateCommission(ctx, p) {
 		// Don't mark payment as succeeded if commission enqueue fails;
 		// the task will retry on the next Asynq attempt.
 		return nil
@@ -796,8 +811,15 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	if payload.Status == paymentStatusSucceeded {
+	if payload.Status == paymentStatusSucceeded && p.Status != paymentStatusSucceeded && p.Status != "disputed" {
 		onPaymentSucceeded(ctx, queries, p)
+	}
+	// A won/reinstated dispute restores the original accounting state without
+	// rerunning first-success fulfillment. Donation settlement is the exception:
+	// its risk-held task may have no-op'ed while the payment was disputed, so
+	// enqueue it again immediately now that the upstream money is safe.
+	if payload.Status == paymentStatusSucceeded && p.Status == "disputed" && p.PurposeType == "donation" && p.PurposeID.Valid {
+		enqueueTipsSettleFiatAfterDispute(p.PurposeID, p.ID)
 	}
 
 	// §125: a failed/expired donation payment marks the pending tip failed —
@@ -1014,13 +1036,22 @@ func HandlePaymentSyncSettlement(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("task:payment:sync_settlement: load payment: %w", err)
 	}
 
-	// Only replay success fan-out for payments that actually settled —
-	// protects against a stale/duplicate task firing side effects on a
-	// pending, failed, or refunded payment.
-	if p.Status != paymentStatusSucceeded {
+	// Only replay success fan-out for payments whose upstream checkout actually
+	// succeeded. A disputed payment still represents captured money until the
+	// dispute is decided, so a late original-success webhook may use this task
+	// to deliver the purchase without clearing the dispute state. Backed tip
+	// sending remains independently paused by the tips settlement guard.
+	if p.Status != paymentStatusSucceeded && p.Status != "disputed" {
 		slog.Info("task:payment:sync_settlement: payment not succeeded, skipping",
 			"payment_id", p.ID, "status", p.Status)
 		return nil
+	}
+
+	// Affiliate attribution is part of payment success but lives outside
+	// onPaymentSucceeded in the provider-webhook path. Include it in the replay
+	// too; the commission task itself is payment-id idempotent/deduped.
+	if !enqueueAffiliateCommission(ctx, p) {
+		return fmt.Errorf("task:payment:sync_settlement: enqueue affiliate commission")
 	}
 
 	onPaymentSucceeded(ctx, queries, p)
@@ -1034,18 +1065,19 @@ func HandlePaymentSyncSettlement(ctx context.Context, t *asynq.Task) error {
 // Paystack reference, NOWPayments order_id); the event_id is the provider's
 // event ID (Stripe evt_...) and must not be used for matching. Returns
 // proceed=false for the soft-skip cases: empty provider_ref, no matching
-// payment, or a status-transition guard (never downgrade from succeeded
-// unless the new status is "refunded").
-func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRef, eventID, newStatus string) (gen.Payment, bool, error) {
+// payment, or a lifecycle transition that is a no-op/not permitted.
+func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRef, alternateRef, eventID, newStatus, eventType string) (gen.Payment, bool, error) {
 	if providerRef == "" {
 		slog.Warn("task:payment:process_webhook: no provider_ref in payload, cannot match", "event_id", eventID)
 		return gen.Payment{}, false, nil
 	}
 
-	p, err := queries.GetPaymentByProviderRef(ctx,
-
-		&providerRef,
-	)
+	p, err := queries.GetPaymentByProviderRef(ctx, &providerRef)
+	if errors.Is(err, pgx.ErrNoRows) && alternateRef != "" && alternateRef != providerRef {
+		// A retry can arrive after the checkout-session → payment-intent
+		// reference migration has already happened.
+		p, err = queries.GetPaymentByProviderRef(ctx, &alternateRef)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("task:payment:process_webhook: no matching payment found", "provider_ref", providerRef)
@@ -1055,13 +1087,60 @@ func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRe
 		return gen.Payment{}, false, fmt.Errorf("task:payment:process_webhook: query payment by provider_ref: %w", err)
 	}
 
-	// Status-transition guard: prevent downgrading from succeeded.
-	if p.Status == paymentStatusSucceeded && newStatus != "refunded" {
-		slog.Info("task:payment:process_webhook: skipping — payment already succeeded", "payment_id", p.ID, "current_status", p.Status, "new_status", newStatus)
+	if !paymentWebhookTransitionProceeds(p.Status, newStatus, eventType) {
+		// If the original success event arrives after dispute creation, the
+		// payment must remain disputed, but the genuine upstream success still
+		// needs its one-time fulfillment fan-out. The replay task is deduped by
+		// payment_id and every downstream side effect is idempotent; backed tip
+		// settlement separately refuses to send while the dispute is open.
+		if p.Status == "disputed" && newStatus == paymentStatusSucceeded && taskEnqueuer != nil {
+			payload, _ := json.Marshal(map[string]string{"payment_id": p.ID.String()})
+			if err := taskEnqueuer.Enqueue(TypePaymentSyncSettlement, payload); err != nil {
+				slog.Error("task:payment:process_webhook: disputed success fulfillment replay enqueue failed", "payment_id", p.ID, "error", err)
+			}
+		}
+		slog.Info("task:payment:process_webhook: skipping invalid/same transition", "payment_id", p.ID, "current_status", p.Status, "new_status", newStatus)
 		return gen.Payment{}, false, nil
 	}
 
 	return p, true, nil
+}
+
+// paymentWebhookTransitionProceeds encodes the §17 dispute lifecycle.
+// Dispute creation is reversible evidence state, not a refund; only a lost
+// or merchant-accepted dispute follows the refunded reversal path.
+func paymentWebhookTransitionProceeds(current, next, eventType string) bool {
+	if current == next {
+		// Admin refunds are pre-marked refunded before their processing task is
+		// enqueued, so the same-state refunded transition must still run its
+		// idempotent reversal path. Other same-state writes are no-ops.
+		return next == "refunded"
+	}
+	switch current {
+	case paymentStatusSucceeded:
+		return next == "refunded" || next == "disputed"
+	case "disputed":
+		if next == "refunded" {
+			return true
+		}
+		if next == paymentStatusSucceeded {
+			// Webhook delivery can be out of order: the original charge.success /
+			// payment_intent.succeeded event must not make an open dispute look
+			// won. Only dispute-resolution events restore succeeded.
+			switch eventType {
+			case "charge.dispute.closed", "charge.dispute.funds_reinstated", "charge.dispute.resolve":
+				return true
+			}
+			return false
+		}
+		return false
+	case "refunded":
+		return false
+	default:
+		// pending/processing may complete or fail; failed/expired checkouts may
+		// still be revived by a genuine late success (notably manual transfer).
+		return true
+	}
 }
 
 // enqueueAffiliateCommission enqueues the affiliate commission task for a

@@ -599,9 +599,11 @@ func (s *Service) ProcessWebhook(ctx context.Context, provider string, event Web
 		payload, _ := json.Marshal(map[string]string{
 			"event_id": event.EventID,
 
-			"status":       status,
-			"provider_ref": event.ProviderRef,
-			"provider":     provider,
+			"status":                 status,
+			"event_type":             event.EventType,
+			"provider_ref":           event.ProviderRef,
+			"alternate_provider_ref": event.AlternateProviderRef,
+			"provider":               provider,
 		})
 
 		if isSubscriptionLifecycleEvent(provider, event.EventType, event.Payload) {

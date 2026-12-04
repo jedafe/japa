@@ -1262,6 +1262,47 @@ func (q *Queries) MarkWebhookEventProcessed(ctx context.Context, arg MarkWebhook
 	return err
 }
 
+const migratePaymentProviderRefAfterCheckout = `-- name: MigratePaymentProviderRefAfterCheckout :one
+UPDATE payments
+SET provider_ref = $1, updated_at = now()
+WHERE id = $2
+RETURNING id, user_id, provider, provider_ref, purpose_type, purpose_id, amount, currency, status, metadata, subscription_id, discount_code_id, discount_amount, created_at, updated_at, idempotency_key
+`
+
+type MigratePaymentProviderRefAfterCheckoutParams struct {
+	ProviderRef *string     `json:"provider_ref"`
+	ID          pgtype.UUID `json:"id"`
+}
+
+// Stripe Checkout webhook reconciliation: the row starts with the checkout
+// session id while it is payable, then migrates to the canonical payment
+// intent before the success transition so later charge/refund/dispute events
+// resolve the same payment. It is keyed by payment id rather than current
+// status so retries and late success webhook deliveries remain repairable.
+func (q *Queries) MigratePaymentProviderRefAfterCheckout(ctx context.Context, arg MigratePaymentProviderRefAfterCheckoutParams) (Payment, error) {
+	row := q.db.QueryRow(ctx, migratePaymentProviderRefAfterCheckout, arg.ProviderRef, arg.ID)
+	var i Payment
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Provider,
+		&i.ProviderRef,
+		&i.PurposeType,
+		&i.PurposeID,
+		&i.Amount,
+		&i.Currency,
+		&i.Status,
+		&i.Metadata,
+		&i.SubscriptionID,
+		&i.DiscountCodeID,
+		&i.DiscountAmount,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.IdempotencyKey,
+	)
+	return i, err
+}
+
 const reactivateSubscription = `-- name: ReactivateSubscription :one
 UPDATE subscriptions
 SET status = 'active', cancel_at = NULL, cancel_at_period_end = false, cancelled_at = NULL, updated_at = now()

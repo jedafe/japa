@@ -71,6 +71,18 @@ SET provider_ref = @provider_ref, updated_at = now()
 WHERE id = @id AND status = 'pending'
 RETURNING *;
 
+
+-- name: MigratePaymentProviderRefAfterCheckout :one
+-- Stripe Checkout webhook reconciliation: the row starts with the checkout
+-- session id while it is payable, then migrates to the canonical payment
+-- intent before the success transition so later charge/refund/dispute events
+-- resolve the same payment. It is keyed by payment id rather than current
+-- status so retries and late success webhook deliveries remain repairable.
+UPDATE payments
+SET provider_ref = @provider_ref, updated_at = now()
+WHERE id = @id
+RETURNING *;
+
 -- name: FailStalePendingCheckoutPayments :many
 -- Abandoned-checkout sweep (payments:expire_pending_checkouts): hosted
 -- providers expire their sessions within hours, so a row still 'pending'
