@@ -811,17 +811,23 @@ func HandlePaymentWebhookProcess(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
+	// A won/reinstated dispute restores the original accounting state without
+	// rerunning first-success fulfillment. Donation settlement is the exception:
+	// its risk-held task may have no-op'ed while the payment was disputed.
+	// Enqueue after the status write so the settlement worker cannot race ahead
+	// and still observe "disputed". Resolution retries may reach this branch
+	// with p.Status already succeeded if the first attempt failed only at the
+	// enqueue step; the transition table intentionally permits that retry.
+	if payload.Status == paymentStatusSucceeded && p.PurposeType == "donation" && p.PurposeID.Valid &&
+		(p.Status == "disputed" || (p.Status == paymentStatusSucceeded && isDisputeResolutionSuccessEvent(payload.EventType))) {
+		if err := enqueueTipsSettleFiatAfterDispute(p.PurposeID, p.ID); err != nil {
+			return fmt.Errorf("enqueue reinstated donation settlement: %w", err)
+		}
+	}
+
 	if payload.Status == paymentStatusSucceeded && p.Status != paymentStatusSucceeded && p.Status != "disputed" {
 		onPaymentSucceeded(ctx, queries, p)
 	}
-	// A won/reinstated dispute restores the original accounting state without
-	// rerunning first-success fulfillment. Donation settlement is the exception:
-	// its risk-held task may have no-op'ed while the payment was disputed, so
-	// enqueue it again immediately now that the upstream money is safe.
-	if payload.Status == paymentStatusSucceeded && p.Status == "disputed" && p.PurposeType == "donation" && p.PurposeID.Valid {
-		enqueueTipsSettleFiatAfterDispute(p.PurposeID, p.ID)
-	}
-
 	// §125: a failed/expired donation payment marks the pending tip failed —
 	// there is no other terminal transition for it.
 	if (payload.Status == "failed" || payload.Status == "expired") &&
@@ -1095,8 +1101,8 @@ func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRe
 		// settlement separately refuses to send while the dispute is open.
 		if p.Status == "disputed" && newStatus == paymentStatusSucceeded && taskEnqueuer != nil {
 			payload, _ := json.Marshal(map[string]string{"payment_id": p.ID.String()})
-			if err := taskEnqueuer.Enqueue(TypePaymentSyncSettlement, payload); err != nil {
-				slog.Error("task:payment:process_webhook: disputed success fulfillment replay enqueue failed", "payment_id", p.ID, "error", err)
+			if err := taskEnqueuer.Enqueue(TypePaymentSyncSettlement, payload); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
+				return gen.Payment{}, false, fmt.Errorf("enqueue disputed success fulfillment replay: %w", err)
 			}
 		}
 		slog.Info("task:payment:process_webhook: skipping invalid/same transition", "payment_id", p.ID, "current_status", p.Status, "new_status", newStatus)
@@ -1106,6 +1112,14 @@ func resolveWebhookPayment(ctx context.Context, queries *gen.Queries, providerRe
 	return p, true, nil
 }
 
+func isDisputeResolutionSuccessEvent(eventType string) bool {
+	switch eventType {
+	case "charge.dispute.closed", "charge.dispute.funds_reinstated", "charge.dispute.resolve":
+		return true
+	}
+	return false
+}
+
 // paymentWebhookTransitionProceeds encodes the §17 dispute lifecycle.
 // Dispute creation is reversible evidence state, not a refund; only a lost
 // or merchant-accepted dispute follows the refunded reversal path.
@@ -1113,8 +1127,13 @@ func paymentWebhookTransitionProceeds(current, next, eventType string) bool {
 	if current == next {
 		// Admin refunds are pre-marked refunded before their processing task is
 		// enqueued, so the same-state refunded transition must still run its
-		// idempotent reversal path. Other same-state writes are no-ops.
-		return next == "refunded"
+		// idempotent reversal path. A same-state dispute-resolution success is
+		// also allowed so a worker retry can repair the post-update settlement
+		// enqueue if the first attempt crashed/failed after marking succeeded.
+		if next == "refunded" {
+			return true
+		}
+		return next == paymentStatusSucceeded && isDisputeResolutionSuccessEvent(eventType)
 	}
 	switch current {
 	case paymentStatusSucceeded:
@@ -1127,11 +1146,7 @@ func paymentWebhookTransitionProceeds(current, next, eventType string) bool {
 			// Webhook delivery can be out of order: the original charge.success /
 			// payment_intent.succeeded event must not make an open dispute look
 			// won. Only dispute-resolution events restore succeeded.
-			switch eventType {
-			case "charge.dispute.closed", "charge.dispute.funds_reinstated", "charge.dispute.resolve":
-				return true
-			}
-			return false
+			return isDisputeResolutionSuccessEvent(eventType)
 		}
 		return false
 	case "refunded":
@@ -1183,6 +1198,12 @@ func enqueueAffiliateCommission(ctx context.Context, p gen.Payment) bool {
 	})
 
 	if err := taskEnqueuer.Enqueue(TypeAffiliateCreditCommission, commissionPayload); err != nil {
+		// A uniqueness conflict means the desired payment-id-keyed commission
+		// task is already queued/executing; treating it as failure would make
+		// webhook/settlement retry loops impossible until the unique TTL expires.
+		if errors.Is(err, asynq.ErrDuplicateTask) {
+			return true
+		}
 		slog.Error("task:payment:process_webhook: failed to enqueue affiliate commission", "payment_id", p.ID, "error", err)
 
 		return false

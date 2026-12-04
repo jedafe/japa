@@ -17,7 +17,8 @@ func TestPaymentWebhookTransitionProceedsDisputeLifecycle(t *testing.T) {
 		{"disputed", "succeeded", "payment_intent.succeeded", false}, // out-of-order delivery stays disputed
 		{"succeeded", "refunded", "charge.refunded", true},
 		{"succeeded", "succeeded", "charge.succeeded", false},
-		{"refunded", "refunded", "admin_refund", true}, // admin refund pre-marks before reversal processing
+		{"succeeded", "succeeded", "charge.dispute.closed", true}, // retry repairs post-update settlement enqueue
+		{"refunded", "refunded", "admin_refund", true},            // admin refund pre-marks before reversal processing
 		{"refunded", "succeeded", "charge.succeeded", false},
 		{"pending", "disputed", "charge.dispute.created", true},
 		{"failed", "succeeded", "charge.success", true},

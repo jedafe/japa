@@ -6,6 +6,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -149,12 +150,15 @@ func enqueueTipsSettleFiat(ctx context.Context, tipID, paymentID pgtype.UUID) {
 // enqueueTipsSettleFiatAfterDispute uses a distinct payload so the reinstated
 // settlement is not swallowed by the original delayed task's asynq uniqueness
 // lock. Settlement itself remains idempotent through the tip claim/status guard.
-func enqueueTipsSettleFiatAfterDispute(tipID, paymentID pgtype.UUID) {
+func enqueueTipsSettleFiatAfterDispute(tipID, paymentID pgtype.UUID) error {
 	if taskEnqueuer == nil {
-		return
+		return nil
 	}
 	payload, _ := json.Marshal(map[string]string{"tip_id": tipID.String(), "payment_id": paymentID.String(), "reason": "dispute_reinstated"})
-	_ = taskEnqueuer.Enqueue(TypeTipsSettleFiat, payload)
+	if err := taskEnqueuer.Enqueue(TypeTipsSettleFiat, payload); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
+		return err
+	}
+	return nil
 }
 
 // HandleTipsStaleSweep processes tips:stale_sweep — TTL-janitor for pending
