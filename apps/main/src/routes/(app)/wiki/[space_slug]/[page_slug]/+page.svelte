@@ -548,7 +548,6 @@
 			pages={data.index ?? []}
 			active={data.page?.category ?? ''}
 			currentPageSlug={data.pageSlug}
-			showGuides={data.wikiScope === 'geo'}
 		/>
 	</div>
 

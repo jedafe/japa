@@ -49,8 +49,17 @@
 	const displayLogo = $derived(spaceLevel === 'country' ? flagUrl(space?.geo_code) ?? logoUrl : logoUrl);
 	const feedItems = $derived(items.map(guideToFeedItem));
 	const title = $derived(t('wiki.guides_meta_title', '{name} Guides — {site}', { name: spaceName, site: siteName() }));
+	// §80 type-aware wording — "settling in Canada" fits geo destinations but
+	// "settling in University of Lagos" reads as nonsense, so non-geo libraries
+	// substitute the localized wiki-type noun for the space name.
+	const typeNoun = $derived.by(() => {
+		const scope = (data.wikiTypeScope ?? '').trim();
+		if (!scope) return spaceName;
+		return t(`wiki.type_noun_${scope}`, scope.replace(/_/g, ' '));
+	});
+	const placeLabel = $derived(data.wikiScope === 'geo' ? spaceName : typeNoun);
 	const description = $derived(
-		t('wiki.guides_meta_description', 'Step-by-step playbooks for studying, working, moving, and settling in {name}.', { name: spaceName })
+		t('wiki.guides_meta_description', 'Step-by-step playbooks for studying, working, moving, and settling in {name}.', { name: placeLabel })
 	);
 	const siteOrigin = $derived(canonicalOrigin(page.data.siteSettings, page.url.origin));
 	const canonicalUrl = $derived(siteOrigin + page.url.pathname);
@@ -210,7 +219,7 @@
 	</div>
 
 	<div class="sticky top-0 z-[15] mx-auto w-full max-w-3xl px-1 sm:px-3">
-		<WikiTabs spaceSlug={data.spaceSlug} categories={data.apiCategories} pages={data.index} active="guides" showGuides={data.wikiScope === 'geo'} />
+		<WikiTabs spaceSlug={data.spaceSlug} categories={data.apiCategories} pages={data.index} active="guides" />
 	</div>
 
 	<div class="mx-auto w-full max-w-3xl px-4 pb-8">

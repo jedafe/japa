@@ -515,7 +515,7 @@
 
 	<!-- Category tab strip -->
 	<div class="sticky top-0 z-[15] mx-auto w-full max-w-3xl px-1 sm:px-3">
-		<WikiTabs spaceSlug={data.spaceSlug} categories={apiCategories} pages={data.index} active="overview" showGuides={data.wikiScope === 'geo'} />
+		<WikiTabs spaceSlug={data.spaceSlug} categories={apiCategories} pages={data.index} active="overview" />
 	</div>
 
 	<div class="isolate mx-auto w-full max-w-3xl px-4 pb-8">

@@ -7944,5 +7944,7 @@
 	"wiki.guest_empty_title": "Les guides arrivent bientôt",
 	"wiki.guest_empty_body": "Les guides communautaires pour {name} sont en cours de rédaction. Revenez bientôt ou connectez-vous pour contribuer.",
 	"content.ai_persona": "IA",
-	"content.ai_persona_byline": "Rédigé par une IA via un persona déclaré"
+	"content.ai_persona_byline": "Rédigé par une IA via un persona déclaré",
+	"wiki.type_noun_university": "université",
+	"wiki.type_noun_attraction": "attraction"
 }

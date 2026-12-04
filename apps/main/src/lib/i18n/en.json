@@ -8039,5 +8039,7 @@
 	"wiki.guest_empty_title": "Guides are coming soon",
 	"wiki.guest_empty_body": "Community guides for {name} are being written. Check back soon, or sign in to contribute.",
 	"content.ai_persona": "AI",
-	"content.ai_persona_byline": "AI-authored by a disclosed persona"
+	"content.ai_persona_byline": "AI-authored by a disclosed persona",
+	"wiki.type_noun_university": "university",
+	"wiki.type_noun_attraction": "attraction"
 }

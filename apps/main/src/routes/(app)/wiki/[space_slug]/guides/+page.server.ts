@@ -125,6 +125,12 @@ export const load: PageServerLoad = async (event) => {
 			spaceDetail,
 			apiCategories: catRes?.data ?? ([] as WikiApiCategory[]),
 			wikiScope: resolveWikiScope(spaceDetail?.space?.level, catRes?.scope),
+			// §80 type-aware library wording — the raw categories-endpoint
+			// scope is the wiki-type token ('university', 'attraction', or the
+			// space-type slug for rarer types). The page substitutes it for the
+			// space name in the non-geo description template.
+			wikiTypeScope: catRes?.scope ?? '',
+
 			items: guides,
 			categories:
 				(typesRes?.data ?? []).find((ct) => ct.value === 'guide')?.categories ??
