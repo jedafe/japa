@@ -9212,6 +9212,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.With(auth.RequireAuth(kr, vkClient.Redis())).
 					Post("/wiki/e/{type_slug}/{entity}/{page_slug}/feedback", wikiHandlers.HandleSubmitEntityPageFeedback)
 				r.Get("/wiki/{space_slug}", wikiHandlers.HandleGetIndex)
+				// §80 Destination Guide Library Blend: static collection route
+				// registered before {page_slug} so it never resolves as a wiki page.
+				r.Get("/wiki/{space_slug}/guides", contentHandlers.HandleListWikiSpaceGuides)
 				r.Get("/wiki/{space_slug}/{page_slug}", wikiHandlers.HandleGetPage)
 				r.Get("/wiki/{space_slug}/{page_slug}/history", wikiHandlers.HandleGetHistory)
 				// §80 Reader UX: authenticated helpful-vote — any member

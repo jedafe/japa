@@ -2,7 +2,9 @@
 import type { PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
 import { apiContext, apiGet, apiGetEnvelope, ApiError } from '#lib/server/api.js';
+import { loadWikiGuideSample } from '#lib/server/wiki-guides.js';
 import type { WikiPageIndex, SpaceDetail, WikiSpaceRef } from '#lib/types/index.js';
+import type { GuideListItem } from '#lib/types/content.js';
 
 type WikiApiCategory = {
 	slug: string;
@@ -79,6 +81,7 @@ export const load: PageServerLoad = async (event) => {
 			`/wiki/categories?space=${encodeURIComponent(spaceSlug)}`
 		).catch(() => null);
 
+		const guideSamplePromise = loadWikiGuideSample(ctx, spaceSlug, 3).catch(() => [] as GuideListItem[]);
 		const idx = await idxPromise;
 		const indexEnvelope = idx as unknown as WikiIndexEnvelope;
 		const items = indexEnvelope.data ?? [];
@@ -137,9 +140,11 @@ export const load: PageServerLoad = async (event) => {
 						.map(([k, list]) => [k, list.filter((c) => c.indexable !== false)] as const)
 						.filter(([, list]) => list.length > 0)
 				);
+		const guideSample = await guideSamplePromise;
 		return {
 			spaceSlug,
 			index: visibleItems,
+			guideSample,
 			indexable: indexEnvelope.indexable ?? true,
 			ancestors: indexEnvelope.ancestors ?? [],
 			ancestorsAlt: indexEnvelope.ancestors_alt ?? [],
@@ -168,6 +173,7 @@ export const load: PageServerLoad = async (event) => {
 		return {
 			spaceSlug,
 			index: [] as WikiPageIndex[],
+			guideSample: [] as GuideListItem[],
 			ancestors: [] as WikiSpaceRef[],
 			ancestorsAlt: [] as WikiSpaceRef[],
 			entityChildren: {},

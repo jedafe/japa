@@ -4,7 +4,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t, i18n } from '#lib/i18n/index.js';
-	import { ArrowLeft, Bot, Clock, Eye, ExternalLink, Pencil, GraduationCap, Maximize2, Stamp, House } from 'lucide-svelte';
+	import { ArrowLeft, BookOpen, Bot, Clock, Eye, ExternalLink, Pencil, GraduationCap, Maximize2, Stamp, House } from 'lucide-svelte';
 	import { api, apiBaseUrl } from '#lib/api/client.js';
 	import UserHoverCard from '#lib/components/ui/UserHoverCard.svelte';
 	import VerifiedBadge from '#lib/components/ui/VerifiedBadge.svelte';
@@ -78,6 +78,8 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 		 *  the interactive tool. Generic for every tool category: adding a
 		 *  new binding never touches this component. */
 		geoCountries?: { geo_code: string | null; name: string }[];
+		/** §80 guide-library blend — resolved country wiki context for guides. */
+		destinationWiki?: { slug: string; name: string; geo_code?: string | null } | null;
 		toolLinks?: GuideToolLink[];
 	}
 
@@ -104,6 +106,9 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 	const sidebarSuggestedSpaces = $derived((page.data.suggestedSpaces as SpaceSuggestion[] | undefined) ?? []);
 	const sidebarLanguages = $derived(
 		(page.data.siteSettings?.['i18n.enabled_languages'] as string | undefined) ?? 'en,fr'
+	);
+	const wikiEnabled = $derived(
+		((page.data.features as Record<string, boolean> | undefined)?.['wiki.enabled'] ?? true) !== false
 	);
 
 	// Humanize a slug-style field key (e.g. 'visa_fee_usd' → 'Visa Fee Usd')
@@ -577,6 +582,32 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				{#each journeyChips as chip (chip)}
 					<span class="rounded-full border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-1 text-xs text-[var(--color-text-subtle)]">{chip}</span>
 				{/each}
+			</div>
+		{/if}
+
+		{#if article.content_type === 'guide' && data.destinationWiki && wikiEnabled}
+			<div class="mt-5 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+				<div class="flex items-start gap-3">
+					<span class="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--color-primary)]/10 text-[var(--color-primary-text)]">
+						<BookOpen size={17} aria-hidden="true" />
+					</span>
+					<div class="min-w-0 flex-1">
+						<p class="text-sm font-semibold text-[var(--color-text)]">
+							{t('wiki.destination_context_title', 'Part of the {name} knowledge hub', { name: data.destinationWiki.name })}
+						</p>
+						<p class="mt-0.5 text-xs leading-relaxed text-[var(--color-muted)]">
+							{t('wiki.destination_context_body', 'Check the community-maintained reference wiki while you follow this guide.')}
+						</p>
+						<div class="mt-3 flex flex-wrap items-center gap-2">
+							<a href="/wiki/{encodeURIComponent(data.destinationWiki.slug)}" class="inline-flex items-center rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)]">
+								{t('wiki.destination_reference', '{name} reference wiki', { name: data.destinationWiki.name })}
+							</a>
+							<a href="/wiki/{encodeURIComponent(data.destinationWiki.slug)}/guides" class="inline-flex items-center rounded-[var(--radius)] bg-[var(--color-primary)]/10 px-3 py-1.5 text-xs font-medium text-[var(--color-primary-text)] transition-colors hover:bg-[var(--color-primary)]/20">
+								{t('wiki.destination_more_guides', 'More {name} guides', { name: data.destinationWiki.name })}
+							</a>
+						</div>
+					</div>
+				</div>
 			</div>
 		{/if}
 

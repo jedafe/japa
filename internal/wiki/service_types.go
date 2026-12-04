@@ -527,6 +527,13 @@ func (s *Service) ListWikiTypeCategories(ctx context.Context, spaceTypeIDStr str
 // matching the existing stub-page convention (visa-routes, cost-of-living).
 var wikiSlugPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
+// reservedWikiSpaceSlugs are system routes inside /wiki/{space}/... — a
+// materialized page or lazy template with one of these slugs would be
+// unreachable (§80 Destination Guide Library Blend).
+func isReservedWikiSpaceSlug(slug string) bool {
+	return slug == "create" || slug == "guides"
+}
+
 // validateIconName checks an optional lucide icon name — kebab-case, same
 // charset as a page slug. nil stays nil (no icon); a present-but-empty
 // string clears to nil.
@@ -586,7 +593,7 @@ func (s *Service) CreateWikiTypeCategory(ctx context.Context, spaceTypeIDStr str
 	}
 
 	slug := strings.TrimSpace(strings.ToLower(req.Slug))
-	if !wikiSlugPattern.MatchString(slug) {
+	if !wikiSlugPattern.MatchString(slug) || isReservedWikiSpaceSlug(slug) {
 		return WikiCategoryDTO{}, fmt.Errorf("%w: invalid category slug", ErrInvalidInput)
 	}
 
@@ -1071,7 +1078,7 @@ func (s *Service) CreateWikiPageTemplate(ctx context.Context, categoryIDStr stri
 	}
 
 	slug := strings.TrimSpace(strings.ToLower(req.Slug))
-	if !wikiSlugPattern.MatchString(slug) {
+	if !wikiSlugPattern.MatchString(slug) || isReservedWikiSpaceSlug(slug) {
 		return WikiPageTemplateDTO{}, fmt.Errorf("%w: invalid template slug", ErrInvalidInput)
 	}
 

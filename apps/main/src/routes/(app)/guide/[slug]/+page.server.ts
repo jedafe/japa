@@ -53,12 +53,16 @@ export const load: PageServerLoad = async (event) => {
 	// fields; unlike binding resolution, which is fully generic, category
 	// rendering knowledge legitimately lives in the reading surface.
 	const geoFieldCategories = ['attestation', 'eca', 'credential', 'accommodation'];
+	const targetCountry = (data.article.target_country ?? '').trim().toUpperCase();
 	let geoCountries: GeoCountry[] = [];
-	if (geoFieldCategories.includes(data.article.guide_category ?? '')) {
+	if (geoFieldCategories.includes(data.article.guide_category ?? '') || targetCountry) {
 		geoCountries = await apiList<GeoCountry>(ctx, '/geo/countries')
 			.then((r) => r.items)
 			.catch(() => [] as GeoCountry[]);
 	}
+	const destinationCountry = targetCountry
+		? geoCountries.find((c) => (c.geo_code ?? '').toUpperCase() === targetCountry)
+		: undefined;
 
 	// The guide is the editorial projection of the same logical item. Apply
 	// the binding convention's generic projection: the entity's effective
@@ -80,6 +84,13 @@ export const load: PageServerLoad = async (event) => {
 		...data,
 		article,
 		scholarship,
-		geoCountries
+		geoCountries,
+		destinationWiki: destinationCountry
+			? {
+					slug: destinationCountry.slug,
+					name: destinationCountry.name,
+					geo_code: destinationCountry.geo_code
+				}
+			: null
 	};
 };

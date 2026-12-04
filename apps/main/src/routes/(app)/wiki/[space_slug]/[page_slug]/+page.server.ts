@@ -2,7 +2,9 @@
 import type { PageServerLoad } from './$types';
 import { error, redirect } from '@sveltejs/kit';
 import { apiContext, apiGet, apiGetEnvelope, apiList, ApiError } from '#lib/server/api.js';
+import { loadWikiGuideSample } from '#lib/server/wiki-guides.js';
 import type { WikiPage, WikiPageIndex, SpaceDetail } from '#lib/types/index.js';
+import type { GuideListItem } from '#lib/types/content.js';
 
 type WikiApiCategory = {
 	slug: string;
@@ -43,14 +45,15 @@ export const load: PageServerLoad = async (event) => {
 			ctx,
 			`/wiki/${encodeURIComponent(spaceSlug)}/${encodeURIComponent(pageSlug)}`
 		);
-		const [page, indexRes, spaceDetail, catRes] = await Promise.all([
+		const [page, indexRes, spaceDetail, catRes, guideSample] = await Promise.all([
 			pagePromise,
 			apiList<WikiPageIndex>(ctx, `/wiki/${encodeURIComponent(spaceSlug)}`).catch(() => null),
 			apiGet<SpaceDetail>(ctx, `/spaces/${encodeURIComponent(spaceSlug)}`).catch(() => null),
 			apiGetEnvelope<WikiApiCategory[]>(
 				ctx,
 				`/wiki/categories?space=${encodeURIComponent(spaceSlug)}`
-			).catch(() => null)
+			).catch(() => null),
+			loadWikiGuideSample(ctx, spaceSlug, 3).catch(() => [] as GuideListItem[])
 		]);
 		// §43 crawl gate — stub/thin pages carry noindex,follow: out of the
 		// index, but crawlers still follow their links into real content.
@@ -79,6 +82,7 @@ export const load: PageServerLoad = async (event) => {
 			// Guests see only indexable siblings — stub links dead-end at
 			// the 404 gate above anyway.
 			index: (indexRes?.items ?? []).filter((p) => authed || p.indexable !== false),
+			guideSample,
 			apiCategories: catRes?.data ?? ([] as WikiApiCategory[]),
 			wikiScope:
 				catRes?.scope === 'university' || catRes?.scope === 'attraction'
@@ -103,6 +107,7 @@ export const load: PageServerLoad = async (event) => {
 					removed: true,
 					spaceDetail: null,
 					index: [] as WikiPageIndex[],
+					guideSample: [] as GuideListItem[],
 					apiCategories: [] as WikiApiCategory[],
 					wikiScope: 'geo' as const
 				};
@@ -121,6 +126,7 @@ export const load: PageServerLoad = async (event) => {
 			removed: false,
 			spaceDetail: null,
 			index: [] as WikiPageIndex[],
+			guideSample: [] as GuideListItem[],
 			apiCategories: [] as WikiApiCategory[],
 			wikiScope: 'geo' as const
 		};

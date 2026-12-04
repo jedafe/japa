@@ -33,6 +33,7 @@ const ICONS: Record<string, IconComponent> = {
 	settling_in: ClipboardList,
 	admissions: ClipboardList,
 	programs: BookOpen,
+	guides: BookOpen,
 	tuition_fees: Coins,
 	scholarships: Award,
 	accommodation: BedDouble,

@@ -1708,7 +1708,7 @@ func canonicalizePageInput(input CreateWikiPageInput) (slug, category, title str
 		return "", "", "", fmt.Errorf("%w: title, slug, and category are required", ErrInvalidInput)
 	}
 
-	if !wikiSlugPattern.MatchString(slug) {
+	if !wikiSlugPattern.MatchString(slug) || isReservedWikiSpaceSlug(slug) {
 		return "", "", "", fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
 	}
 
@@ -2165,7 +2165,7 @@ var ErrSpaceNotFound = errors.New("destination space not found")
 // (B3: replaces the former stub handler).
 func (s *Service) GeneratePage(ctx context.Context, userID pgtype.UUID, input GeneratePageInput) (string, error) {
 	input.PageSlug = slugpkg.Normalize(input.PageSlug)
-	if input.PageSlug == "" {
+	if input.PageSlug == "" || isReservedWikiSpaceSlug(input.PageSlug) {
 		return "", fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
 	}
 

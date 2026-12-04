@@ -473,6 +473,7 @@
 		spaceId={spaceId}
 		spaceLevel={spaceLevel}
 		pages={sidebarPages}
+		guides={data.guideSample}
 		currentPageSlug={data.pageSlug}
 		toc={sidebarToc}
 		wikiOnly={data.spaceDetail?.wiki_only ?? false}

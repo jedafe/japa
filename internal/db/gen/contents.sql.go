@@ -225,6 +225,98 @@ func (q *Queries) CountPublishedSlugsForSitemap(ctx context.Context) (int64, err
 	return count, err
 }
 
+const countWikiSpaceGuides = `-- name: CountWikiSpaceGuides :one
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $7::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = $7::uuid
+), country AS (
+    SELECT c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), scope AS (
+    SELECT r.id AS space_id,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code
+    FROM requested r
+)
+SELECT COUNT(*)::bigint
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+WHERE c.content_type = 'guide'
+ AND ($1::text = '' OR c.guide_category = $1::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     OR (scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code)
+ )
+ AND (
+ ($2::boolean AND $3::boolean)
+ OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND $5::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ )
+ )
+ )
+ AND (
+     $2::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND ($6::text <> 'featured' OR cf.content_id IS NOT NULL)
+`
+
+type CountWikiSpaceGuidesParams struct {
+	GuideCategory     string      `json:"guide_category"`
+	CanSeeUnpublished bool        `json:"can_see_unpublished"`
+	CanSeePrivate     bool        `json:"can_see_private"`
+	RequesterID       pgtype.UUID `json:"requester_id"`
+	CanSeeMembers     bool        `json:"can_see_members"`
+	Sort              string      `json:"sort"`
+	SpaceID           pgtype.UUID `json:"space_id"`
+}
+
+// Total rows under the same scoping, visibility, category, and featured
+// filters as ListWikiSpaceGuides — backs pagination.total + has_more.
+func (q *Queries) CountWikiSpaceGuides(ctx context.Context, arg CountWikiSpaceGuidesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWikiSpaceGuides,
+		arg.GuideCategory,
+		arg.CanSeeUnpublished,
+		arg.CanSeePrivate,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+		arg.Sort,
+		arg.SpaceID,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const createBookmark = `-- name: CreateBookmark :one
 
 INSERT INTO bookmarks (user_id, entity_type, entity_id, folder, folder_id) VALUES ($1, $2, $3, $4, $5)
@@ -5205,6 +5297,264 @@ func (q *Queries) ListScheduledContentReady(ctx context.Context) ([]pgtype.UUID,
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiSpaceGuides = `-- name: ListWikiSpaceGuides :many
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $13::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = $13::uuid
+), country AS (
+    SELECT c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), scope AS (
+    SELECT r.id AS space_id,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code
+    FROM requested r
+)
+SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+ c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
+ c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
+ c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes,
+ c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
+ c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.field_values->>'purpose' AS purpose,
+ EXISTS(SELECT 1 FROM content_featured cfx WHERE cfx.content_id = c.id
+ AND (cfx.featured_until IS NULL OR cfx.featured_until > now())) AS is_featured,
+ COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.avatar_url, '') AS author_avatar_url,
+ COALESCE(u.verified, false) AS author_verified,
+ COALESCE(u.verification_type, '') AS author_verification_type,
+ s.name AS space_name,
+ CASE WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id = scope.space_id)
+      THEN 'space'
+      ELSE 'country'
+ END AS match_scope
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN spaces s ON s.id = c.space_id
+WHERE c.content_type = 'guide'
+ AND ($1::text = '' OR c.guide_category = $1::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     OR (scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code)
+ )
+ AND (
+ ($2::boolean AND $3::boolean)
+ OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND $5::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ )
+ )
+ )
+ -- Thin tool stub guides don't list — same §43 derivation rule as the
+ -- global guide list; moderators still see hidden rows for management.
+ AND (
+     $2::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND ($6::text <> 'featured' OR cf.content_id IS NOT NULL)
+ORDER BY
+ CASE WHEN $6::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
+ CASE WHEN $6::text = 'roadmap' THEN
+ (CASE WHEN $7::text <> '' AND c.journey_stage = $7::text THEN 8 ELSE 0 END) +
+ (CASE WHEN $8::text <> '' AND c.target_country = $8::text THEN 4 ELSE 0 END) +
+ (CASE WHEN $9::text <> '' AND c.visa_route = $9::text THEN 2 ELSE 0 END) +
+ (CASE WHEN $10::text <> '' AND c.source_country = $10::text THEN 1 ELSE 0 END)
+ END DESC,
+ CASE WHEN $6::text = 'roadmap' THEN
+ CASE c.journey_stage
+ WHEN 'considering' THEN 0 WHEN 'planning' THEN 1 WHEN 'preparing' THEN 2
+ WHEN 'applied' THEN 3 WHEN 'approved' THEN 4 WHEN 'relocated' THEN 5
+ WHEN 'settled' THEN 6 ELSE 7
+ END
+ END ASC,
+ CASE WHEN $6::text = 'popular' THEN c.view_count END DESC NULLS LAST,
+ c.created_at DESC,
+ c.id DESC
+LIMIT $12 OFFSET $11
+`
+
+type ListWikiSpaceGuidesParams struct {
+	GuideCategory     string      `json:"guide_category"`
+	CanSeeUnpublished bool        `json:"can_see_unpublished"`
+	CanSeePrivate     bool        `json:"can_see_private"`
+	RequesterID       pgtype.UUID `json:"requester_id"`
+	CanSeeMembers     bool        `json:"can_see_members"`
+	Sort              string      `json:"sort"`
+	VStage            string      `json:"v_stage"`
+	VDest             string      `json:"v_dest"`
+	VVisa             string      `json:"v_visa"`
+	VOrigin           string      `json:"v_origin"`
+	PageOffset        int32       `json:"page_offset"`
+	PageLimit         int32       `json:"page_limit"`
+	SpaceID           pgtype.UUID `json:"space_id"`
+}
+
+type ListWikiSpaceGuidesRow struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AuthorID               pgtype.UUID        `json:"author_id"`
+	SpaceID                pgtype.UUID        `json:"space_id"`
+	ContentType            string             `json:"content_type"`
+	Title                  string             `json:"title"`
+	Slug                   string             `json:"slug"`
+	Body                   string             `json:"body"`
+	BodyHtml               string             `json:"body_html"`
+	FieldValues            json.RawMessage    `json:"field_values"`
+	ContentHash            *string            `json:"content_hash"`
+	GeoSpaceID             pgtype.UUID        `json:"geo_space_id"`
+	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
+	FeaturedImageID        pgtype.UUID        `json:"featured_image_id"`
+	CanonicalUrl           *string            `json:"canonical_url"`
+	MetaTitle              *string            `json:"meta_title"`
+	MetaDescription        *string            `json:"meta_description"`
+	OgImageUrl             *string            `json:"og_image_url"`
+	SeoIndexable           bool               `json:"seo_indexable"`
+	FederateOptOut         bool               `json:"federate_opt_out"`
+	Status                 string             `json:"status"`
+	Visibility             string             `json:"visibility"`
+	IsLocked               bool               `json:"is_locked"`
+	IsPinned               bool               `json:"is_pinned"`
+	ReadTimeMinutes        int32              `json:"read_time_minutes"`
+	ViewCount              int32              `json:"view_count"`
+	CommentCount           int32              `json:"comment_count"`
+	ShareCount             int32              `json:"share_count"`
+	ReshareCount           int32              `json:"reshare_count"`
+	PublishAt              pgtype.Timestamptz `json:"publish_at"`
+	PublishedAt            pgtype.Timestamptz `json:"published_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	GuideCategory          *string            `json:"guide_category"`
+	JourneyStage           *string            `json:"journey_stage"`
+	VisaRoute              *string            `json:"visa_route"`
+	SourceCountry          *string            `json:"source_country"`
+	TargetCountry          *string            `json:"target_country"`
+	Purpose                interface{}        `json:"purpose"`
+	IsFeatured             bool               `json:"is_featured"`
+	AuthorUsername         string             `json:"author_username"`
+	AuthorDisplayName      *string            `json:"author_display_name"`
+	AuthorAvatarUrl        string             `json:"author_avatar_url"`
+	AuthorVerified         bool               `json:"author_verified"`
+	AuthorVerificationType string             `json:"author_verification_type"`
+	SpaceName              *string            `json:"space_name"`
+	MatchScope             string             `json:"match_scope"`
+}
+
+// §80 Destination Guide Library Blend — destination-scoped guide library.
+// Includes guides directly assigned to the requested wiki space through
+// content_spaces, plus (for country/state/city geo wikis) guides whose
+// target_country matches the space's resolved country ancestor. The direct
+// assignment rule is what makes university/attraction wikis useful without
+// inheriting every guide for their host country.
+func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuidesParams) ([]ListWikiSpaceGuidesRow, error) {
+	rows, err := q.db.Query(ctx, listWikiSpaceGuides,
+		arg.GuideCategory,
+		arg.CanSeeUnpublished,
+		arg.CanSeePrivate,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+		arg.Sort,
+		arg.VStage,
+		arg.VDest,
+		arg.VVisa,
+		arg.VOrigin,
+		arg.PageOffset,
+		arg.PageLimit,
+		arg.SpaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiSpaceGuidesRow
+	for rows.Next() {
+		var i ListWikiSpaceGuidesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AuthorID,
+			&i.SpaceID,
+			&i.ContentType,
+			&i.Title,
+			&i.Slug,
+			&i.Body,
+			&i.BodyHtml,
+			&i.FieldValues,
+			&i.ContentHash,
+			&i.GeoSpaceID,
+			&i.HeaderImageID,
+			&i.FeaturedImageID,
+			&i.CanonicalUrl,
+			&i.MetaTitle,
+			&i.MetaDescription,
+			&i.OgImageUrl,
+			&i.SeoIndexable,
+			&i.FederateOptOut,
+			&i.Status,
+			&i.Visibility,
+			&i.IsLocked,
+			&i.IsPinned,
+			&i.ReadTimeMinutes,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.ShareCount,
+			&i.ReshareCount,
+			&i.PublishAt,
+			&i.PublishedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.GuideCategory,
+			&i.JourneyStage,
+			&i.VisaRoute,
+			&i.SourceCountry,
+			&i.TargetCountry,
+			&i.Purpose,
+			&i.IsFeatured,
+			&i.AuthorUsername,
+			&i.AuthorDisplayName,
+			&i.AuthorAvatarUrl,
+			&i.AuthorVerified,
+			&i.AuthorVerificationType,
+			&i.SpaceName,
+			&i.MatchScope,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

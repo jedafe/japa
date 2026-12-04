@@ -504,6 +504,184 @@ ORDER BY
  c.id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
+
+-- name: ListWikiSpaceGuides :many
+-- §80 Destination Guide Library Blend — destination-scoped guide library.
+-- Includes guides directly assigned to the requested wiki space through
+-- content_spaces, plus (for country/state/city geo wikis) guides whose
+-- target_country matches the space's resolved country ancestor. The direct
+-- assignment rule is what makes university/attraction wikis useful without
+-- inheriting every guide for their host country.
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+), country AS (
+    SELECT c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), scope AS (
+    SELECT r.id AS space_id,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code
+    FROM requested r
+)
+SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
+ c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id,
+ c.canonical_url, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.federate_opt_out,
+ c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes,
+ c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at,
+ c.created_at, c.updated_at, c.guide_category, c.journey_stage, c.visa_route, c.source_country, c.target_country,
+ c.field_values->>'purpose' AS purpose,
+ EXISTS(SELECT 1 FROM content_featured cfx WHERE cfx.content_id = c.id
+ AND (cfx.featured_until IS NULL OR cfx.featured_until > now())) AS is_featured,
+ COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
+ COALESCE(up.avatar_url, '') AS author_avatar_url,
+ COALESCE(u.verified, false) AS author_verified,
+ COALESCE(u.verification_type, '') AS author_verification_type,
+ s.name AS space_name,
+ CASE WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id = scope.space_id)
+      THEN 'space'
+      ELSE 'country'
+ END AS match_scope
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN spaces s ON s.id = c.space_id
+WHERE c.content_type = 'guide'
+ AND (@guide_category::text = '' OR c.guide_category = @guide_category::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     OR (scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code)
+ )
+ AND (
+ (@can_see_unpublished::boolean AND @can_see_private::boolean)
+ OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND @can_see_members::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = @requester_id::uuid OR @can_see_private::boolean))
+ )
+ )
+ )
+ -- Thin tool stub guides don't list — same §43 derivation rule as the
+ -- global guide list; moderators still see hidden rows for management.
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL)
+ORDER BY
+ CASE WHEN @sort::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
+ CASE WHEN @sort::text = 'roadmap' THEN
+ (CASE WHEN @v_stage::text <> '' AND c.journey_stage = @v_stage::text THEN 8 ELSE 0 END) +
+ (CASE WHEN @v_dest::text <> '' AND c.target_country = @v_dest::text THEN 4 ELSE 0 END) +
+ (CASE WHEN @v_visa::text <> '' AND c.visa_route = @v_visa::text THEN 2 ELSE 0 END) +
+ (CASE WHEN @v_origin::text <> '' AND c.source_country = @v_origin::text THEN 1 ELSE 0 END)
+ END DESC,
+ CASE WHEN @sort::text = 'roadmap' THEN
+ CASE c.journey_stage
+ WHEN 'considering' THEN 0 WHEN 'planning' THEN 1 WHEN 'preparing' THEN 2
+ WHEN 'applied' THEN 3 WHEN 'approved' THEN 4 WHEN 'relocated' THEN 5
+ WHEN 'settled' THEN 6 ELSE 7
+ END
+ END ASC,
+ CASE WHEN @sort::text = 'popular' THEN c.view_count END DESC NULLS LAST,
+ c.created_at DESC,
+ c.id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: CountWikiSpaceGuides :one
+-- Total rows under the same scoping, visibility, category, and featured
+-- filters as ListWikiSpaceGuides — backs pagination.total + has_more.
+WITH RECURSIVE walk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+    UNION ALL
+    SELECT par.id, w.depth + 1
+    FROM walk w
+    JOIN LATERAL (
+        SELECT j.parent_space_id AS id FROM space_parent_spaces j WHERE j.space_id = w.node
+        UNION
+        SELECT s2.parent_id FROM spaces s2 WHERE s2.id = w.node AND s2.parent_id IS NOT NULL
+    ) par ON true
+    WHERE w.depth < 3
+), requested AS (
+    SELECT s.id, s.level
+    FROM spaces s
+    WHERE s.id = @space_id::uuid
+), country AS (
+    SELECT c.geo_code
+    FROM walk w
+    JOIN spaces c ON c.id = w.node AND c.level = 'country'
+    WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
+    ORDER BY w.depth ASC, c.geo_code ASC
+    LIMIT 1
+), scope AS (
+    SELECT r.id AS space_id,
+           CASE WHEN r.level IN ('country', 'state', 'city')
+                THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
+                ELSE ''
+           END AS country_code
+    FROM requested r
+)
+SELECT COUNT(*)::bigint
+FROM contents c
+CROSS JOIN scope
+LEFT JOIN content_featured cf ON cf.content_id = c.id
+ AND (cf.featured_until IS NULL OR cf.featured_until > now())
+WHERE c.content_type = 'guide'
+ AND (@guide_category::text = '' OR c.guide_category = @guide_category::text)
+ AND c.deleted_at IS NULL
+ AND c.auto_hidden = false
+ AND (
+     EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     OR (scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code)
+ )
+ AND (
+ (@can_see_unpublished::boolean AND @can_see_private::boolean)
+ OR (c.author_id = @requester_id::uuid AND c.author_id IS NOT NULL)
+ OR (
+ c.status = 'published'
+ AND (
+ c.visibility = 'public'
+ OR (c.visibility = 'members' AND @can_see_members::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = @requester_id::uuid OR @can_see_private::boolean))
+ )
+ )
+ )
+ AND (
+     @can_see_unpublished::boolean
+     OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
+ )
+ AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL);
+
 -- name: ListFeaturedContentsByType :many
 -- Featured rows from the generic content_featured junction, for the
 -- Featured tabs on /guides, /stories, /forum (Section 14 — generic

@@ -788,3 +788,18 @@ func TestValidateRollupInput_RelatedMode(t *testing.T) {
 		t.Fatalf("related mode rejected: %v", err)
 	}
 }
+
+func TestReservedWikiSpaceSlugs(t *testing.T) {
+	t.Parallel()
+
+	for _, slug := range []string{"create", "guides"} {
+		if !isReservedWikiSpaceSlug(slug) {
+			t.Fatalf("expected %q to be reserved", slug)
+		}
+	}
+	for _, slug := range []string{"overview", "visa-routes", "guide", ""} {
+		if isReservedWikiSpaceSlug(slug) {
+			t.Fatalf("expected %q to remain available", slug)
+		}
+	}
+}

@@ -18,6 +18,8 @@
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
 	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
+	import ContentGridCard from '#lib/components/feed/ContentGridCard.svelte';
+	import { guideToFeedItem } from '#lib/utils/guide.js';
 	import { decodeBase64Text } from '#lib/tiptap/serialize.js';
 	import { flagUrl } from '#lib/utils/flags.js';
 	import { openLightbox } from '#lib/lightbox.svelte.js';
@@ -383,6 +385,7 @@
 		spaceId={spaceId}
 		spaceLevel={spaceLevel}
 		pages={sidebarPages}
+		guides={data.guideSample}
 		wikiOnly={data.spaceDetail?.wiki_only ?? false}
 	/>
 </SetSidebar>
@@ -589,6 +592,29 @@
 					/>
 				</div>
 			{:else}
+			{#if data.guideSample.length > 0}
+				<section class="mt-5 rounded-[12px] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+					<div class="mb-3 flex items-center justify-between gap-3">
+						<div>
+							<h2 class="flex items-center gap-2 text-sm font-semibold text-[var(--color-text)]">
+								<BookOpen size={17} class="text-[var(--color-primary-text)]" aria-hidden="true" />
+								{t('wiki.step_by_step_guides', 'Step-by-step guides')}
+							</h2>
+							<p class="mt-0.5 text-xs text-[var(--color-muted)]">{t('wiki.step_by_step_guides_body', 'Practical playbooks for what to do next in {name}.', { name: spaceName })}</p>
+						</div>
+						<a href="/wiki/{encodeURIComponent(data.spaceSlug)}/guides" class="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-[var(--color-primary-text)] hover:underline">
+							{t('wiki.view_all_guides', 'View all guides')}
+							<ArrowRight class="rtl:-scale-x-100" size={14} aria-hidden="true" />
+						</a>
+					</div>
+					<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+						{#each data.guideSample as guide (guide.id)}
+							<ContentGridCard item={guideToFeedItem(guide)} />
+						{/each}
+					</div>
+				</section>
+			{/if}
+
 			<!-- Section cards — one per category; sibling pages as sub-links -->
 			<div class="mt-5 divide-y divide-[var(--color-border)] rounded-[12px] border border-[var(--color-border)] bg-[var(--color-surface)]">
 				{#each cardGroups as group (group.category)}
