@@ -27,6 +27,7 @@ import (
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/db/gen"
+	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/publicapi"
 )
 
@@ -447,7 +448,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, user *auth.
 
 	w.WriteHeader(http.StatusOK)
 
-	if err := json.NewEncoder(w).Encode(out); err != nil {
+	if err := json.NewEncoder(w).Encode(errpkg.NormalizeJSON(out)); err != nil {
 		slog.Error("mcp: write batch response", "error", err)
 	}
 }
@@ -1017,7 +1018,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, resp *jsonRPCRespo
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 
-	if err := json.NewEncoder(w).Encode(resp); err != nil {
+	if err := json.NewEncoder(w).Encode(errpkg.NormalizeJSON(resp)); err != nil {
 		slog.Error("mcp: write json response", "error", err)
 	}
 }
