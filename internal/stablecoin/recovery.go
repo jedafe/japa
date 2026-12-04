@@ -172,9 +172,15 @@ func (s *Service) RecordBackedTipRefund(ctx context.Context, tipID, paymentID pg
 		"settlement":    settlement,
 		"recovery_mode": "future_platform_inflow_netting",
 	}
+	// Only the remainder actually broadcast to the recipient can become a new
+	// recovery obligation. The netted portion never left treasury; it already
+	// satisfied prior obligations when the settlement was finalized.
+	if settlement.TransferMinor <= 0 {
+		return nil
+	}
 	return rs.OpenRecoveryCase(ctx, OpenRecoveryCaseInput{
 		UserID: userID, SourceType: RecoverySourceFiatTip, SourceID: tipID, PaymentID: paymentID,
-		Chain: settlement.Chain, Asset: settlement.Asset, AmountMinor: settlement.AmountMinor,
+		Chain: settlement.Chain, Asset: settlement.Asset, AmountMinor: settlement.TransferMinor,
 		Reason: "fiat tip refunded after backed settlement", Metadata: meta,
 	})
 }

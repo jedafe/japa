@@ -137,6 +137,37 @@ func TestRecordBackedTipRefundOpensObligationFromSettlementEvidence(t *testing.T
 	}
 }
 
+func TestRecordBackedTipRefundRecoversOnlyBroadcastRemainder(t *testing.T) {
+	t.Parallel()
+	st := newFakeStore()
+	p := &fakeProvider{}
+	svc := newBackedSvc(st, p, newFakeVK())
+	tipID, paymentID := newUUID(), newUUID()
+	rs := &fakeRecoveryStore{settlement: &BackedTipSettlement{
+		TipID: tipID.String(), RecipientUserID: newUUID().String(), Chain: "solana", Asset: AssetUSDC,
+		AmountMinor: 9_500_000, TransferMinor: 3_500_000, RecoveryMinor: 6_000_000,
+		Status: recoverySettlementSubmitted,
+	}}
+	svc.recoveryStore = rs
+
+	if err := svc.RecordBackedTipRefund(context.Background(), tipID, paymentID); err != nil {
+		t.Fatalf("record refund: %v", err)
+	}
+	if len(rs.opened) != 1 || rs.opened[0].AmountMinor != 3_500_000 {
+		t.Fatalf("opened = %+v, want obligation only for 3500000 broadcast remainder", rs.opened)
+	}
+
+	rs.opened = nil
+	rs.settlement.TransferMinor = 0
+	rs.settlement.RecoveryMinor = 9_500_000
+	if err := svc.RecordBackedTipRefund(context.Background(), tipID, paymentID); err != nil {
+		t.Fatalf("zero-transfer refund: %v", err)
+	}
+	if len(rs.opened) != 0 {
+		t.Fatalf("zero-transfer settlement opened recovery: %+v", rs.opened)
+	}
+}
+
 func TestBuildMemberWithdrawal_OpenRecoveryGatesPlatformMediatedOp(t *testing.T) {
 	t.Parallel()
 	st := newFakeStore()
