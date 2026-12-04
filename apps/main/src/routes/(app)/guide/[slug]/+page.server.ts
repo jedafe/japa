@@ -63,6 +63,14 @@ export const load: PageServerLoad = async (event) => {
 	const destinationCountry = targetCountry
 		? geoCountries.find((c) => (c.geo_code ?? '').toUpperCase() === targetCountry)
 		: undefined;
+	// /geo/countries proves the country space exists, not that its wiki type
+	// is enabled. Probe the wiki index before linking readers there; failure
+	// degrades to no context card rather than a dead link.
+	const destinationWikiEnabled = destinationCountry
+		? await apiGet<unknown>(ctx, `/wiki/${encodeURIComponent(destinationCountry.slug)}`)
+				.then(() => true)
+				.catch(() => false)
+		: false;
 
 	// The guide is the editorial projection of the same logical item. Apply
 	// the binding convention's generic projection: the entity's effective
@@ -85,7 +93,7 @@ export const load: PageServerLoad = async (event) => {
 		article,
 		scholarship,
 		geoCountries,
-		destinationWiki: destinationCountry
+		destinationWiki: destinationCountry && destinationWikiEnabled
 			? {
 					slug: destinationCountry.slug,
 					name: destinationCountry.name,

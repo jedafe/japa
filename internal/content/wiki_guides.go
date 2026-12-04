@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -24,7 +25,7 @@ import (
 // for geo wiki spaces, the target_country rule implemented in the SQL query.
 // The space resolution intentionally uses GetWikiSpaceBySlug rather than the
 // generic spaces lookup so non-wiki-bearing spaces stay 404.
-func (s *Service) ListWikiSpaceGuides(ctx context.Context, spaceSlug, guideCategory string, offset, limit int32, sort string, vctx visitor.VisitorContext, filter visibility.VisibilityFilter) ([]gen.ListWikiSpaceGuidesRow, int64, error) {
+func (s *Service) ListWikiSpaceGuides(ctx context.Context, spaceSlug, guideCategory string, offset, limit int32, sort string, vctx visitor.VisitorContext, filter visibility.VisibilityFilter, includeTotal bool) ([]gen.ListWikiSpaceGuidesRow, int64, error) {
 	if limit <= 0 || limit > MaxPageSize {
 		limit = DefaultPageSize
 	}
@@ -63,6 +64,9 @@ func (s *Service) ListWikiSpaceGuides(ctx context.Context, spaceSlug, guideCateg
 	rows, err := s.read.ListWikiSpaceGuides(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing wiki space guides: %w", err)
+	}
+	if !includeTotal {
+		return rows, -1, nil
 	}
 	total, err := s.read.CountWikiSpaceGuides(ctx, gen.CountWikiSpaceGuidesParams{
 		SpaceID:           space.ID,
@@ -105,6 +109,8 @@ func (h *Handlers) HandleListWikiSpaceGuides(w http.ResponseWriter, r *http.Requ
 	if sort != "popular" && sort != "featured" && sort != "roadmap" {
 		sort = "latest"
 	}
+	includeTotalRaw := strings.ToLower(r.URL.Query().Get("include_total"))
+	includeTotal := includeTotalRaw != "0" && includeTotalRaw != "false"
 
 	rows, total, err := h.Service.ListWikiSpaceGuides(
 		r.Context(),
@@ -115,6 +121,7 @@ func (h *Handlers) HandleListWikiSpaceGuides(w http.ResponseWriter, r *http.Requ
 		sort,
 		visitor.FromContext(r.Context()),
 		visibility.VisibilityFilterFromRequest(r),
+		includeTotal,
 	)
 	if err != nil {
 		if errors.Is(err, errpkg.ErrNotFound) {
@@ -140,6 +147,13 @@ func (h *Handlers) HandleListWikiSpaceGuides(w http.ResponseWriter, r *http.Requ
 	if limit > 0 {
 		page = offset/limit + 1
 	}
+	hasMore := int64(offset)+int64(len(rows)) < total
+	if !includeTotal {
+		// Uncounted discovery reads cannot know the exact end. A full page is
+		// the conservative signal; widgets that need exact pagination should
+		// use the default counted response.
+		hasMore = int32(len(rows)) == limit
+	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": contents,
 		"pagination": map[string]any{
@@ -147,6 +161,6 @@ func (h *Handlers) HandleListWikiSpaceGuides(w http.ResponseWriter, r *http.Requ
 			"limit": limit,
 			"total": total,
 		},
-		"has_more": int64(offset)+int64(len(rows)) < total,
+		"has_more": hasMore,
 	})
 }

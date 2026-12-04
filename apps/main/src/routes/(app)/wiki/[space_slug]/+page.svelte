@@ -385,7 +385,6 @@
 		spaceId={spaceId}
 		spaceLevel={spaceLevel}
 		pages={sidebarPages}
-		guides={data.guideSample}
 		wikiOnly={data.spaceDetail?.wiki_only ?? false}
 	/>
 </SetSidebar>

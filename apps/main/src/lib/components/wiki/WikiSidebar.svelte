@@ -177,8 +177,7 @@
 					<a href="/guide/{encodeURIComponent(guide.slug)}" class="group block py-2.5">
 						<span class="line-clamp-2 text-sm font-medium text-[var(--color-text)] transition-colors group-hover:text-[var(--color-primary-text)]">{guide.title}</span>
 						<span class="mt-1 flex items-center gap-2 text-xs text-[var(--color-muted)]">
-							{#if guide.guide_category}<span class="capitalize">{guide.guide_category.replaceAll('_', ' ')}</span>{/if}
-							{#if guide.read_time_minutes}<span>{t('content.read_time', '{n} min read', { n: String(guide.read_time_minutes) })}</span>{/if}
+							{#if guide.read_time_minutes}<span>{t('wiki.read_time', '{min} min read', { min: String(guide.read_time_minutes) })}</span>{/if}
 						</span>
 					</a>
 				</li>

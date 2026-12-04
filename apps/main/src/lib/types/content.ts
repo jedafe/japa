@@ -159,7 +159,7 @@ export interface GuideListItem {
 	body?: string;
 	tags?: string[];
 	/** §80 destination library — direct space assignment vs country metadata. */
-	match_scope?: 'space' | 'country';
+	match_scope?: 'space' | 'descendant' | 'country';
 }
 
 /** Lightweight organization badge used by the social post wrapper. */

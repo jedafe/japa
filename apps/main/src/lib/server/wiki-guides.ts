@@ -13,7 +13,7 @@ export async function loadWikiGuideSample(
 	pageSize = 3
 ): Promise<GuideListItem[]> {
 	const load = async (sort: string) => {
-		const params = new URLSearchParams({ sort, page_size: String(pageSize) });
+		const params = new URLSearchParams({ sort, page_size: String(pageSize), include_total: '0' });
 		const res = await apiGetEnvelope<GuideListItem[]>(
 			ctx,
 			`/wiki/${encodeURIComponent(spaceSlug)}/guides?${params.toString()}`

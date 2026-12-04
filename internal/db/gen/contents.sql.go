@@ -244,18 +244,33 @@ WITH RECURSIVE walk AS (
     FROM spaces s
     WHERE s.id = $7::uuid
 ), country AS (
-    SELECT c.geo_code
+    SELECT c.id, c.geo_code
     FROM walk w
     JOIN spaces c ON c.id = w.node AND c.level = 'country'
     WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
     ORDER BY w.depth ASC, c.geo_code ASC
     LIMIT 1
+), downwalk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $7::uuid
+    UNION ALL
+    SELECT child.id, d.depth + 1
+    FROM downwalk d
+    JOIN LATERAL (
+        SELECT j.space_id AS id FROM space_parent_spaces j WHERE j.parent_space_id = d.node
+        UNION
+        SELECT s3.id FROM spaces s3 WHERE s3.parent_id = d.node
+    ) child ON true
+    WHERE d.depth < 3
 ), scope AS (
     SELECT r.id AS space_id,
+           r.level IN ('country', 'state', 'city') AS is_geo,
            CASE WHEN r.level IN ('country', 'state', 'city')
                 THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
                 ELSE ''
-           END AS country_code
+           END AS country_code,
+           (SELECT country.id FROM country) AS country_space_id
     FROM requested r
 )
 SELECT COUNT(*)::bigint
@@ -269,7 +284,18 @@ WHERE c.content_type = 'guide'
  AND c.auto_hidden = false
  AND (
      EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
-     OR (scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code)
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+     ))
+     OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
+         c.geo_space_id = scope.country_space_id
+         OR NOT EXISTS(
+             SELECT 1 FROM content_spaces cs
+             JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city')
+         )
+     ))
  )
  AND (
  ($2::boolean AND $3::boolean)
@@ -5323,18 +5349,33 @@ WITH RECURSIVE walk AS (
     FROM spaces s
     WHERE s.id = $13::uuid
 ), country AS (
-    SELECT c.geo_code
+    SELECT c.id, c.geo_code
     FROM walk w
     JOIN spaces c ON c.id = w.node AND c.level = 'country'
     WHERE c.deleted_at IS NULL AND c.geo_code IS NOT NULL AND c.geo_code <> ''
     ORDER BY w.depth ASC, c.geo_code ASC
     LIMIT 1
+), downwalk AS (
+    SELECT s.id AS node, 0 AS depth
+    FROM spaces s
+    WHERE s.id = $13::uuid
+    UNION ALL
+    SELECT child.id, d.depth + 1
+    FROM downwalk d
+    JOIN LATERAL (
+        SELECT j.space_id AS id FROM space_parent_spaces j WHERE j.parent_space_id = d.node
+        UNION
+        SELECT s3.id FROM spaces s3 WHERE s3.parent_id = d.node
+    ) child ON true
+    WHERE d.depth < 3
 ), scope AS (
     SELECT r.id AS space_id,
+           r.level IN ('country', 'state', 'city') AS is_geo,
            CASE WHEN r.level IN ('country', 'state', 'city')
                 THEN COALESCE((SELECT upper(country.geo_code) FROM country), '')
                 ELSE ''
-           END AS country_code
+           END AS country_code,
+           (SELECT country.id FROM country) AS country_space_id
     FROM requested r
 )
 SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html,
@@ -5353,6 +5394,8 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  s.name AS space_name,
  CASE WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id = scope.space_id)
       THEN 'space'
+      WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id <> scope.space_id AND csd.space_id IN (SELECT node FROM downwalk))
+      THEN 'descendant'
       ELSE 'country'
  END AS match_scope
 FROM contents c
@@ -5368,7 +5411,18 @@ WHERE c.content_type = 'guide'
  AND c.auto_hidden = false
  AND (
      EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
-     OR (scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code)
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+     ))
+     OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
+         c.geo_space_id = scope.country_space_id
+         OR NOT EXISTS(
+             SELECT 1 FROM content_spaces cs
+             JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city')
+         )
+     ))
  )
  AND (
  ($2::boolean AND $3::boolean)
