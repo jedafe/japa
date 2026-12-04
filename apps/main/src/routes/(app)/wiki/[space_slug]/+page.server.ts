@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
 import { apiContext, apiGet, apiGetEnvelope, ApiError } from '#lib/server/api.js';
 import { loadWikiGuideSample } from '#lib/server/wiki-guides.js';
+import { resolveWikiScope } from '#lib/server/wiki-scope.js';
 import type { WikiPageIndex, SpaceDetail, WikiSpaceRef } from '#lib/types/index.js';
 import type { GuideListItem } from '#lib/types/content.js';
 
@@ -160,10 +161,7 @@ export const load: PageServerLoad = async (event) => {
 			countryGeoCode,
 			stateGeoCode,
 			apiCategories: apiCats,
-			wikiScope:
-				catRes?.scope === 'university' || catRes?.scope === 'attraction'
-					? catRes.scope
-					: 'geo'
+			wikiScope: resolveWikiScope(spaceDetail?.space?.level, catRes?.scope)
 		};
 	} catch (e) {
 		if (e instanceof ApiError && e.status === 404) {
@@ -186,7 +184,7 @@ export const load: PageServerLoad = async (event) => {
 			countryGeoCode: null,
 			stateGeoCode: null,
 			apiCategories: [] as WikiApiCategory[],
-			wikiScope: 'geo' as const
+			wikiScope: 'other' as const
 		};
 	}
 };

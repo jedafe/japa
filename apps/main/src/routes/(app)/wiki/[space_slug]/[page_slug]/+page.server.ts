@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import { error, redirect } from '@sveltejs/kit';
 import { apiContext, apiGet, apiGetEnvelope, apiList, ApiError } from '#lib/server/api.js';
 import { loadWikiGuideSample } from '#lib/server/wiki-guides.js';
+import { resolveWikiScope } from '#lib/server/wiki-scope.js';
 import type { WikiPage, WikiPageIndex, SpaceDetail } from '#lib/types/index.js';
 import type { GuideListItem } from '#lib/types/content.js';
 
@@ -84,10 +85,7 @@ export const load: PageServerLoad = async (event) => {
 			index: (indexRes?.items ?? []).filter((p) => authed || p.indexable !== false),
 			guideSample,
 			apiCategories: catRes?.data ?? ([] as WikiApiCategory[]),
-			wikiScope:
-				catRes?.scope === 'university' || catRes?.scope === 'attraction'
-					? catRes.scope
-					: ('geo' as const)
+			wikiScope: resolveWikiScope(spaceDetail?.space?.level, catRes?.scope)
 		};
 	} catch (e) {
 		// redirect() throws — rethrow non-API failures (incl. the guest-stub
@@ -109,7 +107,7 @@ export const load: PageServerLoad = async (event) => {
 					index: [] as WikiPageIndex[],
 					guideSample: [] as GuideListItem[],
 					apiCategories: [] as WikiApiCategory[],
-					wikiScope: 'geo' as const
+					wikiScope: 'other' as const
 				};
 			}
 			error(404, { code: 'wiki_page_not_found', message: 'Wiki page not found' });
@@ -128,7 +126,7 @@ export const load: PageServerLoad = async (event) => {
 			index: [] as WikiPageIndex[],
 			guideSample: [] as GuideListItem[],
 			apiCategories: [] as WikiApiCategory[],
-			wikiScope: 'geo' as const
+			wikiScope: 'other' as const
 		};
 	}
 };

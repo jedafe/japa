@@ -9,6 +9,7 @@ import {
 	ApiError,
 } from '#lib/server/api.js';
 import { attachAuthorUsernames } from '#lib/server/users.js';
+import { resolveWikiScope } from '#lib/server/wiki-scope.js';
 import type {
 	ContentTypeMeta,
 	SpaceDetail,
@@ -123,10 +124,7 @@ export const load: PageServerLoad = async (event) => {
 			spaceKind: indexEnvelope.kind ?? '',
 			spaceDetail,
 			apiCategories: catRes?.data ?? ([] as WikiApiCategory[]),
-			wikiScope:
-				catRes?.scope === 'university' || catRes?.scope === 'attraction'
-					? catRes.scope
-					: ('geo' as const),
+			wikiScope: resolveWikiScope(spaceDetail?.space?.level, catRes?.scope),
 			items: guides,
 			categories:
 				(typesRes?.data ?? []).find((ct) => ct.value === 'guide')?.categories ??

@@ -8035,5 +8035,9 @@
 	"wiki.view_more_prices": "View more {section} prices",
 	"wiki.wiki_only_banner_body": "{name} is a wiki-only place — guides and facts live here instead of a community feed.",
 	"wiki.wiki_only_banner_title": "This place lives on the wiki",
-	"search.filter_wiki": "Wiki"
+	"search.filter_wiki": "Wiki",
+	"wiki.guest_empty_title": "Guides are coming soon",
+	"wiki.guest_empty_body": "Community guides for {name} are being written. Check back soon, or sign in to contribute.",
+	"content.ai_persona": "AI",
+	"content.ai_persona_byline": "AI-authored by a disclosed persona"
 }

@@ -7940,5 +7940,9 @@
 	"wiki.view_more_prices": "Voir plus de prix {section}",
 	"wiki.wiki_only_banner_body": "{name} est un lieu wiki uniquement — les guides et informations sont ici plutôt que dans un fil communautaire.",
 	"wiki.wiki_only_banner_title": "Ce lieu vit sur le wiki",
-	"search.filter_wiki": "Wiki"
+	"search.filter_wiki": "Wiki",
+	"wiki.guest_empty_title": "Les guides arrivent bientôt",
+	"wiki.guest_empty_body": "Les guides communautaires pour {name} sont en cours de rédaction. Revenez bientôt ou connectez-vous pour contribuer.",
+	"content.ai_persona": "IA",
+	"content.ai_persona_byline": "Rédigé par une IA via un persona déclaré"
 }

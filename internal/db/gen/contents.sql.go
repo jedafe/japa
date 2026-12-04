@@ -284,16 +284,34 @@ WHERE c.content_type = 'guide'
  AND c.auto_hidden = false
  AND (
      EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     -- Rule 2 (§80) — descendant roll-up is geo-only: universities and
+     -- attractions are not geo descendants, so their guides never roll up
+     -- into country/state/city libraries through this rule.
      OR (scope.is_geo AND EXISTS(
          SELECT 1 FROM content_spaces cs
+         JOIN spaces ds ON ds.id = cs.space_id AND ds.deleted_at IS NULL
          WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+         AND ds.level IN ('country', 'state', 'city')
      ))
+     -- Rule 3 (§80) — ancestor essentials: guides explicitly attached to a
+     -- containing state/country flow down the containment chain. A city
+     -- library includes its own state's and country's guides.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces anc ON anc.id = cs.space_id AND anc.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM walk)
+         AND anc.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 4 (§80) — loose country essentials. A university attachment is
+     -- sub-country specificity exactly like a state/city attachment: without
+     -- it in the guard, institution-specific guides leak into every sibling
+     -- library in the country as false essentials.
      OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
          c.geo_space_id = scope.country_space_id
          OR NOT EXISTS(
              SELECT 1 FROM content_spaces cs
              JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
-             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city')
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city', 'university')
          )
      ))
  )
@@ -5394,8 +5412,10 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  s.name AS space_name,
  CASE WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id = scope.space_id)
       THEN 'space'
-      WHEN EXISTS(SELECT 1 FROM content_spaces csd WHERE csd.content_id = c.id AND csd.space_id <> scope.space_id AND csd.space_id IN (SELECT node FROM downwalk))
+      WHEN EXISTS(SELECT 1 FROM content_spaces csd JOIN spaces dsd ON dsd.id = csd.space_id AND dsd.deleted_at IS NULL WHERE csd.content_id = c.id AND csd.space_id <> scope.space_id AND csd.space_id IN (SELECT node FROM downwalk) AND dsd.level IN ('country', 'state', 'city'))
       THEN 'descendant'
+      WHEN EXISTS(SELECT 1 FROM content_spaces csa JOIN spaces asa ON asa.id = csa.space_id AND asa.deleted_at IS NULL WHERE csa.content_id = c.id AND csa.space_id <> scope.space_id AND csa.space_id IN (SELECT node FROM walk) AND asa.level IN ('country', 'state', 'city'))
+      THEN 'ancestor'
       ELSE 'country'
  END AS match_scope
 FROM contents c
@@ -5411,16 +5431,34 @@ WHERE c.content_type = 'guide'
  AND c.auto_hidden = false
  AND (
      EXISTS(SELECT 1 FROM content_spaces cs WHERE cs.content_id = c.id AND cs.space_id = scope.space_id)
+     -- Rule 2 (§80) — descendant roll-up is geo-only: universities and
+     -- attractions are not geo descendants, so their guides never roll up
+     -- into country/state/city libraries through this rule.
      OR (scope.is_geo AND EXISTS(
          SELECT 1 FROM content_spaces cs
+         JOIN spaces ds ON ds.id = cs.space_id AND ds.deleted_at IS NULL
          WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM downwalk)
+         AND ds.level IN ('country', 'state', 'city')
      ))
+     -- Rule 3 (§80) — ancestor essentials: guides explicitly attached to a
+     -- containing state/country flow down the containment chain. A city
+     -- library includes its own state's and country's guides.
+     OR (scope.is_geo AND EXISTS(
+         SELECT 1 FROM content_spaces cs
+         JOIN spaces anc ON anc.id = cs.space_id AND anc.deleted_at IS NULL
+         WHERE cs.content_id = c.id AND cs.space_id IN (SELECT node FROM walk)
+         AND anc.level IN ('country', 'state', 'city')
+     ))
+     -- Rule 4 (§80) — loose country essentials. A university attachment is
+     -- sub-country specificity exactly like a state/city attachment: without
+     -- it in the guard, institution-specific guides leak into every sibling
+     -- library in the country as false essentials.
      OR (scope.is_geo AND scope.country_code <> '' AND upper(COALESCE(c.target_country, '')) = scope.country_code AND (
          c.geo_space_id = scope.country_space_id
          OR NOT EXISTS(
              SELECT 1 FROM content_spaces cs
              JOIN spaces gs ON gs.id = cs.space_id AND gs.deleted_at IS NULL
-             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city')
+             WHERE cs.content_id = c.id AND gs.level IN ('state', 'city', 'university')
          )
      ))
  )
@@ -5530,11 +5568,12 @@ type ListWikiSpaceGuidesRow struct {
 }
 
 // §80 Destination Guide Library Blend — destination-scoped guide library.
-// Includes guides directly assigned to the requested wiki space through
-// content_spaces, plus (for country/state/city geo wikis) guides whose
-// target_country matches the space's resolved country ancestor. The direct
-// assignment rule is what makes university/attraction wikis useful without
-// inheriting every guide for their host country.
+// Inclusion: direct content_spaces assignment; geo-descendant roll-up
+// (country/state/city levels only); ancestor essentials explicitly attached
+// to a containing state/country; loose country essentials matched by
+// target_country with no sub-country (state/city/university) attachment.
+// The direct assignment rule is what makes university/attraction wikis useful
+// without inheriting every guide for their host country.
 func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuidesParams) ([]ListWikiSpaceGuidesRow, error) {
 	rows, err := q.db.Query(ctx, listWikiSpaceGuides,
 		arg.GuideCategory,
