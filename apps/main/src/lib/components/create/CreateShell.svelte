@@ -128,6 +128,52 @@
 			return types[0] ?? resolveType('blog_post');
 		})
 	);
+	// §80 join-and-create — the wiki library's "New guide" passes a space slug
+	// the author may not have joined. Membership is re-checked first because
+	// POST /spaces/{slug}/join is a TOGGLE — posting while already a member
+	// would leave the space. A pending (request-perm) join is not membership,
+	// so it degrades to manual selection like any failure — composition is
+	// never blocked on a membership write. The lookup uses member_only only:
+	// searchSpaces adds member_created=1, which deliberately excludes system
+	// geo spaces — the exact destinations this flow targets. The joined space
+	// object is pushed into the shared spaces array so the selector can
+	// resolve its label.
+	$effect(() => {
+		if (!initialSpaceSlug) return;
+		const slug = initialSpaceSlug;
+		let cancelled = false;
+		void (async () => {
+			try {
+				const before = await api.get<{ id: string; slug: string }[]>(
+					`/me/spaces?q=${encodeURIComponent(slug)}&member_only=1&page_size=5`
+				);
+				let joined = before.data?.find((sp) => sp.slug === slug);
+				if (!joined) {
+					const res = await api.post<{ joined?: boolean; pending?: boolean }>(
+						`/spaces/${encodeURIComponent(slug)}/join`
+					);
+					if (res.error || res.data?.pending || res.data?.joined === false) return;
+					const after = await api.get<{ id: string; slug: string }[]>(
+						`/me/spaces?q=${encodeURIComponent(slug)}&member_only=1&page_size=5`
+					);
+					joined = after.data?.find((sp) => sp.slug === slug);
+				}
+				if (!joined || cancelled) return;
+				if (!spaces.some((sp) => sp.id === joined.id)) {
+					spaces.push(joined as (typeof spaces)[number]);
+				}
+				if (!spaceIds.includes(joined.id)) {
+					spaceIds = [joined.id, ...spaceIds];
+				}
+			} catch {
+				// ineligible space or network failure — manual selection fallback
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	});
+
 	let title = $state(untrack(() => draft?.title ?? initialTitle ?? ''));
 	// §124 — a shared title (initialTitle) never fires handleTitle, so the
 	// slug is seeded too; slugTouched stays false so later title edits still
@@ -147,37 +193,6 @@
 			if (initialSpaceId && spaces.some((s) => s.id === initialSpaceId)) return [initialSpaceId];
 			const primary = spaces.find((s) => s.is_primary);
 			return primary ? [primary.id] : [];
-	// §80 join-and-create — the wiki library's "New guide" passes a space slug
-	// the author may not have joined. Join it once on mount, then select it.
-	// The spaces prop array is shared by reference, so the joined space object
-	// is pushed for the selector's label resolution. Any failure degrades to
-	// manual selection — never block composition on a membership write.
-	$effect(() => {
-		if (!initialSpaceSlug) return;
-		const slug = initialSpaceSlug;
-		let cancelled = false;
-		void (async () => {
-			try {
-				await api.post(`/spaces/${encodeURIComponent(slug)}/join`, {});
-				const res = await api.get<{ items?: { id: string; slug: string }[] }>(
-					`/me/spaces?member_only=1&q=${encodeURIComponent(slug)}`
-				);
-				const joined = res.data?.items?.find((sp) => sp.slug === slug);
-				if (!joined || cancelled) return;
-				if (!spaces.some((sp) => sp.id === joined.id)) {
-					spaces.push(joined as (typeof spaces)[number]);
-				}
-				if (!spaceIds.includes(joined.id)) {
-					spaceIds = [joined.id, ...spaceIds];
-				}
-			} catch {
-				// non-member/ineligible space — composer falls back to manual selection
-			}
-		})();
-		return () => {
-			cancelled = true;
-		};
-	});
 
 		})
 	);
