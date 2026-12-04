@@ -849,7 +849,7 @@ func onPaymentSucceeded(ctx context.Context, queries *gen.Queries, p gen.Payment
 	// §125: a succeeded donation payment settles the pending tip — the
 	// handler converts fiat to recipient credits and marks the tip complete.
 	if p.PurposeType == "donation" && p.PurposeID.Valid {
-		enqueueTipsSettleFiat(p.PurposeID, p.ID)
+		enqueueTipsSettleFiat(ctx, p.PurposeID, p.ID)
 	}
 }
 

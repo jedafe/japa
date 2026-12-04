@@ -4714,6 +4714,52 @@ type StablecoinActivity struct {
 	Raw                json.RawMessage    `json:"raw"`
 }
 
+type StablecoinRecoveryApplication struct {
+	ID          pgtype.UUID        `json:"id"`
+	CaseID      pgtype.UUID        `json:"case_id"`
+	SourceType  string             `json:"source_type"`
+	SourceID    pgtype.UUID        `json:"source_id"`
+	AmountMinor int64              `json:"amount_minor"`
+	Status      string             `json:"status"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	AppliedAt   pgtype.Timestamptz `json:"applied_at"`
+}
+
+type StablecoinRecoveryCase struct {
+	ID             pgtype.UUID        `json:"id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	SourceType     string             `json:"source_type"`
+	SourceID       pgtype.UUID        `json:"source_id"`
+	PaymentID      pgtype.UUID        `json:"payment_id"`
+	Chain          string             `json:"chain"`
+	Asset          string             `json:"asset"`
+	AmountMinor    int64              `json:"amount_minor"`
+	RecoveredMinor int64              `json:"recovered_minor"`
+	Status         string             `json:"status"`
+	Reason         string             `json:"reason"`
+	Metadata       json.RawMessage    `json:"metadata"`
+	ResolvedBy     pgtype.UUID        `json:"resolved_by"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	ResolutionNote *string            `json:"resolution_note"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+type StablecoinTipSettlement struct {
+	TipID           pgtype.UUID        `json:"tip_id"`
+	RecipientUserID pgtype.UUID        `json:"recipient_user_id"`
+	WalletID        pgtype.UUID        `json:"wallet_id"`
+	Chain           string             `json:"chain"`
+	Asset           string             `json:"asset"`
+	AmountMinor     int64              `json:"amount_minor"`
+	TransferMinor   int64              `json:"transfer_minor"`
+	RecoveryMinor   int64              `json:"recovery_minor"`
+	Status          string             `json:"status"`
+	TxSignature     *string            `json:"tx_signature"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type StablecoinWallet struct {
 	ID              pgtype.UUID        `json:"id"`
 	UserID          pgtype.UUID        `json:"user_id"`

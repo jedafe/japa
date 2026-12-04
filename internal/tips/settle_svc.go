@@ -56,6 +56,9 @@ func (s *Service) SettleFiatTip(ctx context.Context, tipID, paymentID pgtype.UUI
 	// succeeded — the donor paid — so the tip must settle, not strand as
 	// failed with money taken and no credits issued. 'settling' is the
 	// claim state a retried task re-enters through.
+	if tip.Status == StatusRefunded {
+		return nil // refund won the settlement hold; delayed task is cancelled
+	}
 	if tip.Status != StatusPending && tip.Status != StatusFailed && tip.Status != StatusSettling {
 		return ErrInvalidStatus
 	}
@@ -256,6 +259,19 @@ func (s *Service) ClawbackTip(ctx context.Context, tipID, paymentID pgtype.UUID)
 	walletOwner, err := s.walletOwnerFor(ctx, tip)
 	if err != nil {
 		return err
+	}
+	// A fiat-backed tip already moved real USD-token value from treasury to
+	// the recipient wallet. There is no credits ledger entry to claw back;
+	// the refund instead opens a durable backed-recovery obligation that is
+	// satisfied by netting future platform-controlled inflows. Recording it
+	// before the status flip keeps the webhook retryable if persistence fails.
+	if tip.SettledVia == "backed" && fiatMethods[tip.Method] && tip.NetCredits > 0 {
+		if s.backedRecovery == nil {
+			return errors.New("tips: backed recovery seam not configured")
+		}
+		if err := s.backedRecovery.RecordBackedTipRefund(ctx, tipID, paymentID); err != nil {
+			return fmt.Errorf("recording backed tip recovery: %w", err)
+		}
 	}
 	if err := s.store.clawbackTip(ctx, tipID, walletOwner); err != nil {
 		// A blocked clawback must remain visible after the Asynq retry budget is

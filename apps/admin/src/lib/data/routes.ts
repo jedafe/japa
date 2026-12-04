@@ -173,6 +173,7 @@ const adminRoutes: string[] = [
 	'/wallet/payout-config',
 	'/wallet/recovery-cases',
 	'/wallet/withdrawals',
+	'/treasury/recovery-cases',
 	'/webhooks',
 	'/widgets',
 ];

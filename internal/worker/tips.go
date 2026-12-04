@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -97,12 +98,30 @@ func HandleTipsBMCSync(ctx context.Context, t *asynq.Task) error {
 
 // enqueueTipsSettleFiat fires the fiat settlement task from the payment
 // success hook — fire-and-forget (Rule 8).
-func enqueueTipsSettleFiat(tipID, paymentID pgtype.UUID) {
+func enqueueTipsSettleFiat(ctx context.Context, tipID, paymentID pgtype.UUID) {
 	if taskEnqueuer == nil {
 		return
 	}
 	payload, _ := json.Marshal(map[string]string{"tip_id": tipID.String(), "payment_id": paymentID.String()})
-	_ = taskEnqueuer.Enqueue(TypeTipsSettleFiat, payload)
+	var opts []interface{}
+	hold := 72
+	if appSettings != nil {
+		hold = appSettings.GetIntOr(ctx, "stablecoin.fiat_tip_settlement_hold_hours", 72)
+	}
+	if featureChecker != nil && !featureChecker.IsEnabled(ctx, "feature.stablecoin_wallet") {
+		hold = 0 // legacy credits path has no reversible backed treasury send
+	}
+	if hold < 0 {
+		hold = 0
+	}
+	if hold > 0 {
+		delay := time.Duration(hold) * time.Hour
+		// The dedupe TTL must outlive the scheduled hold; otherwise a duplicate
+		// payment-success event near the end of the first hour could enqueue an
+		// immediate settlement and bypass the risk window.
+		opts = append(opts, asynq.ProcessIn(delay), asynq.Unique(delay+time.Hour))
+	}
+	_ = taskEnqueuer.Enqueue(TypeTipsSettleFiat, payload, opts...)
 }
 
 // HandleTipsStaleSweep processes tips:stale_sweep — TTL-janitor for pending

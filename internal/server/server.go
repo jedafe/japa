@@ -1248,7 +1248,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// provider method returns ErrNotImplemented → 503 surfaces.
 	stablecoinService := stablecoin.NewService(
 		crossmint.NewClient(cfg.CrossmintAPIKey, cfg.CrossmintBaseURL, cfg.CrossmintWebhookSecret),
-		stablecoin.NewStore(gen.New(database.Writer)),
+		stablecoin.NewStore(gen.New(database.Writer), database.Writer),
 		settingsService,
 		stablecoinVK{vk: vkClient.Redis()},
 	)
@@ -1282,6 +1282,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// works without them.
 	tipsService := tips.NewService(database)
 	tipsService.SetRecoveryManager(walletService)
+	tipsService.SetBackedRecovery(stablecoinService)
 	walletService.SetTipClawbacker(func(ctx context.Context, tipID, paymentID pgtype.UUID) error {
 		return tipsService.ClawbackTip(tips.WithRecoveryResolutionDisabled(ctx), tipID, paymentID)
 	})
@@ -6583,6 +6584,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/treasury/sweeps", stablecoinHandlers.AdminListSweeps)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.sweep_approve")).
 				Post("/admin/treasury/sweeps/{id}/approve", stablecoinHandlers.AdminDecideSweep)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.view")).
+				Get("/admin/stablecoin/recovery-cases", stablecoinHandlers.AdminListRecoveryCases)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.view")).
+				Get("/admin/stablecoin/recovery-cases/{id}", stablecoinHandlers.AdminGetRecoveryCase)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.recovery_manage")).
+				Post("/admin/stablecoin/recovery-cases/{id}/write-off", stablecoinHandlers.AdminWriteOffRecoveryCase)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
 				Post("/admin/escrows/{id}/arbitrate", stablecoinHandlers.AdminArbitrateEscrow)
 

@@ -322,6 +322,11 @@ export const treasuryApi = {
 		api<any[]>(`/admin/treasury/sweeps${params ? `?${params}` : ''}`),
 	decideSweep: (id: string, body: { decision: 'approve' | 'reject'; squads_proposal_id?: string }) =>
 		api(`/admin/treasury/sweeps/${id}/approve`, { method: 'POST', body }),
+	listRecoveryCases: (params?: string) =>
+		apiRaw<{ data: any[]; meta: { total: number; total_pages: number } }>(`/admin/stablecoin/recovery-cases${params ? `?${params}` : ''}`),
+	getRecoveryCase: (id: string) => api<{ case: any; applications: any[] }>(`/admin/stablecoin/recovery-cases/${id}`),
+	writeOffRecoveryCase: (id: string, note: string) =>
+		api(`/admin/stablecoin/recovery-cases/${id}/write-off`, { method: 'POST', body: { note } }),
 };
 
 export const authApi = {

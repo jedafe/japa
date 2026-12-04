@@ -240,6 +240,7 @@
 			{ path: "/wallet/recovery-cases", label: t("nav.recovery_cases", "Recovery Cases"), icon: RotateCcw, permission: "wallet.admin.credits_refund" },
 			{ path: "/stablecoin-wallets", label: t("nav.stablecoin_wallets", "Stablecoin Wallets"), icon: Wallet, permission: "stablecoin.wallet.view" },
 			{ path: "/treasury", label: t("nav.treasury", "Treasury"), icon: PiggyBank, permission: "treasury.view" },
+			{ path: "/treasury/recovery-cases", label: t("nav.backed_recovery", "Backed Recovery"), icon: ShieldAlert, permission: "treasury.view" },
 			{ path: "/deals", label: t("nav.deals", "Deals"), icon: Tag, permission: "coupons.manage" },
 			{ path: "/coupon-feeds", label: t("nav.coupon_feeds", "Deal Feeds"), icon: Rss, permission: "coupons.manage" },
 			{ path: "/products", label: t("nav.products", "Products"), icon: Package, permission: "products.list" },

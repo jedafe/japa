@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	gen "github.com/jedafe/japa/internal/db/gen"
 )
@@ -39,12 +40,19 @@ var ErrSweepNotFound = errors.New("stablecoin: sweep proposal not found")
 
 // Store adapts *gen.Queries to the service's store seam.
 type Store struct {
-	q *gen.Queries
+	q    *gen.Queries
+	pool *pgxpool.Pool
 }
 
-// NewStore wires the sqlc-backed store.
-func NewStore(q *gen.Queries) *Store {
-	return &Store{q: q}
+// NewStore wires the sqlc-backed store. The optional writer pool enables
+// transactional recovery orchestration; tests that only exercise the basic
+// store methods may omit it.
+func NewStore(q *gen.Queries, pools ...*pgxpool.Pool) *Store {
+	st := &Store{q: q}
+	if len(pools) > 0 {
+		st.pool = pools[0]
+	}
+	return st
 }
 
 // Compile-time check: Store satisfies the service's store seam.
