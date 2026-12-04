@@ -54,7 +54,12 @@ export const load: PageServerLoad = async (event) => {
 				ctx,
 				`/wiki/categories?space=${encodeURIComponent(spaceSlug)}`
 			).catch(() => null),
-			loadWikiGuideSample(ctx, spaceSlug, 3).catch(() => [] as GuideListItem[])
+			// The relevance boost needs the page's own category, so the sample
+			// chains off the page fetch rather than firing blind in parallel;
+			// the other independent loads still overlap it.
+			pagePromise
+				.then((pg) => loadWikiGuideSample(ctx, spaceSlug, 3, pg?.category ?? undefined))
+				.catch(() => [] as GuideListItem[])
 		]);
 		// §43 crawl gate — stub/thin pages carry noindex,follow: out of the
 		// index, but crawlers still follow their links into real content.

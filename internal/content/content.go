@@ -408,6 +408,7 @@ type settingsReader interface {
 	GetIntOr(ctx context.Context, key string, fallback int) int
 	GetFloatOr(ctx context.Context, key string, fallback float64) float64
 	GetBoolOr(ctx context.Context, key string, fallback bool) bool
+	GetStringOr(ctx context.Context, key, fallback string) string
 }
 
 // NewService creates a Service backed by the given database pool.
