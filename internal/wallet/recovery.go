@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -49,7 +50,7 @@ type RecoveryCaseList struct {
 	Total int64                            `json:"total"`
 }
 
-func (s *Service) AdminListWalletRecoveryCases(ctx context.Context, status, query string, userID pgtype.UUID, limit, offset int32) (RecoveryCaseList, error) {
+func (s *Service) AdminListWalletRecoveryCases(ctx context.Context, status, query, sort string, userID pgtype.UUID, limit, offset int32) (RecoveryCaseList, error) {
 	var st *string
 	if status != "" {
 		st = &status
@@ -58,7 +59,12 @@ func (s *Service) AdminListWalletRecoveryCases(ctx context.Context, status, quer
 	if query != "" {
 		q = &query
 	}
-	rows, err := s.store.read.ListWalletRecoveryCases(ctx, gen.ListWalletRecoveryCasesParams{Status: st, UserID: userID, Q: q, PageLimit: limit, PageOffset: offset})
+	switch sort {
+	case "created_at:asc", "created_at:desc", "amount:asc", "amount:desc", "kind:asc", "kind:desc", "status:asc", "status:desc", "username:asc", "username:desc":
+	default:
+		sort = ""
+	}
+	rows, err := s.store.read.ListWalletRecoveryCases(ctx, gen.ListWalletRecoveryCasesParams{Status: st, UserID: userID, Q: q, Sort: sort, PageLimit: limit, PageOffset: offset})
 	if err != nil {
 		return RecoveryCaseList{}, err
 	}
@@ -132,7 +138,7 @@ func (s *Service) AdminRetryWalletRecoveryCase(ctx context.Context, actor, id pg
 // commit atomically, and tip cases are flipped to refunded so future webhook
 // retries do not restart a reversal the operator explicitly abandoned.
 func (s *Service) AdminWriteOffWalletRecoveryCase(ctx context.Context, actor, id pgtype.UUID, note string) error {
-	if note == "" {
+	if strings.TrimSpace(note) == "" {
 		return fmt.Errorf("%w: write-off note is required", errpkg.ErrInvalid)
 	}
 

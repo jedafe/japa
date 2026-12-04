@@ -3,6 +3,7 @@
 	import type { EntityPageController } from '#lib/components/entity/entity-page.svelte';
 	import { walletApi } from '#lib/api.js';
 	import { t } from '#lib/stores/i18n.svelte.js';
+	import { hasPermission } from '#lib/stores/permissions.svelte.js';
 	import { Modal } from '#lib/components/ui/modal/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { RotateCcw, XCircle, Eye } from 'lucide-svelte';
@@ -12,6 +13,7 @@
 	let note = $state('');
 	let error = $state('');
 	let busy = $state(false);
+	const canView = $derived(hasPermission('wallet.admin.credits_refund'));
 
 	const config: EntityPageConfig = {
 		title: t('recovery.title', 'Wallet Recovery Cases'),
@@ -24,17 +26,18 @@
 		] }],
 		viewSnippet: RecoveryCaseView,
 		columns: [
-			{ key: 'created_at', label: t('common.created', 'Created'), render: (v: string) => new Date(v).toLocaleString() },
-			{ key: 'kind', label: t('recovery.kind', 'Kind'), render: (v: string) => v.replaceAll('_', ' ') },
-			{ key: 'user_id', label: t('common.user', 'User'), render: (_: string, row: any) => `<span>${row.username ?? ''}</span><br><span class="font-mono text-xs" style="color: var(--color-muted)">${row.email ?? row.user_id}</span>` },
-			{ key: 'amount', label: t('recovery.credits', 'Credits') },
-			{ key: 'status', label: t('common.status', 'Status') },
+			{ key: 'created_at', sortable: true, label: t('common.created', 'Created'), render: (v: string) => new Date(v).toLocaleString() },
+			{ key: 'kind', sortable: true, label: t('recovery.kind', 'Kind'), render: (v: string) => v.replaceAll('_', ' ') },
+			{ key: 'user_id', sortable: true, sortKey: 'username', label: t('common.user', 'User'), render: (_: string, row: any) => `<span>${row.username ?? ''}</span><br><span class="font-mono text-xs" style="color: var(--color-muted)">${row.email ?? row.user_id}</span>` },
+			{ key: 'amount', sortable: true, label: t('recovery.credits', 'Credits') },
+			{ key: 'status', sortable: true, label: t('common.status', 'Status') },
 			{ key: 'reason', label: t('common.reason', 'Reason') }
 		],
-		load: async ({ page, pageSize, q, filter }) => {
+		load: async ({ page, pageSize, q, sort, filter }) => {
 			const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
 			if (filter.status) qs.set('status', filter.status);
 			if (q) qs.set('q', q);
+			if (sort) qs.set('sort', sort);
 			const res = await walletApi.listWalletRecoveryCases(qs.toString());
 			if (!res.ok || !res.data) throw new Error(('error' in res ? res.error : undefined) ?? t('common.load_error', 'Failed to load'));
 			return { data: res.data.data ?? [], total: res.data.meta?.total ?? 0, totalPages: res.data.meta?.total_pages ?? 1 };
@@ -59,7 +62,11 @@
 	}
 </script>
 
-<EntityPage {config} bind:controller />
+{#if canView}
+	<EntityPage {config} bind:controller />
+{:else}
+	<p class="text-sm" style="color: var(--color-muted)">{t('common.no_permission', 'You do not have permission to manage wallet recovery cases.')}</p>
+{/if}
 {#if error}<p class="mt-4 text-sm" style="color: var(--color-danger)">{error}</p>{/if}
 
 <Modal open={!!writeOffRow} title={t('recovery.write_off', 'Write off')} onclose={() => (writeOffRow = null)}>

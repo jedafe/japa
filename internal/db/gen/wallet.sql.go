@@ -1305,14 +1305,26 @@ JOIN users u ON u.id = w.user_id
 WHERE ($1::text IS NULL OR w.status = $1)
  AND ($2::uuid IS NULL OR w.user_id = $2)
  AND ($3::text IS NULL OR w.kind ILIKE '%' || $3 || '%' OR w.reason ILIKE '%' || $3 || '%' OR w.user_id::text = $3 OR w.source_id::text = $3 OR u.username ILIKE '%' || $3 || '%' OR u.email ILIKE '%' || $3 || '%')
-ORDER BY w.created_at DESC
-LIMIT $5 OFFSET $4
+ORDER BY
+ CASE WHEN $4 = 'created_at:asc' THEN w.created_at END ASC NULLS LAST,
+ CASE WHEN $4 = 'created_at:desc' THEN w.created_at END DESC NULLS LAST,
+ CASE WHEN $4 = 'amount:asc' THEN w.amount END ASC NULLS LAST,
+ CASE WHEN $4 = 'amount:desc' THEN w.amount END DESC NULLS LAST,
+ CASE WHEN $4 = 'kind:asc' THEN w.kind END ASC NULLS LAST,
+ CASE WHEN $4 = 'kind:desc' THEN w.kind END DESC NULLS LAST,
+ CASE WHEN $4 = 'status:asc' THEN w.status END ASC NULLS LAST,
+ CASE WHEN $4 = 'status:desc' THEN w.status END DESC NULLS LAST,
+ CASE WHEN $4 = 'username:asc' THEN u.username END ASC NULLS LAST,
+ CASE WHEN $4 = 'username:desc' THEN u.username END DESC NULLS LAST,
+ w.created_at DESC
+LIMIT $6 OFFSET $5
 `
 
 type ListWalletRecoveryCasesParams struct {
 	Status     *string     `json:"status"`
 	UserID     pgtype.UUID `json:"user_id"`
 	Q          *string     `json:"q"`
+	Sort       interface{} `json:"sort"`
 	PageOffset int32       `json:"page_offset"`
 	PageLimit  int32       `json:"page_limit"`
 }
@@ -1340,6 +1352,7 @@ func (q *Queries) ListWalletRecoveryCases(ctx context.Context, arg ListWalletRec
 		arg.Status,
 		arg.UserID,
 		arg.Q,
+		arg.Sort,
 		arg.PageOffset,
 		arg.PageLimit,
 	)

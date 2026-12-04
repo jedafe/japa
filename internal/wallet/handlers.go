@@ -1385,7 +1385,7 @@ func (h *Handlers) AdminListWalletRecoveryCases(w http.ResponseWriter, r *http.R
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_status", "Invalid recovery case status")
 		return
 	}
-	res, err := h.Service.AdminListWalletRecoveryCases(r.Context(), status, r.URL.Query().Get("q"), userID, pageSize, offset)
+	res, err := h.Service.AdminListWalletRecoveryCases(r.Context(), status, r.URL.Query().Get("q"), r.URL.Query().Get("sort"), userID, pageSize, offset)
 	if err != nil {
 		handleServiceError(w, err)
 		return

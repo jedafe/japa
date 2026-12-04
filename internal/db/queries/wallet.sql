@@ -403,7 +403,18 @@ JOIN users u ON u.id = w.user_id
 WHERE (sqlc.narg(status)::text IS NULL OR w.status = sqlc.narg(status))
  AND (sqlc.narg(user_id)::uuid IS NULL OR w.user_id = sqlc.narg(user_id))
  AND (sqlc.narg(q)::text IS NULL OR w.kind ILIKE '%' || sqlc.narg(q) || '%' OR w.reason ILIKE '%' || sqlc.narg(q) || '%' OR w.user_id::text = sqlc.narg(q) OR w.source_id::text = sqlc.narg(q) OR u.username ILIKE '%' || sqlc.narg(q) || '%' OR u.email ILIKE '%' || sqlc.narg(q) || '%')
-ORDER BY w.created_at DESC
+ORDER BY
+ CASE WHEN @sort = 'created_at:asc' THEN w.created_at END ASC NULLS LAST,
+ CASE WHEN @sort = 'created_at:desc' THEN w.created_at END DESC NULLS LAST,
+ CASE WHEN @sort = 'amount:asc' THEN w.amount END ASC NULLS LAST,
+ CASE WHEN @sort = 'amount:desc' THEN w.amount END DESC NULLS LAST,
+ CASE WHEN @sort = 'kind:asc' THEN w.kind END ASC NULLS LAST,
+ CASE WHEN @sort = 'kind:desc' THEN w.kind END DESC NULLS LAST,
+ CASE WHEN @sort = 'status:asc' THEN w.status END ASC NULLS LAST,
+ CASE WHEN @sort = 'status:desc' THEN w.status END DESC NULLS LAST,
+ CASE WHEN @sort = 'username:asc' THEN u.username END ASC NULLS LAST,
+ CASE WHEN @sort = 'username:desc' THEN u.username END DESC NULLS LAST,
+ w.created_at DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: CountWalletRecoveryCases :one

@@ -129,7 +129,7 @@ func (s *Service) reverseCreditsFromPurchaseWithResolution(ctx context.Context, 
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
-	if rc, rcErr := s.store.read.GetWalletRecoveryCaseBySource(ctx, gen.GetWalletRecoveryCaseBySourceParams{Kind: RecoveryKindCreditPurchaseRefund, SourceID: paymentID}); rcErr == nil && rc.Status == "written_off" {
+	if rc, rcErr := qtx.GetWalletRecoveryCaseBySource(ctx, gen.GetWalletRecoveryCaseBySourceParams{Kind: RecoveryKindCreditPurchaseRefund, SourceID: paymentID}); rcErr == nil && rc.Status == "written_off" {
 		return nil
 	}
 
