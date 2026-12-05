@@ -8039,8 +8039,6 @@
 	"wiki.topics_all_levels": "All levels",
 	"wiki.topics_back": "All topics",
 	"wiki.topics_destinations_subtitle": "Every wiki-enabled place",
-	"wiki.topics_empty_body": "Guides will group into topics as the wiki grows.",
-	"wiki.topics_empty_title": "No topics yet",
 	"wiki.topics_error_body": "The topic index could not be loaded right now. Try again shortly.",
 	"wiki.topics_error_title": "Topics unavailable",
 	"wiki.topics_heading": "Topics",
