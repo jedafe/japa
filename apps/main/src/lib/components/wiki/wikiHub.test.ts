@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { destinationArt, topicTileModels, humanizeToken, formatGuideMeta } from './wikiHub.js';
+import { destinationArt, topicTileModels, humanizeToken, formatGuideMeta, compareTypeForLevel } from './wikiHub.js';
 
 describe('destinationArt', () => {
 	it('prefers the header photo over every fallback', () => {
@@ -88,5 +88,20 @@ describe('formatGuideMeta', () => {
 
 	it('omits read time when zero or absent', () => {
 		expect(formatGuideMeta({ read_time_minutes: 0 })).toBe('');
+	});
+});
+
+describe('compareTypeForLevel', () => {
+	it('maps geo levels to their compare workspace types', () => {
+		expect(compareTypeForLevel('country')).toBe('countries');
+		expect(compareTypeForLevel('state')).toBe('states');
+		expect(compareTypeForLevel('city')).toBe('cities');
+		expect(compareTypeForLevel('university')).toBe('universities');
+	});
+
+	it('returns null for unmapped levels', () => {
+		expect(compareTypeForLevel('region')).toBeNull();
+		expect(compareTypeForLevel('custom')).toBeNull();
+		expect(compareTypeForLevel('')).toBeNull();
 	});
 });

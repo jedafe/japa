@@ -23,6 +23,8 @@
 	import { guideToFeedItem } from '#lib/utils/guide.js';
 	import { decodeBase64Text } from '#lib/tiptap/serialize.js';
 	import { flagUrl } from '#lib/utils/flags.js';
+	import { compareTypeForLevel } from '#lib/components/wiki/wikiHub.js';
+	import WikiAssessmentCta from '#lib/components/wiki/WikiAssessmentCta.svelte';
 	import { openLightbox } from '#lib/lightbox.svelte.js';
 	import {
 		ArrowRight,
@@ -278,6 +280,10 @@
 		});
 	});
 
+	// §80 Hub UX — compare cross-link type: geo levels map directly;
+	// universities report level 'custom' so the wiki scope decides.
+	const compareType = $derived(compareTypeForLevel(isUniversityWiki ? 'university' : spaceLevel));
+
 	const lastUpdated = $derived.by(() => {
 		const ts = data.index
 			.map((p) => Date.parse(p.updated_at))
@@ -315,6 +321,7 @@
 		breadcrumbJsonLd([
 			{ name: 'Home', path: siteOrigin },
 			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` },
+			{ name: t('wiki.destinations_crumb', 'Destinations'), path: `${siteOrigin}/wiki/destinations` },
 			...(data.ancestors ?? []).map((anc) => ({
 				name: anc.name,
 				path: `${siteOrigin}/wiki/${encodeURIComponent(anc.slug)}`
@@ -398,6 +405,12 @@
 				<li>
 					<a href="/wiki" class="transition-colors hover:text-[var(--color-text)]">
 						{t('wiki.heading', 'Wiki')}
+					</a>
+				</li>
+				<li aria-hidden="true"><ChevronRight class="rtl:-scale-x-100" size={12} /></li>
+				<li>
+					<a href="/wiki/destinations" class="transition-colors hover:text-[var(--color-text)]">
+						{t('wiki.destinations_crumb', 'Destinations')}
 					</a>
 				</li>
 				{#if data.ancestors?.length}
@@ -491,12 +504,50 @@
 			</button>
 		</div>
 	{/if}
+	<!-- §16/§80 — hero slot leads the page: the contextual explore map
+	     replaces the static cover photo when the space's geo resolves
+	     (never stacked); the badge/title block overlaps whichever renders. -->
+	{#if space && wikiEnabled && !data.loadError && (heroUrl || (space.geo_code && ExploreMapComp))}
+		<div class="mx-auto w-full max-w-3xl px-4 pt-4">
+			{#if space.geo_code && ExploreMapComp}
+				<ExploreMapComp
+					space={space}
+					fetchCtx={fetchCtx}
+					countryCode={data.countryGeoCode}
+					stateCode={data.stateGeoCode}
+				/>
+			{:else if heroUrl}
+				<button
+					type="button"
+					class="group relative block w-full cursor-zoom-in overflow-hidden rounded-2xl border border-[var(--color-border)]"
+					onclick={() => openLightbox([{ id: `wiki-hero-${spaceId}`, url: heroUrl, alt_text: spaceName }])}
+					aria-label={t('lightbox.view_image', 'View image')}
+				>
+					<img
+						src={heroUrl}
+						alt={spaceName}
+						class="h-44 w-full object-cover sm:h-64"
+					/>
+					<span class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-transparent" aria-hidden="true"></span>
+					<span
+						class="absolute end-3 top-3 grid h-8 w-8 place-items-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+					>
+						<Maximize2 size={15} />
+					</span>
+				</button>
+			{/if}
+		</div>
+	{/if}
+
 	<div class="mx-auto flex w-full max-w-3xl items-start gap-3 px-4 pt-5">
 		{#if displayLogo}
+			{@const heroPresent = !!(space && wikiEnabled && !data.loadError && (heroUrl || (space.geo_code && ExploreMapComp)))}
 			<img
 				src={displayLogo}
 				alt=""
-				class="h-11 w-11 shrink-0 rounded-[var(--radius)] border border-[var(--color-border)] object-cover"
+				class="shrink-0 rounded-[var(--radius)] border border-[var(--color-border)] object-cover {heroPresent
+					? 'relative z-[1] -mt-9 ms-1 h-14 w-14 ring-2 ring-[var(--color-surface)]'
+					: 'h-11 w-11'}"
 			/>
 		{/if}
 		<div class="min-w-0">
@@ -511,6 +562,11 @@
 				{/if}
 			</div>
 			<p class="mt-0.5 text-sm text-[var(--color-muted)]">{tagline}</p>
+			{#if data.index.length > 0}
+				<p class="mt-1 text-xs text-[var(--color-muted)]">
+					{t(data.index.length === 1 ? 'wiki.guides_count_one' : 'wiki.guides_count', data.index.length === 1 ? '{count} guide' : '{count} guides', { count: data.index.length })}{#if lastUpdated} · {t('wiki.updated_on', 'Updated {date}', { date: lastUpdated })}{/if}
+				</p>
+			{/if}
 		</div>
 	</div>
 
@@ -520,34 +576,6 @@
 	</div>
 
 	<div class="isolate mx-auto w-full max-w-3xl px-4 pb-8">
-		<!-- §16/§80 — the contextual explore map replaces the static cover
-		     image when the space's geo resolves; the hero stays as fallback. -->
-		{#if space && wikiEnabled && !data.loadError && space.geo_code && ExploreMapComp}
-			<ExploreMapComp
-				space={space}
-				fetchCtx={fetchCtx}
-				countryCode={data.countryGeoCode}
-				stateCode={data.stateGeoCode}
-			/>
-		{:else if heroUrl}
-			<button
-				type="button"
-				class="group relative mt-4 block w-full cursor-zoom-in overflow-hidden rounded-[12px] border border-[var(--color-border)]"
-				onclick={() => openLightbox([{ id: `wiki-hero-${spaceId}`, url: heroUrl, alt_text: spaceName }])}
-				aria-label={t('lightbox.view_image', 'View image')}
-			>
-				<img
-					src={heroUrl}
-					alt={spaceName}
-					class="max-h-72 w-full object-cover"
-				/>
-				<span
-					class="absolute end-3 top-3 grid h-8 w-8 place-items-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
-				>
-					<Maximize2 size={15} />
-				</span>
-			</button>
-		{/if}
 		<!-- §80 attractions — full-width gallery strip under the hero when a
 		     media field (e.g. the overview group's "gallery") has values. -->
 		{#if structuredEditsOn && spaceId && !data.loadError}
@@ -615,6 +643,13 @@
 				</section>
 			{/if}
 
+			<!-- §80 Hub UX — readiness cross-link after the guides sample. -->
+			{#if data.guideSample.length > 0}
+				<div class="mt-5">
+					<WikiAssessmentCta variant="card" />
+				</div>
+			{/if}
+
 			<!-- Section cards — one per category; sibling pages as sub-links -->
 			<div class="mt-5 divide-y divide-[var(--color-border)] rounded-[12px] border border-[var(--color-border)] bg-[var(--color-surface)]">
 				{#each cardGroups as group (group.category)}
@@ -640,7 +675,7 @@
 								<a
 									href="/wiki/{encodeURIComponent(data.spaceSlug)}/{encodeURIComponent(firstSlug)}"
 									rel={firstNofollow ? 'nofollow' : undefined}
-									class="flex items-center gap-3.5 px-4 py-4 transition-colors hover:bg-[var(--color-surface-subtle)]"
+									class="flex items-center gap-3.5 px-4 py-4 transition-colors hover:bg-[var(--color-surface-subtle)] active:scale-[0.99]"
 								>
 									<span
 										class="grid h-10 w-10 shrink-0 place-items-center rounded-full"
@@ -650,7 +685,8 @@
 							</span>
 									<span class="min-w-0 flex-1">
 								<span class="flex items-center gap-2 text-sm font-semibold text-[var(--color-text)]">
-											{group.label} 
+											{group.label}
+											<span class="rounded-full bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-muted)]">{group.pages.length + group.templates.length}</span>
 											{#if first?.is_featured}
 										<Star size={12} class="shrink-0 text-[var(--color-warning)]" role="img" aria-label={t('wiki.featured', 'Featured')} />
 											{/if}
@@ -751,6 +787,17 @@
 				groupId={indexGroup?.field_group_id}
 				groupSlug={indexGroup?.field_group_slug}
 			/>
+		{/if}
+
+		<!-- §80 Hub UX — compare cross-link matching the mockups; only when
+		     the space's level maps to a compare workspace type. -->
+		{#if compareType && spaceId}
+			<a
+				href="/compare?type={compareType}&preselect={spaceId}"
+				class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-[var(--color-primary-text)] transition-colors hover:underline"
+			>
+				{t('wiki.compare_crosslink', 'Compare with other {type} ›', { type: compareType })}
+			</a>
 		{/if}
 	
 		{#if entityChildGroups.length > 0}

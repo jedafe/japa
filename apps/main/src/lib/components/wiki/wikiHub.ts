@@ -126,3 +126,23 @@ export function formatGuideMeta(guide: GuideMetaInput, locale = 'en'): string {
 	}
 	return parts.join(' · ');
 }
+
+/**
+ * Space level → /compare workspace type for the "Compare with other
+ * countries ›" cross-link on destination indexes. Null when the level
+ * has no compare workspace — the link hides.
+ */
+export function compareTypeForLevel(level: string): string | null {
+	switch (level) {
+		case 'country':
+			return 'countries';
+		case 'state':
+			return 'states';
+		case 'city':
+			return 'cities';
+		case 'university':
+			return 'universities';
+		default:
+			return null;
+	}
+}

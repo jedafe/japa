@@ -196,6 +196,21 @@
 		return () => ro.disconnect();
 	});
 
+	// Mobile polish (§80 Hub UX): keep the active tab in view when the strip
+	// can overflow-x — on mount and whenever the active slot changes. The
+	// strip currently truncates into the More menu rather than scrolling,
+	// so this is a no-op safeguard unless that changes; it never disturbs
+	// the measurement logic.
+	$effect(() => {
+		void active;
+		const nav = navEl;
+		if (!nav) return;
+		const current = nav.querySelector('[aria-current="page"]');
+		if (current instanceof HTMLElement) {
+			current.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+		}
+	});
+
 	const TAB_CLASSES =
 		'relative flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors after:absolute after:inset-x-3 after:bottom-0 after:h-0.5 after:rounded-full after:transition-colors';
 </script>
