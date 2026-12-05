@@ -17,6 +17,7 @@
 	import { browser } from '$app/env';
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
+	import WikiMobileRail from '#lib/components/wiki/WikiMobileRail.svelte';
 	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
 	import ContentGridCard from '#lib/components/feed/ContentGridCard.svelte';
 	import { guideToFeedItem } from '#lib/utils/guide.js';
@@ -789,5 +790,19 @@
 				{/each}
 			</section>
 		{/if}
+
+		<!-- §80 Hub UX mobile rail rescue — inline card fallbacks for the
+		     rail the shell hides below 1280px. Pure-CSS visibility; the
+		     fetch caches make double-mounting free. -->
+		<div class="px-4 sm:px-6" style="margin-inline: max(1rem, calc((100% - 48rem)/2))">
+			<WikiMobileRail
+				spaceSlug={data.spaceSlug}
+				spaceName={spaceName}
+				spaceId={spaceId}
+				spaceLevel={spaceLevel}
+				pages={sidebarPages}
+				guides={data.guideSample ?? []}
+			/>
+		</div>
 </div>
 </div>

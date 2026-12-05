@@ -19,6 +19,7 @@
 	import SetSidebar from '#lib/components/shell/SetSidebar.svelte';
 	import WikiTabs from '#lib/components/wiki/WikiTabs.svelte';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
+	import WikiMobileRail from '#lib/components/wiki/WikiMobileRail.svelte';
 	import { searchEntities } from '#lib/api/jce.js';
 	import type { ResolvedItem } from '#lib/types/jce.js';
 	import { BookOpen, Calculator, ChevronLeft, ChevronRight, Lock, Pencil, History, Send, Trash2 } from 'lucide-svelte';
@@ -982,6 +983,20 @@
 					<EntityDiscussions entityType="wiki_page" entityKey={data.page.id} authed={data.authed} />
 				</div>
 			{/if}
+
+			<!-- §80 Hub UX mobile rail rescue — inline card fallbacks for the
+			     rail the shell hides below 1280px. -->
+			<div class="mx-auto w-full max-w-3xl">
+				<WikiMobileRail
+					spaceSlug={data.spaceSlug}
+					spaceName={spaceName}
+					spaceId={spaceId}
+					spaceLevel={spaceLevel}
+					pages={sidebarPages}
+					guides={data.guideSample ?? []}
+					currentPageSlug={data.pageSlug}
+				/>
+			</div>
 		{/if}
 
 		{#if showToc}
