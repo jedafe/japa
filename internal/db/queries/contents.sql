@@ -1568,6 +1568,19 @@ DELETE FROM content_spaces WHERE content_id = @content_id;
 INSERT INTO content_spaces (content_id, space_id, is_primary) VALUES (@content_id, @space_id, @is_primary)
 ;
 
+-- name: EnsureContentSpace :exec
+-- Additive assignment for pin auto-assign (Section 80 curation amendment):
+-- inserts the non-primary membership row when absent, no-ops when present.
+-- Never touches the primary row or any other assignment.
+INSERT INTO content_spaces (content_id, space_id, is_primary) VALUES (@content_id, @space_id, FALSE)
+ON CONFLICT (content_id, space_id) DO NOTHING
+;
+
+-- name: MaxPinnedPositionInSpace :one
+-- Highest pin position in a space; zero/negative positions mean "append"
+-- (Section 80 pin append semantics) so callers need not read the list.
+SELECT COALESCE(MAX(position), 0)::int AS max_position FROM space_pinned_posts WHERE space_id = @space_id;
+
 -- name: SetContentSpaceID :exec
 -- Updates the primary space columns (space_id and geo_space_id) on a content
 -- item to keep contents and content_spaces synchronized. Used by the

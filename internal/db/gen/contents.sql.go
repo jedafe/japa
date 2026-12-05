@@ -818,6 +818,24 @@ func (q *Queries) EnsureContentScore(ctx context.Context, contentID pgtype.UUID)
 	return err
 }
 
+const ensureContentSpace = `-- name: EnsureContentSpace :exec
+INSERT INTO content_spaces (content_id, space_id, is_primary) VALUES ($1, $2, FALSE)
+ON CONFLICT (content_id, space_id) DO NOTHING
+`
+
+type EnsureContentSpaceParams struct {
+	ContentID pgtype.UUID `json:"content_id"`
+	SpaceID   pgtype.UUID `json:"space_id"`
+}
+
+// Additive assignment for pin auto-assign (Section 80 curation amendment):
+// inserts the non-primary membership row when absent, no-ops when present.
+// Never touches the primary row or any other assignment.
+func (q *Queries) EnsureContentSpace(ctx context.Context, arg EnsureContentSpaceParams) error {
+	_, err := q.db.Exec(ctx, ensureContentSpace, arg.ContentID, arg.SpaceID)
+	return err
+}
+
 const findRoadmapContentByDimension = `-- name: FindRoadmapContentByDimension :many
 SELECT c.slug, c.title, LEFT(COALESCE(NULLIF(c.body_html, ''), c.body), 400)::text AS description,
  c.target_country, c.journey_stage, c.visa_route, c.source_country,
@@ -5674,6 +5692,19 @@ func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuid
 		return nil, err
 	}
 	return items, nil
+}
+
+const maxPinnedPositionInSpace = `-- name: MaxPinnedPositionInSpace :one
+SELECT COALESCE(MAX(position), 0)::int AS max_position FROM space_pinned_posts WHERE space_id = $1
+`
+
+// Highest pin position in a space; zero/negative positions mean "append"
+// (Section 80 pin append semantics) so callers need not read the list.
+func (q *Queries) MaxPinnedPositionInSpace(ctx context.Context, spaceID pgtype.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, maxPinnedPositionInSpace, spaceID)
+	var max_position int32
+	err := row.Scan(&max_position)
+	return max_position, err
 }
 
 const pinContentToSpace = `-- name: PinContentToSpace :one

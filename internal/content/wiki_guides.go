@@ -40,6 +40,32 @@ var defaultWikiGuideCategoryMap = map[string][]string{
 	"health":         {"health_insurance"},
 }
 
+// coerceGuideCategoryList parses one wiki.guide_category_map value: either
+// a JSON array of strings or a bare string (coerced to a one-element list).
+// Entries with non-string array members are rejected as a whole — partial
+// acceptance would make an admin typo silently half-apply.
+func coerceGuideCategoryList(raw json.RawMessage) ([]string, bool) {
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if strings.TrimSpace(single) == "" {
+			return nil, false
+		}
+		return []string{single}, true
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		out := make([]string, 0, len(list))
+		for _, v := range list {
+			if strings.TrimSpace(v) == "" {
+				return nil, false
+			}
+			out = append(out, v)
+		}
+		return out, true
+	}
+	return nil, false
+}
+
 // resolveGuideBoostCategories maps a wiki category slug to the guide
 // categories that should rank first (§80). The exact slug always applies —
 // a wiki category that exists verbatim as a guide category needs no
@@ -63,12 +89,21 @@ func (s *Service) resolveGuideBoostCategories(ctx context.Context, wikiCategory 
 	}
 	if s.settings != nil {
 		if raw := strings.TrimSpace(s.settings.GetStringOr(ctx, "wiki.guide_category_map", "")); raw != "" {
-			var overrides map[string][]string
-			if err := json.Unmarshal([]byte(raw), &overrides); err != nil {
+			// Per-entry lenient parsing: a single malformed value must not
+			// drop every other override the admin configured. Bare strings
+			// coerce to one-element arrays; entries that are neither string
+			// nor string array are skipped individually. Only wholly invalid
+			// JSON falls back to defaults alone.
+			var rawOverrides map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &rawOverrides); err != nil {
 				slog.Warn("wiki.guide_category_map is not valid JSON — using defaults", "error", err)
 			} else {
-				for k, v := range overrides {
-					merged[k] = v
+				for k, rawVal := range rawOverrides {
+					if cats, ok := coerceGuideCategoryList(rawVal); ok {
+						merged[k] = cats
+					} else {
+						slog.Warn("wiki.guide_category_map entry skipped — not a string or string array", "key", k)
+					}
 				}
 			}
 		}

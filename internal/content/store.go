@@ -3469,49 +3469,91 @@ func (s *Service) requireContentReview(ctx context.Context) bool {
 // PinContent pins a content row to a space. The pinnedBy user and position
 // are recorded. If the content is already pinned, the unique constraint
 // prevents a duplicate.
+//
+// §80 curation amendment: pinning expresses "this belongs here", so content
+// not yet directly assigned is auto-assigned additively (is_primary=false)
+// in the same transaction as the pin — the moderator pinning a geo-scoped
+// library row is unambiguously exercising editorial authority over the
+// space, and the assignment is exactly the anchoring outcome pinning
+// intends. Content that does not exist at all fails content_not_in_space.
+// A zero or negative position appends after the current maximum so
+// curators pinning from outside the pinned-list UI need not read it first.
 func (s *Service) PinContent(ctx context.Context, spaceID, contentID, pinnedBy pgtype.UUID, position int32) (gen.SpacePinnedPost, error) {
-	// Only content assigned to the space (authoritative content_spaces
-	// junction, BUG-010) may be pinned — otherwise a moderator could pin
-	// foreign content into the space's pinned tab.
-	inSpace, err := s.read.IsContentInSpace(ctx, gen.IsContentInSpaceParams{
-		SpaceID:   spaceID,
-		ContentID: contentID,
-	})
-	if err != nil {
-		return gen.SpacePinnedPost{}, fmt.Errorf("checking content space membership: %w", err)
-	}
-
-	if !inSpace {
-		return gen.SpacePinnedPost{}, fmt.Errorf("content_not_in_space: content %s is not assigned to space %s", contentID.String(), spaceID.String())
-	}
-
-	maxPinned := 5
-	if s.settings != nil {
-		maxPinned = s.settings.GetIntOr(ctx, "spaces.max_pinned_posts", 5)
-	}
-
-	if maxPinned > 0 {
-		existing, err := s.read.ListPinnedContent(ctx, spaceID)
+	run := func(q *gen.Queries) (gen.SpacePinnedPost, error) {
+		inSpace, err := q.IsContentInSpace(ctx, gen.IsContentInSpaceParams{
+			SpaceID:   spaceID,
+			ContentID: contentID,
+		})
 		if err != nil {
-			return gen.SpacePinnedPost{}, fmt.Errorf("checking pinned count: %w", err)
+			return gen.SpacePinnedPost{}, fmt.Errorf("checking content space membership: %w", err)
 		}
 
-		if len(existing) >= maxPinned {
-			return gen.SpacePinnedPost{}, fmt.Errorf("max_pinned_posts_reached: space already has %d pinned posts (limit %d)", len(existing), maxPinned)
+		if !inSpace {
+			exists, err := q.ContentExistsAny(ctx, contentID)
+			if err != nil {
+				return gen.SpacePinnedPost{}, fmt.Errorf("checking content existence: %w", err)
+			}
+			if !exists {
+				return gen.SpacePinnedPost{}, fmt.Errorf("content_not_in_space: content %s does not exist", contentID.String())
+			}
+			if err := q.EnsureContentSpace(ctx, gen.EnsureContentSpaceParams{
+				ContentID: contentID,
+				SpaceID:   spaceID,
+			}); err != nil {
+				return gen.SpacePinnedPost{}, fmt.Errorf("auto-assigning content to space: %w", err)
+			}
 		}
+
+		maxPinned := 5
+		if s.settings != nil {
+			maxPinned = s.settings.GetIntOr(ctx, "spaces.max_pinned_posts", 5)
+		}
+
+		if maxPinned > 0 {
+			existing, err := q.ListPinnedContent(ctx, spaceID)
+			if err != nil {
+				return gen.SpacePinnedPost{}, fmt.Errorf("checking pinned count: %w", err)
+			}
+
+			if len(existing) >= maxPinned {
+				return gen.SpacePinnedPost{}, fmt.Errorf("max_pinned_posts_reached: space already has %d pinned posts (limit %d)", len(existing), maxPinned)
+			}
+		}
+
+		if position <= 0 {
+			maxPos, err := q.MaxPinnedPositionInSpace(ctx, spaceID)
+			if err != nil {
+				return gen.SpacePinnedPost{}, fmt.Errorf("resolving pin append position: %w", err)
+			}
+			position = maxPos + 1
+		}
+
+		pin, err := q.PinContentToSpace(ctx, gen.PinContentToSpaceParams{
+			SpaceID:   spaceID,
+			ContentID: contentID,
+			PinnedBy:  pinnedBy,
+			Position:  position,
+		})
+		if err != nil {
+			return gen.SpacePinnedPost{}, fmt.Errorf("pinning content to space: %w", err)
+		}
+
+		return pin, nil
 	}
 
-	pin, err := s.write.PinContentToSpace(ctx, gen.PinContentToSpaceParams{
-		SpaceID:   spaceID,
-		ContentID: contentID,
-		PinnedBy:  pinnedBy,
-		Position:  position,
-	})
-	if err != nil {
-		return gen.SpacePinnedPost{}, fmt.Errorf("pinning content to space: %w", err)
+	// The auto-assign insert and the pin commit atomically — a mid-flow
+	// failure must not leave content assigned-but-unpinned (or the reverse).
+	// The nil-guard keeps bare Service{read, write} test doubles working.
+	if s.db != nil {
+		var pin gen.SpacePinnedPost
+		err := db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error {
+			var err error
+			pin, err = run(q)
+			return err
+		})
+		return pin, err
 	}
-
-	return pin, nil
+	return run(s.write)
 }
 
 // UnpinContent removes a pin from a space.
