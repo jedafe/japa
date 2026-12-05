@@ -15,6 +15,7 @@
 	import { tiptapToText, type TipTapDoc } from '#lib/tiptap/serialize.js';
 	import SetSidebar from '#lib/components/shell/SetSidebar.svelte';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
+	import WikiMobileRail from '#lib/components/wiki/WikiMobileRail.svelte';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
 
@@ -324,5 +325,18 @@
 				</div>
 			{/if}
 		{/if}
+
+		<!-- §80 Hub UX — the rail rescue applies on the audit surface too;
+		     related articles route readers back to content below 1280px. -->
+		<div class="mx-auto w-full max-w-3xl px-4 pb-8">
+			<WikiMobileRail
+				spaceSlug={data.spaceSlug}
+				{spaceName}
+				{spaceId}
+				{spaceLevel}
+				pages={data.index ?? []}
+				currentPageSlug={data.pageSlug}
+			/>
+		</div>
 	</div>
 </div>

@@ -14,6 +14,7 @@
 	import SetSidebar from '#lib/components/shell/SetSidebar.svelte';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
 	import WikiTabs from '#lib/components/wiki/WikiTabs.svelte';
+	import WikiMobileRail from '#lib/components/wiki/WikiMobileRail.svelte';
 	import { guideToFeedItem } from '#lib/utils/guide.js';
 	import { flagUrl } from '#lib/utils/flags.js';
 	import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
@@ -71,6 +72,7 @@
 		breadcrumbJsonLd([
 			{ name: 'Home', path: siteOrigin },
 			{ name: t('wiki.heading', 'Wiki'), path: `${siteOrigin}/wiki` },
+			{ name: t('wiki.destinations_crumb', 'Destinations'), path: `${siteOrigin}/wiki/destinations` },
 			...(data.ancestors ?? []).map((anc) => ({
 				name: anc.name,
 				path: `${siteOrigin}/wiki/${encodeURIComponent(anc.slug)}`
@@ -267,6 +269,8 @@
 		<nav aria-label={t('a11y.breadcrumb', 'Breadcrumb')} class="min-w-0 text-xs text-[var(--color-muted)]">
 			<ol class="flex items-center gap-1.5">
 				<li><a href="/wiki" class="transition-colors hover:text-[var(--color-text)]">{t('wiki.heading', 'Wiki')}</a></li>
+				<li aria-hidden="true"><ChevronRight class="rtl:-scale-x-100" size={12} /></li>
+				<li><a href="/wiki/destinations" class="transition-colors hover:text-[var(--color-text)]">{t('wiki.destinations_crumb', 'Destinations')}</a></li>
 				{#each data.ancestors ?? [] as anc (anc.slug)}
 					<li aria-hidden="true"><ChevronRight class="rtl:-scale-x-100" size={12} /></li>
 					<li><a href="/wiki/{encodeURIComponent(anc.slug)}" class="truncate transition-colors hover:text-[var(--color-text)]">{anc.name}</a></li>
@@ -386,5 +390,16 @@
 				</div>
 			{/if}
 		{/if}
+
+		<!-- §80 Hub UX — inline fallbacks for the rail cards the shell hides
+		     below 1280px. The guides card is excluded here (this IS the
+		     guides surface); the empty default keeps it unrendered. -->
+		<WikiMobileRail
+			spaceSlug={data.spaceSlug}
+			spaceName={spaceName}
+			spaceId={spaceId}
+			spaceLevel={spaceLevel}
+			pages={data.index}
+		/>
 	</div>
 </div>

@@ -149,39 +149,71 @@
 			{/if}
 			<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
 				{#each children as child (child.slug)}
-					<!-- §80 rich cards — an image_url child renders as an
-					     image-first card; others keep the text card. -->
+					<!-- §80 Hub UX — image-first cards share WikiDestinationCard's
+					     visual language (bottom gradient overlay, white meta, frosted
+					     geo pill) so directory children and destination grids read as
+					     one system; text-only cards keep the stacked layout. -->
 					<a
 						href="/wiki/{encodeURIComponent(child.slug)}"
-						class="flex flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-colors hover:border-[var(--color-primary)] hover:bg-[var(--color-surface-subtle)]"
+						class="group relative flex flex-col overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-shadow hover:shadow-md"
 						data-sveltekit-preload-data="hover"
 					>
 						{#if child.image_url}
-							<img
-								src={remoteImageUrl(child.image_url)}
-								alt={child.name}
-								loading="lazy"
-								class="aspect-[16/9] w-full object-cover"
-							/>
-						{/if}
-						<span class="flex flex-col gap-1 px-4 py-3">
-							<span class="flex items-center gap-2 text-sm font-medium text-[var(--color-text)]">
-								{child.name}
-								{#if child.geo_code}
-									<span class="rounded bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--color-muted)]">{child.geo_code}</span>
-								{/if}
-								{#if child.kind}
-									<span class="rounded bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[10px] capitalize text-[var(--color-muted)]">{child.kind.replace(/-/g, ' ')}</span>
-								{/if}
+							<span class="relative block aspect-[16/9] overflow-hidden">
+								<img
+									src={remoteImageUrl(child.image_url)}
+									alt={child.name}
+									loading="lazy"
+									class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+								/>
+								<span
+									class="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/35 to-transparent px-3 pb-2.5 pt-10"
+								>
+									<span class="flex items-end justify-between gap-2">
+										<span class="min-w-0">
+											<span class="block truncate text-sm font-semibold text-white">{child.name}</span>
+											<span class="block text-xs text-white/80">{pageCountLabel(child.page_count)}</span>
+										</span>
+										{#if child.geo_code}
+											<span
+												class="shrink-0 rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white backdrop-blur-sm"
+											>
+												{child.geo_code}
+											</span>
+										{/if}
+									</span>
+								</span>
 							</span>
-							{#if child.blurb}
-								<span class="line-clamp-2 text-xs text-[var(--color-muted)]">{child.blurb}</span>
+							{#if child.blurb || child.kind}
+								<span class="flex flex-col gap-1 px-4 py-3">
+									{#if child.kind}
+										<span class="text-[10px] font-medium uppercase tracking-wide text-[var(--color-muted)]">{child.kind.replace(/-/g, ' ')}</span>
+									{/if}
+									{#if child.blurb}
+										<span class="line-clamp-2 text-xs text-[var(--color-muted)]">{child.blurb}</span>
+									{/if}
+								</span>
 							{/if}
-							<span class="flex items-center gap-1.5 text-xs text-[var(--color-muted)]">
-								<MapPin size={11} />
-								{pageCountLabel(child.page_count)}
+						{:else}
+							<span class="flex flex-col gap-1 px-4 py-3">
+								<span class="flex items-center gap-2 text-sm font-medium text-[var(--color-text)]">
+									{child.name}
+									{#if child.geo_code}
+										<span class="rounded bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--color-muted)]">{child.geo_code}</span>
+									{/if}
+									{#if child.kind}
+										<span class="rounded bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[10px] capitalize text-[var(--color-muted)]">{child.kind.replace(/-/g, ' ')}</span>
+									{/if}
+								</span>
+								{#if child.blurb}
+									<span class="line-clamp-2 text-xs text-[var(--color-muted)]">{child.blurb}</span>
+								{/if}
+								<span class="flex items-center gap-1.5 text-xs text-[var(--color-muted)]">
+									<MapPin size={11} />
+									{pageCountLabel(child.page_count)}
+								</span>
 							</span>
-						</span>
+						{/if}
 					</a>
 				{/each}
 			</div>
