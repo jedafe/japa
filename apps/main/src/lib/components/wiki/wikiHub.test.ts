@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { destinationArt, topicTileModels, humanizeToken } from './wikiHub.js';
+import { destinationArt, topicTileModels, humanizeToken, formatGuideMeta } from './wikiHub.js';
 
 describe('destinationArt', () => {
 	it('prefers the header photo over every fallback', () => {
@@ -56,5 +56,37 @@ describe('humanizeToken', () => {
 		expect(humanizeToken('cost_of_living')).toBe('Cost Of Living');
 		expect(humanizeToken('overview')).toBe('Overview');
 		expect(humanizeToken('')).toBe('');
+	});
+});
+
+describe('formatGuideMeta', () => {
+	it('joins category, read time, and updated date with separators', () => {
+		const meta = formatGuideMeta({
+			guide_category: 'cost_of_living',
+			read_time_minutes: 8,
+			updated_at: '2026-01-15T10:00:00Z'
+		});
+		expect(meta).toContain('Cost Of Living');
+		expect(meta).toContain('8 min');
+		expect(meta).toContain('Updated');
+		expect(meta.split(' · ').length).toBe(3);
+	});
+
+	it('prefers updated_at over published_at but falls back cleanly', () => {
+		const updated = formatGuideMeta({ updated_at: '2026-02-01T00:00:00Z', published_at: '2025-01-01T00:00:00Z' });
+		expect(updated).toContain('Feb');
+		const fallback = formatGuideMeta({ published_at: '2025-06-15T00:00:00Z' });
+		expect(fallback).toContain('Jun');
+		expect(fallback).toContain('2025');
+	});
+
+	it('omits missing segments instead of printing Invalid Date', () => {
+		expect(formatGuideMeta({})).toBe('');
+		expect(formatGuideMeta({ updated_at: 'not-a-date' })).not.toContain('Invalid');
+		expect(formatGuideMeta({ read_time_minutes: 5 })).toBe('5 min');
+	});
+
+	it('omits read time when zero or absent', () => {
+		expect(formatGuideMeta({ read_time_minutes: 0 })).toBe('');
 	});
 });

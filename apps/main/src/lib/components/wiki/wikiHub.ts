@@ -98,7 +98,7 @@ export function humanizeToken(token: string): string {
 export interface GuideMetaInput {
 	guide_category?: string | null;
 	category_label?: string | null;
-	read_minutes?: number | null;
+	read_time_minutes?: number | null;
 	updated_at?: string | null;
 	published_at?: string | null;
 }
@@ -114,7 +114,7 @@ export function formatGuideMeta(guide: GuideMetaInput, locale = 'en'): string {
 	const parts: string[] = [];
 	const category = guide.category_label || (guide.guide_category ? humanizeToken(guide.guide_category) : '');
 	if (category) parts.push(category);
-	if (guide.read_minutes && guide.read_minutes > 0) parts.push(`${guide.read_minutes} min`);
+	if (guide.read_time_minutes && guide.read_time_minutes > 0) parts.push(`${guide.read_time_minutes} min`);
 	const rawDate = guide.updated_at ?? guide.published_at;
 	if (rawDate) {
 		const date = new Date(rawDate);
