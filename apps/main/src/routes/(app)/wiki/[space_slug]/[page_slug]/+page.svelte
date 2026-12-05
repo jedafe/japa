@@ -19,7 +19,11 @@
 	import SetSidebar from '#lib/components/shell/SetSidebar.svelte';
 	import WikiTabs from '#lib/components/wiki/WikiTabs.svelte';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
-	import WikiMobileRail from '#lib/components/wiki/WikiMobileRail.svelte';
+	import WikiQuickFacts from '#lib/components/wiki/WikiQuickFacts.svelte';
+	import WikiGuidesCard from '#lib/components/wiki/WikiGuidesCard.svelte';
+	import WikiRelatedCard from '#lib/components/wiki/WikiRelatedCard.svelte';
+	import WikiPopularPlacesCard from '#lib/components/wiki/WikiPopularPlacesCard.svelte';
+	import ShareButton from '#lib/components/ui/ShareButton.svelte';
 	import { searchEntities } from '#lib/api/jce.js';
 	import type { ResolvedItem } from '#lib/types/jce.js';
 	import { BookOpen, Calculator, ChevronLeft, ChevronRight, Lock, Pencil, History, Send, Trash2 } from 'lucide-svelte';
@@ -613,16 +617,19 @@
 						</a>
 					</div>
 				{/if}
-				<header class="mb-4 flex flex-wrap items-center gap-2">
-					<h1 class="text-2xl font-semibold text-[var(--color-text)]">{data.page.title}</h1>
-					<span class="rounded-full border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--color-text-subtle)]">
-						{categoryLabel(data.page.category as WikiCategory)}
-					</span>
-					{#if data.page.is_locked}
-						<span class="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2.5 py-0.5 text-xs font-medium text-amber-600">
-							<Lock size={12} /> {t('wiki.locked', 'Locked')}
+				<header class="mb-4">
+					<!-- §80 Hub UX — category reads as an eyebrow above the title. -->
+					<div class="mb-1.5 flex flex-wrap items-center gap-2">
+						<span class="text-xs font-medium uppercase tracking-wide text-[var(--color-primary-text)]">
+							{categoryLabel(data.page.category as WikiCategory)}
 						</span>
-					{/if}
+						{#if data.page.is_locked}
+							<span class="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2.5 py-0.5 text-xs font-medium text-amber-600">
+								<Lock size={12} /> {t('wiki.locked', 'Locked')}
+							</span>
+						{/if}
+					</div>
+					<h1 class="text-2xl font-semibold text-[var(--color-text)]">{data.page.title}</h1>
 				</header>
 
 				<!-- §80 Reader UX byline: approved submitter + avatar, last-updated
@@ -682,6 +689,11 @@
 					>
 						<History size={14} /> {t('wiki.history', 'History')}
 					</a>
+					<ShareButton
+						url={page.url.href}
+						title={data.page.title}
+						class="inline-flex items-center gap-1.5 rounded-[var(--radius)] border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-subtle)]"
+					/>
 					<!-- §72 ↔ §80 cross-link: city cost-of-living wiki pages feed the
 					     calculator via source_field_id bindings; surface the tool. -->
 					{#if data.page.category === 'cost_of_living' && spaceLevel === 'city'}
@@ -854,6 +866,14 @@
 						</nav>
 					{/if}
 
+					<!-- §80 Hub UX — quick facts sit inline right after the
+					     prose on viewports where the shell drops the right rail. -->
+					{#if spaceId}
+						<div class="mt-6 xl:hidden">
+							<WikiQuickFacts entityType="space" entityId={spaceId} />
+						</div>
+					{/if}
+
 					<!-- §80 Reader UX + Super-Admin Direct Publish — the bottom
 					     Details panel is retired: the bound group's item tables
 					     above render the same fields/values, so the panel only
@@ -890,34 +910,44 @@
 						</div>
 					{/if}
 
+					<!-- §80 Hub UX — related articles trail the helpful widget
+					     inline below 1280px. -->
+					<div class="mt-6 xl:hidden">
+						<WikiRelatedCard spaceSlug={data.spaceSlug} pages={sidebarPages} currentPageSlug={data.pageSlug} />
+					</div>
+
 					{#if prevSibling || nextSibling}
+						<!-- §80 Hub UX — prev/next as bordered surface cards with
+						     labelled direction and chevrons on the outer edges. -->
 						<nav
-							class="mt-8 flex items-stretch justify-between gap-3 border-t border-[var(--color-border)] pt-4"
+							class="mt-8 grid gap-3 {prevSibling && nextSibling ? 'grid-cols-2' : 'grid-cols-1'}"
 							aria-label={t('wiki.page_nav', 'Page navigation')}
 						>
 							{#if prevSibling}
 								<a
 									href="/wiki/{encodeURIComponent(data.spaceSlug)}/{encodeURIComponent(prevSibling.slug)}"
 									rel={stubRel(prevSibling.slug)}
-									class="inline-flex min-w-0 items-center gap-1.5 text-sm text-[var(--color-muted)] transition-colors hover:text-[var(--color-primary-text)]"
+									class="group flex min-h-14 min-w-0 items-center gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2.5 transition-colors hover:bg-[var(--color-surface-subtle)]"
 								>
-									<ChevronLeft size={14} class="shrink-0 rtl:-scale-x-100" />
-									<span class="truncate">{prevSibling.title}</span>
+									<ChevronLeft size={15} class="shrink-0 text-[var(--color-muted)] transition-colors group-hover:text-[var(--color-primary-text)] rtl:-scale-x-100" />
+									<span class="min-w-0">
+										<span class="block text-[10px] font-medium uppercase tracking-wide text-[var(--color-muted)]">{t('wiki.prev_page', 'Previous')}</span>
+										<span class="block truncate text-sm font-medium text-[var(--color-text)]">{prevSibling.title}</span>
+									</span>
 								</a>
-							{:else}
-								<span></span>
 							{/if}
 							{#if nextSibling}
 								<a
 									href="/wiki/{encodeURIComponent(data.spaceSlug)}/{encodeURIComponent(nextSibling.slug)}"
 									rel={stubRel(nextSibling.slug)}
-									class="inline-flex min-w-0 items-center justify-end gap-1.5 text-end text-sm text-[var(--color-muted)] transition-colors hover:text-[var(--color-primary-text)]"
+									class="group flex min-h-14 min-w-0 items-center justify-end gap-2 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2.5 text-end transition-colors hover:bg-[var(--color-surface-subtle)] {prevSibling ? '' : 'col-start-1'}"
 								>
-									<span class="truncate">{nextSibling.title}</span>
-									<ChevronRight size={14} class="shrink-0 rtl:-scale-x-100" />
+									<span class="min-w-0">
+										<span class="block text-[10px] font-medium uppercase tracking-wide text-[var(--color-muted)]">{t('wiki.next_page', 'Next')}</span>
+										<span class="block truncate text-sm font-medium text-[var(--color-text)]">{nextSibling.title}</span>
+									</span>
+									<ChevronRight size={15} class="shrink-0 text-[var(--color-muted)] transition-colors group-hover:text-[var(--color-primary-text)] rtl:-scale-x-100" />
 								</a>
-							{:else}
-								<span></span>
 							{/if}
 						</nav>
 					{/if}
@@ -987,15 +1017,12 @@
 			<!-- §80 Hub UX mobile rail rescue — inline card fallbacks for the
 			     rail the shell hides below 1280px. -->
 			<div class="mx-auto w-full max-w-3xl">
-				<WikiMobileRail
-					spaceSlug={data.spaceSlug}
-					spaceName={spaceName}
-					spaceId={spaceId}
-					spaceLevel={spaceLevel}
-					pages={sidebarPages}
-					guides={data.guideSample ?? []}
-					currentPageSlug={data.pageSlug}
-				/>
+				<!-- §80 Hub UX — guides + popular-places inline fallbacks
+				     (facts/related mount nearer their content above). -->
+				<div class="mt-6 space-y-4 xl:hidden">
+					<WikiGuidesCard spaceSlug={data.spaceSlug} {spaceName} guides={data.guideSample ?? []} />
+					<WikiPopularPlacesCard spaceSlug={data.spaceSlug} {spaceLevel} />
+				</div>
 			</div>
 		{/if}
 
