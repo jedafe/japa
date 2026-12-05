@@ -48,31 +48,33 @@
 	async function searchWikiPages(q: string): Promise<AutocompleteItem[]> {
 		const query = q.trim();
 		if (!query) return [];
-		try {
-			const res = await api.get<{ suggestions: AutocompleteSuggestion[] }>(
-				`/search/autocomplete?q=${encodeURIComponent(query)}&type=wiki_page&limit=8`
-			);
-			return (res.data?.suggestions ?? [])
-				.filter((s) => s.url)
-				.map((s) => ({
-					id: s.url ?? s.id,
-					label: s.title ?? '',
-					sublabel: s.excerpt ?? ''
-				}));
-		} catch {
-			try {
-				const res = await api.get<{ slug: string; name: string; geo_code?: string }[]>(
-					`/wiki/destinations?q=${encodeURIComponent(query)}&has_wiki=false&limit=8`
-				);
-				return (res.data ?? []).map((d) => ({
-					id: `/wiki/${encodeURIComponent(d.slug)}`,
-					label: d.name,
-					sublabel: d.geo_code ?? ''
-				}));
-			} catch {
-				return [];
-			}
-		}
+		// api.get resolves with { data: null, error } on failure rather than
+		// throwing — the fallback must trigger on res.error/empty results,
+		// never in a catch. The search backend is optional infrastructure
+		// (dev often answers 503 search_unavailable), so the destinations
+		// index doubles as the degradation path. has_wiki defaults to true
+		// server-side — passing false would surface wiki-less dead ends.
+		const res = await api.get<{ suggestions: AutocompleteSuggestion[] }>(
+			`/search/autocomplete?q=${encodeURIComponent(query)}&type=wiki_page&limit=8`
+		);
+		const suggestions = res.error
+			? []
+			: (res.data?.suggestions ?? [])
+					.filter((s) => s.url)
+					.map((s) => ({
+						id: s.url ?? s.id,
+						label: s.title ?? '',
+						sublabel: s.excerpt ?? ''
+					}));
+		if (suggestions.length > 0) return suggestions;
+		const fb = await api.get<{ slug: string; name: string; geo_code?: string }[]>(
+			`/wiki/destinations?q=${encodeURIComponent(query)}&limit=8`
+		);
+		return (fb.data ?? []).map((d) => ({
+			id: `/wiki/${encodeURIComponent(d.slug)}`,
+			label: d.name,
+			sublabel: d.geo_code ?? ''
+		}));
 	}
 
 	function onSelectWikiPage(item: AutocompleteItem) {

@@ -1,3 +1,4 @@
+import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 /**
  * wikiHub — pure helpers for the wiki hub/directory/topics surfaces
  * (§80 Hub UX). No component imports, no side effects — unit-tested in
@@ -29,8 +30,8 @@ const GEO_LEVELS = new Set(['country', 'state', 'city']);
  * missing — the API serializes absent media as "".
  */
 export function destinationArt(input: DestinationArtInput): DestinationArt {
-	if (input.headerUrl) return { kind: 'photo', url: input.headerUrl };
-	if (input.logoUrl) return { kind: 'logo', url: input.logoUrl };
+	if (input.headerUrl) return { kind: 'photo', url: remoteImageUrl(input.headerUrl) };
+	if (input.logoUrl) return { kind: 'logo', url: remoteImageUrl(input.logoUrl) };
 	if (input.geoCode && input.level && GEO_LEVELS.has(input.level)) {
 		return { kind: 'flag', geoCode: input.geoCode };
 	}

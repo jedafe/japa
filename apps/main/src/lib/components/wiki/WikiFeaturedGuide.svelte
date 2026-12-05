@@ -39,9 +39,22 @@
 		if (!shuffledOnce) deck = guides;
 	});
 
+	// Preload every deck image up front — without it a freshly rotated slide
+	// starts blank and pops in when the fetch finishes, reading as a flicker.
+	function preloadDeck() {
+		for (const g of guides) {
+			const url = remoteImageUrl(g.featured_image_url ?? g.header_image_url ?? '');
+			if (url) {
+				const im = new Image();
+				im.src = url;
+			}
+		}
+	}
+
 	// Shuffle + rotation run once on mount — NOT in an $effect: the shuffle
 	// writes deck, so an effect reading it would retrigger itself forever.
 	onMount(() => {
+		preloadDeck();
 		if (guides.length < 2) return;
 		const shuffled = [...guides];
 		for (let i = shuffled.length - 1; i > 0; i--) {
@@ -59,16 +72,40 @@
 
 	const guide = $derived(deck[index % Math.max(deck.length, 1)] ?? guides[0]);
 
-	const imageUrl = $derived(remoteImageUrl(guide?.featured_image_url ?? guide?.header_image_url ?? ''));
+	// Brand-cover fallback: slides stay visually consistent even when a guide
+	// carries no media — the photographic brand covers are first-party static
+	// assets that never fail CSP or expire. The pick is a stable hash of the
+	// slug, so the same guide keeps the same cover across loads while the
+	// deck as a whole varies.
+	const brandCovers = [
+		'/brand/study-abroad.jpg',
+		'/brand/kigali-airplane-window.jpg',
+		'/brand/kigali-skyline.jpg',
+		'/brand/diaspora-community.jpg',
+		'/brand/opportunity.jpg'
+	];
+	function brandCoverFor(slug: string): string {
+		let h = 0;
+		for (let i = 0; i < slug.length; i++) h = (h * 31 + slug.charCodeAt(i)) >>> 0;
+		return brandCovers[h % brandCovers.length];
+	}
 
-	// Broken/expired media must not render the browser's broken-image glyph —
-	// an errored cover degrades to the no-image layout instead.
+	const primaryUrl = $derived(
+		remoteImageUrl(guide?.featured_image_url ?? guide?.header_image_url ?? '')
+	);
+	const imageUrl = $derived(primaryUrl || brandCoverFor(guide?.slug ?? ''));
+
+	// Broken/expired media descends to the brand cover instead of the glyph —
+	// only the brand cover itself failing (essentially impossible) drops the
+	// slide to the no-image layout.
 	let imgFailed = $state(false);
+	let brandFailed = $state(false);
 	$effect(() => {
 		void imageUrl;
 		imgFailed = false;
 	});
-	const showImage = $derived(imageUrl !== '' && !imgFailed);
+	const showImage = $derived(imageUrl !== '' && !brandFailed);
+	const displayUrl = $derived(imgFailed ? brandCoverFor(guide?.slug ?? '') : imageUrl);
 
 	// SSR hydration race: a broken/expired URL errors BEFORE hydration attaches
 	// onerror, so the glyph would stick. Post-mount, a complete-but-empty img
@@ -78,7 +115,10 @@
 	// positive every good image — and a hero is the LCP candidate anyway,
 	// so it loads eager.
 	function catchPreHydrationError(node: HTMLImageElement) {
-		if (node.complete && node.naturalWidth === 0) imgFailed = true;
+		if (node.complete && node.naturalWidth === 0) {
+			if (imgFailed) brandFailed = true;
+			else imgFailed = true;
+		}
 	}
 </script>
 
@@ -94,13 +134,13 @@
 		<div class="relative flex min-h-[260px] items-center sm:min-h-[300px]">
 			{#key guide.id}
 				<img
-					src={imageUrl}
+					src={displayUrl}
 					alt=""
 					width="960"
 					height="540"
 					decoding="async"
 					{@attach catchPreHydrationError}
-					onerror={() => (imgFailed = true)}
+					onerror={() => (imgFailed ? (brandFailed = true) : (imgFailed = true))}
 					class="absolute inset-0 h-full w-full object-cover"
 					transition:fade={{ duration: 400 }}
 				/>
@@ -114,7 +154,7 @@
 			></div>
 			{#key guide.id}
 				<div
-					class="relative z-10 flex max-w-[85%] flex-col gap-2.5 p-5 sm:max-w-[65%] sm:p-7"
+					class="absolute inset-0 z-10 flex max-w-[85%] flex-col justify-center gap-2.5 p-5 sm:max-w-[65%] sm:p-7"
 					transition:fade={{ duration: 300 }}
 				>
 					<p class="text-xs font-semibold uppercase tracking-wide text-emerald-300 [text-shadow:0_1px_2px_rgb(0_0_0/0.6)]">
@@ -163,7 +203,7 @@
 		</div>
 	{:else}
 		{#key guide.id}
-			<div class="flex min-w-0 flex-col justify-center gap-2.5 p-5 sm:p-6" transition:fade={{ duration: 300 }}>
+			<div class="flex min-w-0 flex-col justify-center gap-2.5 p-5 sm:p-6">
 				<p class="text-xs font-semibold uppercase tracking-wide text-[var(--color-primary-text)]">
 					{t('wiki.featured_guide', 'Featured guide')}
 				</p>
