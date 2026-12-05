@@ -116,7 +116,7 @@ export const load: PageServerLoad = async (event) => {
 				remind_before_days: s.remind_before_days,
 				updated_at: s.updated_at
 			}));
-			savedIds = savedScholarships.map((s) => s.guide_id).filter(Boolean);
+			savedIds = savedScholarships.map((s) => s.scholarship_id || s.guide_id).filter(Boolean);
 		} catch {
 			savedScholarships = [];
 		}
@@ -214,7 +214,7 @@ export const actions: Actions = {
 			return fail(500, { error: 'fetch_failed', message });
 		}
 
-		const scholarshipById = new Map(scholarships.map((s) => [s.guide_id, s]));
+		const scholarshipById = new Map(scholarships.map((s) => [s.id || s.guide_id, s]));
 		const orderedScholarships = guideIds
 			.map((id) => scholarshipById.get(id))
 			.filter((s): s is Scholarship => !!s);
@@ -227,7 +227,7 @@ export const actions: Actions = {
 			title: s.title,
 			description: s.summary ?? '',
 			position: i,
-			item_ref: { type: 'scholarship', id: s.guide_id }
+			item_ref: { type: 'scholarship', id: s.id || s.guide_id }
 		}));
 
 		const dimensionLabels = [

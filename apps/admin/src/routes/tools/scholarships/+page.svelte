@@ -270,8 +270,9 @@
 			if (filter.verification_status) params.set('verification_status', filter.verification_status);
 			if (filter.dest) params.set('dest', filter.dest);
 			// Backend derives the offset from page_offset (row offset);
-			// `page` alone is ignored (page_offset defaults to 0).
-			params.set('page_offset', String(page * (pageSize || 25)));
+			// EntityPage's load contract passes a 1-based page, so the row
+			// offset is (page - 1) * pageSize.
+			params.set('page_offset', String((page - 1) * (pageSize || 25)));
 			if (pageSize) params.set('page_size', String(pageSize));
 			const result = await scholarshipAdminApi.list(params.toString());
 			if (result.ok) {

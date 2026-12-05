@@ -130,14 +130,19 @@ ORDER BY ss.created_at DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: CountSavedScholarships :one
+-- Projection resolution mirrors ListSavedScholarships: a target id matches
+-- either the canonical scholarships.id or the legacy guide-only link so the
+-- count can never diverge from the list it paginates.
 SELECT COUNT(*) AS count
-FROM saved_scholarships
-WHERE user_id = @user_id
+FROM saved_scholarships ss
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON legacy_s.guide_id = ss.guide_id
+WHERE ss.user_id = @user_id
  AND (@status::text = '' OR status = @status)
  AND (
    (@guide_id::uuid IS NULL AND @scholarship_id::uuid IS NULL)
-   OR (@guide_id::uuid IS NOT NULL AND guide_id = @guide_id)
-   OR (@scholarship_id::uuid IS NOT NULL AND scholarship_id = @scholarship_id)
+   OR (@guide_id::uuid IS NOT NULL AND ss.guide_id = @guide_id)
+   OR (@scholarship_id::uuid IS NOT NULL AND COALESCE(s.id, legacy_s.id) = @scholarship_id)
  );
 
 -- =====================================================================

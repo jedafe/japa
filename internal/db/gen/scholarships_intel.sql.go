@@ -16,17 +16,19 @@ const adminCountScholarships = `-- name: AdminCountScholarships :one
 SELECT COUNT(*) FROM scholarships
 WHERE ($1::text IS NULL OR $1 = '' OR title ILIKE '%' || $1 || '%' OR university ILIKE '%' || $1 || '%' OR country ILIKE '%' || $1 || '%')
  AND ($2::text IS NULL OR $2 = '' OR verification_status = $2)
+ AND ($3::text IS NULL OR $3 = '' OR country ILIKE '%' || $3 || '%')
 `
 
 type AdminCountScholarshipsParams struct {
 	Column1 string `json:"column_1"`
 	Column2 string `json:"column_2"`
+	Column3 string `json:"column_3"`
 }
 
 // Total row count for the admin management list with the same q + status
 // filter as AdminListScholarships, so the admin panel can compute total pages.
 func (q *Queries) AdminCountScholarships(ctx context.Context, arg AdminCountScholarshipsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, adminCountScholarships, arg.Column1, arg.Column2)
+	row := q.db.QueryRow(ctx, adminCountScholarships, arg.Column1, arg.Column2, arg.Column3)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -36,6 +38,7 @@ const adminListScholarships = `-- name: AdminListScholarships :many
 SELECT id, intel_record_id, guide_id, source_url, source_type, trust_level, title, description, country, country_space_id, university, degree_level, fields_of_study, eligible_countries, funding, deadline, application_url, required_documents, minimum_gpa, language_requirements, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, last_verified_at, created_at, updated_at, slug, scholarship_type, study_mode, number_of_awards, application_fee, renewable, duration_years, start_date, open_to_international_students, contact_email FROM scholarships
 WHERE ($1::text IS NULL OR $1 = '' OR title ILIKE '%' || $1 || '%' OR university ILIKE '%' || $1 || '%' OR country ILIKE '%' || $1 || '%')
  AND ($2::text IS NULL OR $2 = '' OR verification_status = $2)
+ AND ($5::text IS NULL OR $5 = '' OR country ILIKE '%' || $5 || '%')
 ORDER BY created_at DESC
 LIMIT $3 OFFSET $4
 `
@@ -45,6 +48,7 @@ type AdminListScholarshipsParams struct {
 	Column2 string `json:"column_2"`
 	Limit   int32  `json:"limit"`
 	Offset  int32  `json:"offset"`
+	Column5 string `json:"column_5"`
 }
 
 // Admin management list with optional text search (q) and verification_status
@@ -56,6 +60,7 @@ func (q *Queries) AdminListScholarships(ctx context.Context, arg AdminListSchola
 		arg.Column2,
 		arg.Limit,
 		arg.Offset,
+		arg.Column5,
 	)
 	if err != nil {
 		return nil, err

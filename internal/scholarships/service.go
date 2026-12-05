@@ -54,18 +54,20 @@ type TaskEnqueuer interface {
 
 // ScholarshipFilters holds the finder query parameters.
 type ScholarshipFilters struct {
-	Country        string
-	Level          string
-	MinAmount      float64
-	MaxAmount      float64
-	Renewable      *bool
-	DeadlineFrom   string
-	DeadlineTo     string
-	IncludeExpired bool
-	Q              string
-	Sort           string
-	Page           int
-	Limit          int
+	Country         string
+	EligibleCountry string
+	FundingType     string
+	Level           string
+	MinAmount       float64
+	MaxAmount       float64
+	Renewable       *bool
+	DeadlineFrom    string
+	DeadlineTo      string
+	IncludeExpired  bool
+	Q               string
+	Sort            string
+	Page            int
+	Limit           int
 }
 
 // ScholarshipResult is a single scholarship in the finder results. The
@@ -97,6 +99,7 @@ type ScholarshipResult struct {
 	Description         string            `json:"description"`
 	Institution         string            `json:"institution"`
 	Country             string            `json:"country"`
+	EligibleCountries   []string          `json:"eligible_countries,omitempty"`
 	CountrySpaceID      string            `json:"country_space_id"`
 	FieldsOfStudy       []string          `json:"fields_of_study"`
 	LevelOfStudy        string            `json:"level_of_study"`
@@ -321,6 +324,7 @@ func populateScholarshipResult(
 ) {
 	fv := map[string]string{}
 	r.Country = country
+	r.EligibleCountries = eligibleCountries
 
 	if country != "" {
 		fv["countries_eligible"] = country
@@ -524,13 +528,31 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 
 	argIdx := 1
 
-	conditions = append(conditions, "c.status = 'published'")
-	conditions = append(conditions, "c.deleted_at IS NULL")
-	conditions = append(conditions, "c.guide_category = 'scholarship'")
-
+	// The editorial contents wrapper is optional (ADR-112 + the
+	// projection-keyed saves amendment): projection rows are canonical and
+	// surface in the finder before — or without — a published guide. The
+	// wrapper's publication gates therefore live in the LEFT JOIN clause
+	// below, never in the WHERE clause, so projection-only rows are not
+	// suppressed.
 	if filters.Country != "" {
 		conditions = append(conditions, fmt.Sprintf("s.country ILIKE '%%' || $%d || '%%'", argIdx))
 		args = append(args, filters.Country)
+		argIdx++
+	}
+
+	if filters.EligibleCountry != "" {
+		// Matches when the value appears in the projection's
+		// eligible_countries array (mirrors the intel search semantics).
+		conditions = append(conditions, fmt.Sprintf("$%d = ANY(s.eligible_countries)", argIdx))
+		args = append(args, filters.EligibleCountry)
+		argIdx++
+	}
+
+	if filters.FundingType != "" {
+		// Funding type is a loose coverage/tuition match against the
+		// funding JSONB (e.g. "full", "partial", "tuition").
+		conditions = append(conditions, fmt.Sprintf("s.funding::text ILIKE '%%' || $%d || '%%'", argIdx))
+		args = append(args, filters.FundingType)
 		argIdx++
 	}
 
@@ -559,7 +581,10 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 	}
 
 	if filters.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("c.title ILIKE '%%' || $%d || '%%'", argIdx))
+		// Text search hits the projection title (canonical, always present)
+		// plus the university so projection-only rows match identically to
+		// guide-backed rows.
+		conditions = append(conditions, fmt.Sprintf("(s.title ILIKE '%%' || $%d || '%%' OR s.university ILIKE '%%' || $%d || '%%')", argIdx, argIdx))
 		args = append(args, filters.Q)
 		argIdx++
 	}
@@ -643,12 +668,17 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 	// count to every row; we read it from the first row (identical across
 	// rows in the same result set).
 	dataQuery := fmt.Sprintf(`
-		SELECT s.id, s.intel_record_id, s.guide_id, s.title, c.slug, c.meta_description,
+		SELECT s.id, s.intel_record_id,
+		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+		       s.title, c.slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description, %s AS field_values,
 		       COUNT(*) OVER() AS total_count
 		FROM scholarships s
-		JOIN contents c ON c.id = s.guide_id
+		LEFT JOIN contents c ON c.id = s.guide_id
+		 AND c.status = 'published'
+		 AND c.deleted_at IS NULL
+		 AND c.guide_category = 'scholarship'
 		WHERE %s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d`,
@@ -770,21 +800,26 @@ func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilte
 // which SaveScholarship maps to ErrGuideNotFound.
 func (s *Service) GetScholarshipDetail(ctx context.Context, guideID pgtype.UUID) (ScholarshipResult, error) {
 	query := `
-		SELECT s.id, s.intel_record_id, s.guide_id, s.title, c.slug, c.meta_description,
+		SELECT s.id, s.intel_record_id,
+		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+		       s.title, c.slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description,
 		       (
-				   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
-				   FROM custom_field_values cfv
-				   JOIN custom_fields cf ON cf.id = cfv.field_id
-				   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
-				     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+			   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
+			   FROM custom_field_values cfv
+			   JOIN custom_fields cf ON cf.id = cfv.field_id
+			   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+			     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
 		       ) AS field_values
 		FROM scholarships s
-		JOIN contents c ON c.id = s.guide_id
-		WHERE s.guide_id = $1
-		  AND c.status = 'published' AND c.deleted_at IS NULL
-		  AND c.guide_category = 'scholarship'`
+		LEFT JOIN contents c ON c.id = s.guide_id
+		 AND c.status = 'published'
+		 AND c.deleted_at IS NULL
+		 AND c.guide_category = 'scholarship'
+		WHERE s.id = $1 OR s.guide_id = $1
+		ORDER BY (s.id = $1) DESC
+		LIMIT 1`
 
 	var (
 		r                 ScholarshipResult

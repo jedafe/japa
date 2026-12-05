@@ -2274,13 +2274,15 @@ func (a *agentScholarshipAdapter) FindScholarships(ctx context.Context, filters 
 	}
 
 	sf := scholarships.ScholarshipFilters{
-		Country:      filters.Country,
-		Level:        filters.Level,
-		DeadlineFrom: filters.DeadlineFrom,
-		DeadlineTo:   filters.DeadlineTo,
-		Q:            filters.EligibleCountries + " " + filters.FundingType,
-		Limit:        filters.Limit,
-		Page:         filters.Page,
+		Country:         filters.Country,
+		EligibleCountry: filters.EligibleCountries,
+		FundingType:     filters.FundingType,
+		Level:           filters.Level,
+		DeadlineFrom:    filters.DeadlineFrom,
+		DeadlineTo:      filters.DeadlineTo,
+		Q:               filters.Q,
+		Limit:           filters.Limit,
+		Page:            filters.Page,
 	}
 
 	rows, total, err := a.svc.FindScholarships(ctx, sf)
@@ -2305,6 +2307,7 @@ func (a *agentScholarshipAdapter) FindScholarships(ctx context.Context, filters 
 			IsRenewable:         r.IsRenewable,
 			ApplicationDeadline: r.ApplicationDeadline,
 			ApplicationURL:      r.ApplicationURL,
+			EligibleCountries:   r.EligibleCountries,
 		})
 	}
 

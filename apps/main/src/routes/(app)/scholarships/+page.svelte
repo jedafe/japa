@@ -96,15 +96,15 @@ import { safeJsonLdScript } from '#lib/utils/safeHtml.js';
 	let selectedIds = $state<Set<string>>(new Set());
 	let savingJCE = $state(false);
 
-	const selectedScholarships = $derived(scholarships.filter((s) => selectedIds.has(s.guide_id)));
+	const selectedScholarships = $derived(scholarships.filter((s) => selectedIds.has(targetId(s))));
 	const canCompare = $derived(selectedIds.size >= 2 && selectedIds.size <= MAX_COMPARE);
 
 	function toggleCompare(s: Scholarship) {
 		const next = new Set(selectedIds);
-		if (next.has(s.guide_id)) {
-			next.delete(s.guide_id);
+		if (next.has(targetId(s))) {
+			next.delete(targetId(s));
 		} else if (next.size < MAX_COMPARE) {
-			next.add(s.guide_id);
+			next.add(targetId(s));
 		}
 		selectedIds = next;
 	}
@@ -219,20 +219,34 @@ const hasActiveFilters = $derived(
 		return `/radar/feed/${saved.scholarship_id}?item_type=scholarship`;
 	}
 
+	// Canonical target for save/compare actions: the finder rows ARE
+	// scholarship projections, so the projection id is always present and is
+	// the polymorphic key the backend save/detail routes prefer (ADR-112
+	// projection-keyed saves amendment).
+	function targetId(s: Scholarship): string {
+		return s.id || s.guide_id;
+	}
+
+	// Detail link: editorial wrapper when a public guide exists, else the
+	// Radar projection detail (projection-keyed saves amendment).
+	function detailHref(s: Scholarship): string {
+		return s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`;
+	}
+
 	async function toggleSave(s: Scholarship) {
 		if (!authed) return;
-		if (savedIds.has(s.guide_id)) {
-			const res = await api.delete(`/scholarships/${s.guide_id}/save`);
+		if (savedIds.has(targetId(s))) {
+			const res = await api.delete(`/scholarships/${targetId(s)}/save`);
 			if (res.error) return;
-			savedIds.delete(s.guide_id);
+			savedIds.delete(targetId(s));
 			savedIds = new Set(savedIds);
 			// Keep the Application Tracker list in sync with savedIds so
 			// unsaving removes the entry immediately without a reload.
-			savedScholarships = savedScholarships.filter((x) => x.guide_id !== s.guide_id);
+			savedScholarships = savedScholarships.filter((x) => saveTarget(x) !== targetId(s));
 		} else {
-			const res = await api.post(`/scholarships/${s.guide_id}/save`);
+			const res = await api.post(`/scholarships/${targetId(s)}/save`);
 			if (res.error) return;
-			savedIds.add(s.guide_id);
+			savedIds.add(targetId(s));
 			savedIds = new Set(savedIds);
 			// Add a new tracker entry so the Application Tracker reflects
 			// the save immediately. Status defaults to 'saved' (backend
@@ -240,7 +254,7 @@ const hasActiveFilters = $derived(
 			savedScholarships = [
 				...savedScholarships,
 				{
-					id: s.guide_id,
+					id: s.id,
 					guide_id: s.guide_id,
 					scholarship_id: s.id,
 					title: s.title,
@@ -281,9 +295,9 @@ const hasActiveFilters = $derived(
 		// (`{ data: [...], meta: {...} }`), not wrapped in a `scholarships`
 		// key — reading `res.data.scholarships` here made suggestions empty.
 		return (res.data ?? []).map((s) => ({
-			id: s.guide_id,
+			id: s.id || s.guide_id,
 			title: s.title,
-			url: `/scholarships/${s.guide_id}`,
+			url: s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`,
 			excerpt: s.summary
 		}));
 	}
@@ -320,7 +334,7 @@ const hasActiveFilters = $derived(
 							'@type': 'EducationalOccupationalProgram',
 							name: s.title,
 							description: s.summary,
-							url: `${siteOrigin}/scholarships/${s.guide_id}`
+							url: `${siteOrigin}${s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`}`
 						}
 					}))
 				})
@@ -622,8 +636,8 @@ const hasActiveFilters = $derived(
 				<!-- Result rows — RadarItemRow styling: icon + title, clamped
 				     summary, meta pills, and a badges row with the source trust tier. -->
 				<div class="space-y-2">
-					{#each scholarships as s (s.guide_id)}
-						{@const selected = selectedIds.has(s.guide_id)}
+					{#each scholarships as s (targetId(s))}
+						{@const selected = selectedIds.has(targetId(s))}
 						{@const trustTier = s.source?.trust_level ?? 0}
 						{@const deadline = field(s, 'application_deadline')}
 						<div class="group rounded-[var(--radius-card)] border p-4 transition-colors {selected ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/5' : 'border-[var(--color-border)] bg-[var(--color-surface)] hover:border-[var(--color-primary)]/40 hover:bg-[var(--color-surface-subtle)]'}">
@@ -632,7 +646,7 @@ const hasActiveFilters = $derived(
 									<div class="flex items-center gap-2">
 										<GraduationCap size={16} class="shrink-0 text-[var(--color-primary-text)]" />
 										<a
-											href="/scholarships/{s.guide_id}"
+											href={detailHref(s)}
 											class="truncate text-sm font-medium text-[var(--color-text)] group-hover:text-[var(--color-primary-text)]"
 										>
 											{s.title}
@@ -678,9 +692,9 @@ const hasActiveFilters = $derived(
 											type="button"
 											onclick={() => toggleSave(s)}
 											class="shrink-0 rounded-[var(--radius)] border border-[var(--color-border)] p-2 text-[var(--color-muted)] transition-colors hover:bg-[var(--color-surface-subtle)]"
-											aria-label={savedIds.has(s.guide_id) ? t('common.saved', 'Saved') : t('common.save', 'Save')}
+											aria-label={savedIds.has(targetId(s)) ? t('common.saved', 'Saved') : t('common.save', 'Save')}
 										>
-											{#if savedIds.has(s.guide_id)}
+											{#if savedIds.has(targetId(s))}
 												<BookmarkCheck size={16} class="text-[var(--color-primary-text)]" />
 											{:else}
 												<Bookmark size={16} />
@@ -773,8 +787,8 @@ const hasActiveFilters = $derived(
 								}}
 								class="contents"
 							>
-								{#each selectedScholarships as s (s.guide_id)}
-									<input type="hidden" name="guide_id" value={s.guide_id} />
+								{#each selectedScholarships as s (targetId(s))}
+									<input type="hidden" name="guide_id" value={targetId(s)} />
 								{/each}
 								<button
 									type="submit"

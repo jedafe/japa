@@ -23,14 +23,25 @@ class ScholarshipsScreen extends ConsumerWidget {
               trailing: IconButton(
                 icon: Icon(
                     isSaved ? Icons.bookmark : Icons.bookmark_border),
-                onPressed: () {
+                onPressed: () async {
                   final service = ref.read(scholarshipsServiceProvider);
                   final id = items[i].id;
-                  if (isSaved) {
-                    service.unsave(id);
-                  } else {
-                    service.save(id);
+                  try {
+                    if (isSaved) {
+                      await service.unsave(id);
+                    } else {
+                      await service.save(id);
+                    }
+                  } catch (e) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text(t('common.error'))),
+                      );
+                    }
+                    return;
                   }
+                  // Re-fetch so the bookmark reflects the server state.
+                  ref.invalidate(scholarshipsProvider);
                 },
               ),
             );

@@ -269,13 +269,15 @@ func (q *Queries) AdminScholarshipUpcomingDeadlines(ctx context.Context, arg Adm
 
 const countSavedScholarships = `-- name: CountSavedScholarships :one
 SELECT COUNT(*) AS count
-FROM saved_scholarships
-WHERE user_id = $1
+FROM saved_scholarships ss
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON legacy_s.guide_id = ss.guide_id
+WHERE ss.user_id = $1
  AND ($2::text = '' OR status = $2)
  AND (
    ($3::uuid IS NULL AND $4::uuid IS NULL)
-   OR ($3::uuid IS NOT NULL AND guide_id = $3)
-   OR ($4::uuid IS NOT NULL AND scholarship_id = $4)
+   OR ($3::uuid IS NOT NULL AND ss.guide_id = $3)
+   OR ($4::uuid IS NOT NULL AND COALESCE(s.id, legacy_s.id) = $4)
  )
 `
 
@@ -286,6 +288,9 @@ type CountSavedScholarshipsParams struct {
 	ScholarshipID pgtype.UUID `json:"scholarship_id"`
 }
 
+// Projection resolution mirrors ListSavedScholarships: a target id matches
+// either the canonical scholarships.id or the legacy guide-only link so the
+// count can never diverge from the list it paginates.
 func (q *Queries) CountSavedScholarships(ctx context.Context, arg CountSavedScholarshipsParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countSavedScholarships,
 		arg.UserID,

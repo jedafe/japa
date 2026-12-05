@@ -41,6 +41,30 @@ class Scholarship {
     this.isSaved = false,
   });
 
+  Scholarship copyWith({bool? isSaved}) {
+    return Scholarship(
+      id: id,
+      guideId: guideId,
+      intelRecordId: intelRecordId,
+      title: title,
+      slug: slug,
+      summary: summary,
+      description: description,
+      institution: institution,
+      country: country,
+      levelOfStudy: levelOfStudy,
+      awardAmountUsd: awardAmountUsd,
+      isRenewable: isRenewable,
+      applicationDeadline: applicationDeadline,
+      applicationUrl: applicationUrl,
+      eligibility: eligibility,
+      howToApply: howToApply,
+      contactEmail: contactEmail,
+      fieldValues: fieldValues,
+      isSaved: isSaved ?? this.isSaved,
+    );
+  }
+
   factory Scholarship.fromJson(Map<String, dynamic> json) {
     final fv = json['field_values'];
     return Scholarship(

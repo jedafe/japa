@@ -746,9 +746,16 @@ func parsePagination(r *http.Request) (int, int) {
 
 	maxPage := math.MaxInt32 / pageSize
 
-	pageOffset, _ := strconv.Atoi(q.Get("page_offset"))
+	pageOffset := -1
+	if raw := q.Get("page_offset"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			pageOffset = v
+		}
+	}
 	if pageOffset < 0 {
-		// Legacy back-compat: derive offset from 1-based `page`.
+		// Legacy back-compat: derive offset from 1-based `page` when
+		// page_offset is absent (an empty page_offset parses to 0, so key
+		// presence — not sign — must select the legacy branch).
 		page, _ := strconv.Atoi(q.Get("page"))
 		if page <= 0 {
 			page = 1
@@ -791,17 +798,21 @@ func (h *Handlers) HandleAdminListScholarships(w http.ResponseWriter, r *http.Re
 
 	search := q.Get("q")
 	status := q.Get("verification_status")
+	// Geo-aware destination filter: the admin UI sends `dest` with the
+	// canonical country name; it must filter rows or the filter silently
+	// no-ops while the UI implies otherwise.
+	dest := q.Get("dest")
 
 	rows, err := h.svc.store.AdminListScholarships(r.Context(), gen.AdminListScholarshipsParams{
 		Column1: search, Column2: status, Limit: safeInt32(limit),
-		Offset: offset,
+		Offset: offset, Column5: dest,
 	})
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "list_failed", "Failed to list scholarships")
 		return
 	}
 
-	total, err := h.svc.store.AdminCountScholarships(r.Context(), gen.AdminCountScholarshipsParams{Column1: search, Column2: status})
+	total, err := h.svc.store.AdminCountScholarships(r.Context(), gen.AdminCountScholarshipsParams{Column1: search, Column2: status, Column3: dest})
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "list_failed", "Failed to count scholarships")
 		return

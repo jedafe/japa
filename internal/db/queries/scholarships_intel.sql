@@ -63,6 +63,7 @@ SELECT * FROM scholarships WHERE true ORDER BY created_at DESC LIMIT $1 OFFSET $
 SELECT * FROM scholarships
 WHERE ($1::text IS NULL OR $1 = '' OR title ILIKE '%' || $1 || '%' OR university ILIKE '%' || $1 || '%' OR country ILIKE '%' || $1 || '%')
  AND ($2::text IS NULL OR $2 = '' OR verification_status = $2)
+ AND ($5::text IS NULL OR $5 = '' OR country ILIKE '%' || $5 || '%')
 ORDER BY created_at DESC
 LIMIT $3 OFFSET $4;
 
@@ -71,7 +72,8 @@ LIMIT $3 OFFSET $4;
 -- filter as AdminListScholarships, so the admin panel can compute total pages.
 SELECT COUNT(*) FROM scholarships
 WHERE ($1::text IS NULL OR $1 = '' OR title ILIKE '%' || $1 || '%' OR university ILIKE '%' || $1 || '%' OR country ILIKE '%' || $1 || '%')
- AND ($2::text IS NULL OR $2 = '' OR verification_status = $2);
+ AND ($2::text IS NULL OR $2 = '' OR verification_status = $2)
+ AND ($3::text IS NULL OR $3 = '' OR country ILIKE '%' || $3 || '%');
 
 -- name: ListScholarshipsKeyset :many
 -- Keyset (cursor) pagination for the radar feed (spec §731-733). Resumes
