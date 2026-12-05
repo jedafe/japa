@@ -892,10 +892,10 @@ WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
   -- @status filters the LATEST revision's status (pending|approved|rejected)
   -- — the review queue's primary workflow is "pages with pending revisions".
   AND (@status::text = '' OR COALESCE(lr.status, '') = @status)
-  AND (@q::text = '' OR wp.title ILIKE '%' || @q || '%'
-       OR wp.slug ILIKE '%' || @q || '%'
-       OR sp.name ILIKE '%' || @q || '%'
-       OR sp.slug ILIKE '%' || @q || '%')
+  AND (@q::text = '' OR wp.title ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR wp.slug ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR sp.name ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR sp.slug ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92))
   -- Soft-deleted pages are excluded by default; ?deleted=only|all surfaces
   -- them so admins can force-delete (§80).
   AND CASE @deleted::text
@@ -940,10 +940,10 @@ WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
          WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL
          ORDER BY wr.created_at DESC, wr.id DESC
          LIMIT 1), '') = @status)
-  AND (@q::text = '' OR wp.title ILIKE '%' || @q || '%'
-       OR wp.slug ILIKE '%' || @q || '%'
-       OR sp.name ILIKE '%' || @q || '%'
-       OR sp.slug ILIKE '%' || @q || '%')
+  AND (@q::text = '' OR wp.title ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR wp.slug ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR sp.name ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR sp.slug ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92))
   AND CASE @deleted::text
         WHEN 'only' THEN wp.deleted_at IS NOT NULL
         WHEN 'all'  THEN true

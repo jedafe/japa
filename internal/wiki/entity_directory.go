@@ -282,7 +282,7 @@ func (s *Service) ListEntitiesByKind(ctx context.Context, slug, q string, limit,
 		}
 	}
 	if q != "" {
-		clause := fmt.Sprintf("%s ILIKE '%%' || $%d || '%%'", src.nameExpr, nextArg())
+		clause := fmt.Sprintf("%s ILIKE '%%' || wiki_like_escape($%d) || '%%' ESCAPE chr(92)", src.nameExpr, nextArg())
 		args = append(args, q)
 		if where == "" {
 			where = clause
