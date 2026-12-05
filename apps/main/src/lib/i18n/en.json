@@ -7786,6 +7786,7 @@
 	"wiki.featured": "Featured",
 	"wiki.featured_destinations": "Featured destinations",
 	"wiki.featured_guide": "Featured guide",
+	"wiki.featured_slide": "Go to slide {n}",
 	"wiki.field_computed": "computed",
 	"wiki.field_computed_hint": "Computed from this page's sub-pages",
 	"wiki.field_group": "Group",

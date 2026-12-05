@@ -40,11 +40,6 @@
 	let { data }: { data: PageData } = $props();
 
 	const wikiEnabled = $derived(data.features?.['wiki.enabled'] !== false);
-	// §80 community field ops — destination structured data is
-	// community-editable when the structured_edits flag is on.
-	const structuredEditsOn = $derived(
-		wikiEnabled && data.features?.['wiki.structured_edits'] === true
-	);
 
 	// Wiki-page search — covers articles across every destination, not just
 	// destination names. On any upstream error it degrades to the
@@ -117,6 +112,14 @@
 		);
 	}
 
+	// Featured slide deck — the curated hero plus the popular guides,
+	// deduped by id; the component shuffles and rotates them client-side.
+	const featuredDeck = $derived.by(() => {
+		const pool = [...(data.featuredGuide ? [data.featuredGuide] : []), ...(data.popularGuides ?? [])];
+		const seen = new Set<string>();
+		return pool.filter((g) => (seen.has(g.id) ? false : (seen.add(g.id), true)));
+	});
+
 	const wikiHomeJsonLd = $derived({
 		'@context': 'https://schema.org',
 		'@type': 'CollectionPage',
@@ -172,11 +175,6 @@
 			<p class="mt-1.5 text-sm text-[var(--color-muted)] sm:text-base">
 				{t('wiki.hub_mission', 'Practical knowledge for every step of your journey.')}
 			</p>
-			{#if structuredEditsOn}
-				<p class="mt-2 text-xs text-[var(--color-muted)]">
-					{t('wiki.community_data_note', 'Guides and destination data are community-maintained — suggest edits on any wiki page.')}
-				</p>
-			{/if}
 		</header>
 
 		<!-- Always-on search — wiki pages across every destination. The mock
@@ -194,9 +192,9 @@
 			/>
 		</div>
 
-		{#if data.featuredGuide}
+		{#if featuredDeck.length > 0}
 			<div class="mt-6">
-				<WikiFeaturedGuide guide={data.featuredGuide} />
+				<WikiFeaturedGuide guides={featuredDeck} />
 			</div>
 		{/if}
 
