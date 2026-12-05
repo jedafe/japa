@@ -12,7 +12,7 @@
 	import ContentGridCard from '#lib/components/feed/ContentGridCard.svelte';
 	import { guideToFeedItem } from '#lib/utils/guide.js';
 	import { humanizeToken } from '#lib/components/wiki/wikiHub.js';
-	import { resolveIcon } from '#lib/components/ui/index.js';
+	import { categoryIconResolved } from '#lib/components/wiki/icons.js';
 	import { flagUrl } from '#lib/utils/flags.js';
 	import { t, i18n } from '#lib/i18n/index.js';
 	import { ThumbsUp, BookOpen, Compass, Search } from 'lucide-svelte';
@@ -22,19 +22,31 @@
 	let { data }: { data: PageData } = $props();
 
 	const label = $derived(data.topic?.label || humanizeToken(data.category));
-	const heroIcon = $derived(resolveIcon(data.topic?.icon || ''));
+	// categoryIconResolved: a recognized admin-configured lucide name wins;
+	// empty/unknown icons fall back to the category slug map rather than a
+	// generic circle (plan T13 hero contract).
+	const heroIcon = $derived(categoryIconResolved(data.category, data.topic?.icon));
 
 	const totalPages = $derived(Math.max(1, Math.ceil(data.total / data.limit)));
 	const GEO_LEVELS = new Set(['country', 'state', 'city']);
 
 	// --- URL-param driven filters -------------------------------------------
-	function setParam(key: string, value: string) {
+	function paramUrl(key: string, value: string): string {
 		const params = new URLSearchParams(pageState.url.search);
 		if (value) params.set(key, value);
 		else params.delete(key);
 		if (key !== 'page') params.delete('page'); // filter changes reset paging
 		const qs = params.toString();
-		goto(`/wiki/topics/${encodeURIComponent(data.category)}${qs ? `?${qs}` : ''}`, { replace: true });
+		return `/wiki/topics/${encodeURIComponent(data.category)}${qs ? `?${qs}` : ''}`;
+	}
+
+	function setParam(key: string, value: string) {
+		goto(paramUrl(key, value), { replace: true });
+	}
+
+	// Crawlable pagination — real hrefs so crawlers reach every page.
+	function pageHref(p: number): string {
+		return paramUrl('page', p > 1 ? String(p) : '');
 	}
 
 	let searchDraft = $state('');
@@ -98,6 +110,7 @@
 				type="search"
 				value={searchDraft}
 				oninput={(e) => onSearchInput((e.target as HTMLInputElement).value)}
+				aria-label={t('wiki.topics_search_placeholder', 'Search in this topic')}
 				placeholder={t('wiki.topics_search_placeholder', 'Search in this topic')}
 				class="w-full rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] py-2 pe-3 ps-9 text-sm text-[var(--color-text)] placeholder:text-[var(--color-muted)] focus:border-[var(--color-primary)] focus:outline-none"
 			/>
@@ -173,9 +186,9 @@
 							{/if}
 							<span class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
 								{#if row.read_minutes}
-									<span>{t('wiki.read_time', '{min} min read').replace('{min}', String(row.read_minutes))}</span>
+									<span>{t('wiki.read_time', '{min} min read', { min: row.read_minutes })}</span>
 								{/if}
-								<span>{t('wiki.updated_on', 'Updated {date}').replace('{date}', formatDate(row.updated_at))}</span>
+								<span>{t('wiki.updated_on', 'Updated {date}', { date: formatDate(row.updated_at) })}</span>
 								{#if row.helpful_up > 0}
 									<span class="inline-flex items-center gap-1">
 										<ThumbsUp size={11} />
@@ -195,6 +208,7 @@
 					page={data.page}
 					{totalPages}
 					onPageChange={(p) => setParam('page', String(p))}
+					hrefForPage={pageHref}
 				/>
 			</div>
 		{/if}

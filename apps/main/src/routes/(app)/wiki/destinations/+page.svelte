@@ -41,6 +41,10 @@
 
 	let { data }: { data: PageData } = $props();
 
+	// Broken/expired slide media hides the photo panel rather than showing
+	// the browser's broken-image glyph.
+	let failedArt = $state(new Set<string>());
+
 	const chain = $derived(data.chain ?? []);
 	const galleryType = $derived(
 		chain.find((t) => t.space_type_slug === 'country') ?? chain[1] ?? chain[0] ?? null
@@ -81,7 +85,7 @@
 	}
 
 	// URL-driven filtering — every control navigates, the server re-renders.
-	function gotoParams(next: { sort?: string; region?: string; page?: number; q?: string }) {
+	function paramsUrl(next: { sort?: string; region?: string; page?: number; q?: string }): string {
 		const usp = new URLSearchParams();
 		const s = next.sort ?? data.sort;
 		const r = next.region ?? activeRegion;
@@ -92,7 +96,17 @@
 		if (q) usp.set('q', q);
 		if (p > 1) usp.set('page', String(p));
 		const qs = usp.toString();
-		goto(qs ? `/wiki/destinations?${qs}` : '/wiki/destinations');
+		return qs ? `/wiki/destinations?${qs}` : '/wiki/destinations';
+	}
+
+	function gotoParams(next: { sort?: string; region?: string; page?: number; q?: string }) {
+		goto(paramsUrl(next));
+	}
+
+	// Crawlable pagination — real hrefs let crawlers reach every page of the
+	// grid without JavaScript (the SEO reason pagination replaced load-more).
+	function pageHref(p: number): string {
+		return paramsUrl({ page: p });
 	}
 
 	function destinationsCountLabel(n: number): string {
@@ -176,7 +190,8 @@
 				slideClass="w-full sm:w-[26rem]"
 			>
 				{#snippet item(dest: WikiDestination)}
-					{@const art = dest.header_url || dest.logo_url || flagUrl(dest.geo_code) || ''}
+					{@const rawArt = dest.header_url || dest.logo_url || flagUrl(dest.geo_code) || ''}
+					{@const art = rawArt !== '' && !failedArt.has(rawArt) ? rawArt : ''}
 					<a
 						href="/wiki/{encodeURIComponent(dest.slug)}"
 						class="group flex w-full overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-shadow hover:shadow-md"
@@ -190,6 +205,9 @@
 									height="240"
 									loading="lazy"
 									decoding="async"
+									onerror={() => {
+										failedArt = new Set(failedArt).add(rawArt);
+									}}
 									class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
 								/>
 							</div>
@@ -306,6 +324,7 @@
 						page={data.page ?? 1}
 						{totalPages}
 						onPageChange={(p) => gotoParams({ page: p })}
+						hrefForPage={pageHref}
 					/>
 				</div>
 			{/if}

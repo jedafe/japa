@@ -5,7 +5,8 @@
 	import EntityHero from '#lib/components/ui/EntityHero.svelte';
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
 	import SeoHead from '#lib/seo/SeoHead.svelte';
-	import { CategoryTile, resolveIcon } from '#lib/components/ui/index.js';
+	import { CategoryTile } from '#lib/components/ui/index.js';
+	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
 	import { topicTileModels, type TopicTileModel } from '#lib/components/wiki/wikiHub.js';
 	import { t } from '#lib/i18n/index.js';
 	import { LayoutGrid, BookOpen, Compass } from 'lucide-svelte';
@@ -15,16 +16,20 @@
 	let { data }: { data: PageData } = $props();
 
 	// Full tile grid sorted by count desc — the destinations tile leads as
-	// the directory entry point (consistent with the hub). Tints rotate
-	// through the same palette as the hub grid.
-	const TILE_TINTS = ['#4f7cff', '#22a06b', '#8b5cf6', '#e8a13a', '#f97316', '#ec4899', '#06b6d4'];
+	// the directory entry point (consistent with the hub). Icons fall back
+	// through the slug map when the api carries no configured icon; tints
+	// come from categoryTint so a category reads the same color on every
+	// wiki surface (design tokens — never hardcoded hex).
 	const tiles = $derived(
 		topicTileModels(data.topics ?? [])
-			.map((tile, i) => ({
-				...tile,
-				component: resolveIcon(tile.icon) as unknown as Component,
-				tint: TILE_TINTS[i % TILE_TINTS.length]
-			}))
+			.map((tile) => {
+				const cat = tile.href.split('/').pop() ?? '';
+				return {
+					...tile,
+					component: categoryIconResolved(cat, tile.icon) as unknown as Component,
+					tint: cat === 'destinations' ? 'var(--color-primary)' : categoryTint(cat).fg
+				};
+			})
 			.sort((a, b) => (a.href === '/wiki/destinations' ? -1 : b.href === '/wiki/destinations' ? 1 : b.count - a.count))
 	);
 
@@ -74,14 +79,6 @@
 				icon={Compass}
 				title={t('wiki.topics_error_title', 'Topics unavailable')}
 				body={t('wiki.topics_error_body', 'The topic index could not be loaded right now. Try again shortly.')}
-			/>
-		</div>
-	{:else if tiles.length === 0}
-		<div class="mt-6">
-			<EmptyState
-				icon={Compass}
-				title={t('wiki.topics_empty_title', 'No topics yet')}
-				body={t('wiki.topics_empty_body', 'Guides will group into topics as the wiki grows.')}
 			/>
 		</div>
 	{:else}

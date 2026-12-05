@@ -24,7 +24,8 @@
 		spaceLevel = '',
 		pages = [],
 		guides = [],
-		currentPageSlug = ''
+		currentPageSlug = '',
+		includeQuickFacts = true
 	}: {
 		spaceSlug: string;
 		spaceName: string;
@@ -33,11 +34,15 @@
 		pages?: WikiPageIndex[];
 		guides?: GuideListItem[];
 		currentPageSlug?: string;
+		/** False on the space index — quick facts already render once right
+		 *  after the intro there (§80 Hub UX), so the bottom rail carries
+		 *  only the remaining cards. */
+		includeQuickFacts?: boolean;
 	} = $props();
 </script>
 
 <div class="mt-6 space-y-4 xl:hidden">
-	{#if spaceId}
+	{#if spaceId && includeQuickFacts}
 		<WikiQuickFacts entityType="space" entityId={spaceId} />
 	{/if}
 	<WikiGuidesCard {spaceSlug} {spaceName} {guides} />

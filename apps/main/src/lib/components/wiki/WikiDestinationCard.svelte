@@ -33,7 +33,22 @@
 		class?: string;
 	} = $props();
 
-	const art = $derived(destinationArt({ headerUrl, logoUrl, geoCode, level }));
+	// Broken/expired media descends the fallback chain instead of rendering
+	// the browser's broken-image glyph — a failed photo retries as logo,
+	// a failed logo as flag, and so on.
+	let failedArt = $state(new Set<string>());
+	const art = $derived(
+		destinationArt({
+			headerUrl: headerUrl && !failedArt.has(headerUrl) ? headerUrl : '',
+			logoUrl: logoUrl && !failedArt.has(logoUrl) ? logoUrl : '',
+			geoCode,
+			level
+		})
+	);
+
+	function artError(url: string) {
+		failedArt = new Set(failedArt).add(url);
+	}
 	const flag = $derived(art.kind !== 'globe' && geoCode ? flagUrl(geoCode) : null);
 	const guidesLabel = $derived(
 		pageCount === 1
@@ -49,24 +64,28 @@
 >
 	<div class="relative aspect-[4/3] overflow-hidden">
 		{#if art.kind === 'photo'}
+			{@const photoUrl = art.url}
 			<img
-				src={art.url}
+				src={photoUrl}
 				alt=""
 				width="640"
 				height="480"
 				loading="lazy"
 				decoding="async"
+				onerror={() => artError(photoUrl)}
 				class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
 			/>
 		{:else if art.kind === 'logo'}
+			{@const logoArtUrl = art.url}
 			<div class="grid h-full w-full place-items-center bg-[var(--color-surface-subtle)]">
 				<img
-					src={art.url}
+					src={logoArtUrl}
 					alt=""
 					width="128"
 					height="128"
 					loading="lazy"
 					decoding="async"
+					onerror={() => artError(logoArtUrl)}
 					class="h-20 w-20 object-contain transition-transform duration-300 group-hover:scale-105"
 				/>
 			</div>

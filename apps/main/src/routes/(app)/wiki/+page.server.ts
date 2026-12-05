@@ -72,6 +72,11 @@ export const load: PageServerLoad = async (event) => {
 	// Featured fallback: when nothing is curated, the top popular guide
 	// leads the hero slot — same payload, no extra round-trip.
 	const featuredGuide = featuredRes?.data?.[0] ?? popularGuides[0] ?? null;
+	// The fallback hero IS popularGuides[0] — drop it from the rows so the
+	// same guide never renders twice in one viewport.
+	const popularRows = featuredGuide
+		? popularGuides.filter((g) => g.id !== featuredGuide.id)
+		: popularGuides;
 
 	let builderBlocks: Block[] | null = null;
 	let contentCountry: string | undefined;
@@ -94,7 +99,7 @@ export const load: PageServerLoad = async (event) => {
 	return {
 		topics,
 		featuredGuide,
-		popularGuides,
+		popularGuides: popularRows,
 		builderBlocks,
 		contentCountry
 	};

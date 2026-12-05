@@ -7,8 +7,10 @@ import { apiContext, apiList } from '#lib/server/api.js';
 import type { WikiDestination, WikiTypeItem } from '#lib/types/index.js';
 import { wikiDestinationChain } from '#lib/utils/wikiTypeChain.js';
 
-const PAGE_SIZE = 24;
-
+// No page-size constant: pagination engages with ?page alone so the
+// backend sizes pages via the admin-configurable wiki.destinations_page_limit
+// setting (§80 Reader UX) — the effective limit comes back on the response
+// envelope.
 export const load: PageServerLoad = async (event) => {
 	const ctx = apiContext(event);
 
@@ -24,6 +26,7 @@ export const load: PageServerLoad = async (event) => {
 	let featured: WikiDestination[] = [];
 	let hubDestinations: WikiDestination[] = [];
 	let total = 0;
+	let pageSize = 24; // fallback only — the envelope's effective limit wins
 	let types: WikiTypeItem[] = [];
 	let chain: WikiTypeItem[] = [];
 
@@ -47,8 +50,7 @@ export const load: PageServerLoad = async (event) => {
 				level: gallerySlug,
 				has_wiki: 'false',
 				sort,
-				page: String(pageNo),
-				limit: String(PAGE_SIZE)
+				page: String(pageNo)
 			});
 			if (hasContent) usp.set('has_content', 'true');
 			if (region) usp.set('region', region);
@@ -58,6 +60,7 @@ export const load: PageServerLoad = async (event) => {
 					.then((res) => {
 						destinations = res?.items ?? [];
 						total = res?.meta?.total ?? destinations.length;
+						pageSize = res?.meta?.limit ?? pageSize;
 					})
 					.catch(() => undefined)
 			);
@@ -104,7 +107,7 @@ export const load: PageServerLoad = async (event) => {
 		q,
 		total,
 		page: pageNo,
-		pageSize: PAGE_SIZE,
+		pageSize,
 		sort,
 		hasContent,
 		types,

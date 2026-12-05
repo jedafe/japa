@@ -14,7 +14,8 @@
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
-	import { CategoryTile, resolveIcon } from '#lib/components/ui/index.js';
+	import { CategoryTile } from '#lib/components/ui/index.js';
+	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
 	import WikiFeaturedGuide from '#lib/components/wiki/WikiFeaturedGuide.svelte';
 	import WikiPopularGuides from '#lib/components/wiki/WikiPopularGuides.svelte';
 	import WikiAssessmentCta from '#lib/components/wiki/WikiAssessmentCta.svelte';
@@ -47,8 +48,9 @@
 	);
 
 	// Wiki-page search — covers articles across every destination, not just
-	// destination names. Falls back to an empty list on any upstream error;
-	// selecting a hit navigates to the page url the index emits.
+	// destination names. On any upstream error it degrades to the
+	// destination-level fetcher (plan T8) so the panel never dead-ends;
+	// selecting a hit navigates to the page/destination url.
 	async function searchWikiPages(q: string): Promise<AutocompleteItem[]> {
 		const query = q.trim();
 		if (!query) return [];
@@ -64,7 +66,18 @@
 					sublabel: s.excerpt ?? ''
 				}));
 		} catch {
-			return [];
+			try {
+				const res = await api.get<{ slug: string; name: string; geo_code?: string }[]>(
+					`/wiki/destinations?q=${encodeURIComponent(query)}&has_wiki=false`
+				);
+				return (res.data ?? []).map((d) => ({
+					id: `/wiki/${encodeURIComponent(d.slug)}`,
+					label: d.name,
+					sublabel: d.geo_code ?? ''
+				}));
+			} catch {
+				return [];
+			}
 		}
 	}
 
@@ -73,16 +86,23 @@
 	}
 
 	// Topic tiles — the shared helper prepends the synthetic Destinations
-	// tile. Tints rotate through the compare family palette so the grid
-	// carries the same visual language without backend color data.
-	const TILE_TINTS = ['#4f7cff', '#22a06b', '#8b5cf6', '#e8a13a', '#f97316', '#ec4899', '#06b6d4'];
+	// tile. Icons fall back through categoryIconResolved (slug map) when the
+	// api carries no configured icon; tints come from categoryTint so a
+	// category reads the same color on every wiki surface (design tokens,
+	// dark-mode safe — never hardcoded hex).
+	function tileCategory(href: string): string {
+		return href.split('/').pop() ?? '';
+	}
 	const tiles = $derived(
-		topicTileModels(data.topics ?? []).map((tile, i) => ({
-			...tile,
-			component: resolveIcon(tile.icon) as unknown as Component,
-			tint: TILE_TINTS[i % TILE_TINTS.length],
-			count: tile.count
-		}))
+		topicTileModels(data.topics ?? []).map((tile) => {
+			const cat = tileCategory(tile.href);
+			return {
+				...tile,
+				component: categoryIconResolved(cat, tile.icon) as unknown as Component,
+				tint: cat === 'destinations' ? 'var(--color-primary)' : categoryTint(cat).fg,
+				count: tile.count
+			};
+		})
 	);
 
 	function topicSubtitle(category: string): string {

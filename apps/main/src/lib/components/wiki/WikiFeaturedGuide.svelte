@@ -12,13 +12,21 @@
 	let { guide }: { guide: GuideListItem } = $props();
 
 	const imageUrl = $derived(guide.featured_image_url ?? guide.header_image_url ?? '');
+	// Broken/expired media must not render the browser's broken-image glyph —
+	// an errored cover degrades to the no-image layout instead.
+	let imgFailed = $state(false);
+	$effect(() => {
+		void imageUrl;
+		imgFailed = false;
+	});
+	const showImage = $derived(imageUrl !== '' && !imgFailed);
 </script>
 
 <article
 	class="overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)]"
 >
-	<div class="flex flex-col {imageUrl ? 'sm:flex-row' : ''}">
-		{#if imageUrl}
+	<div class="flex flex-col {showImage ? 'sm:flex-row' : ''}">
+		{#if showImage}
 			<div class="aspect-video shrink-0 overflow-hidden sm:aspect-auto sm:w-2/5">
 				<img
 					src={imageUrl}
@@ -27,6 +35,7 @@
 					height="360"
 					loading="lazy"
 					decoding="async"
+					onerror={() => (imgFailed = true)}
 					class="h-full w-full object-cover"
 				/>
 			</div>

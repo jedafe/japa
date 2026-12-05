@@ -16,6 +16,10 @@
 		guides: GuideListItem[];
 		viewAllHref?: string;
 	} = $props();
+
+	// Broken/expired media degrades to the category-tinted icon chip rather
+	// than the browser's broken-image glyph.
+	let failedThumbs = $state(new Set<string>());
 </script>
 
 <section class="space-y-3">
@@ -33,7 +37,8 @@
 	</div>
 	<ul class="divide-y divide-[var(--color-border)] overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)]">
 		{#each guides as guide (guide.id)}
-			{@const thumb = guide.featured_image_url ?? guide.header_image_url ?? ''}
+			{@const rawThumb = guide.featured_image_url ?? guide.header_image_url ?? ''}
+			{@const thumb = rawThumb !== '' && !failedThumbs.has(rawThumb) ? rawThumb : ''}
 			{@const meta = formatGuideMeta(guide)}
 			<li>
 				<a
@@ -48,6 +53,9 @@
 							height="56"
 							loading="lazy"
 							decoding="async"
+							onerror={() => {
+								failedThumbs = new Set(failedThumbs).add(thumb);
+							}}
 							class="h-14 w-14 shrink-0 rounded-[var(--radius)] object-cover"
 						/>
 					{:else}

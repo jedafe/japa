@@ -1,26 +1,12 @@
-<script lang="ts">
-	/**
-	 * WikiPopularPlacesCard — popular-cities rail card extracted from
-	 * WikiSidebar (§80 Hub UX mobile rail rescue). Owns the client fetch
-	 * (?within= then ?parent= fallback) behind a module-level slug-keyed
-	 * promise cache so the rail instance and the inline mobile instance
-	 * never double-fetch. Self-hides when empty or non-geo.
-	 */
-	import { ArrowRight, MapPin } from 'lucide-svelte';
-	import { t } from '#lib/i18n/index.js';
+<script module lang="ts">
 	import { api } from '#lib/api/client.js';
 	import type { WikiDestination } from '#lib/types/index.js';
 
-	let {
-		spaceSlug,
-		spaceLevel = ''
-	}: {
-		spaceSlug: string;
-		spaceLevel?: string;
-	} = $props();
-
-	// Module-level promise cache — keyed by slug, shared across every mounted
-	// instance. Failures are evicted so a later mount can retry.
+	// Truly module-level promise cache — keyed by slug, shared across every
+	// mounted instance (the rail copy and the xl:hidden inline copy both
+	// mount on desktop, so a per-instance map double-fetches exactly what
+	// this cache exists to prevent). Failures are evicted so a later mount
+	// can retry.
 	const placesCache = new Map<string, Promise<WikiDestination[]>>();
 
 	async function fetchDestinations(params: Record<string, string>): Promise<WikiDestination[]> {
@@ -54,6 +40,26 @@
 		}
 		return hit;
 	}
+</script>
+
+<script lang="ts">
+	/**
+	 * WikiPopularPlacesCard — popular-cities rail card extracted from
+	 * WikiSidebar (§80 Hub UX mobile rail rescue). Owns the client fetch
+	 * (?within= then ?parent= fallback) behind a module-level slug-keyed
+	 * promise cache so the rail instance and the inline mobile instance
+	 * never double-fetch. Self-hides when empty or non-geo.
+	 */
+	import { ArrowRight, MapPin } from 'lucide-svelte';
+	import { t } from '#lib/i18n/index.js';
+
+	let {
+		spaceSlug,
+		spaceLevel = ''
+	}: {
+		spaceSlug: string;
+		spaceLevel?: string;
+	} = $props();
 
 	const isGeoSpace = $derived(spaceLevel === 'country' || spaceLevel === 'state');
 	let cities = $state<WikiDestination[]>([]);

@@ -18,6 +18,7 @@
 	import { apiBaseUrl } from '#lib/api/client.js';
 	import WikiSidebar from '#lib/components/wiki/WikiSidebar.svelte';
 	import WikiMobileRail from '#lib/components/wiki/WikiMobileRail.svelte';
+	import WikiQuickFacts from '#lib/components/wiki/WikiQuickFacts.svelte';
 	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
 	import ContentGridCard from '#lib/components/feed/ContentGridCard.svelte';
 	import { guideToFeedItem } from '#lib/utils/guide.js';
@@ -609,6 +610,16 @@
 				<p class="mt-4 max-w-3xl text-sm leading-relaxed text-[var(--color-text)]">{intro}</p>
 			{/if}
 
+			{#if spaceId}
+				<!-- §80 Hub UX — quick facts once right after the intro on
+				     mobile (the rail hides below 1280px); the rest of the rail
+				     cards render at the bottom via WikiMobileRail. The
+				     getEntityFields browser cache makes the double mount free. -->
+				<div class="mt-4 xl:hidden">
+					<WikiQuickFacts entityType="space" entityId={spaceId} />
+				</div>
+			{/if}
+
 			<!-- Guest surface: nothing published → friendly empty state,
 			     not a 404. -->
 			{#if data.guestEmpty}
@@ -796,7 +807,7 @@
 				href="/compare?type={compareType}&preselect={spaceId}"
 				class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-[var(--color-primary-text)] transition-colors hover:underline"
 			>
-				{t('wiki.compare_crosslink', 'Compare with other {type} ›', { type: compareType })}
+				{t('wiki.compare_crosslink', 'Compare with other {type} ›', { type: t(`wiki.compare_type_${compareType}`, compareType) })}
 			</a>
 		{/if}
 	
@@ -840,16 +851,17 @@
 
 		<!-- §80 Hub UX mobile rail rescue — inline card fallbacks for the
 		     rail the shell hides below 1280px. Pure-CSS visibility; the
-		     fetch caches make double-mounting free. -->
-		<div class="px-4 sm:px-6" style="margin-inline: max(1rem, calc((100% - 48rem)/2))">
-			<WikiMobileRail
-				spaceSlug={data.spaceSlug}
-				spaceName={spaceName}
-				spaceId={spaceId}
-				spaceLevel={spaceLevel}
-				pages={sidebarPages}
-				guides={data.guideSample ?? []}
-			/>
-		</div>
+		     fetch caches make double-mounting free. Rendered bare inside
+		     the content column — a centered/padded wrapper here double-
+		     insets the cards against the content above them. -->
+		<WikiMobileRail
+			spaceSlug={data.spaceSlug}
+			spaceName={spaceName}
+			spaceId={spaceId}
+			spaceLevel={spaceLevel}
+			pages={sidebarPages}
+			guides={data.guideSample ?? []}
+			includeQuickFacts={false}
+		/>
 </div>
 </div>
