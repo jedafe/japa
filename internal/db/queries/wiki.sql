@@ -27,7 +27,7 @@ LEFT JOIN LATERAL (
       AND wr.status = 'approved'
       AND wr.kind IN ('content', 'mixed')
       AND wr.deleted_at IS NULL
-    ORDER BY wr.created_at DESC
+    ORDER BY wr.created_at DESC, wr.id DESC
     LIMIT 1
 ) rev ON true
 WHERE wp.id = @id;
@@ -278,7 +278,7 @@ WHERE wp.category = @category
        FROM wiki_revisions wr
        WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
          AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-       ORDER BY wr.created_at DESC LIMIT 1) >= @min_words::int
+       ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= @min_words::int
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
   AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%')
@@ -304,7 +304,7 @@ WHERE wp.category = @category
        FROM wiki_revisions wr
        WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
          AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-       ORDER BY wr.created_at DESC LIMIT 1) >= @min_words::int
+       ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= @min_words::int
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
   AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%');
@@ -318,7 +318,7 @@ WHERE wr.wiki_page_id = ANY(@page_ids::uuid[])
   AND wr.status = 'approved'
   AND wr.kind <> 'fields'
   AND wr.deleted_at IS NULL
-ORDER BY wr.wiki_page_id, wr.created_at DESC;
+ORDER BY wr.wiki_page_id, wr.created_at DESC, wr.id DESC;
 
 -- name: ListWikiTopicCounts :many
 -- §80 Topics amendment: cross-type aggregation of wiki pages per category
@@ -341,7 +341,7 @@ WHERE wp.is_active = true
          AND wr.status = 'approved'
          AND wr.kind <> 'fields'
          AND wr.deleted_at IS NULL
-       ORDER BY wr.created_at DESC LIMIT 1) >= @min_words::int
+       ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= @min_words::int
 GROUP BY wp.category;
 
 -- name: ListWikiTopicPresentation :many
@@ -520,7 +520,7 @@ LEFT JOIN users u ON u.id = wr.submitted_by
 LEFT JOIN user_profiles up ON up.user_id = wr.submitted_by
 WHERE wr.wiki_page_id = @page_id AND wr.status = 'approved'
   AND wr.kind IN ('content', 'mixed') AND wr.deleted_at IS NULL
-ORDER BY wr.created_at DESC
+ORDER BY wr.created_at DESC, wr.id DESC
 LIMIT 1;
 
 -- name: ListWikiRevisions :many
@@ -538,7 +538,7 @@ FROM wiki_revisions wr
 LEFT JOIN users u ON u.id = wr.submitted_by
 LEFT JOIN users ru ON ru.id = wr.reviewed_by
 WHERE wr.wiki_page_id = @page_id AND wr.deleted_at IS NULL
-ORDER BY wr.created_at DESC
+ORDER BY wr.created_at DESC, wr.id DESC
 LIMIT @limit_val OFFSET @offset_val;
 
 -- name: CountWikiRevisionsByPage :one
@@ -634,7 +634,7 @@ LEFT JOIN users ru ON ru.id = wr.reviewed_by
 WHERE wr.target_entity_type = @target_entity_type
   AND wr.target_entity_id = @target_entity_id
   AND wr.deleted_at IS NULL
-ORDER BY wr.created_at DESC
+ORDER BY wr.created_at DESC, wr.id DESC
 LIMIT @limit_val OFFSET @offset_val;
 
 -- name: CountWikiRevisionsByTarget :one
@@ -677,7 +677,7 @@ ORDER BY
   CASE WHEN @sort = 'kind:desc'         THEN wr.kind END DESC NULLS LAST,
   CASE WHEN @sort = 'submitted_by:asc'  THEN u.username END ASC NULLS LAST,
   CASE WHEN @sort = 'submitted_by:desc' THEN u.username END DESC NULLS LAST,
-  wr.created_at DESC
+  wr.created_at DESC, wr.id DESC
 LIMIT @limit_val OFFSET @offset_val;
 
 -- name: AdminCountWikiRevisions :one
@@ -880,7 +880,7 @@ LEFT JOIN LATERAL (
         SELECT wiki_tiptap_text(wr.content) AS excerpt_text
     ) x ON true
     WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL
-    ORDER BY wr.created_at DESC
+    ORDER BY wr.created_at DESC, wr.id DESC
     LIMIT 1
 ) lr ON true
 WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
@@ -938,7 +938,7 @@ WHERE (@space_id::uuid IS NULL OR wp.space_id = @space_id::uuid)
   AND (@status::text = '' OR COALESCE((
          SELECT wr.status FROM wiki_revisions wr
          WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL
-         ORDER BY wr.created_at DESC
+         ORDER BY wr.created_at DESC, wr.id DESC
          LIMIT 1), '') = @status)
   AND (@q::text = '' OR wp.title ILIKE '%' || @q || '%'
        OR wp.slug ILIKE '%' || @q || '%'

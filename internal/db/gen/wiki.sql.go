@@ -27,7 +27,7 @@ WHERE ($1::uuid IS NULL OR wp.space_id = $1::uuid)
   AND ($7::text = '' OR COALESCE((
          SELECT wr.status FROM wiki_revisions wr
          WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL
-         ORDER BY wr.created_at DESC
+         ORDER BY wr.created_at DESC, wr.id DESC
          LIMIT 1), '') = $7)
   AND ($8::text = '' OR wp.title ILIKE '%' || $8 || '%'
        OR wp.slug ILIKE '%' || $8 || '%'
@@ -131,7 +131,7 @@ LEFT JOIN LATERAL (
         SELECT wiki_tiptap_text(wr.content) AS excerpt_text
     ) x ON true
     WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL
-    ORDER BY wr.created_at DESC
+    ORDER BY wr.created_at DESC, wr.id DESC
     LIMIT 1
 ) lr ON true
 WHERE ($1::uuid IS NULL OR wp.space_id = $1::uuid)
@@ -319,7 +319,7 @@ ORDER BY
   CASE WHEN $5 = 'kind:desc'         THEN wr.kind END DESC NULLS LAST,
   CASE WHEN $5 = 'submitted_by:asc'  THEN u.username END ASC NULLS LAST,
   CASE WHEN $5 = 'submitted_by:desc' THEN u.username END DESC NULLS LAST,
-  wr.created_at DESC
+  wr.created_at DESC, wr.id DESC
 LIMIT $7 OFFSET $6
 `
 
@@ -679,7 +679,7 @@ WHERE wp.category = $1
        FROM wiki_revisions wr
        WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
          AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-       ORDER BY wr.created_at DESC LIMIT 1) >= $2::int
+       ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2::int
   AND ($3::text = '' OR sp.level = $3 OR st.slug = $3)
   AND ($4::text = '' OR sp.region = $4)
   AND ($5::text = '' OR wp.title ILIKE '%' || $5 || '%' OR sp.name ILIKE '%' || $5 || '%')
@@ -1192,7 +1192,7 @@ LEFT JOIN users u ON u.id = wr.submitted_by
 LEFT JOIN user_profiles up ON up.user_id = wr.submitted_by
 WHERE wr.wiki_page_id = $1 AND wr.status = 'approved'
   AND wr.kind IN ('content', 'mixed') AND wr.deleted_at IS NULL
-ORDER BY wr.created_at DESC
+ORDER BY wr.created_at DESC, wr.id DESC
 LIMIT 1
 `
 
@@ -1517,7 +1517,7 @@ WHERE wr.wiki_page_id = ANY($1::uuid[])
   AND wr.status = 'approved'
   AND wr.kind <> 'fields'
   AND wr.deleted_at IS NULL
-ORDER BY wr.wiki_page_id, wr.created_at DESC
+ORDER BY wr.wiki_page_id, wr.created_at DESC, wr.id DESC
 `
 
 type GetLatestApprovedRevisionContentsRow struct {
@@ -2070,7 +2070,7 @@ LEFT JOIN LATERAL (
       AND wr.status = 'approved'
       AND wr.kind IN ('content', 'mixed')
       AND wr.deleted_at IS NULL
-    ORDER BY wr.created_at DESC
+    ORDER BY wr.created_at DESC, wr.id DESC
     LIMIT 1
 ) rev ON true
 WHERE wp.id = $1
@@ -3842,7 +3842,7 @@ FROM wiki_revisions wr
 LEFT JOIN users u ON u.id = wr.submitted_by
 LEFT JOIN users ru ON ru.id = wr.reviewed_by
 WHERE wr.wiki_page_id = $1 AND wr.deleted_at IS NULL
-ORDER BY wr.created_at DESC
+ORDER BY wr.created_at DESC, wr.id DESC
 LIMIT $3 OFFSET $2
 `
 
@@ -3941,7 +3941,7 @@ LEFT JOIN users ru ON ru.id = wr.reviewed_by
 WHERE wr.target_entity_type = $1
   AND wr.target_entity_id = $2
   AND wr.deleted_at IS NULL
-ORDER BY wr.created_at DESC
+ORDER BY wr.created_at DESC, wr.id DESC
 LIMIT $4 OFFSET $3
 `
 
@@ -4077,7 +4077,7 @@ WHERE wp.is_active = true
          AND wr.status = 'approved'
          AND wr.kind <> 'fields'
          AND wr.deleted_at IS NULL
-       ORDER BY wr.created_at DESC LIMIT 1) >= $1::int
+       ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $1::int
 GROUP BY wp.category
 `
 
@@ -4129,7 +4129,7 @@ WHERE wp.category = $1
        FROM wiki_revisions wr
        WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
          AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-       ORDER BY wr.created_at DESC LIMIT 1) >= $2::int
+       ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2::int
   AND ($3::text = '' OR sp.level = $3 OR st.slug = $3)
   AND ($4::text = '' OR sp.region = $4)
   AND ($5::text = '' OR wp.title ILIKE '%' || $5 || '%' OR sp.name ILIKE '%' || $5 || '%')

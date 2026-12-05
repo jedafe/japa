@@ -446,7 +446,7 @@ func (h *SitemapHandler) ServeWikiSitemap(w http.ResponseWriter, r *http.Request
 		     SELECT wr.content FROM wiki_revisions wr
 		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
 		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC LIMIT 1
+		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
 		 ) rev ON true
 		 WHERE wp.is_active = true AND wp.deleted_at IS NULL
 		 ORDER BY wp.updated_at DESC
@@ -536,7 +536,7 @@ func (h *SitemapHandler) wikiTopicSitemapEntries(ctx context.Context, base strin
 		        FROM wiki_revisions wr
 		        WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
 		          AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		        ORDER BY wr.created_at DESC LIMIT 1) >= $1
+		        ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $1
 		 GROUP BY wp.category`, minWords)
 	if err != nil {
 		return nil
@@ -665,7 +665,7 @@ func (h *SitemapHandler) wikiEntitySitemapEntries(ctx context.Context, base stri
 		     SELECT wr.content FROM wiki_revisions wr
 		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
 		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC LIMIT 1
+		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
 		 ) rev ON true
 		 WHERE wp.entity_id IS NOT NULL AND wp.is_active = true AND wp.deleted_at IS NULL
 		 ORDER BY wp.updated_at DESC

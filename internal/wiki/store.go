@@ -2038,7 +2038,7 @@ func (s *Store) HasApprovedPage(ctx context.Context, spaceID pgtype.UUID, minWor
 		            FROM wiki_revisions wr
 		            WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
 		              AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		            ORDER BY wr.created_at DESC LIMIT 1) >= $2
+		            ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2
 		 )`, spaceID, minWords).Scan(&ok)
 	if err != nil {
 		slog.Warn("wiki: approved-page check failed", "space_id", spaceID.String(), "error", err)
@@ -2060,7 +2060,7 @@ func (s *Store) PageIndexStates(ctx context.Context, spaceID pgtype.UUID, minWor
 		     FROM wiki_revisions wr
 		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
 		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC LIMIT 1
+		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
 		 ), false)
 		 FROM wiki_pages wp
 		 WHERE wp.space_id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL`,
@@ -2097,7 +2097,7 @@ func (s *Store) EntityPageIndexStates(ctx context.Context, entityType string, en
 		     FROM wiki_revisions wr
 		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
 		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC LIMIT 1
+		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
 		 ), false)
 		 FROM wiki_pages wp
 		 WHERE wp.entity_type = $1 AND wp.entity_id = ANY($2::uuid[]) AND wp.slug = $4
