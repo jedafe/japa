@@ -6,6 +6,7 @@
 package wiki
 
 import (
+	"math/rand"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -808,11 +809,13 @@ func parseFeaturedSlugs(raw string) []string {
 }
 
 // mergeFeaturedOrder applies the carousel ordering contract: curated slugs
-// first in setting order (missing/renamed spaces skip silently), then
-// page_count fill from the pre-sorted candidate pool, capped exactly at
-// limit. The pool must arrive ordered most-guides-first — the SQL ordering
-// is the fill order.
-func mergeFeaturedOrder(curated []string, pool []WikiDestination, limit int) []WikiDestination {
+// first in setting order (missing/renamed spaces skip silently), then fill
+// from the remaining candidate pool, capped exactly at limit. When rng is
+// non-nil the fill is a random sample of the remainder (§80 featured
+// randomization amendment — the carousel varies across loads); nil keeps
+// the pool's page_count ordering, which only the tests exercise. Curated
+// pinning is never shuffled.
+func mergeFeaturedOrder(curated []string, pool []WikiDestination, limit int, rng *rand.Rand) []WikiDestination {
 	bySlug := make(map[string]WikiDestination, len(pool))
 	for _, d := range pool {
 		bySlug[d.Slug] = d
@@ -835,16 +838,24 @@ func mergeFeaturedOrder(curated []string, pool []WikiDestination, limit int) []W
 		out = append(out, d)
 	}
 
+	remainder := make([]WikiDestination, 0, len(pool))
 	for _, d := range pool {
+		if !picked[d.Slug] {
+			remainder = append(remainder, d)
+		}
+	}
+
+	if rng != nil {
+		rng.Shuffle(len(remainder), func(i, j int) {
+			remainder[i], remainder[j] = remainder[j], remainder[i]
+		})
+	}
+
+	for _, d := range remainder {
 		if len(out) >= limit {
 			return out
 		}
 
-		if picked[d.Slug] {
-			continue
-		}
-
-		picked[d.Slug] = true
 		out = append(out, d)
 	}
 
@@ -852,10 +863,11 @@ func mergeFeaturedOrder(curated []string, pool []WikiDestination, limit int) []W
 }
 
 // GetFeaturedDestinations returns the curated carousel payload for the §80
-// Hub UX directory: wiki.featured_destination_slugs order first, then
-// top-by-page_count fill up to limit (default 6, cap 12). Card media
-// batch-resolves exactly like the paginated directory — one query per
-// response. hasContent applies the guest prose filter.
+// Hub UX directory: wiki.featured_destination_slugs order first, then a
+// randomized fill sampled from the top wiki.featured_pool_size destinations
+// by page count, up to limit (default 6, cap 12). Card media batch-resolves
+// exactly like the paginated directory — one query per response. hasContent
+// applies the guest prose filter.
 func (s *Service) GetFeaturedDestinations(ctx context.Context, hasContent bool, limit int32) ([]WikiDestinationDTO, error) {
 	if limit <= 0 {
 		limit = 6
@@ -877,14 +889,22 @@ func (s *Service) GetFeaturedDestinations(ctx context.Context, hasContent bool, 
 	}
 
 	// The pool must cover the curated ids even when they rank low on
-	// page_count, so fetch past the display limit.
+	// page_count, so fetch past the display limit; the randomization
+	// amendment widens it further to wiki.featured_pool_size so the fill
+	// samples the top end of the catalog rather than a fixed ordering.
 	poolSize := limit + int32(len(curated)) // #nosec G115 — both bounded above
+	if s.settings != nil {
+		if width := int32(s.settings.GetIntOr(ctx, "wiki.featured_pool_size", 24)); width > poolSize { // #nosec G115 — setting is admin-bounded
+			poolSize = width
+		}
+	}
+
 	pool, err := s.store.ListFeaturedDestinationCandidates(ctx, hasContent, poolSize)
 	if err != nil {
 		return nil, fmt.Errorf("wiki: featured destinations: %w", err)
 	}
 
-	merged := mergeFeaturedOrder(curated, pool, int(limit))
+	merged := mergeFeaturedOrder(curated, pool, int(limit), rand.New(rand.NewSource(time.Now().UnixNano())))
 
 	mediaByID := s.destinationMediaBatch(ctx, merged)
 	signArt := func(id pgtype.UUID, opts media.ImageProxyOpts) string {

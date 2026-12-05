@@ -628,6 +628,7 @@ var settingsCatalog = map[string]settingMeta{
 	"wiki.entity_index_cache_ttl_seconds": {Type: "int", DefaultValue: "300", Min: 0, Description: "Seconds wiki entity-index Valkey cache entries live before refresh (§80).", Panel: "control"},
 	"wiki.topics_cache_ttl_seconds":          {Type: "int", DefaultValue: "300", Min: 0, Description: "Seconds wiki topics Valkey cache entries live before refresh (§80).", Panel: "control"},
 	"wiki.featured_destination_slugs":     {Type: "json", DefaultValue: "[]", Description: "Curated space slugs for the wiki featured-destination carousel, in display order; empty = top-by-page_count fallback (§80).", Panel: "control"},
+	"wiki.featured_pool_size":              {Type: "int", DefaultValue: "24", Min: 1, Description: "Pool width the wiki featured-destination fill randomly samples (top-by-page_count); curated slugs stay pinned (§80).", Panel: "control"},
 
 	// Scam Alert Board (§81, ADR-089)
 	"scam_alert.enabled":           {Type: "bool", DefaultValue: "false", Description: "Global scam alert board toggle.", Panel: "control"},

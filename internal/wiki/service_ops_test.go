@@ -1,6 +1,7 @@
 package wiki
 
 import (
+	"math/rand"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1665,8 +1666,9 @@ func TestDestinationMediaIDs_CollectsDeduped(t *testing.T) {
 }
 
 // TestMergeFeaturedOrder_CuratedFirstThenFill — the featured carousel's
-// ordering contract: curated slugs (setting order) lead, page_count fill
-// follows, missing/renamed slugs skip silently, the cap is exact.
+// ordering contract: curated slugs (setting order) lead, the fill samples
+// the remaining pool (shuffled when a rand is supplied), missing/renamed
+// slugs skip silently, the cap is exact.
 func TestMergeFeaturedOrder_CuratedFirstThenFill(t *testing.T) {
 	mk := func(slug string, pages int64) WikiDestination {
 		return WikiDestination{Slug: slug, PageCount: pages}
@@ -1676,45 +1678,73 @@ func TestMergeFeaturedOrder_CuratedFirstThenFill(t *testing.T) {
 		mk("canada", 64), mk("germany", 44), mk("japan", 30), mk("france", 27),
 	}
 
-	t.Run("curated order wins then page_count fill", func(t *testing.T) {
-		got := mergeFeaturedOrder([]string{"japan", "canada"}, pool, 3)
+	t.Run("curated order wins then fill samples the remainder", func(t *testing.T) {
+		got := mergeFeaturedOrder([]string{"japan", "canada"}, pool, 3, nil)
 		if len(got) != 3 {
 			t.Fatalf("len = %d, want 3", len(got))
 		}
-		if got[0].Slug != "japan" || got[1].Slug != "canada" || got[2].Slug != "germany" {
-			t.Fatalf("order = %v,%v,%v want japan,canada,germany", got[0].Slug, got[1].Slug, got[2].Slug)
+		if got[0].Slug != "japan" || got[1].Slug != "canada" {
+			t.Fatalf("curated pinning broken: %v,%v want japan,canada", got[0].Slug, got[1].Slug)
+		}
+		// The fill slot comes from the non-curated remainder.
+		if got[2].Slug != "germany" && got[2].Slug != "france" {
+			t.Fatalf("fill = %s, want one of germany/france", got[2].Slug)
 		}
 	})
 
 	t.Run("missing curated slugs skip silently", func(t *testing.T) {
-		got := mergeFeaturedOrder([]string{"atlantis", "france"}, pool, 2)
-		if len(got) != 2 || got[0].Slug != "france" || got[1].Slug != "canada" {
-			t.Fatalf("got %v want france,canada", got)
+		got := mergeFeaturedOrder([]string{"atlantis", "france"}, pool, 2, nil)
+		if len(got) != 2 || got[0].Slug != "france" {
+			t.Fatalf("got %v want france leading", got)
+		}
+		if got[1].Slug == "france" || got[1].Slug == "atlantis" {
+			t.Fatalf("fill must be a non-curated pool member, got %s", got[1].Slug)
 		}
 	})
 
-	t.Run("empty curated is pure page_count order", func(t *testing.T) {
-		got := mergeFeaturedOrder(nil, pool, 2)
+	t.Run("nil rand keeps deterministic pool order — regression guard for the merge logic itself", func(t *testing.T) {
+		got := mergeFeaturedOrder(nil, pool, 2, nil)
 		if len(got) != 2 || got[0].Slug != "canada" || got[1].Slug != "germany" {
 			t.Fatalf("got %v want canada,germany", got)
 		}
 	})
 
-	t.Run("pool is assumed pre-sorted by page_count desc — input order preserved in fill", func(t *testing.T) {
-		got := mergeFeaturedOrder([]string{"france", "japan"}, pool, 4)
-		want := []string{"france", "japan", "canada", "germany"}
-		if len(got) != len(want) {
-			t.Fatalf("len = %d want %d", len(got), len(want))
+	t.Run("seeded rand shuffles the fill but never the curated pinning", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(42))
+		got := mergeFeaturedOrder([]string{"france", "japan"}, pool, 4, rng)
+		if len(got) != 4 {
+			t.Fatalf("len = %d want 4", len(got))
 		}
-		for i, w := range want {
-			if got[i].Slug != w {
-				t.Fatalf("position %d = %s want %s", i, got[i].Slug, w)
+		if got[0].Slug != "france" || got[1].Slug != "japan" {
+			t.Fatalf("curated pinning broken under shuffle: %v,%v", got[0].Slug, got[1].Slug)
+		}
+		seen := map[string]bool{}
+		for _, d := range got {
+			if seen[d.Slug] {
+				t.Fatalf("duplicate slug %s in merged output", d.Slug)
 			}
+			seen[d.Slug] = true
+		}
+	})
+
+	t.Run("fill ordering varies across seeds — randomization is live", func(t *testing.T) {
+		orderings := map[string]bool{}
+		for seed := int64(0); seed < 25; seed++ {
+			rng := rand.New(rand.NewSource(seed))
+			got := mergeFeaturedOrder(nil, pool, 4, rng)
+			key := ""
+			for _, d := range got {
+				key += d.Slug + ","
+			}
+			orderings[key] = true
+		}
+		if len(orderings) < 2 {
+			t.Fatalf("fill order never varied across 25 seeds — shuffle not applied")
 		}
 	})
 
 	t.Run("limit larger than pool caps at pool size", func(t *testing.T) {
-		got := mergeFeaturedOrder(nil, pool, 12)
+		got := mergeFeaturedOrder(nil, pool, 12, nil)
 		if len(got) != len(pool) {
 			t.Fatalf("len = %d want %d", len(got), len(pool))
 		}
