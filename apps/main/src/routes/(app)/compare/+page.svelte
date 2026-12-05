@@ -18,7 +18,7 @@
 	import AiQuickPanel from '#lib/components/compare/AiQuickPanel.svelte';
 	import FieldPoolPicker from '#lib/components/compare/FieldPoolPicker.svelte';
 	import { groupTypesByFamily } from '#lib/components/compare/compareFamilies.js';
-	import CompareCategoryCard from '#lib/components/compare/CompareCategoryCard.svelte';
+	import { CategoryTile } from '#lib/components/ui/index.js';
 	import ComparisonVsCard from '#lib/components/compare/ComparisonVsCard.svelte';
 	import { badgeFor } from '#lib/components/compare/compareBadge.js';
 	import JceSelect from '#lib/components/ui/JceSelect.svelte';
@@ -323,7 +323,7 @@
 	// first member type and the in-workspace sibling switcher covers the rest.
 	// The grid shows exactly three rows (6 tiles mobile / 12 desktop); the
 	// "All categories" dialog lists everything in a scrollable view.
-	interface CategoryTile {
+	interface CategoryTileModel {
 		icon: Component;
 		tint: string;
 		name: string;
@@ -333,7 +333,7 @@
 	}
 	const CATEGORY_TILES_DESKTOP = 12;
 	const CATEGORY_TILES_MOBILE = 6;
-	let categoryTiles = $derived<CategoryTile[]>([
+	let categoryTiles = $derived<CategoryTileModel[]>([
 		...familyGroups.groups.map((g) => ({
 			icon: g.family.icon,
 			tint: g.family.tint,
@@ -1006,7 +1006,7 @@
 
 			<div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
 				{#each visibleTiles as tile, i (tile.href)}
-					<CompareCategoryCard
+					<CategoryTile
 						icon={tile.icon}
 						tint={tile.tint}
 						name={tile.name}
@@ -1282,7 +1282,7 @@
 	{#snippet children()}
 		<div class="grid max-h-[65vh] grid-cols-1 gap-3 overflow-y-auto sm:grid-cols-2">
 			{#each categoryTiles as tile (tile.href)}
-				<CompareCategoryCard
+				<CategoryTile
 					icon={tile.icon}
 					tint={tile.tint}
 					name={tile.name}

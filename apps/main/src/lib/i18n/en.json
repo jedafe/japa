@@ -7829,6 +7829,8 @@
 	"wiki.guides_meta_title": "{name} Guides — {site}",
 	"wiki.guides_tab": "Guides",
 	"wiki.guides_title": "{name} Guides",
+	"wiki.guides_count": "{count} guides",
+	"wiki.guides_count_one": "{count} guide",
 	"wiki.heading": "Wiki",
 	"wiki.helpful_error": "Could not save your vote. Please try again.",
 	"wiki.helpful_label": "Was this page helpful?",

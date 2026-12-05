@@ -9,6 +9,8 @@ export { default as RelativeTime } from './RelativeTime.svelte';
 export { default as FollowButton } from './FollowButton.svelte';
 export { default as SpaceJoinButton } from './SpaceJoinButton.svelte';
 export { default as PaginationControls } from './PaginationControls.svelte';
+export { default as CategoryTile } from './CategoryTile.svelte';
+export { default as CardRail } from './CardRail.svelte';
 export { default as DirectoryCard } from './DirectoryCard.svelte';
 export type { CardMetaItem } from './DirectoryCard.svelte';
 export { default as SelectField } from './SelectField.svelte';

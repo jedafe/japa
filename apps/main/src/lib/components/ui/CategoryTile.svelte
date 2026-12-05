@@ -1,6 +1,7 @@
 <script lang="ts">
-	/** Category tile for the /compare landing: tinted icon chip, name,
-	 *  subcategory subtitle, optional comparison count, trailing chevron. */
+	/** Generic category tile: tinted icon chip, name, subtitle, optional
+	 *  count, trailing chevron. Extracted from the compare landing for reuse
+	 *  across directory surfaces (compare, wiki topics, §80 Hub UX). */
 	import { Check, ChevronRight } from 'lucide-svelte';
 	import type { Component } from 'svelte';
 
