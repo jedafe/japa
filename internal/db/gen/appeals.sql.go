@@ -305,7 +305,7 @@ func (q *Queries) GetAppealByID(ctx context.Context, id pgtype.UUID) (GetAppealB
 
 const getCommentForAppeal = `-- name: GetCommentForAppeal :one
 SELECT id, author_user_id, status,
- left(COALESCE((SELECT string_agg(n #>> '{}', ' ') FROM jsonb_path_query(body, '$.**.text') AS n), ''), 80) AS excerpt
+ left(COALESCE(wiki_tiptap_text(body), ''), 80) AS excerpt
 FROM comments
 WHERE id = $1 AND deleted_at IS NULL
 `
@@ -1556,7 +1556,7 @@ func (q *Queries) ListAppealableReferrals(ctx context.Context, userID pgtype.UUI
 
 const listAppealableRemovedComments = `-- name: ListAppealableRemovedComments :many
 SELECT id, content_id,
- left(COALESCE((SELECT string_agg(n #>> '{}', ' ') FROM jsonb_path_query(body, '$.**.text') AS n), ''), 120) AS excerpt
+ left(COALESCE(wiki_tiptap_text(body), ''), 120) AS excerpt
 FROM comments
 WHERE author_user_id = $1 AND status = 'removed' AND deleted_at IS NULL
 ORDER BY updated_at DESC

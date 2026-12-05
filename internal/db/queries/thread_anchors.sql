@@ -161,8 +161,7 @@ LEFT JOIN LATERAL (
     LEFT JOIN LATERAL (
         SELECT regexp_split_to_array(btrim(COALESCE(
             NULLIF(btrim(wr.summary), ''),
-            (SELECT string_agg(t.txt #>> '{}', ' ')
-             FROM jsonb_path_query(wr.content, '$.**.text ? (@.type() == "string")') AS t(txt)),
+            wiki_tiptap_text(wr.content),
             '')), '\s+') AS words
     ) x ON true
     WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL

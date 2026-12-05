@@ -828,8 +828,7 @@ LEFT JOIN LATERAL (
            COALESCE(wr.summary, left(btrim(COALESCE(x.excerpt_text, '')), 200), '') AS excerpt
     FROM wiki_revisions wr
     LEFT JOIN LATERAL (
-        SELECT string_agg(t.txt #>> '{}', ' ') AS excerpt_text
-        FROM jsonb_path_query(wr.content, '$.**.text ? (@.type() == "string")') AS t(txt)
+        SELECT wiki_tiptap_text(wr.content) AS excerpt_text
     ) x ON true
     WHERE wr.wiki_page_id = wp.id AND wr.deleted_at IS NULL
     ORDER BY wr.created_at DESC

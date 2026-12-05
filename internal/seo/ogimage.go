@@ -189,11 +189,7 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 			                AND wr.status = 'approved' AND wr.kind <> 'fields'
 			                AND wr.deleted_at IS NULL
 			               WHERE wp.space_id = s.id AND wp.is_active AND wp.deleted_at IS NULL
-			                 AND (CASE WHEN jsonb_typeof(wr.content) = 'string'
-			                      THEN array_length(string_to_array(trim(wr.content #>> '{}'), ' '), 1)
-			                      ELSE (SELECT COALESCE(SUM(array_length(string_to_array(trim(t #>> '{}'), ' '), 1)), 0)
-			                            FROM jsonb_path_query(wr.content, 'lax $.**.text') AS x(t))
-			                      END) >= $2))`,
+			                 AND wiki_revision_word_count(wr.content) >= $2))`,
 			slug, minWords).Scan(&name)
 		if err != nil || name == "" {
 			return nil

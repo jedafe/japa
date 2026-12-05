@@ -1974,13 +1974,11 @@ func (s *Store) ListTypeParentIDs(ctx context.Context, spaceTypeID pgtype.UUID) 
 }
 
 // wikiRevisionWordsSQL counts a revision's words for the §43 min-words
-// floor. Content is JSONB: TipTap docs count words across all text nodes;
-// a bare JSON string (plain-text fallback) is counted as a single blob.
-const wikiRevisionWordsSQL = `CASE WHEN jsonb_typeof(wr.content) = 'string'
-	THEN array_length(string_to_array(trim(wr.content #>> '{}'), ' '), 1)
-	ELSE (SELECT COALESCE(SUM(array_length(string_to_array(trim(t #>> '{}'), ' '), 1)), 0)
-	      FROM jsonb_path_query(wr.content, 'lax $.**.text') AS x(t))
-	END`
+// floor. Migration 001297's immutable wiki_revision_word_count mirrors the
+// Go reference (bots.TipTapText + strings.Fields) — the pre-fix expression
+// double-counted TipTap text nodes through the jsonpath ** accessor, so
+// batch gates disagreed with the detail endpoint on borderline pages.
+const wikiRevisionWordsSQL = `wiki_revision_word_count(wr.content)`
 
 // HasApprovedPage reports whether the space has at least one active page with
 // an approved non-fields revision meeting the §43 min-words threshold.
