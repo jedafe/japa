@@ -151,3 +151,15 @@ func TestClampWikiMinWords(t *testing.T) {
 		t.Fatalf("the cap itself is exact, got %d", got)
 	}
 }
+
+func TestTopicLabelForDisplay_MidLabelToken(t *testing.T) {
+	t.Parallel()
+	// Mid-label tokens must not leak the raw placeholder either — the
+	// prefix-only strip left "Embassies & Consulates in {name}" visible.
+	if got := topicLabelForDisplay("Embassies & Consulates in {name}"); got == "Embassies & Consulates in {name}" || strings.Contains(got, "{name}") {
+		t.Fatalf("mid-label token must be stripped, got %q", got)
+	}
+	if got := topicLabelForDisplay("{name} Cities"); got != "Cities" {
+		t.Fatalf("prefix token still stripped, got %q", got)
+	}
+}

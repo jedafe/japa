@@ -34,10 +34,13 @@ type GuideCategoryResolver interface {
 // to annotate each topic row (§80 Topics amendment).
 func (s *Service) SetGuideCategoryResolver(r GuideCategoryResolver) { s.guideResolver = r }
 
-// topicLabelForDisplay strips the literal "{name} " host-template prefix
-// (migration 000910) — a cross-destination topic has no host name.
+// topicLabelForDisplay strips the "{name}" host-template token labels like
+// "{name} Universities" or "Embassies & Consulates in {name}" carry — a
+// cross-destination topic has no host name to expand it against. Same
+// semantics as bareNameTokenLabel: every occurrence removed (mid-label
+// included), whitespace runs normalized.
 func topicLabelForDisplay(label string) string {
-	return strings.TrimSpace(strings.TrimPrefix(label, "{name} "))
+	return bareNameTokenLabel(label)
 }
 
 // humanizeTopicToken is the fallback label when no enabled wiki type
