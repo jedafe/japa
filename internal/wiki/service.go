@@ -242,6 +242,10 @@ type WikiDestinationDTO struct {
 	// space's free-text excerpt for card subtitles.
 	LogoURL     string `json:"logo_url,omitempty"`
 	Description string `json:"description,omitempty"`
+	// §80 Hub UX — HeaderURL resolves spaces.header_image_id to a 640×360
+	// webp crop — the photo-first card art. Both image fields resolve from
+	// one ListMediaByIDs batch per page of rows (never per-row).
+	HeaderURL string `json:"header_url,omitempty"`
 }
 
 // WikiRevisionDTO is the API response shape for a revision. The §80 community
@@ -575,19 +579,57 @@ func (s *Service) SetPermissionChecker(pc permissionChecker) { s.perms = pc }
 // logo_url stays empty when unwired.
 func (s *Service) SetMediaResolver(m mediaURLResolver) { s.media = m }
 
-// resolveLogoURL resolves a space logo to a 128×128 webp imgproxy URL —
-// mirrors spaces.Handlers.resolveLogoURL; best-effort, never errors.
-func (s *Service) resolveLogoURL(ctx context.Context, logoMediaID pgtype.UUID) string {
-	if !logoMediaID.Valid || s.media == nil {
-		return ""
+// destinationMediaIDs collects the distinct valid media ids (logo + header)
+// across a page of destination rows — the input to one ListMediaByIDs batch.
+// Pure function so the dedupe/skip-invalid contract is unit-testable (§80
+// Hub UX).
+func destinationMediaIDs(dests []WikiDestination) []pgtype.UUID {
+	seen := make(map[pgtype.UUID]struct{}, len(dests)*2)
+	ids := make([]pgtype.UUID, 0, len(dests)*2)
+
+	for _, d := range dests {
+		for _, mid := range []pgtype.UUID{d.LogoMediaID, d.HeaderMediaID} {
+			if !mid.Valid {
+				continue
+			}
+
+			if _, dup := seen[mid]; dup {
+				continue
+			}
+
+			seen[mid] = struct{}{}
+			ids = append(ids, mid)
+		}
 	}
 
-	m, err := s.media.GetMedia(ctx, logoMediaID)
+	return ids
+}
+
+// destinationMediaBatch fetches every media row a page of destinations
+// references in ONE query — the directoryChildImages pattern; nil map on any
+// failure (card art is best-effort, never a request error).
+func (s *Service) destinationMediaBatch(ctx context.Context, dests []WikiDestination) map[pgtype.UUID]*gen.Medium {
+	if s.media == nil {
+		return nil
+	}
+
+	ids := destinationMediaIDs(dests)
+	if len(ids) == 0 {
+		return nil
+	}
+
+	rows, err := s.store.ListMediaByIDs(ctx, ids)
 	if err != nil {
-		return ""
+		slog.Warn("wiki: destinations media batch failed", "error", err)
+		return nil
 	}
 
-	return s.media.GetMediaURL(&m, media.ImageProxyOpts{Width: 128, Height: 128, Format: "webp"})
+	byID := make(map[pgtype.UUID]*gen.Medium, len(rows))
+	for i := range rows {
+		byID[rows[i].ID] = &rows[i]
+	}
+
+	return byID
 }
 
 // Enabled checks whether the wiki feature is enabled for the given platform.
@@ -683,6 +725,24 @@ func (s *Service) GetWikiDestinations(ctx context.Context, level, parentSlug, re
 
 	dtos := make([]WikiDestinationDTO, 0, len(dests))
 
+	// Card art resolves only on paginated responses (the landing/directory
+	// grids) — unpaginated callers (sidebar "popular places", autocomplete)
+	// don't render it. One batch query serves the whole page; the URL
+	// signing itself is in-memory.
+	var mediaByID map[pgtype.UUID]*gen.Medium
+	if paginate {
+		mediaByID = s.destinationMediaBatch(ctx, dests)
+	}
+
+	signArt := func(id pgtype.UUID, opts media.ImageProxyOpts) string {
+		m := mediaByID[id]
+		if m == nil || s.media == nil {
+			return ""
+		}
+
+		return s.media.GetMediaURL(m, opts)
+	}
+
 	for _, d := range dests {
 		dto := WikiDestinationDTO{
 			SpaceID:   d.SpaceID.String(),
@@ -691,12 +751,10 @@ func (s *Service) GetWikiDestinations(ctx context.Context, level, parentSlug, re
 			Level:     d.Level,
 			PageCount: d.PageCount,
 		}
-		// Logo resolution is one media lookup per row — only worth it on
-		// paginated responses (the landing grid). Unpaginated callers
-		// (sidebar "popular places", directory search) don't render it and
-		// would pay an N+1 per request.
+
 		if paginate {
-			dto.LogoURL = s.resolveLogoURL(ctx, d.LogoMediaID)
+			dto.LogoURL = signArt(d.LogoMediaID, media.ImageProxyOpts{Width: 128, Height: 128, Format: "webp"})
+			dto.HeaderURL = signArt(d.HeaderMediaID, media.ImageProxyOpts{Width: 640, Height: 360, Format: "webp"})
 		}
 
 		if d.GeoCode != nil {

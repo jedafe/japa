@@ -1625,3 +1625,41 @@ func TestApproveRevisionByIDFiresLifecycleHook(t *testing.T) {
 		t.Fatalf("lifecycle hook calls = %d, want 1", calls)
 	}
 }
+
+// TestDestinationMediaIDs_CollectsDeduped — the batch input for destination
+// card art must cover logo AND header ids exactly once each, skipping rows
+// with unset media. One ListMediaByIDs serves the whole page — a missed id
+// renders a broken card; a duplicated id wastes batch width.
+func TestDestinationMediaIDs_CollectsDeduped(t *testing.T) {
+	logo1 := mustUUID(t, genUUIDText(t))
+	header1 := mustUUID(t, genUUIDText(t))
+	shared := mustUUID(t, genUUIDText(t))
+
+	dests := []WikiDestination{
+		{Slug: "both", LogoMediaID: logo1, HeaderMediaID: header1},
+		{Slug: "logo-only", LogoMediaID: logo1},                  // duplicate id across rows
+		{Slug: "same-image", LogoMediaID: shared, HeaderMediaID: shared}, // same media twice in one row
+		{Slug: "bare"},                                           // no media at all
+		{Slug: "header-only", HeaderMediaID: header1},            // duplicate header id
+	}
+
+	ids := destinationMediaIDs(dests)
+
+	got := make(map[pgtype.UUID]int, len(ids))
+	for _, id := range ids {
+		if !id.Valid {
+			t.Fatal("collected an invalid (zero) uuid — unset media must be skipped")
+		}
+		got[id]++
+	}
+
+	for _, want := range []pgtype.UUID{logo1, header1, shared} {
+		if got[want] != 1 {
+			t.Fatalf("id %s collected %d times, want exactly 1 (ids=%v)", want, got[want], ids)
+		}
+	}
+
+	if len(ids) != 3 {
+		t.Fatalf("collected %d ids, want 3 distinct: %v", len(ids), ids)
+	}
+}

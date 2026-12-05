@@ -131,19 +131,21 @@ type AdminWikiPageWithSpace struct {
 
 // WikiDestination is a wiki-bearing space with its active wiki page count.
 // Region is set on country-level spaces and mirrors the spaces.region value
-// (Africa, Americas, Asia, Europe, Oceania). LogoMediaID + Description feed
-// the §80 Reader UX card fields (logo_url resolved via the media service).
+// (Africa, Americas, Asia, Europe, Oceania). LogoMediaID + HeaderMediaID +
+// Description feed the §80 Reader UX / Hub UX card fields (logo_url and
+// header_url resolved via the media service in one batch per page of rows).
 // //nolint:revive // exported: stutter naming is intentional.
 type WikiDestination struct {
-	SpaceID     pgtype.UUID
-	Slug        string
-	Name        string
-	GeoCode     *string
-	Region      *string
-	Level       string
-	LogoMediaID pgtype.UUID
-	Description *string
-	PageCount   int64
+	SpaceID       pgtype.UUID
+	Slug          string
+	Name          string
+	GeoCode       *string
+	Region        *string
+	Level         string
+	LogoMediaID   pgtype.UUID
+	HeaderMediaID pgtype.UUID
+	Description   *string
+	PageCount     int64
 }
 
 // WikiRevision represents a single revision row.
@@ -494,15 +496,16 @@ func (s *Store) ListWikiDestinations(ctx context.Context, level, parentSlug, reg
 	out := make([]WikiDestination, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, WikiDestination{
-			SpaceID:     r.ID,
-			Slug:        r.Slug,
-			Name:        r.Name,
-			GeoCode:     r.GeoCode,
-			Region:      r.Region,
-			Level:       r.Level,
-			LogoMediaID: r.LogoMediaID,
-			Description: r.Description,
-			PageCount:   r.PageCount,
+			SpaceID:       r.ID,
+			Slug:          r.Slug,
+			Name:          r.Name,
+			GeoCode:       r.GeoCode,
+			Region:        r.Region,
+			Level:         r.Level,
+			LogoMediaID:   r.LogoMediaID,
+			HeaderMediaID: r.HeaderImageID,
+			Description:   r.Description,
+			PageCount:     r.PageCount,
 		})
 	}
 

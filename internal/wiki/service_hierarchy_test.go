@@ -2438,3 +2438,37 @@ func TestComputeDirectory_EntityChildren(t *testing.T) {
 		t.Fatalf("program slug missing: %+v", kids[0])
 	}
 }
+
+// TestListWikiDestinations_CarriesHeaderImageID — the §80 Hub UX card-photo
+// field: header_image_id must round-trip through the destination listing so
+// the service layer can batch-resolve it (never per-row).
+func TestListWikiDestinations_CarriesHeaderImageID(t *testing.T) {
+	t.Parallel()
+
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	hf := seedHierarchyFixture(t, ctx, database)
+
+	spaceID, slug := seedSpaceOfType(t, ctx, database, hf.typeID, "hdr")
+	headerID := mustUUID(t, genUUID(t, ctx, database))
+
+	if _, err := database.Writer.Exec(ctx,
+		`UPDATE spaces SET header_image_id = $1 WHERE id = $2`, headerID, spaceID); err != nil {
+		t.Fatalf("set header image: %v", err)
+	}
+
+	// Narrow by the unique slug fragment — the shared test DB carries
+	// thousands of unrelated destinations.
+	dests, err := store.ListWikiDestinations(ctx, "", "", "", slug, "", false, false, "name", 0, 0)
+	if err != nil {
+		t.Fatalf("list destinations: %v", err)
+	}
+
+	if len(dests) != 1 {
+		t.Fatalf("destinations matching %q: got %d want 1", slug, len(dests))
+	}
+
+	if dests[0].HeaderMediaID != headerID {
+		t.Fatalf("header media id = %v, want %v", dests[0].HeaderMediaID, headerID)
+	}
+}

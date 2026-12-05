@@ -187,7 +187,7 @@ WITH RECURSIVE subtree AS (
     WHERE st.depth < 3
 )
 SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
-       sp.logo_media_id, sp.description,
+       sp.logo_media_id, sp.header_image_id, sp.description,
        -- "Guides" = pages with real prose — a seeded stub has zero
        -- revisions, so requiring one approved non-fields revision keeps
        -- the badge from reporting the uniform stub count as guides.
@@ -224,7 +224,7 @@ WHERE sp.status = 'active'
   -- ListWikiDirectoryChildren descends, resolved once for the whole scan.
   AND (@within::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
 GROUP BY sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
-         sp.logo_media_id, sp.description
+         sp.logo_media_id, sp.header_image_id, sp.description
 HAVING (NOT @has_wiki::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
 -- §wiki-seo guest surface — ?has_content=true hides spaces whose pages are
 -- all seeded stubs (zero approved prose revisions); guests see only

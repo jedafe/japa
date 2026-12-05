@@ -3073,7 +3073,7 @@ WITH RECURSIVE subtree AS (
     WHERE st.depth < 3
 )
 SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
-       sp.logo_media_id, sp.description,
+       sp.logo_media_id, sp.header_image_id, sp.description,
        -- "Guides" = pages with real prose — a seeded stub has zero
        -- revisions, so requiring one approved non-fields revision keeps
        -- the badge from reporting the uniform stub count as guides.
@@ -3110,7 +3110,7 @@ WHERE sp.status = 'active'
   -- ListWikiDirectoryChildren descends, resolved once for the whole scan.
   AND ($5::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
 GROUP BY sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
-         sp.logo_media_id, sp.description
+         sp.logo_media_id, sp.header_image_id, sp.description
 HAVING (NOT $6::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
 AND (NOT $7::bool OR COUNT(wp.id) FILTER (
     WHERE wp.is_active = true AND EXISTS (
@@ -3150,15 +3150,16 @@ type ListWikiDestinationsParams struct {
 }
 
 type ListWikiDestinationsRow struct {
-	ID          pgtype.UUID `json:"id"`
-	Slug        string      `json:"slug"`
-	Name        string      `json:"name"`
-	GeoCode     *string     `json:"geo_code"`
-	Region      *string     `json:"region"`
-	Level       string      `json:"level"`
-	LogoMediaID pgtype.UUID `json:"logo_media_id"`
-	Description *string     `json:"description"`
-	PageCount   int64       `json:"page_count"`
+	ID            pgtype.UUID `json:"id"`
+	Slug          string      `json:"slug"`
+	Name          string      `json:"name"`
+	GeoCode       *string     `json:"geo_code"`
+	Region        *string     `json:"region"`
+	Level         string      `json:"level"`
+	LogoMediaID   pgtype.UUID `json:"logo_media_id"`
+	HeaderImageID pgtype.UUID `json:"header_image_id"`
+	Description   *string     `json:"description"`
+	PageCount     int64       `json:"page_count"`
 }
 
 // Wiki-type-driven destination list (§80 Wiki Types amendment): the base set
@@ -3203,6 +3204,7 @@ func (q *Queries) ListWikiDestinations(ctx context.Context, arg ListWikiDestinat
 			&i.Region,
 			&i.Level,
 			&i.LogoMediaID,
+			&i.HeaderImageID,
 			&i.Description,
 			&i.PageCount,
 		); err != nil {
