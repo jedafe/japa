@@ -1,0 +1,88 @@
+package wiki
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestTopicLabelForDisplay_StripsNameToken(t *testing.T) {
+	if got := topicLabelForDisplay("{name} Visa Routes"); got != "Visa Routes" {
+		t.Fatalf("want token stripped, got %q", got)
+	}
+	if got := topicLabelForDisplay("Cost of Living"); got != "Cost of Living" {
+		t.Fatalf("plain label must pass through, got %q", got)
+	}
+}
+
+func TestHumanizeTopicToken(t *testing.T) {
+	if got := humanizeTopicToken("cost_of_living"); got != "Cost Of Living" {
+		t.Fatalf("want title-cased token, got %q", got)
+	}
+	if got := humanizeTopicToken("overview"); got != "Overview" {
+		t.Fatalf("single word passes through title-cased, got %q", got)
+	}
+}
+
+func TestMergeTopicRows_DropsZeroCountAndSorts(t *testing.T) {
+	counts := []topicCountRow{
+		{Category: "cost_of_living", PageCount: 5, SpaceCount: 2},
+		{Category: "overview", PageCount: 9, SpaceCount: 8},
+		{Category: "ghost", PageCount: 0, SpaceCount: 0},
+	}
+	presentation := map[string]topicPresentationRow{
+		"cost_of_living": {Label: "Cost of Living", Icon: "wallet"},
+		// overview has NO presentation row — exercises the humanized fallback
+	}
+
+	out := mergeTopicRows(counts, presentation, nil)
+
+	if len(out) != 2 {
+		t.Fatalf("zero-count rows must drop — want 2 rows, got %d", len(out))
+	}
+	// overview first: higher page_count wins even without a presentation row
+	if out[0].Category != "overview" {
+		t.Fatalf("want overview first by count, got %q", out[0].Category)
+	}
+	if out[0].Label != "Overview" {
+		t.Fatalf("missing presentation must fall back to humanized token, got %q", out[0].Label)
+	}
+	if out[1].Category != "cost_of_living" || out[1].Label != "Cost of Living" || out[1].Icon != "wallet" {
+		t.Fatalf("presentation row must map through, got %+v", out[1])
+	}
+	if out[1].GuideCategories == nil {
+		t.Fatal("guide_categories must never be nil — empty array, not null")
+	}
+}
+
+func TestMergeTopicRows_LabelTiebreak(t *testing.T) {
+	counts := []topicCountRow{
+		{Category: "zzz", PageCount: 4, SpaceCount: 1},
+		{Category: "aaa", PageCount: 4, SpaceCount: 1},
+	}
+	presentation := map[string]topicPresentationRow{
+		"zzz": {Label: "Alpha"},
+		"aaa": {Label: "Zulu"},
+	}
+
+	out := mergeTopicRows(counts, presentation, nil)
+
+	// Equal counts → label ASC tiebreak: "Alpha" (zzz) before "Zulu" (aaa)
+	if out[0].Category != "zzz" {
+		t.Fatalf("label tiebreak failed — want zzz first, got %q", out[0].Category)
+	}
+}
+
+func TestMergeTopicRows_GuideCategoriesResolve(t *testing.T) {
+	counts := []topicCountRow{{Category: "visas", PageCount: 3, SpaceCount: 1}}
+	resolver := func(cat string) []string {
+		if cat == "visas" {
+			return []string{"immigration"}
+		}
+		return nil
+	}
+
+	out := mergeTopicRows(counts, nil, resolver)
+	if !reflect.DeepEqual(out[0].GuideCategories, []string{"immigration"}) {
+		t.Fatalf("resolver output must land on the row, got %v", out[0].GuideCategories)
+	}
+}

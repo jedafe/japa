@@ -1992,6 +1992,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Ref: japaconnect-engineering/sections/80-destination-wiki.md (ADR-088)
 	wikiStore := wiki.NewStore(database)
 	wikiService := wiki.NewService(wikiStore, settingsService)
+	wikiService.SetGuideCategoryResolver(contentService) // §80 Topics amendment — guide_categories annotation
 	wikiService.SetFeatureChecker(featureChecker)
 	wikiHandlers := wiki.NewHandlers(wikiService, settingsService)
 
@@ -9206,6 +9207,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.Get("/wiki/categories", wikiHandlers.HandleGetCategories)
 				r.Get("/wiki/destinations", wikiHandlers.HandleGetDestinations)
 				r.Get("/wiki/featured-destinations", wikiHandlers.HandleListFeaturedDestinations)
+				r.Get("/wiki/topics", wikiHandlers.HandleListTopics)
 				// §80 Wiki Types: enabled wiki types for navigation/filters.
 				r.Get("/wiki/types", wikiHandlers.HandleListWikiTypes)
 				// §80 Entity Directory: kind index + per-kind listing —

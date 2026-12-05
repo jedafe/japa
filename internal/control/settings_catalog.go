@@ -626,6 +626,7 @@ var settingsCatalog = map[string]settingMeta{
 	"wiki.directory_default_limit":      {Type: "int", DefaultValue: "200", Min: 1, Description: "Default entity cap for wiki directory listings when no explicit limit is given (§80).", Panel: "control"},
 	"wiki.suggest.max_ops_per_revision": {Type: "int", DefaultValue: "50", Min: 1, Description: "Maximum structured field ops allowed in a single suggested revision (§80).", Panel: "control"},
 	"wiki.entity_index_cache_ttl_seconds": {Type: "int", DefaultValue: "300", Min: 0, Description: "Seconds wiki entity-index Valkey cache entries live before refresh (§80).", Panel: "control"},
+	"wiki.topics_cache_ttl_seconds":          {Type: "int", DefaultValue: "300", Min: 0, Description: "Seconds wiki topics Valkey cache entries live before refresh (§80).", Panel: "control"},
 	"wiki.featured_destination_slugs":     {Type: "json", DefaultValue: "[]", Description: "Curated space slugs for the wiki featured-destination carousel, in display order; empty = top-by-page_count fallback (§80).", Panel: "control"},
 
 	// Scam Alert Board (§81, ADR-089)

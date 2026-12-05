@@ -605,6 +605,19 @@ func (h *Handlers) HandleListFeaturedDestinations(w http.ResponseWriter, r *http
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": dests})
 }
 
+// HandleListTopics handles GET /wiki/topics — the cached cross-destination
+// category aggregation (§80 Topics amendment). Public, no query params.
+func (h *Handlers) HandleListTopics(w http.ResponseWriter, r *http.Request) {
+	topics, err := h.service.ListTopics(r.Context())
+	if err != nil {
+		slog.Error("wiki: topics failed", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "topics_failed", "Failed to get wiki topics")
+		return
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": topics})
+}
+
 // HandlePageFeedback handles POST /wiki/:space_slug/:page_slug/feedback —
 // the member's "Was this page helpful?" vote (§80 Reader UX). Body:
 // {vote: "up"|"down"|""} — an empty vote retracts a prior vote. Requires

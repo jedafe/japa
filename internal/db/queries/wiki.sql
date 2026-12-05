@@ -255,6 +255,38 @@ ORDER BY
     sp.name ASC
 LIMIT NULLIF(@page_limit::int, 0) OFFSET @page_offset;
 
+-- name: ListWikiTopicCounts :many
+-- §80 Topics amendment: cross-type aggregation of wiki pages per category
+-- token. Space-bound pages only (entity-bound pages are a /wiki/e surface).
+-- "Pages with real prose" mirrors the destination page_count rule — a
+-- seeded stub has no approved non-fields revision.
+SELECT wp.category,
+       COUNT(DISTINCT wp.id) AS page_count,
+       COUNT(DISTINCT wp.space_id) AS space_count
+FROM wiki_pages wp
+JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+WHERE wp.is_active = true
+  AND wp.deleted_at IS NULL
+  AND wp.category <> ''
+  AND EXISTS (
+      SELECT 1 FROM wiki_revisions wr
+      WHERE wr.wiki_page_id = wp.id
+        AND wr.status = 'approved'
+        AND wr.kind <> 'fields'
+        AND wr.deleted_at IS NULL
+  )
+GROUP BY wp.category;
+
+-- name: ListWikiTopicPresentation :many
+-- Label/icon per category token: the declaring row of the earliest-positioned
+-- enabled wiki type (ties broken by category position, then label).
+SELECT DISTINCT ON (wtc2.category)
+       wtc2.category, wtc2.label, wtc2.icon
+FROM wiki_type_categories wtc2
+JOIN wiki_type_configs wtc ON wtc.space_type_id = wtc2.space_type_id AND wtc.enabled = true
+ORDER BY wtc2.category, wtc.position ASC, wtc2.position ASC, wtc2.label ASC;
+
 -- name: ListWikiFeaturedDestinationCandidates :many
 -- §80 Hub UX: candidate pool for the featured-destination carousel — every
 -- enabled destination with its prose-bearing page count, ordered most

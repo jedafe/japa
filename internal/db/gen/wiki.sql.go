@@ -3894,6 +3894,92 @@ func (q *Queries) ListWikiSeedSpaceIDs(ctx context.Context) ([]pgtype.UUID, erro
 	return items, nil
 }
 
+const listWikiTopicCounts = `-- name: ListWikiTopicCounts :many
+SELECT wp.category,
+       COUNT(DISTINCT wp.id) AS page_count,
+       COUNT(DISTINCT wp.space_id) AS space_count
+FROM wiki_pages wp
+JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+WHERE wp.is_active = true
+  AND wp.deleted_at IS NULL
+  AND wp.category <> ''
+  AND EXISTS (
+      SELECT 1 FROM wiki_revisions wr
+      WHERE wr.wiki_page_id = wp.id
+        AND wr.status = 'approved'
+        AND wr.kind <> 'fields'
+        AND wr.deleted_at IS NULL
+  )
+GROUP BY wp.category
+`
+
+type ListWikiTopicCountsRow struct {
+	Category   string `json:"category"`
+	PageCount  int64  `json:"page_count"`
+	SpaceCount int64  `json:"space_count"`
+}
+
+// §80 Topics amendment: cross-type aggregation of wiki pages per category
+// token. Space-bound pages only (entity-bound pages are a /wiki/e surface).
+// "Pages with real prose" mirrors the destination page_count rule — a
+// seeded stub has no approved non-fields revision.
+func (q *Queries) ListWikiTopicCounts(ctx context.Context) ([]ListWikiTopicCountsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiTopicCounts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiTopicCountsRow
+	for rows.Next() {
+		var i ListWikiTopicCountsRow
+		if err := rows.Scan(&i.Category, &i.PageCount, &i.SpaceCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiTopicPresentation = `-- name: ListWikiTopicPresentation :many
+SELECT DISTINCT ON (wtc2.category)
+       wtc2.category, wtc2.label, wtc2.icon
+FROM wiki_type_categories wtc2
+JOIN wiki_type_configs wtc ON wtc.space_type_id = wtc2.space_type_id AND wtc.enabled = true
+ORDER BY wtc2.category, wtc.position ASC, wtc2.position ASC, wtc2.label ASC
+`
+
+type ListWikiTopicPresentationRow struct {
+	Category string  `json:"category"`
+	Label    string  `json:"label"`
+	Icon     *string `json:"icon"`
+}
+
+// Label/icon per category token: the declaring row of the earliest-positioned
+// enabled wiki type (ties broken by category position, then label).
+func (q *Queries) ListWikiTopicPresentation(ctx context.Context) ([]ListWikiTopicPresentationRow, error) {
+	rows, err := q.db.Query(ctx, listWikiTopicPresentation)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiTopicPresentationRow
+	for rows.Next() {
+		var i ListWikiTopicPresentationRow
+		if err := rows.Scan(&i.Category, &i.Label, &i.Icon); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pruneWikiRevisions = `-- name: PruneWikiRevisions :exec
 UPDATE wiki_revisions wr
 SET deleted_at = now()

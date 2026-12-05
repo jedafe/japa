@@ -1339,3 +1339,28 @@ func (s *Service) DeleteWikiPageTemplate(ctx context.Context, idStr string) erro
 
 	return s.store.DeletePageTemplate(ctx, id)
 }
+
+// WikiTopicDTO is one row of the /wiki/topics aggregation (§80 Topics
+// amendment). GuideCategories carries the resolved boost list so topic
+// pages can query /content without duplicating the server-side map.
+type WikiTopicDTO struct {
+	Category        string   `json:"category"`
+	Label           string   `json:"label"`
+	Icon            string   `json:"icon,omitempty"`
+	PageCount       int64    `json:"page_count"`
+	SpaceCount      int64    `json:"space_count"`
+	GuideCategories []string `json:"guide_categories"`
+}
+
+// topicCountRow is one aggregation row — pages/spaces per category token.
+type topicCountRow struct {
+	Category   string
+	PageCount  int64
+	SpaceCount int64
+}
+
+// topicPresentationRow is the label/icon a wiki type declares for a token.
+type topicPresentationRow struct {
+	Label string
+	Icon  string
+}

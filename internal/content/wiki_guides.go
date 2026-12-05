@@ -74,6 +74,12 @@ func coerceGuideCategoryList(raw json.RawMessage) ([]string, bool) {
 // default entry; keys the setting omits keep the defaults. Unknown or
 // unmapped slugs yield only the exact-slug candidate, which matches nothing
 // when no such guide category exists — a no-op boost, never an error.
+// ResolveGuideBoostCategories exposes resolveGuideBoostCategories for the
+// wiki topics wiring (§80 Topics amendment).
+func (s *Service) ResolveGuideBoostCategories(ctx context.Context, wikiCategory string) []string {
+	return s.resolveGuideBoostCategories(ctx, wikiCategory)
+}
+
 func (s *Service) resolveGuideBoostCategories(ctx context.Context, wikiCategory string) []string {
 	wikiCategory = strings.TrimSpace(wikiCategory)
 	if wikiCategory == "" {

@@ -531,6 +531,45 @@ func (s *Store) CountWikiDestinations(ctx context.Context, level, parentSlug, re
 	return total, nil
 }
 
+// ListWikiTopicCounts aggregates wiki pages per category token across every
+// enabled wiki type (§80 Topics amendment). Space-bound pages only — the join
+// naturally excludes entity-bound pages, which are a /wiki/e surface.
+func (s *Store) ListWikiTopicCounts(ctx context.Context) ([]topicCountRow, error) {
+	rows, err := s.read.ListWikiTopicCounts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: topic counts: %w", err)
+	}
+
+	out := make([]topicCountRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, topicCountRow{Category: r.Category, PageCount: r.PageCount, SpaceCount: r.SpaceCount})
+	}
+
+	return out, nil
+}
+
+// ListWikiTopicPresentation returns the label/icon presentation row per
+// category token — the declaring row of the earliest-positioned enabled
+// wiki type (§80 Topics amendment).
+func (s *Store) ListWikiTopicPresentation(ctx context.Context) (map[string]topicPresentationRow, error) {
+	rows, err := s.read.ListWikiTopicPresentation(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: topic presentation: %w", err)
+	}
+
+	out := make(map[string]topicPresentationRow, len(rows))
+	for _, r := range rows {
+		row := topicPresentationRow{Label: r.Label}
+		if r.Icon != nil {
+			row.Icon = *r.Icon
+		}
+
+		out[r.Category] = row
+	}
+
+	return out, nil
+}
+
 // ListFeaturedDestinationCandidates returns the candidate pool for the §80
 // Hub UX featured-destination carousel: every enabled destination ordered
 // most prose-bearing-pages first (name tiebreak), capped at lim rows when

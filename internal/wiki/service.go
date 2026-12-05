@@ -379,6 +379,7 @@ type Service struct {
 	media            mediaURLResolver      // destination logo_url resolution (§80 Reader UX)
 	rag              ragIndexer            // lifecycle-driven embedding sync (§69/ADR-069)
 	fxRates          FxRateProvider        // §112 display base rates for "(base)" equivalents
+	guideResolver    GuideCategoryResolver // §80 Topics amendment — boost-category resolver (nil-safe)
 
 	// Unified-discussion spec: every wiki page gets a backing thread
 	// (contents row via thread_anchors) once it goes live — minted on

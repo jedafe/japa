@@ -532,3 +532,63 @@ func TestDeleteWikiRevision_SoftAndHard(t *testing.T) {
 		t.Fatalf("hard delete of gone row: got %v want pgx.ErrNoRows", err)
 	}
 }
+
+
+// TestListWikiTopicCounts_AggregatesAcrossTypes — the topics aggregation
+// groups pages per category token across spaces, counting only
+// prose-bearing pages (the directory's real-prose rule).
+func TestListWikiTopicCounts_AggregatesAcrossTypes(t *testing.T) {
+	t.Parallel()
+
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	hf := seedHierarchyFixture(t, ctx, database)
+	fx := seedOpsFixture(t, ctx, database)
+
+	uniq := strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8]
+	token := "topictest_" + uniq
+	spaceA, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "ta"+uniq)
+	spaceB, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "tb"+uniq)
+
+	mkPage := func(spaceID pgtype.UUID, suffix string, prose bool) {
+		pageID := mustIDF(t, ctx, database,
+			`INSERT INTO wiki_pages (id,space_id,slug,title,category,created_by) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5) RETURNING id`,
+			spaceID, "tp"+uniq+suffix, "TP "+uniq, token, fx.userID)
+		if prose {
+			mustIDF(t, ctx, database,
+				`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content','{}'::jsonb,'approved',$2) RETURNING id`,
+				pageID, fx.userID)
+		}
+	}
+	mkPage(spaceA, "a", true)
+	mkPage(spaceB, "b", true)
+	mkPage(spaceA, "stub", false) // bare row — no approved prose revision
+
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(t.Context())
+		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE submitted_by = $1`, fx.userID)
+		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id IN ($1,$2)`, spaceA, spaceB)
+	})
+
+	rows, err := store.ListWikiTopicCounts(ctx)
+	if err != nil {
+		t.Fatalf("ListWikiTopicCounts: %v", err)
+	}
+
+	found := false
+	for _, r := range rows {
+		if r.Category != token {
+			continue
+		}
+		found = true
+		if r.PageCount != 2 {
+			t.Fatalf("want 2 prose pages (stub excluded), got %d", r.PageCount)
+		}
+		if r.SpaceCount != 2 {
+			t.Fatalf("want 2 distinct spaces, got %d", r.SpaceCount)
+		}
+	}
+	if !found {
+		t.Fatalf("unique token %q missing from aggregation", token)
+	}
+}
