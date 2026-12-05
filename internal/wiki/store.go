@@ -9,8 +9,8 @@
 package wiki
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -535,7 +535,9 @@ func (s *Store) CountWikiDestinations(ctx context.Context, level, parentSlug, re
 // ListWikiTopicPages returns one page of the cross-space category listing
 // plus the total row count under the same filter lattice (§80 Topics
 // amendment). sort is pre-validated by the service: recent|popular|az.
-func (s *Store) ListWikiTopicPages(ctx context.Context, category, level, region, search, sort string, page, limit int32) ([]topicPageRow, int64, error) {
+// minWords is the §43 indexability floor — only pages whose latest
+// approved revision meets it list (the guest-readable set).
+func (s *Store) ListWikiTopicPages(ctx context.Context, category, level, region, search, sort string, page, limit, minWords int32) ([]topicPageRow, int64, error) {
 	offset := (page - 1) * limit
 	if offset < 0 {
 		offset = 0
@@ -543,6 +545,7 @@ func (s *Store) ListWikiTopicPages(ctx context.Context, category, level, region,
 
 	params := gen.ListWikiTopicPagesParams{
 		Category:   category,
+		MinWords:   minWords,
 		Level:      level,
 		Region:     region,
 		Search:     search,
@@ -558,6 +561,7 @@ func (s *Store) ListWikiTopicPages(ctx context.Context, category, level, region,
 
 	total, err := s.read.CountWikiTopicPages(ctx, gen.CountWikiTopicPagesParams{
 		Category: category,
+		MinWords: minWords,
 		Level:    level,
 		Region:   region,
 		Search:   search,
@@ -612,8 +616,10 @@ func (s *Store) LatestApprovedRevisionContents(ctx context.Context, pageIDs []pg
 // ListWikiTopicCounts aggregates wiki pages per category token across every
 // enabled wiki type (§80 Topics amendment). Space-bound pages only — the join
 // naturally excludes entity-bound pages, which are a /wiki/e surface.
-func (s *Store) ListWikiTopicCounts(ctx context.Context) ([]topicCountRow, error) {
-	rows, err := s.read.ListWikiTopicCounts(ctx)
+// minWords is the §43 indexability floor the listing applies — counts and
+// listings must agree or tiles advertise rows the topic page omits.
+func (s *Store) ListWikiTopicCounts(ctx context.Context, minWords int32) ([]topicCountRow, error) {
+	rows, err := s.read.ListWikiTopicCounts(ctx, minWords)
 	if err != nil {
 		return nil, fmt.Errorf("wiki: topic counts: %w", err)
 	}
@@ -660,6 +666,42 @@ func (s *Store) ListFeaturedDestinationCandidates(ctx context.Context, hasConten
 	})
 	if err != nil {
 		return nil, fmt.Errorf("wiki: featured destination candidates: %w", err)
+	}
+
+	out := make([]WikiDestination, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, WikiDestination{
+			SpaceID:       r.ID,
+			Slug:          r.Slug,
+			Name:          r.Name,
+			GeoCode:       r.GeoCode,
+			Region:        r.Region,
+			Level:         r.Level,
+			LogoMediaID:   r.LogoMediaID,
+			HeaderMediaID: r.HeaderImageID,
+			Description:   r.Description,
+			PageCount:     r.PageCount,
+		})
+	}
+
+	return out, nil
+}
+
+// ListFeaturedDestinationsBySlugs backfills curated carousel pins that
+// rank below the pool cutoff — without it a low-page-count curation drops
+// silently. Same active/enabled/education-guard lattice as the pool query;
+// hasContent keeps the guest prose filter honest for pins too.
+func (s *Store) ListFeaturedDestinationsBySlugs(ctx context.Context, hasContent bool, slugs []string) ([]WikiDestination, error) {
+	if len(slugs) == 0 {
+		return nil, nil
+	}
+
+	rows, err := s.read.ListWikiFeaturedDestinationsBySlugs(ctx, gen.ListWikiFeaturedDestinationsBySlugsParams{
+		Slugs:      slugs,
+		HasContent: hasContent,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wiki: featured destinations by slugs: %w", err)
 	}
 
 	out := make([]WikiDestination, 0, len(rows))

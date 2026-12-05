@@ -621,7 +621,8 @@ func (h *Handlers) HandleListTopics(w http.ResponseWriter, r *http.Request) {
 // HandleListTopicPages handles GET /wiki/topics/:category/pages — the
 // paginated cross-space listing behind /wiki/topics/{category} (§80 Topics
 // amendment). sort=recent|popular|az (default recent); unknown sorts 400.
-// Unknown-but-valid categories return an empty page, not 404.
+// Malformed category tokens 400 invalid_category; unknown-but-valid
+// categories return an empty page, not 404.
 func (h *Handlers) HandleListTopicPages(w http.ResponseWriter, r *http.Request) {
 	category := chi.URLParam(r, "category")
 	if category == "" {
@@ -651,8 +652,13 @@ func (h *Handlers) HandleListTopicPages(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	pages, total, err := h.service.ListTopicPages(r.Context(), category, level, region, search, sort, page, limit)
+	pages, total, effLimit, err := h.service.ListTopicPages(r.Context(), category, level, region, search, sort, page, limit)
 	if err != nil {
+		if errors.Is(err, ErrInvalidCategory) {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_category", "Topic category must be a lowercase slug token")
+			return
+		}
+
 		if errors.Is(err, ErrInvalidInput) {
 			errpkg.WriteError(w, http.StatusBadRequest, "invalid_input", err.Error())
 			return
@@ -663,11 +669,9 @@ func (h *Handlers) HandleListTopicPages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	effLimit := limit
-	if effLimit <= 0 {
-		effLimit = 24
-	}
-
+	// The envelope echoes the service's effective limit — never the raw
+	// request param, which the service may cap (a crafted ?limit=500 must
+	// not produce pagination math the backing query didn't honor).
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": pages,
 		"pagination": map[string]any{

@@ -6,7 +6,6 @@
 package wiki
 
 import (
-	"math/rand"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -800,7 +800,7 @@ func parseFeaturedSlugs(raw string) []string {
 			continue
 		}
 
-		if slug = strings.TrimSpace(slug); slug != "" {
+		if slug = strings.ToLower(strings.TrimSpace(slug)); slug != "" {
 			out = append(out, slug)
 		}
 	}
@@ -810,7 +810,8 @@ func parseFeaturedSlugs(raw string) []string {
 
 // mergeFeaturedOrder applies the carousel ordering contract: curated slugs
 // first in setting order (missing/renamed spaces skip silently), then fill
-// from the remaining candidate pool, capped exactly at limit. When rng is
+// from the prose-bearing remainder of the candidate pool, capped exactly
+// at limit. When rng is
 // non-nil the fill is a random sample of the remainder (§80 featured
 // randomization amendment — the carousel varies across loads); nil keeps
 // the pool's page_count ordering, which only the tests exercise. Curated
@@ -840,7 +841,11 @@ func mergeFeaturedOrder(curated []string, pool []WikiDestination, limit int, rng
 
 	remainder := make([]WikiDestination, 0, len(pool))
 	for _, d := range pool {
-		if !picked[d.Slug] {
+		// The fill never samples prose-empty destinations — a randomized
+		// carousel slot that opens on zero guides is a dead card. Curated
+		// pins are exempt: they are explicit admin intent (and the guest
+		// has_content filter already hides prose-empty pins upstream).
+		if !picked[d.Slug] && d.PageCount > 0 {
 			remainder = append(remainder, d)
 		}
 	}
@@ -902,6 +907,32 @@ func (s *Service) GetFeaturedDestinations(ctx context.Context, hasContent bool, 
 	pool, err := s.store.ListFeaturedDestinationCandidates(ctx, hasContent, poolSize)
 	if err != nil {
 		return nil, fmt.Errorf("wiki: featured destinations: %w", err)
+	}
+
+	// Union the curated pins the pool cutoff starved: the pool is top-N by
+	// page_count, so a pin ranking below it never enters the merge input
+	// and the curation silently drops — pinning must be guaranteed.
+	if len(curated) > 0 {
+		inPool := make(map[string]bool, len(pool))
+		for _, d := range pool {
+			inPool[d.Slug] = true
+		}
+
+		missing := make([]string, 0, len(curated))
+		for _, slug := range curated {
+			if !inPool[slug] {
+				missing = append(missing, slug)
+			}
+		}
+
+		if len(missing) > 0 {
+			extra, err := s.store.ListFeaturedDestinationsBySlugs(ctx, hasContent, missing)
+			if err != nil {
+				return nil, fmt.Errorf("wiki: featured destinations backfill: %w", err)
+			}
+
+			pool = append(pool, extra...)
+		}
 	}
 
 	merged := mergeFeaturedOrder(curated, pool, int(limit), rand.New(rand.NewSource(time.Now().UnixNano())))

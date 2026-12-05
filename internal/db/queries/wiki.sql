@@ -256,8 +256,12 @@ ORDER BY
 LIMIT NULLIF(@page_limit::int, 0) OFFSET @page_offset;
 
 -- name: ListWikiTopicPages :many
--- §80 Topics amendment: cross-space listing of prose-bearing pages in one
--- category. Space-bound only; the real-prose EXISTS mirrors the directory.
+-- §80 Topics amendment: cross-space listing of indexable pages in one
+-- category. Space-bound only. The word-floor gate mirrors the reader/
+-- sitemap indexability contract exactly (latest approved non-fields
+-- revision meeting seo.sitemap.wiki_min_words): topic rows never link
+-- guests into a thin-page redirect — divergence from that contract is
+-- the guest-bounce bug class.
 SELECT wp.id, wp.slug, wp.title, wp.is_featured, wp.updated_at,
        sp.slug AS space_slug, sp.name AS space_name, sp.level AS space_level,
        sp.geo_code,
@@ -270,9 +274,11 @@ LEFT JOIN space_types st ON st.id = sp.space_type_id
 WHERE wp.category = @category
   AND wp.is_active = true
   AND wp.deleted_at IS NULL
-  AND EXISTS (SELECT 1 FROM wiki_revisions wr
-              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
+  AND (SELECT wiki_revision_word_count(wr.content)
+       FROM wiki_revisions wr
+       WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+         AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+       ORDER BY wr.created_at DESC LIMIT 1) >= @min_words::int
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
   AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%')
@@ -294,9 +300,11 @@ LEFT JOIN space_types st ON st.id = sp.space_type_id
 WHERE wp.category = @category
   AND wp.is_active = true
   AND wp.deleted_at IS NULL
-  AND EXISTS (SELECT 1 FROM wiki_revisions wr
-              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
+  AND (SELECT wiki_revision_word_count(wr.content)
+       FROM wiki_revisions wr
+       WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+         AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+       ORDER BY wr.created_at DESC LIMIT 1) >= @min_words::int
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
   AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%');
@@ -315,8 +323,9 @@ ORDER BY wr.wiki_page_id, wr.created_at DESC;
 -- name: ListWikiTopicCounts :many
 -- §80 Topics amendment: cross-type aggregation of wiki pages per category
 -- token. Space-bound pages only (entity-bound pages are a /wiki/e surface).
--- "Pages with real prose" mirrors the destination page_count rule — a
--- seeded stub has no approved non-fields revision.
+-- Counts apply the same latest-revision word floor as the topic listing so
+-- tile counts never advertise pages the listing omits (and guests can't
+-- read) — divergence between counts and listing is a bug class.
 SELECT wp.category,
        COUNT(DISTINCT wp.id) AS page_count,
        COUNT(DISTINCT wp.space_id) AS space_count
@@ -326,13 +335,13 @@ JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabl
 WHERE wp.is_active = true
   AND wp.deleted_at IS NULL
   AND wp.category <> ''
-  AND EXISTS (
-      SELECT 1 FROM wiki_revisions wr
-      WHERE wr.wiki_page_id = wp.id
-        AND wr.status = 'approved'
-        AND wr.kind <> 'fields'
-        AND wr.deleted_at IS NULL
-  )
+  AND (SELECT wiki_revision_word_count(wr.content)
+       FROM wiki_revisions wr
+       WHERE wr.wiki_page_id = wp.id
+         AND wr.status = 'approved'
+         AND wr.kind <> 'fields'
+         AND wr.deleted_at IS NULL
+       ORDER BY wr.created_at DESC LIMIT 1) >= @min_words::int
 GROUP BY wp.category;
 
 -- name: ListWikiTopicPresentation :many
@@ -392,6 +401,46 @@ ORDER BY
     ) DESC,
     sp.name ASC
 LIMIT NULLIF(@lim::int, 0);
+
+-- name: ListWikiFeaturedDestinationsBySlugs :many
+-- §80 Hub UX: curated-pin backfill for the featured carousel — the pool
+-- query (ListWikiFeaturedDestinationCandidates) is top-N by page_count,
+-- so a curated slug ranking below the cutoff never enters the pool and
+-- the pin silently drops. This by-slug lookup fetches the missing curated
+-- rows under the same active/enabled/education-guard lattice so curation
+-- is guaranteed; ordering is irrelevant (mergeFeaturedOrder owns order).
+-- has_content applies the same guest prose filter as the pool — a pin
+-- with no prose stays hidden from guests even though it is curated.
+SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
+       sp.logo_media_id, sp.header_image_id, sp.description,
+       COUNT(wp.id) FILTER (
+           WHERE wp.is_active = true AND EXISTS (
+               SELECT 1 FROM wiki_revisions wr
+               WHERE wr.wiki_page_id = wp.id
+                 AND wr.status = 'approved'
+                 AND wr.kind <> 'fields'
+                 AND wr.deleted_at IS NULL
+           )
+       ) AS page_count
+FROM spaces sp
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
+WHERE sp.status = 'active'
+  AND sp.deleted_at IS NULL
+  AND (st.slug <> 'education' OR sp.level = 'university')
+  AND sp.slug = ANY(@slugs::text[])
+GROUP BY sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
+         sp.logo_media_id, sp.header_image_id, sp.description
+HAVING (NOT @has_content::bool OR COUNT(wp.id) FILTER (
+    WHERE wp.is_active = true AND EXISTS (
+        SELECT 1 FROM wiki_revisions wr
+        WHERE wr.wiki_page_id = wp.id
+          AND wr.status = 'approved'
+          AND wr.kind <> 'fields'
+          AND wr.deleted_at IS NULL
+    )
+) > 0);
 
 -- name: CountWikiDestinations :one
 -- §80 Reader UX: total matching the ListWikiDestinations filters (pre-

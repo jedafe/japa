@@ -4,16 +4,18 @@ package wiki
 // Cross-destination topics aggregation — cached, singleflighted, public data.
 
 import (
-	"fmt"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/rag"
 	"github.com/jedafe/japa/internal/valkey"
-	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -148,7 +150,9 @@ func (s *Service) ListTopics(ctx context.Context) ([]WikiTopicDTO, error) {
 }
 
 func (s *Service) listTopicsUncached(ctx context.Context) ([]WikiTopicDTO, error) {
-	counts, err := s.store.ListWikiTopicCounts(ctx)
+	// Counts apply the same §43 floor as the listing — a tile count must
+	// never advertise rows the topic page omits (and guests can't read).
+	counts, err := s.store.ListWikiTopicCounts(ctx, int32(s.wikiMinWords(ctx))) // #nosec G115 — bounded setting
 	if err != nil {
 		return nil, err
 	}
@@ -211,12 +215,29 @@ func readMinutes(text string) int {
 // validTopicSorts is the closed sort vocabulary for topic listings.
 var validTopicSorts = map[string]bool{"recent": true, "popular": true, "az": true}
 
+// validTopicCategory is the category-token shape (§80 Topics amendment) —
+// anything else is a malformed request, not an empty result set.
+var validTopicCategory = regexp.MustCompile(`^[a-z0-9_]+$`)
+
+// ErrInvalidCategory marks a malformed topic category token — the handler
+// maps it to 400 invalid_category (distinct from a valid-but-empty topic,
+// which is a 200 empty page).
+var ErrInvalidCategory = errors.New("invalid category")
+
 // ListTopicPages serves GET /wiki/topics/{category}/pages — one paginated
 // cross-space listing with excerpts and read times batch-derived from the
-// latest approved prose revisions (§80 Topics amendment).
-func (s *Service) ListTopicPages(ctx context.Context, category, level, region, search, sort string, page, limit int32) ([]WikiTopicPageDTO, int64, error) {
+// latest approved prose revisions (§80 Topics amendment). Rows carry the
+// §43 indexability floor (seo.sitemap.wiki_min_words): the listing is a
+// public discovery surface, and a row guests would bounce off is a dead
+// end by definition. Returns the effective limit so the pagination
+// envelope never echoes an uncapped echo of the request.
+func (s *Service) ListTopicPages(ctx context.Context, category, level, region, search, sort string, page, limit int32) ([]WikiTopicPageDTO, int64, int32, error) {
+	if !validTopicCategory.MatchString(category) {
+		return nil, 0, 0, ErrInvalidCategory
+	}
+
 	if !validTopicSorts[sort] {
-		return nil, 0, fmt.Errorf("%w: sort must be recent, popular or az", ErrInvalidInput)
+		return nil, 0, 0, fmt.Errorf("%w: sort must be recent, popular or az", ErrInvalidInput)
 	}
 
 	if page < 1 {
@@ -224,16 +245,27 @@ func (s *Service) ListTopicPages(ctx context.Context, category, level, region, s
 	}
 
 	if limit <= 0 {
+		// §80 plan contract — the topic listing reuses the directory's
+		// admin-configurable page size rather than hardcoding one.
 		limit = 24
+		if s.settings != nil {
+			limit = int32(s.settings.GetIntOr(ctx, "wiki.destinations_page_limit", 24)) // #nosec G115 — bounded setting
+		}
 	}
 
 	if limit > 100 {
 		limit = 100
 	}
 
-	rows, total, err := s.store.ListWikiTopicPages(ctx, category, level, region, search, sort, page, limit)
+	if limit < 1 {
+		limit = 1
+	}
+
+	minWords := int32(s.wikiMinWords(ctx)) // #nosec G115 — bounded setting
+
+	rows, total, err := s.store.ListWikiTopicPages(ctx, category, level, region, search, sort, page, limit, minWords)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 
 	// Batch the prose fetch — one query per listing, never per row.
@@ -244,7 +276,7 @@ func (s *Service) ListTopicPages(ctx context.Context, category, level, region, s
 
 	contents, err := s.store.LatestApprovedRevisionContents(ctx, ids)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 
 	out := make([]WikiTopicPageDTO, 0, len(rows))
@@ -272,5 +304,5 @@ func (s *Service) ListTopicPages(ctx context.Context, category, level, region, s
 		out = append(out, dto)
 	}
 
-	return out, total, nil
+	return out, total, limit, nil
 }

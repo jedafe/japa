@@ -675,16 +675,19 @@ LEFT JOIN space_types st ON st.id = sp.space_type_id
 WHERE wp.category = $1
   AND wp.is_active = true
   AND wp.deleted_at IS NULL
-  AND EXISTS (SELECT 1 FROM wiki_revisions wr
-              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
-  AND ($2::text = '' OR sp.level = $2 OR st.slug = $2)
-  AND ($3::text = '' OR sp.region = $3)
-  AND ($4::text = '' OR wp.title ILIKE '%' || $4 || '%' OR sp.name ILIKE '%' || $4 || '%')
+  AND (SELECT wiki_revision_word_count(wr.content)
+       FROM wiki_revisions wr
+       WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+         AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+       ORDER BY wr.created_at DESC LIMIT 1) >= $2::int
+  AND ($3::text = '' OR sp.level = $3 OR st.slug = $3)
+  AND ($4::text = '' OR sp.region = $4)
+  AND ($5::text = '' OR wp.title ILIKE '%' || $5 || '%' OR sp.name ILIKE '%' || $5 || '%')
 `
 
 type CountWikiTopicPagesParams struct {
 	Category string `json:"category"`
+	MinWords int32  `json:"min_words"`
 	Level    string `json:"level"`
 	Region   string `json:"region"`
 	Search   string `json:"search"`
@@ -694,6 +697,7 @@ type CountWikiTopicPagesParams struct {
 func (q *Queries) CountWikiTopicPages(ctx context.Context, arg CountWikiTopicPagesParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countWikiTopicPages,
 		arg.Category,
+		arg.MinWords,
 		arg.Level,
 		arg.Region,
 		arg.Search,
@@ -3430,6 +3434,96 @@ func (q *Queries) ListWikiFeaturedDestinationCandidates(ctx context.Context, arg
 	return items, nil
 }
 
+const listWikiFeaturedDestinationsBySlugs = `-- name: ListWikiFeaturedDestinationsBySlugs :many
+SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
+       sp.logo_media_id, sp.header_image_id, sp.description,
+       COUNT(wp.id) FILTER (
+           WHERE wp.is_active = true AND EXISTS (
+               SELECT 1 FROM wiki_revisions wr
+               WHERE wr.wiki_page_id = wp.id
+                 AND wr.status = 'approved'
+                 AND wr.kind <> 'fields'
+                 AND wr.deleted_at IS NULL
+           )
+       ) AS page_count
+FROM spaces sp
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
+WHERE sp.status = 'active'
+  AND sp.deleted_at IS NULL
+  AND (st.slug <> 'education' OR sp.level = 'university')
+  AND sp.slug = ANY($1::text[])
+GROUP BY sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
+         sp.logo_media_id, sp.header_image_id, sp.description
+HAVING (NOT $2::bool OR COUNT(wp.id) FILTER (
+    WHERE wp.is_active = true AND EXISTS (
+        SELECT 1 FROM wiki_revisions wr
+        WHERE wr.wiki_page_id = wp.id
+          AND wr.status = 'approved'
+          AND wr.kind <> 'fields'
+          AND wr.deleted_at IS NULL
+    )
+) > 0)
+`
+
+type ListWikiFeaturedDestinationsBySlugsParams struct {
+	Slugs      []string `json:"slugs"`
+	HasContent bool     `json:"has_content"`
+}
+
+type ListWikiFeaturedDestinationsBySlugsRow struct {
+	ID            pgtype.UUID `json:"id"`
+	Slug          string      `json:"slug"`
+	Name          string      `json:"name"`
+	GeoCode       *string     `json:"geo_code"`
+	Region        *string     `json:"region"`
+	Level         string      `json:"level"`
+	LogoMediaID   pgtype.UUID `json:"logo_media_id"`
+	HeaderImageID pgtype.UUID `json:"header_image_id"`
+	Description   *string     `json:"description"`
+	PageCount     int64       `json:"page_count"`
+}
+
+// §80 Hub UX: curated-pin backfill for the featured carousel — the pool
+// query (ListWikiFeaturedDestinationCandidates) is top-N by page_count,
+// so a curated slug ranking below the cutoff never enters the pool and
+// the pin silently drops. This by-slug lookup fetches the missing curated
+// rows under the same active/enabled/education-guard lattice so curation
+// is guaranteed; ordering is irrelevant (mergeFeaturedOrder owns order).
+// has_content applies the same guest prose filter as the pool — a pin
+// with no prose stays hidden from guests even though it is curated.
+func (q *Queries) ListWikiFeaturedDestinationsBySlugs(ctx context.Context, arg ListWikiFeaturedDestinationsBySlugsParams) ([]ListWikiFeaturedDestinationsBySlugsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiFeaturedDestinationsBySlugs, arg.Slugs, arg.HasContent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiFeaturedDestinationsBySlugsRow
+	for rows.Next() {
+		var i ListWikiFeaturedDestinationsBySlugsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Slug,
+			&i.Name,
+			&i.GeoCode,
+			&i.Region,
+			&i.Level,
+			&i.LogoMediaID,
+			&i.HeaderImageID,
+			&i.Description,
+			&i.PageCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWikiPageIDsByEntity = `-- name: ListWikiPageIDsByEntity :many
 SELECT id
 FROM wiki_pages
@@ -3977,13 +4071,13 @@ JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabl
 WHERE wp.is_active = true
   AND wp.deleted_at IS NULL
   AND wp.category <> ''
-  AND EXISTS (
-      SELECT 1 FROM wiki_revisions wr
-      WHERE wr.wiki_page_id = wp.id
-        AND wr.status = 'approved'
-        AND wr.kind <> 'fields'
-        AND wr.deleted_at IS NULL
-  )
+  AND (SELECT wiki_revision_word_count(wr.content)
+       FROM wiki_revisions wr
+       WHERE wr.wiki_page_id = wp.id
+         AND wr.status = 'approved'
+         AND wr.kind <> 'fields'
+         AND wr.deleted_at IS NULL
+       ORDER BY wr.created_at DESC LIMIT 1) >= $1::int
 GROUP BY wp.category
 `
 
@@ -3995,10 +4089,11 @@ type ListWikiTopicCountsRow struct {
 
 // §80 Topics amendment: cross-type aggregation of wiki pages per category
 // token. Space-bound pages only (entity-bound pages are a /wiki/e surface).
-// "Pages with real prose" mirrors the destination page_count rule — a
-// seeded stub has no approved non-fields revision.
-func (q *Queries) ListWikiTopicCounts(ctx context.Context) ([]ListWikiTopicCountsRow, error) {
-	rows, err := q.db.Query(ctx, listWikiTopicCounts)
+// Counts apply the same latest-revision word floor as the topic listing so
+// tile counts never advertise pages the listing omits (and guests can't
+// read) — divergence between counts and listing is a bug class.
+func (q *Queries) ListWikiTopicCounts(ctx context.Context, minWords int32) ([]ListWikiTopicCountsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiTopicCounts, minWords)
 	if err != nil {
 		return nil, err
 	}
@@ -4030,23 +4125,26 @@ LEFT JOIN space_types st ON st.id = sp.space_type_id
 WHERE wp.category = $1
   AND wp.is_active = true
   AND wp.deleted_at IS NULL
-  AND EXISTS (SELECT 1 FROM wiki_revisions wr
-              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
-  AND ($2::text = '' OR sp.level = $2 OR st.slug = $2)
-  AND ($3::text = '' OR sp.region = $3)
-  AND ($4::text = '' OR wp.title ILIKE '%' || $4 || '%' OR sp.name ILIKE '%' || $4 || '%')
+  AND (SELECT wiki_revision_word_count(wr.content)
+       FROM wiki_revisions wr
+       WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+         AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+       ORDER BY wr.created_at DESC LIMIT 1) >= $2::int
+  AND ($3::text = '' OR sp.level = $3 OR st.slug = $3)
+  AND ($4::text = '' OR sp.region = $4)
+  AND ($5::text = '' OR wp.title ILIKE '%' || $5 || '%' OR sp.name ILIKE '%' || $5 || '%')
 ORDER BY
-  CASE WHEN $5::text = 'popular' THEN
+  CASE WHEN $6::text = 'popular' THEN
     (SELECT COUNT(*) FROM wiki_page_feedback f WHERE f.wiki_page_id = wp.id AND f.vote = 'up')
   END DESC NULLS LAST,
-  CASE WHEN $5::text = 'az' THEN wp.title END ASC,
+  CASE WHEN $6::text = 'az' THEN wp.title END ASC,
   wp.updated_at DESC
-LIMIT NULLIF($7::int, 0) OFFSET $6
+LIMIT NULLIF($8::int, 0) OFFSET $7
 `
 
 type ListWikiTopicPagesParams struct {
 	Category   string `json:"category"`
+	MinWords   int32  `json:"min_words"`
 	Level      string `json:"level"`
 	Region     string `json:"region"`
 	Search     string `json:"search"`
@@ -4068,11 +4166,16 @@ type ListWikiTopicPagesRow struct {
 	HelpfulUp  int64              `json:"helpful_up"`
 }
 
-// §80 Topics amendment: cross-space listing of prose-bearing pages in one
-// category. Space-bound only; the real-prose EXISTS mirrors the directory.
+// §80 Topics amendment: cross-space listing of indexable pages in one
+// category. Space-bound only. The word-floor gate mirrors the reader/
+// sitemap indexability contract exactly (latest approved non-fields
+// revision meeting seo.sitemap.wiki_min_words): topic rows never link
+// guests into a thin-page redirect — divergence from that contract is
+// the guest-bounce bug class.
 func (q *Queries) ListWikiTopicPages(ctx context.Context, arg ListWikiTopicPagesParams) ([]ListWikiTopicPagesRow, error) {
 	rows, err := q.db.Query(ctx, listWikiTopicPages,
 		arg.Category,
+		arg.MinWords,
 		arg.Level,
 		arg.Region,
 		arg.Search,

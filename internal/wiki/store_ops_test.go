@@ -533,6 +533,22 @@ func TestDeleteWikiRevision_SoftAndHard(t *testing.T) {
 	}
 }
 
+// tiptapProse builds a TipTap doc jsonb literal holding exactly n words —
+// the wiki_revision_word_count floor gate reads text nodes, so tests must
+// seed real prose rather than the empty '{}' stub.
+func tiptapProse(n int) string {
+	text := strings.TrimSpace(strings.Repeat("word ", n))
+	b, _ := json.Marshal(map[string]any{
+		"type": "doc",
+		"content": []any{
+			map[string]any{
+				"type":    "paragraph",
+				"content": []any{map[string]any{"type": "text", "text": text}},
+			},
+		},
+	})
+	return string(b)
+}
 
 // TestListWikiTopicCounts_AggregatesAcrossTypes — the topics aggregation
 // groups pages per category token across spaces, counting only
@@ -550,19 +566,20 @@ func TestListWikiTopicCounts_AggregatesAcrossTypes(t *testing.T) {
 	spaceA, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "ta"+uniq)
 	spaceB, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "tb"+uniq)
 
-	mkPage := func(spaceID pgtype.UUID, suffix string, prose bool) {
+	mkPage := func(spaceID pgtype.UUID, suffix string, words int) {
 		pageID := mustIDF(t, ctx, database,
 			`INSERT INTO wiki_pages (id,space_id,slug,title,category,created_by) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5) RETURNING id`,
 			spaceID, "tp"+uniq+suffix, "TP "+uniq, token, fx.userID)
-		if prose {
+		if words > 0 {
 			mustIDF(t, ctx, database,
-				`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content','{}'::jsonb,'approved',$2) RETURNING id`,
-				pageID, fx.userID)
+				`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content',$3::jsonb,'approved',$2) RETURNING id`,
+				pageID, fx.userID, tiptapProse(words))
 		}
 	}
-	mkPage(spaceA, "a", true)
-	mkPage(spaceB, "b", true)
-	mkPage(spaceA, "stub", false) // bare row — no approved prose revision
+	mkPage(spaceA, "a", 20)
+	mkPage(spaceB, "b", 20)
+	mkPage(spaceA, "stub", 0) // bare row — no approved prose revision
+	mkPage(spaceA, "thin", 2) // approved revision below the word floor
 
 	t.Cleanup(func() {
 		cctx := context.WithoutCancel(t.Context())
@@ -570,7 +587,10 @@ func TestListWikiTopicCounts_AggregatesAcrossTypes(t *testing.T) {
 		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id IN ($1,$2)`, spaceA, spaceB)
 	})
 
-	rows, err := store.ListWikiTopicCounts(ctx)
+	// Floor 5: the 20-word pages count, the 2-word thin page and the
+	// revisionless stub both drop — the aggregation must mirror the
+	// listing's indexability gate or tiles advertise unreadable rows.
+	rows, err := store.ListWikiTopicCounts(ctx, 5)
 	if err != nil {
 		t.Fatalf("ListWikiTopicCounts: %v", err)
 	}
@@ -582,7 +602,7 @@ func TestListWikiTopicCounts_AggregatesAcrossTypes(t *testing.T) {
 		}
 		found = true
 		if r.PageCount != 2 {
-			t.Fatalf("want 2 prose pages (stub excluded), got %d", r.PageCount)
+			t.Fatalf("want 2 floor-meeting pages (stub+thin excluded), got %d", r.PageCount)
 		}
 		if r.SpaceCount != 2 {
 			t.Fatalf("want 2 distinct spaces, got %d", r.SpaceCount)
@@ -605,19 +625,24 @@ func TestListWikiTopicPages_FiltersAndSorts(t *testing.T) {
 
 	uniq := strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8]
 	token := "tlp_" + uniq
-	spaceID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "tl"+uniq)
+	// Two spaces at different levels (plan fidelity) — the level filter
+	// test below narrows to exactly one of them.
+	spaceA, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "tl"+uniq+"a")
+	spaceB, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "tl"+uniq+"b")
+	database.Writer.Exec(ctx, `UPDATE spaces SET level = 'country' WHERE id = $1`, spaceA)
+	database.Writer.Exec(ctx, `UPDATE spaces SET level = 'city' WHERE id = $1`, spaceB)
 
-	mkPage := func(suffix, title string) pgtype.UUID {
+	mkPage := func(spaceID pgtype.UUID, suffix, title string) pgtype.UUID {
 		pageID := mustIDF(t, ctx, database,
 			`INSERT INTO wiki_pages (id,space_id,slug,title,category,created_by) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5) RETURNING id`,
 			spaceID, "tlp"+uniq+suffix, title, token, fx.userID)
 		mustIDF(t, ctx, database,
-			`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content','{}'::jsonb,'approved',$2) RETURNING id`,
-			pageID, fx.userID)
+			`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content',$3::jsonb,'approved',$2) RETURNING id`,
+			pageID, fx.userID, tiptapProse(20))
 		return pageID
 	}
-	pageA := mkPage("a", "Alpha "+uniq)
-	pageB := mkPage("b", "Beta "+uniq)
+	pageA := mkPage(spaceA, "a", "Alpha "+uniq)
+	pageB := mkPage(spaceB, "b", "Beta "+uniq)
 
 	// Backdate pageA so recent ordering is deterministic (B newer).
 	database.Writer.Exec(ctx, `UPDATE wiki_pages SET updated_at = now() - interval '2 days' WHERE id = $1`, pageA)
@@ -628,18 +653,18 @@ func TestListWikiTopicPages_FiltersAndSorts(t *testing.T) {
 		cctx := context.WithoutCancel(t.Context())
 		database.Writer.Exec(cctx, `DELETE FROM wiki_page_feedback WHERE wiki_page_id IN ($1,$2)`, pageA, pageB)
 		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE submitted_by = $1`, fx.userID)
-		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id = $1`, spaceID)
+		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id IN ($1,$2)`, spaceA, spaceB)
 	})
 
-	// Default recent: B (newer) first.
-	rows, total, err := store.ListWikiTopicPages(ctx, token, "", "", "", "recent", 1, 24)
+	// Default recent: B (newer) first. Floor 5 — the 20-word seeds pass.
+	rows, total, err := store.ListWikiTopicPages(ctx, token, "", "", "", "recent", 1, 24, 5)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	if total < 2 {
 		t.Fatalf("count: want >= 2, got %d", total)
 	}
-	var posA, posB = -1, -1
+	posA, posB := -1, -1
 	for i, r := range rows {
 		if r.ID == pageA {
 			posA = i
@@ -656,7 +681,7 @@ func TestListWikiTopicPages_FiltersAndSorts(t *testing.T) {
 	}
 
 	// Popular: the up-voted older page jumps first.
-	pop, _, err := store.ListWikiTopicPages(ctx, token, "", "", "", "popular", 1, 24)
+	pop, _, err := store.ListWikiTopicPages(ctx, token, "", "", "", "popular", 1, 24, 5)
 	if err != nil {
 		t.Fatalf("popular list: %v", err)
 	}
@@ -673,17 +698,26 @@ func TestListWikiTopicPages_FiltersAndSorts(t *testing.T) {
 		t.Fatalf("popular order violated: voted A(%d) must precede B(%d)", posA, posB)
 	}
 
-	// Level filter that matches nothing empties the page.
-	none, totalNone, err := store.ListWikiTopicPages(ctx, token, "nonexistent-level-"+uniq, "", "", "recent", 1, 24)
+	// Level filter narrows across the two differently-leveled spaces.
+	cities, totalCities, err := store.ListWikiTopicPages(ctx, token, "city", "", "", "recent", 1, 24, 5)
 	if err != nil {
 		t.Fatalf("level filter: %v", err)
+	}
+	if totalCities != 1 || len(cities) != 1 || cities[0].ID != pageB {
+		t.Fatalf("level=city must narrow to pageB, got rows=%d total=%d", len(cities), totalCities)
+	}
+
+	// A level matching neither space empties the page.
+	none, totalNone, err := store.ListWikiTopicPages(ctx, token, "nonexistent-level-"+uniq, "", "", "recent", 1, 24, 5)
+	if err != nil {
+		t.Fatalf("unknown level filter: %v", err)
 	}
 	if len(none) != 0 || totalNone != 0 {
 		t.Fatalf("unknown level must empty the page, got rows=%d total=%d", len(none), totalNone)
 	}
 
 	// Search narrows by title.
-	hits, totalHits, err := store.ListWikiTopicPages(ctx, token, "", "", "Alpha "+uniq, "recent", 1, 24)
+	hits, totalHits, err := store.ListWikiTopicPages(ctx, token, "", "", "Alpha "+uniq, "recent", 1, 24, 5)
 	if err != nil {
 		t.Fatalf("search: %v", err)
 	}

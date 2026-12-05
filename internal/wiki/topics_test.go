@@ -88,6 +88,19 @@ func TestMergeTopicRows_GuideCategoriesResolve(t *testing.T) {
 	}
 }
 
+func TestValidTopicCategory(t *testing.T) {
+	for _, ok := range []string{"cost_of_living", "overview", "a", "visa2"} {
+		if !validTopicCategory.MatchString(ok) {
+			t.Fatalf("%q must validate as a category token", ok)
+		}
+	}
+	for _, bad := range []string{"", "Cost_Of_Living", "has-dash", "has space", "../x", "unicode_é"} {
+		if validTopicCategory.MatchString(bad) {
+			t.Fatalf("%q must NOT validate — malformed tokens 400, not empty pages", bad)
+		}
+	}
+}
+
 func TestTopicExcerpt_TrimsAtWordBoundary(t *testing.T) {
 	long := strings.Repeat("word ", 60) // 300 chars
 	got := topicExcerpt(long, 160)

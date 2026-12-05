@@ -1,11 +1,11 @@
 package wiki
 
 import (
-	"math/rand"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -1638,10 +1638,10 @@ func TestDestinationMediaIDs_CollectsDeduped(t *testing.T) {
 
 	dests := []WikiDestination{
 		{Slug: "both", LogoMediaID: logo1, HeaderMediaID: header1},
-		{Slug: "logo-only", LogoMediaID: logo1},                  // duplicate id across rows
+		{Slug: "logo-only", LogoMediaID: logo1},                          // duplicate id across rows
 		{Slug: "same-image", LogoMediaID: shared, HeaderMediaID: shared}, // same media twice in one row
-		{Slug: "bare"},                                           // no media at all
-		{Slug: "header-only", HeaderMediaID: header1},            // duplicate header id
+		{Slug: "bare"}, // no media at all
+		{Slug: "header-only", HeaderMediaID: header1}, // duplicate header id
 	}
 
 	ids := destinationMediaIDs(dests)
@@ -1749,6 +1749,29 @@ func TestMergeFeaturedOrder_CuratedFirstThenFill(t *testing.T) {
 			t.Fatalf("len = %d want %d", len(got), len(pool))
 		}
 	})
+
+	t.Run("prose-empty destinations never fill a carousel slot", func(t *testing.T) {
+		withEmpty := append(append([]WikiDestination{}, pool...), mk("emptyuni", 0), mk("zerocountry", 0))
+		got := mergeFeaturedOrder(nil, withEmpty, 6, nil)
+		for _, d := range got {
+			if d.PageCount <= 0 {
+				t.Fatalf("fill sampled prose-empty %s — dead carousel card", d.Slug)
+			}
+		}
+		// The pool only carries 4 prose-bearing rows — the cap is exact,
+		// never padded with empty destinations.
+		if len(got) != 4 {
+			t.Fatalf("len = %d, want exactly the 4 prose-bearing rows", len(got))
+		}
+	})
+
+	t.Run("curated pin on a prose-empty destination is honored — explicit admin intent", func(t *testing.T) {
+		withEmpty := append(append([]WikiDestination{}, pool...), mk("pinnedempty", 0))
+		got := mergeFeaturedOrder([]string{"pinnedempty"}, withEmpty, 2, nil)
+		if len(got) == 0 || got[0].Slug != "pinnedempty" {
+			t.Fatalf("curated pin must lead even at zero page_count, got %v", got)
+		}
+	})
 }
 
 // TestParseFeaturedSlugs_LenientJSON — the setting must tolerate whitespace
@@ -1766,5 +1789,11 @@ func TestParseFeaturedSlugs_LenientJSON(t *testing.T) {
 
 	if got := parseFeaturedSlugs(`{not json`); len(got) != 0 {
 		t.Fatalf("malformed json: got %v want none", got)
+	}
+
+	// Space slugs are lowercase by convention — case noise in the setting
+	// must not silently unpin a curation.
+	if got := parseFeaturedSlugs(`["Canada", "JAPAN"]`); len(got) != 2 || got[0] != "canada" || got[1] != "japan" {
+		t.Fatalf("entries must lowercase to canonical slug form, got %v", got)
 	}
 }
