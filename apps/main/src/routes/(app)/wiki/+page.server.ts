@@ -1,8 +1,11 @@
 // Ref: japaconnect-engineering/sections/80-destination-wiki.md
-// SSR the landing page directory so search engines see the destination list
-// without executing JavaScript.
+// §80 Hub UX: /wiki is a discovery-first knowledge hub — topics, featured +
+// popular guides, search. The destination directory moved to
+// /wiki/destinations; legacy directory params redirect there so shared
+// links keep working.
 import type { PageServerLoad } from './$types';
-import { apiContext, apiList, apiGetEnvelope, ApiError } from '#lib/server/api.js';
+import { redirect } from '@sveltejs/kit';
+import { apiContext, apiGetEnvelope, ApiError } from '#lib/server/api.js';
 import { resolveGeoContext } from '#lib/server/published-page.js';
 import {
 	normalizeLegacyBlocks,
@@ -10,47 +13,41 @@ import {
 	getGeoTokens,
 	type Block
 } from '@japaconnect/landing-blocks';
-import type { WikiDestination, WikiTypeItem, PageBuilderPage } from '#lib/types/index.js';
-import { wikiDestinationChain } from '#lib/utils/wikiTypeChain.js';
+import type { PageBuilderPage } from '#lib/types/index.js';
+import type { GuideListItem } from '#lib/types/content.js';
+import type { WikiTopicRow } from '#lib/components/wiki/wikiHub.js';
 
-/**
- * §80 Hierarchical UX + directories: the landing is a root-grid +
- * all-types search. The root grid lists the first root type's spaces
- * (country today) — children live on each parent's directory category
- * pages (/wiki/{country}/states), so the landing needs only the root
- * level and a search that spans every enabled type.
- *
- * §80 Reader UX: ?page= + ?sort= (name|page_count) drive server-side
- * pagination — the page size comes from wiki.destinations_page_limit
- * when no explicit limit is requested.
- */
 export const load: PageServerLoad = async (event) => {
 	const ctx = apiContext(event);
 
-	// Load-more pagination: SSR renders the first page; the client appends
-	// subsequent pages via /wiki/destinations (same pattern as /blog et al).
-	const pageNo = 1;
-	const sort = event.url.searchParams.get('sort') === 'page_count' ? 'page_count' : 'name';
-	// §wiki-seo — ?region={name} filters the country gallery to one UN M49
-	// region; the region hubs remain reachable as pages via breadcrumbs and
-	// their own /wiki/{region} index, but the chips filter in place.
-	const region = event.url.searchParams.get('region') ?? '';
-	// §wiki-seo guest surface — logged-out visitors only see destinations
-	// with real prose (has_content); members keep the full stub-bearing
-	// list so the gallery doubles as the contribution map.
-	const hasContent = !event.locals.user;
+	// Directory params are meaningless on the hub — 301 them to the
+	// directory preserving the contract for shared links.
+	const legacyKeys = ['region', 'sort', 'page', 'q'];
+	const legacy = new URLSearchParams();
+	for (const key of legacyKeys) {
+		const v = event.url.searchParams.get(key);
+		if (v) legacy.set(key, v);
+	}
+	if (legacy.size > 0) {
+		throw redirect(301, `/wiki/destinations?${legacy.toString()}`);
+	}
 
-	let destinations: WikiDestination[] = [];
-	let hubDestinations: WikiDestination[] = [];
-	let total = 0;
-	let limit = 0;
-	let types: WikiTypeItem[] = [];
-	let chain: WikiTypeItem[] = [];
+	// Hub payloads — all parallel, each degrading to empty so one failed
+	// upstream never 500s the hub.
+	const topicsPromise = apiGetEnvelope<WikiTopicRow[]>(ctx, '/wiki/topics').catch(() => null);
+	const featuredPromise = apiGetEnvelope<GuideListItem[]>(
+		ctx,
+		'/content?type=guide&featured=1&page_size=1'
+	).catch(() => null);
+	const popularPromise = apiGetEnvelope<GuideListItem[]>(
+		ctx,
+		'/content?type=guide&sort=popular&page_size=5'
+	).catch(() => null);
 
 	// §16/§80 — optional Page Builder hero: a published page with slug "wiki"
-	// renders its blocks above the destination grid (same convention as the
-	// "homepage" slug on /). Fetched in parallel; any failure (404 = none,
-	// or an upstream error) degrades to the built-in explorer map hero.
+	// renders its blocks above the hub content (same convention as the
+	// "homepage" slug on /). Fetched in parallel; any failure degrades to
+	// the plain header.
 	const builderPagePromise = apiGetEnvelope<PageBuilderPage>(ctx, '/pages/wiki')
 		.then((envelope) => envelope)
 		.catch((err) => {
@@ -64,48 +61,17 @@ export const load: PageServerLoad = async (event) => {
 	// alongside instead of paying a GeoIP round-trip after the envelope lands.
 	const geoPromise = resolveGeoContext(event);
 
-	try {
-		const typesRes = await apiList<WikiTypeItem>(ctx, '/wiki/types');
-		types = (typesRes.items ?? [])
-			.filter((t) => t.enabled !== false)
-			.sort((a, b) => a.position - b.position);
-		chain = wikiDestinationChain(types);
+	const [topicsRes, featuredRes, popularRes] = await Promise.all([
+		topicsPromise,
+		featuredPromise,
+		popularPromise
+	]);
 
-		const rootSlug = chain[0]?.space_type_slug ?? '';
-		// The flag gallery is inherently country-level: when the chain roots
-		// at a hub type (region), that level renders as the browse row above
-		// the gallery instead of replacing it.
-		const gallerySlug =
-			chain.find((t) => t.space_type_slug === 'country')?.space_type_slug ??
-			chain[1]?.space_type_slug ??
-			rootSlug;
-		if (gallerySlug) {
-			const usp = new URLSearchParams({
-				level: gallerySlug,
-				has_wiki: 'false',
-				sort,
-				page: String(pageNo)
-			});
-			if (hasContent) usp.set('has_content', 'true');
-			if (region) usp.set('region', region);
-			const rootDest = await apiList<WikiDestination>(ctx, `/wiki/destinations?${usp.toString()}`);
-			destinations = rootDest?.items ?? [];
-			total = rootDest?.meta?.total ?? destinations.length;
-			limit = rootDest?.meta?.limit ?? 0;
-		}
-		if (rootSlug && rootSlug !== gallerySlug) {
-			const hubUsp = new URLSearchParams({
-				level: rootSlug,
-				has_wiki: 'false',
-				limit: '50',
-				sort: 'name'
-			});
-			const hubRes = await apiList<WikiDestination>(ctx, `/wiki/destinations?${hubUsp.toString()}`);
-			hubDestinations = hubRes?.items ?? [];
-		}
-	} catch {
-		/* degrade to empty list */
-	}
+	const topics = topicsRes?.data ?? [];
+	const popularGuides = popularRes?.data ?? [];
+	// Featured fallback: when nothing is curated, the top popular guide
+	// leads the hero slot — same payload, no extra round-trip.
+	const featuredGuide = featuredRes?.data?.[0] ?? popularGuides[0] ?? null;
 
 	let builderBlocks: Block[] | null = null;
 	let contentCountry: string | undefined;
@@ -126,16 +92,9 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	return {
-		destinations,
-		hubDestinations,
-		region,
-		total,
-		page: pageNo,
-		limit,
-		sort,
-		hasContent,
-		types,
-		chain,
+		topics,
+		featuredGuide,
+		popularGuides,
 		builderBlocks,
 		contentCountry
 	};

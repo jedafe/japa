@@ -19,7 +19,7 @@
 		tint: string;
 		name: string;
 		subtitle?: string;
-		count?: number;
+		count?: number | string;
 		href: string;
 		selected?: boolean;
 		class?: string;
