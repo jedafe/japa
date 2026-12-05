@@ -692,7 +692,7 @@ func (s *Service) GetWikiDestinations(ctx context.Context, level, parentSlug, re
 		// The caller asked for a page but not a size — use the configured
 		// page size (§80 Reader UX; wiki.destinations_page_limit).
 		if s.settings != nil {
-			limit = int32(s.settings.GetIntOr(ctx, "wiki.destinations_page_limit", 24)) // #nosec G115 — bounded setting
+			limit = clampInt32Setting(s.settings.GetIntOr(ctx, "wiki.destinations_page_limit", 24), 1, 100)
 		} else {
 			limit = 24
 		}
@@ -899,7 +899,7 @@ func (s *Service) GetFeaturedDestinations(ctx context.Context, hasContent bool, 
 	// samples the top end of the catalog rather than a fixed ordering.
 	poolSize := limit + int32(len(curated)) // #nosec G115 — both bounded above
 	if s.settings != nil {
-		if width := int32(s.settings.GetIntOr(ctx, "wiki.featured_pool_size", 24)); width > poolSize { // #nosec G115 — setting is admin-bounded
+		if width := clampInt32Setting(s.settings.GetIntOr(ctx, "wiki.featured_pool_size", 24), 1, 500); width > poolSize {
 			poolSize = width
 		}
 	}
@@ -2848,6 +2848,19 @@ func clampWikiMinWords(v int) int {
 		return 1_000_000
 	}
 	return v
+}
+
+// clampInt32Setting bounds a settings int into [lo, hi] BEFORE the int32
+// narrowing at the sqlc boundary — an out-of-range admin value saturates at
+// the nearest bound instead of wrapping negative through the conversion.
+func clampInt32Setting(v, lo, hi int) int32 {
+	if v < lo {
+		return int32(lo)
+	}
+	if v > hi {
+		return int32(hi)
+	}
+	return int32(v) // #nosec G115 — bounded by the clamps above
 }
 
 // wikiText extracts plain text from a TipTap JSON doc for word counting —

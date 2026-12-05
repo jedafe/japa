@@ -249,7 +249,7 @@ func (s *Service) ListTopicPages(ctx context.Context, category, level, region, s
 		// admin-configurable page size rather than hardcoding one.
 		limit = 24
 		if s.settings != nil {
-			limit = int32(s.settings.GetIntOr(ctx, "wiki.destinations_page_limit", 24)) // #nosec G115 — bounded setting
+			limit = clampInt32Setting(s.settings.GetIntOr(ctx, "wiki.destinations_page_limit", 24), 1, 100)
 		}
 	}
 

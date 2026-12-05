@@ -1797,3 +1797,27 @@ func TestParseFeaturedSlugs_LenientJSON(t *testing.T) {
 		t.Fatalf("entries must lowercase to canonical slug form, got %v", got)
 	}
 }
+
+func TestClampInt32Setting(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		v, lo, hi int
+		want      int32
+	}{
+		{"in range passthrough", 24, 1, 100, 24},
+		{"zero clamps to lo", 0, 1, 100, 1},
+		{"negative clamps to lo", -50, 1, 100, 1},
+		{"above hi saturates", 500, 1, 100, 100},
+		{"int32-overflow magnitude cannot wrap", 1 << 33, 1, 100, 100},
+		{"negative overflow magnitude cannot wrap", -(1 << 33), 1, 100, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := clampInt32Setting(tc.v, tc.lo, tc.hi); got != tc.want {
+				t.Fatalf("clampInt32Setting(%d, %d, %d) = %d, want %d", tc.v, tc.lo, tc.hi, got, tc.want)
+			}
+		})
+	}
+}
