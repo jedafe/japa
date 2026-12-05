@@ -22,7 +22,7 @@
 	import WikiRequestCard from '#lib/components/wiki/WikiRequestCard.svelte';
 	import { topicTileModels } from '#lib/components/wiki/wikiHub.js';
 	import { page } from '$app/state';
-	import { BookOpen, Search } from 'lucide-svelte';
+	import { BookOpen } from 'lucide-svelte';
 	import { LandingRenderer } from '@japaconnect/landing-blocks';
 	import { browser } from '$app/env';
 	import { apiBaseUrl } from '#lib/api/client.js';
@@ -167,12 +167,7 @@
 		<!-- Plain header — the mockups' hub identity. NOT EntityHero /
 		     ListPageBar: both render their own h1 and would collide. -->
 		<header class="pt-2">
-			<nav aria-label="Breadcrumb" class="text-xs text-[var(--color-muted)]">
-				<a href="/" class="hover:text-[var(--color-primary-text)] hover:underline">{t('nav.home', 'Home')}</a>
-				<span class="mx-1.5">/</span>
-				<span aria-current="page" class="text-[var(--color-text)]">{t('wiki.heading', 'Wiki')}</span>
-			</nav>
-			<h1 class="mt-2 text-2xl font-bold tracking-tight text-[var(--color-text)] sm:text-3xl">
+			<h1 class="text-2xl font-bold tracking-tight text-[var(--color-text)] sm:text-3xl">
 				{t('wiki.hub_title', 'The Japa.to Wiki')}
 			</h1>
 			<p class="mt-1.5 text-sm text-[var(--color-muted)] sm:text-base">
@@ -185,20 +180,18 @@
 			{/if}
 		</header>
 
-		<!-- Always-on search — wiki pages across every destination. -->
-		<div class="mt-5 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-			<div class="mb-3 flex items-center gap-2 text-xs font-medium text-[var(--color-text)] sm:text-sm">
-				<Search size={16} />
-				{t('wiki.search_label', 'Search the wiki')}
-			</div>
+		<!-- Always-on search — wiki pages across every destination. The mock
+		     renders it as one large bare input directly under the mission. -->
+		<div class="mt-5">
 			<Autocomplete
 				id="wiki-hub-search"
-				placeholder={t('wiki.search_placeholder', 'Search guides and destinations…')}
+				placeholder={t('wiki.search_hub_placeholder', 'What do you want to learn about?')}
 				emptyMessage={t('common.no_results', 'No results found')}
 				fetcher={searchWikiPages}
 				selectedId={null}
 				selectedLabel={null}
 				onSelect={onSelectWikiPage}
+				inputClass="h-12 rounded-full px-5 text-sm sm:text-base"
 			/>
 		</div>
 
@@ -212,13 +205,13 @@
 			<section class="mt-8 space-y-3">
 				<div class="flex items-center justify-between gap-3">
 					<h2 class="text-sm font-semibold text-[var(--color-text)]">
-						{t('wiki.browse_topics', 'Browse by topic')}
+						{t('wiki.explore_topics', 'Explore knowledge by topic')}
 					</h2>
 					<a
 						href="/wiki/topics"
 						class="text-xs font-medium text-[var(--color-primary-text)] hover:underline"
 					>
-						{t('wiki.view_all_topics', 'View all topics')} ›
+						{t('wiki.browse_all_topics', 'Browse all topics')} ›
 					</a>
 				</div>
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -230,6 +223,7 @@
 							subtitle={topicSubtitle(tile.href.split('/').pop() ?? '')}
 							count={countLabel(tile.count)}
 							href={tile.href}
+							layout="stacked"
 						/>
 					{/each}
 				</div>

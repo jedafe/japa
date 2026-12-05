@@ -14,6 +14,7 @@
 		count,
 		href,
 		selected = false,
+		layout = 'row',
 		class: className = ''
 	}: {
 		icon: Component;
@@ -26,6 +27,10 @@
 		count?: number | string;
 		href: string;
 		selected?: boolean;
+		/** 'row' — icon/text/chevron inline (compare, dialogs). 'stacked' —
+		 *  the §80 hub tile: icon+name header row, full-width description,
+		 *  primary-colored count on its own line, no chevron. */
+		layout?: 'row' | 'stacked';
 		class?: string;
 	} = $props();
 
@@ -38,6 +43,28 @@
 	}
 </script>
 
+{#if layout === 'stacked'}
+<a
+	{href}
+	class="group block rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 transition-colors hover:bg-[var(--color-surface-subtle)] {className}"
+>
+	<span class="flex items-center gap-3">
+		<span
+			class="grid h-10 w-10 shrink-0 place-items-center rounded-[var(--radius)]"
+			style="background: color-mix(in srgb, {tint} 14%, transparent); color: {tint}"
+		>
+			<Icon size={20} />
+		</span>
+		<span class="min-w-0 font-semibold text-[var(--color-text)]">{name}</span>
+	</span>
+	{#if subtitle}
+		<span class="mt-2 block line-clamp-2 text-xs text-[var(--color-muted)] sm:text-sm">{subtitle}</span>
+	{/if}
+	{#if count !== undefined}
+		<span class="mt-1.5 block text-xs font-semibold text-[var(--color-primary-text)]">{count}</span>
+	{/if}
+</a>
+{:else}
 <a
 	{href}
 	aria-current={selected ? 'page' : undefined}
@@ -72,3 +99,4 @@
 		<ChevronRight size={16} class="shrink-0 text-[var(--color-muted)] transition-transform group-hover:translate-x-0.5 rtl:-scale-x-100" />
 	{/if}
 </a>
+{/if}

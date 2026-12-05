@@ -20,6 +20,13 @@
 		imgFailed = false;
 	});
 	const showImage = $derived(imageUrl !== '' && !imgFailed);
+
+	// SSR hydration race: a broken/expired URL errors BEFORE hydration attaches
+	// onerror, so the glyph would stick. Post-mount, a complete-but-empty img
+	// is proof the error already happened — descend then.
+	function catchPreHydrationError(node: HTMLImageElement) {
+		if (node.complete && node.naturalWidth === 0) imgFailed = true;
+	}
 </script>
 
 <article
@@ -35,6 +42,7 @@
 					height="360"
 					loading="lazy"
 					decoding="async"
+					{@attach catchPreHydrationError}
 					onerror={() => (imgFailed = true)}
 					class="h-full w-full object-cover"
 				/>
@@ -44,7 +52,7 @@
 			<p class="text-xs font-semibold uppercase tracking-wide text-[var(--color-primary-text)]">
 				{t('wiki.featured_guide', 'Featured guide')}
 			</p>
-			<h2 class="line-clamp-2 text-lg font-bold text-[var(--color-text)] sm:text-xl">
+			<h2 class="line-clamp-2 text-xl font-bold text-[var(--color-text)] sm:text-2xl">
 				{guide.title}
 			</h2>
 			{#if guide.purpose || guide.meta_description}
