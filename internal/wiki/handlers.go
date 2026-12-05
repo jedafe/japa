@@ -576,6 +576,35 @@ func (h *Handlers) HandleGetDestinations(w http.ResponseWriter, r *http.Request)
 	errpkg.WriteJSON(w, http.StatusOK, resp)
 }
 
+// HandleListFeaturedDestinations handles GET /wiki/featured-destinations —
+// the curated carousel payload for the §80 Hub UX directory. Query params:
+//
+//	?limit=       rows (default 6, cap 12)
+//	?has_content= true hides all-stub spaces — the public landing sends it
+//	              for logged-out visitors (same contract as /wiki/destinations)
+//
+// Unpaginated by design — carousel presentation data, never a directory.
+func (h *Handlers) HandleListFeaturedDestinations(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	hasContent := q.Get("has_content") == "true"
+
+	var limit int32
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = int32(n) // #nosec
+		}
+	}
+
+	dests, err := h.service.GetFeaturedDestinations(r.Context(), hasContent, limit)
+	if err != nil {
+		slog.Error("wiki: featured destinations failed", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "featured_destinations_failed", "Failed to get featured destinations")
+		return
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": dests})
+}
+
 // HandlePageFeedback handles POST /wiki/:space_slug/:page_slug/feedback —
 // the member's "Was this page helpful?" vote (§80 Reader UX). Body:
 // {vote: "up"|"down"|""} — an empty vote retracts a prior vote. Requires

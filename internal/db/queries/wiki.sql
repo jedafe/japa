@@ -255,6 +255,55 @@ ORDER BY
     sp.name ASC
 LIMIT NULLIF(@page_limit::int, 0) OFFSET @page_offset;
 
+-- name: ListWikiFeaturedDestinationCandidates :many
+-- §80 Hub UX: candidate pool for the featured-destination carousel — every
+-- enabled destination with its prose-bearing page count, ordered most
+-- guides first. Curation ordering (wiki.featured_destination_slugs) applies
+-- in Go, not SQL. Same active/enabled/education-guard lattice and the same
+-- prose-existence rule as ListWikiDestinations — divergence between the
+-- directory and the carousel filter is a bug class; keep them in step.
+SELECT sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
+       sp.logo_media_id, sp.header_image_id, sp.description,
+       COUNT(wp.id) FILTER (
+           WHERE wp.is_active = true AND EXISTS (
+               SELECT 1 FROM wiki_revisions wr
+               WHERE wr.wiki_page_id = wp.id
+                 AND wr.status = 'approved'
+                 AND wr.kind <> 'fields'
+                 AND wr.deleted_at IS NULL
+           )
+       ) AS page_count
+FROM spaces sp
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+LEFT JOIN wiki_pages wp ON wp.space_id = sp.id AND wp.deleted_at IS NULL
+WHERE sp.status = 'active'
+  AND sp.deleted_at IS NULL
+  AND (st.slug <> 'education' OR sp.level = 'university')
+GROUP BY sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
+         sp.logo_media_id, sp.header_image_id, sp.description
+HAVING (NOT @has_content::bool OR COUNT(wp.id) FILTER (
+    WHERE wp.is_active = true AND EXISTS (
+        SELECT 1 FROM wiki_revisions wr
+        WHERE wr.wiki_page_id = wp.id
+          AND wr.status = 'approved'
+          AND wr.kind <> 'fields'
+          AND wr.deleted_at IS NULL
+    )
+) > 0)
+ORDER BY
+    COUNT(wp.id) FILTER (
+        WHERE wp.is_active = true AND EXISTS (
+            SELECT 1 FROM wiki_revisions wr
+            WHERE wr.wiki_page_id = wp.id
+              AND wr.status = 'approved'
+              AND wr.kind <> 'fields'
+              AND wr.deleted_at IS NULL
+        )
+    ) DESC,
+    sp.name ASC
+LIMIT NULLIF(@lim::int, 0);
+
 -- name: CountWikiDestinations :one
 -- §80 Reader UX: total matching the ListWikiDestinations filters (pre-
 -- pagination) so the response can carry `total` for "Showing N" counts

@@ -531,6 +531,39 @@ func (s *Store) CountWikiDestinations(ctx context.Context, level, parentSlug, re
 	return total, nil
 }
 
+// ListFeaturedDestinationCandidates returns the candidate pool for the §80
+// Hub UX featured-destination carousel: every enabled destination ordered
+// most prose-bearing-pages first (name tiebreak), capped at lim rows when
+// lim > 0. hasContent applies the same guest prose filter as the directory.
+// Curation ordering is the service layer's job — this is the raw pool.
+func (s *Store) ListFeaturedDestinationCandidates(ctx context.Context, hasContent bool, lim int32) ([]WikiDestination, error) {
+	rows, err := s.read.ListWikiFeaturedDestinationCandidates(ctx, gen.ListWikiFeaturedDestinationCandidatesParams{
+		HasContent: hasContent,
+		Lim:        lim,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wiki: featured destination candidates: %w", err)
+	}
+
+	out := make([]WikiDestination, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, WikiDestination{
+			SpaceID:       r.ID,
+			Slug:          r.Slug,
+			Name:          r.Name,
+			GeoCode:       r.GeoCode,
+			Region:        r.Region,
+			Level:         r.Level,
+			LogoMediaID:   r.LogoMediaID,
+			HeaderMediaID: r.HeaderImageID,
+			Description:   r.Description,
+			PageCount:     r.PageCount,
+		})
+	}
+
+	return out, nil
+}
+
 // WikiPageFeedbackCounts is the aggregated helpful-vote read for one page.
 // MyVote is the viewer's current vote ("up"|"down"|"" — empty for guests
 // and members who haven't voted).

@@ -1663,3 +1663,78 @@ func TestDestinationMediaIDs_CollectsDeduped(t *testing.T) {
 		t.Fatalf("collected %d ids, want 3 distinct: %v", len(ids), ids)
 	}
 }
+
+// TestMergeFeaturedOrder_CuratedFirstThenFill — the featured carousel's
+// ordering contract: curated slugs (setting order) lead, page_count fill
+// follows, missing/renamed slugs skip silently, the cap is exact.
+func TestMergeFeaturedOrder_CuratedFirstThenFill(t *testing.T) {
+	mk := func(slug string, pages int64) WikiDestination {
+		return WikiDestination{Slug: slug, PageCount: pages}
+	}
+
+	pool := []WikiDestination{
+		mk("canada", 64), mk("germany", 44), mk("japan", 30), mk("france", 27),
+	}
+
+	t.Run("curated order wins then page_count fill", func(t *testing.T) {
+		got := mergeFeaturedOrder([]string{"japan", "canada"}, pool, 3)
+		if len(got) != 3 {
+			t.Fatalf("len = %d, want 3", len(got))
+		}
+		if got[0].Slug != "japan" || got[1].Slug != "canada" || got[2].Slug != "germany" {
+			t.Fatalf("order = %v,%v,%v want japan,canada,germany", got[0].Slug, got[1].Slug, got[2].Slug)
+		}
+	})
+
+	t.Run("missing curated slugs skip silently", func(t *testing.T) {
+		got := mergeFeaturedOrder([]string{"atlantis", "france"}, pool, 2)
+		if len(got) != 2 || got[0].Slug != "france" || got[1].Slug != "canada" {
+			t.Fatalf("got %v want france,canada", got)
+		}
+	})
+
+	t.Run("empty curated is pure page_count order", func(t *testing.T) {
+		got := mergeFeaturedOrder(nil, pool, 2)
+		if len(got) != 2 || got[0].Slug != "canada" || got[1].Slug != "germany" {
+			t.Fatalf("got %v want canada,germany", got)
+		}
+	})
+
+	t.Run("pool is assumed pre-sorted by page_count desc — input order preserved in fill", func(t *testing.T) {
+		got := mergeFeaturedOrder([]string{"france", "japan"}, pool, 4)
+		want := []string{"france", "japan", "canada", "germany"}
+		if len(got) != len(want) {
+			t.Fatalf("len = %d want %d", len(got), len(want))
+		}
+		for i, w := range want {
+			if got[i].Slug != w {
+				t.Fatalf("position %d = %s want %s", i, got[i].Slug, w)
+			}
+		}
+	})
+
+	t.Run("limit larger than pool caps at pool size", func(t *testing.T) {
+		got := mergeFeaturedOrder(nil, pool, 12)
+		if len(got) != len(pool) {
+			t.Fatalf("len = %d want %d", len(got), len(pool))
+		}
+	})
+}
+
+// TestParseFeaturedSlugs_LenientJSON — the setting must tolerate whitespace
+// and non-string noise without dropping valid entries (same leniency class
+// as wiki.guide_category_map).
+func TestParseFeaturedSlugs_LenientJSON(t *testing.T) {
+	if got := parseFeaturedSlugs(""); len(got) != 0 {
+		t.Fatalf("empty setting: got %v want none", got)
+	}
+
+	got := parseFeaturedSlugs(`["canada", " japan ", 42, null, "germany"]`)
+	if len(got) != 3 || got[0] != "canada" || got[1] != "japan" || got[2] != "germany" {
+		t.Fatalf("got %v want [canada japan germany] — trimmed, noise dropped", got)
+	}
+
+	if got := parseFeaturedSlugs(`{not json`); len(got) != 0 {
+		t.Fatalf("malformed json: got %v want none", got)
+	}
+}

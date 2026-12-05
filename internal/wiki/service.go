@@ -775,6 +775,156 @@ func (s *Service) GetWikiDestinations(ctx context.Context, level, parentSlug, re
 	return dtos, total, limit, nil
 }
 
+// parseFeaturedSlugs decodes the wiki.featured_destination_slugs setting —
+// a json array of space slugs in curated display order. Lenient in the
+// wiki.guide_category_map class: whitespace trims, non-string entries drop
+// individually, wholly malformed input yields no curation (never an error).
+func parseFeaturedSlugs(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+
+	var entries []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		slog.Warn("wiki.featured_destination_slugs is not valid JSON — ignoring curation", "error", err)
+		return nil
+	}
+
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		var slug string
+		if err := json.Unmarshal(entry, &slug); err != nil {
+			continue
+		}
+
+		if slug = strings.TrimSpace(slug); slug != "" {
+			out = append(out, slug)
+		}
+	}
+
+	return out
+}
+
+// mergeFeaturedOrder applies the carousel ordering contract: curated slugs
+// first in setting order (missing/renamed spaces skip silently), then
+// page_count fill from the pre-sorted candidate pool, capped exactly at
+// limit. The pool must arrive ordered most-guides-first — the SQL ordering
+// is the fill order.
+func mergeFeaturedOrder(curated []string, pool []WikiDestination, limit int) []WikiDestination {
+	bySlug := make(map[string]WikiDestination, len(pool))
+	for _, d := range pool {
+		bySlug[d.Slug] = d
+	}
+
+	out := make([]WikiDestination, 0, min(limit, len(pool)))
+	picked := make(map[string]bool, len(curated))
+
+	for _, slug := range curated {
+		if len(out) >= limit {
+			return out
+		}
+
+		d, ok := bySlug[slug]
+		if !ok || picked[slug] {
+			continue
+		}
+
+		picked[slug] = true
+		out = append(out, d)
+	}
+
+	for _, d := range pool {
+		if len(out) >= limit {
+			return out
+		}
+
+		if picked[d.Slug] {
+			continue
+		}
+
+		picked[d.Slug] = true
+		out = append(out, d)
+	}
+
+	return out
+}
+
+// GetFeaturedDestinations returns the curated carousel payload for the §80
+// Hub UX directory: wiki.featured_destination_slugs order first, then
+// top-by-page_count fill up to limit (default 6, cap 12). Card media
+// batch-resolves exactly like the paginated directory — one query per
+// response. hasContent applies the guest prose filter.
+func (s *Service) GetFeaturedDestinations(ctx context.Context, hasContent bool, limit int32) ([]WikiDestinationDTO, error) {
+	if limit <= 0 {
+		limit = 6
+	}
+
+	if limit > 12 {
+		limit = 12
+	}
+
+	var curated []string
+	if s.settings != nil {
+		curated = parseFeaturedSlugs(s.settings.GetStringOr(ctx, "wiki.featured_destination_slugs", ""))
+	}
+
+	// Cap the curation input — a paste of hundreds of slugs must not blow
+	// the pool fetch width; 24 curated slots is generous for a carousel.
+	if len(curated) > 24 {
+		curated = curated[:24]
+	}
+
+	// The pool must cover the curated ids even when they rank low on
+	// page_count, so fetch past the display limit.
+	poolSize := limit + int32(len(curated)) // #nosec G115 — both bounded above
+	pool, err := s.store.ListFeaturedDestinationCandidates(ctx, hasContent, poolSize)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: featured destinations: %w", err)
+	}
+
+	merged := mergeFeaturedOrder(curated, pool, int(limit))
+
+	mediaByID := s.destinationMediaBatch(ctx, merged)
+	signArt := func(id pgtype.UUID, opts media.ImageProxyOpts) string {
+		m := mediaByID[id]
+		if m == nil || s.media == nil {
+			return ""
+		}
+
+		return s.media.GetMediaURL(m, opts)
+	}
+
+	dtos := make([]WikiDestinationDTO, 0, len(merged))
+	for _, d := range merged {
+		dto := WikiDestinationDTO{
+			SpaceID:   d.SpaceID.String(),
+			Slug:      d.Slug,
+			Name:      d.Name,
+			Level:     d.Level,
+			PageCount: d.PageCount,
+			LogoURL:   signArt(d.LogoMediaID, media.ImageProxyOpts{Width: 128, Height: 128, Format: "webp"}),
+			HeaderURL: signArt(d.HeaderMediaID, media.ImageProxyOpts{Width: 640, Height: 360, Format: "webp"}),
+		}
+
+		if d.GeoCode != nil {
+			dto.GeoCode = *d.GeoCode
+		}
+
+		if d.Region != nil {
+			dto.Region = *d.Region
+		}
+
+		if d.Description != nil {
+			dto.Description = *d.Description
+		}
+
+		dtos = append(dtos, dto)
+	}
+
+	return dtos, nil
+}
+
 // SubmitPageFeedback records the member's helpful-vote on a wiki page —
 // creating, switching, or retracting (vote "") the vote. Guests get a
 // friendly prompt instead of an error so the frontend can hint login

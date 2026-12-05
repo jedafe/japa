@@ -2472,3 +2472,88 @@ func TestListWikiDestinations_CarriesHeaderImageID(t *testing.T) {
 		t.Fatalf("header media id = %v, want %v", dests[0].HeaderMediaID, headerID)
 	}
 }
+
+// TestListFeaturedDestinationCandidates_PageCountOrder — the carousel
+// candidate pool orders most-guides-first and applies the same prose rule
+// as the directory: stub-only spaces never surface.
+func TestListFeaturedDestinationCandidates_PageCountOrder(t *testing.T) {
+	t.Parallel()
+
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	hf := seedHierarchyFixture(t, ctx, database)
+	fx := seedOpsFixture(t, ctx, database)
+
+	uniq := strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8]
+	fewID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "few"+uniq)
+	manyID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "many"+uniq)
+	stubID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "stub"+uniq)
+
+	// Seed prose-bearing pages: 1 on few, 2 on many; the stub space carries
+	// pages with NO approved non-fields revision (bare rows are stubs).
+	mkPage := func(spaceID pgtype.UUID, n int, prose bool) {
+		for i := 0; i < n; i++ {
+			pageID := mustIDF(t, ctx, database,
+				`INSERT INTO wiki_pages (id,space_id,slug,title,category,created_by) VALUES (gen_random_uuid(),$1,$2,$3,'overview',$4) RETURNING id`,
+				spaceID, "fc"+uniq+spaceID.String()[:4]+string(rune('a'+i)), "FC "+uniq, fx.userID)
+			if prose {
+				revID := mustIDF(t, ctx, database,
+					`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content','{}'::jsonb,'approved',$2) RETURNING id`,
+					pageID, fx.userID)
+				_ = revID
+			}
+		}
+	}
+	mkPage(fewID, 1, true)
+	mkPage(manyID, 2, true)
+	mkPage(stubID, 1, false)
+
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(t.Context())
+		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE submitted_by = $1`, fx.userID)
+		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id IN ($1,$2,$3)`, fewID, manyID, stubID)
+	})
+
+	// has_content=false: both prose spaces appear, most-guides first; the
+	// stub space appears too (no content filter) but with page_count 0.
+	rows, err := store.ListFeaturedDestinationCandidates(ctx, false, 0)
+	if err != nil {
+		t.Fatalf("candidates: %v", err)
+	}
+
+	pos := map[pgtype.UUID]int{}
+	for i, r := range rows {
+		pos[r.SpaceID] = i
+	}
+
+	manyPos, manyOK := pos[manyID]
+	fewPos, fewOK := pos[fewID]
+	if !manyOK || !fewOK {
+		t.Fatalf("seeded spaces missing from candidates: many=%v few=%v", manyOK, fewOK)
+	}
+
+	if manyPos >= fewPos {
+		t.Fatalf("page_count order violated: many(%d) must precede few(%d)", manyPos, fewPos)
+	}
+
+	// has_content=true: the stub space must vanish.
+	filtered, err := store.ListFeaturedDestinationCandidates(ctx, true, 0)
+	if err != nil {
+		t.Fatalf("filtered candidates: %v", err)
+	}
+
+	for _, r := range filtered {
+		if r.SpaceID == stubID {
+			t.Fatal("stub-only space leaked into has_content candidates")
+		}
+	}
+
+	// The cap is honored.
+	capped, err := store.ListFeaturedDestinationCandidates(ctx, false, 1)
+	if err != nil {
+		t.Fatalf("capped candidates: %v", err)
+	}
+	if len(capped) != 1 {
+		t.Fatalf("cap: got %d rows want 1", len(capped))
+	}
+}

@@ -9205,6 +9205,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				// Public browse (anonymous): categories, destinations, index, single page, history.
 				r.Get("/wiki/categories", wikiHandlers.HandleGetCategories)
 				r.Get("/wiki/destinations", wikiHandlers.HandleGetDestinations)
+				r.Get("/wiki/featured-destinations", wikiHandlers.HandleListFeaturedDestinations)
 				// §80 Wiki Types: enabled wiki types for navigation/filters.
 				r.Get("/wiki/types", wikiHandlers.HandleListWikiTypes)
 				// §80 Entity Directory: kind index + per-kind listing —
