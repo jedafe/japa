@@ -7779,6 +7779,7 @@
 	"wiki.entity_history_review_pending": "Pending review — contents hidden until approved.",
 	"wiki.entity_not_found": "The requested entry could not be found.",
 	"wiki.entity_revisions_failed": "Failed to load edit history. Please try again.",
+	"wiki.explore_guide": "Explore the guide",
 	"wiki.explore_map_heading": "Explore the map",
 	"wiki.feature_disabled": "This feature is currently disabled.",
 	"wiki.explore_topics": "Explore knowledge by topic",

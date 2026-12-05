@@ -19,7 +19,6 @@
 	import WikiFeaturedGuide from '#lib/components/wiki/WikiFeaturedGuide.svelte';
 	import WikiPopularGuides from '#lib/components/wiki/WikiPopularGuides.svelte';
 	import WikiAssessmentCta from '#lib/components/wiki/WikiAssessmentCta.svelte';
-	import WikiRequestCard from '#lib/components/wiki/WikiRequestCard.svelte';
 	import { topicTileModels } from '#lib/components/wiki/wikiHub.js';
 	import { page } from '$app/state';
 	import { BookOpen } from 'lucide-svelte';
@@ -166,7 +165,7 @@
 
 		<!-- Plain header — the mockups' hub identity. NOT EntityHero /
 		     ListPageBar: both render their own h1 and would collide. -->
-		<header class="pt-2">
+		<header class="pt-2 text-center">
 			<h1 class="text-2xl font-bold tracking-tight text-[var(--color-text)] sm:text-3xl">
 				{t('wiki.hub_title', 'The Japa.to Wiki')}
 			</h1>
@@ -236,8 +235,9 @@
 			</div>
 		{/if}
 
-		<div class="mt-8 grid gap-4 sm:grid-cols-2">
-			<WikiRequestCard kind="guide" />
+		<!-- Mock: no request-guide card on the hub — the assessment CTA
+		     spans the full width alone. -->
+		<div class="mt-8">
 			<WikiAssessmentCta variant="card" />
 		</div>
 	{/if}

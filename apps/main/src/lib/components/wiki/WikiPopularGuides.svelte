@@ -11,6 +11,7 @@
 	import { isAuthed, requireAuthOrRedirect } from '#lib/auth/guest.js';
 	import type { Bookmark as BookmarkRow } from '#lib/types/index.js';
 	import type { GuideListItem } from '#lib/types/content.js';
+	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 	import { formatGuideMeta } from './wikiHub.js';
 
 	let {
@@ -98,7 +99,7 @@
 	</div>
 	<ul class="divide-y divide-[var(--color-border)] overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)]">
 		{#each guides as guide (guide.id)}
-			{@const rawThumb = guide.featured_image_url ?? guide.header_image_url ?? ''}
+			{@const rawThumb = remoteImageUrl(guide.featured_image_url ?? guide.header_image_url ?? '')}
 			{@const thumb = rawThumb !== '' && !failedThumbs.has(rawThumb) ? rawThumb : ''}
 			{@const meta = formatGuideMeta(guide)}
 			{@const saved = Boolean(savedMap[guide.id])}
