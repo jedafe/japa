@@ -4,13 +4,16 @@ package wiki
 // Cross-destination topics aggregation — cached, singleflighted, public data.
 
 import (
+	"fmt"
 	"context"
 	"encoding/json"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/jedafe/japa/internal/rag"
 	"github.com/jedafe/japa/internal/valkey"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -163,4 +166,111 @@ func (s *Service) listTopicsUncached(ctx context.Context) ([]WikiTopicDTO, error
 	}
 
 	return mergeTopicRows(counts, presentation, resolveGuides), nil
+}
+
+// topicExcerpt trims prose to cap bytes at a word boundary, ellipsis-
+// terminated when truncated. Short text passes through untouched.
+func topicExcerpt(text string, cap int) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= cap {
+		return text
+	}
+
+	// Reserve the ellipsis width (3 bytes in UTF-8) so the trimmed excerpt
+	// never exceeds the byte cap.
+	budget := cap - len("…")
+	if budget < 1 {
+		budget = 1
+	}
+
+	cut := text[:budget]
+	// Walk back to the last space so words never split mid-token.
+	if idx := strings.LastIndex(cut, " "); idx > 0 {
+		cut = cut[:idx]
+	}
+
+	return strings.TrimSpace(cut) + "…"
+}
+
+// readMinutes derives the reading-time affordance: ceil(words/200), with a
+// 1-minute floor for any non-empty prose and 0 for empty (the row hides it).
+func readMinutes(text string) int {
+	words := len(strings.Fields(text))
+	if words == 0 {
+		return 0
+	}
+
+	minutes := (words + 199) / 200
+	if minutes < 1 {
+		minutes = 1
+	}
+
+	return minutes
+}
+
+// validTopicSorts is the closed sort vocabulary for topic listings.
+var validTopicSorts = map[string]bool{"recent": true, "popular": true, "az": true}
+
+// ListTopicPages serves GET /wiki/topics/{category}/pages — one paginated
+// cross-space listing with excerpts and read times batch-derived from the
+// latest approved prose revisions (§80 Topics amendment).
+func (s *Service) ListTopicPages(ctx context.Context, category, level, region, search, sort string, page, limit int32) ([]WikiTopicPageDTO, int64, error) {
+	if !validTopicSorts[sort] {
+		return nil, 0, fmt.Errorf("%w: sort must be recent, popular or az", ErrInvalidInput)
+	}
+
+	if page < 1 {
+		page = 1
+	}
+
+	if limit <= 0 {
+		limit = 24
+	}
+
+	if limit > 100 {
+		limit = 100
+	}
+
+	rows, total, err := s.store.ListWikiTopicPages(ctx, category, level, region, search, sort, page, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Batch the prose fetch — one query per listing, never per row.
+	ids := make([]pgtype.UUID, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+
+	contents, err := s.store.LatestApprovedRevisionContents(ctx, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	out := make([]WikiTopicPageDTO, 0, len(rows))
+	for _, r := range rows {
+		dto := WikiTopicPageDTO{
+			SpaceSlug:  r.SpaceSlug,
+			SpaceName:  r.SpaceName,
+			SpaceLevel: r.SpaceLevel,
+			GeoCode:    r.GeoCode,
+			Slug:       r.Slug,
+			Title:      r.Title,
+			IsFeatured: r.IsFeatured,
+			HelpfulUp:  r.HelpfulUp,
+		}
+		if r.UpdatedAt.Valid {
+			dto.UpdatedAt = r.UpdatedAt.Time.UTC().Format(time.RFC3339)
+		}
+
+		if body, ok := contents[r.ID]; ok {
+			plain := rag.ExtractPlainText(string(body))
+			dto.Excerpt = topicExcerpt(plain, 160)
+			dto.ReadMinutes = readMinutes(plain)
+		}
+
+		out = append(out, dto)
+	}
+
+	return out, total, nil
 }

@@ -1364,3 +1364,35 @@ type topicPresentationRow struct {
 	Label string
 	Icon  string
 }
+
+// topicPageRow is one row of the cross-space category listing before
+// excerpt/read-time derivation.
+type topicPageRow struct {
+	ID         pgtype.UUID
+	Slug       string
+	Title      string
+	IsFeatured bool
+	UpdatedAt  pgtype.Timestamptz
+	SpaceSlug  string
+	SpaceName  string
+	SpaceLevel string
+	GeoCode    string
+	HelpfulUp  int64
+}
+
+// WikiTopicPageDTO is one card on /wiki/topics/{category} (§80 Topics
+// amendment). Excerpt/ReadMinutes derive from the latest approved prose
+// revision; ReadMinutes 0 means the row hides the read-time affordance.
+type WikiTopicPageDTO struct {
+	SpaceSlug   string `json:"space_slug"`
+	SpaceName   string `json:"space_name"`
+	SpaceLevel  string `json:"space_level"`
+	GeoCode     string `json:"geo_code,omitempty"`
+	Slug        string `json:"slug"`
+	Title       string `json:"title"`
+	IsFeatured  bool   `json:"is_featured"`
+	Excerpt     string `json:"excerpt,omitempty"`
+	ReadMinutes int    `json:"read_minutes,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
+	HelpfulUp   int64  `json:"helpful_up"`
+}

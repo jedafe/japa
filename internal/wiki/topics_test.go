@@ -2,6 +2,7 @@ package wiki
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -84,5 +85,37 @@ func TestMergeTopicRows_GuideCategoriesResolve(t *testing.T) {
 	out := mergeTopicRows(counts, nil, resolver)
 	if !reflect.DeepEqual(out[0].GuideCategories, []string{"immigration"}) {
 		t.Fatalf("resolver output must land on the row, got %v", out[0].GuideCategories)
+	}
+}
+
+func TestTopicExcerpt_TrimsAtWordBoundary(t *testing.T) {
+	long := strings.Repeat("word ", 60) // 300 chars
+	got := topicExcerpt(long, 160)
+	if len(got) > 160 {
+		t.Fatalf("excerpt exceeds cap: %d", len(got))
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("excerpt must end with ellipsis, got %q", got[len(got)-10:])
+	}
+	if strings.HasSuffix(strings.TrimSuffix(got, "…"), "wor") {
+		t.Fatalf("excerpt cut mid-word: %q", got)
+	}
+}
+
+func TestTopicExcerpt_ShortTextPassthrough(t *testing.T) {
+	if got := topicExcerpt("short text", 160); got != "short text" {
+		t.Fatalf("short text passes through without ellipsis, got %q", got)
+	}
+}
+
+func TestReadMinutes(t *testing.T) {
+	if got := readMinutes(""); got != 0 {
+		t.Fatalf("empty prose → 0 minutes (row hides it), got %d", got)
+	}
+	if got := readMinutes(strings.Repeat("word ", 200)); got != 1 {
+		t.Fatalf("200 words → 1 minute floor, got %d", got)
+	}
+	if got := readMinutes(strings.Repeat("word ", 450)); got != 3 {
+		t.Fatalf("450 words → ceil(450/200)=3, got %d", got)
 	}
 }

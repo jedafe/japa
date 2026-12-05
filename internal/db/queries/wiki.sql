@@ -255,6 +255,63 @@ ORDER BY
     sp.name ASC
 LIMIT NULLIF(@page_limit::int, 0) OFFSET @page_offset;
 
+-- name: ListWikiTopicPages :many
+-- §80 Topics amendment: cross-space listing of prose-bearing pages in one
+-- category. Space-bound only; the real-prose EXISTS mirrors the directory.
+SELECT wp.id, wp.slug, wp.title, wp.is_featured, wp.updated_at,
+       sp.slug AS space_slug, sp.name AS space_name, sp.level AS space_level,
+       sp.geo_code,
+       (SELECT COUNT(*) FROM wiki_page_feedback f
+         WHERE f.wiki_page_id = wp.id AND f.vote = 'up') AS helpful_up
+FROM wiki_pages wp
+JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+WHERE wp.category = @category
+  AND wp.is_active = true
+  AND wp.deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM wiki_revisions wr
+              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
+  AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
+  AND (@region::text = '' OR sp.region = @region)
+  AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%')
+ORDER BY
+  CASE WHEN @sort::text = 'popular' THEN
+    (SELECT COUNT(*) FROM wiki_page_feedback f WHERE f.wiki_page_id = wp.id AND f.vote = 'up')
+  END DESC NULLS LAST,
+  CASE WHEN @sort::text = 'az' THEN wp.title END ASC,
+  wp.updated_at DESC
+LIMIT NULLIF(@page_limit::int, 0) OFFSET @page_offset;
+
+-- name: CountWikiTopicPages :one
+-- Same WHERE lattice as ListWikiTopicPages — divergence is a bug class.
+SELECT COUNT(*)
+FROM wiki_pages wp
+JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+WHERE wp.category = @category
+  AND wp.is_active = true
+  AND wp.deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM wiki_revisions wr
+              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
+  AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
+  AND (@region::text = '' OR sp.region = @region)
+  AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%');
+
+-- name: GetLatestApprovedRevisionContents :many
+-- Latest approved non-fields revision content per page (one row per page)
+-- for excerpt/read-time derivation on topic listings.
+SELECT DISTINCT ON (wr.wiki_page_id) wr.wiki_page_id, wr.content
+FROM wiki_revisions wr
+WHERE wr.wiki_page_id = ANY(@page_ids::uuid[])
+  AND wr.status = 'approved'
+  AND wr.kind <> 'fields'
+  AND wr.deleted_at IS NULL
+ORDER BY wr.wiki_page_id, wr.created_at DESC;
+
 -- name: ListWikiTopicCounts :many
 -- §80 Topics amendment: cross-type aggregation of wiki pages per category
 -- token. Space-bound pages only (entity-bound pages are a /wiki/e surface).

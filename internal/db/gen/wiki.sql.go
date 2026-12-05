@@ -667,6 +667,43 @@ func (q *Queries) CountWikiRevisionsByTarget(ctx context.Context, arg CountWikiR
 	return count, err
 }
 
+const countWikiTopicPages = `-- name: CountWikiTopicPages :one
+SELECT COUNT(*)
+FROM wiki_pages wp
+JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+WHERE wp.category = $1
+  AND wp.is_active = true
+  AND wp.deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM wiki_revisions wr
+              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
+  AND ($2::text = '' OR sp.level = $2 OR st.slug = $2)
+  AND ($3::text = '' OR sp.region = $3)
+  AND ($4::text = '' OR wp.title ILIKE '%' || $4 || '%' OR sp.name ILIKE '%' || $4 || '%')
+`
+
+type CountWikiTopicPagesParams struct {
+	Category string `json:"category"`
+	Level    string `json:"level"`
+	Region   string `json:"region"`
+	Search   string `json:"search"`
+}
+
+// Same WHERE lattice as ListWikiTopicPages — divergence is a bug class.
+func (q *Queries) CountWikiTopicPages(ctx context.Context, arg CountWikiTopicPagesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWikiTopicPages,
+		arg.Category,
+		arg.Level,
+		arg.Region,
+		arg.Search,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createBankForWiki = `-- name: CreateBankForWiki :one
 INSERT INTO banks (name, slug, geo_space_id, country_code, is_active)
 VALUES ($1, $2, $3, $4, true)
@@ -1468,6 +1505,43 @@ func (q *Queries) GetEntityWikiPage(ctx context.Context, arg GetEntityWikiPagePa
 		&i.Position,
 	)
 	return i, err
+}
+
+const getLatestApprovedRevisionContents = `-- name: GetLatestApprovedRevisionContents :many
+SELECT DISTINCT ON (wr.wiki_page_id) wr.wiki_page_id, wr.content
+FROM wiki_revisions wr
+WHERE wr.wiki_page_id = ANY($1::uuid[])
+  AND wr.status = 'approved'
+  AND wr.kind <> 'fields'
+  AND wr.deleted_at IS NULL
+ORDER BY wr.wiki_page_id, wr.created_at DESC
+`
+
+type GetLatestApprovedRevisionContentsRow struct {
+	WikiPageID pgtype.UUID     `json:"wiki_page_id"`
+	Content    json.RawMessage `json:"content"`
+}
+
+// Latest approved non-fields revision content per page (one row per page)
+// for excerpt/read-time derivation on topic listings.
+func (q *Queries) GetLatestApprovedRevisionContents(ctx context.Context, pageIds []pgtype.UUID) ([]GetLatestApprovedRevisionContentsRow, error) {
+	rows, err := q.db.Query(ctx, getLatestApprovedRevisionContents, pageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetLatestApprovedRevisionContentsRow
+	for rows.Next() {
+		var i GetLatestApprovedRevisionContentsRow
+		if err := rows.Scan(&i.WikiPageID, &i.Content); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getOrganizationForWiki = `-- name: GetOrganizationForWiki :one
@@ -3934,6 +4008,98 @@ func (q *Queries) ListWikiTopicCounts(ctx context.Context) ([]ListWikiTopicCount
 	for rows.Next() {
 		var i ListWikiTopicCountsRow
 		if err := rows.Scan(&i.Category, &i.PageCount, &i.SpaceCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiTopicPages = `-- name: ListWikiTopicPages :many
+SELECT wp.id, wp.slug, wp.title, wp.is_featured, wp.updated_at,
+       sp.slug AS space_slug, sp.name AS space_name, sp.level AS space_level,
+       sp.geo_code,
+       (SELECT COUNT(*) FROM wiki_page_feedback f
+         WHERE f.wiki_page_id = wp.id AND f.vote = 'up') AS helpful_up
+FROM wiki_pages wp
+JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+LEFT JOIN space_types st ON st.id = sp.space_type_id
+WHERE wp.category = $1
+  AND wp.is_active = true
+  AND wp.deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM wiki_revisions wr
+              WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+                AND wr.kind <> 'fields' AND wr.deleted_at IS NULL)
+  AND ($2::text = '' OR sp.level = $2 OR st.slug = $2)
+  AND ($3::text = '' OR sp.region = $3)
+  AND ($4::text = '' OR wp.title ILIKE '%' || $4 || '%' OR sp.name ILIKE '%' || $4 || '%')
+ORDER BY
+  CASE WHEN $5::text = 'popular' THEN
+    (SELECT COUNT(*) FROM wiki_page_feedback f WHERE f.wiki_page_id = wp.id AND f.vote = 'up')
+  END DESC NULLS LAST,
+  CASE WHEN $5::text = 'az' THEN wp.title END ASC,
+  wp.updated_at DESC
+LIMIT NULLIF($7::int, 0) OFFSET $6
+`
+
+type ListWikiTopicPagesParams struct {
+	Category   string `json:"category"`
+	Level      string `json:"level"`
+	Region     string `json:"region"`
+	Search     string `json:"search"`
+	Sort       string `json:"sort"`
+	PageOffset int32  `json:"page_offset"`
+	PageLimit  int32  `json:"page_limit"`
+}
+
+type ListWikiTopicPagesRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	Slug       string             `json:"slug"`
+	Title      string             `json:"title"`
+	IsFeatured bool               `json:"is_featured"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	SpaceSlug  string             `json:"space_slug"`
+	SpaceName  string             `json:"space_name"`
+	SpaceLevel string             `json:"space_level"`
+	GeoCode    *string            `json:"geo_code"`
+	HelpfulUp  int64              `json:"helpful_up"`
+}
+
+// §80 Topics amendment: cross-space listing of prose-bearing pages in one
+// category. Space-bound only; the real-prose EXISTS mirrors the directory.
+func (q *Queries) ListWikiTopicPages(ctx context.Context, arg ListWikiTopicPagesParams) ([]ListWikiTopicPagesRow, error) {
+	rows, err := q.db.Query(ctx, listWikiTopicPages,
+		arg.Category,
+		arg.Level,
+		arg.Region,
+		arg.Search,
+		arg.Sort,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiTopicPagesRow
+	for rows.Next() {
+		var i ListWikiTopicPagesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Slug,
+			&i.Title,
+			&i.IsFeatured,
+			&i.UpdatedAt,
+			&i.SpaceSlug,
+			&i.SpaceName,
+			&i.SpaceLevel,
+			&i.GeoCode,
+			&i.HelpfulUp,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

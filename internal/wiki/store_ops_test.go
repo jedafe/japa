@@ -592,3 +592,102 @@ func TestListWikiTopicCounts_AggregatesAcrossTypes(t *testing.T) {
 		t.Fatalf("unique token %q missing from aggregation", token)
 	}
 }
+
+// TestListWikiTopicPages_FiltersAndSorts — the topic listing sorts recent by
+// default, popular by up-votes, filters by level, and the count query agrees.
+func TestListWikiTopicPages_FiltersAndSorts(t *testing.T) {
+	t.Parallel()
+
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	hf := seedHierarchyFixture(t, ctx, database)
+	fx := seedOpsFixture(t, ctx, database)
+
+	uniq := strings.ReplaceAll(genUUID(t, ctx, database), "-", "")[:8]
+	token := "tlp_" + uniq
+	spaceID, _ := seedSpaceOfType(t, ctx, database, hf.typeID, "tl"+uniq)
+
+	mkPage := func(suffix, title string) pgtype.UUID {
+		pageID := mustIDF(t, ctx, database,
+			`INSERT INTO wiki_pages (id,space_id,slug,title,category,created_by) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5) RETURNING id`,
+			spaceID, "tlp"+uniq+suffix, title, token, fx.userID)
+		mustIDF(t, ctx, database,
+			`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by) VALUES (gen_random_uuid(),$1,'content','{}'::jsonb,'approved',$2) RETURNING id`,
+			pageID, fx.userID)
+		return pageID
+	}
+	pageA := mkPage("a", "Alpha "+uniq)
+	pageB := mkPage("b", "Beta "+uniq)
+
+	// Backdate pageA so recent ordering is deterministic (B newer).
+	database.Writer.Exec(ctx, `UPDATE wiki_pages SET updated_at = now() - interval '2 days' WHERE id = $1`, pageA)
+	// One up-vote on the OLDER page — popular must invert the recent order.
+	database.Writer.Exec(ctx, `INSERT INTO wiki_page_feedback (id,wiki_page_id,user_id,vote,created_at) VALUES (gen_random_uuid(),$1,$2,'up',now())`, pageA, fx.userID)
+
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(t.Context())
+		database.Writer.Exec(cctx, `DELETE FROM wiki_page_feedback WHERE wiki_page_id IN ($1,$2)`, pageA, pageB)
+		database.Writer.Exec(cctx, `DELETE FROM wiki_revisions WHERE submitted_by = $1`, fx.userID)
+		database.Writer.Exec(cctx, `DELETE FROM wiki_pages WHERE space_id = $1`, spaceID)
+	})
+
+	// Default recent: B (newer) first.
+	rows, total, err := store.ListWikiTopicPages(ctx, token, "", "", "", "recent", 1, 24)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if total < 2 {
+		t.Fatalf("count: want >= 2, got %d", total)
+	}
+	var posA, posB = -1, -1
+	for i, r := range rows {
+		if r.ID == pageA {
+			posA = i
+		}
+		if r.ID == pageB {
+			posB = i
+		}
+	}
+	if posA < 0 || posB < 0 {
+		t.Fatalf("seeded pages missing: A=%d B=%d rows=%d", posA, posB, len(rows))
+	}
+	if posB > posA {
+		t.Fatalf("recent order violated: B(%d) must precede A(%d)", posB, posA)
+	}
+
+	// Popular: the up-voted older page jumps first.
+	pop, _, err := store.ListWikiTopicPages(ctx, token, "", "", "", "popular", 1, 24)
+	if err != nil {
+		t.Fatalf("popular list: %v", err)
+	}
+	posA, posB = -1, -1
+	for i, r := range pop {
+		if r.ID == pageA {
+			posA = i
+		}
+		if r.ID == pageB {
+			posB = i
+		}
+	}
+	if posA > posB {
+		t.Fatalf("popular order violated: voted A(%d) must precede B(%d)", posA, posB)
+	}
+
+	// Level filter that matches nothing empties the page.
+	none, totalNone, err := store.ListWikiTopicPages(ctx, token, "nonexistent-level-"+uniq, "", "", "recent", 1, 24)
+	if err != nil {
+		t.Fatalf("level filter: %v", err)
+	}
+	if len(none) != 0 || totalNone != 0 {
+		t.Fatalf("unknown level must empty the page, got rows=%d total=%d", len(none), totalNone)
+	}
+
+	// Search narrows by title.
+	hits, totalHits, err := store.ListWikiTopicPages(ctx, token, "", "", "Alpha "+uniq, "recent", 1, 24)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if totalHits != 1 || len(hits) != 1 || hits[0].ID != pageA {
+		t.Fatalf("search must narrow to pageA, got rows=%d total=%d", len(hits), totalHits)
+	}
+}

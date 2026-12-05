@@ -9,6 +9,7 @@
 package wiki
 
 import (
+	"encoding/json"
 	"context"
 	"errors"
 	"fmt"
@@ -529,6 +530,83 @@ func (s *Store) CountWikiDestinations(ctx context.Context, level, parentSlug, re
 	}
 
 	return total, nil
+}
+
+// ListWikiTopicPages returns one page of the cross-space category listing
+// plus the total row count under the same filter lattice (§80 Topics
+// amendment). sort is pre-validated by the service: recent|popular|az.
+func (s *Store) ListWikiTopicPages(ctx context.Context, category, level, region, search, sort string, page, limit int32) ([]topicPageRow, int64, error) {
+	offset := (page - 1) * limit
+	if offset < 0 {
+		offset = 0
+	}
+
+	params := gen.ListWikiTopicPagesParams{
+		Category:   category,
+		Level:      level,
+		Region:     region,
+		Search:     search,
+		Sort:       sort,
+		PageOffset: offset,
+		PageLimit:  limit,
+	}
+
+	rows, err := s.read.ListWikiTopicPages(ctx, params)
+	if err != nil {
+		return nil, 0, fmt.Errorf("wiki: topic pages: %w", err)
+	}
+
+	total, err := s.read.CountWikiTopicPages(ctx, gen.CountWikiTopicPagesParams{
+		Category: category,
+		Level:    level,
+		Region:   region,
+		Search:   search,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("wiki: topic pages count: %w", err)
+	}
+
+	out := make([]topicPageRow, 0, len(rows))
+	for _, r := range rows {
+		row := topicPageRow{
+			ID:         r.ID,
+			Slug:       r.Slug,
+			Title:      r.Title,
+			IsFeatured: r.IsFeatured,
+			UpdatedAt:  r.UpdatedAt,
+			SpaceSlug:  r.SpaceSlug,
+			SpaceName:  r.SpaceName,
+			SpaceLevel: r.SpaceLevel,
+			HelpfulUp:  r.HelpfulUp,
+		}
+		if r.GeoCode != nil {
+			row.GeoCode = *r.GeoCode
+		}
+
+		out = append(out, row)
+	}
+
+	return out, total, nil
+}
+
+// LatestApprovedRevisionContents batch-fetches the newest approved
+// non-fields revision body per page — one query per listing, never per row.
+func (s *Store) LatestApprovedRevisionContents(ctx context.Context, pageIDs []pgtype.UUID) (map[pgtype.UUID]json.RawMessage, error) {
+	if len(pageIDs) == 0 {
+		return nil, nil
+	}
+
+	rows, err := s.read.GetLatestApprovedRevisionContents(ctx, pageIDs)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: revision contents: %w", err)
+	}
+
+	out := make(map[pgtype.UUID]json.RawMessage, len(rows))
+	for _, r := range rows {
+		out[r.WikiPageID] = r.Content
+	}
+
+	return out, nil
 }
 
 // ListWikiTopicCounts aggregates wiki pages per category token across every

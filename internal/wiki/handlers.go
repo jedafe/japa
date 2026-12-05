@@ -618,6 +618,66 @@ func (h *Handlers) HandleListTopics(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": topics})
 }
 
+// HandleListTopicPages handles GET /wiki/topics/:category/pages — the
+// paginated cross-space listing behind /wiki/topics/{category} (§80 Topics
+// amendment). sort=recent|popular|az (default recent); unknown sorts 400.
+// Unknown-but-valid categories return an empty page, not 404.
+func (h *Handlers) HandleListTopicPages(w http.ResponseWriter, r *http.Request) {
+	category := chi.URLParam(r, "category")
+	if category == "" {
+		errpkg.WriteError(w, http.StatusBadRequest, "missing_category", "Topic category is required")
+		return
+	}
+
+	q := r.URL.Query()
+	level := strings.ToLower(strings.TrimSpace(q.Get("level")))
+	region := q.Get("region")
+	search := strings.TrimSpace(q.Get("q"))
+	sort := strings.ToLower(strings.TrimSpace(q.Get("sort")))
+	if sort == "" {
+		sort = "recent"
+	}
+
+	var page, limit int32 = 1, 0
+	if v := q.Get("page"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			page = int32(n) // #nosec
+		}
+	}
+
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = int32(n) // #nosec
+		}
+	}
+
+	pages, total, err := h.service.ListTopicPages(r.Context(), category, level, region, search, sort, page, limit)
+	if err != nil {
+		if errors.Is(err, ErrInvalidInput) {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_input", err.Error())
+			return
+		}
+
+		slog.Error("wiki: topic pages failed", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "topic_pages_failed", "Failed to get topic pages")
+		return
+	}
+
+	effLimit := limit
+	if effLimit <= 0 {
+		effLimit = 24
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+		"data": pages,
+		"pagination": map[string]any{
+			"page":  page,
+			"limit": effLimit,
+			"total": total,
+		},
+	})
+}
+
 // HandlePageFeedback handles POST /wiki/:space_slug/:page_slug/feedback —
 // the member's "Was this page helpful?" vote (§80 Reader UX). Body:
 // {vote: "up"|"down"|""} — an empty vote retracts a prior vote. Requires

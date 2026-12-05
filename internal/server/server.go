@@ -9208,6 +9208,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				r.Get("/wiki/destinations", wikiHandlers.HandleGetDestinations)
 				r.Get("/wiki/featured-destinations", wikiHandlers.HandleListFeaturedDestinations)
 				r.Get("/wiki/topics", wikiHandlers.HandleListTopics)
+				r.Get("/wiki/topics/{category}/pages", wikiHandlers.HandleListTopicPages)
 				// §80 Wiki Types: enabled wiki types for navigation/filters.
 				r.Get("/wiki/types", wikiHandlers.HandleListWikiTypes)
 				// §80 Entity Directory: kind index + per-kind listing —
