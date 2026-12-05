@@ -542,7 +542,7 @@ var settingsCatalog = map[string]settingMeta{
 	"seo.sitemap.blog_min_words":          {Type: "int", DefaultValue: "300", Min: 0, Description: "Minimum word count for blog posts (overrides content_min_words for blog_post).", Panel: "admin"},
 	"seo.sitemap.story_min_words":         {Type: "int", DefaultValue: "300", Min: 0, Description: "Minimum word count for stories (overrides content_min_words for story).", Panel: "admin"},
 	"seo.sitemap.list_min_words":          {Type: "int", DefaultValue: "250", Min: 0, Description: "Minimum word count for listicle content (overrides content_min_words for list).", Panel: "admin"},
-	"seo.sitemap.wiki_min_words":          {Type: "int", DefaultValue: "250", Min: 0, Description: "Minimum word count across a wiki page's latest approved revision text nodes (Section 43 wiki word floor).", Panel: "admin"},
+	"seo.sitemap.wiki_min_words":          {Type: "int", DefaultValue: "250", Min: 0, Max: 1000000, Description: "Minimum word count across a wiki page's latest approved revision text nodes (Section 43 wiki word floor).", Panel: "admin"},
 	"seo.sitemap.forum_min_words":         {Type: "int", DefaultValue: "30", Min: 0, Description: "Minimum word count for forum threads (overrides content_min_words for forum_thread).", Panel: "admin"},
 	"seo.sitemap.discussion_min_words":    {Type: "int", DefaultValue: "50", Min: 0, Description: "Minimum word count for discussions (overrides content_min_words for discussion).", Panel: "admin"},
 	"seo.sitemap.guide_min_words":         {Type: "int", DefaultValue: "500", Min: 0, Description: "Minimum word count for guides (overrides content_min_words for guide).", Panel: "admin"},

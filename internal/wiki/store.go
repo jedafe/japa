@@ -2022,17 +2022,23 @@ func (s *Store) ListTypeParentIDs(ctx context.Context, spaceTypeID pgtype.UUID) 
 // batch gates disagreed with the detail endpoint on borderline pages.
 const wikiRevisionWordsSQL = `wiki_revision_word_count(wr.content)`
 
-// HasApprovedPage reports whether the space has at least one active page with
-// an approved non-fields revision meeting the §43 min-words threshold.
+// HasApprovedPage reports whether the space has at least one active page whose
+// LATEST approved non-fields revision meets the §43 min-words threshold — the
+// same contract as PageIndexStates and the reader's dto.Indexable. The pre-fix
+// ANY-revision EXISTS form read true when a superseded fat revision hid behind
+// a thin latest one, diverging from the floor contract on exactly the pages
+// the guest redirect uses.
 func (s *Store) HasApprovedPage(ctx context.Context, spaceID pgtype.UUID, minWords int) bool {
 	var ok bool
 	err := s.pool.Reader.QueryRow(ctx,
 		`SELECT EXISTS (
 		     SELECT 1 FROM wiki_pages wp
-		     JOIN wiki_revisions wr ON wr.wiki_page_id = wp.id
-		      AND wr.status = 'approved' AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
 		     WHERE wp.space_id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL
-		       AND `+wikiRevisionWordsSQL+` >= $2
+		       AND (SELECT `+wikiRevisionWordsSQL+`
+		            FROM wiki_revisions wr
+		            WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+		              AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+		            ORDER BY wr.created_at DESC LIMIT 1) >= $2
 		 )`, spaceID, minWords).Scan(&ok)
 	if err != nil {
 		slog.Warn("wiki: approved-page check failed", "space_id", spaceID.String(), "error", err)

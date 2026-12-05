@@ -15,6 +15,7 @@
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
 	import { CardRail, PaginationControls } from '#lib/components/ui/index.js';
 	import WikiDestinationCard from '#lib/components/wiki/WikiDestinationCard.svelte';
+	import { destinationArt } from '#lib/components/wiki/wikiHub.js';
 	import WikiRequestCard from '#lib/components/wiki/WikiRequestCard.svelte';
 	import type { WikiDestination, WikiTypeItem } from '#lib/types/index.js';
 	import { page } from '$app/state';
@@ -41,8 +42,9 @@
 
 	let { data }: { data: PageData } = $props();
 
-	// Broken/expired slide media hides the photo panel rather than showing
-	// the browser's broken-image glyph.
+	// Broken/expired slide media descends the destinationArt fallback chain
+	// (photo → logo → flag → no panel) rather than showing the browser's
+	// broken-image glyph — same contract as WikiDestinationCard.
 	let failedArt = $state(new Set<string>());
 
 	const chain = $derived(data.chain ?? []);
@@ -190,27 +192,63 @@
 				slideClass="w-full sm:w-[26rem]"
 			>
 				{#snippet item(dest: WikiDestination)}
-					{@const rawArt = dest.header_url || dest.logo_url || flagUrl(dest.geo_code) || ''}
-					{@const art = rawArt !== '' && !failedArt.has(rawArt) ? rawArt : ''}
+					{@const art = destinationArt({
+						headerUrl: dest.header_url && !failedArt.has(dest.header_url) ? dest.header_url : '',
+						logoUrl: dest.logo_url && !failedArt.has(dest.logo_url) ? dest.logo_url : '',
+						geoCode: dest.geo_code ?? '',
+						level: dest.level ?? ''
+					})}
 					<a
 						href="/wiki/{encodeURIComponent(dest.slug)}"
 						class="group flex w-full overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-shadow hover:shadow-md"
 					>
-						{#if art}
+						{#if art.kind === 'photo'}
+							{@const photoArtUrl = art.url}
 							<div class="w-2/5 shrink-0 overflow-hidden">
 								<img
-									src={art}
+									src={photoArtUrl}
 									alt=""
 									width="320"
 									height="240"
 									loading="lazy"
 									decoding="async"
 									onerror={() => {
-										failedArt = new Set(failedArt).add(rawArt);
+										failedArt = new Set(failedArt).add(photoArtUrl);
 									}}
 									class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
 								/>
 							</div>
+						{:else if art.kind === 'logo'}
+							{@const logoArtUrl = art.url}
+							<div class="grid w-2/5 shrink-0 place-items-center overflow-hidden bg-[var(--color-surface-subtle)]">
+								<img
+									src={logoArtUrl}
+									alt=""
+									width="128"
+									height="128"
+									loading="lazy"
+									decoding="async"
+									onerror={() => {
+										failedArt = new Set(failedArt).add(logoArtUrl);
+									}}
+									class="h-16 w-16 object-contain"
+								/>
+							</div>
+						{:else if art.kind === 'flag'}
+							{@const slideFlag = flagUrl(art.geoCode)}
+							{#if slideFlag}
+								<div class="w-2/5 shrink-0 overflow-hidden">
+									<img
+										src={slideFlag}
+										alt=""
+										width="320"
+										height="240"
+										loading="lazy"
+										decoding="async"
+										class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+									/>
+								</div>
+							{/if}
 						{/if}
 						<div class="flex min-w-0 flex-1 flex-col justify-center gap-1.5 p-4">
 							<div class="flex items-center gap-2">

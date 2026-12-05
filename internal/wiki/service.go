@@ -2831,7 +2831,23 @@ func (s *Service) wikiMinWords(ctx context.Context) int {
 	if s.settings == nil {
 		return 250
 	}
-	return s.settings.GetIntOr(ctx, "seo.sitemap.wiki_min_words", 250)
+	v := s.settings.GetIntOr(ctx, "seo.sitemap.wiki_min_words", 250)
+	return clampWikiMinWords(v)
+}
+
+// clampWikiMinWords bounds the configured floor into [0, 1M]: a negative
+// floor is meaningless (0 already disables it), and every consumer narrows
+// the result to int32 — an unclamped setting past 2^31 would wrap negative
+// and silently disable the floor platform-wide. At 1M words no real page
+// indexes regardless, so saturation loses nothing.
+func clampWikiMinWords(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 1_000_000 {
+		return 1_000_000
+	}
+	return v
 }
 
 // wikiText extracts plain text from a TipTap JSON doc for word counting —

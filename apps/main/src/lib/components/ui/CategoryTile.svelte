@@ -10,6 +10,7 @@
 		tint,
 		name,
 		subtitle = '',
+		description = '',
 		count,
 		href,
 		selected = false,
@@ -19,6 +20,9 @@
 		tint: string;
 		name: string;
 		subtitle?: string;
+		/** Optional second line under the subtitle (§80 topics index — the
+		 *  keyed topic description; the subtitle carries the counts). */
+		description?: string;
 		count?: number | string;
 		href: string;
 		selected?: boolean;
@@ -57,6 +61,9 @@
 		</span>
 		{#if subtitle}
 			<span class="mt-0.5 block truncate text-sm text-[var(--color-muted)]">{subtitle}</span>
+		{/if}
+		{#if description}
+			<span class="mt-0.5 block truncate text-xs text-[var(--color-muted)] opacity-80">{description}</span>
 		{/if}
 	</span>
 	{#if selected}

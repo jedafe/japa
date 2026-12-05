@@ -68,7 +68,7 @@
 		} catch {
 			try {
 				const res = await api.get<{ slug: string; name: string; geo_code?: string }[]>(
-					`/wiki/destinations?q=${encodeURIComponent(query)}&has_wiki=false`
+					`/wiki/destinations?q=${encodeURIComponent(query)}&has_wiki=false&limit=8`
 				);
 				return (res.data ?? []).map((d) => ({
 					id: `/wiki/${encodeURIComponent(d.slug)}`,

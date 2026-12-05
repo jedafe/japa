@@ -132,3 +132,22 @@ func TestReadMinutes(t *testing.T) {
 		t.Fatalf("450 words → ceil(450/200)=3, got %d", got)
 	}
 }
+
+func TestClampWikiMinWords(t *testing.T) {
+	// Negative floors are meaningless — 0 already disables the gate.
+	if got := clampWikiMinWords(-5); got != 0 {
+		t.Fatalf("negative clamps to 0, got %d", got)
+	}
+	// Untouched inside the sane band.
+	if got := clampWikiMinWords(250); got != 250 {
+		t.Fatalf("250 passes through, got %d", got)
+	}
+	// Past-2^31 settings must saturate, never wrap negative through the
+	// int32 narrowing at the sqlc boundary (which would disable the floor).
+	if got := clampWikiMinWords(1 << 33); got != 1_000_000 {
+		t.Fatalf("huge values saturate at 1M, got %d", got)
+	}
+	if got := clampWikiMinWords(1_000_000); got != 1_000_000 {
+		t.Fatalf("the cap itself is exact, got %d", got)
+	}
+}

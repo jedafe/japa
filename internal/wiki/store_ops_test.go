@@ -725,3 +725,38 @@ func TestListWikiTopicPages_FiltersAndSorts(t *testing.T) {
 		t.Fatalf("search must narrow to pageA, got rows=%d total=%d", len(hits), totalHits)
 	}
 }
+
+// TestHasApprovedPage_LatestRevisionSemantics pins the floor contract: the
+// aggregate check must evaluate the LATEST approved non-fields revision per
+// page — never any approved revision. The pre-fix EXISTS form read true
+// when a superseded fat revision hid behind a thin latest one, diverging
+// from PageIndexStates and the reader's dto.Indexable on the same page.
+func TestHasApprovedPage_LatestRevisionSemantics(t *testing.T) {
+	store, database := opsTestStore(t)
+	ctx := t.Context()
+	fx := seedOpsFixture(t, ctx, database)
+
+	mkRevision := func(pageID pgtype.UUID, words int, age string) {
+		t.Helper()
+		if _, err := database.Writer.Exec(ctx,
+			`INSERT INTO wiki_revisions (id,wiki_page_id,kind,content,status,submitted_by,created_at)
+			 VALUES (gen_random_uuid(),$1,'content',$3::jsonb,'approved',$2,now() - $4::interval)`,
+			pageID, fx.userID, tiptapProse(words), age); err != nil {
+			t.Fatalf("seed revision: %v", err)
+		}
+	}
+
+	// Old fat revision superseded by a thin one — the floor (5 words) must
+	// read the latest and report NOT indexable.
+	mkRevision(fx.pageID, 20, "2 hours")
+	mkRevision(fx.pageID, 2, "1 hour")
+	if store.HasApprovedPage(ctx, fx.spaceID, 5) {
+		t.Fatal("latest thin revision behind a superseded fat one must NOT count as approved-prose")
+	}
+
+	// Approve a fat revision on top — now the latest meets the floor.
+	mkRevision(fx.pageID, 20, "0 hours")
+	if !store.HasApprovedPage(ctx, fx.spaceID, 5) {
+		t.Fatal("latest floor-meeting revision must count as approved-prose")
+	}
+}

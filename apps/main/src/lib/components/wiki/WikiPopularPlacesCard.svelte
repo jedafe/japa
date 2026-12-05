@@ -5,9 +5,13 @@
 	// Truly module-level promise cache — keyed by slug, shared across every
 	// mounted instance (the rail copy and the xl:hidden inline copy both
 	// mount on desktop, so a per-instance map double-fetches exactly what
-	// this cache exists to prevent). Failures are evicted so a later mount
+	// this cache exists to prevent). Entries expire after the TTL — wiki
+	// page counts drift as revisions are approved, so an immortal cache
+	// would serve stale rankings for the whole tab session (the
+	// getEntityFields TTL pattern). Failures are evicted so a later mount
 	// can retry.
-	const placesCache = new Map<string, Promise<WikiDestination[]>>();
+	const PLACES_CACHE_TTL_MS = 300_000;
+	const placesCache = new Map<string, { promise: Promise<WikiDestination[]>; ts: number }>();
 
 	async function fetchDestinations(params: Record<string, string>): Promise<WikiDestination[]> {
 		const res = await api.get<WikiDestination[]>(
@@ -24,21 +28,26 @@
 	}
 
 	function fetchPlaces(slug: string): Promise<WikiDestination[]> {
-		let hit = placesCache.get(slug);
-		if (!hit) {
-			hit = (async () => {
-				// The ?within= filter resolves the whole subtree in ONE call —
-				// cities of a state, or cities of every state under a country.
-				// When no city wikis exist we fall back to the space's direct
-				// children (states/regions with pages).
-				let places = await fetchDestinations({ within: slug, level: 'city' });
-				if (places.length === 0) places = await fetchDestinations({ parent: slug });
-				return sortPlaces(places);
-			})();
-			placesCache.set(slug, hit);
-			hit.catch(() => placesCache.delete(slug)); // never cache failures
+		const hit = placesCache.get(slug);
+		if (hit && Date.now() - hit.ts < PLACES_CACHE_TTL_MS) {
+			return hit.promise;
 		}
-		return hit;
+		const promise = (async () => {
+			// The ?within= filter resolves the whole subtree in ONE call —
+			// cities of a state, or cities of every state under a country.
+			// When no city wikis exist we fall back to the space's direct
+			// children (states/regions with pages).
+			let places = await fetchDestinations({ within: slug, level: 'city' });
+			if (places.length === 0) places = await fetchDestinations({ parent: slug });
+			return sortPlaces(places);
+		})();
+		placesCache.set(slug, { promise, ts: Date.now() });
+		// Never cache failures — but only evict when THIS promise is still the
+		// cached one, or a slow failure could clobber a newer retry's entry.
+		promise.catch(() => {
+			if (placesCache.get(slug)?.promise === promise) placesCache.delete(slug);
+		});
+		return promise;
 	}
 </script>
 

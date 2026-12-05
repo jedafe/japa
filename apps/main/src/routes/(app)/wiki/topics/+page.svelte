@@ -36,6 +36,12 @@
 	const totalPages = $derived((data.topics ?? []).reduce((sum, topic) => sum + topic.page_count, 0));
 	const totalTopics = $derived((data.topics ?? []).length);
 
+	function descriptionFor(tile: TopicTileModel): string {
+		if (tile.href === '/wiki/destinations') return '';
+		const cat = tile.href.split('/').pop() ?? '';
+		return cat ? t(`wiki.topic_desc_${cat}`, '') : '';
+	}
+
 	function subtitleFor(tile: TopicTileModel): string {
 		if (tile.href === '/wiki/destinations') {
 			return t('wiki.topics_destinations_subtitle', 'Every wiki-enabled place');
@@ -89,6 +95,7 @@
 					tint={tile.tint}
 					name={tile.name}
 					subtitle={subtitleFor(tile)}
+					description={descriptionFor(tile)}
 					count={t(tile.count === 1 ? 'wiki.guides_count_one' : 'wiki.guides_count', tile.count === 1 ? '{count} guide' : '{count} guides', { count: tile.count })}
 					href={tile.href}
 				/>
