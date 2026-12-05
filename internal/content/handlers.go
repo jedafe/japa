@@ -451,6 +451,12 @@ func handleServiceError(w http.ResponseWriter, err error) {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_media", err.Error())
 	case errors.Is(err, ErrBodyTooShort):
 		errpkg.WriteError(w, http.StatusBadRequest, "body_too_short", "Content body is below the minimum length")
+	case strings.HasPrefix(err.Error(), "content_not_in_space"):
+		// §80 pin auto-assign amendment — this only fires when the content
+		// row does not exist at all.
+		errpkg.WriteError(w, http.StatusBadRequest, "content_not_in_space", "This content does not exist")
+	case strings.HasPrefix(err.Error(), "max_pinned_posts_reached"):
+		errpkg.WriteError(w, http.StatusConflict, "max_pinned_posts_reached", "This space has reached its pinned post limit")
 	default:
 		errpkg.HandleServiceError(w, err)
 	}

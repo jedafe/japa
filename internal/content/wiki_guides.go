@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,12 +21,111 @@ import (
 // Ref: japaconnect-engineering/sections/80-destination-wiki.md
 // (Destination Guide Library Blend)
 
+// defaultWikiGuideCategoryMap is the shipped wiki-category→guide-category
+// alias table (§80 Guide Relevance Matching). Exact-slug correspondence is
+// implicit and additive; these aliases cover the taxonomy drift. Admins
+// extend or replace per-key entries through the wiki.guide_category_map
+// system setting (JSON object of slug → []slug), hot-reloadable via Control.
+var defaultWikiGuideCategoryMap = map[string][]string{
+	"housing":        {"accommodation"},
+	"jobs":           {"work_career"},
+	"settling_in":    {"relocation"},
+	"transportation": {"travel_routes"},
+	"education":      {"admission", "scholarship"},
+	"universities":   {"admission", "scholarship"},
+	"documents":      {"attestation", "eca"},
+	"cost_of_living": {"banking", "culture_lifestyle"},
+	"business":       {"work_career", "import_export"},
+	"attractions":    {"culture_lifestyle", "travel_routes"},
+	"health":         {"health_insurance"},
+}
+
+// coerceGuideCategoryList parses one wiki.guide_category_map value: either
+// a JSON array of strings or a bare string (coerced to a one-element list).
+// Entries with non-string array members are rejected as a whole — partial
+// acceptance would make an admin typo silently half-apply.
+func coerceGuideCategoryList(raw json.RawMessage) ([]string, bool) {
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if strings.TrimSpace(single) == "" {
+			return nil, false
+		}
+		return []string{single}, true
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		out := make([]string, 0, len(list))
+		for _, v := range list {
+			if strings.TrimSpace(v) == "" {
+				return nil, false
+			}
+			out = append(out, v)
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// resolveGuideBoostCategories maps a wiki category slug to the guide
+// categories that should rank first (§80). The exact slug always applies —
+// a wiki category that exists verbatim as a guide category needs no
+// configuration. Aliases come from the system setting merged over the
+// shipped defaults per-key: an admin entry for a wiki category replaces its
+// default entry; keys the setting omits keep the defaults. Unknown or
+// unmapped slugs yield only the exact-slug candidate, which matches nothing
+// when no such guide category exists — a no-op boost, never an error.
+func (s *Service) resolveGuideBoostCategories(ctx context.Context, wikiCategory string) []string {
+	wikiCategory = strings.TrimSpace(wikiCategory)
+	if wikiCategory == "" {
+		// Empty, never nil: pgx encodes a nil slice as SQL NULL, and
+		// x = ANY(NULL) evaluates to NULL — breaking the boolean scan of
+		// category_match — whereas '{}' simply matches nothing.
+		return []string{}
+	}
+
+	merged := make(map[string][]string, len(defaultWikiGuideCategoryMap))
+	for k, v := range defaultWikiGuideCategoryMap {
+		merged[k] = v
+	}
+	if s.settings != nil {
+		if raw := strings.TrimSpace(s.settings.GetStringOr(ctx, "wiki.guide_category_map", "")); raw != "" {
+			// Per-entry lenient parsing: a single malformed value must not
+			// drop every other override the admin configured. Bare strings
+			// coerce to one-element arrays; entries that are neither string
+			// nor string array are skipped individually. Only wholly invalid
+			// JSON falls back to defaults alone.
+			var rawOverrides map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &rawOverrides); err != nil {
+				slog.Warn("wiki.guide_category_map is not valid JSON — using defaults", "error", err)
+			} else {
+				for k, rawVal := range rawOverrides {
+					if cats, ok := coerceGuideCategoryList(rawVal); ok {
+						merged[k] = cats
+					} else {
+						slog.Warn("wiki.guide_category_map entry skipped — not a string or string array", "key", k)
+					}
+				}
+			}
+		}
+	}
+
+	seen := map[string]bool{wikiCategory: true}
+	out := []string{wikiCategory}
+	for _, gc := range merged[wikiCategory] {
+		if !seen[gc] {
+			seen[gc] = true
+			out = append(out, gc)
+		}
+	}
+	return out
+}
+
 // ListWikiSpaceGuides returns the destination-scoped guide library for a
 // wiki-bearing space. Eligibility is direct content_spaces assignment plus,
 // for geo wiki spaces, the target_country rule implemented in the SQL query.
 // The space resolution intentionally uses GetWikiSpaceBySlug rather than the
 // generic spaces lookup so non-wiki-bearing spaces stay 404.
-func (s *Service) ListWikiSpaceGuides(ctx context.Context, spaceSlug, guideCategory string, offset, limit int32, sort string, vctx visitor.VisitorContext, filter visibility.VisibilityFilter, includeTotal bool) ([]gen.ListWikiSpaceGuidesRow, int64, error) {
+func (s *Service) ListWikiSpaceGuides(ctx context.Context, spaceSlug, guideCategory, wikiCategory string, offset, limit int32, sort string, vctx visitor.VisitorContext, filter visibility.VisibilityFilter, includeTotal bool) ([]gen.ListWikiSpaceGuidesRow, int64, error) {
 	if limit <= 0 || limit > MaxPageSize {
 		limit = DefaultPageSize
 	}
@@ -46,6 +146,7 @@ func (s *Service) ListWikiSpaceGuides(ctx context.Context, spaceSlug, guideCateg
 
 	requesterID, canSeeUnpublished, canSeeMembers, canSeePrivate := filter.Params()
 	params := gen.ListWikiSpaceGuidesParams{
+		BoostCategories:   s.resolveGuideBoostCategories(ctx, wikiCategory),
 		SpaceID:           space.ID,
 		GuideCategory:     guideCategory,
 		Sort:              sort,
@@ -116,6 +217,7 @@ func (h *Handlers) HandleListWikiSpaceGuides(w http.ResponseWriter, r *http.Requ
 		r.Context(),
 		spaceSlug,
 		r.URL.Query().Get("guide_category"),
+		r.URL.Query().Get("wiki_category"),
 		offset,
 		limit,
 		sort,

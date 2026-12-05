@@ -265,7 +265,7 @@ func (h *Handlers) AddPinned(w http.ResponseWriter, r *http.Request) {
 		// a misleading 500.
 		switch {
 		case strings.HasPrefix(err.Error(), "content_not_in_space"):
-			errpkg.WriteError(w, http.StatusBadRequest, "content_not_in_space", "This content is not assigned to this space")
+			errpkg.WriteError(w, http.StatusBadRequest, "content_not_in_space", "This content does not exist")
 		case strings.HasPrefix(err.Error(), "max_pinned_posts_reached"):
 			errpkg.WriteError(w, http.StatusConflict, "max_pinned_posts_reached", "This space has reached its pinned post limit")
 		default:

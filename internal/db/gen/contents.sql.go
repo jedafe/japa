@@ -229,7 +229,7 @@ const countWikiSpaceGuides = `-- name: CountWikiSpaceGuides :one
 WITH RECURSIVE walk AS (
     SELECT s.id AS node, 0 AS depth
     FROM spaces s
-    WHERE s.id = $7::uuid
+    WHERE s.id = $1::uuid
     UNION ALL
     SELECT par.id, w.depth + 1
     FROM walk w
@@ -242,7 +242,7 @@ WITH RECURSIVE walk AS (
 ), requested AS (
     SELECT s.id, s.level
     FROM spaces s
-    WHERE s.id = $7::uuid
+    WHERE s.id = $1::uuid
 ), country AS (
     SELECT c.id, c.geo_code
     FROM walk w
@@ -253,7 +253,7 @@ WITH RECURSIVE walk AS (
 ), downwalk AS (
     SELECT s.id AS node, 0 AS depth
     FROM spaces s
-    WHERE s.id = $7::uuid
+    WHERE s.id = $1::uuid
     UNION ALL
     SELECT child.id, d.depth + 1
     FROM downwalk d
@@ -277,9 +277,11 @@ SELECT COUNT(*)::bigint
 FROM contents c
 CROSS JOIN scope
 LEFT JOIN content_featured cf ON cf.content_id = c.id
+LEFT JOIN space_pinned_posts spp ON spp.content_id = c.id
+ AND spp.space_id = $1::uuid
  AND (cf.featured_until IS NULL OR cf.featured_until > now())
 WHERE c.content_type = 'guide'
- AND ($1::text = '' OR c.guide_category = $1::text)
+ AND ($2::text = '' OR c.guide_category = $2::text)
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
  AND (
@@ -316,45 +318,45 @@ WHERE c.content_type = 'guide'
      ))
  )
  AND (
- ($2::boolean AND $3::boolean)
- OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ ($3::boolean AND $4::boolean)
+ OR (c.author_id = $5::uuid AND c.author_id IS NOT NULL)
  OR (
  c.status = 'published'
  AND (
  c.visibility = 'public'
- OR (c.visibility = 'members' AND $5::boolean)
- OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ OR (c.visibility = 'members' AND $6::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $5::uuid OR $4::boolean))
  )
  )
  )
  AND (
-     $2::boolean
+     $3::boolean
      OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
- AND ($6::text <> 'featured' OR cf.content_id IS NOT NULL)
+ AND ($7::text <> 'featured' OR cf.content_id IS NOT NULL OR spp.content_id IS NOT NULL)
 `
 
 type CountWikiSpaceGuidesParams struct {
+	SpaceID           pgtype.UUID `json:"space_id"`
 	GuideCategory     string      `json:"guide_category"`
 	CanSeeUnpublished bool        `json:"can_see_unpublished"`
 	CanSeePrivate     bool        `json:"can_see_private"`
 	RequesterID       pgtype.UUID `json:"requester_id"`
 	CanSeeMembers     bool        `json:"can_see_members"`
 	Sort              string      `json:"sort"`
-	SpaceID           pgtype.UUID `json:"space_id"`
 }
 
 // Total rows under the same scoping, visibility, category, and featured
 // filters as ListWikiSpaceGuides — backs pagination.total + has_more.
 func (q *Queries) CountWikiSpaceGuides(ctx context.Context, arg CountWikiSpaceGuidesParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countWikiSpaceGuides,
+		arg.SpaceID,
 		arg.GuideCategory,
 		arg.CanSeeUnpublished,
 		arg.CanSeePrivate,
 		arg.RequesterID,
 		arg.CanSeeMembers,
 		arg.Sort,
-		arg.SpaceID,
 	)
 	var column_1 int64
 	err := row.Scan(&column_1)
@@ -813,6 +815,24 @@ ON CONFLICT (content_id) DO NOTHING
 // ON CONFLICT DO NOTHING preserves any existing scores.
 func (q *Queries) EnsureContentScore(ctx context.Context, contentID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, ensureContentScore, contentID)
+	return err
+}
+
+const ensureContentSpace = `-- name: EnsureContentSpace :exec
+INSERT INTO content_spaces (content_id, space_id, is_primary) VALUES ($1, $2, FALSE)
+ON CONFLICT (content_id, space_id) DO NOTHING
+`
+
+type EnsureContentSpaceParams struct {
+	ContentID pgtype.UUID `json:"content_id"`
+	SpaceID   pgtype.UUID `json:"space_id"`
+}
+
+// Additive assignment for pin auto-assign (Section 80 curation amendment):
+// inserts the non-primary membership row when absent, no-ops when present.
+// Never touches the primary row or any other assignment.
+func (q *Queries) EnsureContentSpace(ctx context.Context, arg EnsureContentSpaceParams) error {
+	_, err := q.db.Exec(ctx, ensureContentSpace, arg.ContentID, arg.SpaceID)
 	return err
 }
 
@@ -5352,7 +5372,7 @@ const listWikiSpaceGuides = `-- name: ListWikiSpaceGuides :many
 WITH RECURSIVE walk AS (
     SELECT s.id AS node, 0 AS depth
     FROM spaces s
-    WHERE s.id = $13::uuid
+    WHERE s.id = $2::uuid
     UNION ALL
     SELECT par.id, w.depth + 1
     FROM walk w
@@ -5365,7 +5385,7 @@ WITH RECURSIVE walk AS (
 ), requested AS (
     SELECT s.id, s.level
     FROM spaces s
-    WHERE s.id = $13::uuid
+    WHERE s.id = $2::uuid
 ), country AS (
     SELECT c.id, c.geo_code
     FROM walk w
@@ -5376,7 +5396,7 @@ WITH RECURSIVE walk AS (
 ), downwalk AS (
     SELECT s.id AS node, 0 AS depth
     FROM spaces s
-    WHERE s.id = $13::uuid
+    WHERE s.id = $2::uuid
     UNION ALL
     SELECT child.id, d.depth + 1
     FROM downwalk d
@@ -5405,6 +5425,8 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  c.field_values->>'purpose' AS purpose,
  EXISTS(SELECT 1 FROM content_featured cfx WHERE cfx.content_id = c.id
  AND (cfx.featured_until IS NULL OR cfx.featured_until > now())) AS is_featured,
+ COALESCE(spp.content_id IS NOT NULL, false)::boolean AS pinned,
+ COALESCE(c.guide_category = ANY($1::text[]), false)::boolean AS category_match,
  COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
  COALESCE(up.avatar_url, '') AS author_avatar_url,
  COALESCE(u.verified, false) AS author_verified,
@@ -5422,11 +5444,13 @@ FROM contents c
 CROSS JOIN scope
 LEFT JOIN content_featured cf ON cf.content_id = c.id
  AND (cf.featured_until IS NULL OR cf.featured_until > now())
+LEFT JOIN space_pinned_posts spp ON spp.content_id = c.id
+ AND spp.space_id = $2::uuid
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN spaces s ON s.id = c.space_id
 WHERE c.content_type = 'guide'
- AND ($1::text = '' OR c.guide_category = $1::text)
+ AND ($3::text = '' OR c.guide_category = $3::text)
  AND c.deleted_at IS NULL
  AND c.auto_hidden = false
  AND (
@@ -5463,46 +5487,57 @@ WHERE c.content_type = 'guide'
      ))
  )
  AND (
- ($2::boolean AND $3::boolean)
- OR (c.author_id = $4::uuid AND c.author_id IS NOT NULL)
+ ($4::boolean AND $5::boolean)
+ OR (c.author_id = $6::uuid AND c.author_id IS NOT NULL)
  OR (
  c.status = 'published'
  AND (
  c.visibility = 'public'
- OR (c.visibility = 'members' AND $5::boolean)
- OR (c.visibility = 'private' AND (c.author_id = $4::uuid OR $3::boolean))
+ OR (c.visibility = 'members' AND $7::boolean)
+ OR (c.visibility = 'private' AND (c.author_id = $6::uuid OR $5::boolean))
  )
  )
  )
  -- Thin tool stub guides don't list — same §43 derivation rule as the
  -- global guide list; moderators still see hidden rows for management.
  AND (
-     $2::boolean
+     $4::boolean
      OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
- AND ($6::text <> 'featured' OR cf.content_id IS NOT NULL)
+ -- §80 — a pinned guide is exempt from the featured sort's global
+ -- content_featured restriction: local curation must not require
+ -- global featuring.
+AND ($8::text <> 'featured' OR cf.content_id IS NOT NULL OR spp.content_id IS NOT NULL)
 ORDER BY
- CASE WHEN $6::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
- CASE WHEN $6::text = 'roadmap' THEN
- (CASE WHEN $7::text <> '' AND c.journey_stage = $7::text THEN 8 ELSE 0 END) +
- (CASE WHEN $8::text <> '' AND c.target_country = $8::text THEN 4 ELSE 0 END) +
- (CASE WHEN $9::text <> '' AND c.visa_route = $9::text THEN 2 ELSE 0 END) +
- (CASE WHEN $10::text <> '' AND c.source_country = $10::text THEN 1 ELSE 0 END)
+ -- §80 — per-destination curation: pinned guides first by pin position…
+ CASE WHEN spp.content_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+ spp.position ASC NULLS LAST,
+ -- …then contextual relevance: the wiki-category↔guide-category boost
+ -- ranks mapped rows first without filtering anything out.
+ CASE WHEN c.guide_category = ANY($1::text[]) THEN 0 ELSE 1 END ASC,
+ CASE WHEN $8::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
+ CASE WHEN $8::text = 'roadmap' THEN
+ (CASE WHEN $9::text <> '' AND c.journey_stage = $9::text THEN 8 ELSE 0 END) +
+ (CASE WHEN $10::text <> '' AND c.target_country = $10::text THEN 4 ELSE 0 END) +
+ (CASE WHEN $11::text <> '' AND c.visa_route = $11::text THEN 2 ELSE 0 END) +
+ (CASE WHEN $12::text <> '' AND c.source_country = $12::text THEN 1 ELSE 0 END)
  END DESC,
- CASE WHEN $6::text = 'roadmap' THEN
+ CASE WHEN $8::text = 'roadmap' THEN
  CASE c.journey_stage
  WHEN 'considering' THEN 0 WHEN 'planning' THEN 1 WHEN 'preparing' THEN 2
  WHEN 'applied' THEN 3 WHEN 'approved' THEN 4 WHEN 'relocated' THEN 5
  WHEN 'settled' THEN 6 ELSE 7
  END
  END ASC,
- CASE WHEN $6::text = 'popular' THEN c.view_count END DESC NULLS LAST,
+ CASE WHEN $8::text = 'popular' THEN c.view_count END DESC NULLS LAST,
  c.created_at DESC,
  c.id DESC
-LIMIT $12 OFFSET $11
+LIMIT $14 OFFSET $13
 `
 
 type ListWikiSpaceGuidesParams struct {
+	BoostCategories   []string    `json:"boost_categories"`
+	SpaceID           pgtype.UUID `json:"space_id"`
 	GuideCategory     string      `json:"guide_category"`
 	CanSeeUnpublished bool        `json:"can_see_unpublished"`
 	CanSeePrivate     bool        `json:"can_see_private"`
@@ -5515,7 +5550,6 @@ type ListWikiSpaceGuidesParams struct {
 	VOrigin           string      `json:"v_origin"`
 	PageOffset        int32       `json:"page_offset"`
 	PageLimit         int32       `json:"page_limit"`
-	SpaceID           pgtype.UUID `json:"space_id"`
 }
 
 type ListWikiSpaceGuidesRow struct {
@@ -5558,6 +5592,8 @@ type ListWikiSpaceGuidesRow struct {
 	TargetCountry          *string            `json:"target_country"`
 	Purpose                interface{}        `json:"purpose"`
 	IsFeatured             bool               `json:"is_featured"`
+	Pinned                 bool               `json:"pinned"`
+	CategoryMatch          bool               `json:"category_match"`
 	AuthorUsername         string             `json:"author_username"`
 	AuthorDisplayName      *string            `json:"author_display_name"`
 	AuthorAvatarUrl        string             `json:"author_avatar_url"`
@@ -5576,6 +5612,8 @@ type ListWikiSpaceGuidesRow struct {
 // without inheriting every guide for their host country.
 func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuidesParams) ([]ListWikiSpaceGuidesRow, error) {
 	rows, err := q.db.Query(ctx, listWikiSpaceGuides,
+		arg.BoostCategories,
+		arg.SpaceID,
 		arg.GuideCategory,
 		arg.CanSeeUnpublished,
 		arg.CanSeePrivate,
@@ -5588,7 +5626,6 @@ func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuid
 		arg.VOrigin,
 		arg.PageOffset,
 		arg.PageLimit,
-		arg.SpaceID,
 	)
 	if err != nil {
 		return nil, err
@@ -5637,6 +5674,8 @@ func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuid
 			&i.TargetCountry,
 			&i.Purpose,
 			&i.IsFeatured,
+			&i.Pinned,
+			&i.CategoryMatch,
 			&i.AuthorUsername,
 			&i.AuthorDisplayName,
 			&i.AuthorAvatarUrl,
@@ -5653,6 +5692,19 @@ func (q *Queries) ListWikiSpaceGuides(ctx context.Context, arg ListWikiSpaceGuid
 		return nil, err
 	}
 	return items, nil
+}
+
+const maxPinnedPositionInSpace = `-- name: MaxPinnedPositionInSpace :one
+SELECT COALESCE(MAX(position), 0)::int AS max_position FROM space_pinned_posts WHERE space_id = $1
+`
+
+// Highest pin position in a space; zero/negative positions mean "append"
+// (Section 80 pin append semantics) so callers need not read the list.
+func (q *Queries) MaxPinnedPositionInSpace(ctx context.Context, spaceID pgtype.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, maxPinnedPositionInSpace, spaceID)
+	var max_position int32
+	err := row.Scan(&max_position)
+	return max_position, err
 }
 
 const pinContentToSpace = `-- name: PinContentToSpace :one

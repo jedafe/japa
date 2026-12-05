@@ -160,6 +160,17 @@ export interface GuideListItem {
 	tags?: string[];
 	/** §80 destination library — direct space assignment vs country metadata. */
 	match_scope?: 'space' | 'descendant' | 'country';
+	/** §80 curation — pinned in the REQUESTED space's library specifically
+	 *  (space_pinned_posts). Do not conflate with `is_pinned` on other types:
+	 *  that is the legacy global contents flag, whereas this is scoped to the
+	 *  destination being browsed — a guide pinned in Toronto is not pinned in
+	 *  Canada's library. */
+	pinned?: boolean;
+	/** §80 relevance matching — true when the row's guide_category is in the
+	 *  boost set resolved from the requested wiki_category (exact slug or
+	 *  wiki.guide_category_map alias). Ranking-only signal; rows that do not
+	 *  match are never filtered out. */
+	category_match?: boolean;
 }
 
 /** Lightweight organization badge used by the social post wrapper. */

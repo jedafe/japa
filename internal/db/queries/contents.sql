@@ -569,6 +569,8 @@ SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c
  c.field_values->>'purpose' AS purpose,
  EXISTS(SELECT 1 FROM content_featured cfx WHERE cfx.content_id = c.id
  AND (cfx.featured_until IS NULL OR cfx.featured_until > now())) AS is_featured,
+ COALESCE(spp.content_id IS NOT NULL, false)::boolean AS pinned,
+ COALESCE(c.guide_category = ANY(@boost_categories::text[]), false)::boolean AS category_match,
  COALESCE(u.public_username, u.username, '') AS author_username, up.display_name AS author_display_name,
  COALESCE(up.avatar_url, '') AS author_avatar_url,
  COALESCE(u.verified, false) AS author_verified,
@@ -586,6 +588,8 @@ FROM contents c
 CROSS JOIN scope
 LEFT JOIN content_featured cf ON cf.content_id = c.id
  AND (cf.featured_until IS NULL OR cf.featured_until > now())
+LEFT JOIN space_pinned_posts spp ON spp.content_id = c.id
+ AND spp.space_id = @space_id::uuid
 LEFT JOIN users u ON u.id = c.author_id
 LEFT JOIN user_profiles up ON up.user_id = c.author_id
 LEFT JOIN spaces s ON s.id = c.space_id
@@ -644,8 +648,17 @@ WHERE c.content_type = 'guide'
      @can_see_unpublished::boolean
      OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
- AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL)
+ -- §80 — a pinned guide is exempt from the featured sort's global
+ -- content_featured restriction: local curation must not require
+ -- global featuring.
+AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL OR spp.content_id IS NOT NULL)
 ORDER BY
+ -- §80 — per-destination curation: pinned guides first by pin position…
+ CASE WHEN spp.content_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+ spp.position ASC NULLS LAST,
+ -- …then contextual relevance: the wiki-category↔guide-category boost
+ -- ranks mapped rows first without filtering anything out.
+ CASE WHEN c.guide_category = ANY(@boost_categories::text[]) THEN 0 ELSE 1 END ASC,
  CASE WHEN @sort::text = 'featured' THEN cf.featured_order END ASC NULLS LAST,
  CASE WHEN @sort::text = 'roadmap' THEN
  (CASE WHEN @v_stage::text <> '' AND c.journey_stage = @v_stage::text THEN 8 ELSE 0 END) +
@@ -719,6 +732,8 @@ SELECT COUNT(*)::bigint
 FROM contents c
 CROSS JOIN scope
 LEFT JOIN content_featured cf ON cf.content_id = c.id
+LEFT JOIN space_pinned_posts spp ON spp.content_id = c.id
+ AND spp.space_id = @space_id::uuid
  AND (cf.featured_until IS NULL OR cf.featured_until > now())
 WHERE c.content_type = 'guide'
  AND (@guide_category::text = '' OR c.guide_category = @guide_category::text)
@@ -773,7 +788,7 @@ WHERE c.content_type = 'guide'
      @can_see_unpublished::boolean
      OR NOT (c.field_values ? 'tool_slug' AND c.seo_indexable = false)
  )
- AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL);
+ AND (@sort::text <> 'featured' OR cf.content_id IS NOT NULL OR spp.content_id IS NOT NULL);
 
 -- name: ListFeaturedContentsByType :many
 -- Featured rows from the generic content_featured junction, for the
@@ -1552,6 +1567,19 @@ DELETE FROM content_spaces WHERE content_id = @content_id;
 -- is_primary must be true for exactly one row per content item.
 INSERT INTO content_spaces (content_id, space_id, is_primary) VALUES (@content_id, @space_id, @is_primary)
 ;
+
+-- name: EnsureContentSpace :exec
+-- Additive assignment for pin auto-assign (Section 80 curation amendment):
+-- inserts the non-primary membership row when absent, no-ops when present.
+-- Never touches the primary row or any other assignment.
+INSERT INTO content_spaces (content_id, space_id, is_primary) VALUES (@content_id, @space_id, FALSE)
+ON CONFLICT (content_id, space_id) DO NOTHING
+;
+
+-- name: MaxPinnedPositionInSpace :one
+-- Highest pin position in a space; zero/negative positions mean "append"
+-- (Section 80 pin append semantics) so callers need not read the list.
+SELECT COALESCE(MAX(position), 0)::int AS max_position FROM space_pinned_posts WHERE space_id = @space_id;
 
 -- name: SetContentSpaceID :exec
 -- Updates the primary space columns (space_id and geo_space_id) on a content

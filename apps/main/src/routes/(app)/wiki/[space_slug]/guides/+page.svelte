@@ -6,7 +6,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t, siteName } from '#lib/i18n/index.js';
-	import { BookOpen, ChevronDown, ChevronRight, Filter, PenSquare, X } from 'lucide-svelte';
+	import { BookOpen, ChevronDown, ChevronRight, Filter, Loader2, PenSquare, Pin, PinOff, X } from 'lucide-svelte';
 	import { EmptyState, ListPageBar, Modal, PageAction, UrlTabs, type UrlTab } from '#lib/components/ui/index.js';
 	import Autocomplete, { type AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
 	import { staticAutocompleteFetcher } from '#lib/autocomplete.js';
@@ -171,6 +171,42 @@
 			loadingMore = false;
 		}
 	}
+
+	// --- §80 per-destination curation — pin management in place -----------
+	// Owner/moderators of the wiki-bearing space curate its library directly
+	// from the cards. The gate mirrors the router's RequireSpacePermission
+	// semantics: space owner/assigned moderator, a static spaces.moderate
+	// node holder, or the wildcard — anything less would 403 on click.
+	// Pinning auto-assigns additively server-side (a geo-scoped row needs no
+	// prior direct assignment); position 0 means append after the current
+	// maximum, so no pin-list read is needed.
+	const canCurate = $derived(
+		!!(data.spaceDetail?.is_owner || data.spaceDetail?.is_moderator) ||
+		data.userPermissions.includes('spaces.moderate') ||
+		data.userPermissions.includes('*')
+	);
+	const pinStateById = $derived(new Map(items.map((g) => [g.id, g.pinned === true])));
+	let pinningId = $state<string | null>(null);
+
+	async function togglePin(itemId: string) {
+		if (pinningId) return;
+		pinningId = itemId;
+		const was = pinStateById.get(itemId) === true;
+		// Optimistic — rollback restores the prior state on failure.
+		items = items.map((g) => (g.id === itemId ? { ...g, pinned: !was } : g));
+		try {
+			const res = was
+				? await api.delete<{ unpinned: boolean }>(`/spaces/${encodeURIComponent(data.spaceSlug)}/pinned/${itemId}`)
+				: await api.post<{ id: string }>(`/spaces/${encodeURIComponent(data.spaceSlug)}/pinned`, {
+						content_id: itemId,
+						position: 0
+					});
+			if (res.error) throw new Error(res.error.message);
+		} catch {
+			items = items.map((g) => (g.id === itemId ? { ...g, pinned: was } : g));
+		}
+		pinningId = null;
+	}
 </script>
 
 <SeoHead
@@ -181,6 +217,39 @@
 	robots={data.loadError || items.length === 0 ? 'noindex,follow' : ''}
 	jsonLd={[collectionLd, breadcrumbLd]}
 />
+
+{#snippet guideCard(item: ReturnType<typeof guideToFeedItem>)}
+	{@const pinned = pinStateById.get(item.id) === true}
+	<div class="group relative block">
+		<ContentGridCard {item} />
+		{#if pinned}
+			<span class="pointer-events-none absolute start-2 top-2 z-10 flex items-center gap-0.5 rounded-full bg-[var(--color-primary)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--color-primary-text)]">
+				<Pin size={10} /> {t('space.pinned', 'Pinned')}
+			</span>
+		{/if}
+		{#if canCurate}
+			<div class="absolute end-2 top-2 z-10 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+				<button
+					type="button"
+					disabled={pinningId === item.id}
+					onclick={() => togglePin(item.id)}
+					class="grid h-7 w-7 place-items-center rounded-full border border-[var(--color-border)] bg-[var(--color-surface)]/90 shadow-sm backdrop-blur-sm transition-colors {pinned ? 'text-[var(--color-primary-text)]' : 'text-[var(--color-muted)] hover:text-[var(--color-text)]'} disabled:opacity-50"
+					title={pinned ? t('space.unpin', 'Unpin') : t('space.pin', 'Pin')}
+					aria-label={pinned ? t('space.unpin', 'Unpin') : t('space.pin', 'Pin')}
+					aria-pressed={pinned}
+				>
+					{#if pinningId === item.id}
+						<Loader2 size={13} class="animate-spin" />
+					{:else if pinned}
+						<PinOff size={13} />
+					{:else}
+						<Pin size={13} />
+					{/if}
+				</button>
+			</div>
+		{/if}
+	</div>
+{/snippet}
 
 <SetSidebar>
 	<WikiSidebar
@@ -296,7 +365,7 @@
 								<span class="text-xs text-[var(--color-muted)]">{group.items.length}</span>
 							</div>
 							<div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-								{#each group.items as item (item.id)}<ContentGridCard {item} />{/each}
+								{#each group.items as item (item.id)}{@render guideCard(item)}{/each}
 							</div>
 						</section>
 					{/each}
@@ -306,7 +375,7 @@
 			<EmptyState icon={BookOpen} title={t('wiki.guides_empty_title', 'No guides yet')} body={t('wiki.guides_empty_body', 'Step-by-step playbooks for {name} will appear here as they are published.', { name: spaceName })} />
 		{:else}
 			<div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-				{#each feedItems as item (item.id)}<ContentGridCard {item} />{/each}
+				{#each feedItems as item (item.id)}{@render guideCard(item)}{/each}
 			</div>
 			{#if moreError}<p class="mt-4 text-center text-sm text-[var(--color-text-subtle)]">{t('guides.load_error', 'Failed to load guides. Please try again later.')}</p>{/if}
 			{#if nextOffset}

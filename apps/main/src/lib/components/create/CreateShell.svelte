@@ -112,7 +112,7 @@
 		assessmentDimensions: string[];
 	}
 
-	let { types, spaces, fieldGroups, series = $bindable(), organizations, botAuthors = [], draft, draftTags = [], comparisonDetail = null, comparisonTypes = [], dimensionTypes = [], coverMedia = null, draftSeriesId = null, draftSpaces = [], videoSource = null, initialType = null, initialCategory = null, initialSpaceId = null, initialSpaceSlug = null, initialTitle = null, initialBody = null, user, defaultEditor = 'block', visibilityOptions = [], maxTags = 5, features = {}, assessmentDimensions }: Props = $props();
+	let { types, spaces = $bindable(), fieldGroups, series = $bindable(), organizations, botAuthors = [], draft, draftTags = [], comparisonDetail = null, comparisonTypes = [], dimensionTypes = [], coverMedia = null, draftSeriesId = null, draftSpaces = [], videoSource = null, initialType = null, initialCategory = null, initialSpaceId = null, initialSpaceSlug = null, initialTitle = null, initialBody = null, user, defaultEditor = 'block', visibilityOptions = [], maxTags = 5, features = {}, assessmentDimensions }: Props = $props();
 
 	// ---- form state ----
 	let selectedType = $state<TypeEntry>(
@@ -136,7 +136,7 @@
 	// never blocked on a membership write. The lookup uses member_only only:
 	// searchSpaces adds member_created=1, which deliberately excludes system
 	// geo spaces — the exact destinations this flow targets. The joined space
-	// object is pushed into the shared spaces array so the selector can
+	// object is appended to the shared spaces array so the selector can
 	// resolve its label.
 	$effect(() => {
 		if (!initialSpaceSlug) return;
@@ -160,7 +160,10 @@
 				}
 				if (!joined || cancelled) return;
 				if (!spaces.some((sp) => sp.id === joined.id)) {
-					spaces.push(joined as (typeof spaces)[number]);
+					// Reassignment, not in-place mutation — the array is a
+					// bindable prop chain down to the space selector, and
+					// push() on a prop does not propagate reactivity.
+					spaces = [...spaces, joined as (typeof spaces)[number]];
 				}
 				if (!spaceIds.includes(joined.id)) {
 					spaceIds = [joined.id, ...spaceIds];
