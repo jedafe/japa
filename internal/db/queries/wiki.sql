@@ -214,7 +214,7 @@ WHERE sp.status = 'active'
   AND (st.slug <> 'education' OR sp.level = 'university')
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
-  AND (@search::text = '' OR sp.name ILIKE '%' || @search || '%')
+  AND (@search::text = '' OR sp.name ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92))
   AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER(@parent) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
   -- would otherwise let the target match its own ancestor walk.
@@ -281,7 +281,7 @@ WHERE wp.category = @category
        ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= @min_words::int
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
-  AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%')
+  AND (@search::text = '' OR wp.title ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92) OR sp.name ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92))
 ORDER BY
   CASE WHEN @sort::text = 'popular' THEN
     (SELECT COUNT(*) FROM wiki_page_feedback f WHERE f.wiki_page_id = wp.id AND f.vote = 'up')
@@ -307,7 +307,7 @@ WHERE wp.category = @category
        ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= @min_words::int
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
-  AND (@search::text = '' OR wp.title ILIKE '%' || @search || '%' OR sp.name ILIKE '%' || @search || '%');
+  AND (@search::text = '' OR wp.title ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92) OR sp.name ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92));
 
 -- name: GetLatestApprovedRevisionContents :many
 -- Latest approved non-fields revision content per page (one row per page)
@@ -478,7 +478,7 @@ SELECT COUNT(*) FROM (
       AND (st.slug <> 'education' OR sp.level = 'university')
       AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
       AND (@region::text = '' OR sp.region = @region)
-      AND (@search::text = '' OR sp.name ILIKE '%' || @search || '%')
+      AND (@search::text = '' OR sp.name ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92))
       AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER(@parent) AND p.deleted_at IS NULL))
       AND (@within::text = '' OR LOWER(sp.slug) <> LOWER(@within))
       AND (@within::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
@@ -661,9 +661,9 @@ LEFT JOIN users u ON u.id = wr.submitted_by
 LEFT JOIN users ru ON ru.id = wr.reviewed_by
 WHERE (@kind::text = '' OR wr.kind = @kind)
   AND (@status::text = '' OR wr.status = @status)
-  AND (@q::text = '' OR wr.summary ILIKE '%' || @q || '%'
-       OR u.username ILIKE '%' || @q || '%'
-       OR wr.target_entity_type ILIKE '%' || @q || '%')
+  AND (@q::text = '' OR wr.summary ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR u.username ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR wr.target_entity_type ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92))
   AND (CASE @deleted::text
          WHEN 'only' THEN wr.deleted_at IS NOT NULL
          WHEN 'all'  THEN TRUE
@@ -685,9 +685,9 @@ SELECT COUNT(*) FROM wiki_revisions wr
 LEFT JOIN users u ON u.id = wr.submitted_by
 WHERE (@kind::text = '' OR wr.kind = @kind)
   AND (@status::text = '' OR wr.status = @status)
-  AND (@q::text = '' OR wr.summary ILIKE '%' || @q || '%'
-       OR u.username ILIKE '%' || @q || '%'
-       OR wr.target_entity_type ILIKE '%' || @q || '%')
+  AND (@q::text = '' OR wr.summary ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR u.username ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92)
+       OR wr.target_entity_type ILIKE '%' || wiki_like_escape(@q) || '%' ESCAPE chr(92))
   AND (CASE @deleted::text
          WHEN 'only' THEN wr.deleted_at IS NOT NULL
          WHEN 'all'  THEN TRUE

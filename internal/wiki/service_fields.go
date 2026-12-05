@@ -1108,6 +1108,16 @@ func (s *Service) ApproveRevisionByID(ctx context.Context, revID, reviewerID pgt
 	}
 
 	s.mintAnchorForApprovedPage(ctx, reviewerID, rev.WikiPageID)
+
+	// An approval can flip a page across the indexability floor — the
+	// cached /wiki/topics aggregate must not keep advertising the stale
+	// counts for a full TTL. Fail-open like every Valkey touch here.
+	if s.vk != nil {
+		if err := s.vk.Del(ctx, valkey.MustKey("wiki:topics")).Err(); err != nil {
+			slog.Warn("wiki: topics cache invalidation failed", "error", err)
+		}
+	}
+
 	return nil
 }
 

@@ -74,9 +74,9 @@ SELECT COUNT(*) FROM wiki_revisions wr
 LEFT JOIN users u ON u.id = wr.submitted_by
 WHERE ($1::text = '' OR wr.kind = $1)
   AND ($2::text = '' OR wr.status = $2)
-  AND ($3::text = '' OR wr.summary ILIKE '%' || $3 || '%'
-       OR u.username ILIKE '%' || $3 || '%'
-       OR wr.target_entity_type ILIKE '%' || $3 || '%')
+  AND ($3::text = '' OR wr.summary ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92)
+       OR u.username ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92)
+       OR wr.target_entity_type ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92))
   AND (CASE $4::text
          WHEN 'only' THEN wr.deleted_at IS NOT NULL
          WHEN 'all'  THEN TRUE
@@ -303,9 +303,9 @@ LEFT JOIN users u ON u.id = wr.submitted_by
 LEFT JOIN users ru ON ru.id = wr.reviewed_by
 WHERE ($1::text = '' OR wr.kind = $1)
   AND ($2::text = '' OR wr.status = $2)
-  AND ($3::text = '' OR wr.summary ILIKE '%' || $3 || '%'
-       OR u.username ILIKE '%' || $3 || '%'
-       OR wr.target_entity_type ILIKE '%' || $3 || '%')
+  AND ($3::text = '' OR wr.summary ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92)
+       OR u.username ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92)
+       OR wr.target_entity_type ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92))
   AND (CASE $4::text
          WHEN 'only' THEN wr.deleted_at IS NOT NULL
          WHEN 'all'  THEN TRUE
@@ -586,7 +586,7 @@ SELECT COUNT(*) FROM (
       AND (st.slug <> 'education' OR sp.level = 'university')
       AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
       AND ($2::text = '' OR sp.region = $2)
-      AND ($3::text = '' OR sp.name ILIKE '%' || $3 || '%')
+      AND ($3::text = '' OR sp.name ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92))
       AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
       AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
       AND ($5::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
@@ -682,7 +682,7 @@ WHERE wp.category = $1
        ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2::int
   AND ($3::text = '' OR sp.level = $3 OR st.slug = $3)
   AND ($4::text = '' OR sp.region = $4)
-  AND ($5::text = '' OR wp.title ILIKE '%' || $5 || '%' OR sp.name ILIKE '%' || $5 || '%')
+  AND ($5::text = '' OR wp.title ILIKE '%' || wiki_like_escape($5) || '%' ESCAPE chr(92) OR sp.name ILIKE '%' || wiki_like_escape($5) || '%' ESCAPE chr(92))
 `
 
 type CountWikiTopicPagesParams struct {
@@ -3177,7 +3177,7 @@ WHERE sp.status = 'active'
   AND (st.slug <> 'education' OR sp.level = 'university')
   AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
   AND ($2::text = '' OR sp.region = $2)
-  AND ($3::text = '' OR sp.name ILIKE '%' || $3 || '%')
+  AND ($3::text = '' OR sp.name ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92))
   AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
   -- would otherwise let the target match its own ancestor walk.
@@ -4132,7 +4132,7 @@ WHERE wp.category = $1
        ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2::int
   AND ($3::text = '' OR sp.level = $3 OR st.slug = $3)
   AND ($4::text = '' OR sp.region = $4)
-  AND ($5::text = '' OR wp.title ILIKE '%' || $5 || '%' OR sp.name ILIKE '%' || $5 || '%')
+  AND ($5::text = '' OR wp.title ILIKE '%' || wiki_like_escape($5) || '%' ESCAPE chr(92) OR sp.name ILIKE '%' || wiki_like_escape($5) || '%' ESCAPE chr(92))
 ORDER BY
   CASE WHEN $6::text = 'popular' THEN
     (SELECT COUNT(*) FROM wiki_page_feedback f WHERE f.wiki_page_id = wp.id AND f.vote = 'up')
