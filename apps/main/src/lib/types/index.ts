@@ -3843,6 +3843,9 @@ export interface WikiDestination {
 	/** §80 Reader UX: space logo resolved to a signed URL; absent when
 	 *  the space has no logo media. */
 	logo_url?: string;
+	/** §80 Hub UX: space header image resolved to a signed URL — the card
+	 *  cover photo when present; absent for most spaces today. */
+	header_url?: string;
 	/** §80 Reader UX: space description excerpt for card subtitles. */
 	description?: string;
 }
