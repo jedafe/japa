@@ -20,7 +20,7 @@ class ScholarshipsService {
   Future<Set<String>> listSavedIds() async {
     try {
       final ids = await _client.get<Set<String>>(
-        '/scholarships/saved',
+        '/scholarships/saved?page_size=100',
         parse: (json) {
           final out = <String>{};
           final items = json is Map<String, dynamic> ? json['items'] : json;

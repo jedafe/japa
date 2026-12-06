@@ -136,9 +136,9 @@ LIMIT @page_limit OFFSET @page_offset;
 SELECT COUNT(*) AS count
 FROM saved_scholarships ss
 LEFT JOIN scholarships s ON s.id = ss.scholarship_id
-LEFT JOIN scholarships legacy_s ON legacy_s.guide_id = ss.guide_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
 WHERE ss.user_id = @user_id
- AND (@status::text = '' OR status = @status)
+ AND (@status::text = '' OR ss.status = @status)
  AND (
    (@guide_id::uuid IS NULL AND @scholarship_id::uuid IS NULL)
    OR (@guide_id::uuid IS NOT NULL AND ss.guide_id = @guide_id)

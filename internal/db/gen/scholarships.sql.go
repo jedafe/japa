@@ -271,9 +271,9 @@ const countSavedScholarships = `-- name: CountSavedScholarships :one
 SELECT COUNT(*) AS count
 FROM saved_scholarships ss
 LEFT JOIN scholarships s ON s.id = ss.scholarship_id
-LEFT JOIN scholarships legacy_s ON legacy_s.guide_id = ss.guide_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
 WHERE ss.user_id = $1
- AND ($2::text = '' OR status = $2)
+ AND ($2::text = '' OR ss.status = $2)
  AND (
    ($3::uuid IS NULL AND $4::uuid IS NULL)
    OR ($3::uuid IS NOT NULL AND ss.guide_id = $3)

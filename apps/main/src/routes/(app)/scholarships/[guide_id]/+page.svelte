@@ -81,16 +81,21 @@
 		})
 	);
 
+	// Canonical mutation target: the projection id is always present and the
+	// save/patch/delete routes resolve it first; guide_id is empty for
+	// projection-only rows (projection-keyed saves amendment).
+	const scholarshipTarget = $derived(scholarship.id || scholarship.guide_id);
+
 	async function toggleSave() {
 		if (!authed) {
 			showRegisterPrompt = true;
 			return;
 		}
 		if (savedItem) {
-			const res = await api.delete(`/scholarships/${scholarship.guide_id}/save`);
+			const res = await api.delete(`/scholarships/${scholarshipTarget}/save`);
 			if (!res.error) savedItem = null;
 		} else {
-			const res = await api.post<{ id: string }>(`/scholarships/${scholarship.guide_id}/save`);
+			const res = await api.post<{ id: string }>(`/scholarships/${scholarshipTarget}/save`);
 			if (!res.error && res.data) {
 				savedItem = {
 					id: res.data.id,
@@ -109,7 +114,7 @@
 	async function updateStatus(status: string) {
 		if (!authed || !savedItem) return;
 		updating = true;
-		const res = await api.patch(`/scholarships/${scholarship.guide_id}/save`, { status });
+		const res = await api.patch(`/scholarships/${scholarshipTarget}/save`, { status });
 		updating = false;
 		if (!res.error && savedItem) {
 			savedItem = { ...savedItem, status };
@@ -124,7 +129,7 @@
 	async function saveNotes() {
 		if (!authed || !savedItem) return;
 		editingNotes = false;
-		const res = await api.patch(`/scholarships/${scholarship.guide_id}/save`, { notes: notesDraft });
+		const res = await api.patch(`/scholarships/${scholarshipTarget}/save`, { notes: notesDraft });
 		if (!res.error && savedItem) {
 			savedItem = { ...savedItem, notes: notesDraft };
 		}
@@ -138,7 +143,7 @@
 	async function saveReminder() {
 		if (!authed || !savedItem) return;
 		editingReminder = false;
-		const res = await api.patch(`/scholarships/${scholarship.guide_id}/save`, {
+		const res = await api.patch(`/scholarships/${scholarshipTarget}/save`, {
 			remind_before_days: reminderDraft
 		});
 		if (!res.error && savedItem) {

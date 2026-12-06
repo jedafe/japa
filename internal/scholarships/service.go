@@ -549,9 +549,10 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 	}
 
 	if filters.FundingType != "" {
-		// Funding type is a loose coverage/tuition match against the
-		// funding JSONB (e.g. "full", "partial", "tuition").
-		conditions = append(conditions, fmt.Sprintf("s.funding::text ILIKE '%%' || $%d || '%%'", argIdx))
+		// Match against the VALUES of the plausible funding-type keys only —
+		// a raw funding::text cast would false-positive on key names (every
+		// row carrying a "tuition" key would match regardless of value).
+		conditions = append(conditions, fmt.Sprintf("(s.funding->>'type' ILIKE '%%' || $%d || '%%' OR s.funding->>'funding_type' ILIKE '%%' || $%d || '%%' OR s.funding->>'coverage' ILIKE '%%' || $%d || '%%')", argIdx, argIdx, argIdx))
 		args = append(args, filters.FundingType)
 		argIdx++
 	}
@@ -584,7 +585,7 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 		// Text search hits the projection title (canonical, always present)
 		// plus the university so projection-only rows match identically to
 		// guide-backed rows.
-		conditions = append(conditions, fmt.Sprintf("(s.title ILIKE '%%' || $%d || '%%' OR s.university ILIKE '%%' || $%d || '%%')", argIdx, argIdx))
+		conditions = append(conditions, fmt.Sprintf("(s.title ILIKE '%%' || $%d || '%%' OR s.university ILIKE '%%' || $%d || '%%' OR s.description ILIKE '%%' || $%d || '%%')", argIdx, argIdx, argIdx))
 		args = append(args, filters.Q)
 		argIdx++
 	}
