@@ -25,6 +25,7 @@ var (
 	ErrDelegatedInvalid   = errors.New("delegate id is not a valid user UUID")
 	ErrDelegatedForbidden = errors.New("delegate requires content.assign_author")
 	ErrDelegatedNotBot    = errors.New("delegate must identify a bot persona account")
+	ErrDelegatedInactive  = errors.New("delegate persona is not active")
 )
 
 // BotChecker reports whether a user id is a bot backing account
@@ -32,6 +33,14 @@ var (
 // gain a thin IsBotUser wrapper over gen.GetUserIsBot.
 type BotChecker interface {
 	IsBotUser(ctx context.Context, userID pgtype.UUID) (bool, error)
+}
+
+// ActivePersonaChecker is an optional extension implemented by the concrete
+// content/comment/follow/forum services. It lets the resolver enforce the
+// §68 lifecycle: paused or retired personas cannot be driven even by an
+// operator who knows their backing user id.
+type ActivePersonaChecker interface {
+	IsActivePersonaUser(ctx context.Context, userID pgtype.UUID) (bool, error)
 }
 
 // PermResolver is the slice of rbac.RBAC the delegate check needs.
@@ -62,6 +71,15 @@ func ResolveDelegatedActor(ctx context.Context, bots BotChecker, resolver PermRe
 	if !isBot {
 		return pgtype.UUID{}, ErrDelegatedNotBot
 	}
+	if checker, ok := bots.(ActivePersonaChecker); ok {
+		active, err := checker.IsActivePersonaUser(ctx, actorID)
+		if err != nil {
+			return pgtype.UUID{}, fmt.Errorf("personas: delegate active-persona check: %w", err)
+		}
+		if !active {
+			return pgtype.UUID{}, ErrDelegatedInactive
+		}
+	}
 	return actorID, nil
 }
 
@@ -80,6 +98,9 @@ func WriteDelegatedError(w http.ResponseWriter, err error, param string) {
 	case errors.Is(err, ErrDelegatedNotBot):
 		errpkg.WriteError(w, http.StatusBadRequest, "author_not_bot",
 			param+" must identify a bot persona account — real-user attribution requires impersonation")
+	case errors.Is(err, ErrDelegatedInactive):
+		errpkg.WriteError(w, http.StatusConflict, "persona_not_active",
+			param+" must identify an active persona")
 	default:
 		slog.Error("delegated actor resolution failed", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error",

@@ -26,12 +26,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 
 	"github.com/jedafe/japa/internal/cdn"
 	"github.com/jedafe/japa/internal/config"
+	contentpkg "github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/personas"
 	"github.com/jedafe/japa/internal/valkey"
 )
@@ -46,6 +49,25 @@ type TaskEnqueuer interface {
 // (ADR-068 §4 / P10 — metrics integrity).
 type EventTracker interface {
 	TrackSyntheticEvent(ctx context.Context, userID pgtype.UUID, eventType, entityType string, entityID pgtype.UUID, meta map[string]any) error
+}
+
+// PersonaTextInput is the generation context for one orchestrated,
+// content-bearing action. TargetBody is pre-truncated by the participation
+// service so adapters do not need to know prompt-size policy.
+type PersonaTextInput struct {
+	ActionType        string
+	PersonaName       string
+	VoicePrompt       string
+	TargetTitle       string
+	TargetBody        string
+	TargetContentType string
+}
+
+// PersonaTextGenerator is the dependency-inverted seam for generating the
+// natural-language body of comments, forum answers, and forum questions.
+// The server wires it to the shared content_generation AI gateway.
+type PersonaTextGenerator interface {
+	GeneratePersonaText(ctx context.Context, input PersonaTextInput) (string, error)
 }
 
 // ActionDispatcher is the dependency-inverted interface for dispatching
@@ -94,6 +116,7 @@ type Service struct {
 	enqueuer   TaskEnqueuer
 	tracker    EventTracker
 	dispatcher ActionDispatcher
+	generator  PersonaTextGenerator
 }
 
 // NewService creates a Service backed by the given database, settings, and
@@ -117,6 +140,10 @@ func (s *Service) SetEventTracker(t EventTracker) { s.tracker = t }
 // the publish-content path; non-content actions (follow, react, bookmark,
 // comment, forum_answer, form_submit) are skipped with a warning.
 func (s *Service) SetDispatcher(d ActionDispatcher) { s.dispatcher = d }
+
+// SetTextGenerator injects the content_generation gateway adapter used to
+// write persona comment/forum text before an action is queued or dispatched.
+func (s *Service) SetTextGenerator(g PersonaTextGenerator) { s.generator = g }
 
 // highStakesCategories are the guide categories that always require human
 // review, regardless of autonomy_mode. Hardcoded per §76 — not configurable.
@@ -269,6 +296,9 @@ func (s *Service) RunActivity(ctx context.Context, personaID pgtype.UUID) error 
 		if actionType == "" {
 			break
 		}
+		if !actionCompatibleWithCandidate(actionType, c) {
+			continue
+		}
 
 		highStakes := IsHighStakesContent(c.GuideCategory, c.Tags)
 		if highStakes || persona.AutonomyMode == "queued" {
@@ -395,10 +425,11 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 		if s.dispatcher != nil {
 			var spaceID pgtype.UUID
 			_ = spaceID.Scan(p.TargetSpaceID)
-			// Derive a title and slug from the body. In production the
-			// AI gateway generates a proper title; here we use a fallback.
-			title := "Persona Discussion"
+			title := "Community question"
 			slug := fmt.Sprintf("persona-%d", time.Now().UnixNano())
+			if err := s.db.Reader.QueryRow(ctx, `SELECT title, slug FROM contents WHERE id = $1`, contentID).Scan(&title, &slug); err != nil {
+				slog.Warn("participation: load forum question title", "content_id", contentID, "error", err)
+			}
 
 			threadID, derr := s.dispatcher.CreateForumThread(ctx, authorID, contentID, spaceID, title, slug, p.Body)
 			if derr != nil {
@@ -571,12 +602,16 @@ func (s *Service) SweepActivePersonas(ctx context.Context) error {
 
 // eligibleContent is a minimal content row for candidate selection.
 type eligibleContent struct {
-	ID            pgtype.UUID
-	SpaceID       pgtype.UUID
-	GuideCategory string
-	Tags          []string
-	AuthorID      pgtype.UUID
-	CreatedAt     time.Time
+	ID             pgtype.UUID
+	SpaceID        pgtype.UUID
+	GuideCategory  string
+	Tags           []string
+	AuthorID       pgtype.UUID
+	CreatedAt      time.Time
+	Title          string
+	Body           string
+	ContentType    string
+	HasForumThread bool
 }
 
 // loadPersona loads a persona by ID.
@@ -595,12 +630,19 @@ func (s *Service) loadPersona(ctx context.Context, personaID pgtype.UUID) (perso
 		updatedAt      time.Time
 	)
 
-	err := s.db.Reader.QueryRow(ctx, `SELECT id, user_id, profile_id, disclosure_mode,
-		        autonomy_mode, voice_prompt, activity_policy, status, created_by,
-		        created_at, updated_at
-		 FROM ai_personas WHERE id = $1`, personaID).Scan(&p.ID, &userID, &profileID, &p.DisclosureMode,
+	var profileName string
+
+	err := s.db.Reader.QueryRow(ctx, `SELECT ap.id, ap.user_id, ap.profile_id, ap.disclosure_mode,
+		        ap.autonomy_mode, COALESCE(ap.voice_prompt, pv.voice_prompt) AS voice_prompt,
+		        ap.activity_policy, ap.status, ap.created_by, ap.created_at, ap.updated_at,
+		        COALESCE(up.display_name, u.username) AS profile_name
+		 FROM ai_personas ap
+		 JOIN users u ON u.id = ap.user_id
+		 LEFT JOIN user_profiles up ON up.user_id = u.id
+		 LEFT JOIN persona_voices pv ON pv.id = ap.voice_id
+		 WHERE ap.id = $1`, personaID).Scan(&p.ID, &userID, &profileID, &p.DisclosureMode,
 		&p.AutonomyMode, &voicePrompt, &activityPolicy, &p.Status, &createdBy,
-		&createdAt, &updatedAt)
+		&createdAt, &updatedAt, &profileName)
 	if err != nil {
 		return p, err
 	}
@@ -611,6 +653,7 @@ func (s *Service) loadPersona(ctx context.Context, personaID pgtype.UUID) (perso
 	p.CreatedAt = createdAt.Format(time.RFC3339)
 	p.UpdatedAt = updatedAt.Format(time.RFC3339)
 	p.VoicePrompt = voicePrompt
+	p.ProfileName = profileName
 	p.ActivityPolicy = activityPolicy
 
 	return p, nil
@@ -627,7 +670,9 @@ func (s *Service) findEligibleContent(ctx context.Context, persona personas.Pers
 	minAge := time.Now().Add(-time.Duration(policy.MinContentAgeHours) * time.Hour)
 
 	// Build a cache key hash from the query parameters.
-	cacheHash := buildEligibleCacheHash(persona.ID, minAge, policy.AvoidOwnContent, policy.EligibleContentTypes, policy.EligibleSpaces, policy.AvoidRecentAuthors)
+	// Round the moving age threshold into the cache window; otherwise the key
+	// changes every second and the 15-minute candidate cache can never hit.
+	cacheHash := buildEligibleCacheHash(persona.ID, minAge.Truncate(15*time.Minute), policy.AvoidOwnContent, policy.EligibleContentTypes, policy.EligibleSpaces, policy.AvoidRecentAuthors)
 	cacheKey := valkey.MustKey("persona:eligible:%s:%s", persona.ID, cacheHash)
 
 	// Try cache first.
@@ -647,11 +692,12 @@ func (s *Service) findEligibleContent(ctx context.Context, persona personas.Pers
 	               WHERE ct.content_id = c.id ),
 	              '{}'
 	          ) AS tags,
-	          c.author_id, c.created_at
+	          c.author_id, c.created_at, c.title, left(COALESCE(c.body, ''), 3000) AS body, c.content_type,
+	          EXISTS(SELECT 1 FROM forum_threads ft WHERE ft.content_id = c.id) AS has_forum_thread
 	          FROM contents c
 	          WHERE c.status = 'published'
 	            AND c.deleted_at IS NULL
-	            AND c.created_at >= $1`
+	            AND c.created_at <= $1`
 	args := []interface{}{minAge}
 	argIdx := 2
 
@@ -706,7 +752,7 @@ func (s *Service) findEligibleContent(ctx context.Context, persona personas.Pers
 
 	for rows.Next() {
 		var c eligibleContent
-		if err := rows.Scan(&c.ID, &c.SpaceID, &c.GuideCategory, &c.Tags, &c.AuthorID, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.SpaceID, &c.GuideCategory, &c.Tags, &c.AuthorID, &c.CreatedAt, &c.Title, &c.Body, &c.ContentType, &c.HasForumThread); err != nil {
 			return nil, err
 		}
 
@@ -755,6 +801,21 @@ func buildEligibleCacheHash(personaID string, minAge time.Time, avoidOwn bool, c
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+// actionCompatibleWithCandidate filters action verbs whose target requirements
+// are not represented by a generic eligible-content row. forum_answer must
+// attach to an existing forum thread; forum_question needs a space in which
+// the new thread can be created.
+func actionCompatibleWithCandidate(actionType string, c eligibleContent) bool {
+	switch actionType {
+	case "forum_answer":
+		return c.HasForumThread
+	case "forum_question":
+		return c.SpaceID.Valid
+	default:
+		return true
+	}
+}
+
 // actionPriority is the deterministic order in which action types are
 // considered when selecting the next action within budget. Iterating a map
 // directly yields non-deterministic order (BUG-011); this fixed order makes
@@ -767,7 +828,6 @@ var actionPriority = []string{
 	"follow",
 	"react",
 	"bookmark",
-	"form_submit",
 }
 
 // selectAction picks an action type that hasn't exhausted its budget. It
@@ -818,9 +878,13 @@ type actionPayload struct {
 // the action payload that was stored. status is either "pending" (queued for
 // human approval) or "approved" (autonomous dispatch).
 func (s *Service) createPersonaAction(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType, status string) (reviewID, contentID pgtype.UUID, payload actionPayload, err error) {
-	var userID, profileID pgtype.UUID
+	var userID pgtype.UUID
 	_ = userID.Scan(persona.UserID)
-	_ = profileID.Scan(persona.ProfileID)
+
+	bodyText, bodyJSON, err := s.buildActionBody(ctx, persona, content, actionType)
+	if err != nil {
+		return reviewID, contentID, payload, err
+	}
 
 	// Build the action payload that DispatchAction will read back after
 	// approval (BUG-010, ADR-077 §5). This captures the full action context
@@ -828,7 +892,7 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 	// endpoint without re-deriving the target.
 	payload = actionPayload{
 		ActionType: actionType,
-		Body:       json.RawMessage(`{"type":"doc"}`), // AI-generated body placeholder
+		Body:       bodyJSON,
 	}
 
 	switch actionType {
@@ -852,8 +916,7 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		payload.TargetEntityType = "content"
 		payload.TargetEntityID = content.ID.String()
 	case "form_submit":
-		// form_submit target is set by the caller; eligible content doesn't
-		// carry a form_id, so this action type requires external enrichment.
+		return reviewID, contentID, payload, errors.New("form_submit has no eligible form target")
 	}
 
 	payloadJSON, err := json.Marshal(payload)
@@ -861,23 +924,19 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		return reviewID, contentID, payload, fmt.Errorf("marshal action payload: %w", err)
 	}
 
-	// Create a draft content for the persona action. The persona's backing
-	// user account has is_bot=true (added in migration 000246), so the
-	// content is attributed to the persona's user_id.
-	// Map the action type to a valid §14 content_type (BUG-007).
-	// For non-content actions (follow, react, bookmark, form_submit), the
-	// draft content row is still created as a record of the AI-generated
-	// body, but DispatchAction routes through the existing action endpoints
-	// instead of publishing it (BUG-010, ADR-077 §5).
 	contentType := actionTypeToContentType(actionType)
 	slug := fmt.Sprintf("persona-%s-%s", actionType, uuid.NewString())
-	title := "Persona " + strings.Title(actionType)
+	title := personaActionTitle(actionType, content.Title, bodyText)
+	bodyHTML := ""
+	var hashValue any
+	aiGenerated := strings.TrimSpace(bodyText) != ""
+	var aiGeneratedAt any
 
-	err = s.db.Writer.QueryRow(ctx, `INSERT INTO contents (author_id, author_profile_id, content_type,
-		                       title, slug, body, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'draft', now())
-		 RETURNING id`, userID, profileID, contentType, title, slug, `{"type":"doc"}`).Scan(&contentID)
-	if err != nil {
-		return reviewID, contentID, payload, fmt.Errorf("create draft: %w", err)
+	if aiGenerated {
+		bodyHTML = contentpkg.SanitizeHTML(contentpkg.RenderBodyHTML(bodyText))
+		hash := contentpkg.ComputeContentHash(bodyText)
+		hashValue = hash
+		aiGeneratedAt = time.Now().UTC()
 	}
 
 	// For autonomous dispatch, the persona's backing user is recorded as the
@@ -887,21 +946,164 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		_ = reviewerID.Scan(persona.UserID)
 	}
 
-	// Create the review entry with source='persona_action' (§76, ADR-077 §4,
-	// migration 000411) so the admin queue can filter persona actions from
-	// editorial reviews. reviewer_user_id is NULL until an admin approves
-	// or rejects (BUG-009) — createdBy is the persona's creator, not the
-	// reviewer. The action payload is stored in the dedicated persona_payload
-	// jsonb column (migration 000482, BUG-003) so DispatchAction can route the
-	// action to the correct existing endpoint (BUG-010). The feedback column
-	// remains reserved for editorial free-text.
-	err = s.db.Writer.QueryRow(ctx, `INSERT INTO content_reviews (content_id, reviewer_user_id, status, source, persona_payload) VALUES ($1, $2, $3, 'persona_action', $4)
-		 RETURNING id`, contentID, reviewerID, status, payloadJSON).Scan(&reviewID)
+	// Create the draft content and review in one transaction. The contents
+	// row is only a carrier/review preview for non-content actions, but it
+	// must still satisfy the post-000607 contents schema: author_profile_id
+	// was removed with professional profiles. content_hash is computed for
+	// every non-empty body before save (Rule 12).
+	err = db.WithTxHandle(ctx, s.db.Writer, func(tx pgx.Tx, _ *gen.Queries) error {
+		// Prevent a sweep loop from filling the moderation queue with copies of
+		// the same action while the first one is still awaiting review.
+		var duplicate bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			 SELECT 1
+			 FROM content_reviews cr
+			 JOIN contents dc ON dc.id = cr.content_id
+			 WHERE cr.source = 'persona_action'
+			   AND cr.status = 'pending'
+			   AND dc.author_id = $1
+			   AND cr.persona_payload->>'action_type' = $2
+			   AND COALESCE(cr.persona_payload->>'target_content_id', '') = $3
+			   AND COALESCE(cr.persona_payload->>'target_entity_id', '') = $4
+			   AND COALESCE(cr.persona_payload->>'target_space_id', '') = $5
+			   AND COALESCE(cr.persona_payload->>'reaction_key', '') = $6
+		 )`, userID, actionType, payload.TargetContentID, payload.TargetEntityID, payload.TargetSpaceID, payload.ReactionKey).Scan(&duplicate); err != nil {
+			return fmt.Errorf("check duplicate persona action: %w", err)
+		}
+		if duplicate {
+			return errDuplicatePendingAction
+		}
+
+		if err := tx.QueryRow(ctx, `INSERT INTO contents (author_id, content_type,
+			                       title, slug, body, body_html, content_hash, space_id, status,
+			                       ai_generated, ai_generated_at, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', $9, $10, now())
+			 RETURNING id`, userID, contentType, title, slug, bodyText, bodyHTML, hashValue, content.SpaceID, aiGenerated, aiGeneratedAt).Scan(&contentID); err != nil {
+			return fmt.Errorf("create draft: %w", err)
+		}
+
+		// contents.space_id is the legacy denormalized primary-space column;
+		// feed and space visibility queries read content_spaces. Write both in
+		// the same transaction so a published persona thread is actually visible
+		// in its space (§14).
+		if content.SpaceID.Valid {
+			if _, err := tx.Exec(ctx, `INSERT INTO content_spaces (content_id, space_id, is_primary)
+				 VALUES ($1, $2, true) ON CONFLICT (content_id, space_id) DO NOTHING`, contentID, content.SpaceID); err != nil {
+				return fmt.Errorf("assign draft primary space: %w", err)
+			}
+		}
+
+		if err := tx.QueryRow(ctx, `INSERT INTO content_reviews (content_id, reviewer_user_id, status, source, persona_payload)
+			 VALUES ($1, $2, $3, 'persona_action', $4)
+			 RETURNING id`, contentID, reviewerID, status, payloadJSON).Scan(&reviewID); err != nil {
+			return fmt.Errorf("create review: %w", err)
+		}
+
+		return nil
+	})
 	if err != nil {
-		return reviewID, contentID, payload, fmt.Errorf("create review: %w", err)
+		return reviewID, contentID, payload, err
 	}
 
 	return reviewID, contentID, payload, nil
+}
+
+var errDuplicatePendingAction = errors.New("persona action already pending review")
+
+// buildActionBody generates the natural-language body for content-bearing
+// actions. Low-risk engagement actions (follow/react/bookmark) carry no
+// prose, so their review carrier remains an empty draft rather than burning
+// AI tokens or colliding on a repeated placeholder hash.
+func (s *Service) buildActionBody(ctx context.Context, persona personas.PersonaDetail, target eligibleContent, actionType string) (string, json.RawMessage, error) {
+	contentBearing := actionType == "comment" || actionType == "forum_answer" || actionType == "forum_question"
+	if !contentBearing {
+		return "", json.RawMessage(`{"type":"doc"}`), nil
+	}
+
+	if s.generator == nil {
+		return "", nil, errors.New("persona text generator is not configured")
+	}
+
+	targetBody := target.Body
+	if len(targetBody) > 3000 {
+		targetBody = targetBody[:3000]
+	}
+
+	voicePrompt := ""
+	if persona.VoicePrompt != nil {
+		voicePrompt = *persona.VoicePrompt
+	}
+
+	text, err := s.generator.GeneratePersonaText(ctx, PersonaTextInput{
+		ActionType:        actionType,
+		PersonaName:       persona.ProfileName,
+		VoicePrompt:       voicePrompt,
+		TargetTitle:       target.Title,
+		TargetBody:        targetBody,
+		TargetContentType: target.ContentType,
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("generate persona %s text: %w", actionType, err)
+	}
+
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", nil, errors.New("persona text generator returned empty text")
+	}
+
+	return text, tipTapDocument(text), nil
+}
+
+// tipTapDocument converts plain generated text into the ProseMirror/TipTap
+// JSON shape stored by comments, forum threads, and forum replies.
+func tipTapDocument(text string) json.RawMessage {
+	type node struct {
+		Type    string `json:"type"`
+		Text    string `json:"text,omitempty"`
+		Content []node `json:"content,omitempty"`
+	}
+
+	paragraphs := make([]node, 0)
+	for _, part := range strings.Split(text, "\n") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		paragraphs = append(paragraphs, node{Type: "paragraph", Content: []node{{Type: "text", Text: part}}})
+	}
+	if len(paragraphs) == 0 {
+		paragraphs = append(paragraphs, node{Type: "paragraph"})
+	}
+
+	doc, _ := json.Marshal(map[string]any{"type": "doc", "content": paragraphs})
+	return doc
+}
+
+func personaActionTitle(actionType, targetTitle, bodyText string) string {
+	switch actionType {
+	case "comment":
+		if targetTitle != "" {
+			return "Comment on " + targetTitle
+		}
+		return "Persona comment"
+	case "forum_answer":
+		if targetTitle != "" {
+			return "Answer on " + targetTitle
+		}
+		return "Persona forum answer"
+	case "forum_question":
+		line := strings.TrimSpace(strings.Split(bodyText, "\n")[0])
+		line = strings.TrimRight(line, ".!?")
+		if len(line) > 90 {
+			line = strings.TrimSpace(line[:90])
+		}
+		if line != "" {
+			return line
+		}
+		return "Community question"
+	default:
+		return "Persona action"
+	}
 }
 
 // routeToReviewQueue creates a pending content_reviews entry for the persona
@@ -934,10 +1136,8 @@ func (s *Service) routeToReviewQueue(ctx context.Context, persona personas.Perso
 // RAG indexing, and content-type filters (BUG-007).
 func actionTypeToContentType(actionType string) string {
 	switch actionType {
-	case "comment":
-		return "comment"
-	case "forum_answer", "forum_question":
-		return "forum_post"
+	case "forum_question":
+		return "forum_thread"
 	case "blog_post", "guide", "discussion", "forum_thread":
 		return actionType // already a valid content_type
 	default:
@@ -1041,7 +1241,7 @@ func (s *Service) getGlobalDailyCounter(ctx context.Context, date string) int {
 		return 0
 	}
 
-	key := valkey.MustKey("persona:global::%s", date)
+	key := valkey.MustKey("persona:global:%s", date)
 
 	val, err := s.vk.Get(ctx, key).Int()
 	if err != nil {
@@ -1056,7 +1256,7 @@ func (s *Service) incrementGlobalCounter(ctx context.Context, date string) {
 		return
 	}
 
-	key := valkey.MustKey("persona:global::%s", date)
+	key := valkey.MustKey("persona:global:%s", date)
 	pipe := s.vk.Pipeline()
 	pipe.Incr(ctx, key)
 	pipe.ExpireAt(ctx, key, nextMidnightUTC())

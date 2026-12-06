@@ -82,7 +82,28 @@ func (d rowDBTX) Query(_ context.Context, query string, _ ...interface{}) (pgx.R
 	return nil, errors.New("unexpected Query in test")
 }
 
-func (d rowDBTX) QueryRow(context.Context, string, ...interface{}) pgx.Row {
+func (d rowDBTX) QueryRow(_ context.Context, query string, args ...interface{}) pgx.Row {
+	// Delegated-authorship lifecycle checks read ai_personas through the same
+	// generated Queries object as the content row under test. Return an active
+	// persona row for that query; the canned content row shape cannot satisfy
+	// the persona scan and every author-override test expects an active bot.
+	if strings.Contains(query, "FROM ai_personas") {
+		userID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+		if len(args) > 0 {
+			if id, ok := args[0].(pgtype.UUID); ok && id.Valid {
+				userID = id
+			}
+		}
+		return structRow{src: gen.GetAIPersonaByUserIDRow{
+			ID:             pgtype.UUID{Bytes: uuid.New(), Valid: true},
+			UserID:         userID,
+			DisclosureMode: "disclosed",
+			AutonomyMode:   "queued",
+			ActivityPolicy: []byte(`{}`),
+			Status:         "active",
+			CreatedBy:      pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		}}
+	}
 	return structRow(d)
 }
 
@@ -647,12 +668,29 @@ func (d authorAwareReadDBTX) Query(_ context.Context, query string, _ ...interfa
 	return nil, errors.New("unexpected Query in test")
 }
 
-func (d authorAwareReadDBTX) QueryRow(_ context.Context, query string, _ ...interface{}) pgx.Row {
+func (d authorAwareReadDBTX) QueryRow(_ context.Context, query string, args ...interface{}) pgx.Row {
 	if strings.Contains(query, "is_bot") {
 		if d.botErr != nil {
 			return errRow{err: d.botErr}
 		}
 		return boolRow(d.isBot)
+	}
+	if strings.Contains(query, "FROM ai_personas") {
+		userID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+		if len(args) > 0 {
+			if id, ok := args[0].(pgtype.UUID); ok && id.Valid {
+				userID = id
+			}
+		}
+		return structRow{src: gen.GetAIPersonaByUserIDRow{
+			ID:             pgtype.UUID{Bytes: uuid.New(), Valid: true},
+			UserID:         userID,
+			DisclosureMode: "disclosed",
+			AutonomyMode:   "queued",
+			ActivityPolicy: []byte(`{}`),
+			Status:         "active",
+			CreatedBy:      pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		}}
 	}
 	return structRow{src: d.src}
 }

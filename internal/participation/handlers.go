@@ -22,12 +22,16 @@ import (
 
 // QueueItem is a pending persona action in the review queue.
 type QueueItem struct {
-	ReviewID    string `json:"review_id"`
-	ContentID   string `json:"content_id"`
-	PersonaName string `json:"persona_name"`
-	ContentType string `json:"content_type"`
-	Status      string `json:"status"`
-	CreatedAt   string `json:"created_at"`
+	ReviewID        string `json:"review_id"`
+	ContentID       string `json:"content_id"`
+	PersonaName     string `json:"persona_name"`
+	ContentType     string `json:"content_type"`
+	ActionType      string `json:"action_type"`
+	Title           string `json:"title"`
+	BodyPreview     string `json:"body_preview"`
+	TargetContentID string `json:"target_content_id,omitempty"`
+	Status          string `json:"status"`
+	CreatedAt       string `json:"created_at"`
 }
 
 // QueueResponse is the data payload for the queue endpoint.
@@ -138,7 +142,11 @@ func (h *Handlers) HandleQueue(w http.ResponseWriter, r *http.Request) {
 	// args, causing $2=search to receive pageSize and $3=LIMIT to receive
 	// offset when search was provided).
 	listArgs := []interface{}{}
-	listQuery := `SELECT cr.id, cr.content_id, c.content_type, cr.status, cr.created_at,
+	listQuery := `SELECT cr.id, cr.content_id, c.content_type,
+			        COALESCE(cr.persona_payload->>'action_type', '') AS action_type,
+			        c.title, left(COALESCE(c.body, ''), 240) AS body_preview,
+			        COALESCE(cr.persona_payload->>'target_content_id', '') AS target_content_id,
+			        cr.status, cr.created_at,
 			        u.username as persona_name
 			 FROM content_reviews cr
 			 JOIN contents c ON c.id = cr.content_id
@@ -173,7 +181,7 @@ func (h *Handlers) HandleQueue(w http.ResponseWriter, r *http.Request) {
 		var item QueueItem
 
 		var reviewID, contentID pgtype.UUID
-		if err := rows.Scan(&reviewID, &contentID, &item.ContentType, &item.Status, &item.CreatedAt, &item.PersonaName); err != nil {
+		if err := rows.Scan(&reviewID, &contentID, &item.ContentType, &item.ActionType, &item.Title, &item.BodyPreview, &item.TargetContentID, &item.Status, &item.CreatedAt, &item.PersonaName); err != nil {
 			continue
 		}
 

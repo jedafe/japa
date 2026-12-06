@@ -13,6 +13,10 @@
 		content_id: string;
 		persona_name: string;
 		content_type: string;
+		action_type?: string;
+		title?: string;
+		body_preview?: string;
+		target_content_id?: string;
 		status: string;
 		created_at: string;
 	};
@@ -116,10 +120,23 @@
 			render: (value: string) => `<span class="text-foreground font-medium">${value ?? '—'}</span>`
 		},
 		{
+			key: 'action_type',
+			label: t('participation.action_type', 'Action'),
+			render: (value: string) => `<span class="text-muted-foreground font-mono text-xs">${value || '—'}</span>`
+		},
+		{
 			key: 'content_type',
 			label: t('participation.content_type', 'Content Type'),
 			sortable: true,
 			render: (value: string) => `<span class="text-muted-foreground">${value}</span>`
+		},
+		{
+			key: 'body_preview',
+			label: t('participation.preview', 'Preview'),
+			render: (value: string, row: QueueItem) => {
+				const text = value || row.title || '';
+				return `<span class="text-muted-foreground text-xs">${text ? (text.length > 120 ? text.slice(0, 120) + '…' : text) : '—'}</span>`;
+			}
 		},
 		{
 			key: 'status',

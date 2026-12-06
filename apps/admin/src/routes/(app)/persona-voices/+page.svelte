@@ -34,12 +34,6 @@
 			type: 'textarea',
 			required: true,
 			placeholder: t('persona_voices.voice_prompt_placeholder', 'Describe the voice, personality, and style...')
-		},
-		{
-			key: 'is_system',
-			label: t('persona_voices.is_system', 'System voice'),
-			type: 'checkbox',
-			help: 'System voices are reserved for platform-managed defaults.'
 		}
 	];
 
@@ -107,7 +101,7 @@
 			if (q) params.set('q', q);
 			if (pageSize) {
 				params.set('page_size', String(pageSize));
-				params.set('page_offset', String(page * pageSize));
+				params.set('page_offset', String((page - 1) * pageSize));
 			}
 			// EntityPage emits sort as "key:dir"; backend expects them separate.
 			const [sortKey, sortDir] = sort ? sort.split(':') : [];

@@ -2621,6 +2621,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// AI Core subsystem (Section 20 — AI Core).
 	aiDispatcher := ai.NewDispatcher()
+	participationService.SetTextGenerator(&personaTextGenerator{dispatcher: aiDispatcher, settings: settingsService})
 
 	// jceAIDispatcher adapts *ai.Dispatcher to the narrow interface the jce
 	// package defines, keeping the ai package out of the jce dependency graph

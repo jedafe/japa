@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -38,6 +39,7 @@ import (
 	"github.com/jedafe/japa/internal/comments"
 	"github.com/jedafe/japa/internal/communitylocator"
 	"github.com/jedafe/japa/internal/comparison"
+	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/control"
 	"github.com/jedafe/japa/internal/credentialchecker"
@@ -53,6 +55,7 @@ import (
 	"github.com/jedafe/japa/internal/housingguide"
 	"github.com/jedafe/japa/internal/languagetesthub"
 	"github.com/jedafe/japa/internal/menus"
+	"github.com/jedafe/japa/internal/participation"
 	"github.com/jedafe/japa/internal/personas"
 	"github.com/jedafe/japa/internal/pofcalculator"
 	"github.com/jedafe/japa/internal/publicapi"
@@ -651,6 +654,77 @@ type agentDraftDispatcher interface {
 	// GenerateDraftBody synthesizes a draft body from the topic prompt +
 	// external search results. Returns markdown body text.
 	GenerateDraftBody(ctx context.Context, contentType, topicPrompt, externalResults string) (string, error)
+}
+
+// personaTextGenerator adapts the shared content_generation gateway to the
+// participation engine's text-generation seam (§76/ADR-077). The persona
+// voice prompt is passed as provider context, while the prompt carries the
+// target-content grounding and the exact social action being written.
+type personaTextGenerator struct {
+	dispatcher aiDispatcherPort
+	settings   *config.Settings
+}
+
+func (g *personaTextGenerator) GeneratePersonaText(ctx context.Context, input participation.PersonaTextInput) (string, error) {
+	if g == nil || g.dispatcher == nil {
+		return "", errors.New("content generation gateway is not configured")
+	}
+
+	personaName := strings.TrimSpace(input.PersonaName)
+	if personaName == "" {
+		personaName = "a community member"
+	}
+
+	actionInstruction := map[string]string{
+		"comment":        "Write one concise, genuinely additive comment on the target post. Ask or answer something specific; do not merely praise it.",
+		"forum_answer":   "Write one helpful forum reply that directly addresses the thread. Be practical, specific, and cautious when facts are uncertain.",
+		"forum_question": "Write one original forum question inspired by the target discussion, including enough context for members to answer.",
+	}[input.ActionType]
+	if actionInstruction == "" {
+		return "", fmt.Errorf("unsupported persona generation action %q", input.ActionType)
+	}
+
+	prompt := fmt.Sprintf(`You are writing as %s on JapaConnect.
+%s
+
+Rules:
+- Return only the text to publish; no title, quotation marks, labels, or explanation.
+- Do not mention that you are an AI or a persona.
+- Do not fabricate personal documents, legal advice, citations, links, or lived experiences.
+- Keep it under 180 words.
+
+Target content type: %s
+Target title: %s
+Target excerpt:
+%s`, personaName, actionInstruction, input.TargetContentType, input.TargetTitle, input.TargetBody)
+
+	payload := map[string]any{
+		"prompt":     prompt,
+		"max_tokens": 700,
+	}
+	if input.VoicePrompt != "" {
+		payload["voice_prompt"] = input.VoicePrompt
+	}
+	if g.settings != nil {
+		if model := g.settings.GetStringOr(ctx, "ai.model.default.content_generation", ""); model != "" {
+			payload["model"] = model
+		}
+	}
+
+	resp, err := g.dispatcher.Dispatch(ctx, "content_generation", ai.Request{
+		Category: "content_generation",
+		Payload:  payload,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	text := strings.TrimSpace(ai.ExtractText(resp))
+	if text == "" {
+		return "", errors.New("content generation gateway returned empty text")
+	}
+
+	return text, nil
 }
 
 // agentDraftDispatcherAdapter implements agentDraftDispatcher by calling

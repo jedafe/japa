@@ -1257,6 +1257,20 @@ func (s *Service) IsBotUser(ctx context.Context, userID pgtype.UUID) (bool, erro
 	return s.read.GetUserIsBot(ctx, userID)
 }
 
+// IsActivePersonaUser reports whether the user backs an active ai_personas
+// row. The delegated-actor resolver uses this lifecycle check so paused or
+// retired personas cannot be driven directly by user id (§68).
+func (s *Service) IsActivePersonaUser(ctx context.Context, userID pgtype.UUID) (bool, error) {
+	row, err := s.read.GetAIPersonaByUserID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return row.Status == "active", nil
+}
+
 // DB exposes the database pools for fire-and-forget audit writes
 // (personas.AuditAttribution) — same accessor pattern as personas.Store.DB.
 func (s *Service) DB() *db.DB { return s.db }

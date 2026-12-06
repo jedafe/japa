@@ -361,30 +361,31 @@ export const load: PageServerLoad = async (event) => {
 			? requestedCategory
 			: null;
 
-	// author_id override (content.assign_author): the author picker is fed by
-	// GET /admin/personas — the cheap existing source, already exposing the
-	// backing bot's user_id + byline. Only fetched for callers who can
-	// actually assign authors; persona.view misses degrade to an empty list
-	// and the picker simply doesn't render.
+	// author_id override (content.assign_author): the author picker uses the
+	// delegated-authorship picker contract GET /me/personas (spec §1.8), not
+	// the admin persona directory — operators may hold content.assign_author
+	// without persona.view, and the admin route would otherwise hide the
+	// picker for exactly the users it exists for.
 	let botAuthors: { id: string; label: string; sublabel?: string }[] = [];
 	if (hasPerm(event.locals.user?.permissions, 'content.assign_author')) {
 		try {
-			const personasRes = await apiList<{
-				user_id: string;
-				profile_name?: string | null;
-				backing_username?: string | null;
-				status?: string;
-				geo_space_name?: string | null;
-			}>(ctx, '/admin/personas?page_size=100');
-			botAuthors = personasRes.items
-				.filter((p) => p.user_id && p.status !== 'retired')
+			const personas = await apiGet<
+				{
+					user_id: string;
+					name?: string | null;
+					username?: string | null;
+					geo_space_name?: string | null;
+				}[]
+			>(ctx, '/me/personas');
+			botAuthors = (personas ?? [])
+				.filter((p) => p.user_id)
 				.map((p) => ({
 					id: p.user_id,
-					label: p.profile_name || p.backing_username || p.user_id,
+					label: p.name || p.username || p.user_id,
 					// Delegated authorship: the persona's geo is its activity
 					// location — surface it in the picker sublabel.
 					sublabel:
-						[p.backing_username ? `@${p.backing_username}` : null, p.geo_space_name ?? null]
+						[p.username ? `@${p.username}` : null, p.geo_space_name ?? null]
 							.filter(Boolean)
 							.join(' · ') || undefined
 				}));

@@ -356,6 +356,10 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 			return nil, fmt.Errorf("personas: input %d: name and slug are required: %w", i, errpkg.ErrInvalid)
 		}
 
+		if !personaUsernamePattern.MatchString(in.Slug) {
+			return nil, fmt.Errorf("personas: input %d: slug must be 3-30 characters of letters, numbers, underscores, or hyphens: %w", i, errpkg.ErrInvalid)
+		}
+
 		if err := validateMode(in.DisclosureMode, "disclosure_mode",
 			DisclosureModeDisclosed, DisclosureModeUndisclosed); err != nil {
 			return nil, fmt.Errorf("personas: input %d: %w: %w", i, errpkg.ErrInvalid, err)
@@ -1295,6 +1299,10 @@ var voiceSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,63}$`)
 // CreatePersonaVoice creates a new shared persona voice after validating
 // required fields and slug length.
 func (s *Service) CreatePersonaVoice(ctx context.Context, createdBy pgtype.UUID, in CreatePersonaVoiceInput) (PersonaVoice, error) {
+	in.Name = strings.TrimSpace(in.Name)
+	in.Slug = strings.TrimSpace(in.Slug)
+	in.VoicePrompt = strings.TrimSpace(in.VoicePrompt)
+
 	if in.Name == "" || in.Slug == "" {
 		return PersonaVoice{}, fmt.Errorf("personas: %w: name and slug are required", errpkg.ErrInvalid)
 	}
@@ -1323,8 +1331,11 @@ func (s *Service) CreatePersonaVoice(ctx context.Context, createdBy pgtype.UUID,
 		Slug:        in.Slug,
 		Description: desc,
 		VoicePrompt: in.VoicePrompt,
-		IsSystem:    in.IsSystem,
-		CreatedBy:   createdBy,
+		// is_system is platform-managed (ADR-114). Admin-created voices are
+		// always custom voices; accepting the flag from the API would let a
+		// privileged user mint undeletable voices or mutate the protection bit.
+		IsSystem:  false,
+		CreatedBy: createdBy,
 	})
 	if err != nil {
 		if errpkg.IsUniqueViolation(err) {
@@ -1611,7 +1622,16 @@ func (s *Service) SearchPersonaVoices(ctx context.Context, q, sort, dir string, 
 
 // UpdatePersonaVoice updates a shared voice and returns the updated record.
 func (s *Service) UpdatePersonaVoice(ctx context.Context, id pgtype.UUID, in UpdatePersonaVoiceInput, actors ...pgtype.UUID) (PersonaVoice, error) {
+	if in.Name != nil && strings.TrimSpace(*in.Name) == "" {
+		return PersonaVoice{}, fmt.Errorf("personas: %w: name cannot be empty", errpkg.ErrInvalid)
+	}
+
 	if in.VoicePrompt != nil {
+		trimmed := strings.TrimSpace(*in.VoicePrompt)
+		in.VoicePrompt = &trimmed
+		if trimmed == "" {
+			return PersonaVoice{}, fmt.Errorf("personas: %w: voice_prompt cannot be empty", errpkg.ErrInvalid)
+		}
 		if err := validateVoicePrompt(in.VoicePrompt); err != nil {
 			return PersonaVoice{}, fmt.Errorf("personas: %w: %w", errpkg.ErrInvalid, err)
 		}
@@ -1637,7 +1657,9 @@ func (s *Service) UpdatePersonaVoice(ctx context.Context, id pgtype.UUID, in Upd
 		Slug:        in.Slug,
 		Description: description,
 		VoicePrompt: in.VoicePrompt,
-		IsSystem:    in.IsSystem,
+		// Never accept is_system through PATCH — it is a platform protection
+		// bit, not an admin-editable taxonomy field (ADR-114).
+		IsSystem: nil,
 	}
 
 	row, err := s.store.UpdatePersonaVoice(ctx, params)
