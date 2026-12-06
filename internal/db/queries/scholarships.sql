@@ -75,7 +75,7 @@ SELECT
  s.intel_record_id,
  CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
  s.title,
- c.slug,
+ s.slug,
  c.meta_description,
  s.country,
  s.country_space_id,
@@ -236,7 +236,8 @@ SELECT
  ss.last_reminded_at,
  COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value,
  COALESCE(c.title, s.title, legacy_s.title, 'Scholarship') AS guide_title,
- COALESCE(c.slug, '') AS guide_slug
+ COALESCE(c.slug, '') AS guide_slug,
+ COALESCE(s.slug, legacy_s.slug, '') AS projection_slug
 FROM saved_scholarships ss
 LEFT JOIN scholarships s ON s.id = ss.scholarship_id
 LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
@@ -297,4 +298,20 @@ LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_
 LEFT JOIN contents c ON c.id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
 WHERE ss.last_reminded_at IS NOT NULL
 ORDER BY ss.last_reminded_at DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- =====================================================================
+-- Search indexing support (§13 / §73): single-row fetch for the Meilisearch
+-- indexer and the id sweep backing ReindexAll.
+-- =====================================================================
+
+-- name: GetScholarshipIndexRow :one
+SELECT id, title, slug, university, description, country, degree_level,
+ eligible_countries, created_at
+FROM scholarships
+WHERE id = @id;
+
+-- name: ListScholarshipIDs :many
+SELECT id FROM scholarships
+ORDER BY created_at DESC
 LIMIT @page_limit OFFSET @page_offset;

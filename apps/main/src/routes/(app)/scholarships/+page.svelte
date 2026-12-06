@@ -230,7 +230,10 @@ const hasActiveFilters = $derived(
 	// Detail link: editorial wrapper when a public guide exists, else the
 	// Radar projection detail (projection-keyed saves amendment).
 	function detailHref(s: Scholarship): string {
-		return s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`;
+		// Canonical /scholarship/[slug] key — present on every projection row
+		// (migration 000906). The legacy guide route redirects here too.
+		if (s.slug) return `/scholarship/${s.slug}`;
+		return s.slug ? `/scholarship/${s.slug}` : s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`;
 	}
 
 	async function toggleSave(s: Scholarship) {
@@ -297,7 +300,7 @@ const hasActiveFilters = $derived(
 		return (res.data ?? []).map((s) => ({
 			id: s.id || s.guide_id,
 			title: s.title,
-			url: s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`,
+			url: s.slug ? `/scholarship/${s.slug}` : s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`,
 			excerpt: s.summary
 		}));
 	}
@@ -334,7 +337,7 @@ const hasActiveFilters = $derived(
 							'@type': 'EducationalOccupationalProgram',
 							name: s.title,
 							description: s.summary,
-							url: `${siteOrigin}${s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`}`
+							url: `${siteOrigin}${s.slug ? `/scholarship/${s.slug}` : s.guide_id ? `/scholarships/${s.guide_id}` : `/radar/feed/${s.id}?item_type=scholarship`}`
 						}
 					}))
 				})

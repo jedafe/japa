@@ -251,7 +251,7 @@
 <svelte:head>
 	<title>{title}</title>
 	<meta name="description" content={description} />
-	<link rel="canonical" href="{siteOrigin}/guide/{scholarship.slug}" />
+	<link rel="canonical" href="{siteOrigin}/scholarship/{scholarship.slug}" />
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:url" content={`${siteOrigin}/guide/${scholarship.slug}`} />

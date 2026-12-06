@@ -289,23 +289,25 @@ func (h *SitemapHandler) latestJobsLastMod(ctx context.Context) string {
 	return ""
 }
 
-// ServeScholarshipsSitemap serves scholarship sitemap entries
-// (/scholarships/{guide_id}). The frontend detail routes on both the main
-// app and the tools app are keyed by guide_id (the contents id backing the
-// scholarship), and GET /scholarships/:id resolves the same key — so the
-// sitemap emits the guide_id, matching the canonical frontend URL.
+// ServeScholarshipsSitemap serves scholarship sitemap entries keyed by the
+// canonical /scholarship/{slug} route. Every projection row is a public
+// finder entity (ADR-112) — the editorial wrapper is optional — so rows are
+// emitted regardless of whether a published guide exists; rows whose guide
+// is flagged seo_indexable=false stay out until the wrapper is meant to be
+// indexed.
 func (h *SitemapHandler) ServeScholarshipsSitemap(w http.ResponseWriter, r *http.Request) {
 	if h.cachedSitemapXML(w, r, "scholarships") {
 		return
 	}
 
-	rows, err := h.reader.Query(r.Context(), `SELECT s.guide_id, c.updated_at
+	rows, err := h.reader.Query(r.Context(), `SELECT s.slug, GREATEST(s.updated_at, COALESCE(c.updated_at, s.updated_at)) AS updated_at
 		 FROM scholarships s
-		 JOIN contents c ON c.id = s.guide_id
-		 WHERE c.status = 'published' AND c.deleted_at IS NULL
-		   AND c.visibility = 'public' AND c.seo_indexable = true
-		   AND c.guide_category = 'scholarship'
-		 ORDER BY c.updated_at DESC
+		 LEFT JOIN contents c ON c.id = s.guide_id
+		 WHERE s.slug <> ''
+		   AND (c.id IS NULL OR (c.status = 'published' AND c.deleted_at IS NULL
+		       AND c.visibility = 'public' AND c.seo_indexable = true
+		       AND c.guide_category = 'scholarship'))
+		 ORDER BY updated_at DESC
 		 LIMIT 50000`)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
@@ -318,15 +320,15 @@ func (h *SitemapHandler) ServeScholarshipsSitemap(w http.ResponseWriter, r *http
 	entries := make([]urlEntry, 0)
 
 	for rows.Next() {
-		var guideID string
+		var slug string
 
 		var updatedAt time.Time
-		if err := rows.Scan(&guideID, &updatedAt); err != nil {
+		if err := rows.Scan(&slug, &updatedAt); err != nil {
 			continue
 		}
 
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/scholarships/%s", base, guideID),
+			Loc:        fmt.Sprintf("%s/scholarship/%s", base, slug),
 			LastMod:    updatedAt.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.6",

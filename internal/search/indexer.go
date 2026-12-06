@@ -1093,6 +1093,82 @@ func (ix *Indexer) DeleteDocument(ctx context.Context, indexName string, id [16]
 	return nil
 }
 
+
+// ---------------------------------------------------------------------------
+// Scholarships (§73, ADR-112) — finder text search documents.
+// ---------------------------------------------------------------------------
+
+// scholarshipDocument is the shape stored in the scholarships index. The
+// projection row is canonical — indexed regardless of whether an editorial
+// contents wrapper exists, mirroring the finder's LEFT JOIN semantics.
+type scholarshipDocument struct {
+	ID string `json:"id"`
+
+	Title             string   `json:"title"`
+	Slug              string   `json:"slug"`
+	University        string   `json:"university"`
+	Description       string   `json:"description"`
+	Country           string   `json:"country"`
+	DegreeLevel       string   `json:"degree_level"`
+	EligibleCountries []string `json:"eligible_countries"`
+	URL               string   `json:"url"`
+	CreatedAt         int64    `json:"created_at"` // unix timestamp for §54 ?sort=latest
+}
+
+// IndexScholarship fetches the scholarship projection and upserts it into
+// the scholarships index. Missing rows are deleted from the index so
+// removals propagate. Every projection row is indexed — verification status
+// is a finder display concern, not an indexing gate.
+func (ix *Indexer) IndexScholarship(ctx context.Context, scholarshipID [16]byte) error {
+	if ix.engine == nil {
+		slog.Warn("search:index: no search engine, skipping")
+		return nil
+	}
+
+	row, err := ix.latest.GetScholarshipIndexRow(ctx, pgtype.UUID{Bytes: scholarshipID, Valid: true})
+	if err != nil {
+		// Row gone (hard delete / never existed) — drop any stale document.
+		if delErr := ix.engine.DeleteDocument(ctx, IndexScholarships, pgtype.UUID{Bytes: scholarshipID, Valid: true}.String()); delErr != nil {
+			slog.Warn("search:index: scholarship delete-after-miss failed", "id", scholarshipID, "error", delErr)
+		}
+		return nil
+	}
+
+	doc := scholarshipDocument{
+		ID:                row.ID.String(),
+		Title:             row.Title,
+		Slug:              row.Slug,
+		Country:           row.Country,
+		EligibleCountries: row.EligibleCountries,
+		CreatedAt:         row.CreatedAt.Time.Unix(),
+	}
+
+	if row.University != nil {
+		doc.University = *row.University
+	}
+
+	if row.Description != nil {
+		doc.Description = *row.Description
+	}
+
+	if row.DegreeLevel != nil {
+		doc.DegreeLevel = *row.DegreeLevel
+	}
+
+	doc.URL = "/scholarship/" + row.Slug
+
+	if err := ix.engine.UpsertDocuments(ctx, IndexScholarships, []scholarshipDocument{doc}); err != nil {
+		return fmt.Errorf("indexing scholarship %s: %w", row.ID.String(), err)
+	}
+
+	return nil
+}
+
+// DeleteScholarship removes a scholarship document from the index.
+func (ix *Indexer) DeleteScholarship(ctx context.Context, scholarshipID [16]byte) error {
+	return ix.DeleteDocument(ctx, IndexScholarships, scholarshipID)
+}
+
 // ---------------------------------------------------------------------------
 // Learning tracks (Japa Academy marketplace — ADR-063)
 // ---------------------------------------------------------------------------
@@ -1466,6 +1542,7 @@ type ReindexSummary struct {
 	DocPage      int `json:"doc_page"`
 	Organization int `json:"organization"`
 	WikiPage     int `json:"wiki_page"`
+	Scholarship  int `json:"scholarship"`
 	Errors       int `json:"errors"`
 }
 
@@ -1483,6 +1560,7 @@ var reindexManagedIndexes = []string{
 	IndexDocPages,
 	IndexOrganizations,
 	IndexWikiPages,
+	IndexScholarships,
 }
 
 // ReindexAll iterates every entity for the given platform and upserts it into
@@ -1813,6 +1891,36 @@ func (ix *Indexer) ReindexAll(ctx context.Context) (any, error) {
 		}
 	}
 	purgeStaleIndexDocs(ctx, ix.engine, IndexOrganizations, keepOrgs)
+
+	// Scholarships (§73) — offset-paginated id sweep; the projection table is
+	// small enough that per-row indexing dominates runtime anyway.
+	for offset := int32(0); ; offset += reindexBatchSize {
+		ids, err := ix.read.ListScholarshipIDs(ctx, gen.ListScholarshipIDsParams{
+			PageLimit:  reindexBatchSize,
+			PageOffset: offset,
+		})
+		if err != nil {
+			slog.Warn("search:reindex: listing scholarships failed", "error", err)
+
+			summary.Errors++
+
+			break
+		}
+
+		for _, id := range ids {
+			if err := ix.IndexScholarship(ctx, id.Bytes); err != nil {
+				slog.Warn("search:reindex: scholarship failed", "id", id, "error", err)
+
+				summary.Errors++
+			} else {
+				summary.Scholarship++
+			}
+		}
+
+		if len(ids) < reindexBatchSize {
+			break
+		}
+	}
 
 	return summary, nil
 }

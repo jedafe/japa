@@ -1457,6 +1457,15 @@ func (h *Handlers) HandleRadarItemDetail(w http.ResponseWriter, r *http.Request)
 	item.GuideID = pgUUIDString(guideID)
 	item.CanonicalURL = h.radarCanonicalURL(r.Context(), guideID, item.Type)
 
+	// Scholarships canonicalise to /scholarship/{slug} keyed off the
+	// projection row — resolvable even when no editorial guide exists, so
+	// projection-only radar items redirect instead of rendering inline.
+	if item.Type == "scholarship" && h.scholarSvc != nil {
+		if det, derr := h.scholarSvc.GetScholarshipDetail(r.Context(), itemID); derr == nil && det.Slug != "" {
+			item.CanonicalURL = "/scholarship/" + det.Slug
+		}
+	}
+
 	errpkg.WriteJSON(w, http.StatusOK, map[string]interface{}{
 		"data": item,
 	})

@@ -1,56 +1,30 @@
-import { error } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import { apiContext, apiGet, apiList } from '#lib/server/api.js';
-import type { Scholarship, SavedScholarship } from '#lib/types/index.js';
-import { defaultReminderDays } from '#lib/scholarships/defaultReminder.js';
+import { apiContext, apiGet } from '#lib/server/api.js';
+import type { Scholarship } from '#lib/types/index.js';
 
 /**
- * Scholarship detail page — Section 73, ADR-073.
- * SSR loads the full scholarship guide and, for authenticated users, the
- * user's saved record and status options.
- *
- * API: GET /scholarships/:guide_id — full scholarship detail.
- *      GET /scholarships/saved — user's saved list (auth only).
- *      GET /scholarships/statuses — canonical status options.
+ * Legacy guide-keyed detail URL — permanently redirects to the canonical
+ * /scholarship/[slug] page. The backend endpoint resolves the polymorphic
+ * key (projection id or guide id) and always carries the projection slug.
  *
  * Ref: japaconnect-engineering/sections/73-scholarship-finder.md
  */
 export const load: PageServerLoad = async (event) => {
-	const { features } = await event.parent();
-	if (!features['scholarship_finder.enabled']) {
-		throw error(404, { code: 'feature_disabled', message: 'Scholarship Finder is not available' });
-	}
-
 	const ctx = apiContext(event);
-	const guideId = event.params.guide_id;
+	const key = event.params.guide_id;
 
-	const [scholarshipRes, savedItem, statuses] = await Promise.all([
-		apiGet<Scholarship>(ctx, `/scholarships/${guideId}`).catch(() => null),
-		// Server-side guide_id filter — correct even when the user has more
-		// saved scholarships than a single page would return.
-		event.locals.user
-			? apiList<SavedScholarship>(
-					ctx,
-					`/scholarships/saved?guide_id=${encodeURIComponent(guideId)}&page_size=1`
-				)
-					.then((r) => r.items[0] ?? null)
-					.catch(() => null)
-			: Promise.resolve(null),
-		apiGet<{ value: string; label: string }[]>(ctx, '/scholarships/statuses').catch(
-			() => [] as { value: string; label: string }[]
-		)
-	]);
-	const scholarship = scholarshipRes;
+	const scholarship = await apiGet<Scholarship>(ctx, `/scholarships/${key}`).catch(() => null);
 
 	if (!scholarship) {
 		throw error(404, { code: 'scholarship_not_found', message: 'Scholarship not found' });
 	}
 
-	return {
-		scholarship,
-		savedItem,
-		statuses,
-		authed: !!event.locals.user,
-		defaultReminderDays: defaultReminderDays(event.locals.siteSettings)
-	};
+	if (scholarship.slug) {
+		throw redirect(301, `/scholarship/${scholarship.slug}`);
+	}
+
+	// Defensive: rows without a slug should not exist (NOT NULL + UNIQUE
+	// since migration 000906) — fall back to the id-keyed canonical path.
+	throw redirect(301, `/scholarship/${scholarship.id}`);
 };

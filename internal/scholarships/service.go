@@ -68,6 +68,11 @@ type ScholarshipFilters struct {
 	Sort            string
 	Page            int
 	Limit           int
+	// MatchIDs, when non-nil, restricts results to engine-matched
+	// projection ids (set by FindScholarships after a searcher round-trip).
+	// An empty non-nil slice means the engine matched nothing — the query
+	// then returns zero rows rather than falling back to unfiltered ILIKE.
+	MatchIDs []pgtype.UUID
 }
 
 // ScholarshipResult is a single scholarship in the finder results. The
@@ -447,7 +452,19 @@ type Service struct {
 	settings *config.Settings
 	enqueuer TaskEnqueuer
 	checker  FeatureChecker
+	searcher Searcher
 }
+
+// Searcher resolves finder text queries through the search engine
+// (§13/§73): matching projection ids come back engine-ranked and the SQL
+// query filters to them, so typo tolerance and ranking replace ILIKE.
+// A nil searcher degrades to the SQL ILIKE fallback.
+type Searcher interface {
+	SearchScholarshipIDs(ctx context.Context, query string, limit int) ([]pgtype.UUID, error)
+}
+
+// SetSearcher injects the search-engine adapter for finder text search.
+func (s *Service) SetSearcher(sr Searcher) { s.searcher = sr }
 
 // NewService creates a scholarships service.
 func NewService(store *Store, settings *config.Settings) *Service {
@@ -581,10 +598,17 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 		argIdx++
 	}
 
-	if filters.Q != "" {
-		// Text search hits the projection title (canonical, always present)
-		// plus the university so projection-only rows match identically to
-		// guide-backed rows.
+	if filters.MatchIDs != nil {
+		// Search-engine round-trip already resolved the text query to
+		// projection ids (§13): filter to them. An empty slice matches no
+		// rows — the engine's zero-hit answer is authoritative.
+		conditions = append(conditions, fmt.Sprintf("s.id = ANY($%d)", argIdx))
+		args = append(args, filters.MatchIDs)
+		argIdx++
+	} else if filters.Q != "" {
+		// SQL fallback when no search engine is wired: match the projection
+		// title (canonical, always present) plus university and description
+		// so projection-only rows match identically to guide-backed rows.
 		conditions = append(conditions, fmt.Sprintf("(s.title ILIKE '%%' || $%d || '%%' OR s.university ILIKE '%%' || $%d || '%%' OR s.description ILIKE '%%' || $%d || '%%')", argIdx, argIdx, argIdx))
 		args = append(args, filters.Q)
 		argIdx++
@@ -671,7 +695,7 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 	dataQuery := fmt.Sprintf(`
 		SELECT s.id, s.intel_record_id,
 		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
-		       s.title, c.slug, c.meta_description,
+		       s.title, s.slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description, %s AS field_values,
 		       COUNT(*) OVER() AS total_count
@@ -701,6 +725,16 @@ var ErrInvalidAmount = errors.New("scholarships: invalid amount filter")
 // previous custom_field_values projection is no longer the source of
 // truth. Uses a direct pgx query for dynamic filtering.
 func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilters) ([]ScholarshipResult, int64, error) {
+	// Text search goes through the search engine when one is wired (§13):
+	// the engine resolves ?q= to matching projection ids and the SQL query
+	// filters to them. Engine errors degrade to the SQL ILIKE fallback;
+	// a successful zero-hit answer is honoured as-is.
+	if filters.Q != "" && s.searcher != nil {
+		if ids, err := s.searcher.SearchScholarshipIDs(ctx, filters.Q, 200); err == nil {
+			filters.MatchIDs = ids
+		}
+	}
+
 	dataQuery, args := findScholarshipsQuery(filters, time.Now())
 
 	pool := s.store.pool.Reader
@@ -800,10 +834,21 @@ func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilte
 // in `scholarships` is not a finder-eligible scholarship and returns an error,
 // which SaveScholarship maps to ErrGuideNotFound.
 func (s *Service) GetScholarshipDetail(ctx context.Context, guideID pgtype.UUID) (ScholarshipResult, error) {
+	return s.getScholarshipDetail(ctx, guideID, "")
+}
+
+// GetScholarshipDetailBySlug resolves the canonical /scholarship/{slug}
+// key (migration 000906 made scholarships.slug NOT NULL + UNIQUE) through
+// the same projection as id-based detail.
+func (s *Service) GetScholarshipDetailBySlug(ctx context.Context, slug string) (ScholarshipResult, error) {
+	return s.getScholarshipDetail(ctx, pgtype.UUID{}, slug)
+}
+
+func (s *Service) getScholarshipDetail(ctx context.Context, guideID pgtype.UUID, slugKey string) (ScholarshipResult, error) {
 	query := `
 		SELECT s.id, s.intel_record_id,
 		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
-		       s.title, c.slug, c.meta_description,
+		       s.title, s.slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description,
 		       (
@@ -818,7 +863,7 @@ func (s *Service) GetScholarshipDetail(ctx context.Context, guideID pgtype.UUID)
 		 AND c.status = 'published'
 		 AND c.deleted_at IS NULL
 		 AND c.guide_category = 'scholarship'
-		WHERE s.id = $1 OR s.guide_id = $1
+		WHERE s.id = $1 OR s.guide_id = $1 OR ($2::text <> '' AND s.slug = $2)
 		ORDER BY (s.id = $1) DESC
 		LIMIT 1`
 
@@ -842,7 +887,7 @@ func (s *Service) GetScholarshipDetail(ctx context.Context, guideID pgtype.UUID)
 		fieldValues       []byte
 	)
 
-	if err := s.store.pool.Reader.QueryRow(ctx, query, guideID).Scan(
+	if err := s.store.pool.Reader.QueryRow(ctx, query, guideID, slugKey).Scan(
 		&id, &intelRecordID, &gID, &r.Title, &slug, &summary,
 		&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
 		&university, &eligibleCountries, &funding, &description, &fieldValues,
@@ -1396,9 +1441,7 @@ func (s *Service) getScholarshipDetailsByIDs(ctx context.Context, scholarshipIDs
 		r.CountrySpaceID = pgtypeUUIDString(row.CountrySpaceID)
 		r.FieldsOfStudy = row.FieldsOfStudy
 
-		if row.Slug != nil {
-			r.Slug = *row.Slug
-		}
+		r.Slug = row.Slug
 
 		if row.MetaDescription != nil && *row.MetaDescription != "" {
 			r.Summary = *row.MetaDescription
@@ -1454,7 +1497,7 @@ func (s *Service) getScholarshipDetails(ctx context.Context, guideIDs []pgtype.U
 	}
 
 	const query = `
-		SELECT s.id, s.intel_record_id, s.guide_id, s.title, c.slug, c.meta_description,
+		SELECT s.id, s.intel_record_id, s.guide_id, s.title, s.slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description,
 		       (

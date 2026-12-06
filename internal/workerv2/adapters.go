@@ -331,7 +331,9 @@ func (a *ScholarshipAdapter) dispatchReminder(ctx context.Context, r gen.FindSch
 	// the scholarship finder detail page; projection-only rows use the Radar
 	// detail page until Studio links their guide.
 	actionURL := "/scholarships"
-	if r.GuideID.Valid {
+	if r.ProjectionSlug != "" {
+		actionURL = "/scholarship/" + r.ProjectionSlug
+	} else if r.GuideID.Valid {
 		actionURL = "/scholarships/" + r.GuideID.String()
 	} else if r.ScholarshipID.Valid {
 		actionURL = "/radar/feed/" + r.ScholarshipID.String() + "?item_type=scholarship"

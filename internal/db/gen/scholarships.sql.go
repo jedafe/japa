@@ -338,7 +338,8 @@ SELECT
  ss.last_reminded_at,
  COALESCE(s.deadline::text, legacy_s.deadline::text, legacy_deadline.deadline_date::text)::text AS deadline_value,
  COALESCE(c.title, s.title, legacy_s.title, 'Scholarship') AS guide_title,
- COALESCE(c.slug, '') AS guide_slug
+ COALESCE(c.slug, '') AS guide_slug,
+ COALESCE(s.slug, legacy_s.slug, '') AS projection_slug
 FROM saved_scholarships ss
 LEFT JOIN scholarships s ON s.id = ss.scholarship_id
 LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
@@ -379,6 +380,7 @@ type FindScholarshipsNeedingRemindersRow struct {
 	DeadlineValue    string             `json:"deadline_value"`
 	GuideTitle       string             `json:"guide_title"`
 	GuideSlug        string             `json:"guide_slug"`
+	ProjectionSlug   string             `json:"projection_slug"`
 }
 
 // =====================================================================
@@ -408,6 +410,7 @@ func (q *Queries) FindScholarshipsNeedingReminders(ctx context.Context, batchLim
 			&i.DeadlineValue,
 			&i.GuideTitle,
 			&i.GuideSlug,
+			&i.ProjectionSlug,
 		); err != nil {
 			return nil, err
 		}
@@ -452,6 +455,47 @@ func (q *Queries) GetSavedScholarship(ctx context.Context, arg GetSavedScholarsh
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ScholarshipID,
+	)
+	return i, err
+}
+
+const getScholarshipIndexRow = `-- name: GetScholarshipIndexRow :one
+
+SELECT id, title, slug, university, description, country, degree_level,
+ eligible_countries, created_at
+FROM scholarships
+WHERE id = $1
+`
+
+type GetScholarshipIndexRowRow struct {
+	ID                pgtype.UUID        `json:"id"`
+	Title             string             `json:"title"`
+	Slug              string             `json:"slug"`
+	University        *string            `json:"university"`
+	Description       *string            `json:"description"`
+	Country           string             `json:"country"`
+	DegreeLevel       *string            `json:"degree_level"`
+	EligibleCountries []string           `json:"eligible_countries"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+// =====================================================================
+// Search indexing support (§13 / §73): single-row fetch for the Meilisearch
+// indexer and the id sweep backing ReindexAll.
+// =====================================================================
+func (q *Queries) GetScholarshipIndexRow(ctx context.Context, id pgtype.UUID) (GetScholarshipIndexRowRow, error) {
+	row := q.db.QueryRow(ctx, getScholarshipIndexRow, id)
+	var i GetScholarshipIndexRowRow
+	err := row.Scan(
+		&i.ID,
+		&i.Title,
+		&i.Slug,
+		&i.University,
+		&i.Description,
+		&i.Country,
+		&i.DegreeLevel,
+		&i.EligibleCountries,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -560,7 +604,7 @@ SELECT
  s.intel_record_id,
  CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
  s.title,
- c.slug,
+ s.slug,
  c.meta_description,
  s.country,
  s.country_space_id,
@@ -592,7 +636,7 @@ type ListScholarshipDetailsByIDsRow struct {
 	IntelRecordID     pgtype.UUID     `json:"intel_record_id"`
 	GuideID           pgtype.UUID     `json:"guide_id"`
 	Title             string          `json:"title"`
-	Slug              *string         `json:"slug"`
+	Slug              string          `json:"slug"`
 	MetaDescription   *string         `json:"meta_description"`
 	Country           string          `json:"country"`
 	CountrySpaceID    pgtype.UUID     `json:"country_space_id"`
@@ -645,6 +689,37 @@ func (q *Queries) ListScholarshipDetailsByIDs(ctx context.Context, ids []pgtype.
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScholarshipIDs = `-- name: ListScholarshipIDs :many
+SELECT id FROM scholarships
+ORDER BY created_at DESC
+LIMIT $2 OFFSET $1
+`
+
+type ListScholarshipIDsParams struct {
+	PageOffset int32 `json:"page_offset"`
+	PageLimit  int32 `json:"page_limit"`
+}
+
+func (q *Queries) ListScholarshipIDs(ctx context.Context, arg ListScholarshipIDsParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listScholarshipIDs, arg.PageOffset, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

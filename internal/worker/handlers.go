@@ -2331,6 +2331,7 @@ var entityTypeIndexNames = map[string]string{
 	"credential_pathway":        "credential_pathways",
 	"housing_guide":             "housing_guides",
 	"wiki_page":                 "wiki_pages",
+	"scholarship":               "scholarships",
 }
 
 // entityIndexers maps an entity_type to the matching index method on the
@@ -2354,6 +2355,7 @@ func entityIndexers(ix SearchIndexer) map[string]func(context.Context, [16]byte)
 		"credential_pathway":        ix.IndexCredentialPathway,
 		"housing_guide":             ix.IndexHousingGuide,
 		"wiki_page":                 ix.IndexWikiPage,
+		"scholarship":               ix.IndexScholarship,
 	}
 }
 

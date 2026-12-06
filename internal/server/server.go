@@ -3978,6 +3978,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// sweeps read from the replica; per-entity fetches read from the
 	// writer pool so a write-triggered sync task can't hit replica lag
 	// and reindex (or resurrect) a stale row.
+	scholarshipsService.SetSearcher(search.NewScholarshipSearchAdapter(searchEngine))
 	searchIndexer := search.NewIndexer(searchEngine, gen.New(database.Reader))
 	searchIndexer.SetLatestRead(gen.New(database.Writer))
 	searchIndexer.SetPool(database)

@@ -145,12 +145,22 @@ func (h *Handlers) HandleScholarshipDetail(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	guideID, ok := scanUUIDParam(w, r, "id")
-	if !ok {
-		return
+	// Polymorphic key: canonical /scholarship/{slug} slugs resolve alongside
+	// the projection id and the legacy guide id (migration 000906).
+	raw := chi.URLParam(r, "id")
+
+	var (
+		result ScholarshipResult
+		err    error
+	)
+
+	var guideID pgtype.UUID
+	if scanErr := guideID.Scan(raw); scanErr == nil && raw != "" {
+		result, err = h.svc.GetScholarshipDetail(r.Context(), guideID)
+	} else {
+		result, err = h.svc.GetScholarshipDetailBySlug(r.Context(), raw)
 	}
 
-	result, err := h.svc.GetScholarshipDetail(r.Context(), guideID)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusNotFound, "not_found", "Scholarship not found")
 		return

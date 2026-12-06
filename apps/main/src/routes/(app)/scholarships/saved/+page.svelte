@@ -50,6 +50,7 @@
 	}
 
 	function detailUrl(scholarship: SavedScholarship['scholarship']): string {
+		if (scholarship.slug) return `/scholarship/${scholarship.slug}`;
 		if (scholarship.guide_id) return `/scholarships/${scholarship.guide_id}`;
 		return `/radar/feed/${scholarship.id}?item_type=scholarship`;
 	}

@@ -39,6 +39,8 @@ type SearchIndexer interface {
 	IndexHousingGuide(ctx context.Context, guideID [16]byte) error
 	// §80 Destination Wiki — public wiki pages in universal site search.
 	IndexWikiPage(ctx context.Context, pageID [16]byte) error
+	// §73 Scholarship Finder — projection rows for finder text search.
+	IndexScholarship(ctx context.Context, scholarshipID [16]byte) error
 	DeleteDocument(ctx context.Context, indexName string, id [16]byte) error
 	// ReindexAll bulk-resyncs every managed entity type; the return is the
 	// indexer's summary struct exposed as `any` so this seam stays free of
