@@ -541,6 +541,7 @@ const hasActiveFilters = $derived(
 					value={sort}
 					options={[
 						{ value: '', label: t('scholarships.sort_default', 'Default') },
+						{ value: 'relevance', label: t('scholarships.sort_relevance', 'Best match') },
 						{ value: 'deadline_asc', label: t('scholarships.sort_deadline_asc', 'Deadline (earliest)') },
 						{ value: 'amount_desc', label: t('scholarships.sort_amount_desc', 'Award amount (highest)') }
 					]}

@@ -100,6 +100,7 @@ type ScholarshipResult struct {
 	IntelRecordID       string            `json:"intel_record_id"`
 	Title               string            `json:"title"`
 	Slug                string            `json:"slug"`
+	GuideSlug           string            `json:"guide_slug,omitempty"`
 	Summary             string            `json:"summary"`
 	Description         string            `json:"description"`
 	Institution         string            `json:"institution"`
@@ -598,10 +599,13 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 		argIdx++
 	}
 
+	matchIDsArgIdx := 0
+
 	if filters.MatchIDs != nil {
 		// Search-engine round-trip already resolved the text query to
 		// projection ids (§13): filter to them. An empty slice matches no
 		// rows — the engine's zero-hit answer is authoritative.
+		matchIDsArgIdx = argIdx
 		conditions = append(conditions, fmt.Sprintf("s.id = ANY($%d)", argIdx))
 		args = append(args, filters.MatchIDs)
 		argIdx++
@@ -648,9 +652,26 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 	// table (award amount lives in the `funding` jsonb, which is empty for
 	// backfilled rows); fall back to created_at so the sort param is
 	// accepted without erroring.
+	//
+	// `relevance` orders by the search engine's ranking — array_position
+	// against the engine-returned id list — and is the implicit default
+	// whenever a text query is resolved through the engine, matching
+	// universal search UX. Without an engine round-trip it degrades to
+	// created_at DESC (ILIKE carries no ranking signal).
+	effectiveSort := filters.Sort
+	if effectiveSort == "" && filters.MatchIDs != nil {
+		effectiveSort = "relevance"
+	}
+
 	var orderBy string
 
-	switch filters.Sort {
+	switch effectiveSort {
+	case "relevance":
+		if matchIDsArgIdx > 0 {
+			orderBy = fmt.Sprintf("array_position($%d::uuid[], s.id)", matchIDsArgIdx)
+		} else {
+			orderBy = "s.created_at DESC"
+		}
 	case "deadline_asc":
 		orderBy = "s.deadline ASC NULLS LAST"
 	case "amount_desc":
@@ -695,7 +716,7 @@ func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, [
 	dataQuery := fmt.Sprintf(`
 		SELECT s.id, s.intel_record_id,
 		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
-		       s.title, s.slug, c.meta_description,
+		       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description, %s AS field_values,
 		       COUNT(*) OVER() AS total_count
@@ -757,6 +778,7 @@ func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilte
 			intelRecordID     pgtype.UUID
 			guideID           pgtype.UUID
 			slug              *string
+			guideSlug         *string
 			summary           *string
 			country           string
 			countrySpaceID    pgtype.UUID
@@ -773,7 +795,7 @@ func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilte
 		)
 
 		if err := rows.Scan(
-			&id, &intelRecordID, &guideID, &r.Title, &slug, &summary,
+			&id, &intelRecordID, &guideID, &r.Title, &slug, &guideSlug, &summary,
 			&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
 			&university, &eligibleCountries, &funding, &description, &fieldValues,
 			&rowCount,
@@ -793,6 +815,10 @@ func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilte
 
 		if slug != nil {
 			r.Slug = *slug
+		}
+
+		if guideSlug != nil {
+			r.GuideSlug = *guideSlug
 		}
 
 		if summary != nil && *summary != "" {
@@ -848,7 +874,7 @@ func (s *Service) getScholarshipDetail(ctx context.Context, guideID pgtype.UUID,
 	query := `
 		SELECT s.id, s.intel_record_id,
 		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
-		       s.title, s.slug, c.meta_description,
+		       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description,
 		       (
@@ -873,6 +899,7 @@ func (s *Service) getScholarshipDetail(ctx context.Context, guideID pgtype.UUID,
 		intelRecordID     pgtype.UUID
 		gID               pgtype.UUID
 		slug              *string
+		guideSlug         *string
 		summary           *string
 		country           string
 		countrySpaceID    pgtype.UUID
@@ -888,7 +915,7 @@ func (s *Service) getScholarshipDetail(ctx context.Context, guideID pgtype.UUID,
 	)
 
 	if err := s.store.pool.Reader.QueryRow(ctx, query, guideID, slugKey).Scan(
-		&id, &intelRecordID, &gID, &r.Title, &slug, &summary,
+		&id, &intelRecordID, &gID, &r.Title, &slug, &guideSlug, &summary,
 		&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
 		&university, &eligibleCountries, &funding, &description, &fieldValues,
 	); err != nil {
@@ -903,6 +930,10 @@ func (s *Service) getScholarshipDetail(ctx context.Context, guideID pgtype.UUID,
 
 	if slug != nil {
 		r.Slug = *slug
+	}
+
+	if guideSlug != nil {
+		r.GuideSlug = *guideSlug
 	}
 
 	if summary != nil && *summary != "" {
@@ -1497,7 +1528,7 @@ func (s *Service) getScholarshipDetails(ctx context.Context, guideIDs []pgtype.U
 	}
 
 	const query = `
-		SELECT s.id, s.intel_record_id, s.guide_id, s.title, s.slug, c.meta_description,
+		SELECT s.id, s.intel_record_id, s.guide_id, s.title, s.slug, c.slug AS guide_slug, c.meta_description,
 		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
 		       s.university, s.eligible_countries, s.funding, s.description,
 		       (
@@ -1528,6 +1559,7 @@ func (s *Service) getScholarshipDetails(ctx context.Context, guideIDs []pgtype.U
 			intelRecordID     pgtype.UUID
 			gID               pgtype.UUID
 			slug              *string
+			guideSlug         *string
 			summary           *string
 			country           string
 			countrySpaceID    pgtype.UUID
@@ -1543,7 +1575,7 @@ func (s *Service) getScholarshipDetails(ctx context.Context, guideIDs []pgtype.U
 		)
 
 		if err := rows.Scan(
-			&id, &intelRecordID, &gID, &r.Title, &slug, &summary,
+			&id, &intelRecordID, &gID, &r.Title, &slug, &guideSlug, &summary,
 			&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
 			&university, &eligibleCountries, &funding, &description, &fieldValues,
 		); err != nil {
@@ -1558,6 +1590,10 @@ func (s *Service) getScholarshipDetails(ctx context.Context, guideIDs []pgtype.U
 
 		if slug != nil {
 			r.Slug = *slug
+		}
+
+		if guideSlug != nil {
+			r.GuideSlug = *guideSlug
 		}
 
 		if summary != nil && *summary != "" {

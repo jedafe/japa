@@ -8144,5 +8144,6 @@
 	"wiki.compare_type_countries": "countries",
 	"wiki.compare_type_states": "states",
 	"wiki.compare_type_cities": "cities",
-	"wiki.compare_type_universities": "universities"
+	"wiki.compare_type_universities": "universities",
+	"scholarships.sort_relevance": "Best match"
 }

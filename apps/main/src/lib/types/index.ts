@@ -3192,6 +3192,8 @@ export interface Scholarship {
 	id: string;
 	title: string;
 	slug: string;
+	/** Slug of the published editorial guide wrapper — present only when one exists (the detail page's "Read more details" link target). */
+	guide_slug?: string;
 	summary: string;
 	description: string;
 	institution: string;

@@ -7945,5 +7945,6 @@
 	"wiki.guest_empty_body": "Les guides communautaires pour {name} sont en cours de rédaction. Revenez bientôt ou connectez-vous pour contribuer.",
 	"content.ai_persona": "IA",
 	"content.ai_persona_byline": "Rédigé par une IA via un persona déclaré",
-	"wiki.guides_meta_description_entity": "Des guides pratiques et pas-à-pas pour {name}."
+	"wiki.guides_meta_description_entity": "Des guides pratiques et pas-à-pas pour {name}.",
+	"scholarships.sort_relevance": "Pertinence"
 }

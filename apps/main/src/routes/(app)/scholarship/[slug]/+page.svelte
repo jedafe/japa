@@ -563,13 +563,15 @@
 							<ExternalLink class="rtl:-scale-x-100" size={15} />
 						</a>
 					{/if}
-					<a
-						href={`/guide/${scholarship.slug}`}
-						class="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--color-primary-text)] hover:underline"
-					>
-						<BookOpen size={15} />
-						{t('scholarships.read_more_details', 'Read more details')}
-					</a>
+					{#if scholarship.guide_slug}
+						<a
+							href={`/guide/${scholarship.guide_slug}`}
+							class="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--color-primary-text)] hover:underline"
+						>
+							<BookOpen size={15} />
+							{t('scholarships.read_more_details', 'Read more details')}
+						</a>
+					{/if}
 				</div>
 			</div>
 		</article>

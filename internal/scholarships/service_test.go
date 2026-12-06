@@ -135,6 +135,54 @@ func hasArg(args []interface{}, want string) bool {
 	return false
 }
 
+func TestFindScholarshipsQuery_RelevanceSortUsesEngineOrder(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
+
+	ids := []pgtype.UUID{{Bytes: [16]byte{1}, Valid: true}, {Bytes: [16]byte{2}, Valid: true}}
+	q, _ := findScholarshipsQuery(ScholarshipFilters{Sort: "relevance", MatchIDs: ids}, now)
+
+	if !strings.Contains(q, "ORDER BY array_position(") {
+		t.Fatalf("expected array_position ordering for relevance sort, got:\n%s", q)
+	}
+
+	if !strings.Contains(q, "::uuid[], s.id)") {
+		t.Fatalf("expected uuid-array cast in array_position, got:\n%s", q)
+	}
+}
+
+func TestFindScholarshipsQuery_QueryDefaultsToRelevance(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
+
+	ids := []pgtype.UUID{{Bytes: [16]byte{1}, Valid: true}}
+	q, _ := findScholarshipsQuery(ScholarshipFilters{Q: "grant", MatchIDs: ids}, now)
+
+	if !strings.Contains(q, "ORDER BY array_position(") {
+		t.Fatalf("expected implicit relevance ordering when engine ids are present, got:\n%s", q)
+	}
+}
+
+func TestFindScholarshipsQuery_RelevanceFallsBackWithoutEngine(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
+
+	// Explicit relevance without an engine round-trip (MatchIDs nil — the
+	// ILIKE fallback path) carries no ranking signal and degrades to newest.
+	q, _ := findScholarshipsQuery(ScholarshipFilters{Sort: "relevance", Q: "grant"}, now)
+
+	if strings.Contains(q, "array_position") {
+		t.Fatalf("expected no array_position without engine ids, got:\n%s", q)
+	}
+
+	if !strings.Contains(q, "s.created_at DESC") {
+		t.Fatalf("expected created_at fallback ordering, got:\n%s", q)
+	}
+}
+
 func TestFindScholarshipsQuery_ExpiredDefault(t *testing.T) {
 	t.Parallel()
 
