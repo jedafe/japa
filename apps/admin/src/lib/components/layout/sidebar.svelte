@@ -239,6 +239,7 @@
 			{ path: "/wallet/payout-config", label: t("nav.payout_config", "Payout Config"), icon: Settings, permission: "wallet.payout_provider.manage" },
 			{ path: "/wallet/recovery-cases", label: t("nav.recovery_cases", "Recovery Cases"), icon: RotateCcw, permission: "wallet.admin.credits_refund" },
 			{ path: "/stablecoin-wallets", label: t("nav.stablecoin_wallets", "Stablecoin Wallets"), icon: Wallet, permission: "stablecoin.wallet.view" },
+			{ path: "/escrows", label: t("nav.escrows", "Service Escrows"), icon: ShieldAlert, permission: "escrow.arbitrate" },
 			{ path: "/treasury", label: t("nav.treasury", "Treasury"), icon: PiggyBank, permission: "treasury.view" },
 			{ path: "/treasury/recovery-cases", label: t("nav.backed_recovery", "Backed Recovery"), icon: ShieldAlert, permission: "treasury.view" },
 			{ path: "/deals", label: t("nav.deals", "Deals"), icon: Tag, permission: "coupons.manage" },

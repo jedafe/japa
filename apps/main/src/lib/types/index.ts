@@ -4658,7 +4658,7 @@ export interface ServiceListing {
 	price_amount?: number | null; // minor units (kobo/cents)
 	price_currency?: string;
 	price_per?: 'person' | 'package' | 'group' | '';
-	purchase_mode?: 'inquiry' | 'external' | 'paid' | '';
+	purchase_mode?: 'inquiry' | 'external' | 'paid' | 'full' | '';
 	capacity?: number | null;
 	available_from?: string;
 	available_until?: string;

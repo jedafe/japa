@@ -350,7 +350,7 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				external: true
 			};
 		}
-		if (bookSurface && service.purchase_mode === 'paid') {
+		if (bookSurface && (service.purchase_mode === 'paid' || service.purchase_mode === 'full')) {
 			return {
 				label: t('services.get_started', 'Get Started'),
 				href: '#book',
@@ -433,12 +433,12 @@ import { ogCardUrl, ogMediaUrl } from '#lib/seo/og.js';
 				};
 			}
 			if (
-				(service.purchase_mode === 'paid' || service.purchase_mode === 'inquiry') &&
+				(service.purchase_mode === 'paid' || service.purchase_mode === 'full' || service.purchase_mode === 'inquiry') &&
 				(canBook || guestBooking)
 			) {
 				return {
 					label:
-						service.purchase_mode === 'paid'
+						service.purchase_mode === 'paid' || service.purchase_mode === 'full'
 							? t('services.book_now', 'Book now')
 							: t('services.book_inquiry', 'Send inquiry'),
 					href: '#book',

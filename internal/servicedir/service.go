@@ -575,6 +575,19 @@ func (s *Service) PackagesEnabled(ctx context.Context) bool {
 	return s.settings.GetBoolOr(ctx, "service_packages.enabled", false)
 }
 
+// EscrowServicesEnabled reads feature.escrow_services (§128). It gates the
+// full-payment purchase mode whose settlement runs through the service escrow
+// vault rather than the legacy hosted platform-fee checkout.
+func (s *Service) EscrowServicesEnabled(ctx context.Context) bool {
+	if s.checker != nil {
+		return s.checker.IsEnabled(ctx, "feature.escrow_services")
+	}
+	if s.settings == nil {
+		return false
+	}
+	return s.settings.GetBoolOr(ctx, "feature.escrow_services", false)
+}
+
 // MentorshipEnabled reads the mentorship.enabled flag (§102/000824) —
 // gates mentorship-kind bookings, the provider respond route, the
 // role=provider inbox, and the kind=mentorship list filter. Same shape
@@ -1207,7 +1220,7 @@ func (s *Service) Create(ctx context.Context, authorID pgtype.UUID, input Create
 		purchaseMode = PurchaseModeInquiry
 	}
 
-	if purchaseMode == "full" {
+	if purchaseMode == PurchaseModeFull && !s.EscrowServicesEnabled(ctx) {
 		return ServiceDTO{}, ErrPurchaseModeUnavailable
 	}
 
@@ -1215,9 +1228,9 @@ func (s *Service) Create(ctx context.Context, authorID pgtype.UUID, input Create
 		return ServiceDTO{}, ErrInvalidPurchaseMode
 	}
 
-	if !isPackage && purchaseMode != PurchaseModeInquiry && purchaseMode != PurchaseModeExternal {
-		// Plain services can link out (external) or take inquiries; the
-		// paid mode is package-only in this version.
+	if !isPackage && purchaseMode != PurchaseModeInquiry && purchaseMode != PurchaseModeExternal && purchaseMode != PurchaseModeFull {
+		// Plain services can link out (external), take inquiries, or use the
+		// §128 full-escrow mode. Legacy fiat-fee `paid` remains package-only.
 		return ServiceDTO{}, ErrPurchaseModeUnavailable
 	}
 
@@ -1225,13 +1238,43 @@ func (s *Service) Create(ctx context.Context, authorID pgtype.UUID, input Create
 		return ServiceDTO{}, ErrInvalidPricePer
 	}
 
-	if purchaseMode == PurchaseModePaid {
+	if purchaseMode == PurchaseModePaid || purchaseMode == PurchaseModeFull {
 		if input.PriceAmount == nil || *input.PriceAmount <= 0 || input.PriceCurrency == "" {
 			return ServiceDTO{}, ErrMissingPackagePrice
 		}
 
 		if !s.settings.GetBoolOr(ctx, "service_packages.fee_enabled", true) {
 			return ServiceDTO{}, ErrPurchaseModeUnavailable
+		}
+	}
+
+	// Full escrow is a financial settlement mode: it needs an accountable
+	// organization inbox/owner exactly like package settlement. An org-less
+	// personal listing cannot take booking-intent rows, so accepting the mode
+	// here would create a listing nobody could ever book.
+	if purchaseMode == PurchaseModeFull {
+		if !orgID.Valid {
+			return ServiceDTO{}, ErrOrgRequired
+		}
+		isMember, err := s.store.IsOrgMember(ctx, orgID, authorID)
+		if err != nil {
+			return ServiceDTO{}, fmt.Errorf("servicedir: check org membership: %w", err)
+		}
+		if !isMember {
+			return ServiceDTO{}, ErrNotOrgMember
+		}
+		if s.settings.GetBoolOr(ctx, "service_packages.require_verified_org", true) {
+			v, err := s.store.GetOrgVerification(ctx, orgID)
+			if err != nil {
+				return ServiceDTO{}, fmt.Errorf("servicedir: org verification check: %w", err)
+			}
+			vtype := ""
+			if v.VerificationType != nil {
+				vtype = *v.VerificationType
+			}
+			if !v.Verified || (vtype != "business" && vtype != "professional_body") {
+				return ServiceDTO{}, ErrOrgNotVerified
+			}
 		}
 	}
 
@@ -2706,11 +2749,11 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 	// non-package kinds may only take inquiry/external modes.
 	if input.PurchaseMode != nil {
 		switch {
-		case *input.PurchaseMode == "full":
+		case *input.PurchaseMode == PurchaseModeFull && !s.EscrowServicesEnabled(ctx):
 			return ServiceDTO{}, ErrPurchaseModeUnavailable
 		case !IsValidPurchaseMode(*input.PurchaseMode):
 			return ServiceDTO{}, ErrInvalidPurchaseMode
-		case !isPackage && *input.PurchaseMode != PurchaseModeInquiry && *input.PurchaseMode != PurchaseModeExternal:
+		case !isPackage && *input.PurchaseMode != PurchaseModeInquiry && *input.PurchaseMode != PurchaseModeExternal && *input.PurchaseMode != PurchaseModeFull:
 			return ServiceDTO{}, ErrPurchaseModeUnavailable
 		default:
 			params.PurchaseMode = input.PurchaseMode

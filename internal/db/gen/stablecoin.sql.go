@@ -147,6 +147,18 @@ func (q *Queries) CountReservedStablecoinRecoveryApplicationsByCase(ctx context.
 	return count, err
 }
 
+const countServiceEscrowsAdmin = `-- name: CountServiceEscrowsAdmin :one
+SELECT COUNT(*) FROM service_escrows e
+WHERE ($1::text IS NULL OR e.state = $1::text)
+`
+
+func (q *Queries) CountServiceEscrowsAdmin(ctx context.Context, state *string) (int64, error) {
+	row := q.db.QueryRow(ctx, countServiceEscrowsAdmin, state)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countStablecoinRecoveryCases = `-- name: CountStablecoinRecoveryCases :one
 SELECT COUNT(*) FROM stablecoin_recovery_cases c
 JOIN users u ON u.id = c.user_id
@@ -311,7 +323,7 @@ func (q *Queries) GetEscrowByVault(ctx context.Context, vaultAddress string) (Se
 const getLiveEscrowByWallet = `-- name: GetLiveEscrowByWallet :one
 SELECT id, booking_id, buyer_wallet_id, seller_wallet_id, vault_address, asset, amount_minor, fee_minor, state, funded_sig, release_sig, confirmation_deadline, arbiter_decision, created_at, updated_at FROM service_escrows
 WHERE (buyer_wallet_id = $1 OR seller_wallet_id = $1)
-  AND state IN ('funding', 'funded', 'disputed')
+  AND state IN ('funding', 'funded', 'release_pending', 'refund_pending', 'disputed')
 ORDER BY created_at DESC, id DESC
 LIMIT 1
 `
@@ -339,6 +351,58 @@ func (q *Queries) GetLiveEscrowByWallet(ctx context.Context, walletID pgtype.UUI
 		&i.ArbiterDecision,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getServiceBookingEscrowParties = `-- name: GetServiceBookingEscrowParties :one
+
+SELECT sb.id,
+       sb.booker_user_id,
+       COALESCE(sb.provider_user_id, o.owner_user_id) AS seller_user_id,
+       sb.total_price,
+       sb.fee_amount,
+       sb.fee_currency,
+       sb.status,
+       sb.intent,
+       sb.purchase_mode
+FROM service_bookings sb
+JOIN service_listing_meta sm ON sm.id = sb.listing_meta_id
+LEFT JOIN organizations o ON o.id = sb.org_id
+WHERE sb.id = $1
+`
+
+type GetServiceBookingEscrowPartiesRow struct {
+	ID           pgtype.UUID `json:"id"`
+	BookerUserID pgtype.UUID `json:"booker_user_id"`
+	SellerUserID pgtype.UUID `json:"seller_user_id"`
+	TotalPrice   *int64      `json:"total_price"`
+	FeeAmount    *int64      `json:"fee_amount"`
+	FeeCurrency  *string     `json:"fee_currency"`
+	Status       string      `json:"status"`
+	Intent       string      `json:"intent"`
+	PurchaseMode string      `json:"purchase_mode"`
+}
+
+// =====================
+// Escrow read/party projections (§128.5 end-to-end surfaces)
+// =====================
+// Resolve the settlement parties for a booking. Mentorship/user-provider
+// rows use provider_user_id directly; org-owned rows use the organization
+// owner as the seller settlement signer until org-level wallets exist.
+func (q *Queries) GetServiceBookingEscrowParties(ctx context.Context, id pgtype.UUID) (GetServiceBookingEscrowPartiesRow, error) {
+	row := q.db.QueryRow(ctx, getServiceBookingEscrowParties, id)
+	var i GetServiceBookingEscrowPartiesRow
+	err := row.Scan(
+		&i.ID,
+		&i.BookerUserID,
+		&i.SellerUserID,
+		&i.TotalPrice,
+		&i.FeeAmount,
+		&i.FeeCurrency,
+		&i.Status,
+		&i.Intent,
+		&i.PurchaseMode,
 	)
 	return i, err
 }
@@ -371,6 +435,59 @@ func (q *Queries) GetServiceEscrow(ctx context.Context, id pgtype.UUID) (Service
 	return i, err
 }
 
+const getServiceEscrowAdmin = `-- name: GetServiceEscrowAdmin :one
+SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE e.id = $1
+`
+
+type GetServiceEscrowAdminRow struct {
+	ID                   pgtype.UUID        `json:"id"`
+	BookingID            pgtype.UUID        `json:"booking_id"`
+	BuyerWalletID        pgtype.UUID        `json:"buyer_wallet_id"`
+	SellerWalletID       pgtype.UUID        `json:"seller_wallet_id"`
+	VaultAddress         string             `json:"vault_address"`
+	Asset                string             `json:"asset"`
+	AmountMinor          int64              `json:"amount_minor"`
+	FeeMinor             int64              `json:"fee_minor"`
+	State                string             `json:"state"`
+	FundedSig            *string            `json:"funded_sig"`
+	ReleaseSig           *string            `json:"release_sig"`
+	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	BuyerUserID          pgtype.UUID        `json:"buyer_user_id"`
+	SellerUserID         pgtype.UUID        `json:"seller_user_id"`
+}
+
+func (q *Queries) GetServiceEscrowAdmin(ctx context.Context, id pgtype.UUID) (GetServiceEscrowAdminRow, error) {
+	row := q.db.QueryRow(ctx, getServiceEscrowAdmin, id)
+	var i GetServiceEscrowAdminRow
+	err := row.Scan(
+		&i.ID,
+		&i.BookingID,
+		&i.BuyerWalletID,
+		&i.SellerWalletID,
+		&i.VaultAddress,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.FeeMinor,
+		&i.State,
+		&i.FundedSig,
+		&i.ReleaseSig,
+		&i.ConfirmationDeadline,
+		&i.ArbiterDecision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.BuyerUserID,
+		&i.SellerUserID,
+	)
+	return i, err
+}
+
 const getServiceEscrowByBooking = `-- name: GetServiceEscrowByBooking :one
 SELECT id, booking_id, buyer_wallet_id, seller_wallet_id, vault_address, asset, amount_minor, fee_minor, state, funded_sig, release_sig, confirmation_deadline, arbiter_decision, created_at, updated_at FROM service_escrows
 WHERE booking_id = $1
@@ -397,6 +514,67 @@ func (q *Queries) GetServiceEscrowByBooking(ctx context.Context, bookingID pgtyp
 		&i.ArbiterDecision,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getServiceEscrowForMember = `-- name: GetServiceEscrowForMember :one
+SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE e.id = $1
+  AND (bw.user_id = $2 OR sw.user_id = $2)
+`
+
+type GetServiceEscrowForMemberParams struct {
+	ID     pgtype.UUID `json:"id"`
+	UserID pgtype.UUID `json:"user_id"`
+}
+
+type GetServiceEscrowForMemberRow struct {
+	ID                   pgtype.UUID        `json:"id"`
+	BookingID            pgtype.UUID        `json:"booking_id"`
+	BuyerWalletID        pgtype.UUID        `json:"buyer_wallet_id"`
+	SellerWalletID       pgtype.UUID        `json:"seller_wallet_id"`
+	VaultAddress         string             `json:"vault_address"`
+	Asset                string             `json:"asset"`
+	AmountMinor          int64              `json:"amount_minor"`
+	FeeMinor             int64              `json:"fee_minor"`
+	State                string             `json:"state"`
+	FundedSig            *string            `json:"funded_sig"`
+	ReleaseSig           *string            `json:"release_sig"`
+	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	BuyerUserID          pgtype.UUID        `json:"buyer_user_id"`
+	SellerUserID         pgtype.UUID        `json:"seller_user_id"`
+}
+
+// Single-row party-scoped read: no row is returned for a foreign escrow,
+// avoiding an existence oracle.
+func (q *Queries) GetServiceEscrowForMember(ctx context.Context, arg GetServiceEscrowForMemberParams) (GetServiceEscrowForMemberRow, error) {
+	row := q.db.QueryRow(ctx, getServiceEscrowForMember, arg.ID, arg.UserID)
+	var i GetServiceEscrowForMemberRow
+	err := row.Scan(
+		&i.ID,
+		&i.BookingID,
+		&i.BuyerWalletID,
+		&i.SellerWalletID,
+		&i.VaultAddress,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.FeeMinor,
+		&i.State,
+		&i.FundedSig,
+		&i.ReleaseSig,
+		&i.ConfirmationDeadline,
+		&i.ArbiterDecision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.BuyerUserID,
+		&i.SellerUserID,
 	)
 	return i, err
 }
@@ -1323,6 +1501,81 @@ func (q *Queries) ListPendingStablecoinActivity(ctx context.Context, limitCount 
 	return items, nil
 }
 
+const listServiceEscrowsAdmin = `-- name: ListServiceEscrowsAdmin :many
+SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE ($1::text IS NULL OR e.state = $1::text)
+ORDER BY CASE WHEN e.state = 'disputed' THEN 0 ELSE 1 END, e.created_at DESC
+LIMIT $3 OFFSET $2
+`
+
+type ListServiceEscrowsAdminParams struct {
+	State       *string `json:"state"`
+	OffsetCount int32   `json:"offset_count"`
+	LimitCount  int32   `json:"limit_count"`
+}
+
+type ListServiceEscrowsAdminRow struct {
+	ID                   pgtype.UUID        `json:"id"`
+	BookingID            pgtype.UUID        `json:"booking_id"`
+	BuyerWalletID        pgtype.UUID        `json:"buyer_wallet_id"`
+	SellerWalletID       pgtype.UUID        `json:"seller_wallet_id"`
+	VaultAddress         string             `json:"vault_address"`
+	Asset                string             `json:"asset"`
+	AmountMinor          int64              `json:"amount_minor"`
+	FeeMinor             int64              `json:"fee_minor"`
+	State                string             `json:"state"`
+	FundedSig            *string            `json:"funded_sig"`
+	ReleaseSig           *string            `json:"release_sig"`
+	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	BuyerUserID          pgtype.UUID        `json:"buyer_user_id"`
+	SellerUserID         pgtype.UUID        `json:"seller_user_id"`
+}
+
+// Admin arbitration/ops queue with optional state filter.
+func (q *Queries) ListServiceEscrowsAdmin(ctx context.Context, arg ListServiceEscrowsAdminParams) ([]ListServiceEscrowsAdminRow, error) {
+	rows, err := q.db.Query(ctx, listServiceEscrowsAdmin, arg.State, arg.OffsetCount, arg.LimitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListServiceEscrowsAdminRow
+	for rows.Next() {
+		var i ListServiceEscrowsAdminRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.BookingID,
+			&i.BuyerWalletID,
+			&i.SellerWalletID,
+			&i.VaultAddress,
+			&i.Asset,
+			&i.AmountMinor,
+			&i.FeeMinor,
+			&i.State,
+			&i.FundedSig,
+			&i.ReleaseSig,
+			&i.ConfirmationDeadline,
+			&i.ArbiterDecision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.BuyerUserID,
+			&i.SellerUserID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listServiceEscrowsByState = `-- name: ListServiceEscrowsByState :many
 SELECT id, booking_id, buyer_wallet_id, seller_wallet_id, vault_address, asset, amount_minor, fee_minor, state, funded_sig, release_sig, confirmation_deadline, arbiter_decision, created_at, updated_at FROM service_escrows
 WHERE state = $1
@@ -1361,6 +1614,92 @@ func (q *Queries) ListServiceEscrowsByState(ctx context.Context, arg ListService
 			&i.ArbiterDecision,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listServiceEscrowsForMember = `-- name: ListServiceEscrowsForMember :many
+SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE (bw.user_id = $1 OR sw.user_id = $1)
+  AND ($2::uuid IS NULL OR e.booking_id = $2::uuid)
+  AND ($3::text IS NULL OR e.state = $3::text)
+ORDER BY e.created_at DESC
+LIMIT $5 OFFSET $4
+`
+
+type ListServiceEscrowsForMemberParams struct {
+	UserID      pgtype.UUID `json:"user_id"`
+	BookingID   pgtype.UUID `json:"booking_id"`
+	State       *string     `json:"state"`
+	OffsetCount int32       `json:"offset_count"`
+	LimitCount  int32       `json:"limit_count"`
+}
+
+type ListServiceEscrowsForMemberRow struct {
+	ID                   pgtype.UUID        `json:"id"`
+	BookingID            pgtype.UUID        `json:"booking_id"`
+	BuyerWalletID        pgtype.UUID        `json:"buyer_wallet_id"`
+	SellerWalletID       pgtype.UUID        `json:"seller_wallet_id"`
+	VaultAddress         string             `json:"vault_address"`
+	Asset                string             `json:"asset"`
+	AmountMinor          int64              `json:"amount_minor"`
+	FeeMinor             int64              `json:"fee_minor"`
+	State                string             `json:"state"`
+	FundedSig            *string            `json:"funded_sig"`
+	ReleaseSig           *string            `json:"release_sig"`
+	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	BuyerUserID          pgtype.UUID        `json:"buyer_user_id"`
+	SellerUserID         pgtype.UUID        `json:"seller_user_id"`
+}
+
+// Party-scoped member escrow reads. Optional booking filter powers the
+// booking-detail panel; state filter powers member/history views.
+func (q *Queries) ListServiceEscrowsForMember(ctx context.Context, arg ListServiceEscrowsForMemberParams) ([]ListServiceEscrowsForMemberRow, error) {
+	rows, err := q.db.Query(ctx, listServiceEscrowsForMember,
+		arg.UserID,
+		arg.BookingID,
+		arg.State,
+		arg.OffsetCount,
+		arg.LimitCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListServiceEscrowsForMemberRow
+	for rows.Next() {
+		var i ListServiceEscrowsForMemberRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.BookingID,
+			&i.BuyerWalletID,
+			&i.SellerWalletID,
+			&i.VaultAddress,
+			&i.Asset,
+			&i.AmountMinor,
+			&i.FeeMinor,
+			&i.State,
+			&i.FundedSig,
+			&i.ReleaseSig,
+			&i.ConfirmationDeadline,
+			&i.ArbiterDecision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.BuyerUserID,
+			&i.SellerUserID,
 		); err != nil {
 			return nil, err
 		}

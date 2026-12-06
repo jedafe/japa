@@ -11,7 +11,9 @@
 //	    declined/expired/org-cancelled/disputed-resolved-for-booker, and is
 //	    forfeited on late booker-cancel (§111 refund policy).
 //
-// purchase_mode='external' listings don't accept bookings — they link out
+// purchase_mode='external' listings don't accept bookings — they link out;
+// purchase_mode='full' reservations skip hosted fee checkout and settle through
+// the §128 escrow vault after provider confirmation.
 // via booking_url.
 //
 // Ref: japaconnect-engineering/sections/111-service-packages-bookings.md
@@ -578,7 +580,7 @@ func (s *Service) CreateBooking(ctx context.Context, bookerID, listingContentID 
 	// listing's purchase mode.
 	intent := input.Intent
 	if intent == "" {
-		if listing.PurchaseMode == PurchaseModePaid {
+		if listing.PurchaseMode == PurchaseModePaid || listing.PurchaseMode == PurchaseModeFull {
 			intent = BookingIntentBooking
 		} else {
 			intent = BookingIntentInquiry
@@ -593,10 +595,11 @@ func (s *Service) CreateBooking(ctx context.Context, bookerID, listingContentID 
 	case PurchaseModeExternal:
 		// External listings link out via booking_url — no on-platform bookings.
 		return BookingResult{}, ErrBookingUnavailable
-	case PurchaseModePaid:
-		// Both intents valid on paid listings — an inquiry is a pre-sales
+	case PurchaseModePaid, PurchaseModeFull:
+		// Both intents valid on paid/full listings — an inquiry is a pre-sales
 		// lead landing in the provider's inbox with no payment surface
-		// ("Message provider" on org listings routes here).
+		// ("Message provider" on org listings routes here). Full bookings use
+		// the escrow vault rather than hosted fee checkout.
 	default: // inquiry
 		if intent != BookingIntentInquiry {
 			return BookingResult{}, ErrInvalidIntent
@@ -643,8 +646,10 @@ func (s *Service) CreateBooking(ctx context.Context, bookerID, listingContentID 
 	}
 
 	// A fee of zero means no checkout — the booking lands directly in the
-	// org inbox (mirrors the inbox query's `sb.fee_amount = 0` arm).
-	paidCheckout := intent == BookingIntentBooking && quote.Fee > 0
+	// org inbox (mirrors the inbox query's `sb.fee_amount = 0` arm). Full-mode
+	// bookings never open the legacy hosted fee checkout: the buyer funds the
+	// total plus platform share into the §128 escrow vault after confirmation.
+	paidCheckout := intent == BookingIntentBooking && listing.PurchaseMode == PurchaseModePaid && quote.Fee > 0
 
 	partySize := input.PartySize
 	if partySize <= 0 {
@@ -766,6 +771,19 @@ func (s *Service) CreateBooking(ctx context.Context, bookerID, listingContentID 
 		params.FeeAmount = &quote.Fee
 		params.FeeCurrency = &quote.Currency
 		params.AgentBalanceDue = &quote.Balance
+		if listing.PurchaseMode == PurchaseModeFull {
+			// Freeze the escrow split in the same basis points PrepareEscrow
+			// uses, so the booking detail and vault setup cannot quote two
+			// different platform fees. No fiat platform fee is paid up front.
+			shareBps := int64(1500)
+			if s.settings != nil {
+				shareBps = int64(s.settings.GetIntOr(ctx, "stablecoin.platform_share_bps", 1500))
+			}
+			fullFee := quote.Total * shareBps / 10_000
+			fullBalance := quote.Total - fullFee
+			params.FeeAmount = &fullFee
+			params.AgentBalanceDue = &fullBalance
+		}
 
 		if quote.TierID.Valid {
 			params.TierID = quote.TierID

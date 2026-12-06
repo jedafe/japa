@@ -315,6 +315,13 @@ export const stablecoinApi = {
 		api<{ engaged: boolean }>('/admin/stablecoin/signer-killswitch', { method: 'POST', body: { engaged } }),
 };
 
+export const escrowApi = {
+	list: (params?: string) => apiRaw<{ data: any[]; meta?: { total?: number } }>(`/admin/escrows${params ? `?${params}` : ''}`),
+	get: (id: string) => api<any>(`/admin/escrows/${id}`),
+	arbitrate: (id: string, body: { released_to?: 'buyer' | 'seller'; note?: string; release_sig?: string }) =>
+		api(`/admin/escrows/${id}/arbitrate`, { method: 'POST', body }),
+};
+
 export const treasuryApi = {
 	getTreasury: () =>
 		api<{ wallets: any[]; killswitch_engaged: boolean }>('/admin/treasury/wallets'),

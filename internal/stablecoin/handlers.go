@@ -383,7 +383,77 @@ func (h *Handlers) ConfirmRelease(w http.ResponseWriter, r *http.Request) {
 		handleError(w, err)
 		return
 	}
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": EscrowReleased}})
+	state := EscrowReleasePending
+	if req.ReleaseSig != "" {
+		state = EscrowReleased
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": state}})
+}
+
+// RefundEscrow handles POST /me/escrows/{id}/refund — symmetric voluntary
+// refund authorization. The executed Squads signature may be reported on the
+// same call or on a retry once the ceremony completes.
+func (h *Handlers) RefundEscrow(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid escrow id")
+		return
+	}
+	var req struct {
+		ReleaseSig string `json:"release_sig"`
+		Note       string `json:"note"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := h.svc.RequestEscrowRefund(r.Context(), id, user.UserID, req.ReleaseSig, req.Note); err != nil {
+		handleError(w, err)
+		return
+	}
+	state := EscrowRefundPending
+	if req.ReleaseSig != "" {
+		state = EscrowRefunded
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": state}})
+}
+
+// ListMyEscrows handles GET /me/escrows — party-scoped rows for the signed-in
+// member. ?booking_id= powers the booking detail panel; ?state= narrows it.
+func (h *Handlers) ListMyEscrows(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	limit, offset := parseLimit(r)
+	q := r.URL.Query()
+	rows, err := h.svc.ListMemberEscrows(r.Context(), user.UserID, q.Get("booking_id"), q.Get("state"), limit, offset)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": rows})
+}
+
+// GetMyEscrow handles GET /me/escrows/{id} — party-scoped detail. Foreign
+// escrows are indistinguishable from missing rows (no existence oracle).
+func (h *Handlers) GetMyEscrow(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid escrow id")
+		return
+	}
+	e, err := h.svc.GetMemberEscrow(r.Context(), id, user.UserID)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": e})
 }
 
 // DisputeEscrow handles POST /me/escrows/{id}/dispute — freezes a funded
@@ -509,6 +579,32 @@ func (h *Handlers) AdminDecideSweep(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": state}})
 }
 
+// AdminListEscrows handles GET /admin/escrows — escrow.arbitrate queue.
+func (h *Handlers) AdminListEscrows(w http.ResponseWriter, r *http.Request) {
+	limit, offset := parseLimit(r)
+	rows, count, err := h.svc.ListAdminEscrows(r.Context(), r.URL.Query().Get("state"), limit, offset)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": rows, "meta": map[string]any{"total": count, "limit": limit, "offset": offset}})
+}
+
+// AdminGetEscrow handles GET /admin/escrows/{id} — arbitration detail.
+func (h *Handlers) AdminGetEscrow(w http.ResponseWriter, r *http.Request) {
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid escrow id")
+		return
+	}
+	e, err := h.svc.GetAdminEscrow(r.Context(), id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": e})
+}
+
 // AdminArbitrateEscrow handles POST /admin/escrows/{id}/arbitrate —
 // escrow.arbitrate gated. Two phases on one route: the ruling call records
 // the decision (escrow stays disputed), then a call carrying release_sig
@@ -546,8 +642,11 @@ func (h *Handlers) AdminArbitrateEscrow(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	state := EscrowDisputed
-	if req.ReleaseSig != "" {
-		state = EscrowReleased // or refunded — phase-2 completes the transition
+	if current, err := h.svc.GetAdminEscrow(r.Context(), id); err == nil && current != nil {
+		state = current.State
+		if req.ReleasedTo == "" && current.ArbiterDecision != nil {
+			req.ReleasedTo = current.ArbiterDecision.ReleasedTo
+		}
 	}
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"released_to": req.ReleasedTo, "state": state}})
 }

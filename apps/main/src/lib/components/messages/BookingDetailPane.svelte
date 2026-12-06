@@ -36,6 +36,7 @@
 	} from 'lucide-svelte';
 	import { RelativeTime, Modal } from '#lib/components/ui/index.js';
 	import type { ServiceBooking } from '#lib/types/index.js';
+	import EscrowPanel from './EscrowPanel.svelte';
 	import {
 		bookingCounterpart,
 		bookingStatus,
@@ -519,6 +520,8 @@
 			</dl>
 		</div>
 	{/if}
+
+	<EscrowPanel booking={b} {viewerId} onChanged={invalidateAll} />
 
 	{#if b.org_response_note || (b.status === 'disputed' && b.dispute_reason) || (b.status === 'cancelled' && b.cancel_reason)}
 		<div

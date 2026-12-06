@@ -66,8 +66,8 @@
 	// entirely. (The 'package' listing kind was removed from the
 	// feature in 2026-10.)
 	const isMentorship = $derived(svc.listing_kind === 'mentorship');
-	let purchaseMode = $state<'inquiry' | 'external' | 'paid'>(
-		untrack(() => (svc.purchase_mode === 'external' || svc.purchase_mode === 'paid' ? svc.purchase_mode : 'inquiry'))
+	let purchaseMode = $state<'inquiry' | 'external' | 'paid' | 'full'>(
+		untrack(() => (svc.purchase_mode === 'external' || svc.purchase_mode === 'paid' || svc.purchase_mode === 'full' ? svc.purchase_mode : 'inquiry'))
 	);
 	let priceAmount = $state(untrack(() => (svc.price_amount != null ? String(svc.price_amount / 100) : '')));
 	let priceCurrency = $state(untrack(() => svc.price_currency ?? ''));
@@ -169,7 +169,10 @@
 	// round-trip it, but the picker no longer offers it.
 	const purchaseModeItems = $derived<AutocompleteItem[]>([
 		{ id: 'inquiry', label: t('services.pkg_mode_inquiry', 'Inquiry — travellers message you') },
-		{ id: 'external', label: t('services.pkg_mode_external', 'External — book on your site') }
+		{ id: 'external', label: t('services.pkg_mode_external', 'External — book on your site') },
+		...(page.data.features?.['feature.escrow_services']
+			? [{ id: 'full', label: t('services.pkg_mode_full', 'Full payment — secure escrow') }]
+			: [])
 	]);
 	const purchaseModeFetcher = $derived(staticAutocompleteFetcher(purchaseModeItems));
 

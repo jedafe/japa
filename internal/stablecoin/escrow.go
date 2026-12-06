@@ -15,8 +15,10 @@ import (
 // 2-of-3 multisig vault (buyer, seller, platform-arbiter; threshold 2).
 // Deferred capture and treasury-held escrow are rejected (ADR-140).
 //
-// State machine: funding → funded → released | refunded | disputed.
-// Ghosted buyers: seller + arbiter release after
+// State machine: funding → funded → release_pending/refund_pending →
+// released/refunded, with disputed branching to arbiter resolution. Pending
+// states mean authorization exists but no executed chain signature has been
+// proven; released/refunded are terminal proof states. Ghosted buyers: seller + arbiter release after
 // stablecoin.escrow_confirm_hours (stablecoin:escrow_timeout).
 
 // ErrEscrowState marks transitions that violate the state machine.
@@ -61,17 +63,25 @@ func (s *Service) PrepareEscrow(ctx context.Context, bookingID pgtype.UUID, call
 	// Only a booking party may open the escrow — and only once the provider
 	// has accepted (pending bookings have no committed counterparties;
 	// cancelled/declined/disputed/refunded are terminal for escrow).
-	if callerUserID.String() != b.BookerUserID && callerUserID.String() != b.ProviderUserID {
+	if callerUserID.String() != b.BookerUserID && callerUserID.String() != b.SellerUserID {
 		return nil, ErrEscrowParty
 	}
 	if b.Status != "confirmed" {
 		return nil, fmt.Errorf("%w: booking %s", ErrEscrowState, b.Status)
 	}
+	// Escrow carries money only for paying booking rows. Mentorship inquiries
+	// are explicitly unpaid (§102); inquiry/external purchase modes do not use
+	// the vault checkout. `full` is the only escrow purchase mode; legacy `paid`
+	// rows already collect the platform fee through §17 and must not be
+	// double-charged in the vault. The feature flag is enforced at the route surface.
+	if b.Intent != "booking" || b.PurchaseMode != "full" {
+		return nil, fmt.Errorf("%w: %s/%s booking is not escrow-eligible", ErrEscrowState, b.Intent, b.PurchaseMode)
+	}
 	var buyerUID, sellerUID pgtype.UUID
 	if err := buyerUID.Scan(b.BookerUserID); err != nil {
 		return nil, fmt.Errorf("stablecoin: booking buyer: %w", err)
 	}
-	if err := sellerUID.Scan(b.ProviderUserID); err != nil {
+	if err := sellerUID.Scan(b.SellerUserID); err != nil {
 		return nil, fmt.Errorf("stablecoin: booking seller: %w", err)
 	}
 	buyer, err := s.store.GetWalletByUser(ctx, buyerUID)
@@ -288,10 +298,10 @@ func (s *Service) ConfirmEscrowFunded(ctx context.Context, escrowID pgtype.UUID,
 	return s.store.SetEscrowState(ctx, escrowID, EscrowFunded, fundedSig, "", nil, &deadline)
 }
 
-// ConfirmRelease is the buyer-side delivery confirmation — releases
-// seller share + platform fee out of the vault. releaseSig is the executed
-// Squads proposal signature when the client has it; the transition is the
-// authorization record, the sig is the chain proof.
+// ConfirmRelease is the buyer-side delivery confirmation. With no executed
+// signature it records the buyer's seller-release authorization and parks the
+// escrow in release_pending; when the executed Squads signature is supplied
+// (or mirrored later), released becomes the terminal proof state.
 func (s *Service) ConfirmRelease(ctx context.Context, escrowID pgtype.UUID, callerUserID pgtype.UUID, releaseSig string) error {
 	e, err := s.store.GetEscrow(ctx, escrowID)
 	if err != nil {
@@ -300,11 +310,6 @@ func (s *Service) ConfirmRelease(ctx context.Context, escrowID pgtype.UUID, call
 	if e == nil {
 		return ErrEscrowNotFound
 	}
-	// Strict: a disputed escrow can only resolve through arbiter ruling —
-	// the buyer must not release unilaterally once a dispute is open.
-	if e.State != EscrowFunded {
-		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
-	}
 	buyer, err := s.walletByID(ctx, e.BuyerWalletID)
 	if err != nil {
 		return err
@@ -312,7 +317,66 @@ func (s *Service) ConfirmRelease(ctx context.Context, escrowID pgtype.UUID, call
 	if buyer.UserID != callerUserID.String() {
 		return ErrEscrowParty
 	}
-	return s.ReleaseEscrow(ctx, escrowID, nil, releaseSig)
+	if e.State == EscrowReleasePending {
+		if releaseSig == "" {
+			return nil // authorization already recorded — execution still pending
+		}
+		return s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig)
+	}
+	// Strict: a disputed escrow can only resolve through arbiter ruling —
+	// the buyer must not release unilaterally once a dispute is open.
+	if e.State != EscrowFunded {
+		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+	}
+	decision := &ArbiterDecision{
+		ReleasedTo: "seller",
+		DecidedBy:  callerUserID.String(),
+		DecidedAt:  time.Now().UTC(),
+		Note:       "buyer confirmed delivery",
+	}
+	if releaseSig != "" {
+		return s.ReleaseEscrow(ctx, escrowID, decision, releaseSig)
+	}
+	return s.store.SetEscrowState(ctx, escrowID, EscrowReleasePending, "", "", decision, nil)
+}
+
+// RequestEscrowRefund is the symmetric voluntary-refund path. Either party
+// may record the refund authorization; execution still requires the Squads
+// 2-of-3 ceremony (party + arbiter), and refunded becomes terminal only when
+// the executed signature is supplied or mirrored.
+func (s *Service) RequestEscrowRefund(ctx context.Context, escrowID pgtype.UUID, callerUserID pgtype.UUID, releaseSig, note string) error {
+	e, err := s.store.GetEscrow(ctx, escrowID)
+	if err != nil {
+		return err
+	}
+	if e == nil {
+		return ErrEscrowNotFound
+	}
+	if err := s.partyTo(ctx, e, callerUserID); err != nil {
+		return err
+	}
+	if e.State == EscrowRefundPending {
+		if releaseSig == "" {
+			return nil
+		}
+		return s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig)
+	}
+	if e.State != EscrowFunded {
+		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+	}
+	if note == "" {
+		note = "voluntary refund authorized"
+	}
+	decision := &ArbiterDecision{
+		ReleasedTo: "buyer",
+		DecidedBy:  callerUserID.String(),
+		DecidedAt:  time.Now().UTC(),
+		Note:       note,
+	}
+	if releaseSig != "" {
+		return s.ReleaseEscrow(ctx, escrowID, decision, releaseSig)
+	}
+	return s.store.SetEscrowState(ctx, escrowID, EscrowRefundPending, "", "", decision, nil)
 }
 
 // DisputeEscrow freezes a funded escrow pending arbiter review — either
@@ -339,12 +403,16 @@ func (s *Service) DisputeEscrow(ctx context.Context, escrowID pgtype.UUID, calle
 	}, nil)
 }
 
-// ReleaseEscrow records the release authorization: seller share → seller
-// wallet + platform fee → hot. The Squads release executes off-backend
-// (arbiter + winning party co-sign in the Squads app — no program-call
-// signer scope exists). The state transition records the authorized
-// outcome; release_sig lands when the executed tx is reported or mirrored.
+// ReleaseEscrow records terminal chain execution: seller share → seller
+// wallet + platform fee → hot for a release, or the full vault value → buyer
+// for a refund. The Squads release executes off-backend (arbiter + winning
+// party co-sign in the Squads app). This method requires the executed
+// transaction signature — authorization-only transitions must use the
+// release_pending/refund_pending states instead of claiming value moved.
 func (s *Service) ReleaseEscrow(ctx context.Context, escrowID pgtype.UUID, decision *ArbiterDecision, releaseSig string) error {
+	if releaseSig == "" {
+		return fmt.Errorf("%w: executed release signature required", ErrEscrowState)
+	}
 	e, err := s.store.GetEscrow(ctx, escrowID)
 	if err != nil {
 		return fmt.Errorf("stablecoin: escrow: %w", err)
@@ -352,8 +420,11 @@ func (s *Service) ReleaseEscrow(ctx context.Context, escrowID pgtype.UUID, decis
 	if e == nil {
 		return ErrEscrowNotFound
 	}
-	if e.State != EscrowFunded && e.State != EscrowDisputed {
+	if e.State != EscrowFunded && e.State != EscrowDisputed && e.State != EscrowReleasePending && e.State != EscrowRefundPending {
 		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+	}
+	if decision == nil {
+		decision = e.ArbiterDecision
 	}
 	newState := EscrowReleased
 	if decision != nil && decision.ReleasedTo == "buyer" {
@@ -432,8 +503,8 @@ func (s *Service) HandleEscrowTimeout(ctx context.Context) error {
 			DecidedAt:  time.Now().UTC(),
 			Note:       "confirmation window lapsed — auto-release authorized",
 		}
-		if err := s.ReleaseEscrow(ctx, id, decision, ""); err != nil {
-			return fmt.Errorf("stablecoin: timeout release %s: %w", expired[i].ID, err)
+		if err := s.store.SetEscrowState(ctx, id, EscrowReleasePending, "", "", decision, nil); err != nil {
+			return fmt.Errorf("stablecoin: timeout release authorization %s: %w", expired[i].ID, err)
 		}
 	}
 	return nil
@@ -524,11 +595,6 @@ func (s *Service) completeEscrowRelease(ctx context.Context, walletID, sig, coun
 	if e == nil {
 		return
 	}
-	// Backfill path: the authorize-side transitions (timeout release,
-	// buyer release without a sig) move state to released/refunded with an
-	// empty release_sig — the executed Squads signature must still land
-	// when the chain reports it, or the registry claims "released" with no
-	// chain proof.
 	if e.State == EscrowReleased || e.State == EscrowRefunded {
 		if e.ReleaseSig != "" || sig == "" {
 			return
@@ -542,7 +608,7 @@ func (s *Service) completeEscrowRelease(ctx context.Context, walletID, sig, coun
 		}
 		return
 	}
-	if e.State != EscrowFunded && e.State != EscrowDisputed {
+	if e.State != EscrowFunded && e.State != EscrowDisputed && e.State != EscrowReleasePending && e.State != EscrowRefundPending {
 		return
 	}
 	eid, err := pgUUID(e.ID)
@@ -552,4 +618,38 @@ func (s *Service) completeEscrowRelease(ctx context.Context, walletID, sig, coun
 	if err := s.ReleaseEscrow(ctx, eid, e.ArbiterDecision, sig); err != nil {
 		slog.Warn("stablecoin: mirror escrow-release transition failed", "escrow", e.ID, "error", err)
 	}
+}
+
+// ── Read surfaces (member party scope + admin arbitration queue) ─────────
+
+// ListMemberEscrows returns only escrows where the caller controls either
+// party wallet. The optional booking filter powers the booking-detail panel.
+func (s *Service) ListMemberEscrows(ctx context.Context, userID pgtype.UUID, bookingID, state string, limit, offset int32) ([]Escrow, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	return s.store.ListEscrowsForMember(ctx, userID, bookingID, state, limit, offset)
+}
+
+func (s *Service) GetMemberEscrow(ctx context.Context, id, userID pgtype.UUID) (*Escrow, error) {
+	return s.store.GetEscrowForMember(ctx, id, userID)
+}
+
+func (s *Service) ListAdminEscrows(ctx context.Context, state string, limit, offset int32) ([]Escrow, int64, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.store.ListEscrowsAdmin(ctx, state, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	count, err := s.store.CountEscrowsAdmin(ctx, state)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rows, count, nil
+}
+
+func (s *Service) GetAdminEscrow(ctx context.Context, id pgtype.UUID) (*Escrow, error) {
+	return s.store.GetEscrowAdmin(ctx, id)
 }

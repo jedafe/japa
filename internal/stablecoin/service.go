@@ -72,6 +72,11 @@ type store interface {
 	SetEscrowVaultAddress(ctx context.Context, id pgtype.UUID, addr string) error
 	ListExpiredFundedEscrows(ctx context.Context, limit int32) ([]Escrow, error)
 	GetServiceBooking(ctx context.Context, id pgtype.UUID) (*ServiceBooking, error)
+	ListEscrowsForMember(ctx context.Context, userID pgtype.UUID, bookingID string, state string, limit, offset int32) ([]Escrow, error)
+	GetEscrowForMember(ctx context.Context, id, userID pgtype.UUID) (*Escrow, error)
+	ListEscrowsAdmin(ctx context.Context, state string, limit, offset int32) ([]Escrow, error)
+	CountEscrowsAdmin(ctx context.Context, state string) (int64, error)
+	GetEscrowAdmin(ctx context.Context, id pgtype.UUID) (*Escrow, error)
 	ListTreasuryWallets(ctx context.Context) ([]TreasuryWallet, error)
 	GetTreasuryWallet(ctx context.Context, chain, role string) (*TreasuryWallet, error)
 	GetTreasuryWalletByAddress(ctx context.Context, chain, address string) (*TreasuryWallet, error)
@@ -144,13 +149,15 @@ type BonusEntry struct {
 
 // ServiceBooking is the escrow-relevant slice of service_bookings (§111).
 type ServiceBooking struct {
-	ID             string
-	BookerUserID   string
-	ProviderUserID string
-	TotalPrice     int64 // fiat minor units (payments.amount convention)
-	FeeAmount      int64
-	FeeCurrency    string // ISO code or 'credits'
-	Status         string
+	ID           string
+	BookerUserID string
+	SellerUserID string
+	TotalPrice   int64 // fiat minor units (payments.amount convention)
+	FeeAmount    int64
+	FeeCurrency  string // ISO code or 'credits'
+	Status       string
+	Intent       string
+	PurchaseMode string
 }
 
 // TreasurySweep is one hot→cold sweep proposal (treasury_sweeps).

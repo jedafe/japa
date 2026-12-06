@@ -70,11 +70,13 @@ const (
 
 // Escrow states (service_escrows.state).
 const (
-	EscrowFunding  = "funding"
-	EscrowFunded   = "funded"
-	EscrowReleased = "released"
-	EscrowRefunded = "refunded"
-	EscrowDisputed = "disputed"
+	EscrowFunding        = "funding"
+	EscrowFunded         = "funded"
+	EscrowReleasePending = "release_pending"
+	EscrowRefundPending  = "refund_pending"
+	EscrowReleased       = "released"
+	EscrowRefunded       = "refunded"
+	EscrowDisputed       = "disputed"
 )
 
 // Treasury wallet roles (treasury_wallets.role).
@@ -145,28 +147,32 @@ type Activity struct {
 // booking (buyer, seller, platform-arbiter). The arbiter key can co-sign
 // but never move funds alone.
 type Escrow struct {
-	ID                   string
-	BookingID            string
-	BuyerWalletID        string
-	SellerWalletID       string
-	VaultAddress         string // Squads multisig PDA
-	Asset                string
-	AmountMinor          int64
-	FeeMinor             int64
-	State                string
-	FundedSig            string
-	ReleaseSig           string
-	ConfirmationDeadline time.Time
-	ArbiterDecision      *ArbiterDecision
+	ID                   string           `json:"id"`
+	BookingID            string           `json:"booking_id"`
+	BuyerWalletID        string           `json:"buyer_wallet_id"`
+	SellerWalletID       string           `json:"seller_wallet_id"`
+	BuyerUserID          string           `json:"buyer_user_id,omitempty"`
+	SellerUserID         string           `json:"seller_user_id,omitempty"`
+	VaultAddress         string           `json:"vault_address"` // Squads multisig PDA
+	Asset                string           `json:"asset"`
+	AmountMinor          int64            `json:"amount_minor"`
+	FeeMinor             int64            `json:"fee_minor"`
+	State                string           `json:"state"`
+	FundedSig            string           `json:"funded_sig,omitempty"`
+	ReleaseSig           string           `json:"release_sig,omitempty"`
+	ConfirmationDeadline time.Time        `json:"confirmation_deadline,omitempty"`
+	ArbiterDecision      *ArbiterDecision `json:"arbiter_decision,omitempty"`
+	CreatedAt            time.Time        `json:"created_at,omitempty"`
+	UpdatedAt            time.Time        `json:"updated_at,omitempty"`
 }
 
 // ArbiterDecision records a dispute ruling. The node grants decision
 // authority only — execution still needs an onchain co-signer.
 type ArbiterDecision struct {
-	ReleasedTo string // buyer | seller
-	DecidedBy  string // admin user id
-	DecidedAt  time.Time
-	Note       string
+	ReleasedTo string    `json:"released_to"` // buyer | seller
+	DecidedBy  string    `json:"decided_by"`  // admin user id / system actor / party user id
+	DecidedAt  time.Time `json:"decided_at"`
+	Note       string    `json:"note"`
 }
 
 // TreasuryWallet is a platform-owned custodial wallet (hot float / cold

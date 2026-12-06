@@ -239,7 +239,7 @@ func (f *fakeStore) GetUnambiguousLiveEscrowByWallet(_ context.Context, w pgtype
 	var found *Escrow
 	for _, e := range f.escrows {
 		if (e.BuyerWalletID == w.String() || e.SellerWalletID == w.String()) &&
-			(e.State == EscrowFunding || e.State == EscrowFunded || e.State == EscrowDisputed) {
+			(e.State == EscrowFunding || e.State == EscrowFunded || e.State == EscrowDisputed || e.State == EscrowReleasePending || e.State == EscrowRefundPending) {
 			if found != nil {
 				return nil, ErrEscrowNotFound // ambiguous — never pick
 			}
@@ -293,6 +293,53 @@ func (f *fakeStore) GetServiceBooking(_ context.Context, id pgtype.UUID) (*Servi
 	}
 	return nil, fmt.Errorf("not found")
 }
+
+func (f *fakeStore) ListEscrowsForMember(_ context.Context, userID pgtype.UUID, bookingID string, state string, _, _ int32) ([]Escrow, error) {
+	var out []Escrow
+	for _, e := range f.escrows {
+		if bookingID != "" && e.BookingID != bookingID {
+			continue
+		}
+		if state != "" && e.State != state {
+			continue
+		}
+		bw, bok := f.walletByID[e.BuyerWalletID]
+		sw, sok := f.walletByID[e.SellerWalletID]
+		if bok && sok && (bw.UserID == userID.String() || sw.UserID == userID.String()) {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) GetEscrowForMember(_ context.Context, id, userID pgtype.UUID) (*Escrow, error) {
+	e, err := f.GetEscrow(context.Background(), id)
+	if err != nil {
+		return nil, err
+	}
+	bw, bok := f.walletByID[e.BuyerWalletID]
+	sw, sok := f.walletByID[e.SellerWalletID]
+	if !bok || !sok || (bw.UserID != userID.String() && sw.UserID != userID.String()) {
+		return nil, ErrEscrowNotFound
+	}
+	return e, nil
+}
+func (f *fakeStore) ListEscrowsAdmin(_ context.Context, state string, _, _ int32) ([]Escrow, error) {
+	var out []Escrow
+	for _, e := range f.escrows {
+		if state == "" || e.State == state {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) CountEscrowsAdmin(_ context.Context, state string) (int64, error) {
+	rows, _ := f.ListEscrowsAdmin(context.Background(), state, 0, 0)
+	return int64(len(rows)), nil
+}
+func (f *fakeStore) GetEscrowAdmin(ctx context.Context, id pgtype.UUID) (*Escrow, error) {
+	return f.GetEscrow(ctx, id)
+}
+
 func (f *fakeStore) ListTreasuryWallets(_ context.Context) ([]TreasuryWallet, error) {
 	var out []TreasuryWallet
 	for _, t := range f.treasury {
@@ -1119,7 +1166,7 @@ func TestPrepareEscrowGates(t *testing.T) {
 	bookingID := newUUID()
 	mk := func(status string) {
 		st.bookings[bookingID.String()] = &ServiceBooking{
-			ID: bookingID.String(), BookerUserID: buyer.String(), ProviderUserID: seller.String(),
+			ID: bookingID.String(), BookerUserID: buyer.String(), SellerUserID: seller.String(), Intent: "booking", PurchaseMode: "full",
 			TotalPrice: 1000, FeeCurrency: "usd", Status: status,
 		}
 	}
@@ -1168,7 +1215,7 @@ func TestPrepareEscrowFailsWithoutArbiter(t *testing.T) {
 	}
 	bookingID := newUUID()
 	st.bookings[bookingID.String()] = &ServiceBooking{
-		ID: bookingID.String(), BookerUserID: buyer.String(), ProviderUserID: seller.String(),
+		ID: bookingID.String(), BookerUserID: buyer.String(), SellerUserID: seller.String(), Intent: "booking", PurchaseMode: "full",
 		TotalPrice: 1000, FeeCurrency: "usd", Status: "confirmed",
 	}
 	svc := newSvc(st, &fakeProvider{}, newFakeVK(), &fakeSettings{

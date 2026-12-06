@@ -66,7 +66,7 @@
 	// listing kind. The 'package' listing kind was removed from
 	// the feature (2026-10): packages are gone, so these fields
 	// describe the service itself.
-	let purchaseMode = $state<'inquiry' | 'external'>('inquiry');
+	let purchaseMode = $state<'inquiry' | 'external' | 'full'>('inquiry');
 	let priceAmount = $state(''); // major units; ×100 on submit
 	let priceCurrency = $state('');
 	let pricePer = $state<'person' | 'package' | 'group'>('person');
@@ -116,7 +116,10 @@
 	// inquiry/external only.
 	const purchaseModeItems = $derived<AutocompleteItem[]>([
 		{ id: 'inquiry', label: t('services.pkg_mode_inquiry', 'Inquiry — travellers message you') },
-		{ id: 'external', label: t('services.pkg_mode_external', 'External — book on your site') }
+		{ id: 'external', label: t('services.pkg_mode_external', 'External — book on your site') },
+		...(page.data.features?.['feature.escrow_services']
+			? [{ id: 'full', label: t('services.pkg_mode_full', 'Full payment — secure escrow') }]
+			: [])
 	]);
 	const purchaseModeFetcher = $derived(staticAutocompleteFetcher(purchaseModeItems));
 

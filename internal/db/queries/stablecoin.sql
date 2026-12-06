@@ -264,7 +264,7 @@ ORDER BY created_at ASC;
 -- reuse edge.
 SELECT * FROM service_escrows
 WHERE (buyer_wallet_id = @wallet_id OR seller_wallet_id = @wallet_id)
-  AND state IN ('funding', 'funded', 'disputed')
+  AND state IN ('funding', 'funded', 'release_pending', 'refund_pending', 'disputed')
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
 
@@ -457,3 +457,69 @@ WHERE case_id = @case_id AND status = 'reserved';
 -- name: SumReservedStablecoinRecoveryApplicationsByCase :one
 SELECT COALESCE(SUM(amount_minor), 0)::bigint FROM stablecoin_recovery_applications
 WHERE case_id = @case_id AND status = 'reserved';
+
+-- =====================
+-- Escrow read/party projections (§128.5 end-to-end surfaces)
+-- =====================
+
+-- name: GetServiceBookingEscrowParties :one
+-- Resolve the settlement parties for a booking. Mentorship/user-provider
+-- rows use provider_user_id directly; org-owned rows use the organization
+-- owner as the seller settlement signer until org-level wallets exist.
+SELECT sb.id,
+       sb.booker_user_id,
+       COALESCE(sb.provider_user_id, o.owner_user_id) AS seller_user_id,
+       sb.total_price,
+       sb.fee_amount,
+       sb.fee_currency,
+       sb.status,
+       sb.intent,
+       sb.purchase_mode
+FROM service_bookings sb
+JOIN service_listing_meta sm ON sm.id = sb.listing_meta_id
+LEFT JOIN organizations o ON o.id = sb.org_id
+WHERE sb.id = @id;
+
+-- name: ListServiceEscrowsForMember :many
+-- Party-scoped member escrow reads. Optional booking filter powers the
+-- booking-detail panel; state filter powers member/history views.
+SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE (bw.user_id = @user_id OR sw.user_id = @user_id)
+  AND (sqlc.narg(booking_id)::uuid IS NULL OR e.booking_id = sqlc.narg(booking_id)::uuid)
+  AND (sqlc.narg(state)::text IS NULL OR e.state = sqlc.narg(state)::text)
+ORDER BY e.created_at DESC
+LIMIT @limit_count OFFSET @offset_count;
+
+-- name: GetServiceEscrowForMember :one
+-- Single-row party-scoped read: no row is returned for a foreign escrow,
+-- avoiding an existence oracle.
+SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE e.id = @id
+  AND (bw.user_id = @user_id OR sw.user_id = @user_id);
+
+-- name: ListServiceEscrowsAdmin :many
+-- Admin arbitration/ops queue with optional state filter.
+SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE (sqlc.narg(state)::text IS NULL OR e.state = sqlc.narg(state)::text)
+ORDER BY CASE WHEN e.state = 'disputed' THEN 0 ELSE 1 END, e.created_at DESC
+LIMIT @limit_count OFFSET @offset_count;
+
+-- name: CountServiceEscrowsAdmin :one
+SELECT COUNT(*) FROM service_escrows e
+WHERE (sqlc.narg(state)::text IS NULL OR e.state = sqlc.narg(state)::text);
+
+-- name: GetServiceEscrowAdmin :one
+SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+FROM service_escrows e
+LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
+LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+WHERE e.id = @id;

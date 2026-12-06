@@ -90,14 +90,13 @@ func TestIsValidListingKind(t *testing.T) {
 }
 
 func TestIsValidPurchaseMode(t *testing.T) {
-	for _, v := range []string{"inquiry", "external", "paid"} {
+	for _, v := range []string{"inquiry", "external", "paid", "full"} {
 		if !IsValidPurchaseMode(v) {
 			t.Errorf("expected %q to be a valid purchase_mode", v)
 		}
 	}
 
-	// 'full' is deliberately rejected — deferred per §111 Non-Goals.
-	for _, v := range []string{"", "full", "deposit", "PAID"} {
+	for _, v := range []string{"", "deposit", "PAID"} {
 		if IsValidPurchaseMode(v) {
 			t.Errorf("expected %q to be rejected", v)
 		}

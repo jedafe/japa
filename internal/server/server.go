@@ -6568,12 +6568,16 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// escrow.use pilot grant scopes create/confirm/release to the
 			// staged user group.
 			r.With(features.Gate(featureChecker, "feature.escrow_services")).Group(func(r chi.Router) {
-				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.use"), mw.IdempotencyMiddleware(vkClient.Redis(), settingsService)).
+				escrowMember := []func(http.Handler) http.Handler{auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.use")}
+				r.With(escrowMember...).Get("/me/escrows", stablecoinHandlers.ListMyEscrows)
+				r.With(escrowMember...).Get("/me/escrows/{id}", stablecoinHandlers.GetMyEscrow)
+				r.With(append(escrowMember, mw.IdempotencyMiddleware(vkClient.Redis(), settingsService))...).
 					Post("/me/escrows", stablecoinHandlers.PrepareEscrow)
-				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.use")).Post("/me/escrows/{id}/vault", stablecoinHandlers.RegisterVault)
-				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.use")).Post("/me/escrows/{id}/funded", stablecoinHandlers.ConfirmFunded)
-				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.use")).Post("/me/escrows/{id}/confirm-release", stablecoinHandlers.ConfirmRelease)
-				r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.use")).Post("/me/escrows/{id}/dispute", stablecoinHandlers.DisputeEscrow)
+				r.With(append(escrowMember, mw.IdempotencyMiddleware(vkClient.Redis(), settingsService))...).Post("/me/escrows/{id}/vault", stablecoinHandlers.RegisterVault)
+				r.With(append(escrowMember, mw.IdempotencyMiddleware(vkClient.Redis(), settingsService))...).Post("/me/escrows/{id}/funded", stablecoinHandlers.ConfirmFunded)
+				r.With(append(escrowMember, mw.IdempotencyMiddleware(vkClient.Redis(), settingsService))...).Post("/me/escrows/{id}/confirm-release", stablecoinHandlers.ConfirmRelease)
+				r.With(append(escrowMember, mw.IdempotencyMiddleware(vkClient.Redis(), settingsService))...).Post("/me/escrows/{id}/refund", stablecoinHandlers.RefundEscrow)
+				r.With(append(escrowMember, mw.IdempotencyMiddleware(vkClient.Redis(), settingsService))...).Post("/me/escrows/{id}/dispute", stablecoinHandlers.DisputeEscrow)
 			})
 
 			// Admin stablecoin surface — catalog paths, seeded RBAC nodes
@@ -6596,6 +6600,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/stablecoin/recovery-cases/{id}", stablecoinHandlers.AdminGetRecoveryCase)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "treasury.recovery_manage")).
 				Post("/admin/stablecoin/recovery-cases/{id}/write-off", stablecoinHandlers.AdminWriteOffRecoveryCase)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
+				Get("/admin/escrows", stablecoinHandlers.AdminListEscrows)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
+				Get("/admin/escrows/{id}", stablecoinHandlers.AdminGetEscrow)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
 				Post("/admin/escrows/{id}/arbitrate", stablecoinHandlers.AdminArbitrateEscrow)
 

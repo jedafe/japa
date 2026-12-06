@@ -112,19 +112,18 @@ func IsValidListingKind(s string) bool {
 	return s == ListingKindService || s == ListingKindMentorship
 }
 
-// §111 purchase modes. 'full' is intentionally absent — deferred until
-// agent payout infrastructure exists (§111 Non-Goals).
+// §111 purchase modes. 'full' is the §128 escrow checkout mode; callers must
+// still gate it on feature.escrow_services before accepting it.
 const (
 	PurchaseModeInquiry  = "inquiry"
 	PurchaseModeExternal = "external"
 	PurchaseModePaid     = "paid"
+	PurchaseModeFull     = "full"
 )
 
 // IsValidPurchaseMode reports whether s is a canonical §111 purchase_mode.
-// 'full' is deliberately not accepted — the API returns
-// 403 purchase_mode_unavailable instead (§111).
 func IsValidPurchaseMode(s string) bool {
-	return s == PurchaseModeInquiry || s == PurchaseModeExternal || s == PurchaseModePaid
+	return s == PurchaseModeInquiry || s == PurchaseModeExternal || s == PurchaseModePaid || s == PurchaseModeFull
 }
 
 // §111 price_per units.

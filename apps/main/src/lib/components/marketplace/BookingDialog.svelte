@@ -59,6 +59,8 @@
 	}: Props = $props();
 
 	const isPaid = $derived(service.purchase_mode === 'paid');
+	const isEscrow = $derived(service.purchase_mode === 'full');
+	const isBookingMode = $derived(isPaid || isEscrow);
 	// Position order is server-side (ORDER BY position) — copy before sort
 	// so the prop array is never mutated.
 	const tierRows = $derived(
@@ -67,7 +69,7 @@
 	// Coupons ride the §114 flag; they apply to paid bookings only — the
 	// backend rejects coupon_code on inquiry intent.
 	const couponsEnabled = $derived(
-		isPaid && !!page.data.features?.['service_coupons.enabled']
+		isBookingMode && !!page.data.features?.['service_coupons.enabled']
 	);
 	const openDepartures = $derived(
 		(service.departures ?? []).filter((d) => d.status === 'open')
@@ -277,7 +279,7 @@
 		let note = bookingNote.trim();
 		// Inquiry intent rejects tier_id (ErrInvalidCoupon) — carry the
 		// selection in the note so the provider still sees it.
-		if (!isPaid && selectedTier) {
+		if (!isBookingMode && selectedTier) {
 			const tierLine = t('services.book_tier_note', 'Interested in the {name} tier.', {
 				name: selectedTier.name
 			});
@@ -285,11 +287,11 @@
 		}
 
 		const body: Record<string, unknown> = {
-			intent: isPaid ? 'booking' : 'inquiry',
+			intent: isBookingMode ? 'booking' : 'inquiry',
 			party_size: size,
 			note
 		};
-		if (isPaid && selectedTier) body.tier_id = selectedTier.id;
+		if (isBookingMode && selectedTier) body.tier_id = selectedTier.id;
 		if (bookingDepartureId) body.departure_id = bookingDepartureId;
 		if (!bookingDepartureId && (prefStartOn || prefEndOn)) {
 			body.preferred_dates = {
@@ -298,13 +300,15 @@
 				flexible: prefFlexible
 			};
 		}
-		if (isPaid) {
-			body.provider = bookingProvider;
-			body.email = bookingEmail.trim();
-			// M5 client allowlist — mirror the server same-origin gate: only
-			// send return_url when it stays on this origin, else omit it.
-			const returnUrl = safeSameOriginHref(page.url.href);
-			if (returnUrl) body.return_url = returnUrl;
+		if (isBookingMode) {
+			if (isPaid) {
+				body.provider = bookingProvider;
+				body.email = bookingEmail.trim();
+				// M5 client allowlist — mirror the server same-origin gate: only
+				// send return_url when it stays on this origin, else omit it.
+				const returnUrl = safeSameOriginHref(page.url.href);
+				if (returnUrl) body.return_url = returnUrl;
+			}
 			// Pass the code through even without a preview — the backend
 			// revalidates on submit and coupon_* errors map back onto the
 			// coupon error line.
@@ -362,7 +366,7 @@
 
 <Modal
 	bind:open
-	title={isPaid
+	title={isBookingMode
 		? t('services.book_heading_paid', 'Book this package')
 		: t('services.book_heading_inquiry', 'Booking & inquiries')}
 	size="lg"
@@ -383,8 +387,10 @@
 			role="status"
 		>
 			<CheckCircle2 size={18} aria-hidden="true" />
-			{isPaid
-				? t('services.book_reserved', 'Booking created — complete payment to confirm.')
+			{isEscrow
+				? t('services.book_reserved_escrow', 'Booking created — the provider will confirm it, then you fund the secure escrow.')
+				: isPaid
+					? t('services.book_reserved', 'Booking created — complete payment to confirm.')
 				: t(
 						'services.book_inquiry_sent',
 						'Inquiry sent — the provider will respond through your bookings inbox.'
@@ -684,7 +690,7 @@
 							class="motion-safe:animate-spin"
 							aria-hidden="true"
 						/>{:else}<Send class="rtl:-scale-x-100" size={16} aria-hidden="true" />{/if}
-					{isPaid ? t('services.book_pay_reserve', 'Pay & reserve') : t('services.book_send', 'Send inquiry')}
+					{isEscrow ? t('services.book_reserve_escrow', 'Reserve with escrow') : isPaid ? t('services.book_pay_reserve', 'Pay & reserve') : t('services.book_send', 'Send inquiry')}
 				</button>
 				<button
 					type="button"

@@ -563,8 +563,11 @@ func (st *Store) ListExpiredFundedEscrows(ctx context.Context, limit int32) ([]E
 }
 
 // GetServiceBooking returns the escrow-relevant slice of a §111 booking.
+// Mentorship/user-provider rows use provider_user_id as the seller signer;
+// org-owned rows resolve through organizations.owner_user_id because org-level
+// stablecoin wallets do not exist yet (§128.5 implementation amendment).
 func (st *Store) GetServiceBooking(ctx context.Context, id pgtype.UUID) (*ServiceBooking, error) {
-	b, err := st.q.GetServiceBooking(ctx, id)
+	b, err := st.q.GetServiceBookingEscrowParties(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrBookingNotFound
 	}
@@ -572,10 +575,12 @@ func (st *Store) GetServiceBooking(ctx context.Context, id pgtype.UUID) (*Servic
 		return nil, fmt.Errorf("stablecoin: booking: %w", err)
 	}
 	out := &ServiceBooking{
-		ID:             uuidStr(b.ID),
-		BookerUserID:   uuidStr(b.BookerUserID),
-		ProviderUserID: uuidStr(b.ProviderUserID),
-		Status:         b.Status,
+		ID:           uuidStr(b.ID),
+		BookerUserID: uuidStr(b.BookerUserID),
+		SellerUserID: uuidStr(b.SellerUserID),
+		Status:       b.Status,
+		Intent:       b.Intent,
+		PurchaseMode: b.PurchaseMode,
 	}
 	if b.TotalPrice != nil {
 		out.TotalPrice = *b.TotalPrice
@@ -587,6 +592,103 @@ func (st *Store) GetServiceBooking(ctx context.Context, id pgtype.UUID) (*Servic
 		out.FeeCurrency = *b.FeeCurrency
 	}
 	return out, nil
+}
+
+func escrowFromJoined(base gen.ServiceEscrow, buyerUserID, sellerUserID pgtype.UUID) *Escrow {
+	e := domainEscrow(base)
+	e.BuyerUserID = uuidStr(buyerUserID)
+	e.SellerUserID = uuidStr(sellerUserID)
+	return e
+}
+
+func serviceEscrowBase(id, bookingID, buyerWalletID, sellerWalletID pgtype.UUID, vaultAddress, asset string, amountMinor, feeMinor int64, state string, fundedSig, releaseSig *string, deadline pgtype.Timestamptz, decision json.RawMessage, createdAt, updatedAt pgtype.Timestamptz) gen.ServiceEscrow {
+	return gen.ServiceEscrow{
+		ID: id, BookingID: bookingID, BuyerWalletID: buyerWalletID, SellerWalletID: sellerWalletID,
+		VaultAddress: vaultAddress, Asset: asset, AmountMinor: amountMinor, FeeMinor: feeMinor,
+		State: state, FundedSig: fundedSig, ReleaseSig: releaseSig, ConfirmationDeadline: deadline,
+		ArbiterDecision: decision, CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
+func memberEscrowRow(r gen.ListServiceEscrowsForMemberRow) *Escrow {
+	return escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID)
+}
+
+func adminEscrowRow(r gen.ListServiceEscrowsAdminRow) *Escrow {
+	return escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID)
+}
+
+// ListEscrowsForMember returns party-scoped escrow rows; an invalid or empty
+// booking filter means no booking constraint (the generated uuid parameter is
+// SQL NULL when invalid).
+func (st *Store) ListEscrowsForMember(ctx context.Context, userID pgtype.UUID, bookingID string, state string, limit, offset int32) ([]Escrow, error) {
+	var bid pgtype.UUID
+	if bookingID != "" {
+		if err := bid.Scan(bookingID); err != nil {
+			return nil, fmt.Errorf("stablecoin: booking filter: %w", err)
+		}
+	}
+	var stFilter *string
+	if state != "" {
+		stFilter = &state
+	}
+	rows, err := st.q.ListServiceEscrowsForMember(ctx, gen.ListServiceEscrowsForMemberParams{
+		UserID: userID, BookingID: bid, State: stFilter, OffsetCount: offset, LimitCount: limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("stablecoin: list member escrows: %w", err)
+	}
+	out := make([]Escrow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, *memberEscrowRow(r))
+	}
+	return out, nil
+}
+
+func (st *Store) GetEscrowForMember(ctx context.Context, id, userID pgtype.UUID) (*Escrow, error) {
+	r, err := st.q.GetServiceEscrowForMember(ctx, gen.GetServiceEscrowForMemberParams{ID: id, UserID: userID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrEscrowNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stablecoin: member escrow: %w", err)
+	}
+	return escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID), nil
+}
+
+func (st *Store) ListEscrowsAdmin(ctx context.Context, state string, limit, offset int32) ([]Escrow, error) {
+	var stFilter *string
+	if state != "" {
+		stFilter = &state
+	}
+	rows, err := st.q.ListServiceEscrowsAdmin(ctx, gen.ListServiceEscrowsAdminParams{State: stFilter, OffsetCount: offset, LimitCount: limit})
+	if err != nil {
+		return nil, fmt.Errorf("stablecoin: list admin escrows: %w", err)
+	}
+	out := make([]Escrow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, *adminEscrowRow(r))
+	}
+	return out, nil
+}
+
+func (st *Store) CountEscrowsAdmin(ctx context.Context, state string) (int64, error) {
+	var stFilter *string
+	if state != "" {
+		stFilter = &state
+	}
+	return st.q.CountServiceEscrowsAdmin(ctx, stFilter)
+}
+
+func (st *Store) GetEscrowAdmin(ctx context.Context, id pgtype.UUID) (*Escrow, error) {
+	r, err := st.q.GetServiceEscrowAdmin(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrEscrowNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stablecoin: admin escrow: %w", err)
+	}
+	return escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID), nil
 }
 
 // GetTreasuryWalletByAddress resolves a treasury wallet by chain+address —
@@ -749,6 +851,8 @@ func domainEscrow(row gen.ServiceEscrow) *Escrow {
 		AmountMinor:    row.AmountMinor,
 		FeeMinor:       row.FeeMinor,
 		State:          row.State,
+		CreatedAt:      row.CreatedAt.Time,
+		UpdatedAt:      row.UpdatedAt.Time,
 	}
 	if row.FundedSig != nil {
 		out.FundedSig = *row.FundedSig
