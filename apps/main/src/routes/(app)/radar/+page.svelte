@@ -394,9 +394,7 @@
 		stats={[
 			{
 				icon: Radar,
-				value: formatMetric(Object.values(hasGeoFilter
-					? data.geoCountsByType ?? {}
-					: data.followedCountsByType ?? {}).reduce((a, b) => a + b, 0)),
+							value: formatMetric(data.heroTotal ?? 0),
 				label: t('radar.stats_opportunities', 'Opportunities')
 			},
 			{ icon: Globe, value: formatMetric(countries.length), label: t('radar.stats_countries', 'Countries') }

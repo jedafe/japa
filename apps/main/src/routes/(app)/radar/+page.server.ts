@@ -91,6 +91,17 @@ export const load: PageServerLoad = async (event) => {
 			return null;
 		});
 
+	// Hero opportunity totals come from GET /intel/radar/counts — true
+	// database-wide aggregates across every radar domain — not the feed's
+	// counts_by_type sidecar, which counts only the current page window
+	// (max 20) and is always empty for guests, who have no followed feed.
+	// The geo view passes the resolved space filter for per-country totals.
+	const fetchCounts = (sid: string) =>
+		apiGet<{ total_new?: number; by_type?: Record<string, number>; by_country?: Record<string, number> }>(
+			ctx,
+			`/intel/radar/counts${sid ? `?space_id=${encodeURIComponent(sid)}` : ''}`
+		).catch(() => null);
+
 	// Wave 1 — countries, followed feed (auth), and the geo feed when
 	// ?space_id= is given (no country resolution needed). A ?dest=-only
 	// filter still waits on the country list to resolve the space id.
@@ -154,6 +165,21 @@ export const load: PageServerLoad = async (event) => {
 	const geoNextCursor = (geoFeed?.meta?.['next_cursor'] as string | undefined) ?? '';
 	const geoCountsByType = (geoFeed?.meta?.['counts_by_type'] as Record<string, number> | undefined) ?? {};
 
+	// Resolve the effective space filter for the counts endpoint — the same
+	// resolution the geo feed uses (space_id direct, or dest resolved to a
+	// country space id).
+	const countsSpace = spaceId
+		? spaceId
+		: dest
+			? (countries.find((c) => {
+					const d = dest.trim().toLowerCase();
+					return c.geo_code.toLowerCase() === d || c.slug === d || c.name.toLowerCase() === d;
+				})?.id ?? '')
+			: '';
+	const countsRes = await fetchCounts(hasGeoFilter ? countsSpace : '');
+	const heroTotal = countsRes?.total_new ?? 0;
+	const heroCountsByType = countsRes?.by_type ?? {};
+
 	// Staff gate for the inline guide editor (same as /sources).
 	const isSuperAdmin = (event.locals.user?.groups ?? []).some(
 		(g) => g === 'Super Admin' || g === 'super_admin'
@@ -189,6 +215,8 @@ export const load: PageServerLoad = async (event) => {
 		geoItems,
 		geoHasMore,
 		geoNextCursor,
-		geoCountsByType
+		geoCountsByType,
+		heroTotal,
+		heroCountsByType
 	};
 };
