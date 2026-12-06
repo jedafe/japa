@@ -24,14 +24,20 @@ export const load: PageServerLoad = async (event) => {
 	const ctx = apiContext(event);
 	const guideId = event.params.slug;
 
-	const [scholarshipRes, savedItem, statuses] = await Promise.all([
-		apiGet<Scholarship>(ctx, `/scholarships/${guideId}`).catch(() => null),
-		// Server-side guide_id filter — correct even when the user has more
-		// saved scholarships than a single page would return.
+	// The detail fetch resolves the slug polymorphically first; the saved
+	// lookup then keys off the canonical projection id it returns — the
+	// tracker filter accepts ids, not slugs.
+	const scholarship = await apiGet<Scholarship>(ctx, `/scholarships/${guideId}`).catch(() => null);
+
+	if (!scholarship) {
+		throw error(404, { code: 'scholarship_not_found', message: 'Scholarship not found' });
+	}
+
+	const [savedItem, statuses] = await Promise.all([
 		event.locals.user
 			? apiList<SavedScholarship>(
 					ctx,
-					`/scholarships/saved?guide_id=${encodeURIComponent(guideId)}&page_size=1`
+					`/scholarships/saved?guide_id=${encodeURIComponent(scholarship.id)}&page_size=1`
 				)
 					.then((r) => r.items[0] ?? null)
 					.catch(() => null)
@@ -40,11 +46,6 @@ export const load: PageServerLoad = async (event) => {
 			() => [] as { value: string; label: string }[]
 		)
 	]);
-	const scholarship = scholarshipRes;
-
-	if (!scholarship) {
-		throw error(404, { code: 'scholarship_not_found', message: 'Scholarship not found' });
-	}
 
 	return {
 		scholarship,
