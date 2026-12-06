@@ -55,12 +55,11 @@
 		countryUtils.load();
 	});
 
-	let scholarshipVerificationOptions = $state<CatalogOption[]>([
-		{ value: 'verified', label: 'Verified' },
-		{ value: 'needs_review', label: 'Needs Review' },
-		{ value: 'conflict', label: 'Conflict' },
-		{ value: 'stale', label: 'Stale' }
-	]);
+	// Rule 16: options come from the backend catalog API
+	// (scholarships.verification_status), never a hardcoded list — the select
+	// stays empty until the catalog resolves rather than rendering values
+	// that could drift from the DB constraint.
+	let scholarshipVerificationOptions = $state<CatalogOption[]>([]);
 
 	$effect(() => {
 		void (async () => {

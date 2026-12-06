@@ -6,7 +6,7 @@
 	import { GraduationCap, ClipboardList, ArrowLeft, ExternalLink, Trash2 } from 'lucide-svelte';
 	import { api } from '#lib/api/client.js';
 	import { goto } from '$app/navigation';
-	import { EmptyState, AutocompleteSelect } from '#lib/components/ui/index.js';
+	import { EmptyState, AutocompleteSelect, PaginationControls } from '#lib/components/ui/index.js';
 	import type { SavedScholarship } from '#lib/types/index.js';
 	import type { PageData } from './$types';
 
@@ -105,6 +105,8 @@
 	// GET /scholarships/saved via the URL so the filtered view is shareable.
 	const activeStatus = $derived(data.statusFilter ?? '');
 	function filterByStatus(status: string) {
+		// Changing the filter resets to page 1 — the current page is
+		// meaningless under a different result set.
 		goto(status ? `/scholarships/saved?status=${encodeURIComponent(status)}` : '/scholarships/saved', {
 			reset: false
 		});
@@ -273,6 +275,20 @@
 						{/if}
 					</div>
 				{/each}
+			</div>
+		{/if}
+
+		{#if data.total > data.pageSize}
+			<div class="mt-4">
+				<PaginationControls
+					page={data.currentPage}
+					totalPages={Math.ceil(data.total / data.pageSize)}
+					onPageChange={(p) => {
+						const params = new URLSearchParams(page.url.search);
+						params.set('page', String(p));
+						goto(`/scholarships/saved?${params.toString()}`, { reset: false });
+					}}
+				/>
 			</div>
 		{/if}
 	</div>

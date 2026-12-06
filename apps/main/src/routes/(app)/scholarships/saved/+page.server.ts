@@ -33,17 +33,29 @@ export const load: PageServerLoad = async (event) => {
 	// comes from GET /scholarships/statuses below.
 	const statusFilter = event.url.searchParams.get('status') ?? '';
 
-	const [saved, statuses] = await Promise.all([
+	// Server-side pagination (?page=, 1-based). The backend resolves legacy
+	// `page` into the row offset and echoes meta.total for the controls.
+	const pageSize = 25;
+	const rawPage = parseInt(event.url.searchParams.get('page') ?? '1', 10);
+	const currentPage = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+
+	const [savedResult, statuses] = await Promise.all([
 		apiList<SavedScholarship>(
 			ctx,
-			`/scholarships/saved?page_size=100${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ''}`
-		)
-			.then((r) => r.items)
-			.catch(() => [] as SavedScholarship[]),
+			`/scholarships/saved?page_size=${pageSize}&page=${currentPage}${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ''}`
+		).catch(() => ({ items: [] as SavedScholarship[], meta: undefined })),
 		apiGet<{ value: string; label: string }[]>(ctx, '/scholarships/statuses').catch(
 			() => [] as { value: string; label: string }[]
 		)
 	]);
 
-	return { saved, statuses, statusFilter, defaultReminderDays: defaultReminderDays(event.locals.siteSettings) };
+	return {
+		saved: savedResult.items,
+		statuses,
+		statusFilter,
+		total: savedResult.meta?.total ?? savedResult.items.length,
+		currentPage,
+		pageSize,
+		defaultReminderDays: defaultReminderDays(event.locals.siteSettings)
+	};
 };
