@@ -3979,10 +3979,14 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// writer pool so a write-triggered sync task can't hit replica lag
 	// and reindex (or resurrect) a stale row.
 	scholarshipsService.SetSearcher(search.NewScholarshipSearchAdapter(searchEngine))
+	if intelDefaultAuthorID.Valid {
+		scholarshipsService.SetStubAuthorID(intelDefaultAuthorID)
+	}
 	searchIndexer := search.NewIndexer(searchEngine, gen.New(database.Reader))
 	searchIndexer.SetLatestRead(gen.New(database.Writer))
 	searchIndexer.SetPool(database)
 	searchIndexer.SetFeatureChecker(featureChecker) // §42: gated types excluded from indexed counts
+	worker.RegisterScholarshipGuideStubBackfiller(scholarshipsService)
 	worker.RegisterSearchIndexer(searchIndexer)
 
 	// §102: wire the search indexer into the mentorship service and

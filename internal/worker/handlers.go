@@ -314,6 +314,20 @@ type ScholarshipSyncer interface {
 // scholarshipSyncer is the registered implementation. Nil until wired by server.go.
 var scholarshipSyncer ScholarshipSyncer
 
+// ScholarshipGuideStubBackfiller is the port the backfill task delegates to;
+// the scholarships service implements it.
+type ScholarshipGuideStubBackfiller interface {
+	BackfillGuideStubs(ctx context.Context, batchSize int32) (int, error)
+}
+
+var scholarshipGuideStubBackfiller ScholarshipGuideStubBackfiller
+
+// RegisterScholarshipGuideStubBackfiller injects the adapter for the
+// scholarship:backfill_guide_stubs task.
+func RegisterScholarshipGuideStubBackfiller(b ScholarshipGuideStubBackfiller) {
+	scholarshipGuideStubBackfiller = b
+}
+
 // RegisterScholarshipSyncer injects the adapter for the scholarship:sync_from_guide task.
 func RegisterScholarshipSyncer(s ScholarshipSyncer) {
 	scholarshipSyncer = s
@@ -4603,6 +4617,36 @@ func HandleScholarshipSyncFromGuide(ctx context.Context, t *asynq.Task) error {
 	if err := scholarshipSyncer.SyncFromContentGuide(ctx, contentID); err != nil {
 		return fmt.Errorf("task:scholarship:sync_from_guide: %w", err)
 	}
+
+	return nil
+}
+
+
+// HandleScholarshipBackfillGuideStubs creates draft editorial wrappers for
+// scholarship projections that predate the stub invariant. Processes one
+// batch per invocation; re-enqueue until the sweep reports zero remaining.
+func HandleScholarshipBackfillGuideStubs(ctx context.Context, t *asynq.Task) error {
+	slog.Info("task:scholarship:backfill_guide_stubs")
+
+	if scholarshipGuideStubBackfiller == nil {
+		slog.Warn("task:scholarship:backfill_guide_stubs: no backfiller registered, skipping")
+		return nil
+	}
+
+	var payload struct {
+		BatchSize int32 `json:"batch_size"`
+	}
+
+	if err := parsePayload(t, &payload); err != nil {
+		return err
+	}
+
+	created, err := scholarshipGuideStubBackfiller.BackfillGuideStubs(ctx, payload.BatchSize)
+	if err != nil {
+		return fmt.Errorf("task:scholarship:backfill_guide_stubs: %w", err)
+	}
+
+	slog.Info("task:scholarship:backfill_guide_stubs: batch complete", "created", created)
 
 	return nil
 }

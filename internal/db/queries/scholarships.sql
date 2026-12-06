@@ -315,3 +315,22 @@ WHERE id = @id;
 SELECT id FROM scholarships
 ORDER BY created_at DESC
 LIMIT @page_limit OFFSET @page_offset;
+
+-- =====================================================================
+-- Guide-stub backfill (spec §73 stub invariant): rows missing their
+-- editorial wrapper, and the link update once the stub exists.
+-- =====================================================================
+
+-- name: ListScholarshipsWithoutGuide :many
+SELECT id, title, slug, description, country, country_space_id, university,
+ degree_level, eligible_countries, funding, deadline, application_url,
+ source_url, intel_record_id, created_at
+FROM scholarships
+WHERE guide_id IS NULL
+ORDER BY created_at ASC
+LIMIT @batch_limit;
+
+-- name: SetScholarshipGuideID :exec
+UPDATE scholarships
+SET guide_id = @guide_id, updated_at = now()
+WHERE id = @id AND guide_id IS NULL;

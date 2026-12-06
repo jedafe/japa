@@ -449,11 +449,12 @@ func IsValidStatus(status string) bool {
 
 // Service implements the scholarship finder business logic.
 type Service struct {
-	store    *Store
-	settings *config.Settings
-	enqueuer TaskEnqueuer
-	checker  FeatureChecker
-	searcher Searcher
+	store       *Store
+	settings    *config.Settings
+	enqueuer    TaskEnqueuer
+	checker     FeatureChecker
+	searcher    Searcher
+	stubAuthorID pgtype.UUID
 }
 
 // Searcher resolves finder text queries through the search engine

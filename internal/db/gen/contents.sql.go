@@ -6549,15 +6549,17 @@ SET author_id = $1, title = $2, slug = $3, body = $4, body_html = $5,
                    ELSE COALESCE($26, guide_category) END,
  ai_generated_at = COALESCE($27, ai_generated_at),
  ai_model = COALESCE($28, ai_model),
- journey_stage = COALESCE($29, journey_stage),
- visa_route = COALESCE($30, visa_route),
- source_country = COALESCE($31, source_country),
- target_country = COALESCE($32, target_country),
- video_source_id = COALESCE($33, video_source_id),
- intel_source_id = COALESCE($34, intel_source_id),
- intel_record_id = COALESCE($35, intel_record_id),
+ hitl_reviewed_by = COALESCE($29, hitl_reviewed_by),
+ hitl_reviewed_at = COALESCE($30, hitl_reviewed_at),
+ journey_stage = COALESCE($31, journey_stage),
+ visa_route = COALESCE($32, visa_route),
+ source_country = COALESCE($33, source_country),
+ target_country = COALESCE($34, target_country),
+ video_source_id = COALESCE($35, video_source_id),
+ intel_source_id = COALESCE($36, intel_source_id),
+ intel_record_id = COALESCE($37, intel_record_id),
  updated_at = now()
-WHERE id = $36 AND deleted_at IS NULL
+WHERE id = $38 AND deleted_at IS NULL
 RETURNING id, author_id, organization_id, space_id, content_type, title, slug, body, body_html,
  field_values, content_hash, geo_space_id, header_image_id, featured_image_id,
  canonical_url, meta_title, meta_description, og_image_url, seo_indexable, federate_opt_out,
@@ -6597,6 +6599,8 @@ type UpdateContentParams struct {
 	GuideCategory      *string            `json:"guide_category"`
 	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
 	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
 	JourneyStage       *string            `json:"journey_stage"`
 	VisaRoute          *string            `json:"visa_route"`
 	SourceCountry      *string            `json:"source_country"`
@@ -6681,6 +6685,8 @@ func (q *Queries) UpdateContent(ctx context.Context, arg UpdateContentParams) (U
 		arg.GuideCategory,
 		arg.AiGeneratedAt,
 		arg.AiModel,
+		arg.HitlReviewedBy,
+		arg.HitlReviewedAt,
 		arg.JourneyStage,
 		arg.VisaRoute,
 		arg.SourceCountry,

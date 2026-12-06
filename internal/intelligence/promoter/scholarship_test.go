@@ -366,8 +366,24 @@ func TestScholarshipPromoter_CreatePathRoutesToReview(t *testing.T) {
 		t.Errorf("ContentID = %v, want uuid.Nil (no contents row)", res.ContentID)
 	}
 
-	if len(store.createContentCalls) != 0 {
-		t.Errorf("review path must not create contents; got %d", len(store.createContentCalls))
+	// Stub invariant (spec §73): the review path creates a draft editorial
+	// wrapper linked to the projection — never published, never indexable —
+	// so editors can enrich it instead of starting from a blank page.
+	if len(store.createContentCalls) != 1 {
+		t.Fatalf("review path must create exactly one draft stub; got %d", len(store.createContentCalls))
+	}
+
+	stub := store.createContentCalls[0]
+	if stub.Status != "draft" {
+		t.Errorf("stub status = %q, want draft", stub.Status)
+	}
+
+	if stub.SeoIndexable {
+		t.Errorf("stub must not be seo_indexable")
+	}
+
+	if stub.PublishedAt.Valid {
+		t.Errorf("stub must not carry published_at")
 	}
 
 	if len(store.createScholarshipCalls) != 1 {
@@ -375,8 +391,8 @@ func TestScholarshipPromoter_CreatePathRoutesToReview(t *testing.T) {
 	}
 
 	sch := store.createScholarshipCalls[0]
-	if sch.GuideID.Valid {
-		t.Errorf("guide_id must be NULL on review path; got valid %v", sch.GuideID)
+	if !sch.GuideID.Valid {
+		t.Errorf("guide_id must link the draft stub on the review path")
 	}
 
 	if sch.VerificationStatus != "needs_review" {
@@ -695,6 +711,106 @@ func TestScholarshipPromoter_UpdatePreservesContentBodyOverride(t *testing.T) {
 
 	if bodyContains(cu.Body, "Crawled description") {
 		t.Errorf("updated content body must not contain crawled description when overridden; got %q", cu.Body)
+	}
+}
+
+// TestScholarshipPromoter_ApproveReviewPublishesStub verifies the
+// post-invariant approval path: a review row already carries a linked draft
+// stub, so approval publishes that stub in place — no new contents row —
+// with reviewer HITL stamps and publication timestamps.
+func TestScholarshipPromoter_ApproveReviewPublishesStub(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	scholarshipID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	stubID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	ext := extractor.Extraction{
+		"title":               {Value: "Reviewed Scholarship"},
+		"description_summary": {Value: "A summary."},
+		"country":             {Value: []any{"US"}},
+		"deadline":            {Value: "2027-08-01"},
+	}
+
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        "scholarship",
+			ConfidenceOverall: 0.40,
+			Extracted:         extractionJSON(t, ext),
+		},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/review", SourceType: "official", TrustLevel: 2},
+		existing: gen.Scholarship{
+			ID:                 scholarshipID,
+			IntelRecordID:      recordID,
+			GuideID:            stubID,
+			Title:              "Reviewed Scholarship",
+			Country:            "US",
+			Deadline:           mustDate(t, "2027-08-01"),
+			VerificationStatus: "needs_review",
+			OverrideSource:     "ingestion",
+			FreshnessScore:     50,
+		},
+		contentReturn: &gen.GetContentByIDRow{
+			ID:         stubID,
+			AuthorID:   pgtype.UUID{Bytes: uuid.New(), Valid: true},
+			Title:      "Reviewed Scholarship",
+			Slug:       "reviewed-scholarship",
+			Body:       "stub body",
+			Status:     "draft",
+			Visibility: "public",
+		},
+		hasExisting: true,
+	}
+
+	p := newTestPromoter(store)
+
+	reviewerID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	ctx := reviewerctx.WithReviewerID(t.Context(), reviewerID)
+
+	res, err := p.Promote(ctx, uuid.UUID(recordID.Bytes))
+	if err != nil {
+		t.Fatalf("Promote returned error: %v", err)
+	}
+
+	if res.Action != ActionUpdated {
+		t.Fatalf("Action = %q, want %q", res.Action, ActionUpdated)
+	}
+
+	if len(store.createContentCalls) != 0 {
+		t.Fatalf("approval must not create a new contents row when a stub is linked; got %d", len(store.createContentCalls))
+	}
+
+	if len(store.updateContentCalls) != 1 {
+		t.Fatalf("expected 1 UpdateContent call publishing the stub, got %d", len(store.updateContentCalls))
+	}
+
+	cu := store.updateContentCalls[0]
+	if cu.Status != "published" {
+		t.Errorf("stub status after approval = %q, want published", cu.Status)
+	}
+
+	if cu.HitlReviewedBy != reviewerID {
+		t.Errorf("hitl_reviewed_by = %v, want %v", cu.HitlReviewedBy, reviewerID)
+	}
+
+	if !cu.PublishedAt.Valid {
+		t.Errorf("published stub must carry published_at")
+	}
+
+	if uuid.UUID(cu.ID.Bytes) != uuid.UUID(stubID.Bytes) {
+		t.Errorf("updated content id = %v, want the linked stub %v", cu.ID, stubID)
+	}
+
+	if len(store.updateScholarshipCalls) != 1 {
+		t.Fatalf("expected 1 UpdateScholarship call, got %d", len(store.updateScholarshipCalls))
+	}
+
+	upd := store.updateScholarshipCalls[0]
+	if upd.VerificationStatus != "verified" {
+		t.Errorf("verification_status = %q, want verified", upd.VerificationStatus)
 	}
 }
 

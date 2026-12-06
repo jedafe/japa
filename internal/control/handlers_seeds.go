@@ -47,6 +47,7 @@ var seedTaskAllowlist = map[string]bool{
 	worker.TypeRSSRegenerate:                 true,
 	worker.TypeSearchReindexEngagementScores: true,
 	worker.TypeSearchReindexAll:              true,
+	worker.TypeScholarshipBackfillGuideStubs: true,
 }
 
 type SeedParam struct {
@@ -156,6 +157,13 @@ var seedOps = []SeedOp{
 		TaskType:    worker.TypeSearchReindexEngagementScores,
 		Title:       "Reindex engagement scores",
 		Description: "Batched re-index of content whose engagement_score changed into Meilisearch.",
+		Enqueueable: true,
+	},
+	{
+		Kind:        "scholarship_backfill_guide_stubs",
+		TaskType:    worker.TypeScholarshipBackfillGuideStubs,
+		Title:       "Backfill scholarship guide stubs",
+		Description: "Create draft editorial wrapper guides for scholarship projections that lack one (spec §73 stub invariant). One batch per run — re-run until zero remain. Stubs are drafts: invisible publicly until an editor publishes them in Studio.",
 		Enqueueable: true,
 	},
 	{

@@ -1103,6 +1103,8 @@ SET author_id = @author_id, title = @title, slug = @slug, body = @body, body_htm
                    ELSE COALESCE(sqlc.narg(guide_category), guide_category) END,
  ai_generated_at = COALESCE(sqlc.narg(ai_generated_at), ai_generated_at),
  ai_model = COALESCE(sqlc.narg(ai_model), ai_model),
+ hitl_reviewed_by = COALESCE(sqlc.narg(hitl_reviewed_by), hitl_reviewed_by),
+ hitl_reviewed_at = COALESCE(sqlc.narg(hitl_reviewed_at), hitl_reviewed_at),
  journey_stage = COALESCE(sqlc.narg(journey_stage), journey_stage),
  visa_route = COALESCE(sqlc.narg(visa_route), visa_route),
  source_country = COALESCE(sqlc.narg(source_country), source_country),

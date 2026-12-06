@@ -79,6 +79,10 @@ const (
 	TypeNewsletterPollBounces        = "newsletter:poll_bounces" // §62 self-hosted MTA transport — IMAP DSN/ARF ingestion
 	TypeSupportPollInbox             = "support:poll_inbox"      // §38 inbound email bridge — IMAP support mailbox → tickets
 	TypeScholarshipSyncFromGuide     = "scholarship:sync_from_guide"
+	// scholarship:backfill_guide_stubs — one-shot/resumable sweep creating
+	// draft editorial wrappers for projection rows that predate the stub
+	// invariant (spec §73). Idempotent; safe to re-run until zero remain.
+	TypeScholarshipBackfillGuideStubs = "scholarship:backfill_guide_stubs"
 	TypeDocsGeneratePage             = "docs:generate_page"
 	TypeFormFireSubmissionTriggers   = "form:fire_submission_triggers"
 	// §06 Paid Form Submissions — expires submissions stuck at
@@ -304,6 +308,7 @@ var handlerRegistry = []struct {
 	{TypeWalletReprocessEvents, HandleWalletReprocessEvents},
 	{TypeNewsletterSend, HandleNewsletterSend},
 	{TypeScholarshipSyncFromGuide, HandleScholarshipSyncFromGuide},
+	{TypeScholarshipBackfillGuideStubs, HandleScholarshipBackfillGuideStubs},
 	{TypeDocsGeneratePage, HandleDocsGeneratePage},
 	{TypeFormFireSubmissionTriggers, HandleFormFireSubmissionTriggers},
 	{TypeFormExpirePendingSubmissions, HandleFormExpirePendingSubmissions},

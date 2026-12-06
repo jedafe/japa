@@ -68,6 +68,7 @@ type TxStore interface {
 	UpdateIntelRecordPromoted(ctx context.Context, arg gen.UpdateIntelRecordPromotedParams) error
 	UpdateScholarship(ctx context.Context, arg gen.UpdateScholarshipParams) error
 	CreateContent(ctx context.Context, arg gen.CreateContentParams) (gen.CreateContentRow, error)
+	GetContentByID(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
 	GetContentBySlug(ctx context.Context, slug string) (gen.GetContentBySlugRow, error)
 	ContentSlugExists(ctx context.Context, slug string) (bool, error)
 	UpdateContent(ctx context.Context, arg gen.UpdateContentParams) (gen.UpdateContentRow, error)
@@ -278,6 +279,19 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 			}
 
 			intelStatus = statusPublished
+		} else {
+			// Every projection carries an editorial wrapper — even an
+			// unpublished one. Review-required rows get a draft stub built
+			// from the extraction so a human or AI editor can enrich it in
+			// Studio and publish, instead of starting from a blank page.
+			// The draft fails every public-visibility gate (status !=
+			// 'published'), so finder/detail/sitemap behavior is unchanged.
+			g, err := p.createScholarshipGuideStub(ctx, tx, record, source, ext, countrySpaceID, now)
+			if err != nil {
+				return err
+			}
+
+			guideID = g
 		}
 
 		scholarshipParams := buildCreateParams(record, source, guideID, ext, verificationStatus, overrideSource)
@@ -402,6 +416,71 @@ func (p *ScholarshipPromoter) createScholarshipGuide(ctx context.Context, tx TxS
 	return contentRow.ID, nil
 }
 
+// createScholarshipGuideStub creates the draft contents wrapper for a
+// review-required scholarship. The body carries the machine extraction as
+// raw material — the editor's job is enrichment, not transcription. Born
+// draft + non-indexable; publishing happens through the review-approval
+// flow or directly in Studio.
+func (p *ScholarshipPromoter) createScholarshipGuideStub(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, countrySpaceID pgtype.UUID, now time.Time) (pgtype.UUID, error) {
+	title := stringField(ext, fieldTitle)
+	if title == "" {
+		title = source.Name
+	}
+
+	bodyText := buildScholarshipBody(ext)
+
+	slug := content.Slugify(title)
+	if slug == "" || slug == "untitled" {
+		slug = content.Slugify(source.Name)
+	}
+
+	slug, err := p.ensureUniqueSlug(ctx, tx, slug, pgtype.UUID{})
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("promoter: ensure unique slug on stub create: %w", err)
+	}
+
+	hash := content.ComputeContentHash(bodyText)
+
+	canonicalURL := source.SourceUrl
+	if u := stringPtrField(ext, "source_url"); u != nil && *u != "" {
+		canonicalURL = *u
+	}
+
+	contentParams := gen.CreateContentParams{
+		AuthorID:        resolveAuthorID(ctx, p.store, source, p.authorID),
+		ContentType:     "guide",
+		Title:           title,
+		Slug:            slug,
+		Body:            bodyText,
+		BodyHtml:        bodyHTML(bodyText),
+		FieldValues:     scholarshipFieldValues(ext),
+		ContentHash:     &hash,
+		GeoSpaceID:      countrySpaceID,
+		CanonicalUrl:    &canonicalURL,
+		Status:          "draft",
+		Visibility:      "public",
+		SeoIndexable:    false,
+		ReadTimeMinutes: content.ComputeReadTime(bodyText),
+		GuideCategory:   ptr("scholarship"),
+		AiGenerated:     true,
+		AiModel:         p.aiModel,
+		AiGeneratedAt:   pgtype.Timestamptz{Time: now, Valid: true},
+		IntelSourceID:   source.ID,
+		IntelRecordID:   record.ID,
+	}
+
+	contentRow, err := tx.CreateContent(ctx, contentParams)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("promoter: create stub guide content: %w", err)
+	}
+
+	if err := syncCreateMediaRefs(ctx, tx, contentRow); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("promoter: sync media fields on stub: %w", err)
+	}
+
+	return contentRow.ID, nil
+}
+
 // updatePath applies the new extraction to the existing scholarship row,
 // skipping any field present in editorial_overrides, and records an
 // auto_update review-log entry when fields actually change. It also syncs the
@@ -418,14 +497,17 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 	params.ConfidenceOverall = record.ConfidenceOverall
 	params.FreshnessScore = freshScore
 	reviewerID, hasReviewer := reviewerctx.ReviewerFromContext(ctx)
-	approving := hasReviewer && !existing.GuideID.Valid
+	// Approval publishes the wrapper: before the stub invariant the signal
+	// was a missing guide_id; now every projection carries a linked draft
+	// stub, so the review state lives in verification_status instead.
+	approving := hasReviewer && existing.VerificationStatus != ActionVerified
 	now := p.now()
 
 	if approving {
 		params.VerificationStatus = ActionVerified
 		params.OverrideSource = overrideSourceForApproval(existing)
 
-		changed = append(changed, "guide_id", "verification_status", "override_source")
+		changed = append(changed, "verification_status", "override_source")
 	}
 
 	if !approving && len(changed) == 0 {
@@ -470,7 +552,10 @@ func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, rec
 
 	// If a published guide exists and source-derived title/body changed,
 	// update the contents row while preserving any editorial overrides.
-	if existing.GuideID.Valid {
+	// Skipped on approval: publishGuideStubOnApprove has already refreshed
+	// the body and stamped publication state — and the pre-loaded contentRow
+	// still carries the draft status the sync would revert.
+	if existing.GuideID.Valid && !approving {
 		if err := p.syncGuideContent(ctx, tx, contentRow, existing, ext, overrides, *params, changed); err != nil {
 			return PromoteResult{}, err
 		}
@@ -506,6 +591,41 @@ func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, rec
 		Action:        action,
 		ChangedFields: changed,
 	}, nil
+}
+
+// publishGuideStubOnApprove transitions the linked draft stub to a
+// published guide: refreshed extraction body, publication timestamps, the
+// §43 substance derivation, and the reviewer HITL stamps. The stub's slug is
+// retained — it was never public, but stability is free.
+func (p *ScholarshipPromoter) publishGuideStubOnApprove(ctx context.Context, tx TxStore, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, bodyText string, params *gen.UpdateScholarshipParams, reviewerID pgtype.UUID, now time.Time) error {
+	contentRow, err := tx.GetContentByID(ctx, existing.GuideID)
+	if err != nil {
+		return fmt.Errorf("promoter: load stub guide on approve: %w", err)
+	}
+
+	hash := content.ComputeContentHash(bodyText)
+	status := statusPublished
+	visibility := "public"
+	seoIndexable := content.ProseSeoIndexable(statusPublished, "public", bodyText, p.seoGuideMinWords())
+	publishTs := pgtype.Timestamptz{Time: now, Valid: true}
+
+	updateParams := buildContentUpdateParams(contentRow, params.Title, contentRow.Slug, bodyText, hash, p.seoGuideMinWords())
+	updateParams.Status = status
+	updateParams.Visibility = visibility
+	updateParams.SeoIndexable = &seoIndexable
+	updateParams.PublishAt = publishTs
+	updateParams.PublishedAt = publishTs
+	updateParams.HitlReviewedBy = reviewerID
+	updateParams.HitlReviewedAt = publishTs
+	updateParams.FieldValues = scholarshipFieldValues(ext)
+
+	if _, err := tx.UpdateContent(ctx, updateParams); err != nil {
+		return fmt.Errorf("promoter: publish stub guide on approve: %w", err)
+	}
+
+	params.GuideID = existing.GuideID
+
+	return nil
 }
 
 // bumpFreshness re-stamps the scholarship row at full freshness when a
@@ -553,6 +673,14 @@ func (p *ScholarshipPromoter) buildAutoUpdateReviewLog(record gen.IntelRecord, e
 func (p *ScholarshipPromoter) createGuideOnApprove(ctx context.Context, tx TxStore, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params *gen.UpdateScholarshipParams, reviewerID pgtype.UUID, now time.Time) error {
 	mergedExt := bodyExtractionFrom(existing, ext, overrides)
 	bodyText := buildScholarshipBody(mergedExt)
+
+	// Stub invariant: approval publishes the linked draft wrapper in place —
+	// same row the editor may already have enriched — rather than inserting
+	// a parallel contents row. Legacy rows predating the invariant fall
+	// through to the create path below.
+	if existing.GuideID.Valid {
+		return p.publishGuideStubOnApprove(ctx, tx, source, existing, ext, bodyText, params, reviewerID, now)
+	}
 
 	slug := content.Slugify(params.Title)
 	if slug == "" || slug == "untitled" {
@@ -1261,6 +1389,9 @@ func buildContentUpdateParams(contentRow gen.GetContentByIDRow, title, slug, bod
 	return gen.UpdateContentParams{
 		ID: contentRow.ID,
 
+		// author_id is unconditionally set by the UpdateContent query — it
+		// must be carried over or the NOT NULL constraint rejects the write.
+		AuthorID:        contentRow.AuthorID,
 		Title:           title,
 		Slug:            slug,
 		Body:            body,

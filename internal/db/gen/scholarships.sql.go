@@ -727,6 +727,75 @@ func (q *Queries) ListScholarshipIDs(ctx context.Context, arg ListScholarshipIDs
 	return items, nil
 }
 
+const listScholarshipsWithoutGuide = `-- name: ListScholarshipsWithoutGuide :many
+
+SELECT id, title, slug, description, country, country_space_id, university,
+ degree_level, eligible_countries, funding, deadline, application_url,
+ source_url, intel_record_id, created_at
+FROM scholarships
+WHERE guide_id IS NULL
+ORDER BY created_at ASC
+LIMIT $1
+`
+
+type ListScholarshipsWithoutGuideRow struct {
+	ID                pgtype.UUID        `json:"id"`
+	Title             string             `json:"title"`
+	Slug              string             `json:"slug"`
+	Description       *string            `json:"description"`
+	Country           string             `json:"country"`
+	CountrySpaceID    pgtype.UUID        `json:"country_space_id"`
+	University        *string            `json:"university"`
+	DegreeLevel       *string            `json:"degree_level"`
+	EligibleCountries []string           `json:"eligible_countries"`
+	Funding           json.RawMessage    `json:"funding"`
+	Deadline          pgtype.Date        `json:"deadline"`
+	ApplicationUrl    *string            `json:"application_url"`
+	SourceUrl         string             `json:"source_url"`
+	IntelRecordID     pgtype.UUID        `json:"intel_record_id"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+// =====================================================================
+// Guide-stub backfill (spec §73 stub invariant): rows missing their
+// editorial wrapper, and the link update once the stub exists.
+// =====================================================================
+func (q *Queries) ListScholarshipsWithoutGuide(ctx context.Context, batchLimit int32) ([]ListScholarshipsWithoutGuideRow, error) {
+	rows, err := q.db.Query(ctx, listScholarshipsWithoutGuide, batchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListScholarshipsWithoutGuideRow
+	for rows.Next() {
+		var i ListScholarshipsWithoutGuideRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.Description,
+			&i.Country,
+			&i.CountrySpaceID,
+			&i.University,
+			&i.DegreeLevel,
+			&i.EligibleCountries,
+			&i.Funding,
+			&i.Deadline,
+			&i.ApplicationUrl,
+			&i.SourceUrl,
+			&i.IntelRecordID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markScholarshipReminderSent = `-- name: MarkScholarshipReminderSent :exec
 
 UPDATE saved_scholarships
@@ -792,6 +861,22 @@ func (q *Queries) SaveScholarship(ctx context.Context, arg SaveScholarshipParams
 		&i.ScholarshipID,
 	)
 	return i, err
+}
+
+const setScholarshipGuideID = `-- name: SetScholarshipGuideID :exec
+UPDATE scholarships
+SET guide_id = $1, updated_at = now()
+WHERE id = $2 AND guide_id IS NULL
+`
+
+type SetScholarshipGuideIDParams struct {
+	GuideID pgtype.UUID `json:"guide_id"`
+	ID      pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) SetScholarshipGuideID(ctx context.Context, arg SetScholarshipGuideIDParams) error {
+	_, err := q.db.Exec(ctx, setScholarshipGuideID, arg.GuideID, arg.ID)
+	return err
 }
 
 const updateSavedScholarship = `-- name: UpdateSavedScholarship :one
