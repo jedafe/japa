@@ -38,8 +38,11 @@ var ErrEscrowProof = errors.New("stablecoin: chain proof unavailable")
 type EscrowSetup struct {
 	EscrowID       string `json:"escrow_id"`
 	BookingID      string `json:"booking_id"`
+	Chain          string `json:"chain"`
+	Threshold      int    `json:"threshold"`
 	BuyerAddress   string `json:"buyer_address"`
 	SellerAddress  string `json:"seller_address"`
+	SellerUserID   string `json:"seller_user_id,omitempty"`
 	ArbiterAddress string `json:"arbiter_address"`
 	Asset          string `json:"asset"`
 	AmountMinor    int64  `json:"amount_minor"`
@@ -170,8 +173,11 @@ func (s *Service) setupFor(ctx context.Context, e *Escrow) (*EscrowSetup, error)
 	return &EscrowSetup{
 		EscrowID:       e.ID,
 		BookingID:      e.BookingID,
+		Chain:          s.settings.GetStringOr(ctx, "stablecoin.network", "solana"),
+		Threshold:      2, // §128 fixes the buyer+seller+arbiter quorum at 2-of-3.
 		BuyerAddress:   buyer.Address,
 		SellerAddress:  seller.Address,
+		SellerUserID:   seller.UserID,
 		ArbiterAddress: arbiter,
 		Asset:          e.Asset,
 		AmountMinor:    e.AmountMinor,

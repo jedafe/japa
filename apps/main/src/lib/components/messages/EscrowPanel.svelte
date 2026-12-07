@@ -250,7 +250,7 @@
 
 			{#if vaultSetup}
 				<div class="mt-3 space-y-2 rounded-[var(--radius)] bg-[var(--color-surface-subtle)] p-3 text-xs">
-					<p class="font-medium text-[var(--color-text)]">{t('escrow.vault_params', 'Create a Squads 2-of-3 vault with these signers, then register its address below.')}</p>
+					<p class="font-medium text-[var(--color-text)]">{t('escrow.vault_params', 'External-ceremony pilot: these registry identities and the 2-of-3 quorum describe the vault. Automated in-browser signing is not available yet; use the platform-approved ceremony before registering a vault address.')}</p>
 					{#each [['buyer', vaultSetup.buyer_address], ['seller', vaultSetup.seller_address], ['arbiter', vaultSetup.arbiter_address]] as row}
 						<div class="flex items-center gap-2">
 							<span class="w-14 capitalize text-[var(--color-muted)]">{row[0]}</span>
