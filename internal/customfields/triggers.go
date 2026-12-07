@@ -356,6 +356,7 @@ func (d *TriggerDispatcher) fireSendWebhook(ctx context.Context, cfg map[string]
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", submissionID.String())
 
 	if secret, _ := cfg["secret"].(string); secret != "" {
 		req.Header.Set("X-Form-Webhook-Secret", secret)

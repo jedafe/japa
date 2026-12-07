@@ -633,6 +633,20 @@ func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPa
 			return "form_submission", pgtype.UUID{}, err
 		}
 
+		lockKey := valkey.MustKey("persona_form_dispatch:%s:%s", targetFormID.String(), personaUserID.String())
+		locked := false
+		if s.vk != nil {
+			if acquired, err := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result(); err == nil {
+				if !acquired {
+					return "form_submission", pgtype.UUID{}, errors.New("form submission dispatch already in progress")
+				}
+				locked = true
+			}
+		}
+		if locked {
+			defer func() { _ = s.vk.Del(ctx, lockKey).Err() }()
+		}
+
 		submissionID, err := s.dispatcher.SubmitForm(ctx, personaUserID, targetFormID, fieldValues)
 
 		return "form_submission", submissionID, err
