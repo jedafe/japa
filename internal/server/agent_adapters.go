@@ -679,6 +679,7 @@ func (g *personaTextGenerator) GeneratePersonaText(ctx context.Context, input pa
 		"comment":        "Write one concise, genuinely additive comment on the target post. Ask or answer something specific; do not merely praise it.",
 		"forum_answer":   "Write one helpful forum reply that directly addresses the thread. Be practical, specific, and cautious when facts are uncertain.",
 		"forum_question": "Write one original forum question inspired by the target discussion, including enough context for members to answer.",
+		"form_submit":    "Write one concise, plausible value for the requested form field. Match the field type and context exactly.",
 	}[input.ActionType]
 	if actionInstruction == "" {
 		return "", fmt.Errorf("unsupported persona generation action %q", input.ActionType)

@@ -287,6 +287,29 @@ func (s *Service) RunActivity(ctx context.Context, personaID pgtype.UUID) error 
 	remaining := policy.ActionsPerDay - totalToday
 	dispatched := 0
 
+	// form_submit targets forms, not content, so it is handled before the
+	// content-candidate loop. This also lets forms receive activity when no
+	// eligible content rows exist. Form submissions are never high-stakes by
+	// content category; queued mode still sends them through review.
+	if max, ok := policy.ActionBudget["form_submit"]; ok && s.getDailyCounter(ctx, personaID, today, "form_submit") < max && dispatched < remaining {
+		formCarrier := eligibleContent{ContentType: "form"}
+		var err error
+		if persona.AutonomyMode == "queued" {
+			err = s.routeToReviewQueue(ctx, persona, formCarrier, "form_submit")
+		} else {
+			err = s.enqueueDispatchAction(ctx, persona, formCarrier, "form_submit")
+		}
+		if err != nil && !errors.Is(err, errNoEligibleFormTarget) && !errors.Is(err, errDuplicatePendingAction) {
+			slog.Warn("participation: form_submit routing failed", "persona_id", personaID, "error", err)
+		}
+		if err == nil {
+			s.incrementDailyCounter(ctx, personaID, today, "form_submit")
+			s.incrementDailyCounter(ctx, personaID, today, "total")
+			s.incrementGlobalCounter(ctx, today)
+			dispatched++
+		}
+	}
+
 	for _, c := range candidates {
 		if dispatched >= remaining {
 			break
@@ -849,6 +872,247 @@ func (s *Service) selectAction(ctx context.Context, personaID pgtype.UUID, today
 	return ""
 }
 
+// eligibleForm is a schema-bearing form target for form_submit. System,
+// paid, draft, and already-submitted forms are excluded: personas must never
+// trigger business workflows such as verification/claim-ownership or incur a
+// payment obligation.
+type eligibleForm struct {
+	ID          pgtype.UUID
+	SpaceID     pgtype.UUID
+	Name        string
+	Slug        string
+	Description string
+	Fields      []formFieldSpec
+}
+
+type formFieldSpec struct {
+	Key          string
+	Label        string
+	FieldType    string
+	Placeholder  string
+	DefaultValue string
+	Required     bool
+	Options      []formOption
+}
+
+type formOption struct {
+	Value string
+	Label string
+}
+
+var errNoEligibleFormTarget = errors.New("no eligible published form target")
+
+// selectFormTarget chooses the least-submitted published standard form that
+// this persona has not already submitted. Forms are intentionally independent
+// of eligible content rows; form_submit is a first-class §76 action target.
+func (s *Service) selectFormTarget(ctx context.Context, persona personas.PersonaDetail) (*eligibleForm, error) {
+	var userID pgtype.UUID
+	_ = userID.Scan(persona.UserID)
+
+	rows, err := s.db.Reader.Query(ctx, `SELECT f.id, f.space_id, f.name, f.slug, COALESCE(f.description, '')
+		 FROM forms f
+		 WHERE f.status IN ('active', 'published')
+		   AND f.form_type = 'standard'
+		   AND f.is_system = false
+		   AND f.submission_fee_credits <= 0
+		   AND NOT EXISTS (
+		       SELECT 1 FROM form_submissions fs
+		       WHERE fs.form_id = f.id AND fs.user_id = $1
+		   )
+		 ORDER BY (SELECT count(*) FROM form_submissions fs WHERE fs.form_id = f.id) ASC,
+		          f.created_at DESC
+		 LIMIT 10`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list eligible forms: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var form eligibleForm
+		if err := rows.Scan(&form.ID, &form.SpaceID, &form.Name, &form.Slug, &form.Description); err != nil {
+			return nil, err
+		}
+		fields, err := s.loadFormFieldSpecs(ctx, form.ID)
+		if err != nil {
+			return nil, err
+		}
+		form.Fields = fields
+		if len(fields) > 0 && formSchemaSupported(fields) {
+			return &form, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, errNoEligibleFormTarget
+}
+
+func (s *Service) loadFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([]formFieldSpec, error) {
+	rows, err := s.db.Reader.Query(ctx, `SELECT cf.key, cf.label, cf.field_type,
+		       COALESCE(cf.placeholder, ''), COALESCE(cf.default_value, ''), cf.is_required, cf.options
+		 FROM custom_field_group_assignments a
+		 JOIN custom_fields cf ON cf.group_id = a.group_id
+		 WHERE a.entity_class = 'form' AND a.entity_id = $1
+		 ORDER BY cf.position ASC, cf.created_at ASC`, formID)
+	if err != nil {
+		return nil, fmt.Errorf("load form fields: %w", err)
+	}
+	defer rows.Close()
+
+	var fields []formFieldSpec
+	for rows.Next() {
+		var f formFieldSpec
+		var optionsJSON []byte
+		if err := rows.Scan(&f.Key, &f.Label, &f.FieldType, &f.Placeholder, &f.DefaultValue, &f.Required, &optionsJSON); err != nil {
+			return nil, err
+		}
+		f.Options = parseFormOptions(optionsJSON)
+		fields = append(fields, f)
+	}
+	return fields, rows.Err()
+}
+
+func parseFormOptions(raw []byte) []formOption {
+	if len(raw) == 0 {
+		return nil
+	}
+	var objs []struct {
+		Value string `json:"value"`
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal(raw, &objs); err == nil && len(objs) > 0 {
+		out := make([]formOption, 0, len(objs))
+		for _, o := range objs {
+			if o.Value != "" {
+				out = append(out, formOption{Value: o.Value, Label: o.Label})
+			}
+		}
+		return out
+	}
+	var stringsIn []string
+	if err := json.Unmarshal(raw, &stringsIn); err == nil {
+		out := make([]formOption, 0, len(stringsIn))
+		for _, v := range stringsIn {
+			if v != "" {
+				out = append(out, formOption{Value: v, Label: v})
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func formSchemaSupported(fields []formFieldSpec) bool {
+	for _, f := range fields {
+		if !f.Required {
+			continue
+		}
+		switch f.FieldType {
+		case "text", "textarea", "rich_text", "number", "currency", "percentage", "boolean", "date", "datetime", "time", "duration", "select", "suggest", "multiselect", "url", "email", "phone", "color", "rating":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// generateFormValues builds schema-valid values for every supported field.
+// Choice/scalar types are constrained locally; prose fields use the persona
+// text generator with the field label, type, placeholder, and form context so
+// output remains schema-aware rather than generic placeholder text.
+func (s *Service) generateFormValues(ctx context.Context, persona personas.PersonaDetail, form eligibleForm) (map[string]any, string, error) {
+	values := make(map[string]any, len(form.Fields))
+	now := time.Now().UTC()
+
+	for _, f := range form.Fields {
+		var value any
+		switch f.FieldType {
+		case "text", "textarea", "rich_text":
+			if s.generator == nil {
+				if !f.Required {
+					continue
+				}
+				return nil, "", errors.New("persona text generator is not configured")
+			}
+			voicePrompt := ""
+			if persona.VoicePrompt != nil {
+				voicePrompt = *persona.VoicePrompt
+			}
+			schemaContext := fmt.Sprintf("Form: %s\nDescription: %s\nField key: %s\nField label: %s\nField type: %s\nPlaceholder: %s", form.Name, form.Description, f.Key, f.Label, f.FieldType, f.Placeholder)
+			text, err := s.generator.GeneratePersonaText(ctx, PersonaTextInput{
+				ActionType: "form_submit", PersonaName: persona.ProfileName, VoicePrompt: voicePrompt,
+				TargetTitle: form.Name + " — " + f.Label, TargetBody: schemaContext, TargetContentType: "form",
+			})
+			if err != nil {
+				return nil, "", fmt.Errorf("generate form field %q: %w", f.Key, err)
+			}
+			value = strings.TrimSpace(text)
+		case "number", "currency", "percentage":
+			value = 1
+			if f.DefaultValue != "" {
+				var n float64
+				if _, err := fmt.Sscanf(f.DefaultValue, "%g", &n); err == nil {
+					value = n
+				}
+			}
+		case "rating":
+			value = 4
+		case "boolean":
+			value = true
+		case "date":
+			value = now.Format("2006-01-02")
+		case "datetime":
+			value = now.Format(time.RFC3339)
+		case "time":
+			value = now.Format("15:04")
+		case "duration":
+			value = "PT1H"
+		case "select", "suggest":
+			if len(f.Options) == 0 {
+				if f.Required {
+					return nil, "", fmt.Errorf("required choice field %q has no options", f.Key)
+				}
+				continue
+			}
+			value = f.Options[0].Value
+		case "multiselect":
+			if len(f.Options) == 0 {
+				if f.Required {
+					return nil, "", fmt.Errorf("required multiselect field %q has no options", f.Key)
+				}
+				continue
+			}
+			value = []string{f.Options[0].Value}
+		case "url":
+			value = "https://japa.to/"
+			if persona.BackingUsername != "" {
+				value = "https://japa.to/u/" + persona.BackingUsername
+			}
+		case "email":
+			value = "persona+" + persona.ID[:8] + "@bot.internal"
+		case "phone":
+			value = "+10000000000"
+		case "color":
+			value = "#4f46e5"
+		default:
+			if f.Required {
+				return nil, "", fmt.Errorf("unsupported required form field type %q", f.FieldType)
+			}
+			continue
+		}
+		values[f.Key] = value
+	}
+
+	if len(values) == 0 {
+		return nil, "", errors.New("form schema produced no submittable values")
+	}
+	preview, err := json.MarshalIndent(values, "", "  ")
+	if err != nil {
+		return nil, "", err
+	}
+	return values, string(preview), nil
+}
+
 // actionPayload is the JSON blob stored in content_reviews.persona_payload when a
 // persona action is queued. It carries everything DispatchAction needs to
 // route the action to the correct existing endpoint (ADR-077 §5, BUG-010):
@@ -881,9 +1145,32 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 	var userID pgtype.UUID
 	_ = userID.Scan(persona.UserID)
 
-	bodyText, bodyJSON, err := s.buildActionBody(ctx, persona, content, actionType)
-	if err != nil {
-		return reviewID, contentID, payload, err
+	var formTarget *eligibleForm
+	if actionType == "form_submit" {
+		var selectErr error
+		formTarget, selectErr = s.selectFormTarget(ctx, persona)
+		if selectErr != nil {
+			return reviewID, contentID, payload, selectErr
+		}
+	}
+
+	var bodyText string
+	var bodyJSON json.RawMessage
+	if formTarget != nil {
+		var values map[string]any
+		values, bodyText, err = s.generateFormValues(ctx, persona, *formTarget)
+		if err != nil {
+			return reviewID, contentID, payload, err
+		}
+		bodyJSON, err = json.Marshal(values)
+		if err != nil {
+			return reviewID, contentID, payload, fmt.Errorf("marshal form field values: %w", err)
+		}
+	} else {
+		bodyText, bodyJSON, err = s.buildActionBody(ctx, persona, content, actionType)
+		if err != nil {
+			return reviewID, contentID, payload, err
+		}
 	}
 
 	// Build the action payload that DispatchAction will read back after
@@ -916,7 +1203,10 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		payload.TargetEntityType = "content"
 		payload.TargetEntityID = content.ID.String()
 	case "form_submit":
-		return reviewID, contentID, payload, errors.New("form_submit has no eligible form target")
+		if formTarget == nil {
+			return reviewID, contentID, payload, errNoEligibleFormTarget
+		}
+		payload.TargetFormID = formTarget.ID.String()
 	}
 
 	payloadJSON, err := json.Marshal(payload)
@@ -967,7 +1257,8 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 			   AND COALESCE(cr.persona_payload->>'target_entity_id', '') = $4
 			   AND COALESCE(cr.persona_payload->>'target_space_id', '') = $5
 			   AND COALESCE(cr.persona_payload->>'reaction_key', '') = $6
-		 )`, userID, actionType, payload.TargetContentID, payload.TargetEntityID, payload.TargetSpaceID, payload.ReactionKey).Scan(&duplicate); err != nil {
+			   AND COALESCE(cr.persona_payload->>'target_form_id', '') = $7
+		 )`, userID, actionType, payload.TargetContentID, payload.TargetEntityID, payload.TargetSpaceID, payload.ReactionKey, payload.TargetFormID).Scan(&duplicate); err != nil {
 			return fmt.Errorf("check duplicate persona action: %w", err)
 		}
 		if duplicate {

@@ -5817,6 +5817,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				content:  contentService,
 				forum:    forumService,
 				cf:       cfService,
+				enqueuer: taskEnqueuer,
 			})
 			// Wire mention notification dispatch for forum threads and replies
 			// (Section 15 / ADR-029). Fire-and-forget per Rule 8.
@@ -6605,7 +6606,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/escrows", stablecoinHandlers.AdminListEscrows)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
 				Get("/admin/escrows/{id}", stablecoinHandlers.AdminGetEscrow)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate"), mw.IdempotencyMiddleware(vkClient.Redis(), settingsService)).
 				Post("/admin/escrows/{id}/arbitrate", stablecoinHandlers.AdminArbitrateEscrow)
 
 			// Advertising routes (Section 25 — Ad Placement)
@@ -11899,6 +11900,7 @@ type personaActionDispatcher struct {
 	content  *content.Service
 	forum    *forum.Service
 	cf       *customfields.Service
+	enqueuer *worker.Enqueuer
 }
 
 func (d *personaActionDispatcher) CreateComment(ctx context.Context, personaUserID, targetContentID pgtype.UUID, body []byte) (pgtype.UUID, error) {
@@ -11973,10 +11975,31 @@ func (d *personaActionDispatcher) SubmitForm(ctx context.Context, personaUserID,
 
 		UserID:      personaUserID,
 		FieldValues: valuesJSON,
-		Status:      "submitted",
+		Status:      "new",
 	})
 	if err != nil {
 		return pgtype.UUID{}, err
+	}
+
+	// Match the public submission endpoint's workflow behavior: form
+	// triggers are fan-out work and must fire for persona submissions too.
+	if d.enqueuer != nil {
+		triggerPayload, marshalErr := json.Marshal(struct {
+			SubmissionID string `json:"submission_id"`
+			FormID       string `json:"form_id"`
+			UserID       string `json:"user_id,omitempty"`
+			FieldValues  []byte `json:"field_values"`
+		}{
+			SubmissionID: sub.ID.String(),
+			FormID:       formID.String(),
+			UserID:       personaUserID.String(),
+			FieldValues:  valuesJSON,
+		})
+		if marshalErr == nil {
+			if enqueueErr := d.enqueuer.Enqueue(worker.TypeFormFireSubmissionTriggers, triggerPayload); enqueueErr != nil {
+				slog.Warn("participation: enqueue form triggers failed", "submission_id", sub.ID.String(), "error", enqueueErr)
+			}
+		}
 	}
 
 	return sub.ID, nil

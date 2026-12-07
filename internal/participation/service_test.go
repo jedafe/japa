@@ -85,3 +85,23 @@ func TestPersonaActionTitleUsesFirstGeneratedQuestionLine(t *testing.T) {
 		t.Fatalf("forum question title was not bounded: len=%d", len(got))
 	}
 }
+
+func TestFormSchemaSupportAndOptionParsing(t *testing.T) {
+	fields := []formFieldSpec{{Key: "kind", Label: "Kind", FieldType: "select", Required: true}}
+	if !formSchemaSupported(fields) {
+		t.Fatal("schema-backed select field should be supported")
+	}
+	fields[0].FieldType = "reference"
+	if formSchemaSupported(fields) {
+		t.Fatal("required reference fields are not schema-generatable and must be skipped")
+	}
+
+	opts := parseFormOptions([]byte(`[{"value":"visa","label":"Visa"}]`))
+	if len(opts) != 1 || opts[0].Value != "visa" {
+		t.Fatalf("object options not parsed: %+v", opts)
+	}
+	opts = parseFormOptions([]byte(`["visa"]`))
+	if len(opts) != 1 || opts[0].Value != "visa" {
+		t.Fatalf("string options not parsed: %+v", opts)
+	}
+}
