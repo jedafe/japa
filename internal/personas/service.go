@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/rbac"
 )
 
 // Disclosure / autonomy / status constants — mirror the CHECK constraints on
@@ -482,6 +483,19 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 		if err := q.DeleteUsernameRedirectByName(ctx, in.Slug); err != nil {
 			results[i] = ProvisionResult{Input: in, Error: err.Error()}
 			return results, fmt.Errorf("personas: input %d: release username redirect: %w", i, err)
+		}
+
+		// 1b. Persona backing accounts act as ordinary community members (§68).
+		// Join the base members group in the same provisioning transaction so
+		// RBAC and field-level form visibility work exactly like a real member.
+		membersGroup, err := q.GetUserGroupBySlug(ctx, rbac.SystemGroupMembers)
+		if err != nil {
+			results[i] = ProvisionResult{Input: in, Error: err.Error()}
+			return results, fmt.Errorf("personas: input %d: load members group: %w", i, err)
+		}
+		if err := q.AddUserToGroup(ctx, gen.AddUserToGroupParams{UserID: user.ID, GroupID: membersGroup.ID}); err != nil {
+			results[i] = ProvisionResult{Input: in, Error: err.Error()}
+			return results, fmt.Errorf("personas: input %d: join members group: %w", i, err)
 		}
 
 		// 2. Create the user profile byline (display_name + bio) for the bot.

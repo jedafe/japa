@@ -1152,86 +1152,14 @@ func (s *Service) validateFormDispatchTarget(ctx context.Context, formID pgtype.
 	if len(fields) == 0 {
 		return errors.New("form target no longer has a schema")
 	}
-
-	return validateFormValuesAgainstSchema(fields, values)
-}
-
-func validateFormValuesAgainstSchema(fields []formFieldSpec, values map[string]any) error {
-	visible, stepHidden := formVisibility(fields, values)
-	values = visibleFormValues(fields, values)
-	byKey := make(map[string]formFieldSpec, len(fields))
-	for _, f := range fields {
-		byKey[f.Key] = f
+	if !formSchemaSupported(fields) {
+		return errors.New("form target schema now contains unsupported required field types")
 	}
 
-	for key := range values {
-		if _, ok := byKey[key]; !ok {
-			return fmt.Errorf("field %q is not in the current form schema", key)
-		}
-	}
-
-	for _, f := range fields {
-		if !visible[f.Key] || stepHidden[f.StepKey] {
-			continue
-		}
-		value, present := values[f.Key]
-		if !present || emptyFormValue(value) {
-			if f.Required {
-				return fmt.Errorf("required field %q is empty", f.Key)
-			}
-			continue
-		}
-
-		switch f.FieldType {
-		case "select":
-			v, ok := value.(string)
-			if !ok || (len(f.Options) > 0 && !formOptionValues(f.Options)[v]) {
-				return fmt.Errorf("field %q is not a valid select option", f.Key)
-			}
-		case "multiselect":
-			var items []string
-			switch typed := value.(type) {
-			case string:
-				items = []string{typed}
-			case []string:
-				items = typed
-			case []any:
-				for _, item := range typed {
-					str, _ := item.(string)
-					items = append(items, str)
-				}
-			default:
-				return fmt.Errorf("field %q is not a valid multiselect value", f.Key)
-			}
-			allowed := formOptionValues(f.Options)
-			for _, item := range items {
-				if len(f.Options) > 0 && !allowed[item] {
-					return fmt.Errorf("field %q contains an invalid multiselect option", f.Key)
-				}
-			}
-		case "email":
-			v, _ := value.(string)
-			if !strings.Contains(v, "@") || !strings.Contains(v, ".") {
-				return fmt.Errorf("field %q is not a valid email", f.Key)
-			}
-		case "url":
-			v, _ := value.(string)
-			if !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
-				return fmt.Errorf("field %q is not a valid URL", f.Key)
-			}
-		case "boolean":
-			if _, ok := value.(bool); !ok {
-				return fmt.Errorf("field %q is not a boolean", f.Key)
-			}
-		case "number", "currency", "percentage", "rating":
-			switch value.(type) {
-			case float64, float32, int, int64, int32, json.Number:
-			default:
-				return fmt.Errorf("field %q is not numeric", f.Key)
-			}
-		}
-	}
-
+	// Value correctness is intentionally not re-implemented here. The dispatcher
+	// invokes customfields.Service.ValidateFormSubmission immediately before
+	// persistence so RBAC, ADR-137 visibility, canonicalization, rich_text
+	// sanitization, and type validation exactly match the public endpoint.
 	return nil
 }
 
@@ -1284,22 +1212,6 @@ func visibleFormValues(fields []formFieldSpec, values map[string]any) map[string
 	return out
 }
 
-func emptyFormValue(value any) bool {
-	if value == nil {
-		return true
-	}
-	switch v := value.(type) {
-	case string:
-		return strings.TrimSpace(v) == ""
-	case []any:
-		return len(v) == 0
-	case []string:
-		return len(v) == 0
-	default:
-		return false
-	}
-}
-
 // formChoiceIndex distributes choice answers deterministically across personas
 // instead of making every synthetic submission select the first option.
 func formChoiceIndex(personaID, fieldKey string, optionCount int) int {
@@ -1308,14 +1220,6 @@ func formChoiceIndex(personaID, fieldKey string, optionCount int) int {
 	}
 	sum := sha256.Sum256([]byte(personaID + ":" + fieldKey))
 	return int(sum[0]) % optionCount
-}
-
-func formOptionValues(options []formOption) map[string]bool {
-	out := make(map[string]bool, len(options))
-	for _, option := range options {
-		out[option.Value] = true
-	}
-	return out
 }
 
 // personaRAGContext retrieves scoped knowledge context for generation. RAG

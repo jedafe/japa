@@ -11898,12 +11898,21 @@ func (a *mutualAidDMAdapter) SendMessage(
 // interface (ADR-077 §5, BUG-010). It is defined here in the server package
 // so the participation package does not need to import those five packages —
 // the dependency is inverted via the interface.
+// personaFormSubmissionStore is the exact shared form-validation/write surface
+// persona dispatch uses. Kept narrow so dispatch tests can prove canonical
+// validation runs before persistence.
+type personaFormSubmissionStore interface {
+	GetForm(ctx context.Context, id pgtype.UUID) (gen.GetFormByIDRow, error)
+	ValidateFormSubmission(ctx context.Context, form gen.GetFormByIDRow, fieldValues map[string]any) (string, bool)
+	CreateFormSubmission(ctx context.Context, params gen.CreateFormSubmissionParams) (gen.CreateFormSubmissionRow, error)
+}
+
 type personaActionDispatcher struct {
 	comments *comments.Service
 	follows  *follows.Service
 	content  *content.Service
 	forum    *forum.Service
-	cf       *customfields.Service
+	cf       personaFormSubmissionStore
 	enqueuer *worker.Enqueuer
 }
 
@@ -11969,6 +11978,19 @@ func (d *personaActionDispatcher) CreateBookmark(ctx context.Context, personaUse
 }
 
 func (d *personaActionDispatcher) SubmitForm(ctx context.Context, personaUserID, formID pgtype.UUID, fieldValues map[string]any) (pgtype.UUID, error) {
+	form, err := d.cf.GetForm(ctx, formID)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("load form for validation: %w", err)
+	}
+
+	// Run the exact shared §06 submission validation pipeline as the backing
+	// user, not as a guest: field RBAC, ADR-137 visibility, choice canonicalization,
+	// type checks, and rich_text sanitization all match public submissions.
+	validationCtx := context.WithValue(ctx, auth.UserContextKey, &auth.AuthenticatedUser{UserID: personaUserID})
+	if msg, ok := d.cf.ValidateFormSubmission(validationCtx, form, fieldValues); !ok {
+		return pgtype.UUID{}, fmt.Errorf("form submission validation failed: %s", msg)
+	}
+
 	valuesJSON, err := json.Marshal(fieldValues)
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("marshal field values: %w", err)

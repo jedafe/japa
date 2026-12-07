@@ -158,13 +158,8 @@ func TestGenerateAndValidateFormValues(t *testing.T) {
 	if preview == "" || values["why_join"] == "" || values["attendance"] != "attending" || values["guests"] != 1 {
 		t.Fatalf("unexpected generated values: %#v", values)
 	}
-	if err := validateFormValuesAgainstSchema(form.Fields, values); err != nil {
-		t.Fatalf("generated values failed schema validation: %v", err)
-	}
-
-	delete(values, "why_join")
-	if err := validateFormValuesAgainstSchema(form.Fields, values); err == nil {
-		t.Fatal("schema validation must reject a missing required field")
+	if visible := visibleFormValues(form.Fields, values); len(visible) != len(values) {
+		t.Fatalf("generated visible projection dropped values unexpectedly: %#v", visible)
 	}
 }
 
@@ -193,8 +188,5 @@ func TestVisibleFormValuesDropsHiddenRequiredFields(t *testing.T) {
 	visible := visibleFormValues(fields, map[string]any{"attending": "no", "details": "hidden stale answer"})
 	if len(visible) != 1 || visible["attending"] != "no" {
 		t.Fatalf("hidden field was not dropped: %#v", visible)
-	}
-	if err := validateFormValuesAgainstSchema(fields, map[string]any{"attending": "no"}); err != nil {
-		t.Fatalf("hidden required field should not be required: %v", err)
 	}
 }

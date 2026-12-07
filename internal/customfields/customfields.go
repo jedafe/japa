@@ -639,6 +639,12 @@ type Service struct {
 	write *gen.Queries
 	pool  *pgxpool.Pool
 	cache valkeycompat.Cmdable // optional Valkey client for field-permission caching (BUG-016)
+
+	// rbac and richTextSanitizer are submission-validation dependencies. They
+	// live on Service so non-HTTP producers use exactly the same write pipeline
+	// as the public handler.
+	rbac              SuperAdminChecker
+	richTextSanitizer RichTextSanitizer
 }
 
 // NewService creates a Service backed by the given database pool.
@@ -656,6 +662,16 @@ func NewService(database *db.DB) *Service {
 // default), every call hits the DB directly — the pre-cache behavior.
 func (s *Service) SetCache(rdb valkeycompat.Cmdable) {
 	s.cache = rdb
+}
+
+// SetRBAC wires field-level visibility enforcement for shared form-submission
+// validation. Nil disables the gate only in tests.
+func (s *Service) SetRBAC(r SuperAdminChecker) { s.rbac = r }
+
+// SetRichTextSanitizer wires the HTML scrubber used before rich_text form
+// values are persisted. Nil is test-only.
+func (s *Service) SetRichTextSanitizer(sanitizer RichTextSanitizer) {
+	s.richTextSanitizer = sanitizer
 }
 
 // GetCustomFieldByKey looks up a custom field definition by its key within
