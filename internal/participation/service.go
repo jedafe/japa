@@ -984,8 +984,7 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 		       WHERE fs.form_id = f.id AND fs.user_id = $1
 		   )
 		 ORDER BY (SELECT count(*) FROM form_submissions fs WHERE fs.form_id = f.id) ASC,
-		          f.created_at DESC
-		 LIMIT 10`, userID, policy.EligibleFormSlugs)
+		          f.created_at DESC`, userID, policy.EligibleFormSlugs)
 	if err != nil {
 		return nil, fmt.Errorf("list eligible forms: %w", err)
 	}
@@ -1333,15 +1332,16 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 // actionPayload is the JSON blob stored in content_reviews.persona_payload when a
 // persona action is queued. It carries everything DispatchAction needs to
 // route the action to the correct existing endpoint (ADR-077 §5, BUG-010):
-// - action_type: the orchestration verb (comment, follow, react, ...)
-// - target_content_id: the content the persona is engaging with
-// - target_space_id: the space for forum_question thread creation
-// - target_thread_id: the forum thread for forum_answer replies
-// - target_entity_type: the polymorphic entity type for follow/react/bookmark
-// - target_entity_id: the polymorphic entity ID for follow/react/bookmark
-// - target_form_id: the form ID for form_submit
-// - reaction_key: the reaction key for react
-// - body: the AI-generated TipTap JSON body for content-bearing actions.
+//   - action_type: the orchestration verb (comment, follow, react, ...)
+//   - target_content_id: the content the persona is engaging with
+//   - target_space_id: the space for forum_question thread creation
+//   - target_thread_id: the forum thread for forum_answer replies
+//   - target_entity_type: the polymorphic entity type for follow/react/bookmark
+//   - target_entity_id: the polymorphic entity ID for follow/react/bookmark
+//   - target_form_id: the form ID for form_submit
+//   - reaction_key: the reaction key for react
+//   - body: TipTap JSON for content-bearing actions; schema-keyed field values
+//     for form_submit.
 type actionPayload struct {
 	ActionType       string          `json:"action_type"`
 	TargetContentID  string          `json:"target_content_id,omitempty"`
