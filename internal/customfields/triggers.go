@@ -127,9 +127,11 @@ type TriggerEmail struct {
 // misconfigured send_webhook should not prevent an assign_user_group from
 // firing. Errors that prevent loading the triggers themselves are returned.
 //
-// Idempotency: each trigger type's backing service is responsible for
-// deduplicating on submissionID (e.g. AddUserToGroup is idempotent via the
-// unique membership constraint).
+// Idempotency/retry: successful triggers are marked complete per
+// (submission, trigger); returning an error lets Asynq retry failed triggers
+// without refiring completed ones. External receivers must still treat
+// webhook deliveries as at-least-once because a timeout can occur after the
+// receiver processed the request.
 func (d *TriggerDispatcher) FireSubmissionTriggers(
 	ctx context.Context,
 	submissionID, formID pgtype.UUID,
@@ -151,27 +153,40 @@ func (d *TriggerDispatcher) FireSubmissionTriggers(
 		_ = json.Unmarshal(fieldValues, &values)
 	}
 
+	var failures []error
+
 	for _, trig := range triggers {
-		// CF-B3: dedupe per (submission, trigger) — a redelivered Asynq task
-		// must not send the same email/webhook/ticket twice. Best-effort:
-		// when no cache is configured (tests) every trigger fires.
+		// CF-B3: dedupe per (submission, trigger) after successful completion.
+		// Marking before dispatch suppressed transient failures for 24h; instead,
+		// successes are marked so an Asynq retry skips them while failures are
+		// retried. Cache errors fail open so a Valkey outage does not disable
+		// workflow delivery.
+		var completionKey string
 		if d.service.cache != nil {
-			key := valkey.MustKey("form_trigger_fired:%s:%s", submissionID.String(), trig.ID.String())
-			if acquired, err := d.service.cache.SetNX(ctx, key, "1", 24*time.Hour).Result(); err == nil && !acquired {
+			completionKey = valkey.MustKey("form_trigger_fired:%s:%s", submissionID.String(), trig.ID.String())
+			if fired, err := d.service.cache.Get(ctx, completionKey).Result(); err == nil && fired == "1" {
 				continue
 			}
 		}
 
 		if err := d.dispatchOne(ctx, trig, submissionID, submitterUserID, values); err != nil {
+			failures = append(failures, fmt.Errorf("%s %s: %w", trig.TriggerType, trig.ID.String(), err))
 			slog.Warn("customfields: form trigger failed",
 				"submission_id", submissionID.String(),
 				"trigger_type", trig.TriggerType,
 				"trigger_id", trig.ID.String(),
 				"error", err)
+			continue
+		}
+
+		if completionKey != "" {
+			if err := d.service.cache.Set(ctx, completionKey, "1", 24*time.Hour).Err(); err != nil {
+				slog.Warn("customfields: form trigger completion marker failed", "trigger_id", trig.ID.String(), "error", err)
+			}
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 // dispatchOne fires a single trigger by type.

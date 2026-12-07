@@ -20,14 +20,14 @@ func (f *fakePersonaFormStore) GetForm(context.Context, pgtype.UUID) (gen.GetFor
 	return gen.GetFormByIDRow{}, nil
 }
 
-func (f *fakePersonaFormStore) ValidateFormSubmission(ctx context.Context, _ gen.GetFormByIDRow, values map[string]any) (string, bool) {
+func (f *fakePersonaFormStore) ValidateFormSubmission(ctx context.Context, _ gen.GetFormByIDRow, values map[string]any) (string, bool, error) {
 	f.validateCalled = true
 	if user := auth.FromContext(ctx); user != nil {
 		f.actor = user.UserID
 	}
 	// Emulate the canonical pipeline mutating choice values to their stored form.
 	values["category"] = "general"
-	return "", true
+	return "", true, nil
 }
 
 func (f *fakePersonaFormStore) CreateFormSubmission(_ context.Context, params gen.CreateFormSubmissionParams) (gen.CreateFormSubmissionRow, error) {

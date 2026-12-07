@@ -107,7 +107,7 @@
 		steps.filter(
 			(s) =>
 				!jumpHidden.has(s.id) &&
-				stepVisible(s.config, evalValues) &&
+				stepVisible(s.config, evalAnswers) &&
 				(s.fields.length === 0 || s.fields.some((f) => visibleFieldIds.has(f.id)))
 		)
 	);

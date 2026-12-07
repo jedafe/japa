@@ -99,3 +99,27 @@ func TestValidateFormValuesRequiredAndTypedFields(t *testing.T) {
 		t.Fatalf("valid typed values rejected: %s", msg)
 	}
 }
+
+func TestCanonicalAnswersNormalizesStringSliceMultiselect(t *testing.T) {
+	t.Parallel()
+
+	field := fieldDef{
+		Label: "Pets", Key: "pets", FieldType: FieldTypeMultiselect,
+		Options: []byte(`[{"value":"dog","label":"Dog"},{"value":"cat","label":"Cat"}]`),
+	}
+	got := canonicalAnswers([]fieldDef{field}, map[string]any{"pets": []string{"Dog", "cat"}})
+	arr, ok := got["pets"].([]any)
+	if !ok || len(arr) != 2 || arr[0] != "dog" || arr[1] != "cat" {
+		t.Fatalf("canonical string-slice multiselect = %#v, want canonical []any values", got["pets"])
+	}
+}
+
+func TestValidateFormValuesEmptyMapStillRequiresVisibleFields(t *testing.T) {
+	t.Parallel()
+
+	defs := []fieldDef{{Label: "Name", Key: "name", FieldType: FieldTypeText, IsRequired: true}}
+	msg, ok := validateFormValues(defs, nil, map[string]any{}, nil)
+	if ok || !strings.Contains(msg, "required") {
+		t.Fatalf("empty submission result = (%q,%v), want required rejection", msg, ok)
+	}
+}

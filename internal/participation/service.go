@@ -613,6 +613,22 @@ func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPa
 			_ = json.Unmarshal(payload.Body, &fieldValues)
 		}
 
+		// Persona form targets are selected only while unsubmitted. Re-check at
+		// dispatch time: a human/other workflow may have submitted during review,
+		// and an Asynq redelivery after a partially successful first attempt must
+		// not create a duplicate submission. Reuse the existing row as the action
+		// result in either case.
+		var existingSubmissionID pgtype.UUID
+		existingErr := s.db.Reader.QueryRow(ctx, `SELECT id FROM form_submissions
+			 WHERE form_id = $1 AND user_id = $2
+			 ORDER BY created_at DESC LIMIT 1`, targetFormID, personaUserID).Scan(&existingSubmissionID)
+		switch {
+		case existingErr == nil && existingSubmissionID.Valid:
+			return "form_submission", existingSubmissionID, nil
+		case existingErr != nil && !errors.Is(existingErr, pgx.ErrNoRows):
+			return "form_submission", pgtype.UUID{}, fmt.Errorf("check existing form submission: %w", existingErr)
+		}
+
 		if err := s.validateFormDispatchTarget(ctx, targetFormID, fieldValues); err != nil {
 			return "form_submission", pgtype.UUID{}, err
 		}
@@ -1042,20 +1058,31 @@ func (s *Service) loadFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([
 	rows, err := s.db.Reader.Query(ctx, `SELECT key, step_key, step_config, config, label, field_type, placeholder, default_value, is_required, options FROM (
 		 SELECT cf.key, cf.label, cf.field_type,
 		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
-		       cf.is_required, cf.options, cf.position, cf.created_at, '' AS step_key, NULL::jsonb AS step_config, cf.config
-		 FROM custom_field_group_assignments a
-		 JOIN custom_fields cf ON cf.group_id = a.group_id
-		 WHERE a.entity_class = 'form' AND a.entity_id = $1
+		       cf.is_required, cf.options, cf.position, cf.created_at, '' AS step_key, NULL::jsonb AS step_config, cf.config,
+		       0 AS branch, 0 AS step_position
+		 FROM custom_fields cf
+		 JOIN LATERAL (
+		   SELECT a.group_id FROM custom_field_group_assignments a
+		   WHERE a.entity_class = 'form' AND (a.entity_id = $1 OR a.entity_id IS NULL)
+		   ORDER BY (a.entity_id IS NOT NULL) DESC, a.position ASC, a.created_at ASC, a.id ASC
+		   LIMIT 1
+		 ) af ON cf.group_id = af.group_id
 		 UNION ALL
 		 SELECT cf.key, cf.label, cf.field_type,
 		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
-		       cf.is_required, cf.options, (st.position * 1000 + cf.position) AS position, cf.created_at, st.id::text AS step_key, st.config AS step_config, cf.config
+		       cf.is_required, cf.options, cf.position, cf.created_at, st.id::text AS step_key, st.config AS step_config, cf.config,
+		       1 AS branch, st.position AS step_position
 		 FROM form_steps st
-		 JOIN custom_field_group_assignments a ON a.entity_class = 'form_step' AND a.entity_id = st.id
-		 JOIN custom_fields cf ON cf.group_id = a.group_id
+		 JOIN LATERAL (
+		   SELECT a.group_id FROM custom_field_group_assignments a
+		   WHERE a.entity_class = 'form_step' AND (a.entity_id = st.id OR a.entity_id IS NULL)
+		   ORDER BY (a.entity_id IS NOT NULL) DESC, a.position ASC, a.created_at ASC, a.id ASC
+		   LIMIT 1
+		 ) ast ON TRUE
+		 JOIN custom_fields cf ON cf.group_id = ast.group_id
 		 WHERE st.form_id = $1
 		) fields
-		 ORDER BY position ASC, created_at ASC`, formID)
+		 ORDER BY branch ASC, step_position ASC, position ASC, created_at ASC`, formID)
 	if err != nil {
 		return nil, fmt.Errorf("load form fields: %w", err)
 	}
@@ -1318,7 +1345,7 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 				}
 				continue
 			}
-			value = []string{f.Options[formChoiceIndex(persona.ID, f.Key, len(f.Options))].Value}
+			value = []any{f.Options[formChoiceIndex(persona.ID, f.Key, len(f.Options))].Value}
 		case "url":
 			value = "https://japa.to/"
 			if persona.BackingUsername != "" {

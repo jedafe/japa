@@ -100,6 +100,7 @@ var idempotentTasks = map[string]bool{
 	TypeSearchReindexAll:                true, // collapse repeat full-resync enqueues (same payload)
 	TypeSearchReindexSpaceEntities:      true, // collapse repeat fan-outs for the same space_id
 	TypeMaintenanceUpdateGeoIPDB:        true, // §37 — multi-replica boots each enqueue a DB-missing update; one download is enough and both targets share a .tmp path
+	TypeFormFireSubmissionTriggers:      true, // §06 — collapse duplicate workflow fan-outs for the same submission payload
 }
 
 func taskDefaults(taskType string) []asynq.Option {
@@ -110,7 +111,7 @@ func taskDefaults(taskType string) []asynq.Option {
 		ttl := 1 * time.Hour
 
 		switch taskType {
-		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission:
+		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission, TypeFormFireSubmissionTriggers:
 			ttl = 24 * time.Hour
 		}
 

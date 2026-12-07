@@ -11903,7 +11903,7 @@ func (a *mutualAidDMAdapter) SendMessage(
 // validation runs before persistence.
 type personaFormSubmissionStore interface {
 	GetForm(ctx context.Context, id pgtype.UUID) (gen.GetFormByIDRow, error)
-	ValidateFormSubmission(ctx context.Context, form gen.GetFormByIDRow, fieldValues map[string]any) (string, bool)
+	ValidateFormSubmission(ctx context.Context, form gen.GetFormByIDRow, fieldValues map[string]any) (string, bool, error)
 	CreateFormSubmission(ctx context.Context, params gen.CreateFormSubmissionParams) (gen.CreateFormSubmissionRow, error)
 }
 
@@ -11987,7 +11987,11 @@ func (d *personaActionDispatcher) SubmitForm(ctx context.Context, personaUserID,
 	// user, not as a guest: field RBAC, ADR-137 visibility, choice canonicalization,
 	// type checks, and rich_text sanitization all match public submissions.
 	validationCtx := context.WithValue(ctx, auth.UserContextKey, &auth.AuthenticatedUser{UserID: personaUserID})
-	if msg, ok := d.cf.ValidateFormSubmission(validationCtx, form, fieldValues); !ok {
+	msg, valid, validationErr := d.cf.ValidateFormSubmission(validationCtx, form, fieldValues)
+	if validationErr != nil {
+		return pgtype.UUID{}, fmt.Errorf("validate form submission: %w", validationErr)
+	}
+	if !valid {
 		return pgtype.UUID{}, fmt.Errorf("form submission validation failed: %s", msg)
 	}
 

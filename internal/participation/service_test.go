@@ -163,6 +163,20 @@ func TestGenerateAndValidateFormValues(t *testing.T) {
 	}
 }
 
+func TestGenerateFormValuesMultiselectUsesJSONShape(t *testing.T) {
+	svc := &Service{generator: stubPersonaTextGenerator{text: "x"}}
+	form := eligibleForm{Fields: []formFieldSpec{
+		{Key: "needs", Label: "Needs", FieldType: "multiselect", Required: true, Options: []formOption{{Value: "housing", Label: "Housing"}}},
+	}}
+	values, _, err := svc.generateFormValues(context.Background(), personasDetailForFormTest(), form)
+	if err != nil {
+		t.Fatalf("generateFormValues: %v", err)
+	}
+	if _, ok := values["needs"].([]any); !ok {
+		t.Fatalf("generated multiselect uses %T, want []any so formlogic contains evaluates", values["needs"])
+	}
+}
+
 func personasDetailForFormTest() personas.PersonaDetail {
 	return personas.PersonaDetail{ID: "12345678-1234-1234-1234-123456789abc", BackingUsername: "test-persona", ProfileName: "Test Persona"}
 }

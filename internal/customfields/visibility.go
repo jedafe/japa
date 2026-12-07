@@ -79,6 +79,13 @@ func canonicalMulti(f fieldDef, v any) any {
 		}
 
 		return norm
+	case []string:
+		norm := make([]any, len(arr))
+		for i, item := range arr {
+			norm[i] = NormalizeChoiceValue(f.Options, item)
+		}
+
+		return norm
 	}
 
 	return v

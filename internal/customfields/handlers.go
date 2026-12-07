@@ -2785,19 +2785,28 @@ func (h *Handlers) SubmitForm(w http.ResponseWriter, r *http.Request) {
 
 	// BUG-002: validate field_values against the form's field definitions
 	// (required fields, type validation, unknown keys). Also sanitizes
-	// rich_text HTML (BUG-001) in-place. When the form has no field
-	// definitions, validation is skipped (lenient posture for legacy forms).
-	if req.FieldValues != nil {
-		if msg, ok := h.Service.ValidateFormSubmission(r.Context(), form, req.FieldValues); !ok {
-			errpkg.WriteError(w, http.StatusBadRequest, "invalid_field_values", msg)
-			return
-		}
-		// Re-marshal in case rich_text values were sanitized in-place.
-		fieldValues, err = json.Marshal(req.FieldValues)
-		if err != nil {
-			errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "field_values could not be serialized after validation")
-			return
-		}
+	// rich_text HTML (BUG-001) in-place. An omitted/null field_values object is
+	// an empty object, not a validation bypass: required fields must still fail.
+	// Forms with no field definitions remain lenient for legacy flows.
+	if req.FieldValues == nil {
+		req.FieldValues = map[string]any{}
+	}
+	msg, valid, validationErr := h.Service.ValidateFormSubmission(r.Context(), form, req.FieldValues)
+	if validationErr != nil {
+		slog.Error("customfields: form submission validation failed", "form_id", form.ID.String(), "error", validationErr)
+		errpkg.WriteError(w, http.StatusInternalServerError, "validation_failed", "Could not validate form fields")
+		return
+	}
+	if !valid {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_field_values", msg)
+		return
+	}
+	// Re-marshal because validation canonicalizes choices, drops hidden values,
+	// and sanitizes rich_text in-place.
+	fieldValues, err = json.Marshal(req.FieldValues)
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "field_values could not be serialized after validation")
+		return
 	}
 
 	// Determine the fee: use the form's submission_fee_credits, or override
@@ -3006,8 +3015,8 @@ func (h *Handlers) enqueueFormTriggers(formID, submissionID, userID pgtype.UUID,
 		payload["user_id"] = userID.String()
 	}
 
-	// field_values is included as a raw JSON fragment so the worker can pass
-	// it through to the trigger dispatcher without re-parsing.
+	// field_values is carried in the task payload so the worker can pass
+	// it through to the trigger dispatcher without a database reload.
 	payloadBytes, err := json.Marshal(struct {
 		SubmissionID string `json:"submission_id"`
 
@@ -3027,7 +3036,7 @@ func (h *Handlers) enqueueFormTriggers(formID, submissionID, userID pgtype.UUID,
 	}
 
 	task := asynq.NewTask(worker.TypeFormFireSubmissionTriggers, payloadBytes)
-	if _, err := h.AsynqClient.Enqueue(task, asynq.Queue(worker.QueueForTask(worker.TypeFormFireSubmissionTriggers))); err != nil {
+	if _, err := h.AsynqClient.Enqueue(task, worker.TaskOpts(worker.TypeFormFireSubmissionTriggers)...); err != nil {
 		slog.Warn("customfields: enqueuing form trigger task", "submission_id", submissionID.String(), "error", err)
 	}
 }

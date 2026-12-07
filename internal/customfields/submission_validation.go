@@ -7,7 +7,6 @@ package customfields
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	neturl "net/url"
 	"strings"
 
@@ -27,17 +26,17 @@ import (
 // accepted for API callers. The map is mutated in-place: rich_text values
 // are replaced with their sanitized versions.
 // // Returns an error message and false when validation fails, or "" and true
-// when it passes. When the form has no field definitions (e.g. a legacy
+// when it passes. The error return is reserved for infrastructure failures;
+// schema/permission loading must fail closed rather than bypass validation.
+// When the form has no field definitions (e.g. a legacy
 // form with no assigned field group), validation is skipped — all values
 // are accepted — to avoid breaking existing flows.
-func (s *Service) ValidateFormSubmission(ctx context.Context, form gen.GetFormByIDRow, fieldValues map[string]any) (string, bool) {
+func (s *Service) ValidateFormSubmission(ctx context.Context, form gen.GetFormByIDRow, fieldValues map[string]any) (string, bool, error) {
 	fields, err := s.GetFormFields(ctx, form.ID)
 	if err != nil {
-		// If we can't load fields, don't block the submission — log and
-		// proceed. This matches the lenient posture for forms with no
-		// field definitions.
-		slog.Warn("customfields: loading form fields for validation", "form_id", form.ID.String(), "error", err)
-		return "", true
+		// Schema loading failure is infrastructural, not a lenient legacy-form
+		// case. Failing open here would let callers bypass every write rule.
+		return "", false, fmt.Errorf("loading form fields for validation: %w", err)
 	}
 
 	// CF-A1: multi-step forms keep their fields on per-step groups —
@@ -46,23 +45,27 @@ func (s *Service) ValidateFormSubmission(ctx context.Context, form gen.GetFormBy
 	// step-level visibility (step visible_if + jump intervals).
 	var stepRows []gen.FormStep
 
-	fieldStep := make(map[string]string)
+	fieldStep := make(map[pgtype.UUID]string)
 	if form.IsMultiStep {
-		if steps, sErr := s.ListFormSteps(ctx, form.ID); sErr == nil {
-			stepRows = steps
-			for _, st := range steps {
-				if sfs, sfErr := s.GetStepFields(ctx, st.ID); sfErr == nil {
-					for _, sf := range sfs {
-						fieldStep[sf.Key] = st.ID.String()
-					}
-					fields = append(fields, sfs...)
-				}
+		steps, sErr := s.ListFormSteps(ctx, form.ID)
+		if sErr != nil {
+			return "", false, fmt.Errorf("loading form steps for validation: %w", sErr)
+		}
+		stepRows = steps
+		for _, st := range steps {
+			sfs, sfErr := s.GetStepFields(ctx, st.ID)
+			if sfErr != nil {
+				return "", false, fmt.Errorf("loading step fields for validation: %w", sfErr)
 			}
+			for _, sf := range sfs {
+				fieldStep[sf.ID] = st.ID.String()
+			}
+			fields = append(fields, sfs...)
 		}
 	}
 
 	if len(fields) == 0 {
-		return "", true
+		return "", true, nil
 	}
 
 	// CF-S6: the write path honors the same field visibility the embed
@@ -86,8 +89,7 @@ func (s *Service) ValidateFormSubmission(ctx context.Context, form gen.GetFormBy
 		}
 
 		if vErr != nil {
-			slog.Warn("customfields: submission visibility lookup failed, rejecting", "error", vErr)
-			return "Could not validate field permissions", false
+			return "", false, fmt.Errorf("validating field permissions: %w", vErr)
 		}
 
 		if visible != nil {
@@ -111,7 +113,7 @@ func (s *Service) ValidateFormSubmission(ctx context.Context, form gen.GetFormBy
 	// Build the definition list used by the shared pure validation core.
 	defs := make([]fieldDef, 0, len(fields))
 	for _, f := range fields {
-		defs = append(defs, fieldDef{Label: f.Label, Key: f.Key, FieldType: f.FieldType, Options: f.Options, IsRequired: f.IsRequired, Config: f.Config, StepKey: fieldStep[f.Key]})
+		defs = append(defs, fieldDef{Label: f.Label, Key: f.Key, FieldType: f.FieldType, Options: f.Options, IsRequired: f.IsRequired, Config: f.Config, StepKey: fieldStep[f.ID]})
 	}
 
 	stepDefs := make([]stepDef, 0, len(stepRows))
@@ -119,7 +121,8 @@ func (s *Service) ValidateFormSubmission(ctx context.Context, form gen.GetFormBy
 		stepDefs = append(stepDefs, stepDef{ID: st.ID.String(), Config: st.Config})
 	}
 
-	return validateFormValues(defs, stepDefs, fieldValues, s.richTextSanitizer)
+	msg, ok := validateFormValues(defs, stepDefs, fieldValues, s.richTextSanitizer)
+	return msg, ok, nil
 }
 
 // validateFormValues is the pure canonical form-value validation core shared
