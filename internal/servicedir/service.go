@@ -409,6 +409,7 @@ type SettingsReader interface {
 // Service holds the business logic for the Service Directory.
 type Service struct {
 	store        *Store
+	escrow       BookingEscrowCoordinator
 	content      ContentService
 	settings     SettingsReader
 	checker      FeatureChecker
@@ -418,6 +419,43 @@ type Service struct {
 	dmCreator    DMConversationCreator   // §48 DM seam — mentorship accept auto-open (wired by server)
 	tracker      EventTracker            // §102 analytics events (wired by server; nil = best-effort off)
 	tierResolver tiers.QuotaTierResolver // 001063: listing quota staff-tier overrides
+}
+
+// BookingEscrowCoordinator is the §128 service-escrow seam used before
+// booking lifecycle transitions that can strand vault funds. Implemented by
+// the server adapter so servicedir stays independent of stablecoin internals.
+type BookingEscrowCoordinator interface {
+	PrepareCancellation(ctx context.Context, bookingID, actorID pgtype.UUID, note string) error
+	PrepareDispute(ctx context.Context, bookingID, actorID pgtype.UUID, reason string) error
+	ValidateAdminTransition(ctx context.Context, bookingID pgtype.UUID, targetStatus string) error
+}
+
+// ErrEscrowResolutionRequired blocks a booking transition that would strand
+// value in a live escrow vault.
+var ErrEscrowResolutionRequired = errors.New("servicedir: escrow resolution required")
+
+// SetEscrowCoordinator wires the booking/escrow lifecycle bridge.
+func (s *Service) SetEscrowCoordinator(c BookingEscrowCoordinator) { s.escrow = c }
+
+func (s *Service) prepareEscrowCancellation(ctx context.Context, row BookingRow, actorID pgtype.UUID, note string) error {
+	if s.escrow == nil || row.PurchaseMode != PurchaseModeFull {
+		return nil
+	}
+	return s.escrow.PrepareCancellation(ctx, row.ID, actorID, note)
+}
+
+func (s *Service) prepareEscrowDispute(ctx context.Context, row BookingRow, actorID pgtype.UUID, reason string) error {
+	if s.escrow == nil || row.PurchaseMode != PurchaseModeFull {
+		return nil
+	}
+	return s.escrow.PrepareDispute(ctx, row.ID, actorID, reason)
+}
+
+func (s *Service) validateEscrowAdminTransition(ctx context.Context, row BookingRow, targetStatus string) error {
+	if s.escrow == nil || row.PurchaseMode != PurchaseModeFull {
+		return nil
+	}
+	return s.escrow.ValidateAdminTransition(ctx, row.ID, targetStatus)
 }
 
 // SetTierResolver wires the tier resolver for

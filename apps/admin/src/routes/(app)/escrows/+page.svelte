@@ -56,7 +56,10 @@
 		const body = phase2
 			? { release_sig: releaseSig.trim() }
 			: { released_to: releasedTo, note: note.trim() };
-		const res = await escrowApi.arbitrate(selected.id, body, rulingIdemKey || crypto.randomUUID());
+		const key = rulingIdemKey || crypto.randomUUID();
+		const res = phase2 && selected.state !== 'disputed'
+			? await escrowApi.complete(selected.id, releaseSig.trim(), key)
+			: await escrowApi.arbitrate(selected.id, body, key);
 		busy = false;
 		if (!res.ok) { errorMessage = res.error; return; }
 		viewOpen = false;
@@ -127,14 +130,16 @@
 					</select>
 					<textarea bind:value={note} rows="3" class="w-full rounded-md border border-input bg-surface px-3 py-2 text-sm" placeholder={t('app.escrows.note_ph', 'Ruling note')}></textarea>
 					<Button disabled={busy} onclick={() => submitRuling(false)}>{t('app.escrows.save_ruling', 'Save ruling')}</Button>
-					<div class="space-y-2 border-t pt-3">
-						<p class="text-xs text-muted-foreground">{t('app.escrows.phase2_hint', 'After the Squads ceremony executes, submit the transaction signature.')}</p>
-						<input bind:value={releaseSig} class="w-full rounded-md border border-input bg-surface px-3 py-2 font-mono text-xs" placeholder={t('app.escrows.sig_ph', 'Executed transaction signature')} />
-						<Button disabled={busy || !releaseSig.trim()} onclick={() => submitRuling(true)}>{t('app.escrows.complete_execution', 'Complete execution')}</Button>
-					</div>
 				</div>
-			{:else}
-				<p class="text-xs text-muted-foreground">{t('app.escrows.no_action', 'Only disputed escrows can be arbitrated here.')}</p>
+			{/if}
+			{#if selected.state === 'disputed' || selected.state === 'release_pending' || selected.state === 'refund_pending'}
+				<div class="space-y-2 border-t pt-3">
+					<p class="text-xs text-muted-foreground">{t('app.escrows.phase2_hint', 'After the Squads ceremony executes, submit the transaction signature.')}</p>
+					<input bind:value={releaseSig} class="w-full rounded-md border border-input bg-surface px-3 py-2 font-mono text-xs" placeholder={t('app.escrows.sig_ph', 'Executed transaction signature')} />
+					<Button disabled={busy || !releaseSig.trim()} onclick={() => submitRuling(true)}>{t('app.escrows.complete_execution', 'Complete execution')}</Button>
+				</div>
+			{:else if selected.state !== 'disputed'}
+				<p class="text-xs text-muted-foreground">{t('app.escrows.no_action', 'No execution action is available in this state.')}</p>
 			{/if}
 		</div>
 	{/if}

@@ -2251,6 +2251,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	serviceDirService.SetEnqueuer(taskEnqueuer)
 	serviceDirService.SetTierResolver(tierService) // staff-tier quota overrides (001063)
 	serviceDirService.SetPayments(&serviceDirPaymentAdapter{svc: paymentService})
+	serviceDirService.SetEscrowCoordinator(&serviceEscrowCoordinator{svc: stablecoinService})
 	// BUG-014: §98 spec says GET /services/:slug returns "service detail +
 	// reviews". The adapter bridges the §29 reviews subsystem to the
 	// servicedir.ReviewFetcher interface using the read pool.
@@ -6609,6 +6610,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/escrows/{id}", stablecoinHandlers.AdminGetEscrow)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate"), mw.IdempotencyMiddleware(vkClient.Redis(), settingsService)).
 				Post("/admin/escrows/{id}/arbitrate", stablecoinHandlers.AdminArbitrateEscrow)
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "escrow.arbitrate"), mw.IdempotencyMiddleware(vkClient.Redis(), settingsService)).
+				Post("/admin/escrows/{id}/complete", stablecoinHandlers.CompleteEscrowExecution)
 
 			// Advertising routes (Section 25 — Ad Placement)
 			// Admin campaign management
@@ -12057,6 +12060,103 @@ func (a pofFXAdapter) Calculate(ctx context.Context, sendAmount float64, sendCur
 	}
 
 	return &pofcalculator.CalculateResult{BestReceiveAmount: res.BestReceiveAmount}, nil
+}
+
+// serviceEscrowCoordinator bridges §111/§114 booking lifecycle transitions
+// to §128 escrow state. Cancellation of a funded full-mode booking records
+// the symmetric refund authorization before the booking is allowed to close;
+// cancellation remains blocked while release/dispute resolution is live.
+type serviceEscrowCoordinator struct {
+	svc *stablecoin.Service
+}
+
+func (a *serviceEscrowCoordinator) escrowForBooking(ctx context.Context, bookingID pgtype.UUID) (*stablecoin.Escrow, error) {
+	e, err := a.svc.GetEscrowByBooking(ctx, bookingID)
+	if errors.Is(err, stablecoin.ErrEscrowNotFound) {
+		return nil, nil
+	}
+	return e, err
+}
+
+func (a *serviceEscrowCoordinator) PrepareCancellation(ctx context.Context, bookingID, actorID pgtype.UUID, note string) error {
+	e, err := a.escrowForBooking(ctx, bookingID)
+	if err != nil || e == nil {
+		return err
+	}
+	switch e.State {
+	case stablecoin.EscrowFunding, stablecoin.EscrowRefundPending, stablecoin.EscrowRefunded:
+		return nil
+	case stablecoin.EscrowFunded:
+		if note == "" {
+			note = "booking cancelled — refund authorized"
+		}
+		var escrowID pgtype.UUID
+		if err := escrowID.Scan(e.ID); err != nil {
+			return err
+		}
+		if err := a.svc.RequestEscrowRefund(ctx, escrowID, actorID, "", note); err != nil {
+			if errors.Is(err, stablecoin.ErrEscrowParty) || errors.Is(err, stablecoin.ErrEscrowState) {
+				return servicedir.ErrEscrowResolutionRequired
+			}
+			return err
+		}
+		return nil
+	default:
+		return servicedir.ErrEscrowResolutionRequired
+	}
+}
+
+func (a *serviceEscrowCoordinator) ValidateAdminTransition(ctx context.Context, bookingID pgtype.UUID, targetStatus string) error {
+	e, err := a.escrowForBooking(ctx, bookingID)
+	if err != nil || e == nil {
+		return err
+	}
+	switch targetStatus {
+	case servicedir.BookingStatusCancelled:
+		// Cancellation may proceed when no value is proven yet or when the
+		// refund path is already authorized/complete. It must not bypass a
+		// funded, release-pending, or disputed vault.
+		if e.State == stablecoin.EscrowFunding || e.State == stablecoin.EscrowRefundPending || e.State == stablecoin.EscrowRefunded {
+			return nil
+		}
+	case servicedir.BookingStatusRefunded:
+		// The booking's financial status must not claim a refund before the
+		// vault registry has terminal chain proof.
+		if e.State == stablecoin.EscrowRefunded {
+			return nil
+		}
+	case servicedir.BookingStatusDeclined:
+		// Escrows are confirmation-gated, so a genuinely pre-confirmation
+		// decline normally has no escrow. An unfunded race row is safe; all
+		// value-bearing states must resolve through the escrow queue first.
+		if e.State == stablecoin.EscrowFunding {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return servicedir.ErrEscrowResolutionRequired
+}
+
+func (a *serviceEscrowCoordinator) PrepareDispute(ctx context.Context, bookingID, actorID pgtype.UUID, reason string) error {
+	e, err := a.escrowForBooking(ctx, bookingID)
+	if err != nil || e == nil {
+		return err
+	}
+	if e.State != stablecoin.EscrowFunded {
+		return nil // unfunded/pending/terminal escrows already have their own resolution path
+	}
+	var escrowID pgtype.UUID
+	if err := escrowID.Scan(e.ID); err != nil {
+		return err
+	}
+	if err := a.svc.DisputeEscrow(ctx, escrowID, actorID, reason); err != nil {
+		if errors.Is(err, stablecoin.ErrEscrowParty) || errors.Is(err, stablecoin.ErrEscrowState) {
+			return servicedir.ErrEscrowResolutionRequired
+		}
+		return err
+	}
+	return nil
 }
 
 // superAdminPromoter implements auth.SuperAdminPromoter — grants a user

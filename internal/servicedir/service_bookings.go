@@ -1518,6 +1518,9 @@ func (s *Service) OrgTransition(ctx context.Context, orgID, bookingID, userID pg
 	case BookingStatusFulfilled:
 		_, err = s.store.FulfillBooking(ctx, bookingID)
 	case BookingStatusCancelled:
+		if err := s.prepareEscrowCancellation(ctx, row, userID, input.CancelReason); err != nil {
+			return BookingDTO{}, err
+		}
 		var reason *string
 		if input.CancelReason != "" {
 			reason = &input.CancelReason
@@ -1580,6 +1583,9 @@ func (s *Service) CancelMyBooking(ctx context.Context, bookingID, userID pgtype.
 	var reasonPtr *string
 	if reason != "" {
 		reasonPtr = &reason
+	}
+	if err := s.prepareEscrowCancellation(ctx, row, userID, reason); err != nil {
+		return BookingDTO{}, err
 	}
 
 	// Leaving 'confirmed' frees departure seats in the same transaction —
@@ -1652,6 +1658,9 @@ func (s *Service) DisputeMyBooking(ctx context.Context, bookingID, userID pgtype
 	var reasonPtr *string
 	if reason != "" {
 		reasonPtr = &reason
+	}
+	if err := s.prepareEscrowDispute(ctx, row, userID, reason); err != nil {
+		return BookingDTO{}, err
 	}
 
 	if _, err := s.store.DisputeBookingAndRelease(ctx, bookingID, row.DepartureID, row.PartySize, reasonPtr); err != nil {
@@ -1793,6 +1802,9 @@ func (s *Service) AdminSetBookingStatus(ctx context.Context, bookingID pgtype.UU
 	// other (e.g. refunded→pending resurrecting dead money flows).
 	if !adminAllowedTransitions[row.Status][input.Status] {
 		return BookingDTO{}, ErrInvalidBookingTransition
+	}
+	if err := s.validateEscrowAdminTransition(ctx, row, input.Status); err != nil {
+		return BookingDTO{}, err
 	}
 
 	var note *string

@@ -421,6 +421,28 @@ func (h *Handlers) RefundEscrow(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": state}})
 }
 
+// CompleteEscrowExecution handles POST /admin/escrows/{id}/complete —
+// operations completion for non-disputed release_pending/refund_pending rows.
+func (h *Handlers) CompleteEscrowExecution(w http.ResponseWriter, r *http.Request) {
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid escrow id")
+		return
+	}
+	var req struct {
+		ReleaseSig string `json:"release_sig"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ReleaseSig == "" {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "release_sig is required")
+		return
+	}
+	if err := h.svc.CompleteEscrowExecution(r.Context(), id, req.ReleaseSig); err != nil {
+		handleError(w, err)
+		return
+	}
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": "completed"}})
+}
+
 // ListMyEscrows handles GET /me/escrows — party-scoped rows for the signed-in
 // member. ?booking_id= powers the booking detail panel; ?state= narrows it.
 func (h *Handlers) ListMyEscrows(w http.ResponseWriter, r *http.Request) {

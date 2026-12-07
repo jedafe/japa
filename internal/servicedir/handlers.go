@@ -215,7 +215,7 @@ func writeServiceError(w http.ResponseWriter, err error, code, msg string) {
 	case errors.Is(err, ErrInvalidListingKind):
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_listing_kind", "listing_kind must be service|mentorship and cannot change after creation")
 	case errors.Is(err, ErrInvalidPurchaseMode):
-		errpkg.WriteError(w, http.StatusBadRequest, "invalid_purchase_mode", "purchase_mode must be inquiry|external|paid")
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_purchase_mode", "purchase_mode must be inquiry|external|paid|full")
 	case errors.Is(err, ErrInvalidPricePer):
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_price_per", "price_per must be person|package|group")
 	case errors.Is(err, ErrMissingPackagePrice):
@@ -232,6 +232,8 @@ func writeServiceError(w http.ResponseWriter, err error, code, msg string) {
 		errpkg.WriteError(w, http.StatusForbidden, "not_owner", "Only the listing owner or an admin can modify it")
 	case errors.Is(err, ErrDepartureFull):
 		errpkg.WriteError(w, http.StatusConflict, "departure_full", "The selected departure is full or no longer available")
+	case errors.Is(err, ErrEscrowResolutionRequired):
+		errpkg.WriteError(w, http.StatusConflict, "escrow_resolution_required", "Resolve the booking escrow before changing this booking")
 	case errors.Is(err, ErrInvalidBookingTransition):
 		errpkg.WriteError(w, http.StatusConflict, "invalid_booking_transition", "The booking cannot transition to that status from its current state")
 	case errors.Is(err, ErrBookingUnavailable):

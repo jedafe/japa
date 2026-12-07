@@ -324,6 +324,12 @@ export const escrowApi = {
 			body,
 			headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
 		}),
+	complete: (id: string, releaseSig: string, idempotencyKey?: string) =>
+		api(`/admin/escrows/${id}/complete`, {
+			method: 'POST',
+			body: { release_sig: releaseSig },
+			headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+		}),
 };
 
 export const treasuryApi = {

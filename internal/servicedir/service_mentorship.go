@@ -482,6 +482,9 @@ func (s *Service) CancelProviderBooking(ctx context.Context, providerID, booking
 	if reason != "" {
 		reasonPtr = &reason
 	}
+	if err := s.prepareEscrowCancellation(ctx, row, providerID, reason); err != nil {
+		return BookingDTO{}, err
+	}
 
 	if _, err := s.store.OrgCancelBooking(ctx, bookingID, nil, reasonPtr); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

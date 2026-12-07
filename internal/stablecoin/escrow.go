@@ -532,6 +532,28 @@ func (s *Service) releaseEscrowVerified(ctx context.Context, escrowID pgtype.UUI
 	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowFunded, EscrowDisputed, EscrowReleasePending, EscrowRefundPending}, newState, "", releaseSig, decision, nil)
 }
 
+// CompleteEscrowExecution is the admin operations path for non-disputed
+// authorization states. It does not create or change the ruling; it only
+// completes an already-authorized release/refund after verifying the executed
+// signature. This covers timeout releases and voluntary refunds, neither of
+// which should require opening an artificial dispute.
+func (s *Service) CompleteEscrowExecution(ctx context.Context, escrowID pgtype.UUID, releaseSig string) error {
+	e, err := s.store.GetEscrow(ctx, escrowID)
+	if err != nil {
+		return err
+	}
+	if e == nil {
+		return ErrEscrowNotFound
+	}
+	if e.State != EscrowReleasePending && e.State != EscrowRefundPending {
+		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+	}
+	if e.ArbiterDecision == nil || e.ArbiterDecision.ReleasedTo == "" {
+		return fmt.Errorf("%w: no release authorization recorded", ErrEscrowState)
+	}
+	return s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig)
+}
+
 // ArbitrateEscrow is the admin dispute ruling — two phases on one route:
 // phase 1 records the decision (escrow stays disputed; the arbiter then
 // co-signs in Squads). Phase 2 — a second call carrying release_sig once
@@ -754,6 +776,13 @@ func (s *Service) ListMemberEscrows(ctx context.Context, userID pgtype.UUID, boo
 		s.enrichEscrowRead(ctx, &rows[i])
 	}
 	return rows, nil
+}
+
+// GetEscrowByBooking is the internal orchestration lookup used by the
+// booking-lifecycle bridge. It is intentionally not a member API read path;
+// callers must apply their own authorization before acting on the row.
+func (s *Service) GetEscrowByBooking(ctx context.Context, bookingID pgtype.UUID) (*Escrow, error) {
+	return s.store.GetEscrowByBooking(ctx, bookingID)
 }
 
 func (s *Service) GetMemberEscrow(ctx context.Context, id, userID pgtype.UUID) (*Escrow, error) {
