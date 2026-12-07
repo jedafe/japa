@@ -1960,9 +1960,11 @@ func (h *Handlers) ModerateItem(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID pgtype.UUID, action, reason string) bool {
 	// Check whether this ID is a persona-action content_reviews row.
 	var source, status string
+	var carrierContentID pgtype.UUID
+	var payloadBytes []byte
 
-	err := h.DB.Reader.QueryRow(ctx, `SELECT source, status FROM content_reviews
-		 WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&source, &status)
+	err := h.DB.Reader.QueryRow(ctx, `SELECT source, status, content_id, COALESCE(persona_payload::text, '{}')::bytea FROM content_reviews
+		 WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&source, &status, &carrierContentID, &payloadBytes)
 	if err != nil {
 		return false // not a content_reviews row (or not found) — not a persona action
 	}
@@ -2000,6 +2002,19 @@ func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID
 
 	if reason != "" {
 		slog.Info("moderation: persona action review reason", "id", id.String(), "action", action, "reason", reason)
+	}
+
+	if newCRStatus == "rejected" {
+		var payload struct {
+			ActionType string `json:"action_type"`
+		}
+		_ = json.Unmarshal(payloadBytes, &payload)
+		publishedCarrier := payload.ActionType == "blog_post" || payload.ActionType == "discussion" || payload.ActionType == "guide" || payload.ActionType == "forum_thread" || payload.ActionType == "forum_question"
+		if !publishedCarrier && carrierContentID.Valid {
+			if _, err := h.DB.Writer.Exec(ctx, `UPDATE contents SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL`, carrierContentID); err != nil {
+				slog.Warn("moderation: rejected persona carrier cleanup failed", "id", id, "content_id", carrierContentID, "error", err)
+			}
+		}
 	}
 
 	// On approve, enqueue persona:dispatch_action so the action is published

@@ -2943,6 +2943,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	ragService.SetEnqueuer(taskEnqueuer)
 	ragService.SetCache(vkClient.Redis())
 	ragService.SetFeatureChecker(featureChecker) // rag.enabled reads feature_flags
+	participationService.SetContextRetriever(&personaRAGRetriever{svc: ragService})
 	ragHandlers := rag.NewHandlers(ragService, settingsService)
 	ragHandlers.SetFeatureChecker(featureChecker) // rag.enabled read/write-through to feature_flags
 	// §19/ADR-014: wire the GDPR consent checker so the AI admission gates

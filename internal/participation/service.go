@@ -44,6 +44,11 @@ type TaskEnqueuer interface {
 	Enqueue(taskType string, payload []byte, opts ...interface{}) error
 }
 
+// ContextRetriever returns scoped RAG context for persona generation.
+type ContextRetriever interface {
+	RetrievePersonaContext(ctx context.Context, query string, geoSpaceID, viewerID pgtype.UUID) (string, error)
+}
+
 // EventTracker is the subset of the analytics service that participation needs
 // to record persona-originated platform events with is_synthetic = true
 // (ADR-068 §4 / P10 — metrics integrity).
@@ -109,14 +114,15 @@ type FeatureChecker interface {
 
 // Service holds the business logic for the Participation Orchestration Engine.
 type Service struct {
-	db         *db.DB
-	settings   *config.Settings
-	checker    FeatureChecker
-	vk         valkeycompat.Cmdable
-	enqueuer   TaskEnqueuer
-	tracker    EventTracker
-	dispatcher ActionDispatcher
-	generator  PersonaTextGenerator
+	db               *db.DB
+	settings         *config.Settings
+	checker          FeatureChecker
+	vk               valkeycompat.Cmdable
+	enqueuer         TaskEnqueuer
+	tracker          EventTracker
+	dispatcher       ActionDispatcher
+	generator        PersonaTextGenerator
+	contextRetriever ContextRetriever
 }
 
 // NewService creates a Service backed by the given database, settings, and
@@ -144,6 +150,9 @@ func (s *Service) SetDispatcher(d ActionDispatcher) { s.dispatcher = d }
 // SetTextGenerator injects the content_generation gateway adapter used to
 // write persona comment/forum text before an action is queued or dispatched.
 func (s *Service) SetTextGenerator(g PersonaTextGenerator) { s.generator = g }
+
+// SetContextRetriever injects scoped RAG retrieval for generation grounding.
+func (s *Service) SetContextRetriever(r ContextRetriever) { s.contextRetriever = r }
 
 // highStakesCategories are the guide categories that always require human
 // review, regardless of autonomy_mode. Hardcoded per §76 — not configurable.
@@ -191,6 +200,7 @@ type ActivityPolicy struct {
 	EligibleContentTypes []string       `json:"eligible_content_types"`
 	EligibleSpaces       []string       `json:"eligible_spaces"`
 	EligibleFormSlugs    []string       `json:"eligible_form_slugs"`
+	AllowTriggeredForms  bool           `json:"allow_triggered_forms"`
 	MinContentAgeHours   int            `json:"min_content_age_hours"`
 	AvoidOwnContent      bool           `json:"avoid_own_content"`
 	AvoidRecentAuthors   []string       `json:"avoid_recent_authors"`
@@ -255,6 +265,9 @@ func resolveActivityPolicy(raw json.RawMessage) ActivityPolicy {
 	}
 	if _, ok := present["eligible_form_slugs"]; ok {
 		policy.EligibleFormSlugs = stored.EligibleFormSlugs
+	}
+	if _, ok := present["allow_triggered_forms"]; ok {
+		policy.AllowTriggeredForms = stored.AllowTriggeredForms
 	}
 	if _, ok := present["min_content_age_hours"]; ok {
 		policy.MinContentAgeHours = stored.MinContentAgeHours
@@ -528,6 +541,12 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 
 		dispatchedEntityID = entityID
 		dispatchedEntityType = entityType
+	}
+
+	if !carrierIsPublishedContent(p.ActionType) {
+		if _, err := s.db.Writer.Exec(ctx, `UPDATE contents SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL`, contentID); err != nil {
+			slog.Warn("participation: carrier cleanup failed", "content_id", contentID, "error", err)
+		}
 	}
 
 	// Record a synthetic platform_event so the persona activity log works
@@ -979,12 +998,13 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 		   AND f.form_type = 'standard'
 		   AND f.slug = ANY($2)
 		   AND f.submission_fee_credits <= 0
+		   AND ($3::bool OR NOT EXISTS (SELECT 1 FROM form_submission_triggers ft WHERE ft.form_id = f.id))
 		   AND NOT EXISTS (
 		       SELECT 1 FROM form_submissions fs
 		       WHERE fs.form_id = f.id AND fs.user_id = $1
 		   )
 		 ORDER BY (SELECT count(*) FROM form_submissions fs WHERE fs.form_id = f.id) ASC,
-		          f.created_at DESC`, userID, policy.EligibleFormSlugs)
+		          f.created_at DESC`, userID, policy.EligibleFormSlugs, policy.AllowTriggeredForms)
 	if err != nil {
 		return nil, fmt.Errorf("list eligible forms: %w", err)
 	}
@@ -1011,12 +1031,23 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 }
 
 func (s *Service) loadFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([]formFieldSpec, error) {
-	rows, err := s.db.Reader.Query(ctx, `SELECT cf.key, cf.label, cf.field_type,
-		       COALESCE(cf.placeholder, ''), COALESCE(cf.default_value, ''), cf.is_required, cf.options
+	rows, err := s.db.Reader.Query(ctx, `SELECT key, label, field_type, placeholder, default_value, is_required, options FROM (
+		 SELECT cf.key, cf.label, cf.field_type,
+		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
+		       cf.is_required, cf.options, cf.position, cf.created_at
 		 FROM custom_field_group_assignments a
 		 JOIN custom_fields cf ON cf.group_id = a.group_id
 		 WHERE a.entity_class = 'form' AND a.entity_id = $1
-		 ORDER BY cf.position ASC, cf.created_at ASC`, formID)
+		 UNION ALL
+		 SELECT cf.key, cf.label, cf.field_type,
+		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
+		       cf.is_required, cf.options, (st.position * 1000 + cf.position) AS position, cf.created_at
+		 FROM form_steps st
+		 JOIN custom_field_group_assignments a ON a.entity_class = 'form_step' AND a.entity_id = st.id
+		 JOIN custom_fields cf ON cf.group_id = a.group_id
+		 WHERE st.form_id = $1
+		) fields
+		 ORDER BY position ASC, created_at ASC`, formID)
 	if err != nil {
 		return nil, fmt.Errorf("load form fields: %w", err)
 	}
@@ -1225,6 +1256,25 @@ func formOptionValues(options []formOption) map[string]bool {
 	return out
 }
 
+// personaRAGContext retrieves scoped knowledge context for generation. RAG
+// failure is non-fatal because generation already has target/form grounding.
+func (s *Service) personaRAGContext(ctx context.Context, persona personas.PersonaDetail, query string, geoSpaceID pgtype.UUID) string {
+	if s.contextRetriever == nil || strings.TrimSpace(query) == "" {
+		return ""
+	}
+	var userID pgtype.UUID
+	_ = userID.Scan(persona.UserID)
+	text, err := s.contextRetriever.RetrievePersonaContext(ctx, query, geoSpaceID, userID)
+	if err != nil {
+		slog.Warn("participation: RAG retrieval failed", "error", err)
+		return ""
+	}
+	if len(text) > 3000 {
+		text = text[:3000]
+	}
+	return strings.TrimSpace(text)
+}
+
 // generateFormValues builds schema-valid values for every supported field.
 // Choice/scalar types are constrained locally; prose fields use the persona
 // text generator with the field label, type, placeholder, and form context so
@@ -1232,6 +1282,7 @@ func formOptionValues(options []formOption) map[string]bool {
 func (s *Service) generateFormValues(ctx context.Context, persona personas.PersonaDetail, form eligibleForm) (map[string]any, string, error) {
 	values := make(map[string]any, len(form.Fields))
 	now := time.Now().UTC()
+	formRAGContext := s.personaRAGContext(ctx, persona, form.Name+" "+form.Description, form.SpaceID)
 
 	for _, f := range form.Fields {
 		var value any
@@ -1248,6 +1299,9 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 				voicePrompt = *persona.VoicePrompt
 			}
 			schemaContext := fmt.Sprintf("Form: %s\nDescription: %s\nField key: %s\nField label: %s\nField type: %s\nPlaceholder: %s", form.Name, form.Description, f.Key, f.Label, f.FieldType, f.Placeholder)
+			if formRAGContext != "" {
+				schemaContext += "\n\nRelevant community knowledge:\n" + formRAGContext
+			}
 			text, err := s.generator.GeneratePersonaText(ctx, PersonaTextInput{
 				ActionType: "form_submit", PersonaName: persona.ProfileName, VoicePrompt: voicePrompt,
 				TargetTitle: form.Name + " — " + f.Label, TargetBody: schemaContext, TargetContentType: "form",
@@ -1534,6 +1588,18 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 
 var errDuplicatePendingAction = errors.New("persona action already pending review")
 
+// carrierIsPublishedContent reports whether the carrier contents row becomes
+// real published content. Other carriers are internal review envelopes and can
+// be soft-deleted once their concrete action has dispatched.
+func carrierIsPublishedContent(actionType string) bool {
+	switch actionType {
+	case "blog_post", "discussion", "guide", "forum_thread", "forum_question":
+		return true
+	default:
+		return false
+	}
+}
+
 // isContentBearingAction reports whether the action's carrier body is the
 // publishable content body rather than internal review metadata.
 func isContentBearingAction(actionType string) bool {
@@ -1562,6 +1628,10 @@ func (s *Service) buildActionBody(ctx context.Context, persona personas.PersonaD
 	voicePrompt := ""
 	if persona.VoicePrompt != nil {
 		voicePrompt = *persona.VoicePrompt
+	}
+
+	if ragContext := s.personaRAGContext(ctx, persona, target.Title+" "+targetBody, target.SpaceID); ragContext != "" {
+		targetBody += "\n\nRelevant community knowledge:\n" + ragContext
 	}
 
 	text, err := s.generator.GeneratePersonaText(ctx, PersonaTextInput{

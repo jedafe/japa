@@ -90,6 +90,7 @@
 		eligible_content_types: string[];
 		eligible_spaces: string[];
 		eligible_form_slugs: string[];
+		allow_triggered_forms: boolean;
 		min_content_age_hours: number;
 		avoid_own_content: boolean;
 		avoid_recent_authors: string[];
@@ -158,6 +159,7 @@
 			eligible_content_types: ['blog_post', 'guide', 'discussion', 'forum_thread'],
 			eligible_spaces: [],
 			eligible_form_slugs: ['feedback', 'community-checkin'],
+			allow_triggered_forms: false,
 			min_content_age_hours: 1,
 			avoid_own_content: true,
 			avoid_recent_authors: [],
@@ -840,6 +842,10 @@
 								/>
 								<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.eligible_form_slugs_hint', 'Form submissions are always reviewed before dispatch.')}</p>
 							</div>
+							<label class="flex items-center gap-2 text-sm sm:col-span-2" style="color: var(--color-foreground)">
+								<input id={`persona-allow-triggered-${idx}`} type="checkbox" bind:checked={persona.activity_policy!.allow_triggered_forms} />
+								<span>{t('personas.allow_triggered_forms', 'Allow forms with submission triggers')}</span>
+							</label>
 							<div class="sm:col-span-2">
 								<label for={`persona-action-budget-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.action_budget', 'Action Budget (JSON)')}</label>
 								<JsonValueEditor
@@ -1328,6 +1334,10 @@
 							/>
 							<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.eligible_form_slugs_hint', 'Form submissions are always reviewed before dispatch.')}</p>
 						</div>
+						<label class="flex items-center gap-2 text-sm sm:col-span-2" style="color: var(--color-foreground)">
+							<input id="edit-persona-allow-triggered" type="checkbox" bind:checked={editForm.activity_policy.allow_triggered_forms} />
+							<span>{t('personas.allow_triggered_forms', 'Allow forms with submission triggers')}</span>
+						</label>
 						<div class="sm:col-span-2">
 							<label for="edit-persona-action-budget" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.action_budget', 'Action Budget (JSON)')}</label>
 							<JsonValueEditor

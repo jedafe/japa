@@ -656,6 +656,23 @@ type agentDraftDispatcher interface {
 	GenerateDraftBody(ctx context.Context, contentType, topicPrompt, externalResults string) (string, error)
 }
 
+type personaRAGRetriever struct{ svc *rag.Service }
+
+func (r *personaRAGRetriever) RetrievePersonaContext(ctx context.Context, query string, geoSpaceID, viewerID pgtype.UUID) (string, error) {
+	if r == nil || r.svc == nil {
+		return "", nil
+	}
+	var geo *pgtype.UUID
+	if geoSpaceID.Valid {
+		geo = &geoSpaceID
+	}
+	chunks, err := r.svc.Retrieve(ctx, query, "en", geo, viewerID)
+	if err != nil {
+		return "", err
+	}
+	return r.svc.FormatContext(chunks), nil
+}
+
 // personaTextGenerator adapts the shared content_generation gateway to the
 // participation engine's text-generation seam (§76/ADR-077). The persona
 // voice prompt is passed as provider context, while the prompt carries the
