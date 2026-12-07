@@ -649,7 +649,9 @@ func memberEscrowRow(r gen.ListServiceEscrowsForMemberRow) *Escrow {
 }
 
 func adminEscrowRow(r gen.ListServiceEscrowsAdminRow) *Escrow {
-	return escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID)
+	e := escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID)
+	e.BookingStatus, e.BookingIntent, e.ServiceTitle, e.OrganizationName = r.BookingStatus, r.BookingIntent, r.ServiceTitle, r.OrganizationName
+	return e
 }
 
 // ListEscrowsForMember returns party-scoped escrow rows; an invalid or empty
@@ -722,7 +724,9 @@ func (st *Store) GetEscrowAdmin(ctx context.Context, id pgtype.UUID) (*Escrow, e
 	if err != nil {
 		return nil, fmt.Errorf("stablecoin: admin escrow: %w", err)
 	}
-	return escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID), nil
+	e := escrowFromJoined(serviceEscrowBase(r.ID, r.BookingID, r.BuyerWalletID, r.SellerWalletID, r.VaultAddress, r.Asset, r.AmountMinor, r.FeeMinor, r.State, r.FundedSig, r.ReleaseSig, r.ConfirmationDeadline, r.ArbiterDecision, r.CreatedAt, r.UpdatedAt), r.BuyerUserID, r.SellerUserID)
+	e.BookingStatus, e.BookingIntent, e.ServiceTitle, e.OrganizationName = r.BookingStatus, r.BookingIntent, r.ServiceTitle, r.OrganizationName
+	return e, nil
 }
 
 // GetTreasuryWalletByAddress resolves a treasury wallet by chain+address —

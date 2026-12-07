@@ -521,10 +521,16 @@ WHERE e.id = @id
 
 -- name: ListServiceEscrowsAdmin :many
 -- Admin arbitration/ops queue with optional state filter.
-SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id,
+       sb.status AS booking_status, sb.intent AS booking_intent,
+       c.title AS service_title, COALESCE(o.name, '') AS organization_name
 FROM service_escrows e
 LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
 LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+JOIN service_bookings sb ON sb.id = e.booking_id
+JOIN service_listing_meta sm ON sm.id = sb.listing_meta_id
+JOIN contents c ON c.id = sm.content_id
+LEFT JOIN organizations o ON o.id = sb.org_id
 WHERE (sqlc.narg(state)::text IS NULL OR e.state = sqlc.narg(state)::text)
 ORDER BY CASE WHEN e.state = 'disputed' THEN 0 ELSE 1 END, e.created_at DESC
 LIMIT @limit_count OFFSET @offset_count;
@@ -534,8 +540,14 @@ SELECT COUNT(*) FROM service_escrows e
 WHERE (sqlc.narg(state)::text IS NULL OR e.state = sqlc.narg(state)::text);
 
 -- name: GetServiceEscrowAdmin :one
-SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+SELECT e.*, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id,
+       sb.status AS booking_status, sb.intent AS booking_intent,
+       c.title AS service_title, COALESCE(o.name, '') AS organization_name
 FROM service_escrows e
 LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
 LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+JOIN service_bookings sb ON sb.id = e.booking_id
+JOIN service_listing_meta sm ON sm.id = sb.listing_meta_id
+JOIN contents c ON c.id = sm.content_id
+LEFT JOIN organizations o ON o.id = sb.org_id
 WHERE e.id = @id;

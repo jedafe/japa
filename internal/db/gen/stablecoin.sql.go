@@ -436,10 +436,16 @@ func (q *Queries) GetServiceEscrow(ctx context.Context, id pgtype.UUID) (Service
 }
 
 const getServiceEscrowAdmin = `-- name: GetServiceEscrowAdmin :one
-SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id,
+       sb.status AS booking_status, sb.intent AS booking_intent,
+       c.title AS service_title, COALESCE(o.name, '') AS organization_name
 FROM service_escrows e
 LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
 LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+JOIN service_bookings sb ON sb.id = e.booking_id
+JOIN service_listing_meta sm ON sm.id = sb.listing_meta_id
+JOIN contents c ON c.id = sm.content_id
+LEFT JOIN organizations o ON o.id = sb.org_id
 WHERE e.id = $1
 `
 
@@ -461,6 +467,10 @@ type GetServiceEscrowAdminRow struct {
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 	BuyerUserID          pgtype.UUID        `json:"buyer_user_id"`
 	SellerUserID         pgtype.UUID        `json:"seller_user_id"`
+	BookingStatus        string             `json:"booking_status"`
+	BookingIntent        string             `json:"booking_intent"`
+	ServiceTitle         string             `json:"service_title"`
+	OrganizationName     string             `json:"organization_name"`
 }
 
 func (q *Queries) GetServiceEscrowAdmin(ctx context.Context, id pgtype.UUID) (GetServiceEscrowAdminRow, error) {
@@ -484,6 +494,10 @@ func (q *Queries) GetServiceEscrowAdmin(ctx context.Context, id pgtype.UUID) (Ge
 		&i.UpdatedAt,
 		&i.BuyerUserID,
 		&i.SellerUserID,
+		&i.BookingStatus,
+		&i.BookingIntent,
+		&i.ServiceTitle,
+		&i.OrganizationName,
 	)
 	return i, err
 }
@@ -1502,10 +1516,16 @@ func (q *Queries) ListPendingStablecoinActivity(ctx context.Context, limitCount 
 }
 
 const listServiceEscrowsAdmin = `-- name: ListServiceEscrowsAdmin :many
-SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id
+SELECT e.id, e.booking_id, e.buyer_wallet_id, e.seller_wallet_id, e.vault_address, e.asset, e.amount_minor, e.fee_minor, e.state, e.funded_sig, e.release_sig, e.confirmation_deadline, e.arbiter_decision, e.created_at, e.updated_at, bw.user_id AS buyer_user_id, sw.user_id AS seller_user_id,
+       sb.status AS booking_status, sb.intent AS booking_intent,
+       c.title AS service_title, COALESCE(o.name, '') AS organization_name
 FROM service_escrows e
 LEFT JOIN stablecoin_wallets bw ON bw.id = e.buyer_wallet_id
 LEFT JOIN stablecoin_wallets sw ON sw.id = e.seller_wallet_id
+JOIN service_bookings sb ON sb.id = e.booking_id
+JOIN service_listing_meta sm ON sm.id = sb.listing_meta_id
+JOIN contents c ON c.id = sm.content_id
+LEFT JOIN organizations o ON o.id = sb.org_id
 WHERE ($1::text IS NULL OR e.state = $1::text)
 ORDER BY CASE WHEN e.state = 'disputed' THEN 0 ELSE 1 END, e.created_at DESC
 LIMIT $3 OFFSET $2
@@ -1535,6 +1555,10 @@ type ListServiceEscrowsAdminRow struct {
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 	BuyerUserID          pgtype.UUID        `json:"buyer_user_id"`
 	SellerUserID         pgtype.UUID        `json:"seller_user_id"`
+	BookingStatus        string             `json:"booking_status"`
+	BookingIntent        string             `json:"booking_intent"`
+	ServiceTitle         string             `json:"service_title"`
+	OrganizationName     string             `json:"organization_name"`
 }
 
 // Admin arbitration/ops queue with optional state filter.
@@ -1565,6 +1589,10 @@ func (q *Queries) ListServiceEscrowsAdmin(ctx context.Context, arg ListServiceEs
 			&i.UpdatedAt,
 			&i.BuyerUserID,
 			&i.SellerUserID,
+			&i.BookingStatus,
+			&i.BookingIntent,
+			&i.ServiceTitle,
+			&i.OrganizationName,
 		); err != nil {
 			return nil, err
 		}

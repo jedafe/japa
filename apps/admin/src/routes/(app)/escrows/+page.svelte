@@ -12,7 +12,7 @@
 	type Escrow = {
 		id: string; booking_id: string; buyer_user_id?: string; seller_user_id?: string;
 		vault_address: string; asset: string; amount_minor: number; fee_minor: number;
-		state: string; funded_sig?: string; release_sig?: string; confirmation_deadline?: string;
+		state: string; booking_status?: string; booking_intent?: string; service_title?: string; organization_name?: string; funded_sig?: string; release_sig?: string; confirmation_deadline?: string;
 		arbiter_decision?: { released_to?: string; note?: string } | null; created_at?: string;
 	};
 
@@ -68,7 +68,7 @@
 
 	const columns = [
 		{ key: 'id', label: t('app.escrows.col_id', 'Escrow'), render: (v: string) => `<span class="font-mono text-xs">${short(v)}</span>` },
-		{ key: 'booking_id', label: t('app.escrows.col_booking', 'Booking'), render: (v: string) => `<span class="font-mono text-xs">${short(v)}</span>` },
+		{ key: 'service_title', label: t('app.escrows.col_service', 'Service'), render: (v: string, r: Escrow) => `${v || '—'}<span class="block font-mono text-xs text-muted-foreground">${short(r.booking_id)}</span>` },
 		{ key: 'state', label: t('app.escrows.col_state', 'State'), render: (v: string) => `<span class="inline-flex rounded-full border px-2 py-0.5 text-xs font-medium">${v.replaceAll('_', ' ')}</span>` },
 		{ key: 'amount_minor', label: t('app.escrows.col_amount', 'Seller amount'), render: (v: number, r: Escrow) => minor(v, r.asset) },
 		{ key: 'fee_minor', label: t('app.escrows.col_fee', 'Fee'), render: (v: number, r: Escrow) => minor(v, r.asset) },
@@ -112,7 +112,9 @@
 		<div class="space-y-4 text-sm">
 			<dl class="grid grid-cols-2 gap-3">
 				<div><dt class="text-xs text-muted-foreground">Escrow</dt><dd class="font-mono text-xs">{selected.id}</dd></div>
-				<div><dt class="text-xs text-muted-foreground">Booking</dt><dd class="font-mono text-xs">{selected.booking_id}</dd></div>
+				<div><dt class="text-xs text-muted-foreground">Service / booking</dt><dd>{selected.service_title || '—'}<span class="block font-mono text-xs">{selected.booking_id}</span></dd></div>
+				<div><dt class="text-xs text-muted-foreground">Booking state</dt><dd>{selected.booking_status || '—'} / {selected.booking_intent || '—'}</dd></div>
+				<div><dt class="text-xs text-muted-foreground">Organization</dt><dd>{selected.organization_name || 'Individual provider'}</dd></div>
 				<div><dt class="text-xs text-muted-foreground">Buyer user</dt><dd class="font-mono text-xs">{selected.buyer_user_id}</dd></div>
 				<div><dt class="text-xs text-muted-foreground">Seller user</dt><dd class="font-mono text-xs">{selected.seller_user_id}</dd></div>
 				<div><dt class="text-xs text-muted-foreground">Vault</dt><dd class="break-all font-mono text-xs">{selected.vault_address}</dd></div>

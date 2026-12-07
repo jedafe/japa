@@ -153,6 +153,10 @@ type Escrow struct {
 	SellerWalletID       string           `json:"seller_wallet_id"`
 	BuyerUserID          string           `json:"buyer_user_id,omitempty"`
 	SellerUserID         string           `json:"seller_user_id,omitempty"`
+	BookingStatus        string           `json:"booking_status,omitempty"`
+	BookingIntent        string           `json:"booking_intent,omitempty"`
+	ServiceTitle         string           `json:"service_title,omitempty"`
+	OrganizationName     string           `json:"organization_name,omitempty"`
 	BuyerAddress         string           `json:"buyer_address,omitempty"`
 	SellerAddress        string           `json:"seller_address,omitempty"`
 	ArbiterAddress       string           `json:"arbiter_address,omitempty"`
