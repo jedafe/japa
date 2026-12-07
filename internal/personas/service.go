@@ -456,12 +456,12 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 	results := make([]ProvisionResult, len(inputs))
 
 	for i, in := range inputs {
-		// Apply defaults for empty modes. Personas are staff-curated bot
-		// accounts — disclosure defaults OFF (undisclosed); opt back into a
-		// visible AI label with disclosure_mode='disclosed'.
+		// Apply defaults for empty modes. Ref: sections/68-ai-personas.md —
+		// the schema default is disclosed so automation is labelled unless an
+		// operator explicitly chooses otherwise.
 		disclosure := in.DisclosureMode
 		if disclosure == "" {
-			disclosure = DisclosureModeUndisclosed
+			disclosure = DisclosureModeDisclosed
 		}
 
 		autonomy := in.AutonomyMode

@@ -48,3 +48,13 @@ export function normalizeSlugInput(value: string): string {
 		.replace(/^-+/g, '')
 		.slice(0, 80);
 }
+
+export function normalizeUsernameInput(value: string, maxLength = 30): string {
+	return foldLatinASCII(value.toLowerCase())
+		.normalize('NFD')
+		.replace(/\p{M}/gu, '')
+		.replace(/[^a-z0-9_-]+/g, '-')
+		.replace(/-{2,}/g, '-')
+		.replace(/^-+/g, '')
+		.slice(0, maxLength);
+}

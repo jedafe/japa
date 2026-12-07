@@ -23,7 +23,7 @@ export { staticAutocompleteFetcher, autocompleteItems } from './autocomplete';
 export { resolveLucideIcon } from './icon';
 export type { IconComponent } from './icon';
 export { buildThemeOverrides } from './theme';
-export { normalizeSlugInput, suggestSlug } from './slug';
+export { normalizeSlugInput, normalizeUsernameInput, suggestSlug } from './slug';
 export type { ThemeSettings } from './theme';
 
 // Reusable TipTap rich-text editor (extracted from apps/main PostEditor —

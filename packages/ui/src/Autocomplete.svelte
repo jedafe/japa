@@ -251,8 +251,9 @@
 	// field is not focused so the typed text survives modal re-opens and
 	// external value changes (e.g. editing an existing item).
 	$effect(() => {
-		if (freeText && !focused && selectedLabel) {
-			query = selectedLabel;
+		const external = selectedLabel ?? '';
+		if (freeText && !focused && query !== external) {
+			query = external;
 		}
 	});
 

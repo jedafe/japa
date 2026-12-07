@@ -830,7 +830,7 @@ func TestRunMultiSearchFiltered_SuppressesPostsCopyOfThread(t *testing.T) {
 
 	h := NewHandlers(eng)
 	if _, _, err := h.runMultiSearchFiltered(context.Background(), "x", 20, 0, nil,
-		[]string{IndexPosts, IndexForumThreads}, "", nil); err != nil {
+		[]string{IndexPosts, IndexForumThreads}, "", nil, nil); err != nil {
 		t.Fatalf("runMultiSearchFiltered: %v", err)
 	}
 
@@ -867,7 +867,7 @@ func TestRunMultiSearchFiltered_KeepsThreadWhenThreadsIndexNotQueried(t *testing
 
 	h := NewHandlers(eng)
 	results, _, err := h.runMultiSearchFiltered(context.Background(), "x", 20, 0, nil,
-		[]string{IndexPosts}, "", nil)
+		[]string{IndexPosts}, "", nil, nil)
 	if err != nil {
 		t.Fatalf("runMultiSearchFiltered: %v", err)
 	}
@@ -899,7 +899,7 @@ func TestRunMultiSearchFiltered_DeepPageDowngrade(t *testing.T) {
 
 	// offset past the engine depth — cheapest-window fetch, hits dropped.
 	results, totals, err := h.runMultiSearchFiltered(context.Background(), "x", 20, 2000, nil,
-		[]string{IndexPosts}, "", nil)
+		[]string{IndexPosts}, "", nil, nil)
 	if err != nil {
 		t.Fatalf("runMultiSearchFiltered: %v", err)
 	}
@@ -915,12 +915,65 @@ func TestRunMultiSearchFiltered_DeepPageDowngrade(t *testing.T) {
 
 	// tail window straddling the depth — limit capped, offset kept.
 	_, _, err = h.runMultiSearchFiltered(context.Background(), "x", 20, 990, nil,
-		[]string{IndexPosts}, "", nil)
+		[]string{IndexPosts}, "", nil, nil)
 	if err != nil {
 		t.Fatalf("runMultiSearchFiltered: %v", err)
 	}
 	if got := eng.lastQueries[0]; got.Offset != 990 || got.Limit != 10 {
 		t.Errorf("straddling query = %+v, want Offset=990 Limit=10", got)
+	}
+}
+
+func TestParseSpaceSearchFilter(t *testing.T) {
+	t.Parallel()
+
+	filter, err := parseSpaceSearchFilter("level:country, state,city")
+	if err != nil {
+		t.Fatalf("parseSpaceSearchFilter: %v", err)
+	}
+	in, ok := filter.(In)
+	if !ok {
+		t.Fatalf("filter type = %T, want In", filter)
+	}
+	if len(in.Values) != 3 || in.Values[0] != "country" || in.Values[1] != "state" || in.Values[2] != "city" {
+		t.Fatalf("values = %#v, want country/state/city", in.Values)
+	}
+
+	if _, err := parseSpaceSearchFilter("membership:mine"); err == nil {
+		t.Fatal("unsupported filter key must fail instead of silently broadening results")
+	}
+}
+
+func TestRunMultiSearchFiltered_AppliesSpaceLevelFilter(t *testing.T) {
+	t.Parallel()
+
+	eng := &stubEngine{multiResults: []IndexResult{{IndexUID: IndexSpaces}}}
+	h := NewHandlers(eng)
+	spaceFilter, err := parseSpaceSearchFilter("level:country,state,city")
+	if err != nil {
+		t.Fatalf("parseSpaceSearchFilter: %v", err)
+	}
+	if _, _, err := h.runMultiSearchFiltered(context.Background(), "lagos", 20, 0, nil,
+		[]string{IndexSpaces}, "", nil, spaceFilter); err != nil {
+		t.Fatalf("runMultiSearchFiltered: %v", err)
+	}
+
+	rendered := renderMeiliFilter(eng.lastQueries[0].Filter)
+	for _, want := range []string{`status = "active"`, "level IN"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("spaces query filter %q missing %s", rendered, want)
+		}
+	}
+}
+
+func TestMapHitToItemSpaceIncludesSlug(t *testing.T) {
+	t.Parallel()
+
+	item := mapHitToItem("space", hitWith(map[string]string{
+		"id": "space-1", "title": "Lagos", "slug": "lagos", "level": "city",
+	}))
+	if item.Slug != "lagos" || item.Name != "Lagos" || item.Level != "city" {
+		t.Fatalf("space item = %#v, want name/slug/level populated", item)
 	}
 }
 

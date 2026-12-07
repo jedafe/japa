@@ -6,7 +6,7 @@
 	import MediaLibraryModal from '#lib/components/media/MediaLibraryModal.svelte';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
-	import { MultiAutocomplete, JsonValueEditor, staticAutocompleteFetcher, normalizeSlugInput, type AutocompleteItem } from '@japaconnect/ui';
+	import { MultiAutocomplete, JsonValueEditor, staticAutocompleteFetcher, normalizeUsernameInput, type AutocompleteItem } from '@japaconnect/ui';
 	import { Bot, Loader2, Image as ImageIcon, X } from 'lucide-svelte';
 	import { t } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
@@ -98,8 +98,8 @@
 			location: '',
 			website_url: '',
 			education: '',
-			tips_enabled: true,
-			disclosure_mode: 'undisclosed',
+			tips_enabled: false,
+			disclosure_mode: 'disclosed',
 			autonomy_mode: 'queued',
 			voice_id: '',
 			voice_prompt: '',
@@ -177,11 +177,11 @@
 		{ value: 'autonomous', label: t('personas.autonomy_autonomous', 'Autonomous') }
 	];
 	const statusOptions = [
-		{ value: 'active', label: 'Active' },
-		{ value: 'paused', label: 'Paused' },
-		{ value: 'retired', label: 'Retired' }
+		{ value: 'active', label: t('personas.status_active', 'Active') },
+		{ value: 'paused', label: t('personas.status_paused', 'Paused') },
+		{ value: 'retired', label: t('personas.status_retired', 'Retired') }
 	];
-	const voiceOptionsList = $derived(voiceOptions.map((v) => ({ value: v.id, label: v.name })));
+	const voiceOptionsList = $derived([{ value: '', label: t('personas.voice_none', 'No shared voice') }, ...voiceOptions.map((v) => ({ value: v.id, label: v.name }))]);
 	const inputCls = 'w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none';
 	const labelCls = 'mb-1.5 block text-xs font-medium text-text-secondary';
 
@@ -209,7 +209,7 @@
 	async function geoFetcher(q: string): Promise<AutocompleteItem[]> {
 		if (q.trim().length < 2) return [];
 		const res = await api.get<{ results?: { item?: { slug?: string; name?: string; level?: string } }[] }>(
-			`/spaces/search?q=${encodeURIComponent(q.trim())}`
+			`/spaces/search?q=${encodeURIComponent(q.trim())}&filter=${encodeURIComponent('level:country,state,city')}`
 		);
 		return (res.data?.results ?? [])
 			.filter((r) => r.item?.slug && ['country', 'state', 'city'].includes(r.item.level ?? ''))
@@ -260,12 +260,15 @@
 			formLabels = Object.fromEntries(formItems.map((item) => [item.id, item.label]));
 			formTriggerFlags = Object.fromEntries(eligible.map((f) => [f.slug, f.has_submission_triggers ?? false]));
 		}
+		if (voices.error || types.error || forms.error) optionsLoaded = false;
 	}
 
 	async function loadPersona(id: string) {
 		loading = true;
 		error = '';
+		original = null;
 		const detail = await getPersona(id);
+		if (loadedFor !== id) return;
 		if (!detail) {
 			error = t('personas.load_failed', 'Could not load this persona.');
 			loading = false;
@@ -283,7 +286,7 @@
 			location: detail.location ?? '',
 			website_url: detail.website_url ?? '',
 			education: detail.education ?? '',
-			tips_enabled: detail.tips_enabled ?? true,
+			tips_enabled: detail.tips_enabled ?? false,
 			disclosure_mode: detail.disclosure_mode,
 			autonomy_mode: detail.autonomy_mode,
 			voice_id: detail.voice_id ?? '',
@@ -312,7 +315,7 @@
 	});
 
 	function personaUsername(value: string): string {
-		return normalizeSlugInput(value).slice(0, 30).replace(/-+$/g, '');
+		return normalizeUsernameInput(value);
 	}
 
 	function stable(value: unknown): string {
@@ -331,9 +334,10 @@
 		}
 		if (form.voice_prompt.length > 5000) return t('personas.validation_voice_prompt', 'Voice override must be 5000 characters or fewer.');
 		const p = form.activity_policy;
-		if (p.actions_per_day < 0 || p.min_content_age_hours < 0) return t('personas.validation_policy_negative', 'Activity policy numbers cannot be negative.');
-		if (p.active_hours_utc[0] < 0 || p.active_hours_utc[0] > 23 || p.active_hours_utc[1] < 0 || p.active_hours_utc[1] > 23 || ((p.active_hours_utc[0] !== 0 || p.active_hours_utc[1] !== 0) && p.active_hours_utc[0] >= p.active_hours_utc[1])) return t('personas.validation_hours', 'Active hours must be between 0 and 23.');
-		if (Object.values(p.action_budget).some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0)) return t('personas.validation_budget', 'Action budget values must be non-negative numbers.');
+		const validPolicyInteger = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+		if (!validPolicyInteger(p.actions_per_day) || !validPolicyInteger(p.min_content_age_hours)) return t('personas.validation_policy_negative', 'Activity policy numbers must be non-negative whole numbers.');
+		if (!validPolicyInteger(p.active_hours_utc[0]) || !validPolicyInteger(p.active_hours_utc[1]) || p.active_hours_utc[0] > 23 || p.active_hours_utc[1] > 23 || ((p.active_hours_utc[0] !== 0 || p.active_hours_utc[1] !== 0) && p.active_hours_utc[0] >= p.active_hours_utc[1])) return t('personas.validation_hours', 'Active hours must be whole hours between 0 and 23, with the start before the end.');
+		if (Object.values(p.action_budget).some((v) => !validPolicyInteger(v))) return t('personas.validation_budget', 'Action budget values must be non-negative whole numbers.');
 		return '';
 	}
 
@@ -352,7 +356,7 @@
 			if (form.website_url !== (original.website_url ?? '')) body.website_url = form.website_url;
 			if (form.education !== (original.education ?? '')) body.education = form.education;
 			if (interests.join(',') !== (original.interests ?? []).join(',')) body.interests = interests;
-			if (form.tips_enabled !== (original.tips_enabled ?? true)) body.tips_enabled = form.tips_enabled;
+			if (form.tips_enabled !== (original.tips_enabled ?? false)) body.tips_enabled = form.tips_enabled;
 			if (form.disclosure_mode !== original.disclosure_mode) body.disclosure_mode = form.disclosure_mode;
 			if (form.autonomy_mode !== original.autonomy_mode) body.autonomy_mode = form.autonomy_mode;
 			if (form.voice_id !== (original.voice_id ?? '')) body.voice_id = form.voice_id;

@@ -381,7 +381,7 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 			indexes = slices.DeleteFunc(indexes, func(uid string) bool { return uid == IndexUsers })
 		}
 
-		results, totals, err := h.runMultiSearchFiltered(ctx, query, limit, offset, sortExprs, indexes, geoCountry, extraPostFilter)
+		results, totals, err := h.runMultiSearchFiltered(ctx, query, limit, offset, sortExprs, indexes, geoCountry, extraPostFilter, nil)
 		if err != nil {
 			return searchPayload{}, err
 		}
@@ -458,6 +458,41 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 	h.logSearchAsync(r.Context(), query, total, userID, typeFilter)
 }
 
+// parseSpaceSearchFilter parses the §05/§54 SpaceCombobox filter parameter.
+// The documented form is filter=level:city; comma-separated levels are the
+// geo-picker extension (filter=level:country,state,city). Unknown filter keys
+// are rejected rather than silently ignored — a typo would otherwise broaden
+// the picker to every space and look like a search-quality bug.
+func parseSpaceSearchFilter(raw string) (FilterExpr, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(raw, "level:") {
+		return nil, fmt.Errorf("unsupported space search filter %q", raw)
+	}
+	parts := strings.Split(strings.TrimPrefix(raw, "level:"), ",")
+	levels := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		level := strings.ToLower(strings.TrimSpace(part))
+		if level == "" {
+			continue
+		}
+		if !seen[level] {
+			seen[level] = true
+			levels = append(levels, level)
+		}
+	}
+	if len(levels) == 0 {
+		return nil, fmt.Errorf("space search level filter is empty")
+	}
+	if len(levels) == 1 {
+		return Eq{Field: "level", Value: levels[0]}, nil
+	}
+	return In{Field: "level", Values: levels}, nil
+}
+
 // SearchSpaces handles GET /api/v1/spaces/search — the same multi-search
 // pipeline as Search, with the type filter pinned to "space".
 // // §54: space search is public (guests can search). Uses OptionalAuth so a
@@ -479,13 +514,18 @@ func (h *Handlers) SearchSpaces(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r.URL.Query().Get("limit"))
 	offset := parsePage(r.URL.Query().Get("page"), limit)
 	sortExprs := parseSort(r.URL.Query().Get("sort"))
+	spaceFilter, err := parseSpaceSearchFilter(r.URL.Query().Get("filter"))
+	if err != nil {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_filter", "filter must use level:<level> (comma-separated levels are supported)")
+		return
+	}
 
 	if h.engine == nil {
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": SearchResponse{Results: []SearchResult{}}})
 		return
 	}
 
-	results, totals, err := h.runMultiSearchFiltered(r.Context(), query, limit, offset, sortExprs, []string{IndexSpaces}, "", nil)
+	results, totals, err := h.runMultiSearchFiltered(r.Context(), query, limit, offset, sortExprs, []string{IndexSpaces}, "", nil, spaceFilter)
 	if err != nil {
 		slog.Warn("space search query failed", "query", query, "error", err)
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "search_unavailable", "Search is temporarily unavailable")
@@ -555,10 +595,12 @@ func buildPostFilter(contentType, spaceID, tagSlug string) FilterExpr {
 // non-empty, adds a soft boost for academy_tracks results whose
 // relevant_countries array contains the visitor's country (ADR-064).
 // extraPostFilter, when non-nil, is appended to the posts index filter
-// (supports §54 ?content_type, ?space_id, ?tag_slug params). offset is the
-// zero-based pagination offset (§54 ?page=). sortExprs, when non-nil, is
-// passed to the engine as the sort expression (§54 ?sort=).
-func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, limit, offset int, sortExprs []string, indexes []string, geoCountry string, extraPostFilter FilterExpr) ([]SearchResult, map[string]int64, error) {
+// (supports §54 ?content_type, ?space_id, ?tag_slug params). extraSpaceFilter,
+// when non-nil, is appended to the spaces index filter (§05/§54
+// ?filter=level:...). offset is the zero-based pagination offset (§54 ?page=).
+// sortExprs, when non-nil, is passed to the engine as the sort expression
+// (§54 ?sort=).
+func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, limit, offset int, sortExprs []string, indexes []string, geoCountry string, extraPostFilter FilterExpr, extraSpaceFilter FilterExpr) ([]SearchResult, map[string]int64, error) {
 	// A type filter with no backing index (e.g. "organization" before its
 	// index is provisioned) yields no queries. Short-circuit to empty
 	// results instead of issuing a zero-query multi-search, which engines
@@ -576,6 +618,9 @@ func (h *Handlers) runMultiSearchFiltered(ctx context.Context, query string, lim
 		// index attribute; non-public spaces are simply never indexed).
 		if idx == IndexSpaces {
 			filters = append(filters, Eq{Field: "status", Value: "active"})
+			if extraSpaceFilter != nil {
+				filters = append(filters, extraSpaceFilter)
+			}
 		}
 
 		// Posts index: never surface drafts, scheduled, archived, or
@@ -751,8 +796,9 @@ func mapHitToItem(resultType string, hit Hit) SearchResultItem {
 		item.VerificationType = stringField(hit, "verification_type")
 	case "space":
 		// Space documents store name in "title" for backward compatibility.
-		// §54 wants explicit name/level/member_count fields.
+		// §54 wants explicit name/slug/level/member_count fields.
 		item.Name = stringField(hit, "title")
+		item.Slug = stringField(hit, "slug")
 		item.Level = stringField(hit, "level")
 
 		if mc := int32Field(hit, "member_count"); mc != nil {

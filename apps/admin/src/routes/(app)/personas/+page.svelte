@@ -7,7 +7,7 @@
 	import type { ActionItem } from '#lib/components/ui/data-table/index.js';
 	import { Plus, Trash2, Activity, Pencil, Pause, Play, Eye, Image as ImageIcon } from 'lucide-svelte';
 	import { api, apiRaw } from '#lib/api.js';
-	import { JsonValueEditor, staticAutocompleteFetcher, suggestSlug, normalizeSlugInput, type AutocompleteItem } from '@japaconnect/ui';
+	import { JsonValueEditor, staticAutocompleteFetcher, suggestSlug, normalizeUsernameInput, type AutocompleteItem } from '@japaconnect/ui';
 	import type { BulkAction } from '#lib/components/ui/data-table/index.js';
 	import Autocomplete from '#lib/components/ui/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
@@ -203,7 +203,7 @@
 		if (q.trim().length < 2) return [];
 		const res = await api<{
 			results?: { type: string; item: { name?: string; slug?: string; level?: string } }[];
-		}>(`/spaces/search?q=${encodeURIComponent(q.trim())}`);
+		}>(`/spaces/search?q=${encodeURIComponent(q.trim())}&filter=${encodeURIComponent('level:country,state,city')}`);
 		if (!res.ok) return [];
 		return (res.data?.results ?? [])
 			.filter((r) => r.item?.slug && ['country', 'state', 'city'].includes(r.item.level ?? ''))
@@ -296,12 +296,36 @@
 		};
 	}
 
+	function policyNumber(value: unknown, fallback: number): number {
+		return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+	}
+
+	function policyStrings(value: unknown, fallback: string[] = []): string[] {
+		return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [...fallback];
+	}
+
 	function mergedPolicy(policy?: Partial<ActivityPolicy>): ActivityPolicy {
-		return policy ? {
-			...defaultPolicy(),
+		const base = defaultPolicy();
+		if (!policy) return base;
+		const budget = policy.action_budget && typeof policy.action_budget === 'object' && !Array.isArray(policy.action_budget)
+			? Object.fromEntries(Object.entries(policy.action_budget).filter(([, value]) => typeof value === 'number' && Number.isFinite(value)))
+			: base.action_budget;
+		return {
+			...base,
 			...policy,
-			action_budget: { ...defaultPolicy().action_budget, ...(policy.action_budget ?? {}) }
-		} as ActivityPolicy : defaultPolicy();
+			actions_per_day: policyNumber(policy.actions_per_day, base.actions_per_day),
+			action_budget: budget,
+			eligible_content_types: policyStrings(policy.eligible_content_types, base.eligible_content_types),
+			eligible_spaces: policyStrings(policy.eligible_spaces),
+			eligible_form_slugs: policyStrings(policy.eligible_form_slugs),
+			allow_triggered_forms: typeof policy.allow_triggered_forms === 'boolean' ? policy.allow_triggered_forms : base.allow_triggered_forms,
+			min_content_age_hours: policyNumber(policy.min_content_age_hours, base.min_content_age_hours),
+			avoid_own_content: typeof policy.avoid_own_content === 'boolean' ? policy.avoid_own_content : base.avoid_own_content,
+			avoid_recent_authors: policyStrings(policy.avoid_recent_authors),
+			active_hours_utc: Array.isArray(policy.active_hours_utc) && policy.active_hours_utc.length === 2
+				? [policyNumber(policy.active_hours_utc[0], base.active_hours_utc[0]), policyNumber(policy.active_hours_utc[1], base.active_hours_utc[1])]
+				: [...base.active_hours_utc]
+		} as ActivityPolicy;
 	}
 
 	function stableJson(value: unknown): string {
@@ -319,7 +343,7 @@
 			tagline: '',
 			voice_id: '',
 			voice_prompt: '',
-			disclosure_mode: 'undisclosed',
+			disclosure_mode: 'disclosed',
 			autonomy_mode: 'queued',
 			activity_policy: defaultPolicy(),
 			geo_space: ''
@@ -354,10 +378,10 @@
 
 	function personaSlug(value: string): string {
 		// Backing handles accept letters, numbers, underscores and hyphens and
-		// are capped at 30 chars server-side. Hyphenated slug normalization is
-		// the closest client-side completion; invalid punctuation never reaches
-		// the PATCH/POST payload.
-		return normalizeSlugInput(value).slice(0, 30).replace(/-+$/g, '');
+		// are capped at 30 chars server-side. Username normalization preserves
+		// underscores and in-progress hyphen typing while invalid punctuation never
+		// reaches the PATCH/POST payload.
+		return normalizeUsernameInput(value);
 	}
 
 	function onCreateNameInput(idx: number, value: string) {
@@ -374,16 +398,20 @@
 		row.slug = personaSlug(value);
 	}
 
+	function validPolicyInteger(value: unknown): value is number {
+		return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+	}
+
 	function validateActivityPolicyInput(policy: ActivityPolicy): string {
-		if (policy.actions_per_day < 0 || policy.min_content_age_hours < 0) {
-			return t('personas.validation_policy_negative', 'Activity policy numbers cannot be negative.');
+		if (!validPolicyInteger(policy.actions_per_day) || !validPolicyInteger(policy.min_content_age_hours)) {
+			return t('personas.validation_policy_negative', 'Activity policy numbers must be non-negative whole numbers.');
 		}
 		const [start, end] = policy.active_hours_utc;
-		if (start < 0 || start > 23 || end < 0 || end > 23 || ((start !== 0 || end !== 0) && start >= end)) {
-			return t('personas.validation_hours', 'Active hours must be between 0 and 23, and the start hour must be before the end hour.');
+		if (!validPolicyInteger(start) || !validPolicyInteger(end) || start > 23 || end > 23 || ((start !== 0 || end !== 0) && start >= end)) {
+			return t('personas.validation_hours', 'Active hours must be whole hours between 0 and 23, and the start hour must be before the end hour.');
 		}
-		if (Object.values(policy.action_budget ?? {}).some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
-			return t('personas.validation_budget', 'Action budget values must be non-negative numbers.');
+		if (Object.values(policy.action_budget ?? {}).some((v) => !validPolicyInteger(v))) {
+			return t('personas.validation_budget', 'Action budget values must be non-negative whole numbers.');
 		}
 		return '';
 	}
@@ -459,7 +487,7 @@
 		return Boolean(
 			row.name.trim() || row.slug.trim() || (row.tagline ?? '').trim() ||
 			(row.voice_id ?? '') || (row.voice_prompt ?? '').trim() || (row.geo_space ?? '') ||
-			row.disclosure_mode !== 'undisclosed' || row.autonomy_mode !== 'queued' || policyChanged
+			row.disclosure_mode !== 'disclosed' || row.autonomy_mode !== 'queued' || policyChanged
 		);
 	}
 
@@ -1138,7 +1166,8 @@
 									value={JSON.stringify(persona.activity_policy!.action_budget ?? {})}
 									onchange={(json) => {
 										try {
-											persona.activity_policy!.action_budget = json.trim() ? JSON.parse(json) : {};
+											const parsed = json.trim() ? JSON.parse(json) : {};
+											if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) persona.activity_policy!.action_budget = parsed;
 										} catch { /* leave unchanged on parse error */ }
 									}}
 									placeholder={'{"comment": 4, "react": 20}'}
@@ -1337,7 +1366,8 @@
 						type="text"
 						class="w-full rounded-md border px-3 py-1.5 text-sm font-mono"
 						style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-						bind:value={editForm.username}
+						value={editForm.username}
+						oninput={(e) => (editForm.username = personaSlug((e.target as HTMLInputElement).value))}
 						placeholder={t('personas.slug_placeholder', 'e.g. adaora-okafor')}
 					/>
 					<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.username_hint', 'Renames the backing bot handle — e.g. intel-visa → a custom slug.')}</p>
@@ -1626,7 +1656,8 @@
 								value={JSON.stringify(editForm.activity_policy.action_budget ?? {})}
 								onchange={(json) => {
 									try {
-										editForm.activity_policy!.action_budget = json.trim() ? JSON.parse(json) : {};
+										const parsed = json.trim() ? JSON.parse(json) : {};
+										if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) editForm.activity_policy!.action_budget = parsed;
 									} catch { /* leave unchanged on parse error */ }
 								}}
 								placeholder={'{"comment": 4, "react": 20}'}
