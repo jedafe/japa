@@ -49,12 +49,6 @@
 	const enabled = $derived(!!(page.data.features as Record<string, boolean> | undefined)?.['feature.escrow_services']);
 	const escrowRelevant = $derived(enabled && booking.intent === 'booking' && booking.purchase_mode === 'full');
 	const canPrepare = $derived(escrowRelevant && booking.status === 'confirmed');
-	// Render for every full booking that already has an escrow, even after the
-	// booking itself is fulfilled/cancelled/disputed — otherwise the parties
-	// would lose the only path to finish or recover the vault exactly when the
-	// booking lifecycle moves on. The prepare action remains confirmation-gated.
-	const eligible = $derived(escrowRelevant && (canPrepare || escrow != null));
-
 	let escrow = $state<Escrow | null>(null);
 	let setup = $state<EscrowSetup | null>(null);
 	let loading = $state(false);
@@ -68,6 +62,12 @@
 	let refundNote = $state('');
 	let disputeReason = $state('');
 	let loadedFor = $state('');
+
+	// Render for every full booking that already has an escrow, even after the
+	// booking itself is fulfilled/cancelled/disputed — otherwise the parties
+	// would lose the only path to finish or recover the vault exactly when the
+	// booking lifecycle moves on. The prepare action remains confirmation-gated.
+	const eligible = $derived(escrowRelevant && (canPrepare || escrow != null));
 
 	const isBuyer = $derived(!!escrow?.buyer_user_id && escrow.buyer_user_id === viewerId);
 	const isSeller = $derived(!!escrow?.seller_user_id && escrow.seller_user_id === viewerId);
