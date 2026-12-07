@@ -163,6 +163,22 @@ SET state = @state,
 WHERE id = @id
 RETURNING *;
 
+-- name: SetServiceEscrowStateIfCurrent :one
+-- Optimistic state-machine transition: the UPDATE itself proves the row is
+-- still in one of the expected source states. Application-level read-then-
+-- write checks are insufficient when buyer/seller/arbiter/timeout operations
+-- race; sqlc.no_rows means the transition lost the race.
+UPDATE service_escrows
+SET state = @state,
+    funded_sig = COALESCE(sqlc.narg(funded_sig), funded_sig),
+    release_sig = COALESCE(sqlc.narg(release_sig), release_sig),
+    arbiter_decision = COALESCE(sqlc.narg(arbiter_decision), arbiter_decision),
+    confirmation_deadline = COALESCE(sqlc.narg(confirmation_deadline), confirmation_deadline),
+    updated_at = now()
+WHERE id = @id
+  AND state = ANY(@expected_states::text[])
+RETURNING *;
+
 -- name: ListServiceEscrowsByState :many
 -- stablecoin:escrow_timeout sweep source.
 SELECT * FROM service_escrows
@@ -274,7 +290,7 @@ LIMIT 1;
 -- more makes the join unsafe (a wrong escrow must never transition).
 SELECT * FROM service_escrows
 WHERE (buyer_wallet_id = @wallet_id OR seller_wallet_id = @wallet_id)
-  AND state IN ('funding', 'funded', 'disputed')
+  AND state IN ('funding', 'funded', 'release_pending', 'refund_pending', 'disputed')
 LIMIT 2;
 
 -- name: GetEscrowByVault :one

@@ -304,7 +304,7 @@ func (s *Service) ConfirmEscrowFunded(ctx context.Context, escrowID pgtype.UUID,
 	// escrow_timeout task releases seller+arbiter (ghosted-buyer path).
 	hours := s.settings.GetIntOr(ctx, "stablecoin.escrow_confirm_hours", 72)
 	deadline := time.Now().Add(time.Duration(hours) * time.Hour)
-	return s.store.SetEscrowState(ctx, escrowID, EscrowFunded, fundedSig, "", nil, &deadline)
+	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowFunding}, EscrowFunded, fundedSig, "", nil, &deadline)
 }
 
 // ConfirmRelease is the buyer-side delivery confirmation. With no executed
@@ -351,7 +351,7 @@ func (s *Service) ConfirmRelease(ctx context.Context, escrowID pgtype.UUID, call
 	if releaseSig != "" {
 		return s.ReleaseEscrow(ctx, escrowID, decision, releaseSig)
 	}
-	return s.store.SetEscrowState(ctx, escrowID, EscrowReleasePending, "", "", decision, nil)
+	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowFunded}, EscrowReleasePending, "", "", decision, nil)
 }
 
 // RequestEscrowRefund is the symmetric voluntary-refund path. Either party
@@ -390,7 +390,7 @@ func (s *Service) RequestEscrowRefund(ctx context.Context, escrowID pgtype.UUID,
 	if releaseSig != "" {
 		return s.ReleaseEscrow(ctx, escrowID, decision, releaseSig)
 	}
-	return s.store.SetEscrowState(ctx, escrowID, EscrowRefundPending, "", "", decision, nil)
+	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowFunded}, EscrowRefundPending, "", "", decision, nil)
 }
 
 // DisputeEscrow freezes a funded escrow pending arbiter review — either
@@ -410,7 +410,7 @@ func (s *Service) DisputeEscrow(ctx context.Context, escrowID pgtype.UUID, calle
 		return err
 	}
 	// Record who opened the dispute and why — the arbiter reads it.
-	return s.store.SetEscrowState(ctx, escrowID, EscrowDisputed, "", "", &ArbiterDecision{
+	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowFunded}, EscrowDisputed, "", "", &ArbiterDecision{
 		DecidedBy: callerUserID.String(),
 		DecidedAt: time.Now().UTC(),
 		Note:      "dispute: " + reason,
@@ -529,7 +529,7 @@ func (s *Service) releaseEscrowVerified(ctx context.Context, escrowID pgtype.UUI
 	if decision != nil && decision.ReleasedTo == "buyer" {
 		newState = EscrowRefunded
 	}
-	return s.store.SetEscrowState(ctx, escrowID, newState, "", releaseSig, decision, nil)
+	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowFunded, EscrowDisputed, EscrowReleasePending, EscrowRefundPending}, newState, "", releaseSig, decision, nil)
 }
 
 // ArbitrateEscrow is the admin dispute ruling — two phases on one route:
@@ -566,7 +566,7 @@ func (s *Service) ArbitrateEscrow(ctx context.Context, escrowID pgtype.UUID, dec
 	if e.ArbiterDecision != nil && e.ArbiterDecision.Note != "" {
 		decision.Note = e.ArbiterDecision.Note + " | ruling: " + decision.Note
 	}
-	return s.store.SetEscrowState(ctx, escrowID, EscrowDisputed, "", "", decision, nil)
+	return s.store.SetEscrowStateIfCurrent(ctx, escrowID, []string{EscrowDisputed}, EscrowDisputed, "", "", decision, nil)
 }
 
 // HandleEscrowTimeout is driven by stablecoin:escrow_timeout — releases
@@ -582,12 +582,11 @@ func (s *Service) HandleEscrowTimeout(ctx context.Context) error {
 		if perr != nil {
 			continue
 		}
-		// Funding proof before authorization: ConfirmEscrowFunded soft-
-		// accepts client sigs on provider lag, so a fabricated sig could
-		// have flipped state. Re-verify the funded sig is visible onchain
-		// before auto-authorizing the seller release — an unfunded vault
-		// must never release (the Squads co-sign is the real backstop, but
-		// the registry must not claim a release it can't execute).
+		// Funding proof before authorization: even though new funding
+		// confirmations are provider-verified, rows may have been mirrored or
+		// written before that hardening. Re-verify the funded sig before
+		// auto-authorizing seller release — an unfunded vault must never
+		// enter the timeout execution path.
 		if !s.verifyEscrowFunding(ctx, &expired[i]) {
 			slog.Warn("stablecoin: escrow timeout — funding not proven onchain, deferring release",
 				"escrow", expired[i].ID, "funded_sig", expired[i].FundedSig)
@@ -602,7 +601,7 @@ func (s *Service) HandleEscrowTimeout(ctx context.Context) error {
 			DecidedAt:  time.Now().UTC(),
 			Note:       "confirmation window lapsed — auto-release authorized",
 		}
-		if err := s.store.SetEscrowState(ctx, id, EscrowReleasePending, "", "", decision, nil); err != nil {
+		if err := s.store.SetEscrowStateIfCurrent(ctx, id, []string{EscrowFunded}, EscrowReleasePending, "", "", decision, nil); err != nil {
 			return fmt.Errorf("stablecoin: timeout release authorization %s: %w", expired[i].ID, err)
 		}
 	}
@@ -610,27 +609,34 @@ func (s *Service) HandleEscrowTimeout(ctx context.Context) error {
 }
 
 // verifyEscrowFunding re-checks a funded escrow's signature against the
-// provider's activity for the buyer wallet — the timeout sweep's defense
-// against soft-accepted funding claims. Returns true when the sig is
-// found paying the vault, or when the provider lookup fails so a lagging
-// indexer doesn't stall a legitimately-funded escrow forever (the Squads
-// co-sign remains the authoritative gate on execution).
+// provider's activity for the buyer wallet before timeout authorization.
+// This is deliberately fail-closed: provider outages defer the timeout
+// rather than turning an unproven registry row into a seller-release
+// authorization. Present counterparty/amount data must match the vault and
+// required funding total.
 func (s *Service) verifyEscrowFunding(ctx context.Context, e *Escrow) bool {
 	if e.FundedSig == "" {
 		return false // funded state with no sig at all — never release
 	}
 	buyer, err := s.walletByID(ctx, e.BuyerWalletID)
 	if err != nil {
-		return true // can't verify — defer to the Squads ceremony
+		return false
 	}
-	events, _, err := s.provider.Activity(ctx, buyer.Locator, "")
+	events, err := s.providerActivity(ctx, buyer.Locator, 3)
 	if err != nil {
-		return true // provider lag — don't stall; Squads enforces anyway
+		return false
 	}
 	for _, ev := range events {
-		if ev.TxSignature == e.FundedSig {
-			return true
+		if ev.TxSignature != e.FundedSig {
+			continue
 		}
+		if ev.CounterAddr != "" && ev.CounterAddr != e.VaultAddress {
+			return false
+		}
+		if ev.AmountMinor > 0 && ev.AmountMinor < e.AmountMinor+e.FeeMinor {
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -680,7 +686,7 @@ func (s *Service) completeEscrowFunding(ctx context.Context, walletID, sig, coun
 	if err != nil {
 		return
 	}
-	if err := s.store.SetEscrowState(ctx, eid, EscrowFunded, sig, "", nil, &deadline); err != nil {
+	if err := s.store.SetEscrowStateIfCurrent(ctx, eid, []string{EscrowFunding}, EscrowFunded, sig, "", nil, &deadline); err != nil {
 		slog.Warn("stablecoin: mirror escrow-funding transition failed", "escrow", e.ID, "error", err)
 	}
 }
@@ -702,7 +708,7 @@ func (s *Service) completeEscrowRelease(ctx context.Context, walletID, sig, coun
 		if err != nil {
 			return
 		}
-		if err := s.store.SetEscrowState(ctx, eid, e.State, "", sig, nil, nil); err != nil {
+		if err := s.store.SetEscrowStateIfCurrent(ctx, eid, []string{e.State}, e.State, "", sig, nil, nil); err != nil {
 			slog.Warn("stablecoin: escrow release-sig backfill failed", "escrow", e.ID, "error", err)
 		}
 		return

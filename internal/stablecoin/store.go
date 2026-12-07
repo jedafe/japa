@@ -544,6 +544,40 @@ func (st *Store) SetEscrowState(ctx context.Context, id pgtype.UUID, state, fund
 	return err
 }
 
+func (st *Store) SetEscrowStateIfCurrent(ctx context.Context, id pgtype.UUID, expected []string, state, fundedSig, releaseSig string, decision *ArbiterDecision, deadline *time.Time) error {
+	var fs, rs *string
+	if fundedSig != "" {
+		fs = &fundedSig
+	}
+	if releaseSig != "" {
+		rs = &releaseSig
+	}
+	var dec []byte
+	if decision != nil {
+		var err error
+		if dec, err = json.Marshal(decision); err != nil {
+			return fmt.Errorf("stablecoin: marshal arbiter decision: %w", err)
+		}
+	}
+	var dl pgtype.Timestamptz
+	if deadline != nil {
+		dl = pgtype.Timestamptz{Time: *deadline, Valid: true}
+	}
+	_, err := st.q.SetServiceEscrowStateIfCurrent(ctx, gen.SetServiceEscrowStateIfCurrentParams{
+		ID:                   id,
+		State:                state,
+		FundedSig:            fs,
+		ReleaseSig:           rs,
+		ArbiterDecision:      dec,
+		ConfirmationDeadline: dl,
+		ExpectedStates:       expected,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: transition source state changed", ErrEscrowState)
+	}
+	return err
+}
+
 // SetEscrowVaultAddress registers the client-derived Squads PDA.
 func (st *Store) SetEscrowVaultAddress(ctx context.Context, id pgtype.UUID, addr string) error {
 	return st.q.SetServiceEscrowVaultAddress(ctx, gen.SetServiceEscrowVaultAddressParams{ID: id, VaultAddress: addr})

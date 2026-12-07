@@ -69,6 +69,7 @@ type store interface {
 	GetEscrowByVault(ctx context.Context, vaultAddr string) (*Escrow, error)
 	InsertEscrow(ctx context.Context, e Escrow) (*Escrow, error)
 	SetEscrowState(ctx context.Context, id pgtype.UUID, state, fundedSig, releaseSig string, decision *ArbiterDecision, deadline *time.Time) error
+	SetEscrowStateIfCurrent(ctx context.Context, id pgtype.UUID, expected []string, state, fundedSig, releaseSig string, decision *ArbiterDecision, deadline *time.Time) error
 	SetEscrowVaultAddress(ctx context.Context, id pgtype.UUID, addr string) error
 	ListExpiredFundedEscrows(ctx context.Context, limit int32) ([]Escrow, error)
 	GetServiceBooking(ctx context.Context, id pgtype.UUID) (*ServiceBooking, error)

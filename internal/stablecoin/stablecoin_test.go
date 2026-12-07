@@ -278,6 +278,23 @@ func (f *fakeStore) SetEscrowState(_ context.Context, id pgtype.UUID, st, funded
 	}
 	return nil
 }
+func (f *fakeStore) SetEscrowStateIfCurrent(_ context.Context, id pgtype.UUID, expected []string, st, fundedSig, releaseSig string, d *ArbiterDecision, dl *time.Time) error {
+	e, ok := f.escrows[id.String()]
+	if !ok {
+		return fmt.Errorf("not found")
+	}
+	allowed := false
+	for _, cur := range expected {
+		if e.State == cur {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+	}
+	return f.SetEscrowState(context.Background(), id, st, fundedSig, releaseSig, d, dl)
+}
 func (f *fakeStore) SetEscrowVaultAddress(_ context.Context, id pgtype.UUID, addr string) error {
 	if e, ok := f.escrows[id.String()]; ok {
 		e.VaultAddress = addr

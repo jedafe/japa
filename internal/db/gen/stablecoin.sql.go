@@ -1363,7 +1363,7 @@ func (q *Queries) ListExpiredFundedEscrows(ctx context.Context, limitCount int32
 const listLiveEscrowsByWallet = `-- name: ListLiveEscrowsByWallet :many
 SELECT id, booking_id, buyer_wallet_id, seller_wallet_id, vault_address, asset, amount_minor, fee_minor, state, funded_sig, release_sig, confirmation_deadline, arbiter_decision, created_at, updated_at FROM service_escrows
 WHERE (buyer_wallet_id = $1 OR seller_wallet_id = $1)
-  AND state IN ('funding', 'funded', 'disputed')
+  AND state IN ('funding', 'funded', 'release_pending', 'refund_pending', 'disputed')
 LIMIT 2
 `
 
@@ -2254,6 +2254,64 @@ func (q *Queries) SetServiceEscrowState(ctx context.Context, arg SetServiceEscro
 		arg.ArbiterDecision,
 		arg.ConfirmationDeadline,
 		arg.ID,
+	)
+	var i ServiceEscrow
+	err := row.Scan(
+		&i.ID,
+		&i.BookingID,
+		&i.BuyerWalletID,
+		&i.SellerWalletID,
+		&i.VaultAddress,
+		&i.Asset,
+		&i.AmountMinor,
+		&i.FeeMinor,
+		&i.State,
+		&i.FundedSig,
+		&i.ReleaseSig,
+		&i.ConfirmationDeadline,
+		&i.ArbiterDecision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const setServiceEscrowStateIfCurrent = `-- name: SetServiceEscrowStateIfCurrent :one
+UPDATE service_escrows
+SET state = $1,
+    funded_sig = COALESCE($2, funded_sig),
+    release_sig = COALESCE($3, release_sig),
+    arbiter_decision = COALESCE($4, arbiter_decision),
+    confirmation_deadline = COALESCE($5, confirmation_deadline),
+    updated_at = now()
+WHERE id = $6
+  AND state = ANY($7::text[])
+RETURNING id, booking_id, buyer_wallet_id, seller_wallet_id, vault_address, asset, amount_minor, fee_minor, state, funded_sig, release_sig, confirmation_deadline, arbiter_decision, created_at, updated_at
+`
+
+type SetServiceEscrowStateIfCurrentParams struct {
+	State                string             `json:"state"`
+	FundedSig            *string            `json:"funded_sig"`
+	ReleaseSig           *string            `json:"release_sig"`
+	ArbiterDecision      json.RawMessage    `json:"arbiter_decision"`
+	ConfirmationDeadline pgtype.Timestamptz `json:"confirmation_deadline"`
+	ID                   pgtype.UUID        `json:"id"`
+	ExpectedStates       []string           `json:"expected_states"`
+}
+
+// Optimistic state-machine transition: the UPDATE itself proves the row is
+// still in one of the expected source states. Application-level read-then-
+// write checks are insufficient when buyer/seller/arbiter/timeout operations
+// race; sqlc.no_rows means the transition lost the race.
+func (q *Queries) SetServiceEscrowStateIfCurrent(ctx context.Context, arg SetServiceEscrowStateIfCurrentParams) (ServiceEscrow, error) {
+	row := q.db.QueryRow(ctx, setServiceEscrowStateIfCurrent,
+		arg.State,
+		arg.FundedSig,
+		arg.ReleaseSig,
+		arg.ArbiterDecision,
+		arg.ConfirmationDeadline,
+		arg.ID,
+		arg.ExpectedStates,
 	)
 	var i ServiceEscrow
 	err := row.Scan(
