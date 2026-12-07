@@ -9089,11 +9089,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/personas/{id}/activity", personasHandlers.HandleActivity)
 
 			// Section 68 — Shared persona voices (ADR-114)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "persona.view")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "persona.view", "persona.manage")).
 				Get("/admin/persona-voices", personasHandlers.HandleListVoices)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "persona.manage")).
 				Post("/admin/persona-voices", personasHandlers.HandleCreateVoice)
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "persona.view")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "persona.view", "persona.manage")).
 				Get("/admin/persona-voices/{id}", personasHandlers.HandleGetVoice)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "persona.manage")).
 				Patch("/admin/persona-voices/{id}", personasHandlers.HandleUpdateVoice)

@@ -26,6 +26,20 @@ export async function listAssignablePersonas(): Promise<AssignablePersona[]> {
 	return res.data ?? [];
 }
 
+export interface PersonaActivityPolicy {
+	actions_per_day?: number;
+	eligible_content_types?: string[];
+	eligible_spaces?: string[];
+	eligible_form_slugs?: string[];
+	allow_triggered_forms?: boolean;
+	min_content_age_hours?: number;
+	action_budget?: Record<string, number>;
+	avoid_recent_authors?: string[];
+	active_hours_utc?: [number, number];
+	avoid_own_content?: boolean;
+	[key: string]: unknown;
+}
+
 /**
  * Admin persona detail — GET /admin/personas/{id}. Only resolvable by
  * viewers holding persona.manage (the route enforces it); the profile
@@ -37,8 +51,10 @@ export interface PersonaDetail {
 	disclosure_mode: string;
 	autonomy_mode: string;
 	voice_id?: string;
+	voice_name?: string;
+	voice_prompt?: string | null;
 	voice_prompt_override?: string | null;
-	activity_policy?: Record<string, unknown>;
+	activity_policy?: PersonaActivityPolicy;
 	status: string;
 	backing_username: string;
 	profile_name: string;
@@ -46,6 +62,8 @@ export interface PersonaDetail {
 	profile_tagline?: string | null;
 	geo_space_id?: string;
 	geo_space_name?: string | null;
+	geo_space_slug?: string | null;
+	geo_space_level?: string | null;
 	avatar_url?: string | null;
 	cover_url?: string | null;
 	avatar_media_id?: string;
@@ -65,6 +83,10 @@ export interface UpdatePersonaInput {
 	tagline?: string;
 	username?: string;
 	disclosure_mode?: string;
+	autonomy_mode?: string;
+	voice_id?: string;
+	voice_prompt?: string;
+	activity_policy?: PersonaActivityPolicy;
 	status?: string;
 	avatar_url?: string;
 	avatar_media_id?: string;

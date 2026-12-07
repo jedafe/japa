@@ -973,7 +973,7 @@ func (s *Service) UpdatePersona(ctx context.Context, id pgtype.UUID, in UpdatePe
 	if in.Username != nil {
 		if un := strings.TrimSpace(*in.Username); un != "" && un != detail.BackingUsername {
 			if !personaUsernamePattern.MatchString(un) {
-				return PersonaDetail{}, fmt.Errorf("personas: username must be 3-30 characters of letters, numbers, and underscores: %w", errpkg.ErrInvalid)
+				return PersonaDetail{}, fmt.Errorf("personas: username must be 3-30 characters of letters, numbers, underscores, or hyphens: %w", errpkg.ErrInvalid)
 			}
 			newUsername = un
 		}

@@ -6,7 +6,10 @@
 
 -- name: ListForms :many
 SELECT f.id, f.space_id, f.name, f.slug, f.description, f.is_multi_step,
- f.submit_label, f.success_message, f.status, f.is_system, f.submission_fee_credits, f.created_at,
+ f.submit_label, f.success_message, f.status, f.is_system, f.form_type,
+ f.submission_fee_credits,
+ EXISTS(SELECT 1 FROM form_submission_triggers fst WHERE fst.form_id = f.id) AS has_submission_triggers,
+ f.created_at,
  s.name AS space_name
 FROM forms f
 LEFT JOIN spaces s ON s.id = f.space_id

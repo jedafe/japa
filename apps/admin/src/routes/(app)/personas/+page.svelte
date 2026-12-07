@@ -7,10 +7,11 @@
 	import type { ActionItem } from '#lib/components/ui/data-table/index.js';
 	import { Plus, Trash2, Activity, Pencil, Pause, Play, Eye, Image as ImageIcon } from 'lucide-svelte';
 	import { api, apiRaw } from '#lib/api.js';
-	import { JsonValueEditor } from '@japaconnect/ui';
+	import { JsonValueEditor, staticAutocompleteFetcher, suggestSlug, normalizeSlugInput, type AutocompleteItem } from '@japaconnect/ui';
 	import type { BulkAction } from '#lib/components/ui/data-table/index.js';
+	import Autocomplete from '#lib/components/ui/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
-	import GeoSpaceCascade from '#lib/components/ui/GeoSpaceCascade.svelte';
+	import MultiAutocomplete from '#lib/components/ui/MultiAutocomplete.svelte';
 	import MediaPickerModal from '#lib/components/ui/MediaPickerModal.svelte';
 
 	// Persona type matches the backend PersonaDetail / PersonaListItem DTOs
@@ -148,6 +149,134 @@
 	let voicesLoading = $state(false);
 	let voicesError = $state('');
 
+	// Policy/Profile autocomplete sources. Content types, public spaces,
+	// publishable forms, tags, and users all resolve from backend endpoints —
+	// the comma-separated free-text inputs these replace made it easy to save
+	// slugs with typos that silently matched no orchestration targets.
+	type ContentTypeOption = { value: string; label?: string };
+	type FormOption = {
+		name: string;
+		slug: string;
+		status?: string;
+		form_type?: string;
+		submission_fee_credits?: number;
+		has_submission_triggers?: boolean;
+	};
+	let contentTypeItems = $state<AutocompleteItem[]>([]);
+	let formItems = $state<AutocompleteItem[]>([]);
+	let formLabelMap = $state<Record<string, string>>({});
+	let contentTypeLabelMap = $state<Record<string, string>>({});
+
+	function contentTypeFetcher(q: string): Promise<AutocompleteItem[]> {
+		return staticAutocompleteFetcher(contentTypeItems)(q);
+	}
+
+	let formTriggerFlags = $state<Record<string, boolean>>({});
+
+	function formFetcher(q: string, includeTriggered = false): Promise<AutocompleteItem[]> {
+		const items = includeTriggered ? formItems : formItems.filter((item) => !formTriggerFlags[item.id]);
+		return staticAutocompleteFetcher(items)(q);
+	}
+
+	// Eligible spaces are matched by spaces.slug in the orchestrator
+	// (internal/participation/service.go), so the picker stores slugs while
+	// displaying the human space name.
+	async function spaceFetcher(q: string): Promise<AutocompleteItem[]> {
+		if (q.trim().length < 2) return [];
+		const res = await api<{
+			results?: { type: string; item: { id: string; name?: string; slug?: string; level?: string } }[];
+		}>(`/spaces/search?q=${encodeURIComponent(q.trim())}`);
+		if (!res.ok) return [];
+		return (res.data?.results ?? [])
+			.filter((r) => r.item?.slug)
+			.map((r) => ({
+				id: r.item.slug!,
+				label: r.item.name ?? r.item.slug!,
+				sublabel: r.item.level ? `${r.item.level} · ${r.item.slug}` : r.item.slug
+			}));
+	}
+
+	// Geo assignment accepts either a UUID or slug. Searching by place name and
+	// storing the slug lets the same picker show the existing assignment
+	// without reverse-expanding a country/state/city cascade.
+	async function geoFetcher(q: string): Promise<AutocompleteItem[]> {
+		if (q.trim().length < 2) return [];
+		const res = await api<{
+			results?: { type: string; item: { name?: string; slug?: string; level?: string } }[];
+		}>(`/spaces/search?q=${encodeURIComponent(q.trim())}`);
+		if (!res.ok) return [];
+		return (res.data?.results ?? [])
+			.filter((r) => r.item?.slug && ['country', 'state', 'city'].includes(r.item.level ?? ''))
+			.map((r) => ({
+				id: r.item.slug!,
+				label: r.item.name ?? r.item.slug!,
+				sublabel: r.item.level ? `${r.item.level} · ${r.item.slug}` : r.item.slug
+			}));
+	}
+
+	function rememberGeo(item: AutocompleteItem) {
+		geoLabels = { ...geoLabels, [item.id]: item.label };
+	}
+
+	// avoid_recent_authors stores usernames (not UUIDs — the orchestrator
+	// compares users.username). Autocomplete through the public user search
+	// so operators do not need to memorize handles.
+	async function authorFetcher(q: string): Promise<AutocompleteItem[]> {
+		if (q.trim().length < 2) return [];
+		const res = await api<{
+			suggestions?: { type: string; username?: string; display_name?: string }[];
+		}>(`/search/autocomplete?q=${encodeURIComponent(q.trim())}&type=user&limit=8`);
+		if (!res.ok) return [];
+		return (res.data?.suggestions ?? [])
+			.filter((sug) => sug.type === 'user' && sug.username)
+			.map((sug) => ({
+				id: sug.username!,
+				label: sug.display_name ?? sug.username!,
+				sublabel: `@${sug.username}`
+			}));
+	}
+
+	// Persona profile interests are free-text strings, but existing tags are
+	// good completions; allowFreeText preserves non-tag interests.
+	async function interestFetcher(q: string): Promise<AutocompleteItem[]> {
+		const res = await api<{ slug: string; name: string }[]>(
+			`/tags?q=${encodeURIComponent(q.trim())}&page_size=10&sort=name`
+		);
+		if (!res.ok) return [];
+		return (res.data ?? []).map((tag) => ({ id: tag.name, label: tag.name, sublabel: `#${tag.slug}` }));
+	}
+
+	async function loadPolicyOptionSources() {
+		const [typesRes, formsRes] = await Promise.all([
+			api<ContentTypeOption[]>('/content-types'),
+			api<FormOption[]>('/forms')
+		]);
+		if (typesRes.ok) {
+			contentTypeItems = (typesRes.data ?? []).map((ct) => ({
+				id: ct.value,
+				label: ct.label ?? ct.value,
+				sublabel: ct.value
+			}));
+			contentTypeLabelMap = Object.fromEntries(contentTypeItems.map((item) => [item.id, item.label]));
+		}
+		if (formsRes.ok) {
+			// The orchestrator only targets public standard zero-fee forms —
+			// surface exactly those so the picker can't select a dead target.
+			const eligible = (formsRes.data ?? []).filter((form) =>
+				['active', 'published'].includes(form.status ?? '') &&
+				(!form.form_type || form.form_type === 'standard') &&
+				(form.submission_fee_credits ?? 0) <= 0
+			);
+			formItems = eligible.map((form) => ({
+				id: form.slug,
+				label: form.name,
+				sublabel: form.has_submission_triggers ? `${form.slug} · triggered workflow` : form.slug
+			}));
+			formLabelMap = Object.fromEntries(formItems.map((item) => [item.id, item.label]));
+			formTriggerFlags = Object.fromEntries(eligible.map((form) => [form.slug, form.has_submission_triggers ?? false]));
+		}
+	}
+
 	// defaultPolicy returns the canonical default activity_policy defined in
 	// §68 (ADR-068). These are spec-defined schema defaults, not runtime data —
 	// the §68 section file is the source of truth for the default shape. Per
@@ -167,6 +296,22 @@
 		};
 	}
 
+	function mergedPolicy(policy?: Partial<ActivityPolicy>): ActivityPolicy {
+		return policy ? {
+			...defaultPolicy(),
+			...policy,
+			action_budget: { ...defaultPolicy().action_budget, ...(policy.action_budget ?? {}) }
+		} as ActivityPolicy : defaultPolicy();
+	}
+
+	function stableJson(value: unknown): string {
+		if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+		if (value && typeof value === 'object') {
+			return `{${Object.keys(value as Record<string, unknown>).sort().map((key) => `${JSON.stringify(key)}:${stableJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
+		}
+		return JSON.stringify(value);
+	}
+
 	function newPersonaInput(): PersonaInput {
 		return {
 			name: '',
@@ -182,6 +327,10 @@
 	}
 
 	let newPersonas = $state<PersonaInput[]>([newPersonaInput()]);
+	// Parallel row metadata: once an operator edits a slug manually, name
+	// changes stop overwriting it. Until then the slug auto-completes from
+	// the display name.
+	let createSlugTouched = $state<boolean[]>([false]);
 
 	// Edit Modal
 	let editModalOpen = $state(false);
@@ -189,18 +338,60 @@
 	let editForm = $state<UpdateInput>({});
 	let editViewOnly = $state(false);
 	let savingEdit = $state(false);
-	// Geo space for the edit cascade — the new selection diff-sends as
+	// Geo space for the edit picker — the selection diff-sends as
 	// geo_space on save (mirrors the name/tagline/username pattern).
 	let editGeoSpace = $state('');
-	let editGeoCleared = $state(false);
-	// Profile editing (Plan B): media pickers + interests text input. The
+	let editGeoLabel = $state('');
+	let geoLabels = $state<Record<string, string>>({});
+	// Profile editing (Plan B): media pickers + interest completion. The
 	// pickers set editForm.*_media_id; *_url fields on the form are preview-
 	// only — the backend resolves the canonical URL from the media id.
 	let avatarPickerOpen = $state(false);
 	let coverPickerOpen = $state(false);
-	let editInterestsText = $state('');
+	let editInterests = $state<string[]>([]);
 	let editAvatarUrl = $state('');
 	let editCoverUrl = $state('');
+
+	function personaSlug(value: string): string {
+		// Backing handles accept letters, numbers, underscores and hyphens and
+		// are capped at 30 chars server-side. Hyphenated slug normalization is
+		// the closest client-side completion; invalid punctuation never reaches
+		// the PATCH/POST payload.
+		return normalizeSlugInput(value).slice(0, 30).replace(/-+$/g, '');
+	}
+
+	function onCreateNameInput(idx: number, value: string) {
+		const row = newPersonas[idx];
+		if (!row) return;
+		row.name = value;
+		if (!createSlugTouched[idx]) row.slug = suggestSlug(value).slice(0, 30);
+	}
+
+	function onCreateSlugInput(idx: number, value: string) {
+		const row = newPersonas[idx];
+		if (!row) return;
+		createSlugTouched[idx] = value.trim().length > 0;
+		row.slug = personaSlug(value);
+	}
+
+	function validateActivityPolicyInput(policy: ActivityPolicy): string {
+		if (policy.actions_per_day < 0 || policy.min_content_age_hours < 0) {
+			return t('personas.validation_policy_negative', 'Activity policy numbers cannot be negative.');
+		}
+		const [start, end] = policy.active_hours_utc;
+		if (start < 0 || start > 23 || end < 0 || end > 23 || ((start !== 0 || end !== 0) && start >= end)) {
+			return t('personas.validation_hours', 'Active hours must be between 0 and 23, and the start hour must be before the end hour.');
+		}
+		if (Object.values(policy.action_budget ?? {}).some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+			return t('personas.validation_budget', 'Action budget values must be non-negative numbers.');
+		}
+		return '';
+	}
+
+	function validOptionalUrl(value: string): boolean {
+		if (!value.trim()) return true;
+		try { new URL(value); return true; } catch { return false; }
+	}
 
 	async function loadPersonaVoices() {
 		voicesLoading = true;
@@ -263,23 +454,68 @@
 		return Math.max(1, Math.ceil(activityTotal / activityPageSize));
 	}
 
+	function createRowHasInput(row: PersonaInput): boolean {
+		const policyChanged = stableJson(row.activity_policy ?? defaultPolicy()) !== stableJson(defaultPolicy());
+		return Boolean(
+			row.name.trim() || row.slug.trim() || (row.tagline ?? '').trim() ||
+			(row.voice_id ?? '') || (row.voice_prompt ?? '').trim() || (row.geo_space ?? '') ||
+			row.disclosure_mode !== 'undisclosed' || row.autonomy_mode !== 'queued' || policyChanged
+		);
+	}
+
 	async function createPersonas() {
 		saving = true;
 		message = '';
 		try {
-			const inputs = newPersonas.filter(p => p.name && p.slug);
+			// Blank extra rows are ignored, but a partially completed row is a
+			// validation error — silently dropping it previously made the success
+			// count diverge from what the operator thought they entered.
+			const rows = newPersonas.map((p, idx) => ({ ...p, idx }));
+			const inputs = rows.filter(createRowHasInput);
 			if (inputs.length === 0) {
 				messageType = 'error';
 				message = t('personas.empty_batch', 'At least one persona with name and slug is required');
 				saving = false;
 				return;
 			}
-			const result = await api('/admin/personas', { method: 'POST', body: inputs });
+			const slugRe = /^[a-zA-Z0-9_-]{3,30}$/;
+			const seen = new Set<string>();
+			for (const row of inputs) {
+				if (!row.name.trim() || !row.slug.trim()) {
+					messageType = 'error';
+					message = t('personas.row_incomplete', 'Persona #{n} needs both a name and a slug.').replace('{n}', String(row.idx + 1));
+					saving = false;
+					return;
+				}
+				if (!slugRe.test(row.slug)) {
+					messageType = 'error';
+					message = t('personas.slug_invalid', 'Persona #{n} slug must be 3-30 letters, numbers, underscores, or hyphens.').replace('{n}', String(row.idx + 1));
+					saving = false;
+					return;
+				}
+				const policyError = validateActivityPolicyInput(row.activity_policy ?? defaultPolicy());
+				if (policyError) {
+					messageType = 'error';
+					message = t('personas.row_policy_invalid', 'Persona #{n}: {error}').replace('{n}', String(row.idx + 1)).replace('{error}', policyError);
+					saving = false;
+					return;
+				}
+				const key = row.slug.toLowerCase();
+				if (seen.has(key)) {
+					messageType = 'error';
+					message = t('personas.slug_duplicate', 'Slug "{slug}" is used more than once in this batch.').replace('{slug}', row.slug);
+					saving = false;
+					return;
+				}
+				seen.add(key);
+			}
+			const result = await api('/admin/personas', { method: 'POST', body: inputs.map(({ idx: _idx, ...persona }) => persona) });
 			if (result.ok) {
 				messageType = 'success';
 				message = t('personas.create_success', '{count} persona(s) provisioned.').replace('{count}', String(inputs.length));
 				createModalOpen = false;
 				newPersonas = [newPersonaInput()];
+				createSlugTouched = [false];
 				entityController?.reload();
 			} else {
 				messageType = 'error';
@@ -295,18 +531,20 @@
 
 	function addPersonaRow() {
 		newPersonas = [...newPersonas, newPersonaInput()];
+		createSlugTouched = [...createSlugTouched, false];
 	}
 
 	function removePersonaRow(idx: number) {
 		newPersonas = newPersonas.filter((_, i) => i !== idx);
+		createSlugTouched = createSlugTouched.filter((_, i) => i !== idx);
 	}
 
 	function seedEditForm(persona: Persona, viewOnly: boolean) {
 		editingPersona = persona;
 		editViewOnly = viewOnly;
-		editGeoSpace = '';
-		editGeoCleared = false;
-		editInterestsText = (persona.interests ?? []).join(', ');
+		editGeoSpace = persona.geo_space_slug || persona.geo_space_id || '';
+		editGeoLabel = persona.geo_space_name ?? '';
+		editInterests = [...(persona.interests ?? [])];
 		editAvatarUrl = persona.avatar_url ?? '';
 		editCoverUrl = persona.cover_url ?? '';
 		// Merge a partial backend policy over the canonical default so the edit
@@ -326,11 +564,7 @@
 			// updates (ADR-114 resolution order).
 			voice_prompt: persona.voice_prompt_override ?? '',
 			status: persona.status,
-			activity_policy: policy ? {
-				...defaultPolicy(),
-				...policy,
-				action_budget: { ...defaultPolicy().action_budget, ...(policy.action_budget ?? {}) }
-			} as ActivityPolicy : defaultPolicy(),
+			activity_policy: mergedPolicy(policy),
 			avatar_media_id: persona.avatar_media_id ?? '',
 			header_media_id: persona.header_media_id ?? '',
 			profession: persona.profession ?? '',
@@ -456,6 +690,37 @@
 		savingEdit = true;
 		message = '';
 		try {
+			if (!(editForm.name ?? "").trim()) {
+				messageType = 'error';
+				message = t('personas.validation_name', 'Display name is required.');
+				savingEdit = false;
+				return;
+			}
+			if (!/^[a-zA-Z0-9_-]{3,30}$/.test(editForm.username ?? "")) {
+				messageType = 'error';
+				message = t('personas.validation_username', 'Username must be 3-30 letters, numbers, underscores, or hyphens.');
+				savingEdit = false;
+				return;
+			}
+			if (!validOptionalUrl(editForm.website_url ?? '')) {
+				messageType = 'error';
+				message = t('personas.validation_website', 'Website must be a valid URL.');
+				savingEdit = false;
+				return;
+			}
+			if ((editForm.voice_prompt ?? '').length > 5000) {
+				messageType = 'error';
+				message = t('personas.validation_voice_prompt', 'Voice override must be 5000 characters or fewer.');
+				savingEdit = false;
+				return;
+			}
+			const editPolicyError = validateActivityPolicyInput(editForm.activity_policy ?? defaultPolicy());
+			if (editPolicyError) {
+				messageType = 'error';
+				message = editPolicyError;
+				savingEdit = false;
+				return;
+			}
 			const body: UpdateInput = { ...editForm };
 			// Send identity fields only when they actually changed — an
 			// untouched name would otherwise pin display_name to the
@@ -465,7 +730,7 @@
 			if (body.tagline === (editingPersona.profile_tagline ?? '')) delete body.tagline;
 			if (body.username === (editingPersona.backing_username ?? '')) delete body.username;
 			// Profile fields (Plan B): same diff-only-send pattern. Media ids
-			// send '' to clear; interests is converted from the comma input —
+			// send '' to clear; interests use replace semantics —
 			// send [] to clear, omit when unchanged.
 			if (body.avatar_media_id === (editingPersona.avatar_media_id ?? '')) delete body.avatar_media_id;
 			if (body.header_media_id === (editingPersona.header_media_id ?? '')) delete body.header_media_id;
@@ -475,15 +740,22 @@
 			if (body.location === (editingPersona.location ?? '')) delete body.location;
 			if (body.website_url === (editingPersona.website_url ?? '')) delete body.website_url;
 			if (body.education === (editingPersona.education ?? '')) delete body.education;
-			const interests = editInterestsText.split(',').map((s) => s.trim()).filter(Boolean);
-			if (interests.join(',') !== (editingPersona.interests ?? []).join(',')) body.interests = interests;
+			if (editInterests.join(',') !== (editingPersona.interests ?? []).join(',')) body.interests = editInterests;
 			if (body.tips_enabled === (editingPersona.tips_enabled ?? false)) delete body.tips_enabled;
-			// Send geo_space only when the admin picked a new chain or hit
-			// Clear — the cascade can't pre-seed ancestors, so untouched
-			// stays omitted. "" clears the geo assignment (§68).
-			if (editGeoCleared) body.geo_space = '';
-			else if (editGeoSpace !== '') body.geo_space = editGeoSpace;
-			// voice_prompt is always sent as a string (bound to a textarea).
+			// Geo is diffed against the slug/UUID seed; clearing the picker
+			// therefore sends "" while an untouched assignment stays omitted.
+			const originalGeo = editingPersona.geo_space_slug || editingPersona.geo_space_id || '';
+			if (editGeoSpace !== originalGeo) body.geo_space = editGeoSpace;
+			if (body.disclosure_mode === editingPersona.disclosure_mode) delete body.disclosure_mode;
+			if (body.autonomy_mode === editingPersona.autonomy_mode) delete body.autonomy_mode;
+			if (body.voice_id === (editingPersona.voice_id ?? '')) delete body.voice_id;
+			if (body.voice_prompt === (editingPersona.voice_prompt_override ?? '')) delete body.voice_prompt;
+			if (body.status === editingPersona.status) delete body.status;
+			const originalPolicy = mergedPolicy(editingPersona.activity_policy as Partial<ActivityPolicy> | undefined);
+			if (stableJson(body.activity_policy) === stableJson(originalPolicy)) delete body.activity_policy;
+			// voice_prompt empty-string semantics are meaningful after the diff:
+			// omission preserves the override, while "" clears it.
+
 			// An empty string clears it on the backend because the PATCH
 			// handler decodes VoicePrompt as *string — empty is non-nil, so
 			// COALESCE sets the column to '' rather than keeping the old value.
@@ -644,6 +916,7 @@
 	});
 
 	loadPersonaVoices();
+	loadPolicyOptionSources();
 </script>
 
 {#if message}
@@ -702,7 +975,8 @@
 								type="text"
 								class="w-full rounded-md border px-3 py-1.5 text-sm"
 								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-								bind:value={persona.name}
+								value={persona.name}
+								oninput={(e) => onCreateNameInput(idx, (e.target as HTMLInputElement).value)}
 								placeholder={t('personas.name_placeholder', 'e.g. Adaora Okafor')}
 							/>
 						</div>
@@ -713,7 +987,8 @@
 								type="text"
 								class="w-full rounded-md border px-3 py-1.5 text-sm"
 								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-								bind:value={persona.slug}
+								value={persona.slug}
+								oninput={(e) => onCreateSlugInput(idx, (e.target as HTMLInputElement).value)}
 								placeholder={t('personas.slug_placeholder', 'e.g. adaora-okafor')}
 							/>
 						</div>
@@ -730,8 +1005,17 @@
 						/>
 					</div>
 					<div class="mt-2">
-						<label for={`persona-geo-${idx}-country`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.geo_space', 'Geo Space')}</label>
-						<GeoSpaceCascade id={`persona-geo-${idx}`} bind:value={persona.geo_space} />
+						<label for={`persona-geo-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.geo_space', 'Geo Space')}</label>
+						<Autocomplete
+							id={`persona-geo-${idx}`}
+							placeholder={t('personas.geo_search', 'Search a country, state, or city…')}
+							emptyMessage={t('common.no_results', 'No results found')}
+							fetcher={geoFetcher}
+							selectedId={persona.geo_space || null}
+							selectedLabel={persona.geo_space ? (geoLabels[persona.geo_space] ?? persona.geo_space) : null}
+							onSelect={(item) => { persona.geo_space = item.id; rememberGeo(item); }}
+							onClear={() => (persona.geo_space = '')}
+						/>
 					</div>
 					<div class="mt-2 grid gap-3 sm:grid-cols-2">
 						<div>
@@ -806,39 +1090,40 @@
 								/>
 							</div>
 							<div class="sm:col-span-2">
-								<label for={`persona-content-types-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_content_types', 'Eligible Content Types (comma-separated)')}</label>
-								<input
+								<label for={`persona-content-types-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_content_types', 'Eligible Content Types')}</label>
+								<MultiAutocomplete
 									id={`persona-content-types-${idx}`}
-									type="text"
-									class="w-full rounded-md border px-3 py-1.5 text-sm"
-									style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-									value={persona.activity_policy!.eligible_content_types.join(', ')}
-									oninput={(e) => { persona.activity_policy!.eligible_content_types = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
 									placeholder="blog_post, guide, discussion"
+									emptyMessage={t('common.no_results', 'No results found')}
+									fetcher={contentTypeFetcher}
+									initialFetcher={() => contentTypeFetcher('')}
+									values={persona.activity_policy!.eligible_content_types}
+									labels={contentTypeLabelMap}
+									onchange={(values) => { persona.activity_policy!.eligible_content_types = values; }}
 								/>
 							</div>
 							<div class="sm:col-span-2">
-								<label for={`persona-spaces-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_spaces', 'Eligible Spaces (comma-separated)')}</label>
-								<input
+								<label for={`persona-spaces-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_spaces', 'Eligible Spaces')}</label>
+								<MultiAutocomplete
 									id={`persona-spaces-${idx}`}
-									type="text"
-									class="w-full rounded-md border px-3 py-1.5 text-sm"
-									style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-									value={persona.activity_policy!.eligible_spaces.join(', ')}
-									oninput={(e) => { persona.activity_policy!.eligible_spaces = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
-									placeholder="lagos, abuja"
+									placeholder={t('personas.search_spaces', 'Search spaces…')}
+									emptyMessage={t('common.no_results', 'No results found')}
+									fetcher={spaceFetcher}
+									values={persona.activity_policy!.eligible_spaces}
+									onchange={(values) => { persona.activity_policy!.eligible_spaces = values; }}
 								/>
 							</div>
 							<div class="sm:col-span-2">
-								<label for={`persona-form-slugs-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_form_slugs', 'Eligible Form Slugs (comma-separated)')}</label>
-								<input
+								<label for={`persona-form-slugs-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_form_slugs', 'Eligible Form Slugs')}</label>
+								<MultiAutocomplete
 									id={`persona-form-slugs-${idx}`}
-									type="text"
-									class="w-full rounded-md border px-3 py-1.5 text-sm"
-									style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-									value={(persona.activity_policy!.eligible_form_slugs ?? []).join(', ')}
-									oninput={(e) => { persona.activity_policy!.eligible_form_slugs = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
 									placeholder="feedback, community-checkin"
+									emptyMessage={t('common.no_results', 'No results found')}
+									fetcher={(q) => formFetcher(q, persona.activity_policy?.allow_triggered_forms ?? false)}
+									initialFetcher={() => formFetcher('', persona.activity_policy?.allow_triggered_forms ?? false)}
+									values={persona.activity_policy!.eligible_form_slugs ?? []}
+									labels={formLabelMap}
+									onchange={(values) => { persona.activity_policy!.eligible_form_slugs = values; }}
 								/>
 								<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.eligible_form_slugs_hint', 'Form submissions are always reviewed before dispatch.')}</p>
 							</div>
@@ -861,15 +1146,14 @@
 								<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.action_budget_hint', 'Map of action type to max count per day.')}</p>
 							</div>
 							<div class="sm:col-span-2">
-								<label for={`persona-avoid-recent-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.avoid_recent_authors', 'Avoid Recent Authors (comma-separated user IDs)')}</label>
-								<input
+								<label for={`persona-avoid-recent-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.avoid_recent_authors', 'Avoid Recent Authors')}</label>
+								<MultiAutocomplete
 									id={`persona-avoid-recent-${idx}`}
-									type="text"
-									class="w-full rounded-md border px-3 py-1.5 text-sm font-mono"
-									style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-									value={persona.activity_policy!.avoid_recent_authors.join(', ')}
-									oninput={(e) => { persona.activity_policy!.avoid_recent_authors = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
-									placeholder="uuid, uuid"
+									placeholder={t('personas.search_authors', 'Search authors…')}
+									emptyMessage={t('common.no_results', 'No results found')}
+									fetcher={authorFetcher}
+									values={persona.activity_policy!.avoid_recent_authors}
+									onchange={(values) => { persona.activity_policy!.avoid_recent_authors = values; }}
 								/>
 							</div>
 							<div class="sm:col-span-2">
@@ -1142,13 +1426,16 @@
 				</div>
 				<div>
 					<label for="edit-persona-location" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.location', 'Location')}</label>
-					<input
+					<Autocomplete
 						id="edit-persona-location"
-						type="text"
-						class="w-full rounded-md border px-3 py-1.5 text-sm"
-						style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-						bind:value={editForm.location}
 						placeholder={t('personas.location_placeholder', 'e.g. London, UK')}
+						emptyMessage={t('common.no_results', 'No results found')}
+						fetcher={geoFetcher}
+						selectedId={null}
+						selectedLabel={editForm.location}
+						freeText
+						onFreeTextBlur={(q) => (editForm.location = q.trim())}
+						onSelect={(item) => (editForm.location = item.label)}
 					/>
 				</div>
 				<div>
@@ -1175,14 +1462,15 @@
 				</div>
 			</div>
 			<div>
-				<label for="edit-persona-interests" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.interests', 'Interests (comma-separated)')}</label>
-				<input
+				<label for="edit-persona-interests" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.interests', 'Interests')}</label>
+				<MultiAutocomplete
 					id="edit-persona-interests"
-					type="text"
-					class="w-full rounded-md border px-3 py-1.5 text-sm"
-					style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-					bind:value={editInterestsText}
 					placeholder={t('personas.interests_placeholder', 'e.g. visas, fintech, community')}
+					emptyMessage={t('common.no_results', 'No results found')}
+					fetcher={interestFetcher}
+					values={editInterests}
+					onchange={(values) => (editInterests = values)}
+					allowFreeText
 				/>
 			</div>
 			<div class="flex items-center gap-2">
@@ -1224,25 +1512,17 @@
 				/>
 			</div>
 			<div>
-				<label for="edit-persona-geo-country" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.geo_space', 'Geo Space')}</label>
-				{#if editingPersona?.geo_space_name && !editGeoCleared}
-					<p class="mb-1 text-[10px]" style="color: var(--color-muted)">
-						{t('personas.geo_current', 'Current')}: {editingPersona.geo_space_name}{editingPersona.geo_space_level ? ` · ${editingPersona.geo_space_level}` : ''}
-						<button type="button" class="underline" style="color: var(--color-danger)" onclick={() => { editGeoCleared = true; editGeoSpace = ''; }}>
-							{t('personas.geo_clear', 'Clear')}
-						</button>
-					</p>
-				{:else if editGeoCleared}
-					<p class="mb-1 text-[10px]" style="color: var(--color-danger)">
-						{t('personas.geo_will_clear', 'Geo space will be cleared on save.')}
-						<button type="button" class="underline" style="color: var(--color-muted)" onclick={() => (editGeoCleared = false)}>
-							{t('common.undo', 'Undo')}
-						</button>
-					</p>
-				{/if}
-				{#if !editGeoCleared}
-					<GeoSpaceCascade id="edit-persona-geo" bind:value={editGeoSpace} />
-				{/if}
+				<label for="edit-persona-geo" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.geo_space', 'Geo Space')}</label>
+				<Autocomplete
+					id="edit-persona-geo"
+					placeholder={t('personas.geo_search', 'Search a country, state, or city…')}
+					emptyMessage={t('common.no_results', 'No results found')}
+					fetcher={geoFetcher}
+					selectedId={editGeoSpace || null}
+					selectedLabel={editGeoLabel}
+					onSelect={(item) => { editGeoSpace = item.id; editGeoLabel = item.label; rememberGeo(item); }}
+					onClear={() => { editGeoSpace = ''; editGeoLabel = ''; }}
+				/>
 			</div>
 			<div>
 				<label for="edit-persona-voice" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.voice', 'Voice / Tone')}</label>
@@ -1298,39 +1578,40 @@
 							/>
 						</div>
 						<div class="sm:col-span-2">
-							<label for="edit-persona-content-types" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_content_types', 'Eligible Content Types (comma-separated)')}</label>
-							<input
+							<label for="edit-persona-content-types" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_content_types', 'Eligible Content Types')}</label>
+							<MultiAutocomplete
 								id="edit-persona-content-types"
-								type="text"
-								class="w-full rounded-md border px-3 py-1.5 text-sm"
-								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-								value={editForm.activity_policy.eligible_content_types.join(', ')}
-								oninput={(e) => { editForm.activity_policy!.eligible_content_types = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
 								placeholder="blog_post, guide, discussion"
+								emptyMessage={t('common.no_results', 'No results found')}
+								fetcher={contentTypeFetcher}
+								initialFetcher={() => contentTypeFetcher('')}
+								values={editForm.activity_policy.eligible_content_types}
+								labels={contentTypeLabelMap}
+								onchange={(values) => { editForm.activity_policy!.eligible_content_types = values; }}
 							/>
 						</div>
 						<div class="sm:col-span-2">
-							<label for="edit-persona-spaces" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_spaces', 'Eligible Spaces (comma-separated)')}</label>
-							<input
+							<label for="edit-persona-spaces" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_spaces', 'Eligible Spaces')}</label>
+							<MultiAutocomplete
 								id="edit-persona-spaces"
-								type="text"
-								class="w-full rounded-md border px-3 py-1.5 text-sm"
-								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-								value={editForm.activity_policy.eligible_spaces.join(', ')}
-								oninput={(e) => { editForm.activity_policy!.eligible_spaces = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
-								placeholder="lagos, abuja"
+								placeholder={t('personas.search_spaces', 'Search spaces…')}
+								emptyMessage={t('common.no_results', 'No results found')}
+								fetcher={spaceFetcher}
+								values={editForm.activity_policy.eligible_spaces}
+								onchange={(values) => { editForm.activity_policy!.eligible_spaces = values; }}
 							/>
 						</div>
 						<div class="sm:col-span-2">
-							<label for="edit-persona-form-slugs" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_form_slugs', 'Eligible Form Slugs (comma-separated)')}</label>
-							<input
+							<label for="edit-persona-form-slugs" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_form_slugs', 'Eligible Form Slugs')}</label>
+							<MultiAutocomplete
 								id="edit-persona-form-slugs"
-								type="text"
-								class="w-full rounded-md border px-3 py-1.5 text-sm"
-								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-								value={(editForm.activity_policy.eligible_form_slugs ?? []).join(', ')}
-								oninput={(e) => { editForm.activity_policy!.eligible_form_slugs = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
 								placeholder="feedback, community-checkin"
+								emptyMessage={t('common.no_results', 'No results found')}
+								fetcher={(q) => formFetcher(q, editForm.activity_policy?.allow_triggered_forms ?? false)}
+								initialFetcher={() => formFetcher('', editForm.activity_policy?.allow_triggered_forms ?? false)}
+								values={editForm.activity_policy.eligible_form_slugs ?? []}
+								labels={formLabelMap}
+								onchange={(values) => { editForm.activity_policy!.eligible_form_slugs = values; }}
 							/>
 							<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.eligible_form_slugs_hint', 'Form submissions are always reviewed before dispatch.')}</p>
 						</div>
@@ -1353,15 +1634,14 @@
 							<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.action_budget_hint', 'Map of action type to max count per day.')}</p>
 						</div>
 						<div class="sm:col-span-2">
-							<label for="edit-persona-avoid-recent" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.avoid_recent_authors', 'Avoid Recent Authors (comma-separated user IDs)')}</label>
-							<input
+							<label for="edit-persona-avoid-recent" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.avoid_recent_authors', 'Avoid Recent Authors')}</label>
+							<MultiAutocomplete
 								id="edit-persona-avoid-recent"
-								type="text"
-								class="w-full rounded-md border px-3 py-1.5 text-sm font-mono"
-								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
-								value={editForm.activity_policy.avoid_recent_authors.join(', ')}
-								oninput={(e) => { editForm.activity_policy!.avoid_recent_authors = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
-								placeholder="uuid, uuid"
+								placeholder={t('personas.search_authors', 'Search authors…')}
+								emptyMessage={t('common.no_results', 'No results found')}
+								fetcher={authorFetcher}
+								values={editForm.activity_policy.avoid_recent_authors}
+								onchange={(values) => { editForm.activity_policy!.avoid_recent_authors = values; }}
 							/>
 						</div>
 						<div class="sm:col-span-2">
