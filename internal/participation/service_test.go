@@ -184,3 +184,17 @@ func TestCarrierIsPublishedContent(t *testing.T) {
 		}
 	}
 }
+
+func TestVisibleFormValuesDropsHiddenRequiredFields(t *testing.T) {
+	fields := []formFieldSpec{
+		{Key: "attending", FieldType: "select", Options: []formOption{{Value: "yes"}, {Value: "no"}}},
+		{Key: "details", FieldType: "textarea", Required: true, Config: []byte(`{"visible_if":{"all":[{"field":"attending","op":"eq","value":"yes"}]}}`)},
+	}
+	visible := visibleFormValues(fields, map[string]any{"attending": "no", "details": "hidden stale answer"})
+	if len(visible) != 1 || visible["attending"] != "no" {
+		t.Fatalf("hidden field was not dropped: %#v", visible)
+	}
+	if err := validateFormValuesAgainstSchema(fields, map[string]any{"attending": "no"}); err != nil {
+		t.Fatalf("hidden required field should not be required: %v", err)
+	}
+}

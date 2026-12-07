@@ -35,6 +35,7 @@ import (
 	contentpkg "github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/formlogic"
 	"github.com/jedafe/japa/internal/personas"
 	"github.com/jedafe/japa/internal/valkey"
 )
@@ -970,6 +971,9 @@ type eligibleForm struct {
 
 type formFieldSpec struct {
 	Key          string
+	StepKey      string
+	StepConfig   []byte
+	Config       []byte
 	Label        string
 	FieldType    string
 	Placeholder  string
@@ -1035,17 +1039,17 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 }
 
 func (s *Service) loadFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([]formFieldSpec, error) {
-	rows, err := s.db.Reader.Query(ctx, `SELECT key, label, field_type, placeholder, default_value, is_required, options FROM (
+	rows, err := s.db.Reader.Query(ctx, `SELECT key, step_key, step_config, config, label, field_type, placeholder, default_value, is_required, options FROM (
 		 SELECT cf.key, cf.label, cf.field_type,
 		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
-		       cf.is_required, cf.options, cf.position, cf.created_at
+		       cf.is_required, cf.options, cf.position, cf.created_at, '' AS step_key, NULL::jsonb AS step_config, cf.config
 		 FROM custom_field_group_assignments a
 		 JOIN custom_fields cf ON cf.group_id = a.group_id
 		 WHERE a.entity_class = 'form' AND a.entity_id = $1
 		 UNION ALL
 		 SELECT cf.key, cf.label, cf.field_type,
 		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
-		       cf.is_required, cf.options, (st.position * 1000 + cf.position) AS position, cf.created_at
+		       cf.is_required, cf.options, (st.position * 1000 + cf.position) AS position, cf.created_at, st.id::text AS step_key, st.config AS step_config, cf.config
 		 FROM form_steps st
 		 JOIN custom_field_group_assignments a ON a.entity_class = 'form_step' AND a.entity_id = st.id
 		 JOIN custom_fields cf ON cf.group_id = a.group_id
@@ -1061,7 +1065,7 @@ func (s *Service) loadFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([
 	for rows.Next() {
 		var f formFieldSpec
 		var optionsJSON []byte
-		if err := rows.Scan(&f.Key, &f.Label, &f.FieldType, &f.Placeholder, &f.DefaultValue, &f.Required, &optionsJSON); err != nil {
+		if err := rows.Scan(&f.Key, &f.StepKey, &f.StepConfig, &f.Config, &f.Label, &f.FieldType, &f.Placeholder, &f.DefaultValue, &f.Required, &optionsJSON); err != nil {
 			return nil, err
 		}
 		f.Options = parseFormOptions(optionsJSON)
@@ -1153,6 +1157,8 @@ func (s *Service) validateFormDispatchTarget(ctx context.Context, formID pgtype.
 }
 
 func validateFormValuesAgainstSchema(fields []formFieldSpec, values map[string]any) error {
+	visible, stepHidden := formVisibility(fields, values)
+	values = visibleFormValues(fields, values)
 	byKey := make(map[string]formFieldSpec, len(fields))
 	for _, f := range fields {
 		byKey[f.Key] = f
@@ -1165,6 +1171,9 @@ func validateFormValuesAgainstSchema(fields []formFieldSpec, values map[string]a
 	}
 
 	for _, f := range fields {
+		if !visible[f.Key] || stepHidden[f.StepKey] {
+			continue
+		}
 		value, present := values[f.Key]
 		if !present || emptyFormValue(value) {
 			if f.Required {
@@ -1224,6 +1233,55 @@ func validateFormValuesAgainstSchema(fields []formFieldSpec, values map[string]a
 	}
 
 	return nil
+}
+
+// visibleFormValues applies ADR-137 field/step visibility rules using the
+// generated canonical answer set. Hidden values are removed and hidden
+// required fields are therefore not required at validation time.
+func formVisibility(fields []formFieldSpec, values map[string]any) (map[string]bool, map[string]bool) {
+	ruleFields := make([]formlogic.RuleField, 0, len(fields))
+	seenSteps := map[string]bool{}
+	stepOrder := []string{}
+	stepConfigs := map[string][]byte{}
+	for _, f := range fields {
+		ruleFields = append(ruleFields, formlogic.RuleField{Key: f.Key, StepKey: f.StepKey, Config: f.Config})
+		if f.StepKey != "" && !seenSteps[f.StepKey] {
+			seenSteps[f.StepKey] = true
+			stepOrder = append(stepOrder, f.StepKey)
+			stepConfigs[f.StepKey] = f.StepConfig
+		}
+	}
+	visible, evalAnswers := formlogic.VisiblePath(ruleFields, values)
+	stepHidden := map[string]bool{}
+	for _, step := range stepOrder {
+		if !formlogic.StepVisible(stepConfigs[step], evalAnswers) {
+			stepHidden[step] = true
+		}
+	}
+	for step := range formlogic.HiddenByJump(ruleFields, stepOrder, evalAnswers, stepHidden, visible) {
+		stepHidden[step] = true
+	}
+	return visible, stepHidden
+}
+
+func visibleFormValues(fields []formFieldSpec, values map[string]any) map[string]any {
+	visible, stepHidden := formVisibility(fields, values)
+	stepCount := 0
+	for _, f := range fields {
+		if f.StepKey != "" {
+			stepCount = 1
+			break
+		}
+	}
+	out := make(map[string]any, len(values))
+	for _, f := range fields {
+		v, ok := values[f.Key]
+		if !ok || !visible[f.Key] || stepHidden[f.StepKey] || (stepCount > 0 && f.StepKey == "") {
+			continue
+		}
+		out[f.Key] = v
+	}
+	return out
 }
 
 func emptyFormValue(value any) bool {
@@ -1377,8 +1435,9 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 		values[f.Key] = value
 	}
 
+	values = visibleFormValues(form.Fields, values)
 	if len(values) == 0 {
-		return nil, "", errors.New("form schema produced no submittable values")
+		return nil, "", errors.New("form schema produced no visible submittable values")
 	}
 	preview, err := json.MarshalIndent(values, "", "  ")
 	if err != nil {
