@@ -151,6 +151,7 @@ func eventStatus(ev ProviderEvent) string {
 // so both write identical canonical data.
 func (s *Service) activityFromEvent(ctx context.Context, ev ProviderEvent, walletID string) Activity {
 	kind, direction := classifyEvent(ev)
+	kind, direction = s.reclassifyEscrowMirrorEvent(ctx, ev, walletID, kind, direction)
 	creditsPer := s.creditsPerUSD(ctx)
 	credits := int64(math.Round(float64(ev.AmountMinor) * creditsPer / 1_000_000)) // USD minor → display credits
 
@@ -270,6 +271,29 @@ func (s *Service) postConfirmHooks(ctx context.Context, ev ProviderEvent, wallet
 	case ActivityEscrowRelease:
 		s.completeEscrowRelease(ctx, walletID, ev.TxSignature, ev.CounterAddr)
 	}
+}
+
+// reclassifyEscrowMirrorEvent infers escrow meaning from ordinary provider
+// transfer events. Crossmint does not know JapaConnect's escrow semantics: a
+// buyer transfer_out to a registered Squads vault is escrow funding, while a
+// buyer/seller transfer_in whose counterparty is that vault is escrow release
+// or refund. Without this inference the mirror would record generic wallet
+// transfers and the escrow state machine would never receive chain proof.
+func (s *Service) reclassifyEscrowMirrorEvent(ctx context.Context, ev ProviderEvent, walletID, kind, direction string) (string, string) {
+	if ev.CounterAddr == "" || strings.HasPrefix(ev.CounterAddr, "pending:") {
+		return kind, direction
+	}
+	e, err := s.store.GetEscrowByVault(ctx, ev.CounterAddr)
+	if err != nil || e == nil {
+		return kind, direction
+	}
+	if direction == "out" && kind == ActivityWithdrawal && e.BuyerWalletID == walletID {
+		return ActivityEscrowFunding, direction
+	}
+	if direction == "in" && kind == ActivityDeposit && (e.BuyerWalletID == walletID || e.SellerWalletID == walletID) {
+		return ActivityEscrowRelease, direction
+	}
+	return kind, direction
 }
 
 // classifyEvent maps provider event types to mirror kind/direction.

@@ -1243,7 +1243,7 @@ func (s *Service) Create(ctx context.Context, authorID pgtype.UUID, input Create
 			return ServiceDTO{}, ErrMissingPackagePrice
 		}
 
-		if !s.settings.GetBoolOr(ctx, "service_packages.fee_enabled", true) {
+		if purchaseMode == PurchaseModePaid && !s.settings.GetBoolOr(ctx, "service_packages.fee_enabled", true) {
 			return ServiceDTO{}, ErrPurchaseModeUnavailable
 		}
 	}
@@ -2755,8 +2755,23 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 			return ServiceDTO{}, ErrInvalidPurchaseMode
 		case !isPackage && *input.PurchaseMode != PurchaseModeInquiry && *input.PurchaseMode != PurchaseModeExternal && *input.PurchaseMode != PurchaseModeFull:
 			return ServiceDTO{}, ErrPurchaseModeUnavailable
+		case *input.PurchaseMode == PurchaseModeFull && !meta.OrgID.Valid:
+			return ServiceDTO{}, ErrOrgRequired
 		default:
 			params.PurchaseMode = input.PurchaseMode
+		}
+		if *input.PurchaseMode == PurchaseModeFull && s.settings.GetBoolOr(ctx, "service_packages.require_verified_org", true) {
+			v, err := s.store.GetOrgVerification(ctx, meta.OrgID)
+			if err != nil {
+				return ServiceDTO{}, fmt.Errorf("servicedir: org verification check: %w", err)
+			}
+			vtype := ""
+			if v.VerificationType != nil {
+				vtype = *v.VerificationType
+			}
+			if !v.Verified || (vtype != "business" && vtype != "professional_body") {
+				return ServiceDTO{}, ErrOrgNotVerified
+			}
 		}
 	}
 

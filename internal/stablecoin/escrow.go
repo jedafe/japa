@@ -27,6 +27,11 @@ var ErrEscrowState = errors.New("stablecoin: invalid escrow state transition")
 // ErrEscrowParty marks a caller who is not buyer/seller on the escrow.
 var ErrEscrowParty = errors.New("stablecoin: caller is not a party to this escrow")
 
+// ErrEscrowProof marks a state claim whose chain proof is not visible to the
+// provider yet (or does not match the escrow vault/amount). Callers may retry
+// after provider indexing catches up; the registry must not advance on trust.
+var ErrEscrowProof = errors.New("stablecoin: chain proof unavailable")
+
 // EscrowSetup is what the client needs to create the Squads vault — the
 // PDA is derived client-side (createKey + members + threshold), then
 // registered back via RegisterEscrowVault.
@@ -250,11 +255,17 @@ func (s *Service) ConfirmEscrowFunded(ctx context.Context, escrowID pgtype.UUID,
 	if e == nil {
 		return ErrEscrowNotFound
 	}
-	if err := s.partyTo(ctx, e, callerUserID); err != nil {
-		return err
-	}
 	if e.State != EscrowFunding {
 		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+	}
+	// Funding is the buyer's passkey-signed transfer. A seller must not be
+	// able to move the row into funded with an unrelated/fabricated sig.
+	buyer, err := s.walletByID(ctx, e.BuyerWalletID)
+	if err != nil {
+		return err
+	}
+	if buyer.UserID != callerUserID.String() {
+		return ErrEscrowParty
 	}
 	// A claim with no signature is no claim at all — and without a real
 	// vault there is nowhere for funding to have landed.
@@ -266,30 +277,28 @@ func (s *Service) ConfirmEscrowFunded(ctx context.Context, escrowID pgtype.UUID,
 	}
 	// Verify the funding tx is visible to the provider before trusting the
 	// client-reported signature. A found sig must pay THIS vault at the
-	// full amount — a mismatched sig is a fabricated claim (an old transfer
-	// replayed as proof). Not-found stays soft — provider indexing lags.
-	buyer, berr := s.walletByID(ctx, e.BuyerWalletID)
-	if berr == nil {
-		if events, _, perr := s.provider.Activity(ctx, buyer.Locator, ""); perr == nil {
-			seen := false
-			for _, ev := range events {
-				if ev.TxSignature != fundedSig {
-					continue
-				}
-				seen = true
-				if ev.CounterAddr != "" && ev.CounterAddr != e.VaultAddress {
-					return fmt.Errorf("%w: funding sig pays %s, not vault %s", ErrEscrowState, ev.CounterAddr, e.VaultAddress)
-				}
-				if ev.AmountMinor > 0 && ev.AmountMinor < e.AmountMinor+e.FeeMinor {
-					return fmt.Errorf("%w: funding sig covers %d minor, vault needs %d", ErrEscrowState, ev.AmountMinor, e.AmountMinor+e.FeeMinor)
-				}
-				break
-			}
-			if !seen {
-				slog.Warn("stablecoin: funded sig not visible to provider yet — accepting with flag",
-					"escrow", escrowID, "sig", fundedSig)
-			}
+	// full amount. Provider lag is retried by the client rather than
+	// converting an unproven claim into a funded escrow.
+	events, err := s.providerActivity(ctx, buyer.Locator, 3)
+	if err != nil {
+		return fmt.Errorf("%w: funding lookup: %v", ErrEscrowProof, err)
+	}
+	seen := false
+	for _, ev := range events {
+		if ev.TxSignature != fundedSig {
+			continue
 		}
+		seen = true
+		if ev.CounterAddr != "" && ev.CounterAddr != e.VaultAddress {
+			return fmt.Errorf("%w: funding sig pays %s, not vault %s", ErrEscrowState, ev.CounterAddr, e.VaultAddress)
+		}
+		if ev.AmountMinor > 0 && ev.AmountMinor < e.AmountMinor+e.FeeMinor {
+			return fmt.Errorf("%w: funding sig covers %d minor, vault needs %d", ErrEscrowState, ev.AmountMinor, e.AmountMinor+e.FeeMinor)
+		}
+		break
+	}
+	if !seen {
+		return fmt.Errorf("%w: funding signature %s not visible", ErrEscrowProof, fundedSig)
 	}
 	// The buyer confirmation window opens at funding — after it lapses the
 	// escrow_timeout task releases seller+arbiter (ghosted-buyer path).
@@ -300,8 +309,10 @@ func (s *Service) ConfirmEscrowFunded(ctx context.Context, escrowID pgtype.UUID,
 
 // ConfirmRelease is the buyer-side delivery confirmation. With no executed
 // signature it records the buyer's seller-release authorization and parks the
-// escrow in release_pending; when the executed Squads signature is supplied
-// (or mirrored later), released becomes the terminal proof state.
+// escrow in release_pending. Once authorization exists, either party may
+// report the executed signature — the timeout path is signed by seller +
+// arbiter, so seller-side completion must be possible. Terminal release still
+// requires provider-visible chain proof.
 func (s *Service) ConfirmRelease(ctx context.Context, escrowID pgtype.UUID, callerUserID pgtype.UUID, releaseSig string) error {
 	e, err := s.store.GetEscrow(ctx, escrowID)
 	if err != nil {
@@ -310,18 +321,21 @@ func (s *Service) ConfirmRelease(ctx context.Context, escrowID pgtype.UUID, call
 	if e == nil {
 		return ErrEscrowNotFound
 	}
+	if e.State == EscrowReleasePending {
+		if err := s.partyTo(ctx, e, callerUserID); err != nil {
+			return err
+		}
+		if releaseSig == "" {
+			return nil // authorization already recorded — execution still pending
+		}
+		return s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig)
+	}
 	buyer, err := s.walletByID(ctx, e.BuyerWalletID)
 	if err != nil {
 		return err
 	}
 	if buyer.UserID != callerUserID.String() {
 		return ErrEscrowParty
-	}
-	if e.State == EscrowReleasePending {
-		if releaseSig == "" {
-			return nil // authorization already recorded — execution still pending
-		}
-		return s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig)
 	}
 	// Strict: a disputed escrow can only resolve through arbiter ruling —
 	// the buyer must not release unilaterally once a dispute is open.
@@ -403,13 +417,98 @@ func (s *Service) DisputeEscrow(ctx context.Context, escrowID pgtype.UUID, calle
 	}, nil)
 }
 
-// ReleaseEscrow records terminal chain execution: seller share → seller
-// wallet + platform fee → hot for a release, or the full vault value → buyer
-// for a refund. The Squads release executes off-backend (arbiter + winning
-// party co-sign in the Squads app). This method requires the executed
-// transaction signature — authorization-only transitions must use the
-// release_pending/refund_pending states instead of claiming value moved.
+// providerActivity pages provider wallet activity with a small bounded page
+// count. Escrow proof lookup must not miss a recent signature merely because
+// the wallet had other transfers in page one; the bound keeps worker/API
+// latency predictable.
+func (s *Service) providerActivity(ctx context.Context, locator string, maxPages int) ([]ProviderEvent, error) {
+	if maxPages <= 0 {
+		maxPages = 1
+	}
+	var out []ProviderEvent
+	cursor := ""
+	for page := 0; page < maxPages; page++ {
+		events, next, err := s.provider.Activity(ctx, locator, cursor)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, events...)
+		if next == "" || next == cursor {
+			break
+		}
+		cursor = next
+	}
+	return out, nil
+}
+
+// verifyEscrowExecution proves that the reported Squads transaction paid the
+// expected recipient from this escrow vault. Missing counterparty/amount
+// fields are treated as tolerant decode (existence is still required); present
+// fields must match. The recipient wallet's provider activity is the proof
+// source: seller receives amount_minor on release; buyer receives
+// amount_minor+fee_minor on refund.
+func (s *Service) verifyEscrowExecution(ctx context.Context, e *Escrow, decision *ArbiterDecision, releaseSig string) error {
+	if releaseSig == "" {
+		return fmt.Errorf("%w: executed release signature required", ErrEscrowState)
+	}
+	releasedTo := "seller"
+	if decision != nil && decision.ReleasedTo == "buyer" {
+		releasedTo = "buyer"
+	}
+	walletID := e.SellerWalletID
+	expected := e.AmountMinor
+	if releasedTo == "buyer" {
+		walletID = e.BuyerWalletID
+		expected = e.AmountMinor + e.FeeMinor
+	}
+	w, err := s.walletByID(ctx, walletID)
+	if err != nil {
+		return fmt.Errorf("%w: recipient wallet lookup: %v", ErrEscrowProof, err)
+	}
+	events, err := s.providerActivity(ctx, w.Locator, 3)
+	if err != nil {
+		return fmt.Errorf("%w: execution lookup: %v", ErrEscrowProof, err)
+	}
+	for _, ev := range events {
+		if ev.TxSignature != releaseSig {
+			continue
+		}
+		if ev.CounterAddr != "" && e.VaultAddress != "" && ev.CounterAddr != e.VaultAddress {
+			return fmt.Errorf("%w: execution sig pays from %s, not vault %s", ErrEscrowState, ev.CounterAddr, e.VaultAddress)
+		}
+		if ev.AmountMinor > 0 && ev.AmountMinor < expected {
+			return fmt.Errorf("%w: execution sig pays %d minor, expected at least %d", ErrEscrowState, ev.AmountMinor, expected)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: execution signature %s not visible", ErrEscrowProof, releaseSig)
+}
+
+// ReleaseEscrow records terminal chain execution after verifying the reported
+// signature against provider-visible recipient activity. Authorization-only
+// transitions must use release_pending/refund_pending instead of claiming
+// value moved.
 func (s *Service) ReleaseEscrow(ctx context.Context, escrowID pgtype.UUID, decision *ArbiterDecision, releaseSig string) error {
+	e, err := s.store.GetEscrow(ctx, escrowID)
+	if err != nil {
+		return fmt.Errorf("stablecoin: escrow: %w", err)
+	}
+	if e == nil {
+		return ErrEscrowNotFound
+	}
+	if decision == nil {
+		decision = e.ArbiterDecision
+	}
+	if err := s.verifyEscrowExecution(ctx, e, decision, releaseSig); err != nil {
+		return err
+	}
+	return s.releaseEscrowVerified(ctx, escrowID, decision, releaseSig)
+}
+
+// releaseEscrowVerified persists a terminal release/refund whose chain proof
+// has already been established — either by verifyEscrowExecution above or by
+// the mirror path that is currently processing the provider event itself.
+func (s *Service) releaseEscrowVerified(ctx context.Context, escrowID pgtype.UUID, decision *ArbiterDecision, releaseSig string) error {
 	if releaseSig == "" {
 		return fmt.Errorf("%w: executed release signature required", ErrEscrowState)
 	}
@@ -615,7 +714,20 @@ func (s *Service) completeEscrowRelease(ctx context.Context, walletID, sig, coun
 	if err != nil {
 		return
 	}
-	if err := s.ReleaseEscrow(ctx, eid, e.ArbiterDecision, sig); err != nil {
+	decision := e.ArbiterDecision
+	if decision == nil || decision.ReleasedTo == "" {
+		releasedTo := "seller"
+		if walletID == e.BuyerWalletID {
+			releasedTo = "buyer"
+		}
+		decision = &ArbiterDecision{
+			ReleasedTo: releasedTo,
+			DecidedBy:  "system:chain_mirror",
+			DecidedAt:  time.Now().UTC(),
+			Note:       "direction inferred from recipient wallet",
+		}
+	}
+	if err := s.releaseEscrowVerified(ctx, eid, decision, sig); err != nil {
 		slog.Warn("stablecoin: mirror escrow-release transition failed", "escrow", e.ID, "error", err)
 	}
 }
@@ -628,11 +740,22 @@ func (s *Service) ListMemberEscrows(ctx context.Context, userID pgtype.UUID, boo
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	return s.store.ListEscrowsForMember(ctx, userID, bookingID, state, limit, offset)
+	rows, err := s.store.ListEscrowsForMember(ctx, userID, bookingID, state, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		s.enrichEscrowRead(ctx, &rows[i])
+	}
+	return rows, nil
 }
 
 func (s *Service) GetMemberEscrow(ctx context.Context, id, userID pgtype.UUID) (*Escrow, error) {
-	return s.store.GetEscrowForMember(ctx, id, userID)
+	e, err := s.store.GetEscrowForMember(ctx, id, userID)
+	if e != nil {
+		s.enrichEscrowRead(ctx, e)
+	}
+	return e, err
 }
 
 func (s *Service) ListAdminEscrows(ctx context.Context, state string, limit, offset int32) ([]Escrow, int64, error) {
@@ -647,9 +770,31 @@ func (s *Service) ListAdminEscrows(ctx context.Context, state string, limit, off
 	if err != nil {
 		return nil, 0, err
 	}
+	for i := range rows {
+		s.enrichEscrowRead(ctx, &rows[i])
+	}
 	return rows, count, nil
 }
 
 func (s *Service) GetAdminEscrow(ctx context.Context, id pgtype.UUID) (*Escrow, error) {
-	return s.store.GetEscrowAdmin(ctx, id)
+	e, err := s.store.GetEscrowAdmin(ctx, id)
+	if e != nil {
+		s.enrichEscrowRead(ctx, e)
+	}
+	return e, err
+}
+
+// enrichEscrowRead exposes the vault-member addresses needed to continue an
+// interrupted vault-creation ceremony. The escrow table stores wallet ids,
+// not addresses; arbiter is runtime configuration. Lookup failure is
+// non-fatal because GDPR-erased wallets intentionally become NULL while the
+// counterparty's record remains readable.
+func (s *Service) enrichEscrowRead(ctx context.Context, e *Escrow) {
+	if buyer, err := s.walletByID(ctx, e.BuyerWalletID); err == nil && buyer != nil {
+		e.BuyerAddress = buyer.Address
+	}
+	if seller, err := s.walletByID(ctx, e.SellerWalletID); err == nil && seller != nil {
+		e.SellerAddress = seller.Address
+	}
+	e.ArbiterAddress = s.arbiterAddress(ctx)
 }

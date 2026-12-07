@@ -15,6 +15,9 @@
 		buyer_user_id?: string;
 		seller_user_id?: string;
 		vault_address: string;
+		buyer_address?: string;
+		seller_address?: string;
+		arbiter_address?: string;
 		asset: string;
 		amount_minor: number;
 		fee_minor: number;
@@ -44,12 +47,13 @@
 	let { booking, viewerId, onChanged }: Props = $props();
 
 	const enabled = $derived(!!(page.data.features as Record<string, boolean> | undefined)?.['feature.escrow_services']);
-	const eligible = $derived(
-		enabled &&
-			booking.intent === 'booking' &&
-			booking.status === 'confirmed' &&
-			booking.purchase_mode === 'full'
-	);
+	const escrowRelevant = $derived(enabled && booking.intent === 'booking' && booking.purchase_mode === 'full');
+	const canPrepare = $derived(escrowRelevant && booking.status === 'confirmed');
+	// Render for every full booking that already has an escrow, even after the
+	// booking itself is fulfilled/cancelled/disputed — otherwise the parties
+	// would lose the only path to finish or recover the vault exactly when the
+	// booking lifecycle moves on. The prepare action remains confirmation-gated.
+	const eligible = $derived(escrowRelevant && (canPrepare || escrow != null));
 
 	let escrow = $state<Escrow | null>(null);
 	let setup = $state<EscrowSetup | null>(null);
@@ -69,6 +73,21 @@
 	const isSeller = $derived(!!escrow?.seller_user_id && escrow.seller_user_id === viewerId);
 	const totalMinor = $derived((escrow?.amount_minor ?? setup?.amount_minor ?? 0) + (escrow?.fee_minor ?? setup?.fee_minor ?? 0));
 	const pendingVault = $derived(!escrow?.vault_address || escrow.vault_address.startsWith('pending:'));
+	const vaultSetup = $derived<EscrowSetup | null>(
+		setup ??
+			(escrow?.buyer_address && escrow?.seller_address && escrow?.arbiter_address
+				? {
+						escrow_id: escrow.id,
+						booking_id: escrow.booking_id,
+						buyer_address: escrow.buyer_address,
+						seller_address: escrow.seller_address,
+						arbiter_address: escrow.arbiter_address,
+						asset: escrow.asset,
+						amount_minor: escrow.amount_minor,
+						fee_minor: escrow.fee_minor
+					}
+				: null)
+	);
 
 	function tokenAmount(minor: number): string {
 		return `${(minor / 1_000_000).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })} ${escrow?.asset ?? setup?.asset ?? 'USDC'}`;
@@ -85,7 +104,7 @@
 		}
 	}
 	async function load() {
-		if (!eligible || loading) return;
+		if (!escrowRelevant || loading) return;
 		loading = true;
 		error = '';
 		const res = await api.get<Escrow[]>(`/me/escrows?booking_id=${encodeURIComponent(booking.id)}`);
@@ -211,13 +230,17 @@
 
 		{#if loading}
 			<p class="mt-3 text-xs text-[var(--color-muted)]">{t('common.loading', 'Loading…')}</p>
-		{:else if !escrow}
+		{:else if !escrow && canPrepare}
 			<div class="mt-3">
 				<button type="button" disabled={busy} onclick={prepare}
 					class="rounded-[var(--radius)] bg-[var(--color-primary)] px-3 py-2 text-sm font-medium text-[var(--color-primary-contrast)] hover:bg-[var(--color-primary-hover)] disabled:opacity-50">
 					{t('escrow.prepare', 'Prepare escrow vault')}
 				</button>
 			</div>
+		{:else if !escrow}
+			<p class="mt-3 text-xs text-[var(--color-muted)]">
+				{t('escrow.waiting_confirmation', 'Escrow becomes available after the provider confirms this booking.')}
+			</p>
 		{:else}
 			<dl class="mt-3 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
 				<div><dt class="text-xs text-[var(--color-muted)]">{t('escrow.seller_amount', 'Seller amount')}</dt><dd>{tokenAmount(escrow.amount_minor)}</dd></div>
@@ -225,10 +248,10 @@
 				<div><dt class="text-xs text-[var(--color-muted)]">{t('escrow.total_required', 'Funding required')}</dt><dd class="font-medium">{tokenAmount(totalMinor)}</dd></div>
 			</dl>
 
-			{#if setup}
+			{#if vaultSetup}
 				<div class="mt-3 space-y-2 rounded-[var(--radius)] bg-[var(--color-surface-subtle)] p-3 text-xs">
 					<p class="font-medium text-[var(--color-text)]">{t('escrow.vault_params', 'Create a Squads 2-of-3 vault with these signers, then register its address below.')}</p>
-					{#each [['buyer', setup.buyer_address], ['seller', setup.seller_address], ['arbiter', setup.arbiter_address]] as row}
+					{#each [['buyer', vaultSetup.buyer_address], ['seller', vaultSetup.seller_address], ['arbiter', vaultSetup.arbiter_address]] as row}
 						<div class="flex items-center gap-2">
 							<span class="w-14 capitalize text-[var(--color-muted)]">{row[0]}</span>
 							<code class="min-w-0 flex-1 truncate">{row[1]}</code>

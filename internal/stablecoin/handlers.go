@@ -65,6 +65,8 @@ func handleError(w http.ResponseWriter, err error) {
 		errpkg.WriteError(w, http.StatusBadRequest, "unknown_recipient", "Recipient is not a member wallet or treasury")
 	case errors.Is(err, ErrEscrowNotFound), errors.Is(err, ErrBookingNotFound), errors.Is(err, ErrSweepNotFound):
 		errpkg.WriteError(w, http.StatusNotFound, "not_found", "Resource not found")
+	case errors.Is(err, ErrEscrowProof):
+		errpkg.WriteError(w, http.StatusConflict, "chain_proof_unavailable", "The transaction is not visible or does not prove this escrow outcome yet — retry after chain indexing")
 	case errors.Is(err, ErrEscrowState):
 		errpkg.WriteError(w, http.StatusConflict, "invalid_state", "Operation not allowed in the current state")
 	case errors.Is(err, ErrEscrowParty):

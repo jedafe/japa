@@ -318,8 +318,12 @@ export const stablecoinApi = {
 export const escrowApi = {
 	list: (params?: string) => apiRaw<{ data: any[]; meta?: { total?: number } }>(`/admin/escrows${params ? `?${params}` : ''}`),
 	get: (id: string) => api<any>(`/admin/escrows/${id}`),
-	arbitrate: (id: string, body: { released_to?: 'buyer' | 'seller'; note?: string; release_sig?: string }) =>
-		api(`/admin/escrows/${id}/arbitrate`, { method: 'POST', body }),
+	arbitrate: (id: string, body: { released_to?: 'buyer' | 'seller'; note?: string; release_sig?: string }, idempotencyKey?: string) =>
+		api(`/admin/escrows/${id}/arbitrate`, {
+			method: 'POST',
+			body,
+			headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+		}),
 };
 
 export const treasuryApi = {

@@ -349,10 +349,25 @@ func (s *Service) PricePreview(ctx context.Context, bookerID, listingContentID p
 	switch listing.PurchaseMode {
 	case PurchaseModeExternal:
 		return Quote{}, ErrBookingUnavailable
-	case PurchaseModePaid:
+	case PurchaseModePaid, PurchaseModeFull:
 	default: // inquiry
 		return Quote{}, ErrInvalidIntent
 	}
 
-	return s.priceQuote(ctx, listing, bookerID, tierID, couponCode)
+	q, err := s.priceQuote(ctx, listing, bookerID, tierID, couponCode)
+	if err != nil {
+		return Quote{}, err
+	}
+	if listing.PurchaseMode == PurchaseModeFull {
+		// Full escrow does not use the legacy hosted-fee schedule. Quote the
+		// same stablecoin platform share CreateBooking snapshots, or the modal
+		// and the vault would present two different fees.
+		shareBps := int64(1500)
+		if s.settings != nil {
+			shareBps = int64(s.settings.GetIntOr(ctx, "stablecoin.platform_share_bps", 1500))
+		}
+		q.Fee = q.Total * shareBps / 10_000
+		q.Balance = q.Total - q.Fee
+	}
+	return q, nil
 }

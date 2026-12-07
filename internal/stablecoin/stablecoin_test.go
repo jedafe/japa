@@ -780,7 +780,7 @@ func TestConfirmReleaseBuyerOnly(t *testing.T) {
 	st := newFakeStore()
 	buyer, seller := newUUID(), newUUID()
 	e := fundedEscrow(st, buyer.String(), seller.String())
-	svc := newSvc(st, &fakeProvider{}, newFakeVK(), &fakeSettings{})
+	svc := newSvc(st, &fakeProvider{activity: []ProviderEvent{{TxSignature: "rel-sig", AmountMinor: e.AmountMinor}}}, newFakeVK(), &fakeSettings{})
 
 	err := svc.ConfirmRelease(context.Background(), uuidOf(t, e.ID), seller, "sig")
 	if !errors.Is(err, ErrEscrowParty) {
@@ -819,7 +819,7 @@ func TestArbitrateTwoPhase(t *testing.T) {
 	buyer, seller := newUUID(), newUUID()
 	e := fundedEscrow(st, buyer.String(), seller.String())
 	e.State = EscrowDisputed
-	svc := newSvc(st, &fakeProvider{}, newFakeVK(), &fakeSettings{})
+	svc := newSvc(st, &fakeProvider{activity: []ProviderEvent{{TxSignature: "exec-sig", AmountMinor: e.AmountMinor}}}, newFakeVK(), &fakeSettings{})
 	eid := uuidOf(t, e.ID)
 
 	// Phase 2 before a ruling — rejected.
@@ -842,6 +842,75 @@ func TestArbitrateTwoPhase(t *testing.T) {
 	}
 	if e.State != EscrowReleased || e.ReleaseSig != "exec-sig" {
 		t.Fatalf("phase 2 = %+v", e)
+	}
+}
+
+func TestSellerCompletesTimeoutReleaseAuthorization(t *testing.T) {
+	t.Parallel()
+	st := newFakeStore()
+	buyer, seller := newUUID(), newUUID()
+	e := fundedEscrow(st, buyer.String(), seller.String())
+	e.State = EscrowReleasePending
+	e.ArbiterDecision = &ArbiterDecision{ReleasedTo: "seller", DecidedBy: "system:escrow_timeout", DecidedAt: time.Now()}
+	svc := newSvc(st, &fakeProvider{activity: []ProviderEvent{{TxSignature: "timeout-exec", AmountMinor: e.AmountMinor}}}, newFakeVK(), &fakeSettings{})
+
+	if err := svc.ConfirmRelease(context.Background(), uuidOf(t, e.ID), seller, "timeout-exec"); err != nil {
+		t.Fatal(err)
+	}
+	if e.State != EscrowReleased || e.ReleaseSig != "timeout-exec" {
+		t.Fatalf("escrow = %+v", e)
+	}
+}
+
+func TestTerminalReleaseRejectsFabricatedSignature(t *testing.T) {
+	t.Parallel()
+	st := newFakeStore()
+	buyer, seller := newUUID(), newUUID()
+	e := fundedEscrow(st, buyer.String(), seller.String())
+	svc := newSvc(st, &fakeProvider{}, newFakeVK(), &fakeSettings{})
+
+	err := svc.ConfirmRelease(context.Background(), uuidOf(t, e.ID), buyer, "fabricated")
+	if !errors.Is(err, ErrEscrowProof) {
+		t.Fatalf("fabricated release = %v, want ErrEscrowProof", err)
+	}
+	if e.State != EscrowFunded {
+		t.Fatalf("fabricated release advanced state to %s", e.State)
+	}
+}
+
+func TestProviderTransferInferenceDrivesEscrowMirror(t *testing.T) {
+	t.Parallel()
+	st := newFakeStore()
+	buyer, seller := newUUID(), newUUID()
+	e := fundedEscrow(st, buyer.String(), seller.String())
+	e.State = EscrowFunding
+	e.VaultAddress = "VaultEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+	e.AmountMinor, e.FeeMinor = 8_500_000, 1_500_000
+	svc := newSvc(st, &fakeProvider{}, newFakeVK(), &fakeSettings{})
+	ctx := context.Background()
+
+	// A generic provider transfer_out from the buyer wallet to the vault is
+	// escrow funding even though Crossmint never emits an escrow-specific type.
+	if err := svc.MirrorActivity(ctx, ProviderEvent{
+		Type: "transfer_out", TxSignature: "fund-generic", Asset: "usdc",
+		AmountMinor: 10_000_000, CounterAddr: e.VaultAddress,
+	}, e.BuyerWalletID); err != nil {
+		t.Fatal(err)
+	}
+	if e.State != EscrowFunded {
+		t.Fatalf("generic funding transfer did not fund escrow: %s", e.State)
+	}
+
+	// A generic transfer_in to the seller wallet from the vault is execution
+	// proof and completes the release without an escrow-specific provider type.
+	if err := svc.MirrorActivity(ctx, ProviderEvent{
+		Type: "transfer_in", TxSignature: "release-generic", Asset: "usdc",
+		AmountMinor: 8_500_000, CounterAddr: e.VaultAddress,
+	}, e.SellerWalletID); err != nil {
+		t.Fatal(err)
+	}
+	if e.State != EscrowReleased || e.ReleaseSig != "release-generic" {
+		t.Fatalf("generic release transfer = %+v", e)
 	}
 }
 

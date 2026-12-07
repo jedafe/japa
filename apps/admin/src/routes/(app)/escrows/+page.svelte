@@ -35,7 +35,7 @@
 	function minor(v: number, asset = 'USDC') { return `${(v / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${asset}`; }
 	async function loadRows() {
 		loading = true; errorMessage = '';
-		const params = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) });
+		const params = new URLSearchParams({ page_size: String(pageSize), offset: String(page * pageSize) });
 		if (stateFilter) params.set('state', stateFilter);
 		const res = await escrowApi.list(params.toString());
 		loading = false;
@@ -45,8 +45,9 @@
 		totalRows = total;
 		totalPages = Math.max(1, Math.ceil(total / pageSize));
 	}
+	let rulingIdemKey = $state('');
 	function open(row: Escrow) {
-		selected = row; viewOpen = true; note = ''; releaseSig = '';
+		selected = row; viewOpen = true; note = ''; releaseSig = ''; rulingIdemKey = crypto.randomUUID();
 		releasedTo = row.arbiter_decision?.released_to === 'buyer' ? 'buyer' : 'seller';
 	}
 	async function submitRuling(phase2 = false) {
@@ -55,7 +56,7 @@
 		const body = phase2
 			? { release_sig: releaseSig.trim() }
 			: { released_to: releasedTo, note: note.trim() };
-		const res = await escrowApi.arbitrate(selected.id, body);
+		const res = await escrowApi.arbitrate(selected.id, body, rulingIdemKey || crypto.randomUUID());
 		busy = false;
 		if (!res.ok) { errorMessage = res.error; return; }
 		viewOpen = false;

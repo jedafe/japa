@@ -598,7 +598,7 @@
 									class="flex items-center justify-between gap-2 border-t border-[var(--color-border)] pt-1"
 								>
 									<dt class="text-[var(--color-text-subtle)]">
-										{t('services.preview_fee', 'Fee due now')}
+										{isEscrow ? t('services.preview_escrow_fee', 'Platform escrow fee') : t('services.preview_fee', 'Fee due now')}
 									</dt>
 									<dd class="font-medium text-[var(--color-text)]">
 										{fmt(preview.fee, preview.currency)}
@@ -606,7 +606,7 @@
 								</div>
 								<div class="flex items-center justify-between gap-2">
 									<dt class="text-[var(--color-text-subtle)]">
-										{t('services.preview_balance', 'Balance to provider')}
+										{isEscrow ? t('services.preview_provider_amount', 'Provider amount') : t('services.preview_balance', 'Balance to provider')}
 									</dt>
 									<dd class="text-[var(--color-text)]">
 										{fmt(preview.balance_due, preview.currency)}

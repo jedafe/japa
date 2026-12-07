@@ -153,6 +153,9 @@ type Escrow struct {
 	SellerWalletID       string           `json:"seller_wallet_id"`
 	BuyerUserID          string           `json:"buyer_user_id,omitempty"`
 	SellerUserID         string           `json:"seller_user_id,omitempty"`
+	BuyerAddress         string           `json:"buyer_address,omitempty"`
+	SellerAddress        string           `json:"seller_address,omitempty"`
+	ArbiterAddress       string           `json:"arbiter_address,omitempty"`
 	VaultAddress         string           `json:"vault_address"` // Squads multisig PDA
 	Asset                string           `json:"asset"`
 	AmountMinor          int64            `json:"amount_minor"`
