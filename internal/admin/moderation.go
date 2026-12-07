@@ -2024,6 +2024,9 @@ func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID
 		payload, _ := json.Marshal(map[string]string{"action_id": id.String()})
 		if err := h.Tasks.Enqueue("persona:dispatch_action", payload); err != nil {
 			slog.Error("moderation: enqueue persona:dispatch_action failed", "id", id, "error", err)
+			if _, dbErr := h.DB.Writer.Exec(ctx, `UPDATE content_reviews SET status = 'pending', updated_at = now() WHERE id = $1 AND source = 'persona_action'`, id); dbErr != nil {
+				slog.Error("moderation: failed to restore persona action to pending", "id", id, "error", dbErr)
+			}
 		}
 	}
 

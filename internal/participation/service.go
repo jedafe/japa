@@ -389,13 +389,17 @@ func (s *Service) RunActivity(ctx context.Context, personaID pgtype.UUID) error 
 		if highStakes || persona.AutonomyMode == "queued" {
 			// Route to content_reviews queue.
 			if err := s.routeToReviewQueue(ctx, persona, c, actionType, policy); err != nil {
-				slog.Warn("participation: route to review failed", "content_id", c.ID, "error", err)
+				if !errors.Is(err, errDuplicateCompletedAction) {
+					slog.Warn("participation: route to review failed", "content_id", c.ID, "error", err)
+				}
 				continue
 			}
 		} else {
 			// Autonomous dispatch — enqueue persona:dispatch_action task.
 			if err := s.enqueueDispatchAction(ctx, persona, c, actionType, policy); err != nil {
-				slog.Warn("participation: enqueue dispatch failed", "content_id", c.ID, "error", err)
+				if !errors.Is(err, errDuplicateCompletedAction) {
+					slog.Warn("participation: enqueue dispatch failed", "content_id", c.ID, "error", err)
+				}
 				continue
 			}
 		}
@@ -1480,6 +1484,12 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		payload.TargetFormID = formTarget.ID.String()
 	}
 
+	if completed, err := s.actionAlreadyCompleted(ctx, userID, payload); err != nil {
+		return reviewID, contentID, payload, err
+	} else if completed {
+		return reviewID, contentID, payload, errDuplicateCompletedAction
+	}
+
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return reviewID, contentID, payload, fmt.Errorf("marshal action payload: %w", err)
@@ -1507,7 +1517,7 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		// Only content-bearing actions use the carrier body as publishable
 		// content. Form/engagement carriers are review envelopes; hashing their
 		// serialized payload would collide across personas and repeat submissions.
-		if contentBearing {
+		if carrierIsPublishedContent(actionType) {
 			hash := contentpkg.ComputeContentHash(bodyText)
 			hashValue = hash
 		}
@@ -1526,8 +1536,9 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 	// Create the draft content and review in one transaction. The contents
 	// row is only a carrier/review preview for non-content actions, but it
 	// must still satisfy the post-000607 contents schema: author_profile_id
-	// was removed with professional profiles. content_hash is computed for
-	// every non-empty body before save (Rule 12).
+	// was removed with professional profiles. content_hash is computed only
+	// for carrier rows that can become real published content; internal review
+	// envelopes use NULL to avoid false duplicate collisions.
 	err = db.WithTxHandle(ctx, s.db.Writer, func(tx pgx.Tx, _ *gen.Queries) error {
 		// Prevent a sweep loop from filling the moderation queue with copies of
 		// the same action while the first one is still awaiting review.
@@ -1587,6 +1598,40 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 }
 
 var errDuplicatePendingAction = errors.New("persona action already pending review")
+var errDuplicateCompletedAction = errors.New("persona action already completed")
+
+// actionAlreadyCompleted prevents idempotent engagement verbs from being
+// queued repeatedly after a successful earlier dispatch. Comments and forum
+// participation may legitimately repeat, so they are not deduplicated here.
+func (s *Service) actionAlreadyCompleted(ctx context.Context, userID pgtype.UUID, payload actionPayload) (bool, error) {
+	var entityID pgtype.UUID
+	_ = entityID.Scan(payload.TargetEntityID)
+	if !entityID.Valid {
+		return false, nil
+	}
+
+	var query string
+	switch payload.ActionType {
+	case "follow":
+		query = `SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND entity_type = $2 AND entity_id = $3)`
+	case "react":
+		query = `SELECT EXISTS(SELECT 1 FROM reactions WHERE user_id = $1 AND entity_type = $2 AND entity_id = $3 AND reaction_key = $4)`
+	case "bookmark":
+		query = `SELECT EXISTS(SELECT 1 FROM bookmarks WHERE user_id = $1 AND entity_type = $2 AND entity_id = $3)`
+	default:
+		return false, nil
+	}
+
+	args := []any{userID, payload.TargetEntityType, entityID}
+	if payload.ActionType == "react" {
+		args = append(args, payload.ReactionKey)
+	}
+	var exists bool
+	if err := s.db.Reader.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check completed persona action: %w", err)
+	}
+	return exists, nil
+}
 
 // carrierIsPublishedContent reports whether the carrier contents row becomes
 // real published content. Other carriers are internal review envelopes and can

@@ -171,3 +171,16 @@ func TestGenerateAndValidateFormValues(t *testing.T) {
 func personasDetailForFormTest() personas.PersonaDetail {
 	return personas.PersonaDetail{ID: "12345678-1234-1234-1234-123456789abc", BackingUsername: "test-persona", ProfileName: "Test Persona"}
 }
+
+func TestCarrierIsPublishedContent(t *testing.T) {
+	for _, action := range []string{"blog_post", "discussion", "guide", "forum_thread", "forum_question"} {
+		if !carrierIsPublishedContent(action) {
+			t.Fatalf("%s carrier must be preserved as publishable content", action)
+		}
+	}
+	for _, action := range []string{"comment", "forum_answer", "follow", "react", "bookmark", "form_submit"} {
+		if carrierIsPublishedContent(action) {
+			t.Fatalf("%s carrier is only a review envelope", action)
+		}
+	}
+}
