@@ -162,6 +162,8 @@
 		submission_fee_credits?: number;
 		has_submission_triggers?: boolean;
 	};
+	let policyOptionsLoaded = false;
+	let voicesLoaded = false;
 	let contentTypeItems = $state<AutocompleteItem[]>([]);
 	let formItems = $state<AutocompleteItem[]>([]);
 	let formLabelMap = $state<Record<string, string>>({});
@@ -247,6 +249,8 @@
 	}
 
 	async function loadPolicyOptionSources() {
+		if (policyOptionsLoaded) return;
+		policyOptionsLoaded = true;
 		const [typesRes, formsRes] = await Promise.all([
 			api<ContentTypeOption[]>('/content-types'),
 			api<FormOption[]>('/forms')
@@ -275,6 +279,7 @@
 			formLabelMap = Object.fromEntries(formItems.map((item) => [item.id, item.label]));
 			formTriggerFlags = Object.fromEntries(eligible.map((form) => [form.slug, form.has_submission_triggers ?? false]));
 		}
+		if (!typesRes.ok || !formsRes.ok) policyOptionsLoaded = false;
 	}
 
 	// defaultPolicy returns the canonical default activity_policy defined in
@@ -307,9 +312,12 @@
 	function mergedPolicy(policy?: Partial<ActivityPolicy>): ActivityPolicy {
 		const base = defaultPolicy();
 		if (!policy) return base;
-		const budget = policy.action_budget && typeof policy.action_budget === 'object' && !Array.isArray(policy.action_budget)
+		const storedBudget = policy.action_budget && typeof policy.action_budget === 'object' && !Array.isArray(policy.action_budget)
 			? Object.fromEntries(Object.entries(policy.action_budget).filter(([, value]) => typeof value === 'number' && Number.isFinite(value)))
-			: base.action_budget;
+			: {};
+		// The orchestrator merges stored action budgets one level deep over the
+		// documented defaults so newly introduced verbs inherit their default.
+		const budget = { ...base.action_budget, ...storedBudget };
 		return {
 			...base,
 			...policy,
@@ -417,11 +425,18 @@
 	}
 
 	function validOptionalUrl(value: string): boolean {
-		if (!value.trim()) return true;
-		try { new URL(value); return true; } catch { return false; }
+		const trimmed = value.trim();
+		if (!trimmed) return true;
+		if (trimmed.length > 2048) return false;
+		try {
+			const url = new URL(trimmed);
+			return url.protocol === 'http:' || url.protocol === 'https:';
+		} catch { return false; }
 	}
 
 	async function loadPersonaVoices() {
+		if (voicesLoaded) return;
+		voicesLoaded = true;
 		voicesLoading = true;
 		voicesError = '';
 		try {
@@ -432,9 +447,11 @@
 			if (result.ok) {
 				voiceOptions = result.data ?? [];
 			} else {
+				voicesLoaded = false;
 				voicesError = result.error ?? 'Failed to load voices';
 			}
 		} catch (e) {
+			voicesLoaded = false;
 			voicesError = e instanceof Error ? e.message : 'Failed to load voices';
 		} finally {
 			voicesLoading = false;
@@ -568,6 +585,8 @@
 	}
 
 	function seedEditForm(persona: Persona, viewOnly: boolean) {
+		void loadPersonaVoices();
+		void loadPolicyOptionSources();
 		editingPersona = persona;
 		editViewOnly = viewOnly;
 		editGeoSpace = persona.geo_space_slug || persona.geo_space_id || '';
@@ -960,7 +979,7 @@
 
 {#if canManage}
 	<div class="mb-3 flex justify-end">
-		<Button onclick={() => (createModalOpen = true)}>
+		<Button onclick={() => { createModalOpen = true; void loadPersonaVoices(); void loadPolicyOptionSources(); }}>
 			<Plus class="h-4 w-4" /> {t('personas.create', 'Create Personas')}
 		</Button>
 	</div>

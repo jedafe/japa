@@ -168,7 +168,11 @@ SET
  WHEN sqlc.narg(voice_id)::uuid = '00000000-0000-0000-0000-000000000000'::uuid THEN NULL
  ELSE sqlc.narg(voice_id)::uuid
  END,
- voice_prompt = COALESCE(sqlc.narg(voice_prompt), voice_prompt),
+ voice_prompt = CASE
+ WHEN sqlc.narg(voice_prompt) IS NULL THEN voice_prompt
+ WHEN btrim(sqlc.narg(voice_prompt)) = '' THEN NULL
+ ELSE sqlc.narg(voice_prompt)
+ END,
  activity_policy = COALESCE(sqlc.narg(activity_policy), activity_policy),
  status = COALESCE(sqlc.narg(status), status),
  updated_at = now()

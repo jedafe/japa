@@ -123,9 +123,12 @@
 	function policyFromDetail(detail: PersonaDetail): PolicyForm {
 		const base = defaultPolicy();
 		const p = detail.activity_policy ?? {};
-		const budget = typeof p.action_budget === 'object' && p.action_budget !== null && !Array.isArray(p.action_budget)
+		const storedBudget = typeof p.action_budget === 'object' && p.action_budget !== null && !Array.isArray(p.action_budget)
 			? Object.fromEntries(Object.entries(p.action_budget).filter(([, v]) => typeof v === 'number')) as Record<string, number>
-			: base.action_budget;
+			: {};
+		// Mirrors participation.resolveActivityPolicy: stored budget keys merge
+		// over the documented defaults instead of replacing the whole map.
+		const budget = { ...base.action_budget, ...storedBudget };
 		return {
 			...base,
 			...p,
@@ -330,7 +333,11 @@
 		if (!form.name.trim()) return t('personas.validation_name', 'Display name is required.');
 		if (!/^[a-zA-Z0-9_-]{3,30}$/.test(form.username)) return t('personas.validation_username', 'Username must be 3-30 letters, numbers, underscores, or hyphens.');
 		if (form.website_url.trim()) {
-			try { new URL(form.website_url); } catch { return t('personas.validation_website', 'Website must be a valid URL.'); }
+			try {
+				const trimmed = form.website_url.trim();
+				const url = new URL(trimmed);
+				if (trimmed.length > 2048 || (url.protocol !== 'http:' && url.protocol !== 'https:')) throw new Error('invalid scheme');
+			} catch { return t('personas.validation_website', 'Website must be a valid URL.'); }
 		}
 		if (form.voice_prompt.length > 5000) return t('personas.validation_voice_prompt', 'Voice override must be 5000 characters or fewer.');
 		const p = form.activity_policy;

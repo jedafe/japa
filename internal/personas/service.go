@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/rbac"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // Disclosure / autonomy / status constants — mirror the CHECK constraints on
@@ -355,6 +357,8 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 
 	// Validate every input up front so we fail fast before opening a tx.
 	for i, in := range inputs {
+		in.VoicePrompt = strings.TrimSpace(in.VoicePrompt)
+		inputs[i].VoicePrompt = in.VoicePrompt
 		if in.Name == "" || in.Slug == "" {
 			return nil, fmt.Errorf("personas: input %d: name and slug are required: %w", i, errpkg.ErrInvalid)
 		}
@@ -534,9 +538,10 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 			}
 		}
 
-		// 3. Resolve voice: if a voice_id is supplied it is a shared voice; otherwise
-		// if a voice_prompt is supplied, create one shared voice for this persona.
+		// 3. Resolve voice: a voice_id links a shared voice; when no voice_id is
+		// supplied, a voice_prompt creates one shared voice for this persona.
 		var voiceID pgtype.UUID
+		createdVoice := false
 		if in.VoiceID != "" {
 			if err := voiceID.Scan(in.VoiceID); err != nil {
 				results[i] = ProvisionResult{Input: in, Error: "invalid voice_id"}
@@ -548,12 +553,15 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 				return results, fmt.Errorf("personas: input %d: voice not found: %w", i, err)
 			}
 		} else if in.VoicePrompt != "" {
-			voiceSlug := in.Slug + "-voice"
+			// Persona backing handles may contain underscores or uppercase
+			// letters, while persona-voice slugs use the stricter lowercase
+			// hyphenated catalog format.
+			voiceSlug := provisionVoiceSlug(in.Slug, 1)
 			// If the derived slug already exists in this platform, append a short
 			// numeric suffix to avoid the unique violation (BUG-PV-001).
 			for attempt := 1; attempt <= 100; attempt++ {
 				if attempt > 1 {
-					voiceSlug = fmt.Sprintf("%s-voice-%d", in.Slug, attempt)
+					voiceSlug = provisionVoiceSlug(in.Slug, attempt)
 				}
 
 				voice, err := q.GetPersonaVoiceBySlug(ctx, voiceSlug)
@@ -579,6 +587,7 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 					}
 
 					voiceID = newVoice.ID
+					createdVoice = true
 
 					break
 				}
@@ -594,17 +603,7 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 			return results, fmt.Errorf("personas: input %d: marshal policy: %w", i, err)
 		}
 
-		var voicePromptOverride *string
-		if in.VoicePrompt != "" && voiceID.Valid {
-			// When a shared voice was created from the prompt, the prompt lives
-			// on the voice; do not also store it as the per-persona override.
-			voicePromptOverride = nil
-		} else if in.VoicePrompt != "" {
-			// No shared voice was selected or created, so treat the prompt as
-			// the per-persona override.
-			vp := in.VoicePrompt
-			voicePromptOverride = &vp
-		}
+		voicePromptOverride := provisionVoicePromptOverride(in.VoicePrompt, createdVoice)
 
 		persona, err := s.store.CreateAIPersona(ctx, q, gen.CreateAIPersonaParams{
 			UserID:         user.ID,
@@ -630,6 +629,67 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 	}
 
 	return results, nil
+}
+
+// provisionVoiceSlug derives a catalog-safe shared-voice slug from a persona
+// handle. Voice slugs are lowercase hyphenated and capped at 64 chars, unlike
+// backing usernames which may contain underscores.
+func provisionVoiceSlug(personaSlug string, attempt int) string {
+	base := slugpkg.Normalize(personaSlug)
+	if base == "" {
+		base = "persona"
+	}
+	suffix := "-voice"
+	if attempt > 1 {
+		suffix = fmt.Sprintf("%s-%d", suffix, attempt)
+	}
+	maxBase := 64 - len(suffix)
+	if len(base) > maxBase {
+		base = strings.Trim(base[:maxBase], "-")
+	}
+	return base + suffix
+}
+
+// provisionVoicePromptOverride preserves a prompt entered alongside an
+// existing shared voice as the persona-level override. A prompt used to create
+// a brand-new voice lives on that voice instead, so it is not duplicated.
+func provisionVoicePromptOverride(prompt string, createdVoice bool) *string {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" || createdVoice {
+		return nil
+	}
+	return &trimmed
+}
+
+// normalizeVoicePromptPatch trims patch input while preserving the empty-string
+// sentinel: the SQL update maps that sentinel to NULL so a cleared override
+// falls back to the shared voice instead of masking it with an empty prompt.
+func normalizeVoicePromptPatch(in *string) *string {
+	if in == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*in)
+	return &trimmed
+}
+
+// validatePersonaWebsiteURL mirrors users.Service: profile websites render as
+// outbound links, so only absolute http(s) URLs may be persisted.
+func validatePersonaWebsiteURL(in *string) error {
+	if in == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*in)
+	if v == "" {
+		return nil
+	}
+	if len(v) > 2048 {
+		return fmt.Errorf("personas: %w: website_url must be a valid http(s) URL", errpkg.ErrInvalid)
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http")) {
+		return fmt.Errorf("personas: %w: website_url must be a valid http(s) URL", errpkg.ErrInvalid)
+	}
+	return nil
 }
 
 // validateMode returns an error if mode is non-empty and not one of allowed.
@@ -907,6 +967,10 @@ func (s *Service) UpdatePersona(ctx context.Context, id pgtype.UUID, in UpdatePe
 		return PersonaDetail{}, fmt.Errorf("personas: %w: %w", errpkg.ErrInvalid, err)
 	}
 
+	if err := validatePersonaWebsiteURL(in.WebsiteURL); err != nil {
+		return PersonaDetail{}, err
+	}
+
 	var voiceID pgtype.UUID
 
 	if in.VoiceID != nil {
@@ -930,7 +994,7 @@ func (s *Service) UpdatePersona(ctx context.Context, id pgtype.UUID, in UpdatePe
 		DisclosureMode: in.DisclosureMode,
 		AutonomyMode:   in.AutonomyMode,
 		VoiceID:        voiceID,
-		VoicePrompt:    in.VoicePrompt,
+		VoicePrompt:    normalizeVoicePromptPatch(in.VoicePrompt),
 		Status:         in.Status,
 
 		ID: id,

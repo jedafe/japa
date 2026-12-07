@@ -959,7 +959,11 @@ SET
  WHEN $3::uuid = '00000000-0000-0000-0000-000000000000'::uuid THEN NULL
  ELSE $3::uuid
  END,
- voice_prompt = COALESCE($4, voice_prompt),
+ voice_prompt = CASE
+ WHEN $4 IS NULL THEN voice_prompt
+ WHEN btrim($4) = '' THEN NULL
+ ELSE $4
+ END,
  activity_policy = COALESCE($5, activity_policy),
  status = COALESCE($6, status),
  updated_at = now()
