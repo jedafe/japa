@@ -606,9 +606,13 @@ func (s *Service) CreateBooking(ctx context.Context, bookerID, listingContentID 
 		}
 	}
 
-	// The author-provider arm is inquiry-only: paid bookings are org-bound
-	// (fee settlement, org inbox, refund policy are all org concepts).
-	if providerUserID.Valid && intent != BookingIntentInquiry {
+	// The author-provider arm is inquiry-only for legacy modes: hosted-fee
+	// `paid` settlement is org-bound. `full` is different — the Squads vault
+	// settles directly with the individual provider's stablecoin wallet, so
+	// an org-less service can accept a booking intent through the same
+	// provider_user_id arm. Mentorship remains inquiry-only because it is
+	// routed through createMentorshipBooking before this path.
+	if providerUserID.Valid && intent != BookingIntentInquiry && listing.PurchaseMode != PurchaseModeFull {
 		return BookingResult{}, ErrBookingUnavailable
 	}
 
@@ -752,10 +756,13 @@ func (s *Service) CreateBooking(ctx context.Context, bookerID, listingContentID 
 	}
 
 	if providerUserID.Valid {
-		// Author-provider rows carry no SLA expiry (same posture as
-		// mentorship rows — a personal inbox is not SLA-bound).
 		params.ProviderUserID = providerUserID
-		params.ExpiresAt = pgtype.Timestamptz{}
+		if intent == BookingIntentInquiry {
+			// Personal inquiry leads carry no SLA expiry. Financial full-mode
+			// bookings keep the normal pending expiry so providers cannot leave
+			// a payable reservation open forever without ever confirming it.
+			params.ExpiresAt = pgtype.Timestamptz{}
+		}
 	}
 
 	if input.Note != "" {

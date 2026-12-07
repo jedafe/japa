@@ -1286,33 +1286,22 @@ func (s *Service) Create(ctx context.Context, authorID pgtype.UUID, input Create
 		}
 	}
 
-	// Full escrow is a financial settlement mode: it needs an accountable
-	// organization inbox/owner exactly like package settlement. An org-less
-	// personal listing cannot take booking-intent rows, so accepting the mode
-	// here would create a listing nobody could ever book.
-	if purchaseMode == PurchaseModeFull {
-		if !orgID.Valid {
-			return ServiceDTO{}, ErrOrgRequired
-		}
-		isMember, err := s.store.IsOrgMember(ctx, orgID, authorID)
+	// Full escrow can settle either to an individual provider wallet
+	// (org-less service listings) or to the owning organization's owner
+	// (interim org settlement model). Org-linked full listings keep the
+	// verified-org accountability gate; org-less listings do not need an
+	// artificial org because the escrow itself is the buyer-protection rail.
+	if purchaseMode == PurchaseModeFull && orgID.Valid && s.settings.GetBoolOr(ctx, "service_packages.require_verified_org", true) {
+		v, err := s.store.GetOrgVerification(ctx, orgID)
 		if err != nil {
-			return ServiceDTO{}, fmt.Errorf("servicedir: check org membership: %w", err)
+			return ServiceDTO{}, fmt.Errorf("servicedir: org verification check: %w", err)
 		}
-		if !isMember {
-			return ServiceDTO{}, ErrNotOrgMember
+		vtype := ""
+		if v.VerificationType != nil {
+			vtype = *v.VerificationType
 		}
-		if s.settings.GetBoolOr(ctx, "service_packages.require_verified_org", true) {
-			v, err := s.store.GetOrgVerification(ctx, orgID)
-			if err != nil {
-				return ServiceDTO{}, fmt.Errorf("servicedir: org verification check: %w", err)
-			}
-			vtype := ""
-			if v.VerificationType != nil {
-				vtype = *v.VerificationType
-			}
-			if !v.Verified || (vtype != "business" && vtype != "professional_body") {
-				return ServiceDTO{}, ErrOrgNotVerified
-			}
+		if !v.Verified || (vtype != "business" && vtype != "professional_body") {
+			return ServiceDTO{}, ErrOrgNotVerified
 		}
 	}
 
@@ -2793,12 +2782,10 @@ func (s *Service) EditOwn(ctx context.Context, contentID, userID pgtype.UUID, in
 			return ServiceDTO{}, ErrInvalidPurchaseMode
 		case !isPackage && *input.PurchaseMode != PurchaseModeInquiry && *input.PurchaseMode != PurchaseModeExternal && *input.PurchaseMode != PurchaseModeFull:
 			return ServiceDTO{}, ErrPurchaseModeUnavailable
-		case *input.PurchaseMode == PurchaseModeFull && !meta.OrgID.Valid:
-			return ServiceDTO{}, ErrOrgRequired
 		default:
 			params.PurchaseMode = input.PurchaseMode
 		}
-		if *input.PurchaseMode == PurchaseModeFull && s.settings.GetBoolOr(ctx, "service_packages.require_verified_org", true) {
+		if *input.PurchaseMode == PurchaseModeFull && meta.OrgID.Valid && s.settings.GetBoolOr(ctx, "service_packages.require_verified_org", true) {
 			v, err := s.store.GetOrgVerification(ctx, meta.OrgID)
 			if err != nil {
 				return ServiceDTO{}, fmt.Errorf("servicedir: org verification check: %w", err)

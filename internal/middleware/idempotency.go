@@ -54,6 +54,14 @@ func IdempotencyKeyFromContext(ctx context.Context) string {
 	return v
 }
 
+// ContextWithIdempotencyKey returns a context carrying an idempotency key.
+// Production requests normally receive this value from IdempotencyMiddleware;
+// the helper keeps service-level integration tests on the same context path
+// instead of depending on the middleware's unexported key type.
+func ContextWithIdempotencyKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, idempotencyKeyCtx{}, key)
+}
+
 // idempotencySettingsReader is the subset of config.Settings the
 // idempotency middleware needs.
 type idempotencySettingsReader interface {

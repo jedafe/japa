@@ -436,11 +436,12 @@ func (h *Handlers) CompleteEscrowExecution(w http.ResponseWriter, r *http.Reques
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "release_sig is required")
 		return
 	}
-	if err := h.svc.CompleteEscrowExecution(r.Context(), id, req.ReleaseSig); err != nil {
+	state, err := h.svc.CompleteEscrowExecution(r.Context(), id, req.ReleaseSig)
+	if err != nil {
 		handleError(w, err)
 		return
 	}
-	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": "completed"}})
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"state": state}})
 }
 
 // ListMyEscrows handles GET /me/escrows — party-scoped rows for the signed-in

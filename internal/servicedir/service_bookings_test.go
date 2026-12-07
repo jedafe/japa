@@ -30,6 +30,7 @@ import (
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/middleware"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -372,6 +373,53 @@ func liveDB(t *testing.T) *db.DB {
 	})
 
 	return database
+}
+
+func TestFullPersonalServiceBookingUsesProviderWalletParty(t *testing.T) {
+	database := liveDB(t)
+	ctx := middleware.ContextWithIdempotencyKey(t.Context(), "full-personal-booking-test")
+	uniq := strconv.FormatInt(time.Now().UnixNano(), 36)
+	svc := newTestService(database, fakeFlags{"service_packages.enabled": true})
+
+	sellerID := insertTestUser(t, database, "t4seller"+uniq)
+	buyerID := insertTestUser(t, database, "t4buyer"+uniq)
+	contentID, metaID := insertListing(t, database, sellerID, ListingKindService, "services", "t4full-"+uniq)
+	if _, err := database.Writer.Exec(ctx,
+		`UPDATE service_listing_meta SET purchase_mode='full', price_amount=10000, price_currency='USD', price_per='person' WHERE id=$1`,
+		metaID); err != nil {
+		t.Fatalf("configure full listing: %v", err)
+	}
+
+	res, err := svc.CreateBooking(ctx, buyerID, contentID, CreateBookingInput{Intent: BookingIntentBooking})
+	if err != nil {
+		t.Fatalf("create full personal booking: %v", err)
+	}
+	if res.Payment != nil {
+		t.Fatalf("full escrow booking opened legacy checkout: %+v", res.Payment)
+	}
+
+	var providerID, orgID pgtype.UUID
+	var status, purchaseMode, intent, feeCurrency string
+	var total, fee, balance int64
+	var expiresAt pgtype.Timestamptz
+	if err := database.Writer.QueryRow(ctx,
+		`SELECT provider_user_id, org_id, status, purchase_mode, intent, total_price, fee_amount, agent_balance_due, fee_currency, expires_at
+		 FROM service_bookings WHERE id=$1`, res.Booking.ID).Scan(
+		&providerID, &orgID, &status, &purchaseMode, &intent, &total, &fee, &balance, &feeCurrency, &expiresAt); err != nil {
+		t.Fatalf("read booking row: %v", err)
+	}
+	if providerID != sellerID || orgID.Valid {
+		t.Fatalf("party resolution provider=%v org=%v, want personal seller only", providerID, orgID)
+	}
+	if status != BookingStatusPending || purchaseMode != PurchaseModeFull || intent != BookingIntentBooking {
+		t.Fatalf("booking state %s/%s/%s", status, purchaseMode, intent)
+	}
+	if total != 10000 || fee != 1500 || balance != 8500 || feeCurrency != "USD" {
+		t.Fatalf("full snapshot total/fee/balance/currency = %d/%d/%d/%s", total, fee, balance, feeCurrency)
+	}
+	if !expiresAt.Valid {
+		t.Fatal("full personal booking must keep provider-response expiry")
+	}
 }
 
 // newTestService builds a Service over the live store with in-memory

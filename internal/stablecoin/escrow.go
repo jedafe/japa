@@ -537,21 +537,28 @@ func (s *Service) releaseEscrowVerified(ctx context.Context, escrowID pgtype.UUI
 // completes an already-authorized release/refund after verifying the executed
 // signature. This covers timeout releases and voluntary refunds, neither of
 // which should require opening an artificial dispute.
-func (s *Service) CompleteEscrowExecution(ctx context.Context, escrowID pgtype.UUID, releaseSig string) error {
+func (s *Service) CompleteEscrowExecution(ctx context.Context, escrowID pgtype.UUID, releaseSig string) (string, error) {
 	e, err := s.store.GetEscrow(ctx, escrowID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if e == nil {
-		return ErrEscrowNotFound
+		return "", ErrEscrowNotFound
 	}
 	if e.State != EscrowReleasePending && e.State != EscrowRefundPending {
-		return fmt.Errorf("%w: %s", ErrEscrowState, e.State)
+		return "", fmt.Errorf("%w: %s", ErrEscrowState, e.State)
 	}
 	if e.ArbiterDecision == nil || e.ArbiterDecision.ReleasedTo == "" {
-		return fmt.Errorf("%w: no release authorization recorded", ErrEscrowState)
+		return "", fmt.Errorf("%w: no release authorization recorded", ErrEscrowState)
 	}
-	return s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig)
+	terminal := EscrowReleased
+	if e.ArbiterDecision.ReleasedTo == "buyer" {
+		terminal = EscrowRefunded
+	}
+	if err := s.ReleaseEscrow(ctx, escrowID, e.ArbiterDecision, releaseSig); err != nil {
+		return "", err
+	}
+	return terminal, nil
 }
 
 // ArbitrateEscrow is the admin dispute ruling — two phases on one route:
