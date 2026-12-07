@@ -51,6 +51,7 @@ type ActivityPolicy struct {
 	ActionBudget         map[string]int `json:"action_budget"`
 	EligibleContentTypes []string       `json:"eligible_content_types"`
 	EligibleSpaces       []string       `json:"eligible_spaces"`
+	EligibleFormSlugs    []string       `json:"eligible_form_slugs"`
 	MinContentAgeHours   int            `json:"min_content_age_hours"`
 	AvoidOwnContent      bool           `json:"avoid_own_content"`
 	AvoidRecentAuthors   []string       `json:"avoid_recent_authors"`

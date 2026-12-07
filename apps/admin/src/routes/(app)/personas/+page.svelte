@@ -89,6 +89,7 @@
 		action_budget: Record<string, number>;
 		eligible_content_types: string[];
 		eligible_spaces: string[];
+		eligible_form_slugs: string[];
 		min_content_age_hours: number;
 		avoid_own_content: boolean;
 		avoid_recent_authors: string[];
@@ -153,9 +154,10 @@
 	function defaultPolicy(): ActivityPolicy {
 		return {
 			actions_per_day: 10,
-			action_budget: { comment: 4, forum_answer: 2, forum_question: 1, follow: 5, react: 20, bookmark: 10 },
+			action_budget: { comment: 4, forum_answer: 2, forum_question: 1, follow: 5, react: 20, bookmark: 10, form_submit: 2 },
 			eligible_content_types: ['blog_post', 'guide', 'discussion', 'forum_thread'],
 			eligible_spaces: [],
+			eligible_form_slugs: ['feedback', 'community-checkin'],
 			min_content_age_hours: 1,
 			avoid_own_content: true,
 			avoid_recent_authors: [],
@@ -322,7 +324,11 @@
 			// updates (ADR-114 resolution order).
 			voice_prompt: persona.voice_prompt_override ?? '',
 			status: persona.status,
-			activity_policy: policy ? { ...defaultPolicy(), ...policy } as ActivityPolicy : defaultPolicy(),
+			activity_policy: policy ? {
+				...defaultPolicy(),
+				...policy,
+				action_budget: { ...defaultPolicy().action_budget, ...(policy.action_budget ?? {}) }
+			} as ActivityPolicy : defaultPolicy(),
 			avatar_media_id: persona.avatar_media_id ?? '',
 			header_media_id: persona.header_media_id ?? '',
 			profession: persona.profession ?? '',
@@ -822,6 +828,19 @@
 								/>
 							</div>
 							<div class="sm:col-span-2">
+								<label for={`persona-form-slugs-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_form_slugs', 'Eligible Form Slugs (comma-separated)')}</label>
+								<input
+									id={`persona-form-slugs-${idx}`}
+									type="text"
+									class="w-full rounded-md border px-3 py-1.5 text-sm"
+									style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
+									value={(persona.activity_policy!.eligible_form_slugs ?? []).join(', ')}
+									oninput={(e) => { persona.activity_policy!.eligible_form_slugs = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
+									placeholder="feedback, community-checkin"
+								/>
+								<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.eligible_form_slugs_hint', 'Form submissions are always reviewed before dispatch.')}</p>
+							</div>
+							<div class="sm:col-span-2">
 								<label for={`persona-action-budget-${idx}`} class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.action_budget', 'Action Budget (JSON)')}</label>
 								<JsonValueEditor
 									id={`persona-action-budget-${idx}`}
@@ -1295,6 +1314,19 @@
 								oninput={(e) => { editForm.activity_policy!.eligible_spaces = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
 								placeholder="lagos, abuja"
 							/>
+						</div>
+						<div class="sm:col-span-2">
+							<label for="edit-persona-form-slugs" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.eligible_form_slugs', 'Eligible Form Slugs (comma-separated)')}</label>
+							<input
+								id="edit-persona-form-slugs"
+								type="text"
+								class="w-full rounded-md border px-3 py-1.5 text-sm"
+								style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
+								value={(editForm.activity_policy.eligible_form_slugs ?? []).join(', ')}
+								oninput={(e) => { editForm.activity_policy!.eligible_form_slugs = (e.target as HTMLInputElement).value.split(',').map(s => s.trim()).filter(Boolean); }}
+								placeholder="feedback, community-checkin"
+							/>
+							<p class="mt-1 text-[10px]" style="color: var(--color-muted)">{t('personas.eligible_form_slugs_hint', 'Form submissions are always reviewed before dispatch.')}</p>
 						</div>
 						<div class="sm:col-span-2">
 							<label for="edit-persona-action-budget" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.action_budget', 'Action Budget (JSON)')}</label>

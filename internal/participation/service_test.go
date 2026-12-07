@@ -1,11 +1,14 @@
 package participation
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/personas"
 )
 
 func TestActionTypeToContentTypeUsesValidCarrierTypes(t *testing.T) {
@@ -104,4 +107,67 @@ func TestFormSchemaSupportAndOptionParsing(t *testing.T) {
 	if len(opts) != 1 || opts[0].Value != "visa" {
 		t.Fatalf("string options not parsed: %+v", opts)
 	}
+}
+
+type stubPersonaTextGenerator struct{ text string }
+
+func (g stubPersonaTextGenerator) GeneratePersonaText(_ context.Context, _ PersonaTextInput) (string, error) {
+	return g.text, nil
+}
+
+func TestResolveActivityPolicyMergesMissingKeysAndNestedBudgets(t *testing.T) {
+	policy := resolveActivityPolicy(json.RawMessage(`{"actions_per_day":3,"action_budget":{"comment":1}}`))
+	if policy.ActionsPerDay != 3 {
+		t.Fatalf("actions_per_day = %d, want 3", policy.ActionsPerDay)
+	}
+	if policy.ActionBudget["comment"] != 1 {
+		t.Fatalf("comment budget = %d, want 1", policy.ActionBudget["comment"])
+	}
+	if policy.ActionBudget["form_submit"] != 2 {
+		t.Fatalf("missing form_submit budget did not inherit default: %#v", policy.ActionBudget)
+	}
+	if len(policy.EligibleFormSlugs) == 0 {
+		t.Fatal("missing eligible_form_slugs did not inherit defaults")
+	}
+
+	policy = resolveActivityPolicy(json.RawMessage(`{"actions_per_day":0,"avoid_own_content":false,"eligible_form_slugs":[]}`))
+	if policy.ActionsPerDay != 0 {
+		t.Fatal("explicit zero actions_per_day must remain authoritative")
+	}
+	if policy.AvoidOwnContent {
+		t.Fatal("explicit false avoid_own_content must remain authoritative")
+	}
+	if len(policy.EligibleFormSlugs) != 0 {
+		t.Fatal("explicit empty eligible_form_slugs must disable form targets")
+	}
+}
+
+func TestGenerateAndValidateFormValues(t *testing.T) {
+	svc := &Service{generator: stubPersonaTextGenerator{text: "I can help with onboarding logistics."}}
+	persona := personasDetailForFormTest()
+	form := eligibleForm{Fields: []formFieldSpec{
+		{Key: "why_join", Label: "Why do you want to join?", FieldType: "textarea", Required: true},
+		{Key: "attendance", Label: "Will you attend?", FieldType: "select", Required: true, Options: []formOption{{Value: "attending", Label: "Attending"}}},
+		{Key: "guests", Label: "Guests", FieldType: "number"},
+	}}
+
+	values, preview, err := svc.generateFormValues(context.Background(), persona, form)
+	if err != nil {
+		t.Fatalf("generateFormValues: %v", err)
+	}
+	if preview == "" || values["why_join"] == "" || values["attendance"] != "attending" || values["guests"] != 1 {
+		t.Fatalf("unexpected generated values: %#v", values)
+	}
+	if err := validateFormValuesAgainstSchema(form.Fields, values); err != nil {
+		t.Fatalf("generated values failed schema validation: %v", err)
+	}
+
+	delete(values, "why_join")
+	if err := validateFormValuesAgainstSchema(form.Fields, values); err == nil {
+		t.Fatal("schema validation must reject a missing required field")
+	}
+}
+
+func personasDetailForFormTest() personas.PersonaDetail {
+	return personas.PersonaDetail{ID: "12345678-1234-1234-1234-123456789abc", BackingUsername: "test-persona", ProfileName: "Test Persona"}
 }

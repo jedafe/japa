@@ -190,6 +190,7 @@ type ActivityPolicy struct {
 	ActionBudget         map[string]int `json:"action_budget"`
 	EligibleContentTypes []string       `json:"eligible_content_types"`
 	EligibleSpaces       []string       `json:"eligible_spaces"`
+	EligibleFormSlugs    []string       `json:"eligible_form_slugs"`
 	MinContentAgeHours   int            `json:"min_content_age_hours"`
 	AvoidOwnContent      bool           `json:"avoid_own_content"`
 	AvoidRecentAuthors   []string       `json:"avoid_recent_authors"`
@@ -202,10 +203,73 @@ func DefaultActivityPolicy() ActivityPolicy {
 		ActionsPerDay:        10,
 		ActionBudget:         map[string]int{"comment": 4, "forum_answer": 2, "forum_question": 1, "follow": 5, "react": 20, "bookmark": 10, "form_submit": 2},
 		EligibleContentTypes: []string{"blog_post", "guide", "discussion", "forum_thread"},
+		EligibleFormSlugs:    []string{"feedback", "community-checkin"},
 		MinContentAgeHours:   1,
 		AvoidOwnContent:      true,
 		ActiveHoursUTC:       [2]int{8, 22},
 	}
+}
+
+// resolveActivityPolicy merges a stored policy document over the spec defaults
+// key-by-key. Legacy rows often contain '{}' or partial policies; unmarshalling
+// those directly into ActivityPolicy would erase defaults for omitted keys.
+// When a key is present, even a zero/false/empty value is authoritative.
+func resolveActivityPolicy(raw json.RawMessage) ActivityPolicy {
+	policy := DefaultActivityPolicy()
+	if len(raw) == 0 {
+		return policy
+	}
+
+	var stored ActivityPolicy
+	var present map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		slog.Warn("participation: bad activity_policy, using default", "error", err)
+		return policy
+	}
+	if err := json.Unmarshal(raw, &present); err != nil {
+		slog.Warn("participation: bad activity_policy shape, using default", "error", err)
+		return policy
+	}
+
+	if _, ok := present["actions_per_day"]; ok {
+		policy.ActionsPerDay = stored.ActionsPerDay
+	}
+	if _, ok := present["action_budget"]; ok {
+		// Budgets are merged one level deep so rows written before a new action
+		// verb existed inherit its documented default. Operators can still
+		// disable a verb explicitly with zero.
+		merged := make(map[string]int, len(policy.ActionBudget)+len(stored.ActionBudget))
+		for action, budget := range policy.ActionBudget {
+			merged[action] = budget
+		}
+		for action, budget := range stored.ActionBudget {
+			merged[action] = budget
+		}
+		policy.ActionBudget = merged
+	}
+	if _, ok := present["eligible_content_types"]; ok {
+		policy.EligibleContentTypes = stored.EligibleContentTypes
+	}
+	if _, ok := present["eligible_spaces"]; ok {
+		policy.EligibleSpaces = stored.EligibleSpaces
+	}
+	if _, ok := present["eligible_form_slugs"]; ok {
+		policy.EligibleFormSlugs = stored.EligibleFormSlugs
+	}
+	if _, ok := present["min_content_age_hours"]; ok {
+		policy.MinContentAgeHours = stored.MinContentAgeHours
+	}
+	if _, ok := present["avoid_own_content"]; ok {
+		policy.AvoidOwnContent = stored.AvoidOwnContent
+	}
+	if _, ok := present["avoid_recent_authors"]; ok {
+		policy.AvoidRecentAuthors = stored.AvoidRecentAuthors
+	}
+	if _, ok := present["active_hours_utc"]; ok {
+		policy.ActiveHoursUTC = stored.ActiveHoursUTC
+	}
+
+	return policy
 }
 
 // RunActivity is the orchestration loop entry point, called by the
@@ -236,21 +300,11 @@ func (s *Service) RunActivity(ctx context.Context, personaID pgtype.UUID) error 
 		return nil
 	}
 
-	// Parse activity policy. Start with code-level defaults, then adopt the
-	// stored policy only if it has a non-zero ActionsPerDay. The DB default
-	// for activity_policy is '{}' (migration 000246); unmarshaling '{}' into
-	// the struct zeroes all fields, overwriting the defaults and leaving
-	// ActionsPerDay=0 — the persona would never act (BUG-003).
-	policy := DefaultActivityPolicy()
-
-	if persona.ActivityPolicy != nil && len(persona.ActivityPolicy) > 0 {
-		var stored ActivityPolicy
-		if err := json.Unmarshal(persona.ActivityPolicy, &stored); err != nil {
-			slog.Warn("participation: run_activity: bad activity_policy, using default", "error", err)
-		} else if stored.ActionsPerDay > 0 {
-			policy = stored
-		}
-	}
+	// Parse activity policy. Stored rows are partial JSON documents in legacy
+	// data (notably the DB default '{}'), so merge key-by-key over the spec
+	// defaults rather than letting omitted keys zero the whole policy. Explicit
+	// zero values in stored keys remain authoritative.
+	policy := resolveActivityPolicy(persona.ActivityPolicy)
 
 	// Check active hours.
 	if !s.isWithinActiveHours(policy.ActiveHoursUTC) {
@@ -289,16 +343,11 @@ func (s *Service) RunActivity(ctx context.Context, personaID pgtype.UUID) error 
 
 	// form_submit targets forms, not content, so it is handled before the
 	// content-candidate loop. This also lets forms receive activity when no
-	// eligible content rows exist. Form submissions are never high-stakes by
-	// content category; queued mode still sends them through review.
+	// eligible content rows exist. Form submissions can enter operational
+	// workflows, so §76 routes them through review even for autonomous personas.
 	if max, ok := policy.ActionBudget["form_submit"]; ok && s.getDailyCounter(ctx, personaID, today, "form_submit") < max && dispatched < remaining {
 		formCarrier := eligibleContent{ContentType: "form"}
-		var err error
-		if persona.AutonomyMode == "queued" {
-			err = s.routeToReviewQueue(ctx, persona, formCarrier, "form_submit")
-		} else {
-			err = s.enqueueDispatchAction(ctx, persona, formCarrier, "form_submit")
-		}
+		err := s.routeToReviewQueue(ctx, persona, formCarrier, "form_submit", policy)
 		if err != nil && !errors.Is(err, errNoEligibleFormTarget) && !errors.Is(err, errDuplicatePendingAction) {
 			slog.Warn("participation: form_submit routing failed", "persona_id", personaID, "error", err)
 		}
@@ -326,13 +375,13 @@ func (s *Service) RunActivity(ctx context.Context, personaID pgtype.UUID) error 
 		highStakes := IsHighStakesContent(c.GuideCategory, c.Tags)
 		if highStakes || persona.AutonomyMode == "queued" {
 			// Route to content_reviews queue.
-			if err := s.routeToReviewQueue(ctx, persona, c, actionType); err != nil {
+			if err := s.routeToReviewQueue(ctx, persona, c, actionType, policy); err != nil {
 				slog.Warn("participation: route to review failed", "content_id", c.ID, "error", err)
 				continue
 			}
 		} else {
 			// Autonomous dispatch — enqueue persona:dispatch_action task.
-			if err := s.enqueueDispatchAction(ctx, persona, c, actionType); err != nil {
+			if err := s.enqueueDispatchAction(ctx, persona, c, actionType, policy); err != nil {
 				slog.Warn("participation: enqueue dispatch failed", "content_id", c.ID, "error", err)
 				continue
 			}
@@ -408,6 +457,7 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 	// directly; non-content actions call the existing action endpoints via
 	// the dispatcher (ADR-077 §5, BUG-010).
 	var dispatchedEntityID pgtype.UUID
+	dispatchedEntityType := "content"
 
 	// ADR-134: the direct UPDATE below bypasses content.Service, so the
 	// edge purge fires here — clears any cached 404/draft response at the
@@ -445,22 +495,24 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 
 		dispatchedEntityID = contentID
 
-		if s.dispatcher != nil {
-			var spaceID pgtype.UUID
-			_ = spaceID.Scan(p.TargetSpaceID)
-			title := "Community question"
-			slug := fmt.Sprintf("persona-%d", time.Now().UnixNano())
-			if err := s.db.Reader.QueryRow(ctx, `SELECT title, slug FROM contents WHERE id = $1`, contentID).Scan(&title, &slug); err != nil {
-				slog.Warn("participation: load forum question title", "content_id", contentID, "error", err)
-			}
-
-			threadID, derr := s.dispatcher.CreateForumThread(ctx, authorID, contentID, spaceID, title, slug, p.Body)
-			if derr != nil {
-				slog.Error("participation: dispatch forum_question", "action_id", actionID, "error", derr)
-			} else {
-				dispatchedEntityID = threadID
-			}
+		if s.dispatcher == nil {
+			return fmt.Errorf("participation: dispatch forum_question: no dispatcher configured")
 		}
+
+		var spaceID pgtype.UUID
+		_ = spaceID.Scan(p.TargetSpaceID)
+		title := "Community question"
+		slug := fmt.Sprintf("persona-%d", time.Now().UnixNano())
+		if err := s.db.Reader.QueryRow(ctx, `SELECT title, slug FROM contents WHERE id = $1`, contentID).Scan(&title, &slug); err != nil {
+			return fmt.Errorf("participation: load forum question backing content: %w", err)
+		}
+
+		threadID, derr := s.dispatcher.CreateForumThread(ctx, authorID, contentID, spaceID, title, slug, p.Body)
+		if derr != nil {
+			return fmt.Errorf("participation: dispatch forum_question: %w", derr)
+		}
+		dispatchedEntityID = threadID
+		dispatchedEntityType = "forum_thread"
 	default:
 		// Non-content action: route through the dispatcher (BUG-010).
 		if s.dispatcher == nil {
@@ -468,18 +520,19 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 			return nil
 		}
 
-		dispErr := s.dispatchNonContentAction(ctx, p, authorID)
+		entityType, entityID, dispErr := s.dispatchNonContentAction(ctx, p, authorID)
 		if dispErr != nil {
 			slog.Error("participation: dispatch_action: non-content action failed", "action_id", actionID, "action_type", p.ActionType, "error", dispErr)
 			return dispErr
 		}
 
-		dispatchedEntityID = contentID
+		dispatchedEntityID = entityID
+		dispatchedEntityType = entityType
 	}
 
 	// Record a synthetic platform_event so the persona activity log works
 	// and real-metric materialized views exclude this action (ADR-068 §4, P10).
-	s.trackPersonaEvent(ctx, authorID, "persona.action_dispatched", "content", dispatchedEntityID, map[string]any{
+	s.trackPersonaEvent(ctx, authorID, "persona.action_dispatched", dispatchedEntityType, dispatchedEntityID, map[string]any{
 		"action_id":   actionID.String(),
 		"reviewer_id": reviewerID.String(),
 		"action_type": p.ActionType,
@@ -492,7 +545,7 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 
 // dispatchNonContentAction routes a non-content persona action to the correct
 // existing action endpoint via the ActionDispatcher (ADR-077 §5, BUG-010).
-func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPayload, personaUserID pgtype.UUID) error {
+func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPayload, personaUserID pgtype.UUID) (string, pgtype.UUID, error) {
 	var (
 		targetContentID pgtype.UUID
 		targetEntityID  pgtype.UUID
@@ -507,37 +560,44 @@ func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPa
 
 	switch payload.ActionType {
 	case "comment":
-		_, err := s.dispatcher.CreateComment(ctx, personaUserID, targetContentID, payload.Body)
-		return err
+		id, err := s.dispatcher.CreateComment(ctx, personaUserID, targetContentID, payload.Body)
+		return "comment", id, err
 	case "forum_answer":
 		// Look up the forum thread by the target content's content_id.
 		var threadID pgtype.UUID
 
 		err := s.db.Reader.QueryRow(ctx, `SELECT id FROM forum_threads WHERE content_id = $1`, targetContentID).Scan(&threadID)
 		if err != nil {
-			return fmt.Errorf("participation: find forum thread for answer: %w", err)
+			return "", pgtype.UUID{}, fmt.Errorf("participation: find forum thread for answer: %w", err)
 		}
 
-		_, err = s.dispatcher.CreateForumReply(ctx, personaUserID, threadID, payload.Body)
+		replyID, err := s.dispatcher.CreateForumReply(ctx, personaUserID, threadID, payload.Body)
 
-		return err
+		return "forum_reply", replyID, err
 	case "follow":
-		return s.dispatcher.ToggleFollow(ctx, personaUserID, payload.TargetEntityType, targetEntityID)
+		err := s.dispatcher.ToggleFollow(ctx, personaUserID, payload.TargetEntityType, targetEntityID)
+		return payload.TargetEntityType, targetEntityID, err
 	case "react":
-		return s.dispatcher.AddReaction(ctx, personaUserID, payload.TargetEntityType, targetEntityID, payload.ReactionKey)
+		err := s.dispatcher.AddReaction(ctx, personaUserID, payload.TargetEntityType, targetEntityID, payload.ReactionKey)
+		return payload.TargetEntityType, targetEntityID, err
 	case "bookmark":
-		return s.dispatcher.CreateBookmark(ctx, personaUserID, payload.TargetEntityType, targetEntityID)
+		err := s.dispatcher.CreateBookmark(ctx, personaUserID, payload.TargetEntityType, targetEntityID)
+		return payload.TargetEntityType, targetEntityID, err
 	case "form_submit":
 		var fieldValues map[string]any
 		if len(payload.Body) > 0 {
 			_ = json.Unmarshal(payload.Body, &fieldValues)
 		}
 
-		_, err := s.dispatcher.SubmitForm(ctx, personaUserID, targetFormID, fieldValues)
+		if err := s.validateFormDispatchTarget(ctx, targetFormID, fieldValues); err != nil {
+			return "form_submission", pgtype.UUID{}, err
+		}
 
-		return err
+		submissionID, err := s.dispatcher.SubmitForm(ctx, personaUserID, targetFormID, fieldValues)
+
+		return "form_submission", submissionID, err
 	default:
-		return fmt.Errorf("participation: unknown action type %q", payload.ActionType)
+		return "", pgtype.UUID{}, fmt.Errorf("participation: unknown action type %q", payload.ActionType)
 	}
 }
 
@@ -872,10 +932,10 @@ func (s *Service) selectAction(ctx context.Context, personaID pgtype.UUID, today
 	return ""
 }
 
-// eligibleForm is a schema-bearing form target for form_submit. System,
-// paid, draft, and already-submitted forms are excluded: personas must never
-// trigger business workflows such as verification/claim-ownership or incur a
-// payment obligation.
+// eligibleForm is a schema-bearing form target for form_submit. Targets are
+// explicit policy allowlist entries; paid, draft, non-standard, and
+// already-submitted forms are excluded. System-owned forms are eligible only
+// when the operator/spec policy explicitly allowlists their slug.
 type eligibleForm struct {
 	ID          pgtype.UUID
 	SpaceID     pgtype.UUID
@@ -905,7 +965,11 @@ var errNoEligibleFormTarget = errors.New("no eligible published form target")
 // selectFormTarget chooses the least-submitted published standard form that
 // this persona has not already submitted. Forms are intentionally independent
 // of eligible content rows; form_submit is a first-class §76 action target.
-func (s *Service) selectFormTarget(ctx context.Context, persona personas.PersonaDetail) (*eligibleForm, error) {
+func (s *Service) selectFormTarget(ctx context.Context, persona personas.PersonaDetail, policy ActivityPolicy) (*eligibleForm, error) {
+	if len(policy.EligibleFormSlugs) == 0 {
+		return nil, errNoEligibleFormTarget
+	}
+
 	var userID pgtype.UUID
 	_ = userID.Scan(persona.UserID)
 
@@ -913,7 +977,7 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 		 FROM forms f
 		 WHERE f.status IN ('active', 'published')
 		   AND f.form_type = 'standard'
-		   AND f.is_system = false
+		   AND f.slug = ANY($2)
 		   AND f.submission_fee_credits <= 0
 		   AND NOT EXISTS (
 		       SELECT 1 FROM form_submissions fs
@@ -921,7 +985,7 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 		   )
 		 ORDER BY (SELECT count(*) FROM form_submissions fs WHERE fs.form_id = f.id) ASC,
 		          f.created_at DESC
-		 LIMIT 10`, userID)
+		 LIMIT 10`, userID, policy.EligibleFormSlugs)
 	if err != nil {
 		return nil, fmt.Errorf("list eligible forms: %w", err)
 	}
@@ -1016,6 +1080,152 @@ func formSchemaSupported(fields []formFieldSpec) bool {
 	return true
 }
 
+// validateFormDispatchTarget revalidates a queued form action at approval
+// time. Review latency can be days; the target may have been unpublished,
+// become paid, or have its schema edited after the values were generated.
+func (s *Service) validateFormDispatchTarget(ctx context.Context, formID pgtype.UUID, values map[string]any) error {
+	if !formID.Valid {
+		return errors.New("form_submit payload has no target form")
+	}
+	if len(values) == 0 {
+		return errors.New("form_submit payload has no field values")
+	}
+
+	var status, formType string
+	var fee int
+	err := s.db.Reader.QueryRow(ctx, `SELECT status, form_type, submission_fee_credits FROM forms WHERE id = $1`, formID).Scan(&status, &formType, &fee)
+	if err != nil {
+		return fmt.Errorf("load form target: %w", err)
+	}
+	if status != "active" && status != "published" {
+		return fmt.Errorf("form target is no longer public (status %q)", status)
+	}
+	if formType != "standard" {
+		return fmt.Errorf("form target type %q is not standard", formType)
+	}
+	if fee > 0 {
+		return errors.New("form target now requires payment")
+	}
+
+	fields, err := s.loadFormFieldSpecs(ctx, formID)
+	if err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return errors.New("form target no longer has a schema")
+	}
+
+	return validateFormValuesAgainstSchema(fields, values)
+}
+
+func validateFormValuesAgainstSchema(fields []formFieldSpec, values map[string]any) error {
+	byKey := make(map[string]formFieldSpec, len(fields))
+	for _, f := range fields {
+		byKey[f.Key] = f
+	}
+
+	for key := range values {
+		if _, ok := byKey[key]; !ok {
+			return fmt.Errorf("field %q is not in the current form schema", key)
+		}
+	}
+
+	for _, f := range fields {
+		value, present := values[f.Key]
+		if !present || emptyFormValue(value) {
+			if f.Required {
+				return fmt.Errorf("required field %q is empty", f.Key)
+			}
+			continue
+		}
+
+		switch f.FieldType {
+		case "select":
+			v, ok := value.(string)
+			if !ok || (len(f.Options) > 0 && !formOptionValues(f.Options)[v]) {
+				return fmt.Errorf("field %q is not a valid select option", f.Key)
+			}
+		case "multiselect":
+			var items []string
+			switch typed := value.(type) {
+			case string:
+				items = []string{typed}
+			case []string:
+				items = typed
+			case []any:
+				for _, item := range typed {
+					str, _ := item.(string)
+					items = append(items, str)
+				}
+			default:
+				return fmt.Errorf("field %q is not a valid multiselect value", f.Key)
+			}
+			allowed := formOptionValues(f.Options)
+			for _, item := range items {
+				if len(f.Options) > 0 && !allowed[item] {
+					return fmt.Errorf("field %q contains an invalid multiselect option", f.Key)
+				}
+			}
+		case "email":
+			v, _ := value.(string)
+			if !strings.Contains(v, "@") || !strings.Contains(v, ".") {
+				return fmt.Errorf("field %q is not a valid email", f.Key)
+			}
+		case "url":
+			v, _ := value.(string)
+			if !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
+				return fmt.Errorf("field %q is not a valid URL", f.Key)
+			}
+		case "boolean":
+			if _, ok := value.(bool); !ok {
+				return fmt.Errorf("field %q is not a boolean", f.Key)
+			}
+		case "number", "currency", "percentage", "rating":
+			switch value.(type) {
+			case float64, float32, int, int64, int32, json.Number:
+			default:
+				return fmt.Errorf("field %q is not numeric", f.Key)
+			}
+		}
+	}
+
+	return nil
+}
+
+func emptyFormValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []any:
+		return len(v) == 0
+	case []string:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+// formChoiceIndex distributes choice answers deterministically across personas
+// instead of making every synthetic submission select the first option.
+func formChoiceIndex(personaID, fieldKey string, optionCount int) int {
+	if optionCount <= 1 {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(personaID + ":" + fieldKey))
+	return int(sum[0]) % optionCount
+}
+
+func formOptionValues(options []formOption) map[string]bool {
+	out := make(map[string]bool, len(options))
+	for _, option := range options {
+		out[option.Value] = true
+	}
+	return out
+}
+
 // generateFormValues builds schema-valid values for every supported field.
 // Choice/scalar types are constrained locally; prose fields use the persona
 // text generator with the field label, type, placeholder, and form context so
@@ -1046,12 +1256,19 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 			if err != nil {
 				return nil, "", fmt.Errorf("generate form field %q: %w", f.Key, err)
 			}
-			value = strings.TrimSpace(text)
+			plain := strings.TrimSpace(text)
+			if plain == "" {
+				return nil, "", fmt.Errorf("persona text generator returned empty value for form field %q", f.Key)
+			}
+			if f.FieldType == "rich_text" {
+				value = contentpkg.SanitizeHTML(contentpkg.RenderBodyHTML(plain))
+			} else {
+				value = plain
+			}
 		case "number", "currency", "percentage":
 			value = 1
 			if f.DefaultValue != "" {
-				var n float64
-				if _, err := fmt.Sscanf(f.DefaultValue, "%g", &n); err == nil {
+				if n, err := strconv.ParseFloat(strings.TrimSpace(f.DefaultValue), 64); err == nil {
 					value = n
 				}
 			}
@@ -1074,7 +1291,7 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 				}
 				continue
 			}
-			value = f.Options[0].Value
+			value = f.Options[formChoiceIndex(persona.ID, f.Key, len(f.Options))].Value
 		case "multiselect":
 			if len(f.Options) == 0 {
 				if f.Required {
@@ -1082,7 +1299,7 @@ func (s *Service) generateFormValues(ctx context.Context, persona personas.Perso
 				}
 				continue
 			}
-			value = []string{f.Options[0].Value}
+			value = []string{f.Options[formChoiceIndex(persona.ID, f.Key, len(f.Options))].Value}
 		case "url":
 			value = "https://japa.to/"
 			if persona.BackingUsername != "" {
@@ -1141,14 +1358,14 @@ type actionPayload struct {
 // row that back a persona action, returning the review and content IDs plus
 // the action payload that was stored. status is either "pending" (queued for
 // human approval) or "approved" (autonomous dispatch).
-func (s *Service) createPersonaAction(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType, status string) (reviewID, contentID pgtype.UUID, payload actionPayload, err error) {
+func (s *Service) createPersonaAction(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType, status string, policy ActivityPolicy) (reviewID, contentID pgtype.UUID, payload actionPayload, err error) {
 	var userID pgtype.UUID
 	_ = userID.Scan(persona.UserID)
 
 	var formTarget *eligibleForm
 	if actionType == "form_submit" {
 		var selectErr error
-		formTarget, selectErr = s.selectFormTarget(ctx, persona)
+		formTarget, selectErr = s.selectFormTarget(ctx, persona, policy)
 		if selectErr != nil {
 			return reviewID, contentID, payload, selectErr
 		}
@@ -1214,18 +1431,34 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		return reviewID, contentID, payload, fmt.Errorf("marshal action payload: %w", err)
 	}
 
+	carrierSpaceID := content.SpaceID
+	if formTarget != nil && formTarget.SpaceID.Valid {
+		carrierSpaceID = formTarget.SpaceID
+	}
+
 	contentType := actionTypeToContentType(actionType)
 	slug := fmt.Sprintf("persona-%s-%s", actionType, uuid.NewString())
 	title := personaActionTitle(actionType, content.Title, bodyText)
+	if formTarget != nil {
+		title = "Form submission: " + formTarget.Name
+	}
 	bodyHTML := ""
 	var hashValue any
-	aiGenerated := strings.TrimSpace(bodyText) != ""
+	contentBearing := isContentBearingAction(actionType)
+	aiGenerated := contentBearing || formTarget != nil
 	var aiGeneratedAt any
 
-	if aiGenerated {
+	if strings.TrimSpace(bodyText) != "" {
 		bodyHTML = contentpkg.SanitizeHTML(contentpkg.RenderBodyHTML(bodyText))
-		hash := contentpkg.ComputeContentHash(bodyText)
-		hashValue = hash
+		// Only content-bearing actions use the carrier body as publishable
+		// content. Form/engagement carriers are review envelopes; hashing their
+		// serialized payload would collide across personas and repeat submissions.
+		if contentBearing {
+			hash := contentpkg.ComputeContentHash(bodyText)
+			hashValue = hash
+		}
+	}
+	if aiGenerated {
 		aiGeneratedAt = time.Now().UTC()
 	}
 
@@ -1269,7 +1502,7 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 			                       title, slug, body, body_html, content_hash, space_id, status,
 			                       ai_generated, ai_generated_at, created_at)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', $9, $10, now())
-			 RETURNING id`, userID, contentType, title, slug, bodyText, bodyHTML, hashValue, content.SpaceID, aiGenerated, aiGeneratedAt).Scan(&contentID); err != nil {
+			 RETURNING id`, userID, contentType, title, slug, bodyText, bodyHTML, hashValue, carrierSpaceID, aiGenerated, aiGeneratedAt).Scan(&contentID); err != nil {
 			return fmt.Errorf("create draft: %w", err)
 		}
 
@@ -1277,9 +1510,9 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		// feed and space visibility queries read content_spaces. Write both in
 		// the same transaction so a published persona thread is actually visible
 		// in its space (§14).
-		if content.SpaceID.Valid {
+		if carrierSpaceID.Valid {
 			if _, err := tx.Exec(ctx, `INSERT INTO content_spaces (content_id, space_id, is_primary)
-				 VALUES ($1, $2, true) ON CONFLICT (content_id, space_id) DO NOTHING`, contentID, content.SpaceID); err != nil {
+				 VALUES ($1, $2, true) ON CONFLICT (content_id, space_id) DO NOTHING`, contentID, carrierSpaceID); err != nil {
 				return fmt.Errorf("assign draft primary space: %w", err)
 			}
 		}
@@ -1301,12 +1534,18 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 
 var errDuplicatePendingAction = errors.New("persona action already pending review")
 
+// isContentBearingAction reports whether the action's carrier body is the
+// publishable content body rather than internal review metadata.
+func isContentBearingAction(actionType string) bool {
+	return actionType == "comment" || actionType == "forum_answer" || actionType == "forum_question"
+}
+
 // buildActionBody generates the natural-language body for content-bearing
 // actions. Low-risk engagement actions (follow/react/bookmark) carry no
 // prose, so their review carrier remains an empty draft rather than burning
 // AI tokens or colliding on a repeated placeholder hash.
 func (s *Service) buildActionBody(ctx context.Context, persona personas.PersonaDetail, target eligibleContent, actionType string) (string, json.RawMessage, error) {
-	contentBearing := actionType == "comment" || actionType == "forum_answer" || actionType == "forum_question"
+	contentBearing := isContentBearingAction(actionType)
 	if !contentBearing {
 		return "", json.RawMessage(`{"type":"doc"}`), nil
 	}
@@ -1399,8 +1638,8 @@ func personaActionTitle(actionType, targetTitle, bodyText string) string {
 
 // routeToReviewQueue creates a pending content_reviews entry for the persona
 // action so an admin can approve or reject it before it is dispatched.
-func (s *Service) routeToReviewQueue(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType string) error {
-	_, contentID, payload, err := s.createPersonaAction(ctx, persona, content, actionType, "pending")
+func (s *Service) routeToReviewQueue(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType string, policy ActivityPolicy) error {
+	_, contentID, payload, err := s.createPersonaAction(ctx, persona, content, actionType, "pending", policy)
 	if err != nil {
 		return err
 	}
@@ -1457,12 +1696,12 @@ func (s *Service) trackPersonaEvent(ctx context.Context, userID pgtype.UUID, eve
 // enqueueDispatchAction creates an auto-approved content_reviews row for an
 // autonomous persona action and enqueues persona:dispatch_action with the
 // review ID. This matches the contract the worker expects (BUG-010, ADR-077 §5).
-func (s *Service) enqueueDispatchAction(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType string) error {
+func (s *Service) enqueueDispatchAction(ctx context.Context, persona personas.PersonaDetail, content eligibleContent, actionType string, policy ActivityPolicy) error {
 	if s.enqueuer == nil {
 		return errors.New("no enqueuer configured")
 	}
 
-	reviewID, _, _, err := s.createPersonaAction(ctx, persona, content, actionType, "approved")
+	reviewID, _, _, err := s.createPersonaAction(ctx, persona, content, actionType, "approved", policy)
 	if err != nil {
 		return err
 	}
@@ -1471,7 +1710,17 @@ func (s *Service) enqueueDispatchAction(ctx context.Context, persona personas.Pe
 		"action_id": reviewID.String(),
 	})
 
-	return s.enqueuer.Enqueue("persona:dispatch_action", payload)
+	if err := s.enqueuer.Enqueue("persona:dispatch_action", payload); err != nil {
+		// The review row commits before Asynq can accept the job. Move it back to
+		// the visible pending queue so an operator can approve it manually instead
+		// of leaving an approved row stranded with no retry path.
+		if _, dbErr := s.db.Writer.Exec(ctx, `UPDATE content_reviews SET status = 'pending', updated_at = now() WHERE id = $1 AND source = 'persona_action'`, reviewID); dbErr != nil {
+			slog.Error("participation: failed to requeue stranded approved action", "review_id", reviewID, "error", dbErr)
+		}
+		return fmt.Errorf("enqueue dispatch action: %w", err)
+	}
+
+	return nil
 }
 
 // --- Valkey helpers ---
