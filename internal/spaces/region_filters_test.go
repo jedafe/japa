@@ -37,7 +37,7 @@ func TestCompileRegionSubregionFilter(t *testing.T) {
 			name:          "explicit subregion wins",
 			region:        "North America",
 			subregion:     "Caribbean",
-			wantRegion:    "North America",
+			wantRegion:    "Americas",
 			wantSubregion: "Caribbean",
 		},
 	}

@@ -10,13 +10,14 @@ import (
 
 // compileRegionSubregionFilter projects public continent-style region
 // aliases onto the raw spaces.region/subregion storage columns. An explicit
-// subregion remains the most specific filter and wins unchanged.
+// subregion remains the most specific filter; region aliases still
+// canonicalize so the composed storage predicate stays valid.
 func compileRegionSubregionFilter(region, subregion string) (string, string, []string) {
+	storageRegion, subregions := geography.RegionPredicate(region)
 	if strings.TrimSpace(subregion) != "" {
-		return region, subregion, nil
+		return storageRegion, subregion, nil
 	}
 
-	storageRegion, subregions := geography.RegionPredicate(region)
 	return storageRegion, "", subregions
 }
 
