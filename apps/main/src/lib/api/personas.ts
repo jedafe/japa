@@ -75,6 +75,47 @@ export interface PersonaDetail {
 	interests?: string[];
 	tips_enabled?: boolean;
 	points_balance?: number;
+	created_at?: string;
+	updated_at?: string;
+}
+
+/** GET /admin/personas row — list projection plus activity stats (§68). */
+export interface PersonaListItem extends PersonaDetail {
+	total_actions?: number;
+	last_action_at?: string | null;
+}
+
+/** Mandatory activity-policy shape accepted by POST /admin/personas. */
+export interface PersonaActivityPolicyInput {
+	actions_per_day: number;
+	eligible_content_types: string[];
+	eligible_spaces: string[];
+	eligible_form_slugs: string[];
+	allow_triggered_forms: boolean;
+	min_content_age_hours: number;
+	action_budget: Record<string, number>;
+	avoid_recent_authors: string[];
+	active_hours_utc: [number, number];
+	avoid_own_content: boolean;
+}
+
+/** POST /admin/personas item — the backend accepts a batch array (§68). */
+export interface CreatePersonaInput {
+	name: string;
+	slug: string;
+	tagline?: string;
+	voice_id?: string;
+	voice_prompt?: string;
+	disclosure_mode: string;
+	autonomy_mode: string;
+	activity_policy: PersonaActivityPolicyInput;
+	geo_space?: string;
+}
+
+export interface ProvisionPersonaResult {
+	input: CreatePersonaInput;
+	id?: string;
+	error?: string;
 }
 
 /** PATCH /admin/personas/{id} body — send only changed fields. */
@@ -113,4 +154,15 @@ export async function updatePersona(
 	const res = await api.patch<PersonaDetail>(`/admin/personas/${id}`, body);
 	if (res.error) return { ok: false, error: res.error.message };
 	return { ok: true };
+}
+
+/** Provision one persona through the backend's transactional batch route. */
+export async function createPersona(
+	input: CreatePersonaInput
+): Promise<{ ok: boolean; id?: string; error?: string }> {
+	const res = await api.post<ProvisionPersonaResult[]>('/admin/personas', [input]);
+	if (res.error) return { ok: false, error: res.error.message };
+	const row = res.data?.[0];
+	if (row?.error) return { ok: false, error: row.error };
+	return { ok: true, id: row?.id };
 }

@@ -11,7 +11,8 @@
 	import { t } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
-	import { getPersona, updatePersona, type PersonaActivityPolicy, type PersonaDetail, type UpdatePersonaInput } from '#lib/api/personas.js';
+	import { getPersona, updatePersona, type PersonaDetail, type UpdatePersonaInput } from '#lib/api/personas.js';
+	import { defaultPersonaActivityPolicy, type PersonaPolicyForm } from './personaPolicy.js';
 
 	interface Props {
 		open: boolean;
@@ -20,19 +21,6 @@
 	}
 
 	let { open = $bindable(false), personaId, onsaved }: Props = $props();
-
-	type PolicyForm = PersonaActivityPolicy & {
-		actions_per_day: number;
-		eligible_content_types: string[];
-		eligible_spaces: string[];
-		eligible_form_slugs: string[];
-		allow_triggered_forms: boolean;
-		min_content_age_hours: number;
-		action_budget: Record<string, number>;
-		avoid_recent_authors: string[];
-		active_hours_utc: [number, number];
-		avoid_own_content: boolean;
-	};
 
 	interface PersonaForm {
 		name: string;
@@ -50,7 +38,7 @@
 		voice_id: string;
 		voice_prompt: string;
 		status: string;
-		activity_policy: PolicyForm;
+		activity_policy: PersonaPolicyForm;
 	}
 
 	type VoiceOption = { id: string; name: string; slug?: string };
@@ -65,29 +53,6 @@
 		has_schema?: boolean;
 		orchestration_schema_supported?: boolean;
 	};
-
-	function defaultPolicy(): PolicyForm {
-		return {
-			actions_per_day: 10,
-			eligible_content_types: ['blog_post', 'guide', 'discussion', 'forum_thread'],
-			eligible_spaces: [],
-			eligible_form_slugs: ['feedback', 'community-checkin'],
-			allow_triggered_forms: false,
-			min_content_age_hours: 1,
-			action_budget: {
-				comment: 4,
-				forum_answer: 2,
-				forum_question: 1,
-				follow: 5,
-				react: 20,
-				bookmark: 10,
-				form_submit: 2
-			},
-			avoid_recent_authors: [],
-			active_hours_utc: [8, 22],
-			avoid_own_content: true
-		};
-	}
 
 	function emptyForm(): PersonaForm {
 		return {
@@ -106,7 +71,7 @@
 			voice_id: '',
 			voice_prompt: '',
 			status: 'active',
-			activity_policy: defaultPolicy()
+			activity_policy: defaultPersonaActivityPolicy()
 		};
 	}
 
@@ -122,8 +87,8 @@
 		return typeof v === 'boolean' ? v : fallback;
 	}
 
-	function policyFromDetail(detail: PersonaDetail): PolicyForm {
-		const base = defaultPolicy();
+	function policyFromDetail(detail: PersonaDetail): PersonaPolicyForm {
+		const base = defaultPersonaActivityPolicy();
 		const p = detail.activity_policy ?? {};
 		const storedBudget = typeof p.action_budget === 'object' && p.action_budget !== null && !Array.isArray(p.action_budget)
 			? Object.fromEntries(Object.entries(p.action_budget).filter(([, v]) => typeof v === 'number')) as Record<string, number>
