@@ -38,7 +38,13 @@
 		geo_source: 'api' as const,
 		pin_limit: 10,
 		show_toolbar: false,
-		aside_position: 'bottom' as const
+		show_legend: false,
+		show_region_filter: false,
+		show_col_index: false,
+		// Bottom partitioning keeps the overlay-only quick-stats child from
+		// reserving an empty left aside; the hidden panels never render.
+		aside_position: 'bottom' as const,
+		stats_position: 'overlay' as const
 	};
 
 	let { data }: { data: PageData } = $props();
@@ -165,15 +171,13 @@
 		</p>
 	</header>
 
-	<!-- The explore map leads the directory — geographic discovery comes
-	     before the curated featured carousel. -->
-	<section class="mt-5 space-y-3">
+	<!-- The explore map leads the directory — aside panels suppressed so
+	     the interactive canvas stands directly under its heading. -->
+	<section class="destination-map mt-5 space-y-3">
 		<h2 class="text-sm font-semibold text-[var(--color-text)]">
 			{t('wiki.explore_map_heading', 'Explore the map')}
 		</h2>
-		<div class="wiki-map overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)]">
-			<ExploreMapBlock props={exploreProps} {fetchCtx} />
-		</div>
+		<ExploreMapBlock props={exploreProps} {fetchCtx} />
 	</section>
 
 	<!-- Featured carousel — curated destinations, mockup slide layout. -->
@@ -383,9 +387,9 @@
 </div>
 
 <style>
-	/* Tighten the map block's standalone-landing padding inside the app. */
-	.wiki-map :global(.explore-map) {
-		padding-top: 0.5rem;
-		padding-bottom: 1rem;
+	/* The directory supplies its own spacing; the standalone explorer's
+	   landing-page padding would otherwise recreate a framed shell. */
+	.destination-map :global(.explore-map) {
+		padding: 0;
 	}
 </style>
