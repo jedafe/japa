@@ -168,22 +168,28 @@
 
 	async function spaceFetcher(q: string): Promise<AutocompleteItem[]> {
 		if (q.trim().length < 2) return [];
-		const res = await api.get<{ results?: { item?: { slug?: string; name?: string; level?: string } }[] }>(
+		const res = await api.get<{ results?: { item?: { slug?: string; name?: string; level?: string; url?: string } }[] }>(
 			`/spaces/search?q=${encodeURIComponent(q.trim())}`
 		);
-		return (res.data?.results ?? [])
-			.filter((r) => r.item?.slug)
-			.map((r) => ({ id: r.item!.slug!, label: r.item!.name ?? r.item!.slug!, sublabel: r.item!.level }));
+		const items: AutocompleteItem[] = [];
+		for (const row of res.data?.results ?? []) {
+			const slug = row.item?.slug || row.item?.url?.match(/\/spaces\/([^/?#]+)/)?.[1] || '';
+			if (slug) items.push({ id: slug, label: row.item!.name ?? slug, sublabel: row.item!.level });
+		}
+		return items;
 	}
 
 	async function geoFetcher(q: string): Promise<AutocompleteItem[]> {
 		if (q.trim().length < 2) return [];
-		const res = await api.get<{ results?: { item?: { slug?: string; name?: string; level?: string } }[] }>(
+		const res = await api.get<{ results?: { item?: { id?: string; slug?: string; name?: string; level?: string } }[] }>(
 			`/spaces/search?q=${encodeURIComponent(q.trim())}&filter=${encodeURIComponent('level:country,state,city')}`
 		);
 		return (res.data?.results ?? [])
-			.filter((r) => r.item?.slug && ['country', 'state', 'city'].includes(r.item.level ?? ''))
-			.map((r) => ({ id: r.item!.slug!, label: r.item!.name ?? r.item!.slug!, sublabel: r.item!.level }));
+			.filter((r) => (r.item?.id || r.item?.slug) && ['country', 'state', 'city'].includes(r.item.level ?? ''))
+			.map((r) => {
+				const ref = r.item!.id || r.item!.slug!;
+				return { id: ref, label: r.item!.name ?? ref, sublabel: r.item!.level };
+			});
 	}
 
 	async function authorFetcher(q: string): Promise<AutocompleteItem[]> {

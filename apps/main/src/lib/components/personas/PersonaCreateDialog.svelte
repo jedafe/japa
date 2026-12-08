@@ -92,12 +92,15 @@
 
 	async function geoFetcher(q: string): Promise<AutocompleteItem[]> {
 		if (q.trim().length < 2) return [];
-		const res = await api.get<{ results?: { item?: { slug?: string; name?: string; level?: string } }[] }>(
+		const res = await api.get<{ results?: { item?: { id?: string; slug?: string; name?: string; level?: string } }[] }>(
 			`/spaces/search?q=${encodeURIComponent(q.trim())}&filter=${encodeURIComponent('level:country,state,city')}`
 		);
 		return (res.data?.results ?? [])
-			.filter((row) => row.item?.slug && ['country', 'state', 'city'].includes(row.item.level ?? ''))
-			.map((row) => ({ id: row.item!.slug!, label: row.item!.name ?? row.item!.slug!, sublabel: row.item!.level }));
+			.filter((row) => (row.item?.id || row.item?.slug) && ['country', 'state', 'city'].includes(row.item.level ?? ''))
+			.map((row) => {
+				const ref = row.item!.id || row.item!.slug!;
+				return { id: ref, label: row.item!.name ?? ref, sublabel: row.item!.level };
+			});
 	}
 
 	function validationMessage(code: PersonaCreateValidation): string {

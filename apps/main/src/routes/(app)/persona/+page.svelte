@@ -226,7 +226,7 @@
 						<div class="flex flex-col gap-4 sm:flex-row sm:items-start">
 							<div class="flex min-w-0 flex-1 items-start gap-3">
 								{#if persona.avatar_url}
-									<img src={remoteImageUrl(persona.avatar_url)} alt="" class="h-12 w-12 shrink-0 rounded-full object-cover" />
+									<img src={remoteImageUrl(persona.avatar_url)} alt="" loading="lazy" decoding="async" class="h-12 w-12 shrink-0 rounded-full object-cover" />
 								{:else}
 									<div class="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-[var(--color-surface-subtle)] text-[var(--color-muted)]">
 										<Bot size={22} />

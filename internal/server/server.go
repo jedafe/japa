@@ -9083,9 +9083,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				Get("/admin/personas/{id}", personasHandlers.HandleGet)
 			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequirePermission(rbacResolver, "persona.manage")).
 				Patch("/admin/personas/{id}", personasHandlers.HandleUpdate)
-			// BUG-PER-002: §68 assigns persona activity reads to persona.view;
+			// §68 persona activity reads accept persona.view or persona.manage;
 			// participation.view-only holders keep working via the OR gate.
-			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "persona.view", "participation.view")).
+			r.With(auth.RequireAuth(kr, vkClient.Redis()), rbac.RequireAnyPermission(rbacResolver, "persona.view", "persona.manage", "participation.view")).
 				Get("/admin/personas/{id}/activity", personasHandlers.HandleActivity)
 
 			// Section 68 — Shared persona voices (ADR-114)

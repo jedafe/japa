@@ -109,6 +109,11 @@
 					e.preventDefault();
 				}
 			}}
+			onEscapeKeydown={(e) => {
+				if (document.querySelector('.autocomplete-dropdown')) {
+					e.preventDefault();
+				}
+			}}
 		>
 			{#if !hideHeader}
 				{#if header}
