@@ -385,7 +385,12 @@
 	// Mobile sheet dismissal — mirrors the blur-commit semantics desktop
 	// uses for free-text fields, then tears everything down.
 	function closeSheet() {
-		if (freeText && onFreeTextBlur && !picking) onFreeTextBlur(query);
+		if (allowFreeText && !picking && query.trim()) {
+			const typed = query.trim();
+			onSelect({ id: typed, label: typed });
+		} else if (freeText && onFreeTextBlur && !picking) {
+			onFreeTextBlur(query);
+		}
 		focused = false;
 		if (freeText) query = ''; // prevents the blur timeout double-committing
 		close();
