@@ -7792,7 +7792,6 @@
 	"wiki.delete_queued": "Will be deleted: {label}",
 	"wiki.destination_context_body": "Check the community-maintained reference wiki while you follow this guide.",
 	"wiki.destination_context_title": "Part of the {name} knowledge hub",
-	"wiki.destination_label": "Destination",
 	"wiki.destination_loading": "Loading destinations…",
 	"wiki.destination_more_guides": "More {name} guides",
 	"wiki.destination_page_count": "{count} guides",

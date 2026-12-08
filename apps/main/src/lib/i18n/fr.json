@@ -7697,7 +7697,6 @@
 	"wiki.delete_queued": "Sera supprimé : {label}",
 	"wiki.destination_context_body": "Consultez le wiki de référence tenu par la communauté pendant que vous suivez ce guide.",
 	"wiki.destination_context_title": "Fait partie du centre de connaissances {name}",
-	"wiki.destination_label": "Destination",
 	"wiki.destination_loading": "Chargement des destinations…",
 	"wiki.destination_more_guides": "Plus de guides pour {name}",
 	"wiki.destination_page_count": "{count} guides",

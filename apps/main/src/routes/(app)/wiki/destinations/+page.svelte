@@ -3,9 +3,10 @@
 	import { ogCardUrl } from '#lib/seo/og.js';
 	import { breadcrumbJsonLd } from '#lib/seo/breadcrumbs.js';
 	// Ref: japaconnect-engineering/sections/80-destination-wiki.md
-	// §80 Hub UX: the dedicated destination directory — featured carousel,
-	// region filter chips, photo-first card grid, crawlable numbered
-	// pagination. Moved off the /wiki landing, which is now the pure hub.
+	// §80 Hub UX: the dedicated destination directory — explore map,
+	// featured carousel, region filter chips, photo-first card grid,
+	// crawlable numbered pagination. Moved off the /wiki landing, which is
+	// now the pure hub.
 	import { t, siteName } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
 	import { goto } from '$app/navigation';
@@ -64,7 +65,7 @@
 		return { id: d.slug, label: d.name, sublabel: d.geo_code ?? '' };
 	}
 
-	// Destination-scoped search — moved verbatim off the old landing.
+	// Destination-scoped search — the grid toolbar's direct-navigation picker.
 	async function searchAll(q: string): Promise<AutocompleteItem[]> {
 		const query = q.trim();
 		if (!query) return [];
@@ -164,22 +165,16 @@
 		</p>
 	</header>
 
-	<!-- Destination search — destination-scoped, moved off the old landing. -->
-	<div class="mt-5 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-		<div class="mb-3 flex items-center gap-2 text-xs font-medium text-[var(--color-text)] sm:text-sm">
-			<Globe size={16} />
-			{t('wiki.destination_label', 'Destination')}
+	<!-- The explore map leads the directory — geographic discovery comes
+	     before the curated featured carousel. -->
+	<section class="mt-5 space-y-3">
+		<h2 class="text-sm font-semibold text-[var(--color-text)]">
+			{t('wiki.explore_map_heading', 'Explore the map')}
+		</h2>
+		<div class="wiki-map overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)]">
+			<ExploreMapBlock props={exploreProps} {fetchCtx} />
 		</div>
-		<Autocomplete
-			id="wiki-destination-search"
-			placeholder={t('wiki.destination_search_hint', 'Search a country…')}
-			emptyMessage={t('common.no_results', 'No results found')}
-			fetcher={searchAll}
-			selectedId={null}
-			selectedLabel={null}
-			onSelect={onSelectDestination}
-		/>
-	</div>
+	</section>
 
 	<!-- Featured carousel — curated destinations, mockup slide layout. -->
 	{#if data.featured?.length}
@@ -319,7 +314,7 @@
 				body={t('wiki.no_destinations_body', 'No destination wikis are available right now.')}
 			/>
 		{:else}
-			<div class="mb-3 flex items-center justify-between gap-3">
+			<div class="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 				<h2 class="text-xs font-semibold uppercase tracking-wide text-[var(--color-muted)] sm:text-sm">
 					<span class="hidden sm:inline">
 						{galleryType ? typeLabel(galleryType) : t('wiki.all_destinations', 'All destinations')}
@@ -328,14 +323,27 @@
 						{destinationsCountLabel(data.total ?? 0)}
 					</span>
 				</h2>
-				<div class="w-40 shrink-0">
-					<AutocompleteSelect
-						value={data.sort ?? 'name'}
-						options={sortOptions}
-						onValueChange={(v) => gotoParams({ sort: v, page: 1 })}
-						id="wiki-destination-sort"
-						ariaLabel={t('wiki.sort_label', 'Sort destinations')}
-					/>
+				<div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-end">
+					<div class="min-w-0 sm:w-72">
+						<Autocomplete
+							id="wiki-destination-search"
+							placeholder={t('wiki.destination_search_hint', 'Search a country…')}
+							emptyMessage={t('common.no_results', 'No results found')}
+							fetcher={searchAll}
+							selectedId={null}
+							selectedLabel={null}
+							onSelect={onSelectDestination}
+						/>
+					</div>
+					<div class="w-full sm:w-40 shrink-0">
+						<AutocompleteSelect
+							value={data.sort ?? 'name'}
+							options={sortOptions}
+							onValueChange={(v) => gotoParams({ sort: v, page: 1 })}
+							id="wiki-destination-sort"
+							ariaLabel={t('wiki.sort_label', 'Sort destinations')}
+						/>
+					</div>
 				</div>
 			</div>
 
@@ -368,17 +376,6 @@
 			{/if}
 		{/if}
 	</div>
-
-	<!-- The explore map is destination data — re-homed here from the old
-	     landing under its own section heading. -->
-	<section class="mt-8 space-y-3">
-		<h2 class="text-sm font-semibold text-[var(--color-text)]">
-			{t('wiki.explore_map_heading', 'Explore the map')}
-		</h2>
-		<div class="wiki-map overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-border)]">
-			<ExploreMapBlock props={exploreProps} {fetchCtx} />
-		</div>
-	</section>
 
 	<div class="mt-8">
 		<WikiRequestCard kind="destination" />
