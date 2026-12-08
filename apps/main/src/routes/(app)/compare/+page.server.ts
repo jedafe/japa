@@ -233,6 +233,27 @@ export const load: PageServerLoad = async (event) => {
 		return scopeParamMapping[step] ?? defaultScopeParamKey(step);
 	}
 
+	// Stale scope params must never linger in the URL: the resolver ignores
+	// steps outside the effective chain, so a legacy deep link (e.g. a
+	// subregion filter from before the countries type dropped that step)
+	// would otherwise render broadened results while the URL claims a
+	// narrower filter than is applied. Redirect to the canonical URL with
+	// out-of-chain scope params removed before any read or mutation runs
+	// (§30 scope-chain normalization).
+	const activeScopeKeys = new Set(scopeChain.map((step) => scopeParamKey(step)));
+	const staleScopeKeys = new Set<string>();
+	for (const step of ['country', 'state', 'city', 'region', 'subregion', 'university']) {
+		if (scopeChain.includes(step)) continue;
+		for (const key of [defaultScopeParamKey(step), scopeParamMapping[step]]) {
+			if (key && !activeScopeKeys.has(key) && searchParams.has(key)) staleScopeKeys.add(key);
+		}
+	}
+	if (staleScopeKeys.size > 0) {
+		const canonical = new URL(event.url);
+		for (const key of staleScopeKeys) canonical.searchParams.delete(key);
+		throw redirect(307, canonical.pathname + canonical.search);
+	}
+
 	const scopeParams: Record<string, string> = {};
 	for (const step of scopeChain) {
 		const key = scopeParamKey(step);
