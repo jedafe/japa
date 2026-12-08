@@ -97,3 +97,20 @@ func TestValidatePersonaWebsiteURLRequiresHTTPURL(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateVoicePromptCountsTrimmedRunes(t *testing.T) {
+	t.Parallel()
+
+	prompt := strings.Repeat("é", maxVoicePromptLen)
+	if err := validateVoicePrompt(&prompt); err != nil {
+		t.Fatalf("%d non-ASCII characters should fit the character budget: %v", maxVoicePromptLen, err)
+	}
+	padded := "  " + prompt + "  "
+	if err := validateVoicePrompt(&padded); err != nil {
+		t.Fatalf("surrounding whitespace should not consume the prompt budget: %v", err)
+	}
+	prompt += "é"
+	if err := validateVoicePrompt(&prompt); err == nil {
+		t.Fatal("prompt over the character budget should be invalid")
+	}
+}

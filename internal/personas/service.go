@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -721,8 +722,12 @@ func validateVoicePrompt(vp *string) error {
 		return nil
 	}
 
-	if len(*vp) > maxVoicePromptLen {
-		return fmt.Errorf("voice_prompt length %d exceeds max %d", len(*vp), maxVoicePromptLen)
+	// The editor maxlength counts user-visible characters, not UTF-8 bytes;
+	// measure the trimmed prompt the same way so non-ASCII voices are not
+	// rejected early and surrounding whitespace cannot consume the budget.
+	trimmed := strings.TrimSpace(*vp)
+	if n := utf8.RuneCountInString(trimmed); n > maxVoicePromptLen {
+		return fmt.Errorf("voice_prompt length %d exceeds max %d", n, maxVoicePromptLen)
 	}
 
 	return nil

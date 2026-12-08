@@ -787,7 +787,7 @@
 			if (body.location === (editingPersona.location ?? '')) delete body.location;
 			if (body.website_url === (editingPersona.website_url ?? '')) delete body.website_url;
 			if (body.education === (editingPersona.education ?? '')) delete body.education;
-			if (editInterests.join(',') !== (editingPersona.interests ?? []).join(',')) body.interests = editInterests;
+			if (stableJson(editInterests) !== stableJson(editingPersona.interests ?? [])) body.interests = editInterests;
 			if (body.tips_enabled === (editingPersona.tips_enabled ?? false)) delete body.tips_enabled;
 			// Geo is diffed against the slug/UUID seed; clearing the picker
 			// therefore sends "" while an untouched assignment stays omitted.
@@ -803,9 +803,8 @@
 			// voice_prompt empty-string semantics are meaningful after the diff:
 			// omission preserves the override, while "" clears it.
 
-			// An empty string clears it on the backend because the PATCH
-			// handler decodes VoicePrompt as *string — empty is non-nil, so
-			// COALESCE sets the column to '' rather than keeping the old value.
+			// Backend PATCH semantics map the empty override to NULL, so the
+			// resolved shared voice becomes active again after the save.
 			const result = await api(`/admin/personas/${editingPersona.id}`, { method: 'PATCH', body });
 			if (result.ok) {
 				messageType = 'success';

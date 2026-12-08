@@ -362,7 +362,7 @@
 			if (form.location !== (original.location ?? '')) body.location = form.location;
 			if (form.website_url !== (original.website_url ?? '')) body.website_url = form.website_url;
 			if (form.education !== (original.education ?? '')) body.education = form.education;
-			if (interests.join(',') !== (original.interests ?? []).join(',')) body.interests = interests;
+			if (stable(interests) !== stable(original.interests ?? [])) body.interests = interests;
 			if (form.tips_enabled !== (original.tips_enabled ?? false)) body.tips_enabled = form.tips_enabled;
 			if (form.disclosure_mode !== original.disclosure_mode) body.disclosure_mode = form.disclosure_mode;
 			if (form.autonomy_mode !== original.autonomy_mode) body.autonomy_mode = form.autonomy_mode;
