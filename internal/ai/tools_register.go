@@ -28,6 +28,8 @@ func RegisterPhase4Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	// --- Content tools (tasks 4.01-4.04) ---
 	registry.RegisterHandler("content.search", ContentSearchHandler(deps))
 	registry.RegisterHandler("content.read", ContentReadHandler(deps))
+	registry.RegisterHandler("publishing.preflight", PublishingPreflightHandler(deps))
+	registry.RegisterHandler("publishing.verify", PublishingVerifyHandler(deps))
 	registry.RegisterPrivacyTarget("content.read", ContentReadPrivacyTarget)
 	registry.RegisterHandler("content.create", ContentCreateHandler(deps))
 	registry.RegisterHandler("content.bulk_create", ContentBulkCreateHandler(deps))
