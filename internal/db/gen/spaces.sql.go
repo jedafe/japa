@@ -713,8 +713,9 @@ WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  AND ($5::text = '' OR s.geo_code = $5)
  AND ($6::text = '' OR s.region = $6)
  AND ($7::text = '' OR s.subregion = $7)
+ AND (coalesce(cardinality($8::text[]), 0) = 0 OR s.subregion = ANY($8::text[]))
  -- @within mirrors ListSpacesByTypePaginated (junction + parent_id subtree).
- AND ($8::text = '' OR EXISTS (
+ AND ($9::text = '' OR EXISTS (
  SELECT 1
  FROM (
  SELECT parent_space_id AS pid FROM space_parent_spaces WHERE space_id = s.id
@@ -724,9 +725,9 @@ WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (LOWER(g.slug) = LOWER($8) AND g.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(gp.slug) = LOWER($8) AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(ggp.slug) = LOWER($8) AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($9) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($9) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($9) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
 `
 
@@ -738,6 +739,7 @@ type CountSpacesByTypeParams struct {
 	GeoCode         string      `json:"geo_code"`
 	Region          string      `json:"region"`
 	Subregion       string      `json:"subregion"`
+	Subregions      []string    `json:"subregions"`
 	Within          string      `json:"within"`
 }
 
@@ -753,6 +755,7 @@ func (q *Queries) CountSpacesByType(ctx context.Context, arg CountSpacesByTypePa
 		arg.GeoCode,
 		arg.Region,
 		arg.Subregion,
+		arg.Subregions,
 		arg.Within,
 	)
 	var total int64
@@ -2842,6 +2845,42 @@ func (q *Queries) ListCitiesByStateID(ctx context.Context, stateID pgtype.UUID) 
 	return items, nil
 }
 
+const listDistinctCountryRegionFacets = `-- name: ListDistinctCountryRegionFacets :many
+SELECT DISTINCT region, subregion
+FROM spaces
+WHERE level = 'country' AND deleted_at IS NULL
+ AND status = 'active'
+ AND region IS NOT NULL AND region <> ''
+ORDER BY region ASC, subregion ASC
+`
+
+type ListDistinctCountryRegionFacetsRow struct {
+	Region    *string `json:"region"`
+	Subregion *string `json:"subregion"`
+}
+
+// Raw region/subregion facets over active country-level spaces. Services
+// project these storage values into the grouped public region taxonomy.
+func (q *Queries) ListDistinctCountryRegionFacets(ctx context.Context) ([]ListDistinctCountryRegionFacetsRow, error) {
+	rows, err := q.db.Query(ctx, listDistinctCountryRegionFacets)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDistinctCountryRegionFacetsRow
+	for rows.Next() {
+		var i ListDistinctCountryRegionFacetsRow
+		if err := rows.Scan(&i.Region, &i.Subregion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDistinctRegions = `-- name: ListDistinctRegions :many
 SELECT DISTINCT region
 FROM spaces
@@ -4881,12 +4920,13 @@ WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  AND ($5::text = '' OR s.geo_code = $5)
  AND ($6::text = '' OR s.region = $6)
  AND ($7::text = '' OR s.subregion = $7)
+ AND (coalesce(cardinality($8::text[]), 0) = 0 OR s.subregion = ANY($8::text[]))
  -- @within is a primary-space slug (country/state/city): match when the
  -- space is linked — via the space_parent_spaces junction or spaces.parent_id
  -- — to that space or any of its descendants (e.g. a state slug also matches
  -- spaces linked to one of its cities). The level guard keeps non-geo slugs
  -- from matching, and deleted ancestors can't satisfy the filter.
- AND ($8::text = '' OR EXISTS (
+ AND ($9::text = '' OR EXISTS (
  SELECT 1
  FROM (
  SELECT parent_space_id AS pid FROM space_parent_spaces WHERE space_id = s.id
@@ -4896,22 +4936,22 @@ WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (LOWER(g.slug) = LOWER($8) AND g.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(gp.slug) = LOWER($8) AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(ggp.slug) = LOWER($8) AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($9) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($9) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($9) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
 ORDER BY
- CASE WHEN $9::text = 'name' THEN s.name ELSE NULL END ASC,
- CASE WHEN $9::text = 'name_desc' THEN s.name ELSE NULL END DESC,
- CASE WHEN $9::text = 'created' THEN s.created_at ELSE NULL END ASC,
+ CASE WHEN $10::text = 'name' THEN s.name ELSE NULL END ASC,
+ CASE WHEN $10::text = 'name_desc' THEN s.name ELSE NULL END DESC,
+ CASE WHEN $10::text = 'created' THEN s.created_at ELSE NULL END ASC,
  CASE
- WHEN $9::text = 'members' THEN s.member_count
- WHEN $9::text = 'followers' THEN s.follower_count
- WHEN $9::text = 'posts' THEN s.post_count
+ WHEN $10::text = 'members' THEN s.member_count
+ WHEN $10::text = 'followers' THEN s.follower_count
+ WHEN $10::text = 'posts' THEN s.post_count
  ELSE NULL
  END DESC,
  s.created_at DESC, s.id DESC
-LIMIT $11 OFFSET $10
+LIMIT $12 OFFSET $11
 `
 
 type ListSpacesByTypePaginatedParams struct {
@@ -4922,6 +4962,7 @@ type ListSpacesByTypePaginatedParams struct {
 	GeoCode         string      `json:"geo_code"`
 	Region          string      `json:"region"`
 	Subregion       string      `json:"subregion"`
+	Subregions      []string    `json:"subregions"`
 	Within          string      `json:"within"`
 	Sort            string      `json:"sort"`
 	OffsetVal       int32       `json:"offset_val"`
@@ -4979,6 +5020,7 @@ func (q *Queries) ListSpacesByTypePaginated(ctx context.Context, arg ListSpacesB
 		arg.GeoCode,
 		arg.Region,
 		arg.Subregion,
+		arg.Subregions,
 		arg.Within,
 		arg.Sort,
 		arg.OffsetVal,

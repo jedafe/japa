@@ -4920,6 +4920,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// Ref: japaconnect-engineering/sections/03-rbac.md (Directory visibility nodes)
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), features.ScopeMiddleware(featureChecker), rbac.OptionalPermission(rbacResolver, "directory.spaces.view")).Get("/spaces", spaceHandlers.ListSpaces)
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), rbac.OptionalPermission(rbacResolver, "directory.spaces.view")).Get("/spaces/regions", spaceHandlers.ListDistinctRegions)
+			r.With(auth.OptionalAuth(kr, vkClient.Redis()), rbac.OptionalPermission(rbacResolver, "directory.spaces.view")).Get("/spaces/region-options", spaceHandlers.ListPublicRegionOptions)
 			r.With(auth.OptionalAuth(kr, vkClient.Redis()), rbac.OptionalPermission(rbacResolver, "directory.spaces.view")).Get("/spaces/subregions", spaceHandlers.ListSubregionsByRegion)
 			r.With(auth.RequireAuth(kr, vkClient.Redis())).Get("/me/spaces", spaceHandlers.ListMySpaces)
 			// §05 hub-redesign: the caller's pending space invites

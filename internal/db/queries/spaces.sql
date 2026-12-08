@@ -330,6 +330,7 @@ WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
  AND (@geo_code::text = '' OR s.geo_code = @geo_code)
  AND (@region::text = '' OR s.region = @region)
  AND (@subregion::text = '' OR s.subregion = @subregion)
+ AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR s.subregion = ANY(@subregions::text[]))
  -- @within is a primary-space slug (country/state/city): match when the
  -- space is linked — via the space_parent_spaces junction or spaces.parent_id
  -- — to that space or any of its descendants (e.g. a state slug also matches
@@ -383,6 +384,7 @@ WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
  AND (@geo_code::text = '' OR s.geo_code = @geo_code)
  AND (@region::text = '' OR s.region = @region)
  AND (@subregion::text = '' OR s.subregion = @subregion)
+ AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR s.subregion = ANY(@subregions::text[]))
  -- @within mirrors ListSpacesByTypePaginated (junction + parent_id subtree).
  AND (@within::text = '' OR EXISTS (
  SELECT 1
@@ -628,6 +630,16 @@ FROM spaces
 WHERE level = 'country' AND deleted_at IS NULL
  AND region IS NOT NULL AND region <> ''
 ORDER BY region ASC;
+
+-- name: ListDistinctCountryRegionFacets :many
+-- Raw region/subregion facets over active country-level spaces. Services
+-- project these storage values into the grouped public region taxonomy.
+SELECT DISTINCT region, subregion
+FROM spaces
+WHERE level = 'country' AND deleted_at IS NULL
+ AND status = 'active'
+ AND region IS NOT NULL AND region <> ''
+ORDER BY region ASC, subregion ASC;
 
 -- name: ListDistinctSubregions :many
 SELECT DISTINCT subregion

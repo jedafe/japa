@@ -118,7 +118,8 @@
 		if (index < 0) return;
 
 		if (step === 'region') {
-			const res = await api.get<string[]>('/spaces/regions');
+			const endpoint = chain.includes('subregion') ? '/spaces/regions' : '/spaces/region-options';
+			const res = await api.get<string[]>(endpoint);
 			options[step] = (res.data ?? []).map((r) => ({ id: r, title: r }));
 			return;
 		}

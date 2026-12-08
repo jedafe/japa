@@ -590,6 +590,7 @@ func (s *Service) ListSpacesByType(ctx context.Context, viewerUserID, spaceTypeI
 // (country/state/city) matched against the space_parent_spaces junction and
 // spaces.parent_id, including descendants of the target.
 func (s *Service) ListSpacesByTypePaginated(ctx context.Context, spaceTypeID pgtype.UUID, search, geoCode, region, subregion, within, level string, includeInactive bool, sort string, limit, offset int32) ([]gen.ListSpacesByTypePaginatedRow, error) {
+	region, subregion, subregions := compileRegionSubregionFilter(region, subregion)
 	spaces, err := s.read.ListSpacesByTypePaginated(ctx, gen.ListSpacesByTypePaginatedParams{
 		SpaceTypeID:     spaceTypeID,
 		IncludeInactive: includeInactive,
@@ -597,6 +598,7 @@ func (s *Service) ListSpacesByTypePaginated(ctx context.Context, spaceTypeID pgt
 		GeoCode:         geoCode,
 		Region:          region,
 		Subregion:       subregion,
+		Subregions:      subregions,
 		Within:          within,
 		Level:           level,
 		Sort:            sort,
@@ -614,6 +616,7 @@ func (s *Service) ListSpacesByTypePaginated(ctx context.Context, spaceTypeID pgt
 // matching the same optional search, geo_code, region, subregion, and
 // within filters as ListSpacesByTypePaginated.
 func (s *Service) CountSpacesByType(ctx context.Context, spaceTypeID pgtype.UUID, search, geoCode, region, subregion, within, level string, includeInactive bool) (int64, error) {
+	region, subregion, subregions := compileRegionSubregionFilter(region, subregion)
 	total, err := s.read.CountSpacesByType(ctx, gen.CountSpacesByTypeParams{
 		SpaceTypeID:     spaceTypeID,
 		IncludeInactive: includeInactive,
@@ -621,6 +624,7 @@ func (s *Service) CountSpacesByType(ctx context.Context, spaceTypeID pgtype.UUID
 		GeoCode:         geoCode,
 		Region:          region,
 		Subregion:       subregion,
+		Subregions:      subregions,
 		Within:          within,
 		Level:           level,
 	})

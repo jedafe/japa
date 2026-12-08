@@ -410,6 +410,32 @@
       }
     }
   },
+  "/spaces/region-options": {
+    "get": {
+      "operationId": "GetSpacesRegionOptions",
+      "summary": "GET /spaces/region-options",
+      "description": "Public route from the JEOS route catalog.",
+      "tags": [
+        "Public"
+      ],
+      "security": [],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "429": {
+          "$ref": "#/components/responses/RateLimited"
+        }
+      }
+    }
+  },
   "/spaces/subregions": {
     "get": {
       "operationId": "GetSpacesSubregions",

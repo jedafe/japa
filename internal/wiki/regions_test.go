@@ -18,9 +18,9 @@ func TestDestinationRegionPredicate(t *testing.T) {
 		wantRegion     string
 		wantSubregions []string
 	}{
-		{name: "north america", input: "North America", wantRegion: "Americas", wantSubregions: northAmericaSubregions},
-		{name: "south america", input: "South America", wantRegion: "Americas", wantSubregions: southAmericaSubregions},
-		{name: "case insensitive alias", input: "north america", wantRegion: "Americas", wantSubregions: northAmericaSubregions},
+		{name: "north america", input: "North America", wantRegion: "Americas", wantSubregions: []string{"Northern America", "Central America", "Caribbean"}},
+		{name: "south america", input: "South America", wantRegion: "Americas", wantSubregions: []string{"South America"}},
+		{name: "case insensitive alias", input: "north america", wantRegion: "Americas", wantSubregions: []string{"Northern America", "Central America", "Caribbean"}},
 		{name: "raw americas compatibility", input: "Americas", wantRegion: "Americas"},
 		{name: "other regions pass through", input: "Oceania", wantRegion: "Oceania"},
 		{name: "empty passes through", input: "", wantRegion: ""},

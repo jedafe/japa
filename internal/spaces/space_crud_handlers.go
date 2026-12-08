@@ -31,7 +31,7 @@ import (
 var spaceSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,63}$`)
 var uuidLikeRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var reservedSlugs = map[string]bool{
-	"search": true, "regions": true, "subregions": true,
+	"search": true, "regions": true, "region-options": true, "subregions": true,
 	"suggest-parents": true, "me": true, "admin": true, "new": true,
 }
 
@@ -203,6 +203,17 @@ func (h *Handlers) ListDistinctRegions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": ptrStringsToStrings(regions)})
+}
+
+// ListPublicRegionOptions handles GET /api/v1/spaces/region-options.
+func (h *Handlers) ListPublicRegionOptions(w http.ResponseWriter, r *http.Request) {
+	regions, err := h.Service.ListPublicRegionOptions(r.Context())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": regions})
 }
 
 // ListSubregionsByRegion handles GET /api/v1/spaces/subregions.
