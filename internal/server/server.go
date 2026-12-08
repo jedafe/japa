@@ -9225,6 +9225,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				// Public browse (anonymous): categories, destinations, index, single page, history.
 				r.Get("/wiki/categories", wikiHandlers.HandleGetCategories)
 				r.Get("/wiki/destinations", wikiHandlers.HandleGetDestinations)
+				r.Get("/wiki/destination-regions", wikiHandlers.HandleGetDestinationRegions)
 				r.Get("/wiki/featured-destinations", wikiHandlers.HandleListFeaturedDestinations)
 				r.Get("/wiki/topics", wikiHandlers.HandleListTopics)
 				r.Get("/wiki/topics/{category}/pages", wikiHandlers.HandleListTopicPages)

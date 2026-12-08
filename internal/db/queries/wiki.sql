@@ -152,6 +152,20 @@ JOIN spaces sp ON sp.id = wp.space_id
 WHERE wp.space_id = @space_id AND wp.is_active = true
 ORDER BY wp.category, wp.title;
 
+-- name: ListWikiDestinationRegionFacets :many
+-- §80 destination region filters: raw region/subregion facets over active
+-- wiki-enabled country spaces. The service projects these storage values
+-- into the public continent-style taxonomy (splitting Americas and
+-- suppressing the Global dataset artifact).
+SELECT DISTINCT sp.region, sp.subregion
+FROM spaces sp
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+WHERE sp.status = 'active'
+  AND sp.deleted_at IS NULL
+  AND sp.level = 'country'
+  AND sp.region IS NOT NULL AND sp.region <> ''
+ORDER BY sp.region ASC, sp.subregion ASC;
+
 -- name: ListWikiDestinations :many
 -- Wiki-type-driven destination list (§80 Wiki Types amendment): the base set
 -- is spaces whose space_type has wiki_type_configs.enabled — the former
@@ -214,6 +228,7 @@ WHERE sp.status = 'active'
   AND (st.slug <> 'education' OR sp.level = 'university')
   AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
   AND (@region::text = '' OR sp.region = @region)
+  AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR sp.subregion = ANY(@subregions::text[]))
   AND (@search::text = '' OR sp.name ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92))
   AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER(@parent) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
@@ -478,6 +493,7 @@ SELECT COUNT(*) FROM (
       AND (st.slug <> 'education' OR sp.level = 'university')
       AND (@level::text = '' OR sp.level = @level OR st.slug = @level)
       AND (@region::text = '' OR sp.region = @region)
+      AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR sp.subregion = ANY(@subregions::text[]))
       AND (@search::text = '' OR sp.name ILIKE '%' || wiki_like_escape(@search) || '%' ESCAPE chr(92))
       AND (@parent::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER(@parent) AND p.deleted_at IS NULL))
       AND (@within::text = '' OR LOWER(sp.slug) <> LOWER(@within))

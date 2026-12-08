@@ -497,6 +497,21 @@ func (h *Handlers) HandleGetFieldTypes(w http.ResponseWriter, r *http.Request) {
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": out})
 }
 
+// HandleGetDestinationRegions handles GET /wiki/destination-regions —
+// the public continent-style filter values for the destination directory.
+// The stored Americas macro-region is projected as North/South America and
+// the Global source-dataset artifact is suppressed.
+func (h *Handlers) HandleGetDestinationRegions(w http.ResponseWriter, r *http.Request) {
+	regions, err := h.service.GetDestinationRegions(r.Context())
+	if err != nil {
+		slog.Error("wiki: destination regions failed", "error", err)
+		errpkg.WriteError(w, http.StatusInternalServerError, "destination_regions_failed", "Failed to get destination regions")
+		return
+	}
+
+	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": regions})
+}
+
 // HandleGetDestinations handles GET /wiki/destinations — returns active
 // destination spaces (country/state/city/university). Optional query params:
 //
@@ -504,7 +519,9 @@ func (h *Handlers) HandleGetFieldTypes(w http.ResponseWriter, r *http.Request) {
 //	?parent=       parent space slug (returns its direct children)
 //	?within=       primary-space slug — matches spaces linked to it or to
 //	               one of its descendants via space_parent_spaces/parent_id
-//	?region=       continent/region value (e.g. Africa, Europe) — filters country-level spaces
+//	?region=       continent/region value (e.g. Africa, Europe); North/South
+//	               America are public aliases over Americas subregions — filters
+//	               country-level spaces
 //	?q=            case-insensitive name search
 //	?has_wiki=     true (default) or false — when true, only spaces with at
 //	               least one active wiki page are returned.

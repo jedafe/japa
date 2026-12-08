@@ -1769,7 +1769,7 @@ func TestListWikiDestinations_WithinJunctionDescendants(t *testing.T) {
 			`DELETE FROM space_parent_spaces WHERE space_id IN ($1,$2)`, childID, grandID)
 	})
 
-	dests, err := store.ListWikiDestinations(ctx, "", "", "", "", parentSlug, false, false, "name", 0, 0)
+	dests, err := store.ListWikiDestinations(ctx, "", "", "", nil, "", parentSlug, false, false, "name", 0, 0)
 	if err != nil {
 		t.Fatalf("within destinations: %v", err)
 	}
@@ -1842,7 +1842,7 @@ func TestListWikiDestinations_ExcludesSoftDeletedPages(t *testing.T) {
 		t.Fatalf("reactivate tombstone: %v", err)
 	}
 
-	dests, err := store.ListWikiDestinations(ctx, "", "", "", "", "", true, false, "name", 0, 0)
+	dests, err := store.ListWikiDestinations(ctx, "", "", "", nil, "", "", true, false, "name", 0, 0)
 	if err != nil {
 		t.Fatalf("destinations: %v", err)
 	}
@@ -2459,7 +2459,7 @@ func TestListWikiDestinations_CarriesHeaderImageID(t *testing.T) {
 
 	// Narrow by the unique slug fragment — the shared test DB carries
 	// thousands of unrelated destinations.
-	dests, err := store.ListWikiDestinations(ctx, "", "", "", slug, "", false, false, "name", 0, 0)
+	dests, err := store.ListWikiDestinations(ctx, "", "", "", nil, slug, "", false, false, "name", 0, 0)
 	if err != nil {
 		t.Fatalf("list destinations: %v", err)
 	}

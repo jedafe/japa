@@ -78,11 +78,11 @@ export const load: PageServerLoad = async (event) => {
 				.catch(() => undefined)
 		);
 
-		// Region chips use the canonical country-level region values — the
+		// Region chips use the wiki's public continent-style taxonomy — the
 		// wiki type hierarchy only supplies optional hub links, so a missing
 		// type edge can never hide the filters.
 		fetches.push(
-			apiList<string>(ctx, '/spaces/regions')
+			apiList<string>(ctx, '/wiki/destination-regions')
 				.then((res) => {
 					regions = res?.items ?? [];
 				})

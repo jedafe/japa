@@ -465,22 +465,48 @@ func (s *Store) ListWikiPagesBySpaceID(ctx context.Context, spaceID pgtype.UUID)
 	return out, nil
 }
 
+// ListWikiDestinationRegionFacets returns the raw region/subregion pairs
+// present on active wiki-enabled country spaces. The wiki service projects
+// them into the public continent-style destination filter taxonomy.
+func (s *Store) ListWikiDestinationRegionFacets(ctx context.Context) ([]WikiDestinationRegionFacet, error) {
+	rows, err := s.read.ListWikiDestinationRegionFacets(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: list destination region facets: %w", err)
+	}
+
+	out := make([]WikiDestinationRegionFacet, 0, len(rows))
+	for _, row := range rows {
+		facet := WikiDestinationRegionFacet{}
+		if row.Region != nil {
+			facet.Region = *row.Region
+		}
+		if row.Subregion != nil {
+			facet.Subregion = *row.Subregion
+		}
+		out = append(out, facet)
+	}
+
+	return out, nil
+}
+
 // ListWikiDestinations returns active wiki-bearing spaces with their active
 // wiki page count. The base set is spaces whose space_type has an enabled
 // wiki_type_configs row (§80 Wiki Types amendment — replaces the hardcoded
 // geo+university level list). Optional level, parent, region, search and
-// within filters narrow the result; level matches sp.level or the
-// space_type slug. within is a primary-space slug matched against the
-// space_parent_spaces junction and parent_id, including descendants of the
+// within filters narrow the result; subregions additionally constrains
+// region-filtered rows (the compiled North/South America aliases). Level
+// matches sp.level or the space_type slug. Within is a primary-space slug
+// matched against the space_parent_spaces junction and parent_id, including descendants of the
 // target (e.g. a state matches its cities' universities). When hasWiki is
 // true, only spaces with at least one active wiki page are returned.
 // §80 Reader UX: sort is the validated sort key ('name'|'page_count');
 // pageLimit 0 renders the full (unpaginated) list — the LIMIT NULLIF treats
 // 0 as ALL — while pageOffset only applies when pageLimit > 0.
-func (s *Store) ListWikiDestinations(ctx context.Context, level, parentSlug, region, search, within string, hasWiki, hasContent bool, sort string, pageLimit, pageOffset int32) ([]WikiDestination, error) {
+func (s *Store) ListWikiDestinations(ctx context.Context, level, parentSlug, region string, subregions []string, search, within string, hasWiki, hasContent bool, sort string, pageLimit, pageOffset int32) ([]WikiDestination, error) {
 	rows, err := s.read.ListWikiDestinations(ctx, gen.ListWikiDestinationsParams{
 		Level:      level,
 		Region:     region,
+		Subregions: subregions,
 		Search:     search,
 		Parent:     parentSlug,
 		Within:     within,
@@ -515,10 +541,11 @@ func (s *Store) ListWikiDestinations(ctx context.Context, level, parentSlug, reg
 
 // CountWikiDestinations returns the total matching the destinations filters
 // (pre-pagination) for the §80 Reader UX `total` envelope field.
-func (s *Store) CountWikiDestinations(ctx context.Context, level, parentSlug, region, search, within string, hasWiki, hasContent bool) (int64, error) {
+func (s *Store) CountWikiDestinations(ctx context.Context, level, parentSlug, region string, subregions []string, search, within string, hasWiki, hasContent bool) (int64, error) {
 	total, err := s.read.CountWikiDestinations(ctx, gen.CountWikiDestinationsParams{
 		Level:      level,
 		Region:     region,
+		Subregions: subregions,
 		Search:     search,
 		Parent:     parentSlug,
 		Within:     within,

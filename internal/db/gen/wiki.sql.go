@@ -563,7 +563,7 @@ WITH RECURSIVE subtree AS (
         SELECT c.id FROM spaces c WHERE c.parent_id = t.id
     ) kid ON true
     JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
-    WHERE LOWER(t.slug) = LOWER($5) AND t.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER($6) AND t.deleted_at IS NULL
     UNION ALL
     SELECT kid.id, st.depth + 1
     FROM subtree st
@@ -586,13 +586,14 @@ SELECT COUNT(*) FROM (
       AND (st.slug <> 'education' OR sp.level = 'university')
       AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
       AND ($2::text = '' OR sp.region = $2)
-      AND ($3::text = '' OR sp.name ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92))
-      AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
-      AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
-      AND ($5::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
+      AND (coalesce(cardinality($3::text[]), 0) = 0 OR sp.subregion = ANY($3::text[]))
+      AND ($4::text = '' OR sp.name ILIKE '%' || wiki_like_escape($4) || '%' ESCAPE chr(92))
+      AND ($5::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($5) AND p.deleted_at IS NULL))
+      AND ($6::text = '' OR LOWER(sp.slug) <> LOWER($6))
+      AND ($6::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
     GROUP BY sp.id
-    HAVING (NOT $6::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
-AND (NOT $7::bool OR COUNT(wp.id) FILTER (
+    HAVING (NOT $7::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
+AND (NOT $8::bool OR COUNT(wp.id) FILTER (
     WHERE wp.is_active = true AND EXISTS (
         SELECT 1 FROM wiki_revisions wr
         WHERE wr.wiki_page_id = wp.id
@@ -605,13 +606,14 @@ AND (NOT $7::bool OR COUNT(wp.id) FILTER (
 `
 
 type CountWikiDestinationsParams struct {
-	Level      string `json:"level"`
-	Region     string `json:"region"`
-	Search     string `json:"search"`
-	Parent     string `json:"parent"`
-	Within     string `json:"within"`
-	HasWiki    bool   `json:"has_wiki"`
-	HasContent bool   `json:"has_content"`
+	Level      string   `json:"level"`
+	Region     string   `json:"region"`
+	Subregions []string `json:"subregions"`
+	Search     string   `json:"search"`
+	Parent     string   `json:"parent"`
+	Within     string   `json:"within"`
+	HasWiki    bool     `json:"has_wiki"`
+	HasContent bool     `json:"has_content"`
 }
 
 // §80 Reader UX: total matching the ListWikiDestinations filters (pre-
@@ -624,6 +626,7 @@ func (q *Queries) CountWikiDestinations(ctx context.Context, arg CountWikiDestin
 	row := q.db.QueryRow(ctx, countWikiDestinations,
 		arg.Level,
 		arg.Region,
+		arg.Subregions,
 		arg.Search,
 		arg.Parent,
 		arg.Within,
@@ -3123,6 +3126,46 @@ func (q *Queries) ListVisaRoutesForWiki(ctx context.Context, arg ListVisaRoutesF
 	return items, nil
 }
 
+const listWikiDestinationRegionFacets = `-- name: ListWikiDestinationRegionFacets :many
+SELECT DISTINCT sp.region, sp.subregion
+FROM spaces sp
+JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
+WHERE sp.status = 'active'
+  AND sp.deleted_at IS NULL
+  AND sp.level = 'country'
+  AND sp.region IS NOT NULL AND sp.region <> ''
+ORDER BY sp.region ASC, sp.subregion ASC
+`
+
+type ListWikiDestinationRegionFacetsRow struct {
+	Region    *string `json:"region"`
+	Subregion *string `json:"subregion"`
+}
+
+// §80 destination region filters: raw region/subregion facets over active
+// wiki-enabled country spaces. The service projects these storage values
+// into the public continent-style taxonomy (splitting Americas and
+// suppressing the Global dataset artifact).
+func (q *Queries) ListWikiDestinationRegionFacets(ctx context.Context) ([]ListWikiDestinationRegionFacetsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiDestinationRegionFacets)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiDestinationRegionFacetsRow
+	for rows.Next() {
+		var i ListWikiDestinationRegionFacetsRow
+		if err := rows.Scan(&i.Region, &i.Subregion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWikiDestinations = `-- name: ListWikiDestinations :many
 WITH RECURSIVE subtree AS (
     -- Non-recursive: direct children of the target over both edge kinds,
@@ -3136,7 +3179,7 @@ WITH RECURSIVE subtree AS (
         SELECT c.id FROM spaces c WHERE c.parent_id = t.id
     ) kid ON true
     JOIN spaces dc ON dc.id = kid.id AND dc.deleted_at IS NULL
-    WHERE LOWER(t.slug) = LOWER($5) AND t.deleted_at IS NULL
+    WHERE LOWER(t.slug) = LOWER($6) AND t.deleted_at IS NULL
     UNION ALL
     -- Recursive: children of any node already in the subtree.
     SELECT kid.id, st.depth + 1
@@ -3177,19 +3220,20 @@ WHERE sp.status = 'active'
   AND (st.slug <> 'education' OR sp.level = 'university')
   AND ($1::text = '' OR sp.level = $1 OR st.slug = $1)
   AND ($2::text = '' OR sp.region = $2)
-  AND ($3::text = '' OR sp.name ILIKE '%' || wiki_like_escape($3) || '%' ESCAPE chr(92))
-  AND ($4::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($4) AND p.deleted_at IS NULL))
+  AND (coalesce(cardinality($3::text[]), 0) = 0 OR sp.subregion = ANY($3::text[]))
+  AND ($4::text = '' OR sp.name ILIKE '%' || wiki_like_escape($4) || '%' ESCAPE chr(92))
+  AND ($5::text = '' OR sp.parent_id = (SELECT p.id FROM spaces p WHERE LOWER(p.slug) = LOWER($5) AND p.deleted_at IS NULL))
   -- A space is never "within" itself — also guards a cyclic link that
   -- would otherwise let the target match its own ancestor walk.
-  AND ($5::text = '' OR LOWER(sp.slug) <> LOWER($5))
+  AND ($6::text = '' OR LOWER(sp.slug) <> LOWER($6))
   -- §80 directories: ?within= membership is the subtree CTE above — the
   -- same ≤3-hop edges over space_parent_spaces ∪ parent_id as
   -- ListWikiDirectoryChildren descends, resolved once for the whole scan.
-  AND ($5::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
+  AND ($6::text = '' OR sp.id IN (SELECT DISTINCT id FROM subtree))
 GROUP BY sp.id, sp.slug, sp.name, sp.geo_code, sp.region, sp.level,
          sp.logo_media_id, sp.header_image_id, sp.description
-HAVING (NOT $6::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
-AND (NOT $7::bool OR COUNT(wp.id) FILTER (
+HAVING (NOT $7::bool OR COUNT(wp.id) FILTER (WHERE wp.is_active = true) > 0)
+AND (NOT $8::bool OR COUNT(wp.id) FILTER (
     WHERE wp.is_active = true AND EXISTS (
         SELECT 1 FROM wiki_revisions wr
         WHERE wr.wiki_page_id = wp.id
@@ -3199,8 +3243,8 @@ AND (NOT $7::bool OR COUNT(wp.id) FILTER (
     )
 ) > 0)
 ORDER BY
-    CASE WHEN $8::text = 'name' THEN sp.name END ASC,
-    CASE WHEN $8::text = 'page_count' THEN COUNT(wp.id) FILTER (
+    CASE WHEN $9::text = 'name' THEN sp.name END ASC,
+    CASE WHEN $9::text = 'page_count' THEN COUNT(wp.id) FILTER (
         WHERE wp.is_active = true AND EXISTS (
             SELECT 1 FROM wiki_revisions wr
             WHERE wr.wiki_page_id = wp.id
@@ -3210,20 +3254,21 @@ ORDER BY
         )
     ) END DESC,
     sp.name ASC
-LIMIT NULLIF($10::int, 0) OFFSET $9
+LIMIT NULLIF($11::int, 0) OFFSET $10
 `
 
 type ListWikiDestinationsParams struct {
-	Level      string `json:"level"`
-	Region     string `json:"region"`
-	Search     string `json:"search"`
-	Parent     string `json:"parent"`
-	Within     string `json:"within"`
-	HasWiki    bool   `json:"has_wiki"`
-	HasContent bool   `json:"has_content"`
-	Sort       string `json:"sort"`
-	PageOffset int32  `json:"page_offset"`
-	PageLimit  int32  `json:"page_limit"`
+	Level      string   `json:"level"`
+	Region     string   `json:"region"`
+	Subregions []string `json:"subregions"`
+	Search     string   `json:"search"`
+	Parent     string   `json:"parent"`
+	Within     string   `json:"within"`
+	HasWiki    bool     `json:"has_wiki"`
+	HasContent bool     `json:"has_content"`
+	Sort       string   `json:"sort"`
+	PageOffset int32    `json:"page_offset"`
+	PageLimit  int32    `json:"page_limit"`
 }
 
 type ListWikiDestinationsRow struct {
@@ -3257,6 +3302,7 @@ func (q *Queries) ListWikiDestinations(ctx context.Context, arg ListWikiDestinat
 	rows, err := q.db.Query(ctx, listWikiDestinations,
 		arg.Level,
 		arg.Region,
+		arg.Subregions,
 		arg.Search,
 		arg.Parent,
 		arg.Within,

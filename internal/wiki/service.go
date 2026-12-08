@@ -670,11 +670,25 @@ func (s *Service) MinReputationToEdit(ctx context.Context) int {
 	return s.settings.GetIntOr(ctx, "wiki.min_reputation_to_edit", 100)
 }
 
+// GetDestinationRegions returns the public continent-style region filters
+// available for the destination directory. The stored Americas macro-region
+// is split by subregion into North/South America; the Global source-dataset
+// artifact is never exposed.
+func (s *Service) GetDestinationRegions(ctx context.Context) ([]string, error) {
+	facets, err := s.store.ListWikiDestinationRegionFacets(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: destination regions: %w", err)
+	}
+
+	return destinationRegionOptions(facets), nil
+}
+
 // GetWikiDestinations returns active destination spaces (country/state/city)
 // with their active wiki page count. A non-empty level filters to that level; a
 // non-empty parentSlug filters to direct children of that space; a non-empty
-// region filters country-level spaces by spaces.region; hasWiki, when true,
-// only returns spaces with at least one active wiki page.
+// region filters country-level spaces by spaces.region; the public
+// North/South America aliases compile to Americas plus subregion predicates.
+// hasWiki, when true, only returns spaces with at least one active wiki page.
 // §80 Reader UX adds: sort ('name'|'page_count'), pagination when paginate
 // is true (limit 0 → the wiki.destinations_page_limit setting; capped at
 // 100), the pre-pagination total, and logo/description card fields (logo
@@ -715,12 +729,14 @@ func (s *Service) GetWikiDestinations(ctx context.Context, level, parentSlug, re
 		offset = (page - 1) * limit
 	}
 
-	dests, err := s.store.ListWikiDestinations(ctx, level, parentSlug, region, search, within, hasWiki, hasContent, sort, limit, offset)
+	storageRegion, subregions := destinationRegionPredicate(region)
+
+	dests, err := s.store.ListWikiDestinations(ctx, level, parentSlug, storageRegion, subregions, search, within, hasWiki, hasContent, sort, limit, offset)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("wiki: get destinations: %w", err)
 	}
 
-	total, err := s.store.CountWikiDestinations(ctx, level, parentSlug, region, search, within, hasWiki, hasContent)
+	total, err := s.store.CountWikiDestinations(ctx, level, parentSlug, storageRegion, subregions, search, within, hasWiki, hasContent)
 	if err != nil {
 		return nil, 0, 0, err
 	}
