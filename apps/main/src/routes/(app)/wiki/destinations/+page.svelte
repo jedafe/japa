@@ -59,6 +59,9 @@
 		chain.find((t) => t.space_type_slug === 'country') ?? chain[1] ?? chain[0] ?? null
 	);
 	const hubs = $derived(data.hubDestinations ?? []);
+	const regionNames = $derived(
+		data.regions?.length ? data.regions : hubs.map((h) => h.name)
+	);
 	const activeRegion = $derived(data.region ?? '');
 	const activeHub = $derived(hubs.find((h) => h.name === activeRegion) ?? null);
 	const totalPages = $derived(Math.max(1, Math.ceil((data.total ?? 0) / (data.pageSize ?? 24))));
@@ -154,7 +157,7 @@
 	jsonLd={[directoryJsonLd, directoryBreadcrumbJsonLd]}
 />
 
-<div class="mx-auto w-full max-w-6xl px-4 pb-10 pt-4 sm:px-6">
+<div class="mx-auto w-full max-w-3xl px-4 pb-10 pt-4 sm:px-6">
 	<header class="pt-2">
 		<nav aria-label="Breadcrumb" class="text-xs text-[var(--color-muted)]">
 			<a href="/" class="hover:text-[var(--color-primary-text)] hover:underline">{t('nav.home', 'Home')}</a>
@@ -171,14 +174,11 @@
 		</p>
 	</header>
 
-	<!-- The explore map leads the directory — aside panels suppressed so
-	     the interactive canvas stands directly under its heading. -->
-	<section class="destination-map mt-5 space-y-3">
-		<h2 class="text-sm font-semibold text-[var(--color-text)]">
-			{t('wiki.explore_map_heading', 'Explore the map')}
-		</h2>
+	<!-- The explore map leads the directory directly — aside panels and
+	     the redundant section heading are suppressed. -->
+	<div class="destination-map mt-5">
 		<ExploreMapBlock props={exploreProps} {fetchCtx} />
-	</section>
+	</div>
 
 	<!-- Featured carousel — curated destinations, mockup slide layout. -->
 	{#if data.featured?.length}
@@ -272,7 +272,7 @@
 		</section>
 	{/if}
 
-	{#if hubs.length > 0}
+	{#if regionNames.length > 0}
 		<!-- Region filter chips — horizontal scroll row on mobile. -->
 		<nav
 			aria-label={t('wiki.filter_by_region', 'Filter by region')}
@@ -286,17 +286,17 @@
 					{t('wiki.region_all', 'All regions')}
 				</a>
 			{/if}
-			{#each hubs as hub (hub.slug)}
-				{@const active = hub.name === activeRegion}
+			{#each regionNames as regionName (regionName)}
+				{@const active = regionName === activeRegion}
 				<a
-					href={active ? '/wiki/destinations' : `/wiki/destinations?region=${encodeURIComponent(hub.name)}`}
+					href={active ? '/wiki/destinations' : `/wiki/destinations?region=${encodeURIComponent(regionName)}`}
 					aria-current={active ? 'true' : undefined}
 					class="inline-flex min-h-11 shrink-0 snap-start items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors {active
 						? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10 text-[var(--color-primary-text)]'
 						: 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)] hover:border-[var(--color-primary)]/60 hover:text-[var(--color-primary-text)]'}"
 				>
 					<Globe size={13} class={active ? '' : 'text-[var(--color-muted)]'} />
-					{hub.name}
+					{regionName}
 				</a>
 			{/each}
 			{#if activeHub}

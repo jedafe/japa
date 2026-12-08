@@ -25,6 +25,7 @@ export const load: PageServerLoad = async (event) => {
 	let destinations: WikiDestination[] = [];
 	let featured: WikiDestination[] = [];
 	let hubDestinations: WikiDestination[] = [];
+	let regions: string[] = [];
 	let total = 0;
 	let pageSize = 24; // fallback only — the envelope's effective limit wins
 	let types: WikiTypeItem[] = [];
@@ -77,7 +78,18 @@ export const load: PageServerLoad = async (event) => {
 				.catch(() => undefined)
 		);
 
-		// Region chips — the root hub type's spaces (continents).
+		// Region chips use the canonical country-level region values — the
+		// wiki type hierarchy only supplies optional hub links, so a missing
+		// type edge can never hide the filters.
+		fetches.push(
+			apiList<string>(ctx, '/spaces/regions')
+				.then((res) => {
+					regions = res?.items ?? [];
+				})
+				.catch(() => undefined)
+		);
+
+		// Hub spaces for the optional "Open the {region} wiki" link.
 		if (rootSlug && rootSlug !== chain.find((t) => t.space_type_slug === 'country')?.space_type_slug) {
 			const hubUsp = new URLSearchParams({
 				level: rootSlug,
@@ -103,6 +115,7 @@ export const load: PageServerLoad = async (event) => {
 		destinations,
 		featured,
 		hubDestinations,
+		regions,
 		region,
 		q,
 		total,
