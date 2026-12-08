@@ -515,50 +515,20 @@ func (h *SitemapHandler) ServeWikiSitemap(w http.ResponseWriter, r *http.Request
 
 	entries = append(indexEntries, entries...)
 	entries = append(entries, h.wikiEntitySitemapEntries(r.Context(), base, minWords)...)
-	entries = append(entries, h.wikiTopicSitemapEntries(r.Context(), base, minWords)...)
+	entries = append(entries, wikiStaticSitemapEntries(base)...)
 
 	h.serveSitemapBytes(w, r, "wiki", renderURLSetXML(entries))
 }
 
-// wikiTopicSitemapEntries resolves the topic categories with at least one
-// indexable space-bound page — the same aggregation lattice as
-// ListWikiTopicCounts in internal/wiki (imported here would cycle, same as
-// the entity queries below), including the latest-revision word floor: a
-// topic whose rows all sit below the floor dead-ends guests at the stub
-// redirect, so advertising it here would push crawlers into bounce traps.
-// One row per category, freshest update as lastmod. Query failure degrades
-// to no topic entries — the page sitemap must still ship.
-func (h *SitemapHandler) wikiTopicSitemapEntries(ctx context.Context, base string, minWords int) []urlEntry {
-	rows, err := h.reader.Query(ctx, `SELECT wp.category, MAX(wp.updated_at)
-		 FROM wiki_pages wp
-		 JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL AND sp.status = 'active'
-		 JOIN wiki_type_configs wtc ON wtc.space_type_id = sp.space_type_id AND wtc.enabled = true
-		 WHERE wp.is_active = true AND wp.deleted_at IS NULL AND wp.category <> ''
-		   AND (SELECT wiki_revision_word_count(wr.content)
-		        FROM wiki_revisions wr
-		        WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-		          AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		        ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $1
-		 GROUP BY wp.category`, minWords)
-	if err != nil {
-		return nil
-	}
-
-	defer rows.Close()
-
-	cats := make([]categoryLastMod, 0)
-	for rows.Next() {
-		var cat string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&cat, &updatedAt); err != nil {
-			continue
-		}
-
-		cats = append(cats, categoryLastMod{category: cat, lastMod: updatedAt.Format(time.RFC3339)})
-	}
-
-	return topicSitemapEntries(base, cats)
+// wikiStaticSitemapEntries builds the static browsing entries for the wiki
+// sitemap. /wiki/topics* reader routes are retired — the directory is the
+// only static wiki browsing surface the sitemap may advertise.
+func wikiStaticSitemapEntries(base string) []urlEntry {
+	return []urlEntry{{
+		Loc:        base + "/wiki/destinations",
+		ChangeFreq: "daily",
+		Priority:   "0.7",
+	}}
 }
 
 // wikiEntitySitemapQueries resolve entity_id → (slug, discriminator) per
@@ -969,43 +939,4 @@ func (h *SitemapHandler) ServeToolsSitemap(w http.ResponseWriter, r *http.Reques
 	}
 
 	h.serveSitemapBytes(w, r, "tools", renderURLSetXML(entries))
-}
-
-// topicSitemapEntries builds the /wiki/topics* + /wiki/destinations entries
-// for the wiki sitemap (§80 Topics amendment). Categories arrive pre-filtered
-// to prose-bearing rows — the helper emits one entry per category plus the
-// two static surfaces. Extracted pure for testing.
-func topicSitemapEntries(base string, categories []categoryLastMod) []urlEntry {
-	entries := make([]urlEntry, 0, len(categories)+2)
-
-	entries = append(entries, urlEntry{
-		Loc:        base + "/wiki/destinations",
-		ChangeFreq: "daily",
-		Priority:   "0.7",
-	}, urlEntry{
-		Loc:        base + "/wiki/topics",
-		ChangeFreq: "daily",
-		Priority:   "0.7",
-	})
-
-	for _, c := range categories {
-		if c.category == "" {
-			continue
-		}
-
-		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/wiki/topics/%s", base, c.category),
-			LastMod:    c.lastMod,
-			ChangeFreq: "weekly",
-			Priority:   "0.6",
-		})
-	}
-
-	return entries
-}
-
-// categoryLastMod carries one topic category and its freshest page update.
-type categoryLastMod struct {
-	category string
-	lastMod  string
 }

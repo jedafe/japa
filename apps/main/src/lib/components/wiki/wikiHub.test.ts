@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { destinationArt, topicTileModels, humanizeToken, formatGuideMeta, compareTypeForLevel } from './wikiHub.js';
+import { destinationArt, wikiPopularDestinationsPath, humanizeToken, formatGuideMeta, compareTypeForLevel } from './wikiHub.js';
 
 describe('destinationArt', () => {
 	it('prefers the header photo over every fallback', () => {
@@ -23,31 +23,20 @@ describe('destinationArt', () => {
 	});
 });
 
-describe('topicTileModels', () => {
-	it('prepends the Destinations tile whose count is the page sum', () => {
-		const tiles = topicTileModels([
-			{ category: 'overview', label: 'Overview', icon: '', page_count: 3, space_count: 2, guide_categories: [] },
-			{ category: 'cost_of_living', label: 'Cost of Living', icon: '', page_count: 4, space_count: 2, guide_categories: [] }
-		]);
-		expect(tiles[0].href).toBe('/wiki/destinations');
-		expect(tiles[0].count).toBe(7);
-		expect(tiles).toHaveLength(3);
+describe('wikiPopularDestinationsPath', () => {
+	it('requests the hub preview as paginated prose-bearing countries ranked by guide count', () => {
+		const [pathname, query] = wikiPopularDestinationsPath().split('?');
+		const params = new URLSearchParams(query);
+		expect(pathname).toBe('/wiki/destinations');
+		expect(params.get('level')).toBe('country');
+		expect(params.get('sort')).toBe('page_count');
+		expect(params.get('page')).toBe('1');
+		expect(params.get('limit')).toBe('6');
+		expect(params.get('has_content')).toBe('true');
 	});
 
-	it('topic tiles link to their detail pages and keep labels', () => {
-		const tiles = topicTileModels([
-			{ category: 'visas', label: 'Visas', icon: 'passport', page_count: 9, space_count: 5, guide_categories: [] }
-		]);
-		expect(tiles[1].href).toBe('/wiki/topics/visas');
-		expect(tiles[1].name).toBe('Visas');
-		expect(tiles[1].icon).toBe('passport');
-	});
-
-	it('humanizes missing labels', () => {
-		const tiles = topicTileModels([
-			{ category: 'cost_of_living', label: '', icon: '', page_count: 1, space_count: 1, guide_categories: [] }
-		]);
-		expect(tiles[1].name).toBe('Cost Of Living');
+	it('keeps the card count configurable by the caller', () => {
+		expect(wikiPopularDestinationsPath(3)).toContain('limit=3');
 	});
 });
 

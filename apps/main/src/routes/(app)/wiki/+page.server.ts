@@ -1,11 +1,11 @@
 // Ref: japaconnect-engineering/sections/80-destination-wiki.md
-// §80 Hub UX: /wiki is a discovery-first knowledge hub — topics, featured +
-// popular guides, search. The destination directory moved to
+// §80 Hub UX: /wiki is a discovery-first knowledge hub — popular destinations,
+// featured + popular guides, search. The destination directory moved to
 // /wiki/destinations; legacy directory params redirect there so shared
 // links keep working.
 import type { PageServerLoad } from './$types';
 import { redirect } from '@sveltejs/kit';
-import { apiContext, apiGetEnvelope, ApiError } from '#lib/server/api.js';
+import { apiContext, apiGetEnvelope, apiList, ApiError } from '#lib/server/api.js';
 import { resolveGeoContext } from '#lib/server/published-page.js';
 import {
 	normalizeLegacyBlocks,
@@ -13,9 +13,9 @@ import {
 	getGeoTokens,
 	type Block
 } from '@japaconnect/landing-blocks';
-import type { PageBuilderPage } from '#lib/types/index.js';
+import type { PageBuilderPage, WikiDestination } from '#lib/types/index.js';
 import type { GuideListItem } from '#lib/types/content.js';
-import type { WikiTopicRow } from '#lib/components/wiki/wikiHub.js';
+import { wikiPopularDestinationsPath } from '#lib/components/wiki/wikiHub.js';
 
 export const load: PageServerLoad = async (event) => {
 	const ctx = apiContext(event);
@@ -34,7 +34,10 @@ export const load: PageServerLoad = async (event) => {
 
 	// Hub payloads — all parallel, each degrading to empty so one failed
 	// upstream never 500s the hub.
-	const topicsPromise = apiGetEnvelope<WikiTopicRow[]>(ctx, '/wiki/topics').catch(() => null);
+	const popularDestinationsPromise = apiList<WikiDestination>(
+		ctx,
+		wikiPopularDestinationsPath()
+	).catch(() => null);
 	const featuredPromise = apiGetEnvelope<GuideListItem[]>(
 		ctx,
 		'/content?type=guide&featured=1&page_size=1'
@@ -61,13 +64,13 @@ export const load: PageServerLoad = async (event) => {
 	// alongside instead of paying a GeoIP round-trip after the envelope lands.
 	const geoPromise = resolveGeoContext(event);
 
-	const [topicsRes, featuredRes, popularRes] = await Promise.all([
-		topicsPromise,
+	const [popularDestinationsRes, featuredRes, popularRes] = await Promise.all([
+		popularDestinationsPromise,
 		featuredPromise,
 		popularPromise
 	]);
 
-	const topics = topicsRes?.data ?? [];
+	const popularDestinations = popularDestinationsRes?.items ?? [];
 	const popularGuides = popularRes?.data ?? [];
 	// Featured fallback: when nothing is curated, the top popular guide
 	// leads the hero slot — same payload, no extra round-trip.
@@ -97,7 +100,7 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	return {
-		topics,
+		popularDestinations,
 		featuredGuide,
 		popularGuides: popularRows,
 		builderBlocks,

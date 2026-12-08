@@ -4,22 +4,19 @@
 	import { breadcrumbJsonLd } from '#lib/seo/breadcrumbs.js';
 	// Ref: japaconnect-engineering/sections/80-destination-wiki.md
 	// §80 Hub UX: /wiki is the discovery-first knowledge hub — visible
-	// mission, always-on wiki-page search, featured guide, browse-by-topic,
+	// mission, always-on wiki-page search, featured guide, popular destinations,
 	// popular guides, assessment + request CTAs. The destination directory
 	// lives at /wiki/destinations.
-	import type { Component } from 'svelte';
 	import { t, siteName } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
 	import { goto } from '$app/navigation';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import type { AutocompleteItem } from '#lib/components/create/Autocomplete.svelte';
 	import EmptyState from '#lib/components/ui/EmptyState.svelte';
-	import { CategoryTile } from '#lib/components/ui/index.js';
-	import { categoryIconResolved, categoryTint } from '#lib/components/wiki/icons.js';
+	import WikiDestinationCard from '#lib/components/wiki/WikiDestinationCard.svelte';
 	import WikiFeaturedGuide from '#lib/components/wiki/WikiFeaturedGuide.svelte';
 	import WikiPopularGuides from '#lib/components/wiki/WikiPopularGuides.svelte';
 	import WikiAssessmentCta from '#lib/components/wiki/WikiAssessmentCta.svelte';
-	import { topicTileModels } from '#lib/components/wiki/wikiHub.js';
 	import { page } from '$app/state';
 	import { BookOpen } from 'lucide-svelte';
 	import { LandingRenderer } from '@japaconnect/landing-blocks';
@@ -79,39 +76,6 @@
 
 	function onSelectWikiPage(item: AutocompleteItem) {
 		if (item.id) goto(item.id);
-	}
-
-	// Topic tiles — the shared helper prepends the synthetic Destinations
-	// tile. Icons fall back through categoryIconResolved (slug map) when the
-	// api carries no configured icon; tints come from categoryTint so a
-	// category reads the same color on every wiki surface (design tokens,
-	// dark-mode safe — never hardcoded hex).
-	function tileCategory(href: string): string {
-		return href.split('/').pop() ?? '';
-	}
-	const tiles = $derived(
-		topicTileModels(data.topics ?? []).map((tile) => {
-			const cat = tileCategory(tile.href);
-			return {
-				...tile,
-				component: categoryIconResolved(cat, tile.icon) as unknown as Component,
-				tint: cat === 'destinations' ? 'var(--color-primary)' : categoryTint(cat).fg,
-				count: tile.count
-			};
-		})
-	);
-
-	function topicSubtitle(category: string): string {
-		if (!category) return '';
-		return t(`wiki.topic_desc_${category}`, '');
-	}
-
-	function countLabel(count: number): string {
-		return t(
-			count === 1 ? 'wiki.guides_count_one' : 'wiki.guides_count',
-			count === 1 ? '{count} guide' : '{count} guides',
-			{ count }
-		);
 	}
 
 	// Featured slide deck — the curated hero plus the popular guides,
@@ -200,29 +164,30 @@
 			</div>
 		{/if}
 
-		{#if tiles.length > 1}
+		{#if data.popularDestinations?.length}
 			<section class="mt-8 space-y-3">
 				<div class="flex items-center justify-between gap-3">
 					<h2 class="text-sm font-semibold text-[var(--color-text)]">
-						{t('wiki.explore_topics', 'Explore knowledge by topic')}
+						{t('wiki.explore_popular_destinations', 'Explore Popular Destinations')}
 					</h2>
 					<a
-						href="/wiki/topics"
+						href="/wiki/destinations"
 						class="text-xs font-medium text-[var(--color-primary-text)] hover:underline"
 					>
-						{t('wiki.browse_all_topics', 'Browse all topics')} ›
+						{t('wiki.view_all_destinations', 'View all destinations')} ›
 					</a>
 				</div>
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-					{#each tiles as tile (tile.href)}
-						<CategoryTile
-							icon={tile.component}
-							tint={tile.tint}
-							name={tile.name}
-							subtitle={topicSubtitle(tile.href.split('/').pop() ?? '')}
-							count={countLabel(tile.count)}
-							href={tile.href}
-							layout="stacked"
+					{#each data.popularDestinations as destination (destination.slug)}
+						<WikiDestinationCard
+							slug={destination.slug}
+							name={destination.name}
+							geoCode={destination.geo_code ?? ''}
+							level={destination.level ?? ''}
+							pageCount={destination.page_count}
+							headerUrl={destination.header_url ?? ''}
+							logoUrl={destination.logo_url ?? ''}
+							href={`/wiki/${encodeURIComponent(destination.slug)}`}
 						/>
 					{/each}
 				</div>

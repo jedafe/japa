@@ -58,6 +58,12 @@ type WikiIndexEnvelope = {
 export const load: PageServerLoad = async (event) => {
 	const ctx = apiContext(event);
 	const spaceSlug = event.params.space_slug;
+	// /wiki/topics is a retired reader route, not a destination. Without the
+	// guard the dynamic space route would call GET /api/v1/wiki/topics — the
+	// cross-destination aggregation endpoint — and misrender it as a pseudo space index.
+	if (spaceSlug.toLowerCase() === 'topics') {
+		throw error(404, { code: 'wiki_not_found', message: 'Wiki not found for this destination' });
+	}
 	const authed = !!event.locals.user;
 	const userPermissions = event.locals.user?.permissions ?? [];
 	// Redirects from /spaces/[slug] for wiki-only spaces carry ?from_space=1

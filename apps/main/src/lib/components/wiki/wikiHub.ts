@@ -1,6 +1,6 @@
 import { remoteImageUrl } from '#lib/utils/remoteImage.js';
 /**
- * wikiHub — pure helpers for the wiki hub/directory/topics surfaces
+ * wikiHub — pure helpers for the wiki hub/directory surfaces
  * (§80 Hub UX). No component imports, no side effects — unit-tested in
  * wikiHub.test.ts so the fallback chains stay honest as the UI evolves.
  */
@@ -38,47 +38,21 @@ export function destinationArt(input: DestinationArtInput): DestinationArt {
 	return { kind: 'globe' };
 }
 
-/** Topic row shape mirroring the GET /wiki/topics DTO. */
-export interface WikiTopicRow {
-	category: string;
-	label: string;
-	icon: string;
-	page_count: number;
-	space_count: number;
-	guide_categories: string[];
-}
-
-/** Tile view-model consumed by CategoryTile on hub/topics surfaces. */
-export interface TopicTileModel {
-	href: string;
-	name: string;
-	icon: string;
-	count: number;
-	subtitle: string;
-}
-
 /**
- * Topic rows → CategoryTile view models, with the synthetic Destinations
- * tile prepended — navigation, not data: its count is the sum of topic
- * page_counts and its href is the directory. Topics with empty labels
- * fall back to the humanized token (backend falls back the same way;
- * belt-and-braces for stale caches).
+ * SSR path for the hub's popular-destination cards. Country-level rows are
+ * ranked by prose-bearing guide count; the explicit page/limit engages the
+ * backend's paginated branch, which is also the branch that resolves card
+ * media URLs. has_content keeps zero-prose stubs out of the discovery module.
  */
-export function topicTileModels(topics: WikiTopicRow[]): TopicTileModel[] {
-	const total = topics.reduce((sum, t) => sum + t.page_count, 0);
-	const tiles: TopicTileModel[] = [
-		{ href: '/wiki/destinations', name: 'Destinations', icon: 'globe', count: total, subtitle: '' }
-	];
-	for (const t of topics) {
-		tiles.push({
-			href: `/wiki/topics/${t.category}`,
-			name: t.label || humanizeToken(t.category),
-			icon: t.icon,
-			count: t.page_count,
-			subtitle: ''
-		});
-	}
-	return tiles;
+export function wikiPopularDestinationsPath(limit = 6): string {
+	const params = new URLSearchParams({
+		level: 'country',
+		sort: 'page_count',
+		page: '1',
+		limit: String(limit),
+		has_content: 'true'
+	});
+	return `/wiki/destinations?${params.toString()}`;
 }
 
 /**
