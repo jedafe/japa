@@ -13,9 +13,9 @@ import "strings"
 var northAmericaSubregions = []string{"Northern America", "Central America", "Caribbean"}
 var southAmericaSubregions = []string{"South America"}
 
-// RegionOrder is the display order for public region filters. The Americas
+// regionOrder is the display order for public region filters. The Americas
 // stay adjacent even though the values are not alphabetically adjacent.
-var RegionOrder = []string{
+var regionOrder = []string{
 	"Africa",
 	"Asia",
 	"Europe",
@@ -49,7 +49,7 @@ func RegionPredicate(region string) (string, []string) {
 // surfaces directly; Global is a source-dataset artifact and is deliberately
 // suppressed.
 func RegionOptions(facets []RegionFacet) []string {
-	present := make(map[string]bool, len(RegionOrder))
+	present := make(map[string]bool, len(regionOrder))
 
 	for _, facet := range facets {
 		switch facet.Region {
@@ -66,7 +66,7 @@ func RegionOptions(facets []RegionFacet) []string {
 	}
 
 	out := make([]string, 0, len(present))
-	for _, region := range RegionOrder {
+	for _, region := range regionOrder {
 		if present[region] {
 			out = append(out, region)
 		}

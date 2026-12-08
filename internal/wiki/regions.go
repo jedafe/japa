@@ -6,6 +6,8 @@ import "github.com/jedafe/japa/internal/geography"
 // Wiki destination filters use the shared continent-style projection over
 // the source dataset's raw spaces.region/subregion values.
 
+// WikiDestinationRegionFacet is one raw region/subregion pair present on
+// an active wiki-enabled country space.
 type WikiDestinationRegionFacet = geography.RegionFacet
 
 func destinationRegionPredicate(region string) (string, []string) {
