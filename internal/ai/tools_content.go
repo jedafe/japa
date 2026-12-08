@@ -439,6 +439,11 @@ type contentCreateArgs struct {
 	GuideCategory  string            `json:"guide_category,omitempty"`
 	Tags           []string          `json:"tags,omitempty"`
 	FieldValues    map[string]any    `json:"field_values,omitempty"`
+	MetaTitle      *string           `json:"meta_title,omitempty"`
+	MetaDescription *string          `json:"meta_description,omitempty"`
+	OgImageURL     *string           `json:"og_image_url,omitempty"`
+	SeoIndexable   *bool             `json:"seo_indexable,omitempty"`
+	FeaturedImageID string           `json:"featured_image_id,omitempty"`
 	Provenance     *aiProvenanceArgs `json:"_ai_provenance,omitempty"`
 }
 
@@ -562,18 +567,32 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("content_create_unavailable", "content creation is not wired"), nil
 		}
 
+		var featuredImageID pgtype.UUID
+		if a.FeaturedImageID != "" {
+			fid, ferr := scanUUID(a.FeaturedImageID)
+			if ferr != nil {
+				return errorToolResult("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
+			}
+			featuredImageID = fid
+		}
+
 		row, err := deps.ContentCreator(ctx, ContentCreateInput{
-			AuthorID:       authorID,
-			SpaceID:        spaceID,
-			ContentType:    a.ContentType,
-			Title:          a.Title,
-			Body:           a.Body,
-			FieldValues:    fvJSON,
-			GeoSpaceID:     geoSpaceID,
-			Status:         status,
-			GuideCategory:  a.GuideCategory,
-			OrganizationID: organizationID,
-			PublishAt:      publishAt,
+			AuthorID:        authorID,
+			SpaceID:         spaceID,
+			ContentType:     a.ContentType,
+			Title:           a.Title,
+			Body:            a.Body,
+			FieldValues:     fvJSON,
+			GeoSpaceID:      geoSpaceID,
+			Status:          status,
+			GuideCategory:   a.GuideCategory,
+			OrganizationID:  organizationID,
+			PublishAt:       publishAt,
+			MetaTitle:       a.MetaTitle,
+			MetaDescription: a.MetaDescription,
+			OgImageURL:      a.OgImageURL,
+			SeoIndexable:    a.SeoIndexable,
+			FeaturedImageID: featuredImageID,
 		})
 		if err != nil {
 			return errorToolResult("content_create_failed", err.Error()), nil
@@ -611,17 +630,22 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 // ContentCreateInput is the provider-agnostic input for content creation,
 // mirroring the subset of content.CreateContentInput the agent needs.
 type ContentCreateInput struct {
-	AuthorID       pgtype.UUID
-	SpaceID        pgtype.UUID
-	ContentType    string
-	Title          string
-	Body           string
-	FieldValues    []byte
-	GeoSpaceID     pgtype.UUID
-	Status         string
-	GuideCategory  string
-	OrganizationID pgtype.UUID
-	PublishAt      pgtype.Timestamptz
+	AuthorID        pgtype.UUID
+	SpaceID         pgtype.UUID
+	ContentType     string
+	Title           string
+	Body            string
+	FieldValues     []byte
+	GeoSpaceID      pgtype.UUID
+	Status          string
+	GuideCategory   string
+	OrganizationID  pgtype.UUID
+	PublishAt       pgtype.Timestamptz
+	MetaTitle       *string
+	MetaDescription *string
+	OgImageURL      *string
+	SeoIndexable    *bool
+	FeaturedImageID pgtype.UUID
 }
 
 // ContentCreateRow is the provider-agnostic return shape, mirroring the
@@ -1020,6 +1044,11 @@ type contentUpdateArgs struct {
 	AuthorID    *string        `json:"author_id,omitempty"`
 	GeoSpaceID  *string        `json:"geo_space_id,omitempty"`
 	FieldValues map[string]any `json:"field_values,omitempty"`
+	MetaTitle       *string        `json:"meta_title,omitempty"`
+	MetaDescription *string        `json:"meta_description,omitempty"`
+	OgImageURL      *string        `json:"og_image_url,omitempty"`
+	SeoIndexable    *bool          `json:"seo_indexable,omitempty"`
+	FeaturedImageID *string        `json:"featured_image_id,omitempty"`
 }
 
 // ContentUpdateHandler returns a ToolHandler that updates an existing
@@ -1096,14 +1125,28 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			}
 		}
 
+		var featuredImageID *pgtype.UUID
+		if a.FeaturedImageID != nil && *a.FeaturedImageID != "" {
+			fid, ferr := scanUUID(*a.FeaturedImageID)
+			if ferr != nil {
+				return errorToolResult("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
+			}
+			featuredImageID = &fid
+		}
+
 		row, err := deps.ContentUpdater(ctx, contentID, userID, ContentUpdateInput{
-			Title:       a.Title,
-			Body:        a.Body,
-			Slug:        a.Slug,
-			Status:      a.Status,
-			AuthorID:    authorID,
-			GeoSpaceID:  geoSpaceID,
-			FieldValues: fvJSON,
+			Title:           a.Title,
+			Body:            a.Body,
+			Slug:            a.Slug,
+			Status:          a.Status,
+			AuthorID:        authorID,
+			GeoSpaceID:      geoSpaceID,
+			FieldValues:     fvJSON,
+			MetaTitle:       a.MetaTitle,
+			MetaDescription: a.MetaDescription,
+			OgImageURL:      a.OgImageURL,
+			SeoIndexable:    a.SeoIndexable,
+			FeaturedImageID: featuredImageID,
 		})
 		if err != nil {
 			return errorToolResult("content_update_failed", err.Error()), nil
@@ -1122,13 +1165,18 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 // ContentUpdateInput is the provider-agnostic input for content update.
 // Pointer fields are nil when the LLM did not provide them (no change).
 type ContentUpdateInput struct {
-	Title       *string
-	Body        *string
-	Slug        *string
-	Status      *string
-	AuthorID    *pgtype.UUID
-	GeoSpaceID  *pgtype.UUID
-	FieldValues []byte
+	Title           *string
+	Body            *string
+	Slug            *string
+	Status          *string
+	AuthorID        *pgtype.UUID
+	GeoSpaceID      *pgtype.UUID
+	FieldValues     []byte
+	MetaTitle       *string
+	MetaDescription *string
+	OgImageURL      *string
+	SeoIndexable    *bool
+	FeaturedImageID *pgtype.UUID
 }
 
 // ContentUpdateRow is the provider-agnostic return shape.

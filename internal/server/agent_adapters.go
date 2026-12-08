@@ -185,20 +185,29 @@ func (b *agentContentCreatorBridge) create(ctx context.Context, input ai.Content
 		guideCategory = &input.GuideCategory
 	}
 
+	seoIndexable := true
+	if input.SeoIndexable != nil {
+		seoIndexable = *input.SeoIndexable
+	}
+
 	row, err := b.svc.CreateContent(ctx, content.CreateContentInput{
-		AuthorID:       input.AuthorID,
-		OrganizationID: input.OrganizationID,
-		SpaceID:        input.SpaceID,
-		ContentType:    input.ContentType,
-		Title:          input.Title,
-		Body:           input.Body,
-		FieldValues:    input.FieldValues,
-		GeoSpaceID:     input.GeoSpaceID,
-		Status:         input.Status,
-		Visibility:     "public",
-		SeoIndexable:   true,
-		PublishAt:      input.PublishAt,
-		GuideCategory:  guideCategory,
+		AuthorID:        input.AuthorID,
+		OrganizationID:  input.OrganizationID,
+		SpaceID:         input.SpaceID,
+		ContentType:     input.ContentType,
+		Title:           input.Title,
+		Body:            input.Body,
+		FieldValues:     input.FieldValues,
+		GeoSpaceID:      input.GeoSpaceID,
+		Status:          input.Status,
+		Visibility:      "public",
+		SeoIndexable:    seoIndexable,
+		PublishAt:       input.PublishAt,
+		GuideCategory:   guideCategory,
+		MetaTitle:       input.MetaTitle,
+		MetaDescription: input.MetaDescription,
+		OgImageUrl:      input.OgImageURL,
+		FeaturedImageID: input.FeaturedImageID,
 	})
 	if err != nil {
 		return ai.ContentCreateRow{}, err
@@ -245,14 +254,24 @@ func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, edite
 		authorID = *input.AuthorID
 	}
 
+	var featuredImageID pgtype.UUID
+	if input.FeaturedImageID != nil {
+		featuredImageID = *input.FeaturedImageID
+	}
+
 	row, err := b.svc.UpdateContent(ctx, contentID, editedBy, content.UpdateContentInput{
-		Title:       derefStr(input.Title),
-		Slug:        derefStr(input.Slug),
-		Body:        derefStr(input.Body),
-		AuthorID:    authorID,
-		FieldValues: fieldValues,
-		GeoSpaceID:  geoSpaceID,
-		Status:      derefStr(input.Status),
+		Title:           derefStr(input.Title),
+		Slug:            derefStr(input.Slug),
+		Body:            derefStr(input.Body),
+		AuthorID:        authorID,
+		FieldValues:     fieldValues,
+		GeoSpaceID:      geoSpaceID,
+		Status:          derefStr(input.Status),
+		MetaTitle:       input.MetaTitle,
+		MetaDescription: input.MetaDescription,
+		OgImageUrl:      input.OgImageURL,
+		SeoIndexable:    input.SeoIndexable,
+		FeaturedImageID: featuredImageID,
 	}, true) // bypassEditWindow: the agent operates on behalf of the user
 	if err != nil {
 		return ai.ContentUpdateRow{}, err
