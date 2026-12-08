@@ -444,6 +444,7 @@ type contentCreateArgs struct {
 	OgImageURL     *string           `json:"og_image_url,omitempty"`
 	SeoIndexable   *bool             `json:"seo_indexable,omitempty"`
 	FeaturedImageID string           `json:"featured_image_id,omitempty"`
+	Visibility     string            `json:"visibility,omitempty"`
 	Provenance     *aiProvenanceArgs `json:"_ai_provenance,omitempty"`
 }
 
@@ -485,6 +486,13 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 
 		if a.ContentType == "" {
 			return errorToolResult("missing_content_type", "content_type is required"), nil
+		}
+
+		// §14 visibility enum — validated with the other input checks so a
+		// caller gets a stable error code rather than a store-layer failure.
+		// Empty means the REST default (public).
+		if a.Visibility != "" && a.Visibility != "public" && a.Visibility != "members" && a.Visibility != "private" {
+			return errorToolResult("invalid_visibility", "visibility must be one of public, members, private"), nil
 		}
 
 		authorID, err := scanUUID(a.AuthorID)
@@ -576,6 +584,7 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			featuredImageID = fid
 		}
 
+
 		row, err := deps.ContentCreator(ctx, ContentCreateInput{
 			AuthorID:        authorID,
 			SpaceID:         spaceID,
@@ -593,6 +602,7 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			OgImageURL:      a.OgImageURL,
 			SeoIndexable:    a.SeoIndexable,
 			FeaturedImageID: featuredImageID,
+			Visibility:      a.Visibility,
 		})
 		if err != nil {
 			return errorToolResult("content_create_failed", err.Error()), nil
@@ -646,6 +656,7 @@ type ContentCreateInput struct {
 	OgImageURL      *string
 	SeoIndexable    *bool
 	FeaturedImageID pgtype.UUID
+	Visibility      string
 }
 
 // ContentCreateRow is the provider-agnostic return shape, mirroring the
@@ -1049,6 +1060,7 @@ type contentUpdateArgs struct {
 	OgImageURL      *string        `json:"og_image_url,omitempty"`
 	SeoIndexable    *bool          `json:"seo_indexable,omitempty"`
 	FeaturedImageID *string        `json:"featured_image_id,omitempty"`
+	Visibility      *string        `json:"visibility,omitempty"`
 }
 
 // ContentUpdateHandler returns a ToolHandler that updates an existing
@@ -1077,6 +1089,10 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
 			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+		}
+
+		if a.Visibility != nil && *a.Visibility != "public" && *a.Visibility != "members" && *a.Visibility != "private" {
+			return errorToolResult("invalid_visibility", "visibility must be one of public, members, private"), nil
 		}
 
 		// Verify the content exists and is not exempt (defense-in-depth on
@@ -1147,6 +1163,7 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			OgImageURL:      a.OgImageURL,
 			SeoIndexable:    a.SeoIndexable,
 			FeaturedImageID: featuredImageID,
+			Visibility:      a.Visibility,
 		})
 		if err != nil {
 			return errorToolResult("content_update_failed", err.Error()), nil
@@ -1177,6 +1194,7 @@ type ContentUpdateInput struct {
 	OgImageURL      *string
 	SeoIndexable    *bool
 	FeaturedImageID *pgtype.UUID
+	Visibility      *string
 }
 
 // ContentUpdateRow is the provider-agnostic return shape.

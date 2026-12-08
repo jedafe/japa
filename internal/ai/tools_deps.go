@@ -358,6 +358,7 @@ type AcademyStore interface {
 	UpdateLesson(ctx context.Context, id pgtype.UUID, input AcademyUpdateLessonInput) (*AcademyLesson, error)
 	ReorderLessons(ctx context.Context, entries []AcademyReorderEntry) error
 	ListModules(ctx context.Context, trackID pgtype.UUID) ([]AcademyModule, error)
+	ListAllModules(ctx context.Context) ([]AcademyModule, error)
 	CreateModule(ctx context.Context, trackID pgtype.UUID, input AcademyCreateModuleInput) (*AcademyModule, error)
 	UpdateModule(ctx context.Context, id pgtype.UUID, input AcademyUpdateModuleInput) (*AcademyModule, error)
 	DeleteModule(ctx context.Context, id pgtype.UUID) error

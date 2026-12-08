@@ -1,6 +1,8 @@
 package ai
 
 import (
+	"fmt"
+	"strings"
 	"context"
 	"encoding/json"
 	"errors"
@@ -136,5 +138,175 @@ func TestPublishingVerifyDraftReportsProblems(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected status_not_published in %v", problems)
+	}
+}
+
+func TestPublishingVerifyAcademyTrack(t *testing.T) {
+	trackID, _ := scanUUID("01010101-0101-0101-0101-010101010101")
+	moduleID, _ := scanUUID("02020202-0202-0202-0202-020202020202")
+	lessonID, _ := scanUUID("03030303-0303-0303-0303-030303030303")
+	content := "lesson body"
+	store := &stubAcademyStore{
+		tracks:  []AcademyTrack{{ID: trackID, Title: "T", Slug: "t", IsPublished: true}},
+		modules: []AcademyModule{{ID: moduleID, TrackID: trackID, Title: "M"}},
+		lessons: []AcademyLesson{{ID: lessonID, ModuleID: moduleID, Title: "L", IsPublished: true, Content: &content}},
+	}
+	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_track","entity_id":"01010101-0101-0101-0101-010101010101"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["exists"] != true || out["live"] != true {
+		t.Fatalf("expected live track, got %v", out)
+	}
+	if out["module_count"].(float64) != 1 || out["published_lessons"].(float64) != 1 {
+		t.Fatalf("counts wrong: %v", out)
+	}
+}
+
+func TestPublishingVerifyAcademyTrackUnpublished(t *testing.T) {
+	trackID, _ := scanUUID("01010101-0101-0101-0101-010101010101")
+	store := &stubAcademyStore{
+		tracks: []AcademyTrack{{ID: trackID, Title: "T", IsPublished: false}},
+	}
+	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_track","entity_id":"01010101-0101-0101-0101-010101010101"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["live"] != false {
+		t.Fatal("unpublished track must not be live")
+	}
+	problems := out["problems"].([]any)
+	var hasUnpub, hasNoModules bool
+	for _, p := range problems {
+		if p == "track_not_published" {
+			hasUnpub = true
+		}
+		if p == "no_modules" {
+			hasNoModules = true
+		}
+	}
+	if !hasUnpub || !hasNoModules {
+		t.Fatalf("problems %v", problems)
+	}
+}
+
+func TestPublishingVerifyAcademyLesson(t *testing.T) {
+	moduleID, _ := scanUUID("02020202-0202-0202-0202-020202020202")
+	lessonID, _ := scanUUID("09090909-0909-0909-0909-090909090909")
+	store := &stubAcademyStore{
+		lessons: []AcademyLesson{{ID: lessonID, ModuleID: moduleID, Title: "L", IsPublished: false}},
+	}
+	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_lesson","entity_id":"09090909-0909-0909-0909-090909090909"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["live"] != false {
+		t.Fatal("unpublished contentless lesson must not be live")
+	}
+	problems := fmt.Sprint(out["problems"])
+	if !strings.Contains(problems, "lesson_not_published") || !strings.Contains(problems, "content_missing") {
+		t.Fatalf("problems %v", problems)
+	}
+}
+
+func TestPublishingVerifyWikiPage(t *testing.T) {
+	wiki := &stubWikiService{detail: &WikiPageDetail{
+		ID: "p1", SpaceSlug: "canada", Slug: "visa-guide", Title: "Visa guide",
+		IsActive: true, CurrentContent: json.RawMessage(`{"type":"doc"}`),
+	}}
+	h := PublishingVerifyHandler(&ToolDeps{Wiki: wiki})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"wiki_page","space_slug":"canada","page_slug":"visa-guide"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["exists"] != true || out["live"] != true {
+		t.Fatalf("expected live wiki page, got %v", out)
+	}
+
+	wiki.detail.IsActive = false
+	res, _ = h(context.Background(), json.RawMessage(`{"entity_type":"wiki_page","space_slug":"canada","page_slug":"visa-guide"}`), pgtype.UUID{})
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["live"] != false {
+		t.Fatal("inactive page must not be live")
+	}
+}
+
+func TestPublishingVerifyWikiRequiresSlugs(t *testing.T) {
+	h := PublishingVerifyHandler(&ToolDeps{Wiki: &stubWikiService{}})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"wiki_page"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "invalid_arguments" {
+		t.Fatalf("expected slug validation, got %v", out["code"])
+	}
+}
+
+func TestPublishingVerifyUnknownEntityType(t *testing.T) {
+	h := PublishingVerifyHandler(&ToolDeps{})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"unknown"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "invalid_entity_type" {
+		t.Fatalf("expected invalid_entity_type, got %v", out["code"])
+	}
+}
+
+
+func TestContentCreateRejectsInvalidVisibility(t *testing.T) {
+	deps := &ToolDeps{Content: &stubContentService{}}
+	h := ContentCreateHandler(deps)
+
+	res, _ := h(context.Background(), json.RawMessage(`{"title":"x","body":"y","content_type":"article","visibility":"unlisted"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "invalid_visibility" {
+		t.Fatalf("expected invalid_visibility, got %v", out["code"])
+	}
+}
+
+func TestContentUpdateRejectsInvalidVisibility(t *testing.T) {
+	deps := &ToolDeps{
+		Content: &stubContentService{},
+		ContentUpdater: func(ctx context.Context, contentID, editedBy pgtype.UUID, input ContentUpdateInput) (ContentUpdateRow, error) {
+			return ContentUpdateRow{}, nil
+		},
+	}
+	h := ContentUpdateHandler(deps)
+
+	res, _ := h(context.Background(), json.RawMessage(`{"content_id":"11111111-1111-1111-1111-111111111111","visibility":"unlisted"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "invalid_visibility" {
+		t.Fatalf("expected invalid_visibility, got %v", out["code"])
+	}
+}
+
+func TestContentCreateAcceptsValidVisibility(t *testing.T) {
+	deps := &ToolDeps{Content: &stubContentService{}}
+	h := ContentCreateHandler(deps)
+
+	// members + private must pass validation — the call may fail later for
+	// missing wiring but never with invalid_visibility.
+	for _, vis := range []string{"members", "private", "public"} {
+		res, _ := h(context.Background(), json.RawMessage(`{"title":"x","body":"y","content_type":"article","visibility":"`+vis+`"}`), pgtype.UUID{})
+
+		var out map[string]any
+		json.Unmarshal([]byte(res.Content), &out)
+		if out["code"] == "invalid_visibility" {
+			t.Fatalf("visibility %q must be accepted", vis)
+		}
 	}
 }

@@ -117,7 +117,11 @@ func PublishingPreflightHandler(deps *ToolDeps) ToolHandler {
 }
 
 type publishingVerifyArgs struct {
-	ContentID string `json:"content_id"`
+	ContentID  string `json:"content_id"`
+	EntityType string `json:"entity_type"`
+	EntityID   string `json:"entity_id"`
+	SpaceSlug  string `json:"space_slug"`
+	PageSlug   string `json:"page_slug"`
 }
 
 // PublishingVerifyHandler implements publishing.verify — the read-back
@@ -125,13 +129,23 @@ type publishingVerifyArgs struct {
 // every machine-checkable defect in the problems array.
 func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
-		if deps == nil || deps.Content == nil {
-			return errorToolResult("verify_unavailable", "content service is not configured"), nil
+		if deps == nil {
+			return errorToolResult("verify_unavailable", "tool deps not configured"), nil
 		}
 
 		var a publishingVerifyArgs
 		if err := json.Unmarshal(args, &a); err != nil {
 			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		// Multi-surface routing happens before the content-service guard —
+		// academy/wiki/docs verification does not need the content service.
+		if a.EntityType != "" {
+			return verifyNonContentEntity(ctx, deps, a, userID)
+		}
+
+		if deps.Content == nil {
+			return errorToolResult("verify_unavailable", "content service is not configured"), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
@@ -193,4 +207,304 @@ func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 			"problems":           problems,
 		}), nil
 	}
+}
+
+
+// verifyNonContentEntity routes publishing.verify to the academy/wiki/docs
+// verification paths (§103 "Multi-Surface publishing.verify"). Every path
+// mirrors the content shape: exists/live/problems plus surface facts.
+func verifyNonContentEntity(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
+	switch a.EntityType {
+	case "academy_track":
+		return verifyAcademyTrack(ctx, deps, a)
+	case "academy_module":
+		return verifyAcademyModule(ctx, deps, a)
+	case "academy_lesson":
+		return verifyAcademyLesson(ctx, deps, a)
+	case "wiki_page":
+		return verifyWikiPage(ctx, deps, a, userID)
+	case "docs_page":
+		return verifyDocsPage(ctx, deps, a)
+	default:
+		return errorToolResult("invalid_entity_type", "entity_type must be one of academy_track, academy_module, academy_lesson, wiki_page, docs_page"), nil
+	}
+}
+
+func scanEntityID(raw string) (pgtype.UUID, *ToolResult) {
+	id, err := scanUUID(raw)
+	if err != nil {
+		return pgtype.UUID{}, errorToolResult("invalid_entity_id", "entity_id is not a valid UUID")
+	}
+
+	return id, nil
+}
+
+func verifyAcademyTrack(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+	if deps.Academy == nil {
+		return errorToolResult("verify_unavailable", "academy store is not configured"), nil
+	}
+
+	trackID, errRes := scanEntityID(a.EntityID)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	tracks, err := deps.Academy.ListTracks(ctx)
+	if err != nil {
+		return errorToolResult("verify_failed", err.Error()), nil
+	}
+
+	var track *AcademyTrack
+	for i := range tracks {
+		if tracks[i].ID == trackID {
+			track = &tracks[i]
+			break
+		}
+	}
+	if track == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"track_not_found"}}), nil
+	}
+
+	modules, err := deps.Academy.ListModules(ctx, trackID)
+	if err != nil {
+		return errorToolResult("verify_failed", err.Error()), nil
+	}
+
+	lessons, err := deps.Academy.ListLessons(ctx)
+	if err != nil {
+		return errorToolResult("verify_failed", err.Error()), nil
+	}
+
+	moduleIDs := map[pgtype.UUID]bool{}
+	for _, m := range modules {
+		moduleIDs[m.ID] = true
+	}
+
+	lessonCount, publishedLessons := 0, 0
+	for _, l := range lessons {
+		if moduleIDs[l.ModuleID] {
+			lessonCount++
+			if l.IsPublished {
+				publishedLessons++
+			}
+		}
+	}
+
+	problems := []string{}
+	if !track.IsPublished {
+		problems = append(problems, "track_not_published")
+	}
+	if len(modules) == 0 {
+		problems = append(problems, "no_modules")
+	}
+	if lessonCount == 0 {
+		problems = append(problems, "no_lessons")
+	}
+	if lessonCount > 0 && publishedLessons == 0 {
+		problems = append(problems, "no_published_lessons")
+	}
+
+	live := track.IsPublished && publishedLessons > 0
+
+	return successToolResult(map[string]any{
+		"exists":             true,
+		"id":                 uuidString(track.ID),
+		"title":              track.Title,
+		"slug":               track.Slug,
+		"is_published":       track.IsPublished,
+		"module_count":       len(modules),
+		"lesson_count":       lessonCount,
+		"published_lessons":  publishedLessons,
+		"live":               live,
+		"problems":           problems,
+	}), nil
+}
+
+func verifyAcademyModule(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+	if deps.Academy == nil {
+		return errorToolResult("verify_unavailable", "academy store is not configured"), nil
+	}
+
+	moduleID, errRes := scanEntityID(a.EntityID)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	modules, err := deps.Academy.ListAllModules(ctx)
+	if err != nil {
+		return errorToolResult("verify_failed", err.Error()), nil
+	}
+
+	var module *AcademyModule
+	for i := range modules {
+		if modules[i].ID == moduleID {
+			module = &modules[i]
+			break
+		}
+	}
+	if module == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"module_not_found"}}), nil
+	}
+
+	lessons, err := deps.Academy.ListLessons(ctx)
+	if err != nil {
+		return errorToolResult("verify_failed", err.Error()), nil
+	}
+
+	lessonCount := 0
+	for _, l := range lessons {
+		if l.ModuleID == moduleID {
+			lessonCount++
+		}
+	}
+
+	problems := []string{}
+	if lessonCount == 0 {
+		problems = append(problems, "no_lessons")
+	}
+
+	return successToolResult(map[string]any{
+		"exists":       true,
+		"id":           uuidString(module.ID),
+		"track_id":     uuidString(module.TrackID),
+		"title":        module.Title,
+		"slug":         module.Slug,
+		"sort_order":   module.SortOrder,
+		"lesson_count": lessonCount,
+		"live":         lessonCount > 0,
+		"problems":     problems,
+	}), nil
+}
+
+func verifyAcademyLesson(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+	if deps.Academy == nil {
+		return errorToolResult("verify_unavailable", "academy store is not configured"), nil
+	}
+
+	lessonID, errRes := scanEntityID(a.EntityID)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	lessons, err := deps.Academy.ListLessons(ctx)
+	if err != nil {
+		return errorToolResult("verify_failed", err.Error()), nil
+	}
+
+	var lesson *AcademyLesson
+	for i := range lessons {
+		if lessons[i].ID == lessonID {
+			lesson = &lessons[i]
+			break
+		}
+	}
+	if lesson == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"lesson_not_found"}}), nil
+	}
+
+	contentPresent := lesson.Content != nil && *lesson.Content != ""
+
+	problems := []string{}
+	if !lesson.IsPublished {
+		problems = append(problems, "lesson_not_published")
+	}
+	if !contentPresent {
+		problems = append(problems, "content_missing")
+	}
+
+	live := lesson.IsPublished && contentPresent
+
+	return successToolResult(map[string]any{
+		"exists":          true,
+		"id":              uuidString(lesson.ID),
+		"module_id":       uuidString(lesson.ModuleID),
+		"title":           lesson.Title,
+		"slug":            lesson.Slug,
+		"lesson_type":     lesson.LessonType,
+		"is_published":    lesson.IsPublished,
+		"content_present": contentPresent,
+		"live":            live,
+		"problems":        problems,
+	}), nil
+}
+
+func verifyWikiPage(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
+	if deps.Wiki == nil {
+		return errorToolResult("verify_unavailable", "wiki service is not configured"), nil
+	}
+	if a.SpaceSlug == "" || a.PageSlug == "" {
+		return errorToolResult("invalid_arguments", "space_slug and page_slug are required for wiki_page"), nil
+	}
+
+	detail, err := deps.Wiki.GetPageDetail(ctx, userID, a.SpaceSlug, a.PageSlug)
+	if err != nil || detail == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"page_not_found"}}), nil
+	}
+
+	contentPresent := len(detail.CurrentContent) > 0 && string(detail.CurrentContent) != "null"
+
+	problems := []string{}
+	if !detail.IsActive {
+		problems = append(problems, "page_inactive")
+	}
+	if !contentPresent {
+		problems = append(problems, "content_missing")
+	}
+
+	live := detail.IsActive && contentPresent
+
+	return successToolResult(map[string]any{
+		"exists":          true,
+		"id":              detail.ID,
+		"space_slug":      detail.SpaceSlug,
+		"page_slug":       detail.Slug,
+		"title":           detail.Title,
+		"category":        detail.Category,
+		"is_active":       detail.IsActive,
+		"is_locked":       detail.IsLocked,
+		"is_featured":     detail.IsFeatured,
+		"content_present": contentPresent,
+		"live":            live,
+		"problems":        problems,
+	}), nil
+}
+
+func verifyDocsPage(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+	if deps.Docs == nil {
+		return errorToolResult("verify_unavailable", "docs service is not configured"), nil
+	}
+
+	pageID, errRes := scanEntityID(a.EntityID)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	page, err := deps.Docs.GetDocPageByID(ctx, pageID)
+	if err != nil || page == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"page_not_found"}}), nil
+	}
+
+	contentPresent := len(page.Content) > 0 && string(page.Content) != "null"
+	published := page.ReviewStatus == "published"
+
+	problems := []string{}
+	if !published {
+		problems = append(problems, "not_published")
+	}
+	if !contentPresent {
+		problems = append(problems, "content_missing")
+	}
+
+	return successToolResult(map[string]any{
+		"exists":          true,
+		"id":              page.ID,
+		"title":           page.Title,
+		"slug":            page.Slug,
+		"audience":        page.Audience,
+		"review_status":   page.ReviewStatus,
+		"position":        page.Position,
+		"content_present": contentPresent,
+		"live":            published && contentPresent,
+		"problems":        problems,
+	}), nil
 }

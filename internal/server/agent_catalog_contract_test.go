@@ -705,11 +705,11 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			"space_id", "organization_id", "publish_at", "guide_category",
 			"tags", "field_values",
 			"meta_title", "meta_description", "og_image_url",
-			"seo_indexable", "featured_image_id",
+			"seo_indexable", "featured_image_id", "visibility",
 		},
 		"content.update": {
 			"content_id", "meta_title", "meta_description", "og_image_url",
-			"seo_indexable", "featured_image_id",
+			"seo_indexable", "featured_image_id", "visibility",
 		},
 		"wiki.generate_draft": {"space_slug", "page_slug", "title", "category", "prompt"},
 		"wiki_page.submit_revision": {"space_slug", "page_slug", "content", "ops", "summary"},

@@ -11,6 +11,8 @@ import (
 
 type stubAcademyStore struct {
 	modules    []AcademyModule
+	tracks     []AcademyTrack
+	lessons    []AcademyLesson
 	module     *AcademyModule
 	listErr    error
 	createErr  error
@@ -20,7 +22,7 @@ type stubAcademyStore struct {
 }
 
 func (s *stubAcademyStore) ListTracks(ctx context.Context) ([]AcademyTrack, error) {
-	return nil, nil
+	return s.tracks, nil
 }
 func (s *stubAcademyStore) CreateTrack(ctx context.Context, input AcademyCreateTrackInput) (*AcademyTrack, error) {
 	return nil, nil
@@ -29,7 +31,7 @@ func (s *stubAcademyStore) UpdateTrack(ctx context.Context, id pgtype.UUID, inpu
 	return nil, nil
 }
 func (s *stubAcademyStore) ListLessons(ctx context.Context) ([]AcademyLesson, error) {
-	return nil, nil
+	return s.lessons, nil
 }
 func (s *stubAcademyStore) CreateLesson(ctx context.Context, moduleID pgtype.UUID, input AcademyCreateLessonInput) (*AcademyLesson, error) {
 	return nil, nil
@@ -41,6 +43,9 @@ func (s *stubAcademyStore) ReorderLessons(ctx context.Context, entries []Academy
 	return nil
 }
 func (s *stubAcademyStore) ListModules(ctx context.Context, trackID pgtype.UUID) ([]AcademyModule, error) {
+	return s.modules, s.listErr
+}
+func (s *stubAcademyStore) ListAllModules(ctx context.Context) ([]AcademyModule, error) {
 	return s.modules, s.listErr
 }
 func (s *stubAcademyStore) CreateModule(ctx context.Context, trackID pgtype.UUID, input AcademyCreateModuleInput) (*AcademyModule, error) {

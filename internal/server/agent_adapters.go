@@ -190,6 +190,13 @@ func (b *agentContentCreatorBridge) create(ctx context.Context, input ai.Content
 		seoIndexable = *input.SeoIndexable
 	}
 
+	// REST parity: empty visibility means the author made no choice — the
+	// store/REST default (public) applies.
+	vis := input.Visibility
+	if vis == "" {
+		vis = "public"
+	}
+
 	row, err := b.svc.CreateContent(ctx, content.CreateContentInput{
 		AuthorID:        input.AuthorID,
 		OrganizationID:  input.OrganizationID,
@@ -200,7 +207,7 @@ func (b *agentContentCreatorBridge) create(ctx context.Context, input ai.Content
 		FieldValues:     input.FieldValues,
 		GeoSpaceID:      input.GeoSpaceID,
 		Status:          input.Status,
-		Visibility:      "public",
+		Visibility:      vis,
 		SeoIndexable:    seoIndexable,
 		PublishAt:       input.PublishAt,
 		GuideCategory:   guideCategory,
@@ -272,6 +279,7 @@ func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, edite
 		OgImageUrl:      input.OgImageURL,
 		SeoIndexable:    input.SeoIndexable,
 		FeaturedImageID: featuredImageID,
+		Visibility:      derefStr(input.Visibility),
 	}, true) // bypassEditWindow: the agent operates on behalf of the user
 	if err != nil {
 		return ai.ContentUpdateRow{}, err
@@ -1072,6 +1080,20 @@ func academyModuleToAI(m academy.Module) ai.AcademyModule {
 
 func (a *agentAcademyAdapter) ListModules(ctx context.Context, trackID pgtype.UUID) ([]ai.AcademyModule, error) {
 	mods, err := a.store.ListModulesByTrack(ctx, trackID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]ai.AcademyModule, 0, len(mods))
+	for _, m := range mods {
+		out = append(out, academyModuleToAI(m))
+	}
+
+	return out, nil
+}
+
+func (a *agentAcademyAdapter) ListAllModules(ctx context.Context) ([]ai.AcademyModule, error) {
+	mods, err := a.store.ListAllModules(ctx)
 	if err != nil {
 		return nil, err
 	}
