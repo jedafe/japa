@@ -7,7 +7,7 @@
 	import type { ActionItem } from '#lib/components/ui/data-table/index.js';
 	import { Plus, Trash2, Activity, Pencil, Pause, Play, Eye, Image as ImageIcon } from 'lucide-svelte';
 	import { api, apiRaw } from '#lib/api.js';
-	import { JsonValueEditor, staticAutocompleteFetcher, suggestSlug, normalizeUsernameInput, type AutocompleteItem } from '@japaconnect/ui';
+	import { JsonValueEditor, staticAutocompleteFetcher, suggestSlug, normalizeUsernameInput, profileEducationOptions, profileProfessionOptions, type AutocompleteItem } from '@japaconnect/ui';
 	import type { BulkAction } from '#lib/components/ui/data-table/index.js';
 	import Autocomplete from '#lib/components/ui/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
@@ -1466,13 +1466,12 @@
 			<div class="grid gap-3 sm:grid-cols-2">
 				<div>
 					<label for="edit-persona-profession" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.profession', 'Profession')}</label>
-					<input
+					<AutocompleteSelect
 						id="edit-persona-profession"
-						type="text"
-						class="w-full rounded-md border px-3 py-1.5 text-sm"
-						style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
 						bind:value={editForm.profession}
+						options={profileProfessionOptions}
 						placeholder={t('personas.profession_placeholder', 'e.g. Immigration Consultant')}
+						class="w-full"
 					/>
 				</div>
 				<div>
@@ -1502,13 +1501,12 @@
 				</div>
 				<div>
 					<label for="edit-persona-education" class="mb-1 block text-xs font-medium" style="color: var(--color-muted)">{t('personas.education', 'Education')}</label>
-					<input
+					<AutocompleteSelect
 						id="edit-persona-education"
-						type="text"
-						class="w-full rounded-md border px-3 py-1.5 text-sm"
-						style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)"
 						bind:value={editForm.education}
+						options={profileEducationOptions}
 						placeholder={t('personas.education_placeholder', 'e.g. MSc, University of Lagos')}
+						class="w-full"
 					/>
 				</div>
 			</div>

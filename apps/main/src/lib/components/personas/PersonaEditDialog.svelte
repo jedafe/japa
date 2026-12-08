@@ -6,7 +6,7 @@
 	import MediaLibraryModal from '#lib/components/media/MediaLibraryModal.svelte';
 	import Autocomplete from '#lib/components/create/Autocomplete.svelte';
 	import AutocompleteSelect from '#lib/components/ui/AutocompleteSelect.svelte';
-	import { MultiAutocomplete, JsonValueEditor, staticAutocompleteFetcher, normalizeUsernameInput, type AutocompleteItem } from '@japaconnect/ui';
+	import { MultiAutocomplete, JsonValueEditor, staticAutocompleteFetcher, normalizeUsernameInput, profileEducationOptions, profileProfessionOptions, type AutocompleteItem } from '@japaconnect/ui';
 	import { Bot, Loader2, Image as ImageIcon, X } from 'lucide-svelte';
 	import { t } from '#lib/i18n/index.js';
 	import { api } from '#lib/api/client.js';
@@ -433,13 +433,13 @@
 				<section class="space-y-4 border-t border-border pt-5">
 					<h3 class="text-sm font-semibold text-foreground">{t('personas.section_profile', 'Professional profile')}</h3>
 					<div class="grid gap-4 sm:grid-cols-2">
-						<div><label for="persona-profession" class={labelCls}>{t('personas.profession', 'Profession')}</label><input id="persona-profession" bind:value={form.profession} class={inputCls} maxlength="150" /></div>
+						<div><label for="persona-profession" class={labelCls}>{t('personas.profession', 'Profession')}</label><AutocompleteSelect id="persona-profession" options={profileProfessionOptions} value={form.profession} ariaLabel={t('personas.profession', 'Profession')} onValueChange={(v) => (form.profession = v ?? '')} /></div>
 						<div>
 							<label for="persona-location" class={labelCls}>{t('personas.location', 'Location')}</label>
 							<Autocomplete id="persona-location" placeholder={t('personas.location_placeholder', 'Search a place or type a location…')} emptyMessage={t('common.no_results', 'No results found')} fetcher={geoFetcher} selectedId={null} selectedLabel={form.location} freeText onFreeTextBlur={(q) => (form.location = q.trim())} onSelect={(item) => (form.location = item.label)} />
 						</div>
 						<div><label for="persona-website" class={labelCls}>{t('personas.website', 'Website')}</label><input id="persona-website" type="url" bind:value={form.website_url} class={inputCls} placeholder="https://" /></div>
-						<div><label for="persona-education" class={labelCls}>{t('personas.education', 'Education')}</label><input id="persona-education" bind:value={form.education} class={inputCls} maxlength="200" /></div>
+						<div><label for="persona-education" class={labelCls}>{t('personas.education', 'Education')}</label><AutocompleteSelect id="persona-education" options={profileEducationOptions} value={form.education} ariaLabel={t('personas.education', 'Education')} onValueChange={(v) => (form.education = v ?? '')} /></div>
 					</div>
 					<div>
 						<label for="persona-interests" class={labelCls}>{t('personas.interests', 'Interests')}</label>

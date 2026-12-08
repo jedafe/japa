@@ -10,6 +10,7 @@
 	import { Camera, Image as ImageIcon, Loader2 } from 'lucide-svelte';
 	import type { MeProfile, MediaAsset } from '#lib/types/index.js';
 	import { remoteImageUrl } from '#lib/utils/remoteImage.js';
+	import { profileEducationOptions, profileProfessionOptions } from '@japaconnect/ui';
 
 	let { data }: { data: unknown } = $props();
 	const profile = $derived(data as MeProfile | null);
@@ -30,34 +31,6 @@
 		{ value: 'widowed', label: t('settings.profile.marital_widowed', 'Widowed') },
 		{ value: 'other', label: t('settings.profile.marital_other', 'Other') }
 	];
-
-	// Prepopulated pick-lists for profession/education — platform-level option
-	// sets (curated for the site's japa-relevant audience), not backend data.
-	// AutocompleteSelect allows free-text entry beyond the list.
-	const professionOptions = [
-		'Software Engineer', 'Product Manager', 'Designer', 'Data Scientist',
-		'Doctor / Physician', 'Nurse / Midwife', 'Pharmacist', 'Dentist',
-		'Teacher / Lecturer', 'Professor / Academic', 'Student',
-		'Engineer (Civil/Mechanical/Electrical)', 'Architect',
-		'Accountant / Auditor', 'Banker / Financial Analyst',
-		'Lawyer / Solicitor', 'Journalist / Media',
-		'Entrepreneur / Founder', 'Trader / Business Owner',
-		'Civil Servant', 'Military / Paramilitary',
-		'Pilot / Aviation', 'Logistics / Supply Chain',
-		'Chef / Hospitality', 'Driver / Transport',
-		'Artisan / Skilled Trade', 'Farmer / Agriculture',
-		'Artist / Creative', 'Musician / Entertainer',
-		'NGO / Social Worker', 'Clergy / Religious Worker',
-		'Real Estate Agent', 'Sales / Marketing', 'HR / Recruiter',
-		'Customer Support', 'Security Professional', 'Other'
-	].map((v) => ({ value: v, label: v }));
-
-	const educationOptions = [
-		'No formal education', 'Primary school', 'Secondary school (SSCE/WAEC)',
-		'Vocational / Trade certificate', 'OND / NCE', 'HND',
-		"Bachelor's degree (BSc/BA/BEng)", 'Postgraduate diploma (PGD)',
-		"Master's degree (MSc/MA/MBA)", 'Doctorate (PhD/MD)', 'Other'
-	].map((v) => ({ value: v, label: v }));
 
 	const form = new DirtyForm(
 		untrack(() => ({
@@ -251,7 +224,7 @@
 		<label class="block">
 			<span class="mb-1 block text-sm text-[var(--color-muted)]">{t('settings.profile.profession', 'Profession')}</span>
 			<AutocompleteSelect
-				options={professionOptions}
+				options={profileProfessionOptions}
 				value={form.values.profession}
 				ariaLabel={t('settings.profile.profession', 'Profession')}
 				onValueChange={(v) => form.set({ profession: v ?? '' })}
@@ -260,7 +233,7 @@
 		<label class="block">
 			<span class="mb-1 block text-sm text-[var(--color-muted)]">{t('settings.profile.education', 'Education')}</span>
 			<AutocompleteSelect
-				options={educationOptions}
+				options={profileEducationOptions}
 				value={form.values.education}
 				ariaLabel={t('settings.profile.education', 'Education')}
 				onValueChange={(v) => form.set({ education: v ?? '' })}
