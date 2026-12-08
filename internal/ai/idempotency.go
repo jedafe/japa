@@ -29,7 +29,29 @@ type OperationRecord struct {
 // (userID, toolName, opID). When the insert wins, owned=true and the caller
 // must dispatch and later CompleteOperation or AbandonOperation. When the
 // key already exists, owned=false and rec describes the existing row.
+// // Stale reclamation (§103): before inserting, an existing in_progress row
+// for the same key older than agent.idempotency_stale_minutes (default 15 —
+// the system_settings value is read in the same statement so operator changes
+// are hot) is deleted — a crashed attempt never blocks a retry beyond the
+// stale window. A terminal row is never reclaimed here; only the retention
+// sweep removes those.
 func (s *Store) TryStartOperation(ctx context.Context, userID pgtype.UUID, toolName, opID, hash string) (rec *OperationRecord, owned bool, err error) {
+	// Stale reclamation runs as a separate statement: a data-modifying CTE
+	// shares one snapshot with the INSERT, so the insert can never observe
+	// the delete (the conflict would persist and the row would vanish
+	// without a replacement). Two statements race safely — the DELETE is
+	// idempotent and the unique constraint still arbitrates ownership.
+	if _, err := s.write.Exec(ctx, `
+		DELETE FROM public.agent_operation_idempotency
+		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3
+			AND status = 'in_progress'
+			AND created_at < now() - make_interval(mins => COALESCE(
+				(SELECT (value #>> '{}')::int FROM public.system_settings
+					WHERE key = 'agent.idempotency_stale_minutes'), 15))`,
+		userID, toolName, opID); err != nil {
+		return nil, false, fmt.Errorf("reclaiming stale idempotent operation: %w", err)
+	}
+
 	tag, err := s.write.Exec(ctx, `
 		INSERT INTO public.agent_operation_idempotency
 			(user_id, tool_name, client_operation_id, request_hash, status)

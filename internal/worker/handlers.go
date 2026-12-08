@@ -7044,6 +7044,43 @@ func HandleMaintenancePruneTravelResults(ctx context.Context, _ *asynq.Task) err
 	return nil
 }
 
+// HandleMaintenancePruneAgentIdempotency deletes terminal
+// agent_operation_idempotency rows older than
+// agent.idempotency_retention_days (default 30, <=0 disables) — the
+// retention half of the §103 idempotency design. Stale in_progress
+// reclamation is intentionally NOT here: TryStartOperation reclaims those
+// inline so a client retry never waits for a weekly sweep.
+// // Ref: .jeos/sections/103-ai-agent-executor.md (Executor-Level Write
+// Idempotency)
+func HandleMaintenancePruneAgentIdempotency(ctx context.Context, _ *asynq.Task) error {
+	slog.Info("maintenance:prune_agent_idempotency — pruning terminal idempotency rows")
+
+	if dbPool == nil {
+		return errors.New("maintenance:prune_agent_idempotency: database pool not registered")
+	}
+
+	days := 30
+	if appSettings != nil {
+		days = appSettings.GetIntOr(ctx, "agent.idempotency_retention_days", 30)
+	}
+	if days <= 0 {
+		slog.Info("maintenance:prune_agent_idempotency — disabled by retention setting", "days", days)
+		return nil
+	}
+
+	tag, err := dbPool.Writer.Exec(ctx, `
+		DELETE FROM public.agent_operation_idempotency
+		WHERE status != 'in_progress'
+			AND completed_at < now() - make_interval(days => $1)`, days)
+	if err != nil {
+		return fmt.Errorf("maintenance:prune_agent_idempotency: %w", err)
+	}
+
+	slog.Info("maintenance:prune_agent_idempotency — sweep complete", "deleted", tag.RowsAffected(), "retention_days", days)
+
+	return nil
+}
+
 // HandleMaintenancePruneOAuthRecords deletes OAuth rows past their retention
 // window (§120): expired authorization codes and expired-but-unrevoked tokens
 // after mcp.oauth_record_retention_days (default 30), revoked token rows

@@ -152,6 +152,7 @@ const (
 	TypeMaintenancePrunePushTokens      = "maintenance:prune_push_tokens"
 	TypeMaintenancePruneTravelResults   = "maintenance:prune_travel_results"
 	TypeMaintenancePruneOAuthRecords    = "maintenance:prune_oauth_records"
+	TypeMaintenancePruneAgentIdem       = "maintenance:prune_agent_idempotency"
 	TypeTravelSyncHotelDirectory        = "travel:sync_hotel_directory"
 	TypeModerationAutoHide              = "moderation:auto_hide"
 	TypeReportNotifyAdmin               = "report:notify_admin"
@@ -365,6 +366,7 @@ var handlerRegistry = []struct {
 	{TypeMaintenancePrunePushTokens, HandleMaintenancePrunePushTokens},
 	{TypeMaintenancePruneTravelResults, HandleMaintenancePruneTravelResults},
 	{TypeMaintenancePruneOAuthRecords, HandleMaintenancePruneOAuthRecords},
+	{TypeMaintenancePruneAgentIdem, HandleMaintenancePruneAgentIdempotency},
 	{TypeTravelSyncHotelDirectory, HandleTravelSyncHotelDirectory},
 	{TypeModerationAutoHide, HandleModerationAutoHide},
 	{TypeReportNotifyAdmin, HandleReportNotifyAdmin},

@@ -250,6 +250,7 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// Weekly: prune expired/revoked OAuth rows past their retention windows
 	// (§120 — codes and expired tokens 30d, revoked tokens 90d by default).
 	schedule("0 2 * * 0", TypeMaintenancePruneOAuthRecords, 7*24*time.Hour)
+	schedule("30 2 * * 0", TypeMaintenancePruneAgentIdem, 7*24*time.Hour)
 
 	// Daily: pull configured provider hotel-content feeds into travel_hotels
 	// (§67, ADR-124 hotel directory).
