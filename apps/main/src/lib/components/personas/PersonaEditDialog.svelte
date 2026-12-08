@@ -62,6 +62,8 @@
 		form_type?: string;
 		submission_fee_credits?: number;
 		has_submission_triggers?: boolean;
+		has_schema?: boolean;
+		orchestration_schema_supported?: boolean;
 	};
 
 	function defaultPolicy(): PolicyForm {
@@ -253,7 +255,8 @@
 			const eligible = (forms.data ?? []).filter((f) =>
 				['active', 'published'].includes(f.status ?? '') &&
 				(!f.form_type || f.form_type === 'standard') &&
-				(f.submission_fee_credits ?? 0) <= 0
+				(f.submission_fee_credits ?? 0) <= 0 &&
+				f.has_schema === true && f.orchestration_schema_supported === true
 			);
 			formItems = eligible.map((f) => ({
 				id: f.slug,

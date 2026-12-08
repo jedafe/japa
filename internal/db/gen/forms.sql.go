@@ -565,30 +565,61 @@ SELECT f.id, f.space_id, f.name, f.slug, f.description, f.is_multi_step,
  f.submit_label, f.success_message, f.status, f.is_system, f.form_type,
  f.submission_fee_credits,
  EXISTS(SELECT 1 FROM form_submission_triggers fst WHERE fst.form_id = f.id) AS has_submission_triggers,
+ (COALESCE(schema_stats.field_count, 0) > 0) AS has_schema,
+ COALESCE(schema_stats.supported, false) AS orchestration_schema_supported,
  f.created_at,
  s.name AS space_name
 FROM forms f
 LEFT JOIN spaces s ON s.id = f.space_id
+LEFT JOIN LATERAL (
+ SELECT count(*) AS field_count,
+        bool_and((NOT fields.is_required) OR fields.field_type IN (
+         'text','textarea','rich_text','number','currency','percentage','boolean','date','datetime','time','duration','select','suggest','multiselect','url','email','phone','color','rating'
+        )) AS supported
+ FROM (
+  SELECT cf.field_type, cf.is_required
+  FROM custom_fields cf
+  JOIN LATERAL (
+   SELECT a.group_id FROM custom_field_group_assignments a
+   WHERE a.entity_class = 'form' AND (a.entity_id = f.id OR a.entity_id IS NULL)
+   ORDER BY (a.entity_id IS NOT NULL) DESC, a.position ASC, a.created_at ASC, a.id ASC
+   LIMIT 1
+  ) af ON cf.group_id = af.group_id
+  UNION ALL
+  SELECT cf.field_type, cf.is_required
+  FROM form_steps st
+  JOIN LATERAL (
+   SELECT a.group_id FROM custom_field_group_assignments a
+   WHERE a.entity_class = 'form_step' AND (a.entity_id = st.id OR a.entity_id IS NULL)
+   ORDER BY (a.entity_id IS NOT NULL) DESC, a.position ASC, a.created_at ASC, a.id ASC
+   LIMIT 1
+  ) ast ON TRUE
+  JOIN custom_fields cf ON cf.group_id = ast.group_id
+  WHERE st.form_id = f.id
+ ) fields
+) schema_stats ON true
 
 ORDER BY f.created_at DESC, f.id DESC
 `
 
 type ListFormsRow struct {
-	ID                    pgtype.UUID        `json:"id"`
-	SpaceID               pgtype.UUID        `json:"space_id"`
-	Name                  string             `json:"name"`
-	Slug                  string             `json:"slug"`
-	Description           *string            `json:"description"`
-	IsMultiStep           bool               `json:"is_multi_step"`
-	SubmitLabel           string             `json:"submit_label"`
-	SuccessMessage        *string            `json:"success_message"`
-	Status                string             `json:"status"`
-	IsSystem              bool               `json:"is_system"`
-	FormType              string             `json:"form_type"`
-	SubmissionFeeCredits  int32              `json:"submission_fee_credits"`
-	HasSubmissionTriggers bool               `json:"has_submission_triggers"`
-	CreatedAt             pgtype.Timestamptz `json:"created_at"`
-	SpaceName             *string            `json:"space_name"`
+	ID                           pgtype.UUID        `json:"id"`
+	SpaceID                      pgtype.UUID        `json:"space_id"`
+	Name                         string             `json:"name"`
+	Slug                         string             `json:"slug"`
+	Description                  *string            `json:"description"`
+	IsMultiStep                  bool               `json:"is_multi_step"`
+	SubmitLabel                  string             `json:"submit_label"`
+	SuccessMessage               *string            `json:"success_message"`
+	Status                       string             `json:"status"`
+	IsSystem                     bool               `json:"is_system"`
+	FormType                     string             `json:"form_type"`
+	SubmissionFeeCredits         int32              `json:"submission_fee_credits"`
+	HasSubmissionTriggers        bool               `json:"has_submission_triggers"`
+	HasSchema                    bool               `json:"has_schema"`
+	OrchestrationSchemaSupported bool               `json:"orchestration_schema_supported"`
+	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
+	SpaceName                    *string            `json:"space_name"`
 }
 
 // Form, form step, and form submission queries.
@@ -618,6 +649,8 @@ func (q *Queries) ListForms(ctx context.Context) ([]ListFormsRow, error) {
 			&i.FormType,
 			&i.SubmissionFeeCredits,
 			&i.HasSubmissionTriggers,
+			&i.HasSchema,
+			&i.OrchestrationSchemaSupported,
 			&i.CreatedAt,
 			&i.SpaceName,
 		); err != nil {

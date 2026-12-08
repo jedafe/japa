@@ -161,6 +161,8 @@
 		form_type?: string;
 		submission_fee_credits?: number;
 		has_submission_triggers?: boolean;
+		has_schema?: boolean;
+		orchestration_schema_supported?: boolean;
 	};
 	let policyOptionsLoaded = false;
 	let voicesLoaded = false;
@@ -264,12 +266,13 @@
 			contentTypeLabelMap = Object.fromEntries(contentTypeItems.map((item) => [item.id, item.label]));
 		}
 		if (formsRes.ok) {
-			// The orchestrator only targets public standard zero-fee forms —
+			// The orchestrator only targets schema-backed/supported public standard zero-fee forms —
 			// surface exactly those so the picker can't select a dead target.
 			const eligible = (formsRes.data ?? []).filter((form) =>
 				['active', 'published'].includes(form.status ?? '') &&
 				(!form.form_type || form.form_type === 'standard') &&
-				(form.submission_fee_credits ?? 0) <= 0
+				(form.submission_fee_credits ?? 0) <= 0 &&
+				form.has_schema === true && form.orchestration_schema_supported === true
 			);
 			formItems = eligible.map((form) => ({
 				id: form.slug,
