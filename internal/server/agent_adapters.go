@@ -1408,7 +1408,7 @@ type visaRouteDraftGenerator interface {
 
 // wikiDraftGenerator is the subset of *wiki.Service.
 type wikiDraftGenerator interface {
-	GenerateDraft(ctx context.Context, input wiki.GenerateDraftRequest) (wiki.GenerateDraftResponse, error)
+	GenerateDraft(ctx context.Context, userID pgtype.UUID, input wiki.GenerateDraftRequest) (wiki.GenerateDraftResponse, error)
 }
 
 // calendarDraftGenerator is the subset of *calendar.Service.
@@ -2143,8 +2143,11 @@ func (a *studioDraftProcessorAdapter) tryToolTableRouting(
 			return pgtype.UUID{}, "", false, nil
 		}
 		// Wiki needs a space_id + title. Use the job's TargetSpaceID and
-		// topic_prompt as the title.
-		resp, err := a.wikiSvc.GenerateDraft(ctx, wiki.GenerateDraftRequest{
+		// topic_prompt as the title. job.CreatedBy is the submitting user —
+		// the audit trail records who triggered generation; when the target
+		// page already exists the draft now lands as a pending revision on
+		// it (stub filling) instead of failing the routing.
+		resp, err := a.wikiSvc.GenerateDraft(ctx, job.CreatedBy, wiki.GenerateDraftRequest{
 			SpaceID:  job.TargetSpaceID.String(),
 			Title:    job.TopicPrompt,
 			Category: visaCat,
@@ -3303,6 +3306,41 @@ func (a *agentWikiAdapter) SubmitRevision(ctx context.Context, userID pgtype.UUI
 	})
 
 	return revID, err
+}
+
+// GenerateDraft delegates to the ADR-088 Content Agent pipeline
+// (wiki.Service.GenerateDraft) and translates the wiki package's sentinel
+// errors into the ai package's generation sentinels — internal/wiki imports
+// internal/ai, so the ai handlers cannot errors.Is the originals.
+func (a *agentWikiAdapter) GenerateDraft(ctx context.Context, userID pgtype.UUID, in ai.WikiGenerateDraftInput) (*ai.WikiGenerateDraftResult, error) {
+	resp, err := a.svc.GenerateDraft(ctx, userID, wiki.GenerateDraftRequest{
+		SpaceSlug: in.SpaceSlug,
+		PageSlug:  in.PageSlug,
+		Title:     in.Title,
+		Category:  in.Category,
+		Prompt:    in.Prompt,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, wiki.ErrPageLocked):
+			return nil, ai.ErrWikiGenerationPageLocked
+		case errors.Is(err, wiki.ErrSpaceNotFound):
+			return nil, ai.ErrWikiGenerationSpaceMissing
+		case errors.Is(err, wiki.ErrPageDeleted):
+			return nil, ai.ErrWikiGenerationPageRemoved
+		case errors.Is(err, wiki.ErrDuplicateContent):
+			return nil, ai.ErrWikiGenerationDuplicate
+		default:
+			return nil, err
+		}
+	}
+
+	return &ai.WikiGenerateDraftResult{
+		PageID:      resp.PageID,
+		PageSlug:    resp.PageSlug,
+		RevisionID:  resp.RevisionID,
+		PageCreated: resp.PageCreated,
+	}, nil
 }
 
 func (a *agentWikiAdapter) SubmitFieldOps(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content, opsRaw json.RawMessage, summary string, canManage bool) (string, bool, error) {

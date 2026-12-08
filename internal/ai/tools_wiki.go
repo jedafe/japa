@@ -519,6 +519,86 @@ func WikiPageReviewRevisionHandler(deps *ToolDeps) ToolHandler {
 // helpers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// wiki.generate_draft — the ADR-088 Content Agent pipeline exposed to agent
+// callers (§103, migration 001307). Generated prose always lands as a
+// pending ai_generated revision — on the existing page when (space, slug)
+// resolves (the stub-filling workflow), or on a page the call provisions
+// with its template binding. Publication still requires moderator review
+// via wiki_page.review_revision, so the tool carries requires_hitl=false.
+// ---------------------------------------------------------------------------
+
+// Wiki generation sentinel errors. The wiki package's own sentinels cannot
+// be referenced here (internal/wiki imports internal/ai — a cycle), so the
+// wiring-layer adapter translates them into these values and handlers map
+// them with errors.Is.
+var (
+	ErrWikiGenerationPageLocked   = errors.New("wiki page is locked")
+	ErrWikiGenerationSpaceMissing = errors.New("wiki space not found")
+	ErrWikiGenerationPageRemoved  = errors.New("wiki page has been removed")
+	ErrWikiGenerationDuplicate    = errors.New("generated content duplicates the current revision")
+)
+
+type wikiGenerateDraftArgs struct {
+	SpaceSlug string `json:"space_slug"`
+	PageSlug  string `json:"page_slug"`
+	Title     string `json:"title"`
+	Category  string `json:"category"`
+	Prompt    string `json:"prompt"`
+}
+
+// WikiGenerateDraftHandler returns a ToolHandler for wiki.generate_draft.
+func WikiGenerateDraftHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Wiki == nil {
+			return errorToolResult("wiki_unavailable", "wiki service is not configured"), nil
+		}
+
+		var a wikiGenerateDraftArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		if a.SpaceSlug == "" {
+			return errorToolResult("missing_space", "space_slug is required"), nil
+		}
+
+		if a.PageSlug == "" && a.Title == "" {
+			return errorToolResult("missing_target", "page_slug or title is required"), nil
+		}
+
+		result, err := deps.Wiki.GenerateDraft(ctx, userID, WikiGenerateDraftInput{
+			SpaceSlug: a.SpaceSlug,
+			PageSlug:  a.PageSlug,
+			Title:     a.Title,
+			Category:  a.Category,
+			Prompt:    a.Prompt,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrWikiGenerationPageLocked):
+				return errorToolResult("page_locked", "this wiki page is locked to moderator edits — generation refused"), nil
+			case errors.Is(err, ErrWikiGenerationSpaceMissing):
+				return errorToolResult("space_not_found", "destination space not found"), nil
+			case errors.Is(err, ErrWikiGenerationPageRemoved):
+				return errorToolResult("page_removed", "the wiki page was removed — generation will not resurrect it"), nil
+			case errors.Is(err, ErrWikiGenerationDuplicate):
+				return errorToolResult("duplicate_content", "the generated draft duplicates the page's current pending content — supply editorial direction in prompt to vary it"), nil
+			default:
+				return errorToolResult("wiki_generate_failed", err.Error()), nil
+			}
+		}
+
+		return successToolResult(map[string]any{
+			"page_id":      result.PageID,
+			"page_slug":    result.PageSlug,
+			"revision_id":  result.RevisionID,
+			"page_created": result.PageCreated,
+			"status":       "pending_review",
+		}), nil
+	}
+}
+
 // rawContent converts a payload `content` value to json.RawMessage. The
 // value may be a TipTap doc object (map) or a plain string (markdown/HTML —
 // the service normalizes either form per BUG-020).

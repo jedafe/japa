@@ -333,20 +333,27 @@ type GeneratePageInput struct {
 }
 
 // GenerateDraftRequest is the input for AI-generated wiki page drafts
-// (ADR-088, routed from the Content Studio).
+// (ADR-088 — surfaced to agent callers as the wiki.generate_draft MCP
+// tool, §103, and to the Content Studio's wiki_page routing). SpaceSlug
+// is the agent-facing form; SpaceID is the Studio form (jobs carry
+// target_space_id) — exactly one must be set.
 type GenerateDraftRequest struct {
-	SpaceID  string `json:"space_id"`
-	PageSlug string `json:"page_slug"`
-	Title    string `json:"title"`
-	Category string `json:"category"`
-	Prompt   string `json:"prompt"`
+	SpaceSlug string `json:"space_slug"`
+	SpaceID   string `json:"space_id"`
+	PageSlug  string `json:"page_slug"`
+	Title     string `json:"title"`
+	Category  string `json:"category"`
+	Prompt    string `json:"prompt"`
 }
 
 // GenerateDraftResponse is the response from Content Agent draft generation.
 type GenerateDraftResponse struct {
-	Status  string `json:"status"`
-	Message string `json:"message"`
-	PageID  string `json:"page_id"`
+	Status      string `json:"status"`
+	Message     string `json:"message"`
+	PageID      string `json:"page_id"`
+	PageSlug    string `json:"page_slug"`
+	RevisionID  string `json:"revision_id"`
+	PageCreated bool   `json:"page_created"`
 }
 
 // FeatureChecker checks whether a feature flag is enabled for a platform.
@@ -2598,26 +2605,63 @@ func slugify(s string) string {
 	return slugpkg.Slugify(s)
 }
 
-// GenerateDraft creates a wiki page draft via the Content Agent (ADR-088).
-// The draft page + pending revision are created with ai_generated=true,
-// ai_model='content_agent_v1', and ai_prompt_hash=SHA256(prompt). It
-// requires HITL approval (ApproveRevision) before publication.
-// // When an AI dispatcher is wired (SetDispatcher), the method calls the AI
+// GenerateDraft creates or updates a wiki page with an AI-drafted body via
+// the Content Agent (ADR-088 — exposed to agent callers as the
+// wiki.generate_draft MCP tool, §103). Two target modes:
+//
+//   - existing (space, slug) page — the generated prose is submitted as a
+//     pending ai_generated revision on that page. This is the stub-filling
+//     workflow: seeded or template-materialized stubs acquire reviewed
+//     bodies without any page provisioning.
+//   - missing page — the page is created with its (category, slug)
+//     template binding (§80) and the draft lands as its initial pending
+//     revision.
+//
+// Either way the revision requires moderator approval (ApproveRevision)
+// before publication — generation never publishes. The revision is
+// submitted with ai_generated=true, ai_model='content_agent_v1', and
+// ai_prompt_hash=SHA256(prompt); the calling user is recorded as the
+// submitter so the audit trail shows who triggered generation.
+//
+// When an AI dispatcher is wired (SetDispatcher), the method calls the AI
 // Gateway via the "content_generation" category. If the dispatcher is nil,
 // the draft is still created with the prompt as content so a reviewer can
 // fill it manually (graceful degradation).
-func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest) (GenerateDraftResponse, error) {
-	if input.SpaceID == "" {
-		return GenerateDraftResponse{}, errors.New("space_id is required")
+func (s *Service) GenerateDraft(ctx context.Context, userID pgtype.UUID, input GenerateDraftRequest) (GenerateDraftResponse, error) {
+	// Resolve the space — slug form for agent callers, ID form for Content
+	// Studio jobs (which carry target_space_id). The ID path re-resolves
+	// through GetSpaceBySlug so both forms share one lookup shape.
+	spaceSlug := strings.TrimSpace(input.SpaceSlug)
+
+	if spaceSlug == "" {
+		if strings.TrimSpace(input.SpaceID) == "" {
+			return GenerateDraftResponse{}, errors.New("space_slug or space_id is required")
+		}
+
+		var sid pgtype.UUID
+		if err := sid.Scan(input.SpaceID); err != nil {
+			return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: invalid space_id: %w", err)
+		}
+
+		slug, _, err := s.store.GetSpaceByID(ctx, sid)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return GenerateDraftResponse{}, ErrSpaceNotFound
+			}
+
+			return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: resolve space: %w", err)
+		}
+
+		spaceSlug = slug
 	}
 
-	if input.Title == "" {
-		return GenerateDraftResponse{}, errors.New("title is required")
-	}
+	spaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return GenerateDraftResponse{}, ErrSpaceNotFound
+		}
 
-	var spaceID pgtype.UUID
-	if err := spaceID.Scan(input.SpaceID); err != nil {
-		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: invalid space_id: %w", err)
+		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: resolve space: %w", err)
 	}
 
 	slug := ""
@@ -2626,14 +2670,65 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest)
 		if slug == "" {
 			return GenerateDraftResponse{}, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
 		}
-	} else {
+	} else if strings.TrimSpace(input.Title) != "" {
 		slug = slugify(input.Title)
 	}
 
-	// Build the prompt sent to the Content Agent.
-	prompt := input.Prompt
-	if prompt == "" {
-		prompt = fmt.Sprintf("Generate a wiki page about: %s (category: %s)", input.Title, input.Category)
+	if slug == "" || isReservedWikiSpaceSlug(slug) {
+		return GenerateDraftResponse{}, errors.New("page_slug or title is required")
+	}
+
+	category := input.Category
+	if category == "" {
+		category = "other"
+	}
+
+	// Resolve the target page. GetWikiPageBySlug filters inactive and
+	// soft-deleted rows, so a miss can mean either "never existed" or
+	// "tombstoned" — WikiPageRowExists distinguishes them (§80 lazy pages:
+	// a tombstoned row must stay dead, not be resurrected by generation).
+	existing, pageErr := s.store.GetWikiPageBySlug(ctx, spaceSlug, slug)
+	pageExists := pageErr == nil
+
+	if pageErr != nil && !errors.Is(pageErr, pgx.ErrNoRows) {
+		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: resolve page: %w", pageErr)
+	}
+
+	title := strings.TrimSpace(input.Title)
+
+	if pageExists {
+		if existing.IsLocked {
+			return GenerateDraftResponse{}, ErrPageLocked
+		}
+
+		if title == "" {
+			title = existing.Title
+		}
+
+		if input.Category == "" && existing.Category != "" {
+			category = existing.Category
+		}
+	} else {
+		if exists, exErr := s.store.WikiPageRowExists(ctx, spaceSlug, slug); exErr == nil && exists {
+			return GenerateDraftResponse{}, ErrPageDeleted
+		}
+
+		if title == "" {
+			return GenerateDraftResponse{}, errors.New("title is required when the page does not exist")
+		}
+	}
+
+	// Build the prompt sent to the Content Agent. The default is geo-aware
+	// (ADR-088): the destination space shapes the draft, and the optional
+	// caller prompt carries editorial direction (angle, emphasis, sources).
+	prompt := fmt.Sprintf(
+		"Write a wiki page titled %q for the %s destination wiki (category: %s). "+
+			"Audience: people researching %s for relocation. Be factual, specific, and neutral.",
+		title, spaceName, category, spaceName,
+	)
+
+	if strings.TrimSpace(input.Prompt) != "" {
+		prompt = prompt + "\n\nEditorial direction: " + strings.TrimSpace(input.Prompt)
 	}
 
 	// ai_prompt_hash = SHA256(prompt) for audit traceability.
@@ -2664,39 +2759,92 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest)
 			generatedText = text
 		}
 
-		slog.Info("wiki: AI Gateway generated draft", "space_id", input.SpaceID, "title", input.Title, "prompt_hash", promptHash)
+		slog.Info("wiki: AI Gateway generated draft", "space_slug", spaceSlug, "page_slug", slug, "prompt_hash", promptHash)
 	}
 
-	// Create the wiki page.
-	var createdBy pgtype.UUID // zero UUID — AI-generated, no human author
+	pageID := existing.ID
+	pageCreated := false
 
-	// §80: an AI draft at a template-bound slug stores the resolved
-	// (category, slug) binding, same as member/admin-created pages.
-	var tmplID, tmplGroupID pgtype.UUID
-	if t, terr := s.store.GetPageTemplateForSpace(ctx, spaceID, input.Category, slug); terr == nil {
-		tmplID = t.ID
-		tmplGroupID = t.FieldGroupID
+	if !pageExists {
+		// §80: an AI draft at a template-bound slug stores the resolved
+		// (category, slug) binding, same as member/admin-created pages.
+		var tmplID, tmplGroupID pgtype.UUID
+		if t, terr := s.store.GetPageTemplateForSpace(ctx, spaceID, category, slug); terr == nil {
+			tmplID = t.ID
+			tmplGroupID = t.FieldGroupID
+		}
+
+		newPageID, err := s.store.createPageBound(ctx, s.store.write, spaceID, userID, slug, title, category, tmplID, tmplGroupID, 0)
+		if err != nil {
+			if errors.Is(err, ErrPageExists) {
+				// Concurrent creation race — attach the draft to the winner,
+				// mirroring the lazy-materialization re-resolve path.
+				winner, rerr := s.store.GetWikiPageBySlug(ctx, spaceSlug, slug)
+				if rerr != nil {
+					return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: re-resolve page after create race: %w", rerr)
+				}
+
+				pageID = winner.ID
+			} else {
+				return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: create page: %w", err)
+			}
+		} else {
+			pageID = newPageID
+			pageCreated = true
+		}
 	}
 
-	pageID, err := s.store.createPageBound(ctx, s.store.write, spaceID, createdBy, slug, input.Title, input.Category, tmplID, tmplGroupID, 0)
-	if err != nil {
-		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: create page: %w", err)
-	}
-
-	// Create a pending revision with the AI-generated content as TipTap JSON.
-	tiptapJSON := []byte(fmt.Sprintf(`{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":%q}]}]}`, generatedText))
+	// Create a pending revision with the AI-generated content as TipTap
+	// JSON — one paragraph per blank-line-separated block so multi-section
+	// prose does not collapse into a single wall-of-text node.
+	tiptapJSON := proseToTipTapDoc(generatedText)
 	aiModel := "content_agent_v1"
 	summary := fmt.Sprintf("AI-generated draft (model: %s)", aiModel)
 
-	if _, err := s.store.SubmitAIRevision(ctx, pageID, createdBy, tiptapJSON, summary, aiModel, promptHash); err != nil {
+	revID, err := s.store.SubmitAIRevision(ctx, pageID, userID, tiptapJSON, summary, aiModel, promptHash)
+	if err != nil {
 		return GenerateDraftResponse{}, fmt.Errorf("wiki: generate draft: submit revision: %w", err)
 	}
 
 	return GenerateDraftResponse{
-		Status:  "accepted",
-		Message: "Content Agent draft created with pending revision. Review and approve to publish.",
-		PageID:  pageID.String(),
+		Status:      "accepted",
+		Message:     "Content Agent draft created with pending revision. Review and approve to publish.",
+		PageID:      pageID.String(),
+		PageSlug:    slug,
+		RevisionID:  revID.String(),
+		PageCreated: pageCreated,
 	}, nil
+}
+
+// proseToTipTapDoc renders plain generated prose as a TipTap document —
+// blank-line-separated blocks become individual paragraphs. json.Marshal
+// (not fmt %q interpolation) keeps escaping correct for arbitrary model
+// output.
+func proseToTipTapDoc(text string) []byte {
+	paragraphs := make([]map[string]any, 0, 8)
+
+	for _, block := range strings.Split(text, "\n\n") {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			continue
+		}
+
+		paragraphs = append(paragraphs, map[string]any{
+			"type":    "paragraph",
+			"content": []map[string]any{{"type": "text", "text": block}},
+		})
+	}
+
+	if len(paragraphs) == 0 {
+		paragraphs = append(paragraphs, map[string]any{"type": "paragraph"})
+	}
+
+	doc, err := json.Marshal(map[string]any{"type": "doc", "content": paragraphs})
+	if err != nil {
+		return []byte(`{"type":"doc","content":[{"type":"paragraph"}]}`)
+	}
+
+	return doc
 }
 
 // SeedStubPages materializes the wiki type's category template as wiki

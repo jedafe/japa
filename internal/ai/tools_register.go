@@ -354,6 +354,7 @@ func RegisterPhase9Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	registry.RegisterHandler("wiki_page.create", WikiPageCreateHandler(deps))
 	registry.RegisterHandler("wiki_page.submit_revision", WikiPageSubmitRevisionHandler(deps))
 	registry.RegisterHandler("wiki_page.review_revision", WikiPageReviewRevisionHandler(deps))
+	registry.RegisterHandler("wiki.generate_draft", WikiGenerateDraftHandler(deps))
 	registry.RegisterHandler("wiki_page.list", WikiPageListHandler(deps))
 	registry.RegisterHandler("wiki_page.read", WikiPageReadHandler(deps))
 	registry.RegisterHandler("wiki_page.revisions.list", WikiPageRevisionsListHandler(deps))

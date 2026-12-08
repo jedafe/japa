@@ -985,6 +985,24 @@ type WikiCreatePageInput struct {
 	Position  *int32
 }
 
+// WikiGenerateDraftInput mirrors wiki.GenerateDraftRequest (ADR-088 Content
+// Agent pipeline) for the wiki.generate_draft tool.
+type WikiGenerateDraftInput struct {
+	SpaceSlug string
+	PageSlug  string
+	Title     string
+	Category  string
+	Prompt    string
+}
+
+// WikiGenerateDraftResult mirrors wiki.GenerateDraftResponse.
+type WikiGenerateDraftResult struct {
+	PageID      string
+	PageSlug    string
+	RevisionID  string
+	PageCreated bool
+}
+
 // WikiPageListFilter mirrors the query surface of wiki.Service.AdminListPages
 // (GET /admin/wiki — the review queue's page index). SpaceSlug scopes the
 // listing to one space (resolved to a space filter by the adapter); Status
@@ -1113,6 +1131,10 @@ type WikiRevisionInfo struct {
 type WikiAgentService interface {
 	CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in WikiCreatePageInput) (pageID, revID, pageSlug string, err error)
 	CreatePageShell(ctx context.Context, spaceID, createdBy pgtype.UUID, slug, title, category string) (pageID string, err error)
+	// GenerateDraft runs the ADR-088 Content Agent pipeline for a page —
+	// the draft lands as a pending ai_generated revision whether the page
+	// pre-exists (stub filling) or is provisioned by the call.
+	GenerateDraft(ctx context.Context, userID pgtype.UUID, in WikiGenerateDraftInput) (*WikiGenerateDraftResult, error)
 	SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (revID string, err error)
 	// SubmitFieldOps submits §80 structured field ops (optionally with
 	// prose — a mixed revision). ops is the raw ops array; the adapter

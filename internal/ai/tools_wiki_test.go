@@ -38,6 +38,10 @@ type stubWikiService struct {
 	revsTotal   int64
 	entitySpecs *WikiEntityFields
 
+	genResult   *WikiGenerateDraftResult
+	genErr      error
+	gotGenerate *WikiGenerateDraftInput
+
 	gotCreate     *WikiCreatePageInput
 	gotSubmit     *wikiSubmitCapture
 	gotFieldOps   *wikiSubmitCapture
@@ -129,6 +133,24 @@ func (s *stubWikiService) SpaceSlugByID(ctx context.Context, spaceID pgtype.UUID
 
 func (s *stubWikiService) SpaceIDBySlug(ctx context.Context, spaceSlug string) (pgtype.UUID, error) {
 	return s.spaceID, s.spaceErr
+}
+
+func (s *stubWikiService) GenerateDraft(ctx context.Context, userID pgtype.UUID, in WikiGenerateDraftInput) (*WikiGenerateDraftResult, error) {
+	if s.genErr != nil {
+		return nil, s.genErr
+	}
+
+	s.gotGenerate = &in
+
+	if s.genResult != nil {
+		return s.genResult, nil
+	}
+
+	return &WikiGenerateDraftResult{
+		PageID:     s.pageID,
+		PageSlug:   in.PageSlug,
+		RevisionID: s.revID,
+	}, nil
 }
 
 func (s *stubWikiService) ListPages(ctx context.Context, filter WikiPageListFilter) ([]WikiPageListItem, int64, error) {
@@ -742,5 +764,168 @@ func TestWikiEntityFieldsHandler(t *testing.T) {
 
 	if wiki.gotFields == nil || wiki.gotFields.entityID.String() != "33333333-3333-3333-3333-333333333333" {
 		t.Fatalf("entity target not forwarded: %+v", wiki.gotFields)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// wiki.generate_draft
+// ---------------------------------------------------------------------------
+
+func TestWikiGenerateDraftHandler_ExistingPageStubFill(t *testing.T) {
+	wiki := &stubWikiService{
+		pageID: "11111111-1111-1111-1111-111111111111",
+		revID:  "44444444-4444-4444-4444-444444444444",
+		genResult: &WikiGenerateDraftResult{
+			PageID:      "11111111-1111-1111-1111-111111111111",
+			PageSlug:    "prices",
+			RevisionID:  "44444444-4444-4444-4444-444444444444",
+			PageCreated: false,
+		},
+	}
+	deps := &ToolDeps{Wiki: wiki}
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	res, err := WikiGenerateDraftHandler(deps)(t.Context(), json.RawMessage(`{
+		"space_slug": "canada",
+		"page_slug": "prices",
+		"prompt": "ground on Statistics Canada CPI data"
+	}`), userID)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if out["status"] != "pending_review" {
+		t.Fatalf("generated drafts must land pending review, got %v", out["status"])
+	}
+
+	if out["page_created"] != false {
+		t.Fatalf("existing-page generation must not report page_created: %v", out)
+	}
+
+	if out["revision_id"] != "44444444-4444-4444-4444-444444444444" {
+		t.Fatalf("revision id missing: %v", out)
+	}
+
+	if wiki.gotGenerate == nil {
+		t.Fatal("generation input not forwarded")
+	}
+
+	if wiki.gotGenerate.SpaceSlug != "canada" || wiki.gotGenerate.PageSlug != "prices" ||
+		wiki.gotGenerate.Prompt != "ground on Statistics Canada CPI data" {
+		t.Fatalf("unexpected input mapping: %+v", wiki.gotGenerate)
+	}
+}
+
+func TestWikiGenerateDraftHandler_NewPageRequiresTitleOnlyWhenMissing(t *testing.T) {
+	wiki := &stubWikiService{
+		genResult: &WikiGenerateDraftResult{
+			PageID:      "11111111-1111-1111-1111-111111111111",
+			PageSlug:    "cost-of-living",
+			RevisionID:  "44444444-4444-4444-4444-444444444444",
+			PageCreated: true,
+		},
+	}
+	deps := &ToolDeps{Wiki: wiki}
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	res, err := WikiGenerateDraftHandler(deps)(t.Context(), json.RawMessage(`{
+		"space_slug": "toronto",
+		"title": "Cost of Living",
+		"category": "prices"
+	}`), userID)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if out["page_created"] != true {
+		t.Fatalf("new-page generation must report page_created: %v", out)
+	}
+
+	if wiki.gotGenerate.Title != "Cost of Living" || wiki.gotGenerate.Category != "prices" {
+		t.Fatalf("unexpected input mapping: %+v", wiki.gotGenerate)
+	}
+}
+
+func TestWikiGenerateDraftHandler_Validation(t *testing.T) {
+	wiki := &stubWikiService{}
+	deps := &ToolDeps{Wiki: wiki}
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	res, _ := WikiGenerateDraftHandler(deps)(t.Context(), json.RawMessage(`{"page_slug":"prices"}`), userID)
+	if got := resultErrorCode(t, res); got != "missing_space" {
+		t.Fatalf("want missing_space, got %q", got)
+	}
+
+	res, _ = WikiGenerateDraftHandler(deps)(t.Context(), json.RawMessage(`{"space_slug":"canada"}`), userID)
+	if got := resultErrorCode(t, res); got != "missing_target" {
+		t.Fatalf("want missing_target, got %q", got)
+	}
+
+	res, _ = WikiGenerateDraftHandler(deps)(t.Context(), json.RawMessage(`not-json`), userID)
+	if got := resultErrorCode(t, res); got != "invalid_arguments" {
+		t.Fatalf("want invalid_arguments, got %q", got)
+	}
+
+	if wiki.gotGenerate != nil {
+		t.Fatal("validation failures must not reach the service")
+	}
+}
+
+func TestWikiGenerateDraftHandler_ErrorMapping(t *testing.T) {
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"locked", ErrWikiGenerationPageLocked, "page_locked"},
+		{"space missing", ErrWikiGenerationSpaceMissing, "space_not_found"},
+		{"page removed", ErrWikiGenerationPageRemoved, "page_removed"},
+		{"duplicate", ErrWikiGenerationDuplicate, "duplicate_content"},
+		{"generic", errors.New("boom"), "wiki_generate_failed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wiki := &stubWikiService{genErr: tc.err}
+			deps := &ToolDeps{Wiki: wiki}
+
+			res, err := WikiGenerateDraftHandler(deps)(t.Context(), json.RawMessage(`{
+				"space_slug": "canada", "page_slug": "prices"
+			}`), userID)
+			if err != nil {
+				t.Fatalf("handler error: %v", err)
+			}
+
+			if got := resultErrorCode(t, res); got != tc.want {
+				t.Fatalf("want %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestWikiGenerateDraftHandler_WikiUnwired(t *testing.T) {
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	res, err := WikiGenerateDraftHandler(&ToolDeps{})(t.Context(), json.RawMessage(`{
+		"space_slug": "canada", "page_slug": "prices"
+	}`), userID)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if got := resultErrorCode(t, res); got != "wiki_unavailable" {
+		t.Fatalf("want wiki_unavailable, got %q", got)
 	}
 }
