@@ -599,6 +599,96 @@ func (e *Executor) Execute(ctx context.Context, p ExecuteParams) (res *ToolResul
 		}
 	}
 
+
+	// Step 4.5 — Executor-level write idempotency (§103 "Executor-Level
+	// Write Idempotency"). When the caller supplies client_operation_id,
+	// the call becomes retry-safe: an in-progress conflict yields
+	// operation_in_progress, a completed conflict replays the stored
+	// response, and a hash mismatch yields idempotency_key_reuse. The hook
+	// runs after validation/RBAC/privacy so rejections never consume a
+	// key. Store nil (unit tests) → idempotency silently off.
+	opID := clientOperationID(call.Arguments)
+	if opID != "" && e.store != nil {
+		opHash := hashRequestArgs(call.Arguments)
+		rec, owned, opErr := e.store.TryStartOperation(ctx, p.UserID, call.Name, opID, opHash)
+		if opErr != nil {
+			// Fail closed: silently proceeding without idempotency could
+			// duplicate the very write the client is protecting.
+			resultErr = fmt.Errorf("ai: idempotency check for %q: %w", call.Name, opErr)
+			return e.errorResult(resultErr), resultErr
+		}
+
+		if !owned && rec != nil {
+			if rec.RequestHash != opHash {
+				resultErr = fmt.Errorf("ai: client_operation_id %q was already used with a different payload", opID)
+				res := &ToolResult{
+					Status:  ToolCallStatusError,
+					Content: `{"error":"idempotency_key_reuse","message":"client_operation_id was already used with a different payload"}`,
+				}
+				return res, resultErr
+			}
+
+			if rec.Status == "in_progress" {
+				resultErr = fmt.Errorf("ai: operation %q is still in progress", opID)
+				res := &ToolResult{
+					Status:  ToolCallStatusError,
+					Content: `{"error":"operation_in_progress","message":"the first attempt is still running; retry later"}`,
+				}
+				return res, resultErr
+			}
+
+			// Completed operation — replay the stored response verbatim.
+			meta := map[string]any{}
+			if len(rec.ResponseMetadata) > 0 {
+				_ = json.Unmarshal(rec.ResponseMetadata, &meta)
+			}
+			meta["idempotent_replay"] = true
+
+			resultStatus = rec.Status
+			resultContent = string(rec.ResponseContent)
+
+			return &ToolResult{
+				Status:   rec.Status,
+				Content:  string(rec.ResponseContent),
+				Metadata: meta,
+			}, nil
+		}
+
+		if owned {
+			defer func() {
+				// Complete or abandon the operation row once the terminal
+				// result is known. A Go error (infrastructure failure or
+				// panic) releases the key so a retry re-executes; any
+				// produced result — success, business error, or
+				// hitl_queued — is deterministic and cached. Uses a
+				// detached context: the request context may already be
+				// cancelled by the client that timed out, which is exactly
+				// the retry scenario this mechanism exists for.
+				ectx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				if err != nil || res == nil {
+					if aerr := e.store.AbandonOperation(ectx, p.UserID, call.Name, opID); aerr != nil {
+						slog.Warn("ai: idempotency abandon failed", "tool", call.Name, "op", opID, "error", aerr)
+					}
+					return
+				}
+
+				status := res.Status
+				if status == "" {
+					status = ToolCallStatusSuccess
+				}
+				var metaBytes []byte
+				if len(res.Metadata) > 0 {
+					metaBytes, _ = json.Marshal(res.Metadata)
+				}
+				if cerr := e.store.CompleteOperation(ectx, p.UserID, call.Name, opID, status, []byte(res.Content), metaBytes); cerr != nil {
+					slog.Warn("ai: idempotency completion failed", "tool", call.Name, "op", opID, "error", cerr)
+				}
+			}()
+		}
+	}
+
 	// Step 5 — Dispatch (§103 step 5).
 	hres, herr := handler(ctx, call.Arguments, p.UserID)
 	if herr != nil {

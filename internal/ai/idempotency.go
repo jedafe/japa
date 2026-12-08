@@ -1,0 +1,174 @@
+package ai
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// Ref: .jeos/sections/103-ai-agent-executor.md (Executor-Level Write
+// Idempotency) — migration 001309.
+
+// OperationRecord is the stored state of one client-keyed idempotent
+// operation. ResponseContent/ResponseMetadata are raw jsonb blobs of the
+// terminal ToolResult; nil while the operation is in_progress.
+type OperationRecord struct {
+	RequestHash      string
+	Status           string
+	ResponseContent  []byte
+	ResponseMetadata []byte
+}
+
+// TryStartOperation attempts to insert an in_progress row for
+// (userID, toolName, opID). When the insert wins, owned=true and the caller
+// must dispatch and later CompleteOperation or AbandonOperation. When the
+// key already exists, owned=false and rec describes the existing row.
+func (s *Store) TryStartOperation(ctx context.Context, userID pgtype.UUID, toolName, opID, hash string) (rec *OperationRecord, owned bool, err error) {
+	tag, err := s.write.Exec(ctx, `
+		INSERT INTO public.agent_operation_idempotency
+			(user_id, tool_name, client_operation_id, request_hash, status)
+		VALUES ($1, $2, $3, $4, 'in_progress')
+		ON CONFLICT (user_id, tool_name, client_operation_id) DO NOTHING`,
+		userID, toolName, opID, hash)
+	if err != nil {
+		return nil, false, fmt.Errorf("starting idempotent operation: %w", err)
+	}
+
+	if tag.RowsAffected() == 1 {
+		return nil, true, nil
+	}
+
+	rec = &OperationRecord{}
+	var content, meta []byte
+	err = s.write.QueryRow(ctx, `
+		SELECT request_hash, status, response_content, response_metadata
+		FROM public.agent_operation_idempotency
+		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
+		userID, toolName, opID).
+		Scan(&rec.RequestHash, &rec.Status, &content, &meta)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			// Row vanished between insert-conflict and select (concurrent
+			// abandon). Treat as owned=false with no record; the executor
+			// falls back to direct dispatch.
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading idempotent operation: %w", err)
+	}
+
+	rec.ResponseContent = content
+	rec.ResponseMetadata = meta
+
+	return rec, false, nil
+}
+
+// CompleteOperation marks the operation terminal and stores the response
+// payload for replay.
+func (s *Store) CompleteOperation(ctx context.Context, userID pgtype.UUID, toolName, opID, status string, content, metadata []byte) error {
+	if len(content) == 0 {
+		content = []byte("{}")
+	}
+
+	_, err := s.write.Exec(ctx, `
+		UPDATE public.agent_operation_idempotency
+		SET status = $4, response_content = $5, response_metadata = $6,
+			completed_at = now()
+		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
+		userID, toolName, opID, status, content, metadata)
+	if err != nil {
+		return fmt.Errorf("completing idempotent operation: %w", err)
+	}
+
+	return nil
+}
+
+// AbandonOperation deletes the in_progress row so a retry re-executes —
+// used when the handler failed with an infrastructure error before
+// producing a deterministic result.
+func (s *Store) AbandonOperation(ctx context.Context, userID pgtype.UUID, toolName, opID string) error {
+	_, err := s.write.Exec(ctx, `
+		DELETE FROM public.agent_operation_idempotency
+		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3
+			AND status = 'in_progress'`,
+		userID, toolName, opID)
+	if err != nil {
+		return fmt.Errorf("abandoning idempotent operation: %w", err)
+	}
+
+	return nil
+}
+
+// clientOperationID extracts the executor-level idempotency key from raw
+// tool-call arguments, or "" when absent.
+func clientOperationID(args json.RawMessage) string {
+	var m map[string]any
+	if json.Unmarshal(args, &m) != nil {
+		return ""
+	}
+
+	if v, ok := m["client_operation_id"].(string); ok {
+		return v
+	}
+
+	return ""
+}
+
+// hashRequestArgs produces the SHA-256 hex digest of the canonical JSON
+// encoding of args with client_operation_id removed. Keys are sorted so
+// semantically identical payloads hash identically regardless of key order.
+func hashRequestArgs(args json.RawMessage) string {
+	var m map[string]any
+	if json.Unmarshal(args, &m) != nil {
+		m = map[string]any{}
+	}
+	delete(m, "client_operation_id")
+
+	canonical := canonicalJSON(m)
+	sum := sha256.Sum256([]byte(canonical))
+
+	return hex.EncodeToString(sum[:])
+}
+
+// canonicalJSON renders a decoded JSON value deterministically: object keys
+// sorted, no whitespace.
+func canonicalJSON(v any) string {
+	switch t := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		out := "{"
+		for i, k := range keys {
+			if i > 0 {
+				out += ","
+			}
+			kb, _ := json.Marshal(k)
+			out += string(kb) + ":" + canonicalJSON(t[k])
+		}
+
+		return out + "}"
+	case []any:
+		out := "["
+		for i, e := range t {
+			if i > 0 {
+				out += ","
+			}
+			out += canonicalJSON(e)
+		}
+
+		return out + "]"
+	default:
+		b, _ := json.Marshal(t)
+
+		return string(b)
+	}
+}
