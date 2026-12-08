@@ -187,6 +187,11 @@ func RegisterPhase9Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	registry.RegisterHandler("academy.lessons.create", AcademyLessonsCreateHandler(deps))
 	registry.RegisterHandler("academy.lessons.update", AcademyLessonsUpdateHandler(deps))
 	registry.RegisterHandler("academy.lessons.reorder", AcademyLessonsReorderHandler(deps))
+	registry.RegisterHandler("academy.modules.list", AcademyModulesListHandler(deps))
+	registry.RegisterHandler("academy.modules.create", AcademyModulesCreateHandler(deps))
+	registry.RegisterHandler("academy.modules.update", AcademyModulesUpdateHandler(deps))
+	registry.RegisterHandler("academy.modules.reorder", AcademyModulesReorderHandler(deps))
+	registry.RegisterHandler("academy.modules.delete", AcademyModulesDeleteHandler(deps))
 
 	// --- Docs tools (task 9.03) ---
 	// No privacy targets — docs have no ai_exempt column.

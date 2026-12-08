@@ -357,6 +357,36 @@ type AcademyStore interface {
 	CreateLesson(ctx context.Context, moduleID pgtype.UUID, input AcademyCreateLessonInput) (*AcademyLesson, error)
 	UpdateLesson(ctx context.Context, id pgtype.UUID, input AcademyUpdateLessonInput) (*AcademyLesson, error)
 	ReorderLessons(ctx context.Context, entries []AcademyReorderEntry) error
+	ListModules(ctx context.Context, trackID pgtype.UUID) ([]AcademyModule, error)
+	CreateModule(ctx context.Context, trackID pgtype.UUID, input AcademyCreateModuleInput) (*AcademyModule, error)
+	UpdateModule(ctx context.Context, id pgtype.UUID, input AcademyUpdateModuleInput) (*AcademyModule, error)
+	DeleteModule(ctx context.Context, id pgtype.UUID) error
+}
+
+// AcademyModule is the agent-facing module shape mirroring
+// academy.Store's Module.
+type AcademyModule struct {
+	ID          pgtype.UUID `json:"id"`
+	TrackID     pgtype.UUID `json:"track_id"`
+	Title       string      `json:"title"`
+	Slug        string      `json:"slug"`
+	Description *string     `json:"description,omitempty"`
+	SortOrder   int32       `json:"sort_order"`
+}
+
+// AcademyCreateModuleInput carries the create fields.
+type AcademyCreateModuleInput struct {
+	Title       string  `json:"title"`
+	Slug        string  `json:"slug"`
+	Description *string `json:"description,omitempty"`
+	SortOrder   int32   `json:"sort_order"`
+}
+
+// AcademyUpdateModuleInput — nil pointers leave the field untouched.
+type AcademyUpdateModuleInput struct {
+	Title       *string `json:"title,omitempty"`
+	Description *string `json:"description,omitempty"`
+	SortOrder   *int32  `json:"sort_order,omitempty"`
 }
 
 // AcademyTrack mirrors academy.Track (the subset the AI tools surface).

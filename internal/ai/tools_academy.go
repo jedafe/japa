@@ -500,3 +500,206 @@ func learnLessonToMap(l AcademyLesson) map[string]any {
 
 	return m
 }
+
+// ---------------------------------------------------------------------------
+// Module tools (§103 "Academy Module Tools") — migration 001311.
+// ---------------------------------------------------------------------------
+
+type academyModulesListArgs struct {
+	TrackID string `json:"track_id"`
+}
+
+func academyModuleOut(m *AcademyModule) map[string]any {
+	out := map[string]any{
+		"id":         uuidString(m.ID),
+		"track_id":   uuidString(m.TrackID),
+		"title":      m.Title,
+		"slug":       m.Slug,
+		"sort_order": m.SortOrder,
+	}
+	if m.Description != nil {
+		out["description"] = *m.Description
+	}
+
+	return out
+}
+
+// AcademyModulesListHandler implements academy.modules.list.
+func AcademyModulesListHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Academy == nil {
+			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+		}
+
+		var a academyModulesListArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		trackID, err := scanUUID(a.TrackID)
+		if err != nil {
+			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
+		}
+
+		modules, err := deps.Academy.ListModules(ctx, trackID)
+		if err != nil {
+			return errorToolResult("modules_list_failed", err.Error()), nil
+		}
+
+		out := make([]map[string]any, 0, len(modules))
+		for i := range modules {
+			out = append(out, academyModuleOut(&modules[i]))
+		}
+
+		return successToolResult(map[string]any{"modules": out, "total": len(out)}), nil
+	}
+}
+
+type academyModulesCreateArgs struct {
+	TrackID     string  `json:"track_id"`
+	Title       string  `json:"title"`
+	Slug        string  `json:"slug"`
+	Description *string `json:"description"`
+	SortOrder   int32   `json:"sort_order"`
+}
+
+// AcademyModulesCreateHandler implements academy.modules.create.
+func AcademyModulesCreateHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Academy == nil {
+			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+		}
+
+		var a academyModulesCreateArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+		if a.Title == "" {
+			return errorToolResult("invalid_arguments", "title is required"), nil
+		}
+
+		trackID, err := scanUUID(a.TrackID)
+		if err != nil {
+			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
+		}
+
+		m, err := deps.Academy.CreateModule(ctx, trackID, AcademyCreateModuleInput{
+			Title:       a.Title,
+			Slug:        a.Slug,
+			Description: a.Description,
+			SortOrder:   a.SortOrder,
+		})
+		if err != nil {
+			return errorToolResult("module_create_failed", err.Error()), nil
+		}
+
+		return successToolResult(map[string]any{"module": academyModuleOut(m)}), nil
+	}
+}
+
+type academyModulesUpdateArgs struct {
+	ModuleID    string  `json:"module_id"`
+	Title       *string `json:"title"`
+	Description *string `json:"description"`
+	SortOrder   *int32  `json:"sort_order"`
+}
+
+// AcademyModulesUpdateHandler implements academy.modules.update.
+func AcademyModulesUpdateHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Academy == nil {
+			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+		}
+
+		var a academyModulesUpdateArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		moduleID, err := scanUUID(a.ModuleID)
+		if err != nil {
+			return errorToolResult("invalid_module_id", "module_id is not a valid UUID"), nil
+		}
+
+		m, err := deps.Academy.UpdateModule(ctx, moduleID, AcademyUpdateModuleInput{
+			Title:       a.Title,
+			Description: a.Description,
+			SortOrder:   a.SortOrder,
+		})
+		if err != nil {
+			return errorToolResult("module_update_failed", err.Error()), nil
+		}
+
+		return successToolResult(map[string]any{"module": academyModuleOut(m)}), nil
+	}
+}
+
+type academyModulesReorderArgs struct {
+	TrackID   string   `json:"track_id"`
+	ModuleIDs []string `json:"module_ids"`
+}
+
+// AcademyModulesReorderHandler implements academy.modules.reorder —
+// position equals array index, applied through per-module updates.
+func AcademyModulesReorderHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Academy == nil {
+			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+		}
+
+		var a academyModulesReorderArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		if _, err := scanUUID(a.TrackID); err != nil {
+			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
+		}
+		if len(a.ModuleIDs) == 0 {
+			return errorToolResult("invalid_arguments", "module_ids must not be empty"), nil
+		}
+
+		for i, raw := range a.ModuleIDs {
+			moduleID, err := scanUUID(raw)
+			if err != nil {
+				return errorToolResult("invalid_module_id", fmt.Sprintf("module_ids[%d] is not a valid UUID", i)), nil
+			}
+
+			pos := int32(i)
+			if _, err := deps.Academy.UpdateModule(ctx, moduleID, AcademyUpdateModuleInput{SortOrder: &pos}); err != nil {
+				return errorToolResult("module_reorder_failed", err.Error()), nil
+			}
+		}
+
+		return successToolResult(map[string]any{"reordered": len(a.ModuleIDs)}), nil
+	}
+}
+
+type academyModulesDeleteArgs struct {
+	ModuleID string `json:"module_id"`
+}
+
+// AcademyModulesDeleteHandler implements academy.modules.delete.
+func AcademyModulesDeleteHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Academy == nil {
+			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+		}
+
+		var a academyModulesDeleteArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		moduleID, err := scanUUID(a.ModuleID)
+		if err != nil {
+			return errorToolResult("invalid_module_id", "module_id is not a valid UUID"), nil
+		}
+
+		if err := deps.Academy.DeleteModule(ctx, moduleID); err != nil {
+			return errorToolResult("module_delete_failed", err.Error()), nil
+		}
+
+		return successToolResult(map[string]any{"deleted": true, "module_id": a.ModuleID}), nil
+	}
+}

@@ -1040,6 +1040,66 @@ func (a *agentAcademyAdapter) ReorderLessons(ctx context.Context, entries []ai.A
 	return nil
 }
 
+func academyModuleToAI(m academy.Module) ai.AcademyModule {
+	return ai.AcademyModule{
+		ID:          m.ID,
+		TrackID:     m.TrackID,
+		Title:       m.Title,
+		Slug:        m.Slug,
+		Description: m.Description,
+		SortOrder:   m.SortOrder,
+	}
+}
+
+func (a *agentAcademyAdapter) ListModules(ctx context.Context, trackID pgtype.UUID) ([]ai.AcademyModule, error) {
+	mods, err := a.store.ListModulesByTrack(ctx, trackID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]ai.AcademyModule, 0, len(mods))
+	for _, m := range mods {
+		out = append(out, academyModuleToAI(m))
+	}
+
+	return out, nil
+}
+
+func (a *agentAcademyAdapter) CreateModule(ctx context.Context, trackID pgtype.UUID, input ai.AcademyCreateModuleInput) (*ai.AcademyModule, error) {
+	m, err := a.store.CreateModule(ctx, trackID, academy.CreateModuleInput{
+		Title:       input.Title,
+		Slug:        input.Slug,
+		Description: input.Description,
+		SortOrder:   input.SortOrder,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := academyModuleToAI(*m)
+
+	return &out, nil
+}
+
+func (a *agentAcademyAdapter) UpdateModule(ctx context.Context, id pgtype.UUID, input ai.AcademyUpdateModuleInput) (*ai.AcademyModule, error) {
+	m, err := a.store.UpdateModule(ctx, id, academy.UpdateModuleInput{
+		Title:       input.Title,
+		Description: input.Description,
+		SortOrder:   input.SortOrder,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := academyModuleToAI(*m)
+
+	return &out, nil
+}
+
+func (a *agentAcademyAdapter) DeleteModule(ctx context.Context, id pgtype.UUID) error {
+	return a.store.DeleteModule(ctx, id)
+}
+
 func academyTrackToAI(t academy.Track) ai.AcademyTrack {
 	return ai.AcademyTrack{
 		ID: t.ID,
