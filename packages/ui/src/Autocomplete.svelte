@@ -373,7 +373,7 @@
 			// keep it alive; the Dialog's own dismissal closes it.
 			if (!focused && !(sheetMode && open)) {
 				// Allow free-text entry when no option was selected.
-				if (allowFreeText && !selectedId && query.trim()) {
+				if (allowFreeText && query.trim()) {
 					onSelect({ id: query.trim(), label: query.trim() });
 					query = '';
 				}

@@ -50,6 +50,8 @@
 		compact?: boolean;
 		/** Open the option list in a modal sheet on every viewport (forwarded to Autocomplete). */
 		modal?: boolean;
+		/** Permit Enter/blur submission of values outside the option list. */
+		allowFreeText?: boolean;
 	}
 
 	let {
@@ -71,7 +73,8 @@
 		closeLabel,
 		openUp = false,
 		compact = false,
-		modal = false
+		modal = false,
+		allowFreeText = false
 	}: Props = $props();
 
 	// '' is not a usable Autocomplete item id (falsy = "no selection"), so
@@ -127,6 +130,7 @@
 	{openUp}
 	{compact}
 	{modal}
+	{allowFreeText}
 />
 {#if name}
 	<input type="hidden" {name} value={value ?? ''} />

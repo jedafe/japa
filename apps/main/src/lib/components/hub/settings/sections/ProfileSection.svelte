@@ -225,6 +225,7 @@
 			<span class="mb-1 block text-sm text-[var(--color-muted)]">{t('settings.profile.profession', 'Profession')}</span>
 			<AutocompleteSelect
 				options={profileProfessionOptions}
+				allowFreeText
 				value={form.values.profession}
 				ariaLabel={t('settings.profile.profession', 'Profession')}
 				onValueChange={(v) => form.set({ profession: v ?? '' })}
@@ -234,6 +235,7 @@
 			<span class="mb-1 block text-sm text-[var(--color-muted)]">{t('settings.profile.education', 'Education')}</span>
 			<AutocompleteSelect
 				options={profileEducationOptions}
+				allowFreeText
 				value={form.values.education}
 				ariaLabel={t('settings.profile.education', 'Education')}
 				onValueChange={(v) => form.set({ education: v ?? '' })}

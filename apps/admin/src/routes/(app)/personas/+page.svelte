@@ -185,19 +185,28 @@
 	// Eligible spaces are matched by spaces.slug in the orchestrator
 	// (internal/participation/service.go), so the picker stores slugs while
 	// displaying the human space name.
+	function resultSpaceSlug(item: { slug?: string; url?: string }): string {
+		return item.slug || item.url?.match(/\/spaces\/([^/?#]+)/)?.[1] || '';
+	}
+
 	async function spaceFetcher(q: string): Promise<AutocompleteItem[]> {
 		if (q.trim().length < 2) return [];
 		const res = await api<{
-			results?: { type: string; item: { id: string; name?: string; slug?: string; level?: string } }[];
+			results?: { type: string; item: { id: string; name?: string; slug?: string; level?: string; url?: string } }[];
 		}>(`/spaces/search?q=${encodeURIComponent(q.trim())}`);
 		if (!res.ok) return [];
-		return (res.data?.results ?? [])
-			.filter((r) => r.item?.slug)
-			.map((r) => ({
-				id: r.item.slug!,
-				label: r.item.name ?? r.item.slug!,
-				sublabel: r.item.level ? `${r.item.level} · ${r.item.slug}` : r.item.slug
-			}));
+		const items: AutocompleteItem[] = [];
+		for (const row of res.data?.results ?? []) {
+			const slug = resultSpaceSlug(row.item);
+			if (slug) {
+				items.push({
+					id: slug,
+					label: row.item.name ?? slug,
+					sublabel: row.item.level ? `${row.item.level} · ${slug}` : slug
+				});
+			}
+		}
+		return items;
 	}
 
 	// Geo assignment accepts either a UUID or slug. Searching by place name and
@@ -206,16 +215,20 @@
 	async function geoFetcher(q: string): Promise<AutocompleteItem[]> {
 		if (q.trim().length < 2) return [];
 		const res = await api<{
-			results?: { type: string; item: { name?: string; slug?: string; level?: string } }[];
+			results?: { type: string; item: { id?: string; name?: string; slug?: string; level?: string; url?: string } }[];
 		}>(`/spaces/search?q=${encodeURIComponent(q.trim())}&filter=${encodeURIComponent('level:country,state,city')}`);
 		if (!res.ok) return [];
 		return (res.data?.results ?? [])
-			.filter((r) => r.item?.slug && ['country', 'state', 'city'].includes(r.item.level ?? ''))
-			.map((r) => ({
-				id: r.item.slug!,
-				label: r.item.name ?? r.item.slug!,
-				sublabel: r.item.level ? `${r.item.level} · ${r.item.slug}` : r.item.slug
-			}));
+			.filter((r) => (resultSpaceSlug(r.item) || r.item?.id) && ['country', 'state', 'city'].includes(r.item.level ?? ''))
+			.map((r) => {
+				const slug = resultSpaceSlug(r.item);
+				const ref = slug || r.item.id!;
+				return {
+					id: ref,
+					label: r.item.name ?? ref,
+					sublabel: r.item.level ? `${r.item.level} · ${slug || ref}` : slug || ref
+				};
+			});
 	}
 
 	function rememberGeo(item: AutocompleteItem) {
@@ -1470,6 +1483,7 @@
 						id="edit-persona-profession"
 						bind:value={editForm.profession}
 						options={profileProfessionOptions}
+						allowFreeText
 						placeholder={t('personas.profession_placeholder', 'e.g. Immigration Consultant')}
 						class="w-full"
 					/>
@@ -1505,6 +1519,7 @@
 						id="edit-persona-education"
 						bind:value={editForm.education}
 						options={profileEducationOptions}
+						allowFreeText
 						placeholder={t('personas.education_placeholder', 'e.g. MSc, University of Lagos')}
 						class="w-full"
 					/>
