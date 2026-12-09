@@ -16,6 +16,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import FollowButton from '#lib/components/ui/FollowButton.svelte';
+	import { touchSessionActive } from '#lib/stores/inputMode.svelte.js';
 	import type { FollowableType } from '#lib/api/hub.js';
 
 	interface Props {
@@ -71,16 +72,26 @@
 	// anchor (keyboard/touch accessible, crawlable). On hover-capable
 	// devices the chip upgrades to a Bits UI LinkPreview during idle time —
 	// touch devices never pay the per-instance hover-card hydration cost.
-	let hoverable = $state(false);
+	//
+	// The media query alone is not sufficient gating: Samsung/OnePlus
+	// devices report a phantom virtual mouse as the primary pointer and
+	// iPadOS reports hover/fine for "desktop-class browsing", so millions
+	// of touch-primary devices pass `(hover: hover) and (pointer: fine)`.
+	// On those devices the hover card can open mid-gesture and swallow
+	// taps. `touchSessionActive()` flips true on the first real touch
+	// input, which both blocks the pending upgrade and reactively reverts
+	// already-upgraded chips back to plain anchors.
+	let mediaHoverable = $state(false);
+	const hoverable = $derived(mediaHoverable && !touchSessionActive());
 	onMount(() => {
 		if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
 		const ric = (window as { requestIdleCallback?: typeof window.requestIdleCallback })
 			.requestIdleCallback;
 		if (typeof ric === 'function') {
-			const id = ric(() => (hoverable = true), { timeout: 1500 });
+			const id = ric(() => (mediaHoverable = true), { timeout: 1500 });
 			return () => window.cancelIdleCallback?.(id);
 		}
-		const t = setTimeout(() => (hoverable = true), 800);
+		const t = setTimeout(() => (mediaHoverable = true), 800);
 		return () => clearTimeout(t);
 	});
 
@@ -178,7 +189,12 @@
 						: `/sources/${slug}`
 			: ''
 	);
-	const extHref = $derived(safeHttpUrl(externalHref));
+	// safeHttpUrl returns '' (not undefined) for missing/unsafe input, and
+	// '' is not nullish — `extHref ?? href` would otherwise collapse to ''
+	// for every chip without an external URL, rendering a dead href=""
+	// anchor on the touch/SSR path. Normalize to undefined so the internal
+	// entity href always wins when no external URL is set.
+	const extHref = $derived(safeHttpUrl(externalHref) || undefined);
 	const followType: FollowableType = $derived(
 		type === 'user'
 			? 'user'
@@ -327,6 +343,21 @@
 		if (href) goto(href);
 	}
 
+	// Plain-anchor clicks (touch sessions, pre-upgrade, no-JS hydration
+	// fallback): the chip often sits inside a clickable card, so bubbling
+	// must stop here — but stopping propagation also hides the click from
+	// SvelteKit's container-level router interception, which would turn
+	// every chip tap into a full page reload. Intercept unmodified clicks
+	// for client-side navigation instead; modified clicks (open-in-new-tab)
+	// and external targets keep their native behavior.
+	function onPlainAnchorClick(e: MouseEvent) {
+		e.stopPropagation();
+		if (extHref) return;
+		if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+		e.preventDefault();
+		if (href) goto(href);
+	}
+
 	const triggerClass = $derived(
 		classProp ??
 			(variant === 'row'
@@ -375,7 +406,7 @@
 		aria-label={name}
 		target={extHref ? '_blank' : undefined}
 		rel={extHref ? 'noopener noreferrer' : undefined}
-		onclick={(e) => e.stopPropagation()}
+		onclick={onPlainAnchorClick}
 	>
 		{#if trigger}
 			{@render trigger()}
