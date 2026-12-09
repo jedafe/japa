@@ -149,6 +149,7 @@ WHERE s.deleted_at IS NULL
  AND (@level::text = '' OR s.level = @level)
  AND (@region::text = '' OR s.region = @region)
  AND (@subregion::text = '' OR s.subregion = @subregion)
+ AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR s.subregion = ANY(@subregions::text[]))
  AND (@space_type_id::uuid IS NULL OR s.space_type_id = @space_type_id::uuid)
  -- member-created = custom level + has a creator + member-selectable type
  -- (category IS NOT NULL AND not university). University-typed spaces are
@@ -218,6 +219,7 @@ WHERE s.deleted_at IS NULL
  AND (@level::text = '' OR s.level = @level)
  AND (@region::text = '' OR s.region = @region)
  AND (@subregion::text = '' OR s.subregion = @subregion)
+ AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR s.subregion = ANY(@subregions::text[]))
  AND (@space_type_id::uuid IS NULL OR s.space_type_id = @space_type_id::uuid)
  -- @member_created mirrors ListSpacesPaginated (member-created spaces only).
  AND (@member_created::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
@@ -436,6 +438,7 @@ WHERE s.deleted_at IS NULL
  AND (@level::text = '' OR s.level = @level)
  AND (@region::text = '' OR s.region = @region)
  AND (@subregion::text = '' OR s.subregion = @subregion)
+ AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR s.subregion = ANY(@subregions::text[]))
  -- @member_created mirrors ListSpacesPaginated (member-created spaces only).
  AND (@member_created::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
  AND (
@@ -488,6 +491,7 @@ WHERE s.deleted_at IS NULL
  AND (@level::text = '' OR s.level = @level)
  AND (@region::text = '' OR s.region = @region)
  AND (@subregion::text = '' OR s.subregion = @subregion)
+ AND (coalesce(cardinality(@subregions::text[]), 0) = 0 OR s.subregion = ANY(@subregions::text[]))
  -- @member_created mirrors ListSpacesByParentPaginated.
  AND (@member_created::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
  AND (
@@ -594,6 +598,10 @@ LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
  AND cfv.field_id = '00000000-0000-0000-0000-000000000090'::uuid
 WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
  AND sps.parent_space_id = @ancestor_space_id
+ -- @level further narrows to a hierarchy level — geo resolvers pass it so
+ -- member-created custom spaces never leak into state/city pickers (§30);
+ -- '' keeps the unfiltered behavior for types like university.
+ AND (@level::text = '' OR s.level = @level)
  AND (@search::text = ''
  OR s.name ILIKE '%' || @search || '%'
  OR s.slug ILIKE '%' || @search || '%'
@@ -619,6 +627,8 @@ LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
  AND cfv.field_id = '00000000-0000-0000-0000-000000000090'::uuid
 WHERE s.space_type_id = @space_type_id AND s.deleted_at IS NULL
  AND sps.parent_space_id = @ancestor_space_id
+ -- @level mirrors ListSpacesByAncestorAndType.
+ AND (@level::text = '' OR s.level = @level)
  AND (@search::text = ''
  OR s.name ILIKE '%' || @search || '%'
  OR s.slug ILIKE '%' || @search || '%'

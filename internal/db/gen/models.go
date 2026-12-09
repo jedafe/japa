@@ -455,6 +455,19 @@ type AffiliateProviderClick struct {
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
+type AgentOperationIdempotency struct {
+	ID                pgtype.UUID        `json:"id"`
+	UserID            pgtype.UUID        `json:"user_id"`
+	ToolName          string             `json:"tool_name"`
+	ClientOperationID string             `json:"client_operation_id"`
+	RequestHash       string             `json:"request_hash"`
+	Status            string             `json:"status"`
+	ResponseContent   json.RawMessage    `json:"response_content"`
+	ResponseMetadata  json.RawMessage    `json:"response_metadata"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+}
+
 type AiAgentSession struct {
 	ID             pgtype.UUID        `json:"id"`
 	UserID         pgtype.UUID        `json:"user_id"`

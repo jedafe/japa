@@ -514,11 +514,12 @@ WHERE s.deleted_at IS NULL
  AND ($4::text = '' OR s.level = $4)
  AND ($5::text = '' OR s.region = $5)
  AND ($6::text = '' OR s.subregion = $6)
- AND ($7::uuid IS NULL OR s.space_type_id = $7::uuid)
+ AND (coalesce(cardinality($7::text[]), 0) = 0 OR s.subregion = ANY($7::text[]))
+ AND ($8::uuid IS NULL OR s.space_type_id = $8::uuid)
  -- @member_created mirrors ListSpacesPaginated (member-created spaces only).
- AND ($8::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
+ AND ($9::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
  -- @within mirrors ListSpacesPaginated (junction + parent_id subtree).
- AND ($9::text = '' OR EXISTS (
+ AND ($10::text = '' OR EXISTS (
  SELECT 1
  FROM (
  SELECT parent_space_id AS pid FROM space_parent_spaces WHERE space_id = s.id
@@ -528,9 +529,9 @@ WHERE s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (LOWER(g.slug) = LOWER($9) AND g.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(gp.slug) = LOWER($9) AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(ggp.slug) = LOWER($9) AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($10) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($10) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($10) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
  -- §80 wiki-only types (attraction) are browsable through the wiki
  -- directory only — never the member-facing /spaces listing.
@@ -538,7 +539,7 @@ WHERE s.deleted_at IS NULL
  SELECT 1 FROM space_types st WHERE st.id = s.space_type_id AND st.wiki_only
  )
  AND (
- $10::bool = false
+ $11::bool = false
  OR (
  $1::uuid IS NOT NULL
  AND EXISTS (
@@ -556,6 +557,7 @@ type CountSpacesParams struct {
 	Level         string      `json:"level"`
 	Region        string      `json:"region"`
 	Subregion     string      `json:"subregion"`
+	Subregions    []string    `json:"subregions"`
 	SpaceTypeID   pgtype.UUID `json:"space_type_id"`
 	MemberCreated bool        `json:"member_created"`
 	Within        string      `json:"within"`
@@ -571,6 +573,7 @@ func (q *Queries) CountSpaces(ctx context.Context, arg CountSpacesParams) (int64
 		arg.Level,
 		arg.Region,
 		arg.Subregion,
+		arg.Subregions,
 		arg.SpaceTypeID,
 		arg.MemberCreated,
 		arg.Within,
@@ -590,20 +593,28 @@ LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
  AND cfv.field_id = '00000000-0000-0000-0000-000000000090'::uuid
 WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  AND sps.parent_space_id = $2
- AND ($3::text = ''
- OR s.name ILIKE '%' || $3 || '%'
- OR s.slug ILIKE '%' || $3 || '%'
- OR cfv.value_text ILIKE '%' || $3 || '%')
+ -- @level mirrors ListSpacesByAncestorAndType.
+ AND ($3::text = '' OR s.level = $3)
+ AND ($4::text = ''
+ OR s.name ILIKE '%' || $4 || '%'
+ OR s.slug ILIKE '%' || $4 || '%'
+ OR cfv.value_text ILIKE '%' || $4 || '%')
 `
 
 type CountSpacesByAncestorAndTypeParams struct {
 	SpaceTypeID     pgtype.UUID `json:"space_type_id"`
 	AncestorSpaceID pgtype.UUID `json:"ancestor_space_id"`
+	Level           string      `json:"level"`
 	Search          string      `json:"search"`
 }
 
 func (q *Queries) CountSpacesByAncestorAndType(ctx context.Context, arg CountSpacesByAncestorAndTypeParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countSpacesByAncestorAndType, arg.SpaceTypeID, arg.AncestorSpaceID, arg.Search)
+	row := q.db.QueryRow(ctx, countSpacesByAncestorAndType,
+		arg.SpaceTypeID,
+		arg.AncestorSpaceID,
+		arg.Level,
+		arg.Search,
+	)
 	var total int64
 	err := row.Scan(&total)
 	return total, err
@@ -651,10 +662,11 @@ WHERE s.deleted_at IS NULL
  AND ($5::text = '' OR s.level = $5)
  AND ($6::text = '' OR s.region = $6)
  AND ($7::text = '' OR s.subregion = $7)
+ AND (coalesce(cardinality($8::text[]), 0) = 0 OR s.subregion = ANY($8::text[]))
  -- @member_created mirrors ListSpacesByParentPaginated.
- AND ($8::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
+ AND ($9::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
  AND (
- $9::bool = false
+ $10::bool = false
  OR (
  $2::uuid IS NOT NULL
  AND EXISTS (
@@ -673,6 +685,7 @@ type CountSpacesByParentParams struct {
 	Level         string      `json:"level"`
 	Region        string      `json:"region"`
 	Subregion     string      `json:"subregion"`
+	Subregions    []string    `json:"subregions"`
 	MemberCreated bool        `json:"member_created"`
 	JoinedOnly    bool        `json:"joined_only"`
 }
@@ -687,6 +700,7 @@ func (q *Queries) CountSpacesByParent(ctx context.Context, arg CountSpacesByPare
 		arg.Level,
 		arg.Region,
 		arg.Subregion,
+		arg.Subregions,
 		arg.MemberCreated,
 		arg.JoinedOnly,
 	)
@@ -4089,26 +4103,31 @@ LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
  AND cfv.field_id = '00000000-0000-0000-0000-000000000090'::uuid
 WHERE s.space_type_id = $1 AND s.deleted_at IS NULL
  AND sps.parent_space_id = $2
- AND ($3::text = ''
- OR s.name ILIKE '%' || $3 || '%'
- OR s.slug ILIKE '%' || $3 || '%'
- OR cfv.value_text ILIKE '%' || $3 || '%')
+ -- @level further narrows to a hierarchy level — geo resolvers pass it so
+ -- member-created custom spaces never leak into state/city pickers (§30);
+ -- '' keeps the unfiltered behavior for types like university.
+ AND ($3::text = '' OR s.level = $3)
+ AND ($4::text = ''
+ OR s.name ILIKE '%' || $4 || '%'
+ OR s.slug ILIKE '%' || $4 || '%'
+ OR cfv.value_text ILIKE '%' || $4 || '%')
 ORDER BY
- CASE WHEN $4::text = 'name' THEN s.name ELSE NULL END ASC,
- CASE WHEN $4::text = 'name_desc' THEN s.name ELSE NULL END DESC,
+ CASE WHEN $5::text = 'name' THEN s.name ELSE NULL END ASC,
+ CASE WHEN $5::text = 'name_desc' THEN s.name ELSE NULL END DESC,
  CASE
- WHEN $4::text = 'members' THEN s.member_count
- WHEN $4::text = 'followers' THEN s.follower_count
- WHEN $4::text = 'posts' THEN s.post_count
+ WHEN $5::text = 'members' THEN s.member_count
+ WHEN $5::text = 'followers' THEN s.follower_count
+ WHEN $5::text = 'posts' THEN s.post_count
  ELSE NULL
  END DESC,
  s.created_at DESC, s.id DESC
-LIMIT $6 OFFSET $5
+LIMIT $7 OFFSET $6
 `
 
 type ListSpacesByAncestorAndTypeParams struct {
 	SpaceTypeID     pgtype.UUID `json:"space_type_id"`
 	AncestorSpaceID pgtype.UUID `json:"ancestor_space_id"`
+	Level           string      `json:"level"`
 	Search          string      `json:"search"`
 	Sort            string      `json:"sort"`
 	OffsetVal       int32       `json:"offset_val"`
@@ -4155,6 +4174,7 @@ func (q *Queries) ListSpacesByAncestorAndType(ctx context.Context, arg ListSpace
 	rows, err := q.db.Query(ctx, listSpacesByAncestorAndType,
 		arg.SpaceTypeID,
 		arg.AncestorSpaceID,
+		arg.Level,
 		arg.Search,
 		arg.Sort,
 		arg.OffsetVal,
@@ -4655,10 +4675,11 @@ WHERE s.deleted_at IS NULL
  AND ($5::text = '' OR s.level = $5)
  AND ($6::text = '' OR s.region = $6)
  AND ($7::text = '' OR s.subregion = $7)
+ AND (coalesce(cardinality($8::text[]), 0) = 0 OR s.subregion = ANY($8::text[]))
  -- @member_created mirrors ListSpacesPaginated (member-created spaces only).
- AND ($8::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
+ AND ($9::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
  AND (
- $9::bool = false
+ $10::bool = false
  OR (
  $2::uuid IS NOT NULL
  AND EXISTS (
@@ -4668,17 +4689,17 @@ WHERE s.deleted_at IS NULL
  )
  )
 ORDER BY
- CASE WHEN $10::text = 'name' THEN s.name ELSE NULL END ASC,
- CASE WHEN $10::text = 'name_desc' THEN s.name ELSE NULL END DESC,
+ CASE WHEN $11::text = 'name' THEN s.name ELSE NULL END ASC,
+ CASE WHEN $11::text = 'name_desc' THEN s.name ELSE NULL END DESC,
  CASE
- WHEN $10::text = 'members' THEN s.member_count
- WHEN $10::text = 'followers' THEN s.follower_count
- WHEN $10::text = 'posts' THEN s.post_count
+ WHEN $11::text = 'members' THEN s.member_count
+ WHEN $11::text = 'followers' THEN s.follower_count
+ WHEN $11::text = 'posts' THEN s.post_count
  ELSE NULL
  END DESC,
- CASE WHEN $10::text = 'activity' THEN s.updated_at ELSE NULL END DESC,
+ CASE WHEN $11::text = 'activity' THEN s.updated_at ELSE NULL END DESC,
  s.name ASC, s.id ASC
-LIMIT $12 OFFSET $11
+LIMIT $13 OFFSET $12
 `
 
 type ListSpacesByParentPaginatedParams struct {
@@ -4689,6 +4710,7 @@ type ListSpacesByParentPaginatedParams struct {
 	Level         string      `json:"level"`
 	Region        string      `json:"region"`
 	Subregion     string      `json:"subregion"`
+	Subregions    []string    `json:"subregions"`
 	MemberCreated bool        `json:"member_created"`
 	JoinedOnly    bool        `json:"joined_only"`
 	Sort          string      `json:"sort"`
@@ -4740,6 +4762,7 @@ func (q *Queries) ListSpacesByParentPaginated(ctx context.Context, arg ListSpace
 		arg.Level,
 		arg.Region,
 		arg.Subregion,
+		arg.Subregions,
 		arg.MemberCreated,
 		arg.JoinedOnly,
 		arg.Sort,
@@ -5098,13 +5121,14 @@ WHERE s.deleted_at IS NULL
  AND ($4::text = '' OR s.level = $4)
  AND ($5::text = '' OR s.region = $5)
  AND ($6::text = '' OR s.subregion = $6)
- AND ($7::uuid IS NULL OR s.space_type_id = $7::uuid)
+ AND (coalesce(cardinality($7::text[]), 0) = 0 OR s.subregion = ANY($7::text[]))
+ AND ($8::uuid IS NULL OR s.space_type_id = $8::uuid)
  -- member-created = custom level + has a creator + member-selectable type
  -- (category IS NOT NULL AND not university). University-typed spaces are
  -- primary like geo regardless of creator (§05 amendment).
- AND ($8::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
+ AND ($9::bool = false OR (s.level = 'custom' AND s.creator_user_id IS NOT NULL))
  -- @within mirrors ListSpacesByTypePaginated (junction + parent_id subtree).
- AND ($9::text = '' OR EXISTS (
+ AND ($10::text = '' OR EXISTS (
  SELECT 1
  FROM (
  SELECT parent_space_id AS pid FROM space_parent_spaces WHERE space_id = s.id
@@ -5114,9 +5138,9 @@ WHERE s.deleted_at IS NULL
  JOIN spaces g ON g.id = links.pid AND g.deleted_at IS NULL
  LEFT JOIN spaces gp ON gp.id = g.parent_id AND gp.deleted_at IS NULL
  LEFT JOIN spaces ggp ON ggp.id = gp.parent_id AND ggp.deleted_at IS NULL
- WHERE (LOWER(g.slug) = LOWER($9) AND g.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(gp.slug) = LOWER($9) AND gp.level IN ('country', 'state', 'city', 'region'))
- OR (LOWER(ggp.slug) = LOWER($9) AND ggp.level IN ('country', 'state', 'city', 'region'))
+ WHERE (LOWER(g.slug) = LOWER($10) AND g.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(gp.slug) = LOWER($10) AND gp.level IN ('country', 'state', 'city', 'region'))
+ OR (LOWER(ggp.slug) = LOWER($10) AND ggp.level IN ('country', 'state', 'city', 'region'))
  ))
  -- §80 wiki-only types (attraction) are browsable through the wiki
  -- directory only — never the member-facing /spaces listing.
@@ -5124,7 +5148,7 @@ WHERE s.deleted_at IS NULL
  SELECT 1 FROM space_types st WHERE st.id = s.space_type_id AND st.wiki_only
  )
  AND (
- $10::bool = false
+ $11::bool = false
  OR (
  $1::uuid IS NOT NULL
  AND EXISTS (
@@ -5134,17 +5158,17 @@ WHERE s.deleted_at IS NULL
  )
  )
 ORDER BY
- CASE WHEN $11::text = 'name' THEN s.name ELSE NULL END ASC,
- CASE WHEN $11::text = 'name_desc' THEN s.name ELSE NULL END DESC,
+ CASE WHEN $12::text = 'name' THEN s.name ELSE NULL END ASC,
+ CASE WHEN $12::text = 'name_desc' THEN s.name ELSE NULL END DESC,
  CASE
- WHEN $11::text = 'members' THEN s.member_count
- WHEN $11::text = 'followers' THEN s.follower_count
- WHEN $11::text = 'posts' THEN s.post_count
+ WHEN $12::text = 'members' THEN s.member_count
+ WHEN $12::text = 'followers' THEN s.follower_count
+ WHEN $12::text = 'posts' THEN s.post_count
  ELSE NULL
  END DESC,
- CASE WHEN $11::text = 'activity' THEN s.updated_at ELSE NULL END DESC,
+ CASE WHEN $12::text = 'activity' THEN s.updated_at ELSE NULL END DESC,
  s.created_at DESC, s.id DESC
-LIMIT $13 OFFSET $12
+LIMIT $14 OFFSET $13
 `
 
 type ListSpacesPaginatedParams struct {
@@ -5154,6 +5178,7 @@ type ListSpacesPaginatedParams struct {
 	Level         string      `json:"level"`
 	Region        string      `json:"region"`
 	Subregion     string      `json:"subregion"`
+	Subregions    []string    `json:"subregions"`
 	SpaceTypeID   pgtype.UUID `json:"space_type_id"`
 	MemberCreated bool        `json:"member_created"`
 	Within        string      `json:"within"`
@@ -5219,6 +5244,7 @@ func (q *Queries) ListSpacesPaginated(ctx context.Context, arg ListSpacesPaginat
 		arg.Level,
 		arg.Region,
 		arg.Subregion,
+		arg.Subregions,
 		arg.SpaceTypeID,
 		arg.MemberCreated,
 		arg.Within,

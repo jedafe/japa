@@ -129,7 +129,9 @@ func (r *universityResolver) Search(ctx context.Context, query string, filters m
 			continue
 		}
 
-		rows, err := r.svc.ListSpacesByAncestorAndType(ctx, typeID, ancestorID, query, spaceSortArg(filters), limit, offset)
+		// No level constraint: member-created university-typed spaces are
+		// legitimate comparison items, unlike geo entity types (§05/§30).
+		rows, err := r.svc.ListSpacesByAncestorAndType(ctx, typeID, ancestorID, query, "", spaceSortArg(filters), limit, offset)
 		if err != nil {
 			return nil, fmt.Errorf("searching universities: %w", err)
 		}
@@ -202,7 +204,7 @@ func (r *universityResolver) Count(ctx context.Context, query string, filters ma
 			continue
 		}
 
-		total, err := r.svc.CountSpacesByAncestorAndType(ctx, typeID, ancestorID, query)
+		total, err := r.svc.CountSpacesByAncestorAndType(ctx, typeID, ancestorID, query, "")
 		if err != nil {
 			return -1, fmt.Errorf("counting universities: %w", err)
 		}

@@ -147,7 +147,9 @@ func (r *spaceTypeResolver) Search(ctx context.Context, query string, filters ma
 		region := parseStringFilter(filters, "region")
 		subregion := parseStringFilter(filters, "subregion")
 
-		rows, err := r.svc.ListSpacesByTypePaginated(ctx, typeID, search, "", region, subregion, "", "", false, spaceSortArg(filters), limit, offset)
+		// level='country' confines the comparison pool to primary geo spaces —
+		// member-created custom spaces typed as country are never items (§30).
+		rows, err := r.svc.ListSpacesByTypePaginated(ctx, typeID, search, "", region, subregion, "", "country", false, spaceSortArg(filters), limit, offset)
 		if err != nil {
 			return nil, fmt.Errorf("searching %s: %w", r.entityType, err)
 		}
@@ -156,14 +158,14 @@ func (r *spaceTypeResolver) Search(ctx context.Context, query string, filters ma
 	case "state":
 		countryID := parseUUIDFilter(filters, "country_id")
 		if !countryID.Valid {
-			rows, err := r.svc.ListSpacesByTypePaginated(ctx, typeID, search, "", "", "", "", "", false, spaceSortArg(filters), limit, offset)
+			rows, err := r.svc.ListSpacesByTypePaginated(ctx, typeID, search, "", "", "", "", "state", false, spaceSortArg(filters), limit, offset)
 			if err != nil {
 				return nil, fmt.Errorf("searching %s: %w", r.entityType, err)
 			}
 
 			items = rows
 		} else {
-			rows, err := r.svc.ListSpacesByAncestorAndType(ctx, typeID, countryID, search, spaceSortArg(filters), limit, offset)
+			rows, err := r.svc.ListSpacesByAncestorAndType(ctx, typeID, countryID, search, "state", spaceSortArg(filters), limit, offset)
 			if err != nil {
 				return nil, fmt.Errorf("searching %s: %w", r.entityType, err)
 			}
@@ -173,14 +175,14 @@ func (r *spaceTypeResolver) Search(ctx context.Context, query string, filters ma
 	case "city":
 		stateID := parseUUIDFilter(filters, "state_id")
 		if !stateID.Valid {
-			rows, err := r.svc.ListSpacesByTypePaginated(ctx, typeID, search, "", "", "", "", "", false, spaceSortArg(filters), limit, offset)
+			rows, err := r.svc.ListSpacesByTypePaginated(ctx, typeID, search, "", "", "", "", "city", false, spaceSortArg(filters), limit, offset)
 			if err != nil {
 				return nil, fmt.Errorf("searching %s: %w", r.entityType, err)
 			}
 
 			items = rows
 		} else {
-			rows, err := r.svc.ListSpacesByAncestorAndType(ctx, typeID, stateID, search, spaceSortArg(filters), limit, offset)
+			rows, err := r.svc.ListSpacesByAncestorAndType(ctx, typeID, stateID, search, "city", spaceSortArg(filters), limit, offset)
 			if err != nil {
 				return nil, fmt.Errorf("searching %s: %w", r.entityType, err)
 			}
@@ -246,21 +248,21 @@ func (r *spaceTypeResolver) Count(ctx context.Context, query string, filters map
 		region := parseStringFilter(filters, "region")
 		subregion := parseStringFilter(filters, "subregion")
 
-		return r.svc.CountSpacesByType(ctx, typeID, search, "", region, subregion, "", "", false)
+		return r.svc.CountSpacesByType(ctx, typeID, search, "", region, subregion, "", "country", false)
 	case "state":
 		countryID := parseUUIDFilter(filters, "country_id")
 		if !countryID.Valid {
-			return r.svc.CountSpacesByType(ctx, typeID, search, "", "", "", "", "", false)
+			return r.svc.CountSpacesByType(ctx, typeID, search, "", "", "", "", "state", false)
 		}
 
-		return r.svc.CountSpacesByAncestorAndType(ctx, typeID, countryID, search)
+		return r.svc.CountSpacesByAncestorAndType(ctx, typeID, countryID, search, "state")
 	case "city":
 		stateID := parseUUIDFilter(filters, "state_id")
 		if !stateID.Valid {
-			return r.svc.CountSpacesByType(ctx, typeID, search, "", "", "", "", "", false)
+			return r.svc.CountSpacesByType(ctx, typeID, search, "", "", "", "", "city", false)
 		}
 
-		return r.svc.CountSpacesByAncestorAndType(ctx, typeID, stateID, search)
+		return r.svc.CountSpacesByAncestorAndType(ctx, typeID, stateID, search, "city")
 	default:
 		return r.svc.CountSpacesByType(ctx, typeID, search, "", "", "", "", "", false)
 	}
