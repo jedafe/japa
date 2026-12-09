@@ -532,9 +532,11 @@ func TestIntelChain_EditorialOverrideIntegration(t *testing.T) {
 }
 
 // TestIntelChain_EditorialOverrideCreatePath verifies the promoter review
-// path: when no existing scholarship exists and confidence is too low, a
-// scholarship projection row is inserted with guide_id NULL and the intel
-// record is routed to review_required. No contents row is created.
+// path: when no existing scholarship exists and confidence is too low, the
+// projection is created under the guide-stub invariant — a draft editorial
+// wrapper (never published, never indexable) linked through
+// scholarships.guide_id — and the intel record is routed to
+// review_required.
 func TestIntelChain_EditorialOverrideCreatePath(t *testing.T) {
 	t.Parallel()
 
@@ -569,9 +571,24 @@ func TestIntelChain_EditorialOverrideCreatePath(t *testing.T) {
 	if res.Action != promoter.ActionCreated {
 		t.Fatalf("Action = %q, want %q", res.Action, promoter.ActionCreated)
 	}
-	// Low-confidence/untrusted: promoter must NOT create a contents row.
-	if len(store.createContentCalls) != 0 {
-		t.Fatalf("expected 0 CreateContent calls, got %d", len(store.createContentCalls))
+	// Stub invariant (§73): even the low-confidence review path creates
+	// exactly one draft editorial wrapper — never published, never
+	// indexable — so editors enrich it instead of starting blank.
+	if len(store.createContentCalls) != 1 {
+		t.Fatalf("review path must create exactly one draft stub; got %d", len(store.createContentCalls))
+	}
+
+	stub := store.createContentCalls[0]
+	if stub.Status != "draft" {
+		t.Errorf("stub status = %q, want draft", stub.Status)
+	}
+
+	if stub.SeoIndexable {
+		t.Errorf("stub must not be seo_indexable")
+	}
+
+	if stub.PublishedAt.Valid {
+		t.Errorf("stub must not carry published_at")
 	}
 
 	if len(store.createScholarshipCalls) != 1 {
@@ -579,8 +596,8 @@ func TestIntelChain_EditorialOverrideCreatePath(t *testing.T) {
 	}
 
 	sch := store.createScholarshipCalls[0]
-	if sch.GuideID.Valid {
-		t.Errorf("review scholarship guide_id must be NULL, got %v", sch.GuideID)
+	if !sch.GuideID.Valid {
+		t.Errorf("guide_id must link the draft stub on the review path")
 	}
 
 	if sch.VerificationStatus != "needs_review" {
