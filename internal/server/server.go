@@ -3000,7 +3000,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	aiHandlers.SetPreflight(aiPreflight)
 
 	contentCreatorBridge := &agentContentCreatorBridge{svc: contentService}
-	contentUpdaterBridge := &agentContentUpdaterBridge{svc: contentService}
+	contentUpdaterBridge := &agentContentUpdaterBridge{svc: contentService, perms: rbacResolver}
 
 	// Phase 9: the users service is needed for the user.* AI tools. It is
 	// constructed here (before the agent deps wiring) because the agent

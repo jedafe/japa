@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -74,12 +75,39 @@ func (s *Store) TryStartOperation(ctx context.Context, userID pgtype.UUID, toolN
 		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
 		userID, toolName, opID).
 		Scan(&rec.RequestHash, &rec.Status, &content, &meta)
+	if err == pgx.ErrNoRows {
+		// The row vanished between our conflicting INSERT and this SELECT —
+		// the first owner abandoned (or the sweep reclaimed) mid-handshake.
+		// Retrying the insert re-establishes protection; falling through
+		// unprotected would duplicate the very write the key exists to
+		// guard.
+		tag, err = s.write.Exec(ctx, `
+			INSERT INTO public.agent_operation_idempotency
+				(user_id, tool_name, client_operation_id, request_hash, status)
+			VALUES ($1, $2, $3, $4, 'in_progress')
+			ON CONFLICT (user_id, tool_name, client_operation_id) DO NOTHING`,
+			userID, toolName, opID, hash)
+		if err != nil {
+			return nil, false, fmt.Errorf("restarting idempotent operation: %w", err)
+		}
+		if tag.RowsAffected() == 1 {
+			return nil, true, nil
+		}
+
+		// A concurrent retry won the re-insert — read its row and treat
+		// this as a conflict.
+		err = s.write.QueryRow(ctx, `
+			SELECT request_hash, status, response_content, response_metadata
+			FROM public.agent_operation_idempotency
+			WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
+			userID, toolName, opID).
+			Scan(&rec.RequestHash, &rec.Status, &content, &meta)
+	}
 	if err != nil {
 		if err == pgx.ErrNoRows {
-			// Row vanished between insert-conflict and select (concurrent
-			// abandon). Treat as owned=false with no record; the executor
-			// falls back to direct dispatch.
-			return nil, false, nil
+			// Extremely narrow residual race — fail closed rather than
+			// execute without protection.
+			return nil, false, fmt.Errorf("idempotent operation row unstable for %q", opID)
 		}
 		return nil, false, fmt.Errorf("reading idempotent operation: %w", err)
 	}
@@ -146,7 +174,12 @@ func clientOperationID(args json.RawMessage) string {
 // semantically identical payloads hash identically regardless of key order.
 func hashRequestArgs(args json.RawMessage) string {
 	var m map[string]any
-	if json.Unmarshal(args, &m) != nil {
+	// UseNumber preserves integer precision: float64 decoding rounds
+	// integers beyond 2^53, which could collide two distinct payloads into
+	// one hash — replaying the wrong cached response.
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.UseNumber()
+	if dec.Decode(&m) != nil {
 		m = map[string]any{}
 	}
 	delete(m, "client_operation_id")
@@ -178,6 +211,8 @@ func canonicalJSON(v any) string {
 		}
 
 		return out + "}"
+	case json.Number:
+		return t.String()
 	case []any:
 		out := "["
 		for i, e := range t {

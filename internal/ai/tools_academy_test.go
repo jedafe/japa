@@ -253,3 +253,16 @@ func TestAcademyModulesReorderValidatesBeforeWriting(t *testing.T) {
 		t.Fatalf("validation must complete before any write: %v positions written", store.updatedPos)
 	}
 }
+
+func TestAcademyModulesCreateRejectsUnderivableSlug(t *testing.T) {
+	store := &stubAcademyStore{module: &AcademyModule{}}
+	h := AcademyModulesCreateHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111","title":"!!!"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "invalid_arguments" {
+		t.Fatalf("punctuation-only title must fail validation, got %v", out)
+	}
+}

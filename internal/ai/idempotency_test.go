@@ -54,3 +54,30 @@ func TestCanonicalJSONNestedOrdering(t *testing.T) {
 		t.Fatalf("got %s want %s", got, want)
 	}
 }
+
+func TestHashRequestArgsLargeIntegerPrecision(t *testing.T) {
+	// 2^53+1 rounds to 2^53+2 in float64 — with plain Unmarshal these two
+	// distinct payloads would collide into one hash and replay the wrong
+	// cached response.
+	h1 := hashRequestArgs(json.RawMessage(`{"n":9007199254740993}`))
+	h2 := hashRequestArgs(json.RawMessage(`{"n":9007199254740995}`))
+	if h1 == h2 {
+		t.Fatal("distinct large integers must not collide in the payload hash")
+	}
+}
+
+func TestHashRequestArgsKeyOrderInvariant(t *testing.T) {
+	h1 := hashRequestArgs(json.RawMessage(`{"a":1,"b":"x"}`))
+	h2 := hashRequestArgs(json.RawMessage(`{"b":"x","a":1}`))
+	if h1 != h2 {
+		t.Fatal("key ordering must not affect the hash")
+	}
+}
+
+func TestHashRequestArgsExcludesOperationKey(t *testing.T) {
+	h1 := hashRequestArgs(json.RawMessage(`{"a":1}`))
+	h2 := hashRequestArgs(json.RawMessage(`{"a":1,"client_operation_id":"op-1"}`))
+	if h1 != h2 {
+		t.Fatal("client_operation_id must be excluded from the hash")
+	}
+}

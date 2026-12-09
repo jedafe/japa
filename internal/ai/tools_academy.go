@@ -588,6 +588,9 @@ func AcademyModulesCreateHandler(deps *ToolDeps) ToolHandler {
 		if slug == "" {
 			slug = academySlugify(a.Title)
 		}
+		if slug == "" {
+			return errorToolResult("invalid_arguments", "slug could not be derived from the title; provide slug explicitly"), nil
+		}
 
 		m, err := deps.Academy.CreateModule(ctx, trackID, AcademyCreateModuleInput{
 			Title:       a.Title,

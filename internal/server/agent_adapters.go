@@ -238,7 +238,8 @@ func (b *agentContentCreatorBridge) create(ctx context.Context, input ai.Content
 // agentContentUpdaterBridge adapts content.Service.UpdateContent to the
 // ai.ContentUpdater function type.
 type agentContentUpdaterBridge struct {
-	svc *content.Service
+	svc   *content.Service
+	perms hitlBypassChecker
 }
 
 func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, editedBy pgtype.UUID, input ai.ContentUpdateInput) (ai.ContentUpdateRow, error) {
@@ -266,6 +267,16 @@ func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, edite
 		featuredImageID = *input.FeaturedImageID
 	}
 
+	// Edit-window parity with REST (internal/content/handlers.go): the
+	// window is bypassed only for super admins and content.edit_any
+	// holders. Passing true unconditionally let ordinary users edit
+	// through the agent after their edit window expired — more privilege
+	// than the same user has in the UI.
+	bypassEditWindow := false
+	if b.perms != nil {
+		bypassEditWindow = b.perms.HasPermission(ctx, editedBy, "content.edit_any")
+	}
+
 	row, err := b.svc.UpdateContent(ctx, contentID, editedBy, content.UpdateContentInput{
 		Title:           derefStr(input.Title),
 		Slug:            derefStr(input.Slug),
@@ -280,7 +291,7 @@ func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, edite
 		SeoIndexable:    input.SeoIndexable,
 		FeaturedImageID: featuredImageID,
 		Visibility:      derefStr(input.Visibility),
-	}, true) // bypassEditWindow: the agent operates on behalf of the user
+	}, bypassEditWindow)
 	if err != nil {
 		return ai.ContentUpdateRow{}, err
 	}
