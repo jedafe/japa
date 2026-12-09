@@ -1025,6 +1025,11 @@ func TestComputeRollup_IncludesTemplateGroupFields(t *testing.T) {
 		t.Fatalf("create child template: %v", err)
 	}
 
+	// A hidden same-key field in the category group must not own the emitted
+	// metadata ahead of the visible template field it shadows.
+	mk(`INSERT INTO custom_fields (group_id,key,label,field_type,section,position,show_in_frontend)
+		VALUES ($1,'milk_1l','Hidden Milk','number','groceries',0,false) RETURNING id`, childCatGroup)
+
 	milkField := mk(`INSERT INTO custom_fields (group_id,key,label,field_type,section,position)
 		VALUES ($1,'milk_1l','Milk 1L','price_range','groceries',0) RETURNING id`, tmplGroup)
 

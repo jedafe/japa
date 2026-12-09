@@ -1182,7 +1182,7 @@ func (s *Service) computeRollup(ctx context.Context, userID, spaceID, spaceTypeI
 			}
 
 			for _, f := range fields {
-				if !rollupFieldTypes[f.FieldType] {
+				if !f.ShowInFrontend || !rollupFieldTypes[f.FieldType] {
 					continue
 				}
 				// §80 Wiki Topic Pages — the reserved `quick_facts` section
@@ -1398,7 +1398,7 @@ func (s *Service) computePageRollup(ctx context.Context, userID, spaceID pgtype.
 		}
 
 		for _, f := range fields {
-			if !rollupFieldTypes[f.FieldType] {
+			if !f.ShowInFrontend || !rollupFieldTypes[f.FieldType] {
 				continue
 			}
 
