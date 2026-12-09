@@ -544,6 +544,10 @@ func (s *Server) handle(ctx context.Context, user *auth.AuthenticatedUser, req *
 		return s.handleToolsList(ctx, user, req)
 	case "tools/call":
 		return s.handleToolsCall(ctx, user, req)
+	case "prompts/list":
+		return s.handlePromptsList(ctx, user, req)
+	case "prompts/get":
+		return s.handlePromptsGet(ctx, user, req)
 	default:
 		return &jsonRPCResponse{
 			JSONRPC: "2.0",
@@ -601,6 +605,11 @@ func (s *Server) handleInitialize(ctx context.Context, req *jsonRPCRequest) (*js
 		ProtocolVersion: negotiateVersion(initReq.ProtocolVersion),
 		Capabilities: map[string]any{
 			"tools": map[string]any{
+				"listChanged": false,
+			},
+			// §119 v1.6: server-versioned prompt templates. Static per
+			// release, so the list never changes within a running server.
+			"prompts": map[string]any{
 				"listChanged": false,
 			},
 		},
