@@ -164,6 +164,23 @@ var apiKeyToolGates = map[string]toolGate{
 
 // SessionStore is the subset of gen.Queries the MCP server needs to create
 // and close the per-tool-call audit session.
+// apiKeyWriteScopes maps user-authoring write tools to the granular §47
+// self-service write scope that authorizes them for delegated credentials
+// (API keys and OAuth tokens). This is the narrow-write-credential model:
+// a token carrying only api.write.content may create and edit the owner's
+// content but nothing else. Editorial and platform operations (campaigns,
+// bulk publishing, generation pipelines, wiki/academy/docs surfaces) are
+// deliberately absent — they require the admin-granted agent.write scope.
+var apiKeyWriteScopes = map[string]string{
+	"content.create":   "api.write.content",
+	"content.update":   "api.write.content",
+	"content.delete":   "api.write.content",
+	"comments.create":  "api.write.comments",
+	"comments.update":  "api.write.comments",
+	"comments.delete":  "api.write.comments",
+	"comments.vote":    "api.write.comments",
+}
+
 type SessionStore interface {
 	CreateAgentSession(ctx context.Context, arg gen.CreateAgentSessionParams) (gen.AiAgentSession, error)
 	CompleteAgentSession(ctx context.Context, arg gen.CompleteAgentSessionParams) (gen.AiAgentSession, error)
@@ -268,6 +285,17 @@ func keyHasAgentWrite(ctx context.Context) bool {
 func (s *Server) toolDeniedWithTier(ctx context.Context, user *auth.AuthenticatedUser, name, tier string) string {
 	g, gated := apiKeyToolGates[name]
 	if isAPIKeyCaller(ctx) && !keyHasAgentWrite(ctx) {
+		// Granular write scopes (§47): a delegated credential carrying the
+		// tool's self-service write scope may use it even though the tool
+		// is absent from the read-only gate map.
+		if writeScope, isWrite := apiKeyWriteScopes[name]; isWrite {
+			if key := publicapi.APIKeyFromContext(ctx); key != nil && publicapi.HasScope(key.Scopes, writeScope) {
+				return ""
+			}
+
+			return fmt.Sprintf("tool %q requires scope %s (or agent.write)", name, writeScope)
+		}
+
 		if !gated {
 			return fmt.Sprintf("tool %q is not available to API-key callers", name)
 		}

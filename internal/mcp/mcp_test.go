@@ -1098,3 +1098,50 @@ func (s *stubSessions) FailAgentSession(ctx context.Context, arg gen.FailAgentSe
 	s.failed++
 	return gen.AiAgentSession{ID: arg.ID, Status: "failed"}, nil
 }
+
+// TestWriteScopeEnforcement pins the narrow-write-credential model:
+// granular self-service scopes authorize exactly their user-authoring
+// write tools, nothing more.
+func TestWriteScopeEnforcement(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	deps.registry.RegisterConfig("content.create", ai.ToolConfig{FunctionName: "content.create"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("content.campaign.create", ai.ToolConfig{FunctionName: "content.campaign.create"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("comments.create", ai.ToolConfig{FunctionName: "comments.create"}, "", pgtype.UUID{})
+
+	call := func(scopes []string, tool string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`","arguments":{}}}`))
+		ctx := context.WithValue(req.Context(), auth.UserContextKey, &auth.AuthenticatedUser{UserID: testUserID})
+		ctx = context.WithValue(ctx, apiKeyCallerKey, true)
+		ctx = publicapi.WithAPIKeyContext(ctx, &publicapi.APIKeyContext{
+			UserID: testUserID, Scopes: scopes,
+		})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req.WithContext(ctx))
+		return rec.Body.String()
+	}
+
+	// api.write.content authorizes content.create
+	body := call([]string{"agent.use", "api.write.content"}, "content.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("api.write.content must authorize content.create: %s", body[:200])
+	}
+
+	// api.write.content does NOT authorize comments.create
+	body = call([]string{"agent.use", "api.write.content"}, "comments.create")
+	if !strings.Contains(body, "api.write.comments") {
+		t.Fatalf("cross-scope write must be denied naming the required scope: %s", body[:200])
+	}
+
+	// granular scopes do NOT elevate to editorial operations
+	body = call([]string{"agent.use", "api.write.content"}, "content.campaign.create")
+	if !strings.Contains(body, "not available to API-key callers") {
+		t.Fatalf("editorial tools must stay agent.write-gated: %s", body[:200])
+	}
+
+	// agent.write elevation still passes everything
+	body = call([]string{"agent.use", "agent.write"}, "content.campaign.create")
+	if strings.Contains(body, "not available") || strings.Contains(body, "requires scope") {
+		t.Fatalf("agent.write must elevate past all gates: %s", body[:200])
+	}
+}

@@ -1692,63 +1692,51 @@ func (h *Handlers) HandleDeletePage(w http.ResponseWriter, r *http.Request) {
 // draft revision (ADR-088). The page shell is created now; the AI draft
 // content enters the HITL review queue as a pending ai_generated revision
 // when the Content Agent task runs (B3: replaces the former stub).
+// HandleGenerate runs the full ADR-088 draft pipeline (§80): prompt
+// construction, AI dispatch, template-bound provisioning when the page
+// does not exist, and submission as a pending ai_generated revision —
+// moderator approval remains required before anything publishes. This
+// replaced the earlier stub-only GeneratePage wiring; each invocation
+// produces a new pending revision, so repeat calls are regenerate
+// operations, not no-ops.
 func (h *Handlers) HandleGenerate(w http.ResponseWriter, r *http.Request) {
 	user, ok := requireUser(w, r)
 	if !ok {
 		return
 	}
 
-	var input GeneratePageInput
+	var input GenerateDraftRequest
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		errpkg.WriteError(w, http.StatusBadRequest, "invalid_body", "Invalid request body")
 		return
 	}
 
 	input.PageSlug = slugpkg.Normalize(input.PageSlug)
-	if input.SpaceSlug == "" || input.PageSlug == "" || input.Title == "" {
-		errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "space_slug, page_slug, and title are required")
+	if input.SpaceSlug == "" && input.SpaceID == "" {
+		errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "space_slug or space_id is required")
 		return
 	}
 
-	pageID, err := h.service.GeneratePage(r.Context(), user.UserID, input)
+	resp, err := h.service.GenerateDraft(r.Context(), user.UserID, input)
 	if err != nil {
-		if errors.Is(err, ErrSpaceNotFound) {
+		switch {
+		case errors.Is(err, ErrSpaceNotFound):
 			errpkg.WriteError(w, http.StatusNotFound, "space_not_found", "Destination space not found")
-			return
+		case errors.Is(err, ErrPageLocked):
+			errpkg.WriteError(w, http.StatusConflict, "page_locked", "Page is locked to mod-only edits")
+		case errors.Is(err, ErrPageDeleted):
+			errpkg.WriteError(w, http.StatusGone, "page_removed", "Page has been removed")
+		case errors.Is(err, ErrDuplicateContent):
+			errpkg.WriteError(w, http.StatusConflict, "duplicate_content", "Identical content is already pending review")
+		default:
+			slog.Error("wiki: generate draft failed", "error", err)
+			errpkg.WriteError(w, http.StatusInternalServerError, "generate_failed", "Draft generation failed")
 		}
-
-		if errors.Is(err, ErrPageExists) {
-			// Idempotent: page already exists. Return 200 with the slug so the
-			// caller can still trigger an AI draft for the existing page.
-			errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-				"data": map[string]any{
-					"status":     "already_exists",
-					"space_slug": input.SpaceSlug,
-					"page_slug":  input.PageSlug,
-					"title":      input.Title,
-					"category":   input.Category,
-				},
-			})
-
-			return
-		}
-
-		slog.Error("wiki: generate failed", "error", err)
-		errpkg.WriteError(w, http.StatusInternalServerError, "generate_failed", "Failed to generate wiki page")
 
 		return
 	}
 
-	errpkg.WriteJSON(w, http.StatusCreated, map[string]any{
-		"data": map[string]any{
-			"status":     "created",
-			"page_id":    pageID,
-			"space_slug": input.SpaceSlug,
-			"page_slug":  input.PageSlug,
-			"title":      input.Title,
-			"category":   input.Category,
-		},
-	})
+	errpkg.WriteJSON(w, http.StatusCreated, map[string]any{"data": resp})
 }
 
 // HandleAdminList handles GET /admin/wiki — admin list of all wiki pages.
