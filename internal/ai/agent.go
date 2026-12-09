@@ -544,6 +544,17 @@ func (h *AgentHandler) runLoop(
 	// sent after the timeout fires, as long as the consumer is reading.
 	sendEvent := func(ev AgentEvent) bool {
 		if !p.detached {
+			// Deterministic cancellation check BEFORE the select: with a
+			// buffered events channel the send case is essentially always
+			// ready, so once ctx is done a bare select is a coin flip —
+			// attached turns would randomly complete after disconnect
+			// instead of reliably aborting. The residual window (cancel
+			// landing between this check and the send) is legitimate
+			// pre-cancel emission ordering, not a race in the outcome.
+			if ctx.Err() != nil {
+				return false
+			}
+
 			select {
 			case events <- ev:
 				return true
