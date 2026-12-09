@@ -114,8 +114,11 @@ export const load: PageServerLoad = async (event) => {
 
 	// §50 former-username amendment: the API resolved a former handle (or the
 	// alias-preferred projection differs from the URL) — consolidate on the
-	// live handle so SEO and shared links follow the rename.
-	if (user.username && user.username !== username) {
+	// live handle so SEO and shared links follow the rename. The comparison is
+	// case-insensitive: usernames resolve case-insensitively (§50 case
+	// amendment) while the edge force-lowercases request paths, so an exact-case
+	// comparison here would 301 mixed-case handles into a redirect loop.
+	if (user.username && user.username.toLowerCase() !== username.toLowerCase()) {
 		throw redirect(301, `/u/${encodeURIComponent(user.username)}${event.url.search}`);
 	}
 
