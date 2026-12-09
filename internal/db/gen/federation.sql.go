@@ -889,10 +889,10 @@ FROM federated_actors fa
 JOIN users u ON u.id = fa.user_id
 LEFT JOIN user_profiles up ON up.user_id = u.id
 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
-WHERE (lower(fa.preferred_username) = lower($2) OR u.username = $2)
+WHERE (lower(fa.preferred_username) = lower($2) OR lower(u.username) = lower($2))
   AND fa.status = 'active'
   AND u.status = 'active'
-ORDER BY (u.username = $2) DESC, fa.created_at DESC
+ORDER BY (lower(u.username) = lower($2)) DESC, fa.created_at DESC
 LIMIT 1
 `
 
@@ -1223,10 +1223,10 @@ const getFederatedActorByUsername = `-- name: GetFederatedActorByUsername :one
 SELECT fa.id, fa.user_id, fa.actor_url, fa.preferred_username, fa.public_key_pem, fa.private_key_enc, fa.public_key_id, fa.status, fa.inbox_url, fa.outbox_url, fa.followers_url, fa.following_url, fa.manually_approves_followers, fa.created_at, fa.updated_at, fa.key_rotated_at, fa.kind, fa.space_id, fa.moved_to_url, fa.moved_at
 FROM federated_actors fa
 JOIN users u ON u.id = fa.user_id
-WHERE (lower(fa.preferred_username) = lower($1) OR u.username = $1)
+WHERE (lower(fa.preferred_username) = lower($1) OR lower(u.username) = lower($1))
   AND fa.status = 'active'
   AND u.status = 'active'
-ORDER BY (u.username = $1) DESC, fa.created_at DESC
+ORDER BY (lower(u.username) = lower($1)) DESC, fa.created_at DESC
 LIMIT 1
 `
 
@@ -1272,9 +1272,9 @@ const getFederatedActorByUsernameAnyStatus = `-- name: GetFederatedActorByUserna
 SELECT fa.id, fa.user_id, fa.actor_url, fa.preferred_username, fa.public_key_pem, fa.private_key_enc, fa.public_key_id, fa.status, fa.inbox_url, fa.outbox_url, fa.followers_url, fa.following_url, fa.manually_approves_followers, fa.created_at, fa.updated_at, fa.key_rotated_at, fa.kind, fa.space_id, fa.moved_to_url, fa.moved_at
 FROM federated_actors fa
 JOIN users u ON u.id = fa.user_id
-WHERE (lower(fa.preferred_username) = lower($1) OR u.username = $1)
+WHERE (lower(fa.preferred_username) = lower($1) OR lower(u.username) = lower($1))
   AND u.status = 'active'
-ORDER BY (u.username = $1) DESC, fa.created_at DESC
+ORDER BY (lower(u.username) = lower($1)) DESC, fa.created_at DESC
 LIMIT 1
 `
 

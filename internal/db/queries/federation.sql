@@ -13,10 +13,10 @@
 SELECT fa.*
 FROM federated_actors fa
 JOIN users u ON u.id = fa.user_id
-WHERE (lower(fa.preferred_username) = lower(@username) OR u.username = @username)
+WHERE (lower(fa.preferred_username) = lower(@username) OR lower(u.username) = lower(@username))
   AND fa.status = 'active'
   AND u.status = 'active'
-ORDER BY (u.username = @username) DESC, fa.created_at DESC
+ORDER BY (lower(u.username) = lower(@username)) DESC, fa.created_at DESC
 LIMIT 1;
 
 -- name: GetFederatedActorByUserID :one
@@ -52,10 +52,10 @@ FROM federated_actors fa
 JOIN users u ON u.id = fa.user_id
 LEFT JOIN user_profiles up ON up.user_id = u.id
 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
-WHERE (lower(fa.preferred_username) = lower(@username) OR u.username = @username)
+WHERE (lower(fa.preferred_username) = lower(@username) OR lower(u.username) = lower(@username))
   AND fa.status = 'active'
   AND u.status = 'active'
-ORDER BY (u.username = @username) DESC, fa.created_at DESC
+ORDER BY (lower(u.username) = lower(@username)) DESC, fa.created_at DESC
 LIMIT 1;
 
 -- name: GetFederatedActorByUsernameAnyStatus :one
@@ -66,9 +66,9 @@ LIMIT 1;
 SELECT fa.*
 FROM federated_actors fa
 JOIN users u ON u.id = fa.user_id
-WHERE (lower(fa.preferred_username) = lower(@username) OR u.username = @username)
+WHERE (lower(fa.preferred_username) = lower(@username) OR lower(u.username) = lower(@username))
   AND u.status = 'active'
-ORDER BY (u.username = @username) DESC, fa.created_at DESC
+ORDER BY (lower(u.username) = lower(@username)) DESC, fa.created_at DESC
 LIMIT 1;
 
 -- name: GetFederatedActorByID :one

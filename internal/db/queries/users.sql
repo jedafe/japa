@@ -122,16 +122,16 @@ LEFT JOIN user_groups ug ON ug.id = ugm.group_id
 WHERE u.username = COALESCE(
  -- §50 former-username amendment: a live username always wins; only on a
  -- miss does the redirect map the former handle to the current canonical.
- (SELECT @username::text WHERE EXISTS (SELECT 1 FROM users ux WHERE ux.username = @username)),
+ (SELECT @username::text WHERE EXISTS (SELECT 1 FROM users ux WHERE lower(ux.username) = lower(@username))),
  -- The guard keeps the redirect inert while ANY live handle claims the
  -- name — without the alias clause a former canonical that is now someone's
  -- public_username would misdirect internal lookups (tips, mentions) to
  -- the previous owner instead of failing cleanly.
  (SELECT u2.username FROM username_redirects ur
    JOIN users u2 ON u2.id = ur.user_id AND u2.status != 'deleted'
-  WHERE ur.username = @username
+  WHERE lower(ur.username) = lower(@username)
     AND NOT EXISTS (SELECT 1 FROM users ux
-                     WHERE ux.username = @username
+                     WHERE lower(ux.username) = lower(@username)
                         OR lower(ux.public_username) = lower(@username)))
 )
 ORDER BY u.id, CASE WHEN ug.slug = 'super_admin' THEN 0 ELSE 1 END;
@@ -145,7 +145,7 @@ ON CONFLICT (username) DO UPDATE SET user_id = EXCLUDED.user_id, created_at = no
 -- name: DeleteUsernameRedirectByName :exec
 -- §50 former-username amendment: releases a redirect when the handle is
 -- claimed by a rename or alias assignment (release-on-claim).
-DELETE FROM username_redirects WHERE username = @username;
+DELETE FROM username_redirects WHERE lower(username) = lower(@username);
 
 -- name: DeleteUsernameRedirectsForUser :exec
 -- §50 former-username amendment: GDPR cleanup — drops the user's own rows
@@ -629,19 +629,19 @@ LEFT JOIN user_profiles up ON up.user_id = u.id
 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
 LEFT JOIN user_groups pg ON pg.id = u.public_group_id
 LEFT JOIN ai_personas ap ON ap.user_id = u.id
-WHERE (u.username = @username OR lower(u.public_username) = lower(@username)
+WHERE (lower(u.username) = lower(@username) OR lower(u.public_username) = lower(@username)
  -- §50 former-username amendment: third arm resolves a former handle to
  -- the owner's current canonical. The NOT EXISTS guard keeps the arm inert
  -- while any live canonical or alias claims the name, so stale rows can
  -- never shadow a live handle or fan out to a second user.
  OR u.username = (SELECT u2.username FROM username_redirects ur
                   JOIN users u2 ON u2.id = ur.user_id AND u2.status != 'deleted'
-                 WHERE ur.username = @username
+                 WHERE lower(ur.username) = lower(@username)
                    AND NOT EXISTS (SELECT 1 FROM users ux
-                                    WHERE ux.username = @username
+                                    WHERE lower(ux.username) = lower(@username)
                                        OR lower(ux.public_username) = lower(@username))))
  AND u.status = 'active'
-ORDER BY (u.username = @username) DESC, u.id
+ORDER BY (lower(u.username) = lower(@username)) DESC, u.id
 LIMIT 1;
 
 -- name: ListPublicUsers :many
@@ -986,7 +986,7 @@ WHERE email = $1 AND id != $2;
 -- Checks whether a username is already taken by another user.
 SELECT COUNT(*)::int AS count
 FROM users
-WHERE username = $1 AND id != $2;
+WHERE lower(username) = lower(sqlc.arg(username)) AND id != sqlc.arg(id);
 
 -- ---------------------------------------------------------------------------
 -- Analytics counts (Section 40: BUG-012 — replace row iteration with SQL COUNT)
@@ -1119,7 +1119,7 @@ FROM
 -- name: GetSyntheticUserByUsername :one
 SELECT u.id
 FROM users u
-WHERE u.username = @username AND u.is_synthetic = true;
+WHERE lower(u.username) = lower(@username) AND u.is_synthetic = true;
 
 -- name: CreateSyntheticUser :one
 INSERT INTO users (email, username, password_hash, profile_type, is_synthetic, synthetic_source) VALUES (@email, @username, '', 'regular', true, @synthetic_source)
@@ -1129,7 +1129,7 @@ RETURNING id;
 -- Resolves a username to a user identity for the video claim/takedown flow.
 SELECT id, is_synthetic, synthetic_source
 FROM users
-WHERE username = @username;
+WHERE lower(username) = lower(@username);
 
 -- name: GetUserSyntheticStatusByID :one
 -- Returns whether the user is a synthetic channel account.
@@ -1167,7 +1167,7 @@ WHERE id = @user_id;
 -- when changing a canonical username (must not collide with someone's alias).
 SELECT COUNT(*)::int AS count
 FROM users
-WHERE (username = @handle OR lower(public_username) = lower(@handle))
+WHERE (lower(username) = lower(@handle) OR lower(public_username) = lower(@handle))
  AND (@exclude_id::uuid IS NULL OR id != @exclude_id);
 
 -- name: GetUserEmailByID :one

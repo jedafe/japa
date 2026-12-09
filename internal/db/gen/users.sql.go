@@ -297,7 +297,7 @@ func (q *Queries) DecideKYCSubmission(ctx context.Context, arg DecideKYCSubmissi
 }
 
 const deleteUsernameRedirectByName = `-- name: DeleteUsernameRedirectByName :exec
-DELETE FROM username_redirects WHERE username = $1
+DELETE FROM username_redirects WHERE lower(username) = lower($1)
 `
 
 // §50 former-username amendment: releases a redirect when the handle is
@@ -525,19 +525,19 @@ LEFT JOIN user_profiles up ON up.user_id = u.id
 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
 LEFT JOIN user_groups pg ON pg.id = u.public_group_id
 LEFT JOIN ai_personas ap ON ap.user_id = u.id
-WHERE (u.username = $1 OR lower(u.public_username) = lower($1)
+WHERE (lower(u.username) = lower($1) OR lower(u.public_username) = lower($1)
  -- §50 former-username amendment: third arm resolves a former handle to
  -- the owner's current canonical. The NOT EXISTS guard keeps the arm inert
  -- while any live canonical or alias claims the name, so stale rows can
  -- never shadow a live handle or fan out to a second user.
  OR u.username = (SELECT u2.username FROM username_redirects ur
                   JOIN users u2 ON u2.id = ur.user_id AND u2.status != 'deleted'
-                 WHERE ur.username = $1
+                 WHERE lower(ur.username) = lower($1)
                    AND NOT EXISTS (SELECT 1 FROM users ux
-                                    WHERE ux.username = $1
+                                    WHERE lower(ux.username) = lower($1)
                                        OR lower(ux.public_username) = lower($1))))
  AND u.status = 'active'
-ORDER BY (u.username = $1) DESC, u.id
+ORDER BY (lower(u.username) = lower($1)) DESC, u.id
 LIMIT 1
 `
 
@@ -700,7 +700,7 @@ func (q *Queries) GetSessionIDByHash(ctx context.Context, arg GetSessionIDByHash
 const getSyntheticUserByUsername = `-- name: GetSyntheticUserByUsername :one
 SELECT u.id
 FROM users u
-WHERE u.username = $1 AND u.is_synthetic = true
+WHERE lower(u.username) = lower($1) AND u.is_synthetic = true
 `
 
 func (q *Queries) GetSyntheticUserByUsername(ctx context.Context, username string) (pgtype.UUID, error) {
@@ -833,16 +833,16 @@ LEFT JOIN user_groups ug ON ug.id = ugm.group_id
 WHERE u.username = COALESCE(
  -- §50 former-username amendment: a live username always wins; only on a
  -- miss does the redirect map the former handle to the current canonical.
- (SELECT $1::text WHERE EXISTS (SELECT 1 FROM users ux WHERE ux.username = $1)),
+ (SELECT $1::text WHERE EXISTS (SELECT 1 FROM users ux WHERE lower(ux.username) = lower($1))),
  -- The guard keeps the redirect inert while ANY live handle claims the
  -- name — without the alias clause a former canonical that is now someone's
  -- public_username would misdirect internal lookups (tips, mentions) to
  -- the previous owner instead of failing cleanly.
  (SELECT u2.username FROM username_redirects ur
    JOIN users u2 ON u2.id = ur.user_id AND u2.status != 'deleted'
-  WHERE ur.username = $1
+  WHERE lower(ur.username) = lower($1)
     AND NOT EXISTS (SELECT 1 FROM users ux
-                     WHERE ux.username = $1
+                     WHERE lower(ux.username) = lower($1)
                         OR lower(ux.public_username) = lower($1)))
 )
 ORDER BY u.id, CASE WHEN ug.slug = 'super_admin' THEN 0 ELSE 1 END
@@ -1481,7 +1481,7 @@ func (q *Queries) GetUserFollowerGrowth(ctx context.Context, arg GetUserFollower
 const getUserForVideoClaim = `-- name: GetUserForVideoClaim :one
 SELECT id, is_synthetic, synthetic_source
 FROM users
-WHERE username = $1
+WHERE lower(username) = lower($1)
 `
 
 type GetUserForVideoClaimRow struct {
@@ -2891,7 +2891,7 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUse
 const publicHandleTaken = `-- name: PublicHandleTaken :one
 SELECT COUNT(*)::int AS count
 FROM users
-WHERE (username = $1 OR lower(public_username) = lower($1))
+WHERE (lower(username) = lower($1) OR lower(public_username) = lower($1))
  AND ($2::uuid IS NULL OR id != $2)
 `
 
@@ -3304,7 +3304,7 @@ func (q *Queries) UserHasPassword(ctx context.Context, id pgtype.UUID) (bool, er
 const usernameExists = `-- name: UsernameExists :one
 SELECT COUNT(*)::int AS count
 FROM users
-WHERE username = $1 AND id != $2
+WHERE lower(username) = lower($1) AND id != $2
 `
 
 type UsernameExistsParams struct {

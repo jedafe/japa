@@ -462,7 +462,7 @@ type AgentOperationIdempotency struct {
 	ClientOperationID string             `json:"client_operation_id"`
 	RequestHash       string             `json:"request_hash"`
 	Status            string             `json:"status"`
-	ResponseContent   json.RawMessage    `json:"response_content"`
+	ResponseContent   *string            `json:"response_content"`
 	ResponseMetadata  json.RawMessage    `json:"response_metadata"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
