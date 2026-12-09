@@ -78,8 +78,15 @@ func TestStartConversation_DerivesDiscussionThroughContentService(t *testing.T) 
 	// Unified-discussion spec: the derive path funnels into the canonical
 	// thread_anchors `discussion` row — no separate §49 row is minted, so
 	// CreatedThread stays zero and the link points at the anchor thread.
-	if !res.Link.ID.Valid || res.CreatedThread.ID.Valid {
-		t.Fatal("expected link populated with no separate created thread")
+	// §49 BL-005: the first conversation on fresh content mints the
+	// canonical anchor thread, and the mint must surface as CreatedThread
+	// so the handler fires feed fan-out — the audit-pass revival of what
+	// was previously dead code.
+	if !res.Link.ID.Valid {
+		t.Fatal("expected link populated")
+	}
+	if !res.CreatedThread.ID.Valid {
+		t.Fatal("fresh mint must populate CreatedThread so fan-out fires")
 	}
 	threadID := res.Link.ThreadID
 
@@ -138,6 +145,11 @@ func TestStartConversation_DerivesDiscussionThroughContentService(t *testing.T) 
 	}
 	if res2.Link.ThreadID != threadID {
 		t.Errorf("second call linked thread %v, want canonical %v", res2.Link.ThreadID, threadID)
+	}
+	// §49 BL-005: re-resolving an existing anchor must not re-announce —
+	// fan-out fires only on the genuinely fresh mint.
+	if res2.CreatedThread.ID.Valid {
+		t.Error("re-resolving an existing anchor must not populate CreatedThread")
 	}
 
 	links, total, err := svc.ListDiscussions(ctx, blogID, userID, true, 20, 0)
