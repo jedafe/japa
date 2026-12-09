@@ -14,7 +14,7 @@ import (
 
 func TestPublishingPreflightNoMatchesRecommendsCreate(t *testing.T) {
 	deps := &ToolDeps{Content: &stubContentService{}}
-	h := PublishingPreflightHandler(deps)
+	h := PublishingPreflightHandler(deps, nil)
 
 	res, err := h(context.Background(), json.RawMessage(`{"title":"Unique title xyz"}`), pgtype.UUID{})
 	if err != nil {
@@ -38,7 +38,7 @@ func TestPublishingPreflightNoMatchesRecommendsCreate(t *testing.T) {
 
 func TestPublishingPreflightHighStakesRoutesToDraft(t *testing.T) {
 	deps := &ToolDeps{Content: &stubContentService{}}
-	h := PublishingPreflightHandler(deps)
+	h := PublishingPreflightHandler(deps, nil)
 
 	res, _ := h(context.Background(), json.RawMessage(`{"title":"Visa guide","guide_category":"visa","tags":["immigration-advice"]}`), pgtype.UUID{})
 
@@ -59,7 +59,7 @@ func TestPublishingPreflightMatchesTriggerReview(t *testing.T) {
 	deps := &ToolDeps{Content: &stubContentService{
 		searchResults: []gen.ListContentsRow{{Title: "Visa guide", Status: "published", ContentType: "guide"}},
 	}}
-	h := PublishingPreflightHandler(deps)
+	h := PublishingPreflightHandler(deps, nil)
 
 	res, _ := h(context.Background(), json.RawMessage(`{"title":"Visa guide"}`), pgtype.UUID{})
 
@@ -75,7 +75,7 @@ func TestPublishingPreflightMatchesTriggerReview(t *testing.T) {
 
 func TestPublishingPreflightRequiresTitle(t *testing.T) {
 	deps := &ToolDeps{Content: &stubContentService{}}
-	h := PublishingPreflightHandler(deps)
+	h := PublishingPreflightHandler(deps, nil)
 
 	res, _ := h(context.Background(), json.RawMessage(`{}`), pgtype.UUID{})
 	var out map[string]any
@@ -308,5 +308,27 @@ func TestContentCreateAcceptsValidVisibility(t *testing.T) {
 		if out["code"] == "invalid_visibility" {
 			t.Fatalf("visibility %q must be accepted", vis)
 		}
+	}
+}
+
+func TestPublishingPreflightCatalogHITLTruth(t *testing.T) {
+	// The catalog seeds requires_hitl=true on both content write paths —
+	// preflight must report the write's real HITL outcome even for
+	// non-high-stakes content.
+	lookup := func(name string) (ToolConfig, bool) {
+		return ToolConfig{RequiresHITL: true}, true
+	}
+	deps := &ToolDeps{Content: &stubContentService{}}
+	h := PublishingPreflightHandler(deps, lookup)
+
+	res, _ := h(context.Background(), json.RawMessage(`{"title":"ordinary post"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["requires_hitl"] != true {
+		t.Fatal("catalog requires_hitl=true must dominate the heuristic")
+	}
+	if out["high_stakes"] != false {
+		t.Fatal("ordinary post must not be high-stakes")
 	}
 }

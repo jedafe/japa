@@ -23,9 +23,15 @@ type publishingPreflightArgs struct {
 // PublishingPreflightHandler implements publishing.preflight — pre-write
 // dedupe + risk assessment. Read-only: it runs the same title search the
 // read path uses and applies the exact IsHighStakesContent gate the write
-// path applies, so clients see the HITL outcome their write would produce
-// before committing to it.
-func PublishingPreflightHandler(deps *ToolDeps) ToolHandler {
+// path applies. requires_hitl combines the high-stakes outcome with the
+// recommended tool's catalog requires_hitl flag — both content write paths
+// are catalog-HITL today, so the honest answer is almost always true.
+// cfgLookup is the registry's Config accessor captured at registration
+// time; nil falls back to the high-stakes-only heuristic (unit tests).
+// // Note: agent.skip_hitl bypass is not evaluated here — the handler has
+// no permission checker. Operators holding that node know their reviews
+// are skipped; the flag reports the outcome for everyone else.
+func PublishingPreflightHandler(deps *ToolDeps, cfgLookup func(string) (ToolConfig, bool)) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Content == nil {
 			return errorToolResult("preflight_unavailable", "content service is not configured"), nil
@@ -96,6 +102,17 @@ func PublishingPreflightHandler(deps *ToolDeps) ToolHandler {
 			recommended = "content.create_draft"
 		}
 
+		// Catalog truth: the write is HITL-queued when the recommended tool's
+		// catalog config requires it OR the content is high-stakes. Both
+		// content write paths are seeded requires_hitl=true — reporting only
+		// the heuristic would promise review-free writes that never happen.
+		requiresHITL := highStakes
+		if cfgLookup != nil {
+			if cfg, ok := cfgLookup(recommended); ok && cfg.RequiresHITL {
+				requiresHITL = true
+			}
+		}
+
 		warnings := []string{}
 		if len(matches) > 0 {
 			warnings = append(warnings, "existing content matches the proposed title — review matches before creating a duplicate")
@@ -109,7 +126,7 @@ func PublishingPreflightHandler(deps *ToolDeps) ToolHandler {
 			"match_count":           len(matches),
 			"dedupe_recommendation": dedupe,
 			"high_stakes":           highStakes,
-			"requires_hitl":         highStakes,
+			"requires_hitl":         requiresHITL,
 			"recommended_path":      recommended,
 			"warnings":              warnings,
 		}), nil

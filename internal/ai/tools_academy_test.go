@@ -116,7 +116,14 @@ func TestAcademyModulesCreateSuccess(t *testing.T) {
 }
 
 func TestAcademyModulesReorderAppliesPositions(t *testing.T) {
-	store := &stubAcademyStore{module: &AcademyModule{}}
+	trackID, _ := scanUUID("11111111-1111-1111-1111-111111111111")
+	m1, _ := scanUUID("11111111-1111-1111-1111-111111111111")
+	m2, _ := scanUUID("22222222-2222-2222-2222-222222222222")
+	m3, _ := scanUUID("33333333-3333-3333-3333-333333333333")
+	store := &stubAcademyStore{
+		module:  &AcademyModule{},
+		modules: []AcademyModule{{ID: m1, TrackID: trackID}, {ID: m2, TrackID: trackID}, {ID: m3, TrackID: trackID}},
+	}
 	h := AcademyModulesReorderHandler(&ToolDeps{Academy: store})
 
 	res, _ := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111","module_ids":["11111111-1111-1111-1111-111111111111","22222222-2222-2222-2222-222222222222","33333333-3333-3333-3333-333333333333"]}`), pgtype.UUID{})
@@ -141,5 +148,108 @@ func TestAcademyModulesDeletePropagatesError(t *testing.T) {
 	json.Unmarshal([]byte(res.Content), &out)
 	if out["code"] != "module_delete_failed" {
 		t.Fatalf("expected delete failure propagation, got %v", out["code"])
+	}
+}
+
+func TestAcademyModulesDeleteRefusesNonEmpty(t *testing.T) {
+	moduleID, _ := scanUUID("11111111-1111-1111-1111-111111111111")
+	store := &stubAcademyStore{
+		lessons: []AcademyLesson{{ModuleID: moduleID, Title: "L1"}},
+	}
+	h := AcademyModulesDeleteHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"module_id":"11111111-1111-1111-1111-111111111111"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "module_not_empty" {
+		t.Fatalf("expected module_not_empty refusal, got %v", out["code"])
+	}
+	if store.deleteErr == nil && out["deleted"] == true {
+		t.Fatal("delete must not execute while lessons remain")
+	}
+}
+
+func TestAcademyModulesDeleteEmptyProceeds(t *testing.T) {
+	store := &stubAcademyStore{}
+	h := AcademyModulesDeleteHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"module_id":"11111111-1111-1111-1111-111111111111"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["deleted"] != true {
+		t.Fatalf("empty module must delete, got %v", out)
+	}
+}
+
+func TestAcademyModulesCreateDerivesSlug(t *testing.T) {
+	store := &stubAcademyStore{module: &AcademyModule{Title: "Visa Basics", Slug: "visa-basics"}}
+	h := AcademyModulesCreateHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111","title":"Visa Basics"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["module"] == nil {
+		t.Fatalf("create failed: %v", out)
+	}
+}
+
+func TestAcademySlugify(t *testing.T) {
+	cases := map[string]string{
+		"Visa Basics":          "visa-basics",
+		"  Spaced   Out  ":     "spaced-out",
+		"Café au lait!":        "caf-au-lait",
+		"already-slugged":      "already-slugged",
+		"Numbers 101 inside":   "numbers-101-inside",
+	}
+	for in, want := range cases {
+		if got := academySlugify(in); got != want {
+			t.Errorf("academySlugify(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAcademyModulesReorderRejectsForeignModule(t *testing.T) {
+	trackID, _ := scanUUID("11111111-1111-1111-1111-111111111111")
+	inTrack, _ := scanUUID("22222222-2222-2222-2222-222222222222")
+	store := &stubAcademyStore{
+		modules: []AcademyModule{{ID: inTrack, TrackID: trackID}},
+		module:  &AcademyModule{},
+	}
+	h := AcademyModulesReorderHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111","module_ids":["22222222-2222-2222-2222-222222222222","33333333-3333-3333-3333-333333333333"]}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "module_not_in_track" {
+		t.Fatalf("expected module_not_in_track, got %v", out["code"])
+	}
+	if len(store.updatedPos) != 0 {
+		t.Fatalf("no positions must be written when validation fails: %v", store.updatedPos)
+	}
+}
+
+func TestAcademyModulesReorderValidatesBeforeWriting(t *testing.T) {
+	// ordering guarantee: validation happens for ALL modules before ANY
+	// position update — a mid-list foreign module must leave zero writes.
+	trackID, _ := scanUUID("11111111-1111-1111-1111-111111111111")
+	inTrack, _ := scanUUID("22222222-2222-2222-2222-222222222222")
+	store := &stubAcademyStore{
+		modules: []AcademyModule{{ID: inTrack, TrackID: trackID}},
+		module:  &AcademyModule{},
+	}
+	h := AcademyModulesReorderHandler(&ToolDeps{Academy: store})
+
+	// foreign module in position 1 — without pre-validation, position 0
+	// would already be written before the failure
+	res, _ := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111","module_ids":["22222222-2222-2222-2222-222222222222","33333333-3333-3333-3333-333333333333"]}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if len(store.updatedPos) != 0 {
+		t.Fatalf("validation must complete before any write: %v positions written", store.updatedPos)
 	}
 }

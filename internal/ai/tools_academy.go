@@ -26,6 +26,7 @@
 package ai
 
 import (
+	"strings"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -583,9 +584,14 @@ func AcademyModulesCreateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
 		}
 
+		slug := a.Slug
+		if slug == "" {
+			slug = academySlugify(a.Title)
+		}
+
 		m, err := deps.Academy.CreateModule(ctx, trackID, AcademyCreateModuleInput{
 			Title:       a.Title,
-			Slug:        a.Slug,
+			Slug:        slug,
 			Description: a.Description,
 			SortOrder:   a.SortOrder,
 		})
@@ -652,19 +658,43 @@ func AcademyModulesReorderHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
-		if _, err := scanUUID(a.TrackID); err != nil {
+		trackID, err := scanUUID(a.TrackID)
+		if err != nil {
 			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
 		}
 		if len(a.ModuleIDs) == 0 {
 			return errorToolResult("invalid_arguments", "module_ids must not be empty"), nil
 		}
 
+		// Validate every module belongs to the stated track before touching
+		// anything — otherwise a mistaken call silently reorders modules
+		// across arbitrary tracks, and a mid-loop failure would leave
+		// inconsistent ordering behind.
+		trackModules, err := deps.Academy.ListModules(ctx, trackID)
+		if err != nil {
+			return errorToolResult("module_reorder_failed", err.Error()), nil
+		}
+		membership := map[pgtype.UUID]bool{}
+		for _, m := range trackModules {
+			membership[m.ID] = true
+		}
+
+		// Phase 1 — validate every entry before writing anything: a failure
+		// deep in the list must not leave a partially applied ordering.
+		ids := make([]pgtype.UUID, len(a.ModuleIDs))
 		for i, raw := range a.ModuleIDs {
 			moduleID, err := scanUUID(raw)
 			if err != nil {
 				return errorToolResult("invalid_module_id", fmt.Sprintf("module_ids[%d] is not a valid UUID", i)), nil
 			}
+			if !membership[moduleID] {
+				return errorToolResult("module_not_in_track", fmt.Sprintf("module_ids[%d] does not belong to the track", i)), nil
+			}
+			ids[i] = moduleID
+		}
 
+		// Phase 2 — apply positions.
+		for i, moduleID := range ids {
 			pos := int32(i)
 			if _, err := deps.Academy.UpdateModule(ctx, moduleID, AcademyUpdateModuleInput{SortOrder: &pos}); err != nil {
 				return errorToolResult("module_reorder_failed", err.Error()), nil
@@ -696,10 +726,50 @@ func AcademyModulesDeleteHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_module_id", "module_id is not a valid UUID"), nil
 		}
 
+		// The academy_lessons module FK is ON DELETE CASCADE — an unguarded
+		// delete destroys every lesson in the module. Refuse while lessons
+		// remain (§103 "Academy Module Tools"); the caller must move or
+		// delete the lessons first.
+		lessons, err := deps.Academy.ListLessons(ctx)
+		if err != nil {
+			return errorToolResult("module_delete_failed", err.Error()), nil
+		}
+		lessonCount := 0
+		for _, l := range lessons {
+			if l.ModuleID == moduleID {
+				lessonCount++
+			}
+		}
+		if lessonCount > 0 {
+			return errorToolResult("module_not_empty", fmt.Sprintf("module still contains %d lesson(s) — move or delete them first", lessonCount)), nil
+		}
+
 		if err := deps.Academy.DeleteModule(ctx, moduleID); err != nil {
 			return errorToolResult("module_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"deleted": true, "module_id": a.ModuleID}), nil
 	}
+}
+
+// academySlugify derives a URL-safe slug from a title — mirrors the wiki
+// package's slugify so module slugs match platform conventions when the
+// caller omits one (§103 "Academy Module Tools").
+func academySlugify(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+
+	var b strings.Builder
+	lastDash := false
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			b.WriteRune(r)
+			lastDash = false
+		case !lastDash && b.Len() > 0:
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+
+	return strings.TrimRight(b.String(), "-")
 }

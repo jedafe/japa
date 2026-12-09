@@ -277,7 +277,7 @@ func buildToolWriters(svc toolServiceSet) map[string]*toolWriter {
 			writers["wiki_page"] = &toolWriter{
 				create:    newWikiCreateFunc(m),
 				update:    newWikiUpdateFunc(v.MethodByName("UpdatePage")),
-				delete:    reflectDeleteFunc(v, "DeleteWikiPage"),
+				delete:    newWikiDeleteFunc(v),
 				assignGeo: nil,
 			}
 		}
@@ -342,6 +342,38 @@ func newWikiCreateFunc(m reflect.Value) func(context.Context, pgtype.UUID, map[s
 // generic update closure. The payload keys are the page's flag fields;
 // absent keys are passed as nil (unchanged). Body edits are not accepted —
 // §80 routes content changes through the revision queue.
+// newWikiDeleteFunc adapts wiki.Service.DeletePage(ctx, pageID, force) to
+// the generic writer delete signature. The reflective lookup cannot be
+// used here: the service method is named DeletePage (not DeleteWikiPage)
+// and takes a force flag the generic signature does not carry. force is
+// always false — Rule 11 restricts hard deletion to GDPR cleanup and
+// admin.hard_delete-gated force=true calls, never the agent path.
+func newWikiDeleteFunc(svc reflect.Value) func(context.Context, pgtype.UUID, string) error {
+	m := svc.MethodByName("DeletePage")
+
+	return func(ctx context.Context, userID pgtype.UUID, id string) error {
+		if !m.IsValid() {
+			return errors.New("wiki: DeletePage method not found")
+		}
+
+		var pageID pgtype.UUID
+		if err := pageID.Scan(id); err != nil {
+			return fmt.Errorf("invalid tool_id: %w", err)
+		}
+
+		out := m.Call([]reflect.Value{
+			reflect.ValueOf(ctx),
+			reflect.ValueOf(pageID),
+			reflect.ValueOf(false),
+		})
+		if errV := out[0].Interface(); errV != nil {
+			return errV.(error)
+		}
+
+		return nil
+	}
+}
+
 func newWikiUpdateFunc(m reflect.Value) func(context.Context, pgtype.UUID, string, map[string]any) (map[string]any, error) {
 	return func(ctx context.Context, userID pgtype.UUID, id string, payload map[string]any) (map[string]any, error) {
 		if !m.IsValid() {

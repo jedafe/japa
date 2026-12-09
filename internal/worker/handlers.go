@@ -7047,9 +7047,10 @@ func HandleMaintenancePruneTravelResults(ctx context.Context, _ *asynq.Task) err
 // HandleMaintenancePruneAgentIdempotency deletes terminal
 // agent_operation_idempotency rows older than
 // agent.idempotency_retention_days (default 30, <=0 disables) — the
-// retention half of the §103 idempotency design. Stale in_progress
-// reclamation is intentionally NOT here: TryStartOperation reclaims those
-// inline so a client retry never waits for a weekly sweep.
+// retention half of the §103 idempotency design. in_progress rows older
+// than the same window are swept too: a row that old was never retried,
+// so the operation is certainly dead (inline minute-scale reclamation in
+// TryStartOperation covers the hot retry path; this is the backstop).
 // // Ref: .jeos/sections/103-ai-agent-executor.md (Executor-Level Write
 // Idempotency)
 func HandleMaintenancePruneAgentIdempotency(ctx context.Context, _ *asynq.Task) error {
@@ -7070,8 +7071,8 @@ func HandleMaintenancePruneAgentIdempotency(ctx context.Context, _ *asynq.Task) 
 
 	tag, err := dbPool.Writer.Exec(ctx, `
 		DELETE FROM public.agent_operation_idempotency
-		WHERE status != 'in_progress'
-			AND completed_at < now() - make_interval(days => $1)`, days)
+		WHERE (status != 'in_progress' AND completed_at < now() - make_interval(days => $1))
+			OR (status = 'in_progress' AND created_at < now() - make_interval(days => $1))`, days)
 	if err != nil {
 		return fmt.Errorf("maintenance:prune_agent_idempotency: %w", err)
 	}
