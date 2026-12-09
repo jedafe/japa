@@ -289,8 +289,9 @@ func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, edite
 		MetaDescription: input.MetaDescription,
 		OgImageUrl:      input.OgImageURL,
 		SeoIndexable:    input.SeoIndexable,
-		FeaturedImageID: featuredImageID,
-		Visibility:      derefStr(input.Visibility),
+		FeaturedImageID:      featuredImageID,
+		ClearFeaturedImageID: input.ClearFeaturedImage,
+		Visibility:           derefStr(input.Visibility),
 	}, bypassEditWindow)
 	if err != nil {
 		return ai.ContentUpdateRow{}, err

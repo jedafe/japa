@@ -1141,13 +1141,20 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			}
 		}
 
+		// REST parity: omitted means unchanged, a UUID sets the image, the
+		// empty string clears it.
 		var featuredImageID *pgtype.UUID
-		if a.FeaturedImageID != nil && *a.FeaturedImageID != "" {
-			fid, ferr := scanUUID(*a.FeaturedImageID)
-			if ferr != nil {
-				return errorToolResult("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
+		clearFeatured := false
+		if a.FeaturedImageID != nil {
+			if *a.FeaturedImageID == "" {
+				clearFeatured = true
+			} else {
+				fid, ferr := scanUUID(*a.FeaturedImageID)
+				if ferr != nil {
+					return errorToolResult("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
+				}
+				featuredImageID = &fid
 			}
-			featuredImageID = &fid
 		}
 
 		row, err := deps.ContentUpdater(ctx, contentID, userID, ContentUpdateInput{
@@ -1162,8 +1169,9 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			MetaDescription: a.MetaDescription,
 			OgImageURL:      a.OgImageURL,
 			SeoIndexable:    a.SeoIndexable,
-			FeaturedImageID: featuredImageID,
-			Visibility:      a.Visibility,
+			FeaturedImageID:    featuredImageID,
+			ClearFeaturedImage: clearFeatured,
+			Visibility:         a.Visibility,
 		})
 		if err != nil {
 			return errorToolResult("content_update_failed", err.Error()), nil
@@ -1193,7 +1201,8 @@ type ContentUpdateInput struct {
 	MetaDescription *string
 	OgImageURL      *string
 	SeoIndexable    *bool
-	FeaturedImageID *pgtype.UUID
+	FeaturedImageID    *pgtype.UUID
+	ClearFeaturedImage bool
 	Visibility      *string
 }
 

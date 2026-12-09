@@ -2,6 +2,7 @@ package ai
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -79,5 +80,33 @@ func TestHashRequestArgsExcludesOperationKey(t *testing.T) {
 	h2 := hashRequestArgs(json.RawMessage(`{"a":1,"client_operation_id":"op-1"}`))
 	if h1 != h2 {
 		t.Fatal("client_operation_id must be excluded from the hash")
+	}
+}
+
+func TestClientOperationIDValidated(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    string
+		wantID  string
+		invalid bool
+	}{
+		{"absent", `{"a":1}`, "", false},
+		{"valid", `{"client_operation_id":"op-1"}`, "op-1", false},
+		{"empty string is off", `{"client_operation_id":""}`, "", false},
+		{"whitespace only", `{"client_operation_id":"   "}`, "", true},
+		{"non-string", `{"client_operation_id":42}`, "", true},
+		{"too long", `{"client_operation_id":"` + strings.Repeat("x", 129) + `"}`, "", true},
+		{"null is absent", `{"client_operation_id":null}`, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, invalid := clientOperationIDValidated(json.RawMessage(tc.args))
+			if invalid != tc.invalid {
+				t.Fatalf("invalid=%v want %v", invalid, tc.invalid)
+			}
+			if !invalid && id != tc.wantID {
+				t.Fatalf("id=%q want %q", id, tc.wantID)
+			}
+		})
 	}
 }

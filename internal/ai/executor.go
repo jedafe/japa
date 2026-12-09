@@ -607,7 +607,17 @@ func (e *Executor) Execute(ctx context.Context, p ExecuteParams) (res *ToolResul
 	// response, and a hash mismatch yields idempotency_key_reuse. The hook
 	// runs after validation/RBAC/privacy so rejections never consume a
 	// key. Store nil (unit tests) → idempotency silently off.
-	opID := clientOperationID(call.Arguments)
+	opID, opIDInvalid := clientOperationIDValidated(call.Arguments)
+	if opIDInvalid {
+		// Fail closed: a present-but-invalid key must never silently
+		// disable the protection the client believes it has.
+		resultErr = fmt.Errorf("ai: client_operation_id must be a non-blank string of at most 128 characters")
+		res := &ToolResult{
+			Status:  ToolCallStatusError,
+			Content: `{"error":"invalid_client_operation_id","message":"client_operation_id must be a non-blank string of at most 128 characters"}`,
+		}
+		return res, resultErr
+	}
 	if opID != "" && e.store != nil {
 		opHash := hashRequestArgs(call.Arguments)
 		rec, owned, opErr := e.store.TryStartOperation(ctx, p.UserID, call.Name, opID, opHash)

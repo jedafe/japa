@@ -1033,3 +1033,85 @@ func (s *stubRAGService) RetrievePrivileged(ctx context.Context, query, language
 
 // ensure errors is used (stubs reference it).
 var _ = errors.New
+
+func TestContentUpdateHandler_ClearFeaturedImage(t *testing.T) {
+	t.Parallel()
+
+	contentID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	userID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	deps := &ToolDeps{
+		Content: &stubContentService{content: gen.GetContentByIDRow{ID: contentID}},
+		ContentUpdater: func(ctx context.Context, id, editedBy pgtype.UUID, input ContentUpdateInput) (ContentUpdateRow, error) {
+			if !input.ClearFeaturedImage {
+				t.Error("empty featured_image_id must set ClearFeaturedImage")
+			}
+			if input.FeaturedImageID != nil {
+				t.Error("clearing must not carry an image UUID")
+			}
+			return ContentUpdateRow{ID: id, Title: "t", Slug: "s", Status: "draft"}, nil
+		},
+	}
+
+	handler := ContentUpdateHandler(deps)
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001","featured_image_id":""}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success", tr.Status)
+	}
+}
+
+func TestContentUpdateHandler_SetFeaturedImageDoesNotClear(t *testing.T) {
+	t.Parallel()
+
+	contentID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	userID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	imgID := "00000000-0000-0000-0000-0000000000aa"
+	deps := &ToolDeps{
+		Content: &stubContentService{content: gen.GetContentByIDRow{ID: contentID}},
+		ContentUpdater: func(ctx context.Context, id, editedBy pgtype.UUID, input ContentUpdateInput) (ContentUpdateRow, error) {
+			if input.ClearFeaturedImage {
+				t.Error("setting an image must not flag clearing")
+			}
+			if input.FeaturedImageID == nil {
+				t.Error("UUID must be set")
+			}
+			return ContentUpdateRow{ID: id, Title: "t", Slug: "s", Status: "draft"}, nil
+		},
+	}
+
+	handler := ContentUpdateHandler(deps)
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001","featured_image_id":"`+imgID+`"}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success", tr.Status)
+	}
+}
+
+func TestContentUpdateHandler_OmittedFeaturedImageUnchanged(t *testing.T) {
+	t.Parallel()
+
+	contentID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	userID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	deps := &ToolDeps{
+		Content: &stubContentService{content: gen.GetContentByIDRow{ID: contentID}},
+		ContentUpdater: func(ctx context.Context, id, editedBy pgtype.UUID, input ContentUpdateInput) (ContentUpdateRow, error) {
+			if input.ClearFeaturedImage || input.FeaturedImageID != nil {
+				t.Error("omitted featured_image_id must leave the image unchanged")
+			}
+			return ContentUpdateRow{ID: id, Title: "t", Slug: "s", Status: "draft"}, nil
+		},
+	}
+
+	handler := ContentUpdateHandler(deps)
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001","title":"x"}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success", tr.Status)
+	}
+}

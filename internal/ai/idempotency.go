@@ -2,6 +2,7 @@ package ai
 
 import (
 	"bytes"
+	"strings"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -228,4 +229,33 @@ func canonicalJSON(v any) string {
 
 		return string(b)
 	}
+}
+
+// clientOperationIDValidated extracts the key with validation: the second
+// return value is true when the key is present but invalid (non-string,
+// blank, or over 128 characters). Absent keys are valid with an empty
+// first return — the idempotency feature is simply off for the call.
+func clientOperationIDValidated(args json.RawMessage) (string, bool) {
+	var m map[string]any
+	if json.Unmarshal(args, &m) != nil {
+		return "", false
+	}
+
+	raw, present := m["client_operation_id"]
+	if !present || raw == nil {
+		return "", false
+	}
+
+	s, ok := raw.(string)
+	if !ok {
+		return "", true
+	}
+	if strings.TrimSpace(s) == "" && s != "" {
+		return "", true
+	}
+	if len(s) > 128 {
+		return "", true
+	}
+
+	return s, false
 }

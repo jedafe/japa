@@ -31,7 +31,7 @@ func TestExecutorIdempotencyIntegration(t *testing.T) {
 	calls := 0
 	reg.RegisterHandler("content.create", func(ctx context.Context, args json.RawMessage, uid pgtype.UUID) (*ToolResult, error) {
 		calls++
-		return &ToolResult{Status: ToolCallStatusSuccess, Content: `{"created":true}`}, nil
+		return &ToolResult{Status: ToolCallStatusSuccess, Content: `{  "created":true,   "z":1,"a":2 }`}, nil
 	})
 
 	exec := NewExecutor(reg,
@@ -79,12 +79,11 @@ func TestExecutorIdempotencyIntegration(t *testing.T) {
 	if res.Metadata["idempotent_replay"] != true {
 		t.Fatalf("replay flag missing: %v", res.Metadata)
 	}
-	// jsonb normalizes whitespace — replay is semantically identical, not
-	// byte-identical. The LLM consuming the tool result parses JSON either
-	// way.
-	var replayed map[string]any
-	if err := json.Unmarshal([]byte(res.Content), &replayed); err != nil || replayed["created"] != true {
-		t.Fatalf("replayed content must match the original: %s", res.Content)
+	// response_content is text — replay must be byte-identical to the
+	// original, whitespace and key order included.
+	want := `{  "created":true,   "z":1,"a":2 }`
+	if res.Content != want {
+		t.Fatalf("replay must be byte-identical: got %q want %q", res.Content, want)
 	}
 
 	// 3. same key + different payload → idempotency_key_reuse
