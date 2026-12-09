@@ -227,6 +227,23 @@ func (r *ToolHandlerRegistry) RegisterConfigFull(functionName string, cfg ToolCo
 	r.configs[functionName] = loadedTool{config: cfg, requiredPermission: requiredPermission, toolID: toolID, category: category}
 }
 
+// SetParameters replaces the advertised input-schema object for a loaded
+// tool while preserving its permission, category, and identity metadata.
+// Startup enrichment uses this to add reflected structure to generic writer
+// payloads; it returns false when the tool is not loaded.
+func (r *ToolHandlerRegistry) SetParameters(functionName string, params map[string]any) bool {
+	if r == nil {
+		return false
+	}
+	lt, ok := r.configs[functionName]
+	if !ok {
+		return false
+	}
+	lt.config.Parameters = params
+	r.configs[functionName] = lt
+	return true
+}
+
 // Categories returns a functionName → ai_tools.category map covering every
 // loaded tool (not RBAC-filtered — callers pair it with CatalogForUser).
 func (r *ToolHandlerRegistry) Categories() map[string]string {
@@ -598,7 +615,6 @@ func (e *Executor) Execute(ctx context.Context, p ExecuteParams) (res *ToolResul
 			}
 		}
 	}
-
 
 	// Step 4.5 — Executor-level write idempotency (§103 "Executor-Level
 	// Write Idempotency"). When the caller supplies client_operation_id,

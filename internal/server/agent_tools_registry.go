@@ -35,6 +35,12 @@ type toolWriter struct {
 	update    func(ctx context.Context, userID pgtype.UUID, id string, payload map[string]any) (map[string]any, error)
 	delete    func(ctx context.Context, userID pgtype.UUID, id string) error
 	assignGeo func(ctx context.Context, userID pgtype.UUID, id string, payload map[string]any) (map[string]any, error)
+
+	// createProps/updateProps are reflected JSON-schema properties for the
+	// typed payload struct behind each op. They enrich the generic seeded
+	// payload schema without changing executor validation or dispatch.
+	createProps map[string]any
+	updateProps map[string]any
 }
 
 // pgxQuerier is the subset of *pgxpool.Pool needed for count/read queries.
@@ -509,6 +515,24 @@ func (r *agentToolsRegistry) WritableToolOps() map[string]map[string]bool {
 	}
 
 	return out
+}
+
+// WriteInputProperties returns the reflected payload properties for a
+// catalog tool write op ("create", "update", or "assign_geo"). Nil means no
+// typed contract is available (for example bespoke map-only writers).
+func (r *agentToolsRegistry) WriteInputProperties(toolType, op string) map[string]any {
+	w, ok := r.writers[toolType]
+	if !ok || w == nil {
+		return nil
+	}
+	switch op {
+	case "create":
+		return w.createProps
+	case "update", "assign_geo":
+		return w.updateProps
+	default:
+		return nil
+	}
 }
 
 func (r *agentToolsRegistry) findToolWriter(toolType string) (*toolWriter, error) {

@@ -226,7 +226,7 @@ func TestVerifyPKCE(t *testing.T) {
 func TestRegisterClient(t *testing.T) {
 	h, _, store := newTestOAuth()
 
-	body := `{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"],"scope":"agent.use api.read.content api.write.content"}`
+	body := `{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"],"scope":"agent.use api.read.content api.write.content api.write.bookmarks agent.write"}`
 	req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	h.HandleRegister(rec, req)
@@ -252,13 +252,61 @@ func TestRegisterClient(t *testing.T) {
 	if resp["token_endpoint_auth_method"] != "none" {
 		t.Fatal("auth method must be none")
 	}
-	// admin-only scope must be filtered out.
-	if scope := resp["scope"].(string); strings.Contains(scope, "api.write") {
-		t.Fatalf("admin-only scope leaked into client: %s", scope)
+	// ADR-143: explicitly requested user-authoring write scopes are
+	// OAuth-consentable, but every other admin-only scope stays filtered out.
+	scope := resp["scope"].(string)
+	if !strings.Contains(scope, "api.write.content") {
+		t.Fatalf("consentable write scope missing from client: %s", scope)
+	}
+	if strings.Contains(scope, "api.write.bookmarks") || strings.Contains(scope, "agent.write") {
+		t.Fatalf("non-consentable admin scope leaked into client: %s", scope)
 	}
 
 	if store.clients[cid] == nil {
 		t.Fatal("client not persisted")
+	}
+}
+
+func TestRegisterClientDefaultScopesStayReadOnly(t *testing.T) {
+	h, _, _ := newTestOAuth()
+
+	body := `{"client_name":"Defaulted","redirect_uris":["https://agent.example.com/cb"]}`
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	h.HandleRegister(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+
+	scope := resp["scope"].(string)
+	if strings.Contains(scope, "api.write.") {
+		t.Fatalf("default OAuth scope set must not include writes: %s", scope)
+	}
+}
+
+func TestOAuthConsentWriteScopeHelpers(t *testing.T) {
+	if !oauthScopeSetHasWrite("agent.use api.write.content") {
+		t.Fatal("content write scope not detected")
+	}
+	if !oauthScopeSetHasWrite("agent.use api.write.comments") {
+		t.Fatal("comment write scope not detected")
+	}
+	if oauthScopeSetHasWrite("agent.use api.read.content") {
+		t.Fatal("read-only scope set detected as write")
+	}
+	if oauthScopeSetHasWrite("agent.use agent.write") {
+		t.Fatal("agent.write must not be treated as an OAuth-consented write scope")
+	}
+
+	labels := scopeDescriptions("api.write.content api.write.comments")
+	if len(labels) != 2 || labels[0].Label != "Create and manage your content" || labels[1].Label != "Write comments" {
+		t.Fatalf("write scopes do not render as explicit write capabilities: %+v", labels)
 	}
 }
 
@@ -377,6 +425,22 @@ func TestMetadataEndpoints(t *testing.T) {
 	if len(methods) != 1 || methods[0] != "S256" {
 		t.Fatalf("must require S256: %v", methods)
 	}
+
+	scopes, _ := as["scopes_supported"].([]any)
+	seen := map[string]bool{}
+	for _, scope := range scopes {
+		if v, ok := scope.(string); ok {
+			seen[v] = true
+		}
+	}
+	for _, want := range []string{"api.write.content", "api.write.comments"} {
+		if !seen[want] {
+			t.Fatalf("scopes_supported missing %s: %v", want, scopes)
+		}
+	}
+	if seen["agent.write"] || seen["api.write.bookmarks"] || seen["api.write.me"] {
+		t.Fatalf("non-OAuth-grantable write scope advertised: %v", scopes)
+	}
 }
 
 func TestAuthorizeRejectsUnknownClient(t *testing.T) {
@@ -471,7 +535,7 @@ func TestTokenExchangePKCE(t *testing.T) {
 	store.clients["jcmc_test"] = &OAuthClient{
 		ClientID:     "jcmc_test",
 		RedirectURIs: []string{"https://agent.example.com/cb"},
-		Scopes:       []string{"agent.use", "api.read.content"},
+		Scopes:       []string{"agent.use", "api.read.content", "api.write.content"},
 		GrantTypes:   []string{"authorization_code", "refresh_token"},
 	}
 
@@ -480,7 +544,7 @@ func TestTokenExchangePKCE(t *testing.T) {
 		ClientID:      "jcmc_test",
 		UserID:        testUserID,
 		RedirectURI:   "https://agent.example.com/cb",
-		Scope:         "agent.use api.read.content",
+		Scope:         "agent.use api.read.content api.write.content",
 		CodeChallenge: challenge,
 		ExpiresAt:     pgtype.Timestamptz{Time: time.Now().Add(authorizationCodeTTL), Valid: true},
 	})
@@ -516,7 +580,7 @@ func TestTokenExchangePKCE(t *testing.T) {
 		t.Fatalf("bad refresh token prefix: %q", tok.RefreshToken)
 	}
 
-	if tok.Scope != "agent.use api.read.content" {
+	if tok.Scope != "agent.use api.read.content api.write.content" {
 		t.Fatalf("scope mismatch: %q", tok.Scope)
 	}
 

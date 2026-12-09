@@ -183,7 +183,10 @@ func buildToolWriters(svc toolServiceSet) map[string]*toolWriter {
 		names := methodOverrides[toolType]
 		v := reflect.ValueOf(service)
 
+		createName := resolveWriteMethod(v, names.create, "Create")
 		updateName := resolveWriteMethod(v, names.update, "Update")
+		createProps := inputPropertiesForMethod(v, createName, agentHitlTools[toolType])
+		updateProps := inputPropertiesForMethod(v, updateName, agentHitlTools[toolType])
 
 		// assign_geo only resolves when the update input can actually carry
 		// a geo field — otherwise the tool would no-op silently.
@@ -192,7 +195,7 @@ func buildToolWriters(svc toolServiceSet) map[string]*toolWriter {
 			assignGeoName = updateName
 		}
 
-		createFunc := reflectCreateFunc(v, resolveWriteMethod(v, names.create, "Create"))
+		createFunc := reflectCreateFunc(v, createName)
 		updateFunc := reflectUpdateFunc(v, updateName, names.updateUserArg)
 		assignGeoFunc := reflectUpdateFunc(v, assignGeoName, names.updateUserArg)
 
@@ -259,10 +262,12 @@ func buildToolWriters(svc toolServiceSet) map[string]*toolWriter {
 		}
 
 		writers[toolType] = &toolWriter{
-			create:    createFunc,
-			update:    updateFunc,
-			delete:    reflectDeleteFunc(v, resolveDeleteMethod(v, names.delete)),
-			assignGeo: assignGeoFunc,
+			create:      createFunc,
+			update:      updateFunc,
+			delete:      reflectDeleteFunc(v, resolveDeleteMethod(v, names.delete)),
+			assignGeo:   assignGeoFunc,
+			createProps: createProps,
+			updateProps: updateProps,
 		}
 	}
 
@@ -279,6 +284,19 @@ func buildToolWriters(svc toolServiceSet) map[string]*toolWriter {
 				update:    newWikiUpdateFunc(v.MethodByName("UpdatePage")),
 				delete:    newWikiDeleteFunc(v),
 				assignGeo: nil,
+				createProps: map[string]any{
+					"space_id": map[string]any{"type": "string", "format": "uuid"},
+					"slug":     map[string]any{"type": "string"},
+					"title":    map[string]any{"type": "string"},
+					"category": map[string]any{"type": "string"},
+				},
+				updateProps: map[string]any{
+					"is_locked":        map[string]any{"type": "boolean"},
+					"is_featured":      map[string]any{"type": "boolean"},
+					"is_active":        map[string]any{"type": "boolean"},
+					"data_entity_type": map[string]any{"type": "string"},
+					"position":         map[string]any{"type": "integer"},
+				},
 			}
 		}
 	}
@@ -292,6 +310,12 @@ func buildToolWriters(svc toolServiceSet) map[string]*toolWriter {
 				update:    nil,
 				delete:    nil,
 				assignGeo: nil,
+				createProps: map[string]any{
+					"mentor_id":            map[string]any{"type": "string", "format": "uuid"},
+					"mentee_id":            map[string]any{"type": "string", "format": "uuid"},
+					"destination_space_id": map[string]any{"type": "string", "format": "uuid"},
+					"goals":                map[string]any{"type": "string"},
+				},
 			}
 		}
 	}

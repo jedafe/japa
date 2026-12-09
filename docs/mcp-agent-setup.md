@@ -17,17 +17,25 @@ Two credential paths exist:
 | Path | Used by | Auth |
 |---|---|---|
 | OAuth 2.1 (PKCE + DCR) | claude.ai, ChatGPT connectors, VS Code MCP | `Authorization: Bearer jcpat_*` |
-| API key (`X-API-Key`) | Local/CLI agents, GPT Actions | `X-API-Key: jc_key_*` |
+| API key (`X-API-Key`) | Local/CLI agents, GPT Actions | `X-API-Key: jc_live_*` or `jc_test_*` |
 
-Both end in the same read-only tool gate. `agent.use` scope is always required.
+Both use the same delegated-credential tool gate. `agent.use` scope is
+always required. Read scopes produce a read-only catalog; narrowly scoped
+write scopes unlock only their matching user-authoring lanes.
 
-Exception: an API key that also carries the **`agent.write`** scope bypasses
-the read-only gate and receives the key owner's full RBAC-filtered catalog —
-the same surface a JWT session gets, writes included. See
-[Write-capable keys](#write-capable-keys-agentwrite) below. `agent.write` is
-admin-only: it can only be granted via the control-panel API-keys flow (or by
-a caller holding `api.keys.manage`), can never be self-minted, and is never
-grantable through OAuth — `jcpat_*` tokens stay read-only.
+Two write elevations exist:
+
+1. **User-consented OAuth writes:** an OAuth client that explicitly requests
+   `api.write.content` and/or `api.write.comments` can receive those scopes
+   when the user approves the consent screen (ADR-143). They unlock only
+   content/comment authoring tools and matching public REST writes.
+2. **Admin-issued full agent writes:** an API key that also carries the
+   **`agent.write`** scope bypasses the narrow gate and receives the key
+   owner's full RBAC-filtered catalog — the same surface a JWT session gets,
+   writes included. See [Write-capable keys](#write-capable-keys-agentwrite)
+   below. `agent.write` can only be granted via the control-panel API-keys
+   flow (or by a caller holding `api.keys.manage`), can never be self-minted,
+   and is never grantable through OAuth.
 
 ## Local / CLI agents (API key)
 
@@ -140,7 +148,9 @@ bearer-equivalent to the owner's session. Use `${JC_MCP_API_KEY}` env
 references in MCP configs, never the literal.
 
 A plain `agent.use` + `api.read.*` key remains read-only — `agent.write` is
-the single switch. OAuth `jcpat_*` tokens can never carry it.
+the single full-catalog switch. OAuth `jcpat_*` tokens can never carry it,
+but they may carry the narrower user-consented `api.write.content` /
+`api.write.comments` scopes described below.
 
 ## Web agents (OAuth)
 
@@ -171,11 +181,33 @@ Point the host at the MCP URL; it will discover OAuth via the
 `WWW-Authenticate` challenge on unauthenticated requests or the well-known
 documents directly.
 
+## OAuth user-consented writes
+
+By default an OAuth registration receives only read scopes. To let a connector
+author as the consenting user, explicitly include one or both of these scopes
+in the Dynamic Client Registration `scope` metadata and authorization request:
+
+- `api.write.content` — create/update/delete the user's content
+- `api.write.comments` — post/update/delete/vote on comments as the user
+
+The consent page renders these as write capabilities and shows a write-access
+warning. They are never included when `scope` is omitted, and an authorization
+request cannot exceed the client registration's scope set. `agent.write`,
+`api.write.me`, `api.write.bookmarks`, wildcard write scopes, and `*` remain
+non-grantable through OAuth.
+
+Because OAuth bearer tokens are accepted on both `/api/v1/mcp` and
+`/api/v1/public/*`, these scopes also authorize the matching public REST write
+routes. All normal RBAC, privacy, spam, HITL, idempotency, tier, rate-limit,
+and audit controls still apply.
+
 ## ChatGPT Custom GPT Action (API key)
 
 1. Create a Custom GPT → Actions → paste or import
    `https://api.japa.to/docs/gpt-actions.json` (OpenAPI 3.0.3,
-   read-only subset of `/api/v1/public/*`).
+   read-oriented subset of
+   `/api/v1/public/*`; a write-scoped key can still call the public write
+   routes directly outside this curated Action schema).
 2. Authentication → API Key → header name `X-API-Key` → paste a generated key.
 3. Save. The Action calls the same scoped public REST API as any developer key.
 
@@ -195,8 +227,11 @@ documents directly.
 
 - Access tokens `jcpat_*`, refresh tokens `jcprt_*`, auth codes `jcac_*`,
   client IDs `jcmc_*` — all hashed at rest.
-- Access tokens inherit the read-only API-key gate; `api.write.*` and
-  `agent.write` scopes are never granted to OAuth clients.
+- Access tokens inherit the same delegated-credential gate as API keys.
+  The default OAuth grant is read-only; explicitly consented
+  `api.write.content` / `api.write.comments` scopes unlock only those narrow
+  user-authoring lanes. `agent.write` and the other write/admin scopes are
+  never granted to OAuth clients.
 - Refresh tokens rotate on every use. A second presentation within
   `mcp.oauth_reuse_grace_seconds` (default 30s) is treated as a lost-response
   retry (`invalid_grant`, tokens stay live); an older replay revokes the
@@ -218,6 +253,9 @@ documents directly.
   redirect allowlist rejects the consent URL.
 - `JC_ENCRYPTION_KEY` must be set (signs the consent token; falls back to
   `JC_JWT_SECRET`).
+- `JC_DEPLOYMENT_VERSION` should be set to the deployed release. MCP
+  `initialize` reports it as `serverInfo.version`; when unset it falls back
+  to the compile-time control-plane build version.
 
 ## Registry manifest
 

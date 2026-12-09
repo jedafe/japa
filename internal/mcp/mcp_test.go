@@ -1035,6 +1035,26 @@ func TestAgentWriteKeyStillTierGated(t *testing.T) {
 // self-serve mints and OAuth grants. If it ever becomes non-admin, DCR
 // clients could consent-mint write-capable jcpat_* tokens — this test fails
 // before that regression ships (§119 v1.3, §120 scope ceiling).
+func TestUserConsentedWriteScopesRemainAdminOnlyForKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, scope := range []string{"api.write.content", "api.write.comments"} {
+		var opt *publicapi.ScopeOption
+		for i := range publicapi.ScopeCatalog {
+			if publicapi.ScopeCatalog[i].Value == scope {
+				opt = &publicapi.ScopeCatalog[i]
+				break
+			}
+		}
+		if opt == nil {
+			t.Fatalf("%s missing from public API scope catalog", scope)
+		}
+		if !opt.AdminOnly {
+			t.Fatalf("%s must remain admin-only for static key minting; OAuth consent is the exception", scope)
+		}
+	}
+}
+
 func TestAgentWriteStaysAdminOnly(t *testing.T) {
 	if !publicapi.AnyAdminOnly([]string{"agent.write"}) {
 		t.Fatal("agent.write must be AdminOnly in the scope catalog")

@@ -40,7 +40,7 @@ import (
 // SQL scanning helpers — string-aware (Postgres '' escaping) tokenizers
 // ---------------------------------------------------------------------------
 
-// scanPGString reads a single-quoted Postgres string starting at s[i] == '\''
+// scanPGString reads a single-quoted Postgres string starting at s[i] == '\”
 // and returns its unescaped value plus the index just past the closing quote.
 func scanPGString(s string, i int) (string, int) {
 	var out strings.Builder
@@ -165,56 +165,62 @@ func unquote(v string) string {
 }
 
 // parseValuesTuples parses the tuple list following VALUES in an INSERT
-// statement: (...), (...) — string-aware. Returns raw field texts.
+// statement: (...), (...) — string-aware and nested-parenthesis-aware. The
+// nesting matters because seed rows end in now(), now(): treating the
+// function call's close paren as the tuple terminator silently drops every
+// row after the first.
 func parseValuesTuples(s string) [][]string {
 	var rows [][]string
 	i := 0
+
 	for i < len(s) {
-		for i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == ',') {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r' || s[i] == ',') {
 			i++
 		}
 		if i >= len(s) || s[i] != '(' {
 			break
 		}
-		i++ // consume '('
+
+		i++ // consume tuple-opening '('
 		var fields []string
+		fieldStart := i
+		nested := 0
+
 		for i < len(s) {
-			for i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t') {
-				i++
-			}
-			if i < len(s) && s[i] == '\'' {
-				// capture the raw literal including cast suffix
-				start := i
+			switch s[i] {
+			case '\'':
 				_, ni := scanPGString(s, i)
 				i = ni
-				for i < len(s) && s[i] != ',' && s[i] != ')' {
-					i++
-				}
-				fields = append(fields, strings.TrimSpace(s[start:i]))
-			} else {
-				start := i
-				for i < len(s) && s[i] != ',' && s[i] != ')' {
-					i++
-				}
-				fields = append(fields, strings.TrimSpace(s[start:i]))
-			}
-			for i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t') {
-				i++
-			}
-			if i < len(s) && s[i] == ',' {
-				i++
 				continue
+			case '(':
+				nested++
+			case ')':
+				if nested == 0 {
+					fields = append(fields, strings.TrimSpace(s[fieldStart:i]))
+					i++ // consume tuple-closing ')'
+					if len(fields) > 0 {
+						rows = append(rows, fields)
+					}
+					goto nextTuple
+				}
+				nested--
+			case ',':
+				if nested == 0 {
+					fields = append(fields, strings.TrimSpace(s[fieldStart:i]))
+					i++
+					for i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r') {
+						i++
+					}
+					fieldStart = i
+					continue
+				}
 			}
-			if i < len(s) && s[i] == ')' {
-				i++
-				break
-			}
-			break
+			i++
 		}
-		if len(fields) > 0 {
-			rows = append(rows, fields)
-		}
+
+	nextTuple:
 	}
+
 	return rows
 }
 
@@ -711,8 +717,14 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			"content_id", "meta_title", "meta_description", "og_image_url",
 			"seo_indexable", "featured_image_id", "visibility",
 		},
-		"wiki.generate_draft": {"space_slug", "page_slug", "title", "category", "prompt"},
+		"wiki.generate_draft":       {"space_slug", "page_slug", "title", "category", "prompt"},
 		"wiki_page.submit_revision": {"space_slug", "page_slug", "content", "ops", "summary"},
+		"crs.calculate": {
+			"marital_status", "age", "education", "first_language", "clb_first",
+			"clb_second", "french_clb", "canadian_experience_years", "foreign_experience_years",
+			"certificate_of_qualification", "spouse", "provincial_nomination", "job_offer",
+			"sibling_in_canada", "canadian_education", "ruleset_version",
+		},
 	}
 
 	for name, wantProps := range pins {
@@ -727,6 +739,57 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			if _, ok := props[prop]; !ok {
 				t.Errorf("%s: handler accepts %q but the advertised schema does not (schema/handler drift)", name, prop)
 			}
+		}
+	}
+}
+
+// TestAgentToolMCPAnnotationPins pins exact MCP safety metadata for tools
+// seeded after migration 001259. These annotations are connector-directory
+// semantics, not writes_user_data approximations: creates/generations that
+// append drafts are additive, while update/reorder/delete operations are
+// destructive but idempotent.
+func TestAgentToolMCPAnnotationPins(t *testing.T) {
+	t.Parallel()
+
+	cat := replayAgentToolSeeds(t)
+
+	type pin struct {
+		readOnly    bool
+		destructive bool
+		idempotent  bool
+		openWorld   bool
+	}
+
+	pins := map[string]pin{
+		"academy.modules.list":    {true, false, true, false},
+		"academy.modules.create":  {false, false, false, false},
+		"academy.modules.update":  {false, true, true, false},
+		"academy.modules.reorder": {false, true, true, false},
+		"academy.modules.delete":  {false, true, true, false},
+		"wiki.generate_draft":     {false, false, false, false},
+		"publishing.preflight":    {true, false, true, false},
+		"publishing.verify":       {true, false, true, false},
+	}
+
+	for name, want := range pins {
+		row, ok := cat.rows[name]
+		if !ok {
+			t.Errorf("%s: missing from replayed catalog", name)
+			continue
+		}
+		ann, _ := row.config["mcp_annotations"].(map[string]any)
+		if ann == nil {
+			t.Errorf("%s: missing explicit mcp_annotations", name)
+			continue
+		}
+		got := pin{
+			readOnly:    ann["read_only_hint"] == true,
+			destructive: ann["destructive_hint"] == true,
+			idempotent:  ann["idempotent_hint"] == true,
+			openWorld:   ann["open_world_hint"] == true,
+		}
+		if got != want {
+			t.Errorf("%s: mcp_annotations = %+v, want %+v", name, got, want)
 		}
 	}
 }

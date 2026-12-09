@@ -3156,6 +3156,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	if err := agentRegistry.LoadFromDB(context.Background(), aiToolRegistry); err != nil {
 		slog.Warn("server: loading agent tool configs from DB", "error", err)
 	}
+	if toolsRegistry, ok := agentDeps.ToolsRegistry.(*agentToolsRegistry); ok {
+		enrichGenericWriterSchemas(agentRegistry, toolsRegistry)
+	}
 
 	agentExecutor := ai.NewExecutor(
 		agentRegistry,
@@ -3209,6 +3212,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// MCP server bridge (§119, ADR-116). Exposes the agent tool catalog over
 	// Model Context Protocol on a single JSON-RPC HTTP endpoint.
 	mcpServer := mcp.NewServer(agentExecutor, agentRegistry, gen.New(database.Writer), rbacResolver)
+	mcpVersion := strings.TrimSpace(cfg.DeploymentVersion)
+	if mcpVersion == "" {
+		mcpVersion = strings.TrimSpace(control.BuildVersion)
+	}
+	mcpServer.SetVersion(mcpVersion)
 	// ADR-130 Phase 3: the JWT-only japa.chat synthetic tool needs the
 	// unified engine, not the tool executor.
 	mcpServer.SetAgentHandler(agentHandler)

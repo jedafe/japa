@@ -172,13 +172,13 @@ var apiKeyToolGates = map[string]toolGate{
 // bulk publishing, generation pipelines, wiki/academy/docs surfaces) are
 // deliberately absent — they require the admin-granted agent.write scope.
 var apiKeyWriteScopes = map[string]string{
-	"content.create":   "api.write.content",
-	"content.update":   "api.write.content",
-	"content.delete":   "api.write.content",
-	"comments.create":  "api.write.comments",
-	"comments.update":  "api.write.comments",
-	"comments.delete":  "api.write.comments",
-	"comments.vote":    "api.write.comments",
+	"content.create":  "api.write.content",
+	"content.update":  "api.write.content",
+	"content.delete":  "api.write.content",
+	"comments.create": "api.write.comments",
+	"comments.update": "api.write.comments",
+	"comments.delete": "api.write.comments",
+	"comments.vote":   "api.write.comments",
 }
 
 type SessionStore interface {
@@ -198,6 +198,10 @@ type Server struct {
 	// agent is the ADR-130 unified engine behind the synthetic japa.chat
 	// tool. Nil → the tool is omitted from tools/list and denied on call.
 	agent *ai.AgentHandler
+	// version is the deployment/build release reported in initialize. It is
+	// release metadata for connector debugging and prompt-cache invalidation;
+	// it is not part of authorization decisions.
+	version string
 	// japaChatGate reports whether the unified chat surface is reachable
 	// (feature.japabot). Nil → treated as enabled (agent set ≠ nil is the
 	// wiring gate). tools/list consults it so the catalog never advertises
@@ -212,6 +216,15 @@ func NewServer(executor *ai.Executor, registry *ai.ToolHandlerRegistry, sessions
 		registry: registry,
 		sessions: sessions,
 		perms:    perms,
+		version:  serverVersion,
+	}
+}
+
+// SetVersion wires the deployment/build release reported by initialize.
+// Empty values keep the compile-time fallback.
+func (s *Server) SetVersion(v string) {
+	if strings.TrimSpace(v) != "" {
+		s.version = strings.TrimSpace(v)
 	}
 }
 
@@ -616,7 +629,7 @@ func (s *Server) handleInitialize(ctx context.Context, req *jsonRPCRequest) (*js
 		ServerInfo: serverInfo{
 			Name:    serverName,
 			Title:   serverTitle(),
-			Version: serverVersion,
+			Version: s.version,
 		},
 		Instructions: serverInstructions(),
 	}

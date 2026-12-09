@@ -117,10 +117,16 @@ func (h *OAuthHandlers) HandleAuthorizationServerMetadata(w http.ResponseWriter,
 	})
 }
 
-// oauthGrantableScopes returns the scope values an OAuth grant may carry:
+// oauthUserConsentedWriteScopes are the two §47 write scopes ADR-143 allows
+// OAuth consent to grant. They remain admin-only for static API-key minting;
+// the interactive consent screen is the approval ceremony for OAuth. Every
+// other admin-only/write scope — including agent.write — stays outside OAuth.
+var oauthUserConsentedWriteScopes = []string{"api.write.comments", "api.write.content"}
+
+// oauthReadOnlyGrantableScopes returns the original §120 grantable set:
 // every non-admin entry of the §47 catalog plus the OAuth-only `openid`
 // pseudo-scope (§120 v1.4 — unlocks /oauth/userinfo, inert on API routes).
-func oauthGrantableScopes() []string {
+func oauthReadOnlyGrantableScopes() []string {
 	out := make([]string, 0, len(publicapi.ScopeCatalog)+1)
 	for _, s := range publicapi.SelfServiceScopes() {
 		out = append(out, s.Value)
@@ -132,14 +138,29 @@ func oauthGrantableScopes() []string {
 	return out
 }
 
+// oauthGrantableScopes returns every scope an OAuth grant may carry when it
+// is explicitly registered/requested and consented. Write scopes are part of
+// this ceiling but deliberately not part of oauthDefaultScopeSet below.
+func oauthGrantableScopes() []string {
+	out := oauthReadOnlyGrantableScopes()
+	out = append(out, oauthUserConsentedWriteScopes...)
+	sort.Strings(out)
+
+	return out
+}
+
 // oauthDefaultScopeSet is what a client gets when it doesn't request scopes.
-var oauthDefaultScopeSet = oauthGrantableScopes()
+// ADR-143 write scopes are excluded: an omitted scope must never silently
+// widen into content/comment writes.
+var oauthDefaultScopeSet = oauthReadOnlyGrantableScopes()
 
 // filterGrantableScopes intersects requested scopes with the grantable set.
-// Unknown and admin-only scopes are dropped (never granted silently).
+// Unknown and non-OAuth-grantable admin scopes are dropped (never granted
+// silently); the two ADR-143 write scopes survive only when explicitly named.
 func filterGrantableScopes(requested []string) []string {
-	allowed := make(map[string]struct{}, len(oauthDefaultScopeSet))
-	for _, s := range oauthDefaultScopeSet {
+	grantable := oauthGrantableScopes()
+	allowed := make(map[string]struct{}, len(grantable))
+	for _, s := range grantable {
 		allowed[s] = struct{}{}
 	}
 
@@ -535,9 +556,10 @@ func (h *OAuthHandlers) validateAuthorizeRequest(r *http.Request) (*authorizePar
 
 // checkUserCapability intersects the effective grant scope with the user's
 // own capability. The only user-gated scope today is agent.use (§03 RBAC
-// node); every other grantable scope is self-service, matching what
-// /me/api-keys may mint. A nil resolver fails closed — in production it is
-// always wired, and a grant we cannot verify must not be issued.
+// node); the other grantable scopes are either self-service reads or the
+// ADR-143 write scopes for which the consent screen is itself the approval.
+// A nil resolver fails closed — in production it is always wired, and a
+// grant we cannot verify must not be issued.
 func (h *OAuthHandlers) checkUserCapability(ctx context.Context, scope string, userID pgtype.UUID) error {
 	if !publicapi.HasScope(strings.Fields(scope), agentUsePermission) {
 		return nil
@@ -1047,7 +1069,11 @@ button{flex:1;padding:.65rem 1rem;border-radius:8px;border:0;font-size:.95rem;cu
 	b.WriteString(hidden("consent_token", consentToken))
 	b.WriteString(`<div class="actions"><button type="submit" name="action" value="deny" class="deny">Deny</button>`)
 	b.WriteString(`<button type="submit" name="action" value="approve" class="approve">Authorize</button></div>`)
-	b.WriteString(`</form><p class="muted" style="margin-top:1rem">Access is read-only. The client can disconnect itself at any time, and access tokens expire automatically.</p>`)
+	if oauthScopeSetHasWrite(p.Scope) {
+		b.WriteString(`</form><p class="muted" style="margin-top:1rem"><strong>Write access requested.</strong> This client can perform the write capabilities listed above as you. You can disconnect it at any time, and access tokens expire automatically.</p>`)
+	} else {
+		b.WriteString(`</form><p class="muted" style="margin-top:1rem">Access is read-only. The client can disconnect itself at any time, and access tokens expire automatically.</p>`)
+	}
 	b.WriteString(`</div></body></html>`)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1060,6 +1086,19 @@ button{flex:1;padding:.65rem 1rem;border-radius:8px;border:0;font-size:.95rem;cu
 }
 
 type scopeLabel struct{ Label, Description string }
+
+// oauthScopeSetHasWrite reports whether a scope string carries either
+// ADR-143 user-consented write scope. It drives the consent-page warning;
+// enforcement remains scope-based at the MCP/publicapi gates.
+func oauthScopeSetHasWrite(scope string) bool {
+	for _, writeScope := range oauthUserConsentedWriteScopes {
+		if publicapi.HasScope(strings.Fields(scope), writeScope) {
+			return true
+		}
+	}
+
+	return false
+}
 
 func scopeDescriptions(scope string) []scopeLabel {
 	catalog := make(map[string]publicapi.ScopeOption, len(publicapi.ScopeCatalog))
@@ -1076,7 +1115,17 @@ func scopeDescriptions(scope string) []scopeLabel {
 		}
 
 		if opt, ok := catalog[s]; ok {
-			out = append(out, scopeLabel{Label: opt.Label, Description: opt.Description})
+			label := opt.Label
+			description := opt.Description
+			switch s {
+			case "api.write.content":
+				label = "Create and manage your content"
+				description = "Create, update, and delete content you author"
+			case "api.write.comments":
+				label = "Write comments"
+				description = "Post, update, delete, and vote on comments as you"
+			}
+			out = append(out, scopeLabel{Label: label, Description: description})
 		} else {
 			out = append(out, scopeLabel{Label: s, Description: ""})
 		}
