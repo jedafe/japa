@@ -180,7 +180,7 @@ func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 
 		// Same visibility gate as content.read — verification of invisible
 		// content reports absence rather than leaking metadata.
-		if !canAgentReadContent(ctx, deps, userID, content.Status, content.Visibility, content.AuthorID) {
+		if !canAgentReadContent(ctx, deps, userID, content.Status, content.Visibility, content.AuthorID, content.CreatedByUserID) {
 			return successToolResult(map[string]any{
 				"exists":   false,
 				"live":     false,

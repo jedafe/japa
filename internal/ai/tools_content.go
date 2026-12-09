@@ -187,13 +187,15 @@ func agentVisibilityFilter(ctx context.Context, deps *ToolDeps, userID pgtype.UU
 	return f
 }
 
-// canAgentReadContent mirrors the GET /content/{id} visibility gate: the
-// author and content.edit_any holders read anything; published+public is
-// open; published+members requires an authenticated caller; everything
-// else is invisible. REST additionally honors created_by_user_id — the
-// read query does not select it, so the agent gate keys on author only.
-func canAgentReadContent(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, status, vis string, authorID pgtype.UUID) bool {
-	modify := userID.Valid && authorID.Valid && userID.Bytes == authorID.Bytes
+// canAgentReadContent mirrors the GET /content/{id} visibility gate
+// exactly: the author, the physical creator (created_by_user_id — team
+// content created on another's behalf), and content.edit_any holders
+// read anything; published+public is open; published+members requires an
+// authenticated caller; everything else is invisible.
+func canAgentReadContent(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, status, vis string, authorID, createdByID pgtype.UUID) bool {
+	modify := userID.Valid &&
+		(authorID.Valid && userID.Bytes == authorID.Bytes ||
+			createdByID.Valid && userID.Bytes == createdByID.Bytes)
 	if !modify && deps != nil && deps.Permission != nil {
 		modify = deps.Permission.HasPermission(ctx, userID, "content.edit_any")
 	}
@@ -422,7 +424,7 @@ func ContentReadHandler(deps *ToolDeps) ToolHandler {
 
 		// Visibility gate mirroring GET /content/{id} — invisible content is
 		// indistinguishable from absence so the gate never leaks existence.
-		if !canAgentReadContent(ctx, deps, userID, content.Status, content.Visibility, content.AuthorID) {
+		if !canAgentReadContent(ctx, deps, userID, content.Status, content.Visibility, content.AuthorID, content.CreatedByUserID) {
 			return errorToolResult("content_not_found", "content not found"), nil
 		}
 

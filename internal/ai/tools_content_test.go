@@ -1208,3 +1208,31 @@ func TestAgentVisibilityFilterTiers(t *testing.T) {
 		t.Fatal("nil permission checker must degrade conservatively")
 	}
 }
+
+func TestContentReadGateCreatedByAccess(t *testing.T) {
+	// Team content: an admin physically creates a draft on the author's
+	// behalf. The creator retains read access exactly as in REST.
+	author := mustUUID(t, "00000000-0000-0000-0000-000000000010")
+	creator := mustUUID(t, "00000000-0000-0000-0000-0000000000cb")
+	stranger := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	args := json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`)
+
+	deps := &ToolDeps{
+		Content: &stubContentService{content: gen.GetContentByIDRow{
+			ID:              mustUUID(t, "00000000-0000-0000-0000-000000000001"),
+			AuthorID:        author,
+			CreatedByUserID: creator,
+			Status:          "draft",
+			Visibility:      "private",
+		}},
+		Permission: stubPermChecker{},
+	}
+	h := ContentReadHandler(deps)
+
+	if tr, _ := h(t.Context(), args, creator); tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("creator must read team-created draft: %s", tr.Content)
+	}
+	if tr, _ := h(t.Context(), args, stranger); !strings.Contains(tr.Content, "content_not_found") {
+		t.Fatalf("stranger must not read the draft: %s", tr.Content)
+	}
+}
