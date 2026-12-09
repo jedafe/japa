@@ -52,15 +52,40 @@
     newsletterStatus = 'loading';
     const url = (fetchCtx?.apiBase ?? '') + endpoint;
     try {
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
-      if (fetchCtx?.csrfToken) headers['x-csrf-token'] = fetchCtx.csrfToken;
-      if (fetchCtx?.surface) headers['x-jc-surface'] = fetchCtx.surface;
-      const res = await (fetchCtx?.fetch ?? fetch)(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ email }),
-        credentials: 'include',
-      });
+      const doFetch = (csrfToken: string | null | undefined) => {
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (csrfToken) headers['x-csrf-token'] = csrfToken;
+        if (fetchCtx?.surface) headers['x-jc-surface'] = fetchCtx.surface;
+        return (fetchCtx?.fetch ?? fetch)(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ email }),
+          credentials: 'include',
+        });
+      };
+      let res = await doFetch(fetchCtx?.csrfToken);
+      // Guests receive no seeded CSRF token (SSR seeds authenticated sessions
+      // only), and browsers carrying stale/expired session cookies fail the
+      // double-submit check on the first attempt. Converge exactly like the
+      // central API client: refresh the token from /csrf — the endpoint
+      // reuses the browser's existing cookie or mints and sets a fresh one —
+      // then retry once with the value it returns.
+      if (res.status === 403) {
+        const errBody = await res.clone().json().catch(() => null) as {
+          error?: { code?: string };
+        } | null;
+        if (errBody?.error?.code === 'csrf_token_invalid' || errBody?.error?.code === 'csrf_token_missing') {
+          const csrfRes = await (fetchCtx?.fetch ?? fetch)(
+            (fetchCtx?.apiBase ?? '') + '/csrf',
+            { credentials: 'include' }
+          ).catch(() => null);
+          const csrfBody = csrfRes ? await csrfRes.json().catch(() => null) as {
+            data?: { csrfToken?: string };
+          } | null : null;
+          const fresh = csrfBody?.data?.csrfToken;
+          if (fresh) res = await doFetch(fresh);
+        }
+      }
       if (res.ok) {
         const body = await res.json().catch(() => ({}) as {
           data?: { double_opt_in?: boolean; message?: string };
