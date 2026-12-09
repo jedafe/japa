@@ -331,8 +331,10 @@
 		count?: number;
 		href: string;
 	}
-	const CATEGORY_TILES_DESKTOP = 12;
-	const CATEGORY_TILES_MOBILE = 6;
+	// Two rows by default: 4-col grid × 2 on desktop, 2-col grid × 2 on
+	// mobile — the "All categories" modal carries the remainder.
+	const CATEGORY_TILES_DESKTOP = 8;
+	const CATEGORY_TILES_MOBILE = 4;
 	let categoryTiles = $derived<CategoryTileModel[]>([
 		...familyGroups.groups.map((g) => ({
 			icon: g.family.icon,
