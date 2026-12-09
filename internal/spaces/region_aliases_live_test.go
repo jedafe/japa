@@ -9,6 +9,7 @@ package spaces
 // fixtures are created per run and deleted on teardown.
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -27,11 +28,10 @@ type regionFixtureIDs map[string]pgtype.UUID
 // space using the same type. region/subregion are not insertable through
 // CreateSpace — they are source-dataset columns — so they are stamped with a
 // follow-up UPDATE.
-func createRegionFixtures(t *testing.T, svc *Service, database *db.DB) (pgtype.UUID, regionFixtureIDs) {
+func createRegionFixtures(t *testing.T, database *db.DB) (pgtype.UUID, regionFixtureIDs) {
 	t.Helper()
 
 	ctx := t.Context()
-	bg := ctx
 	q := gen.New(database.Writer)
 
 	countryType, err := q.GetSpaceTypeBySlug(ctx, "country")
@@ -45,15 +45,17 @@ func createRegionFixtures(t *testing.T, svc *Service, database *db.DB) (pgtype.U
 	mk := func(key, level, region, subregion string) {
 		t.Helper()
 
-		slug := fmt.Sprintf("region-alias-%s-%s", key, uniq)
 		row, err := q.CreateSpace(ctx, gen.CreateSpaceParams{
-			SpaceTypeID: countryType.ID,
-			Name:        fmt.Sprintf("Region Alias %s %s", key, uniq),
-			Slug:        slug,
-			Level:       level,
-			Visibility:  VisibilityPublic,
-			PostingPerm: PermAdmins,
-			Status:      "active",
+			SpaceTypeID:    countryType.ID,
+			Name:           fmt.Sprintf("Region Alias %s %s", key, uniq),
+			Slug:           fmt.Sprintf("region-alias-%s-%s", key, uniq),
+			Level:          level,
+			Visibility:     VisibilityPublic,
+			PostingPerm:    PermOpen,
+			ReplyingPerm:   PermOpen,
+			CommentingPerm: PermOpen,
+			JoiningPerm:    PermOpen,
+			Status:         "active",
 		})
 		if err != nil {
 			t.Fatalf("create fixture %s: %v", key, err)
@@ -67,7 +69,9 @@ func createRegionFixtures(t *testing.T, svc *Service, database *db.DB) (pgtype.U
 		}
 
 		t.Cleanup(func() {
-			if _, err := database.Writer.Exec(bg, `DELETE FROM spaces WHERE id = $1`, row.ID); err != nil {
+			// t.Context() is cancelled before Cleanup funcs run — use a
+			// fresh background context or the delete silently no-ops.
+			if _, err := database.Writer.Exec(context.Background(), `DELETE FROM spaces WHERE id = $1`, row.ID); err != nil {
 				t.Logf("cleanup fixture %s: %v", key, err)
 			}
 		})
@@ -86,7 +90,7 @@ func createRegionFixtures(t *testing.T, svc *Service, database *db.DB) (pgtype.U
 	return countryType.ID, ids
 }
 
-func rowIDs(rows []gen.ListSpacesByTypePaginatedRow) map[string]bool {
+func typeRowIDs(rows []gen.ListSpacesByTypePaginatedRow) map[string]bool {
 	out := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		out[row.ID.String()] = true
@@ -99,14 +103,7 @@ func TestListSpacesByTypePaginated_RegionAliases(t *testing.T) {
 	svc, database := linkTestService(t)
 	ctx := t.Context()
 
-	typeID, ids := createRegionFixtures(t, svc, database)
-
-	search := "Region Alias" // confines results to this run's fixtures by name prefix
-	// The uniq suffix differs per run, but the name prefix is shared — stale
-	// rows from interrupted earlier runs could match. Scope the search to
-	// this run by matching on the full prefix plus the first fixture's name.
-	_ = search
-	search = ""
+	typeID, ids := createRegionFixtures(t, database)
 
 	assert := func(name, region, subregion string, wantPresent, wantAbsent []string) {
 		t.Helper()
@@ -116,7 +113,7 @@ func TestListSpacesByTypePaginated_RegionAliases(t *testing.T) {
 			t.Fatalf("%s: list: %v", name, err)
 		}
 
-		got := rowIDs(rows)
+		got := typeRowIDs(rows)
 
 		for _, key := range wantPresent {
 			if !got[ids[key].String()] {
@@ -140,21 +137,23 @@ func TestListSpacesByTypePaginated_RegionAliases(t *testing.T) {
 		}
 	}
 
-	all := []string{"caribbean", "central", "south"}
+	northOnly := []string{"caribbean", "central"}
+	southOnly := []string{"south"}
+	allAmericas := []string{"caribbean", "central", "south"}
 	nonAmericas := []string{"europe", "custom"}
 
-	assert("north america alias", "North America", "", []string{"caribbean", "central"}, append([]string{"south"}, nonAmericas...))
-	assert("south america alias", "South America", "", []string{"south"}, append([]string{"caribbean", "central"}, nonAmericas...))
-	assert("raw americas backwards compatibility", "Americas", "", all, nonAmericas)
+	assert("north america alias", "North America", "", northOnly, append(southOnly, nonAmericas...))
+	assert("south america alias", "South America", "", southOnly, append(northOnly, nonAmericas...))
+	assert("raw americas backwards compatibility", "Americas", "", allAmericas, nonAmericas)
 	assert("explicit subregion wins over alias", "North America", "Caribbean", []string{"caribbean"}, append([]string{"central", "south"}, nonAmericas...))
-	assert("pass-through region", "Europe", "", []string{"europe"}, append(all, "custom"))
+	assert("pass-through region", "Europe", "", []string{"europe"}, append(allAmericas, "custom"))
 }
 
 func TestListSpacesPaginated_RegionAliases(t *testing.T) {
 	svc, database := linkTestService(t)
 	ctx := t.Context()
 
-	_, ids := createRegionFixtures(t, svc, database)
+	_, ids := createRegionFixtures(t, database)
 
 	// The generic directory list shares the compile step — the values
 	// emitted by /spaces/region-options must be valid region input here too
@@ -195,17 +194,11 @@ func TestListSpacesByTypePaginated_CountryLevelConstraint(t *testing.T) {
 	svc, database := linkTestService(t)
 	ctx := t.Context()
 
-	typeID, ids := createRegionFixtures(t, svc, database)
+	typeID, ids := createRegionFixtures(t, database)
 
 	// Unfiltered (level='') the custom fixture is reachable — proving the
 	// test can detect the leak the level constraint exists to close.
-	unfiltered, err := svc.ListSpacesByTypePaginated(ctx, typeID, ids["custom"].String()[:8], "", "", "", "", "", false, "name", 10, 0)
-	if err != nil {
-		t.Fatalf("unfiltered list: %v", err)
-	}
-
-	// Search by name prefix instead — the id prefix is not a search key.
-	unfiltered, err = svc.ListSpacesByTypePaginated(ctx, typeID, "Region Alias custom", "", "", "", "", "", false, "name", 10, 0)
+	unfiltered, err := svc.ListSpacesByTypePaginated(ctx, typeID, "Region Alias custom", "", "", "", "", "", false, "name", 10, 0)
 	if err != nil {
 		t.Fatalf("unfiltered list: %v", err)
 	}
