@@ -328,3 +328,54 @@ func TestCSRFMiddleware_ExemptContentView(t *testing.T) {
 		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
 }
+
+// TestCSRFMiddleware_ExemptGuestNewsletterSubscribe verifies that the public
+// POST /api/v1/newsletter/subscribe endpoint is exempt from the double-submit
+// CSRF check for guests. Anonymous browsers can carry a stale csrf_token from
+// a previous session; without a session credential there is nothing to forge,
+// so the public signup must not fail with a 403.
+func TestCSRFMiddleware_ExemptGuestNewsletterSubscribe(t *testing.T) {
+	t.Parallel()
+
+	r := chi.NewRouter()
+	r.Use(csrf.Middleware([]string{"/"}, csrfExempt, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+	r.Post("/api/v1/newsletter/subscribe", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/newsletter/subscribe", nil)
+	req.AddCookie(&http.Cookie{Name: csrf.CookieName, Value: "stale-token"})
+
+	rec := httptest.NewRecorder()
+
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+}
+
+// TestCSRFMiddleware_ProtectsCredentialedNewsletterSubscribe verifies that the
+// guest exemption does not weaken CSRF protection when the request carries a
+// session credential cookie.
+func TestCSRFMiddleware_ProtectsCredentialedNewsletterSubscribe(t *testing.T) {
+	t.Parallel()
+
+	r := chi.NewRouter()
+	r.Use(csrf.Middleware([]string{"/"}, csrfExempt, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+	r.Post("/api/v1/newsletter/subscribe", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/newsletter/subscribe", nil)
+	req.AddCookie(&http.Cookie{Name: csrf.CookieName, Value: "stale-token"})
+	req.AddCookie(&http.Cookie{Name: "jc_token", Value: "session-token"})
+
+	rec := httptest.NewRecorder()
+
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusForbidden, rec.Body.String())
+	}
+}

@@ -11593,6 +11593,10 @@ func csrfExempt(r *http.Request) bool {
 		// checks so a cross-site call can't write consent rows under a
 		// member's user_id.
 		(r.URL.Path == "/api/v1/consent" && !csrf.HasCredentialedCookie(r)) ||
+		// POST /newsletter/subscribe is a public signup (§62): guests can carry
+		// a stale csrf_token after logout/session expiry even though they no
+		// longer hold a session credential. Keep credentialed posts protected.
+		(r.URL.Path == "/api/v1/newsletter/subscribe" && !csrf.HasCredentialedCookie(r)) ||
 		(strings.HasPrefix(r.URL.Path, "/api/v1/forms/") && strings.HasSuffix(r.URL.Path, "/submissions")) ||
 		r.URL.Path == "/api/v1/assessment/submit" ||
 		strings.HasPrefix(r.URL.Path, "/api/v1/payments/webhook/") ||
