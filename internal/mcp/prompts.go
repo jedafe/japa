@@ -14,6 +14,7 @@ import (
 	"sort"
 	"text/template"
 
+	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/auth"
 )
 
@@ -21,7 +22,10 @@ type promptArgument struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Required    bool   `json:"required,omitempty"`
-	Default     string // applied when the caller omits an optional argument
+	// Default is server-side rendering input only — the MCP PromptArgument
+	// wire shape is exactly {name, description?, required?}, so this field
+	// must never serialize into prompts/list output.
+	Default     string `json:"-"`
 }
 
 type promptDefinition struct {
@@ -43,8 +47,8 @@ var promptCatalog = []promptDefinition{
 		AnchorTool:  "content.create",
 		Arguments: []promptArgument{
 			{Name: "topic", Description: "What the content is about", Required: true},
-			{Name: "content_type", Description: "Platform content type (blog_post, guide, news, article, story, review, event, list, ...)", Default: "blog_post"},
-			{Name: "visibility", Description: "Target audience: public, members, or private", Default: "public"},
+			{Name: "content_type", Description: "Platform content type (blog_post, guide, news, article, story, review, event, list, ...) — defaults to blog_post when omitted", Default: "blog_post"},
+			{Name: "visibility", Description: "Target audience: public, members, or private — defaults to public when omitted", Default: "public"},
 		},
 		Template: publishContentTemplate,
 	},
@@ -139,11 +143,28 @@ type mcpPrompt struct {
 // promptAllowed implements the §119 v1.6 anchor-tool gate: the prompt is
 // visible only when the caller could invoke the workflow's primary write
 // tool — present in the RBAC-filtered catalog AND not denied by the
-// credential/tier gate. The tier is resolved lazily and only when an anchor
-// carries a minTier (none do today), mirroring tools/list.
-func (s *Server) promptAllowed(ctx context.Context, user *auth.AuthenticatedUser, def promptDefinition, tier string) bool {
-	if !s.toolInCatalog(ctx, user, def.AnchorTool) {
-		return false
+// credential/tier gate. Callers that already resolved the catalog pass it
+// in (nil forces a fresh lookup) so prompts/list scans it once per request
+// rather than once per prompt.
+func (s *Server) promptAllowed(ctx context.Context, user *auth.AuthenticatedUser, def promptDefinition, tier string, catalog []ai.ToolConfig) bool {
+	if catalog == nil {
+		if !s.toolInCatalog(ctx, user, def.AnchorTool) {
+			return false
+		}
+	} else {
+		found := false
+
+		for _, tc := range catalog {
+			if tc.FunctionName == def.AnchorTool {
+				found = true
+
+				break
+			}
+		}
+
+		if !found {
+			return false
+		}
 	}
 
 	return s.toolDeniedWithTier(ctx, user, def.AnchorTool, tier) == ""
@@ -159,13 +180,15 @@ func (s *Server) handlePromptsList(ctx context.Context, user *auth.Authenticated
 	defs := append([]promptDefinition(nil), promptCatalog...)
 	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
 
+	catalog := s.registry.CatalogForUser(ctx, s.perms, user.UserID)
+
 	for _, def := range defs {
 		if g, gated := apiKeyToolGates[def.AnchorTool]; gated && g.minTier != "" && !tierResolved {
 			tier = s.callerTier(ctx, user.UserID)
 			tierResolved = true
 		}
 
-		if !s.promptAllowed(ctx, user, def, tier) {
+		if !s.promptAllowed(ctx, user, def, tier, catalog) {
 			continue
 		}
 
@@ -217,7 +240,7 @@ func (s *Server) handlePromptsGet(ctx context.Context, user *auth.AuthenticatedU
 
 	// Unknown and inaccessible collapse to the same -32602 — the gate never
 	// confirms existence to a caller that cannot use the workflow.
-	if def == nil || !s.promptAllowed(ctx, user, *def, s.callerTier(ctx, user.UserID)) {
+	if def == nil || !s.promptAllowed(ctx, user, *def, s.callerTier(ctx, user.UserID), nil) {
 		return s.errorResp(req.ID, -32602, "Invalid params", fmt.Sprintf("unknown prompt: %s", getReq.Name)), false
 	}
 

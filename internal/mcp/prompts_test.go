@@ -269,3 +269,50 @@ func TestPromptsGet_InaccessibleIndistinguishableFromUnknown(t *testing.T) {
 		t.Errorf("inaccessible should read as unknown: %v", errObj["data"])
 	}
 }
+
+// The wire shape of a prompt argument is exactly {name, description?,
+// required?} — server-side rendering internals like the Default field must
+// never leak into prompts/list output (non-spec keys with wrong casing).
+func TestPromptsList_ArgumentWireShapeExact(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	registerAnchorTools(deps)
+
+	_, out := postJSON(t, srv, withUser(t.Context(), testUserID), `{
+		"jsonrpc": "2.0", "id": 1, "method": "prompts/list"
+	}`)
+
+	result := out["result"].(map[string]any)
+	prompts := result["prompts"].([]any)
+	if len(prompts) == 0 {
+		t.Fatal("no prompts listed")
+	}
+
+	for _, p := range prompts {
+		pm := p.(map[string]any)
+		for _, a := range pm["arguments"].([]any) {
+			am := a.(map[string]any)
+			for key := range am {
+				switch key {
+				case "name", "description", "required":
+				default:
+					t.Errorf("prompt %v argument %v carries non-spec key %q", pm["name"], am["name"], key)
+				}
+			}
+		}
+	}
+
+	// And the defaults are still discoverable through the description text.
+	for _, p := range prompts {
+		pm := p.(map[string]any)
+		if pm["name"] != "publish-content" {
+			continue
+		}
+
+		for _, a := range pm["arguments"].([]any) {
+			am := a.(map[string]any)
+			if am["name"] == "content_type" && !strings.Contains(am["description"].(string), "blog_post") {
+				t.Error("content_type description should surface the default")
+			}
+		}
+	}
+}
