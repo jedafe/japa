@@ -26,6 +26,7 @@ import (
 	"github.com/jedafe/japa/internal/auth"
 	gen "github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/oauthscopes"
 	valkeycompat "github.com/valkey-io/valkey-go/valkeycompat"
 )
 
@@ -722,15 +723,20 @@ func (h *Handlers) HandleAuthorizationServerMetadata(w http.ResponseWriter, r *h
 		"code_challenge_methods_supported":                 []string{"S256"},
 		"token_endpoint_auth_methods_supported":            []string{"none", "private_key_jwt"},
 		"token_endpoint_auth_signing_alg_values_supported": []string{"ES256"},
-		"scopes_supported": []string{
-			"atproto", "transition:generic", "transition:chat.bsky", "transition:email",
-			"openid", "agent.use", "api.read.digest", "api.read.content",
-			"api.read.me", "api.read.safety", "api.read.spaces", "api.read.search",
-		},
-		"dpop_signing_alg_values_supported":              []string{"ES256"},
-		"client_id_metadata_document_supported":          true,
-		"authorization_response_iss_parameter_supported": true,
+		"scopes_supported":                                 mergedASScopesSupported(),
+		"dpop_signing_alg_values_supported":                []string{"ES256"},
+		"client_id_metadata_document_supported":            true,
+		"authorization_response_iss_parameter_supported":   true,
 	})
+}
+
+// mergedASScopesSupported returns the unified §127/§120 scope list. The
+// atproto profile scopes come first; the MCP OAuth-grantable set is delegated
+// to the shared oauthscopes package so ADR-143 consentable write scopes cannot
+// drift out of the merged discovery document.
+func mergedASScopesSupported() []string {
+	out := []string{"atproto", "transition:generic", "transition:chat.bsky", "transition:email"}
+	return append(out, oauthscopes.Grantable()...)
 }
 
 // ---------------------------------------------------------------------------

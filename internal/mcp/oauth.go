@@ -32,6 +32,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jedafe/japa/internal/oauthscopes"
 	"github.com/jedafe/japa/internal/publicapi"
 	"github.com/jedafe/japa/internal/valkey"
 	"github.com/valkey-io/valkey-go/valkeycompat"
@@ -45,10 +46,8 @@ const (
 	oauthAuthCodePrefix     = "jcac_"
 	oauthClientIDPrefix     = "jcmc_"
 
-	// oauthScopeOpenID is the OAuth-only pseudo-scope (§120 v1.4) that
-	// unlocks GET /oauth/userinfo. It is not a ScopeCatalog entry — it is
-	// inert to every publicapi.RequireScope gate.
-	oauthScopeOpenID = "openid"
+	// oauthScopeOpenID aliases the shared unified-AS pseudo-scope constant.
+	oauthScopeOpenID = oauthscopes.OpenID
 
 	// authorizationCodeTTL bounds the window in which a code can be
 	// exchanged. 10 minutes per common OAuth practice.

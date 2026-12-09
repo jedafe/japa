@@ -764,3 +764,22 @@ func TestOAuthConfidentialClient(t *testing.T) {
 		t.Fatal("confidential revoke left the grant live")
 	}
 }
+
+func TestMergedASScopesSupportedIncludesMCPWriteScopes(t *testing.T) {
+	scopes := mergedASScopesSupported()
+	seen := map[string]bool{}
+	for _, scope := range scopes {
+		seen[scope] = true
+	}
+	for _, want := range []string{
+		"atproto", "transition:generic", "openid", "agent.use",
+		"api.read.content", "api.write.content", "api.write.comments",
+	} {
+		if !seen[want] {
+			t.Fatalf("merged scopes_supported missing %s: %v", want, scopes)
+		}
+	}
+	if seen["agent.write"] {
+		t.Fatalf("merged scopes_supported must not advertise agent.write: %v", scopes)
+	}
+}

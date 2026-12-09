@@ -24,6 +24,7 @@ import (
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/clientip"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/oauthscopes"
 	"github.com/jedafe/japa/internal/publicapi"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
@@ -117,36 +118,14 @@ func (h *OAuthHandlers) HandleAuthorizationServerMetadata(w http.ResponseWriter,
 	})
 }
 
-// oauthUserConsentedWriteScopes are the two §47 write scopes ADR-143 allows
-// OAuth consent to grant. They remain admin-only for static API-key minting;
-// the interactive consent screen is the approval ceremony for OAuth. Every
-// other admin-only/write scope — including agent.write — stays outside OAuth.
-var oauthUserConsentedWriteScopes = []string{"api.write.comments", "api.write.content"}
+var oauthUserConsentedWriteScopes = oauthscopes.UserConsentedWriteScopes
 
-// oauthReadOnlyGrantableScopes returns the original §120 grantable set:
-// every non-admin entry of the §47 catalog plus the OAuth-only `openid`
-// pseudo-scope (§120 v1.4 — unlocks /oauth/userinfo, inert on API routes).
 func oauthReadOnlyGrantableScopes() []string {
-	out := make([]string, 0, len(publicapi.ScopeCatalog)+1)
-	for _, s := range publicapi.SelfServiceScopes() {
-		out = append(out, s.Value)
-	}
-
-	out = append(out, oauthScopeOpenID)
-	sort.Strings(out)
-
-	return out
+	return oauthscopes.ReadOnlyGrantable()
 }
 
-// oauthGrantableScopes returns every scope an OAuth grant may carry when it
-// is explicitly registered/requested and consented. Write scopes are part of
-// this ceiling but deliberately not part of oauthDefaultScopeSet below.
 func oauthGrantableScopes() []string {
-	out := oauthReadOnlyGrantableScopes()
-	out = append(out, oauthUserConsentedWriteScopes...)
-	sort.Strings(out)
-
-	return out
+	return oauthscopes.Grantable()
 }
 
 // oauthDefaultScopeSet is what a client gets when it doesn't request scopes.
