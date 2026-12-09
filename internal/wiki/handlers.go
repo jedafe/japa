@@ -1717,6 +1717,14 @@ func (h *Handlers) HandleGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate what the pipeline validates so client errors stay 400s —
+	// the service reports these as plain errors indistinguishable from
+	// internal failures.
+	if input.PageSlug == "" && input.Title == "" {
+		errpkg.WriteError(w, http.StatusBadRequest, "missing_fields", "page_slug or title is required")
+		return
+	}
+
 	resp, err := h.service.GenerateDraft(r.Context(), user.UserID, input)
 	if err != nil {
 		switch {

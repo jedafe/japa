@@ -285,24 +285,22 @@ func keyHasAgentWrite(ctx context.Context) bool {
 func (s *Server) toolDeniedWithTier(ctx context.Context, user *auth.AuthenticatedUser, name, tier string) string {
 	g, gated := apiKeyToolGates[name]
 	if isAPIKeyCaller(ctx) && !keyHasAgentWrite(ctx) {
-		// Granular write scopes (§47): a delegated credential carrying the
-		// tool's self-service write scope may use it even though the tool
-		// is absent from the read-only gate map.
 		if writeScope, isWrite := apiKeyWriteScopes[name]; isWrite {
-			if key := publicapi.APIKeyFromContext(ctx); key != nil && publicapi.HasScope(key.Scopes, writeScope) {
-				return ""
+			// Granular write scopes (§47): a delegated credential carrying
+			// the tool's write scope may use it even though the tool is
+			// absent from the read-only gate map.
+			if key := publicapi.APIKeyFromContext(ctx); key == nil || !publicapi.HasScope(key.Scopes, writeScope) {
+				return fmt.Sprintf("tool %q requires scope %s (or agent.write)", name, writeScope)
+			}
+		} else {
+			if !gated {
+				return fmt.Sprintf("tool %q is not available to API-key callers", name)
 			}
 
-			return fmt.Sprintf("tool %q requires scope %s (or agent.write)", name, writeScope)
-		}
-
-		if !gated {
-			return fmt.Sprintf("tool %q is not available to API-key callers", name)
-		}
-
-		if g.scope != "" {
-			if key := publicapi.APIKeyFromContext(ctx); key == nil || !publicapi.HasScope(key.Scopes, g.scope) {
-				return fmt.Sprintf("tool %q requires scope %s", name, g.scope)
+			if g.scope != "" {
+				if key := publicapi.APIKeyFromContext(ctx); key == nil || !publicapi.HasScope(key.Scopes, g.scope) {
+					return fmt.Sprintf("tool %q requires scope %s", name, g.scope)
+				}
 			}
 		}
 	}
