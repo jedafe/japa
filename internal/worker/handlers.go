@@ -627,6 +627,24 @@ func newsletterAPIBase(siteBase string) string {
 	return strings.TrimRight(siteBase, "/") + "/api/v1"
 }
 
+// anchorEmailAssetURL makes a site-relative asset path absolute for email
+// rendering. /api/v1/* paths live on the API host — the site edge does not
+// proxy them, so anchoring media URLs on the site base produced broken
+// images in every email client. Frontend statics (e.g. /branding/…) anchor
+// on the site base as before.
+func anchorEmailAssetURL(rel, siteBase string) string {
+	if strings.HasPrefix(rel, "/api/") {
+		if apiPub := strings.TrimRight(os.Getenv("JC_API_PUBLIC_URL"), "/"); apiPub != "" {
+			return apiPub + rel
+		}
+	}
+	if siteBase == "" {
+		return ""
+	}
+
+	return strings.TrimRight(siteBase, "/") + rel
+}
+
 // resolveEmailLogoURL resolves the absolute brand-logo URL rendered as
 // {{.LogoURL}} in email template headers. Order: appearance.logo_url_dark
 // (designed for the dark teal header), then appearance.logo_url, then the
@@ -654,10 +672,7 @@ func resolveEmailLogoURL(ctx context.Context, siteBase string) string {
 			// A site-relative path can't resolve inside an email client —
 			// anchor it on the site base so the rendered <img> is absolute.
 			if strings.HasPrefix(s, "/") {
-				if siteBase == "" {
-					return ""
-				}
-				return strings.TrimRight(siteBase, "/") + s
+				return anchorEmailAssetURL(s, siteBase)
 			}
 			return s
 		}
