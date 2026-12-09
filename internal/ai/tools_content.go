@@ -166,6 +166,54 @@ type contentSearchArgs struct {
 // the PrivacyExemptionChecker. When deps.Privacy is nil, no filtering is
 // applied — the wiring layer MUST provide a Privacy checker for the agent
 // to enforce the §103 privacy boundary.
+// agentVisibilityFilter builds the content visibility filter for an agent
+// caller with REST parity (VisibilityFilterFromRequest): members-visible
+// for every authenticated user; unpublished and private content only for
+// the moderation tier — content.edit_any or admin.moderation (superadmin
+// is covered by the system wildcard inside HasPermission). A nil checker
+// degrades conservatively to members-only. InternalVisibilityFilter must
+// never be used here: it is an all-access bypass for internal services.
+func agentVisibilityFilter(ctx context.Context, deps *ToolDeps, userID pgtype.UUID) visibility.VisibilityFilter {
+	f := visibility.VisibilityFilter{RequesterID: userID, CanSeeMembers: userID.Valid}
+
+	if deps != nil && deps.Permission != nil {
+		if deps.Permission.HasPermission(ctx, userID, "content.edit_any") ||
+			deps.Permission.HasPermission(ctx, userID, "admin.moderation") {
+			f.CanSeeUnpublished = true
+			f.CanSeePrivate = true
+		}
+	}
+
+	return f
+}
+
+// canAgentReadContent mirrors the GET /content/{id} visibility gate: the
+// author and content.edit_any holders read anything; published+public is
+// open; published+members requires an authenticated caller; everything
+// else is invisible. REST additionally honors created_by_user_id — the
+// read query does not select it, so the agent gate keys on author only.
+func canAgentReadContent(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, status, vis string, authorID pgtype.UUID) bool {
+	modify := userID.Valid && authorID.Valid && userID.Bytes == authorID.Bytes
+	if !modify && deps != nil && deps.Permission != nil {
+		modify = deps.Permission.HasPermission(ctx, userID, "content.edit_any")
+	}
+
+	if status != "published" {
+		return modify
+	}
+
+	switch vis {
+	case "public":
+		return true
+	case "members":
+		return userID.Valid
+	case "private":
+		return modify
+	}
+
+	return false
+}
+
 func ContentSearchHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Content == nil {
@@ -192,7 +240,7 @@ func ContentSearchHandler(deps *ToolDeps) ToolHandler {
 				return errorToolResult("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
 			}
 
-			filter := visibility.InternalVisibilityFilter(userID)
+			filter := agentVisibilityFilter(ctx, deps, userID)
 
 			results, err := deps.Content.SearchContentsBySpace(ctx, spaceID, a.Query, a.Limit, 0, filter)
 			if err != nil {
@@ -209,7 +257,7 @@ func ContentSearchHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		// Platform-wide text search (first page — zero cursor).
-		filter := visibility.InternalVisibilityFilter(userID)
+		filter := agentVisibilityFilter(ctx, deps, userID)
 
 		results, err := deps.Content.ListContents(ctx, a.Query, pgtype.Timestamptz{}, pgtype.UUID{}, a.Limit, filter)
 		if err != nil {
@@ -370,6 +418,12 @@ func ContentReadHandler(deps *ToolDeps) ToolHandler {
 		content, err := deps.Content.GetContent(ctx, contentID)
 		if err != nil {
 			return errorToolResult("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
+		}
+
+		// Visibility gate mirroring GET /content/{id} — invisible content is
+		// indistinguishable from absence so the gate never leaks existence.
+		if !canAgentReadContent(ctx, deps, userID, content.Status, content.Visibility, content.AuthorID) {
+			return errorToolResult("content_not_found", "content not found"), nil
 		}
 
 		// Fetch custom field values and filter out ai_exempt ones.
@@ -1524,7 +1578,7 @@ func ContentListHandler(deps *ToolDeps) ToolHandler {
 				return errorToolResult("content_lifecycle_unavailable", "content lifecycle service is not configured"), nil
 			}
 
-			filter := visibility.InternalVisibilityFilter(userID)
+			filter := agentVisibilityFilter(ctx, deps, userID)
 
 			rows, err := deps.ContentLifecycle.ListContentsByType(ctx, a.ContentType, "", pgtype.Timestamptz{}, pgtype.UUID{}, 0, a.Limit, "", visitor.VisitorContext{}, filter)
 			if err != nil {
@@ -1541,7 +1595,7 @@ func ContentListHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		// Platform-wide listing via ContentService (Phase 4).
-		filter := visibility.InternalVisibilityFilter(userID)
+		filter := agentVisibilityFilter(ctx, deps, userID)
 
 		if deps.Content == nil {
 			return errorToolResult("content_unavailable", "content service is not configured"), nil

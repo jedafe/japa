@@ -9,7 +9,6 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jedafe/japa/internal/content/visibility"
 )
 
 type publishingPreflightArgs struct {
@@ -45,7 +44,7 @@ func PublishingPreflightHandler(deps *ToolDeps, cfgLookup func(string) (ToolConf
 			return errorToolResult("invalid_arguments", "title is required"), nil
 		}
 
-		filter := visibility.InternalVisibilityFilter(userID)
+		filter := agentVisibilityFilter(ctx, deps, userID)
 
 		var matches []map[string]any
 
@@ -172,6 +171,16 @@ func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 
 		content, err := deps.Content.GetContent(ctx, contentID)
 		if err != nil {
+			return successToolResult(map[string]any{
+				"exists":   false,
+				"live":     false,
+				"problems": []string{"content_not_found"},
+			}), nil
+		}
+
+		// Same visibility gate as content.read — verification of invisible
+		// content reports absence rather than leaking metadata.
+		if !canAgentReadContent(ctx, deps, userID, content.Status, content.Visibility, content.AuthorID) {
 			return successToolResult(map[string]any{
 				"exists":   false,
 				"live":     false,

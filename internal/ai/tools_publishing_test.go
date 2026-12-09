@@ -117,12 +117,16 @@ func TestPublishingVerifyLivePublished(t *testing.T) {
 }
 
 func TestPublishingVerifyDraftReportsProblems(t *testing.T) {
+	// The caller is the author — drafts are only visible to their author
+	// and the moderation tier, which is exactly who verification is for.
+	authorID, _ := scanUUID("22222222-2222-2222-2222-222222222222")
 	deps := &ToolDeps{Content: &stubContentService{content: gen.GetContentByIDRow{
 		Title: "X", ContentType: "article", Status: "draft", Visibility: "public", Body: "body",
+		AuthorID: authorID,
 	}}}
 	h := PublishingVerifyHandler(deps)
 
-	res, _ := h(context.Background(), json.RawMessage(`{"content_id":"11111111-1111-1111-1111-111111111111"}`), pgtype.UUID{})
+	res, _ := h(context.Background(), json.RawMessage(`{"content_id":"11111111-1111-1111-1111-111111111111"}`), authorID)
 
 	var out map[string]any
 	json.Unmarshal([]byte(res.Content), &out)
@@ -330,5 +334,27 @@ func TestPublishingPreflightCatalogHITLTruth(t *testing.T) {
 	}
 	if out["high_stakes"] != false {
 		t.Fatal("ordinary post must not be high-stakes")
+	}
+}
+
+func TestPublishingVerifyInvisibleToStrangers(t *testing.T) {
+	authorID, _ := scanUUID("22222222-2222-2222-2222-222222222222")
+	stranger, _ := scanUUID("33333333-3333-3333-3333-333333333333")
+	deps := &ToolDeps{Content: &stubContentService{content: gen.GetContentByIDRow{
+		Title: "X", Status: "draft", Visibility: "private", Body: "body",
+		AuthorID: authorID,
+	}}}
+	h := PublishingVerifyHandler(deps)
+
+	res, _ := h(context.Background(), json.RawMessage(`{"content_id":"11111111-1111-1111-1111-111111111111"}`), stranger)
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["exists"] != false {
+		t.Fatalf("stranger must see exists=false for private drafts, got %v", out)
+	}
+	problems := out["problems"].([]any)
+	if len(problems) != 1 || problems[0] != "content_not_found" {
+		t.Fatalf("must report only content_not_found, got %v", problems)
 	}
 }

@@ -336,6 +336,7 @@ func TestContentReadHandler_Success(t *testing.T) {
 				ContentType: "article",
 				Body:        "body text",
 				Status:      "published",
+				Visibility:  "public",
 			},
 		},
 		CustomFields: &stubCustomFieldsService{
@@ -1113,5 +1114,97 @@ func TestContentUpdateHandler_OmittedFeaturedImageUnchanged(t *testing.T) {
 	}
 	if tr.Status != ToolCallStatusSuccess {
 		t.Fatalf("status = %q, want success", tr.Status)
+	}
+}
+
+func readGateDeps(t *testing.T, authorID pgtype.UUID, status, vis string, perms PermissionChecker) *ToolDeps {
+	return &ToolDeps{
+		Content: &stubContentService{content: gen.GetContentByIDRow{
+			ID:         mustUUID(t, "00000000-0000-0000-0000-000000000001"),
+			AuthorID:   authorID,
+			Status:     status,
+			Visibility: vis,
+		}},
+		Permission: perms,
+	}
+}
+
+func TestContentReadGatePrivateContent(t *testing.T) {
+	author := mustUUID(t, "00000000-0000-0000-0000-000000000010")
+	stranger := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	args := json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`)
+
+	// stranger cannot read private content
+	h := ContentReadHandler(readGateDeps(t, author, "published", "private", stubPermChecker{}))
+	tr, _ := h(t.Context(), args, stranger)
+	if !strings.Contains(tr.Content, "content_not_found") {
+		t.Fatalf("stranger must not read private content: %s", tr.Content)
+	}
+
+	// author can
+	tr, _ = h(t.Context(), args, author)
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("author must read own private content: %s", tr.Content)
+	}
+
+	// content.edit_any holder can
+	deps := readGateDeps(t, author, "published", "private", stubPermChecker{"content.edit_any": true})
+	h = ContentReadHandler(deps)
+	tr, _ = h(t.Context(), args, stranger)
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("edit_any holder must read private content: %s", tr.Content)
+	}
+}
+
+func TestContentReadGateUnpublishedContent(t *testing.T) {
+	author := mustUUID(t, "00000000-0000-0000-0000-000000000010")
+	stranger := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	args := json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`)
+
+	h := ContentReadHandler(readGateDeps(t, author, "draft", "public", stubPermChecker{}))
+	tr, _ := h(t.Context(), args, stranger)
+	if !strings.Contains(tr.Content, "content_not_found") {
+		t.Fatalf("stranger must not read drafts: %s", tr.Content)
+	}
+
+	tr, _ = h(t.Context(), args, author)
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("author must read own draft: %s", tr.Content)
+	}
+}
+
+func TestContentReadGatePublicAndMembers(t *testing.T) {
+	author := mustUUID(t, "00000000-0000-0000-0000-000000000010")
+	stranger := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	args := json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`)
+
+	for _, vis := range []string{"public", "members"} {
+		h := ContentReadHandler(readGateDeps(t, author, "published", vis, stubPermChecker{}))
+		tr, _ := h(t.Context(), args, stranger)
+		if tr.Status != ToolCallStatusSuccess {
+			t.Fatalf("published %s content must be readable by any user: %s", vis, tr.Content)
+		}
+	}
+}
+
+func TestAgentVisibilityFilterTiers(t *testing.T) {
+	userID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+
+	plain := agentVisibilityFilter(context.Background(), &ToolDeps{Permission: stubPermChecker{}}, userID)
+	if plain.CanSeePrivate || plain.CanSeeUnpublished {
+		t.Fatal("ordinary user must not see private/unpublished")
+	}
+	if !plain.CanSeeMembers {
+		t.Fatal("authenticated user must see members content")
+	}
+
+	mod := agentVisibilityFilter(context.Background(), &ToolDeps{Permission: stubPermChecker{"admin.moderation": true}}, userID)
+	if !mod.CanSeePrivate || !mod.CanSeeUnpublished {
+		t.Fatal("moderation tier must see everything")
+	}
+
+	nilDeps := agentVisibilityFilter(context.Background(), &ToolDeps{}, userID)
+	if nilDeps.CanSeePrivate || nilDeps.CanSeeUnpublished {
+		t.Fatal("nil permission checker must degrade conservatively")
 	}
 }
