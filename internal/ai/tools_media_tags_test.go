@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -432,6 +433,31 @@ func TestMediaIngestURLHandler_IngestFailurePropagates(t *testing.T) {
 	}
 	if got := parseToolResult(t, tr)["code"]; got != "ingest_failed" {
 		t.Fatalf("code = %v, want ingest_failed", got)
+	}
+}
+
+func TestMediaIngestURLHandler_TypeRestrictedSurfacesDistinctly(t *testing.T) {
+	t.Parallel()
+
+	// The wiring layer translates media.ErrIngestTypeRestricted into the
+	// ai sentinel; the handler must surface media_type_restricted — not
+	// generic ingest_failed — so the agent knows the asset class is
+	// policy-blocked and retrying the same URL never helps.
+	deps := &ToolDeps{Media: &stubMediaService{storeErr: ErrIngestTypeRestricted}}
+	handler := MediaIngestURLHandler(deps)
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"url":"https://x.test/movie.mkv"}`), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusError {
+		t.Fatalf("status = %q, want error", tr.Status)
+	}
+	if !strings.Contains(tr.Content, "media_type_restricted") {
+		t.Fatalf("content must carry media_type_restricted, got: %s", tr.Content)
+	}
+	if !strings.Contains(tr.Content, "upload policy") {
+		t.Fatalf("content must explain the policy rejection, got: %s", tr.Content)
 	}
 }
 

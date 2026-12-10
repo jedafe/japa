@@ -948,7 +948,10 @@ func (s *Service) DirectUpload(ctx context.Context, uploaderID pgtype.UUID, file
 
 // StoreFromBytes stores raw bytes as a confirmed media item. When attribution
 // is non-nil, the source_* columns are populated for stock photo attribution.
-func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution) (pgtype.UUID, error) {
+// The policy selects the type rules: IngestionSystem for trusted system
+// tasks, IngestionMember for user-directed ingestion (agent media.ingest_url)
+// where the admin-configured member-upload restrictions additionally bind.
+func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy) (pgtype.UUID, error) {
 	if len(data) == 0 {
 		return pgtype.UUID{}, errors.New("data is empty")
 	}
@@ -973,6 +976,14 @@ func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, da
 	// arrive at multi-megabyte sizes. GIF animation and SVG vectors pass
 	// through byte-identical.
 	data, mimeType = optimizeImage(data, mimeType)
+
+	// Member-directed ingestion additionally honors the admin-configured
+	// upload policy. Enforced on the final stored type (post-optimization)
+	// because the policy governs what types exist in the library — a
+	// re-encoded raster is judged by what it became, not what it was.
+	if policy == IngestionMember && !s.isMemberIngestMIMEAllowed(ctx, mimeType) {
+		return pgtype.UUID{}, fmt.Errorf("%w: %q", ErrIngestTypeRestricted, mimeType)
+	}
 
 	// Generate unique storage path.
 	ext := extensionFromMIME(mimeType)
@@ -1055,16 +1066,18 @@ func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, da
 //
 // The uploaderID is the system/admin user ID to attribute the media to.
 func (s *Service) StoreFromURL(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string) (pgtype.UUID, error) {
-	return s.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, nil)
+	return s.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, nil, IngestionSystem)
 }
 
 // StoreFromURLWithAttribution is StoreFromURL with optional source
 // attribution (stock provider, photographer, license) persisted into the
-// media row's source-credit columns. The agent media.ingest_url tool uses
-// it so provenance arrives with the asset instead of being lost at ingest.
+// media row's source-credit columns and an explicit ingestion policy. The
+// agent media.ingest_url tool uses it with IngestionMember so provenance
+// arrives with the asset while admin upload policy binds the user-directed
+// fetch; trusted system tasks pass IngestionSystem.
 // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Media
 // Library Agent Tools).
-func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttribution) (pgtype.UUID, error) {
+func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttribution, policy IngestionPolicy) (pgtype.UUID, error) {
 	// SSRF guard — same rules as ProxyRemote: http(s) only, no userinfo,
 	// and every dial validates resolved IPs as public. Ingestion callers
 	// pass URLs from external metadata (Wikidata, stock APIs), so a
@@ -1108,7 +1121,7 @@ func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pg
 		return pgtype.UUID{}, fmt.Errorf("body is empty from %s", sourceURL)
 	}
 
-	return s.StoreFromBytes(ctx, uploaderID, body, filename, attribution)
+	return s.StoreFromBytes(ctx, uploaderID, body, filename, attribution, policy)
 }
 
 // DetectStorageMIME determines the content type of raw bytes by content
@@ -1157,6 +1170,57 @@ func DetectStorageMIME(data []byte, filename string) string {
 // not media at all, such as HTML error pages or executables. Deliberately
 // broader than the upload-context allowlists: admin upload-type restrictions
 // govern user uploads, not system ingestion.
+
+// IngestionPolicy selects whose media-type rules bind a server-side
+// ingestion (§103 ingestion MIME policy, 2026-12-10).
+type IngestionPolicy int
+
+const (
+	// IngestionSystem is for trusted system tasks (university logos, video
+	// thumbnails/posters, stock-provider imports): only the storable-media
+	// family gate applies. Video posters are downstream of an upload that
+	// was itself policy-checked; the others are operator-curated.
+	IngestionSystem IngestionPolicy = iota
+	// IngestionMember is for user-directed ingestion (the agent
+	// media.ingest_url tool — the caller picks the URL): the family gate
+	// plus the admin-configured member-upload restrictions bind, exactly
+	// as they do for direct uploads — media.allowed_video_types narrows
+	// video types (default mp4,webm,mov) and a configured
+	// content.allowed_upload_types extension allowlist binds when set.
+	// Without this, a member key could ingest types the same member may
+	// not upload — a policy bypass around admin storage-cost controls.
+	IngestionMember
+)
+
+// ErrIngestTypeRestricted marks ingestion rejections caused by the
+// admin-configured member upload policy (as opposed to non-media content).
+// Callers surface it distinctly so agents understand the asset class is
+// policy-blocked — pick a different asset, retrying this one never helps.
+var ErrIngestTypeRestricted = errors.New("media type restricted by upload policy")
+
+// isMemberIngestMIMEAllowed applies the member-upload policy layer to an
+// ingested type: video types must pass media.allowed_video_types, and a
+// configured content.allowed_upload_types allowlist binds when set — the
+// same keys isAllowedMIME consults for UploadContextMedia, but over the
+// broader ingestion family rather than the enumerated composer list.
+func (s *Service) isMemberIngestMIMEAllowed(ctx context.Context, mimeType string) bool {
+	canonical := CanonicalMIMEType(mimeType)
+
+	if strings.HasPrefix(canonical, "video/") && s.settings != nil {
+		allowedCSV := s.settings.GetStringOr(ctx, "media.allowed_video_types", "mp4,webm,mov")
+		if !isVideoTypeAllowed(canonical, allowedCSV) {
+			return false
+		}
+	}
+
+	if s.settings != nil {
+		if csv := s.settings.GetStringOr(ctx, contextUploadTypeSetting[UploadContextMedia], ""); strings.TrimSpace(csv) != "" && !isExtAllowed(canonical, csv) {
+			return false
+		}
+	}
+
+	return true
+}
 func isStorableMediaMIME(mimeType string) bool {
 	c := CanonicalMIMEType(mimeType)
 

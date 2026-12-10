@@ -441,7 +441,7 @@ func (s *Service) ImportPhoto(ctx context.Context, uploaderID pgtype.UUID, provi
 		SourcePhotoID:         downloaded.ProviderPhotoID,
 	}
 
-	mediaID, err := s.media.StoreFromBytes(ctx, uploaderID, downloaded.Data, downloaded.Filename, attr)
+	mediaID, err := s.media.StoreFromBytes(ctx, uploaderID, downloaded.Data, downloaded.Filename, attr, media.IngestionSystem)
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("storing imported photo: %w", err)
 	}

@@ -907,3 +907,56 @@ func TestOptimizeImage(t *testing.T) {
 		}
 	})
 }
+
+func TestIsMemberIngestMIMEAllowed(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	cases := []struct {
+		name     string
+		settings fakeSettings
+		mime     string
+		want     bool
+	}{
+		// No admin configuration (empty-but-wired settings, the production
+		// shape): the broad family passes, but the default video allowlist
+		// (mp4,webm,mov) binds exactly as it does for member uploads —
+		// mkv/avi are out even unconfigured.
+		{"default image jpeg", fakeSettings{}, "image/jpeg", true},
+		{"default image tiff (broad family)", fakeSettings{}, "image/tiff", true},
+		{"default pdf", fakeSettings{}, "application/pdf", true},
+		{"default audio flac (broad family)", fakeSettings{}, "audio/flac", true},
+		{"default video mp4", fakeSettings{}, "video/mp4", true},
+		{"default video quicktime", fakeSettings{}, "video/quicktime", true},
+		{"default video mkv rejected", fakeSettings{}, "video/x-matroska", false},
+		{"default video avi rejected", fakeSettings{}, "video/avi", false},
+
+		// Admin widened video types: mkv becomes ingestible.
+		{"widened video allows mkv", fakeSettings{"media.allowed_video_types": "mp4,webm,mov,mkv"}, "video/x-matroska", true},
+
+		// Admin narrowed video types: mp4-only.
+		{"narrowed video rejects webm", fakeSettings{"media.allowed_video_types": "mp4"}, "video/webm", false},
+
+		// Extension allowlist binds conjunctively when configured — an
+		// image-only list rejects otherwise-permitted video and pdf.
+		{"ext list allows jpeg", fakeSettings{"content.allowed_upload_types": "jpg,png"}, "image/jpeg", true},
+		{"ext list rejects webp", fakeSettings{"content.allowed_upload_types": "jpg,png"}, "image/webp", false},
+		{"ext list rejects mp4 despite video pass", fakeSettings{"content.allowed_upload_types": "jpg,png"}, "video/mp4", false},
+		{"ext list rejects pdf", fakeSettings{"content.allowed_upload_types": "jpg,png"}, "application/pdf", false},
+		{"ext list including mp4 allows video", fakeSettings{"content.allowed_upload_types": "jpg,mp4"}, "video/mp4", true},
+
+		// Whitespace-only setting means unconfigured (no restriction).
+		{"blank ext list is no restriction", fakeSettings{"content.allowed_upload_types": "  "}, "image/webp", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := &Service{settings: tc.settings}
+			if got := svc.isMemberIngestMIMEAllowed(ctx, tc.mime); got != tc.want {
+				t.Errorf("isMemberIngestMIMEAllowed(%q) = %v, want %v", tc.mime, got, tc.want)
+			}
+		})
+	}
+}

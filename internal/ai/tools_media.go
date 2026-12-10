@@ -41,6 +41,13 @@ import (
 // tools never report success for a write that matched nothing.
 var ErrMediaNotFound = errors.New("media not found")
 
+// ErrIngestTypeRestricted is the wiring-layer translation of
+// media.ErrIngestTypeRestricted. media.ingest_url surfaces it as
+// media_type_restricted — the admin-configured upload policy
+// (media.allowed_video_types / content.allowed_upload_types) rejected the
+// fetched type, so choosing a different asset is the remedy, not retrying.
+var ErrIngestTypeRestricted = errors.New("media type restricted by upload policy")
+
 // ---------------------------------------------------------------------------
 // media.ingest_url
 // ---------------------------------------------------------------------------
@@ -113,6 +120,10 @@ func MediaIngestURLHandler(deps *ToolDeps) ToolHandler {
 
 		mediaID, err := deps.Media.StoreFromURLWithAttribution(ctx, userID, a.URL, filename, attribution)
 		if err != nil {
+			if errors.Is(err, ErrIngestTypeRestricted) {
+				return errorToolResult("media_type_restricted", "the platform's media upload policy does not allow this asset type (video types are limited and admins may restrict formats) — choose a different asset; retrying this URL never helps"), nil
+			}
+
 			return errorToolResult("ingest_failed", err.Error()), nil
 		}
 

@@ -4074,7 +4074,16 @@ func (a *agentMediaAdapter) StoreFromURLWithAttribution(ctx context.Context, upl
 		}
 	}
 
-	return a.svc.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, attr)
+	// IngestionMember: the agent path is user-directed ingestion (the key
+	// owner picks the URL), so the admin-configured member-upload policy
+	// binds — media.allowed_video_types and content.allowed_upload_types
+	// (§103 ingestion MIME policy).
+	id, err := a.svc.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, attr, media.IngestionMember)
+	if errors.Is(err, media.ErrIngestTypeRestricted) {
+		return pgtype.UUID{}, ai.ErrIngestTypeRestricted
+	}
+
+	return id, err
 }
 
 func (a *agentMediaAdapter) GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {

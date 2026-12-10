@@ -54,7 +54,7 @@ type UserManager interface {
 type MediaManager interface {
 	StoreFromURL(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string) (pgtype.UUID, error)
 	// StoreFromBytes persists raw file bytes as a confirmed media item.
-	StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *media.MediaAttribution) (pgtype.UUID, error)
+	StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *media.MediaAttribution, policy media.IngestionPolicy) (pgtype.UUID, error)
 	// GetMedia returns the stored media record so the caller can derive the
 	// serve URL from its storage bucket/path.
 	GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error)
@@ -416,7 +416,7 @@ func (s *Service) UploadVideo(ctx context.Context, uploaderID pgtype.UUID, filen
 		return ResolveResult{}, fmt.Errorf("%w: uploaded file is not a video (detected %s)", errpkg.ErrInvalid, ct)
 	}
 
-	mediaID, err := s.media.StoreFromBytes(ctx, uploaderID, data, filename, nil)
+	mediaID, err := s.media.StoreFromBytes(ctx, uploaderID, data, filename, nil, media.IngestionSystem)
 	if err != nil {
 		return ResolveResult{}, fmt.Errorf("storing uploaded video: %w", err)
 	}
@@ -541,7 +541,7 @@ func (s *Service) storeVideoPoster(ctx context.Context, uploaderID pgtype.UUID, 
 		return pgtype.UUID{}, "", fmt.Errorf("reading poster: %w", err)
 	}
 
-	posterID, err := s.media.StoreFromBytes(ctx, uploaderID, poster, "video-poster.jpg", nil)
+	posterID, err := s.media.StoreFromBytes(ctx, uploaderID, poster, "video-poster.jpg", nil, media.IngestionSystem)
 	if err != nil {
 		return pgtype.UUID{}, "", fmt.Errorf("storing poster: %w", err)
 	}
