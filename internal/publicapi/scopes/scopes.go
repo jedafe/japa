@@ -175,6 +175,12 @@ var ScopeCatalog = []ScopeOption{
 		AdminOnly:   true,
 	},
 	{
+		Value:       "agent.write.*",
+		Label:       "All Editorial Write Lanes",
+		Description: "Wildcard — every agent.write.<surface> editorial lane without full-catalog agent.write elevation (admin-approved; ADR-144)",
+		AdminOnly:   true,
+	},
+	{
 		Value:       "api.read.*",
 		Label:       "Read All",
 		Description: "Wildcard — read access to all read-scoped resources",

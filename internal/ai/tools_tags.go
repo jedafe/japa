@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
@@ -65,8 +66,8 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
-		slugs := normalizeTagSlugs(a.Tags)
-		if len(slugs) == 0 {
+		pairs := tagSlugPairs(a.Tags)
+		if len(pairs) == 0 {
 			return errorToolResult("invalid_arguments", "tags must contain at least one non-empty slug"), nil
 		}
 
@@ -74,7 +75,7 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 		if err != nil {
 			return errorToolResult("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
 		}
-		if denied := tagEditDenied(ctx, deps, userID, content.AuthorID); denied != "" {
+		if denied := tagEditDenied(ctx, deps, userID, content.AuthorID, content.CreatedByUserID); denied != "" {
 			return errorToolResult("permission_denied", denied), nil
 		}
 
@@ -94,13 +95,13 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		alreadyPresent := []string{}
-		toResolve := make([]string, 0, len(slugs))
+		toResolve := make([]tagSlugPair, 0, len(pairs))
 
-		for _, slug := range slugs {
-			if attached[slug] {
-				alreadyPresent = append(alreadyPresent, slug)
+		for _, p := range pairs {
+			if attached[p.norm] {
+				alreadyPresent = append(alreadyPresent, p.norm)
 			} else {
-				toResolve = append(toResolve, slug)
+				toResolve = append(toResolve, p)
 			}
 		}
 
@@ -112,24 +113,32 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 		failed := map[string]string{}
 
 		if len(toResolve) > 0 {
-			slugMap, err := deps.Tags.GetOrCreateTagSlugs(ctx, toResolve)
+			// Raw forms go to the resolver so newly created tags keep their
+			// display casing (composer parity); the result map keys on the
+			// same raw inputs.
+			raws := make([]string, 0, len(toResolve))
+			for _, p := range toResolve {
+				raws = append(raws, p.raw)
+			}
+
+			slugMap, err := deps.Tags.GetOrCreateTagSlugs(ctx, raws)
 			if err != nil {
 				return errorToolResult("tag_resolution_failed", err.Error()), nil
 			}
 
-			for _, slug := range toResolve {
-				tagID, ok := slugMap[slug]
+			for _, p := range toResolve {
+				tagID, ok := slugMap[p.raw]
 				if !ok {
-					failed[slug] = "slug could not be resolved"
+					failed[p.norm] = "slug could not be resolved"
 					continue
 				}
 
 				if err := deps.Content.AddContentTag(ctx, contentID, tagID); err != nil {
-					failed[slug] = err.Error()
+					failed[p.norm] = err.Error()
 					continue
 				}
 
-				added = append(added, slug)
+				added = append(added, p.norm)
 			}
 		}
 
@@ -169,7 +178,7 @@ func ContentRemoveTagsHandler(deps *ToolDeps) ToolHandler {
 		if err != nil {
 			return errorToolResult("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
 		}
-		if denied := tagEditDenied(ctx, deps, userID, content.AuthorID); denied != "" {
+		if denied := tagEditDenied(ctx, deps, userID, content.AuthorID, content.CreatedByUserID); denied != "" {
 			return errorToolResult("permission_denied", denied), nil
 		}
 
@@ -292,12 +301,18 @@ func attachTagsAfterCreate(ctx context.Context, deps *ToolDeps, contentID pgtype
 	attached = []string{}
 	failed = map[string]string{}
 
-	slugs = normalizeTagSlugs(slugs)
-	if len(slugs) == 0 {
+	pairs := tagSlugPairs(slugs)
+	if len(pairs) == 0 {
 		return attached, failed
 	}
+
+	norms := make([]string, 0, len(pairs))
+	for _, p := range pairs {
+		norms = append(norms, p.norm)
+	}
+
 	if deps == nil || deps.Content == nil || deps.Tags == nil {
-		for _, s := range slugs {
+		for _, s := range norms {
 			failed[s] = "tags service is not configured"
 		}
 
@@ -308,32 +323,51 @@ func attachTagsAfterCreate(ctx context.Context, deps *ToolDeps, contentID pgtype
 	if deps.Settings != nil {
 		maxTags = deps.Settings.GetIntOr(ctx, "content.max_tags", taggingMaxTagsFallback)
 	}
-	if len(slugs) > maxTags {
-		slugs = slugs[:maxTags]
+	// A misconfigured negative or zero cap must neither panic the slice nor
+	// silently drop every tag — report the overflow so the caller knows the
+	// taxonomy is incomplete.
+	if maxTags < 0 {
+		maxTags = 0
+	}
+	if len(pairs) > maxTags {
+		for _, p := range pairs[maxTags:] {
+			failed[p.norm] = fmt.Sprintf("exceeds the content.max_tags cap (%d)", maxTags)
+		}
+		pairs = pairs[:maxTags]
+	}
+	if len(pairs) == 0 {
+		return attached, failed
 	}
 
-	slugMap, err := deps.Tags.GetOrCreateTagSlugs(ctx, slugs)
+	// Raw display forms go to the resolver — composer parity for newly
+	// created tag names; lookups key on the same raw inputs.
+	raws := make([]string, 0, len(pairs))
+	for _, p := range pairs {
+		raws = append(raws, p.raw)
+	}
+
+	slugMap, err := deps.Tags.GetOrCreateTagSlugs(ctx, raws)
 	if err != nil {
-		for _, s := range slugs {
-			failed[s] = err.Error()
+		for _, p := range pairs {
+			failed[p.norm] = err.Error()
 		}
 
 		return attached, failed
 	}
 
-	for _, slug := range slugs {
-		tagID, ok := slugMap[slug]
+	for _, p := range pairs {
+		tagID, ok := slugMap[p.raw]
 		if !ok {
-			failed[slug] = "slug could not be resolved"
+			failed[p.norm] = "slug could not be resolved"
 			continue
 		}
 
 		if err := deps.Content.AddContentTag(ctx, contentID, tagID); err != nil {
-			failed[slug] = err.Error()
+			failed[p.norm] = err.Error()
 			continue
 		}
 
-		attached = append(attached, slug)
+		attached = append(attached, p.norm)
 	}
 
 	return attached, failed
@@ -360,11 +394,14 @@ func contentTagsForRead(ctx context.Context, deps *ToolDeps, contentID pgtype.UU
 	return out
 }
 
-// tagEditDenied mirrors the REST authorization envelope for tag writes:
-// the content author or a content.edit_any holder may tag. Returns ""
-// when allowed, otherwise a denial message.
-func tagEditDenied(ctx context.Context, deps *ToolDeps, userID, authorID pgtype.UUID) string {
-	if userID == authorID {
+// tagEditDenied mirrors the REST authorization envelope for tag writes
+// (canModifyContent, BUG-001): the visible author, the recorded operator of
+// a delegated post (created_by_user_id, §68), or a content.edit_any holder
+// may tag. The superadmin case REST checks separately is already covered —
+// the '*' wildcard satisfies every HasPermission lookup. Returns "" when
+// allowed, otherwise a denial message.
+func tagEditDenied(ctx context.Context, deps *ToolDeps, userID, authorID, createdByID pgtype.UUID) string {
+	if userID == authorID || (createdByID.Valid && userID == createdByID) {
 		return ""
 	}
 	if deps.Permission != nil && deps.Permission.HasPermission(ctx, userID, "content.edit_any") {
@@ -379,17 +416,41 @@ func tagEditDenied(ctx context.Context, deps *ToolDeps, userID, authorID pgtype.
 // internally — so already-present detection and dedupe agree with what the
 // taxonomy stores. Inputs with no usable characters drop out.
 func normalizeTagSlugs(slugs []string) []string {
+	pairs := tagSlugPairs(slugs)
+	out := make([]string, 0, len(pairs))
+
+	for _, p := range pairs {
+		out = append(out, p.norm)
+	}
+
+	return out
+}
+
+// tagSlugPair couples a canonical normalized slug with the caller's raw
+// input. GetOrCreateTagSlugs keys its result map by the raw input and uses
+// it for the display name of newly created tags — passing raw forms through
+// keeps agent-created tags consistent with composer-created ones
+// ("Côte d'Ivoire" the name, "cote-divoire" the slug) instead of degrading
+// every new tag name to its slug form.
+type tagSlugPair struct {
+	norm string
+	raw  string
+}
+
+// tagSlugPairs canonicalizes inputs for dedupe while preserving the first
+// raw display form seen for each canonical slug.
+func tagSlugPairs(slugs []string) []tagSlugPair {
 	seen := make(map[string]bool, len(slugs))
-	out := make([]string, 0, len(slugs))
+	out := make([]tagSlugPair, 0, len(slugs))
 
 	for _, s := range slugs {
-		s = slugpkg.Normalize(s)
-		if s == "" || seen[s] {
+		norm := slugpkg.Normalize(s)
+		if norm == "" || seen[norm] {
 			continue
 		}
 
-		seen[s] = true
-		out = append(out, s)
+		seen[norm] = true
+		out = append(out, tagSlugPair{norm: norm, raw: strings.TrimSpace(s)})
 	}
 
 	return out

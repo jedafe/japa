@@ -141,7 +141,7 @@ func TestContentAddTagsHandler_AttachesResolvedSlugs(t *testing.T) {
 	contentSvc := &stubContentService{
 		content: gen.GetContentByIDRow{ID: contentID, AuthorID: userID},
 	}
-	tagsSvc := &stubTagsService{slugMap: map[string]pgtype.UUID{"canada": tagID}}
+	tagsSvc := &stubTagsService{slugMap: map[string]pgtype.UUID{"Canada": tagID}}
 
 	deps := &ToolDeps{Content: contentSvc, Tags: tagsSvc}
 	handler := ContentAddTagsHandler(deps)
@@ -501,7 +501,7 @@ func TestAttachTagsAfterCreate_AttachesMergedSlugs(t *testing.T) {
 	contentSvc := &stubContentService{}
 	deps := &ToolDeps{
 		Content: contentSvc,
-		Tags:    &stubTagsService{slugMap: map[string]pgtype.UUID{"canada": tagID}},
+		Tags:    &stubTagsService{slugMap: map[string]pgtype.UUID{"Canada": tagID}},
 	}
 
 	attached, failed := attachTagsAfterCreate(t.Context(), deps, contentID, []string{"Canada", "canada", " "})
@@ -534,9 +534,104 @@ func TestAttachTagsAfterCreate_CapsAtMaxTags(t *testing.T) {
 		Settings: &stubSettingsReader{intVal: 2},
 	}
 
-	attached, _ := attachTagsAfterCreate(t.Context(), deps, contentID, []string{"a", "b", "c"})
+	attached, failed := attachTagsAfterCreate(t.Context(), deps, contentID, []string{"a", "b", "c"})
 	if len(attached) != 2 {
 		t.Fatalf("attached = %v, want exactly 2 (content.max_tags cap)", attached)
+	}
+	if len(failed) != 1 || failed["c"] == "" {
+		t.Fatalf("failed = %v, want the overflow tag reported — silent truncation corrupts the verification loop", failed)
+	}
+}
+
+func TestAttachTagsAfterCreate_NegativeMaxTagsNoPanic(t *testing.T) {
+	t.Parallel()
+
+	contentID := mustUUID(t, "00000000-0000-0000-0000-0000000000bb")
+	contentSvc := &stubContentService{}
+	deps := &ToolDeps{
+		Content:  contentSvc,
+		Tags:     &stubTagsService{slugMap: map[string]pgtype.UUID{}},
+		Settings: &stubSettingsReader{intVal: -3},
+	}
+
+	// A misconfigured negative cap must neither panic nor attach anything —
+	// every tag is reported as overflow.
+	attached, failed := attachTagsAfterCreate(t.Context(), deps, contentID, []string{"a"})
+	if len(attached) != 0 {
+		t.Fatalf("attached = %v, want empty under a zero-clamped cap", attached)
+	}
+	if len(failed) != 1 {
+		t.Fatalf("failed = %v, want the tag reported", failed)
+	}
+}
+
+func TestContentAddTagsHandler_CreatedByOperatorCanTag(t *testing.T) {
+	t.Parallel()
+
+	// §68 delegated posts: the visible author is the persona, the operator
+	// who ran the draft is created_by_user_id — REST canModifyContent lets
+	// the operator tag, and the agent path must mirror that.
+	authorID := mustUUID(t, "00000000-0000-0000-0000-0000000000aa")
+	operatorID := mustUUID(t, "00000000-0000-0000-0000-0000000000ab")
+	contentID := mustUUID(t, "00000000-0000-0000-0000-0000000000bb")
+	tagID := mustUUID(t, "00000000-0000-0000-0000-0000000000cc")
+
+	contentSvc := &stubContentService{
+		content: gen.GetContentByIDRow{ID: contentID, AuthorID: authorID, CreatedByUserID: operatorID},
+	}
+	tagsSvc := &stubTagsService{slugMap: map[string]pgtype.UUID{"canada": tagID}}
+
+	deps := &ToolDeps{Content: contentSvc, Tags: tagsSvc}
+	handler := ContentAddTagsHandler(deps)
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"`+contentID.String()+`","tags":["canada"]}`), operatorID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("created_by operator must be allowed to tag — status = %q: %s", tr.Status, tr.Content)
+	}
+}
+
+func TestMediaUpdateHandler_NotFoundReportsHonesty(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUID(t, "00000000-0000-0000-0000-0000000000aa")
+	mediaID := mustUUID(t, "00000000-0000-0000-0000-0000000000dd")
+
+	mediaSvc := &stubMediaService{updateErr: ErrMediaNotFound}
+	deps := &ToolDeps{Media: mediaSvc}
+	handler := MediaUpdateHandler(deps)
+
+	alt := "x"
+	_ = alt
+	tr, err := handler(t.Context(), json.RawMessage(`{"media_id":"`+mediaID.String()+`","alt_text":"x"}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m := parseToolResult(t, tr)
+	if m["code"] != "media_not_found" {
+		t.Fatalf("code = %v, want media_not_found — zero-rows blindness must never report success", m["code"])
+	}
+}
+
+func TestMediaDeleteHandler_NotFoundReportsHonesty(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUID(t, "00000000-0000-0000-0000-0000000000aa")
+	mediaID := mustUUID(t, "00000000-0000-0000-0000-0000000000dd")
+
+	mediaSvc := &stubMediaService{deleteErr: ErrMediaNotFound}
+	deps := &ToolDeps{Media: mediaSvc}
+	handler := MediaDeleteHandler(deps)
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"media_id":"`+mediaID.String()+`"}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m := parseToolResult(t, tr)
+	if m["code"] != "media_not_found" {
+		t.Fatalf("code = %v, want media_not_found", m["code"])
 	}
 }
 

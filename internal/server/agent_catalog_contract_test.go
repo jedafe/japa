@@ -89,60 +89,93 @@ func splitTopLevelCommas(s string) []string {
 	return parts
 }
 
-// splitStatements splits a migration file on semicolons outside quotes and
-// strips -- line comments (outside string literals) — migrations interleave
-// comment headers with statements, and a leading comment must not hide the
-// statement keyword from the dispatcher.
+// splitStatements splits a migration file on top-level semicolons while
+// stripping comments — in a single lexer pass. The pass ordering matters:
+// comments must be recognized before string literals, because an apostrophe
+// inside a comment (e.g. "the caller's library") is not a string delimiter.
+// The previous split-then-strip order treated comment apostrophes as string
+// openers and swallowed every statement boundary up to the next real quote,
+// silently dropping INSERTs from the replay (000862/000863/000864/000943/
+// 001101/001208 and one baseline row were invisible to the contract tests).
+//
+// Handles the four lexical elements migrations actually use: -- line
+// comments, /* */ block comments, 'single-quoted' strings (with ” doubling),
+// and $tag$ dollar-quoted bodies (function definitions whose interior
+// semicolons must not split).
 func splitStatements(sql string) []string {
 	var out []string
-	start := 0
-	for i := 0; i < len(sql); i++ {
-		if sql[i] == '\'' {
-			_, ni := scanPGString(sql, i)
-			i = ni - 1
-			continue
+	var cur strings.Builder
+
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
 		}
-		if sql[i] == ';' {
-			if stmt := strings.TrimSpace(sql[start:i]); stmt != "" {
-				out = append(out, stmt)
-			}
-			start = i + 1
-		}
-	}
-	// Strip line comments: scan char-by-char, honor string literals, cut
-	// everything from -- to end-of-line otherwise.
-	stripComments := func(in string) string {
-		var b strings.Builder
-		for i := 0; i < len(in); i++ {
-			if in[i] == '\'' {
-				// copy the literal verbatim (quotes + doubling intact) —
-				// decode/re-encode would corrupt escape-sensitive content
-				_, ni := scanPGString(in, i)
-				b.WriteString(in[i:ni])
-				i = ni - 1
-				continue
-			}
-			if in[i] == '-' && i+1 < len(in) && in[i+1] == '-' {
-				for i < len(in) && in[i] != '\n' {
-					i++
-				}
-				if i < len(in) {
-					b.WriteByte('\n')
-				}
-				continue
-			}
-			b.WriteByte(in[i])
-		}
-		return b.String()
+		cur.Reset()
 	}
 
-	cleaned := make([]string, 0, len(out))
-	for _, stmt := range out {
-		if s := strings.TrimSpace(stripComments(stmt)); s != "" {
-			cleaned = append(cleaned, s)
+	for i := 0; i < len(sql); {
+		c := sql[i]
+
+		// Line comment — drop everything through the newline.
+		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			continue
 		}
+
+		// Block comment — drop through the closer. Unterminated runs to EOF
+		// (same tolerance as the string scanner).
+		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			i += 2
+			for i+1 < len(sql) && !(sql[i] == '*' && sql[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(sql) {
+				i += 2
+			}
+			continue
+		}
+
+		// Dollar-quoted string body — copy verbatim through the matching tag.
+		if c == '$' {
+			tagEnd := i + 1
+			for tagEnd < len(sql) && (sql[tagEnd] == '_' || sql[tagEnd] >= 'a' && sql[tagEnd] <= 'z' || sql[tagEnd] >= 'A' && sql[tagEnd] <= 'Z' || sql[tagEnd] >= '0' && sql[tagEnd] <= '9') {
+				tagEnd++
+			}
+			if tagEnd < len(sql) && sql[tagEnd] == '$' {
+				tag := sql[i : tagEnd+1]
+				closing := strings.Index(sql[tagEnd+1:], tag)
+				if closing >= 0 {
+					end := tagEnd + 1 + closing + len(tag)
+					cur.WriteString(sql[i:end])
+					i = end
+					continue
+				}
+			}
+		}
+
+		// Single-quoted string literal — copy verbatim (quotes and doubling
+		// intact; downstream parsers decode).
+		if c == '\'' {
+			_, ni := scanPGString(sql, i)
+			cur.WriteString(sql[i:ni])
+			i = ni
+			continue
+		}
+
+		if c == ';' {
+			flush()
+			i++
+			continue
+		}
+
+		cur.WriteByte(c)
+		i++
 	}
-	return cleaned
+	flush()
+
+	return out
 }
 
 // stripCast removes a trailing ::type cast from a value expression.
@@ -248,6 +281,96 @@ var (
 type replayedCatalog struct {
 	rows        map[string]*catalogSeedRow
 	unsupported []string
+}
+
+// applyMCPAnnotationBackfill reproduces migration 001259's mass UPDATE in
+// Go: exact MCP annotation semantics derived from each row's name and its
+// writes_user_data flag at that point in the replay. The migration annotates
+// every row that exists when it runs; rows seeded later carry their own
+// annotations (or none). Mirrors the SQL CASE expressions exactly:
+//
+//	read_only:    NOT writes_user_data
+//	destructive:  false when read-only or additive (create-style/named);
+//	              true otherwise
+//	idempotent:   true when read-only, update/delete/reorder/approve/
+//	              publish/set-style suffixes, or named; false otherwise
+//	open_world:   named external-contacting tools
+func applyMCPAnnotationBackfill(cat *replayedCatalog) {
+	additiveExact := map[string]bool{
+		"comparison.add_dimension":     true,
+		"crs.calculate":                true,
+		"roadmap.entries.ingest":       true,
+		"roadmap.release.attach_items": true,
+		"source.discover":              true,
+		"wiki_page.submit_revision":    true,
+	}
+	idempotentSuffixes := []string{
+		".update", ".delete", ".assign_geo", ".reorder", ".approve",
+		".publish", ".set", ".bulk_set", ".set_status",
+	}
+	idempotentExact := map[string]bool{
+		"comparison.fill_values":       true,
+		"content.bulk_publish":         true,
+		"docs.organize":                true,
+		"forum.threads.solve":          true,
+		"roadmap.release.attach_items": true,
+		"user.update_profile":          true,
+		"wiki_page.review_revision":    true,
+	}
+	openWorld := map[string]bool{
+		"comparison.refresh":             true,
+		"content.regenerate_from_source": true,
+		"external.fetch":                 true,
+		"external.search":                true,
+		"record.update_now":              true,
+		"source.crawl_now":               true,
+		"source.discover":                true,
+	}
+
+	for name, row := range cat.rows {
+		writes, _ := row.config["writes_user_data"].(bool)
+
+		readOnly := !writes
+
+		destructive := false
+		if writes {
+			destructive = !(strings.Contains(name, "create") || additiveExact[name])
+		}
+
+		idempotent := false
+		switch {
+		case !writes:
+			idempotent = true
+		default:
+			for _, suf := range idempotentSuffixes {
+				if strings.HasSuffix(name, suf) {
+					idempotent = true
+					break
+				}
+			}
+			if !idempotent {
+				idempotent = idempotentExact[name]
+			}
+		}
+
+		annotations := map[string]any{
+			"read_only_hint":   readOnly,
+			"destructive_hint": destructive,
+			"idempotent_hint":  idempotent,
+			"open_world_hint":  openWorld[name],
+		}
+		// jsonb_set merge semantics: pre-existing annotation keys the
+		// backfill does not set survive (there were none before 001259,
+		// but the merge is cheap to honor).
+		if existing, ok := row.config["mcp_annotations"].(map[string]any); ok {
+			for k, v := range annotations {
+				existing[k] = v
+			}
+			row.config["mcp_annotations"] = existing
+		} else {
+			row.config["mcp_annotations"] = annotations
+		}
+	}
 }
 
 // whereNames extracts the tool names a WHERE clause scopes to — supports the
@@ -562,6 +685,7 @@ func replayAgentToolSeeds(t *testing.T) *replayedCatalog {
 			t.Fatalf("read migration %s: %v", f, err)
 		}
 		renameFile := strings.Contains(f, "000800_academy_rename")
+		annotationsFile := strings.Contains(f, "001259_agent_tool_mcp_annotations")
 		for _, stmt := range splitStatements(string(raw)) {
 			upper := strings.ToUpper(strings.TrimSpace(stmt))
 			switch {
@@ -570,6 +694,11 @@ func replayAgentToolSeeds(t *testing.T) *replayedCatalog {
 				// the replay cannot evaluate (substring concat, replace()
 				// chains) — applyAcademyRename below reproduces its exact
 				// semantics instead.
+			case annotationsFile && (strings.HasPrefix(upper, "UPDATE PUBLIC.AI_TOOLS") || strings.HasPrefix(upper, "UPDATE AI_TOOLS")):
+				// The annotations backfill is a single mass UPDATE without a
+				// WHERE clause whose values are CASE expressions over each
+				// row's name and writes_user_data flag — applyMCPAnnotationBackfill
+				// below reproduces its exact semantics instead.
 			case strings.HasPrefix(upper, "INSERT INTO PUBLIC.AI_TOOLS") || strings.HasPrefix(upper, "INSERT INTO AI_TOOLS"):
 				applyInsert(cat, stmt)
 			case strings.HasPrefix(upper, "UPDATE PUBLIC.AI_TOOLS") || strings.HasPrefix(upper, "UPDATE AI_TOOLS"):
@@ -580,6 +709,9 @@ func replayAgentToolSeeds(t *testing.T) *replayedCatalog {
 		}
 		if renameFile {
 			applyAcademyRename(cat)
+		}
+		if annotationsFile {
+			applyMCPAnnotationBackfill(cat)
 		}
 	}
 

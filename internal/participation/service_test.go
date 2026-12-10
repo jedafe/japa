@@ -204,3 +204,26 @@ func TestVisibleFormValuesDropsHiddenRequiredFields(t *testing.T) {
 		t.Fatalf("hidden field was not dropped: %#v", visible)
 	}
 }
+
+func TestIsHighStakesContentSlugNormalization(t *testing.T) {
+	// The gate keys are slug forms; space-separated or display-case phrasing
+	// must canonicalize to the same key rather than slip past the gate.
+	cases := []struct {
+		tags []string
+		want bool
+	}{
+		{[]string{"immigration-advice"}, true},
+		{[]string{"Immigration Advice"}, true},
+		{[]string{"immigration advice"}, true},
+		{[]string{"IMMIGRATION-ADVICE"}, true},
+		{[]string{"  Financial Advice  "}, true},
+		{[]string{"travel"}, false},
+		{[]string{"visa"}, false},
+		{nil, false},
+	}
+	for _, c := range cases {
+		if got := IsHighStakesContent("", c.tags); got != c.want {
+			t.Errorf("IsHighStakesContent(%v) = %v, want %v", c.tags, got, c.want)
+		}
+	}
+}

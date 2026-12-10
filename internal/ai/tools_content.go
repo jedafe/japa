@@ -40,6 +40,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/content/visibility"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/visitor"
 )
 
@@ -828,14 +829,17 @@ func mergeFieldTags(fieldValues map[string]any, tags []string) []string {
 }
 
 // normalizeTagsForGate returns the tag list used by the high-stakes gate.
-// It uses the same case-insensitive normalization as the canonical
-// participation gate.
+// Inputs are canonicalized through the shared slug normalizer — the same
+// transformation the taxonomy applies at attach time — because the gate
+// keys are slug forms ("immigration-advice"): a lowercase-only comparison
+// lets "Immigration Advice" (space-separated) slip past the gate while the
+// piece is still tagged immigration-advice for real.
 func normalizeTagsForGate(tags []string) []string {
 	out := make([]string, 0, len(tags))
 
 	for _, t := range tags {
-		if t = strings.TrimSpace(t); t != "" {
-			out = append(out, strings.ToLower(t))
+		if t = slugpkg.Normalize(t); t != "" {
+			out = append(out, t)
 		}
 	}
 

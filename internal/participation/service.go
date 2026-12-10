@@ -37,6 +37,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/formlogic"
 	"github.com/jedafe/japa/internal/personas"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/valkey"
 )
 
@@ -174,13 +175,17 @@ var highStakesTags = map[string]bool{
 // tags require mandatory human review. This is the unconditional gate from
 // §76 — it cannot be overridden by autonomy_mode or any setting.
 // // Exported so the personas package and studio package can reuse the same gate.
+// Tags are canonicalized through the shared slug normalizer before lookup:
+// the gate keys are slug forms ("immigration-advice"), and a lowercase-only
+// comparison let space-separated phrasing ("Immigration Advice") bypass the
+// gate even though the taxonomy would attach the canonical slug.
 func IsHighStakesContent(guideCategory string, tags []string) bool {
 	if highStakesCategories[strings.ToLower(guideCategory)] {
 		return true
 	}
 
 	for _, tag := range tags {
-		if highStakesTags[strings.ToLower(tag)] {
+		if highStakesTags[slugpkg.Normalize(tag)] {
 			return true
 		}
 	}

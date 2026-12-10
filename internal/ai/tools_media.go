@@ -27,12 +27,19 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
 )
+
+// ErrMediaNotFound is the wiring-layer translation of media.ErrMediaNotFound
+// (the ai package cannot import internal/media — cycle risk). Owner-scoped
+// mutations surface it for missing, deleted, or foreign-owned rows so the
+// tools never report success for a write that matched nothing.
+var ErrMediaNotFound = errors.New("media not found")
 
 // ---------------------------------------------------------------------------
 // media.ingest_url
@@ -186,6 +193,10 @@ func MediaUpdateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := deps.Media.UpdateMetadataOwn(ctx, userID, mediaID, a.AltText, a.Caption, nil, nil, nil, pgtype.UUID{}); err != nil {
+			if errors.Is(err, ErrMediaNotFound) {
+				return errorToolResult("media_not_found", "media not found"), nil
+			}
+
 			return errorToolResult("media_update_failed", err.Error()), nil
 		}
 
@@ -225,6 +236,10 @@ func MediaDeleteHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := deps.Media.DeleteMediaOwn(ctx, userID, mediaID); err != nil {
+			if errors.Is(err, ErrMediaNotFound) {
+				return errorToolResult("media_not_found", "media not found"), nil
+			}
+
 			return errorToolResult("media_delete_failed", err.Error()), nil
 		}
 

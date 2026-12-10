@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -97,9 +98,37 @@ func (s *Store) UpdateMediaMetadata(ctx context.Context, params gen.UpdateMediaM
 }
 
 // UpdateMediaMetadataOwn updates metadata fields scoped to the uploader.
+// Returns ErrMediaNotFound when the row is missing, already deleted, or
+// owned by someone else — the owner-scoped sqlc update is a plain :exec
+// that matches zero rows silently, so the ownership/existence verification
+// happens up front (ownership is immutable, and a delete racing the update
+// still ends in the deleted state either way).
 func (s *Store) UpdateMediaMetadataOwn(ctx context.Context, params gen.UpdateMediaMetadataOwnParams) error {
+	if err := s.requireOwnedLiveMedia(ctx, params.ID, params.UploaderUserID); err != nil {
+		return err
+	}
+
 	if err := s.write.UpdateMediaMetadataOwn(ctx, params); err != nil {
 		return fmt.Errorf("updating own media metadata: %w", err)
+	}
+
+	return nil
+}
+
+// requireOwnedLiveMedia enforces the documented owner-scoped contract:
+// ErrMediaNotFound when the row does not exist, is soft-deleted, or belongs
+// to another user — indistinguishable from absence so existence never leaks.
+func (s *Store) requireOwnedLiveMedia(ctx context.Context, id, uploaderID pgtype.UUID) error {
+	row, err := s.read.GetMediaByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrMediaNotFound
+		}
+
+		return fmt.Errorf("reading media %s: %w", id.String(), err)
+	}
+	if row.UploaderUserID.Bytes != uploaderID.Bytes {
+		return ErrMediaNotFound
 	}
 
 	return nil
@@ -120,6 +149,10 @@ func (s *Store) SoftDeleteMedia(ctx context.Context, id pgtype.UUID) error {
 // Returns ErrMediaNotFound if the media belongs to a different user or
 // does not exist, so the caller can return a 404 without leaking existence.
 func (s *Store) SoftDeleteMediaOwn(ctx context.Context, id, uploaderID pgtype.UUID) error {
+	if err := s.requireOwnedLiveMedia(ctx, id, uploaderID); err != nil {
+		return err
+	}
+
 	if err := s.write.SoftDeleteMediaOwn(ctx, gen.SoftDeleteMediaOwnParams{
 		ID: id,
 

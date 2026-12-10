@@ -47,6 +47,6 @@ VALUES
      'agent_content',
      '{"handler":"TagsList","is_blocked":false,"parameters":{"type":"object","properties":{"query":{"type":"string","description":"Search tag names and slugs"},"limit":{"type":"integer","description":"Page size \u2014 default 25, max 100"},"offset":{"type":"integer","description":"Row offset for pagination"}}},"description":"Discover platform tags by query.","function_name":"tags.list","requires_hitl":false,"reads_user_data":false,"writes_user_data":false}'::jsonb,
      true, NULL, now(), now())
-ON CONFLICT (name) DO NOTHING;
+ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description, category = EXCLUDED.category, config = EXCLUDED.config, is_enabled = EXCLUDED.is_enabled, required_permission = EXCLUDED.required_permission;
 
 COMMIT;

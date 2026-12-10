@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // PrivacyEntityType is the set of entity types whose rows can carry the
@@ -208,7 +209,10 @@ var highStakesGateFn = func(guideCategory string, tags []string) bool {
 		return true
 	}
 	for _, tag := range tags {
-		if _, ok := highStakesTags[strings.ToLower(strings.TrimSpace(tag))]; ok {
+		// Slug canonicalization, same as the canonical gate: the keys are
+		// slug forms, and lowercase-only matching lets space-separated
+		// phrasing slip past review.
+		if _, ok := highStakesTags[slugpkg.Normalize(tag)]; ok {
 			return true
 		}
 	}

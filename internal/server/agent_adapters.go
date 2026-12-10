@@ -4082,11 +4082,21 @@ func (a *agentMediaAdapter) GetMedia(ctx context.Context, mediaID pgtype.UUID) (
 }
 
 func (a *agentMediaAdapter) UpdateMetadataOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error {
-	return a.svc.UpdateMetadataOwn(ctx, uploaderID, mediaID, altText, caption, width, height, duration, userGroupID)
+	err := a.svc.UpdateMetadataOwn(ctx, uploaderID, mediaID, altText, caption, width, height, duration, userGroupID)
+	if errors.Is(err, media.ErrMediaNotFound) {
+		return ai.ErrMediaNotFound
+	}
+
+	return err
 }
 
 func (a *agentMediaAdapter) DeleteMediaOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID) error {
-	return a.svc.DeleteMediaOwn(ctx, uploaderID, mediaID)
+	err := a.svc.DeleteMediaOwn(ctx, uploaderID, mediaID)
+	if errors.Is(err, media.ErrMediaNotFound) {
+		return ai.ErrMediaNotFound
+	}
+
+	return err
 }
 
 func (a *agentMediaAdapter) ListMedia(ctx context.Context, uploaderID *pgtype.UUID, mimeType, query, status, flagged *string, deleted, missing string, limit, offset int32) ([]gen.Medium, int32, error) {

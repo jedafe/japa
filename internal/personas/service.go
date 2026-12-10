@@ -1321,7 +1321,7 @@ var highStakesGateFn = func(guideCategory string, tags []string) bool {
 		return true
 	}
 	for _, t := range tags {
-		if tagSet[t] {
+		if tagSet[slugpkg.Normalize(t)] {
 			return true
 		}
 	}
