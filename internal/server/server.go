@@ -3074,6 +3074,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	agentDeps.GuideCategories = &agentGuideCategoriesAdapter{svc: cfService}
 	agentDeps.ContentTypes = &agentContentTypesAdapter{cf: cfService}
 	agentDeps.ContentLifecycle = contentService
+	// §103 Media Library + Content Tagging Agent Tools (2026-12-10): the
+	// media service needs the mirror-type adapter (attribution conversion,
+	// zero-option GetMediaURL); the tags service matches the ai package
+	// interface 1:1 and wires directly.
+	agentDeps.Media = &agentMediaAdapter{svc: mediaService}
+	agentDeps.Tags = tagsService
 	// Phase 9: tools registry for tools.list / tools.read handlers. The
 	// adapter queries per-tool tables directly via the reader pool so the
 	// ai package does not import each tool package.

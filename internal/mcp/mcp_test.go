@@ -1165,3 +1165,68 @@ func TestWriteScopeEnforcement(t *testing.T) {
 		t.Fatalf("agent.write must elevate past all gates: %s", body[:200])
 	}
 }
+
+// TestEditorialLaneEnforcement pins the ADR-144 surface-scoped lane model:
+// each agent.write.<surface> lane authorizes exactly its own surface's
+// write tools, lanes compose on one key, and wildcard agent.write.* covers
+// every lane.
+func TestEditorialLaneEnforcement(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	deps.registry.RegisterConfig("wiki_page.create", ai.ToolConfig{FunctionName: "wiki_page.create"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("docs.create", ai.ToolConfig{FunctionName: "docs.create"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("media.ingest_url", ai.ToolConfig{FunctionName: "media.ingest_url"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("content.add_tags", ai.ToolConfig{FunctionName: "content.add_tags"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("scholarship.create", ai.ToolConfig{FunctionName: "scholarship.create"}, "", pgtype.UUID{})
+
+	call := func(scopes []string, tool string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`","arguments":{}}}`))
+		ctx := context.WithValue(req.Context(), auth.UserContextKey, &auth.AuthenticatedUser{UserID: testUserID})
+		ctx = context.WithValue(ctx, apiKeyCallerKey, true)
+		ctx = publicapi.WithAPIKeyContext(ctx, &publicapi.APIKeyContext{
+			UserID: testUserID, Scopes: scopes,
+		})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req.WithContext(ctx))
+		return rec.Body.String()
+	}
+
+	// agent.write.wiki authorizes wiki writes but not docs writes.
+	body := call([]string{"agent.use", "agent.write.wiki"}, "wiki_page.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.wiki must authorize wiki_page.create: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "agent.write.wiki"}, "docs.create")
+	if !strings.Contains(body, "agent.write.docs") {
+		t.Fatalf("cross-lane write must be denied naming the required lane: %s", body[:200])
+	}
+
+	// Lanes compose: wiki + docs on one key covers both surfaces.
+	body = call([]string{"agent.use", "agent.write.wiki", "agent.write.docs"}, "docs.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("composed lanes must authorize docs.create: %s", body[:200])
+	}
+
+	// agent.write.records covers tool-record CRUD.
+	body = call([]string{"agent.use", "agent.write.records"}, "scholarship.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.records must authorize scholarship.create: %s", body[:200])
+	}
+
+	// api.write.media authorizes media ingest; content tags ride the
+	// existing api.write.content lane.
+	body = call([]string{"agent.use", "api.write.media"}, "media.ingest_url")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("api.write.media must authorize media.ingest_url: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "api.write.content"}, "content.add_tags")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("api.write.content must authorize content.add_tags: %s", body[:200])
+	}
+
+	// The agent.write.* wildcard covers every lane.
+	body = call([]string{"agent.use", "agent.write.*"}, "docs.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.* wildcard must cover every lane: %s", body[:200])
+	}
+}

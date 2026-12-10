@@ -160,25 +160,243 @@ var apiKeyToolGates = map[string]toolGate{
 	// content.search / content.read tools.
 	"search": {scope: "api.read.content"},
 	"fetch":  {scope: "api.read.content"},
+	// §119 v1.8 (ADR-144) — editorial-surface read tools gate on
+	// agent.use, the same infra-read pattern as the persona catalog,
+	// intel reads, col.city.get, and the roadmap reads above. A
+	// lane-scoped credential must be able to plan and dedupe before it
+	// writes; the executor enforces visibility/RBAC underneath for every
+	// caller class, so this widens reachability, not visibility.
+	"docs.list":                {scope: agentUsePermission},
+	"docs.read":                {scope: agentUsePermission},
+	"wiki_page.list":           {scope: agentUsePermission},
+	"wiki_page.read":           {scope: agentUsePermission},
+	"wiki_page.revisions.list": {scope: agentUsePermission},
+	"wiki.entity_fields.get":   {scope: agentUsePermission},
+	"academy.tracks.list":      {scope: agentUsePermission},
+	"academy.modules.list":     {scope: agentUsePermission},
+	"academy.lessons.list":     {scope: agentUsePermission},
+	"comparison.list":          {scope: agentUsePermission},
+	"comparison.read":          {scope: agentUsePermission},
+	"comparison.types.list":    {scope: agentUsePermission},
+	"custom_fields.list":       {scope: agentUsePermission},
+	"custom_field_groups.list": {scope: agentUsePermission},
+	"custom_field_values.read": {scope: agentUsePermission},
+	"content_types.list":       {scope: agentUsePermission},
+	"guide_categories.list":    {scope: agentUsePermission},
+	"tools.list":               {scope: agentUsePermission},
+	"tools.read":               {scope: agentUsePermission},
+	"menu.list":                {scope: agentUsePermission},
+	"publishing.preflight":     {scope: agentUsePermission},
+	"publishing.verify":        {scope: agentUsePermission},
+	"media.list":               {scope: agentUsePermission},
+	"media.get":                {scope: agentUsePermission},
+	// tags.list is the lone non-agent.use addition: tags are public
+	// data with an existing §47 read scope of their own.
+	"tags.list": {scope: "api.read.tags"},
 }
 
 // SessionStore is the subset of gen.Queries the MCP server needs to create
 // and close the per-tool-call audit session.
-// apiKeyWriteScopes maps user-authoring write tools to the granular §47
-// self-service write scope that authorizes them for delegated credentials
-// (API keys and OAuth tokens). This is the narrow-write-credential model:
-// a token carrying only api.write.content may create and edit the owner's
-// content but nothing else. Editorial and platform operations (campaigns,
-// bulk publishing, generation pipelines, wiki/academy/docs surfaces) are
-// deliberately absent — they require the admin-granted agent.write scope.
+// apiKeyWriteScopes maps write tools to the granular scope that
+// authorizes them for delegated credentials (API keys and OAuth
+// tokens). Two scope families (§47, ADR-143/ADR-144):
+//
+//   - user-authoring lanes (api.write.*) — OAuth-consentable; the
+//     asset belongs to the consenting user.
+//   - editorial lanes (agent.write.<surface>) — admin-granted only,
+//     never OAuth. Each lane unlocks exactly one editorial surface
+//     so publishing operators no longer need full-catalog agent.write.
+//
+// Platform-structure and generation operations (settings.set, menu.*,
+// spaces.*, personas.create, campaigns, regeneration, intel pipelines,
+// field/group definitions, forum writes, user profile) are deliberately
+// absent — they remain full agent.write only. The executor's RBAC
+// catalog filter still applies the key owner's permission nodes
+// underneath every lane.
 var apiKeyWriteScopes = map[string]string{
-	"content.create":  "api.write.content",
-	"content.update":  "api.write.content",
-	"content.delete":  "api.write.content",
-	"comments.create": "api.write.comments",
-	"comments.update": "api.write.comments",
-	"comments.delete": "api.write.comments",
-	"comments.vote":   "api.write.comments",
+	// User-authoring lanes (OAuth-consentable).
+	"content.create":       "api.write.content",
+	"content.create_draft": "api.write.content",
+	"content.update":       "api.write.content",
+	"content.delete":       "api.write.content",
+	"content.add_tags":     "api.write.content",
+	"content.remove_tags":  "api.write.content",
+	"comments.create":      "api.write.comments",
+	"comments.update":      "api.write.comments",
+	"comments.delete":      "api.write.comments",
+	"comments.vote":        "api.write.comments",
+	"media.ingest_url":     "api.write.media",
+	"media.update":         "api.write.media",
+	"media.delete":         "api.write.media",
+
+	// agent.write.editorial — editorial content operations.
+	"content.bulk_create":          "agent.write.editorial",
+	"content.bulk_publish":         "agent.write.editorial",
+	"content.publish":              "agent.write.editorial",
+	"custom_field_values.bulk_set": "agent.write.editorial",
+	"custom_field_values.set":      "agent.write.editorial",
+
+	// agent.write.docs — documentation surface.
+	"docs.approve":  "agent.write.docs",
+	"docs.create":   "agent.write.docs",
+	"docs.delete":   "agent.write.docs",
+	"docs.organize": "agent.write.docs",
+	"docs.publish":  "agent.write.docs",
+	"docs.update":   "agent.write.docs",
+
+	// agent.write.wiki — destination wiki surface.
+	"wiki.generate_draft":       "agent.write.wiki",
+	"wiki_page.create":          "agent.write.wiki",
+	"wiki_page.delete":          "agent.write.wiki",
+	"wiki_page.review_revision": "agent.write.wiki",
+	"wiki_page.submit_revision": "agent.write.wiki",
+	"wiki_page.update":          "agent.write.wiki",
+
+	// agent.write.academy — academy curriculum surface.
+	"academy.lessons.create":  "agent.write.academy",
+	"academy.lessons.reorder": "agent.write.academy",
+	"academy.lessons.update":  "agent.write.academy",
+	"academy.modules.create":  "agent.write.academy",
+	"academy.modules.delete":  "agent.write.academy",
+	"academy.modules.reorder": "agent.write.academy",
+	"academy.modules.update":  "agent.write.academy",
+	"academy.tracks.create":   "agent.write.academy",
+	"academy.tracks.update":   "agent.write.academy",
+
+	// agent.write.roadmap — roadmap/changelog surface.
+	"roadmap.entries.ingest":       "agent.write.roadmap",
+	"roadmap.item.create":          "agent.write.roadmap",
+	"roadmap.item.set_status":      "agent.write.roadmap",
+	"roadmap.item.update":          "agent.write.roadmap",
+	"roadmap.release.attach_items": "agent.write.roadmap",
+	"roadmap.release.create":       "agent.write.roadmap",
+	"roadmap.release.set_status":   "agent.write.roadmap",
+	"roadmap.release.update":       "agent.write.roadmap",
+
+	// agent.write.comparisons — comparison engine.
+	"comparison.add_dimension": "agent.write.comparisons",
+	"comparison.create":        "agent.write.comparisons",
+	"comparison.fill_values":   "agent.write.comparisons",
+	"comparison.promote":       "agent.write.comparisons",
+	"comparison.refresh":       "agent.write.comparisons",
+
+	// agent.write.records — tool-record reference data CRUD + assign_geo.
+	"appointment_alert.create":             "agent.write.records",
+	"appointment_alert.delete":             "agent.write.records",
+	"appointment_alert.update":             "agent.write.records",
+	"arrival_checklist.assign_geo":         "agent.write.records",
+	"arrival_checklist.create":             "agent.write.records",
+	"arrival_checklist.delete":             "agent.write.records",
+	"arrival_checklist.update":             "agent.write.records",
+	"attestation_guide.create":             "agent.write.records",
+	"calendar_entry.assign_geo":            "agent.write.records",
+	"calendar_entry.create":                "agent.write.records",
+	"calendar_entry.delete":                "agent.write.records",
+	"calendar_entry.update":                "agent.write.records",
+	"community_organisation.assign_geo":    "agent.write.records",
+	"community_organisation.create":        "agent.write.records",
+	"community_organisation.delete":        "agent.write.records",
+	"community_organisation.update":        "agent.write.records",
+	"credential_pathway.assign_geo":        "agent.write.records",
+	"credential_pathway.create":            "agent.write.records",
+	"credential_pathway.delete":            "agent.write.records",
+	"credential_pathway.update":            "agent.write.records",
+	"credential_profession.create":         "agent.write.records",
+	"credential_profession.delete":         "agent.write.records",
+	"credential_profession.update":         "agent.write.records",
+	"crs_draw.create":                      "agent.write.records",
+	"crs_draw.delete":                      "agent.write.records",
+	"crs_draw.update":                      "agent.write.records",
+	"crs_ruleset.create":                   "agent.write.records",
+	"crs_ruleset.delete":                   "agent.write.records",
+	"crs_ruleset.update":                   "agent.write.records",
+	"cv_formatter.assign_geo":              "agent.write.records",
+	"cv_formatter.create":                  "agent.write.records",
+	"cv_formatter.delete":                  "agent.write.records",
+	"cv_formatter.update":                  "agent.write.records",
+	"digest_edition.assign_geo":            "agent.write.records",
+	"digest_edition.create":                "agent.write.records",
+	"digest_edition.delete":                "agent.write.records",
+	"digest_edition.update":                "agent.write.records",
+	"eca_guide.assign_geo":                 "agent.write.records",
+	"eca_guide.create":                     "agent.write.records",
+	"eca_guide.delete":                     "agent.write.records",
+	"eca_guide.update":                     "agent.write.records",
+	"eca_provider.create":                  "agent.write.records",
+	"eca_provider.delete":                  "agent.write.records",
+	"eca_provider.update":                  "agent.write.records",
+	"embassy.create":                       "agent.write.records",
+	"embassy.update":                       "agent.write.records",
+	"housing_guide.assign_geo":             "agent.write.records",
+	"housing_guide.create":                 "agent.write.records",
+	"housing_guide.update":                 "agent.write.records",
+	"language_test.create":                 "agent.write.records",
+	"language_test.delete":                 "agent.write.records",
+	"language_test.update":                 "agent.write.records",
+	"language_test_requirement.assign_geo": "agent.write.records",
+	"language_test_requirement.create":     "agent.write.records",
+	"language_test_requirement.delete":     "agent.write.records",
+	"language_test_requirement.update":     "agent.write.records",
+	"mentorship_connection.create":         "agent.write.records",
+	"mutual_aid.create":                    "agent.write.records",
+	"mutual_aid.delete":                    "agent.write.records",
+	"mutual_aid.update":                    "agent.write.records",
+	"planning_group.assign_geo":            "agent.write.records",
+	"planning_group.create":                "agent.write.records",
+	"planning_group.delete":                "agent.write.records",
+	"planning_group.update":                "agent.write.records",
+	"pof_requirement.assign_geo":           "agent.write.records",
+	"pof_requirement.create":               "agent.write.records",
+	"pof_requirement.delete":               "agent.write.records",
+	"pof_requirement.update":               "agent.write.records",
+	"processing_time.assign_geo":           "agent.write.records",
+	"processing_time.create":               "agent.write.records",
+	"processing_time.delete":               "agent.write.records",
+	"processing_time.update":               "agent.write.records",
+	"readiness_assessment.assign_geo":      "agent.write.records",
+	"readiness_assessment.create":          "agent.write.records",
+	"readiness_assessment.delete":          "agent.write.records",
+	"readiness_assessment.update":          "agent.write.records",
+	"remittance_provider.create":           "agent.write.records",
+	"remittance_provider.delete":           "agent.write.records",
+	"remittance_provider.update":           "agent.write.records",
+	"remittance_rate.create":               "agent.write.records",
+	"remittance_rate.delete":               "agent.write.records",
+	"remittance_rate.update":               "agent.write.records",
+	"scam_report.assign_geo":               "agent.write.records",
+	"scam_report.create":                   "agent.write.records",
+	"scam_report.update":                   "agent.write.records",
+	"scholarship.assign_geo":               "agent.write.records",
+	"scholarship.create":                   "agent.write.records",
+	"scholarship.delete":                   "agent.write.records",
+	"scholarship.update":                   "agent.write.records",
+	"sop_field.create":                     "agent.write.records",
+	"sop_field.delete":                     "agent.write.records",
+	"sop_field.update":                     "agent.write.records",
+	"sop_sample.assign_geo":                "agent.write.records",
+	"sop_sample.create":                    "agent.write.records",
+	"sop_sample.delete":                    "agent.write.records",
+	"sop_sample.update":                    "agent.write.records",
+	"sop_template.assign_geo":              "agent.write.records",
+	"sop_template.create":                  "agent.write.records",
+	"sop_template.delete":                  "agent.write.records",
+	"sop_template.update":                  "agent.write.records",
+	"tax_obligation_guide.create":          "agent.write.records",
+	"tax_obligation_guide.delete":          "agent.write.records",
+	"tax_obligation_guide.update":          "agent.write.records",
+	"tax_treaty_pair.create":               "agent.write.records",
+	"tax_treaty_pair.delete":               "agent.write.records",
+	"tax_treaty_pair.update":               "agent.write.records",
+	"travel_provider.create":               "agent.write.records",
+	"travel_provider.delete":               "agent.write.records",
+	"travel_provider.update":               "agent.write.records",
+	"visa_route.assign_geo":                "agent.write.records",
+	"visa_route.create":                    "agent.write.records",
+	"visa_route.delete":                    "agent.write.records",
+	"visa_route.update":                    "agent.write.records",
+	"visa_timeline.create":                 "agent.write.records",
+	"visa_timeline.delete":                 "agent.write.records",
+	"visa_timeline.update":                 "agent.write.records",
 }
 
 type SessionStore interface {

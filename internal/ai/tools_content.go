@@ -453,6 +453,10 @@ func ContentReadHandler(deps *ToolDeps) ToolHandler {
 				"geo_space_id": uuidString(content.GeoSpaceID),
 				"created_at":   timestampString(content.CreatedAt),
 				"updated_at":   timestampString(content.UpdatedAt),
+				// §103 Content Tagging Agent Tools (2026-12-10) — the
+				// attached taxonomy slugs so verification passes can
+				// check tagging state. Never fails the read.
+				"tags": contentTagsForRead(ctx, deps, contentID),
 			},
 			"field_values": fieldValues,
 		}), nil
@@ -681,6 +685,20 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 
 		if row.PublishAt.Valid {
 			out["publish_at"] = timestampString(row.PublishAt)
+		}
+
+		// Create-time tagging parity (§103 Content Tagging Agent Tools,
+		// 2026-12-10): the merged tag slugs — previously stored only in
+		// field_values for the HITL gate — are now attached as real
+		// content_tags rows so agent content lands in the taxonomy.
+		// Best-effort: failures are reported, not fatal, because the
+		// content row already exists.
+		if len(mergedTags) > 0 {
+			attached, tagFailed := attachTagsAfterCreate(ctx, deps, row.ID, mergedTags)
+			out["tags_attached"] = attached
+			if len(tagFailed) > 0 {
+				out["tags_failed"] = tagFailed
+			}
 		}
 
 		res := successToolResult(out)
@@ -1078,6 +1096,17 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 
 		if row.PublishAt.Valid {
 			out["publish_at"] = timestampString(row.PublishAt)
+		}
+
+		// Create-time tagging parity (§103 Content Tagging Agent Tools,
+		// 2026-12-10) — same as content.create: attach the merged slugs
+		// as real content_tags rows, best-effort with reported failures.
+		if len(mergedTags) > 0 {
+			attached, tagFailed := attachTagsAfterCreate(ctx, deps, row.ID, mergedTags)
+			out["tags_attached"] = attached
+			if len(tagFailed) > 0 {
+				out["tags_failed"] = tagFailed
+			}
 		}
 
 		res := successToolResult(out)

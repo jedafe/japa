@@ -1047,6 +1047,16 @@ func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, da
 //
 // The uploaderID is the system/admin user ID to attribute the media to.
 func (s *Service) StoreFromURL(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string) (pgtype.UUID, error) {
+	return s.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, nil)
+}
+
+// StoreFromURLWithAttribution is StoreFromURL with optional source
+// attribution (stock provider, photographer, license) persisted into the
+// media row's source-credit columns. The agent media.ingest_url tool uses
+// it so provenance arrives with the asset instead of being lost at ingest.
+// Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Media
+// Library Agent Tools).
+func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttribution) (pgtype.UUID, error) {
 	// SSRF guard — same rules as ProxyRemote: http(s) only, no userinfo,
 	// and every dial validates resolved IPs as public. Ingestion callers
 	// pass URLs from external metadata (Wikidata, stock APIs), so a
@@ -1090,7 +1100,7 @@ func (s *Service) StoreFromURL(ctx context.Context, uploaderID pgtype.UUID, sour
 		return pgtype.UUID{}, fmt.Errorf("body is empty from %s", sourceURL)
 	}
 
-	return s.StoreFromBytes(ctx, uploaderID, body, filename, nil)
+	return s.StoreFromBytes(ctx, uploaderID, body, filename, attribution)
 }
 
 // DetectStorageMIME determines the content type of raw bytes by content

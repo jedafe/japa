@@ -1103,6 +1103,9 @@ func scopeDescriptions(scope string) []scopeLabel {
 			case "api.write.comments":
 				label = "Write comments"
 				description = "Post, update, delete, and vote on comments as you"
+			case "api.write.media":
+				label = "Manage your media library"
+				description = "Ingest, update, and delete media assets you own"
 			}
 			out = append(out, scopeLabel{Label: label, Description: description})
 		} else {

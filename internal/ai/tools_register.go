@@ -38,6 +38,24 @@ func RegisterPhase4Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	registry.RegisterHandler("content_types.list", ContentTypesListHandler(deps))
 	registry.RegisterHandler("guide_categories.list", GuideCategoriesListHandler(deps))
 
+	// --- Content tagging tools (§103 Content Tagging Agent Tools,
+	// migration 001324) — slug-based attach/detach mirroring the REST
+	// composer semantics, plus tag catalog discovery.
+	registry.RegisterHandler("content.add_tags", ContentAddTagsHandler(deps))
+	registry.RegisterHandler("content.remove_tags", ContentRemoveTagsHandler(deps))
+	registry.RegisterPrivacyTarget("content.add_tags", ContentTagsPrivacyTarget)
+	registry.RegisterPrivacyTarget("content.remove_tags", ContentTagsPrivacyTarget)
+	registry.RegisterHandler("tags.list", TagsListHandler(deps))
+
+	// --- Media library tools (§103 Media Library Agent Tools, migration
+	// 001324) — ownership-scoped to the caller, same envelope as the
+	// member REST routes.
+	registry.RegisterHandler("media.ingest_url", MediaIngestURLHandler(deps))
+	registry.RegisterHandler("media.update", MediaUpdateHandler(deps))
+	registry.RegisterHandler("media.delete", MediaDeleteHandler(deps))
+	registry.RegisterHandler("media.list", MediaListHandler(deps))
+	registry.RegisterHandler("media.get", MediaGetHandler(deps))
+
 	// --- Assist tools (§20 V1 catalog; migration 000847) ---
 	// The six in-editor assist ops, shared with POST /ai/assist/* via
 	// deps.Assist. All six ai_tools rows carry

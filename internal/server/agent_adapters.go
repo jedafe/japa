@@ -54,6 +54,7 @@ import (
 	"github.com/jedafe/japa/internal/fx"
 	"github.com/jedafe/japa/internal/housingguide"
 	"github.com/jedafe/japa/internal/languagetesthub"
+	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/menus"
 	"github.com/jedafe/japa/internal/participation"
 	"github.com/jedafe/japa/internal/personas"
@@ -4050,4 +4051,48 @@ func (a *agentReleaseAdapter) ListEntries(ctx context.Context, f ai.RoadmapEntry
 		Entries: out.Entries, Total: out.Total,
 		Page: out.Page, TotalPages: out.TotalPages,
 	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Media library agent adapter (§103 Media Library Agent Tools, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+// agentMediaAdapter adapts media.Service to the ai.MediaService interface:
+// attribution mirror-type conversion plus the zero-option GetMediaURL form.
+type agentMediaAdapter struct{ svc *media.Service }
+
+func (a *agentMediaAdapter) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, error) {
+	var attr *media.MediaAttribution
+	if attribution != nil {
+		attr = &media.MediaAttribution{
+			SourcePlatform:        attribution.SourcePlatform,
+			SourcePhotographer:    attribution.SourcePhotographer,
+			SourcePhotographerURL: attribution.SourcePhotographerURL,
+			SourceLicense:         attribution.SourceLicense,
+			SourceLicenseURL:      attribution.SourceLicenseURL,
+			SourcePhotoID:         attribution.SourcePhotoID,
+		}
+	}
+
+	return a.svc.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, attr)
+}
+
+func (a *agentMediaAdapter) GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {
+	return a.svc.GetMedia(ctx, mediaID)
+}
+
+func (a *agentMediaAdapter) UpdateMetadataOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error {
+	return a.svc.UpdateMetadataOwn(ctx, uploaderID, mediaID, altText, caption, width, height, duration, userGroupID)
+}
+
+func (a *agentMediaAdapter) DeleteMediaOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID) error {
+	return a.svc.DeleteMediaOwn(ctx, uploaderID, mediaID)
+}
+
+func (a *agentMediaAdapter) ListMedia(ctx context.Context, uploaderID *pgtype.UUID, mimeType, query, status, flagged *string, deleted, missing string, limit, offset int32) ([]gen.Medium, int32, error) {
+	return a.svc.ListMedia(ctx, uploaderID, mimeType, query, status, flagged, deleted, missing, limit, offset)
+}
+
+func (a *agentMediaAdapter) GetMediaURL(m *gen.Medium) string {
+	return a.svc.GetMediaURL(m, media.ImageProxyOpts{})
 }

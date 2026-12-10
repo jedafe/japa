@@ -34,6 +34,14 @@ type stubContentService struct {
 	spaceSearchErr     error
 	content            gen.GetContentByIDRow
 	getContentErr      error
+	// contentTags records the slug rows attached per content ID for the
+	// tagging tools; addTagErr/removeTagErr force failures.
+	contentTags   map[pgtype.UUID][]gen.ListContentTagsRow
+	addTagErr     error
+	removeTagErr  error
+	listTagsErr   error
+	addedTagIDs   []pgtype.UUID
+	removedTagIDs []pgtype.UUID
 }
 
 func (s *stubContentService) ListContents(ctx context.Context, q string, cursor pgtype.Timestamptz, cursorID pgtype.UUID, limit int32, filter visibility.VisibilityFilter) ([]gen.ListContentsRow, error) {
@@ -46,6 +54,49 @@ func (s *stubContentService) SearchContentsBySpace(ctx context.Context, spaceID 
 
 func (s *stubContentService) GetContent(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error) {
 	return s.content, s.getContentErr
+}
+
+func (s *stubContentService) AddContentTag(ctx context.Context, contentID, tagID pgtype.UUID) error {
+	if s.addTagErr != nil {
+		return s.addTagErr
+	}
+	if s.contentTags == nil {
+		s.contentTags = map[pgtype.UUID][]gen.ListContentTagsRow{}
+	}
+	for _, t := range s.contentTags[contentID] {
+		if t.ID == tagID {
+			return nil // ON CONFLICT DO NOTHING semantics
+		}
+	}
+	s.contentTags[contentID] = append(s.contentTags[contentID], gen.ListContentTagsRow{ID: tagID})
+	s.addedTagIDs = append(s.addedTagIDs, tagID)
+
+	return nil
+}
+
+func (s *stubContentService) RemoveContentTag(ctx context.Context, contentID, tagID pgtype.UUID) error {
+	if s.removeTagErr != nil {
+		return s.removeTagErr
+	}
+	rows := s.contentTags[contentID]
+	out := make([]gen.ListContentTagsRow, 0, len(rows))
+	for _, t := range rows {
+		if t.ID != tagID {
+			out = append(out, t)
+		}
+	}
+	s.contentTags[contentID] = out
+	s.removedTagIDs = append(s.removedTagIDs, tagID)
+
+	return nil
+}
+
+func (s *stubContentService) ListContentTags(ctx context.Context, contentID pgtype.UUID) ([]gen.ListContentTagsRow, error) {
+	if s.listTagsErr != nil {
+		return nil, s.listTagsErr
+	}
+
+	return s.contentTags[contentID], nil
 }
 
 // stubCustomFieldsService implements CustomFieldsService for testing.

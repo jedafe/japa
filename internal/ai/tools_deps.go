@@ -40,6 +40,13 @@ type ContentService interface {
 	SearchContentsBySpace(ctx context.Context, spaceID pgtype.UUID, query string, limit, offset int32, filter visibility.VisibilityFilter) ([]gen.SearchContentsBySpaceRow, error)
 	// GetContent returns a single content row by ID.
 	GetContent(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
+	// AddContentTag attaches a tag row to content (idempotent — the
+	// content_tags insert is ON CONFLICT DO NOTHING).
+	AddContentTag(ctx context.Context, contentID, tagID pgtype.UUID) error
+	// RemoveContentTag detaches a tag row from content.
+	RemoveContentTag(ctx context.Context, contentID, tagID pgtype.UUID) error
+	// ListContentTags returns the tags currently attached to content.
+	ListContentTags(ctx context.Context, contentID pgtype.UUID) ([]gen.ListContentTagsRow, error)
 }
 
 // CustomFieldsService is the subset of internal/customfields.Service the
@@ -869,6 +876,68 @@ type ToolDeps struct {
 	// implementation as POST /ai/assist/*. nil → the tools return
 	// "not configured".
 	Assist AssistRunner
+
+	// Media backs the §103 media library agent tools (media.ingest_url,
+	// media.update, media.delete, media.list, media.get). nil → the media
+	// tools return "not configured".
+	Media MediaService
+
+	// Tags backs the §103 content tagging agent tools (content.add_tags,
+	// content.remove_tags, tags.list) and the create-time tagging parity
+	// path in content.create/content.create_draft. nil → tag resolution
+	// is unavailable and those paths report tags_unavailable.
+	Tags TagsService
+}
+
+// ---------------------------------------------------------------------------
+// Media library tool dependencies (§103 Media Library Agent Tools, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+// MediaAttributionInput mirrors media.MediaAttribution without importing
+// internal/media. The wiring-layer adapter converts between the two.
+type MediaAttributionInput struct {
+	SourcePlatform        string
+	SourcePhotographer    string
+	SourcePhotographerURL string
+	SourceLicense         string
+	SourceLicenseURL      string
+	SourcePhotoID         string
+}
+
+// MediaService is the subset of internal/media.Service the media tools
+// call. Every method is ownership-scoped to the caller where the REST
+// member routes are — the agent surface never widens past the web UI's
+// envelope. GetMediaURL takes no proxy options: the wiring layer binds
+// the zero ImageProxyOpts form.
+type MediaService interface {
+	// StoreFromURLWithAttribution ingests a remote URL into the caller's
+	// library through the SSRF-guarded fetch path (§103 media.ingest_url).
+	StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error)
+	// GetMedia reads a single media row (no ownership filter — the
+	// handler enforces the caller's envelope).
+	GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error)
+	// UpdateMetadataOwn updates alt text/caption on caller-owned media
+	// (mirrors PATCH /media/{id}).
+	UpdateMetadataOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error
+	// DeleteMediaOwn soft-deletes caller-owned media (Rule 11).
+	DeleteMediaOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID) error
+	// ListMedia lists media rows with the service's filtered query; the
+	// media tools always pass the caller as uploaderID.
+	ListMedia(ctx context.Context, uploaderID *pgtype.UUID, mimeType, query, status, flagged *string, deleted, missing string, limit, offset int32) ([]gen.Medium, int32, error)
+	// GetMediaURL builds the serve/proxy URL for a media row.
+	GetMediaURL(m *gen.Medium) string
+}
+
+// TagsService is the subset of internal/tags.Service the tagging tools
+// call.
+type TagsService interface {
+	// GetOrCreateTagSlugs resolves slugs to IDs, creating missing slugs
+	// as platform-scoped tags (§14 composer semantics).
+	GetOrCreateTagSlugs(ctx context.Context, slugs []string) (map[string]pgtype.UUID, error)
+	// ListTagsPaginated searches the platform tag catalog for tags.list.
+	ListTagsPaginated(ctx context.Context, params gen.ListTagsPaginatedParams) ([]gen.ListTagsPaginatedRow, error)
+	// CountTagsPaginated counts the query-matched catalog for pagination.
+	CountTagsPaginated(ctx context.Context, q string) (int, error)
 }
 
 // ---------------------------------------------------------------------------

@@ -18,12 +18,13 @@ func TestGrantableScopes(t *testing.T) {
 		"api.read.content",
 		"api.write.content",
 		"api.write.comments",
+		"api.write.media",
 	} {
 		if !grantable[want] {
 			t.Fatalf("Grantable missing %s", want)
 		}
 	}
-	for _, rejected := range []string{"agent.write", "api.write.bookmarks", "api.write.me", "*"} {
+	for _, rejected := range []string{"agent.write", "agent.write.docs", "agent.write.wiki", "agent.write.editorial", "agent.write.records", "agent.write.*", "api.write.bookmarks", "api.write.me", "*"} {
 		if grantable[rejected] {
 			t.Fatalf("Grantable must not include %s", rejected)
 		}

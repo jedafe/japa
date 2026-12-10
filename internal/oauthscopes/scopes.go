@@ -16,11 +16,12 @@ import (
 // /oauth/userinfo. It is inert on publicapi RequireScope gates.
 const OpenID = "openid"
 
-// UserConsentedWriteScopes are the two §47 write scopes ADR-143 allows OAuth
-// consent to grant. They remain admin-only for static API-key minting; the
-// interactive consent screen is the approval ceremony for OAuth. Every other
-// admin-only/write scope — including agent.write — stays outside OAuth.
-var UserConsentedWriteScopes = []string{"api.write.comments", "api.write.content"}
+// UserConsentedWriteScopes are the §47 write scopes ADR-143 (extended by
+// ADR-144) allows OAuth consent to grant. They remain admin-only for static
+// API-key minting; the interactive consent screen is the approval ceremony
+// for OAuth. Every other admin-only/write scope — including agent.write and
+// every agent.write.* editorial lane — stays outside OAuth.
+var UserConsentedWriteScopes = []string{"api.write.comments", "api.write.content", "api.write.media"}
 
 // ReadOnlyGrantable returns the original §120 grantable set: every non-admin
 // entry of the §47 catalog plus the OAuth-only openid pseudo-scope.
