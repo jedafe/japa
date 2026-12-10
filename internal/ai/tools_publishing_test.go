@@ -174,7 +174,12 @@ func TestPublishingVerifyAcademyTrackUnpublished(t *testing.T) {
 	store := &stubAcademyStore{
 		tracks: []AcademyTrack{{ID: trackID, Title: "T", IsPublished: false}},
 	}
-	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+	// Draft verification is the editorial workflow: the caller holds the
+	// academy staff node, so the full problem report is visible.
+	h := PublishingVerifyHandler(&ToolDeps{
+		Academy:    store,
+		Permission: staticPermChecker{allowed: map[string]bool{"academy.admin.manage": true}},
+	})
 
 	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_track","entity_id":"01010101-0101-0101-0101-010101010101"}`), pgtype.UUID{})
 
@@ -204,7 +209,11 @@ func TestPublishingVerifyAcademyLesson(t *testing.T) {
 	store := &stubAcademyStore{
 		lessons: []AcademyLesson{{ID: lessonID, ModuleID: moduleID, Title: "L", IsPublished: false}},
 	}
-	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+	// Staff view: draft lessons verify with their full problem report.
+	h := PublishingVerifyHandler(&ToolDeps{
+		Academy:    store,
+		Permission: staticPermChecker{allowed: map[string]bool{"academy.admin.manage": true}},
+	})
 
 	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_lesson","entity_id":"09090909-0909-0909-0909-090909090909"}`), pgtype.UUID{})
 
@@ -216,6 +225,65 @@ func TestPublishingVerifyAcademyLesson(t *testing.T) {
 	problems := fmt.Sprint(out["problems"])
 	if !strings.Contains(problems, "lesson_not_published") || !strings.Contains(problems, "content_missing") {
 		t.Fatalf("problems %v", problems)
+	}
+}
+
+func TestPublishingVerifyAcademyTrackUnpublishedInvisibleToNonStaff(t *testing.T) {
+	trackID, _ := scanUUID("01010101-0101-0101-0101-010101010101")
+	store := &stubAcademyStore{
+		tracks: []AcademyTrack{{ID: trackID, Title: "T", IsPublished: false}},
+	}
+	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_track","entity_id":"01010101-0101-0101-0101-010101010101"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	// Cross-surface read enforcement: unpublished curriculum verifies as
+	// absent for non-staff — no metadata leak through the problems array.
+	if out["exists"] != false {
+		t.Fatalf("unpublished track must verify as absent for non-staff, got %v", out)
+	}
+}
+
+func TestPublishingVerifyAcademyLessonChainRule(t *testing.T) {
+	trackID, _ := scanUUID("01010101-0101-0101-0101-010101010101")
+	moduleID, _ := scanUUID("02020202-0202-0202-0202-020202020202")
+	lessonID, _ := scanUUID("09090909-0909-0909-0909-090909090909")
+	content := "body"
+	store := &stubAcademyStore{
+		// Published lesson inside an UNPUBLISHED track — invisible to
+		// non-staff even though the lesson itself is published.
+		tracks:  []AcademyTrack{{ID: trackID, Title: "T", IsPublished: false}},
+		modules: []AcademyModule{{ID: moduleID, TrackID: trackID, Title: "M"}},
+		lessons: []AcademyLesson{{ID: lessonID, ModuleID: moduleID, Title: "L", IsPublished: true, Content: &content}},
+	}
+	h := PublishingVerifyHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"academy_lesson","entity_id":"09090909-0909-0909-0909-090909090909"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["exists"] != false {
+		t.Fatalf("lesson in unpublished track must verify as absent for non-staff, got %v", out)
+	}
+}
+
+func TestPublishingVerifyDocsPageAudienceGate(t *testing.T) {
+	pageID := "04040404-0404-0404-0404-040404040404"
+	docs := &stubDocsService{page: &DocsPage{
+		ID: pageID, Title: "Admin playbook", Audience: "admin", ReviewStatus: "published",
+		Content: json.RawMessage(`{"type":"doc"}`),
+	}}
+	h := PublishingVerifyHandler(&ToolDeps{Docs: docs})
+
+	// Published but admin-audience: invisible to ordinary members.
+	res, _ := h(context.Background(), json.RawMessage(`{"entity_type":"docs_page","entity_id":"`+pageID+`"}`), pgtype.UUID{})
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["exists"] != false {
+		t.Fatalf("admin-audience page must verify as absent for non-staff, got %v", out)
 	}
 }
 

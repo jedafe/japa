@@ -242,15 +242,15 @@ func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 func verifyNonContentEntity(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
 	switch a.EntityType {
 	case "academy_track":
-		return verifyAcademyTrack(ctx, deps, a)
+		return verifyAcademyTrack(ctx, deps, a, userID)
 	case "academy_module":
-		return verifyAcademyModule(ctx, deps, a)
+		return verifyAcademyModule(ctx, deps, a, userID)
 	case "academy_lesson":
-		return verifyAcademyLesson(ctx, deps, a)
+		return verifyAcademyLesson(ctx, deps, a, userID)
 	case "wiki_page":
 		return verifyWikiPage(ctx, deps, a, userID)
 	case "docs_page":
-		return verifyDocsPage(ctx, deps, a)
+		return verifyDocsPage(ctx, deps, a, userID)
 	default:
 		return errorToolResult("invalid_entity_type", "entity_type must be one of academy_track, academy_module, academy_lesson, wiki_page, docs_page"), nil
 	}
@@ -265,7 +265,7 @@ func scanEntityID(raw string) (pgtype.UUID, *ToolResult) {
 	return id, nil
 }
 
-func verifyAcademyTrack(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+func verifyAcademyTrack(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
 	if deps.Academy == nil {
 		return errorToolResult("verify_unavailable", "academy store is not configured"), nil
 	}
@@ -288,6 +288,12 @@ func verifyAcademyTrack(ctx context.Context, deps *ToolDeps, a publishingVerifyA
 		}
 	}
 	if track == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"track_not_found"}}), nil
+	}
+
+	// Non-staff callers see the public surface: unpublished tracks verify
+	// as absent (§103 cross-surface read enforcement).
+	if !track.IsPublished && !canAgentSeeAcademyStaffView(ctx, deps, userID) {
 		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"track_not_found"}}), nil
 	}
 
@@ -346,7 +352,7 @@ func verifyAcademyTrack(ctx context.Context, deps *ToolDeps, a publishingVerifyA
 	}), nil
 }
 
-func verifyAcademyModule(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+func verifyAcademyModule(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
 	if deps.Academy == nil {
 		return errorToolResult("verify_unavailable", "academy store is not configured"), nil
 	}
@@ -370,6 +376,25 @@ func verifyAcademyModule(ctx context.Context, deps *ToolDeps, a publishingVerify
 	}
 	if module == nil {
 		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"module_not_found"}}), nil
+	}
+
+	// A module is public only inside a published track — verify as absent
+	// otherwise unless the caller holds the editorial node.
+	if !canAgentSeeAcademyStaffView(ctx, deps, userID) {
+		tracks, terr := deps.Academy.ListTracks(ctx)
+		if terr != nil {
+			return errorToolResult("verify_failed", terr.Error()), nil
+		}
+		visible := false
+		for _, t := range tracks {
+			if t.ID == module.TrackID && t.IsPublished {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"module_not_found"}}), nil
+		}
 	}
 
 	lessons, err := deps.Academy.ListLessons(ctx)
@@ -402,7 +427,7 @@ func verifyAcademyModule(ctx context.Context, deps *ToolDeps, a publishingVerify
 	}), nil
 }
 
-func verifyAcademyLesson(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+func verifyAcademyLesson(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
 	if deps.Academy == nil {
 		return errorToolResult("verify_unavailable", "academy store is not configured"), nil
 	}
@@ -426,6 +451,18 @@ func verifyAcademyLesson(ctx context.Context, deps *ToolDeps, a publishingVerify
 	}
 	if lesson == nil {
 		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"lesson_not_found"}}), nil
+	}
+
+	// Chain rule: the lesson and its parent track must both be published
+	// for non-staff callers — anything else verifies as absent.
+	if !canAgentSeeAcademyStaffView(ctx, deps, userID) {
+		publishedModules, merr := academyPublishedModuleTracks(ctx, deps)
+		if merr != nil {
+			return errorToolResult("verify_failed", merr.Error()), nil
+		}
+		if !lesson.IsPublished || !publishedModules[lesson.ModuleID] {
+			return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"lesson_not_found"}}), nil
+		}
 	}
 
 	contentPresent := lesson.Content != nil && *lesson.Content != ""
@@ -495,7 +532,7 @@ func verifyWikiPage(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs,
 	}), nil
 }
 
-func verifyDocsPage(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs) (*ToolResult, error) {
+func verifyDocsPage(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs, userID pgtype.UUID) (*ToolResult, error) {
 	if deps.Docs == nil {
 		return errorToolResult("verify_unavailable", "docs service is not configured"), nil
 	}
@@ -507,6 +544,12 @@ func verifyDocsPage(ctx context.Context, deps *ToolDeps, a publishingVerifyArgs)
 
 	page, err := deps.Docs.GetDocPageByID(ctx, pageID)
 	if err != nil || page == nil {
+		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"page_not_found"}}), nil
+	}
+
+	// Same audience+status gate as docs.read — invisible pages verify as
+	// absent (§103 cross-surface read enforcement).
+	if !canAgentReadDocPage(ctx, deps, userID, page.Audience, page.ReviewStatus) {
 		return successToolResult(map[string]any{"exists": false, "live": false, "problems": []string{"page_not_found"}}), nil
 	}
 

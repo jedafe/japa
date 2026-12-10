@@ -19,13 +19,23 @@ type stubDocsService struct {
 	approveErr error
 	publishErr error
 	deleteErr  error
+	pages      []DocsPage
+	page       *DocsPage
 }
 
 func (s *stubDocsService) ListAllDocPages(ctx context.Context) ([]DocsPage, error) {
+	if s.pages != nil {
+		return s.pages, nil
+	}
+
 	return []DocsPage{}, nil
 }
 
 func (s *stubDocsService) GetDocPageByID(ctx context.Context, id pgtype.UUID) (*DocsPage, error) {
+	if s.page != nil {
+		return s.page, nil
+	}
+
 	return &DocsPage{ID: id.String()}, nil
 }
 
@@ -327,4 +337,99 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 	}
 
 	return b
+}
+
+// ---------------------------------------------------------------------------
+// Cross-surface read enforcement (2026-12-10)
+// ---------------------------------------------------------------------------
+
+func TestDocsListHandler_NonStaffSeesPublicPublishedOnly(t *testing.T) {
+	t.Parallel()
+
+	deps := &ToolDeps{Docs: &stubDocsService{pages: []DocsPage{
+		{ID: "1", Title: "Public guide", Audience: "users", ReviewStatus: "published"},
+		{ID: "2", Title: "Draft public guide", Audience: "users", ReviewStatus: "draft"},
+		{ID: "3", Title: "Admin playbook", Audience: "admin", ReviewStatus: "published"},
+		{ID: "4", Title: "Moderator playbook", Audience: "moderators", ReviewStatus: "published"},
+	}}}
+
+	tr, err := DocsListHandler(deps)(t.Context(), json.RawMessage(`{}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	pages, _ := m["pages"].([]any)
+	if len(pages) != 1 {
+		t.Fatalf("non-staff must see exactly the one published public-audience page, got %v", pages)
+	}
+	if pages[0].(map[string]any)["title"] != "Public guide" {
+		t.Fatalf("wrong page visible: %v", pages[0])
+	}
+}
+
+func TestDocsListHandler_StaffSeesEverything(t *testing.T) {
+	t.Parallel()
+
+	deps := &ToolDeps{
+		Docs: &stubDocsService{pages: []DocsPage{
+			{ID: "1", Title: "Public guide", Audience: "users", ReviewStatus: "published"},
+			{ID: "2", Title: "Draft admin playbook", Audience: "admin", ReviewStatus: "draft"},
+		}},
+		Permission: staticPermChecker{allowed: map[string]bool{"docs.admin": true}},
+	}
+
+	tr, err := DocsListHandler(deps)(t.Context(), json.RawMessage(`{}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	pages, _ := m["pages"].([]any)
+	if len(pages) != 2 {
+		t.Fatalf("docs.admin staff must see the full administrative view, got %d pages", len(pages))
+	}
+}
+
+func TestDocsListHandler_GatedAudienceOpensWithNode(t *testing.T) {
+	t.Parallel()
+
+	// A moderator holding admin.moderation reads moderators-audience
+	// published docs without being docs.admin staff.
+	deps := &ToolDeps{
+		Docs: &stubDocsService{pages: []DocsPage{
+			{ID: "1", Title: "Moderator playbook", Audience: "moderators", ReviewStatus: "published"},
+			{ID: "2", Title: "Admin playbook", Audience: "admin", ReviewStatus: "published"},
+		}},
+		Permission: staticPermChecker{allowed: map[string]bool{"admin.moderation": true}},
+	}
+
+	tr, err := DocsListHandler(deps)(t.Context(), json.RawMessage(`{}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	pages, _ := m["pages"].([]any)
+	if len(pages) != 1 || pages[0].(map[string]any)["title"] != "Moderator playbook" {
+		t.Fatalf("moderator must see exactly the moderators-audience page, got %v", pages)
+	}
+}
+
+func TestDocsReadHandler_InvisibleReadsAsAbsent(t *testing.T) {
+	t.Parallel()
+
+	deps := &ToolDeps{Docs: &stubDocsService{page: &DocsPage{
+		ID: "11111111-1111-1111-1111-111111111111", Title: "Draft", Audience: "users", ReviewStatus: "in_review",
+	}}}
+
+	tr, err := DocsReadHandler(deps)(t.Context(), json.RawMessage(`{"doc_id":"11111111-1111-1111-1111-111111111111"}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	if m["code"] != "doc_not_found" {
+		t.Fatalf("in-review page must read as absent for non-staff, got %v", m)
+	}
 }

@@ -630,7 +630,7 @@ func TestReadComparison_Success(t *testing.T) {
 	t.Parallel()
 
 	svc := newStubComparisonService()
-	svc.detail = ComparisonDetail{Title: "TUM vs Stuttgart"}
+	svc.detail = ComparisonDetail{Title: "TUM vs Stuttgart", Status: "published", Visibility: "public"}
 	svc.matrix = []ComparisonMatrixItem{
 		{Item: gen.ListComparisonItemsByContentRow{Title: "TUM"}},
 	}
@@ -910,7 +910,7 @@ func TestComparisonReadHandler_Success(t *testing.T) {
 	t.Parallel()
 
 	svc := newStubComparisonService()
-	svc.detail = ComparisonDetail{Title: "TUM vs Stuttgart"}
+	svc.detail = ComparisonDetail{Title: "TUM vs Stuttgart", Status: "published", Visibility: "public"}
 	svc.matrix = []ComparisonMatrixItem{{Item: gen.ListComparisonItemsByContentRow{Title: "TUM"}}}
 	deps := &ToolDeps{Comparison: svc}
 
@@ -935,6 +935,87 @@ func TestComparisonReadHandler_Success(t *testing.T) {
 
 	if comp["title"] != "TUM vs Stuttgart" {
 		t.Errorf("title = %v", comp["title"])
+	}
+}
+
+func TestComparisonReadHandler_DraftInvisibleToNonStaff(t *testing.T) {
+	t.Parallel()
+
+	// Cross-surface read enforcement: a draft comparison is absent for
+	// anyone but the author/editorial staff — same shape as REST 404.
+	svc := newStubComparisonService()
+	svc.detail = ComparisonDetail{
+		Title:      "Draft comparison",
+		Status:     "draft",
+		Visibility: "private",
+		AuthorID:   mustUUID(t, "00000000-0000-0000-0000-0000000000aa"),
+	}
+	deps := &ToolDeps{Comparison: svc}
+
+	handler := ComparisonReadHandler(deps)
+	outsider := mustUUID(t, "00000000-0000-0000-0000-0000000000bb")
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`), outsider)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusError {
+		t.Fatalf("status = %q, want error for invisible comparison", tr.Status)
+	}
+	m := parseToolResult(t, tr)
+	if m["code"] != "comparison_not_found" {
+		t.Fatalf("code = %v, want comparison_not_found — invisible must be indistinguishable from absent", m["code"])
+	}
+}
+
+func TestComparisonReadHandler_DraftVisibleToAuthor(t *testing.T) {
+	t.Parallel()
+
+	authorID := mustUUID(t, "00000000-0000-0000-0000-0000000000aa")
+	svc := newStubComparisonService()
+	svc.detail = ComparisonDetail{
+		Title:      "Draft comparison",
+		Status:     "draft",
+		Visibility: "private",
+		AuthorID:   authorID,
+	}
+	deps := &ToolDeps{Comparison: svc}
+
+	handler := ComparisonReadHandler(deps)
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`), authorID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("author must read their own draft — status = %q: %s", tr.Status, tr.Content)
+	}
+}
+
+func TestComparisonReadHandler_DraftVisibleToEditAny(t *testing.T) {
+	t.Parallel()
+
+	svc := newStubComparisonService()
+	svc.detail = ComparisonDetail{
+		Title:      "Draft comparison",
+		Status:     "draft",
+		Visibility: "private",
+		AuthorID:   mustUUID(t, "00000000-0000-0000-0000-0000000000aa"),
+	}
+	deps := &ToolDeps{
+		Comparison: svc,
+		Permission: staticPermChecker{allowed: map[string]bool{"content.edit_any": true}},
+	}
+
+	handler := ComparisonReadHandler(deps)
+	staff := mustUUID(t, "00000000-0000-0000-0000-0000000000cc")
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"content_id":"00000000-0000-0000-0000-000000000001"}`), staff)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("content.edit_any staff must read drafts — status = %q: %s", tr.Status, tr.Content)
 	}
 }
 

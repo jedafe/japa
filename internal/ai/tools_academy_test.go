@@ -43,7 +43,16 @@ func (s *stubAcademyStore) ReorderLessons(ctx context.Context, entries []Academy
 	return nil
 }
 func (s *stubAcademyStore) ListModules(ctx context.Context, trackID pgtype.UUID) ([]AcademyModule, error) {
-	return s.modules, s.listErr
+	// Filter by parent track — the real service scopes modules per track,
+	// and the visibility chain rule depends on that scoping being honest.
+	out := make([]AcademyModule, 0, len(s.modules))
+	for _, m := range s.modules {
+		if m.TrackID == trackID {
+			out = append(out, m)
+		}
+	}
+
+	return out, s.listErr
 }
 func (s *stubAcademyStore) ListAllModules(ctx context.Context) ([]AcademyModule, error) {
 	return s.modules, s.listErr
@@ -68,7 +77,8 @@ func (s *stubAcademyStore) DeleteModule(ctx context.Context, id pgtype.UUID) err
 }
 
 func TestAcademyModulesListReturnsModules(t *testing.T) {
-	store := &stubAcademyStore{modules: []AcademyModule{{Title: "M1", SortOrder: 0}, {Title: "M2", SortOrder: 1}}}
+	trackID, _ := scanUUID("11111111-1111-1111-1111-111111111111")
+	store := &stubAcademyStore{modules: []AcademyModule{{TrackID: trackID, Title: "M1", SortOrder: 0}, {TrackID: trackID, Title: "M2", SortOrder: 1}}}
 	h := AcademyModulesListHandler(&ToolDeps{Academy: store})
 
 	res, err := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111"}`), pgtype.UUID{})
@@ -264,5 +274,98 @@ func TestAcademyModulesCreateRejectsUnderivableSlug(t *testing.T) {
 	json.Unmarshal([]byte(res.Content), &out)
 	if out["code"] != "invalid_arguments" {
 		t.Fatalf("punctuation-only title must fail validation, got %v", out)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Cross-surface read enforcement (2026-12-10)
+// ---------------------------------------------------------------------------
+
+func TestAcademyTracksListHandler_NonStaffPublishedOnly(t *testing.T) {
+	t.Parallel()
+
+	deps := &ToolDeps{Academy: &stubAcademyStore{
+		tracks: []AcademyTrack{
+			{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000a1"), Title: "Live track", IsPublished: true},
+			{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000a2"), Title: "Draft track", IsPublished: false},
+		},
+	}}
+
+	tr, err := AcademyTracksListHandler(deps)(t.Context(), json.RawMessage(`{}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	tracks, _ := m["tracks"].([]any)
+	if len(tracks) != 1 {
+		t.Fatalf("non-staff must see only the published track, got %v", tracks)
+	}
+}
+
+func TestAcademyTracksListHandler_StaffSeesDrafts(t *testing.T) {
+	t.Parallel()
+
+	deps := &ToolDeps{
+		Academy: &stubAcademyStore{
+			tracks: []AcademyTrack{
+				{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000a1"), Title: "Live track", IsPublished: true},
+				{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000a2"), Title: "Draft track", IsPublished: false},
+			},
+		},
+		Permission: staticPermChecker{allowed: map[string]bool{"academy.admin.manage": true}},
+	}
+
+	tr, err := AcademyTracksListHandler(deps)(t.Context(), json.RawMessage(`{}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	tracks, _ := m["tracks"].([]any)
+	if len(tracks) != 2 {
+		t.Fatalf("academy.admin.manage staff must see drafts, got %d tracks", len(tracks))
+	}
+}
+
+func TestAcademyLessonsListHandler_ChainRule(t *testing.T) {
+	t.Parallel()
+
+	trackLive := mustUUID(t, "00000000-0000-0000-0000-0000000000a1")
+	trackDraft := mustUUID(t, "00000000-0000-0000-0000-0000000000a2")
+	modLive := mustUUID(t, "00000000-0000-0000-0000-0000000000b1")
+	modDraft := mustUUID(t, "00000000-0000-0000-0000-0000000000b2")
+
+	deps := &ToolDeps{Academy: &stubAcademyStore{
+		tracks: []AcademyTrack{
+			{ID: trackLive, Title: "Live", IsPublished: true},
+			{ID: trackDraft, Title: "Draft", IsPublished: false},
+		},
+		modules: []AcademyModule{
+			{ID: modLive, TrackID: trackLive, Title: "M1"},
+			{ID: modDraft, TrackID: trackDraft, Title: "M2"},
+		},
+		lessons: []AcademyLesson{
+			{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000c1"), ModuleID: modLive, Title: "published in live track", IsPublished: true},
+			{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000c2"), ModuleID: modLive, Title: "draft in live track", IsPublished: false},
+			{ID: mustUUID(t, "00000000-0000-0000-0000-0000000000c3"), ModuleID: modDraft, Title: "published in draft track", IsPublished: true},
+		},
+	}}
+
+	tr, err := AcademyLessonsListHandler(deps)(t.Context(), json.RawMessage(`{}`), mustUUID(t, "00000000-0000-0000-0000-0000000000aa"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	m := parseToolResult(t, tr)
+	lessons, _ := m["lessons"].([]any)
+	// Only the published lesson inside the published track is public:
+	// draft lessons are invisible, and publication of the parent track is
+	// required regardless of the lesson's own flag.
+	if len(lessons) != 1 {
+		t.Fatalf("chain rule must leave exactly one public lesson, got %v", lessons)
+	}
+	if lessons[0].(map[string]any)["title"] != "published in live track" {
+		t.Fatalf("wrong lesson visible: %v", lessons[0])
 	}
 }

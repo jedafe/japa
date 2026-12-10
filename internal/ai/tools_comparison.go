@@ -521,6 +521,15 @@ func ComparisonReadHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("read_failed", err.Error()), nil
 		}
 
+		// Cross-surface read enforcement (§103, 2026-12-10): the comparison
+		// is content-backed, so the backing row's visibility gate applies.
+		// The detail carries the backing row's status/visibility/author —
+		// invisible comparisons are indistinguishable from absent ones,
+		// mirroring the REST comparison handler's 404 shape.
+		if !canAgentReadContent(ctx, deps, userID, res.Comparison.Status, res.Comparison.Visibility, res.Comparison.AuthorID, pgtype.UUID{}) {
+			return errorToolResult("comparison_not_found", "comparison not found"), nil
+		}
+
 		return successToolResult(map[string]any{
 			"comparison": res.Comparison,
 			"matrix":     res.Matrix,

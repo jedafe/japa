@@ -39,6 +39,45 @@ import (
 // ---------------------------------------------------------------------------
 
 // AcademyTracksListHandler returns a ToolHandler that lists all academy
+// canAgentSeeAcademyStaffView reports whether the caller holds the
+// editorial node that unlocks the administrative curriculum view
+// (drafts, unpublished tracks/lessons). A nil checker degrades
+// conservatively to the public view.
+func canAgentSeeAcademyStaffView(ctx context.Context, deps *ToolDeps, userID pgtype.UUID) bool {
+	if deps == nil || deps.Permission == nil {
+		return false
+	}
+
+	return deps.Permission.HasPermission(ctx, userID, "academy.admin.manage")
+}
+
+// academyPublishedModuleTracks resolves module_id → track publication for
+// every module of every published track. Non-staff lesson visibility is
+// the chain rule from the public REST surface: both the lesson and its
+// parent track must be published (§103 cross-surface read enforcement).
+func academyPublishedModuleTracks(ctx context.Context, deps *ToolDeps) (map[pgtype.UUID]bool, error) {
+	tracks, err := deps.Academy.ListTracks(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	publishedModules := map[pgtype.UUID]bool{}
+	for _, t := range tracks {
+		if !t.IsPublished {
+			continue
+		}
+		modules, err := deps.Academy.ListModules(ctx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range modules {
+			publishedModules[m.ID] = true
+		}
+	}
+
+	return publishedModules, nil
+}
+
 // tracks for the platform (including drafts — the agent needs to see the
 // full catalog for admin operations).
 func AcademyTracksListHandler(deps *ToolDeps) ToolHandler {
@@ -52,8 +91,14 @@ func AcademyTracksListHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("learn_tracks_list_failed", err.Error()), nil
 		}
 
+		staff := canAgentSeeAcademyStaffView(ctx, deps, userID)
 		results := make([]map[string]any, 0, len(tracks))
 		for _, t := range tracks {
+			// Non-staff callers see the public surface exactly: published
+			// tracks only.
+			if !staff && !t.IsPublished {
+				continue
+			}
 			results = append(results, learnTrackToMap(t))
 		}
 
@@ -231,8 +276,23 @@ func AcademyLessonsListHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("learn_lessons_list_failed", err.Error()), nil
 		}
 
+		staff := canAgentSeeAcademyStaffView(ctx, deps, userID)
+		var publishedModules map[pgtype.UUID]bool
+		if !staff {
+			var err error
+			publishedModules, err = academyPublishedModuleTracks(ctx, deps)
+			if err != nil {
+				return errorToolResult("learn_lessons_list_failed", err.Error()), nil
+			}
+		}
+
 		results := make([]map[string]any, 0, len(lessons))
 		for _, l := range lessons {
+			// Chain rule: the lesson and its parent track must both be
+			// published — mirrors the public REST lesson surface.
+			if !staff && (!l.IsPublished || !publishedModules[l.ModuleID]) {
+				continue
+			}
 			results = append(results, learnLessonToMap(l))
 		}
 

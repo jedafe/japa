@@ -115,6 +115,21 @@ func CFVReadHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_entity_id", "entity_id is not a valid UUID"), nil
 		}
 
+		// Cross-surface read enforcement (§103, 2026-12-10): for content
+		// entities the parent row's visibility gate applies — field values
+		// of invisible content read as absence.
+		if a.EntityType == "content" {
+			if deps.Content == nil {
+				// The parent gate cannot be evaluated without the content
+				// service — degrade conservatively rather than skip it.
+				return errorToolResult("entity_not_found", "entity not found"), nil
+			}
+			parent, perr := deps.Content.GetContent(ctx, entityID)
+			if perr != nil || !canAgentReadContent(ctx, deps, userID, parent.Status, parent.Visibility, parent.AuthorID, parent.CreatedByUserID) {
+				return errorToolResult("entity_not_found", "entity not found"), nil
+			}
+		}
+
 		cfvs, err := deps.CustomFields.ListFieldValuesByEntity(ctx, a.EntityType, entityID)
 		if err != nil {
 			return errorToolResult("cfv_read_failed", err.Error()), nil

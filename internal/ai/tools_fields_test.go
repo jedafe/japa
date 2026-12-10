@@ -91,6 +91,11 @@ func TestCFVReadHandler_Success(t *testing.T) {
 				{FieldID: mustUUID(t, "00000000-0000-0000-0000-000000000011"), EntityType: "content", EntityID: entityID, ValueText: strPtr("exempt"), AiExempt: true},
 			},
 		},
+		// The parent-content gate applies: published+public parent is
+		// visible to every caller.
+		Content: &stubContentService{
+			content: gen.GetContentByIDRow{ID: entityID, Status: "published", Visibility: "public"},
+		},
 	}
 
 	handler := CFVReadHandler(deps)
@@ -109,6 +114,39 @@ func TestCFVReadHandler_Success(t *testing.T) {
 	fvs, _ := m["field_values"].([]any)
 	if len(fvs) != 1 {
 		t.Fatalf("expected 1 non-exempt value, got %d", len(fvs))
+	}
+}
+
+func TestCFVReadHandler_DraftParentInvisible(t *testing.T) {
+	t.Parallel()
+
+	// Cross-surface read enforcement: field values of a draft content row
+	// are unreadable to non-staff — the parent gate reports absence.
+	entityID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	deps := &ToolDeps{
+		CustomFields: &stubCustomFieldsService{
+			cfvs: []gen.CustomFieldValue{
+				{EntityType: "content", EntityID: entityID, ValueText: strPtr("secret"), AiExempt: false},
+			},
+		},
+		Content: &stubContentService{
+			content: gen.GetContentByIDRow{
+				ID: entityID, Status: "draft", Visibility: "private",
+				AuthorID: mustUUID(t, "00000000-0000-0000-0000-0000000000aa"),
+			},
+		},
+	}
+
+	handler := CFVReadHandler(deps)
+	outsider := mustUUID(t, "00000000-0000-0000-0000-0000000000bb")
+
+	tr, err := handler(t.Context(), json.RawMessage(`{"entity_type":"content","entity_id":"`+entityID.String()+`"}`), outsider)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m := parseToolResult(t, tr)
+	if m["code"] != "entity_not_found" {
+		t.Fatalf("code = %v, want entity_not_found — draft parent field values must not leak", m["code"])
 	}
 }
 

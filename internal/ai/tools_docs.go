@@ -38,6 +38,47 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+// docsAudienceGates mirrors docs.AudienceGates (internal/docs/handlers.go)
+// exactly. It is replicated here because internal/docs imports this
+// package — the canonical map cannot be imported without a cycle. Only
+// internal audiences are gated; every other audience is public per §44.
+var docsAudienceGates = map[string]string{
+	"moderators": "admin.moderation",
+	"admin":      "admin.panel.access",
+	// The "*" wildcard is granted only to super-admin roles.
+	"superadmin": "*",
+}
+
+// canAgentReadDocPage mirrors the REST documentation read model (§103
+// cross-surface read enforcement, 2026-12-10): docs.admin holders see the
+// full administrative view — any status, any audience; everyone else sees
+// published pages only, and only in audiences they may read. A nil
+// permission checker degrades conservatively: no staff elevation, gated
+// audiences closed.
+func canAgentReadDocPage(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, audience, reviewStatus string) bool {
+	staff := false
+	if deps != nil && deps.Permission != nil {
+		staff = deps.Permission.HasPermission(ctx, userID, "docs.admin")
+	}
+	if staff {
+		return true
+	}
+
+	if reviewStatus != "published" {
+		return false
+	}
+
+	required, gated := docsAudienceGates[audience]
+	if !gated {
+		return true
+	}
+	if deps == nil || deps.Permission == nil {
+		return false
+	}
+
+	return deps.Permission.HasPermission(ctx, userID, required)
+}
+
 // ---------------------------------------------------------------------------
 // docs.list (task 9.03a)
 // ---------------------------------------------------------------------------
@@ -58,6 +99,12 @@ func DocsListHandler(deps *ToolDeps) ToolHandler {
 
 		results := make([]map[string]any, 0, len(pages))
 		for _, p := range pages {
+			// Cross-surface read enforcement: non-staff callers see only
+			// published pages in audiences they may read — the list shape
+			// matches the public REST surface exactly.
+			if !canAgentReadDocPage(ctx, deps, userID, p.Audience, p.ReviewStatus) {
+				continue
+			}
 			results = append(results, docsPageToMap(p))
 		}
 
@@ -97,6 +144,12 @@ func DocsReadHandler(deps *ToolDeps) ToolHandler {
 		page, err := deps.Docs.GetDocPageByID(ctx, docID)
 		if err != nil {
 			return errorToolResult("doc_not_found", fmt.Sprintf("doc not found: %v", err)), nil
+		}
+
+		// Invisible pages are indistinguishable from absent ones — the
+		// gate never leaks existence (§103 cross-surface read enforcement).
+		if !canAgentReadDocPage(ctx, deps, userID, page.Audience, page.ReviewStatus) {
+			return errorToolResult("doc_not_found", "doc not found"), nil
 		}
 
 		return successToolResult(map[string]any{
