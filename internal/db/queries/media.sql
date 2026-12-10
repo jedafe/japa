@@ -51,7 +51,7 @@ SET alt_text = COALESCE(@alt_text, alt_text),
  user_group_id = COALESCE(@user_group_id, user_group_id)
 WHERE id = @id;
 
--- name: UpdateMediaMetadataOwn :exec
+-- name: UpdateMediaMetadataOwn :execrows
 -- User-facing metadata update — scoped to the uploader (gated by media.edit_own).
 UPDATE media
 SET alt_text = COALESCE(@alt_text, alt_text),
@@ -71,7 +71,7 @@ UPDATE media SET storage_path = @storage_path WHERE id = @id;
 -- Admin delete — no ownership filter (gated by media.delete_any).
 UPDATE media SET deleted_at = now() WHERE id = @id;
 
--- name: SoftDeleteMediaOwn :exec
+-- name: SoftDeleteMediaOwn :execrows
 -- User-facing delete — scoped to the uploader (gated by media.delete_own).
 -- Returns no rows if the media belongs to a different user, which the caller
 -- treats as a 404/403 to avoid leaking existence information.
@@ -324,7 +324,7 @@ WHERE m.deleted_at IS NULL
 UPDATE media SET deleted_at = now()
 WHERE id = ANY(@media_ids::uuid[]);
 
--- name: BulkSoftDeleteMediaOwn :exec
+-- name: BulkSoftDeleteMediaOwn :execrows
 -- User-facing bulk delete — scoped to the uploader (gated by media.delete_own).
 UPDATE media SET deleted_at = now()
 WHERE id = ANY(@media_ids::uuid[])

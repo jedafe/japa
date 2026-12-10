@@ -1309,14 +1309,17 @@ func (h *Handlers) BulkDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Use the ownership-scoped bulk delete so a user with media.delete_own
-	// can only delete their own uploads (MEDIA-002).
-	if err := h.service.BulkDeleteOwn(r.Context(), user.UserID, ids); err != nil {
+	// can only delete their own uploads (MEDIA-002). The reported count is
+	// the number of rows actually deleted — missing, foreign-owned, or
+	// already-deleted rows do not inflate it.
+	deleted, err := h.service.BulkDeleteOwn(r.Context(), user.UserID, ids)
+	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "bulk_delete_error", "Failed to delete media")
 		return
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]int{"deleted": len(ids)},
+		"data": map[string]int64{"deleted": deleted},
 	})
 }
 

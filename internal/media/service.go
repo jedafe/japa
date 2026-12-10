@@ -835,10 +835,11 @@ func (s *Service) BulkDelete(ctx context.Context, mediaIDs []pgtype.UUID) error 
 	return s.store.BulkSoftDeleteMedia(ctx, mediaIDs)
 }
 
-// BulkDeleteOwn soft-deletes multiple media items scoped to the uploader.
-func (s *Service) BulkDeleteOwn(ctx context.Context, uploaderID pgtype.UUID, mediaIDs []pgtype.UUID) error {
+// BulkDeleteOwn soft-deletes multiple media items scoped to the uploader
+// and reports how many rows were actually deleted.
+func (s *Service) BulkDeleteOwn(ctx context.Context, uploaderID pgtype.UUID, mediaIDs []pgtype.UUID) (int64, error) {
 	if len(mediaIDs) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	return s.store.BulkSoftDeleteMediaOwn(ctx, uploaderID, mediaIDs)

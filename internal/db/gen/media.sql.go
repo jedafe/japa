@@ -74,7 +74,7 @@ func (q *Queries) BulkSoftDeleteMedia(ctx context.Context, mediaIds []pgtype.UUI
 	return err
 }
 
-const bulkSoftDeleteMediaOwn = `-- name: BulkSoftDeleteMediaOwn :exec
+const bulkSoftDeleteMediaOwn = `-- name: BulkSoftDeleteMediaOwn :execrows
 UPDATE media SET deleted_at = now()
 WHERE id = ANY($1::uuid[])
  AND uploader_user_id = $2
@@ -87,9 +87,12 @@ type BulkSoftDeleteMediaOwnParams struct {
 }
 
 // User-facing bulk delete — scoped to the uploader (gated by media.delete_own).
-func (q *Queries) BulkSoftDeleteMediaOwn(ctx context.Context, arg BulkSoftDeleteMediaOwnParams) error {
-	_, err := q.db.Exec(ctx, bulkSoftDeleteMediaOwn, arg.MediaIds, arg.UploaderUserID)
-	return err
+func (q *Queries) BulkSoftDeleteMediaOwn(ctx context.Context, arg BulkSoftDeleteMediaOwnParams) (int64, error) {
+	result, err := q.db.Exec(ctx, bulkSoftDeleteMediaOwn, arg.MediaIds, arg.UploaderUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const clearMediaMissingByObject = `-- name: ClearMediaMissingByObject :exec
@@ -1441,7 +1444,7 @@ func (q *Queries) SoftDeleteMedia(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
-const softDeleteMediaOwn = `-- name: SoftDeleteMediaOwn :exec
+const softDeleteMediaOwn = `-- name: SoftDeleteMediaOwn :execrows
 UPDATE media SET deleted_at = now()
 WHERE id = $1
  AND uploader_user_id = $2
@@ -1456,9 +1459,12 @@ type SoftDeleteMediaOwnParams struct {
 // User-facing delete — scoped to the uploader (gated by media.delete_own).
 // Returns no rows if the media belongs to a different user, which the caller
 // treats as a 404/403 to avoid leaking existence information.
-func (q *Queries) SoftDeleteMediaOwn(ctx context.Context, arg SoftDeleteMediaOwnParams) error {
-	_, err := q.db.Exec(ctx, softDeleteMediaOwn, arg.ID, arg.UploaderUserID)
-	return err
+func (q *Queries) SoftDeleteMediaOwn(ctx context.Context, arg SoftDeleteMediaOwnParams) (int64, error) {
+	result, err := q.db.Exec(ctx, softDeleteMediaOwn, arg.ID, arg.UploaderUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateMediaMetadata = `-- name: UpdateMediaMetadata :exec
@@ -1496,7 +1502,7 @@ func (q *Queries) UpdateMediaMetadata(ctx context.Context, arg UpdateMediaMetada
 	return err
 }
 
-const updateMediaMetadataOwn = `-- name: UpdateMediaMetadataOwn :exec
+const updateMediaMetadataOwn = `-- name: UpdateMediaMetadataOwn :execrows
 UPDATE media
 SET alt_text = COALESCE($1, alt_text),
  caption = COALESCE($2, caption),
@@ -1521,8 +1527,8 @@ type UpdateMediaMetadataOwnParams struct {
 }
 
 // User-facing metadata update — scoped to the uploader (gated by media.edit_own).
-func (q *Queries) UpdateMediaMetadataOwn(ctx context.Context, arg UpdateMediaMetadataOwnParams) error {
-	_, err := q.db.Exec(ctx, updateMediaMetadataOwn,
+func (q *Queries) UpdateMediaMetadataOwn(ctx context.Context, arg UpdateMediaMetadataOwnParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateMediaMetadataOwn,
 		arg.AltText,
 		arg.Caption,
 		arg.WidthPx,
@@ -1532,7 +1538,10 @@ func (q *Queries) UpdateMediaMetadataOwn(ctx context.Context, arg UpdateMediaMet
 		arg.ID,
 		arg.UploaderUserID,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateMediaStorage = `-- name: UpdateMediaStorage :exec

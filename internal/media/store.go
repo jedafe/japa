@@ -2,7 +2,6 @@ package media
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -99,35 +98,15 @@ func (s *Store) UpdateMediaMetadata(ctx context.Context, params gen.UpdateMediaM
 
 // UpdateMediaMetadataOwn updates metadata fields scoped to the uploader.
 // Returns ErrMediaNotFound when the row is missing, already deleted, or
-// owned by someone else — the owner-scoped sqlc update is a plain :exec
-// that matches zero rows silently, so the ownership/existence verification
-// happens up front (ownership is immutable, and a delete racing the update
-// still ends in the deleted state either way).
+// owned by someone else — the owner-scoped update is :execrows, so the
+// zero-row outcome is detected atomically inside the mutating statement
+// itself rather than by a racy read-then-write.
 func (s *Store) UpdateMediaMetadataOwn(ctx context.Context, params gen.UpdateMediaMetadataOwnParams) error {
-	if err := s.requireOwnedLiveMedia(ctx, params.ID, params.UploaderUserID); err != nil {
-		return err
-	}
-
-	if err := s.write.UpdateMediaMetadataOwn(ctx, params); err != nil {
+	affected, err := s.write.UpdateMediaMetadataOwn(ctx, params)
+	if err != nil {
 		return fmt.Errorf("updating own media metadata: %w", err)
 	}
-
-	return nil
-}
-
-// requireOwnedLiveMedia enforces the documented owner-scoped contract:
-// ErrMediaNotFound when the row does not exist, is soft-deleted, or belongs
-// to another user — indistinguishable from absence so existence never leaks.
-func (s *Store) requireOwnedLiveMedia(ctx context.Context, id, uploaderID pgtype.UUID) error {
-	row, err := s.read.GetMediaByID(ctx, id)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrMediaNotFound
-		}
-
-		return fmt.Errorf("reading media %s: %w", id.String(), err)
-	}
-	if row.UploaderUserID.Bytes != uploaderID.Bytes {
+	if affected == 0 {
 		return ErrMediaNotFound
 	}
 
@@ -149,16 +128,16 @@ func (s *Store) SoftDeleteMedia(ctx context.Context, id pgtype.UUID) error {
 // Returns ErrMediaNotFound if the media belongs to a different user or
 // does not exist, so the caller can return a 404 without leaking existence.
 func (s *Store) SoftDeleteMediaOwn(ctx context.Context, id, uploaderID pgtype.UUID) error {
-	if err := s.requireOwnedLiveMedia(ctx, id, uploaderID); err != nil {
-		return err
-	}
-
-	if err := s.write.SoftDeleteMediaOwn(ctx, gen.SoftDeleteMediaOwnParams{
+	affected, err := s.write.SoftDeleteMediaOwn(ctx, gen.SoftDeleteMediaOwnParams{
 		ID: id,
 
 		UploaderUserID: uploaderID,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("soft-deleting own media: %w", err)
+	}
+	if affected == 0 {
+		return ErrMediaNotFound
 	}
 
 	return nil
@@ -474,20 +453,23 @@ func (s *Store) BulkSoftDeleteMedia(ctx context.Context, mediaIDs []pgtype.UUID)
 	return nil
 }
 
-// BulkSoftDeleteMediaOwn soft-deletes multiple media items scoped to the uploader.
-func (s *Store) BulkSoftDeleteMediaOwn(ctx context.Context, uploaderID pgtype.UUID, mediaIDs []pgtype.UUID) error {
+// BulkSoftDeleteMediaOwn soft-deletes multiple media items scoped to the
+// uploader and reports how many rows were actually deleted — missing,
+// foreign-owned, or already-deleted rows do not count.
+func (s *Store) BulkSoftDeleteMediaOwn(ctx context.Context, uploaderID pgtype.UUID, mediaIDs []pgtype.UUID) (int64, error) {
 	if len(mediaIDs) == 0 {
-		return nil
+		return 0, nil
 	}
 
-	if err := s.write.BulkSoftDeleteMediaOwn(ctx, gen.BulkSoftDeleteMediaOwnParams{
+	affected, err := s.write.BulkSoftDeleteMediaOwn(ctx, gen.BulkSoftDeleteMediaOwnParams{
 		UploaderUserID: uploaderID,
 		MediaIds:       mediaIDs,
-	}); err != nil {
-		return fmt.Errorf("bulk soft-deleting own media: %w", err)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("bulk soft-deleting own media: %w", err)
 	}
 
-	return nil
+	return affected, nil
 }
 
 // QuarantinedMedia holds the full media row including quarantine fields.
