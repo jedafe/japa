@@ -4081,6 +4081,10 @@ func (a *agentMediaAdapter) GetMedia(ctx context.Context, mediaID pgtype.UUID) (
 	return a.svc.GetMedia(ctx, mediaID)
 }
 
+func (a *agentMediaAdapter) GetMediaWriter(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {
+	return a.svc.GetMediaWriter(ctx, mediaID)
+}
+
 func (a *agentMediaAdapter) UpdateMetadataOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error {
 	err := a.svc.UpdateMetadataOwn(ctx, uploaderID, mediaID, altText, caption, width, height, duration, userGroupID)
 	if errors.Is(err, media.ErrMediaNotFound) {

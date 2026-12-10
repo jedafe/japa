@@ -132,7 +132,7 @@ func MediaIngestURLHandler(deps *ToolDeps) ToolHandler {
 			"scan_enqueued": true,
 		}
 
-		if m, err := deps.Media.GetMedia(ctx, mediaID); err == nil {
+		if m, err := deps.Media.GetMediaWriter(ctx, mediaID); err == nil {
 			out["media"] = mediaRowToMap(deps, &m)
 		}
 		if metadataWarning != "" {
@@ -201,7 +201,7 @@ func MediaUpdateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		out := map[string]any{"media_id": a.MediaID, "updated": true}
-		if m, err := deps.Media.GetMedia(ctx, mediaID); err == nil {
+		if m, err := deps.Media.GetMediaWriter(ctx, mediaID); err == nil {
 			out["media"] = mediaRowToMap(deps, &m)
 		}
 

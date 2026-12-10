@@ -916,6 +916,11 @@ type MediaService interface {
 	// GetMedia reads a single media row (no ownership filter — the
 	// handler enforces the caller's envelope).
 	GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error)
+	// GetMediaWriter reads through the writer pool — used for the
+	// post-mutation confirmation readbacks in ingest/update so the
+	// response cannot echo pre-mutation state (or miss a fresh insert)
+	// when the reader is an asynchronously replicated standby.
+	GetMediaWriter(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error)
 	// UpdateMetadataOwn updates alt text/caption on caller-owned media
 	// (mirrors PATCH /media/{id}).
 	UpdateMetadataOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error

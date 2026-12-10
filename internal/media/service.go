@@ -505,6 +505,13 @@ func (s *Service) GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium
 	return s.store.GetMediaByID(ctx, mediaID)
 }
 
+// GetMediaWriter is GetMedia through the writer pool — for post-mutation
+// confirmation reads that must observe the write they follow (async
+// replication lag makes the reader pool racy there).
+func (s *Service) GetMediaWriter(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {
+	return s.store.GetMediaByIDWriter(ctx, mediaID)
+}
+
 // UpdateMetadata updates alt_text, caption, dimensions, and user_group_id on a media item.
 // Admin path — no ownership check (gated by media.edit_any).
 func (s *Service) UpdateMetadata(ctx context.Context, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error {

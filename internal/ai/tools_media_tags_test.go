@@ -55,6 +55,13 @@ func (s *stubMediaService) GetMedia(ctx context.Context, mediaID pgtype.UUID) (g
 	return s.media, nil
 }
 
+// GetMediaWriter mirrors the post-mutation confirmation read: the stub
+// returns the same row — the writer/reader distinction is invisible at
+// this layer.
+func (s *stubMediaService) GetMediaWriter(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {
+	return s.GetMedia(ctx, mediaID)
+}
+
 func (s *stubMediaService) UpdateMetadataOwn(ctx context.Context, uploaderID, mediaID pgtype.UUID, altText, caption *string, width, height *int32, duration *float64, userGroupID pgtype.UUID) error {
 	if s.updateErr != nil {
 		return s.updateErr

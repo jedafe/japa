@@ -133,6 +133,17 @@ func TestIntegrationUpdateMediaMetadataOwnContract(t *testing.T) {
 		t.Fatalf("owner update must succeed: %v", err)
 	}
 
+	// The writer-read confirmation must observe the mutation it follows —
+	// the property the agent ingest/update readbacks rely on when the
+	// reader pool is an asynchronously replicated standby.
+	wrow, rerr := store.GetMediaByIDWriter(ctx, fx.ownedID)
+	if rerr != nil {
+		t.Fatalf("writer-read after owner update must succeed: %v", rerr)
+	}
+	if wrow.AltText == nil || *wrow.AltText != alt {
+		t.Fatalf("writer-read must return the just-written alt text %q, got %v", alt, wrow.AltText)
+	}
+
 	// Foreign-owned row reads as not-found — never a silent success.
 	err := store.UpdateMediaMetadataOwn(ctx, gen.UpdateMediaMetadataOwnParams{
 		ID: fx.foreignID, UploaderUserID: fx.ownerID, AltText: &alt,

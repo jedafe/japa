@@ -50,6 +50,24 @@ func (s *Store) GetMediaByID(ctx context.Context, id pgtype.UUID) (gen.Medium, e
 	return m, nil
 }
 
+// GetMediaByIDWriter reads through the writer pool for post-mutation
+// confirmation readbacks. With asynchronous replication, a read through the
+// reader pool microseconds after COMMIT can lose the race against the WAL
+// stream — the row returned is pre-mutation or, for a fresh insert, absent
+// entirely. Mutation flows that report the resulting row back to the caller
+// must read it where they wrote it (precedent: content store write-flow
+// reads through s.write).
+func (s *Store) GetMediaByIDWriter(ctx context.Context, id pgtype.UUID) (gen.Medium, error) {
+	m, err := s.write.GetMediaByID(ctx,
+		id,
+	)
+	if err != nil {
+		return gen.Medium{}, fmt.Errorf("getting media by ID (writer): %w", err)
+	}
+
+	return m, nil
+}
+
 // GetMediaByIDAny returns a media item by ID including soft-deleted rows —
 // needed by hard-delete and GC paths that must locate the storage object
 // for a row GetMediaByID would filter out.
