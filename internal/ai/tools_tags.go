@@ -27,10 +27,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	slugpkg "github.com/jedafe/japa/internal/slug"
 )
 
 // taggingMaxTagsFallback mirrors internal/content defaultMaxTags — the
@@ -374,14 +374,16 @@ func tagEditDenied(ctx context.Context, deps *ToolDeps, userID, authorID pgtype.
 	return "only the content author or a content.edit_any holder may modify tags"
 }
 
-// normalizeTagSlugs trims, lowercases, and dedupes tag slugs — matching
-// the composer normalization so create-time and post-creation paths agree.
+// normalizeTagSlugs canonicalizes and dedupes tag slugs through the shared
+// slug normalizer — the same transformation GetOrCreateTagSlugs applies
+// internally — so already-present detection and dedupe agree with what the
+// taxonomy stores. Inputs with no usable characters drop out.
 func normalizeTagSlugs(slugs []string) []string {
 	seen := make(map[string]bool, len(slugs))
 	out := make([]string, 0, len(slugs))
 
 	for _, s := range slugs {
-		s = strings.ToLower(strings.TrimSpace(s))
+		s = slugpkg.Normalize(s)
 		if s == "" || seen[s] {
 			continue
 		}
