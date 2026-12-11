@@ -128,29 +128,55 @@ URLs are **environment secrets** (`COOLIFY_WEBHOOK_*` on `production`,
 (`REGISTRY_USERNAME`/`REGISTRY_PASSWORD`); `REGISTRY_HOST` is a repo
 variable.
 
-### Runner blackholing and the deploy watchdog
+### Runner blackholing, the SSH-only registry path, and the deploy watchdog
 
-Build jobs reach the registry through per-job SSH tunnels
-(`ssh -L 5000:127.0.0.1:5000` to the VPS — direct pushes through
-Cloudflare are impossible: free-plan upload ceilings, and CFLOCK4 drops
-non-Cloudflare traffic to web ports). Empirically (2026-12-11) some
-GitHub runner IPs are silently blackholed upstream of the VPS — SYNs
-never reach sshd, the block is sticky per runner, and unaffected runners
-in the same matrix connect fine. In-place retries heal only the
-transient cases; the sticky cases heal when the job is **re-run onto a
-fresh runner IP** (observed recovery pattern, twice).
+The registry is reachable from CI **only** through SSH tunnels
+(`ssh -L 5000:127.0.0.1:5000` to the VPS). Every alternative was
+investigated and eliminated with evidence on 2026-12-11:
 
-Two mitigations implement this:
+- **Cloudflare-proxied pushes** — the free plan's ~100 MB upload ceiling
+  rejects realistic image layers with `413 Payload Too Large` (a single
+  compressed app layer exceeds it). Reproduced through the proxied
+  hostname *and* through a cloudflared tunnel — the cap applies to every
+  CF-mediated path regardless of transport.
+- **Direct exposure on a dedicated port** — a Caddy edge with a valid
+  Let's Encrypt certificate was built at `registry-ci.japa.to:5443` and
+  fully worked locally, but the provider network filters inbound traffic
+  to a whitelist of ports 22/80/443: external probes (check-host nodes
+  *and* a real GitHub runner) time out on any other port, including the
+  long-standing 8443. There is no panel access to change this.
+- **Opening 443 to non-Cloudflare sources** — rejected: CFLOCK4 exists
+  to prevent direct origin access, and pre-DNAT traffic cannot be
+  discriminated by SNI — any hole exposes every web service, not just
+  the registry.
+
+Empirically some GitHub runner IPs are silently blackholed upstream of
+the VPS on port 22 as well — SYNs never reach sshd, the block is sticky
+per runner, and unaffected runners in the same matrix connect fine.
+In-place retries heal only the transient cases; sticky cases heal when
+the job is **re-run onto a fresh runner IP** (observed recovery pattern,
+twice). Since each workflow job runs on its own runner VM, tunnels
+cannot be shared across jobs — the only way to cut the lottery is fewer
+SSH-needing jobs. The per-app build matrices are therefore **collapsed
+into single jobs** that build all required apps with capped in-job
+parallelism (3-way; vite peaks single-threaded so a 4-core runner
+saturates without memory pressure): 1 SSH ticket per staging deploy, 2
+per production deploy, down from up to 6-7.
+
+Three mitigations implement the residual resilience:
 
 - tunnel establishment retries on a 7-minute deadline with randomized
-  backoff — in-place healing time is nearly free because run-level
-  rescue is bounded by the sibling matrix jobs anyway
+  backoff — in-place healing time is nearly free because the alternative
+  is a full re-run anyway
 - `deploy-watchdog.yml` — a `workflow_run` trigger that automatically
   re-runs failed jobs exactly once when a deploy run fails or times out
   on its first attempt (`run_attempt == 1` is the loop guard; a
   deliberate `cancelled` never re-runs). The all-or-nothing deploy gate
   means a re-run can never produce partial state, and webhook re-fires
   are idempotent image pulls.
+- per-app build logs are captured to files inside the consolidated jobs
+  and printed in full only for failed apps, so one failure is debuggable
+  without wading through interleaved output.
 
 If a deploy fails twice in a row (attempt 2 red), the failure is not a
 blackhole — read the job logs before re-running again.

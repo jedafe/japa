@@ -21,6 +21,13 @@ on:
 # (`staging-deployed` git tag, updated on success). Repo variables are
 # not used — GITHUB_TOKEN cannot write them (403).
 #
+# SSH topology (2026-12-11 evidence — see deploy-production.yml header for
+# the full analysis): the registry is only reachable via SSH tunnel, tunnels
+# cannot be shared across jobs, and runner blackholing is sticky per runner
+# IP. The per-app matrix is therefore collapsed into a single build job that
+# loops over the changed apps with capped in-job parallelism: 1 SSH ticket
+# per deploy regardless of how many apps changed.
+#
 # Registry config (repo/environment vars + secrets):
 #   vars.REGISTRY_HOST          — e.g. registry.japa.to
 #   secrets.REGISTRY_USERNAME   — htpasswd user
@@ -115,21 +122,46 @@ jobs:
     if: needs.filter.outputs.apps != '[]'
     runs-on: ubuntu-latest
     environment: staging
-    strategy:
-      fail-fast: false
-      matrix:
-        app: ${{ fromJSON(needs.filter.outputs.apps) }}
-    env:
-      IMAGE: registry-ci.japa.to:5443/japa-${{ matrix.app }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Log in to registry
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
-      - name: Build args (staging PUBLIC_* vars)
-        id: args
+      - name: Open registry SSH tunnel
         env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
+          chmod 600 ~/.ssh/ci_registry
+          # Evidence (2026-12-11): failed tunnel attempts are upstream IP-level
+          # blackholing of individual runner addresses — SYNs never reach the
+          # VPS — either sticky per runner (healed only by deploy-watchdog
+          # re-running the job onto a fresh runner) or transient on a minutes
+          # timescale. Retry on a deadline rather than a fixed count.
+          deadline=$(( $(date +%s) + 420 ))
+          attempt=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            attempt=$((attempt + 1))
+            ssh -fN -i ~/.ssh/ci_registry \
+              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 \
+              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
+            echo "ssh tunnel attempt $attempt failed; retrying"
+            sleep $((20 + RANDOM % 20))
+          done
+          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
+      - name: Log in to registry
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: |
+            network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
+      - name: Build + push changed apps
+        env:
+          APPS_JSON: ${{ needs.filter.outputs.apps }}
           PUBLIC_JC_API_URL: ${{ vars.PUBLIC_JC_API_URL }}
           PUBLIC_JC_COOKIE_PREFIX: ${{ vars.PUBLIC_JC_COOKIE_PREFIX }}
           PUBLIC_JC_WS_URL: ${{ vars.PUBLIC_JC_WS_URL }}
@@ -147,30 +179,61 @@ jobs:
           PUBLIC_JC_UMAMI_SITE_ID_ACADEMY: ${{ vars.PUBLIC_JC_UMAMI_SITE_ID_ACADEMY }}
           PUBLIC_JC_UMAMI_SITE_ID_DOCS: ${{ vars.PUBLIC_JC_UMAMI_SITE_ID_DOCS }}
         run: |
-          if [ "${{ matrix.app }}" = "api" ]; then
-            echo "args=" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          A=""
+          set -u
+          ARGS=""
           for v in PUBLIC_JC_API_URL PUBLIC_JC_COOKIE_PREFIX PUBLIC_JC_WS_URL PUBLIC_JC_ENV PUBLIC_JC_SITE_URL \
                    PUBLIC_JC_GLITCHTIP_DSN PUBLIC_MAIN_ORIGIN PUBLIC_ADMIN_ORIGIN \
                    PUBLIC_DOCS_ORIGIN PUBLIC_JC_ACADEMY_ORIGIN PUBLIC_JC_UMAMI_URL \
                    PUBLIC_JC_UMAMI_SITE_ID PUBLIC_JC_UMAMI_SITE_ID_ADMIN \
                    PUBLIC_JC_UMAMI_SITE_ID_CONTROL PUBLIC_JC_UMAMI_SITE_ID_ACADEMY \
                    PUBLIC_JC_UMAMI_SITE_ID_DOCS; do
-            A="$A --build-arg $v=${!v}"
+            ARGS="$ARGS --build-arg $v=${!v}"
           done
-          echo "args=$A" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v4
-      - name: Build + push
-        run: |
-          if [ "${{ matrix.app }}" = "api" ]; then DOCKERFILE=Dockerfile; else DOCKERFILE=apps/${{ matrix.app }}/Dockerfile; fi
-          docker buildx build \
-            --file "$DOCKERFILE" \
-            --tag "$IMAGE:${{ github.sha }}" \
-            --tag "$IMAGE:staging" \
-            --cache-from "type=registry,ref=$IMAGE:buildcache" \
-            --cache-to "type=registry,ref=$IMAGE:buildcache,mode=max,ignore-error=true" \
-            --push ${{ steps.args.outputs.args }} .
+
+          APPS=$(echo "$APPS_JSON" | jq -r '.[]')
+          echo "building: $(echo $APPS)"
+          mkdir -p /tmp/buildlogs
+          MAXPAR=3
+
+          build_one() {
+            app="$1"
+            image="localhost:5000/japa-$app"
+            if [ "$app" = "api" ]; then
+              dockerfile="Dockerfile"; appargs=""
+            else
+              dockerfile="apps/$app/Dockerfile"; appargs="$ARGS"
+            fi
+            if docker buildx build \
+              --file "$dockerfile" \
+              --tag "$image:${{ github.sha }}" \
+              --tag "$image:staging" \
+              --cache-from "type=registry,ref=$image:buildcache" \
+              --cache-to "type=registry,ref=$image:buildcache,mode=max,ignore-error=true" \
+              --push $appargs . > "/tmp/buildlogs/$app.log" 2>&1; then
+              echo 0 > "/tmp/buildlogs/$app.rc"
+            else
+              echo 1 > "/tmp/buildlogs/$app.rc"
+            fi
+          }
+
+          for app in $APPS; do
+            while [ "$(jobs -rp | wc -l)" -ge "$MAXPAR" ]; do sleep 5; done
+            echo "starting build: $app ($(date +%T))"
+            build_one "$app" &
+          done
+          wait
+
+          rc=0
+          for app in $APPS; do
+            if [ "$(cat "/tmp/buildlogs/$app.rc" 2>/dev/null)" = "0" ]; then
+              echo "ok: $app built+pushed"
+            else
+              echo "::error::build failed: $app — full log follows"
+              cat "/tmp/buildlogs/$app.log" 2>/dev/null || echo "(no log captured)"
+              rc=1
+            fi
+          done
+          exit $rc
 
   deploy-staging:
     needs: [filter, build-images]
