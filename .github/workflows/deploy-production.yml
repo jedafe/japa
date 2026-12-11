@@ -18,16 +18,14 @@ on:
 # `production` environment's variables — same source commit, prod config,
 # warmed by the local buildx cache.
 #
-# SSH topology (2026-12-11 evidence): the registry is only reachable via an
-# SSH tunnel to the VPS. Cloudflare cannot carry pushes (free-plan upload
-# ceiling 413s realistic image layers — verified through both the proxied
-# hostname AND a cloudflared tunnel), and the provider firewall passes only
-# 22/80/443 inbound with no panel access — no direct or tunnelled TCP path
-# exists. Since each job runs on its own runner VM, tunnels cannot be shared
-# across jobs: the only way to cut the blackhole lottery is fewer jobs. The
-# frontend matrix is therefore collapsed into one job that builds the five
-# apps with capped in-job parallelism — 2 SSH tickets per deploy instead of
-# 6, with the watchdog covering the residual.
+# Registry path: pushes go directly to registry-ci.japa.to:5443 — a Caddy
+# edge on the VPS (TLS via DNS-01, htpasswd auth) exposed on a
+# provider-firewalled port (opened 2026-12-12 after the provider panel
+# became available; see docs/deployment-coolify.md for the full evidence
+# trail on why Cloudflare-borne pushes are impossible). No SSH tunnels:
+# the runner blackhole failure class is eliminated at the root. The
+# frontend matrix remains collapsed into one job — fewer jobs means
+# simpler failure semantics, and in-job parallelism keeps wall time flat.
 #
 # Prod deploy webhooks live on the `production` environment's secrets:
 #   COOLIFY_WEBHOOK_API, _MAIN, _ADMIN, _CONTROL, _ACADEMY, _DOCS
@@ -40,50 +38,17 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - name: Open registry SSH tunnel
-        env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
-          chmod 600 ~/.ssh/ci_registry
-          # Evidence (2026-12-11): failed tunnel attempts are upstream IP-level
-          # blackholing of individual runner addresses — SYNs never reach the
-          # VPS — either sticky per runner (healed only by deploy-watchdog
-          # re-running the job onto a fresh runner) or transient on a minutes
-          # timescale. Retry on a deadline rather than a fixed count: in-place
-          # healing time is nearly free. Initial jitter de-synchronizes the
-          # two jobs that start simultaneously.
-          sleep $((RANDOM % 20))
-          deadline=$(( $(date +%s) + 420 ))
-          attempt=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            attempt=$((attempt + 1))
-            ssh -fN -i ~/.ssh/ci_registry \
-              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=20 \
-              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
-            echo "ssh tunnel attempt $attempt failed; retrying"
-            sleep $((20 + RANDOM % 20))
-          done
-          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
 
       - name: Log in to the private registry
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
 
       - uses: docker/setup-buildx-action@v4
-        with:
-          driver-opts: |
-            network=host
-          buildkitd-config-inline: |
-            [registry."localhost:5000"]
-              http = true
 
       - name: Retag api staging → production
         run: |
           docker buildx imagetools create \
-            --tag localhost:5000/japa-api:production \
-            localhost:5000/japa-api:${{ inputs.sha || 'staging' }}
+            --tag registry-ci.japa.to:5443/japa-api:production \
+            registry-ci.japa.to:5443/japa-api:${{ inputs.sha || 'staging' }}
 
   build-frontends:
     runs-on: ubuntu-latest
@@ -93,38 +58,11 @@ jobs:
         with:
           ref: ${{ inputs.sha || github.sha }}
 
-      - name: Open registry SSH tunnel
-        env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
-          chmod 600 ~/.ssh/ci_registry
-          # See promote-api for the retry rationale.
-          sleep $((RANDOM % 20))
-          deadline=$(( $(date +%s) + 420 ))
-          attempt=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            attempt=$((attempt + 1))
-            ssh -fN -i ~/.ssh/ci_registry \
-              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=20 \
-              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
-            echo "ssh tunnel attempt $attempt failed; retrying"
-            sleep $((20 + RANDOM % 20))
-          done
-          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
 
       - name: Log in to the private registry
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
 
       - uses: docker/setup-buildx-action@v4
-        with:
-          driver-opts: |
-            network=host
-          buildkitd-config-inline: |
-            [registry."localhost:5000"]
-              http = true
 
       - name: Build + push all frontends
         env:
@@ -157,7 +95,7 @@ jobs:
             ARGS="$ARGS --build-arg $V=${!V}"
           done
 
-          # One tunnel, one job: the five builds run with capped in-job
+          # One job, no tunnels: the five builds run with capped in-job
           # parallelism. vite peaks single-threaded (~1 core, 1.5-2.5 GB), so
           # 3-way parallelism saturates a 4-core runner without memory pressure.
           # Per-app logs stay quiet on success and surface in full on failure.
@@ -167,7 +105,7 @@ jobs:
 
           build_one() {
             app="$1"
-            image="localhost:5000/japa-$app"
+            image="registry-ci.japa.to:5443/japa-$app"
             if docker buildx build \
               --file "apps/$app/Dockerfile" \
               --tag "$image:${{ inputs.sha || github.sha }}" \

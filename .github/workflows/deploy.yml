@@ -21,12 +21,12 @@ on:
 # (`staging-deployed` git tag, updated on success). Repo variables are
 # not used — GITHUB_TOKEN cannot write them (403).
 #
-# SSH topology (2026-12-11 evidence — see deploy-production.yml header for
-# the full analysis): the registry is only reachable via SSH tunnel, tunnels
-# cannot be shared across jobs, and runner blackholing is sticky per runner
-# IP. The per-app matrix is therefore collapsed into a single build job that
-# loops over the changed apps with capped in-job parallelism: 1 SSH ticket
-# per deploy regardless of how many apps changed.
+# Registry path: pushes go directly to registry-ci.japa.to:5443 — a Caddy
+# edge on the VPS (TLS via DNS-01, htpasswd auth) exposed on a
+# provider-firewalled port. No SSH tunnels: the runner blackhole failure
+# class is eliminated at the root. The per-app matrix remains collapsed
+# into a single build job with capped in-job parallelism — fewer jobs
+# means simpler failure semantics and the watchdog still covers the rest.
 #
 # Registry config (repo/environment vars + secrets):
 #   vars.REGISTRY_HOST          — e.g. registry.japa.to
@@ -126,39 +126,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Open registry SSH tunnel
-        env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
-          chmod 600 ~/.ssh/ci_registry
-          # Evidence (2026-12-11): failed tunnel attempts are upstream IP-level
-          # blackholing of individual runner addresses — SYNs never reach the
-          # VPS — either sticky per runner (healed only by deploy-watchdog
-          # re-running the job onto a fresh runner) or transient on a minutes
-          # timescale. Retry on a deadline rather than a fixed count.
-          deadline=$(( $(date +%s) + 420 ))
-          attempt=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            attempt=$((attempt + 1))
-            ssh -fN -i ~/.ssh/ci_registry \
-              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=20 \
-              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
-            echo "ssh tunnel attempt $attempt failed; retrying"
-            sleep $((20 + RANDOM % 20))
-          done
-          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
       - name: Log in to registry
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
       - uses: docker/setup-buildx-action@v4
-        with:
-          driver-opts: |
-            network=host
-          buildkitd-config-inline: |
-            [registry."localhost:5000"]
-              http = true
       - name: Build + push changed apps
         env:
           APPS_JSON: ${{ needs.filter.outputs.apps }}
@@ -197,7 +167,7 @@ jobs:
 
           build_one() {
             app="$1"
-            image="localhost:5000/japa-$app"
+            image="registry-ci.japa.to:5443/japa-$app"
             if [ "$app" = "api" ]; then
               dockerfile="Dockerfile"; appargs=""
             else
