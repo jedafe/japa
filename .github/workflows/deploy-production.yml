@@ -29,50 +29,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - name: Open registry SSH tunnel
-        env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
-          chmod 600 ~/.ssh/ci_registry
-          # Evidence (2026-12-11): failed tunnel attempts are upstream IP-level
-          # blackholing of individual runner addresses — SYNs never reach the
-          # VPS — either sticky per runner (healed only by deploy-watchdog
-          # re-running the job onto a fresh runner) or transient on a minutes
-          # timescale. Retry on a deadline rather than a fixed count: run-level
-          # rescue is bounded by sibling jobs anyway, so in-place healing time
-          # is nearly free. Initial jitter de-synchronizes the matrix herd.
-          sleep $((RANDOM % 20))
-          deadline=$(( $(date +%s) + 420 ))
-          attempt=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            attempt=$((attempt + 1))
-            ssh -fN -i ~/.ssh/ci_registry \
-              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=20 \
-              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
-            echo "ssh tunnel attempt $attempt failed; retrying"
-            sleep $((20 + RANDOM % 20))
-          done
-          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
-
       - name: Log in to the private registry
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
 
       - uses: docker/setup-buildx-action@v4
-        with:
-          driver-opts: |
-            network=host
-          buildkitd-config-inline: |
-            [registry."localhost:5000"]
-              http = true
-
       - name: Retag api staging → production
         run: |
           docker buildx imagetools create \
-            --tag localhost:5000/japa-api:production \
-            localhost:5000/japa-api:${{ inputs.sha || 'staging' }}
+            --tag registry-ci.japa.to:5443/japa-api:production \
+            registry-ci.japa.to:5443/japa-api:${{ inputs.sha || 'staging' }}
 
   build-frontends:
     runs-on: ubuntu-latest
@@ -82,51 +47,16 @@ jobs:
       matrix:
         app: [main, admin, control, academy, docs]
     env:
-      IMAGE: localhost:5000/japa-${{ matrix.app }}
+      IMAGE: registry-ci.japa.to:5443/japa-${{ matrix.app }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.sha || github.sha }}
 
-      - name: Open registry SSH tunnel
-        env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
-          chmod 600 ~/.ssh/ci_registry
-          # Evidence (2026-12-11): failed tunnel attempts are upstream IP-level
-          # blackholing of individual runner addresses — SYNs never reach the
-          # VPS — either sticky per runner (healed only by deploy-watchdog
-          # re-running the job onto a fresh runner) or transient on a minutes
-          # timescale. Retry on a deadline rather than a fixed count: run-level
-          # rescue is bounded by sibling jobs anyway, so in-place healing time
-          # is nearly free. Initial jitter de-synchronizes the matrix herd.
-          sleep $((RANDOM % 20))
-          deadline=$(( $(date +%s) + 420 ))
-          attempt=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            attempt=$((attempt + 1))
-            ssh -fN -i ~/.ssh/ci_registry \
-              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=20 \
-              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
-            echo "ssh tunnel attempt $attempt failed; retrying"
-            sleep $((20 + RANDOM % 20))
-          done
-          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
-
       - name: Log in to the private registry
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
 
       - uses: docker/setup-buildx-action@v4
-        with:
-          driver-opts: |
-            network=host
-          buildkitd-config-inline: |
-            [registry."localhost:5000"]
-              http = true
-
       - name: Build + push ${{ matrix.app }}
         env:
           PUBLIC_JC_API_URL: ${{ vars.PUBLIC_JC_API_URL }}
