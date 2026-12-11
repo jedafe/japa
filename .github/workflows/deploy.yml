@@ -132,17 +132,24 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
           chmod 600 ~/.ssh/ci_registry
-          # Matrix jobs start near-simultaneously and race sshd on the VPS —
-          # jitter de-synchronizes the herd, then retry with backoff: a
-          # transient ConnectTimeout must not veto the whole deploy.
+          # Evidence (2026-12-11): failed tunnel attempts are upstream IP-level
+          # blackholing of individual runner addresses — SYNs never reach the
+          # VPS — either sticky per runner (healed only by deploy-watchdog
+          # re-running the job onto a fresh runner) or transient on a minutes
+          # timescale. Retry on a deadline rather than a fixed count: run-level
+          # rescue is bounded by sibling jobs anyway, so in-place healing time
+          # is nearly free. Initial jitter de-synchronizes the matrix herd.
           sleep $((RANDOM % 20))
-          for attempt in 1 2 3 4 5; do
+          deadline=$(( $(date +%s) + 420 ))
+          attempt=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            attempt=$((attempt + 1))
             ssh -fN -i ~/.ssh/ci_registry \
               -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
               -o ConnectTimeout=20 \
               -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
-            echo "ssh tunnel attempt $attempt failed; retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
+            echo "ssh tunnel attempt $attempt failed; retrying"
+            sleep $((20 + RANDOM % 20))
           done
           timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
       - name: Log in to registry

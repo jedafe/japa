@@ -128,6 +128,33 @@ URLs are **environment secrets** (`COOLIFY_WEBHOOK_*` on `production`,
 (`REGISTRY_USERNAME`/`REGISTRY_PASSWORD`); `REGISTRY_HOST` is a repo
 variable.
 
+### Runner blackholing and the deploy watchdog
+
+Build jobs reach the registry through per-job SSH tunnels
+(`ssh -L 5000:127.0.0.1:5000` to the VPS — direct pushes through
+Cloudflare are impossible: free-plan upload ceilings, and CFLOCK4 drops
+non-Cloudflare traffic to web ports). Empirically (2026-12-11) some
+GitHub runner IPs are silently blackholed upstream of the VPS — SYNs
+never reach sshd, the block is sticky per runner, and unaffected runners
+in the same matrix connect fine. In-place retries heal only the
+transient cases; the sticky cases heal when the job is **re-run onto a
+fresh runner IP** (observed recovery pattern, twice).
+
+Two mitigations implement this:
+
+- tunnel establishment retries on a 7-minute deadline with randomized
+  backoff — in-place healing time is nearly free because run-level
+  rescue is bounded by the sibling matrix jobs anyway
+- `deploy-watchdog.yml` — a `workflow_run` trigger that automatically
+  re-runs failed jobs exactly once when a deploy run fails or times out
+  on its first attempt (`run_attempt == 1` is the loop guard; a
+  deliberate `cancelled` never re-runs). The all-or-nothing deploy gate
+  means a re-run can never produce partial state, and webhook re-fires
+  are idempotent image pulls.
+
+If a deploy fails twice in a row (attempt 2 red), the failure is not a
+blackhole — read the job logs before re-running again.
+
 Retention: `registry-retention.yml` deletes all but the newest 10 `sha`
 tags weekly. Reclaim blob space with a weekly cron on the VPS:
 `docker exec <registry> registry garbage-collect /etc/docker/registry/config.yml`
