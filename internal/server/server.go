@@ -443,6 +443,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		SiteURL:             cfg.SiteURL,
 		SupportURL:          cfg.SiteURL + "/contact",
 		CookieDomain:        cfg.CookieDomain,
+		CookiePrefix:        cfg.CookiePrefix,
 		SecureCookies:       cfg.IsProduction(),
 		DefaultFolderSetter: defaultFolderResolver,
 		OwnerEmail:          cfg.OwnerEmail,
@@ -490,6 +491,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		KeyRot:              kr,
 		FrontendBaseURL:     cfg.SiteURL,
 		CookieDomain:        cfg.CookieDomain,
+		CookiePrefix:        cfg.CookiePrefix,
 		SecureCookies:       cfg.IsProduction(),
 		DefaultFolderSetter: defaultFolderResolver,
 		OwnerEmail:          cfg.OwnerEmail,
@@ -813,6 +815,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	atprotoService.SetSettings(settingsService) // §127 projection floor (federation.min_posts_discoverable)
 	worker.RegisterAtprotoService(atprotoService)
 	atprotoHandlers := atproto.NewHandlers(atprotoService)
+	atprotoHandlers.SetCookiePrefix(cfg.CookiePrefix)
 
 	// BUG-003: wire the space posting-permission checker into the content
 	// handler so CreateContent enforces the space's posting_perm axis
@@ -3661,6 +3664,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	mcpOAuthService := mcp.NewOAuthService(mcp.NewOAuthStore(database.Writer), settingsService, vkClient.Redis())
 	mcpOAuthHandlers := mcp.NewOAuthHandlers(mcpOAuthService, cfg.MCPPublicURL, cfg.SiteURL, cfg.SiteName, kr, vkClient.Redis(), mcpOAuthSecret)
+	mcpOAuthHandlers.SetCookiePrefix(cfg.CookiePrefix)
 	mcpOAuthHandlers.SetPermissionResolver(rbacResolver) // §120 v1.4: agent.use grants require the user's RBAC node
 	mcpOAuthService.SetTierResolver(publicAPIService)    // §120 v1.4: OAuth bearers get the owner's rate-tier cap
 	// §127 A6-5: the atproto consent flow resolves the same jc_token
@@ -3777,6 +3781,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	})
 
 	usersHandlers := users.NewHandlers(usersService, contentService)
+	usersHandlers.SetCookiePrefix(cfg.CookiePrefix)
 	// Relationship bundle on GET /users/{username} — folds follow-status,
 	// block-status and mute-status into one sidecar so the SSR profile page
 	// makes ~3 fewer API calls per navigation. Best-effort per flag: a
@@ -4533,7 +4538,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// even if the double-submit cookie was forged via subdomain
 			// injection. Same-origin SPA requests and exempt API clients
 			// (no Origin header) are unaffected.
-			r.Use(csrf.Middleware([]string{"/"}, csrfExempt, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+			r.Use(csrf.Middleware([]string{"/"}, makeCSRFExempt(cfg.CookiePrefix), csrf.WithOriginCheck(mw.IsOriginAllowed), csrf.WithCookiePrefix(cfg.CookiePrefix)))
 
 			// Impersonation middleware (SEC-002) — injects impersonated identity
 			// into request context when an active impersonation session exists.
@@ -10566,7 +10571,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// "/api/v1/control/...". The prefix MUST be "/control/" or protection is silently
 		// never applied.
 		// WithOriginCheck adds defense-in-depth Origin validation (see /api/v1 group).
-		r.Use(csrf.Middleware([]string{"/control/"}, csrf.IsNonCookieAuthenticated, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+		r.Use(csrf.Middleware([]string{"/control/"}, csrf.IsNonCookieAuthenticated, csrf.WithOriginCheck(mw.IsOriginAllowed), csrf.WithCookiePrefix(cfg.CookiePrefix)))
 		// Audit finding M1: (re)issue the csrf_token cookie for control-panel
 		// requests so the SPA always has a valid double-submit token available.
 		r.Use(csrf.EnsureCookie(cfg.CookieDomain, cfg.IsProduction()))
@@ -11597,7 +11602,15 @@ func (a *spamActivityEmitter) EnqueueProcessActivityEvent(ctx context.Context, e
 // because a cross-site request cannot set arbitrary headers; the public auth
 // entrypoints, anonymous form submissions, payment webhooks, and the public
 // content-view ping are also exempt.
-func csrfExempt(r *http.Request) bool {
+func makeCSRFExempt(cookiePrefix string) func(*http.Request) bool {
+	return func(r *http.Request) bool {
+		return csrfExemptWithPrefix(r, cookiePrefix)
+	}
+}
+
+// csrfExemptWithPrefix is the csrfExempt logic parameterized on the
+// environment's cookie prefix — see cookies.Name (§02).
+func csrfExemptWithPrefix(r *http.Request, cookiePrefix string) bool {
 	return csrf.IsNonCookieAuthenticated(r) ||
 		strings.HasPrefix(r.URL.Path, "/api/v1/auth/") ||
 		// POST /consent is a public privacy-rights call (§19): guests posting
@@ -11606,11 +11619,11 @@ func csrfExempt(r *http.Request) bool {
 		// credential — credentialed posts clear the origin + double-submit
 		// checks so a cross-site call can't write consent rows under a
 		// member's user_id.
-		(r.URL.Path == "/api/v1/consent" && !csrf.HasCredentialedCookie(r)) ||
+		(r.URL.Path == "/api/v1/consent" && !csrf.HasCredentialedCookie(r, cookiePrefix)) ||
 		// POST /newsletter/subscribe is a public signup (§62): guests can carry
 		// a stale csrf_token after logout/session expiry even though they no
 		// longer hold a session credential. Keep credentialed posts protected.
-		(r.URL.Path == "/api/v1/newsletter/subscribe" && !csrf.HasCredentialedCookie(r)) ||
+		(r.URL.Path == "/api/v1/newsletter/subscribe" && !csrf.HasCredentialedCookie(r, cookiePrefix)) ||
 		(strings.HasPrefix(r.URL.Path, "/api/v1/forms/") && strings.HasSuffix(r.URL.Path, "/submissions")) ||
 		r.URL.Path == "/api/v1/assessment/submit" ||
 		strings.HasPrefix(r.URL.Path, "/api/v1/payments/webhook/") ||

@@ -11,10 +11,11 @@ import { buildApiUrl } from '@japaconnect/api-url';
 import type { AuthSession, AuthTotpChallenge, AuthUser, OnboardingStatus } from '#lib/types/index.js';
 import type { RequestEvent } from '@sveltejs/kit';
 
-/** Access token cookie name — read by hooks.server.ts to resolve the session. */
-export const SESSION_COOKIE = 'jc_token';
-/** Refresh token cookie name — set by the backend, forwarded by the SSR proxy. */
-export const REFRESH_COOKIE = 'jc_refresh';
+// Cookie names derive in ./cookieNames.js (no-cycle micro-module shared with
+// api.js) — re-exported here so existing consumers keep a single import path.
+import { SESSION_COOKIE, REFRESH_COOKIE } from '#lib/server/cookieNames.js';
+
+export { SESSION_COOKIE, REFRESH_COOKIE };
 /** Access token TTL in seconds (15 minutes — matches the backend JWT expiry). */
 const ACCESS_TOKEN_TTL = 15 * 60;
 /** Refresh token TTL in seconds (30 days — matches the backend default). */
@@ -103,9 +104,9 @@ export function clearSessionCookie(event: RequestEvent): void {
 function extractRefreshToken(res: Response): string | null {
 	const cookies = res.headers.getSetCookie?.() ?? [];
 	for (const c of cookies) {
-		// Parse "jc_refresh=VALUE; Path=/api/v1; ..."
-		if (c.startsWith('jc_refresh=')) {
-			const value = c.split(';')[0].slice(('jc_refresh=').length);
+		// Parse "<prefix>_refresh=VALUE; Path=/api/v1; ..."
+		if (c.startsWith(`${REFRESH_COOKIE}=`)) {
+			const value = c.split(';')[0].slice((`${REFRESH_COOKIE}=`).length);
 			return value || null;
 		}
 	}

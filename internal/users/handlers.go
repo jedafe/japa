@@ -79,7 +79,8 @@ type literalResolver interface {
 
 // Handlers holds dependencies for user HTTP handlers.
 type Handlers struct {
-	Service *Service
+	Service      *Service
+	cookiePrefix string // §02 environment-scoped cookie names — wired via SetCookiePrefix
 	// Redis is used for VisitorContext cache invalidation when the user's
 	// content_country_preference changes (ADR-064). Optional — when nil,
 	// cache invalidation is skipped (the 15-minute TTL will eventually
@@ -121,6 +122,13 @@ type Handlers struct {
 // acceptable — JSON-LD is simply omitted when unavailable.
 func NewHandlers(service *Service, resolver JSONLDResolver) *Handlers {
 	return &Handlers{Service: service, jsonldResolver: resolver}
+}
+
+// SetCookiePrefix wires the environment's auth-cookie prefix (§02
+// environment-scoped cookie names) so session-cookie reads resolve the
+// correct cookie name. Called once during server setup.
+func (h *Handlers) SetCookiePrefix(prefix string) {
+	h.cookiePrefix = prefix
 }
 
 // SetPermissionResolver wires the RBAC resolver. Called once during server

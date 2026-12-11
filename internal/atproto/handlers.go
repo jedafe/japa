@@ -23,11 +23,19 @@ type Handlers struct {
 	vk       valkeycompat.Cmdable
 	siteURL  string
 	siteName string
+	cookiePrefix string // §02 environment-scoped cookie names
 }
 
 // NewHandlers creates Handlers with the given Service.
 func NewHandlers(service *Service) *Handlers {
 	return &Handlers{service: service}
+}
+
+// SetCookiePrefix wires the environment's auth-cookie prefix (§02
+// environment-scoped cookie names) so the session-cookie fallback read
+// resolves the correct cookie name. Called once during server setup.
+func (h *Handlers) SetCookiePrefix(prefix string) {
+	h.cookiePrefix = prefix
 }
 
 // handleServiceErr maps service sentinels to the standard error envelope.

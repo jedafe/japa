@@ -3,7 +3,7 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { building } from '$app/env';
 import { JC_ENV, PUBLIC_JC_ENV } from '$app/env/private';
 import { apiContext, apiGet, ApiError } from '#lib/server/api.js';
-import { tryRefreshSession, clearSessionCookies } from '#lib/server/auth.js';
+import { tryRefreshSession, clearSessionCookies, SESSION_COOKIE, REFRESH_COOKIE } from '#lib/server/auth.js';
 import { buildThemeOverrides } from '@japaconnect/ui/theme';
 import { isRtl } from '#lib/i18n/rtl.js';
 
@@ -143,7 +143,7 @@ const BLOCKS_INDEXING = new Set(['development', 'dev', 'staging', 'stage', 'test
 export const handle: Handle = async ({ event, resolve }) => {
 	// Hostname excludes the port; forwarded to the backend for host-based routing.
 	event.locals.requestHost = event.url.hostname;
-	event.locals.token = event.cookies.get('jc_token') ?? null;
+	event.locals.token = event.cookies.get(SESSION_COOKIE) ?? null;
 
 	// Silent refresh: jc_token's 15min TTL expires mid-session constantly.
 	// When the access cookie is gone or stale, exchange the 30d jc_refresh

@@ -1,6 +1,7 @@
 package users
 
 import (
+	"github.com/jedafe/japa/internal/cookies"
 	"context"
 	"encoding/json"
 	"errors"
@@ -308,7 +309,7 @@ func (h *Handlers) RevokeAllSessions(w http.ResponseWriter, r *http.Request) {
 // missing or the token is not found — callers degrade gracefully (no session
 // marked current / all sessions revoked).
 func (h *Handlers) resolveCurrentSessionID(ctx context.Context, userID pgtype.UUID, r *http.Request) pgtype.UUID {
-	cookie, err := r.Cookie("jc_refresh")
+	cookie, err := r.Cookie(cookies.Refresh(h.cookiePrefix))
 	if err != nil || cookie.Value == "" {
 		return pgtype.UUID{}
 	}

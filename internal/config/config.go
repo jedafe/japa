@@ -7,6 +7,7 @@
 package config
 
 import (
+	"regexp"
 	"bufio"
 	"errors"
 	"fmt"
@@ -107,6 +108,7 @@ type Config struct {
 	XiaomiAPIKey                 string // JC_XIAOMI_API_KEY — Xiaomi MiMo API key (tp- for Token Plan, sk- for Pay-as-you-go)
 	CORSOrigins                  string // JC_CORS_ORIGINS — comma-separated allowed CORS origins for production
 	CookieDomain                 string // JC_COOKIE_DOMAIN — cookie domain for cross-subdomain session sharing (e.g. ".example.com")
+	CookiePrefix                 string // JC_COOKIE_PREFIX — environment prefix for auth cookie names (default "jc"; §02 environment-scoped cookie names amendment)
 	InternalToken                string // JC_INTERNAL_TOKEN — shared secret for internal service-to-service endpoints (render helpers)
 	UnsplashAccessKey            string // JC_UNSPLASH_ACCESS_KEY — Unsplash API access key
 	PexelsAPIKey                 string // JC_PEXELS_API_KEY — Pexels API key
@@ -127,6 +129,11 @@ type Config struct {
 // boot locally without a complete .env file. In production, required values
 // (database URL, cookie domain, JWT secret, and encryption key) are validated
 // and an error is returned if any are missing or too short.
+// cookiePrefixPattern constrains environment cookie prefixes (§02) to a
+// conservative charset — lowercase alphanumerics only, so minted cookie
+// names are always valid RFC 6265 tokens and visually distinguishable.
+var cookiePrefixPattern = regexp.MustCompile(`^[a-z0-9]{2,16}$`)
+
 func Load() (Config, error) {
 	// In non-production environments, load a .env file from the working
 	// directory if present. This lets `japa-api` boot with the project's
@@ -228,6 +235,7 @@ func Load() (Config, error) {
 		XiaomiAPIKey:                 os.Getenv("JC_XIAOMI_API_KEY"),
 		CORSOrigins:                  os.Getenv("JC_CORS_ORIGINS"),
 		CookieDomain:                 os.Getenv("JC_COOKIE_DOMAIN"),
+		CookiePrefix:                 os.Getenv("JC_COOKIE_PREFIX"),
 		InternalToken:                os.Getenv("JC_INTERNAL_TOKEN"),
 		UnsplashAccessKey:            os.Getenv("JC_UNSPLASH_ACCESS_KEY"),
 		PexelsAPIKey:                 os.Getenv("JC_PEXELS_API_KEY"),
@@ -291,6 +299,17 @@ func applyDefaults(cfg *Config) error {
 	// OAuth redirect base (same host in practice), then the site URL.
 	setStringIfEmpty(&cfg.MCPPublicURL, cfg.OAuthRedirectBase)
 	setStringIfEmpty(&cfg.MCPPublicURL, cfg.SiteURL)
+
+	// §02 environment-scoped cookie names: empty means the historical
+	// default — production behavior is byte-identical with no configuration.
+	// Validate the charset: a malformed prefix would silently mint broken
+	// cookie names (login loops that are painful to diagnose in staging).
+	if cfg.CookiePrefix == "" {
+		cfg.CookiePrefix = "jc"
+	}
+	if !cookiePrefixPattern.MatchString(cfg.CookiePrefix) {
+		return fmt.Errorf("JC_COOKIE_PREFIX must be 2-16 lowercase alphanumeric characters (got %q)", cfg.CookiePrefix)
+	}
 
 	// CookieDomain defaults to empty in development (cookie scoped to exact host).
 	// In production, set JC_COOKIE_DOMAIN explicitly (e.g. ".example.com").

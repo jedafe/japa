@@ -582,3 +582,25 @@ func TestMiddlewareOriginCheckForeignOriginNoCookie(t *testing.T) {
 		t.Errorf("status = %d, want 403 for foreign Origin", rec.Code)
 	}
 }
+
+// §02 environment-scoped cookie names — credentialed detection must follow
+// the configured prefix or CSRF protection silently bypasses credentialed
+// requests on prefixed environments.
+func TestHasCredentialedCookieEnvironmentPrefix(t *testing.T) {
+	prefixed := httptest.NewRequest(http.MethodPost, "/", nil)
+	prefixed.AddCookie(&http.Cookie{Name: "jcstg_token", Value: "x"})
+	if !HasCredentialedCookie(prefixed, "jcstg") {
+		t.Error("prefixed environment must treat its own token cookie as credentialed")
+	}
+	// Cross-environment noise: production cookies presented to a prefixed
+	// environment are not credentials there — detection must not fire.
+	foreign := httptest.NewRequest(http.MethodPost, "/", nil)
+	foreign.AddCookie(&http.Cookie{Name: "jc_token", Value: "x"})
+	if HasCredentialedCookie(foreign, "jcstg") {
+		t.Error("default-named cookies are not credentials on a prefixed environment")
+	}
+	// Default environment behavior unchanged: empty prefix resolves jc_*.
+	if !HasCredentialedCookie(foreign, "") {
+		t.Error("default environment must treat jc_token as credentialed")
+	}
+}

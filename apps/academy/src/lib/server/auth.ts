@@ -4,13 +4,18 @@
 // $lib/server/auth contract so an expired jc_token (15min TTL) re-mints
 // invisibly instead of bouncing the user through the Main-app login.
 
-import { PUBLIC_JC_API_URL } from '$app/env/public';
+import { PUBLIC_JC_API_URL, PUBLIC_JC_COOKIE_PREFIX } from '$app/env/public';
 import { buildApiUrl } from '@japaconnect/api-url';
 import { ApiError, API_BASE, apiContext, type ApiContext } from '#lib/server/api.js';
 import type { RequestEvent } from '@sveltejs/kit';
 
-const SESSION_COOKIE = 'jc_token';
-const REFRESH_COOKIE = 'jc_refresh';
+// §02 environment-scoped cookie names: the backend mints auth cookies as
+// `<prefix>_token` / `<prefix>_refresh`; the prefix isolates environments
+// sharing a cookie domain. Defaults to the historical `jc` — production is
+// unchanged with zero configuration.
+const COOKIE_PREFIX = PUBLIC_JC_COOKIE_PREFIX || 'jc';
+export const SESSION_COOKIE = `${COOKIE_PREFIX}_token`;
+export const REFRESH_COOKIE = `${COOKIE_PREFIX}_refresh`;
 const ACCESS_TOKEN_TTL = 15 * 60;
 const REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;
 
@@ -67,8 +72,8 @@ export function clearSessionCookies(event: RequestEvent): void {
  * headers. The backend rotates the refresh token on /auth/refresh. */
 function extractRefreshToken(res: Response): string | null {
 	for (const c of res.headers.getSetCookie?.() ?? []) {
-		if (c.startsWith('jc_refresh=')) {
-			const value = c.split(';')[0].slice(('jc_refresh=').length);
+		if (c.startsWith(`${REFRESH_COOKIE}=`)) {
+			const value = c.split(';')[0].slice((`${REFRESH_COOKIE}=`).length);
 			return value || null;
 		}
 	}
@@ -85,7 +90,7 @@ async function refreshSession(ctx: ApiContext, refreshCookie: string): Promise<{
 		host: ctx.host,
 		'x-forwarded-host': ctx.host,
 		'x-jc-surface': 'academy',
-		cookie: `jc_refresh=${refreshCookie}`
+		cookie: `${REFRESH_COOKIE}=${refreshCookie}`
 	};
 	if (ctx.clientIP) headers['x-forwarded-for'] = ctx.clientIP;
 

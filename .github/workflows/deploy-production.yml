@@ -116,6 +116,7 @@ jobs:
       - name: Build + push ${{ matrix.app }}
         env:
           PUBLIC_JC_API_URL: ${{ vars.PUBLIC_JC_API_URL }}
+          PUBLIC_JC_COOKIE_PREFIX: ${{ vars.PUBLIC_JC_COOKIE_PREFIX }}
           PUBLIC_JC_WS_URL: ${{ vars.PUBLIC_JC_WS_URL }}
           PUBLIC_JC_ENV: ${{ vars.PUBLIC_JC_ENV }}
           PUBLIC_JC_SITE_URL: ${{ vars.PUBLIC_JC_SITE_URL }}
@@ -132,7 +133,7 @@ jobs:
           PUBLIC_JC_UMAMI_SITE_ID_DOCS: ${{ vars.PUBLIC_JC_UMAMI_SITE_ID_DOCS }}
         run: |
           ARGS=""
-          for V in PUBLIC_JC_API_URL PUBLIC_JC_WS_URL PUBLIC_JC_ENV \
+          for V in PUBLIC_JC_API_URL PUBLIC_JC_COOKIE_PREFIX PUBLIC_JC_WS_URL PUBLIC_JC_ENV \
                    PUBLIC_JC_SITE_URL PUBLIC_JC_GLITCHTIP_DSN \
                    PUBLIC_MAIN_ORIGIN PUBLIC_ADMIN_ORIGIN PUBLIC_DOCS_ORIGIN \
                    PUBLIC_JC_ACADEMY_ORIGIN PUBLIC_JC_UMAMI_URL \

@@ -160,36 +160,38 @@ Coolify env vars/build args, and the workflow split decides which fires
 
 ### Domains
 
-**Target design — dotted tree.** Use a `staging.japa.to` subdomain tree:
-one hostname per app under a shared staging parent —
-
-`staging.japa.to`, `api.staging.japa.to`,
-`admin.staging.`, `control.staging.`, `academy.staging.`, `docs.staging.`,
-tools host removed — tools surface consolidated into main (ADR-086 superseded)
-
-The dotted tree is what makes `JC_COOKIE_DOMAIN=.staging.japa.to` possible:
-cross-surface session sharing scoped to staging alone, with zero cookie
-leakage into the production tree. Two consequences follow from the zone
-being a Cloudflare **free-plan** zone:
-
-- Universal SSL covers only single-level subdomains, so the dotted records
-  MUST be grey-clouded (DNS-only) — exactly like the existing
-  `*.dev.japa.to` records — letting the edge proxy terminate TLS with its
-  own Let's Encrypt certs. Proxying them is impossible without a paid
-  certificate add-on.
-
-**Current deployment reality — hyphenated tree.** The deployed staging
-apps predate this analysis and use single-level hyphenated hostnames
-instead: `api-staging.japa.to`, `admin-staging.japa.to`,
+**Deployed reality — hyphenated tree.** The staging apps use single-level
+hyphenated hostnames: `api-staging.japa.to`, `admin-staging.japa.to`,
 `control-staging.japa.to`, `academy-staging.japa.to`, `docs-staging.japa.to`
-(main stays `staging.japa.to`). These fit the Universal wildcard, so they
-run Cloudflare-proxied — but they have no shared staging parent domain,
-which forces `JC_COOKIE_DOMAIN=.japa.to` and makes staging sessions
-collide with production sessions in the same browser (correctness bug,
-and exactly the configuration this document forbids below). Migrating to
-the dotted tree means: grey-cloud the staging records, re-point each
-Coolify staging app's FQDN, update `JC_COOKIE_DOMAIN`/CORS/`PUBLIC_*`,
-rebuild the frontends.
+(main is `staging.japa.to`). These fit the Cloudflare Universal-SSL
+wildcard, so they run proxied with valid edge TLS.
+
+**Why not the dotted tree** (`api.staging.japa.to` etc.): two independent
+infrastructure constraints make it impossible today, and they compound.
+
+1. The zone is a Cloudflare **free-plan** zone — Universal SSL covers
+   single-level subdomains only, so deep names like `api.staging.japa.to`
+   can never be served through the proxy (the edge has no certificate for
+   them; TLS handshake fails). Fixing that requires the paid Advanced
+   Certificate add-on.
+2. More fundamentally, the host's network edge only accepts inbound web
+   traffic **from Cloudflare IP ranges** — direct internet connections to
+   80/443 time out entirely (verified 2026-12-11: 0/61 external probes on
+   both ports). Grey-clouding any web hostname is therefore fatal:
+   nothing but the proxy can reach the origin. This also means
+   `*.dev.japa.to`-style grey records only work for non-web traffic or
+   host-local access, never for browser-facing sites.
+
+Because the dotted tree is impossible, there is no shared staging parent
+domain, so cross-surface session cookies are scoped
+`JC_COOKIE_DOMAIN=.japa.to` — which makes staging and production sessions
+(with identical cookie names) clobber each other in a browser that uses
+both environments. Blast radius is operators only — production users never
+visit staging, and per-environment secrets make replayed cookies inert —
+but it is a documented violation of the rule below. The correct fixes, in
+order of preference: environment-scoped cookie **names** (backend config
+knob, no infra change), or the paid certificate add-on plus the dotted
+tree if deep subdomains are ever wanted for other reasons.
 
 ### Infra in staging
 
@@ -212,9 +214,9 @@ exercise different code paths than prod.
 ```
 JC_ENV=production
 JC_SITE_URL=https://staging.japa.to
-JC_COOKIE_DOMAIN=.staging.japa.to   # never reuse .japa.to
-JC_CORS_ORIGINS=https://staging.japa.to,https://admin.staging.japa.to,…
-JC_MCP_PUBLIC_URL=https://api.staging.japa.to
+JC_COOKIE_DOMAIN=.japa.to   # hyphenated tree leaves no narrower shared parent — see "Why not the dotted tree" above
+JC_CORS_ORIGINS=https://staging.japa.to,https://admin-staging.japa.to,…
+JC_MCP_PUBLIC_URL=https://api-staging.japa.to
 JC_DATABASE_URL=postgres://japa:<pw>@postgres:5432/japa
 JC_VALKEY_ADDR=valkey:6379                  # the staging instance
 JC_SMTP_HOST=mailpit                        # captures, never sends
@@ -228,9 +230,9 @@ master key, DB password. Never reuse prod secrets.
 Coolify build variables on each staging app:
 
 ```
-PUBLIC_JC_API_URL=https://api.staging.japa.to/api/v1
-PUBLIC_JC_WS_URL=wss://api.staging.japa.to/api/v1/ws
-PUBLIC_*_ORIGIN=https://<app>.staging.japa.to   # cross-app links
+PUBLIC_JC_API_URL=https://api-staging.japa.to/api/v1
+PUBLIC_JC_WS_URL=wss://api-staging.japa.to/api/v1/ws
+PUBLIC_*_ORIGIN=https://<app>-staging.japa.to   # cross-app links
 PRIVATE_API_BASE_URL=http://<staging-api-service>:8080  # runtime env, internal name
 PORT=3000                                        # runtime env, EVERY frontend app
 ```

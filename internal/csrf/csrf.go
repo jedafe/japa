@@ -9,6 +9,7 @@
 package csrf
 
 import (
+	"github.com/jedafe/japa/internal/cookies"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -98,11 +99,21 @@ type OriginAllowFunc func(origin string) bool
 // middlewareConfig holds optional CSRF middleware behaviour configured via
 // functional options.
 type middlewareConfig struct {
+	cookiePrefix string
 	originAllowed OriginAllowFunc
 }
 
 // Option configures optional CSRF middleware behaviour.
 type Option func(*middlewareConfig)
+
+// WithCookiePrefix scopes the credentialed-cookie detection to the
+// environment's configured cookie names (§02 environment-scoped cookie
+// names). Empty resolves to the historical "jc" names.
+func WithCookiePrefix(prefix string) Option {
+	return func(c *middlewareConfig) {
+		c.cookiePrefix = prefix
+	}
+}
 
 // WithOriginCheck adds Origin header validation as a defense-in-depth layer
 // against CSRF. When provided, mutating requests whose Origin header is present
@@ -184,7 +195,7 @@ func Middleware(protectPrefixes []string, exempt ExemptFunc, opts ...Option) fun
 				// Rejecting them anyway broke every public guest write
 				// (§122 guest journey, consent) the moment any such cookie
 				// existed.
-				if HasCredentialedCookie(r) {
+				if HasCredentialedCookie(r, cfg.cookiePrefix) {
 					writeRejection(w)
 					return
 				}
@@ -205,11 +216,14 @@ func Middleware(protectPrefixes []string, exempt ExemptFunc, opts ...Option) fun
 }
 
 // credentialedCookies are the cookies the platform honors as session
-// credentials — jc_token (session JWT) and jc_refresh (refresh token, read
-// by the auth refresh flow). The list lives in code, not config, because
-// adding a credential cookie is a security-relevant event that belongs in
-// review, not a settings toggle.
-var credentialedCookies = []string{"jc_token", "jc_refresh"}
+// credentials — the access-token session cookie and the refresh token
+// cookie read by the auth refresh flow, named with the environment's
+// configured prefix (§02 environment-scoped cookie names). The list is
+// derived in code, not settings, because adding a credential cookie is a
+// security-relevant event that belongs in review, not a settings toggle.
+func credentialedCookies(prefix string) []string {
+	return []string{cookies.Token(prefix), cookies.Refresh(prefix)}
+}
 
 // HasCredentialedCookie reports whether the request carries a cookie the
 // platform treats as a session credential. Cookies are how the browser
@@ -221,8 +235,8 @@ var credentialedCookies = []string{"jc_token", "jc_refresh"}
 // Exposed for callers scoping CSRF exemptions to anonymous traffic —
 // e.g. a public write endpoint may be exempt for guests yet still protect
 // the same route when a member's session cookie is attached.
-func HasCredentialedCookie(r *http.Request) bool {
-	for _, name := range credentialedCookies {
+func HasCredentialedCookie(r *http.Request, cookiePrefix string) bool {
+	for _, name := range credentialedCookies(cookiePrefix) {
 		if c, err := r.Cookie(name); err == nil && c.Value != "" {
 			return true
 		}

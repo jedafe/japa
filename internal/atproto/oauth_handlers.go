@@ -11,6 +11,7 @@
 package atproto
 
 import (
+	"github.com/jedafe/japa/internal/cookies"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -337,7 +338,7 @@ func (h *Handlers) authorizeUser(r *http.Request) *auth.AuthenticatedUser {
 		}
 	}
 	if token == "" {
-		if c, err := r.Cookie("jc_token"); err == nil {
+		if c, err := r.Cookie(cookies.Token(h.cookiePrefix)); err == nil {
 			token = c.Value
 		}
 	}

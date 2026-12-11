@@ -3,7 +3,7 @@
 // the public API origin, handling the { data } envelope and error shapes.
 // Server-side data loading uses $lib/server/api.ts instead.
 
-import { PUBLIC_JC_API_URL } from '$app/env/public';
+import { PUBLIC_JC_API_URL, PUBLIC_JC_COOKIE_PREFIX } from '$app/env/public';
 import { buildApiUrl } from '@japaconnect/api-url';
 
 const API_BASE = (PUBLIC_JC_API_URL ?? '/api/v1').replace(/\/+$/, '');
@@ -62,6 +62,10 @@ export async function apiGetList<T>(path: string): Promise<T[]> {
 	return [];
 }
 
+// §02 environment-scoped cookie names — mirrors the backend derivation;
+// defaults to the historical `jc` with zero configuration.
+const SESSION_COOKIE = `${PUBLIC_JC_COOKIE_PREFIX || 'jc'}_token`;
+
 export function getCookie(name: string): string | undefined {
 	if (typeof document === 'undefined') return undefined;
 	const match = document.cookie.match(new RegExp('(?:^|; )' + encodeURIComponent(name).replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '=([^;]+)'));
@@ -69,7 +73,7 @@ export function getCookie(name: string): string | undefined {
 }
 
 export async function apiPost<T = unknown>(path: string, body?: unknown): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
-	const token = getCookie('jc_token');
+	const token = getCookie(SESSION_COOKIE);
 	const csrf = getCookie('csrf_token');
 	// Client calls needing the session Bearer bounce through the same-origin
 	// /api/authed proxy — the backend authenticates Authorization only and

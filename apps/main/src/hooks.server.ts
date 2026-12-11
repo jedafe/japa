@@ -7,7 +7,9 @@ import { apiContext, apiGet, ApiError, API_BASE, JC_SURFACE } from '#lib/server/
 import {
 	refreshSession,
 	setSessionCookie,
-	setRefreshCookie
+	setRefreshCookie,
+	SESSION_COOKIE,
+	REFRESH_COOKIE
 } from '#lib/server/auth.js';
 import { buildThemeOverrides } from '@japaconnect/ui/theme';
 import { resolveString, GLOBAL_TOKENS } from '@japaconnect/landing-blocks';
@@ -248,7 +250,7 @@ async function resolveSession(
 		if (isAuthFailure) {
 			// Stale credential — drop it and continue as a guest. Also
 			// evict any CSRF entry for the now-invalid token.
-			event.cookies.delete('jc_token', { path: '/' });
+			event.cookies.delete(SESSION_COOKIE, { path: '/' });
 			event.locals.token = null;
 			csrfCache.delete(token);
 		}
@@ -290,7 +292,7 @@ async function resolveSession(
  * both jc_token and jc_refresh are rotated and event.locals.token is updated.
  */
 async function tryRefreshSession(event: Parameters<Handle>[0]['event']): Promise<boolean> {
-	if (!event.cookies.get('jc_refresh')) return false;
+	if (!event.cookies.get(REFRESH_COOKIE)) return false;
 	try {
 		const result = await refreshSession(apiContext(event));
 		setSessionCookie(event, result.access_token);
@@ -304,8 +306,8 @@ async function tryRefreshSession(event: Parameters<Handle>[0]['event']): Promise
 		if (err instanceof ApiError) {
 			const code = err.code;
 			if (code === 'no_refresh_token' || code === 'invalid_refresh_token') {
-				event.cookies.delete('jc_token', { path: '/' });
-				event.cookies.delete('jc_refresh', { path: '/' });
+				event.cookies.delete(SESSION_COOKIE, { path: '/' });
+				event.cookies.delete(REFRESH_COOKIE, { path: '/' });
 				event.locals.token = null;
 			}
 		}
@@ -358,14 +360,14 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	// Hostname excludes the port; forwarded to the backend for host-based routing.
 	event.locals.requestHost = event.url.hostname;
-	event.locals.token = event.cookies.get('jc_token') ?? null;
+	event.locals.token = event.cookies.get(SESSION_COOKIE) ?? null;
 
 	// Session-domain upgrade: cookies minted before Domain=.{base} was set
 	// are host-only — re-set with the shared domain so sibling surfaces
 	// (docs./academy.) see the session without forcing a re-login.
 	if (event.locals.token) {
 		setSessionCookie(event, event.locals.token);
-		const refresh = event.cookies.get('jc_refresh');
+		const refresh = event.cookies.get(REFRESH_COOKIE);
 		if (refresh) setRefreshCookie(event, refresh);
 	}
 
@@ -524,13 +526,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 	if (!building && event.url.pathname !== '/api/auth/refresh') {
 		if (event.locals.token) {
 			const { ok, shouldRefresh } = await resolveSession(event);
-			if (!ok && shouldRefresh && event.cookies.get('jc_refresh')) {
+			if (!ok && shouldRefresh && event.cookies.get(REFRESH_COOKIE)) {
 				const refreshed = await tryRefreshSession(event);
 				if (refreshed) {
 					await resolveSession(event);
 				}
 			}
-		} else if (event.cookies.get('jc_refresh')) {
+		} else if (event.cookies.get(REFRESH_COOKIE)) {
 			// jc_token's cookie maxAge equals the JWT TTL, so on natural expiry the
 			// browser drops the cookie entirely and locals.token is null. Without
 			// this branch the request renders as a guest even though jc_refresh is

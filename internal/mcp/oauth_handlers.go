@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"github.com/jedafe/japa/internal/cookies"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -53,6 +54,7 @@ type OAuthHandlers struct {
 	vk            valkeycompat.Cmdable
 	consentSecret []byte
 	perms         oauthPermChecker
+	cookiePrefix  string
 }
 
 // oauthPermChecker is the user-capability lookup the consent flow uses to
@@ -75,6 +77,13 @@ func NewOAuthHandlers(svc *OAuthService, issuer, siteURL, siteName string, kr *a
 		vk:            vk,
 		consentSecret: []byte(consentSecret),
 	}
+}
+
+// SetCookiePrefix wires the environment's auth-cookie prefix (§02
+// environment-scoped cookie names) so the jc_token fallback read resolves
+// the correct cookie name. Called once during server setup.
+func (h *OAuthHandlers) SetCookiePrefix(prefix string) {
+	h.cookiePrefix = prefix
 }
 
 // SetPermissionResolver wires the RBAC resolver used to gate user-scoped
@@ -565,7 +574,7 @@ func (h *OAuthHandlers) authorizeUser(r *http.Request) *auth.AuthenticatedUser {
 	}
 
 	if token == "" {
-		if c, err := r.Cookie("jc_token"); err == nil {
+		if c, err := r.Cookie(cookies.Token(h.cookiePrefix)); err == nil {
 			token = c.Value
 		}
 	}

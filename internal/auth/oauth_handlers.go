@@ -1,6 +1,7 @@
 package auth
 
 import (
+	authcookies "github.com/jedafe/japa/internal/cookies"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -41,6 +42,7 @@ type OAuthHandlers struct {
 	SiteName            string                // Brand name for email templates
 	FrontendBaseURL     string                // Public frontend base URL (JC_SITE_URL) for post-OAuth redirects
 	CookieDomain        string                // Cookie domain for cross-subdomain sharing (e.g. ".example.com"), empty = exact host
+	CookiePrefix          string             // §02 environment-scoped cookie names — empty resolves to the "jc" default
 	SecureCookies       bool                  // When true, session cookies are marked Secure (production / TLS)
 	DefaultFolderSetter DefaultFolderProvider // Optional — wired by server after bookmarkfolders.Service is constructed (§50)
 	TierManager         TierManager           // Optional — wired by server after tiers.Service is constructed (§unified-tiers)
@@ -99,11 +101,6 @@ func (h *OAuthHandlers) maybeCreateUserSource(ctx context.Context, userID pgtype
 //   - jc_oauth_redirect: URL-escaped post-login frontend path (escaped because
 //     raw paths can contain bytes that are invalid in cookie values).
 //   - jc_oauth_verifier: PKCE code verifier for providers that support it.
-const (
-	oauthStateCookie    = "jc_oauth_state"
-	oauthRedirectCookie = "jc_oauth_redirect"
-	oauthVerifierCookie = "jc_oauth_verifier"
-)
 
 // socialLoginAllowed reports whether the users.allow_social_login system
 // setting permits social login right now. It is evaluated on both initiate
@@ -218,7 +215,7 @@ func (h *OAuthHandlers) HandleInitiate(w http.ResponseWriter, r *http.Request) {
 	sameSite := h.flowSameSite(providerName)
 
 	// Store state in a short-lived cookie for CSRF validation on callback.
-	h.setOAuthFlowCookie(w, oauthStateCookie, state, sameSite)
+	h.setOAuthFlowCookie(w, authcookies.OAuthState(h.CookiePrefix), state, sameSite)
 
 	// PKCE: generate a verifier and pass the S256 challenge to the provider.
 	// Providers that don't support PKCE ignore the challenge, but the
@@ -226,7 +223,7 @@ func (h *OAuthHandlers) HandleInitiate(w http.ResponseWriter, r *http.Request) {
 	var codeChallenge string
 	if verifier, verr := GeneratePKCEVerifier(); verr == nil {
 		codeChallenge = pkceChallenge(verifier)
-		h.setOAuthFlowCookie(w, oauthVerifierCookie, verifier, sameSite)
+		h.setOAuthFlowCookie(w, authcookies.OAuthVerifier(h.CookiePrefix), verifier, sameSite)
 	}
 
 	// Store the requested redirect path so the callback can forward the user
@@ -254,7 +251,7 @@ func (h *OAuthHandlers) HandleInitiate(w http.ResponseWriter, r *http.Request) {
 	// QueryEscape) is used deliberately — it encodes spaces as %20 rather
 	// than '+', so the value round-trips identically through the frontend
 	// proxy's decodeURIComponent/re-encode without a '+' vs space ambiguity.
-	h.setOAuthFlowCookie(w, oauthRedirectCookie, url.PathEscape(redirect), sameSite)
+	h.setOAuthFlowCookie(w, authcookies.OAuthRedirect(h.CookiePrefix), url.PathEscape(redirect), sameSite)
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]string{"auth_url": provider.AuthURL(state, codeChallenge)},
@@ -368,7 +365,7 @@ func (h *OAuthHandlers) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Validate CSRF state — the cookie carries "{provider}.{token}" so a
 	// state minted for a different provider is rejected outright.
-	stateCookie, err := r.Cookie(oauthStateCookie)
+	stateCookie, err := r.Cookie(authcookies.OAuthState(h.CookiePrefix))
 	if err != nil || stateCookie.Value == "" {
 		h.redirectOAuthError(w, r, "missing_state")
 		return
@@ -384,14 +381,14 @@ func (h *OAuthHandlers) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	// Re-validate the path even though it was validated at initiation —
 	// the cookie could have been tampered with between the two requests.
 	redirectPath := "/"
-	if rc, err := r.Cookie(oauthRedirectCookie); err == nil && rc.Value != "" {
+	if rc, err := r.Cookie(authcookies.OAuthRedirect(h.CookiePrefix)); err == nil && rc.Value != "" {
 		if unescaped, uerr := url.PathUnescape(rc.Value); uerr == nil {
 			redirectPath = safeRedirectTarget(unescaped, h.Config.RedirectBase)
 		}
 	}
 
 	var codeVerifier string
-	if vc, err := r.Cookie(oauthVerifierCookie); err == nil {
+	if vc, err := r.Cookie(authcookies.OAuthVerifier(h.CookiePrefix)); err == nil {
 		codeVerifier = vc.Value
 	}
 
@@ -781,7 +778,7 @@ func (h *OAuthHandlers) issueSessionAndRedirect(w http.ResponseWriter, r *http.R
 	// Ref: sections/02-authentication-sessions.md (Token model)
 	accessTTL := GetAccessTokenTTL(r.Context(), h.Settings)
 	http.SetCookie(w, &http.Cookie{
-		Name:     "jc_token",
+		Name:     authcookies.Token(h.CookiePrefix),
 		Value:    accessToken,
 		Path:     "/",
 		Domain:   h.CookieDomain,
@@ -794,7 +791,7 @@ func (h *OAuthHandlers) issueSessionAndRedirect(w http.ResponseWriter, r *http.R
 	// jc_refresh: refresh token, scoped to /api/v1 so /me/sessions can identify
 	// the current session. HttpOnly + Secure + SameSite=Strict mitigates CSRF/XSS.
 	http.SetCookie(w, &http.Cookie{
-		Name:     "jc_refresh",
+		Name:     authcookies.Refresh(h.CookiePrefix),
 		Value:    refreshToken,
 		Path:     "/api/v1",
 		Domain:   h.CookieDomain,
@@ -841,7 +838,7 @@ func (h *OAuthHandlers) redirectOAuthError(w http.ResponseWriter, r *http.Reques
 
 // clearOAuthCookies expires the OAuth flow cookies.
 func (h *OAuthHandlers) clearOAuthCookies(w http.ResponseWriter) {
-	for _, name := range []string{oauthStateCookie, oauthRedirectCookie, oauthVerifierCookie} {
+	for _, name := range []string{authcookies.OAuthState(h.CookiePrefix), authcookies.OAuthRedirect(h.CookiePrefix), authcookies.OAuthVerifier(h.CookiePrefix)} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     name,
 			Value:    "",

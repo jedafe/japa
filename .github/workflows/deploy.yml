@@ -151,6 +151,7 @@ jobs:
         id: args
         env:
           PUBLIC_JC_API_URL: ${{ vars.PUBLIC_JC_API_URL }}
+          PUBLIC_JC_COOKIE_PREFIX: ${{ vars.PUBLIC_JC_COOKIE_PREFIX }}
           PUBLIC_JC_WS_URL: ${{ vars.PUBLIC_JC_WS_URL }}
           PUBLIC_JC_ENV: ${{ vars.PUBLIC_JC_ENV }}
           PUBLIC_JC_SITE_URL: ${{ vars.PUBLIC_JC_SITE_URL }}
@@ -170,7 +171,7 @@ jobs:
             echo "args=" >> "$GITHUB_OUTPUT"; exit 0
           fi
           A=""
-          for v in PUBLIC_JC_API_URL PUBLIC_JC_WS_URL PUBLIC_JC_ENV PUBLIC_JC_SITE_URL \
+          for v in PUBLIC_JC_API_URL PUBLIC_JC_COOKIE_PREFIX PUBLIC_JC_WS_URL PUBLIC_JC_ENV PUBLIC_JC_SITE_URL \
                    PUBLIC_JC_GLITCHTIP_DSN PUBLIC_MAIN_ORIGIN PUBLIC_ADMIN_ORIGIN \
                    PUBLIC_DOCS_ORIGIN PUBLIC_JC_ACADEMY_ORIGIN PUBLIC_JC_UMAMI_URL \
                    PUBLIC_JC_UMAMI_SITE_ID PUBLIC_JC_UMAMI_SITE_ID_ADMIN \

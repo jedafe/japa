@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"github.com/jedafe/japa/internal/cookies"
 	"context"
 	"net/http"
 	"strings"
@@ -86,12 +87,12 @@ func loginLocation(r *http.Request, ip string) string {
 // (X-Device-Id present) it adds the refresh token to the JSON body and skips
 // cookie issuance. For web/SPA clients it issues the HttpOnly refresh cookie
 // and, when requested, the CSRF cookie.
-func writeSessionResponse(w http.ResponseWriter, r *http.Request, cookieDomain string, secureCookies bool, refreshToken string, refreshTTL time.Duration, data map[string]interface{}, setCSRFCookie bool) {
+func writeSessionResponse(w http.ResponseWriter, r *http.Request, cookieDomain, cookiePrefix string, secureCookies bool, refreshToken string, refreshTTL time.Duration, data map[string]interface{}, setCSRFCookie bool) {
 	if isMobileClient(r) {
 		data["refresh_token"] = refreshToken
 	} else {
 		http.SetCookie(w, &http.Cookie{
-			Name:     "jc_refresh",
+			Name:     cookies.Refresh(cookiePrefix),
 			Value:    refreshToken,
 			Path:     "/api/v1",
 			Domain:   cookieDomain,

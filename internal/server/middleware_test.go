@@ -312,7 +312,7 @@ func TestCSRFMiddleware_ExemptContentView(t *testing.T) {
 	t.Parallel()
 
 	r := chi.NewRouter()
-	r.Use(csrf.Middleware([]string{"/"}, csrfExempt, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+	r.Use(csrf.Middleware([]string{"/"}, makeCSRFExempt(""), csrf.WithOriginCheck(mw.IsOriginAllowed)))
 	r.Post("/api/v1/content/{id}/view", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -338,7 +338,7 @@ func TestCSRFMiddleware_ExemptGuestNewsletterSubscribe(t *testing.T) {
 	t.Parallel()
 
 	r := chi.NewRouter()
-	r.Use(csrf.Middleware([]string{"/"}, csrfExempt, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+	r.Use(csrf.Middleware([]string{"/"}, makeCSRFExempt(""), csrf.WithOriginCheck(mw.IsOriginAllowed)))
 	r.Post("/api/v1/newsletter/subscribe", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -362,7 +362,7 @@ func TestCSRFMiddleware_ProtectsCredentialedNewsletterSubscribe(t *testing.T) {
 	t.Parallel()
 
 	r := chi.NewRouter()
-	r.Use(csrf.Middleware([]string{"/"}, csrfExempt, csrf.WithOriginCheck(mw.IsOriginAllowed)))
+	r.Use(csrf.Middleware([]string{"/"}, makeCSRFExempt(""), csrf.WithOriginCheck(mw.IsOriginAllowed)))
 	r.Post("/api/v1/newsletter/subscribe", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})

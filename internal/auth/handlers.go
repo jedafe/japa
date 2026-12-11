@@ -1,6 +1,7 @@
 package auth
 
 import (
+	authcookies "github.com/jedafe/japa/internal/cookies"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,6 +72,7 @@ type AuthHandlers struct { //nolint:revive // stuttering type name preserved for
 	SiteURL               string                                                   // Public site base URL (JC_SITE_URL) for email links — never derived from request Host
 	SupportURL            string                                                   // Support page URL for email footers
 	CookieDomain          string                                                   // Cookie domain for cross-subdomain sharing (e.g. ".example.com"), empty = exact host
+	CookiePrefix          string                                                   // §02 environment-scoped cookie names — empty resolves to the "jc" default at derivation
 	SecureCookies         bool                                                     // When true, session/CSRF cookies are marked Secure (production / TLS)
 	OAuthProviderResolver func(ctx context.Context, provider string) OAuthProvider // Optional — wired by server to oauthHandlers.resolveProvider for step-up (SEC-W-015)
 	ReferralCapturer      ReferralCapturer                                         // Optional — wired by server after referral.Service is constructed (§60)
@@ -535,7 +537,7 @@ func (h *AuthHandlers) Register(w http.ResponseWriter, r *http.Request) {
 			"username": req.Username,
 		},
 	}
-	writeSessionResponse(w, r, h.CookieDomain, h.SecureCookies, refreshToken, refreshTTL, data, true)
+	writeSessionResponse(w, r, h.CookieDomain, h.CookiePrefix, h.SecureCookies, refreshToken, refreshTTL, data, true)
 }
 
 // Login handles POST /api/v1/auth/login.
@@ -786,7 +788,7 @@ func (h *AuthHandlers) Login(w http.ResponseWriter, r *http.Request) {
 			"username": user.Username,
 		},
 	}
-	writeSessionResponse(w, r, h.CookieDomain, h.SecureCookies, refreshToken, refreshTTL, data, true)
+	writeSessionResponse(w, r, h.CookieDomain, h.CookiePrefix, h.SecureCookies, refreshToken, refreshTTL, data, true)
 }
 
 // refreshReuseLeeway is the grace window applied to refresh-token reuse
@@ -859,7 +861,7 @@ func (h *AuthHandlers) Refresh(w http.ResponseWriter, r *http.Request) {
 		var cookies []*http.Cookie
 
 		for _, c := range r.Cookies() {
-			if c.Name == "jc_refresh" && c.Value != "" {
+			if c.Name == authcookies.Refresh(h.CookiePrefix) && c.Value != "" {
 				cookies = append(cookies, c)
 			}
 		}
@@ -1032,7 +1034,7 @@ func (h *AuthHandlers) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := map[string]interface{}{"access_token": accessToken}
-	writeSessionResponse(w, r, h.CookieDomain, h.SecureCookies, newRefreshToken, refreshTTL, data, false)
+	writeSessionResponse(w, r, h.CookieDomain, h.CookiePrefix, h.SecureCookies, newRefreshToken, refreshTTL, data, false)
 }
 
 // VerifyLoginChallenge handles POST /api/v1/auth/totp/verify-challenge.
@@ -1174,7 +1176,7 @@ func (h *AuthHandlers) VerifyLoginChallenge(w http.ResponseWriter, r *http.Reque
 	}
 
 	data := map[string]interface{}{"access_token": accessToken}
-	writeSessionResponse(w, r, h.CookieDomain, h.SecureCookies, refreshToken, refreshTTL, data, true)
+	writeSessionResponse(w, r, h.CookieDomain, h.CookiePrefix, h.SecureCookies, refreshToken, refreshTTL, data, true)
 }
 
 // ConsumeBackupCode handles POST /api/v1/auth/totp/backup.
@@ -1309,7 +1311,7 @@ func (h *AuthHandlers) ConsumeBackupCode(w http.ResponseWriter, r *http.Request)
 		"access_token":    accessToken,
 		"codes_remaining": remaining,
 	}
-	writeSessionResponse(w, r, h.CookieDomain, h.SecureCookies, refreshToken, refreshTTL, data, true)
+	writeSessionResponse(w, r, h.CookieDomain, h.CookiePrefix, h.SecureCookies, refreshToken, refreshTTL, data, true)
 }
 
 // Logout handles POST /api/v1/auth/logout.
@@ -1334,7 +1336,7 @@ func (h *AuthHandlers) Logout(w http.ResponseWriter, r *http.Request) {
 		// (Path=/ and Path=/api/v1) can coexist in the jar, and leaving
 		// any one live would keep the session usable after logout.
 		for _, c := range r.Cookies() {
-			if c.Name != "jc_refresh" || c.Value == "" {
+			if c.Name != authcookies.Refresh(h.CookiePrefix) || c.Value == "" {
 				continue
 			}
 
@@ -1364,7 +1366,7 @@ func (h *AuthHandlers) Logout(w http.ResponseWriter, r *http.Request) {
 	// sending the surviving one.
 	for _, path := range []string{"/api/v1", "/"} {
 		http.SetCookie(w, &http.Cookie{
-			Name:     "jc_refresh",
+			Name:     authcookies.Refresh(h.CookiePrefix),
 			Value:    "",
 			Path:     path,
 			Domain:   h.CookieDomain,

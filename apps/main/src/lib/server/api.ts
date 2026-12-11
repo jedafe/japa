@@ -2,6 +2,7 @@ import { PRIVATE_API_BASE_URL } from '$app/env/private';
 import { buildApiUrl } from '@japaconnect/api-url';
 import { redirect, type RequestEvent } from '@sveltejs/kit';
 import type { ApiErr, ApiOk, ListMeta } from '#lib/types/index.js';
+import { REFRESH_COOKIE } from '#lib/server/cookieNames.js';
 
 /** Server-only base URL for the Go backend (no /api/v1 suffix). */
 export const API_BASE =
@@ -120,7 +121,7 @@ export function apiContext(event: RequestEvent): ApiContext {
 		cfConnectingIP: inCfIp?.trim() || null,
 		userAgent: inHeaders.get('user-agent'),
 		csrfToken: event.locals.csrfToken ?? null,
-		refreshCookie: event.cookies.get('jc_refresh') ?? null,
+		refreshCookie: event.cookies.get(REFRESH_COOKIE) ?? null,
 		journeyCookie: event.cookies.get('jc_journey_token') ?? null
 	};
 }
@@ -300,7 +301,7 @@ async function requestUncached<T>(
 	// and the jc_journey_token cookie so guest journey context is available
 	// on SSR (ADR-064a).
 	const cookies: string[] = [];
-	if (ctx.refreshCookie) cookies.push(`jc_refresh=${ctx.refreshCookie}`);
+	if (ctx.refreshCookie) cookies.push(`${REFRESH_COOKIE}=${ctx.refreshCookie}`);
 	if (ctx.journeyCookie) cookies.push(`jc_journey_token=${ctx.journeyCookie}`);
 	if (cookies.length) headers.cookie = cookies.join('; ');
 
