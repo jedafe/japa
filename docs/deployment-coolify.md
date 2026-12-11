@@ -184,14 +184,21 @@ infrastructure constraints make it impossible today, and they compound.
 
 Because the dotted tree is impossible, there is no shared staging parent
 domain, so cross-surface session cookies are scoped
-`JC_COOKIE_DOMAIN=.japa.to` — which makes staging and production sessions
-(with identical cookie names) clobber each other in a browser that uses
-both environments. Blast radius is operators only — production users never
-visit staging, and per-environment secrets make replayed cookies inert —
-but it is a documented violation of the rule below. The correct fixes, in
-order of preference: environment-scoped cookie **names** (backend config
-knob, no infra change), or the paid certificate add-on plus the dotted
-tree if deep subdomains are ever wanted for other reasons.
+`JC_COOKIE_DOMAIN=.japa.to`. Staging and production therefore share one
+cookie domain — and would clobber each other's identically-named session
+cookies in any browser signed into both. The implemented fix is
+**environment-scoped cookie names** (§02 amendment, 2026-12-11): the
+backend mints auth cookies as `<prefix>_token` / `<prefix>_refresh` /
+`<prefix>_oauth_*`, where the prefix is `JC_COOKIE_PREFIX` (default `jc`
+— production behavior is byte-identical with zero configuration). Staging
+runs `JC_COOKIE_PREFIX=jcstg`, so its cookies are `jcstg_token` etc. and
+cross-environment cookies pass harmlessly unread in both directions. The
+SSR frontends derive the same names from the build-time
+`PUBLIC_JC_COOKIE_PREFIX` (set as a staging-scoped GitHub environment
+variable so production builds never see it). Non-auth cookies —
+`csrf_token`, journey/visitor tracking — are intentionally unprefixed:
+the CSRF pair self-heals on overwrite, and anonymous tracking state has
+no security meaning across environments.
 
 ### Infra in staging
 
@@ -215,6 +222,7 @@ exercise different code paths than prod.
 JC_ENV=production
 JC_SITE_URL=https://staging.japa.to
 JC_COOKIE_DOMAIN=.japa.to   # hyphenated tree leaves no narrower shared parent — see "Why not the dotted tree" above
+JC_COOKIE_PREFIX=jcstg      # environment-scoped cookie names — isolates staging sessions from production's jc_*
 JC_CORS_ORIGINS=https://staging.japa.to,https://admin-staging.japa.to,…
 JC_MCP_PUBLIC_URL=https://api-staging.japa.to
 JC_DATABASE_URL=postgres://japa:<pw>@postgres:5432/japa
@@ -233,6 +241,7 @@ Coolify build variables on each staging app:
 PUBLIC_JC_API_URL=https://api-staging.japa.to/api/v1
 PUBLIC_JC_WS_URL=wss://api-staging.japa.to/api/v1/ws
 PUBLIC_*_ORIGIN=https://<app>-staging.japa.to   # cross-app links
+PUBLIC_JC_COOKIE_PREFIX=jcstg                   # matches the api's JC_COOKIE_PREFIX — staging-scoped GitHub environment variable, threaded to builds as a docker build arg by deploy.yml
 PRIVATE_API_BASE_URL=http://<staging-api-service>:8080  # runtime env, internal name
 PORT=3000                                        # runtime env, EVERY frontend app
 ```

@@ -6,7 +6,7 @@ export const variables = defineEnvVars({
 	JC_ROADMAP_HOSTS: { schema: (input) => input ?? '' },
 	JC_ENV: { schema: (input) => input ?? '' },
 	PUBLIC_JC_API_URL: { public: true, static: true },
-	PUBLIC_JC_COOKIE_PREFIX: { public: true, schema: (input) => input ?? '' },
+	PUBLIC_JC_COOKIE_PREFIX: { public: true, static: true, schema: (input) => input ?? '' },
 	PUBLIC_JC_ENV: { schema: (input) => input ?? '' },
 	PUBLIC_JC_UMAMI_URL: { public: true, schema: (input) => input ?? '' },
 	PUBLIC_JC_UMAMI_SITE_ID: { public: true, schema: (input) => input ?? '' },
