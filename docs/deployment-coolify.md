@@ -160,12 +160,36 @@ Coolify env vars/build args, and the workflow split decides which fires
 
 ### Domains
 
-Use a `staging.japa.to` subdomain tree — Traefik issues TLS
-automatically. One hostname per app:
+**Target design — dotted tree.** Use a `staging.japa.to` subdomain tree:
+one hostname per app under a shared staging parent —
 
 `staging.japa.to`, `api.staging.japa.to`,
 `admin.staging.`, `control.staging.`, `academy.staging.`, `docs.staging.`,
 tools host removed — tools surface consolidated into main (ADR-086 superseded)
+
+The dotted tree is what makes `JC_COOKIE_DOMAIN=.staging.japa.to` possible:
+cross-surface session sharing scoped to staging alone, with zero cookie
+leakage into the production tree. Two consequences follow from the zone
+being a Cloudflare **free-plan** zone:
+
+- Universal SSL covers only single-level subdomains, so the dotted records
+  MUST be grey-clouded (DNS-only) — exactly like the existing
+  `*.dev.japa.to` records — letting the edge proxy terminate TLS with its
+  own Let's Encrypt certs. Proxying them is impossible without a paid
+  certificate add-on.
+
+**Current deployment reality — hyphenated tree.** The deployed staging
+apps predate this analysis and use single-level hyphenated hostnames
+instead: `api-staging.japa.to`, `admin-staging.japa.to`,
+`control-staging.japa.to`, `academy-staging.japa.to`, `docs-staging.japa.to`
+(main stays `staging.japa.to`). These fit the Universal wildcard, so they
+run Cloudflare-proxied — but they have no shared staging parent domain,
+which forces `JC_COOKIE_DOMAIN=.japa.to` and makes staging sessions
+collide with production sessions in the same browser (correctness bug,
+and exactly the configuration this document forbids below). Migrating to
+the dotted tree means: grey-cloud the staging records, re-point each
+Coolify staging app's FQDN, update `JC_COOKIE_DOMAIN`/CORS/`PUBLIC_*`,
+rebuild the frontends.
 
 ### Infra in staging
 

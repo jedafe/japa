@@ -36,6 +36,10 @@ jobs:
           def req(method, path, accept=None):
               r = urllib.request.Request(f"https://{host}{path}", method=method)
               r.add_header('Authorization', f'Basic {auth}')
+              # Cloudflare's Browser Integrity Check blocks the default
+              # Python-urllib UA at the edge (error 1010 / HTTP 403) before
+              # the request ever reaches the registry.
+              r.add_header('User-Agent', 'japa-registry-retention/1.0')
               if accept: r.add_header('Accept', accept)
               with urllib.request.urlopen(r) as resp:
                   return resp.read(), resp.headers

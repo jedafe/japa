@@ -36,10 +36,19 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
           chmod 600 ~/.ssh/ci_registry
-          ssh -fN -i ~/.ssh/ci_registry \
-            -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-            -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }}
-          timeout 15 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
+          # Matrix jobs start near-simultaneously and race sshd on the VPS —
+          # jitter de-synchronizes the herd, then retry with backoff: a
+          # transient ConnectTimeout must not veto the whole deploy.
+          sleep $((RANDOM % 20))
+          for attempt in 1 2 3 4 5; do
+            ssh -fN -i ~/.ssh/ci_registry \
+              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 \
+              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
+            echo "ssh tunnel attempt $attempt failed; retrying in $((attempt * 10))s"
+            sleep $((attempt * 10))
+          done
+          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
 
       - name: Log in to the private registry
         run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
@@ -79,10 +88,19 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ci_registry
           chmod 600 ~/.ssh/ci_registry
-          ssh -fN -i ~/.ssh/ci_registry \
-            -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-            -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }}
-          timeout 15 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
+          # Matrix jobs start near-simultaneously and race sshd on the VPS —
+          # jitter de-synchronizes the herd, then retry with backoff: a
+          # transient ConnectTimeout must not veto the whole deploy.
+          sleep $((RANDOM % 20))
+          for attempt in 1 2 3 4 5; do
+            ssh -fN -i ~/.ssh/ci_registry \
+              -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 \
+              -L 5000:127.0.0.1:5000 root@${{ vars.VPS_HOST }} && break
+            echo "ssh tunnel attempt $attempt failed; retrying in $((attempt * 10))s"
+            sleep $((attempt * 10))
+          done
+          timeout 30 bash -c 'until echo > /dev/tcp/127.0.0.1/5000 2>/dev/null; do sleep 1; done'
 
       - name: Log in to the private registry
         run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login localhost:5000 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
