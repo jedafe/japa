@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/guideprop"
 	"github.com/jedafe/japa/internal/repeater"
 )
@@ -966,8 +967,15 @@ func (s *Store) AdminListProviders(ctx context.Context, sort, q string, page, li
 		where += ` AND (name ILIKE ` + ph + ` OR slug ILIKE ` + ph + ` OR website ILIKE ` + ph + `)`
 	}
 
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx, `SELECT count(*) FROM eca_providers`+where, args...).Scan(&total); err != nil {
+	// The pre-conversion builder wrapped the term in ILIKE wildcards
+	// Go-side; empty q stays empty so the query's ''-check disables the
+	// filter arm — same truth table as the dynamic WHERE.
+	search := q
+	if search != "" {
+		search = "%" + search + "%"
+	}
+	total, err := gen.New(s.pool.Reader).CountECAProvidersAdmin(ctx, search)
+	if err != nil {
 		return nil, 0, err
 	}
 

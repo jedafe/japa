@@ -118,6 +118,18 @@ func (q *Queries) CreateTravelProvider(ctx context.Context, arg CreateTravelProv
 	return i, err
 }
 
+const deleteTravelProvider = `-- name: DeleteTravelProvider :execrows
+DELETE FROM travel_providers WHERE id = $1
+`
+
+func (q *Queries) DeleteTravelProvider(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteTravelProvider, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const findTravelAirlineByIATA = `-- name: FindTravelAirlineByIATA :one
 
 SELECT airline_key, iata_code, icao_code, name, country, source, first_seen_at, last_seen_at FROM travel_airlines

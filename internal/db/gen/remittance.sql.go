@@ -141,6 +141,18 @@ func (q *Queries) DeleteRateAlert(ctx context.Context, arg DeleteRateAlertParams
 	return err
 }
 
+const deleteRemittanceRate = `-- name: DeleteRemittanceRate :execrows
+DELETE FROM remittance_rates WHERE id = $1
+`
+
+func (q *Queries) DeleteRemittanceRate(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteRemittanceRate, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getCorridors = `-- name: GetCorridors :many
 SELECT DISTINCT
  send_currency,

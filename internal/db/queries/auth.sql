@@ -251,3 +251,11 @@ SELECT EXISTS(
     AND device_name = @device_name
     AND ip_address IS NOT DISTINCT FROM @ip_address
 ) AS matched;
+
+-- name: GetTOTPEnrolled :one
+-- enabled_at IS NOT NULL — a row without activation is not enrolled.
+SELECT (enabled_at IS NOT NULL)::bool AS enabled FROM totp_credentials
+WHERE user_id = @user_id;
+
+-- name: UpdateTOTPBackupCodes :exec
+UPDATE totp_credentials SET backup_codes = @backup_codes, updated_at = now() WHERE user_id = @user_id;

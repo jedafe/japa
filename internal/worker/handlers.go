@@ -1476,8 +1476,7 @@ func reversePaymentSideEffects(ctx context.Context, p gen.Payment) error {
 		slog.Info("task:payment:process_webhook: revoking course access grant", "payment_id", p.ID)
 
 		if p.PurposeID.Valid {
-			if _, err := dbPool.Writer.Exec(ctx, `UPDATE academy_course_access_grants SET revoked_at = now()
-				 WHERE payment_id = $1 AND revoked_at IS NULL`, p.ID); err != nil {
+			if err := gen.New(dbPool.Writer).RevokeCourseAccessGrantForPayment(ctx, p.ID); err != nil {
 				return fmt.Errorf("revoking course access grant: %w", err)
 			}
 		}
@@ -1485,9 +1484,7 @@ func reversePaymentSideEffects(ctx context.Context, p gen.Payment) error {
 		// Expire the organization boost immediately (JEOS §17).
 		if p.PurposeID.Valid {
 			if dbPool != nil {
-				_, err := dbPool.Writer.Exec(ctx, `UPDATE organization_boosts SET status = 'expired', ends_at = now()
-					 WHERE payment_id = $1`, p.ID)
-				if err != nil {
+				if err := gen.New(dbPool.Writer).ExpireOrgBoost(ctx, p.PurposeID); err != nil {
 					return fmt.Errorf("expiring org boost: %w", err)
 				}
 			}
@@ -4593,7 +4590,10 @@ func HandleNewsletterSend(ctx context.Context, t *asynq.Task) error {
 		slog.Warn("task:newsletter:send: segment resolved zero recipients, reverting to draft", "newsletter_id", payload.NewsletterID, "segment", campaign.Segment)
 		// Guarded by status + send_id — only undo our own send, never
 		// clobber a claim that arrived after ours.
-		if _, err := dbPool.Writer.Exec(ctx, `UPDATE newsletter_campaigns SET status = 'draft' WHERE id = $1 AND status = 'sending' AND send_id = $2`, campaignID, mySendID); err != nil {
+		if err := gen.New(dbPool.Writer).RevertNewsletterCampaignSend(ctx, gen.RevertNewsletterCampaignSendParams{
+			ID:     campaignID,
+			SendID: &mySendID,
+		}); err != nil {
 			slog.Warn("task:newsletter:send: revert to draft failed", "error", err)
 		}
 	default:

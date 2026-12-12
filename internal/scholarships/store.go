@@ -210,9 +210,7 @@ func (s *Store) CountReminderLog(ctx context.Context) (int64, error) {
 // CountUniqueSaverUsers returns the COUNT(DISTINCT user_id) of tracker
 // owners (admin aggregate).
 func (s *Store) CountUniqueSaverUsers(ctx context.Context) (int64, error) {
-	var n int64
-
-	err := s.pool.Reader.QueryRow(ctx, `SELECT COUNT(DISTINCT user_id) FROM saved_scholarships`).Scan(&n)
+	n, err := gen.New(s.pool.Reader).CountUniqueScholarshipSavers(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("scholarships: count unique users: %w", err)
 	}
@@ -401,7 +399,9 @@ func (s *Store) AdminDeleteScholarship(ctx context.Context, id pgtype.UUID) erro
 		}
 	}
 
-	if err := s.queries.DeleteScholarship(ctx,
+	// Existence was verified by the get above — the rows-affected count
+	// carries no additional information here.
+	if _, err := s.queries.DeleteScholarship(ctx,
 
 		id,
 	); err != nil {
@@ -674,12 +674,12 @@ func (s *Store) DeleteScholarship(ctx context.Context, id pgtype.UUID) error {
 		}
 	}
 
-	cmd, err := s.pool.Writer.Exec(ctx, `DELETE FROM scholarships WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteScholarship(ctx, id)
 	if err != nil {
 		return fmt.Errorf("scholarships: delete: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return errors.New("scholarships: delete: no rows affected")
 	}
 

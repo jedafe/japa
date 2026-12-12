@@ -89,7 +89,7 @@ func (s *Store) SyncFromContentGuide(ctx context.Context, contentID pgtype.UUID)
 		}
 
 		if existing.GuideID.Valid {
-			if err := s.queries.DeleteScholarship(ctx,
+			if _, err := s.queries.DeleteScholarship(ctx,
 
 				existing.ID,
 			); err != nil {
@@ -170,7 +170,7 @@ func (s *Store) deleteProjectionIfExists(ctx context.Context, guideID pgtype.UUI
 		return nil
 	}
 
-	if err := s.queries.DeleteScholarship(ctx,
+	if _, err := s.queries.DeleteScholarship(ctx,
 
 		existing.ID,
 	); err != nil {

@@ -70,3 +70,526 @@ func (q *Queries) GetContentSEOByID(ctx context.Context, contentID pgtype.UUID) 
 	)
 	return i, err
 }
+
+const getIndexableContentOGMeta = `-- name: GetIndexableContentOGMeta :one
+SELECT title, content_type
+FROM contents WHERE id = $1
+  AND status = 'published' AND deleted_at IS NULL
+  AND visibility = 'public' AND seo_indexable = true
+`
+
+type GetIndexableContentOGMetaRow struct {
+	Title       string `json:"title"`
+	ContentType string `json:"content_type"`
+}
+
+// §26 OG-image gate — drafts, non-public, and non-indexable rows must not
+// surface a content-specific card (brand fallback instead).
+func (q *Queries) GetIndexableContentOGMeta(ctx context.Context, id pgtype.UUID) (GetIndexableContentOGMetaRow, error) {
+	row := q.db.QueryRow(ctx, getIndexableContentOGMeta, id)
+	var i GetIndexableContentOGMetaRow
+	err := row.Scan(&i.Title, &i.ContentType)
+	return i, err
+}
+
+const getLatestActiveSpaceUpdatedAt = `-- name: GetLatestActiveSpaceUpdatedAt :one
+SELECT updated_at FROM spaces WHERE status = 'active' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestActiveSpaceUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestActiveSpaceUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestCalendarEntryUpdatedAt = `-- name: GetLatestCalendarEntryUpdatedAt :one
+SELECT updated_at
+FROM calendar_entries
+WHERE status = 'published' AND deleted_at IS NULL
+ORDER BY updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestCalendarEntryUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestCalendarEntryUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestCourseOfferingUpdatedAt = `-- name: GetLatestCourseOfferingUpdatedAt :one
+SELECT o.updated_at
+FROM university_course_offerings o
+JOIN university_course_catalog c ON c.id = o.course_id AND c.deleted_at IS NULL
+WHERE o.deleted_at IS NULL AND o.is_published = true AND c.is_published = true
+ORDER BY o.updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestCourseOfferingUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestCourseOfferingUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestImageContentUpdatedAt = `-- name: GetLatestImageContentUpdatedAt :one
+SELECT c.updated_at FROM contents c
+WHERE c.status = 'published'
+  AND c.visibility = 'public' AND c.seo_indexable = true
+  AND c.featured_image_id IS NOT NULL
+ORDER BY c.updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestImageContentUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestImageContentUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestIndexableUserUpdatedAt = `-- name: GetLatestIndexableUserUpdatedAt :one
+SELECT u.updated_at FROM users u
+WHERE u.status = 'active'
+  AND (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = u.id)
+    OR EXISTS (SELECT 1 FROM user_group_memberships ugm
+               JOIN user_groups ug ON ug.id = ugm.group_id
+               WHERE ugm.user_id = u.id AND ug.allow_search_indexing))
+ORDER BY u.updated_at DESC LIMIT 1
+`
+
+// Only users in no group or in a search-indexable group count (§43).
+func (q *Queries) GetLatestIndexableUserUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestIndexableUserUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestLiveCouponUpdatedAt = `-- name: GetLatestLiveCouponUpdatedAt :one
+SELECT updated_at FROM coupons
+WHERE status = 'active' AND (expires_at IS NULL OR expires_at > now())
+ORDER BY updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestLiveCouponUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestLiveCouponUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestProductUpdatedAt = `-- name: GetLatestProductUpdatedAt :one
+SELECT updated_at FROM products ORDER BY updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestProductUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestProductUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestScamReportUpdatedAt = `-- name: GetLatestScamReportUpdatedAt :one
+SELECT updated_at
+FROM scam_reports
+WHERE status = 'confirmed' AND deleted_at IS NULL
+ORDER BY updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestScamReportUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestScamReportUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestScholarshipGuideUpdatedAt = `-- name: GetLatestScholarshipGuideUpdatedAt :one
+SELECT c.updated_at
+FROM scholarships s
+JOIN contents c ON c.id = s.guide_id
+WHERE c.status = 'published' AND c.deleted_at IS NULL
+  AND c.visibility = 'public' AND c.seo_indexable = true
+  AND c.guide_category = 'scholarship'
+ORDER BY c.updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestScholarshipGuideUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestScholarshipGuideUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestTagUpdatedAt = `-- name: GetLatestTagUpdatedAt :one
+SELECT updated_at FROM tags ORDER BY updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestTagUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestTagUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestUniversitySpaceUpdatedAt = `-- name: GetLatestUniversitySpaceUpdatedAt :one
+SELECT s.updated_at
+FROM spaces s
+JOIN space_types st ON st.id = s.space_type_id AND s.level = 'university'
+WHERE s.status = 'active' AND s.deleted_at IS NULL AND s.visibility = 'public'
+ORDER BY s.updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestUniversitySpaceUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestUniversitySpaceUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const getLatestWikiPageUpdatedAt = `-- name: GetLatestWikiPageUpdatedAt :one
+SELECT wp.updated_at
+FROM wiki_pages wp
+WHERE wp.is_active = true AND wp.deleted_at IS NULL
+ORDER BY wp.updated_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestWikiPageUpdatedAt(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestWikiPageUpdatedAt)
+	var updated_at pgtype.Timestamptz
+	err := row.Scan(&updated_at)
+	return updated_at, err
+}
+
+const listBankSitemapEntities = `-- name: ListBankSitemapEntities :many
+SELECT id::text, slug, '' AS disc FROM banks WHERE id::text = ANY($1::text[]) AND is_active = true AND slug <> ''
+`
+
+type ListBankSitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+func (q *Queries) ListBankSitemapEntities(ctx context.Context, ids []string) ([]ListBankSitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listBankSitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListBankSitemapEntitiesRow
+	for rows.Next() {
+		var i ListBankSitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCourseOfferingSitemapEntities = `-- name: ListCourseOfferingSitemapEntities :many
+SELECT id::text, slug, '' AS disc FROM university_course_offerings WHERE id::text = ANY($1::text[]) AND deleted_at IS NULL AND is_published = true AND slug <> ''
+`
+
+type ListCourseOfferingSitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+func (q *Queries) ListCourseOfferingSitemapEntities(ctx context.Context, ids []string) ([]ListCourseOfferingSitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listCourseOfferingSitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCourseOfferingSitemapEntitiesRow
+	for rows.Next() {
+		var i ListCourseOfferingSitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEmbassySitemapEntities = `-- name: ListEmbassySitemapEntities :many
+SELECT id::text, slug, '' AS disc FROM embassies WHERE id::text = ANY($1::text[]) AND is_active = true AND slug <> ''
+`
+
+type ListEmbassySitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+func (q *Queries) ListEmbassySitemapEntities(ctx context.Context, ids []string) ([]ListEmbassySitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listEmbassySitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEmbassySitemapEntitiesRow
+	for rows.Next() {
+		var i ListEmbassySitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiredJobListingSlugs = `-- name: ListExpiredJobListingSlugs :many
+SELECT c.slug
+FROM contents c
+JOIN custom_field_values cfv ON cfv.entity_id = c.id AND cfv.entity_type = 'content'
+JOIN custom_fields cf ON cf.id = cfv.field_id
+WHERE c.content_type = 'job_listing'
+  AND cf.key = 'application_deadline'
+  AND (cfv.value_date < now()
+       OR (cfv.value_text ~ '^\d{4}-\d{2}-\d{2}'
+           AND pg_input_is_valid('timestamptz', cfv.value_text)
+           AND cfv.value_text::timestamptz < now()))
+`
+
+// application_deadline in the past — value_date or a parseable ISO
+// value_text (regex-guarded). Mirrors ExpireJobListingsPastDeadline (§63).
+func (q *Queries) ListExpiredJobListingSlugs(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listExpiredJobListingSlugs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			return nil, err
+		}
+		items = append(items, slug)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOrganizationSitemapEntities = `-- name: ListOrganizationSitemapEntities :many
+SELECT id::text, slug, COALESCE(org_type, '') AS disc FROM organizations WHERE id::text = ANY($1::text[]) AND deleted_at IS NULL AND status = 'active' AND slug <> ''
+`
+
+type ListOrganizationSitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+func (q *Queries) ListOrganizationSitemapEntities(ctx context.Context, ids []string) ([]ListOrganizationSitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listOrganizationSitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOrganizationSitemapEntitiesRow
+	for rows.Next() {
+		var i ListOrganizationSitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProgramSitemapEntities = `-- name: ListProgramSitemapEntities :many
+SELECT id::text, slug, '' AS disc FROM university_course_catalog WHERE id::text = ANY($1::text[]) AND deleted_at IS NULL AND is_published = true AND slug <> ''
+`
+
+type ListProgramSitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+func (q *Queries) ListProgramSitemapEntities(ctx context.Context, ids []string) ([]ListProgramSitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listProgramSitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListProgramSitemapEntitiesRow
+	for rows.Next() {
+		var i ListProgramSitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScholarshipSitemapEntities = `-- name: ListScholarshipSitemapEntities :many
+SELECT id::text, slug, '' AS disc FROM scholarships WHERE id::text = ANY($1::text[]) AND slug <> ''
+`
+
+type ListScholarshipSitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+func (q *Queries) ListScholarshipSitemapEntities(ctx context.Context, ids []string) ([]ListScholarshipSitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listScholarshipSitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListScholarshipSitemapEntitiesRow
+	for rows.Next() {
+		var i ListScholarshipSitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listVisaRouteSitemapEntities = `-- name: ListVisaRouteSitemapEntities :many
+
+SELECT id::text, slug, COALESCE(visa_category, '') AS disc FROM visa_routes WHERE id::text = ANY($1::text[]) AND is_active = true AND slug <> ''
+`
+
+type ListVisaRouteSitemapEntitiesRow struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Disc string `json:"disc"`
+}
+
+// Per-kind wiki entity slug resolution for the sitemap. Mirrors the
+// whitelist map these replace — a kind absent here drops out with a warn.
+// ids are passed as text because entity_id travels as text through the
+// sitemap aggregation maps (the pre-conversion SQL relied on the same
+// id::text comparison).
+func (q *Queries) ListVisaRouteSitemapEntities(ctx context.Context, ids []string) ([]ListVisaRouteSitemapEntitiesRow, error) {
+	rows, err := q.db.Query(ctx, listVisaRouteSitemapEntities, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListVisaRouteSitemapEntitiesRow
+	for rows.Next() {
+		var i ListVisaRouteSitemapEntitiesRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiEntityPagesForSitemap = `-- name: ListWikiEntityPagesForSitemap :many
+SELECT wp.entity_type, wp.entity_id::text AS entity_id, wp.slug, wp.updated_at,
+       COALESCE(rev.content, '{}'::jsonb) AS content
+FROM wiki_pages wp
+JOIN LATERAL (
+    SELECT wr.content FROM wiki_revisions wr
+    WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+      AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+    ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
+) rev ON true
+WHERE wp.entity_id IS NOT NULL AND wp.is_active = true AND wp.deleted_at IS NULL
+ORDER BY wp.updated_at DESC
+LIMIT 50000
+`
+
+type ListWikiEntityPagesForSitemapRow struct {
+	EntityType *string            `json:"entity_type"`
+	EntityID   string             `json:"entity_id"`
+	Slug       string             `json:"slug"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	Content    json.RawMessage    `json:"content"`
+}
+
+func (q *Queries) ListWikiEntityPagesForSitemap(ctx context.Context) ([]ListWikiEntityPagesForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listWikiEntityPagesForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiEntityPagesForSitemapRow
+	for rows.Next() {
+		var i ListWikiEntityPagesForSitemapRow
+		if err := rows.Scan(
+			&i.EntityType,
+			&i.EntityID,
+			&i.Slug,
+			&i.UpdatedAt,
+			&i.Content,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiEntityTypeConfigs = `-- name: ListWikiEntityTypeConfigs :many
+SELECT st.slug, wtc.entity_kind, wtc.entity_discriminator
+FROM wiki_type_configs wtc
+JOIN space_types st ON st.id = wtc.space_type_id
+WHERE wtc.entity_kind IS NOT NULL AND wtc.enabled = true
+ORDER BY wtc.position, st.slug
+`
+
+type ListWikiEntityTypeConfigsRow struct {
+	Slug                string          `json:"slug"`
+	EntityKind          *string         `json:"entity_kind"`
+	EntityDiscriminator json.RawMessage `json:"entity_discriminator"`
+}
+
+func (q *Queries) ListWikiEntityTypeConfigs(ctx context.Context) ([]ListWikiEntityTypeConfigsRow, error) {
+	rows, err := q.db.Query(ctx, listWikiEntityTypeConfigs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiEntityTypeConfigsRow
+	for rows.Next() {
+		var i ListWikiEntityTypeConfigsRow
+		if err := rows.Scan(&i.Slug, &i.EntityKind, &i.EntityDiscriminator); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

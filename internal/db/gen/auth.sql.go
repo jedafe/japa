@@ -559,6 +559,19 @@ func (q *Queries) GetTOTPCredentials(ctx context.Context, userID pgtype.UUID) (T
 	return i, err
 }
 
+const getTOTPEnrolled = `-- name: GetTOTPEnrolled :one
+SELECT (enabled_at IS NOT NULL)::bool AS enabled FROM totp_credentials
+WHERE user_id = $1
+`
+
+// enabled_at IS NOT NULL — a row without activation is not enrolled.
+func (q *Queries) GetTOTPEnrolled(ctx context.Context, userID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, getTOTPEnrolled, userID)
+	var enabled bool
+	err := row.Scan(&enabled)
+	return enabled, err
+}
+
 const getUserByEmail = `-- name: GetUserByEmail :one
 SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
 FROM users
@@ -835,6 +848,20 @@ type UnlinkOAuthAccountParams struct {
 
 func (q *Queries) UnlinkOAuthAccount(ctx context.Context, arg UnlinkOAuthAccountParams) error {
 	_, err := q.db.Exec(ctx, unlinkOAuthAccount, arg.UserID, arg.Provider)
+	return err
+}
+
+const updateTOTPBackupCodes = `-- name: UpdateTOTPBackupCodes :exec
+UPDATE totp_credentials SET backup_codes = $1, updated_at = now() WHERE user_id = $2
+`
+
+type UpdateTOTPBackupCodesParams struct {
+	BackupCodes json.RawMessage `json:"backup_codes"`
+	UserID      pgtype.UUID     `json:"user_id"`
+}
+
+func (q *Queries) UpdateTOTPBackupCodes(ctx context.Context, arg UpdateTOTPBackupCodesParams) error {
+	_, err := q.db.Exec(ctx, updateTOTPBackupCodes, arg.BackupCodes, arg.UserID)
 	return err
 }
 

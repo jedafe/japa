@@ -50,12 +50,12 @@ func (s *Store) UpdateProvider(ctx context.Context, arg gen.UpdateTravelProvider
 
 // DeleteProvider deletes a travel provider row by id and platform.
 func (s *Store) DeleteProvider(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `DELETE FROM travel_providers WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteTravelProvider(ctx, id)
 	if err != nil {
 		return fmt.Errorf("travel: delete provider: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return pgx.ErrNoRows
 	}
 

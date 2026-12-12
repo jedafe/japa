@@ -156,3 +156,13 @@ WHERE c.content_type = 'job_listing'
  )
  )
 RETURNING c.id, c.slug;
+
+-- name: GetIntelJobFieldsBatch :many
+-- Batch fill for the list path: one query for the whole page, avoiding an
+-- N+1 on intel_job extras. Column list mirrors intelJobFieldsCols verbatim.
+SELECT intel_record_id, city, employer, job_type, experience_level, remote,
+       visa_sponsorship, relocation_assistance, benefits,
+       education_required, languages_required, posted_date,
+       work_schedule, salary_min, salary_max, currency,
+       application_url, deadline
+FROM intel_jobs WHERE intel_record_id = ANY(@record_ids::uuid[]);

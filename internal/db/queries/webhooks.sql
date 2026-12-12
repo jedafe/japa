@@ -122,3 +122,6 @@ WHERE id = @id AND scope = 'user' AND created_by = @created_by;
 -- name: DeleteUserWebhookEndpoint :execrows
 DELETE FROM webhook_endpoints
 WHERE id = @id AND scope = 'user' AND created_by = @created_by;
+
+-- name: UpdateWebhookSecret :exec
+UPDATE webhook_endpoints SET secret = @secret WHERE id = @id;

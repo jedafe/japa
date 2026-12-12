@@ -385,3 +385,6 @@ WHERE (@q::text = ''
         JOIN travel_providers p2 ON p2.id = pa2.provider_id
         WHERE pa2.airline_key = a.airline_key AND p2.slug = @provider_slug
           AND p2.is_active));
+
+-- name: DeleteTravelProvider :execrows
+DELETE FROM travel_providers WHERE id = @id;

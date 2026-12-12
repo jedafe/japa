@@ -4590,21 +4590,21 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 				var expiresAt *time.Time
 
-				err := database.Reader.QueryRow(ctx, `SELECT EXISTS(
-						SELECT 1 FROM user_moderation_actions
-						WHERE user_id = $1 AND action IN ('ban', 'suspension')
-						AND deleted_at IS NULL
-						AND (expires_at IS NULL OR expires_at > now())
-					)`, userID).Scan(&banned)
+				uid, err := parseUUIDString(userID)
+				if err != nil {
+					return false, nil
+				}
+
+				banned, err = gen.New(database.Reader).IsUserBannedOrSuspended(ctx, uid)
 				if err != nil || !banned {
 					return false, nil
 				}
 
-				_ = database.Reader.QueryRow(ctx, `SELECT expires_at FROM user_moderation_actions
-					WHERE user_id = $1 AND action IN ('ban', 'suspension')
-					AND deleted_at IS NULL
-					AND (expires_at IS NULL OR expires_at > now())
-					ORDER BY created_at DESC LIMIT 1`, userID).Scan(&expiresAt)
+				expiry, _ := gen.New(database.Reader).GetActiveBanExpiry(ctx, uid)
+				if expiry.Valid {
+					t := expiry.Time
+					expiresAt = &t
+				}
 
 				return true, expiresAt
 			}))
@@ -4616,23 +4616,32 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			// r.With(mw.WithOperation(op), opBanEnforce) — a mux-level r.Use
 			// would always see an empty operation and silently no-op.
 			opBanEnforce := mw.OperationBanEnforcement(vkClient.Redis(), func(ctx context.Context, userID, op string) (bool, *time.Time) {
-				var restricted bool
-
 				var expiresAt *time.Time
 
-				err := database.Reader.QueryRow(ctx, `SELECT EXISTS(
-						SELECT 1 FROM user_operation_bans
-						WHERE user_id = $1 AND operation = $2 AND deleted_at IS NULL
-						AND (expires_at IS NULL OR expires_at > now())
-					)`, userID, op).Scan(&restricted)
+				uid, err := parseUUIDString(userID)
+				if err != nil {
+					return false, nil
+				}
+
+				// The operation column is a pg enum — the pre-conversion
+				// comparison relied on the implicit text→enum cast;
+				// gen.BanOperation(op) is the same wire value.
+				restricted, err := gen.New(database.Reader).IsOperationBanned(ctx, gen.IsOperationBannedParams{
+					UserID:    uid,
+					Operation: gen.BanOperation(op),
+				})
 				if err != nil || !restricted {
 					return false, nil
 				}
 
-				_ = database.Reader.QueryRow(ctx, `SELECT expires_at FROM user_operation_bans
-					WHERE user_id = $1 AND operation = $2 AND deleted_at IS NULL
-					AND (expires_at IS NULL OR expires_at > now())
-					ORDER BY created_at DESC LIMIT 1`, userID, op).Scan(&expiresAt)
+				expiry, _ := gen.New(database.Reader).GetOperationBanExpiry(ctx, gen.GetOperationBanExpiryParams{
+					UserID:    uid,
+					Operation: gen.BanOperation(op),
+				})
+				if expiry.Valid {
+					t := expiry.Time
+					expiresAt = &t
+				}
 
 				return true, expiresAt
 			})
@@ -12273,4 +12282,15 @@ func aiVoicesGate(rbacResolver *rbac.RBAC, personasHandlers *personas.Handlers) 
 
 		personasHandlers.HandleListVoices(w, r)
 	}
+}
+
+// parseUUIDString converts the string userID threaded through middleware
+// closures into pgtype.UUID for sqlc-typed query params. The pre-conversion
+// raw SQL relied on Postgres's implicit text→uuid cast at the protocol layer.
+func parseUUIDString(s string) (pgtype.UUID, error) {
+	var u pgtype.UUID
+	if err := u.Scan(s); err != nil {
+		return pgtype.UUID{}, err
+	}
+	return u, nil
 }

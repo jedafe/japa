@@ -32,6 +32,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/oauthscopes"
 	"github.com/jedafe/japa/internal/publicapi"
 	"github.com/jedafe/japa/internal/valkey"
@@ -193,10 +194,7 @@ func (s *oauthPGXStore) CreateClient(ctx context.Context, c OAuthClient) error {
 }
 
 func (s *oauthPGXStore) CountClients(ctx context.Context) (int64, error) {
-	var n int64
-	err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&n)
-
-	return n, err
+	return gen.New(s.db).CountOAuthClients(ctx)
 }
 
 func (s *oauthPGXStore) GetClientByClientID(ctx context.Context, clientID string) (*OAuthClient, error) {

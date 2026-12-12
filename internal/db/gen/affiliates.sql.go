@@ -471,6 +471,17 @@ func (q *Queries) GetAffiliateProgramStats(ctx context.Context) (GetAffiliatePro
 	return i, err
 }
 
+const getContentBodyForAffiliateScan = `-- name: GetContentBodyForAffiliateScan :one
+SELECT body FROM contents WHERE id = $1
+`
+
+func (q *Queries) GetContentBodyForAffiliateScan(ctx context.Context, id pgtype.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, getContentBodyForAffiliateScan, id)
+	var body string
+	err := row.Scan(&body)
+	return body, err
+}
+
 const getRecentAffiliateEvents = `-- name: GetRecentAffiliateEvents :many
 SELECT ale.id, ale.event_type, ale.commission_amount, ale.created_at,
  ual.code AS link_code, ual.product_type
@@ -520,6 +531,17 @@ func (q *Queries) GetRecentAffiliateEvents(ctx context.Context, arg GetRecentAff
 		return nil, err
 	}
 	return items, nil
+}
+
+const getSystemSettingValueText = `-- name: GetSystemSettingValueText :one
+SELECT value::text FROM system_settings WHERE key = $1
+`
+
+func (q *Queries) GetSystemSettingValueText(ctx context.Context, key string) (string, error) {
+	row := q.db.QueryRow(ctx, getSystemSettingValueText, key)
+	var value string
+	err := row.Scan(&value)
+	return value, err
 }
 
 const getUserAffiliateEarnings = `-- name: GetUserAffiliateEarnings :one
@@ -702,6 +724,55 @@ func (q *Queries) InsertAffiliateContentCommission(ctx context.Context, arg Inse
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const insertContentAffiliateScanResult = `-- name: InsertContentAffiliateScanResult :exec
+INSERT INTO content_affiliate_scan_results
+ (content_id, url, domain, detection_method, action_taken)
+VALUES ($1, $2, $3, $4, $5)
+`
+
+type InsertContentAffiliateScanResultParams struct {
+	ContentID       pgtype.UUID `json:"content_id"`
+	Url             string      `json:"url"`
+	Domain          string      `json:"domain"`
+	DetectionMethod string      `json:"detection_method"`
+	ActionTaken     string      `json:"action_taken"`
+}
+
+func (q *Queries) InsertContentAffiliateScanResult(ctx context.Context, arg InsertContentAffiliateScanResultParams) error {
+	_, err := q.db.Exec(ctx, insertContentAffiliateScanResult,
+		arg.ContentID,
+		arg.Url,
+		arg.Domain,
+		arg.DetectionMethod,
+		arg.ActionTaken,
+	)
+	return err
+}
+
+const listActiveAffiliateProviderBaseURLs = `-- name: ListActiveAffiliateProviderBaseURLs :many
+SELECT base_url FROM affiliate_providers WHERE is_active = true AND base_url IS NOT NULL
+`
+
+func (q *Queries) ListActiveAffiliateProviderBaseURLs(ctx context.Context) ([]*string, error) {
+	rows, err := q.db.Query(ctx, listActiveAffiliateProviderBaseURLs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*string
+	for rows.Next() {
+		var base_url *string
+		if err := rows.Scan(&base_url); err != nil {
+			return nil, err
+		}
+		items = append(items, base_url)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listAffiliateCommissions = `-- name: ListAffiliateCommissions :many

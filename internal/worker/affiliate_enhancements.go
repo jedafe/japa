@@ -205,9 +205,7 @@ func HandleContentScanAffiliateLinks(ctx context.Context, t *asynq.Task) error {
 		policy = val
 	}
 
-	var body string
-
-	err := dbPool.Reader.QueryRow(ctx, `SELECT body FROM contents WHERE id = $1`, contentID).Scan(&body)
+	body, err := gen.New(dbPool.Reader).GetContentBodyForAffiliateScan(ctx, contentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -260,9 +258,13 @@ func scanURLForAffiliate(ctx context.Context, contentID pgtype.UUID, rawURL, pol
 		action = "flagged"
 	}
 
-	if _, err := dbPool.Writer.Exec(ctx, `INSERT INTO content_affiliate_scan_results
-		 (content_id, url, domain, detection_method, action_taken)
-		 VALUES ($1, $2, $3, $4, $5)`, contentID, rawURL, domain, method, action); err != nil {
+	if err := gen.New(dbPool.Writer).InsertContentAffiliateScanResult(ctx, gen.InsertContentAffiliateScanResultParams{
+		ContentID:       contentID,
+		Url:             rawURL,
+		Domain:          domain,
+		DetectionMethod: method,
+		ActionTaken:     action,
+	}); err != nil {
 		slog.Warn("affiliate scan: insert scan result failed", "content_id", contentID, "url", rawURL, "domain", domain, "error", err)
 	}
 
@@ -293,20 +295,17 @@ func extractURLsFromTipTap(body string) []string {
 func getRegisteredDomains(ctx context.Context) map[string]bool {
 	domains := make(map[string]bool)
 
-	rows, err := dbPool.Reader.Query(ctx, `SELECT base_url FROM affiliate_providers WHERE is_active = true AND base_url IS NOT NULL`)
+	baseURLs, err := gen.New(dbPool.Reader).ListActiveAffiliateProviderBaseURLs(ctx)
 	if err != nil {
 		return domains
 	}
 
-	defer rows.Close()
-
-	for rows.Next() {
-		var baseURL string
-		if rows.Scan(&baseURL) != nil {
+	for _, baseURL := range baseURLs {
+		if baseURL == nil {
 			continue
 		}
 
-		if parsed, err := url.Parse(baseURL); err == nil {
+		if parsed, err := url.Parse(*baseURL); err == nil {
 			if d := parsed.Hostname(); d != "" {
 				domains[d] = true
 			}
@@ -350,8 +349,7 @@ func isKnownAffDomain(domain string) bool {
 }
 
 func getAffSystemSetting(ctx context.Context, key string) (string, error) {
-	var value string
-	err := dbPool.Reader.QueryRow(ctx, `SELECT value::text FROM system_settings WHERE key = $1`, key).Scan(&value)
+	value, err := gen.New(dbPool.Reader).GetSystemSettingValueText(ctx, key)
 
 	return strings.Trim(value, "\""), err
 }

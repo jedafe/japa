@@ -100,12 +100,12 @@ type CalendarEntry struct {
 	// modeling). occurs_at/ends_at remain instants; rendering converts them
 	// back into this zone so every viewer sees the destination-local wall
 	// time regardless of their own timezone.
-	Timezone           string
-	Status             string // pending|published|archived|unverified (§86)
-	SubmittedBy        pgtype.UUID
-	ReviewedBy         pgtype.UUID
-	ReviewedAt         pgtype.Timestamptz
-	StalenessCheckDue  pgtype.Timestamptz
+	Timezone          string
+	Status            string // pending|published|archived|unverified (§86)
+	SubmittedBy       pgtype.UUID
+	ReviewedBy        pgtype.UUID
+	ReviewedAt        pgtype.Timestamptz
+	StalenessCheckDue pgtype.Timestamptz
 	// ADR-088 universal AI content generation columns.
 	AiGenerated     bool
 	AiModel         *string
@@ -434,7 +434,7 @@ func (s *Store) GetEntryAnyStatus(ctx context.Context, id pgtype.UUID) (Calendar
 		ID: row.ID, Title: row.Title, Description: row.Description,
 		Category: row.Category, DestinationSpaceID: row.DestinationSpaceID, OriginSpaceID: row.OriginSpaceID,
 		OccursAt: row.OccursAt, EndsAt: row.EndsAt, IsRecurring: row.IsRecurring, RecurrencePattern: row.RecurrencePattern,
-		Timezone: tzOrUTC(row.Timezone),
+		Timezone:  tzOrUTC(row.Timezone),
 		SourceURL: row.SourceUrl, Status: row.Status, SubmittedBy: row.SubmittedBy, ReviewedBy: row.ReviewedBy, ReviewedAt: row.ReviewedAt,
 		StalenessCheckDue: row.StalenessCheckDue,
 		AiGenerated:       row.AiGenerated, AiModel: row.AiModel, HitlReviewedBy: row.HitlReviewedBy, AiGeneratedAt: row.AiGeneratedAt,
@@ -494,24 +494,19 @@ func (s *Store) SpaceNames(ctx context.Context, ids []pgtype.UUID) (map[string]s
 		return names, nil
 	}
 
-	rows, err := s.pool.Reader.Query(ctx, `SELECT id, name FROM spaces WHERE id = ANY($1)`, ids)
+	spaceRows, err := gen.New(s.pool.Reader).GetSpaceNamesByIDs(ctx, ids)
 	if err != nil {
 		return nil, fmt.Errorf("calendar: space names: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var name string
-		if err := rows.Scan(&id, &name); err != nil {
-			return nil, fmt.Errorf("calendar: scan space name: %w", err)
-		}
+	for _, sr := range spaceRows {
+		id := sr.ID
+		name := sr.Name
 
 		names[id.String()] = name
 	}
 
-	return names, rows.Err()
+	return names, nil
 }
 
 // GetEntryForUpdate returns a single non-deleted calendar entry by id,

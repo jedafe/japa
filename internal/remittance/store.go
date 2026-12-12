@@ -389,12 +389,12 @@ func (s *Store) UpdateRate(ctx context.Context, id pgtype.UUID, in UpdateRateSto
 
 // DeleteRate deletes a remittance_rate row by id and platform.
 func (s *Store) DeleteRate(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `DELETE FROM remittance_rates WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteRemittanceRate(ctx, id)
 	if err != nil {
 		return fmt.Errorf("remittance: delete rate: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return errors.New("remittance: delete rate: no rows affected")
 	}
 

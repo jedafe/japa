@@ -821,12 +821,10 @@ func (h *Handlers) DBHealthCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Database version.
-	var version string
-	_ = h.DB.Reader.QueryRow(ctx, `SELECT version()`).Scan(&version)
+	version, _ := gen.New(h.DB.Reader).GetDatabaseVersion(ctx)
 
 	// Database size.
-	var sizeBytes int64
-	_ = h.DB.Reader.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&sizeBytes)
+	sizeBytes, _ := gen.New(h.DB.Reader).GetDatabaseSize(ctx)
 
 	// Table count and index count.
 	var tableCount, indexCount int

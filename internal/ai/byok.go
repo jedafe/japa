@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/crypto"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // ErrByokKeyInUse is returned when the submitted key is already attached to
@@ -307,12 +308,12 @@ func (s *ByokProviderStore) Update(ctx context.Context, input UpdateByokProvider
 
 // Delete removes a BYOK provider row. user_ai_keys referencing it cascade.
 func (s *ByokProviderStore) Delete(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.write.Exec(ctx, `DELETE FROM ai_byok_providers WHERE id = $1`, id)
+	rows, err := gen.New(s.write).DeleteAIByokProvider(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting ai_byok_provider: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if rows == 0 {
 		return ErrByokProviderNotFound
 	}
 
@@ -472,9 +473,7 @@ func (s *UserAIKeyStore) getForUserWrite(ctx context.Context, userID, keyID pgty
 // Create inserts a key for the caller, encrypting the plaintext API key.
 // The BYOK provider row must exist and be enabled.
 func (s *UserAIKeyStore) Create(ctx context.Context, userID, providerID pgtype.UUID, apiKey, label string) (UserAIKey, error) {
-	var enabled bool
-
-	err := s.read.QueryRow(ctx, `SELECT enabled FROM ai_byok_providers WHERE id = $1`, providerID).Scan(&enabled)
+	enabled, err := gen.New(s.read).GetBYOKProviderEnabled(ctx, providerID)
 	if err != nil {
 		return UserAIKey{}, ErrByokProviderNotFound
 	}

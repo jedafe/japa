@@ -12,6 +12,22 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countECAProvidersAdmin = `-- name: CountECAProvidersAdmin :one
+SELECT count(*) FROM eca_providers
+WHERE true
+  AND ($1::text = '' OR (name ILIKE $1 OR slug ILIKE $1 OR website ILIKE $1))
+`
+
+// Admin list count. Empty search disables the ILIKE — the pre-sqlc
+// dynamic-WHERE semantics. The companion list query keeps its whitelisted
+// dynamic ORDER BY (sqlc cannot parameterize sort direction).
+func (q *Queries) CountECAProvidersAdmin(ctx context.Context, search string) (int64, error) {
+	row := q.db.QueryRow(ctx, countECAProvidersAdmin, search)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countIntelRadarByCountry = `-- name: CountIntelRadarByCountry :many
 SELECT country, SUM(count) AS count FROM (
  SELECT COALESCE(sp.geo_code, s.country) AS country, COUNT(*) AS count
@@ -1002,6 +1018,30 @@ func (q *Queries) CreateWikiPageIntel(ctx context.Context, arg CreateWikiPageInt
 		&i.EntityID,
 	)
 	return i, err
+}
+
+const deleteCredentialProfession = `-- name: DeleteCredentialProfession :execrows
+DELETE FROM credential_professions WHERE id = $1
+`
+
+func (q *Queries) DeleteCredentialProfession(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteCredentialProfession, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteLanguageTest = `-- name: DeleteLanguageTest :execrows
+DELETE FROM language_tests WHERE id = $1
+`
+
+func (q *Queries) DeleteLanguageTest(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteLanguageTest, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getCommunityOrganisationByIntelRecord = `-- name: GetCommunityOrganisationByIntelRecord :one

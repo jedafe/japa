@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/bots"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -28,14 +29,13 @@ import (
 
 // latestSimpleLastMod runs a scalar updated_at query and formats it RFC3339,
 // returning "" when the query fails or yields no row.
-func (h *SitemapHandler) latestSimpleLastMod(ctx context.Context, query string, args ...any) string {
-	var ts time.Time
-
-	if err := h.reader.QueryRow(ctx, query, args...).Scan(&ts); err != nil {
+func (h *SitemapHandler) latestSimpleLastMod(ctx context.Context, query func(q *gen.Queries) (pgtype.Timestamptz, error)) string {
+	ts, err := query(gen.New(h.reader))
+	if err != nil || !ts.Valid {
 		return ""
 	}
 
-	return ts.Format(time.RFC3339)
+	return ts.Time.Format(time.RFC3339)
 }
 
 // ServeUniversitiesSitemap serves university sitemap entries — one URL per
@@ -108,11 +108,9 @@ func (h *SitemapHandler) ServeUniversitiesSitemap(w http.ResponseWriter, r *http
 // latestUniversitiesLastMod returns the most recent university space
 // updated_at, or empty.
 func (h *SitemapHandler) latestUniversitiesLastMod(ctx context.Context) string {
-	return h.latestSimpleLastMod(ctx, `SELECT s.updated_at
-		 FROM spaces s
-		 JOIN space_types st ON st.id = s.space_type_id AND s.level = 'university'
-		 WHERE s.status = 'active' AND s.deleted_at IS NULL AND s.visibility = 'public'
-		 ORDER BY s.updated_at DESC LIMIT 1`)
+	return h.latestSimpleLastMod(ctx, func(q *gen.Queries) (pgtype.Timestamptz, error) {
+		return q.GetLatestUniversitySpaceUpdatedAt(ctx)
+	})
 }
 
 // ServeUniversityCoursesSitemap serves university course-offering sitemap
@@ -170,11 +168,9 @@ func (h *SitemapHandler) ServeUniversityCoursesSitemap(w http.ResponseWriter, r 
 // latestUniversityCoursesLastMod returns the most recent published offering
 // updated_at, or empty.
 func (h *SitemapHandler) latestUniversityCoursesLastMod(ctx context.Context) string {
-	return h.latestSimpleLastMod(ctx, `SELECT o.updated_at
-		 FROM university_course_offerings o
-		 JOIN university_course_catalog c ON c.id = o.course_id AND c.deleted_at IS NULL
-		 WHERE o.deleted_at IS NULL AND o.is_published = true AND c.is_published = true
-		 ORDER BY o.updated_at DESC LIMIT 1`)
+	return h.latestSimpleLastMod(ctx, func(q *gen.Queries) (pgtype.Timestamptz, error) {
+		return q.GetLatestCourseOfferingUpdatedAt(ctx)
+	})
 }
 
 // expiredJobSlugs returns the slugs of job_listing contents whose
@@ -184,31 +180,15 @@ func (h *SitemapHandler) latestUniversityCoursesLastMod(ctx context.Context) str
 // ExpireJobListingsPastDeadline archival query. On error it returns nil and
 // the caller proceeds without expiry exclusion (logged).
 func (h *SitemapHandler) expiredJobSlugs(ctx context.Context) map[string]struct{} {
-	rows, err := h.reader.Query(ctx, `SELECT c.slug
-		 FROM contents c
-		 JOIN custom_field_values cfv ON cfv.entity_id = c.id AND cfv.entity_type = 'content'
-		 JOIN custom_fields cf ON cf.id = cfv.field_id
-		 WHERE c.content_type = 'job_listing'
-		   AND cf.key = 'application_deadline'
-		   AND (cfv.value_date < now()
-		        OR (cfv.value_text ~ '^\d{4}-\d{2}-\d{2}'
-		            AND pg_input_is_valid('timestamptz', cfv.value_text)
-		            AND cfv.value_text::timestamptz < now()))`)
+	slugs, err := gen.New(h.reader).ListExpiredJobListingSlugs(ctx)
 	if err != nil {
 		slog.Warn("sitemap: failed to list expired jobs, skipping expiry filter", "error", err)
 		return nil
 	}
 
-	defer rows.Close()
-
 	expired := make(map[string]struct{})
 
-	for rows.Next() {
-		var slug string
-		if err := rows.Scan(&slug); err != nil {
-			continue
-		}
-
+	for _, slug := range slugs {
 		expired[slug] = struct{}{}
 	}
 
@@ -341,13 +321,9 @@ func (h *SitemapHandler) ServeScholarshipsSitemap(w http.ResponseWriter, r *http
 // latestScholarshipsLastMod returns the most recent published scholarship
 // guide updated_at, or empty.
 func (h *SitemapHandler) latestScholarshipsLastMod(ctx context.Context) string {
-	return h.latestSimpleLastMod(ctx, `SELECT c.updated_at
-		 FROM scholarships s
-		 JOIN contents c ON c.id = s.guide_id
-		 WHERE c.status = 'published' AND c.deleted_at IS NULL
-		   AND c.visibility = 'public' AND c.seo_indexable = true
-		   AND c.guide_category = 'scholarship'
-		 ORDER BY c.updated_at DESC LIMIT 1`)
+	return h.latestSimpleLastMod(ctx, func(q *gen.Queries) (pgtype.Timestamptz, error) {
+		return q.GetLatestScholarshipGuideUpdatedAt(ctx)
+	})
 }
 
 // ServeServicesSitemap serves service-listing sitemap entries
@@ -535,14 +511,73 @@ func wikiStaticSitemapEntries(base string) []urlEntry {
 // wiki entity kind for the sitemap. Table and filter choices mirror the
 // per-kind *ForWiki queries in internal/db/queries/wiki.sql — a URL is
 // only advertised when the entity itself resolves publicly.
-var wikiEntitySitemapQueries = map[string]string{
-	"visa_route":   `SELECT id::text, slug, COALESCE(visa_category, '') FROM visa_routes WHERE id::text = ANY($1) AND is_active = true AND slug <> ''`,
-	"organization": `SELECT id::text, slug, COALESCE(org_type, '') FROM organizations WHERE id::text = ANY($1) AND deleted_at IS NULL AND status = 'active' AND slug <> ''`,
-	"bank":         `SELECT id::text, slug, '' AS disc FROM banks WHERE id::text = ANY($1) AND is_active = true AND slug <> ''`,
-	"embassy":      `SELECT id::text, slug, '' AS disc FROM embassies WHERE id::text = ANY($1) AND is_active = true AND slug <> ''`,
-	"course":       `SELECT id::text, slug, '' AS disc FROM university_course_offerings WHERE id::text = ANY($1) AND deleted_at IS NULL AND is_published = true AND slug <> ''`,
-	"program":      `SELECT id::text, slug, '' AS disc FROM university_course_catalog WHERE id::text = ANY($1) AND deleted_at IS NULL AND is_published = true AND slug <> ''`,
-	"scholarship":  `SELECT id::text, slug, '' AS disc FROM scholarships WHERE id::text = ANY($1) AND slug <> ''`,
+// wikiSitemapEntity normalizes the per-kind sqlc rows — each generated row
+// type is distinct but shape-identical (id, slug, disc).
+type wikiSitemapEntity struct {
+	id, slug, disc string
+}
+
+// wikiEntitySitemapQueries resolves entity_id → (slug, discriminator) per
+// wiki entity kind for the sitemap. Table and filter choices mirror the
+// per-kind *ForWiki queries in internal/db/queries/wiki.sql — a URL is
+// only advertised when the entity itself resolves publicly.
+var wikiEntitySitemapQueries = map[string]func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error){
+	"visa_route": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListVisaRouteSitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
+	"organization": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListOrganizationSitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
+	"bank": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListBankSitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
+	"embassy": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListEmbassySitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
+	"course": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListCourseOfferingSitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
+	"program": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListProgramSitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
+	"scholarship": func(ctx context.Context, q *gen.Queries, ids []string) ([]wikiSitemapEntity, error) {
+		rows, err := q.ListScholarshipSitemapEntities(ctx, ids)
+		out := make([]wikiSitemapEntity, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, wikiSitemapEntity{r.ID, r.Slug, r.Disc})
+		}
+		return out, err
+	},
 }
 
 // wikiEntityTypeDisc mirrors wiki.EntityTypeDisc — kept local because
@@ -608,44 +643,27 @@ func canonicalEntityTypeSlug(entityDiscriminator string, types []wikiEntityTypeD
 func (h *SitemapHandler) wikiEntitySitemapEntries(ctx context.Context, base string, minWords int) []urlEntry {
 	// Entity-bound type set per kind, in the same deterministic order the
 	// canonical pick expects.
-	typeRows, err := h.reader.Query(ctx, `SELECT st.slug, wtc.entity_kind, wtc.entity_discriminator
-		 FROM wiki_type_configs wtc
-		 JOIN space_types st ON st.id = wtc.space_type_id
-		 WHERE wtc.entity_kind IS NOT NULL AND wtc.enabled = true
-		 ORDER BY wtc.position, st.slug`)
+	typeRows, err := gen.New(h.reader).ListWikiEntityTypeConfigs(ctx)
 	if err != nil {
 		return nil
 	}
 	kindTypes := map[string][]wikiEntityTypeDisc{}
-	for typeRows.Next() {
-		var slug, kind string
-		var disc []byte
-		if err := typeRows.Scan(&slug, &kind, &disc); err != nil {
+	for _, tr := range typeRows {
+		if tr.EntityKind == nil {
 			continue
 		}
+		slug, kind := tr.Slug, *tr.EntityKind
+
 		kindTypes[kind] = append(kindTypes[kind], wikiEntityTypeDisc{
 			Slug:               slug,
-			DiscriminatorValue: entityDiscriminatorValue(disc),
+			DiscriminatorValue: entityDiscriminatorValue(tr.EntityDiscriminator),
 		})
 	}
-	typeRows.Close()
 
-	rows, err := h.reader.Query(ctx, `SELECT wp.entity_type, wp.entity_id::text, wp.slug, wp.updated_at,
-		        COALESCE(rev.content, '{}'::jsonb)
-		 FROM wiki_pages wp
-		 JOIN LATERAL (
-		     SELECT wr.content FROM wiki_revisions wr
-		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
-		 ) rev ON true
-		 WHERE wp.entity_id IS NOT NULL AND wp.is_active = true AND wp.deleted_at IS NULL
-		 ORDER BY wp.updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListWikiEntityPagesForSitemap(ctx)
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
 
 	type entityPage struct {
 		slug      string
@@ -653,13 +671,16 @@ func (h *SitemapHandler) wikiEntitySitemapEntries(ctx context.Context, base stri
 	}
 	entityIDs := map[string][]string{} // kind → entity ids needing a slug lookup
 	pagesByEntity := map[string]map[string][]entityPage{}
-	for rows.Next() {
-		var kind, entityID, slug string
-		var updatedAt time.Time
-		var revContent []byte
-		if err := rows.Scan(&kind, &entityID, &slug, &updatedAt, &revContent); err != nil {
+	for _, row := range rows {
+		// entity_type is nullable in schema but the scan-target semantics of
+		// the pre-conversion code silently skipped NULL rows — preserved.
+		if row.EntityType == nil {
 			continue
 		}
+		kind, entityID, slug := *row.EntityType, row.EntityID, row.Slug
+		updatedAt := row.UpdatedAt.Time
+		revContent := []byte(row.Content)
+
 		// Same word floor as the space join — stubs stay out.
 		if len(strings.Fields(bots.TipTapText(revContent))) < minWords {
 			continue
@@ -689,16 +710,13 @@ func (h *SitemapHandler) wikiEntitySitemapEntries(ctx context.Context, base stri
 				"kind", kind)
 			continue
 		}
-		erows, err := h.reader.Query(ctx, q, ids)
+		erows, err := q(ctx, gen.New(h.reader), ids)
 		if err != nil {
 			slog.Warn("sitemap: entity slug lookup failed", "kind", kind, "error", err)
 			continue
 		}
-		for erows.Next() {
-			var entityID, entitySlug, entityDisc string
-			if err := erows.Scan(&entityID, &entitySlug, &entityDisc); err != nil {
-				continue
-			}
+		for _, er := range erows {
+			entityID, entitySlug, entityDisc := er.id, er.slug, er.disc
 			typeSlug := canonicalEntityTypeSlug(entityDisc, kindTypes[kind])
 			if typeSlug == "" {
 				continue
@@ -712,7 +730,6 @@ func (h *SitemapHandler) wikiEntitySitemapEntries(ctx context.Context, base stri
 				})
 			}
 		}
-		erows.Close()
 	}
 	return entries
 }
@@ -720,10 +737,9 @@ func (h *SitemapHandler) wikiEntitySitemapEntries(ctx context.Context, base stri
 // latestWikiLastMod returns the most recent active wiki page updated_at, or
 // empty.
 func (h *SitemapHandler) latestWikiLastMod(ctx context.Context) string {
-	return h.latestSimpleLastMod(ctx, `SELECT wp.updated_at
-		 FROM wiki_pages wp
-		 WHERE wp.is_active = true AND wp.deleted_at IS NULL
-		 ORDER BY wp.updated_at DESC LIMIT 1`)
+	return h.latestSimpleLastMod(ctx, func(q *gen.Queries) (pgtype.Timestamptz, error) {
+		return q.GetLatestWikiPageUpdatedAt(ctx)
+	})
 }
 
 // ServeCalendarSitemap serves community-calendar sitemap entries
@@ -771,10 +787,9 @@ func (h *SitemapHandler) ServeCalendarSitemap(w http.ResponseWriter, r *http.Req
 // latestCalendarLastMod returns the most recent published calendar entry
 // updated_at, or empty.
 func (h *SitemapHandler) latestCalendarLastMod(ctx context.Context) string {
-	return h.latestSimpleLastMod(ctx, `SELECT updated_at
-		 FROM calendar_entries
-		 WHERE status = 'published' AND deleted_at IS NULL
-		 ORDER BY updated_at DESC LIMIT 1`)
+	return h.latestSimpleLastMod(ctx, func(q *gen.Queries) (pgtype.Timestamptz, error) {
+		return q.GetLatestCalendarEntryUpdatedAt(ctx)
+	})
 }
 
 // ServeScamAlertsSitemap serves scam-alert sitemap entries
@@ -823,10 +838,9 @@ func (h *SitemapHandler) ServeScamAlertsSitemap(w http.ResponseWriter, r *http.R
 // latestScamAlertsLastMod returns the most recent confirmed scam report
 // updated_at, or empty.
 func (h *SitemapHandler) latestScamAlertsLastMod(ctx context.Context) string {
-	return h.latestSimpleLastMod(ctx, `SELECT updated_at
-		 FROM scam_reports
-		 WHERE status = 'confirmed' AND deleted_at IS NULL
-		 ORDER BY updated_at DESC LIMIT 1`)
+	return h.latestSimpleLastMod(ctx, func(q *gen.Queries) (pgtype.Timestamptz, error) {
+		return q.GetLatestScamReportUpdatedAt(ctx)
+	})
 }
 
 // ServeComparisonsSitemap serves comparison sitemap entries. Published

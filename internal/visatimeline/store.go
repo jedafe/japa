@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -1182,12 +1183,11 @@ WHERE id = $1
 
 // DeleteProcessingTime deletes a visa_processing_stats row within a platform.
 func (s *Store) DeleteProcessingTime(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `DELETE FROM visa_processing_stats WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteVisaProcessingStat(ctx, id)
 	if err != nil {
 		return fmt.Errorf("visatimeline: delete processing time: %w", err)
 	}
-
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return pgx.ErrNoRows
 	}
 

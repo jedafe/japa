@@ -147,5 +147,5 @@ SELECT * FROM scholarships WHERE country = $1 ORDER BY created_at DESC LIMIT $2 
 -- name: CountScholarshipsByCountry :many
 SELECT country, count(*) as count FROM scholarships GROUP BY country;
 
--- name: DeleteScholarship :exec
-DELETE FROM scholarships WHERE id = $1;
+-- name: DeleteScholarship :execrows
+DELETE FROM scholarships WHERE id = @id;

@@ -287,6 +287,77 @@ func (q *Queries) ExpireJobListingsPastDeadline(ctx context.Context) ([]ExpireJo
 	return items, nil
 }
 
+const getIntelJobFieldsBatch = `-- name: GetIntelJobFieldsBatch :many
+SELECT intel_record_id, city, employer, job_type, experience_level, remote,
+       visa_sponsorship, relocation_assistance, benefits,
+       education_required, languages_required, posted_date,
+       work_schedule, salary_min, salary_max, currency,
+       application_url, deadline
+FROM intel_jobs WHERE intel_record_id = ANY($1::uuid[])
+`
+
+type GetIntelJobFieldsBatchRow struct {
+	IntelRecordID        pgtype.UUID    `json:"intel_record_id"`
+	City                 *string        `json:"city"`
+	Employer             *string        `json:"employer"`
+	JobType              *string        `json:"job_type"`
+	ExperienceLevel      *string        `json:"experience_level"`
+	Remote               *string        `json:"remote"`
+	VisaSponsorship      *bool          `json:"visa_sponsorship"`
+	RelocationAssistance *bool          `json:"relocation_assistance"`
+	Benefits             []string       `json:"benefits"`
+	EducationRequired    *string        `json:"education_required"`
+	LanguagesRequired    []string       `json:"languages_required"`
+	PostedDate           pgtype.Date    `json:"posted_date"`
+	WorkSchedule         *string        `json:"work_schedule"`
+	SalaryMin            pgtype.Numeric `json:"salary_min"`
+	SalaryMax            pgtype.Numeric `json:"salary_max"`
+	Currency             *string        `json:"currency"`
+	ApplicationUrl       *string        `json:"application_url"`
+	Deadline             pgtype.Date    `json:"deadline"`
+}
+
+// Batch fill for the list path: one query for the whole page, avoiding an
+// N+1 on intel_job extras. Column list mirrors intelJobFieldsCols verbatim.
+func (q *Queries) GetIntelJobFieldsBatch(ctx context.Context, recordIds []pgtype.UUID) ([]GetIntelJobFieldsBatchRow, error) {
+	rows, err := q.db.Query(ctx, getIntelJobFieldsBatch, recordIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetIntelJobFieldsBatchRow
+	for rows.Next() {
+		var i GetIntelJobFieldsBatchRow
+		if err := rows.Scan(
+			&i.IntelRecordID,
+			&i.City,
+			&i.Employer,
+			&i.JobType,
+			&i.ExperienceLevel,
+			&i.Remote,
+			&i.VisaSponsorship,
+			&i.RelocationAssistance,
+			&i.Benefits,
+			&i.EducationRequired,
+			&i.LanguagesRequired,
+			&i.PostedDate,
+			&i.WorkSchedule,
+			&i.SalaryMin,
+			&i.SalaryMax,
+			&i.Currency,
+			&i.ApplicationUrl,
+			&i.Deadline,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getJobApplicationByID = `-- name: GetJobApplicationByID :one
 
 SELECT id, job_id, applicant_id, submission_id, status, employer_notes, applied_at, status_updated_at FROM job_applications

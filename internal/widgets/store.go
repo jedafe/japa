@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -192,12 +193,12 @@ func (s *Store) Update(ctx context.Context, id pgtype.UUID, input UpdateWidgetIn
 
 // Delete removes a widget configuration.
 func (s *Store) Delete(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.writer.Exec(ctx, `DELETE FROM widget_configurations WHERE id = $1`, id)
+	rows, err := gen.New(s.writer).DeleteWidgetConfiguration(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting widget: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if rows == 0 {
 		return errpkg.ErrNotFound
 	}
 

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/image/math/fixed"
 
 	"github.com/jedafe/japa/internal/bots"
+	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/tools"
 	"github.com/jedafe/japa/internal/valkey"
@@ -338,14 +339,11 @@ func (h *OGImageHandler) lookupContent(ctx context.Context, idStr string) *conte
 	// soft-deletes, and members/private visibility all fail the same
 	// published+public+seo_indexable gate the public page applies — the
 	// caller falls back to the brand image instead of leaking the title.
-	err = h.reader.QueryRow(ctx, `SELECT title, content_type
-		 FROM contents WHERE id = $1
-		   AND status = 'published' AND deleted_at IS NULL
-		   AND visibility = 'public' AND seo_indexable = true`,
-		pgID).Scan(&meta.Title, &meta.ContentType)
+	row, err := gen.New(h.reader).GetIndexableContentOGMeta(ctx, pgID)
 	if err != nil {
 		return nil
 	}
+	meta.Title, meta.ContentType = row.Title, row.ContentType
 
 	return &meta
 }

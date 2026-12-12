@@ -166,3 +166,6 @@ SELECT EXISTS (
  WHERE user_id = $1 AND destination_space_id = $2
    AND category IS NOT DISTINCT FROM $3
 ) AS subscribed;
+
+-- name: GetSpaceNamesByIDs :many
+SELECT id, name FROM spaces WHERE id = ANY(@ids::uuid[]);

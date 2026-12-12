@@ -21,3 +21,6 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 
 -- name: DeleteSystemSetting :exec
 DELETE FROM system_settings WHERE key = $1;
+
+-- name: ListAllSystemSettings :many
+SELECT key, value FROM system_settings;

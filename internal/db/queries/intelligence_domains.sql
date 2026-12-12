@@ -463,3 +463,17 @@ SELECT country, SUM(count) AS count FROM (
   FROM comparison_items c JOIN spaces sp ON sp.id = c.geo_space_id
   WHERE c.intel_record_id IS NOT NULL AND ($1::uuid IS NULL OR c.geo_space_id = $1) GROUP BY 1
 ) t GROUP BY country;
+
+-- name: DeleteCredentialProfession :execrows
+DELETE FROM credential_professions WHERE id = @id;
+
+-- name: DeleteLanguageTest :execrows
+DELETE FROM language_tests WHERE id = @id;
+
+-- name: CountECAProvidersAdmin :one
+-- Admin list count. Empty search disables the ILIKE — the pre-sqlc
+-- dynamic-WHERE semantics. The companion list query keeps its whitelisted
+-- dynamic ORDER BY (sqlc cannot parameterize sort direction).
+SELECT count(*) FROM eca_providers
+WHERE true
+  AND (@search::text = '' OR (name ILIKE @search OR slug ILIKE @search OR website ILIKE @search));

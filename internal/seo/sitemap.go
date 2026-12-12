@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/bots"
 	"github.com/jedafe/japa/internal/clientip"
 	"github.com/jedafe/japa/internal/db/gen"
@@ -254,7 +255,9 @@ func (h *SitemapHandler) ServeSitemap(w http.ResponseWriter, r *http.Request) {
 	entries := []sitemapEntry{
 		{Loc: base + "/sitemap-content.xml", LastMod: contentLastMod},
 		{Loc: base + "/sitemap-spaces.xml", LastMod: spacesLastMod},
-		{Loc: base + "/sitemap-tags.xml", LastMod: h.latestSimpleLastMod(r.Context(), `SELECT updated_at FROM tags ORDER BY updated_at DESC LIMIT 1`)},
+		{Loc: base + "/sitemap-tags.xml", LastMod: h.latestSimpleLastMod(r.Context(), func(q *gen.Queries) (pgtype.Timestamptz, error) {
+			return q.GetLatestTagUpdatedAt(r.Context())
+		})},
 		{Loc: base + "/sitemap-users.xml", LastMod: usersLastMod},
 		{Loc: base + "/sitemap-images.xml", LastMod: imagesLastMod},
 	}
@@ -262,7 +265,9 @@ func (h *SitemapHandler) ServeSitemap(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, sitemapEntry{Loc: base + "/sitemap-deals.xml", LastMod: h.latestDealsLastMod(r.Context())})
 	}
 	if h.flagOn(r.Context(), "feature.jce") {
-		entries = append(entries, sitemapEntry{Loc: base + "/sitemap-products.xml", LastMod: h.latestSimpleLastMod(r.Context(), `SELECT updated_at FROM products ORDER BY updated_at DESC LIMIT 1`)})
+		entries = append(entries, sitemapEntry{Loc: base + "/sitemap-products.xml", LastMod: h.latestSimpleLastMod(r.Context(), func(q *gen.Queries) (pgtype.Timestamptz, error) {
+			return q.GetLatestProductUpdatedAt(r.Context())
+		})})
 	}
 	if h.flagOn(r.Context(), "roadmap.enabled") {
 		entries = append(entries, sitemapEntry{Loc: base + "/sitemap-roadmap.xml", LastMod: h.latestRoadmapLastMod(r.Context())})
@@ -338,50 +343,34 @@ func (h *SitemapHandler) latestContentLastMod(ctx context.Context) string {
 
 // latestSpacesLastMod returns the most recent active space updated_at, or empty.
 func (h *SitemapHandler) latestSpacesLastMod(ctx context.Context) string {
-	var ts time.Time
-
-	err := h.reader.QueryRow(ctx, `SELECT updated_at FROM spaces WHERE status = 'active' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1`).Scan(&ts)
-	if err != nil {
+	ts, err := gen.New(h.reader).GetLatestActiveSpaceUpdatedAt(ctx)
+	if err != nil || !ts.Valid {
 		return ""
 	}
 
-	return ts.Format(time.RFC3339)
+	return ts.Time.Format(time.RFC3339)
 }
 
 // latestUsersLastMod returns the most recent active user updated_at, or empty.
 func (h *SitemapHandler) latestUsersLastMod(ctx context.Context) string {
-	var ts time.Time
-
-	err := h.reader.QueryRow(ctx, `SELECT u.updated_at FROM users u
-		 WHERE u.status = 'active'
-		   AND (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = u.id)
-		     OR EXISTS (SELECT 1 FROM user_group_memberships ugm
-		                JOIN user_groups ug ON ug.id = ugm.group_id
-		                WHERE ugm.user_id = u.id AND ug.allow_search_indexing))
-		 ORDER BY u.updated_at DESC LIMIT 1`).Scan(&ts)
-	if err != nil {
+	ts, err := gen.New(h.reader).GetLatestIndexableUserUpdatedAt(ctx)
+	if err != nil || !ts.Valid {
 		return ""
 	}
 
-	return ts.Format(time.RFC3339)
+	return ts.Time.Format(time.RFC3339)
 }
 
 // latestImagesLastMod returns the most recent updated_at among content rows
 // that have a featured image and pass the Section 43 quality gate, or empty.
 // Used as the lastmod for /sitemap-images.xml in the sitemap index.
 func (h *SitemapHandler) latestImagesLastMod(ctx context.Context) string {
-	var ts time.Time
-
-	err := h.reader.QueryRow(ctx, `SELECT c.updated_at FROM contents c
-		 WHERE c.status = 'published'
-		   AND c.visibility = 'public' AND c.seo_indexable = true
-		   AND c.featured_image_id IS NOT NULL
-		 ORDER BY c.updated_at DESC LIMIT 1`).Scan(&ts)
-	if err != nil {
+	ts, err := gen.New(h.reader).GetLatestImageContentUpdatedAt(ctx)
+	if err != nil || !ts.Valid {
 		return ""
 	}
 
-	return ts.Format(time.RFC3339)
+	return ts.Time.Format(time.RFC3339)
 }
 
 // ServeContentSitemap serves content-only sitemap entries (P5.6 — Task 31),
@@ -615,16 +604,12 @@ func (h *SitemapHandler) ServeTagsSitemap(w http.ResponseWriter, r *http.Request
 // latestDealsLastMod returns the most recent updated_at among live coupons,
 // or empty when none exist. Used as the lastmod for /sitemap-deals.xml.
 func (h *SitemapHandler) latestDealsLastMod(ctx context.Context) string {
-	var ts time.Time
-
-	err := h.reader.QueryRow(ctx, `SELECT updated_at FROM coupons
-		 WHERE status = 'active' AND (expires_at IS NULL OR expires_at > now())
-		 ORDER BY updated_at DESC LIMIT 1`).Scan(&ts)
-	if err != nil {
+	ts, err := gen.New(h.reader).GetLatestLiveCouponUpdatedAt(ctx)
+	if err != nil || !ts.Valid {
 		return ""
 	}
 
-	return ts.Format(time.RFC3339)
+	return ts.Time.Format(time.RFC3339)
 }
 
 // ServeDealsSitemap serves deal-page sitemap entries — one URL per live
@@ -721,8 +706,10 @@ func (h *SitemapHandler) ServeProductsSitemap(w http.ResponseWriter, r *http.Req
 
 	base := h.baseURL(r)
 	entries := []urlEntry{{
-		Loc:        base + "/products",
-		LastMod:    h.latestSimpleLastMod(r.Context(), `SELECT updated_at FROM products ORDER BY updated_at DESC LIMIT 1`),
+		Loc: base + "/products",
+		LastMod: h.latestSimpleLastMod(r.Context(), func(q *gen.Queries) (pgtype.Timestamptz, error) {
+			return q.GetLatestProductUpdatedAt(r.Context())
+		}),
 		ChangeFreq: "daily",
 		Priority:   "0.6",
 	}}

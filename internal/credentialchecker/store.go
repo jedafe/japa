@@ -23,9 +23,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/jedafe/japa/internal/repeater"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/guideprop"
+	"github.com/jedafe/japa/internal/repeater"
 )
 
 // Profession categories (§94).
@@ -1061,12 +1062,12 @@ func (s *Store) UpdateProfession(ctx context.Context, id pgtype.UUID, in UpdateP
 
 // DeleteProfession deletes a credential_professions row by id.
 func (s *Store) DeleteProfession(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `DELETE FROM credential_professions WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteCredentialProfession(ctx, id)
 	if err != nil {
 		return fmt.Errorf("credentialchecker: delete profession: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return pgx.ErrNoRows
 	}
 

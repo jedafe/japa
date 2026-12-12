@@ -869,12 +869,11 @@ func (h *Handlers) ListSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// Fetch all settings from the database.
-	rows, err := h.DB.Reader.Query(ctx, `SELECT key, value FROM system_settings `)
+	settingRows, err := gen.New(h.DB.Reader).ListAllSystemSettings(ctx)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "db_error", "Failed to load settings")
 		return
 	}
-	defer rows.Close()
 
 	// Currency-valued fields take their options from the managed currencies
 	// table — the static option lists predate operator-managed currencies
@@ -888,14 +887,8 @@ func (h *Handlers) ListSettings(w http.ResponseWriter, r *http.Request) {
 	// own row, and two keys that merely share a suffix cannot collide.
 	stored := make(map[string]any)
 
-	for rows.Next() {
-		var fullKey string
-
-		var value any
-		if err := rows.Scan(&fullKey, &value); err != nil {
-			continue
-		}
-		stored[fullKey] = value
+	for _, sr := range settingRows {
+		stored[sr.Key] = sr.Value
 	}
 
 	// Assemble the response by iterating over defined categories in order,

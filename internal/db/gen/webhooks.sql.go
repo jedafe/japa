@@ -721,6 +721,20 @@ func (q *Queries) UpdateWebhookEndpoint(ctx context.Context, arg UpdateWebhookEn
 	return i, err
 }
 
+const updateWebhookSecret = `-- name: UpdateWebhookSecret :exec
+UPDATE webhook_endpoints SET secret = $1 WHERE id = $2
+`
+
+type UpdateWebhookSecretParams struct {
+	Secret string      `json:"secret"`
+	ID     pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) UpdateWebhookSecret(ctx context.Context, arg UpdateWebhookSecretParams) error {
+	_, err := q.db.Exec(ctx, updateWebhookSecret, arg.Secret, arg.ID)
+	return err
+}
+
 const verifyUserWebhookEndpoint = `-- name: VerifyUserWebhookEndpoint :execrows
 UPDATE webhook_endpoints
 SET is_active = true, verified_at = now(), status = 'active', updated_at = now()

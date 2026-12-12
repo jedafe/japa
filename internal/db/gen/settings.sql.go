@@ -63,6 +63,35 @@ func (q *Queries) GetSettingValue(ctx context.Context, key string) (json.RawMess
 	return value, err
 }
 
+const listAllSystemSettings = `-- name: ListAllSystemSettings :many
+SELECT key, value FROM system_settings
+`
+
+type ListAllSystemSettingsRow struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
+}
+
+func (q *Queries) ListAllSystemSettings(ctx context.Context) ([]ListAllSystemSettingsRow, error) {
+	rows, err := q.db.Query(ctx, listAllSystemSettings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAllSystemSettingsRow
+	for rows.Next() {
+		var i ListAllSystemSettingsRow
+		if err := rows.Scan(&i.Key, &i.Value); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSystemSettings = `-- name: ListSystemSettings :many
 SELECT key, value, is_public, updated_at FROM system_settings ORDER BY key
 `

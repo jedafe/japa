@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/crypto"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // ProviderConfig is the DB-backed representation of an AI provider. The
@@ -382,12 +383,12 @@ func (s *ProviderStore) updateProvider(ctx context.Context, q rowQuerier, input 
 
 // DeleteProvider removes a provider config by ID, scoped to the platform.
 func (s *ProviderStore) DeleteProvider(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.write.Exec(ctx, `DELETE FROM ai_providers WHERE id = $1`, id)
+	rows, err := gen.New(s.write).DeleteAIProvider(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting ai_provider: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if rows == 0 {
 		return errors.New("not_found: provider not found")
 	}
 

@@ -1087,12 +1087,12 @@ func (s *Store) UpdateLanguageTest(ctx context.Context, id pgtype.UUID, in Updat
 
 // DeleteLanguageTest deletes a language_tests row by id.
 func (s *Store) DeleteLanguageTest(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `DELETE FROM language_tests WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteLanguageTest(ctx, id)
 	if err != nil {
 		return fmt.Errorf("languagetesthub: delete language test: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return pgx.ErrNoRows
 	}
 

@@ -153,3 +153,6 @@ ORDER BY created_at DESC;
 UPDATE remittance_rate_alerts
 SET last_triggered_at = now()
 WHERE id = @id;
+
+-- name: DeleteRemittanceRate :execrows
+DELETE FROM remittance_rates WHERE id = @id;

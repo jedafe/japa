@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Content statuses.
@@ -355,8 +356,8 @@ func (s *Store) CountDraftsThisMonth(ctx context.Context, userID pgtype.UUID) (i
 
 // AdminListTemplates returns templates in any status (admin).
 func (s *Store) AdminListTemplates(ctx context.Context, page, limit int32) ([]TemplateRow, int64, error) {
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx, `SELECT count(*) FROM sop_templates`).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountSOPTemplates(ctx)
+	if err != nil {
 		return nil, 0, err
 	}
 
@@ -780,12 +781,12 @@ func (s *Store) EnsureField(ctx context.Context, name string) error {
 // DeleteField removes a field row. Samples keep their stored
 // field_of_study text — deleting a field only removes the option.
 func (s *Store) DeleteField(ctx context.Context, id pgtype.UUID) error {
-	res, err := s.pool.Writer.Exec(ctx, `DELETE FROM sop_fields WHERE id = $1`, id)
+	rows, err := gen.New(s.pool.Writer).DeleteSopField(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if rows == 0 {
 		return pgx.ErrNoRows
 	}
 

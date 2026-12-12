@@ -426,12 +426,14 @@ func (s *Store) withReviewLock(ctx context.Context, id pgtype.UUID, fn func() er
 	}
 	defer conn.Release()
 
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1::text, 2408))`, id); err != nil {
+	// The lock pair must run on the same dedicated connection — sqlc's
+	// DBTX contract accepts the pooled conn directly.
+	if err := gen.New(conn).AcquireAdvisoryLock2408(ctx, id.String()); err != nil {
 		return fmt.Errorf("locking review: %w", err)
 	}
 
 	defer func() {
-		if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1::text, 2408))`, id); err != nil {
+		if err := gen.New(conn).ReleaseAdvisoryLock2408(ctx, id.String()); err != nil {
 			slog.Warn("blog: review advisory unlock failed", "review_id", id.String(), "error", err)
 		}
 	}()

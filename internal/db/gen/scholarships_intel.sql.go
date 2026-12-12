@@ -277,13 +277,16 @@ func (q *Queries) CreateScholarship(ctx context.Context, arg CreateScholarshipPa
 	return i, err
 }
 
-const deleteScholarship = `-- name: DeleteScholarship :exec
+const deleteScholarship = `-- name: DeleteScholarship :execrows
 DELETE FROM scholarships WHERE id = $1
 `
 
-func (q *Queries) DeleteScholarship(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, deleteScholarship, id)
-	return err
+func (q *Queries) DeleteScholarship(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteScholarship, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getScholarship = `-- name: GetScholarship :one

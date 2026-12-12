@@ -647,3 +647,32 @@ func (q *Queries) CalendarUnsubscribe(ctx context.Context, arg CalendarUnsubscri
 	_, err := q.db.Exec(ctx, calendarUnsubscribe, arg.UserID, arg.DestinationSpaceID, arg.Category)
 	return err
 }
+
+const getSpaceNamesByIDs = `-- name: GetSpaceNamesByIDs :many
+SELECT id, name FROM spaces WHERE id = ANY($1::uuid[])
+`
+
+type GetSpaceNamesByIDsRow struct {
+	ID   pgtype.UUID `json:"id"`
+	Name string      `json:"name"`
+}
+
+func (q *Queries) GetSpaceNamesByIDs(ctx context.Context, ids []pgtype.UUID) ([]GetSpaceNamesByIDsRow, error) {
+	rows, err := q.db.Query(ctx, getSpaceNamesByIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetSpaceNamesByIDsRow
+	for rows.Next() {
+		var i GetSpaceNamesByIDsRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

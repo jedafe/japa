@@ -353,3 +353,17 @@ LIMIT @page_limit OFFSET @page_offset;
 UPDATE affiliate_providers
 SET author_commission_pct = @author_commission_pct, updated_at = now()
 WHERE id = @id;
+
+-- name: GetContentBodyForAffiliateScan :one
+SELECT body FROM contents WHERE id = @id;
+
+-- name: ListActiveAffiliateProviderBaseURLs :many
+SELECT base_url FROM affiliate_providers WHERE is_active = true AND base_url IS NOT NULL;
+
+-- name: GetSystemSettingValueText :one
+SELECT value::text FROM system_settings WHERE key = @key;
+
+-- name: InsertContentAffiliateScanResult :exec
+INSERT INTO content_affiliate_scan_results
+ (content_id, url, domain, detection_method, action_taken)
+VALUES (@content_id, @url, @domain, @detection_method, @action_taken);

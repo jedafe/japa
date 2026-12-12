@@ -331,7 +331,10 @@ func (s *Store) GetWebhookEndpoint(ctx context.Context, id pgtype.UUID) (Webhook
 		// migration from 000363). Log but don't fail if the re-encryption
 		// update fails; the delivery can still proceed with the plaintext.
 		if enc, encErr := crypto.Encrypt(row.Secret); encErr == nil {
-			_, _ = s.db.Writer.Exec(ctx, `UPDATE webhook_endpoints SET secret = $1 WHERE id = $2`, enc, id)
+			_ = gen.New(s.db.Writer).UpdateWebhookSecret(ctx, gen.UpdateWebhookSecretParams{
+				Secret: enc,
+				ID:     id,
+			})
 		} else {
 			slog.Warn("webhooks: failed to re-encrypt legacy plaintext secret", "endpoint_id", id, "error", encErr)
 		}
