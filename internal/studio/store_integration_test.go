@@ -218,3 +218,87 @@ func TestListJobsFilters(t *testing.T) {
 
 	_ = jobs
 }
+
+// recordingEnqueuer captures enqueued tasks for assertion.
+type recordingEnqueuer struct {
+	types []string
+}
+
+func (r *recordingEnqueuer) Enqueue(taskType string, _ []byte, _ ...interface{}) error {
+	r.types = append(r.types, taskType)
+	return nil
+}
+
+// TestRetryBatchFailedRoutesThroughRunBatch pins the ADR-076 refill-amendment
+// retry semantics: batch retry must reset failed jobs to 'queued' and trigger
+// exactly one studio:run_batch — the windowed fan-out — instead of directly
+// enqueueing generation per job, which bypassed studio.max_concurrent_jobs
+// entirely.
+func TestRetryBatchFailedRoutesThroughRunBatch(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	personaID := integrationPersona(t, ctx, pool)
+	jobsIn := []CreateJobInput{
+		{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "retry-route one"},
+		{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "retry-route two"},
+	}
+
+	batchName := "retry-route-test-" + time.Now().Format("150405.000000")
+	batch, jobs, err := store.CreateBatchWithJobs(ctx, userID, batchName, nil, jobsIn)
+	if err != nil {
+		t.Fatalf("create batch: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
+	}()
+
+	// Move both jobs to 'failed' — the only retryable state.
+	for _, j := range jobs {
+		if err := store.UpdateJobStatus(ctx, j.ID, "failed", nil); err != nil {
+			t.Fatalf("fail job: %v", err)
+		}
+	}
+
+	rec := &recordingEnqueuer{}
+	svc := NewService(store, nil)
+	svc.SetEnqueuer(rec)
+
+	count, err := svc.RetryBatchFailed(ctx, batch.ID)
+	if err != nil {
+		t.Fatalf("retry batch: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("re-queued count = %d, want 2", count)
+	}
+
+	// Both jobs must be queued again.
+	var queued int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM studio_jobs WHERE batch_id = $1 AND status = 'queued'`, batch.ID).Scan(&queued); err != nil {
+		t.Fatalf("count queued: %v", err)
+	}
+	if queued != 2 {
+		t.Fatalf("queued jobs = %d, want 2", queued)
+	}
+
+	// Exactly one run_batch trigger, and crucially NO direct generation
+	// enqueue — the windowed fan-out owns dispatch now.
+	var runBatch, generate int
+	for _, typ := range rec.types {
+		switch typ {
+		case "studio:run_batch":
+			runBatch++
+		case "content:generate_draft":
+			generate++
+		}
+	}
+	if generate != 0 {
+		t.Fatalf("direct generation enqueues = %d, want 0 — window bypass regression", generate)
+	}
+	if runBatch != 1 {
+		t.Fatalf("run_batch enqueues = %d, want exactly 1", runBatch)
+	}
+}

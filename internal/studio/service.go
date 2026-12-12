@@ -267,13 +267,26 @@ func (s *Service) RetryJob(ctx context.Context, id pgtype.UUID) error {
 	if job.Status != "failed" {
 		return fmt.Errorf("studio: only failed jobs can be retried (current: %s)", job.Status)
 	}
-	// Enforce studio.max_concurrent_jobs (ADR-076, §75) before enqueuing.
-	if err := s.checkConcurrency(ctx, 1); err != nil {
-		return err
-	}
 
 	if err := s.store.UpdateJobStatus(ctx, id, "queued", nil); err != nil {
 		return fmt.Errorf("studio: reset job status: %w", err)
+	}
+
+	// Route through the windowed fan-out (ADR-076 refill amendment):
+	// run_batch is the single place studio.max_concurrent_jobs is enforced,
+	// and the refill chain drains whatever the window cannot admit yet.
+	if job.BatchID.Valid {
+		if err := s.EnqueueRunBatch(ctx, job.BatchID); err != nil {
+			slog.Warn("studio: retry: run_batch enqueue failed, job waits for the refill chain", "job_id", id, "batch_id", job.BatchID, "error", err)
+		}
+
+		return nil
+	}
+
+	// Legacy orphan without a batch: fall back to direct enqueue under the
+	// single-job concurrency check.
+	if err := s.checkConcurrency(ctx, 1); err != nil {
+		return err
 	}
 
 	job.Status = "queued"
@@ -318,14 +331,6 @@ func (s *Service) RetryBatchFailed(ctx context.Context, batchID pgtype.UUID) (in
 	if err != nil {
 		return 0, fmt.Errorf("studio: list failed jobs: %w", err)
 	}
-	// Enforce studio.max_concurrent_jobs (ADR-076, §75) — check once for the
-	// batch; individual jobs beyond the limit remain in 'queued' and are
-	// picked up by subsequent run_batch invocations.
-	if err := s.checkConcurrency(ctx, len(jobs)); err != nil {
-		// If the full batch would exceed the limit, still retry as many as
-		// we can within the limit — the rest stay queued for later pickup.
-		slog.Warn("studio: retry batch: concurrency limit, retrying partial", "batch_id", batchID, "failed_count", len(jobs), "error", err)
-	}
 
 	var count int
 
@@ -335,13 +340,20 @@ func (s *Service) RetryBatchFailed(ctx context.Context, batchID pgtype.UUID) (in
 			continue
 		}
 
-		job.Status = "queued"
-		if err := s.enqueueGeneration(ctx, job); err != nil {
-			slog.Warn("studio: retry batch: enqueue failed", "job_id", job.ID, "error", err)
-			continue
-		}
-
 		count++
+	}
+
+	if count == 0 {
+		return 0, nil
+	}
+
+	// Route through the windowed fan-out (ADR-076 refill amendment): one
+	// run_batch trigger re-dispatches everything the window admits; the
+	// refill chain drains the rest. Direct per-job enqueueing bypassed
+	// studio.max_concurrent_jobs entirely — a batch retry blasted every
+	// failed job at the provider concurrently.
+	if err := s.EnqueueRunBatch(ctx, batchID); err != nil {
+		slog.Warn("studio: retry batch: run_batch enqueue failed, jobs wait for the refill chain", "batch_id", batchID, "error", err)
 	}
 
 	return count, nil
