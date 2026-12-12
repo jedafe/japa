@@ -8,6 +8,7 @@ package studio
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -326,20 +327,23 @@ func TestOwnershipClaimCAS(t *testing.T) {
 	}()
 	jobID := jobs[0].ID
 
+	attemptA := pgtype.UUID{Bytes: [16]byte{9}, Valid: true}
+	attemptB := pgtype.UUID{Bytes: [16]byte{8}, Valid: true}
+
 	// 1. First claim from 'queued' with task A succeeds.
-	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a"); err != nil {
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a", attemptA); err != nil {
 		t.Fatalf("first claim must succeed: %v", err)
 	}
 
 	// 2. The owning chain (task A) re-claims — the error-retry /
 	// crash-redelivery path. Must succeed: this is the regression pin for
 	// generation retries never working.
-	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a"); err != nil {
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a", attemptA); err != nil {
 		t.Fatalf("owning chain re-claim must succeed: %v", err)
 	}
 
 	// 3. A foreign chain (task B) must lose — duplicate protection intact.
-	err = store.MarkJobGeneratingCAS(ctx, jobID, "task-b")
+	err = store.MarkJobGeneratingCAS(ctx, jobID, "task-b", attemptB)
 	if err == nil {
 		t.Fatal("foreign chain re-claim must fail")
 	}
@@ -358,7 +362,7 @@ func TestOwnershipClaimCAS(t *testing.T) {
 	if err := store.UpdateJobStatus(ctx, jobID, "failed", nil); err != nil {
 		t.Fatalf("fail job: %v", err)
 	}
-	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a"); err == nil {
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a", attemptA); err == nil {
 		t.Fatal("claim on a terminal job must fail")
 	}
 }
@@ -406,7 +410,7 @@ func TestCancelJobIsTransitionNotDelete(t *testing.T) {
 
 	// The generation CAS must never claim it — this is what actually stops
 	// generation of cancelled work.
-	if err := store.MarkJobGeneratingCAS(ctx, jobID, "any-task"); err == nil {
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "any-task", pgtype.UUID{Bytes: [16]byte{7}, Valid: true}); err == nil {
 		t.Fatal("generation CAS claimed a cancelled job")
 	}
 
@@ -414,7 +418,7 @@ func TestCancelJobIsTransitionNotDelete(t *testing.T) {
 	if err := store.UpdateJobStatus(ctx, jobID, "queued", nil); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
-	if err := store.MarkJobGeneratingCAS(ctx, jobID, "owner"); err != nil {
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "owner", pgtype.UUID{Bytes: [16]byte{6}, Valid: true}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	if err := store.CancelJobIfCancellable(ctx, jobID); err == nil {
@@ -468,4 +472,205 @@ func TestDispatchOrderIsFIFO(t *testing.T) {
 			t.Fatalf("dispatch position %d = %q, want %q — drain order is not FIFO", i, dispatch[i].TopicPrompt, want)
 		}
 	}
+}
+
+// TestReclaimStaleGenerations pins the ADR-076 final-hardening sweep: a job
+// whose claim is older than the threshold resets to queued with ownership
+// stamps cleared, and the fan-out is re-triggered for its batch — while a
+// fresh claim stays untouched.
+func TestReclaimStaleGenerations(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	personaID := integrationPersona(t, ctx, pool)
+	batch, jobs, err := store.CreateBatchWithJobs(ctx, userID,
+		"reclaim-test-"+time.Now().Format("150405.000000"), nil,
+		[]CreateJobInput{
+			{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "reclaim-stale"},
+			{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "reclaim-fresh"},
+		})
+	if err != nil {
+		t.Fatalf("create batch: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
+	}()
+
+	attempt := pgtype.UUID{Bytes: [16]byte{5}, Valid: true}
+	for _, j := range jobs {
+		if err := store.MarkJobGeneratingCAS(ctx, j.ID, "owner", attempt); err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+	}
+
+	// Backdate only the first job's claim beyond the threshold.
+	if _, err := pool.Exec(ctx,
+		`UPDATE studio_jobs SET generation_started_at = now() - make_interval(mins => 45) WHERE id = $1`,
+		jobs[0].ID); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+
+	rec := &recordingEnqueuer{}
+	svc := NewService(store, nil)
+	svc.SetEnqueuer(rec)
+
+	reclaimed, err := svc.ReclaimStaleGenerations(ctx)
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if reclaimed != 1 {
+		t.Fatalf("reclaimed = %d, want exactly 1 (the stale job only)", reclaimed)
+	}
+
+	// The stale job is queued again with ownership stamps cleared.
+	var status, taskID, startedAt interface{}
+	var attemptID interface{}
+	if err := pool.QueryRow(ctx,
+		`SELECT status, generation_task_id, generation_attempt_id, generation_started_at FROM studio_jobs WHERE id = $1`,
+		jobs[0].ID).Scan(&status, &taskID, &attemptID, &startedAt); err != nil {
+		t.Fatalf("read job: %v", err)
+	}
+	if status != "queued" || taskID != nil || attemptID != nil || startedAt != nil {
+		t.Fatalf("stale job not cleanly reset: status=%v task=%v attempt=%v started=%v", status, taskID, attemptID, startedAt)
+	}
+
+	// The fresh job is untouched.
+	var freshStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM studio_jobs WHERE id = $1`, jobs[1].ID).Scan(&freshStatus); err != nil {
+		t.Fatalf("read fresh: %v", err)
+	}
+	if freshStatus != "generating" {
+		t.Fatalf("fresh job disturbed: %q", freshStatus)
+	}
+
+	// The fan-out was re-triggered for the batch — this is what makes the
+	// fully-idle system self-healing.
+	var runBatch int
+	for _, typ := range rec.types {
+		if typ == "studio:run_batch" {
+			runBatch++
+		}
+	}
+	if runBatch != 1 {
+		t.Fatalf("run_batch triggers = %d, want exactly 1", runBatch)
+	}
+}
+
+// TestTerminalWritesAreFenced pins the ADR-076 final-hardening fence matrix:
+// every terminal write lands for the owning execution's attempt and bounces
+// with ErrJobFenceBounced for any other — including a zombie whose job was
+// reclaimed and re-claimed. This is what makes reclamation safe: a merely
+// slow execution can never corrupt a job another execution now owns.
+func TestTerminalWritesAreFenced(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	personaID := integrationPersona(t, ctx, pool)
+	mkJob := func(topic string) (batchID, jobID pgtype.UUID) {
+		t.Helper()
+		batch, jobs, err := store.CreateBatchWithJobs(ctx, userID,
+			"fence-test-"+topic+time.Now().Format("150405.000000"), nil,
+			[]CreateJobInput{{PersonaID: personaID, ContentType: "discussion", TopicPrompt: topic}})
+		if err != nil {
+			t.Fatalf("create batch: %v", err)
+		}
+		return batch.ID, jobs[0].ID
+	}
+
+	cleanup := func(batchID pgtype.UUID) {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batchID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batchID)
+	}
+
+	attemptA := pgtype.UUID{Bytes: [16]byte{10}, Valid: true}
+	attemptB := pgtype.UUID{Bytes: [16]byte{11}, Valid: true}
+	draft := pgtype.UUID{Bytes: [16]byte{12}, Valid: true}
+	review := pgtype.UUID{Bytes: [16]byte{13}, Valid: true}
+
+	// 1. generated: correct fence lands, wrong fence bounces.
+	batchID, jobID := mkJob("fence-gen")
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "owner", attemptA); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := store.UpdateJobGenerated(ctx, jobID, draft, "m", attemptB); !errors.Is(err, ErrJobFenceBounced) {
+		t.Fatalf("generated with wrong fence: err=%v, want ErrJobFenceBounced", err)
+	}
+	if err := store.UpdateJobGenerated(ctx, jobID, draft, "m", attemptA); err != nil {
+		t.Fatalf("generated with correct fence: %v", err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM studio_jobs WHERE id = $1`, jobID).Scan(&status); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if status != "draft_ready" {
+		t.Fatalf("status = %q, want draft_ready", status)
+	}
+
+	// 2. routed-to-review: same matrix from the draft_ready predecessor.
+	if err := store.UpdateJobRoutedToReview(ctx, jobID, review, attemptB); !errors.Is(err, ErrJobFenceBounced) {
+		t.Fatalf("routed with wrong fence: err=%v, want ErrJobFenceBounced", err)
+	}
+	if err := store.UpdateJobRoutedToReview(ctx, jobID, review, attemptA); err != nil {
+		t.Fatalf("routed with correct fence: %v", err)
+	}
+	cleanup(batchID)
+
+	// 3. published: correct fence lands from 'generating' (auto-publish path).
+	batchID, jobID = mkJob("fence-pub")
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "owner", attemptA); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := store.UpdateJobPublished(ctx, jobID, draft, "m", attemptB); !errors.Is(err, ErrJobFenceBounced) {
+		t.Fatalf("published with wrong fence: err=%v, want ErrJobFenceBounced", err)
+	}
+	if err := store.UpdateJobPublished(ctx, jobID, draft, "m", attemptA); err != nil {
+		t.Fatalf("published with correct fence: %v", err)
+	}
+	cleanup(batchID)
+
+	// 4. failed-if-active: wrong fence must not even fail the job.
+	batchID, jobID = mkJob("fence-fail")
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "owner", attemptA); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	marked, err := store.MarkJobFailedIfActive(ctx, jobID, "zombie failure", attemptB)
+	if err != nil {
+		t.Fatalf("failed wrong fence err: %v", err)
+	}
+	if marked {
+		t.Fatal("zombie failure write must not land")
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM studio_jobs WHERE id = $1`, jobID).Scan(&status); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if status != "generating" {
+		t.Fatalf("zombie failure regressed the job: status = %q", status)
+	}
+
+	// 5. The zombie-after-reclaim chain end to end: claim with fence A,
+	// reclaim (backdated staleness), zombie writes bounce, a fresh chain
+	// re-claims cleanly and drives the job to completion.
+	if _, err := pool.Exec(ctx,
+		`UPDATE studio_jobs SET generation_started_at = now() - make_interval(mins => 45) WHERE id = $1`,
+		jobID); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	if _, err := store.ReclaimStaleGeneratingJobs(ctx, 30); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if err := store.UpdateJobGenerated(ctx, jobID, draft, "m", attemptA); !errors.Is(err, ErrJobFenceBounced) {
+		t.Fatalf("zombie write after reclaim: err=%v, want ErrJobFenceBounced", err)
+	}
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "new-owner", attemptB); err != nil {
+		t.Fatalf("re-claim after reclaim: %v", err)
+	}
+	if err := store.UpdateJobGenerated(ctx, jobID, draft, "m", attemptB); err != nil {
+		t.Fatalf("new owner write lands: %v", err)
+	}
+	cleanup(batchID)
 }

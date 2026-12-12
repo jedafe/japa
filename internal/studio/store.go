@@ -227,6 +227,14 @@ func (s *Store) ListQueuedJobsForDispatch(ctx context.Context, batchID pgtype.UU
 	})
 }
 
+// ReclaimStaleGeneratingJobs resets generating jobs older than staleMinutes
+// back to queued with ownership stamps cleared (ADR-076 final hardening).
+// Returns the affected batch ids (one row per reclaimed job) so the caller
+// can re-trigger the fan-out per batch.
+func (s *Store) ReclaimStaleGeneratingJobs(ctx context.Context, staleMinutes int) ([]pgtype.UUID, error) {
+	return gen.New(s.db.Writer).ReclaimStaleGeneratingStudioJobs(ctx, int32(staleMinutes))
+}
+
 // ListBatchesWithQueuedJobs returns the ids of all batches that still have
 // queued jobs — the refill-chain scan set (ADR-076 refill amendment).
 func (s *Store) ListBatchesWithQueuedJobs(ctx context.Context) ([]pgtype.UUID, error) {
@@ -326,10 +334,11 @@ func (s *Store) CancelJobIfCancellable(ctx context.Context, id pgtype.UUID) erro
 // completed ('published'/'rejected') — those states own live contents and
 // HITL review rows that must remain actionable. A no-op (0 rows) is not an
 // error: the job already progressed past the point where the failure matters.
-func (s *Store) MarkJobFailedIfActive(ctx context.Context, id pgtype.UUID, errMsg string) (bool, error) {
+func (s *Store) MarkJobFailedIfActive(ctx context.Context, id pgtype.UUID, errMsg string, attemptID pgtype.UUID) (bool, error) {
 	rows, err := gen.New(s.db.Writer).MarkStudioJobFailedIfActive(ctx, gen.MarkStudioJobFailedIfActiveParams{
 		ErrorMessage: &errMsg,
 		ID:           id,
+		AttemptID:    attemptID,
 	})
 	if err != nil {
 		return false, err
@@ -347,6 +356,12 @@ func (s *Store) UpdateJobStatus(ctx context.Context, id pgtype.UUID, status stri
 	})
 }
 
+// ErrJobFenceBounced is returned by the fenced terminal writes when the
+// executing attempt no longer owns the job — it was reclaimed as stale or
+// superseded, so this execution is a zombie and must stop. Distinct from a
+// database error: the write did not fail, it was correctly refused.
+var ErrJobFenceBounced = errors.New("studio: job no longer owned by this execution")
+
 // ErrJobAlreadyGenerating is returned by MarkJobGeneratingCAS when the job is
 // no longer in 'queued' status — another task already picked it up. This is
 // the compare-and-swap guard that prevents duplicate draft generation when two
@@ -360,10 +375,11 @@ var ErrJobAlreadyGenerating = errors.New("studio: job already picked up by anoth
 // already claimed it). This prevents the race condition where two concurrent
 // content:generate_draft tasks both pass the status guard in GenerateJob and
 // both proceed to generate duplicate drafts.
-func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID, taskID string) error {
+func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID, taskID string, attemptID pgtype.UUID) error {
 	affected, err := gen.New(s.db.Writer).MarkStudioJobGeneratingCAS(ctx, gen.MarkStudioJobGeneratingCASParams{
-		TaskID: &taskID,
-		ID:     id,
+		TaskID:    &taskID,
+		AttemptID: attemptID,
+		ID:        id,
 	})
 	if err != nil {
 		return err
@@ -381,34 +397,68 @@ func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID, taskID
 // The job remains in 'draft_ready' until it is routed to the review queue
 // (UpdateJobRoutedToReview) or auto-published (UpdateJobPublished).
 // Sets ai_generated_at (ADR-088) alongside generated_at.
-func (s *Store) UpdateJobGenerated(ctx context.Context, id, draftContentID pgtype.UUID, aiModel string) error {
-	return gen.New(s.db.Writer).UpdateStudioJobGenerated(ctx, gen.UpdateStudioJobGeneratedParams{
+// UpdateJobGenerated transitions generating -> draft_ready, fenced on the
+// executing attempt. A zero-row outcome means the fence bounced — this
+// execution no longer owns the job (reclaimed or superseded) — surfaced as
+// ErrJobFenceBounced so the caller stops without treating it as corruption.
+func (s *Store) UpdateJobGenerated(ctx context.Context, id, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error {
+	rows, err := gen.New(s.db.Writer).UpdateStudioJobGenerated(ctx, gen.UpdateStudioJobGeneratedParams{
 		DraftContentID: draftContentID,
 		AiModel:        aiModel,
 		ID:             id,
+		AttemptID:      attemptID,
 	})
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return ErrJobFenceBounced
+	}
+
+	return nil
 }
 
 // UpdateJobRoutedToReview sets the review_id and status to 'in_review' after
 // the draft has been routed to the content_reviews HITL queue (ADR-076 §2
 // step 8). Called after UpdateJobGenerated once the review row exists.
-func (s *Store) UpdateJobRoutedToReview(ctx context.Context, id, reviewID pgtype.UUID) error {
-	return gen.New(s.db.Writer).UpdateStudioJobRoutedToReview(ctx, gen.UpdateStudioJobRoutedToReviewParams{
-		ReviewID: reviewID,
-		ID:       id,
+func (s *Store) UpdateJobRoutedToReview(ctx context.Context, id, reviewID pgtype.UUID, attemptID pgtype.UUID) error {
+	rows, err := gen.New(s.db.Writer).UpdateStudioJobRoutedToReview(ctx, gen.UpdateStudioJobRoutedToReviewParams{
+		ReviewID:  reviewID,
+		ID:        id,
+		AttemptID: attemptID,
 	})
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return ErrJobFenceBounced
+	}
+
+	return nil
 }
 
 // UpdateJobPublished sets the draft_content_id, status, and timestamps for a
 // job whose draft was auto-published (studio.auto_publish_types, §75). No
 // review_id is written because auto-published types skip the HITL queue.
 // Sets ai_generated_at (ADR-088) alongside generated_at.
-func (s *Store) UpdateJobPublished(ctx context.Context, id, draftContentID pgtype.UUID, aiModel string) error {
-	return gen.New(s.db.Writer).UpdateStudioJobPublished(ctx, gen.UpdateStudioJobPublishedParams{
+func (s *Store) UpdateJobPublished(ctx context.Context, id, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error {
+	rows, err := gen.New(s.db.Writer).UpdateStudioJobPublished(ctx, gen.UpdateStudioJobPublishedParams{
 		DraftContentID: draftContentID,
 		AiModel:        aiModel,
 		ID:             id,
+		AttemptID:      attemptID,
 	})
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return ErrJobFenceBounced
+	}
+
+	return nil
 }
 
 // ListBatches lists batches for a platform.

@@ -69,7 +69,7 @@ func (q *Queries) AdminCountContents(ctx context.Context, arg AdminCountContents
 }
 
 const adminGetContent = `-- name: AdminGetContent :one
-SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html, c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id, c.canonical_url, c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes, c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at, c.created_at, c.updated_at, c.auto_hidden, c.auto_hidden_at, c.deleted_at, c.organization_id, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.guide_category, c.ai_exempt, c.ai_generated, c.ai_model, c.ai_generated_at, c.hitl_reviewed_by, c.hitl_reviewed_at, c.journey_stage, c.visa_route, c.source_country, c.target_country, c.video_source_id, c.intel_source_id, c.intel_record_id, c.vote_score, c.upvote_count, c.downvote_count, c.created_by_user_id, c.federate_opt_out,
+SELECT c.id, c.author_id, c.space_id, c.content_type, c.title, c.slug, c.body, c.body_html, c.field_values, c.content_hash, c.geo_space_id, c.header_image_id, c.featured_image_id, c.canonical_url, c.status, c.visibility, c.is_locked, c.is_pinned, c.read_time_minutes, c.view_count, c.comment_count, c.share_count, c.reshare_count, c.publish_at, c.published_at, c.created_at, c.updated_at, c.auto_hidden, c.auto_hidden_at, c.deleted_at, c.organization_id, c.meta_title, c.meta_description, c.og_image_url, c.seo_indexable, c.guide_category, c.ai_exempt, c.ai_generated, c.ai_model, c.ai_generated_at, c.hitl_reviewed_by, c.hitl_reviewed_at, c.journey_stage, c.visa_route, c.source_country, c.target_country, c.video_source_id, c.intel_source_id, c.intel_record_id, c.vote_score, c.upvote_count, c.downvote_count, c.created_by_user_id, c.federate_opt_out, c.studio_job_id,
  EXISTS(SELECT 1 FROM content_featured cf WHERE cf.content_id = c.id
  AND (cf.featured_until IS NULL OR cf.featured_until > now())) AS is_featured,
  u.username AS author_username, up.display_name AS author_display_name,
@@ -139,6 +139,7 @@ type AdminGetContentRow struct {
 	DownvoteCount     int32              `json:"downvote_count"`
 	CreatedByUserID   pgtype.UUID        `json:"created_by_user_id"`
 	FederateOptOut    bool               `json:"federate_opt_out"`
+	StudioJobID       pgtype.UUID        `json:"studio_job_id"`
 	IsFeatured        bool               `json:"is_featured"`
 	AuthorUsername    *string            `json:"author_username"`
 	AuthorDisplayName *string            `json:"author_display_name"`
@@ -208,6 +209,7 @@ func (q *Queries) AdminGetContent(ctx context.Context, id pgtype.UUID) (AdminGet
 		&i.DownvoteCount,
 		&i.CreatedByUserID,
 		&i.FederateOptOut,
+		&i.StudioJobID,
 		&i.IsFeatured,
 		&i.AuthorUsername,
 		&i.AuthorDisplayName,
@@ -833,6 +835,25 @@ func (q *Queries) ClaimBroadcast(ctx context.Context, id pgtype.UUID) (int64, er
 	return result.RowsAffected(), nil
 }
 
+const countAdCampaignModerationQueue = `-- name: CountAdCampaignModerationQueue :one
+SELECT COUNT(*)::int FROM ad_campaigns ac
+WHERE ac.organization_id IS NOT NULL
+  AND ac.status = $1
+  AND ($2::text = '' OR ac.name ILIKE $2)
+`
+
+type CountAdCampaignModerationQueueParams struct {
+	StatusFilter string `json:"status_filter"`
+	SearchFilter string `json:"search_filter"`
+}
+
+func (q *Queries) CountAdCampaignModerationQueue(ctx context.Context, arg CountAdCampaignModerationQueueParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countAdCampaignModerationQueue, arg.StatusFilter, arg.SearchFilter)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countAdminBroadcasts = `-- name: CountAdminBroadcasts :one
 SELECT COUNT(*)::int AS count
 FROM admin_broadcasts
@@ -875,6 +896,80 @@ func (q *Queries) CountModerationAppeals(ctx context.Context, arg CountModeratio
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const countUnifiedModerationQueue = `-- name: CountUnifiedModerationQueue :one
+SELECT COALESCE(SUM(cnt), 0)::int FROM (
+    SELECT COUNT(*) AS cnt
+    FROM reviews r
+    WHERE ($1::text = '' OR r.status = $1)
+      AND ($2::text = '' OR r.entity_type = $2)
+      AND ($3::text = '%' OR (r.body ILIKE $3 OR r.title ILIKE $3))
+    UNION ALL
+    SELECT COUNT(*)
+    FROM content_reviews cr
+    WHERE cr.source = 'persona_action'
+      AND ($1::text = '' OR cr.status = $1)
+      AND ($2::text = '' OR cr.source = $2)
+      AND ($3::text = '%' OR cr.feedback ILIKE $3)
+    UNION ALL
+    SELECT COUNT(*)
+    FROM ai_hitl_reviews ah
+    WHERE ah.source = 'studio'
+      AND ($1::text = '' OR ah.status = $1)
+      AND ($2::text = '' OR ah.content_type = $2)
+      AND ($3::text = '%' OR (ah.human_feedback::text ILIKE $3 OR ah.ai_output::text ILIKE $3))
+    UNION ALL
+    SELECT COUNT(*) FROM crs_rulesets cr
+    WHERE cr.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR cr.status = $1)
+      AND ($2::text = '' OR 'crs_ruleset' = $2)
+      AND ($3::text = '%' OR cr.version_label ILIKE $3)
+    UNION ALL
+    SELECT COUNT(*) FROM pof_requirements p
+    WHERE p.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR p.status = $1)
+      AND ($2::text = '' OR 'pof_requirement' = $2)
+      AND ($3::text = '%' OR (p.program_label ILIKE $3 OR p.visa_type ILIKE $3))
+    UNION ALL
+    SELECT COUNT(*) FROM eca_guides g
+    WHERE g.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR g.status = $1)
+      AND ($2::text = '' OR 'eca_guide' = $2)
+      AND ($3::text = '%' OR g.purpose ILIKE $3)
+    UNION ALL
+    SELECT COUNT(*) FROM eca_community_updates cu
+    WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
+      AND ($1::text = '' OR cu.status = $1)
+      AND ($2::text = '' OR 'eca_update' = $2)
+      AND ($3::text = '%' OR COALESCE(cu.note,'') ILIKE $3)
+    UNION ALL
+    SELECT COUNT(*) FROM sop_templates st
+    WHERE st.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR st.status = $1)
+      AND ($2::text = '' OR 'sop_template' = $2)
+      AND ($3::text = '%' OR st.title ILIKE $3)
+    UNION ALL
+    SELECT COUNT(*) FROM sop_samples ss
+    WHERE ss.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR ss.status = $1)
+      AND ($2::text = '' OR 'sop_sample' = $2)
+      AND ($3::text = '%' OR ss.title ILIKE $3)
+) t
+`
+
+type CountUnifiedModerationQueueParams struct {
+	StatusFilter string `json:"status_filter"`
+	TypeFilter   string `json:"type_filter"`
+	SearchFilter string `json:"search_filter"`
+}
+
+// Count over the same branches (no LIMIT/OFFSET).
+func (q *Queries) CountUnifiedModerationQueue(ctx context.Context, arg CountUnifiedModerationQueueParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countUnifiedModerationQueue, arg.StatusFilter, arg.TypeFilter, arg.SearchFilter)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const createBroadcastNotifications = `-- name: CreateBroadcastNotifications :many
@@ -1334,6 +1429,75 @@ func (q *Queries) ListActiveUserIDsByGroup(ctx context.Context, groupID pgtype.U
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAdCampaignModerationQueue = `-- name: ListAdCampaignModerationQueue :many
+SELECT ac.id, ac.name, ac.status, ac.content, ac.created_at,
+       ac.created_by, COALESCE(u.username, 'unknown') AS creator_username,
+       ac.organization_id
+FROM ad_campaigns ac
+LEFT JOIN users u ON u.id = ac.created_by
+WHERE ac.organization_id IS NOT NULL
+  AND ac.status = $1
+  AND ($2::text = '' OR ac.name ILIKE $2)
+ORDER BY ac.created_at DESC
+LIMIT $4 OFFSET $3
+`
+
+type ListAdCampaignModerationQueueParams struct {
+	StatusFilter string `json:"status_filter"`
+	SearchFilter string `json:"search_filter"`
+	Off          int32  `json:"off"`
+	Lim          int32  `json:"lim"`
+}
+
+type ListAdCampaignModerationQueueRow struct {
+	ID              pgtype.UUID        `json:"id"`
+	Name            string             `json:"name"`
+	Status          string             `json:"status"`
+	Content         json.RawMessage    `json:"content"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	CreatedBy       pgtype.UUID        `json:"created_by"`
+	CreatorUsername string             `json:"creator_username"`
+	OrganizationID  pgtype.UUID        `json:"organization_id"`
+}
+
+// §61 ad-campaign review lane: pending_review campaigns are the queue
+// entries (content_reviews has a hard FK to contents, so campaigns cannot
+// live there). Empty search filter disables the ILIKE — the pre-sqlc
+// dynamic-WHERE semantics preserved exactly.
+func (q *Queries) ListAdCampaignModerationQueue(ctx context.Context, arg ListAdCampaignModerationQueueParams) ([]ListAdCampaignModerationQueueRow, error) {
+	rows, err := q.db.Query(ctx, listAdCampaignModerationQueue,
+		arg.StatusFilter,
+		arg.SearchFilter,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAdCampaignModerationQueueRow
+	for rows.Next() {
+		var i ListAdCampaignModerationQueueRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Status,
+			&i.Content,
+			&i.CreatedAt,
+			&i.CreatedBy,
+			&i.CreatorUsername,
+			&i.OrganizationID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1824,6 +1988,164 @@ func (q *Queries) ListSystemAdminIDs(ctx context.Context) ([]pgtype.UUID, error)
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUnifiedModerationQueue = `-- name: ListUnifiedModerationQueue :many
+SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source
+FROM (
+    SELECT r.id,
+           r.body,
+           r.status,
+           r.entity_type,
+           r.created_at,
+           r.reviewer_user_id,
+           COALESCE(u.username, 'unknown') AS author_username,
+           'review' AS queue_source
+    FROM reviews r
+    LEFT JOIN users u ON u.id = r.reviewer_user_id
+    WHERE ($1::text = '' OR r.status = $1)
+      AND ($2::text = '' OR r.entity_type = $2)
+      AND ($3::text = '%' OR (r.body ILIKE $3 OR r.title ILIKE $3))
+    UNION ALL
+    SELECT cr.id,
+           cr.feedback AS body,
+           cr.status,
+           cr.source AS entity_type,
+           cr.created_at,
+           cr.reviewer_user_id,
+           COALESCE(u.username, 'unknown') AS author_username,
+           'content_review' AS queue_source
+    FROM content_reviews cr
+    LEFT JOIN users u ON u.id = cr.reviewer_user_id
+    WHERE cr.source = 'persona_action'
+      AND ($1::text = '' OR cr.status = $1)
+      AND ($2::text = '' OR cr.source = $2)
+      AND ($3::text = '%' OR cr.feedback ILIKE $3)
+    UNION ALL
+    SELECT ah.id,
+           COALESCE(ah.human_feedback::text, ah.ai_output::text) AS body,
+           ah.status,
+           ah.content_type AS entity_type,
+           ah.created_at,
+           ah.reviewer_id AS reviewer_user_id,
+           COALESCE(u.username, 'unknown') AS author_username,
+           'ai_hitl' AS queue_source
+    FROM ai_hitl_reviews ah
+    LEFT JOIN users u ON u.id = ah.reviewer_id
+    WHERE ah.source = 'studio'
+      AND ($1::text = '' OR ah.status = $1)
+      AND ($2::text = '' OR ah.content_type = $2)
+      AND ($3::text = '%' OR (ah.human_feedback::text ILIKE $3 OR ah.ai_output::text ILIKE $3))
+    UNION ALL
+    SELECT cr.id, cr.version_label, cr.status, 'crs_ruleset', cr.created_at,
+           NULL::uuid, 'admin', 'tool'
+    FROM crs_rulesets cr
+    WHERE cr.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR cr.status = $1)
+      AND ($2::text = '' OR 'crs_ruleset' = $2)
+      AND ($3::text = '%' OR cr.version_label ILIKE $3)
+    UNION ALL
+    SELECT p.id, p.program_label || ' (' || p.visa_type || ')', p.status, 'pof_requirement',
+           p.created_at, NULL::uuid, 'admin', 'tool'
+    FROM pof_requirements p
+    WHERE p.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR p.status = $1)
+      AND ($2::text = '' OR 'pof_requirement' = $2)
+      AND ($3::text = '%' OR (p.program_label ILIKE $3 OR p.visa_type ILIKE $3))
+    UNION ALL
+    SELECT g.id, g.purpose || ' guide — ' || COALESCE(ep.name,''), g.status, 'eca_guide',
+           g.created_at, NULL::uuid, 'admin', 'tool'
+    FROM eca_guides g
+    LEFT JOIN eca_providers ep ON ep.id = g.provider_id
+    WHERE g.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR g.status = $1)
+      AND ($2::text = '' OR 'eca_guide' = $2)
+      AND ($3::text = '%' OR g.purpose ILIKE $3)
+    UNION ALL
+    SELECT cu.id, COALESCE(cu.note, cu.fee_estimate, ''), cu.status, 'eca_update',
+           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool'
+    FROM eca_community_updates cu
+    LEFT JOIN user_profiles up ON up.user_id = cu.user_id
+    WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
+      AND ($1::text = '' OR cu.status = $1)
+      AND ($2::text = '' OR 'eca_update' = $2)
+      AND ($3::text = '%' OR COALESCE(cu.note,'') ILIKE $3)
+    UNION ALL
+    SELECT st.id, st.title, st.status, 'sop_template', st.created_at,
+           NULL::uuid, 'admin', 'tool'
+    FROM sop_templates st
+    WHERE st.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR st.status = $1)
+      AND ($2::text = '' OR 'sop_template' = $2)
+      AND ($3::text = '%' OR st.title ILIKE $3)
+    UNION ALL
+    SELECT ss.id, ss.title, ss.status, 'sop_sample', ss.created_at,
+           NULL::uuid, 'admin', 'tool'
+    FROM sop_samples ss
+    WHERE ss.status IN ('draft','ai_draft','pending')
+      AND ($1::text = '' OR ss.status = $1)
+      AND ($2::text = '' OR 'sop_sample' = $2)
+      AND ($3::text = '%' OR ss.title ILIKE $3)
+) combined
+ORDER BY created_at DESC
+LIMIT $5 OFFSET $4
+`
+
+type ListUnifiedModerationQueueParams struct {
+	StatusFilter string `json:"status_filter"`
+	TypeFilter   string `json:"type_filter"`
+	SearchFilter string `json:"search_filter"`
+	Off          int32  `json:"off"`
+	Lim          int32  `json:"lim"`
+}
+
+type ListUnifiedModerationQueueRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	Body           *string            `json:"body"`
+	Status         string             `json:"status"`
+	EntityType     string             `json:"entity_type"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	ReviewerUserID pgtype.UUID        `json:"reviewer_user_id"`
+	AuthorUsername string             `json:"author_username"`
+	QueueSource    string             `json:"queue_source"`
+}
+
+// Unified moderation queue (§29 reviews + §76 persona actions + §75 studio
+// HITL + §§107-110 tool entities). Empty-string filter params disable their
+// predicate — the pre-sqlc positional-placeholder semantics preserved exactly.
+func (q *Queries) ListUnifiedModerationQueue(ctx context.Context, arg ListUnifiedModerationQueueParams) ([]ListUnifiedModerationQueueRow, error) {
+	rows, err := q.db.Query(ctx, listUnifiedModerationQueue,
+		arg.StatusFilter,
+		arg.TypeFilter,
+		arg.SearchFilter,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUnifiedModerationQueueRow
+	for rows.Next() {
+		var i ListUnifiedModerationQueueRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Body,
+			&i.Status,
+			&i.EntityType,
+			&i.CreatedAt,
+			&i.ReviewerUserID,
+			&i.AuthorUsername,
+			&i.QueueSource,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

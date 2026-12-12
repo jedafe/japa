@@ -83,8 +83,8 @@ const (
 	// draft editorial wrappers for projection rows that predate the stub
 	// invariant (spec §73). Idempotent; safe to re-run until zero remain.
 	TypeScholarshipBackfillGuideStubs = "scholarship:backfill_guide_stubs"
-	TypeDocsGeneratePage             = "docs:generate_page"
-	TypeFormFireSubmissionTriggers   = "form:fire_submission_triggers"
+	TypeDocsGeneratePage              = "docs:generate_page"
+	TypeFormFireSubmissionTriggers    = "form:fire_submission_triggers"
 	// §06 Paid Form Submissions — expires submissions stuck at
 	// 'pending_payment' past forms.pending_payment_ttl_hours (abandoned
 	// checkouts), so they can never be consumed by a late business record.
@@ -425,6 +425,7 @@ var handlerRegistry = []struct {
 	{TypePersonaRunActivity, HandlePersonaRunActivity},
 	{TypePersonaDispatchAction, HandlePersonaDispatchAction},
 	{TypeStudioRunBatch, HandleStudioRunBatch},
+	{TypeStudioReclaimStale, HandleStudioReclaimStale},
 	{TypeStudioRetryFailed, HandleStudioRetryFailed},
 	// §102 Mentorship Matching handlers (ADR-110).
 	{TypeMentorGenerateEmbedding, HandleMentorGenerateEmbedding},

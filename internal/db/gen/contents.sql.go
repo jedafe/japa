@@ -414,7 +414,7 @@ func (q *Queries) CreateBookmark(ctx context.Context, arg CreateBookmarkParams) 
 }
 
 const createContent = `-- name: CreateContent :one
-INSERT INTO contents (author_id, organization_id, space_id, content_type, title, slug, body, body_html, field_values, content_hash, geo_space_id, header_image_id, featured_image_id, canonical_url, meta_title, meta_description, og_image_url, seo_indexable, status, visibility, read_time_minutes, publish_at, published_at, guide_category, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, journey_stage, visa_route, source_country, target_country, video_source_id, intel_source_id, intel_record_id, created_by_user_id, federate_opt_out) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, COALESCE($25, false), $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, COALESCE($38, false))
+INSERT INTO contents (author_id, organization_id, space_id, content_type, title, slug, body, body_html, field_values, content_hash, geo_space_id, header_image_id, featured_image_id, canonical_url, meta_title, meta_description, og_image_url, seo_indexable, status, visibility, read_time_minutes, publish_at, published_at, guide_category, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, journey_stage, visa_route, source_country, target_country, video_source_id, intel_source_id, intel_record_id, created_by_user_id, federate_opt_out, studio_job_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, COALESCE($25, false), $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, COALESCE($38, false), $39)
 RETURNING id, author_id, organization_id, space_id, content_type, title, slug, body, body_html,
  field_values, content_hash, geo_space_id, header_image_id, featured_image_id,
  canonical_url, meta_title, meta_description, og_image_url, seo_indexable, federate_opt_out,
@@ -465,6 +465,7 @@ type CreateContentParams struct {
 	IntelRecordID   pgtype.UUID        `json:"intel_record_id"`
 	CreatedByUserID pgtype.UUID        `json:"created_by_user_id"`
 	FederateOptOut  interface{}        `json:"federate_opt_out"`
+	StudioJobID     pgtype.UUID        `json:"studio_job_id"`
 }
 
 type CreateContentRow struct {
@@ -556,6 +557,7 @@ func (q *Queries) CreateContent(ctx context.Context, arg CreateContentParams) (C
 		arg.IntelRecordID,
 		arg.CreatedByUserID,
 		arg.FederateOptOut,
+		arg.StudioJobID,
 	)
 	var i CreateContentRow
 	err := row.Scan(
@@ -1266,6 +1268,37 @@ func (q *Queries) GetContentBySlug(ctx context.Context, slug string) (GetContent
 		&i.SourceCountry,
 		&i.TargetCountry,
 		&i.VideoSourceID,
+	)
+	return i, err
+}
+
+const getContentByStudioJob = `-- name: GetContentByStudioJob :one
+SELECT id, status, content_type, title FROM contents
+WHERE studio_job_id = $1 AND deleted_at IS NULL
+ORDER BY created_at DESC
+LIMIT 1
+`
+
+type GetContentByStudioJobRow struct {
+	ID          pgtype.UUID `json:"id"`
+	Status      string      `json:"status"`
+	ContentType string      `json:"content_type"`
+	Title       string      `json:"title"`
+}
+
+// Draft adoption (ADR-076 final hardening): a re-claiming generation
+// execution looks up the draft a prior attempt already produced for its
+// job — adopting it instead of regenerating saves the duplicate provider
+// spend and prevents orphaned rows. Latest first defensively; the flow
+// creates at most one.
+func (q *Queries) GetContentByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (GetContentByStudioJobRow, error) {
+	row := q.db.QueryRow(ctx, getContentByStudioJob, studioJobID)
+	var i GetContentByStudioJobRow
+	err := row.Scan(
+		&i.ID,
+		&i.Status,
+		&i.ContentType,
+		&i.Title,
 	)
 	return i, err
 }

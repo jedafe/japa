@@ -130,6 +130,12 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// Scheduled content publishing sweep — every minute.
 	schedule("* * * * *", TypeScheduledPublishSweep, 1*time.Minute)
 
+	// §75 stale-generation reclamation — every 5 minutes. Resets orphaned
+	// generating jobs (crash on the final retry leaves no handler to close
+	// them) and re-triggers the fan-out; also self-heals any queue-orphan
+	// drift in a fully idle system (ADR-076 final hardening).
+	schedule("*/5 * * * *", TypeStudioReclaimStale, 5*time.Minute)
+
 	// §24 decide-saga crash-window sweep — reopens decided blog reviews
 	// whose post is still in_review (a kill between the won claim and the
 	// post transition leaves the review decided on an untransitioned post).

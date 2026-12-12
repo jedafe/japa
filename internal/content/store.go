@@ -87,6 +87,10 @@ type CreateContentInput struct {
 	// Source provenance for promoted/ingested content (v1 sources directory).
 	IntelSourceID pgtype.UUID
 	IntelRecordID pgtype.UUID
+	// StudioJobID links a generated draft back to the studio job that
+	// produced it (ADR-076 final hardening) — the adoption lookup key a
+	// re-claiming generation execution uses instead of regenerating.
+	StudioJobID pgtype.UUID
 	// CreatedByUserID records the authenticated operator when the visible
 	// author is a delegated persona (§68). Internal ownership only — never
 	// serialized; grants the operator author-equivalent manage rights.
@@ -1044,6 +1048,7 @@ func (s *Service) createContent(ctx context.Context, readQ, writeQ *gen.Queries,
 		AiGeneratedAt:   aiGeneratedAt,
 		IntelSourceID:   input.IntelSourceID,
 		IntelRecordID:   input.IntelRecordID,
+		StudioJobID:     input.StudioJobID,
 		CreatedByUserID: input.CreatedByUserID,
 	})
 	if err != nil {
@@ -1188,6 +1193,22 @@ func (s *Service) GetContent(ctx context.Context, id pgtype.UUID) (gen.GetConten
 	}
 
 	return content, nil
+}
+
+// GetContentByStudioJob looks up the draft a generation execution already
+// produced for a studio job (ADR-076 final hardening — draft adoption). A
+// re-claiming execution calls this before regenerating: when a prior
+// attempt crashed after the atomic CreateContent commit but before marking
+// the job, the row is adoptable — complete by construction — and the
+// pipeline resumes at post-processing instead of duplicating provider
+// spend. Returns pgx.ErrNoRows when no draft exists (the normal case).
+func (s *Service) GetContentByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.GetContentByStudioJobRow, error) {
+	row, err := s.read.GetContentByStudioJob(ctx, studioJobID)
+	if err != nil {
+		return gen.GetContentByStudioJobRow{}, err
+	}
+
+	return row, nil
 }
 
 // IsContentDeleted reports whether the row exists and is soft-deleted.

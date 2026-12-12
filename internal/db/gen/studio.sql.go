@@ -120,7 +120,7 @@ INSERT INTO studio_jobs (batch_id, persona_id, content_type, guide_category,
 VALUES ($1, $2, $3, $4,
         $5, $6, $7, $8,
         $9, $10, $11)
-RETURNING id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id
+RETURNING id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id, generation_attempt_id, generation_started_at
 `
 
 type CreateStudioJobParams struct {
@@ -178,6 +178,8 @@ func (q *Queries) CreateStudioJob(ctx context.Context, arg CreateStudioJobParams
 		&i.HitlReviewedAt,
 		&i.VoiceID,
 		&i.GenerationTaskID,
+		&i.GenerationAttemptID,
+		&i.GenerationStartedAt,
 	)
 	return i, err
 }
@@ -230,7 +232,7 @@ func (q *Queries) GetStudioBatchStatusCounts(ctx context.Context, batchID pgtype
 }
 
 const getStudioJob = `-- name: GetStudioJob :one
-SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id FROM studio_jobs WHERE id = $1
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id, generation_attempt_id, generation_started_at FROM studio_jobs WHERE id = $1
 `
 
 func (q *Queries) GetStudioJob(ctx context.Context, id pgtype.UUID) (StudioJob, error) {
@@ -262,12 +264,14 @@ func (q *Queries) GetStudioJob(ctx context.Context, id pgtype.UUID) (StudioJob, 
 		&i.HitlReviewedAt,
 		&i.VoiceID,
 		&i.GenerationTaskID,
+		&i.GenerationAttemptID,
+		&i.GenerationStartedAt,
 	)
 	return i, err
 }
 
 const getStudioJobByReviewID = `-- name: GetStudioJobByReviewID :one
-SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id FROM studio_jobs WHERE review_id = $1
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id, generation_attempt_id, generation_started_at FROM studio_jobs WHERE review_id = $1
 `
 
 func (q *Queries) GetStudioJobByReviewID(ctx context.Context, reviewID pgtype.UUID) (StudioJob, error) {
@@ -299,6 +303,8 @@ func (q *Queries) GetStudioJobByReviewID(ctx context.Context, reviewID pgtype.UU
 		&i.HitlReviewedAt,
 		&i.VoiceID,
 		&i.GenerationTaskID,
+		&i.GenerationAttemptID,
+		&i.GenerationStartedAt,
 	)
 	return i, err
 }
@@ -357,7 +363,7 @@ func (q *Queries) GetStudioJobStats(ctx context.Context) (GetStudioJobStatsRow, 
 }
 
 const listFailedStudioJobs = `-- name: ListFailedStudioJobs :many
-SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id FROM studio_jobs WHERE batch_id = $1 AND status = 'failed'
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id, generation_attempt_id, generation_started_at FROM studio_jobs WHERE batch_id = $1 AND status = 'failed'
 `
 
 func (q *Queries) ListFailedStudioJobs(ctx context.Context, batchID pgtype.UUID) ([]StudioJob, error) {
@@ -395,6 +401,8 @@ func (q *Queries) ListFailedStudioJobs(ctx context.Context, batchID pgtype.UUID)
 			&i.HitlReviewedAt,
 			&i.VoiceID,
 			&i.GenerationTaskID,
+			&i.GenerationAttemptID,
+			&i.GenerationStartedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -407,7 +415,7 @@ func (q *Queries) ListFailedStudioJobs(ctx context.Context, batchID pgtype.UUID)
 }
 
 const listQueuedStudioJobsForDispatch = `-- name: ListQueuedStudioJobsForDispatch :many
-SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id FROM studio_jobs
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id, generation_attempt_id, generation_started_at FROM studio_jobs
 WHERE batch_id = $1 AND status = 'queued'
 ORDER BY created_at ASC
 LIMIT $2
@@ -457,6 +465,8 @@ func (q *Queries) ListQueuedStudioJobsForDispatch(ctx context.Context, arg ListQ
 			&i.HitlReviewedAt,
 			&i.VoiceID,
 			&i.GenerationTaskID,
+			&i.GenerationAttemptID,
+			&i.GenerationStartedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -535,7 +545,7 @@ func (q *Queries) ListStudioBatchesWithQueuedJobs(ctx context.Context) ([]pgtype
 }
 
 const listStudioJobs = `-- name: ListStudioJobs :many
-SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id FROM studio_jobs
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id, generation_attempt_id, generation_started_at FROM studio_jobs
 WHERE ($1::text IS NULL OR status = $1)
   AND ($2::uuid IS NULL OR persona_id = $2)
   AND ($3::text IS NULL OR content_type = $3)
@@ -598,6 +608,8 @@ func (q *Queries) ListStudioJobs(ctx context.Context, arg ListStudioJobsParams) 
 			&i.HitlReviewedAt,
 			&i.VoiceID,
 			&i.GenerationTaskID,
+			&i.GenerationAttemptID,
+			&i.GenerationStartedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -611,18 +623,21 @@ func (q *Queries) ListStudioJobs(ctx context.Context, arg ListStudioJobsParams) 
 
 const markStudioJobFailedIfActive = `-- name: MarkStudioJobFailedIfActive :execrows
 UPDATE studio_jobs SET status = 'failed', error_message = $1
-WHERE id = $2 AND status IN ('queued','generating')
+WHERE id = $2 AND status IN ('queued','generating') AND generation_attempt_id = $3
 `
 
 type MarkStudioJobFailedIfActiveParams struct {
 	ErrorMessage *string     `json:"error_message"`
 	ID           pgtype.UUID `json:"id"`
+	AttemptID    pgtype.UUID `json:"attempt_id"`
 }
 
 // Only transitions active-generation states — a late failure must not regress
-// a job that already produced a draft or entered review.
+// a job that already produced a draft or entered review. Fenced on the
+// execution attempt (ADR-076 final hardening): a zombie execution's failure
+// write must not regress a job another execution reclaimed and advanced.
 func (q *Queries) MarkStudioJobFailedIfActive(ctx context.Context, arg MarkStudioJobFailedIfActiveParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markStudioJobFailedIfActive, arg.ErrorMessage, arg.ID)
+	result, err := q.db.Exec(ctx, markStudioJobFailedIfActive, arg.ErrorMessage, arg.ID, arg.AttemptID)
 	if err != nil {
 		return 0, err
 	}
@@ -631,14 +646,18 @@ func (q *Queries) MarkStudioJobFailedIfActive(ctx context.Context, arg MarkStudi
 
 const markStudioJobGeneratingCAS = `-- name: MarkStudioJobGeneratingCAS :execrows
 UPDATE studio_jobs
-SET status = 'generating', generation_task_id = $1
-WHERE id = $2
+SET status = 'generating',
+    generation_task_id = $1,
+    generation_attempt_id = $2,
+    generation_started_at = now()
+WHERE id = $3
   AND (status = 'queued' OR (status = 'generating' AND generation_task_id = $1))
 `
 
 type MarkStudioJobGeneratingCASParams struct {
-	TaskID *string     `json:"task_id"`
-	ID     pgtype.UUID `json:"id"`
+	TaskID    *string     `json:"task_id"`
+	AttemptID pgtype.UUID `json:"attempt_id"`
+	ID        pgtype.UUID `json:"id"`
 }
 
 // Ownership-claim CAS (ADR-076 amendment): claims from 'queued' — first-claim
@@ -646,47 +665,111 @@ type MarkStudioJobGeneratingCASParams struct {
 // re-claims from 'generating' when the executing task already owns the job
 // (asynq task IDs are stable across retries, so error retries and crash
 // redeliveries match; foreign duplicate chains never do). The claim stamps
-// the executing task's ID. 0 rows means another chain owns the job.
+// the task ID, the execution-unique attempt fence, and the start timestamp
+// the staleness sweep measures against. 0 rows means another chain owns it.
 func (q *Queries) MarkStudioJobGeneratingCAS(ctx context.Context, arg MarkStudioJobGeneratingCASParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markStudioJobGeneratingCAS, arg.TaskID, arg.ID)
+	result, err := q.db.Exec(ctx, markStudioJobGeneratingCAS, arg.TaskID, arg.AttemptID, arg.ID)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
 }
 
-const updateStudioJobGenerated = `-- name: UpdateStudioJobGenerated :exec
+const reclaimStaleGeneratingStudioJobs = `-- name: ReclaimStaleGeneratingStudioJobs :many
+UPDATE studio_jobs
+SET status = 'queued', generation_task_id = NULL, generation_attempt_id = NULL,
+    generation_started_at = NULL
+WHERE status = 'generating'
+  AND generation_started_at IS NOT NULL
+  AND generation_started_at < now() - make_interval(mins => $1)
+RETURNING batch_id
+`
+
+// Staleness reclamation (ADR-076 final hardening): a job in 'generating'
+// whose claim is older than the stale threshold is orphaned — the owning
+// task crashed without any retry remaining, or the chain evaporated. Reset
+// to 'queued' with ownership stamps cleared so any future chain claims it
+// cleanly. Safe against false positives because terminal writes are fenced:
+// a merely-slow execution whose job is reclaimed finds its writes bouncing.
+// Returns the affected batch ids so the sweep can re-trigger the fan-out.
+func (q *Queries) ReclaimStaleGeneratingStudioJobs(ctx context.Context, staleMinutes int32) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, reclaimStaleGeneratingStudioJobs, staleMinutes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var batch_id pgtype.UUID
+		if err := rows.Scan(&batch_id); err != nil {
+			return nil, err
+		}
+		items = append(items, batch_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const updateStudioJobGenerated = `-- name: UpdateStudioJobGenerated :execrows
 UPDATE studio_jobs SET draft_content_id = $1, status = 'draft_ready',
        generated_at = now(), ai_generated_at = now(), ai_model = NULLIF($2::text, '')
-WHERE id = $3
+WHERE id = $3 AND status = 'generating' AND generation_attempt_id = $4
 `
 
 type UpdateStudioJobGeneratedParams struct {
 	DraftContentID pgtype.UUID `json:"draft_content_id"`
 	AiModel        string      `json:"ai_model"`
 	ID             pgtype.UUID `json:"id"`
+	AttemptID      pgtype.UUID `json:"attempt_id"`
 }
 
-func (q *Queries) UpdateStudioJobGenerated(ctx context.Context, arg UpdateStudioJobGeneratedParams) error {
-	_, err := q.db.Exec(ctx, updateStudioJobGenerated, arg.DraftContentID, arg.AiModel, arg.ID)
-	return err
+// Fenced (ADR-076 final hardening): the write lands only for the execution
+// that currently owns the claim — a zombie execution's late write bounces
+// instead of corrupting a reclaimed job. Status must still be 'generating':
+// the first transition out is this one, so a mismatch means someone else
+// already advanced the job.
+func (q *Queries) UpdateStudioJobGenerated(ctx context.Context, arg UpdateStudioJobGeneratedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateStudioJobGenerated,
+		arg.DraftContentID,
+		arg.AiModel,
+		arg.ID,
+		arg.AttemptID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const updateStudioJobPublished = `-- name: UpdateStudioJobPublished :exec
+const updateStudioJobPublished = `-- name: UpdateStudioJobPublished :execrows
 UPDATE studio_jobs SET draft_content_id = $1, status = 'published',
        generated_at = now(), ai_generated_at = now(), ai_model = NULLIF($2::text, ''), published_at = now()
-WHERE id = $3
+WHERE id = $3 AND status IN ('generating','draft_ready') AND generation_attempt_id = $4
 `
 
 type UpdateStudioJobPublishedParams struct {
 	DraftContentID pgtype.UUID `json:"draft_content_id"`
 	AiModel        string      `json:"ai_model"`
 	ID             pgtype.UUID `json:"id"`
+	AttemptID      pgtype.UUID `json:"attempt_id"`
 }
 
-func (q *Queries) UpdateStudioJobPublished(ctx context.Context, arg UpdateStudioJobPublishedParams) error {
-	_, err := q.db.Exec(ctx, updateStudioJobPublished, arg.DraftContentID, arg.AiModel, arg.ID)
-	return err
+// Fenced like UpdateStudioJobGenerated. Predecessor is 'generating' (direct
+// auto-publish) or 'draft_ready' (publish after generation) — a zombie whose
+// fence no longer matches bounces either way.
+func (q *Queries) UpdateStudioJobPublished(ctx context.Context, arg UpdateStudioJobPublishedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateStudioJobPublished,
+		arg.DraftContentID,
+		arg.AiModel,
+		arg.ID,
+		arg.AttemptID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateStudioJobReviewed = `-- name: UpdateStudioJobReviewed :exec
@@ -707,19 +790,24 @@ func (q *Queries) UpdateStudioJobReviewed(ctx context.Context, arg UpdateStudioJ
 	return err
 }
 
-const updateStudioJobRoutedToReview = `-- name: UpdateStudioJobRoutedToReview :exec
+const updateStudioJobRoutedToReview = `-- name: UpdateStudioJobRoutedToReview :execrows
 UPDATE studio_jobs SET review_id = $1, status = 'in_review'
-WHERE id = $2
+WHERE id = $2 AND status = 'draft_ready' AND generation_attempt_id = $3
 `
 
 type UpdateStudioJobRoutedToReviewParams struct {
-	ReviewID pgtype.UUID `json:"review_id"`
-	ID       pgtype.UUID `json:"id"`
+	ReviewID  pgtype.UUID `json:"review_id"`
+	ID        pgtype.UUID `json:"id"`
+	AttemptID pgtype.UUID `json:"attempt_id"`
 }
 
-func (q *Queries) UpdateStudioJobRoutedToReview(ctx context.Context, arg UpdateStudioJobRoutedToReviewParams) error {
-	_, err := q.db.Exec(ctx, updateStudioJobRoutedToReview, arg.ReviewID, arg.ID)
-	return err
+// Fenced like UpdateStudioJobGenerated — predecessor is 'draft_ready'.
+func (q *Queries) UpdateStudioJobRoutedToReview(ctx context.Context, arg UpdateStudioJobRoutedToReviewParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateStudioJobRoutedToReview, arg.ReviewID, arg.ID, arg.AttemptID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateStudioJobStatus = `-- name: UpdateStudioJobStatus :exec

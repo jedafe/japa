@@ -8,10 +8,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/arrivalchecklist"
+	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/studio"
 )
@@ -37,29 +40,29 @@ func (s *stubStudioService) DefaultPersonaID(ctx context.Context) (pgtype.UUID, 
 	return pgtype.UUID{}, nil
 }
 
-func (s *stubStudioService) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string) error {
+func (s *stubStudioService) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string, attemptID pgtype.UUID) error {
 	return nil
 }
 
-func (s *stubStudioService) MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error {
+func (s *stubStudioService) MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error {
 	s.generatedCalls++
 	return nil
 }
 
-func (s *stubStudioService) MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID) error {
+func (s *stubStudioService) MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID, attemptID pgtype.UUID) error {
 	s.routedCalls++
 	return nil
 }
 
-func (s *stubStudioService) MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string) (bool, error) {
+func (s *stubStudioService) MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) (bool, error) {
 	return false, nil
 }
 
-func (s *stubStudioService) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error {
+func (s *stubStudioService) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) error {
 	return nil
 }
 
-func (s *stubStudioService) MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error {
+func (s *stubStudioService) MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error {
 	s.publishedCalls++
 	return nil
 }
@@ -82,6 +85,10 @@ func (s *stubStudioService) ShouldAutoPublish(ctx context.Context, contentType, 
 
 func (s *stubStudioService) RunBatch(ctx context.Context, batchID pgtype.UUID) error {
 	return nil
+}
+
+func (s *stubStudioService) ReclaimStaleGenerations(ctx context.Context) (int, error) {
+	return 0, nil
 }
 
 func (s *stubStudioService) EnqueueRefillQueuedBatches(ctx context.Context) (int, error) {
@@ -108,6 +115,49 @@ func (s *stubPersonaResolverSrv) GetAIPersonaByID(ctx context.Context, id pgtype
 
 func (s *stubPersonaResolverSrv) GetPersonaVoiceByID(ctx context.Context, id pgtype.UUID) (gen.PersonaVoice, error) {
 	return gen.PersonaVoice{}, nil
+}
+
+// stubStudioContentService implements studioContentService for tests. The
+// zero value means "no adoptable draft exists" — GetContentByStudioJob
+// returns pgx.ErrNoRows, which is what the vast majority of generations
+// see (adoption is the crash-recovery exception path).
+type stubStudioContentService struct {
+	adoptedRow   gen.GetContentByStudioJobRow
+	adoptedErr   error
+	lookupCalls  int
+	createdRows  []content.CreateContentInput
+	createResult gen.CreateContentRow
+	statuses     []string
+}
+
+func (s *stubStudioContentService) CreateContent(ctx context.Context, input content.CreateContentInput) (gen.CreateContentRow, error) {
+	s.createdRows = append(s.createdRows, input)
+	return s.createResult, nil
+}
+
+func (s *stubStudioContentService) GetContent(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error) {
+	return gen.GetContentByIDRow{}, nil
+}
+
+func (s *stubStudioContentService) GetContentByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.GetContentByStudioJobRow, error) {
+	s.lookupCalls++
+	if s.adoptedErr != nil {
+		return gen.GetContentByStudioJobRow{}, s.adoptedErr
+	}
+	return s.adoptedRow, nil
+}
+
+func (s *stubStudioContentService) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, input content.UpdateContentInput, bypassEditWindow bool) (gen.UpdateContentRow, error) {
+	return gen.UpdateContentRow{}, nil
+}
+
+func (s *stubStudioContentService) UpdateContentStatus(ctx context.Context, id pgtype.UUID, status string) (gen.UpdateContentStatusRow, error) {
+	s.statuses = append(s.statuses, status)
+	return gen.UpdateContentStatusRow{}, nil
+}
+
+func (s *stubStudioContentService) ListContentRevisions(ctx context.Context, contentID pgtype.UUID) ([]gen.ContentRevision, error) {
+	return nil, nil
 }
 
 // stubArrivalGenerator implements arrivalDraftGenerator for tests.
@@ -162,8 +212,9 @@ func TestGenerateJob_ToolTable_SkipHITL_PublishesDirectly(t *testing.T) {
 	perms := &stubBypassChecker{granted: map[string]bool{"agent.skip_hitl": true}}
 
 	a := &studioDraftProcessorAdapter{
-		studio: studioStub,
-		perms:  perms,
+		studio:     studioStub,
+		perms:      perms,
+		contentSvc: &stubStudioContentService{adoptedErr: pgx.ErrNoRows},
 		personaStore: &stubPersonaResolverSrv{persona: gen.GetAIPersonaByIDRow{
 			UserID: mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000bb"),
 		}},
@@ -206,8 +257,9 @@ func TestGenerateJob_ToolTable_RegularUser_RoutesToHITL(t *testing.T) {
 	perms := &stubBypassChecker{granted: map[string]bool{}}
 
 	a := &studioDraftProcessorAdapter{
-		studio: studioStub,
-		perms:  perms,
+		studio:     studioStub,
+		perms:      perms,
+		contentSvc: &stubStudioContentService{adoptedErr: pgx.ErrNoRows},
 		personaStore: &stubPersonaResolverSrv{persona: gen.GetAIPersonaByIDRow{
 			UserID: mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000bb"),
 		}},
@@ -242,8 +294,9 @@ func TestGenerateJob_EnqueuesRefillForBatch(t *testing.T) {
 	perms := &stubBypassChecker{granted: map[string]bool{"agent.skip_hitl": true}}
 
 	a := &studioDraftProcessorAdapter{
-		studio: studioStub,
-		perms:  perms,
+		studio:     studioStub,
+		perms:      perms,
+		contentSvc: &stubStudioContentService{adoptedErr: pgx.ErrNoRows},
 		personaStore: &stubPersonaResolverSrv{persona: gen.GetAIPersonaByIDRow{
 			UserID: mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000bb"),
 		}},
@@ -260,5 +313,145 @@ func TestGenerateJob_EnqueuesRefillForBatch(t *testing.T) {
 	// studio.max_concurrent_jobs stall permanently.
 	if studioStub.refillCalls != 1 {
 		t.Fatalf("refill enqueues = %d, want exactly 1", studioStub.refillCalls)
+	}
+}
+
+// TestGenerateJob_AdoptsPriorDraft pins the ADR-076 final-hardening adoption
+// path: when a prior attempt crashed after committing the contents row but
+// before marking the job, the retried execution adopts the draft — no
+// regeneration, no second contents row — and resumes at post-processing.
+func TestGenerateJob_AdoptsPriorDraft(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000077")
+	draftID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000dd")
+
+	job := studio.Job{
+		ID:          mustUUIDSrv(t, "00000000-0000-0000-0000-000000000010"),
+		PersonaID:   mustUUIDSrv(t, "00000000-0000-0000-0000-000000000020"),
+		ContentType: "discussion",
+		TopicPrompt: "adoption test topic",
+		Status:      "queued",
+		CreatedBy:   userID,
+	}
+
+	studioStub := &stubStudioService{job: job}
+	contentStub := &stubStudioContentService{
+		adoptedRow: gen.GetContentByStudioJobRow{
+			ID:          draftID,
+			Status:      "draft",
+			ContentType: "discussion",
+		},
+	}
+
+	a := &studioDraftProcessorAdapter{
+		studio:     studioStub,
+		perms:      &stubBypassChecker{granted: map[string]bool{}},
+		contentSvc: contentStub,
+		// personaStore deliberately unset: the adoption path returns before
+		// persona resolution — a nil dereference here would prove the
+		// pipeline is doing work the design says it must skip.
+	}
+
+	if err := a.GenerateJob(t.Context(), job.ID); err != nil {
+		t.Fatalf("GenerateJob: %v", err)
+	}
+
+	// No new contents row was created — the whole point of adoption.
+	if len(contentStub.createdRows) != 0 {
+		t.Fatalf("CreateContent calls = %d, want 0 — adoption must not regenerate", len(contentStub.createdRows))
+	}
+
+	// The job advanced to draft_ready carrying the adopted draft.
+	if studioStub.generatedCalls != 1 {
+		t.Errorf("MarkJobGenerated calls = %d, want 1", studioStub.generatedCalls)
+	}
+
+	// Nothing published directly — regular user, no auto-publish.
+	if studioStub.publishedCalls != 0 {
+		t.Errorf("MarkJobPublished calls = %d, want 0", studioStub.publishedCalls)
+	}
+}
+
+// TestGenerateJob_AdoptsPublishedDraftCoversCrashWindow pins the narrow
+// crash window between publishing the row and marking the job: the adopted
+// row is already 'published', so the job closes as published WITHOUT
+// re-running UpdateContentStatus — re-publishing would double-fire the
+// publish side effects (thread mint, federation, notifications).
+func TestGenerateJob_AdoptsPublishedDraftCoversCrashWindow(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000077")
+	draftID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000dd")
+
+	job := studio.Job{
+		ID:          mustUUIDSrv(t, "00000000-0000-0000-0000-000000000010"),
+		PersonaID:   mustUUIDSrv(t, "00000000-0000-0000-0000-000000000020"),
+		ContentType: "discussion",
+		TopicPrompt: "adoption test topic",
+		Status:      "queued",
+		CreatedBy:   userID,
+	}
+
+	studioStub := &stubStudioService{job: job}
+	contentStub := &stubStudioContentService{
+		adoptedRow: gen.GetContentByStudioJobRow{
+			ID:          draftID,
+			Status:      "published",
+			ContentType: "discussion",
+		},
+	}
+
+	a := &studioDraftProcessorAdapter{
+		studio:     studioStub,
+		perms:      &stubBypassChecker{granted: map[string]bool{}},
+		contentSvc: contentStub,
+	}
+
+	if err := a.GenerateJob(t.Context(), job.ID); err != nil {
+		t.Fatalf("GenerateJob: %v", err)
+	}
+
+	if studioStub.publishedCalls != 1 {
+		t.Errorf("MarkJobPublished calls = %d, want 1", studioStub.publishedCalls)
+	}
+
+	// The row was never re-published — side effects fire exactly once.
+	for _, st := range contentStub.statuses {
+		if st == "published" {
+			t.Error("UpdateContentStatus(published) re-ran on an already-published adopted draft")
+		}
+	}
+
+	if len(contentStub.createdRows) != 0 {
+		t.Fatalf("CreateContent calls = %d, want 0", len(contentStub.createdRows))
+	}
+}
+
+// TestGenerateJob_AdoptionLookupFailureIsFatal pins fail-closed semantics:
+// when the adoption lookup itself errors (not ErrNoRows), the task fails
+// and retries rather than risk regenerating over an existing draft.
+func TestGenerateJob_AdoptionLookupFailureIsFatal(t *testing.T) {
+	t.Parallel()
+
+	job := studio.Job{
+		ID:          mustUUIDSrv(t, "00000000-0000-0000-0000-000000000010"),
+		PersonaID:   mustUUIDSrv(t, "00000000-0000-0000-0000-000000000020"),
+		ContentType: "discussion",
+		TopicPrompt: "adoption test topic",
+		Status:      "queued",
+	}
+
+	studioStub := &stubStudioService{job: job}
+	contentStub := &stubStudioContentService{adoptedErr: errors.New("connection reset")}
+
+	a := &studioDraftProcessorAdapter{
+		studio:     studioStub,
+		perms:      &stubBypassChecker{granted: map[string]bool{}},
+		contentSvc: contentStub,
+	}
+
+	if err := a.GenerateJob(t.Context(), job.ID); err == nil {
+		t.Fatal("expected adoption lookup failure to fail the task")
 	}
 }

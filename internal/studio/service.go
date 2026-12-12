@@ -502,6 +502,49 @@ func (s *Service) enqueueGeneration(ctx context.Context, job Job) error {
 	return nil
 }
 
+// ReclaimStaleGenerations is the studio:reclaim_stale sweep body (ADR-076
+// final hardening): resets orphaned generating jobs — crashed on their final
+// retry, or otherwise chain-evaporated — back to queued, then re-triggers
+// the fan-out so they re-dispatch through the normal windowed path. The
+// threshold comes from studio.generation_stale_minutes (default 30).
+// Fencing makes this safe against false positives: a merely-slow execution
+// whose job is reclaimed finds its terminal writes bouncing.
+func (s *Service) ReclaimStaleGenerations(ctx context.Context) (int, error) {
+	staleMinutes := 30
+	if s.settings != nil {
+		staleMinutes = s.settings.GetIntOr(ctx, "studio.generation_stale_minutes", 30)
+	}
+
+	batchIDs, err := s.store.ReclaimStaleGeneratingJobs(ctx, staleMinutes)
+	if err != nil {
+		return 0, fmt.Errorf("studio: reclaim stale: %w", err)
+	}
+
+	if len(batchIDs) == 0 {
+		return 0, nil
+	}
+
+	slog.Warn("studio: reclaiming stale generating jobs", "count", len(batchIDs))
+
+	// Re-trigger the fan-out per affected batch — deduplicated, since one
+	// batch can contribute several orphaned jobs. This is also what makes a
+	// fully idle system self-healing: the sweep is the one trigger that does
+	// not depend on any generation ever completing.
+	seen := map[pgtype.UUID]bool{}
+	for _, batchID := range batchIDs {
+		if seen[batchID] || !batchID.Valid {
+			continue
+		}
+		seen[batchID] = true
+
+		if err := s.EnqueueRunBatch(ctx, batchID); err != nil {
+			slog.Warn("studio: reclaim: run_batch enqueue failed", "batch_id", batchID, "error", err)
+		}
+	}
+
+	return len(batchIDs), nil
+}
+
 // EnqueueRefillQueuedBatches re-triggers studio:run_batch for every batch
 // that still has queued jobs — the refill chain fan-out (ADR-076 refill
 // amendment). The concurrency window is global, so a completing job cannot
@@ -654,30 +697,30 @@ func strPtr(s string) *string { return &s }
 // asynq task ID — error retries and crash redeliveries carry the owning
 // chain's ID, foreign duplicates do not. Returns ErrJobAlreadyGenerating
 // when another chain owns the job.
-func (s *Service) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string) error {
-	return s.store.MarkJobGeneratingCAS(ctx, jobID, taskID)
+func (s *Service) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string, attemptID pgtype.UUID) error {
+	return s.store.MarkJobGeneratingCAS(ctx, jobID, taskID, attemptID)
 }
 
 // MarkJobGenerated sets the draft_content_id and status to 'draft_ready'
 // after the AI gateway has produced the draft content (ADR-076 §2 step 7).
 // aiModel is the provider model that generated the draft (ADR-088).
-func (s *Service) MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error {
-	return s.store.UpdateJobGenerated(ctx, jobID, draftContentID, aiModel)
+func (s *Service) MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error {
+	return s.store.UpdateJobGenerated(ctx, jobID, draftContentID, aiModel, attemptID)
 }
 
 // MarkJobRoutedToReview sets the review_id and status to 'in_review' after
 // the draft has been routed to the content_reviews HITL queue (ADR-076 §2
 // step 8). Called after MarkJobGenerated once the review row exists.
-func (s *Service) MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID) error {
-	return s.store.UpdateJobRoutedToReview(ctx, jobID, reviewID)
+func (s *Service) MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID, attemptID pgtype.UUID) error {
+	return s.store.UpdateJobRoutedToReview(ctx, jobID, reviewID, attemptID)
 }
 
 // MarkJobFailed sets a job's status to 'failed' with an error message.
 // The transition is guarded: it only applies while the job is still in an
 // active generation state, so a late failure from a redelivered task cannot
 // regress a job that already produced a draft or entered review.
-func (s *Service) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error {
-	_, err := s.store.MarkJobFailedIfActive(ctx, jobID, errMsg)
+func (s *Service) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) error {
+	_, err := s.store.MarkJobFailedIfActive(ctx, jobID, errMsg, attemptID)
 	return err
 }
 
@@ -686,15 +729,15 @@ func (s *Service) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg s
 // closure needs this to decide whether the campaign-item sync must fire —
 // on a success exit the job is already terminal and the item was synced
 // through the success path.
-func (s *Service) MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string) (bool, error) {
-	return s.store.MarkJobFailedIfActive(ctx, jobID, errMsg)
+func (s *Service) MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) (bool, error) {
+	return s.store.MarkJobFailedIfActive(ctx, jobID, errMsg, attemptID)
 }
 
 // MarkJobPublished marks a job's draft as auto-published (status='published').
 // Used for content types in studio.auto_publish_types (§75).
 // aiModel is the provider model that generated the draft (ADR-088).
-func (s *Service) MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error {
-	return s.store.UpdateJobPublished(ctx, jobID, draftContentID, aiModel)
+func (s *Service) MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error {
+	return s.store.UpdateJobPublished(ctx, jobID, draftContentID, aiModel, attemptID)
 }
 
 // PublishToolTableDraft publishes a routed tool-table draft directly,

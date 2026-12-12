@@ -987,6 +987,10 @@ type GenerateDraftRequest struct {
 	VisaCategory       string `json:"visa_category"`
 	Profession         string `json:"profession"`
 	Prompt             string `json:"prompt"`
+	// StudioJobID links the generated draft to the studio job that produced
+	// it (ADR-076 final hardening) — the draft-adoption lookup key. Zero for
+	// non-studio callers.
+	StudioJobID pgtype.UUID `json:"-"`
 }
 
 // GenerateDraftResponse is the response from Content Agent draft generation.
@@ -1069,6 +1073,7 @@ func (s *Service) GenerateDraft(ctx context.Context, authorID pgtype.UUID, input
 		Status:      content.StatusDraft,
 		Visibility:  content.VisibilityPublic,
 		GeoSpaceID:  destSpaceID,
+		StudioJobID: input.StudioJobID,
 	})
 	if err != nil {
 		return GenerateDraftResponse{}, fmt.Errorf("story: generate draft: create content: %w", err)

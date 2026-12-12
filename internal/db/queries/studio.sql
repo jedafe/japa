@@ -41,9 +41,11 @@ WHERE (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
 
 -- name: MarkStudioJobFailedIfActive :execrows
 -- Only transitions active-generation states — a late failure must not regress
--- a job that already produced a draft or entered review.
+-- a job that already produced a draft or entered review. Fenced on the
+-- execution attempt (ADR-076 final hardening): a zombie execution's failure
+-- write must not regress a job another execution reclaimed and advanced.
 UPDATE studio_jobs SET status = 'failed', error_message = @error_message
-WHERE id = @id AND status IN ('queued','generating');
+WHERE id = @id AND status IN ('queued','generating') AND generation_attempt_id = @attempt_id;
 
 -- name: UpdateStudioJobStatus :exec
 UPDATE studio_jobs SET status = @status, error_message = @error_message WHERE id = @id;
@@ -54,25 +56,38 @@ UPDATE studio_jobs SET status = @status, error_message = @error_message WHERE id
 -- re-claims from 'generating' when the executing task already owns the job
 -- (asynq task IDs are stable across retries, so error retries and crash
 -- redeliveries match; foreign duplicate chains never do). The claim stamps
--- the executing task's ID. 0 rows means another chain owns the job.
+-- the task ID, the execution-unique attempt fence, and the start timestamp
+-- the staleness sweep measures against. 0 rows means another chain owns it.
 UPDATE studio_jobs
-SET status = 'generating', generation_task_id = @task_id
+SET status = 'generating',
+    generation_task_id = @task_id,
+    generation_attempt_id = @attempt_id,
+    generation_started_at = now()
 WHERE id = @id
   AND (status = 'queued' OR (status = 'generating' AND generation_task_id = @task_id));
 
--- name: UpdateStudioJobGenerated :exec
+-- name: UpdateStudioJobGenerated :execrows
+-- Fenced (ADR-076 final hardening): the write lands only for the execution
+-- that currently owns the claim — a zombie execution's late write bounces
+-- instead of corrupting a reclaimed job. Status must still be 'generating':
+-- the first transition out is this one, so a mismatch means someone else
+-- already advanced the job.
 UPDATE studio_jobs SET draft_content_id = @draft_content_id, status = 'draft_ready',
        generated_at = now(), ai_generated_at = now(), ai_model = NULLIF(@ai_model::text, '')
-WHERE id = @id;
+WHERE id = @id AND status = 'generating' AND generation_attempt_id = @attempt_id;
 
--- name: UpdateStudioJobRoutedToReview :exec
+-- name: UpdateStudioJobRoutedToReview :execrows
+-- Fenced like UpdateStudioJobGenerated — predecessor is 'draft_ready'.
 UPDATE studio_jobs SET review_id = @review_id, status = 'in_review'
-WHERE id = @id;
+WHERE id = @id AND status = 'draft_ready' AND generation_attempt_id = @attempt_id;
 
--- name: UpdateStudioJobPublished :exec
+-- name: UpdateStudioJobPublished :execrows
+-- Fenced like UpdateStudioJobGenerated. Predecessor is 'generating' (direct
+-- auto-publish) or 'draft_ready' (publish after generation) — a zombie whose
+-- fence no longer matches bounces either way.
 UPDATE studio_jobs SET draft_content_id = @draft_content_id, status = 'published',
        generated_at = now(), ai_generated_at = now(), ai_model = NULLIF(@ai_model::text, ''), published_at = now()
-WHERE id = @id;
+WHERE id = @id AND status IN ('generating','draft_ready') AND generation_attempt_id = @attempt_id;
 
 -- name: ListStudioBatches :many
 SELECT id, name, description, created_by, created_at
@@ -156,3 +171,19 @@ SELECT * FROM studio_jobs
 WHERE batch_id = @batch_id AND status = 'queued'
 ORDER BY created_at ASC
 LIMIT @lim;
+
+-- name: ReclaimStaleGeneratingStudioJobs :many
+-- Staleness reclamation (ADR-076 final hardening): a job in 'generating'
+-- whose claim is older than the stale threshold is orphaned — the owning
+-- task crashed without any retry remaining, or the chain evaporated. Reset
+-- to 'queued' with ownership stamps cleared so any future chain claims it
+-- cleanly. Safe against false positives because terminal writes are fenced:
+-- a merely-slow execution whose job is reclaimed finds its writes bouncing.
+-- Returns the affected batch ids so the sweep can re-trigger the fan-out.
+UPDATE studio_jobs
+SET status = 'queued', generation_task_id = NULL, generation_attempt_id = NULL,
+    generation_started_at = NULL
+WHERE status = 'generating'
+  AND generation_started_at IS NOT NULL
+  AND generation_started_at < now() - make_interval(mins => @stale_minutes)
+RETURNING batch_id;

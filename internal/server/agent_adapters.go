@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -279,17 +280,17 @@ func (b *agentContentUpdaterBridge) update(ctx context.Context, contentID, edite
 	}
 
 	row, err := b.svc.UpdateContent(ctx, contentID, editedBy, content.UpdateContentInput{
-		Title:           derefStr(input.Title),
-		Slug:            derefStr(input.Slug),
-		Body:            derefStr(input.Body),
-		AuthorID:        authorID,
-		FieldValues:     fieldValues,
-		GeoSpaceID:      geoSpaceID,
-		Status:          derefStr(input.Status),
-		MetaTitle:       input.MetaTitle,
-		MetaDescription: input.MetaDescription,
-		OgImageUrl:      input.OgImageURL,
-		SeoIndexable:    input.SeoIndexable,
+		Title:                derefStr(input.Title),
+		Slug:                 derefStr(input.Slug),
+		Body:                 derefStr(input.Body),
+		AuthorID:             authorID,
+		FieldValues:          fieldValues,
+		GeoSpaceID:           geoSpaceID,
+		Status:               derefStr(input.Status),
+		MetaTitle:            input.MetaTitle,
+		MetaDescription:      input.MetaDescription,
+		OgImageUrl:           input.OgImageURL,
+		SeoIndexable:         input.SeoIndexable,
 		FeaturedImageID:      featuredImageID,
 		ClearFeaturedImageID: input.ClearFeaturedImage,
 		Visibility:           derefStr(input.Visibility),
@@ -1445,9 +1446,21 @@ type intelRecordLoader interface {
 	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
 }
 
+// studioContentService is the subset of *content.Service the studio
+// generation pipeline depends on — narrow so tests can stub it (the
+// adoption path in particular must be exercisable without a database).
+type studioContentService interface {
+	CreateContent(ctx context.Context, input content.CreateContentInput) (gen.CreateContentRow, error)
+	GetContent(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
+	GetContentByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.GetContentByStudioJobRow, error)
+	UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, input content.UpdateContentInput, bypassEditWindow bool) (gen.UpdateContentRow, error)
+	UpdateContentStatus(ctx context.Context, id pgtype.UUID, status string) (gen.UpdateContentStatusRow, error)
+	ListContentRevisions(ctx context.Context, contentID pgtype.UUID) ([]gen.ContentRevision, error)
+}
+
 type studioDraftProcessorAdapter struct {
 	studio       studioProcessorService
-	contentSvc   *content.Service
+	contentSvc   studioContentService
 	aiStore      *ai.Store
 	personaStore personaUserIDResolver
 	dispatcher   aiDispatcherPort
@@ -1571,16 +1584,17 @@ func isToolTableType(contentType string) bool {
 type studioProcessorService interface {
 	GetJob(ctx context.Context, id pgtype.UUID) (studio.Job, error)
 	DefaultPersonaID(ctx context.Context) (pgtype.UUID, error)
-	MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string) error
-	MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error
-	MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID) error
-	MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error
-	MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string) (bool, error)
-	MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error
+	MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string, attemptID pgtype.UUID) error
+	MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error
+	MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID, attemptID pgtype.UUID) error
+	MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) error
+	MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) (bool, error)
+	MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error
 	PublishToolTableDraft(ctx context.Context, actorID pgtype.UUID, targetTable string, targetID pgtype.UUID) error
 	ShouldAutoPublish(ctx context.Context, contentType, guideCategory string) bool
 	RunBatch(ctx context.Context, batchID pgtype.UUID) error
 	EnqueueRefillQueuedBatches(ctx context.Context) (int, error)
+	ReclaimStaleGenerations(ctx context.Context) (int, error)
 	RetryFailed(ctx context.Context, jobID pgtype.UUID) error
 	RetryBatchFailed(ctx context.Context, batchID pgtype.UUID) (int, error)
 }
@@ -1588,6 +1602,12 @@ type studioProcessorService interface {
 // RunBatch delegates to the studio service.
 func (a *studioDraftProcessorAdapter) RunBatch(ctx context.Context, batchID pgtype.UUID) error {
 	return a.studio.RunBatch(ctx, batchID)
+}
+
+// ReclaimStaleGenerations delegates to the studio service — the
+// studio:reclaim_stale sweep body.
+func (a *studioDraftProcessorAdapter) ReclaimStaleGenerations(ctx context.Context) (int, error) {
+	return a.studio.ReclaimStaleGenerations(ctx)
 }
 
 // RetryFailed delegates to the studio service.
@@ -1627,8 +1647,13 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	// asynq there is no ID (empty string): first claims still work, and since
 	// non-asynq invocations have no retry machinery the degraded reclaim
 	// semantics never matter in practice.
+	// The execution fence: unique per execution, stamped at claim, carried by
+	// every terminal write. A zombie execution (partitioned but alive, or
+	// superseded by staleness reclamation) finds its writes bouncing — the
+	// job's state machine belongs to whichever execution last claimed it.
+	attemptID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 	taskID, _ := asynq.GetTaskID(ctx)
-	if err := a.studio.MarkJobGenerating(ctx, jobID, taskID); err != nil {
+	if err := a.studio.MarkJobGenerating(ctx, jobID, taskID, attemptID); err != nil {
 		if errors.Is(err, studio.ErrJobAlreadyGenerating) {
 			slog.Info("studio: generate: job already claimed by another worker, skipping", "job_id", jobID)
 			return nil
@@ -1679,7 +1704,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 			defer cancel()
 
 			msg := "generation retries exhausted"
-			marked, err := a.studio.MarkJobFailedIfActive(fctx, jobID, msg)
+			marked, err := a.studio.MarkJobFailedIfActive(fctx, jobID, msg, attemptID)
 			if err != nil {
 				slog.Warn("studio: generate: retry-exhaustion closure failed", "job_id", jobID, "error", err)
 				return
@@ -1701,11 +1726,67 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 		return nil
 	}
 
+	// Draft adoption (ADR-076 final hardening): a prior attempt may have
+	// crashed after the atomic CreateContent commit but before marking the
+	// job — the window the re-check above cannot see, because the job row
+	// never learned the draft's ID. The contents row is complete by
+	// construction (the create commits atomically), so adopt it and resume
+	// at post-processing instead of burning duplicate provider spend and
+	// orphaning the row. Fail-closed on lookup errors: a regeneration
+	// would duplicate the draft, so the task retries instead.
+	adopted, aerr := a.contentSvc.GetContentByStudioJob(ctx, jobID)
+	if aerr != nil && !errors.Is(aerr, pgx.ErrNoRows) {
+		return fmt.Errorf("studio: generate: adoption lookup: %w", aerr)
+	}
+	if aerr == nil {
+		slog.Info("studio: generate: adopting prior attempt's draft", "job_id", jobID, "content_id", adopted.ID, "content_status", adopted.Status)
+
+		// Rebuild the provenance field values — deterministic from the
+		// job row, so the adoption path carries exactly what a fresh
+		// generation would have produced.
+		adoptedProvenance := map[string]any{
+			"ai_generated":    true,
+			"ai_persona_id":   job.PersonaID.String(),
+			"source":          "studio",
+			"original_prompt": job.TopicPrompt,
+		}
+		if len(job.TargetTags) > 0 {
+			adoptedProvenance["target_tags"] = job.TargetTags
+		}
+
+		adoptedFvJSON, merr := json.Marshal(map[string]any{"_ai_provenance": adoptedProvenance})
+		if merr != nil {
+			return fmt.Errorf("studio: generate: encode adopted field values: %w", merr)
+		}
+
+		// A prior attempt that crashed between publishing the row and
+		// marking the job leaves status='published' — re-publishing would
+		// double-fire the publish side effects (thread mint, federation,
+		// notifications), so close the job out directly instead.
+		if adopted.Status == "published" {
+			if err := a.studio.MarkJobPublished(ctx, jobID, adopted.ID, "", attemptID); err != nil {
+				if errors.Is(err, studio.ErrJobFenceBounced) {
+					slog.Info("studio: generate: fence bounced on adopted publish close, another execution owns the job", "job_id", jobID)
+					return nil
+				}
+
+				return fmt.Errorf("studio: generate: mark adopted published: %w", err)
+			}
+
+			a.syncCampaignItem(ctx, jobID, "published", adopted.ID, pgtype.UUID{}, nil)
+			a.transitionIntelRecordOnPublish(ctx, job.IntelRecordID)
+
+			return nil
+		}
+
+		return a.completeContentsDraft(ctx, job, adopted.ID, "", adoptedFvJSON, attemptID)
+	}
+
 	// 2. Resolve the persona's backing user (the author) + voice prompt.
 	persona, err := a.personaStore.GetAIPersonaByID(ctx, job.PersonaID)
 	if err != nil {
 		msg := "persona not found: " + err.Error()
-		_ = a.studio.MarkJobFailed(ctx, jobID, msg)
+		_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
 		a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
 
 		return fmt.Errorf("studio: generate: resolve persona: %w", err)
@@ -1731,7 +1812,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 		generated, model, gerr := a.studioGenerateBody(ctx, job, persona, extractionContext)
 		if gerr != nil {
 			msg := "AI generation failed: " + gerr.Error()
-			_ = a.studio.MarkJobFailed(ctx, jobID, msg)
+			_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
 			a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
 
 			if errors.Is(gerr, ai.ErrNoProviders) {
@@ -1767,7 +1848,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	fvJSON, err := json.Marshal(fieldValues)
 	if err != nil {
 		msg := "encode field values: " + err.Error()
-		_ = a.studio.MarkJobFailed(ctx, jobID, msg)
+		_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
 		a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
 
 		return fmt.Errorf("studio: generate: encode field values: %w", err)
@@ -1799,12 +1880,21 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 				if perr != nil {
 					slog.Warn("studio: generate: skip_hitl publish failed, routing to review", "job_id", jobID, "draft_id", draftID, "target_table", targetTable, "error", perr)
 				} else {
-					if err := a.studio.MarkJobPublished(ctx, jobID, draftID, aiModel); err != nil {
+					if err := a.studio.MarkJobPublished(ctx, jobID, draftID, aiModel, attemptID); err != nil {
+						if errors.Is(err, studio.ErrJobFenceBounced) {
+							slog.Info("studio: generate: fence bounced on tool-table publish, another execution owns the job", "job_id", jobID)
+							return nil
+						}
+
 						slog.Warn("studio: generate: mark job published failed", "job_id", jobID, "error", err)
 					} else {
 						a.syncCampaignItem(ctx, jobID, "published", draftID, pgtype.UUID{}, nil)
 					}
 
+					// The publish side effect already committed, so the
+					// intel record transitions even when the job-row
+					// bookkeeping failed — the record must reflect what
+					// actually went live.
 					a.transitionIntelRecordOnPublish(ctx, job.IntelRecordID)
 					slog.Info("studio: generate: tool-table draft auto-published via agent.skip_hitl", "job_id", jobID, "draft_id", draftID, "target_table", targetTable)
 
@@ -1814,13 +1904,19 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 
 			// Mark generated (draft_ready) before routing — a failure here
 			// is fatal so the task retries rather than leaving a draft
-			// orphaned in 'generating'.
-			if err := a.studio.MarkJobGenerated(ctx, jobID, draftID, aiModel); err != nil {
+			// orphaned in 'generating'. A fence bounce is the opposite:
+			// another execution owns the job, so this one stops cleanly.
+			if err := a.studio.MarkJobGenerated(ctx, jobID, draftID, aiModel, attemptID); err != nil {
+				if errors.Is(err, studio.ErrJobFenceBounced) {
+					slog.Info("studio: generate: fence bounced on mark generated, another execution owns the job", "job_id", jobID)
+					return nil
+				}
+
 				return fmt.Errorf("studio: generate: mark generated: %w", err)
 			}
 
 			a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil)
-			a.routeToHITL(ctx, jobID, draftID, targetTable, job.ContentType, aiModel, fvJSON)
+			a.routeToHITL(ctx, jobID, draftID, targetTable, job.ContentType, aiModel, fvJSON, attemptID)
 
 			return nil
 		}
@@ -1838,15 +1934,26 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 		FieldValues:   fvJSON,
 		Status:        "draft",
 		GuideCategory: job.GuideCategory,
+		StudioJobID:   jobID,
 	})
 	if err != nil {
 		msg := "create content: " + err.Error()
-		_ = a.studio.MarkJobFailed(ctx, jobID, msg)
+		_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
 		a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
 
 		return fmt.Errorf("studio: generate: create content: %w", err)
 	}
 
+	return a.completeContentsDraft(ctx, job, row.ID, aiModel, fvJSON, attemptID)
+}
+
+// completeContentsDraft is the shared post-processing tail for a contents-table
+// draft: route to HITL review (source='studio') or auto-publish low-stakes,
+// then close the job out. Both the normal path (freshly created row) and the
+// adoption path (a prior attempt's row, ADR-076 final hardening) funnel
+// through here so the routing decision is identical either way.
+func (a *studioDraftProcessorAdapter) completeContentsDraft(ctx context.Context, job studio.Job, draftID pgtype.UUID, aiModel string, fvJSON []byte, attemptID pgtype.UUID) error {
+	jobID := job.ID
 	// 6. Route to HITL review (source='studio') OR auto-publish low-stakes.
 	// Jobs created by actors holding agent.skip_hitl bypass the review queue
 	// and publish directly (same code path as auto-publish — a publish
@@ -1854,42 +1961,57 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	skipHITL := a.perms != nil && job.CreatedBy.Valid &&
 		a.perms.HasPermission(ctx, job.CreatedBy, "agent.skip_hitl")
 	if skipHITL || a.studio.ShouldAutoPublish(ctx, job.ContentType, derefStr(job.GuideCategory)) {
-		if _, perr := a.contentSvc.UpdateContentStatus(ctx, row.ID, "published"); perr != nil {
-			slog.Warn("studio: generate: auto-publish failed, routing to review", "job_id", jobID, "content_id", row.ID, "error", perr)
+		if _, perr := a.contentSvc.UpdateContentStatus(ctx, draftID, "published"); perr != nil {
+			slog.Warn("studio: generate: auto-publish failed, routing to review", "job_id", jobID, "content_id", draftID, "error", perr)
 
 			// Mark generated (draft_ready) before routing so the job
 			// carries draft_content_id into review — the same contract
 			// the normal path follows.
-			if err := a.studio.MarkJobGenerated(ctx, jobID, row.ID, aiModel); err != nil {
+			if err := a.studio.MarkJobGenerated(ctx, jobID, draftID, aiModel, attemptID); err != nil {
+				if errors.Is(err, studio.ErrJobFenceBounced) {
+					slog.Info("studio: generate: fence bounced on mark generated, another execution owns the job", "job_id", jobID)
+					return nil
+				}
+
 				return fmt.Errorf("studio: generate: mark generated: %w", err)
 			}
 
-			a.syncCampaignItem(ctx, jobID, "draft_ready", row.ID, pgtype.UUID{}, nil)
-			a.routeToHITL(ctx, jobID, row.ID, "contents", job.ContentType, aiModel, fvJSON)
+			a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil)
+			a.routeToHITL(ctx, jobID, draftID, "contents", job.ContentType, aiModel, fvJSON, attemptID)
 
 			return nil
 		}
 
-		if err := a.studio.MarkJobPublished(ctx, jobID, row.ID, aiModel); err != nil {
+		if err := a.studio.MarkJobPublished(ctx, jobID, draftID, aiModel, attemptID); err != nil {
+			if errors.Is(err, studio.ErrJobFenceBounced) {
+				slog.Info("studio: generate: fence bounced on auto-publish close, another execution owns the job", "job_id", jobID)
+				return nil
+			}
+
 			slog.Warn("studio: generate: mark job published failed", "job_id", jobID, "error", err)
 		} else {
-			a.syncCampaignItem(ctx, jobID, "published", row.ID, pgtype.UUID{}, nil)
+			a.syncCampaignItem(ctx, jobID, "published", draftID, pgtype.UUID{}, nil)
 		}
 		// Transition the linked intel_record to 'published' (§75: "On
 		// successful publish the linked intel_records row transitions to
 		// status='published'").
 		a.transitionIntelRecordOnPublish(ctx, job.IntelRecordID)
-		slog.Info("studio: generate: auto-published", "job_id", jobID, "content_id", row.ID)
+		slog.Info("studio: generate: auto-published", "job_id", jobID, "content_id", draftID)
 
 		return nil
 	}
 
 	// Step 7 (ADR-076 §2): mark draft_ready with the draft_content_id.
-	if err := a.studio.MarkJobGenerated(ctx, jobID, row.ID, aiModel); err != nil {
+	if err := a.studio.MarkJobGenerated(ctx, jobID, draftID, aiModel, attemptID); err != nil {
+		if errors.Is(err, studio.ErrJobFenceBounced) {
+			slog.Info("studio: generate: fence bounced on mark generated, another execution owns the job", "job_id", jobID)
+			return nil
+		}
+
 		return fmt.Errorf("studio: generate: mark generated: %w", err)
 	}
 
-	a.syncCampaignItem(ctx, jobID, "draft_ready", row.ID, pgtype.UUID{}, nil)
+	a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil)
 
 	// Step 8 (ADR-076 §2): route to the HITL review queue.
 	// NOTE: this path is the contents-creation fallback. Tool-table types
@@ -1897,9 +2019,10 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	// above (via tryToolTableRouting → routeToHITL). When we reach here
 	// the draft row lives in `contents`, so target_table must always be
 	// 'contents' — even for tool-table content types that fell back.
-	a.routeToHITL(ctx, jobID, row.ID, "contents", job.ContentType, aiModel, fvJSON)
+	a.routeToHITL(ctx, jobID, draftID, "contents", job.ContentType, aiModel, fvJSON, attemptID)
 
 	return nil
+
 }
 
 // RegenerateFromSource rewrites an existing contents row from the latest
@@ -2392,6 +2515,7 @@ func (a *studioDraftProcessorAdapter) tryToolTableRouting(
 			DestinationSpaceID: destSpaceStr,
 			VisaCategory:       visaCat,
 			Prompt:             promptWithCtx,
+			StudioJobID:        jobID,
 		})
 		if err != nil {
 			slog.Warn("studio: story routing failed, falling back to contents", "job_id", jobID, "error", err)
@@ -2430,6 +2554,7 @@ func (a *studioDraftProcessorAdapter) routeToHITL(
 	jobID, draftID pgtype.UUID,
 	targetTable, contentType, aiModel string,
 	fvJSON []byte,
+	attemptID pgtype.UUID,
 ) {
 	if a.aiStore == nil {
 		return
@@ -2448,7 +2573,7 @@ func (a *studioDraftProcessorAdapter) routeToHITL(
 		return
 	}
 
-	if err := a.studio.MarkJobRoutedToReview(ctx, jobID, review.ID); err != nil {
+	if err := a.studio.MarkJobRoutedToReview(ctx, jobID, review.ID, attemptID); err != nil {
 		slog.Warn("studio: generate: mark routed to review failed", "job_id", jobID, "review_id", review.ID, "error", err)
 		return
 	}

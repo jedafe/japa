@@ -208,6 +208,10 @@ func (s *stubStudioProcessor) RetryBatchFailed(_ context.Context, _ pgtype.UUID)
 	return 0, nil
 }
 
+func (s *stubStudioProcessor) ReclaimStaleGenerations(_ context.Context) (int, error) {
+	return 0, nil
+}
+
 func (s *stubStudioProcessor) GenerateJob(_ context.Context, _ pgtype.UUID) error {
 	return nil
 }

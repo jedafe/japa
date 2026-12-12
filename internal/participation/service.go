@@ -449,14 +449,16 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 		payload    []byte
 	)
 
-	err := s.db.Reader.QueryRow(ctx, `SELECT cr.content_id, cr.reviewer_user_id, cr.status,
-		        c.author_id, COALESCE(cr.persona_payload::text, cr.feedback)::bytea
-		 FROM content_reviews cr
-		 JOIN contents c ON c.id = cr.content_id
-		 WHERE cr.id = $1 AND cr.source = 'persona_action'`, actionID).Scan(&contentID, &reviewerID, &status, &authorID, &payload)
+	action, err := gen.New(s.db.Reader).GetPersonaActionForDispatch(ctx, actionID)
 	if err != nil {
 		return fmt.Errorf("participation: load action: %w", err)
 	}
+
+	contentID = action.ContentID
+	reviewerID = action.ReviewerUserID
+	status = action.Status
+	authorID = action.AuthorID
+	payload = action.Payload
 
 	if status != "approved" {
 		slog.Info("participation: dispatch_action: action not approved, skipping", "action_id", actionID, "status", status)
@@ -486,14 +488,12 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 	// edge purge fires here — clears any cached 404/draft response at the
 	// content URL the moment the orchestration publishes it.
 	publishContent := func(id pgtype.UUID) error {
-		var slug, cType string
-		err := s.db.Writer.QueryRow(ctx, `UPDATE contents SET status = 'published', published_at = now()
-			 WHERE id = $1 RETURNING slug, content_type`, id).Scan(&slug, &cType)
+		pub, err := gen.New(s.db.Writer).PublishContentReturningType(ctx, id)
 		if err != nil {
 			return err
 		}
 
-		cdn.PurgeContentDetail(ctx, id.String(), cType, slug)
+		cdn.PurgeContentDetail(ctx, id.String(), pub.ContentType, pub.Slug)
 
 		return nil
 	}
@@ -526,9 +526,12 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 		_ = spaceID.Scan(p.TargetSpaceID)
 		title := "Community question"
 		slug := fmt.Sprintf("persona-%d", time.Now().UnixNano())
-		if err := s.db.Reader.QueryRow(ctx, `SELECT title, slug FROM contents WHERE id = $1`, contentID).Scan(&title, &slug); err != nil {
-			return fmt.Errorf("participation: load forum question backing content: %w", err)
+		backing, berr := gen.New(s.db.Reader).GetContentTitleSlug(ctx, contentID)
+		if berr != nil {
+			return fmt.Errorf("participation: load forum question backing content: %w", berr)
 		}
+		title = backing.Title
+		slug = backing.Slug
 
 		threadID, derr := s.dispatcher.CreateForumThread(ctx, authorID, contentID, spaceID, title, slug, p.Body)
 		if derr != nil {
@@ -554,7 +557,7 @@ func (s *Service) DispatchAction(ctx context.Context, actionID pgtype.UUID) erro
 	}
 
 	if !carrierIsPublishedContent(p.ActionType) {
-		if _, err := s.db.Writer.Exec(ctx, `UPDATE contents SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL`, contentID); err != nil {
+		if err := gen.New(s.db.Writer).SoftDeleteContentCarrier(ctx, contentID); err != nil {
 			slog.Warn("participation: carrier cleanup failed", "content_id", contentID, "error", err)
 		}
 	}
@@ -595,9 +598,9 @@ func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPa
 		// Look up the forum thread by the target content's content_id.
 		var threadID pgtype.UUID
 
-		err := s.db.Reader.QueryRow(ctx, `SELECT id FROM forum_threads WHERE content_id = $1`, targetContentID).Scan(&threadID)
-		if err != nil {
-			return "", pgtype.UUID{}, fmt.Errorf("participation: find forum thread for answer: %w", err)
+		threadID, terr := gen.New(s.db.Reader).GetForumThreadIDByContent(ctx, targetContentID)
+		if terr != nil {
+			return "", pgtype.UUID{}, fmt.Errorf("participation: find forum thread for answer: %w", terr)
 		}
 
 		replyID, err := s.dispatcher.CreateForumReply(ctx, personaUserID, threadID, payload.Body)
@@ -623,10 +626,10 @@ func (s *Service) dispatchNonContentAction(ctx context.Context, payload actionPa
 		// and an Asynq redelivery after a partially successful first attempt must
 		// not create a duplicate submission. Reuse the existing row as the action
 		// result in either case.
-		var existingSubmissionID pgtype.UUID
-		existingErr := s.db.Reader.QueryRow(ctx, `SELECT id FROM form_submissions
-			 WHERE form_id = $1 AND user_id = $2
-			 ORDER BY created_at DESC LIMIT 1`, targetFormID, personaUserID).Scan(&existingSubmissionID)
+		existingSubmissionID, existingErr := gen.New(s.db.Reader).GetLatestFormSubmission(ctx, gen.GetLatestFormSubmissionParams{
+			FormID: targetFormID,
+			UserID: personaUserID,
+		})
 		switch {
 		case existingErr == nil && existingSubmissionID.Valid:
 			return "form_submission", existingSubmissionID, nil
@@ -708,21 +711,14 @@ func (s *Service) SweepActivePersonas(ctx context.Context) error {
 	}
 
 	// Query all active personas across all platforms.
-	rows, err := s.db.Reader.Query(ctx, `SELECT id FROM ai_personas WHERE status = 'active'`)
+	personaIDs, err := gen.New(s.db.Reader).ListActivePersonaIDs(ctx)
 	if err != nil {
 		return fmt.Errorf("participation: sweep: query active personas: %w", err)
 	}
-	defer rows.Close()
 
 	count := 0
 
-	for rows.Next() {
-		var personaID pgtype.UUID
-		if err := rows.Scan(&personaID); err != nil {
-			slog.Warn("participation: sweep: scan persona id", "error", err)
-			continue
-		}
-
+	for _, personaID := range personaIDs {
 		payload, err := json.Marshal(map[string]string{"persona_id": personaID.String()})
 		if err != nil {
 			slog.Warn("participation: sweep: marshal payload", "error", err)
@@ -739,7 +735,7 @@ func (s *Service) SweepActivePersonas(ctx context.Context) error {
 
 	slog.Info("participation: sweep: enqueued run_activity tasks", "count", count, "interval_min", intervalMinutes)
 
-	return rows.Err()
+	return nil
 }
 
 // eligibleContent is a minimal content row for candidate selection.
@@ -774,19 +770,28 @@ func (s *Service) loadPersona(ctx context.Context, personaID pgtype.UUID) (perso
 
 	var profileName string
 
-	err := s.db.Reader.QueryRow(ctx, `SELECT ap.id, ap.user_id, ap.profile_id, ap.disclosure_mode,
-		        ap.autonomy_mode, COALESCE(ap.voice_prompt, pv.voice_prompt) AS voice_prompt,
-		        ap.activity_policy, ap.status, ap.created_by, ap.created_at, ap.updated_at,
-		        COALESCE(up.display_name, u.username) AS profile_name
-		 FROM ai_personas ap
-		 JOIN users u ON u.id = ap.user_id
-		 LEFT JOIN user_profiles up ON up.user_id = u.id
-		 LEFT JOIN persona_voices pv ON pv.id = ap.voice_id
-		 WHERE ap.id = $1`, personaID).Scan(&p.ID, &userID, &profileID, &p.DisclosureMode,
-		&p.AutonomyMode, &voicePrompt, &activityPolicy, &p.Status, &createdBy,
-		&createdAt, &updatedAt, &profileName)
+	row, err := gen.New(s.db.Reader).GetPersonaDetailForOrchestration(ctx, personaID)
 	if err != nil {
 		return p, err
+	}
+
+	p.ID = row.ID.String()
+	userID = row.UserID
+	profileID = row.ProfileID
+	p.DisclosureMode = row.DisclosureMode
+	p.AutonomyMode = row.AutonomyMode
+	activityPolicy = row.ActivityPolicy
+	p.Status = row.Status
+	createdBy = row.CreatedBy
+	createdAt = row.CreatedAt.Time
+	updatedAt = row.UpdatedAt.Time
+	profileName = row.ProfileName
+	// COALESCE(voice_prompt) is nullable (a persona with no voice row and
+	// no override yields NULL) but sqlc infers the non-null branch's type;
+	// empty-means-unset is behaviorally identical downstream — the only
+	// uses dereference into a plain string either way.
+	if row.VoicePrompt != "" {
+		voicePrompt = &row.VoicePrompt
 	}
 
 	p.UserID = userID.String()
@@ -1035,28 +1040,22 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 	var userID pgtype.UUID
 	_ = userID.Scan(persona.UserID)
 
-	rows, err := s.db.Reader.Query(ctx, `SELECT f.id, f.space_id, f.name, f.slug, COALESCE(f.description, '')
-		 FROM forms f
-		 WHERE f.status IN ('active', 'published')
-		   AND f.form_type = 'standard'
-		   AND f.slug = ANY($2)
-		   AND f.submission_fee_credits <= 0
-		   AND ($3::bool OR NOT EXISTS (SELECT 1 FROM form_submission_triggers ft WHERE ft.form_id = f.id))
-		   AND NOT EXISTS (
-		       SELECT 1 FROM form_submissions fs
-		       WHERE fs.form_id = f.id AND fs.user_id = $1
-		   )
-		 ORDER BY (SELECT count(*) FROM form_submissions fs WHERE fs.form_id = f.id) ASC,
-		          f.created_at DESC`, userID, policy.EligibleFormSlugs, policy.AllowTriggeredForms)
+	formRows, err := gen.New(s.db.Reader).ListEligibleFormsForPersona(ctx, gen.ListEligibleFormsForPersonaParams{
+		Slugs:          policy.EligibleFormSlugs,
+		AllowTriggered: policy.AllowTriggeredForms,
+		UserID:         userID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list eligible forms: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var form eligibleForm
-		if err := rows.Scan(&form.ID, &form.SpaceID, &form.Name, &form.Slug, &form.Description); err != nil {
-			return nil, err
+	for _, fr := range formRows {
+		form := eligibleForm{
+			ID:          fr.ID,
+			SpaceID:     fr.SpaceID,
+			Name:        fr.Name,
+			Slug:        fr.Slug,
+			Description: fr.Description,
 		}
 		fields, err := s.loadFormFieldSpecs(ctx, form.ID)
 		if err != nil {
@@ -1067,57 +1066,32 @@ func (s *Service) selectFormTarget(ctx context.Context, persona personas.Persona
 			return &form, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
 	return nil, errNoEligibleFormTarget
 }
 
 func (s *Service) loadFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([]formFieldSpec, error) {
-	rows, err := s.db.Reader.Query(ctx, `SELECT key, step_key, step_config, config, label, field_type, placeholder, default_value, is_required, options FROM (
-		 SELECT cf.key, cf.label, cf.field_type,
-		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
-		       cf.is_required, cf.options, cf.position, cf.created_at, '' AS step_key, NULL::jsonb AS step_config, cf.config,
-		       0 AS branch, 0 AS step_position
-		 FROM custom_fields cf
-		 JOIN LATERAL (
-		   SELECT a.group_id FROM custom_field_group_assignments a
-		   WHERE a.entity_class = 'form' AND (a.entity_id = $1 OR a.entity_id IS NULL)
-		   ORDER BY (a.entity_id IS NOT NULL) DESC, a.position ASC, a.created_at ASC, a.id ASC
-		   LIMIT 1
-		 ) af ON cf.group_id = af.group_id
-		 UNION ALL
-		 SELECT cf.key, cf.label, cf.field_type,
-		       COALESCE(cf.placeholder, '') AS placeholder, COALESCE(cf.default_value, '') AS default_value,
-		       cf.is_required, cf.options, cf.position, cf.created_at, st.id::text AS step_key, st.config AS step_config, cf.config,
-		       1 AS branch, st.position AS step_position
-		 FROM form_steps st
-		 JOIN LATERAL (
-		   SELECT a.group_id FROM custom_field_group_assignments a
-		   WHERE a.entity_class = 'form_step' AND (a.entity_id = st.id OR a.entity_id IS NULL)
-		   ORDER BY (a.entity_id IS NOT NULL) DESC, a.position ASC, a.created_at ASC, a.id ASC
-		   LIMIT 1
-		 ) ast ON TRUE
-		 JOIN custom_fields cf ON cf.group_id = ast.group_id
-		 WHERE st.form_id = $1
-		) fields
-		 ORDER BY branch ASC, step_position ASC, position ASC, created_at ASC`, formID)
+	specRows, err := gen.New(s.db.Reader).ListFormFieldSpecs(ctx, formID)
 	if err != nil {
 		return nil, fmt.Errorf("load form fields: %w", err)
 	}
-	defer rows.Close()
 
 	var fields []formFieldSpec
-	for rows.Next() {
-		var f formFieldSpec
-		var optionsJSON []byte
-		if err := rows.Scan(&f.Key, &f.StepKey, &f.StepConfig, &f.Config, &f.Label, &f.FieldType, &f.Placeholder, &f.DefaultValue, &f.Required, &optionsJSON); err != nil {
-			return nil, err
+	for _, sr := range specRows {
+		f := formFieldSpec{
+			Key:          sr.Key,
+			StepKey:      sr.StepKey,
+			StepConfig:   sr.StepConfig,
+			Config:       sr.Config,
+			Label:        sr.Label,
+			FieldType:    sr.FieldType,
+			Placeholder:  sr.Placeholder,
+			DefaultValue: sr.DefaultValue,
+			Required:     sr.IsRequired,
 		}
-		f.Options = parseFormOptions(optionsJSON)
+		f.Options = parseFormOptions(sr.Options)
 		fields = append(fields, f)
 	}
-	return fields, rows.Err()
+	return fields, nil
 }
 
 func parseFormOptions(raw []byte) []formOption {
@@ -1175,12 +1149,13 @@ func (s *Service) validateFormDispatchTarget(ctx context.Context, formID pgtype.
 		return errors.New("form_submit payload has no field values")
 	}
 
-	var status, formType string
-	var fee int
-	err := s.db.Reader.QueryRow(ctx, `SELECT status, form_type, submission_fee_credits FROM forms WHERE id = $1`, formID).Scan(&status, &formType, &fee)
+	elig, err := gen.New(s.db.Reader).GetFormDispatchEligibility(ctx, formID)
 	if err != nil {
 		return fmt.Errorf("load form target: %w", err)
 	}
+	status := elig.Status
+	formType := elig.FormType
+	fee := int(elig.SubmissionFeeCredits)
 	if status != "active" && status != "published" {
 		return fmt.Errorf("form target is no longer public (status %q)", status)
 	}
@@ -1516,10 +1491,10 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		title = "Form submission: " + formTarget.Name
 	}
 	bodyHTML := ""
-	var hashValue any
+	var hashValue *string
 	contentBearing := isContentBearingAction(actionType)
 	aiGenerated := contentBearing || formTarget != nil
-	var aiGeneratedAt any
+	var aiGeneratedAt pgtype.Timestamptz
 
 	if strings.TrimSpace(bodyText) != "" {
 		bodyHTML = contentpkg.SanitizeHTML(contentpkg.RenderBodyHTML(bodyText))
@@ -1528,11 +1503,11 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		// serialized payload would collide across personas and repeat submissions.
 		if carrierIsPublishedContent(actionType) {
 			hash := contentpkg.ComputeContentHash(bodyText)
-			hashValue = hash
+			hashValue = &hash
 		}
 	}
 	if aiGenerated {
-		aiGeneratedAt = time.Now().UTC()
+		aiGeneratedAt = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 	}
 
 	// For autonomous dispatch, the persona's backing user is recorded as the
@@ -1548,35 +1523,38 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 	// was removed with professional profiles. content_hash is computed only
 	// for carrier rows that can become real published content; internal review
 	// envelopes use NULL to avoid false duplicate collisions.
-	err = db.WithTxHandle(ctx, s.db.Writer, func(tx pgx.Tx, _ *gen.Queries) error {
+	err = db.WithTxHandle(ctx, s.db.Writer, func(_ pgx.Tx, q *gen.Queries) error {
 		// Prevent a sweep loop from filling the moderation queue with copies of
 		// the same action while the first one is still awaiting review.
-		var duplicate bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (
-			 SELECT 1
-			 FROM content_reviews cr
-			 JOIN contents dc ON dc.id = cr.content_id
-			 WHERE cr.source = 'persona_action'
-			   AND cr.status = 'pending'
-			   AND dc.author_id = $1
-			   AND cr.persona_payload->>'action_type' = $2
-			   AND COALESCE(cr.persona_payload->>'target_content_id', '') = $3
-			   AND COALESCE(cr.persona_payload->>'target_entity_id', '') = $4
-			   AND COALESCE(cr.persona_payload->>'target_space_id', '') = $5
-			   AND COALESCE(cr.persona_payload->>'reaction_key', '') = $6
-			   AND COALESCE(cr.persona_payload->>'target_form_id', '') = $7
-		 )`, userID, actionType, payload.TargetContentID, payload.TargetEntityID, payload.TargetSpaceID, payload.ReactionKey, payload.TargetFormID).Scan(&duplicate); err != nil {
+		duplicate, err := q.ExistsPendingPersonaAction(ctx, gen.ExistsPendingPersonaActionParams{
+			AuthorID:        userID,
+			ActionType:      actionType,
+			TargetContentID: payload.TargetContentID,
+			TargetEntityID:  payload.TargetEntityID,
+			TargetSpaceID:   payload.TargetSpaceID,
+			ReactionKey:     payload.ReactionKey,
+			TargetFormID:    payload.TargetFormID,
+		})
+		if err != nil {
 			return fmt.Errorf("check duplicate persona action: %w", err)
 		}
 		if duplicate {
 			return errDuplicatePendingAction
 		}
 
-		if err := tx.QueryRow(ctx, `INSERT INTO contents (author_id, content_type,
-			                       title, slug, body, body_html, content_hash, space_id, status,
-			                       ai_generated, ai_generated_at, created_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', $9, $10, now())
-			 RETURNING id`, userID, contentType, title, slug, bodyText, bodyHTML, hashValue, carrierSpaceID, aiGenerated, aiGeneratedAt).Scan(&contentID); err != nil {
+		contentID, err = q.InsertPersonaDraftContent(ctx, gen.InsertPersonaDraftContentParams{
+			AuthorID:      userID,
+			ContentType:   contentType,
+			Title:         title,
+			Slug:          slug,
+			Body:          bodyText,
+			BodyHtml:      bodyHTML,
+			ContentHash:   hashValue,
+			SpaceID:       carrierSpaceID,
+			AiGenerated:   aiGenerated,
+			AiGeneratedAt: aiGeneratedAt,
+		})
+		if err != nil {
 			return fmt.Errorf("create draft: %w", err)
 		}
 
@@ -1585,15 +1563,21 @@ func (s *Service) createPersonaAction(ctx context.Context, persona personas.Pers
 		// the same transaction so a published persona thread is actually visible
 		// in its space (§14).
 		if carrierSpaceID.Valid {
-			if _, err := tx.Exec(ctx, `INSERT INTO content_spaces (content_id, space_id, is_primary)
-				 VALUES ($1, $2, true) ON CONFLICT (content_id, space_id) DO NOTHING`, contentID, carrierSpaceID); err != nil {
+			if err := q.InsertContentPrimarySpace(ctx, gen.InsertContentPrimarySpaceParams{
+				ContentID: contentID,
+				SpaceID:   carrierSpaceID,
+			}); err != nil {
 				return fmt.Errorf("assign draft primary space: %w", err)
 			}
 		}
 
-		if err := tx.QueryRow(ctx, `INSERT INTO content_reviews (content_id, reviewer_user_id, status, source, persona_payload)
-			 VALUES ($1, $2, $3, 'persona_action', $4)
-			 RETURNING id`, contentID, reviewerID, status, payloadJSON).Scan(&reviewID); err != nil {
+		reviewID, err = q.InsertPersonaActionReview(ctx, gen.InsertPersonaActionReviewParams{
+			ContentID:      contentID,
+			ReviewerUserID: reviewerID,
+			Status:         status,
+			PersonaPayload: payloadJSON,
+		})
+		if err != nil {
 			return fmt.Errorf("create review: %w", err)
 		}
 
@@ -1838,7 +1822,7 @@ func (s *Service) enqueueDispatchAction(ctx context.Context, persona personas.Pe
 		// The review row commits before Asynq can accept the job. Move it back to
 		// the visible pending queue so an operator can approve it manually instead
 		// of leaving an approved row stranded with no retry path.
-		if _, dbErr := s.db.Writer.Exec(ctx, `UPDATE content_reviews SET status = 'pending', updated_at = now() WHERE id = $1 AND source = 'persona_action'`, reviewID); dbErr != nil {
+		if dbErr := gen.New(s.db.Writer).RequeueStrandedPersonaAction(ctx, reviewID); dbErr != nil {
 			slog.Error("participation: failed to requeue stranded approved action", "review_id", reviewID, "error", dbErr)
 		}
 		return fmt.Errorf("enqueue dispatch action: %w", err)

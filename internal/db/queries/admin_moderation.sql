@@ -779,3 +779,189 @@ SELECT DISTINCT entity_type FROM reviews WHERE entity_type <> '';
 
 -- name: ListDistinctStudioHITLContentTypes :many
 SELECT DISTINCT content_type FROM ai_hitl_reviews WHERE content_type <> '' AND source = 'studio';
+
+
+-- name: ListUnifiedModerationQueue :many
+-- Unified moderation queue (§29 reviews + §76 persona actions + §75 studio
+-- HITL + §§107-110 tool entities). Empty-string filter params disable their
+-- predicate — the pre-sqlc positional-placeholder semantics preserved exactly.
+SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source
+FROM (
+    SELECT r.id,
+           r.body,
+           r.status,
+           r.entity_type,
+           r.created_at,
+           r.reviewer_user_id,
+           COALESCE(u.username, 'unknown') AS author_username,
+           'review' AS queue_source
+    FROM reviews r
+    LEFT JOIN users u ON u.id = r.reviewer_user_id
+    WHERE (@status_filter::text = '' OR r.status = @status_filter)
+      AND (@type_filter::text = '' OR r.entity_type = @type_filter)
+      AND (@search_filter::text = '%' OR (r.body ILIKE @search_filter OR r.title ILIKE @search_filter))
+    UNION ALL
+    SELECT cr.id,
+           cr.feedback AS body,
+           cr.status,
+           cr.source AS entity_type,
+           cr.created_at,
+           cr.reviewer_user_id,
+           COALESCE(u.username, 'unknown') AS author_username,
+           'content_review' AS queue_source
+    FROM content_reviews cr
+    LEFT JOIN users u ON u.id = cr.reviewer_user_id
+    WHERE cr.source = 'persona_action'
+      AND (@status_filter::text = '' OR cr.status = @status_filter)
+      AND (@type_filter::text = '' OR cr.source = @type_filter)
+      AND (@search_filter::text = '%' OR cr.feedback ILIKE @search_filter)
+    UNION ALL
+    SELECT ah.id,
+           COALESCE(ah.human_feedback::text, ah.ai_output::text) AS body,
+           ah.status,
+           ah.content_type AS entity_type,
+           ah.created_at,
+           ah.reviewer_id AS reviewer_user_id,
+           COALESCE(u.username, 'unknown') AS author_username,
+           'ai_hitl' AS queue_source
+    FROM ai_hitl_reviews ah
+    LEFT JOIN users u ON u.id = ah.reviewer_id
+    WHERE ah.source = 'studio'
+      AND (@status_filter::text = '' OR ah.status = @status_filter)
+      AND (@type_filter::text = '' OR ah.content_type = @type_filter)
+      AND (@search_filter::text = '%' OR (ah.human_feedback::text ILIKE @search_filter OR ah.ai_output::text ILIKE @search_filter))
+    UNION ALL
+    SELECT cr.id, cr.version_label, cr.status, 'crs_ruleset', cr.created_at,
+           NULL::uuid, 'admin', 'tool'
+    FROM crs_rulesets cr
+    WHERE cr.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR cr.status = @status_filter)
+      AND (@type_filter::text = '' OR 'crs_ruleset' = @type_filter)
+      AND (@search_filter::text = '%' OR cr.version_label ILIKE @search_filter)
+    UNION ALL
+    SELECT p.id, p.program_label || ' (' || p.visa_type || ')', p.status, 'pof_requirement',
+           p.created_at, NULL::uuid, 'admin', 'tool'
+    FROM pof_requirements p
+    WHERE p.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR p.status = @status_filter)
+      AND (@type_filter::text = '' OR 'pof_requirement' = @type_filter)
+      AND (@search_filter::text = '%' OR (p.program_label ILIKE @search_filter OR p.visa_type ILIKE @search_filter))
+    UNION ALL
+    SELECT g.id, g.purpose || ' guide — ' || COALESCE(ep.name,''), g.status, 'eca_guide',
+           g.created_at, NULL::uuid, 'admin', 'tool'
+    FROM eca_guides g
+    LEFT JOIN eca_providers ep ON ep.id = g.provider_id
+    WHERE g.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR g.status = @status_filter)
+      AND (@type_filter::text = '' OR 'eca_guide' = @type_filter)
+      AND (@search_filter::text = '%' OR g.purpose ILIKE @search_filter)
+    UNION ALL
+    SELECT cu.id, COALESCE(cu.note, cu.fee_estimate, ''), cu.status, 'eca_update',
+           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool'
+    FROM eca_community_updates cu
+    LEFT JOIN user_profiles up ON up.user_id = cu.user_id
+    WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
+      AND (@status_filter::text = '' OR cu.status = @status_filter)
+      AND (@type_filter::text = '' OR 'eca_update' = @type_filter)
+      AND (@search_filter::text = '%' OR COALESCE(cu.note,'') ILIKE @search_filter)
+    UNION ALL
+    SELECT st.id, st.title, st.status, 'sop_template', st.created_at,
+           NULL::uuid, 'admin', 'tool'
+    FROM sop_templates st
+    WHERE st.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR st.status = @status_filter)
+      AND (@type_filter::text = '' OR 'sop_template' = @type_filter)
+      AND (@search_filter::text = '%' OR st.title ILIKE @search_filter)
+    UNION ALL
+    SELECT ss.id, ss.title, ss.status, 'sop_sample', ss.created_at,
+           NULL::uuid, 'admin', 'tool'
+    FROM sop_samples ss
+    WHERE ss.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR ss.status = @status_filter)
+      AND (@type_filter::text = '' OR 'sop_sample' = @type_filter)
+      AND (@search_filter::text = '%' OR ss.title ILIKE @search_filter)
+) combined
+ORDER BY created_at DESC
+LIMIT @lim OFFSET @off;
+
+-- name: CountUnifiedModerationQueue :one
+-- Count over the same branches (no LIMIT/OFFSET).
+SELECT COALESCE(SUM(cnt), 0)::int FROM (
+    SELECT COUNT(*) AS cnt
+    FROM reviews r
+    WHERE (@status_filter::text = '' OR r.status = @status_filter)
+      AND (@type_filter::text = '' OR r.entity_type = @type_filter)
+      AND (@search_filter::text = '%' OR (r.body ILIKE @search_filter OR r.title ILIKE @search_filter))
+    UNION ALL
+    SELECT COUNT(*)
+    FROM content_reviews cr
+    WHERE cr.source = 'persona_action'
+      AND (@status_filter::text = '' OR cr.status = @status_filter)
+      AND (@type_filter::text = '' OR cr.source = @type_filter)
+      AND (@search_filter::text = '%' OR cr.feedback ILIKE @search_filter)
+    UNION ALL
+    SELECT COUNT(*)
+    FROM ai_hitl_reviews ah
+    WHERE ah.source = 'studio'
+      AND (@status_filter::text = '' OR ah.status = @status_filter)
+      AND (@type_filter::text = '' OR ah.content_type = @type_filter)
+      AND (@search_filter::text = '%' OR (ah.human_feedback::text ILIKE @search_filter OR ah.ai_output::text ILIKE @search_filter))
+    UNION ALL
+    SELECT COUNT(*) FROM crs_rulesets cr
+    WHERE cr.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR cr.status = @status_filter)
+      AND (@type_filter::text = '' OR 'crs_ruleset' = @type_filter)
+      AND (@search_filter::text = '%' OR cr.version_label ILIKE @search_filter)
+    UNION ALL
+    SELECT COUNT(*) FROM pof_requirements p
+    WHERE p.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR p.status = @status_filter)
+      AND (@type_filter::text = '' OR 'pof_requirement' = @type_filter)
+      AND (@search_filter::text = '%' OR (p.program_label ILIKE @search_filter OR p.visa_type ILIKE @search_filter))
+    UNION ALL
+    SELECT COUNT(*) FROM eca_guides g
+    WHERE g.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR g.status = @status_filter)
+      AND (@type_filter::text = '' OR 'eca_guide' = @type_filter)
+      AND (@search_filter::text = '%' OR g.purpose ILIKE @search_filter)
+    UNION ALL
+    SELECT COUNT(*) FROM eca_community_updates cu
+    WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
+      AND (@status_filter::text = '' OR cu.status = @status_filter)
+      AND (@type_filter::text = '' OR 'eca_update' = @type_filter)
+      AND (@search_filter::text = '%' OR COALESCE(cu.note,'') ILIKE @search_filter)
+    UNION ALL
+    SELECT COUNT(*) FROM sop_templates st
+    WHERE st.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR st.status = @status_filter)
+      AND (@type_filter::text = '' OR 'sop_template' = @type_filter)
+      AND (@search_filter::text = '%' OR st.title ILIKE @search_filter)
+    UNION ALL
+    SELECT COUNT(*) FROM sop_samples ss
+    WHERE ss.status IN ('draft','ai_draft','pending')
+      AND (@status_filter::text = '' OR ss.status = @status_filter)
+      AND (@type_filter::text = '' OR 'sop_sample' = @type_filter)
+      AND (@search_filter::text = '%' OR ss.title ILIKE @search_filter)
+) t;
+
+-- name: ListAdCampaignModerationQueue :many
+-- §61 ad-campaign review lane: pending_review campaigns are the queue
+-- entries (content_reviews has a hard FK to contents, so campaigns cannot
+-- live there). Empty search filter disables the ILIKE — the pre-sqlc
+-- dynamic-WHERE semantics preserved exactly.
+SELECT ac.id, ac.name, ac.status, ac.content, ac.created_at,
+       ac.created_by, COALESCE(u.username, 'unknown') AS creator_username,
+       ac.organization_id
+FROM ad_campaigns ac
+LEFT JOIN users u ON u.id = ac.created_by
+WHERE ac.organization_id IS NOT NULL
+  AND ac.status = @status_filter
+  AND (@search_filter::text = '' OR ac.name ILIKE @search_filter)
+ORDER BY ac.created_at DESC
+LIMIT @lim OFFSET @off;
+
+-- name: CountAdCampaignModerationQueue :one
+SELECT COUNT(*)::int FROM ad_campaigns ac
+WHERE ac.organization_id IS NOT NULL
+  AND ac.status = @status_filter
+  AND (@search_filter::text = '' OR ac.name ILIKE @search_filter);

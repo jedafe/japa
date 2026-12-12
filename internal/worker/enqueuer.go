@@ -558,6 +558,7 @@ var taskTypeCatalog = []struct {
 	{TypeAssessmentScoreSubmission, "default", "Score a completed readiness assessment, generate roadmap, notify (§71, ADR-071)"},
 	{TypeAssessmentCleanupAnonymous, "default", "Hourly cleanup of anonymous assessment_results older than 24h (§71)"},
 	{TypeStudioRunBatch, "default", "Enqueue individual content.generate_draft jobs for a studio batch (§75, ADR-076)"},
+	{TypeStudioReclaimStale, "low", "Reclaim orphaned generating studio jobs past the staleness threshold (ADR-076 final hardening)"},
 	{TypePersonaRunActivity, "default", "Persona orchestration loop — select, generate, dispatch or queue actions (§76, ADR-077)"},
 	{TypePersonaDispatchAction, "default", "Execute a single approved queued persona action (§76)"},
 	{TypeRemittanceFetchRates, "default", "Fetch live rates from API-sourced remittance providers (§74, ADR-075)"},

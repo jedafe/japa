@@ -122,6 +122,10 @@ type PersonaProcessor interface {
 // StudioProcessor handles AI Content Studio tasks (§75, ADR-076).
 type StudioProcessor interface {
 	RunBatch(ctx context.Context, batchID pgtype.UUID) error
+	// ReclaimStaleGenerations resets orphaned generating jobs back to queued
+	// and re-triggers the fan-out — the studio:reclaim_stale sweep body
+	// (ADR-076 final hardening).
+	ReclaimStaleGenerations(ctx context.Context) (int, error)
 	RetryFailed(ctx context.Context, jobID pgtype.UUID) error
 	// RetryBatchFailed retries all failed jobs in a batch asynchronously.
 	// Called by the studio:retry_failed task handler (ADR-076 §7).
@@ -441,6 +445,7 @@ const (
 	TypePersonaRunActivity    = "persona:run_activity"
 	TypePersonaDispatchAction = "persona:dispatch_action"
 	TypeStudioRunBatch        = "studio:run_batch"
+	TypeStudioReclaimStale    = "studio:reclaim_stale"
 	TypeStudioRetryFailed     = "studio:retry_failed"
 
 	// TypeMentorGenerateEmbedding — §102 Mentorship Matching (ADR-110).
@@ -935,6 +940,28 @@ func HandleStudioRunBatch(ctx context.Context, t *asynq.Task) error {
 		func(ctx context.Context, ids []pgtype.UUID, _ map[string]string) error {
 			return studioProcessor.RunBatch(ctx, ids[0])
 		})
+}
+
+// HandleStudioReclaimStale runs the staleness-reclamation sweep (ADR-076
+// final hardening): generating jobs orphaned past studio.generation_stale_minutes
+// are reset to queued and the fan-out is re-triggered. The payload is empty —
+// the sweep is global, not per-batch.
+func HandleStudioReclaimStale(ctx context.Context, t *asynq.Task) error {
+	if studioProcessor == nil {
+		slog.Warn("task:studio:reclaim_stale: no studio processor registered, skipping")
+		return nil
+	}
+
+	count, err := studioProcessor.ReclaimStaleGenerations(ctx)
+	if err != nil {
+		return fmt.Errorf("task:studio:reclaim_stale: %w", err)
+	}
+
+	if count > 0 {
+		slog.Info("task:studio:reclaim_stale: reclaimed orphaned jobs", "count", count)
+	}
+
+	return nil
 }
 
 // HandleStudioRetryFailed retries all failed jobs in a studio batch (§75,

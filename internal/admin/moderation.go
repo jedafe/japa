@@ -86,213 +86,34 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 	// - content_reviews with source='persona_action' (§76)
 	// - ai_hitl_reviews with source='studio' (§75, ADR-076 §3)
 	// Filters are passed through for each sub-query; an empty filter string
-	// means "no filter" for that sub-query. Placeholders are shared across
-	// all three sub-queries so we can use a single arg list.
-	listArgs := []interface{}{filterStatus, filterContentType, "%" + filterSearch + "%", limit, offset}
-
-	query := `
-SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source
-FROM (
-    SELECT r.id,
-           r.body,
-           r.status,
-           r.entity_type,
-           r.created_at,
-           r.reviewer_user_id,
-           COALESCE(u.username, 'unknown') AS author_username,
-           'review' AS queue_source
-    FROM reviews r
-    LEFT JOIN users u ON u.id = r.reviewer_user_id
-    WHERE ($1::text = '' OR r.status = $1)
-      AND ($2::text = '' OR r.entity_type = $2)
-      AND ($3::text = '%' OR (r.body ILIKE $3 OR r.title ILIKE $3))
-    UNION ALL
-    SELECT cr.id,
-           cr.feedback AS body,
-           cr.status,
-           cr.source AS entity_type,
-           cr.created_at,
-           cr.reviewer_user_id,
-           COALESCE(u.username, 'unknown') AS author_username,
-           'content_review' AS queue_source
-    FROM content_reviews cr
-    LEFT JOIN users u ON u.id = cr.reviewer_user_id
-    WHERE cr.source = 'persona_action'
-      AND ($1::text = '' OR cr.status = $1)
-      AND ($2::text = '' OR cr.source = $2)
-      AND ($3::text = '%' OR cr.feedback ILIKE $3)
-    UNION ALL
-    SELECT ah.id,
-           COALESCE(ah.human_feedback::text, ah.ai_output::text) AS body,
-           ah.status,
-           ah.content_type AS entity_type,
-           ah.created_at,
-           ah.reviewer_id AS reviewer_user_id,
-           COALESCE(u.username, 'unknown') AS author_username,
-           'ai_hitl' AS queue_source
-    FROM ai_hitl_reviews ah
-    LEFT JOIN users u ON u.id = ah.reviewer_id
-    WHERE ah.source = 'studio'
-      AND ($1::text = '' OR ah.status = $1)
-      AND ($2::text = '' OR ah.content_type = $2)
-      AND ($3::text = '%' OR (ah.human_feedback::text ILIKE $3 OR ah.ai_output::text ILIKE $3))
-    UNION ALL
-    -- §§107–110 tool entities awaiting HITL review (queue_source='tool')
-    SELECT cr.id, cr.version_label, cr.status, 'crs_ruleset', cr.created_at,
-           NULL::uuid, 'admin', 'tool'
-    FROM crs_rulesets cr
-    WHERE cr.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR cr.status = $1)
-      AND ($2::text = '' OR 'crs_ruleset' = $2)
-      AND ($3::text = '%' OR cr.version_label ILIKE $3)
-    UNION ALL
-    SELECT p.id, p.program_label || ' (' || p.visa_type || ')', p.status, 'pof_requirement',
-           p.created_at, NULL::uuid, 'admin', 'tool'
-    FROM pof_requirements p
-    WHERE p.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR p.status = $1)
-      AND ($2::text = '' OR 'pof_requirement' = $2)
-      AND ($3::text = '%' OR (p.program_label ILIKE $3 OR p.visa_type ILIKE $3))
-    UNION ALL
-    SELECT g.id, g.purpose || ' guide — ' || COALESCE(ep.name,''), g.status, 'eca_guide',
-           g.created_at, NULL::uuid, 'admin', 'tool'
-    FROM eca_guides g
-    LEFT JOIN eca_providers ep ON ep.id = g.provider_id
-    WHERE g.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR g.status = $1)
-      AND ($2::text = '' OR 'eca_guide' = $2)
-      AND ($3::text = '%' OR g.purpose ILIKE $3)
-    UNION ALL
-    SELECT cu.id, COALESCE(cu.note, cu.fee_estimate, ''), cu.status, 'eca_update',
-           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool'
-    FROM eca_community_updates cu
-    LEFT JOIN user_profiles up ON up.user_id = cu.user_id
-    WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
-      AND ($1::text = '' OR cu.status = $1)
-      AND ($2::text = '' OR 'eca_update' = $2)
-      AND ($3::text = '%' OR COALESCE(cu.note,'') ILIKE $3)
-    UNION ALL
-    SELECT st.id, st.title, st.status, 'sop_template', st.created_at,
-           NULL::uuid, 'admin', 'tool'
-    FROM sop_templates st
-    WHERE st.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR st.status = $1)
-      AND ($2::text = '' OR 'sop_template' = $2)
-      AND ($3::text = '%' OR st.title ILIKE $3)
-    UNION ALL
-    SELECT ss.id, ss.title, ss.status, 'sop_sample', ss.created_at,
-           NULL::uuid, 'admin', 'tool'
-    FROM sop_samples ss
-    WHERE ss.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR ss.status = $1)
-      AND ($2::text = '' OR 'sop_sample' = $2)
-      AND ($3::text = '%' OR ss.title ILIKE $3)
-) combined
-ORDER BY created_at DESC
-LIMIT $4 OFFSET $5`
-
-	rows, err := h.DB.Reader.Query(ctx, query, listArgs...)
+	// means "no filter" for that sub-query.
+	queueRows, err := gen.New(h.DB.Reader).ListUnifiedModerationQueue(ctx, gen.ListUnifiedModerationQueueParams{
+		StatusFilter: filterStatus,
+		TypeFilter:   filterContentType,
+		SearchFilter: "%" + filterSearch + "%",
+		Lim:          int32(limit),
+		Off:          int32(offset),
+	})
 	if err != nil {
 		slog.Error("moderation: querying unified queue", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "db_error", "Failed to load moderation queue")
 
 		return
 	}
-	defer rows.Close()
-
-	type reviewRow struct {
-		ID             pgtype.UUID
-		Body           *string
-		Status         string
-		EntityType     string
-		CreatedAt      pgtype.Timestamptz
-		ReviewerUserID pgtype.UUID
-		AuthorUsername string
-		QueueSource    string
-	}
-
-	var rawRows []reviewRow
-
-	for rows.Next() {
-		var r reviewRow
-		if err := rows.Scan(&r.ID, &r.Body, &r.Status, &r.EntityType, &r.CreatedAt, &r.ReviewerUserID, &r.AuthorUsername, &r.QueueSource); err != nil {
-			slog.Error("moderation: scanning review row", "error", err)
-			continue
-		}
-
-		rawRows = append(rawRows, r)
-	}
 
 	// Count total with same filters (without LIMIT/OFFSET).
-	countArgs := []interface{}{filterStatus, filterContentType, "%" + filterSearch + "%"}
-	countQuery := `
-SELECT COALESCE(SUM(cnt), 0)::int FROM (
-    SELECT COUNT(*) AS cnt
-    FROM reviews r
-    WHERE ($1::text = '' OR r.status = $1)
-      AND ($2::text = '' OR r.entity_type = $2)
-      AND ($3::text = '%' OR (r.body ILIKE $3 OR r.title ILIKE $3))
-    UNION ALL
-    SELECT COUNT(*)
-    FROM content_reviews cr
-    WHERE cr.source = 'persona_action'
-      AND ($1::text = '' OR cr.status = $1)
-      AND ($2::text = '' OR cr.source = $2)
-      AND ($3::text = '%' OR cr.feedback ILIKE $3)
-    UNION ALL
-    SELECT COUNT(*)
-    FROM ai_hitl_reviews ah
-    WHERE ah.source = 'studio'
-      AND ($1::text = '' OR ah.status = $1)
-      AND ($2::text = '' OR ah.content_type = $2)
-      AND ($3::text = '%' OR (ah.human_feedback::text ILIKE $3 OR ah.ai_output::text ILIKE $3))
-    UNION ALL
-    -- §§107–110 tool entities (mirrors the list query)
-    SELECT COUNT(*) FROM crs_rulesets cr
-    WHERE cr.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR cr.status = $1)
-      AND ($2::text = '' OR 'crs_ruleset' = $2)
-      AND ($3::text = '%' OR cr.version_label ILIKE $3)
-    UNION ALL
-    SELECT COUNT(*) FROM pof_requirements p
-    WHERE p.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR p.status = $1)
-      AND ($2::text = '' OR 'pof_requirement' = $2)
-      AND ($3::text = '%' OR (p.program_label ILIKE $3 OR p.visa_type ILIKE $3))
-    UNION ALL
-    SELECT COUNT(*) FROM eca_guides g
-    WHERE g.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR g.status = $1)
-      AND ($2::text = '' OR 'eca_guide' = $2)
-      AND ($3::text = '%' OR g.purpose ILIKE $3)
-    UNION ALL
-    SELECT COUNT(*) FROM eca_community_updates cu
-    WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
-      AND ($1::text = '' OR cu.status = $1)
-      AND ($2::text = '' OR 'eca_update' = $2)
-      AND ($3::text = '%' OR COALESCE(cu.note,'') ILIKE $3)
-    UNION ALL
-    SELECT COUNT(*) FROM sop_templates st
-    WHERE st.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR st.status = $1)
-      AND ($2::text = '' OR 'sop_template' = $2)
-      AND ($3::text = '%' OR st.title ILIKE $3)
-    UNION ALL
-    SELECT COUNT(*) FROM sop_samples ss
-    WHERE ss.status IN ('draft','ai_draft','pending')
-      AND ($1::text = '' OR ss.status = $1)
-      AND ($2::text = '' OR 'sop_sample' = $2)
-      AND ($3::text = '%' OR ss.title ILIKE $3)
-) t`
-
-	var total int32
-	if err := h.DB.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(h.DB.Reader).CountUnifiedModerationQueue(ctx, gen.CountUnifiedModerationQueueParams{
+		StatusFilter: filterStatus,
+		TypeFilter:   filterContentType,
+		SearchFilter: "%" + filterSearch + "%",
+	})
+	if err != nil {
 		slog.Warn("moderation: counting unified queue", "error", err)
 	}
 
-	items := make([]ModerationItem, 0, len(rawRows))
+	items := make([]ModerationItem, 0, len(queueRows))
 
-	for _, row := range rawRows {
+	for _, row := range queueRows {
 		content := ""
 		if row.Body != nil {
 			content = *row.Body
@@ -421,9 +242,6 @@ func (h *Handlers) listAdCampaignModeration(
 	pg pagination.Params, filterStatus, filterSearch string,
 ) {
 	limit, offset := pg.PageSize, pg.Offset
-	where := "ac.organization_id IS NOT NULL"
-	args := []interface{}{}
-	argIdx := 1
 
 	// Default to pending_review when no status filter is provided;
 	// for ad campaigns, pending_review is the "needs review" status.
@@ -432,71 +250,30 @@ func (h *Handlers) listAdCampaignModeration(
 		statusFilter = "pending_review"
 	}
 
-	where += fmt.Sprintf(" AND ac.status = $%d", argIdx)
-
-	args = append(args, statusFilter)
-	argIdx++
-
+	searchFilter := ""
 	if filterSearch != "" {
-		where += fmt.Sprintf(" AND ac.name ILIKE $%d", argIdx)
-
-		args = append(args, "%"+filterSearch+"%")
-		argIdx++
+		searchFilter = "%" + filterSearch + "%"
 	}
 
-	query := fmt.Sprintf(
-		`SELECT ac.id, ac.name, ac.status, ac.content, ac.created_at,
-		        ac.created_by, COALESCE(u.username, 'unknown') AS creator_username,
-		        ac.organization_id
-		 FROM ad_campaigns ac
-		 LEFT JOIN users u ON u.id = ac.created_by
-		 WHERE %s
-		 ORDER BY ac.created_at DESC
-		 LIMIT $%d OFFSET $%d`,
-		where, argIdx, argIdx+1,
-	)
-
-	args = append(args, limit, offset)
-
-	rows, err := h.DB.Reader.Query(ctx, query, args...)
+	rawRows, err := gen.New(h.DB.Reader).ListAdCampaignModerationQueue(ctx, gen.ListAdCampaignModerationQueueParams{
+		StatusFilter: statusFilter,
+		SearchFilter: searchFilter,
+		Lim:          int32(limit),
+		Off:          int32(offset),
+	})
 	if err != nil {
 		slog.Error("moderation: querying ad_campaigns", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "db_error", "Failed to load ad campaign moderation queue")
 
 		return
 	}
-	defer rows.Close()
-
-	type adCampaignRow struct {
-		ID              pgtype.UUID
-		Name            string
-		Status          string
-		Content         []byte
-		CreatedAt       pgtype.Timestamptz
-		CreatedBy       pgtype.UUID
-		CreatorUsername string
-		OrganizationID  pgtype.UUID
-	}
-
-	var rawRows []adCampaignRow
-
-	for rows.Next() {
-		var r adCampaignRow
-		if err := rows.Scan(&r.ID, &r.Name, &r.Status, &r.Content, &r.CreatedAt,
-			&r.CreatedBy, &r.CreatorUsername, &r.OrganizationID); err != nil {
-			slog.Error("moderation: scanning ad_campaign row", "error", err)
-			continue
-		}
-
-		rawRows = append(rawRows, r)
-	}
 
 	// Count total with same filters (without LIMIT/OFFSET).
-	countQuery := "SELECT COUNT(*)::int FROM ad_campaigns ac WHERE " + where
-	countArgs := args[:len(args)-2]
-
-	var total int32
-	if err := h.DB.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(h.DB.Reader).CountAdCampaignModerationQueue(ctx, gen.CountAdCampaignModerationQueueParams{
+		StatusFilter: statusFilter,
+		SearchFilter: searchFilter,
+	})
+	if err != nil {
 		slog.Warn("moderation: counting ad_campaigns", "error", err)
 	}
 
