@@ -406,6 +406,68 @@ func (q *Queries) ListFailedStudioJobs(ctx context.Context, batchID pgtype.UUID)
 	return items, nil
 }
 
+const listQueuedStudioJobsForDispatch = `-- name: ListQueuedStudioJobsForDispatch :many
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id, generation_task_id FROM studio_jobs
+WHERE batch_id = $1 AND status = 'queued'
+ORDER BY created_at ASC
+LIMIT $2
+`
+
+type ListQueuedStudioJobsForDispatchParams struct {
+	BatchID pgtype.UUID `json:"batch_id"`
+	Lim     int32       `json:"lim"`
+}
+
+// Dispatch-ordered queued jobs for a batch (ADR-076 FIFO amendment):
+// oldest first, so the window admits jobs in submission order. The shared
+// ListStudioJobs query orders newest-first for admin display and must not
+// be reused for draining.
+func (q *Queries) ListQueuedStudioJobsForDispatch(ctx context.Context, arg ListQueuedStudioJobsForDispatchParams) ([]StudioJob, error) {
+	rows, err := q.db.Query(ctx, listQueuedStudioJobsForDispatch, arg.BatchID, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StudioJob
+	for rows.Next() {
+		var i StudioJob
+		if err := rows.Scan(
+			&i.ID,
+			&i.BatchID,
+			&i.PersonaID,
+			&i.ContentType,
+			&i.GuideCategory,
+			&i.TopicPrompt,
+			&i.TargetSpaceID,
+			&i.TargetTags,
+			&i.Status,
+			&i.DraftContentID,
+			&i.ReviewID,
+			&i.GeneratedAt,
+			&i.ReviewedAt,
+			&i.PublishedAt,
+			&i.ErrorMessage,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.IntelRecordID,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.AiGeneratedAt,
+			&i.HitlReviewedBy,
+			&i.HitlReviewedAt,
+			&i.VoiceID,
+			&i.GenerationTaskID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStudioBatches = `-- name: ListStudioBatches :many
 SELECT id, name, description, created_by, created_at
 FROM studio_batches ORDER BY created_at DESC

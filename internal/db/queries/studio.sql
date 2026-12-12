@@ -146,3 +146,13 @@ UPDATE studio_jobs
 SET status = 'failed',
     error_message = CASE WHEN status = 'queued' THEN 'cancelled' ELSE error_message END
 WHERE id = @id AND status IN ('queued', 'failed');
+
+-- name: ListQueuedStudioJobsForDispatch :many
+-- Dispatch-ordered queued jobs for a batch (ADR-076 FIFO amendment):
+-- oldest first, so the window admits jobs in submission order. The shared
+-- ListStudioJobs query orders newest-first for admin display and must not
+-- be reused for draining.
+SELECT * FROM studio_jobs
+WHERE batch_id = @batch_id AND status = 'queued'
+ORDER BY created_at ASC
+LIMIT @lim;

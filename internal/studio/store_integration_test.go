@@ -421,3 +421,51 @@ func TestCancelJobIsTransitionNotDelete(t *testing.T) {
 		t.Fatal("cancel of a generating job must fail")
 	}
 }
+
+// TestDispatchOrderIsFIFO pins the ADR-076 FIFO amendment: dispatch must
+// drain queued jobs oldest-first, not in the admin list's display order.
+func TestDispatchOrderIsFIFO(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	personaID := integrationPersona(t, ctx, pool)
+	jobsIn := []CreateJobInput{
+		{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "fifo-first"},
+		{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "fifo-second"},
+		{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "fifo-third"},
+	}
+	batch, _, err := store.CreateBatchWithJobs(ctx, userID,
+		"fifo-test-"+time.Now().Format("150405.000000"), nil, jobsIn)
+	if err != nil {
+		t.Fatalf("create batch: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
+	}()
+
+	// Jobs inserted in one batch share the transaction timestamp, so pin
+	// distinct created_at values to make the ordering assertion deterministic
+	// — ties within a single batch are truly simultaneous work either way.
+	if _, err := pool.Exec(ctx, `
+		UPDATE studio_jobs SET created_at = now() - make_interval(mins => CASE topic_prompt
+			WHEN 'fifo-first' THEN 30 WHEN 'fifo-second' THEN 20 ELSE 10 END)
+		WHERE batch_id = $1`, batch.ID); err != nil {
+		t.Fatalf("pin ts: %v", err)
+	}
+
+	dispatch, err := store.ListQueuedJobsForDispatch(ctx, batch.ID, 100)
+	if err != nil {
+		t.Fatalf("list dispatch: %v", err)
+	}
+	if len(dispatch) != 3 {
+		t.Fatalf("dispatch count = %d, want 3", len(dispatch))
+	}
+	for i, want := range []string{"fifo-first", "fifo-second", "fifo-third"} {
+		if dispatch[i].TopicPrompt != want {
+			t.Fatalf("dispatch position %d = %q, want %q — drain order is not FIFO", i, dispatch[i].TopicPrompt, want)
+		}
+	}
+}

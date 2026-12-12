@@ -735,11 +735,17 @@ func (s *Service) ShouldAutoPublish(ctx context.Context, contentType, guideCateg
 // concurrency limit remain in 'queued' status and are picked up by subsequent
 // run_batch invocations (e.g. after a job completes and the active count drops).
 func (s *Service) RunBatch(ctx context.Context, batchID pgtype.UUID) error {
-	jobs, _, err := s.store.ListJobs(ctx, JobListFilter{
-		BatchID: &batchID, Status: strPtr("queued"), Limit: 100,
-	})
+	// Dispatch reads through the dedicated FIFO query (ADR-076 amendment):
+	// the shared list query orders newest-first for display and starved the
+	// oldest jobs when reused for draining.
+	genJobs, err := s.store.ListQueuedJobsForDispatch(ctx, batchID, 100)
 	if err != nil {
 		return fmt.Errorf("studio: run_batch: list jobs: %w", err)
+	}
+
+	jobs := make([]Job, 0, len(genJobs))
+	for i := range genJobs {
+		jobs = append(jobs, jobFromModel(genJobs[i]))
 	}
 
 	if len(jobs) == 0 {

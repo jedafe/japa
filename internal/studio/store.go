@@ -218,6 +218,15 @@ func (s *Store) CreateBatchWithJobs(ctx context.Context, createdBy pgtype.UUID, 
 	return res.batch, res.jobs, nil
 }
 
+// ListQueuedJobsForDispatch returns a batch's queued jobs oldest-first —
+// the drain order for run_batch dispatch (ADR-076 FIFO amendment).
+func (s *Store) ListQueuedJobsForDispatch(ctx context.Context, batchID pgtype.UUID, limit int32) ([]gen.StudioJob, error) {
+	return gen.New(s.db.Reader).ListQueuedStudioJobsForDispatch(ctx, gen.ListQueuedStudioJobsForDispatchParams{
+		BatchID: batchID,
+		Lim:     limit,
+	})
+}
+
 // ListBatchesWithQueuedJobs returns the ids of all batches that still have
 // queued jobs — the refill-chain scan set (ADR-076 refill amendment).
 func (s *Store) ListBatchesWithQueuedJobs(ctx context.Context) ([]pgtype.UUID, error) {
