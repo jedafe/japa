@@ -302,3 +302,122 @@ func TestRetryBatchFailedRoutesThroughRunBatch(t *testing.T) {
 		t.Fatalf("run_batch enqueues = %d, want exactly 1", runBatch)
 	}
 }
+
+// TestOwnershipClaimCAS pins the ADR-076 ownership-claim semantics against
+// real PostgreSQL — the fix for generation retries never being able to
+// re-claim: the claim stamps the executing task's ID, and only the owning
+// chain may re-claim a 'generating' job.
+func TestOwnershipClaimCAS(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	personaID := integrationPersona(t, ctx, pool)
+	batch, jobs, err := store.CreateBatchWithJobs(ctx, userID,
+		"claim-test-"+time.Now().Format("150405.000000"), nil,
+		[]CreateJobInput{{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "claim test"}})
+	if err != nil {
+		t.Fatalf("create batch: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
+	}()
+	jobID := jobs[0].ID
+
+	// 1. First claim from 'queued' with task A succeeds.
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a"); err != nil {
+		t.Fatalf("first claim must succeed: %v", err)
+	}
+
+	// 2. The owning chain (task A) re-claims — the error-retry /
+	// crash-redelivery path. Must succeed: this is the regression pin for
+	// generation retries never working.
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a"); err != nil {
+		t.Fatalf("owning chain re-claim must succeed: %v", err)
+	}
+
+	// 3. A foreign chain (task B) must lose — duplicate protection intact.
+	err = store.MarkJobGeneratingCAS(ctx, jobID, "task-b")
+	if err == nil {
+		t.Fatal("foreign chain re-claim must fail")
+	}
+
+	// 4. The row must carry the original owner's stamp — the failed foreign
+	// attempt must not have overwritten it.
+	var stamped string
+	if qerr := pool.QueryRow(ctx, `SELECT generation_task_id FROM studio_jobs WHERE id = $1`, jobID).Scan(&stamped); qerr != nil {
+		t.Fatalf("read stamp: %v", qerr)
+	}
+	if stamped != "task-a" {
+		t.Fatalf("generation_task_id = %q, want task-a — foreign claim overwrote ownership", stamped)
+	}
+
+	// 5. Terminal states reject every claim, owner included.
+	if err := store.UpdateJobStatus(ctx, jobID, "failed", nil); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "task-a"); err == nil {
+		t.Fatal("claim on a terminal job must fail")
+	}
+}
+
+// TestCancelJobIsTransitionNotDelete pins the ADR-076 cancellation
+// amendment: cancellation moves the job to 'failed' with the row intact —
+// never deletes it — and the generation ownership CAS can never claim a
+// cancelled job.
+func TestCancelJobIsTransitionNotDelete(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	personaID := integrationPersona(t, ctx, pool)
+	batch, jobs, err := store.CreateBatchWithJobs(ctx, userID,
+		"cancel-test-"+time.Now().Format("150405.000000"), nil,
+		[]CreateJobInput{{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "cancel test"}})
+	if err != nil {
+		t.Fatalf("create batch: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
+	}()
+	jobID := jobs[0].ID
+
+	if err := store.CancelJobIfCancellable(ctx, jobID); err != nil {
+		t.Fatalf("cancel queued job must succeed: %v", err)
+	}
+
+	// The row must SURVIVE as failed/cancelled — deletion was the FK-breaking
+	// behavior the amendment replaced.
+	var status, msg string
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*), max(status), max(error_message) FROM studio_jobs WHERE id = $1`, jobID).Scan(&count, &status, &msg); err != nil {
+		t.Fatalf("read job: %v", err)
+	}
+	if count != 1 {
+		t.Fatal("cancelled job row was deleted — amendment regression")
+	}
+	if status != "failed" || msg != "cancelled" {
+		t.Fatalf("cancelled job = %q/%q, want failed/cancelled", status, msg)
+	}
+
+	// The generation CAS must never claim it — this is what actually stops
+	// generation of cancelled work.
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "any-task"); err == nil {
+		t.Fatal("generation CAS claimed a cancelled job")
+	}
+
+	// A generating job is not cancellable.
+	if err := store.UpdateJobStatus(ctx, jobID, "queued", nil); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if err := store.MarkJobGeneratingCAS(ctx, jobID, "owner"); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := store.CancelJobIfCancellable(ctx, jobID); err == nil {
+		t.Fatal("cancel of a generating job must fail")
+	}
+}

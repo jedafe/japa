@@ -132,6 +132,19 @@ type ItemJobLink struct {
 	StudioJobID pgtype.UUID
 }
 
+// SyncItemFromGeneration writes a generation outcome onto an item, guarded
+// to the 'queued' state — legitimate sync only ever lands mid-generation
+// (ADR-076 cancellation amendment). Returns false when the item had already
+// left the generation cycle and the write was refused.
+func (s *Store) SyncItemFromGeneration(ctx context.Context, params gen.SyncContentCampaignItemFromGenerationParams) (bool, error) {
+	rows, err := gen.New(s.db.Writer).SyncContentCampaignItemFromGeneration(ctx, params)
+	if err != nil {
+		return false, err
+	}
+
+	return rows > 0, nil
+}
+
 // LinkCampaignItemsToStudioJobs marks every item queued and binds it to its
 // studio job in a single transaction: either all links commit or none do.
 // The pre-transactional per-item loop committed partial linkages on failure,

@@ -51,6 +51,7 @@ type storer interface {
 	GetCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.ContentCampaignItem, error)
 	GetCampaignItemByReviewID(ctx context.Context, reviewID pgtype.UUID) (gen.ContentCampaignItem, error)
 	UpdateCampaignItem(ctx context.Context, params gen.UpdateContentCampaignItemParams) (gen.ContentCampaignItem, error)
+	SyncItemFromGeneration(ctx context.Context, params gen.SyncContentCampaignItemFromGenerationParams) (bool, error)
 	LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error
 	ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
 	ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error)
@@ -525,7 +526,13 @@ func (s *Service) SyncCampaignItemByStudioJob(ctx context.Context, studioJobID p
 		return fmt.Errorf("campaign: find item by studio job: %w", err)
 	}
 
-	_, err = s.store.UpdateCampaignItem(ctx, gen.UpdateContentCampaignItemParams{
+	// Guarded write: the item must still be mid-generation ('queued'). A
+	// refused write means the item already left the cycle — cancelled by the
+	// operator, terminal, or superseded — and a late generation outcome must
+	// NOT regress it (ADR-076 cancellation amendment). The completion check
+	// is likewise skipped: the transition that actually terminated the item
+	// already ran it.
+	synced, err := s.store.SyncItemFromGeneration(ctx, gen.SyncContentCampaignItemFromGenerationParams{
 		ID: item.ID,
 
 		Status:       status,
@@ -535,6 +542,11 @@ func (s *Service) SyncCampaignItemByStudioJob(ctx context.Context, studioJobID p
 	})
 	if err != nil {
 		return fmt.Errorf("campaign: sync item by studio job: %w", err)
+	}
+
+	if !synced {
+		slog.Info("campaign: sync refused — item already left the generation cycle", "item_id", item.ID, "status", status)
+		return nil
 	}
 
 	if err := s.maybeCompleteCampaign(ctx, item.CampaignID); err != nil {

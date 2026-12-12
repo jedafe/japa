@@ -1571,7 +1571,7 @@ func isToolTableType(contentType string) bool {
 type studioProcessorService interface {
 	GetJob(ctx context.Context, id pgtype.UUID) (studio.Job, error)
 	DefaultPersonaID(ctx context.Context) (pgtype.UUID, error)
-	MarkJobGenerating(ctx context.Context, jobID pgtype.UUID) error
+	MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string) error
 	MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error
 	MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID) error
 	MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error
@@ -1621,7 +1621,14 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	// 1. Mark generating (compare-and-swap: only succeeds if status is still
 	// 'queued'). If another worker already claimed this job, skip silently —
 	// this prevents duplicate draft generation from concurrent tasks.
-	if err := a.studio.MarkJobGenerating(ctx, jobID); err != nil {
+	// The ownership token is the asynq task ID — stable across retries, so
+	// this chain's error retries and crash redeliveries can re-claim the job;
+	// foreign duplicate chains carry a different ID and lose the CAS. Outside
+	// asynq there is no ID (empty string): first claims still work, and since
+	// non-asynq invocations have no retry machinery the degraded reclaim
+	// semantics never matter in practice.
+	taskID, _ := asynq.GetTaskID(ctx)
+	if err := a.studio.MarkJobGenerating(ctx, jobID, taskID); err != nil {
 		if errors.Is(err, studio.ErrJobAlreadyGenerating) {
 			slog.Info("studio: generate: job already claimed by another worker, skipping", "job_id", jobID)
 			return nil

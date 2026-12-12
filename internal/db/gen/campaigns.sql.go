@@ -421,6 +421,46 @@ func (q *Queries) ListContentCampaigns(ctx context.Context, arg ListContentCampa
 	return items, nil
 }
 
+const syncContentCampaignItemFromGeneration = `-- name: SyncContentCampaignItemFromGeneration :execrows
+UPDATE content_campaign_items
+SET status = $1,
+ content_id = COALESCE($2, content_id),
+ review_id = COALESCE($3, review_id),
+ error_message = $4
+WHERE id = $5 AND status NOT IN ('in_review', 'approved', 'published', 'rejected', 'failed')
+`
+
+type SyncContentCampaignItemFromGenerationParams struct {
+	Status       string      `json:"status"`
+	ContentID    pgtype.UUID `json:"content_id"`
+	ReviewID     pgtype.UUID `json:"review_id"`
+	ErrorMessage *string     `json:"error_message"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+// Generation-outcome sync (ADR-076 cancellation amendment). One generation
+// cycle legitimately syncs a SEQUENCE — queued → draft_ready → in_review
+// (or published) — so the guard cannot be status='queued'. What must never
+// happen is regression of a terminal or operator-cancelled item: cancel
+// marks items 'failed' while generation is mid-flight, and the in-flight
+// completion would otherwise overwrite the operator's decision (cancelled
+// content could even publish). Retry is unaffected — it resets the item to
+// 'queued' before regeneration, re-entering the writable states. 0 rows
+// means the item is terminal or cancelled and the write must not land.
+func (q *Queries) SyncContentCampaignItemFromGeneration(ctx context.Context, arg SyncContentCampaignItemFromGenerationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, syncContentCampaignItemFromGeneration,
+		arg.Status,
+		arg.ContentID,
+		arg.ReviewID,
+		arg.ErrorMessage,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const transitionContentCampaignStatus = `-- name: TransitionContentCampaignStatus :one
 UPDATE content_campaigns
 SET status = $1,

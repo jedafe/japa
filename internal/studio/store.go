@@ -291,11 +291,14 @@ func jobListLimit(f JobListFilter) *int32 {
 	return &lim
 }
 
-// DeleteJob cancels a queued or failed job. Returns ErrJobNotCancellable if
-// the job is in a status that cannot be cancelled (e.g. generating,
-// published, in_review).
-func (s *Store) DeleteJob(ctx context.Context, id pgtype.UUID) error {
-	affected, err := gen.New(s.db.Writer).DeleteStudioJobIfCancellable(ctx, id)
+// CancelJobIfCancellable transitions a queued or failed job to 'failed' —
+// cancellation is a state transition, not a row delete (ADR-076 amendment):
+// the row always survives so campaign FK references never break, and the
+// generation CAS can never claim it. Returns ErrJobNotCancellable when the
+// job is in a status that cannot be cancelled (e.g. generating, published,
+// in_review).
+func (s *Store) CancelJobIfCancellable(ctx context.Context, id pgtype.UUID) error {
+	affected, err := gen.New(s.db.Writer).CancelStudioJobIfCancellable(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -348,8 +351,11 @@ var ErrJobAlreadyGenerating = errors.New("studio: job already picked up by anoth
 // already claimed it). This prevents the race condition where two concurrent
 // content:generate_draft tasks both pass the status guard in GenerateJob and
 // both proceed to generate duplicate drafts.
-func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID) error {
-	affected, err := gen.New(s.db.Writer).MarkStudioJobGeneratingCAS(ctx, id)
+func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID, taskID string) error {
+	affected, err := gen.New(s.db.Writer).MarkStudioJobGeneratingCAS(ctx, gen.MarkStudioJobGeneratingCASParams{
+		TaskID: &taskID,
+		ID:     id,
+	})
 	if err != nil {
 		return err
 	}

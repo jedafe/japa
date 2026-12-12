@@ -37,7 +37,7 @@ func (s *stubStudioService) DefaultPersonaID(ctx context.Context) (pgtype.UUID, 
 	return pgtype.UUID{}, nil
 }
 
-func (s *stubStudioService) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID) error {
+func (s *stubStudioService) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string) error {
 	return nil
 }
 

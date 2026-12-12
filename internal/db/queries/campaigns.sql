@@ -101,3 +101,20 @@ LEFT JOIN persona_voices pv ON pv.id = ap.voice_id
 WHERE ap.status = 'active'
  AND ap.id = ANY(@ids::uuid[])
 ORDER BY COALESCE(up.display_name, u.username, '');
+
+-- name: SyncContentCampaignItemFromGeneration :execrows
+-- Generation-outcome sync (ADR-076 cancellation amendment). One generation
+-- cycle legitimately syncs a SEQUENCE — queued → draft_ready → in_review
+-- (or published) — so the guard cannot be status='queued'. What must never
+-- happen is regression of a terminal or operator-cancelled item: cancel
+-- marks items 'failed' while generation is mid-flight, and the in-flight
+-- completion would otherwise overwrite the operator's decision (cancelled
+-- content could even publish). Retry is unaffected — it resets the item to
+-- 'queued' before regeneration, re-entering the writable states. 0 rows
+-- means the item is terminal or cancelled and the write must not land.
+UPDATE content_campaign_items
+SET status = @status,
+ content_id = COALESCE(sqlc.narg(content_id), content_id),
+ review_id = COALESCE(sqlc.narg(review_id), review_id),
+ error_message = sqlc.narg(error_message)
+WHERE id = @id AND status NOT IN ('in_review', 'approved', 'published', 'rejected', 'failed');

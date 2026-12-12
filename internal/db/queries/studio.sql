@@ -39,9 +39,6 @@ WHERE (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
   AND (sqlc.narg('content_type')::text IS NULL OR content_type = sqlc.narg('content_type'))
   AND (sqlc.narg('batch_id')::uuid IS NULL OR batch_id = sqlc.narg('batch_id'));
 
--- name: DeleteStudioJobIfCancellable :execrows
-DELETE FROM studio_jobs WHERE id = @id AND status IN ('queued','failed');
-
 -- name: MarkStudioJobFailedIfActive :execrows
 -- Only transitions active-generation states — a late failure must not regress
 -- a job that already produced a draft or entered review.
@@ -52,9 +49,16 @@ WHERE id = @id AND status IN ('queued','generating');
 UPDATE studio_jobs SET status = @status, error_message = @error_message WHERE id = @id;
 
 -- name: MarkStudioJobGeneratingCAS :execrows
--- Compare-and-swap pickup guard: 0 rows means another worker claimed the job
--- first (ADR-076 §1 job idempotency).
-UPDATE studio_jobs SET status = 'generating' WHERE id = @id AND status = 'queued';
+-- Ownership-claim CAS (ADR-076 amendment): claims from 'queued' — first-claim
+-- arbitration between duplicate chains is atomic, exactly one wins — or
+-- re-claims from 'generating' when the executing task already owns the job
+-- (asynq task IDs are stable across retries, so error retries and crash
+-- redeliveries match; foreign duplicate chains never do). The claim stamps
+-- the executing task's ID. 0 rows means another chain owns the job.
+UPDATE studio_jobs
+SET status = 'generating', generation_task_id = @task_id
+WHERE id = @id
+  AND (status = 'queued' OR (status = 'generating' AND generation_task_id = @task_id));
 
 -- name: UpdateStudioJobGenerated :exec
 UPDATE studio_jobs SET draft_content_id = @draft_content_id, status = 'draft_ready',
@@ -128,3 +132,17 @@ WHERE id = @id;
 -- slots) would otherwise never be re-triggered by completions in OTHER
 -- batches.
 SELECT DISTINCT batch_id FROM studio_jobs WHERE status = 'queued';
+
+-- name: CancelStudioJobIfCancellable :execrows
+-- Cancellation is a state transition, not a row delete (ADR-076 amendment):
+-- content_campaign_items.studio_job_id references this table with no ON
+-- DELETE action, so deleting linked jobs fails outright — and orphaned jobs
+-- then generated content for cancelled campaigns. The row stays and moves
+-- to 'failed'; the generation CAS can never claim it. Already-failed rows
+-- keep their original error message (the cancel is a no-op acknowledgement);
+-- only queued rows are stamped 'cancelled'. 0 rows means the job is in an
+-- active or terminal non-cancellable state.
+UPDATE studio_jobs
+SET status = 'failed',
+    error_message = CASE WHEN status = 'queued' THEN 'cancelled' ELSE error_message END
+WHERE id = @id AND status IN ('queued', 'failed');

@@ -294,10 +294,12 @@ func (s *Service) RetryJob(ctx context.Context, id pgtype.UUID) error {
 	return s.enqueueGeneration(ctx, job)
 }
 
-// CancelJob deletes a queued or failed job. Returns ErrJobNotCancellable if
+// CancelJob transitions a queued or failed job to 'failed' (cancellation is a
+// state transition since the ADR-076 amendment — rows are never deleted).
+// Returns ErrJobNotCancellable if
 // the job is in a status that cannot be cancelled.
 func (s *Service) CancelJob(ctx context.Context, id pgtype.UUID) error {
-	return s.store.DeleteJob(ctx, id)
+	return s.store.CancelJobIfCancellable(ctx, id)
 }
 
 // ListBatches lists batches for a platform.
@@ -646,13 +648,14 @@ func parseCSV(s string) map[string]bool {
 // strPtr returns a pointer to the given string.
 func strPtr(s string) *string { return &s }
 
-// MarkJobGenerating atomically transitions a job from 'queued' to 'generating'
-// using a compare-and-swap UPDATE. Returns ErrJobAlreadyGenerating if another
-// worker already claimed the job — the caller should skip generation. This
-// prevents duplicate draft generation from concurrent content:generate_draft
-// tasks (ADR-076 §1 job idempotency).
-func (s *Service) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID) error {
-	return s.store.MarkJobGeneratingCAS(ctx, jobID)
+// MarkJobGenerating atomically claims a job for generation using the
+// ownership-claim compare-and-swap (ADR-076 amendment): it transitions
+// 'queued' jobs, or re-claims 'generating' jobs already owned by the same
+// asynq task ID — error retries and crash redeliveries carry the owning
+// chain's ID, foreign duplicates do not. Returns ErrJobAlreadyGenerating
+// when another chain owns the job.
+func (s *Service) MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string) error {
+	return s.store.MarkJobGeneratingCAS(ctx, jobID, taskID)
 }
 
 // MarkJobGenerated sets the draft_content_id and status to 'draft_ready'

@@ -4827,30 +4827,31 @@ type StudioBatch struct {
 }
 
 type StudioJob struct {
-	ID             pgtype.UUID        `json:"id"`
-	BatchID        pgtype.UUID        `json:"batch_id"`
-	PersonaID      pgtype.UUID        `json:"persona_id"`
-	ContentType    string             `json:"content_type"`
-	GuideCategory  *string            `json:"guide_category"`
-	TopicPrompt    string             `json:"topic_prompt"`
-	TargetSpaceID  pgtype.UUID        `json:"target_space_id"`
-	TargetTags     []string           `json:"target_tags"`
-	Status         string             `json:"status"`
-	DraftContentID pgtype.UUID        `json:"draft_content_id"`
-	ReviewID       pgtype.UUID        `json:"review_id"`
-	GeneratedAt    pgtype.Timestamptz `json:"generated_at"`
-	ReviewedAt     pgtype.Timestamptz `json:"reviewed_at"`
-	PublishedAt    pgtype.Timestamptz `json:"published_at"`
-	ErrorMessage   *string            `json:"error_message"`
-	CreatedBy      pgtype.UUID        `json:"created_by"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	IntelRecordID  pgtype.UUID        `json:"intel_record_id"`
-	AiGenerated    bool               `json:"ai_generated"`
-	AiModel        *string            `json:"ai_model"`
-	AiGeneratedAt  pgtype.Timestamptz `json:"ai_generated_at"`
-	HitlReviewedBy pgtype.UUID        `json:"hitl_reviewed_by"`
-	HitlReviewedAt pgtype.Timestamptz `json:"hitl_reviewed_at"`
-	VoiceID        pgtype.UUID        `json:"voice_id"`
+	ID               pgtype.UUID        `json:"id"`
+	BatchID          pgtype.UUID        `json:"batch_id"`
+	PersonaID        pgtype.UUID        `json:"persona_id"`
+	ContentType      string             `json:"content_type"`
+	GuideCategory    *string            `json:"guide_category"`
+	TopicPrompt      string             `json:"topic_prompt"`
+	TargetSpaceID    pgtype.UUID        `json:"target_space_id"`
+	TargetTags       []string           `json:"target_tags"`
+	Status           string             `json:"status"`
+	DraftContentID   pgtype.UUID        `json:"draft_content_id"`
+	ReviewID         pgtype.UUID        `json:"review_id"`
+	GeneratedAt      pgtype.Timestamptz `json:"generated_at"`
+	ReviewedAt       pgtype.Timestamptz `json:"reviewed_at"`
+	PublishedAt      pgtype.Timestamptz `json:"published_at"`
+	ErrorMessage     *string            `json:"error_message"`
+	CreatedBy        pgtype.UUID        `json:"created_by"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	IntelRecordID    pgtype.UUID        `json:"intel_record_id"`
+	AiGenerated      bool               `json:"ai_generated"`
+	AiModel          *string            `json:"ai_model"`
+	AiGeneratedAt    pgtype.Timestamptz `json:"ai_generated_at"`
+	HitlReviewedBy   pgtype.UUID        `json:"hitl_reviewed_by"`
+	HitlReviewedAt   pgtype.Timestamptz `json:"hitl_reviewed_at"`
+	VoiceID          pgtype.UUID        `json:"voice_id"`
+	GenerationTaskID *string            `json:"generation_task_id"`
 }
 
 type Subscription struct {
