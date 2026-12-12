@@ -15,8 +15,108 @@ INSERT INTO studio_jobs (batch_id, persona_id, content_type, guide_category,
 VALUES (@batch_id, @persona_id, @content_type, @guide_category,
         @topic_prompt, @target_space_id, @target_tags, @intel_record_id,
         @ai_model, @voice_id, @created_by)
-RETURNING id, batch_id, persona_id, content_type, guide_category,
-          topic_prompt, target_space_id, target_tags, intel_record_id,
-          ai_model, voice_id, status, draft_content_id,
-          review_id, generated_at, reviewed_at, published_at, error_message,
-          created_by, created_at;
+RETURNING *;
+
+-- name: GetStudioJob :one
+SELECT * FROM studio_jobs WHERE id = @id;
+
+-- name: ListStudioJobs :many
+-- Optional-filter listing: null narg parameters disable their predicate,
+-- null limit means unlimited (Postgres treats LIMIT NULL as no limit),
+-- matching the pre-sqlc dynamic query semantics exactly.
+SELECT * FROM studio_jobs
+WHERE (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
+  AND (sqlc.narg('persona_id')::uuid IS NULL OR persona_id = sqlc.narg('persona_id'))
+  AND (sqlc.narg('content_type')::text IS NULL OR content_type = sqlc.narg('content_type'))
+  AND (sqlc.narg('batch_id')::uuid IS NULL OR batch_id = sqlc.narg('batch_id'))
+ORDER BY created_at DESC
+LIMIT sqlc.narg('lim') OFFSET sqlc.arg('off');
+
+-- name: CountStudioJobs :one
+SELECT count(*) FROM studio_jobs
+WHERE (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
+  AND (sqlc.narg('persona_id')::uuid IS NULL OR persona_id = sqlc.narg('persona_id'))
+  AND (sqlc.narg('content_type')::text IS NULL OR content_type = sqlc.narg('content_type'))
+  AND (sqlc.narg('batch_id')::uuid IS NULL OR batch_id = sqlc.narg('batch_id'));
+
+-- name: DeleteStudioJobIfCancellable :execrows
+DELETE FROM studio_jobs WHERE id = @id AND status IN ('queued','failed');
+
+-- name: MarkStudioJobFailedIfActive :exec
+-- Only transitions active-generation states — a late failure must not regress
+-- a job that already produced a draft or entered review.
+UPDATE studio_jobs SET status = 'failed', error_message = @error_message
+WHERE id = @id AND status IN ('queued','generating');
+
+-- name: UpdateStudioJobStatus :exec
+UPDATE studio_jobs SET status = @status, error_message = @error_message WHERE id = @id;
+
+-- name: MarkStudioJobGeneratingCAS :execrows
+-- Compare-and-swap pickup guard: 0 rows means another worker claimed the job
+-- first (ADR-076 §1 job idempotency).
+UPDATE studio_jobs SET status = 'generating' WHERE id = @id AND status = 'queued';
+
+-- name: UpdateStudioJobGenerated :exec
+UPDATE studio_jobs SET draft_content_id = @draft_content_id, status = 'draft_ready',
+       generated_at = now(), ai_generated_at = now(), ai_model = NULLIF(@ai_model::text, '')
+WHERE id = @id;
+
+-- name: UpdateStudioJobRoutedToReview :exec
+UPDATE studio_jobs SET review_id = @review_id, status = 'in_review'
+WHERE id = @id;
+
+-- name: UpdateStudioJobPublished :exec
+UPDATE studio_jobs SET draft_content_id = @draft_content_id, status = 'published',
+       generated_at = now(), ai_generated_at = now(), ai_model = NULLIF(@ai_model::text, ''), published_at = now()
+WHERE id = @id;
+
+-- name: ListStudioBatches :many
+SELECT id, name, description, created_by, created_at
+FROM studio_batches ORDER BY created_at DESC
+LIMIT @lim OFFSET @off;
+
+-- name: CountStudioBatches :one
+SELECT count(*) FROM studio_batches;
+
+-- name: GetStudioBatch :one
+SELECT id, name, description, created_by, created_at
+FROM studio_batches WHERE id = @id;
+
+-- name: GetStudioBatchStatusCounts :many
+SELECT status, count(*)::int AS count FROM studio_jobs WHERE batch_id = @batch_id GROUP BY status;
+
+-- name: ListFailedStudioJobs :many
+SELECT * FROM studio_jobs WHERE batch_id = @batch_id AND status = 'failed';
+
+-- name: GetStudioJobStats :one
+SELECT count(*) AS total_jobs,
+       count(*) FILTER (WHERE status = 'queued') AS queued,
+       count(*) FILTER (WHERE status = 'generating') AS generating,
+       count(*) FILTER (WHERE status = 'draft_ready') AS draft_ready,
+       count(*) FILTER (WHERE status = 'in_review') AS in_review,
+       count(*) FILTER (WHERE status = 'published') AS published,
+       count(*) FILTER (WHERE status = 'rejected') AS rejected,
+       count(*) FILTER (WHERE status = 'failed') AS failed,
+       COALESCE(
+         count(*) FILTER (WHERE status = 'published')::float /
+         NULLIF(count(*) FILTER (WHERE status IN ('published','rejected','failed')), 0),
+         0
+       )::float8 AS publish_rate,
+       COALESCE(
+         avg(EXTRACT(EPOCH FROM (reviewed_at - generated_at)) / 3600)
+           FILTER (WHERE reviewed_at IS NOT NULL AND generated_at IS NOT NULL),
+         0
+       )::float8 AS avg_review_hours
+FROM studio_jobs;
+
+-- name: CountActiveStudioJobs :one
+SELECT count(*)::int FROM studio_jobs WHERE status IN ('queued','generating');
+
+-- name: GetStudioJobByReviewID :one
+SELECT * FROM studio_jobs WHERE review_id = @review_id;
+
+-- name: UpdateStudioJobReviewed :exec
+UPDATE studio_jobs SET status = @status, reviewed_at = now(),
+       hitl_reviewed_by = @hitl_reviewed_by, hitl_reviewed_at = now(),
+       published_at = CASE WHEN @status = 'published' THEN now() ELSE published_at END
+WHERE id = @id;

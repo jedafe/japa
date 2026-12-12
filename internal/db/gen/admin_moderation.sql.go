@@ -1036,6 +1036,31 @@ func (q *Queries) DeleteAdminBroadcast(ctx context.Context, id pgtype.UUID) (int
 	return result.RowsAffected(), nil
 }
 
+const getAIHITLReviewForModeration = `-- name: GetAIHITLReviewForModeration :one
+SELECT source, status, content_id, target_table
+FROM ai_hitl_reviews
+WHERE id = $1
+`
+
+type GetAIHITLReviewForModerationRow struct {
+	Source      string      `json:"source"`
+	Status      string      `json:"status"`
+	ContentID   pgtype.UUID `json:"content_id"`
+	TargetTable string      `json:"target_table"`
+}
+
+func (q *Queries) GetAIHITLReviewForModeration(ctx context.Context, id pgtype.UUID) (GetAIHITLReviewForModerationRow, error) {
+	row := q.db.QueryRow(ctx, getAIHITLReviewForModeration, id)
+	var i GetAIHITLReviewForModerationRow
+	err := row.Scan(
+		&i.Source,
+		&i.Status,
+		&i.ContentID,
+		&i.TargetTable,
+	)
+	return i, err
+}
+
 const getAdminBroadcastByID = `-- name: GetAdminBroadcastByID :one
 SELECT id, title, body, sent_by, sent_at, recipient_count, scheduled_at, target, target_id
 FROM admin_broadcasts
@@ -1070,6 +1095,24 @@ func (q *Queries) GetAdminBroadcastByID(ctx context.Context, id pgtype.UUID) (Ge
 		&i.Target,
 		&i.TargetID,
 	)
+	return i, err
+}
+
+const getContentReviewSourceStatus = `-- name: GetContentReviewSourceStatus :one
+SELECT source, status
+FROM content_reviews
+WHERE id = $1 AND deleted_at IS NULL
+`
+
+type GetContentReviewSourceStatusRow struct {
+	Source string `json:"source"`
+	Status string `json:"status"`
+}
+
+func (q *Queries) GetContentReviewSourceStatus(ctx context.Context, id pgtype.UUID) (GetContentReviewSourceStatusRow, error) {
+	row := q.db.QueryRow(ctx, getContentReviewSourceStatus, id)
+	var i GetContentReviewSourceStatusRow
+	err := row.Scan(&i.Source, &i.Status)
 	return i, err
 }
 
@@ -1123,6 +1166,38 @@ func (q *Queries) GetModerationAppeal(ctx context.Context, id pgtype.UUID) (GetM
 		&i.TicketNumber,
 		&i.Username,
 		&i.DisplayName,
+	)
+	return i, err
+}
+
+const getPersonaActionReviewCarrier = `-- name: GetPersonaActionReviewCarrier :one
+
+SELECT source, status, content_id, COALESCE(persona_payload::text, '{}')::bytea AS persona_payload
+FROM content_reviews
+WHERE id = $1 AND deleted_at IS NULL
+`
+
+type GetPersonaActionReviewCarrierRow struct {
+	Source         string      `json:"source"`
+	Status         string      `json:"status"`
+	ContentID      pgtype.UUID `json:"content_id"`
+	PersonaPayload []byte      `json:"persona_payload"`
+}
+
+// =====================
+// Persona-action & studio review moderation (migrated from inline SQL)
+// =====================
+// The persona_payload is returned as its text form cast to bytea so the
+// handler can unmarshal the dispatch payload verbatim (BUG-001: it must
+// never be overwritten by the review reason).
+func (q *Queries) GetPersonaActionReviewCarrier(ctx context.Context, id pgtype.UUID) (GetPersonaActionReviewCarrierRow, error) {
+	row := q.db.QueryRow(ctx, getPersonaActionReviewCarrier, id)
+	var i GetPersonaActionReviewCarrierRow
+	err := row.Scan(
+		&i.Source,
+		&i.Status,
+		&i.ContentID,
+		&i.PersonaPayload,
 	)
 	return i, err
 }
@@ -1474,6 +1549,54 @@ func (q *Queries) ListDeletedContents(ctx context.Context, limit int32) ([]ListD
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDistinctReviewEntityTypes = `-- name: ListDistinctReviewEntityTypes :many
+SELECT DISTINCT entity_type FROM reviews WHERE entity_type <> ''
+`
+
+func (q *Queries) ListDistinctReviewEntityTypes(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDistinctReviewEntityTypes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var entity_type string
+		if err := rows.Scan(&entity_type); err != nil {
+			return nil, err
+		}
+		items = append(items, entity_type)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDistinctStudioHITLContentTypes = `-- name: ListDistinctStudioHITLContentTypes :many
+SELECT DISTINCT content_type FROM ai_hitl_reviews WHERE content_type <> '' AND source = 'studio'
+`
+
+func (q *Queries) ListDistinctStudioHITLContentTypes(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDistinctStudioHITLContentTypes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var content_type string
+		if err := rows.Scan(&content_type); err != nil {
+			return nil, err
+		}
+		items = append(items, content_type)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1863,6 +1986,108 @@ func (q *Queries) RestoreContentByAdmin(ctx context.Context, id pgtype.UUID) (in
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const restorePersonaActionReviewPending = `-- name: RestorePersonaActionReviewPending :exec
+UPDATE content_reviews SET status = 'pending', updated_at = now()
+WHERE id = $1 AND source = 'persona_action'
+`
+
+// Revert to pending when the dispatch-task enqueue fails so the action
+// is not stranded in 'approved' with nothing behind it.
+func (q *Queries) RestorePersonaActionReviewPending(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, restorePersonaActionReviewPending, id)
+	return err
+}
+
+const setAIHITLReviewStatus = `-- name: SetAIHITLReviewStatus :exec
+UPDATE ai_hitl_reviews
+SET status = $1, reviewer_id = $2, reviewed_at = now(), reason = $3
+WHERE id = $4 AND status = 'pending'
+`
+
+type SetAIHITLReviewStatusParams struct {
+	Status     string      `json:"status"`
+	ReviewerID pgtype.UUID `json:"reviewer_id"`
+	Reason     *string     `json:"reason"`
+	ID         pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) SetAIHITLReviewStatus(ctx context.Context, arg SetAIHITLReviewStatusParams) error {
+	_, err := q.db.Exec(ctx, setAIHITLReviewStatus,
+		arg.Status,
+		arg.ReviewerID,
+		arg.Reason,
+		arg.ID,
+	)
+	return err
+}
+
+const setPersonaActionReviewStatus = `-- name: SetPersonaActionReviewStatus :exec
+UPDATE content_reviews
+SET status = $1, reviewer_user_id = $2, updated_at = now()
+WHERE id = $3 AND source = 'persona_action'
+`
+
+type SetPersonaActionReviewStatusParams struct {
+	Status         string      `json:"status"`
+	ReviewerUserID pgtype.UUID `json:"reviewer_user_id"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) SetPersonaActionReviewStatus(ctx context.Context, arg SetPersonaActionReviewStatusParams) error {
+	_, err := q.db.Exec(ctx, setPersonaActionReviewStatus, arg.Status, arg.ReviewerUserID, arg.ID)
+	return err
+}
+
+const setStudioAIHITLReviewStatus = `-- name: SetStudioAIHITLReviewStatus :exec
+UPDATE ai_hitl_reviews
+SET status = $1, reviewer_id = $2, reviewed_at = now(), reason = $3
+WHERE id = $4 AND source = 'studio' AND status = 'pending'
+`
+
+type SetStudioAIHITLReviewStatusParams struct {
+	Status     string      `json:"status"`
+	ReviewerID pgtype.UUID `json:"reviewer_id"`
+	Reason     *string     `json:"reason"`
+	ID         pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) SetStudioAIHITLReviewStatus(ctx context.Context, arg SetStudioAIHITLReviewStatusParams) error {
+	_, err := q.db.Exec(ctx, setStudioAIHITLReviewStatus,
+		arg.Status,
+		arg.ReviewerID,
+		arg.Reason,
+		arg.ID,
+	)
+	return err
+}
+
+const setStudioReviewStatus = `-- name: SetStudioReviewStatus :exec
+UPDATE content_reviews
+SET status = $1, reviewer_user_id = $2, updated_at = now()
+WHERE id = $3 AND source = 'studio'
+`
+
+type SetStudioReviewStatusParams struct {
+	Status         string      `json:"status"`
+	ReviewerUserID pgtype.UUID `json:"reviewer_user_id"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) SetStudioReviewStatus(ctx context.Context, arg SetStudioReviewStatusParams) error {
+	_, err := q.db.Exec(ctx, setStudioReviewStatus, arg.Status, arg.ReviewerUserID, arg.ID)
+	return err
+}
+
+const softDeletePersonaCarrierContent = `-- name: SoftDeletePersonaCarrierContent :exec
+UPDATE contents SET deleted_at = now()
+WHERE id = $1 AND deleted_at IS NULL
+`
+
+func (q *Queries) SoftDeletePersonaCarrierContent(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, softDeletePersonaCarrierContent, id)
+	return err
 }
 
 const softDeleteUserBan = `-- name: SoftDeleteUserBan :exec

@@ -721,3 +721,61 @@ WHERE id = $1 AND sent_at IS NULL;
 UPDATE admin_broadcasts
 SET sent_at = now(), recipient_count = $2, claimed_at = NULL
 WHERE id = $1;
+
+-- =====================
+-- Persona-action & studio review moderation (migrated from inline SQL)
+-- =====================
+
+-- name: GetPersonaActionReviewCarrier :one
+-- The persona_payload is returned as its text form cast to bytea so the
+-- handler can unmarshal the dispatch payload verbatim (BUG-001: it must
+-- never be overwritten by the review reason).
+SELECT source, status, content_id, COALESCE(persona_payload::text, '{}')::bytea AS persona_payload
+FROM content_reviews
+WHERE id = @id AND deleted_at IS NULL;
+
+-- name: SetPersonaActionReviewStatus :exec
+UPDATE content_reviews
+SET status = @status, reviewer_user_id = @reviewer_user_id, updated_at = now()
+WHERE id = @id AND source = 'persona_action';
+
+-- name: RestorePersonaActionReviewPending :exec
+-- Revert to pending when the dispatch-task enqueue fails so the action
+-- is not stranded in 'approved' with nothing behind it.
+UPDATE content_reviews SET status = 'pending', updated_at = now()
+WHERE id = @id AND source = 'persona_action';
+
+-- name: SoftDeletePersonaCarrierContent :exec
+UPDATE contents SET deleted_at = now()
+WHERE id = @id AND deleted_at IS NULL;
+
+-- name: GetAIHITLReviewForModeration :one
+SELECT source, status, content_id, target_table
+FROM ai_hitl_reviews
+WHERE id = @id;
+
+-- name: GetContentReviewSourceStatus :one
+SELECT source, status
+FROM content_reviews
+WHERE id = @id AND deleted_at IS NULL;
+
+-- name: SetStudioReviewStatus :exec
+UPDATE content_reviews
+SET status = @status, reviewer_user_id = @reviewer_user_id, updated_at = now()
+WHERE id = @id AND source = 'studio';
+
+-- name: SetStudioAIHITLReviewStatus :exec
+UPDATE ai_hitl_reviews
+SET status = @status, reviewer_id = @reviewer_id, reviewed_at = now(), reason = @reason
+WHERE id = @id AND source = 'studio' AND status = 'pending';
+
+-- name: SetAIHITLReviewStatus :exec
+UPDATE ai_hitl_reviews
+SET status = @status, reviewer_id = @reviewer_id, reviewed_at = now(), reason = @reason
+WHERE id = @id AND status = 'pending';
+
+-- name: ListDistinctReviewEntityTypes :many
+SELECT DISTINCT entity_type FROM reviews WHERE entity_type <> '';
+
+-- name: ListDistinctStudioHITLContentTypes :many
+SELECT DISTINCT content_type FROM ai_hitl_reviews WHERE content_type <> '' AND source = 'studio';

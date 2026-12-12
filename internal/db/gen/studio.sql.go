@@ -11,6 +11,55 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countActiveStudioJobs = `-- name: CountActiveStudioJobs :one
+SELECT count(*)::int FROM studio_jobs WHERE status IN ('queued','generating')
+`
+
+func (q *Queries) CountActiveStudioJobs(ctx context.Context) (int32, error) {
+	row := q.db.QueryRow(ctx, countActiveStudioJobs)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const countStudioBatches = `-- name: CountStudioBatches :one
+SELECT count(*) FROM studio_batches
+`
+
+func (q *Queries) CountStudioBatches(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countStudioBatches)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countStudioJobs = `-- name: CountStudioJobs :one
+SELECT count(*) FROM studio_jobs
+WHERE ($1::text IS NULL OR status = $1)
+  AND ($2::uuid IS NULL OR persona_id = $2)
+  AND ($3::text IS NULL OR content_type = $3)
+  AND ($4::uuid IS NULL OR batch_id = $4)
+`
+
+type CountStudioJobsParams struct {
+	Status      *string     `json:"status"`
+	PersonaID   pgtype.UUID `json:"persona_id"`
+	ContentType *string     `json:"content_type"`
+	BatchID     pgtype.UUID `json:"batch_id"`
+}
+
+func (q *Queries) CountStudioJobs(ctx context.Context, arg CountStudioJobsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countStudioJobs,
+		arg.Status,
+		arg.PersonaID,
+		arg.ContentType,
+		arg.BatchID,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createStudioBatch = `-- name: CreateStudioBatch :one
 
 INSERT INTO studio_batches (name, description, created_by) VALUES ($1, $2, $3)
@@ -48,11 +97,7 @@ INSERT INTO studio_jobs (batch_id, persona_id, content_type, guide_category,
 VALUES ($1, $2, $3, $4,
         $5, $6, $7, $8,
         $9, $10, $11)
-RETURNING id, batch_id, persona_id, content_type, guide_category,
-          topic_prompt, target_space_id, target_tags, intel_record_id,
-          ai_model, voice_id, status, draft_content_id,
-          review_id, generated_at, reviewed_at, published_at, error_message,
-          created_by, created_at
+RETURNING id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id
 `
 
 type CreateStudioJobParams struct {
@@ -69,30 +114,7 @@ type CreateStudioJobParams struct {
 	CreatedBy     pgtype.UUID `json:"created_by"`
 }
 
-type CreateStudioJobRow struct {
-	ID             pgtype.UUID        `json:"id"`
-	BatchID        pgtype.UUID        `json:"batch_id"`
-	PersonaID      pgtype.UUID        `json:"persona_id"`
-	ContentType    string             `json:"content_type"`
-	GuideCategory  *string            `json:"guide_category"`
-	TopicPrompt    string             `json:"topic_prompt"`
-	TargetSpaceID  pgtype.UUID        `json:"target_space_id"`
-	TargetTags     []string           `json:"target_tags"`
-	IntelRecordID  pgtype.UUID        `json:"intel_record_id"`
-	AiModel        *string            `json:"ai_model"`
-	VoiceID        pgtype.UUID        `json:"voice_id"`
-	Status         string             `json:"status"`
-	DraftContentID pgtype.UUID        `json:"draft_content_id"`
-	ReviewID       pgtype.UUID        `json:"review_id"`
-	GeneratedAt    pgtype.Timestamptz `json:"generated_at"`
-	ReviewedAt     pgtype.Timestamptz `json:"reviewed_at"`
-	PublishedAt    pgtype.Timestamptz `json:"published_at"`
-	ErrorMessage   *string            `json:"error_message"`
-	CreatedBy      pgtype.UUID        `json:"created_by"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) CreateStudioJob(ctx context.Context, arg CreateStudioJobParams) (CreateStudioJobRow, error) {
+func (q *Queries) CreateStudioJob(ctx context.Context, arg CreateStudioJobParams) (StudioJob, error) {
 	row := q.db.QueryRow(ctx, createStudioJob,
 		arg.BatchID,
 		arg.PersonaID,
@@ -106,7 +128,7 @@ func (q *Queries) CreateStudioJob(ctx context.Context, arg CreateStudioJobParams
 		arg.VoiceID,
 		arg.CreatedBy,
 	)
-	var i CreateStudioJobRow
+	var i StudioJob
 	err := row.Scan(
 		&i.ID,
 		&i.BatchID,
@@ -116,9 +138,6 @@ func (q *Queries) CreateStudioJob(ctx context.Context, arg CreateStudioJobParams
 		&i.TopicPrompt,
 		&i.TargetSpaceID,
 		&i.TargetTags,
-		&i.IntelRecordID,
-		&i.AiModel,
-		&i.VoiceID,
 		&i.Status,
 		&i.DraftContentID,
 		&i.ReviewID,
@@ -128,6 +147,470 @@ func (q *Queries) CreateStudioJob(ctx context.Context, arg CreateStudioJobParams
 		&i.ErrorMessage,
 		&i.CreatedBy,
 		&i.CreatedAt,
+		&i.IntelRecordID,
+		&i.AiGenerated,
+		&i.AiModel,
+		&i.AiGeneratedAt,
+		&i.HitlReviewedBy,
+		&i.HitlReviewedAt,
+		&i.VoiceID,
 	)
 	return i, err
+}
+
+const deleteStudioJobIfCancellable = `-- name: DeleteStudioJobIfCancellable :execrows
+DELETE FROM studio_jobs WHERE id = $1 AND status IN ('queued','failed')
+`
+
+func (q *Queries) DeleteStudioJobIfCancellable(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteStudioJobIfCancellable, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getStudioBatch = `-- name: GetStudioBatch :one
+SELECT id, name, description, created_by, created_at
+FROM studio_batches WHERE id = $1
+`
+
+func (q *Queries) GetStudioBatch(ctx context.Context, id pgtype.UUID) (StudioBatch, error) {
+	row := q.db.QueryRow(ctx, getStudioBatch, id)
+	var i StudioBatch
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Description,
+		&i.CreatedBy,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getStudioBatchStatusCounts = `-- name: GetStudioBatchStatusCounts :many
+SELECT status, count(*)::int AS count FROM studio_jobs WHERE batch_id = $1 GROUP BY status
+`
+
+type GetStudioBatchStatusCountsRow struct {
+	Status string `json:"status"`
+	Count  int32  `json:"count"`
+}
+
+func (q *Queries) GetStudioBatchStatusCounts(ctx context.Context, batchID pgtype.UUID) ([]GetStudioBatchStatusCountsRow, error) {
+	rows, err := q.db.Query(ctx, getStudioBatchStatusCounts, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetStudioBatchStatusCountsRow
+	for rows.Next() {
+		var i GetStudioBatchStatusCountsRow
+		if err := rows.Scan(&i.Status, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getStudioJob = `-- name: GetStudioJob :one
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id FROM studio_jobs WHERE id = $1
+`
+
+func (q *Queries) GetStudioJob(ctx context.Context, id pgtype.UUID) (StudioJob, error) {
+	row := q.db.QueryRow(ctx, getStudioJob, id)
+	var i StudioJob
+	err := row.Scan(
+		&i.ID,
+		&i.BatchID,
+		&i.PersonaID,
+		&i.ContentType,
+		&i.GuideCategory,
+		&i.TopicPrompt,
+		&i.TargetSpaceID,
+		&i.TargetTags,
+		&i.Status,
+		&i.DraftContentID,
+		&i.ReviewID,
+		&i.GeneratedAt,
+		&i.ReviewedAt,
+		&i.PublishedAt,
+		&i.ErrorMessage,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.IntelRecordID,
+		&i.AiGenerated,
+		&i.AiModel,
+		&i.AiGeneratedAt,
+		&i.HitlReviewedBy,
+		&i.HitlReviewedAt,
+		&i.VoiceID,
+	)
+	return i, err
+}
+
+const getStudioJobByReviewID = `-- name: GetStudioJobByReviewID :one
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id FROM studio_jobs WHERE review_id = $1
+`
+
+func (q *Queries) GetStudioJobByReviewID(ctx context.Context, reviewID pgtype.UUID) (StudioJob, error) {
+	row := q.db.QueryRow(ctx, getStudioJobByReviewID, reviewID)
+	var i StudioJob
+	err := row.Scan(
+		&i.ID,
+		&i.BatchID,
+		&i.PersonaID,
+		&i.ContentType,
+		&i.GuideCategory,
+		&i.TopicPrompt,
+		&i.TargetSpaceID,
+		&i.TargetTags,
+		&i.Status,
+		&i.DraftContentID,
+		&i.ReviewID,
+		&i.GeneratedAt,
+		&i.ReviewedAt,
+		&i.PublishedAt,
+		&i.ErrorMessage,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.IntelRecordID,
+		&i.AiGenerated,
+		&i.AiModel,
+		&i.AiGeneratedAt,
+		&i.HitlReviewedBy,
+		&i.HitlReviewedAt,
+		&i.VoiceID,
+	)
+	return i, err
+}
+
+const getStudioJobStats = `-- name: GetStudioJobStats :one
+SELECT count(*) AS total_jobs,
+       count(*) FILTER (WHERE status = 'queued') AS queued,
+       count(*) FILTER (WHERE status = 'generating') AS generating,
+       count(*) FILTER (WHERE status = 'draft_ready') AS draft_ready,
+       count(*) FILTER (WHERE status = 'in_review') AS in_review,
+       count(*) FILTER (WHERE status = 'published') AS published,
+       count(*) FILTER (WHERE status = 'rejected') AS rejected,
+       count(*) FILTER (WHERE status = 'failed') AS failed,
+       COALESCE(
+         count(*) FILTER (WHERE status = 'published')::float /
+         NULLIF(count(*) FILTER (WHERE status IN ('published','rejected','failed')), 0),
+         0
+       )::float8 AS publish_rate,
+       COALESCE(
+         avg(EXTRACT(EPOCH FROM (reviewed_at - generated_at)) / 3600)
+           FILTER (WHERE reviewed_at IS NOT NULL AND generated_at IS NOT NULL),
+         0
+       )::float8 AS avg_review_hours
+FROM studio_jobs
+`
+
+type GetStudioJobStatsRow struct {
+	TotalJobs      int64   `json:"total_jobs"`
+	Queued         int64   `json:"queued"`
+	Generating     int64   `json:"generating"`
+	DraftReady     int64   `json:"draft_ready"`
+	InReview       int64   `json:"in_review"`
+	Published      int64   `json:"published"`
+	Rejected       int64   `json:"rejected"`
+	Failed         int64   `json:"failed"`
+	PublishRate    float64 `json:"publish_rate"`
+	AvgReviewHours float64 `json:"avg_review_hours"`
+}
+
+func (q *Queries) GetStudioJobStats(ctx context.Context) (GetStudioJobStatsRow, error) {
+	row := q.db.QueryRow(ctx, getStudioJobStats)
+	var i GetStudioJobStatsRow
+	err := row.Scan(
+		&i.TotalJobs,
+		&i.Queued,
+		&i.Generating,
+		&i.DraftReady,
+		&i.InReview,
+		&i.Published,
+		&i.Rejected,
+		&i.Failed,
+		&i.PublishRate,
+		&i.AvgReviewHours,
+	)
+	return i, err
+}
+
+const listFailedStudioJobs = `-- name: ListFailedStudioJobs :many
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id FROM studio_jobs WHERE batch_id = $1 AND status = 'failed'
+`
+
+func (q *Queries) ListFailedStudioJobs(ctx context.Context, batchID pgtype.UUID) ([]StudioJob, error) {
+	rows, err := q.db.Query(ctx, listFailedStudioJobs, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StudioJob
+	for rows.Next() {
+		var i StudioJob
+		if err := rows.Scan(
+			&i.ID,
+			&i.BatchID,
+			&i.PersonaID,
+			&i.ContentType,
+			&i.GuideCategory,
+			&i.TopicPrompt,
+			&i.TargetSpaceID,
+			&i.TargetTags,
+			&i.Status,
+			&i.DraftContentID,
+			&i.ReviewID,
+			&i.GeneratedAt,
+			&i.ReviewedAt,
+			&i.PublishedAt,
+			&i.ErrorMessage,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.IntelRecordID,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.AiGeneratedAt,
+			&i.HitlReviewedBy,
+			&i.HitlReviewedAt,
+			&i.VoiceID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStudioBatches = `-- name: ListStudioBatches :many
+SELECT id, name, description, created_by, created_at
+FROM studio_batches ORDER BY created_at DESC
+LIMIT $2 OFFSET $1
+`
+
+type ListStudioBatchesParams struct {
+	Off int32 `json:"off"`
+	Lim int32 `json:"lim"`
+}
+
+func (q *Queries) ListStudioBatches(ctx context.Context, arg ListStudioBatchesParams) ([]StudioBatch, error) {
+	rows, err := q.db.Query(ctx, listStudioBatches, arg.Off, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StudioBatch
+	for rows.Next() {
+		var i StudioBatch
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Description,
+			&i.CreatedBy,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStudioJobs = `-- name: ListStudioJobs :many
+SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id FROM studio_jobs
+WHERE ($1::text IS NULL OR status = $1)
+  AND ($2::uuid IS NULL OR persona_id = $2)
+  AND ($3::text IS NULL OR content_type = $3)
+  AND ($4::uuid IS NULL OR batch_id = $4)
+ORDER BY created_at DESC
+LIMIT $6 OFFSET $5
+`
+
+type ListStudioJobsParams struct {
+	Status      *string     `json:"status"`
+	PersonaID   pgtype.UUID `json:"persona_id"`
+	ContentType *string     `json:"content_type"`
+	BatchID     pgtype.UUID `json:"batch_id"`
+	Off         int32       `json:"off"`
+	Lim         *int32      `json:"lim"`
+}
+
+// Optional-filter listing: null narg parameters disable their predicate,
+// null limit means unlimited (Postgres treats LIMIT NULL as no limit),
+// matching the pre-sqlc dynamic query semantics exactly.
+func (q *Queries) ListStudioJobs(ctx context.Context, arg ListStudioJobsParams) ([]StudioJob, error) {
+	rows, err := q.db.Query(ctx, listStudioJobs,
+		arg.Status,
+		arg.PersonaID,
+		arg.ContentType,
+		arg.BatchID,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StudioJob
+	for rows.Next() {
+		var i StudioJob
+		if err := rows.Scan(
+			&i.ID,
+			&i.BatchID,
+			&i.PersonaID,
+			&i.ContentType,
+			&i.GuideCategory,
+			&i.TopicPrompt,
+			&i.TargetSpaceID,
+			&i.TargetTags,
+			&i.Status,
+			&i.DraftContentID,
+			&i.ReviewID,
+			&i.GeneratedAt,
+			&i.ReviewedAt,
+			&i.PublishedAt,
+			&i.ErrorMessage,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.IntelRecordID,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.AiGeneratedAt,
+			&i.HitlReviewedBy,
+			&i.HitlReviewedAt,
+			&i.VoiceID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markStudioJobFailedIfActive = `-- name: MarkStudioJobFailedIfActive :exec
+UPDATE studio_jobs SET status = 'failed', error_message = $1
+WHERE id = $2 AND status IN ('queued','generating')
+`
+
+type MarkStudioJobFailedIfActiveParams struct {
+	ErrorMessage *string     `json:"error_message"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+// Only transitions active-generation states — a late failure must not regress
+// a job that already produced a draft or entered review.
+func (q *Queries) MarkStudioJobFailedIfActive(ctx context.Context, arg MarkStudioJobFailedIfActiveParams) error {
+	_, err := q.db.Exec(ctx, markStudioJobFailedIfActive, arg.ErrorMessage, arg.ID)
+	return err
+}
+
+const markStudioJobGeneratingCAS = `-- name: MarkStudioJobGeneratingCAS :execrows
+UPDATE studio_jobs SET status = 'generating' WHERE id = $1 AND status = 'queued'
+`
+
+// Compare-and-swap pickup guard: 0 rows means another worker claimed the job
+// first (ADR-076 §1 job idempotency).
+func (q *Queries) MarkStudioJobGeneratingCAS(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, markStudioJobGeneratingCAS, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateStudioJobGenerated = `-- name: UpdateStudioJobGenerated :exec
+UPDATE studio_jobs SET draft_content_id = $1, status = 'draft_ready',
+       generated_at = now(), ai_generated_at = now(), ai_model = NULLIF($2::text, '')
+WHERE id = $3
+`
+
+type UpdateStudioJobGeneratedParams struct {
+	DraftContentID pgtype.UUID `json:"draft_content_id"`
+	AiModel        string      `json:"ai_model"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) UpdateStudioJobGenerated(ctx context.Context, arg UpdateStudioJobGeneratedParams) error {
+	_, err := q.db.Exec(ctx, updateStudioJobGenerated, arg.DraftContentID, arg.AiModel, arg.ID)
+	return err
+}
+
+const updateStudioJobPublished = `-- name: UpdateStudioJobPublished :exec
+UPDATE studio_jobs SET draft_content_id = $1, status = 'published',
+       generated_at = now(), ai_generated_at = now(), ai_model = NULLIF($2::text, ''), published_at = now()
+WHERE id = $3
+`
+
+type UpdateStudioJobPublishedParams struct {
+	DraftContentID pgtype.UUID `json:"draft_content_id"`
+	AiModel        string      `json:"ai_model"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) UpdateStudioJobPublished(ctx context.Context, arg UpdateStudioJobPublishedParams) error {
+	_, err := q.db.Exec(ctx, updateStudioJobPublished, arg.DraftContentID, arg.AiModel, arg.ID)
+	return err
+}
+
+const updateStudioJobReviewed = `-- name: UpdateStudioJobReviewed :exec
+UPDATE studio_jobs SET status = $1, reviewed_at = now(),
+       hitl_reviewed_by = $2, hitl_reviewed_at = now(),
+       published_at = CASE WHEN $1 = 'published' THEN now() ELSE published_at END
+WHERE id = $3
+`
+
+type UpdateStudioJobReviewedParams struct {
+	Status         string      `json:"status"`
+	HitlReviewedBy pgtype.UUID `json:"hitl_reviewed_by"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) UpdateStudioJobReviewed(ctx context.Context, arg UpdateStudioJobReviewedParams) error {
+	_, err := q.db.Exec(ctx, updateStudioJobReviewed, arg.Status, arg.HitlReviewedBy, arg.ID)
+	return err
+}
+
+const updateStudioJobRoutedToReview = `-- name: UpdateStudioJobRoutedToReview :exec
+UPDATE studio_jobs SET review_id = $1, status = 'in_review'
+WHERE id = $2
+`
+
+type UpdateStudioJobRoutedToReviewParams struct {
+	ReviewID pgtype.UUID `json:"review_id"`
+	ID       pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) UpdateStudioJobRoutedToReview(ctx context.Context, arg UpdateStudioJobRoutedToReviewParams) error {
+	_, err := q.db.Exec(ctx, updateStudioJobRoutedToReview, arg.ReviewID, arg.ID)
+	return err
+}
+
+const updateStudioJobStatus = `-- name: UpdateStudioJobStatus :exec
+UPDATE studio_jobs SET status = $1, error_message = $2 WHERE id = $3
+`
+
+type UpdateStudioJobStatusParams struct {
+	Status       string      `json:"status"`
+	ErrorMessage *string     `json:"error_message"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) UpdateStudioJobStatus(ctx context.Context, arg UpdateStudioJobStatusParams) error {
+	_, err := q.db.Exec(ctx, updateStudioJobStatus, arg.Status, arg.ErrorMessage, arg.ID)
+	return err
 }

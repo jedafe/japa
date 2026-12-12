@@ -145,3 +145,76 @@ func TestCreateBatchWithJobsHappyPath(t *testing.T) {
 	_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
 	_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
 }
+
+// TestListJobsFilters verifies the narg-guarded optional-filter conversion:
+// each nil filter must disable its predicate, and non-nil filters must
+// combine conjunctively — the pre-sqlc dynamic query semantics.
+func TestListJobsFilters(t *testing.T) {
+	pool := integrationPool(t)
+	ctx := context.Background()
+	userID := integrationUser(t, ctx, pool)
+	personaID := integrationPersona(t, ctx, pool)
+	store := NewStore(&db.DB{Writer: pool, Reader: pool})
+
+	batch, jobs, err := store.CreateBatchWithJobs(ctx, userID, "filter-"+time.Now().Format("150405.000000"), nil, []CreateJobInput{
+		{PersonaID: personaID, ContentType: "discussion", TopicPrompt: "filter-a"},
+		{PersonaID: personaID, ContentType: "page", TopicPrompt: "filter-b"},
+	})
+	if err != nil {
+		t.Fatalf("seed batch: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_jobs WHERE batch_id = $1`, batch.ID)
+		_, _ = pool.Exec(ctx, `DELETE FROM studio_batches WHERE id = $1`, batch.ID)
+	})
+
+	ct := "discussion"
+	batchID := batch.ID
+	limit := int32(1)
+
+	cases := []struct {
+		name      string
+		filter    JobListFilter
+		wantCount int // jobs expected from THIS batch in the result set
+	}{
+		{"no filters returns at least the seeded jobs", JobListFilter{}, 2},
+		{"content_type match", JobListFilter{ContentType: &ct, BatchID: &batchID}, 1},
+		{"batch filter", JobListFilter{BatchID: &batchID}, 2},
+		{"impossible combination", JobListFilter{ContentType: strPtr("blog_post"), BatchID: &batchID}, 0},
+		{"limit caps results", JobListFilter{BatchID: &batchID, Limit: limit}, 1},
+	}
+
+	for _, tc := range cases {
+		got, _, err := store.ListJobs(ctx, tc.filter)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+
+		fromBatch := 0
+		for _, j := range got {
+			if j.BatchID == batch.ID {
+				fromBatch++
+			}
+		}
+		// batch-scoped cases must match exactly; the unscoped case must
+		// include the seeded jobs but other rows may exist in the database.
+		if tc.filter.BatchID != nil {
+			if len(got) != tc.wantCount {
+				t.Fatalf("%s: expected %d rows, got %d", tc.name, tc.wantCount, len(got))
+			}
+		} else if fromBatch < tc.wantCount {
+			t.Fatalf("%s: expected at least %d seeded rows, got %d", tc.name, tc.wantCount, fromBatch)
+		}
+	}
+
+	// Count must agree with the row listing for a batch-scoped filter.
+	got, total, err := store.ListJobs(ctx, JobListFilter{BatchID: &batchID})
+	if err != nil {
+		t.Fatalf("count path: %v", err)
+	}
+	if total != int64(len(got)) || total != 2 {
+		t.Fatalf("count/list mismatch: total %d vs %d rows", total, len(got))
+	}
+
+	_ = jobs
+}

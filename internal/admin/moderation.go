@@ -382,16 +382,8 @@ func (h *Handlers) GetModerationOptions(w http.ResponseWriter, r *http.Request) 
 
 	if h.DB != nil {
 		// Reviews entity types.
-		rows, err := h.DB.Reader.Query(r.Context(), `SELECT DISTINCT entity_type FROM reviews WHERE entity_type <> ''`)
-		if err == nil {
-			defer rows.Close()
-
-			for rows.Next() {
-				var et string
-				if err := rows.Scan(&et); err != nil {
-					continue
-				}
-
+		if ets, err := gen.New(h.DB.Reader).ListDistinctReviewEntityTypes(r.Context()); err == nil {
+			for _, et := range ets {
 				if !seen[et] {
 					seen[et] = true
 
@@ -401,16 +393,8 @@ func (h *Handlers) GetModerationOptions(w http.ResponseWriter, r *http.Request) 
 		}
 
 		// Studio HITL content types.
-		rows2, err := h.DB.Reader.Query(r.Context(), `SELECT DISTINCT content_type FROM ai_hitl_reviews WHERE content_type <> '' AND source = 'studio'`)
-		if err == nil {
-			defer rows2.Close()
-
-			for rows2.Next() {
-				var ct string
-				if err := rows2.Scan(&ct); err != nil {
-					continue
-				}
-
+		if cts, err := gen.New(h.DB.Reader).ListDistinctStudioHITLContentTypes(r.Context()); err == nil {
+			for _, ct := range cts {
 				if !seen[ct] {
 					seen[ct] = true
 
@@ -1959,15 +1943,20 @@ func (h *Handlers) ModerateItem(w http.ResponseWriter, r *http.Request) {
 // (000018) allows 'approved' and 'rejected'.
 func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID pgtype.UUID, action, reason string) bool {
 	// Check whether this ID is a persona-action content_reviews row.
-	var source, status string
+	// (The row's status column is loaded by the query but not needed here —
+	// the moderation action alone decides the outcome.)
+	var source string
 	var carrierContentID pgtype.UUID
 	var payloadBytes []byte
 
-	err := h.DB.Reader.QueryRow(ctx, `SELECT source, status, content_id, COALESCE(persona_payload::text, '{}')::bytea FROM content_reviews
-		 WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&source, &status, &carrierContentID, &payloadBytes)
+	carrier, err := gen.New(h.DB.Reader).GetPersonaActionReviewCarrier(ctx, id)
 	if err != nil {
 		return false // not a content_reviews row (or not found) — not a persona action
 	}
+
+	source = carrier.Source
+	carrierContentID = carrier.ContentID
+	payloadBytes = carrier.PersonaPayload
 
 	if source != "persona_action" {
 		return false // an editorial review, not a persona action — leave to other flows
@@ -1992,9 +1981,11 @@ func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID
 	// migration 000482). Overwriting it with the admin's reason string would
 	// destroy the payload and the approved action would never dispatch
 	// (BUG-001). The reason is logged for audit purposes instead.
-	_, err = h.DB.Writer.Exec(ctx, `UPDATE content_reviews
-		 SET status = $1, reviewer_user_id = $2, updated_at = now()
-		 WHERE id = $3 AND source = 'persona_action'`, newCRStatus, reviewerID, id)
+	err = gen.New(h.DB.Writer).SetPersonaActionReviewStatus(ctx, gen.SetPersonaActionReviewStatusParams{
+		Status:         newCRStatus,
+		ReviewerUserID: reviewerID,
+		ID:             id,
+	})
 	if err != nil {
 		slog.Error("moderation: persona action review update failed", "id", id, "error", err)
 		return true
@@ -2011,7 +2002,7 @@ func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID
 		_ = json.Unmarshal(payloadBytes, &payload)
 		publishedCarrier := payload.ActionType == "blog_post" || payload.ActionType == "discussion" || payload.ActionType == "guide" || payload.ActionType == "forum_thread" || payload.ActionType == "forum_question"
 		if !publishedCarrier && carrierContentID.Valid {
-			if _, err := h.DB.Writer.Exec(ctx, `UPDATE contents SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL`, carrierContentID); err != nil {
+			if err := gen.New(h.DB.Writer).SoftDeletePersonaCarrierContent(ctx, carrierContentID); err != nil {
 				slog.Warn("moderation: rejected persona carrier cleanup failed", "id", id, "content_id", carrierContentID, "error", err)
 			}
 		}
@@ -2024,7 +2015,7 @@ func (h *Handlers) handlePersonaActionReview(ctx context.Context, id, reviewerID
 		payload, _ := json.Marshal(map[string]string{"action_id": id.String()})
 		if err := h.Tasks.Enqueue("persona:dispatch_action", payload); err != nil {
 			slog.Error("moderation: enqueue persona:dispatch_action failed", "id", id, "error", err)
-			if _, dbErr := h.DB.Writer.Exec(ctx, `UPDATE content_reviews SET status = 'pending', updated_at = now() WHERE id = $1 AND source = 'persona_action'`, id); dbErr != nil {
+			if dbErr := gen.New(h.DB.Writer).RestorePersonaActionReviewPending(ctx, id); dbErr != nil {
 				slog.Error("moderation: failed to restore persona action to pending", "id", id, "error", dbErr)
 			}
 		}
@@ -2053,9 +2044,13 @@ func (h *Handlers) handleStudioReview(ctx context.Context, id, reviewerID pgtype
 
 	var hitlContentID pgtype.UUID
 
-	err := h.DB.Reader.QueryRow(ctx, `SELECT source, status, content_id, target_table FROM ai_hitl_reviews
-		 WHERE id = $1`, id).Scan(&hitlSource, &hitlStatus, &hitlContentID, &hitlTargetTable)
-	if err == nil {
+	hitlRow, hitlErr := gen.New(h.DB.Reader).GetAIHITLReviewForModeration(ctx, id)
+	if hitlErr == nil {
+		hitlSource = hitlRow.Source
+		hitlStatus = hitlRow.Status
+		hitlContentID = hitlRow.ContentID
+		hitlTargetTable = hitlRow.TargetTable
+
 		if hitlStatus != "pending" {
 			slog.Warn("moderation: ai_hitl_review is not pending, skipping", "review_id", id, "status", hitlStatus)
 			return true, nil
@@ -2069,14 +2064,16 @@ func (h *Handlers) handleStudioReview(ctx context.Context, id, reviewerID pgtype
 		return h.updateAIHITLReview(ctx, id, reviewerID, action, reason, hitlTargetTable, hitlContentID)
 	}
 
-	// Fallback to the legacy content_reviews path.
-	var source, status string
+	// Fallback to the legacy content_reviews path. (The row's status column
+	// is loaded but not needed — the action switch below decides.)
+	var source string
 
-	err = h.DB.Reader.QueryRow(ctx, `SELECT source, status FROM content_reviews
-		 WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&source, &status)
-	if err != nil {
+	crRow, crErr := gen.New(h.DB.Reader).GetContentReviewSourceStatus(ctx, id)
+	if crErr != nil {
 		return false, nil // not a content_reviews row (or not found) — not a studio review
 	}
+
+	source = crRow.Source
 
 	if source != "studio" {
 		return false, nil // not a studio review — leave to other flows
@@ -2102,9 +2099,11 @@ func (h *Handlers) handleStudioReview(ctx context.Context, id, reviewerID pgtype
 	}
 
 	// Update the content_reviews row status + reviewer.
-	_, err = h.DB.Writer.Exec(ctx, `UPDATE content_reviews
-		 SET status = $1, reviewer_user_id = $2, updated_at = now()
-		 WHERE id = $3 AND source = 'studio'`, newCRStatus, reviewerID, id)
+	err := gen.New(h.DB.Writer).SetStudioReviewStatus(ctx, gen.SetStudioReviewStatusParams{
+		Status:         newCRStatus,
+		ReviewerUserID: reviewerID,
+		ID:             id,
+	})
 	if err != nil {
 		slog.Error("moderation: studio review update failed", "id", id, "error", err)
 		return true, nil
@@ -2142,9 +2141,12 @@ func (h *Handlers) updateAIHITLStudioReview(ctx context.Context, id, reviewerID 
 		reasonPtr = &reason
 	}
 
-	_, err := h.DB.Writer.Exec(ctx, `UPDATE ai_hitl_reviews
-		 SET status = $1, reviewer_id = $2, reviewed_at = now(), reason = $3
-		 WHERE id = $4 AND source = 'studio' AND status = 'pending'`, newHITLStatus, reviewerID, reasonPtr, id)
+	err := gen.New(h.DB.Writer).SetStudioAIHITLReviewStatus(ctx, gen.SetStudioAIHITLReviewStatusParams{
+		Status:     newHITLStatus,
+		ReviewerID: reviewerID,
+		Reason:     reasonPtr,
+		ID:         id,
+	})
 	if err != nil {
 		slog.Error("moderation: studio ai_hitl_reviews update failed", "id", id, "error", err)
 		return true, nil
@@ -2188,9 +2190,12 @@ func (h *Handlers) updateAIHITLReview(ctx context.Context, id, reviewerID pgtype
 		reasonPtr = &reason
 	}
 
-	_, err := h.DB.Writer.Exec(ctx, `UPDATE ai_hitl_reviews
-		 SET status = $1, reviewer_id = $2, reviewed_at = now(), reason = $3
-		 WHERE id = $4 AND status = 'pending'`, newHITLStatus, reviewerID, reasonPtr, id)
+	err := gen.New(h.DB.Writer).SetAIHITLReviewStatus(ctx, gen.SetAIHITLReviewStatusParams{
+		Status:     newHITLStatus,
+		ReviewerID: reviewerID,
+		Reason:     reasonPtr,
+		ID:         id,
+	})
 	if err != nil {
 		slog.Error("moderation: ai_hitl_reviews update failed", "id", id, "error", err)
 		return true, nil

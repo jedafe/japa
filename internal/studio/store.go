@@ -11,7 +11,6 @@ package studio
 import (
 	"context"
 	"errors"
-	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -106,7 +105,7 @@ func (s *Store) CreateJob(ctx context.Context, createdBy, batchID pgtype.UUID, i
 		return Job{}, err
 	}
 
-	return jobFromGen(row), nil
+	return jobFromModel(row), nil
 }
 
 // CreateBatch inserts a studio_batches row and returns it.
@@ -133,7 +132,7 @@ func batchFromGen(row gen.StudioBatch) Batch {
 	}
 }
 
-func jobFromGen(row gen.CreateStudioJobRow) Job {
+func jobFromModel(row gen.StudioJob) Job {
 	return Job{
 		ID:             row.ID,
 		BatchID:        row.BatchID,
@@ -207,7 +206,7 @@ func (s *Store) CreateBatchWithJobs(ctx context.Context, createdBy pgtype.UUID, 
 				return result{}, err
 			}
 
-			jobs = append(jobs, jobFromGen(jobRow))
+			jobs = append(jobs, jobFromModel(jobRow))
 		}
 
 		return result{batch: batchFromGen(batchRow), jobs: jobs}, nil
@@ -221,148 +220,81 @@ func (s *Store) CreateBatchWithJobs(ctx context.Context, createdBy pgtype.UUID, 
 
 // GetJob fetches a single job by ID within a platform.
 func (s *Store) GetJob(ctx context.Context, id pgtype.UUID) (Job, error) {
-	var j Job
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT id, batch_id, persona_id, content_type, guide_category,
-		       topic_prompt, target_space_id, target_tags, intel_record_id,
-		       ai_model, voice_id, status, draft_content_id,
-		       review_id, generated_at, reviewed_at, published_at, error_message,
-		       created_by, created_at
-		FROM studio_jobs WHERE id = $1`, id).Scan(
-		&j.ID, &j.BatchID, &j.PersonaID, &j.ContentType, &j.GuideCategory,
-		&j.TopicPrompt, &j.TargetSpaceID, &j.TargetTags, &j.IntelRecordID, &j.AIModel, &j.VoiceID, &j.Status, &j.DraftContentID,
-		&j.ReviewID, &j.GeneratedAt, &j.ReviewedAt, &j.PublishedAt, &j.ErrorMessage,
-		&j.CreatedBy, &j.CreatedAt,
-	)
+	row, err := gen.New(s.db.Reader).GetStudioJob(ctx, id)
+	if err != nil {
+		return Job{}, err
+	}
 
-	return j, err
+	return jobFromModel(row), nil
 }
 
 // ListJobs lists jobs with optional filters.
 func (s *Store) ListJobs(ctx context.Context, f JobListFilter) ([]Job, int64, error) {
-	query := `SELECT id, batch_id, persona_id, content_type, guide_category,
-	            topic_prompt, target_space_id, target_tags, intel_record_id,
-	            ai_model, voice_id, status, draft_content_id,
-	            review_id, generated_at, reviewed_at, published_at, error_message,
-	            created_by, created_at
-	         FROM studio_jobs WHERE TRUE`
-	args := []interface{}{}
+	filter := filterParams(f)
 
-	argIdx := 1
-	if f.Status != nil {
-		query += ` AND status = $` + fmtArg(argIdx)
-
-		args = append(args, *f.Status)
-		argIdx++
-	}
-
-	if f.PersonaID != nil {
-		query += ` AND persona_id = $` + fmtArg(argIdx)
-
-		args = append(args, *f.PersonaID)
-		argIdx++
-	}
-
-	if f.ContentType != nil {
-		query += ` AND content_type = $` + fmtArg(argIdx)
-
-		args = append(args, *f.ContentType)
-		argIdx++
-	}
-
-	if f.BatchID != nil {
-		query += ` AND batch_id = $` + fmtArg(argIdx)
-
-		args = append(args, *f.BatchID)
-		argIdx++
-	}
-
-	query += ` ORDER BY created_at DESC`
-	if f.Limit > 0 {
-		query += ` LIMIT $` + fmtArg(argIdx)
-
-		args = append(args, f.Limit)
-		argIdx++
-	}
-
-	if f.Offset > 0 {
-		query += ` OFFSET $` + fmtArg(argIdx)
-
-		args = append(args, f.Offset)
-	}
-
-	rows, err := s.db.Reader.Query(ctx, query, args...)
+	rows, err := gen.New(s.db.Reader).ListStudioJobs(ctx, gen.ListStudioJobsParams{
+		Status:      filter.Status,
+		PersonaID:   filter.PersonaID,
+		ContentType: filter.ContentType,
+		BatchID:     filter.BatchID,
+		Lim:         jobListLimit(f),
+		Off:         f.Offset,
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
 
-	var jobs []Job
-
-	for rows.Next() {
-		var j Job
-		if err := rows.Scan(
-			&j.ID, &j.BatchID, &j.PersonaID, &j.ContentType, &j.GuideCategory,
-			&j.TopicPrompt, &j.TargetSpaceID, &j.TargetTags, &j.IntelRecordID, &j.AIModel, &j.VoiceID, &j.Status, &j.DraftContentID,
-			&j.ReviewID, &j.GeneratedAt, &j.ReviewedAt, &j.PublishedAt, &j.ErrorMessage,
-			&j.CreatedBy, &j.CreatedAt,
-		); err != nil {
-			return nil, 0, err
-		}
-
-		jobs = append(jobs, j)
+	jobs := make([]Job, 0, len(rows))
+	for _, row := range rows {
+		jobs = append(jobs, jobFromModel(row))
 	}
 
-	// Count total (without limit/offset) for pagination.
-	var total int64
-
-	countArgs := []interface{}{}
-	countQuery := `SELECT count(*) FROM studio_jobs WHERE TRUE`
-	cIdx := 1
-
-	if f.Status != nil {
-		countQuery += ` AND status = $` + fmtArg(cIdx)
-
-		countArgs = append(countArgs, *f.Status)
-		cIdx++
+	total, err := gen.New(s.db.Reader).CountStudioJobs(ctx, filter)
+	if err != nil {
+		return nil, 0, err
 	}
 
+	return jobs, total, nil
+}
+
+func filterParams(f JobListFilter) gen.CountStudioJobsParams {
+	params := gen.CountStudioJobsParams{
+		Status:      f.Status,
+		ContentType: f.ContentType,
+	}
 	if f.PersonaID != nil {
-		countQuery += ` AND persona_id = $` + fmtArg(cIdx)
-
-		countArgs = append(countArgs, *f.PersonaID)
-		cIdx++
+		params.PersonaID = *f.PersonaID
 	}
-
-	if f.ContentType != nil {
-		countQuery += ` AND content_type = $` + fmtArg(cIdx)
-
-		countArgs = append(countArgs, *f.ContentType)
-		cIdx++
-	}
-
 	if f.BatchID != nil {
-		countQuery += ` AND batch_id = $` + fmtArg(cIdx)
-
-		countArgs = append(countArgs, *f.BatchID)
-		cIdx++
+		params.BatchID = *f.BatchID
 	}
 
-	_ = s.db.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total)
+	return params
+}
 
-	return jobs, total, rows.Err()
+// jobListLimit preserves the pre-sqlc semantics exactly: a non-positive
+// limit meant no LIMIT clause at all, and LIMIT NULL is unlimited in
+// PostgreSQL.
+func jobListLimit(f JobListFilter) *int32 {
+	if f.Limit <= 0 {
+		return nil
+	}
+
+	lim := f.Limit
+
+	return &lim
 }
 
 // DeleteJob cancels a queued or failed job. Returns ErrJobNotCancellable if
 // the job is in a status that cannot be cancelled (e.g. generating,
 // published, in_review).
 func (s *Store) DeleteJob(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.db.Writer.Exec(ctx, `DELETE FROM studio_jobs WHERE id = $1 AND status IN ('queued','failed')`, id)
+	affected, err := gen.New(s.db.Writer).DeleteStudioJobIfCancellable(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return ErrJobNotCancellable
 	}
 
@@ -377,17 +309,19 @@ func (s *Store) DeleteJob(ctx context.Context, id pgtype.UUID) error {
 // HITL review rows that must remain actionable. A no-op (0 rows) is not an
 // error: the job already progressed past the point where the failure matters.
 func (s *Store) MarkJobFailedIfActive(ctx context.Context, id pgtype.UUID, errMsg string) error {
-	_, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET status = 'failed', error_message = $2
-		 WHERE id = $1 AND status IN ('queued','generating')`, id, errMsg)
-
-	return err
+	return gen.New(s.db.Writer).MarkStudioJobFailedIfActive(ctx, gen.MarkStudioJobFailedIfActiveParams{
+		ErrorMessage: &errMsg,
+		ID:           id,
+	})
 }
 
 // UpdateJobStatus updates the status and optional error message.
 func (s *Store) UpdateJobStatus(ctx context.Context, id pgtype.UUID, status string, errMsg *string) error {
-	_, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET status = $2, error_message = $3 WHERE id = $1`, id, status, errMsg)
-
-	return err
+	return gen.New(s.db.Writer).UpdateStudioJobStatus(ctx, gen.UpdateStudioJobStatusParams{
+		Status:       status,
+		ErrorMessage: errMsg,
+		ID:           id,
+	})
 }
 
 // ErrJobAlreadyGenerating is returned by MarkJobGeneratingCAS when the job is
@@ -404,12 +338,12 @@ var ErrJobAlreadyGenerating = errors.New("studio: job already picked up by anoth
 // content:generate_draft tasks both pass the status guard in GenerateJob and
 // both proceed to generate duplicate drafts.
 func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET status = 'generating' WHERE id = $1 AND status = 'queued'`, id)
+	affected, err := gen.New(s.db.Writer).MarkStudioJobGeneratingCAS(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return ErrJobAlreadyGenerating
 	}
 
@@ -422,21 +356,21 @@ func (s *Store) MarkJobGeneratingCAS(ctx context.Context, id pgtype.UUID) error 
 // (UpdateJobRoutedToReview) or auto-published (UpdateJobPublished).
 // Sets ai_generated_at (ADR-088) alongside generated_at.
 func (s *Store) UpdateJobGenerated(ctx context.Context, id, draftContentID pgtype.UUID, aiModel string) error {
-	_, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET draft_content_id = $2, status = 'draft_ready',
-		          generated_at = now(), ai_generated_at = now(), ai_model = NULLIF($3, '')
-		  WHERE id = $1`, id, draftContentID, aiModel)
-
-	return err
+	return gen.New(s.db.Writer).UpdateStudioJobGenerated(ctx, gen.UpdateStudioJobGeneratedParams{
+		DraftContentID: draftContentID,
+		AiModel:        aiModel,
+		ID:             id,
+	})
 }
 
 // UpdateJobRoutedToReview sets the review_id and status to 'in_review' after
 // the draft has been routed to the content_reviews HITL queue (ADR-076 §2
 // step 8). Called after UpdateJobGenerated once the review row exists.
 func (s *Store) UpdateJobRoutedToReview(ctx context.Context, id, reviewID pgtype.UUID) error {
-	_, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET review_id = $2, status = 'in_review'
-		  WHERE id = $1`, id, reviewID)
-
-	return err
+	return gen.New(s.db.Writer).UpdateStudioJobRoutedToReview(ctx, gen.UpdateStudioJobRoutedToReviewParams{
+		ReviewID: reviewID,
+		ID:       id,
+	})
 }
 
 // UpdateJobPublished sets the draft_content_id, status, and timestamps for a
@@ -444,47 +378,44 @@ func (s *Store) UpdateJobRoutedToReview(ctx context.Context, id, reviewID pgtype
 // review_id is written because auto-published types skip the HITL queue.
 // Sets ai_generated_at (ADR-088) alongside generated_at.
 func (s *Store) UpdateJobPublished(ctx context.Context, id, draftContentID pgtype.UUID, aiModel string) error {
-	_, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET draft_content_id = $2, status = 'published',
-		          generated_at = now(), ai_generated_at = now(), ai_model = NULLIF($3, ''), published_at = now()
-		  WHERE id = $1`, id, draftContentID, aiModel)
-
-	return err
+	return gen.New(s.db.Writer).UpdateStudioJobPublished(ctx, gen.UpdateStudioJobPublishedParams{
+		DraftContentID: draftContentID,
+		AiModel:        aiModel,
+		ID:             id,
+	})
 }
 
 // ListBatches lists batches for a platform.
 func (s *Store) ListBatches(ctx context.Context, limit, offset int32) ([]Batch, int64, error) {
-	rows, err := s.db.Reader.Query(ctx, `SELECT id, name, description, created_by, created_at
-		 FROM studio_batches  ORDER BY created_at DESC
-		 LIMIT $1 OFFSET $2`, limit, offset)
+	rows, err := gen.New(s.db.Reader).ListStudioBatches(ctx, gen.ListStudioBatchesParams{
+		Lim: limit,
+		Off: offset,
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
 
-	var batches []Batch
-
-	for rows.Next() {
-		var b Batch
-		if err := rows.Scan(&b.ID, &b.Name, &b.Description, &b.CreatedBy, &b.CreatedAt); err != nil {
-			return nil, 0, err
-		}
-
-		batches = append(batches, b)
+	batches := make([]Batch, 0, len(rows))
+	for _, row := range rows {
+		batches = append(batches, batchFromGen(row))
 	}
 
-	var total int64
-	_ = s.db.Reader.QueryRow(ctx, `SELECT count(*) FROM studio_batches `).Scan(&total)
+	total, err := gen.New(s.db.Reader).CountStudioBatches(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 
-	return batches, total, rows.Err()
+	return batches, total, nil
 }
 
 // GetBatch fetches a single batch by ID within a platform.
 func (s *Store) GetBatch(ctx context.Context, id pgtype.UUID) (Batch, error) {
-	var b Batch
-	err := s.db.Reader.QueryRow(ctx, `SELECT id, name, description, created_by, created_at
-		 FROM studio_batches WHERE id = $1`, id).Scan(&b.ID, &b.Name, &b.Description, &b.CreatedBy, &b.CreatedAt)
+	row, err := gen.New(s.db.Reader).GetStudioBatch(ctx, id)
+	if err != nil {
+		return Batch{}, err
+	}
 
-	return b, err
+	return batchFromGen(row), nil
 }
 
 // BatchStats holds progress stats for a batch.
@@ -504,24 +435,16 @@ type BatchStats struct {
 func (s *Store) GetBatchStats(ctx context.Context, batchID pgtype.UUID) (BatchStats, error) {
 	var st BatchStats
 
-	rows, err := s.db.Reader.Query(ctx, `SELECT status, count(*) FROM studio_jobs WHERE batch_id = $1 GROUP BY status`, batchID)
+	rows, err := gen.New(s.db.Reader).GetStudioBatchStatusCounts(ctx, batchID)
 	if err != nil {
 		return st, err
 	}
 
-	defer rows.Close()
-
-	for rows.Next() {
-		var status string
-
-		var count int
-		if err := rows.Scan(&status, &count); err != nil {
-			return st, err
-		}
-
+	for _, row := range rows {
+		count := int(row.Count)
 		st.Total += count
 
-		switch status {
+		switch row.Status {
 		case "queued":
 			st.Queued = count
 		case "generating":
@@ -541,38 +464,22 @@ func (s *Store) GetBatchStats(ctx context.Context, batchID pgtype.UUID) (BatchSt
 		}
 	}
 
-	return st, rows.Err()
+	return st, nil
 }
 
 // ListFailedJobs returns all failed jobs for a batch.
 func (s *Store) ListFailedJobs(ctx context.Context, batchID pgtype.UUID) ([]Job, error) {
-	rows, err := s.db.Reader.Query(ctx, `SELECT id, batch_id, persona_id, content_type, guide_category,
-		        topic_prompt, target_space_id, target_tags, intel_record_id, status, draft_content_id,
-		        review_id, generated_at, reviewed_at, published_at, error_message,
-		        created_by, created_at
-		 FROM studio_jobs WHERE batch_id = $1 AND status = 'failed'`, batchID)
+	rows, err := gen.New(s.db.Reader).ListFailedStudioJobs(ctx, batchID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var jobs []Job
-
-	for rows.Next() {
-		var j Job
-		if err := rows.Scan(
-			&j.ID, &j.BatchID, &j.PersonaID, &j.ContentType, &j.GuideCategory,
-			&j.TopicPrompt, &j.TargetSpaceID, &j.TargetTags, &j.IntelRecordID, &j.Status, &j.DraftContentID,
-			&j.ReviewID, &j.GeneratedAt, &j.ReviewedAt, &j.PublishedAt, &j.ErrorMessage,
-			&j.CreatedBy, &j.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-
-		jobs = append(jobs, j)
+	jobs := make([]Job, 0, len(rows))
+	for _, row := range rows {
+		jobs = append(jobs, jobFromModel(row))
 	}
 
-	return jobs, rows.Err()
+	return jobs, nil
 }
 
 // StudioStats holds aggregate stats for the studio dashboard. The status
@@ -595,39 +502,31 @@ type StudioStats struct {
 
 // GetStats returns aggregate studio stats for a platform.
 func (s *Store) GetStats(ctx context.Context) (StudioStats, error) {
-	var st StudioStats
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT count(*),
-		       count(*) FILTER (WHERE status = 'queued'),
-		       count(*) FILTER (WHERE status = 'generating'),
-		       count(*) FILTER (WHERE status = 'draft_ready'),
-		       count(*) FILTER (WHERE status = 'in_review'),
-		       count(*) FILTER (WHERE status = 'published'),
-		       count(*) FILTER (WHERE status = 'rejected'),
-		       count(*) FILTER (WHERE status = 'failed'),
-		       COALESCE(
-		         count(*) FILTER (WHERE status = 'published')::float /
-		         NULLIF(count(*) FILTER (WHERE status IN ('published','rejected','failed')), 0),
-		         0
-		       ),
-		       COALESCE(
-		         avg(EXTRACT(EPOCH FROM (reviewed_at - generated_at)) / 3600)
-		           FILTER (WHERE reviewed_at IS NOT NULL AND generated_at IS NOT NULL),
-		         0
-		       )
-		FROM studio_jobs `).Scan(&st.TotalJobs, &st.Queued, &st.Generating, &st.DraftReady, &st.InReview,
-		&st.Published, &st.Rejected, &st.Failed, &st.PublishRate, &st.AvgReviewH)
+	row, err := gen.New(s.db.Reader).GetStudioJobStats(ctx)
+	if err != nil {
+		return StudioStats{}, err
+	}
 
-	return st, err
+	return StudioStats{
+		TotalJobs:   row.TotalJobs,
+		Queued:      row.Queued,
+		Generating:  row.Generating,
+		DraftReady:  row.DraftReady,
+		InReview:    row.InReview,
+		Published:   row.Published,
+		Rejected:    row.Rejected,
+		Failed:      row.Failed,
+		PublishRate: row.PublishRate,
+		AvgReviewH:  row.AvgReviewHours,
+	}, nil
 }
 
 // CountActiveJobs returns the number of jobs in 'queued' or 'generating' status
 // for a platform. Used to enforce studio.max_concurrent_jobs (ADR-076, §75).
 func (s *Store) CountActiveJobs(ctx context.Context) (int, error) {
-	var count int
-	err := s.db.Reader.QueryRow(ctx, `SELECT count(*) FROM studio_jobs WHERE status IN ('queued','generating')`).Scan(&count)
+	count, err := gen.New(s.db.Reader).CountActiveStudioJobs(ctx)
 
-	return count, err
+	return int(count), err
 }
 
 // GetJobByReviewID fetches the studio job linked to a content_reviews row
@@ -635,21 +534,12 @@ func (s *Store) CountActiveJobs(ctx context.Context) (int, error) {
 // status when a source='studio' HITL review is approved/rejected (§75,
 // ADR-076 §3).
 func (s *Store) GetJobByReviewID(ctx context.Context, reviewID pgtype.UUID) (Job, error) {
-	var j Job
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT id, batch_id, persona_id, content_type, guide_category,
-		       topic_prompt, target_space_id, target_tags, intel_record_id,
-		       ai_model, voice_id, status, draft_content_id,
-		       review_id, generated_at, reviewed_at, published_at, error_message,
-		       created_by, created_at
-		FROM studio_jobs WHERE review_id = $1`, reviewID).Scan(
-		&j.ID, &j.BatchID, &j.PersonaID, &j.ContentType, &j.GuideCategory,
-		&j.TopicPrompt, &j.TargetSpaceID, &j.TargetTags, &j.IntelRecordID, &j.AIModel, &j.VoiceID, &j.Status, &j.DraftContentID,
-		&j.ReviewID, &j.GeneratedAt, &j.ReviewedAt, &j.PublishedAt, &j.ErrorMessage,
-		&j.CreatedBy, &j.CreatedAt,
-	)
+	row, err := gen.New(s.db.Reader).GetStudioJobByReviewID(ctx, reviewID)
+	if err != nil {
+		return Job{}, err
+	}
 
-	return j, err
+	return jobFromModel(row), nil
 }
 
 // UpdateJobReviewed sets the status and reviewed_at timestamp for a job and
@@ -658,16 +548,9 @@ func (s *Store) GetJobByReviewID(ctx context.Context, reviewID pgtype.UUID) (Job
 // moderation hook to transition a job to 'published' (approve) or
 // 'rejected' (reject) after HITL review (§75, ADR-076 §3).
 func (s *Store) UpdateJobReviewed(ctx context.Context, id pgtype.UUID, status string, reviewerID pgtype.UUID) error {
-	_, err := s.db.Writer.Exec(ctx, `UPDATE studio_jobs SET status = $2, reviewed_at = now(),
-		          hitl_reviewed_by = $3, hitl_reviewed_at = now(),
-		          published_at = CASE WHEN $2 = 'published' THEN now() ELSE published_at END
-		  WHERE id = $1`, id, status, reviewerID)
-
-	return err
-}
-
-// fmtArg converts an int to a string for parameterized query building.
-// Uses strconv.Itoa for correct conversion at any argIdx value.
-func fmtArg(i int) string {
-	return strconv.Itoa(i)
+	return gen.New(s.db.Writer).UpdateStudioJobReviewed(ctx, gen.UpdateStudioJobReviewedParams{
+		Status:         status,
+		HitlReviewedBy: reviewerID,
+		ID:             id,
+	})
 }
