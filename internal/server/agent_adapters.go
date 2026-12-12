@@ -2663,6 +2663,24 @@ func (a *agentCampaignAdapter) CreateCampaign(ctx context.Context, userID pgtype
 	return result, nil
 }
 
+// RunCampaign adapts the content.campaign.run agent tool onto
+// campaign.Service.RunCampaign (§104, 2026-12-12 amendment). The campaign
+// package's batch/job types stay inside the wiring layer — the ai package
+// receives the flat dispatch summary only.
+func (a *agentCampaignAdapter) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (ai.CampaignRunResult, error) {
+	batch, jobs, err := a.svc.RunCampaign(ctx, userID, campaignID)
+	if err != nil {
+		return ai.CampaignRunResult{}, err
+	}
+
+	return ai.CampaignRunResult{
+		CampaignID: campaignID.String(),
+		Status:     campaign.CampaignStatusGenerating,
+		BatchID:    batch.ID.String(),
+		JobCount:   len(jobs),
+	}, nil
+}
+
 // agentContentTypesAdapter adapts the content package's type catalog plus
 // custom field group assignments into the ai.ContentTypesService interface.
 // It returns each valid content type with its label, whether it has

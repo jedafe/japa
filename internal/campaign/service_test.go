@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/studio"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -356,3 +357,229 @@ func TestOnStudioReviewRejected(t *testing.T) {
 		t.Fatalf("expected item status %q, got %q", ItemStatusRejected, store.lastStatus)
 	}
 }
+
+// --- §104 amendments (2026-12-12): pinned content_type validation + atomic
+// run transition ---
+
+// fakeStudioContentTypes is a test double exposing only ListContentTypes.
+type fakeStudioContentTypes struct {
+	studioService
+	types []string
+}
+
+func (f *fakeStudioContentTypes) ListContentTypes(ctx context.Context) studio.ContentTypeResponse {
+	infos := make([]studio.ContentTypeInfo, 0, len(f.types))
+	for _, tp := range f.types {
+		infos = append(infos, studio.ContentTypeInfo{Type: tp})
+	}
+
+	return studio.ContentTypeResponse{Types: infos}
+}
+
+func TestValidateContentType(t *testing.T) {
+	s := &Service{studio: &fakeStudioContentTypes{types: []string{"blog_post", "guide", "story", "discussion"}}}
+
+	if err := s.validateContentType(t.Context(), ""); err != nil {
+		t.Fatalf("empty type means mixed — must pass, got %v", err)
+	}
+
+	if err := s.validateContentType(t.Context(), "blog_post"); err != nil {
+		t.Fatalf("valid studio type must pass, got %v", err)
+	}
+
+	err := s.validateContentType(t.Context(), "blog")
+	if err == nil {
+		t.Fatal("unknown type must fail")
+	}
+	if !errors.Is(err, ErrInvalidContentType) {
+		t.Fatalf("expected ErrInvalidContentType, got %v", err)
+	}
+	if !errors.Is(err, errpkg.ErrInvalid) {
+		t.Fatalf("expected errpkg.ErrInvalid in chain for 400 mapping, got %v", err)
+	}
+	// The message must list valid types so API/agent callers can self-correct.
+	if !strings.Contains(err.Error(), "blog_post") {
+		t.Fatalf("error must name valid types, got %v", err)
+	}
+
+	// A nil studio dependency skips validation rather than panicking —
+	// misconfiguration surfaces at generation time, not here.
+	bare := &Service{}
+	if err := bare.validateContentType(t.Context(), "anything"); err != nil {
+		t.Fatalf("nil studio must skip validation, got %v", err)
+	}
+}
+
+// fakeRunStore is a stateful test double for RunCampaign transition semantics.
+type fakeRunStore struct {
+	storer
+	status          string
+	items           []gen.ContentCampaignItem
+	transitionCalls []string
+	updatedItems    int
+}
+
+func (f *fakeRunStore) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
+	return gen.ContentCampaign{ID: id, Status: f.status, Name: "test campaign"}, nil
+}
+
+// TransitionCampaignStatus mirrors the SQL semantics: the update only lands
+// when the stored status matches expectedStatus; otherwise pgx.ErrNoRows.
+func (f *fakeRunStore) TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error) {
+	f.transitionCalls = append(f.transitionCalls, expectedStatus+"->"+newStatus)
+	if f.status != expectedStatus {
+		return gen.ContentCampaign{}, pgx.ErrNoRows
+	}
+
+	f.status = newStatus
+
+	return gen.ContentCampaign{ID: id, Status: newStatus}, nil
+}
+
+func (f *fakeRunStore) ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
+	return f.items, nil
+}
+
+func (f *fakeRunStore) UpdateCampaignItem(ctx context.Context, params gen.UpdateContentCampaignItemParams) (gen.ContentCampaignItem, error) {
+	f.updatedItems++
+	return gen.ContentCampaignItem{ID: params.ID, Status: params.Status}, nil
+}
+
+// fakeRunStudio implements the batch-creation surface with a failure toggle.
+type fakeRunStudio struct {
+	studioService
+	batchID    pgtype.UUID
+	createErr  error
+	createCall int
+}
+
+func (f *fakeRunStudio) CreateBatch(ctx context.Context, createdBy pgtype.UUID, in studio.CreateBatchInput) (studio.Batch, []studio.Job, error) {
+	f.createCall++
+	if f.createErr != nil {
+		return studio.Batch{}, nil, f.createErr
+	}
+
+	jobs := make([]studio.Job, 0, len(in.Jobs))
+	for range in.Jobs {
+		var jid pgtype.UUID
+		_ = jid.Scan("770e8400-e29b-41d4-a716-446655440099")
+		jobs = append(jobs, studio.Job{ID: jid})
+	}
+
+	return studio.Batch{ID: f.batchID}, jobs, nil
+}
+
+func runTestService(store storer, st studioService) *Service {
+	return &Service{store: store, studio: st}
+}
+
+func runTestIDs() (campaignID, itemID, batchID, userID pgtype.UUID) {
+	_ = campaignID.Scan("110e8400-e29b-41d4-a716-446655440001")
+	_ = itemID.Scan("110e8400-e29b-41d4-a716-446655440002")
+	_ = batchID.Scan("110e8400-e29b-41d4-a716-446655440003")
+	_ = userID.Scan("110e8400-e29b-41d4-a716-446655440004")
+	return
+}
+
+func TestRunCampaignHappyPath(t *testing.T) {
+	campaignID, itemID, batchID, userID := runTestIDs()
+
+	store := &fakeRunStore{
+		status: CampaignStatusPlanned,
+		items: []gen.ContentCampaignItem{
+			{ID: itemID, CampaignID: campaignID, ContentType: "blog_post", TopicPrompt: "write about visas", Status: ItemStatusPlanned},
+		},
+	}
+	st := &fakeRunStudio{batchID: batchID}
+	s := runTestService(store, st)
+
+	batch, jobs, err := s.RunCampaign(t.Context(), userID, campaignID)
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if batch.ID != batchID {
+		t.Fatalf("unexpected batch id %v", batch.ID)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(jobs))
+	}
+	if store.status != CampaignStatusGenerating {
+		t.Fatalf("campaign must end generating, got %s", store.status)
+	}
+	if store.updatedItems != 1 {
+		t.Fatalf("expected 1 item update, got %d", store.updatedItems)
+	}
+	if len(store.transitionCalls) != 1 || store.transitionCalls[0] != "planned->generating" {
+		t.Fatalf("exactly one forward transition expected, got %v", store.transitionCalls)
+	}
+}
+
+func TestRunCampaignConcurrentRunRejected(t *testing.T) {
+	campaignID, _, batchID, userID := runTestIDs()
+
+	// Campaign already generating — the atomic transition matches zero rows,
+	// which is exactly what a concurrent first-run winner causes.
+	store := &fakeRunStore{status: CampaignStatusGenerating}
+	st := &fakeRunStudio{batchID: batchID}
+	s := runTestService(store, st)
+
+	_, _, err := s.RunCampaign(t.Context(), userID, campaignID)
+	if err == nil {
+		t.Fatal("run on a non-planned campaign must fail")
+	}
+	if !errors.Is(err, errpkg.ErrInvalidStatusTransition) {
+		t.Fatalf("expected ErrInvalidStatusTransition, got %v", err)
+	}
+	if st.createCall != 0 {
+		t.Fatal("no batch may be created when the transition is lost")
+	}
+}
+
+func TestRunCampaignBatchFailureRevertsToPlanned(t *testing.T) {
+	campaignID, itemID, batchID, userID := runTestIDs()
+
+	store := &fakeRunStore{
+		status: CampaignStatusPlanned,
+		items: []gen.ContentCampaignItem{
+			{ID: itemID, CampaignID: campaignID, ContentType: "blog_post", TopicPrompt: "x", Status: ItemStatusPlanned},
+		},
+	}
+	st := &fakeRunStudio{batchID: batchID, createErr: errors.New("studio unavailable")}
+	s := runTestService(store, st)
+
+	_, _, err := s.RunCampaign(t.Context(), userID, campaignID)
+	if err == nil {
+		t.Fatal("batch failure must surface")
+	}
+	if store.status != CampaignStatusPlanned {
+		t.Fatalf("failed run must revert to planned for retryability, got %s", store.status)
+	}
+	if len(store.transitionCalls) != 2 ||
+		store.transitionCalls[0] != "planned->generating" ||
+		store.transitionCalls[1] != "generating->planned" {
+		t.Fatalf("expected flip then revert, got %v", store.transitionCalls)
+	}
+}
+
+func TestCreateCampaignRejectsUnknownContentType(t *testing.T) {
+	store := &fakeRunStore{}
+	s := NewService(store, nil, nil, &fakeStudioContentTypes{types: []string{"blog_post"}}, nil, nil)
+	s.checker = enabledFeatureChecker{}
+
+	err := func() error {
+		_, _, err := s.CreateCampaign(t.Context(), pgtype.UUID{}, CreateCampaignInput{
+			Prompt:      "write things",
+			Count:       1,
+			ContentType: "blog",
+		})
+		return err
+	}()
+	if err == nil || !errors.Is(err, ErrInvalidContentType) {
+		t.Fatalf("pinned unknown type must fail at creation with ErrInvalidContentType, got %v", err)
+	}
+}
+
+// enabledFeatureChecker implements FeatureChecker with every flag on.
+type enabledFeatureChecker struct{}
+
+func (enabledFeatureChecker) IsEnabled(ctx context.Context, key string) bool { return true }

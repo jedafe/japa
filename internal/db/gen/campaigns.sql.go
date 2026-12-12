@@ -421,6 +421,47 @@ func (q *Queries) ListContentCampaigns(ctx context.Context, arg ListContentCampa
 	return items, nil
 }
 
+const transitionContentCampaignStatus = `-- name: TransitionContentCampaignStatus :one
+UPDATE content_campaigns
+SET status = $1,
+ updated_at = now()
+WHERE id = $2
+  AND status = $3
+RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at
+`
+
+type TransitionContentCampaignStatusParams struct {
+	NewStatus      string      `json:"new_status"`
+	ID             pgtype.UUID `json:"id"`
+	ExpectedStatus string      `json:"expected_status"`
+}
+
+// Atomic conditional status transition (§104 Concurrency): updates the row
+// only when it is still in expected_status — zero rows (sqlc/pgx ErrNoRows)
+// means a concurrent or repeated transition already claimed it.
+func (q *Queries) TransitionContentCampaignStatus(ctx context.Context, arg TransitionContentCampaignStatusParams) (ContentCampaign, error) {
+	row := q.db.QueryRow(ctx, transitionContentCampaignStatus, arg.NewStatus, arg.ID, arg.ExpectedStatus)
+	var i ContentCampaign
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Prompt,
+		&i.Status,
+		&i.ContentType,
+		&i.RequestedCount,
+		&i.PersonaPool,
+		&i.AutoProvisionPersonas,
+		&i.AutoAssign,
+		&i.TargetSpaceID,
+		&i.TargetTags,
+		&i.PlanJson,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const updateContentCampaignItem = `-- name: UpdateContentCampaignItem :one
 UPDATE content_campaign_items
 SET status = $1,

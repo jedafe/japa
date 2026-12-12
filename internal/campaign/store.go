@@ -136,6 +136,18 @@ func (s *Store) UpdateCampaignStatus(ctx context.Context, id pgtype.UUID, status
 	})
 }
 
+// TransitionCampaignStatus performs the atomic conditional status transition
+// (§104 Concurrency): the update only lands when the row is still in
+// expectedStatus. pgx.ErrNoRows means a concurrent or repeated transition
+// already claimed the row.
+func (s *Store) TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error) {
+	return s.write.TransitionContentCampaignStatus(ctx, gen.TransitionContentCampaignStatusParams{
+		ID:             id,
+		ExpectedStatus: expectedStatus,
+		NewStatus:      newStatus,
+	})
+}
+
 // GetCampaign returns a single campaign by ID.
 func (s *Store) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
 	return s.read.GetContentCampaign(ctx, id)

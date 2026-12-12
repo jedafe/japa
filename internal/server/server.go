@@ -3168,6 +3168,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	if toolsRegistry, ok := agentDeps.ToolsRegistry.(*agentToolsRegistry); ok {
 		enrichGenericWriterSchemas(agentRegistry, toolsRegistry)
 	}
+	// §103 schema discoverability (2026-12-12): every write-classified tool
+	// must advertise client_operation_id in its input schema. The ai_tools
+	// seed migration declares it; this pass is the invariant backstop for
+	// rows seeded before the amendment or by future migrations that forget.
+	if patched := agentRegistry.EnrichIdempotencySchemas(); patched > 0 {
+		slog.Info("server: injected client_operation_id into write-tool schemas missing it", "count", patched)
+	}
 
 	agentExecutor := ai.NewExecutor(
 		agentRegistry,

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestHashRequestArgsDeterministicAcrossKeyOrder(t *testing.T) {
@@ -108,5 +110,132 @@ func TestClientOperationIDValidated(t *testing.T) {
 				t.Fatalf("id=%q want %q", id, tc.wantID)
 			}
 		})
+	}
+}
+
+func TestEnrichIdempotencySchemasInjectsIntoWriteTools(t *testing.T) {
+	reg := NewToolHandlerRegistry()
+
+	writeTool := ToolConfig{
+		FunctionName:   "content.create",
+		WritesUserData: true,
+		Parameters: map[string]any{
+			"type":       "object",
+			"required":   []any{"title"},
+			"properties": map[string]any{"title": map[string]any{"type": "string"}},
+		},
+	}
+	readTool := ToolConfig{
+		FunctionName:   "content.read",
+		WritesUserData: false,
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"id": map[string]any{"type": "string"}},
+		},
+	}
+	// Writes via override even though writes_user_data is false — the MCP
+	// annotation resolution wins, mirroring mcp.annotationsForTool.
+	readOnlyFalse := false
+	overrideWrite := ToolConfig{
+		FunctionName:   "compute.heavy",
+		WritesUserData: false,
+		MCPAnnotations: &ToolMCPAnnotations{ReadOnlyHint: &readOnlyFalse},
+		Parameters:     map[string]any{"type": "object", "properties": map[string]any{}},
+	}
+	// A write tool annotated read-only is not a write — no injection.
+	readOnlyTrue := true
+	overrideRead := ToolConfig{
+		FunctionName:   "publishing.preflight",
+		WritesUserData: true,
+		MCPAnnotations: &ToolMCPAnnotations{ReadOnlyHint: &readOnlyTrue},
+		Parameters:     map[string]any{"type": "object", "properties": map[string]any{}},
+	}
+	// Already-declared schemas are left untouched (idempotent).
+	predeclared := ToolConfig{
+		FunctionName:   "content.update",
+		WritesUserData: true,
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"client_operation_id": map[string]any{"type": "string", "description": "custom"}},
+		},
+	}
+
+	for _, cfg := range []ToolConfig{writeTool, readTool, overrideWrite, overrideRead, predeclared} {
+		reg.RegisterConfig(cfg.FunctionName, cfg, "", pgtype.UUID{})
+	}
+
+	if n := reg.EnrichIdempotencySchemas(); n != 2 {
+		t.Fatalf("expected 2 schemas patched (writeTool + overrideWrite), got %d", n)
+	}
+
+	// Second pass is a no-op.
+	if n := reg.EnrichIdempotencySchemas(); n != 0 {
+		t.Fatalf("second pass must be a no-op, patched %d", n)
+	}
+
+	assertProp := func(name string, want bool) {
+		cfg, ok := reg.Config(name)
+		if !ok {
+			t.Fatalf("tool %s not loaded", name)
+		}
+		props, _ := cfg.Parameters["properties"].(map[string]any)
+		_, declared := props["client_operation_id"]
+		if declared != want {
+			t.Fatalf("%s: client_operation_id declared=%v, want %v", name, declared, want)
+		}
+	}
+
+	assertProp("content.create", true)
+	assertProp("compute.heavy", true)
+	assertProp("content.read", false)
+	assertProp("publishing.preflight", false)
+	assertProp("content.update", true)
+
+	// The pre-declared custom fragment must not be overwritten.
+	cfg, _ := reg.Config("content.update")
+	props := cfg.Parameters["properties"].(map[string]any)
+	frag := props["client_operation_id"].(map[string]any)
+	if frag["description"] != "custom" {
+		t.Fatalf("pre-declared fragment overwritten: %v", frag)
+	}
+
+	// The injected fragment is optional: never in required.
+	cfg, _ = reg.Config("content.create")
+	required, _ := cfg.Parameters["required"].([]any)
+	for _, r := range required {
+		if r == "client_operation_id" {
+			t.Fatal("client_operation_id must never be required")
+		}
+	}
+
+	// Fragment shape matches the §103 contract: string type, 128 cap.
+	props = cfg.Parameters["properties"].(map[string]any)
+	frag = props["client_operation_id"].(map[string]any)
+	if frag["type"] != "string" || frag["maxLength"] != 128 {
+		t.Fatalf("fragment shape wrong: %v", frag)
+	}
+	if frag["description"] == "" {
+		t.Fatal("fragment must carry the retry-contract description")
+	}
+}
+
+func TestEnrichIdempotencySchemasHandlesNilParameters(t *testing.T) {
+	reg := NewToolHandlerRegistry()
+	reg.RegisterConfig("write.noargs", ToolConfig{
+		FunctionName:   "write.noargs",
+		WritesUserData: true,
+	}, "", pgtype.UUID{})
+
+	if n := reg.EnrichIdempotencySchemas(); n != 1 {
+		t.Fatalf("expected 1 patch, got %d", n)
+	}
+
+	cfg, _ := reg.Config("write.noargs")
+	props, ok := cfg.Parameters["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("properties object must be created when parameters were absent")
+	}
+	if _, declared := props["client_operation_id"]; !declared {
+		t.Fatal("client_operation_id missing after enrichment")
 	}
 }

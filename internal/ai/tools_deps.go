@@ -1354,10 +1354,20 @@ type CampaignItemSummary struct {
 	Title       string `json:"title,omitempty"`
 }
 
+// CampaignRunResult is the dispatch summary returned by the
+// content.campaign.run agent tool (§104, 2026-12-12 amendment).
+type CampaignRunResult struct {
+	CampaignID string `json:"campaign_id"`
+	Status     string `json:"status"`
+	BatchID    string `json:"batch_id"`
+	JobCount   int    `json:"job_count"`
+}
+
 // CampaignService is the subset of the campaign service used by the
-// content.campaign.create agent tool.
+// content.campaign.create / content.campaign.run agent tools.
 type CampaignService interface {
 	CreateCampaign(ctx context.Context, userID pgtype.UUID, in CampaignCreateInput) (CampaignCreateResult, error)
+	RunCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (CampaignRunResult, error)
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,12 @@ import (
 // the caller lacks permission.
 var ErrPersonaPoolTooSmall = errors.New("persona_pool_too_small")
 
+// ErrInvalidContentType is returned when a pinned campaign content_type is
+// not a type the Studio generation pipeline can produce (§104 content_type
+// amendment, 2026-12-12). The token doubles as the machine-readable error
+// code on both the REST and agent-tool surfaces.
+var ErrInvalidContentType = errors.New("invalid_content_type")
+
 // ErrDisabled is returned when the campaign.enabled feature flag is off →
 // 404 campaign_disabled (ADR-042).
 var ErrDisabled = errors.New("campaign: feature is disabled")
@@ -37,6 +43,7 @@ type storer interface {
 	CreateCampaign(ctx context.Context, userID pgtype.UUID, in CreateCampaignInput) (gen.ContentCampaign, error)
 	CreateCampaignItemsAndFinalize(ctx context.Context, campaign gen.ContentCampaign, items []CampaignItemPlan, plan CampaignPlanResult) ([]gen.ContentCampaignItem, error)
 	UpdateCampaignStatus(ctx context.Context, id pgtype.UUID, status string, planJSON []byte) (gen.ContentCampaign, error)
+	TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error)
 	GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error)
 	ListCampaigns(ctx context.Context, f CampaignListFilter) ([]gen.ContentCampaign, int64, error)
 	ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error)
@@ -120,6 +127,10 @@ func (s *Service) CreateCampaign(ctx context.Context, userID pgtype.UUID, in Cre
 		if err := s.validateTargetSpace(ctx, in.TargetSpaceID); err != nil {
 			return Campaign{}, nil, err
 		}
+	}
+
+	if err := s.validateContentType(ctx, in.ContentType); err != nil {
+		return Campaign{}, nil, err
 	}
 
 	campaign, err := s.store.CreateCampaign(ctx, userID, in)
@@ -253,18 +264,40 @@ func (s *Service) PlanCampaign(ctx context.Context, userID, campaignID pgtype.UU
 
 // RunCampaign converts planned campaign items into a Studio batch and updates
 // the campaign status to 'generating'.
+//
+// Concurrency (§104): the conditional status transition planned → generating
+// is the run guard — a concurrent or repeated run affects zero rows and fails
+// with ErrInvalidStatusTransition, so a double-invocation can never duplicate
+// the Studio batch. If dispatch fails after the transition, the campaign
+// reverts to 'planned' so the caller can retry.
 func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (studio.Batch, []studio.Job, error) {
 	campaign, err := s.store.GetCampaign(ctx, campaignID)
 	if err != nil {
 		return studio.Batch{}, nil, fmt.Errorf("campaign: get campaign: %w", err)
 	}
 
-	if campaign.Status != CampaignStatusPlanned {
-		return studio.Batch{}, nil, fmt.Errorf("campaign: %w: campaign must be planned to run (current: %s)", errpkg.ErrInvalidStatusTransition, campaign.Status)
+	if _, err := s.store.TransitionCampaignStatus(ctx, campaignID, CampaignStatusPlanned, CampaignStatusGenerating); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return studio.Batch{}, nil, fmt.Errorf("campaign: %w: campaign must be planned to run (current: %s)", errpkg.ErrInvalidStatusTransition, campaign.Status)
+		}
+
+		return studio.Batch{}, nil, fmt.Errorf("campaign: transition to generating: %w", err)
+	}
+
+	// From here the campaign is 'generating'. Any failure before dispatch
+	// completes reverts it to 'planned' — the conditional transition in the
+	// reverse direction is a no-op when a concurrent status change (e.g.
+	// cancel) legitimately claimed the row first.
+	revertToPlanned := func() {
+		if _, rerr := s.store.TransitionCampaignStatus(ctx, campaignID, CampaignStatusGenerating, CampaignStatusPlanned); rerr != nil && !errors.Is(rerr, pgx.ErrNoRows) {
+			slog.Warn("campaign: revert to planned failed", "campaign_id", campaignID, "error", rerr)
+		}
 	}
 
 	items, err := s.store.ListCampaignItemsByCampaign(ctx, campaignID)
 	if err != nil {
+		revertToPlanned()
+
 		return studio.Batch{}, nil, fmt.Errorf("campaign: list items: %w", err)
 	}
 
@@ -293,6 +326,8 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 		Jobs:        jobs,
 	})
 	if err != nil {
+		revertToPlanned()
+
 		return studio.Batch{}, nil, fmt.Errorf("campaign: create studio batch: %w", err)
 	}
 
@@ -310,10 +345,6 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 		if uerr != nil {
 			slog.Warn("campaign: update item studio_job_id failed", "item_id", it.ID, "error", uerr)
 		}
-	}
-
-	if _, err := s.store.UpdateCampaignStatus(ctx, campaign.ID, CampaignStatusGenerating, nil); err != nil {
-		return batch, createdJobs, fmt.Errorf("campaign: update campaign status: %w", err)
 	}
 
 	return batch, createdJobs, nil
@@ -742,6 +773,33 @@ func (s *Service) validatePlan(plan CampaignPlanResult, requestedCount int32, po
 	}
 
 	return nil
+}
+
+// validateContentType rejects a pinned campaign content type that the Studio
+// generation pipeline cannot produce (§104 content_type amendment,
+// 2026-12-12). An unknown type previously passed planning unchallenged and
+// degraded inside generation; pinning is validated here, at creation, with
+// the valid type list in the message so API and agent callers can
+// self-correct. The empty type means mixed — the planner decides per item.
+func (s *Service) validateContentType(ctx context.Context, contentType string) error {
+	if contentType == "" || s.studio == nil {
+		return nil
+	}
+
+	resp := s.studio.ListContentTypes(ctx)
+	valid := make([]string, 0, len(resp.Types))
+
+	for _, t := range resp.Types {
+		if t.Type == contentType {
+			return nil
+		}
+
+		valid = append(valid, t.Type)
+	}
+
+	sort.Strings(valid)
+
+	return fmt.Errorf("campaign: %w: %w: %q is not a Studio content type (valid: %s)", errpkg.ErrInvalid, ErrInvalidContentType, contentType, strings.Join(valid, ", "))
 }
 
 func (s *Service) validateTargetSpace(ctx context.Context, id string) error {

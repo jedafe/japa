@@ -2,13 +2,13 @@ package ai
 
 import (
 	"bytes"
-	"strings"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -258,4 +258,78 @@ func clientOperationIDValidated(args json.RawMessage) (string, bool) {
 	}
 
 	return s, false
+}
+
+// clientOperationIDSchemaFragment is the canonical JSON-schema declaration of
+// the executor-level idempotency key, injected into every write-classified
+// tool's input schema (§103 schema discoverability amendment, 2026-12-12).
+// The description intentionally teaches the retry contract — it is the
+// text MCP clients and LLM tool-use harnesses read when deciding how to
+// call the tool.
+func clientOperationIDSchemaFragment() map[string]any {
+	return map[string]any{
+		"type":      "string",
+		"maxLength": 128,
+		"description": "Optional idempotency key that makes this write retry-safe. " +
+			"Generate one unique key per logical write operation (a UUID is recommended), pass it on the first attempt, " +
+			"and reuse it verbatim on any retry: a repeated call carrying the same key with an identical payload replays " +
+			"the original response instead of executing twice. Never reuse a key with a different payload — the call " +
+			"fails with idempotency_key_reuse. Must be a non-blank string of at most 128 characters.",
+	}
+}
+
+// writeClassified reports whether the tool is a write in MCP annotation
+// terms — the inverse of the resolved readOnlyHint, mirroring
+// mcp.annotationsForTool: writes_user_data unless an explicit
+// mcp_annotations.read_only_hint override exists.
+func (c ToolConfig) writeClassified() bool {
+	readOnly := !c.WritesUserData
+	if c.MCPAnnotations != nil && c.MCPAnnotations.ReadOnlyHint != nil {
+		readOnly = *c.MCPAnnotations.ReadOnlyHint
+	}
+
+	return !readOnly
+}
+
+// EnrichIdempotencySchemas injects the client_operation_id property into the
+// input schema of every write-classified tool whose schema does not already
+// declare it (§103 schema discoverability amendment, 2026-12-12). The
+// property is always optional and never enters required — calls without the
+// key are unaffected. Idempotent by construction; returns the number of
+// schemas patched so startup can log drift (a nonzero count after the
+// seeding migration means a tool row shipped without the declaration).
+func (r *ToolHandlerRegistry) EnrichIdempotencySchemas() int {
+	if r == nil {
+		return 0
+	}
+
+	patched := 0
+
+	for name, lt := range r.configs {
+		if !lt.config.writeClassified() {
+			continue
+		}
+
+		params := lt.config.Parameters
+		if params == nil {
+			params = map[string]any{"type": "object"}
+		}
+
+		props, ok := params["properties"].(map[string]any)
+		if !ok {
+			props = map[string]any{}
+			params["properties"] = props
+		}
+
+		if _, declared := props["client_operation_id"]; declared {
+			continue
+		}
+
+		props["client_operation_id"] = clientOperationIDSchemaFragment()
+		lt.config.Parameters = params
+		r.configs[name] = lt
+		patched++
+	}
+
+	return patched
 }

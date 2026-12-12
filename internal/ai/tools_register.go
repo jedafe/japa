@@ -311,6 +311,7 @@ func RegisterPhase9Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	// --- Section 104 — AI Content Campaigns ---
 	registry.RegisterHandler("personas.create", PersonasCreateHandler(deps))
 	registry.RegisterHandler("content.campaign.create", ContentCampaignCreateHandler(deps))
+	registry.RegisterHandler("content.campaign.run", ContentCampaignRunHandler(deps))
 
 	// --- Persona voice + catalog read tools (§68, ADR-114) ---
 	// Read-only discovery tools — persona_voices and ai_personas are admin

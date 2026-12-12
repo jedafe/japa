@@ -901,6 +901,10 @@ func TestAgentToolMCPAnnotationPins(t *testing.T) {
 		"wiki.generate_draft":     {false, false, false, false},
 		"publishing.preflight":    {true, false, true, false},
 		"publishing.verify":       {true, false, true, false},
+		// Campaign run is a write (batch dispatch), additive rather than
+		// destructive, and not safely repeatable without client_operation_id —
+		// a bare repeated call errors invalid_status_transition.
+		"content.campaign.run": {false, false, false, false},
 	}
 
 	for name, want := range pins {
@@ -922,6 +926,69 @@ func TestAgentToolMCPAnnotationPins(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%s: mcp_annotations = %+v, want %+v", name, got, want)
+		}
+	}
+}
+
+// TestAgentToolIdempotencySchemaCoverage pins the §103 schema-discoverability
+// invariant (2026-12-12): every write-classified tool in the replayed catalog
+// declares client_operation_id in its input schema — optional, string-typed,
+// maxLength 128 — so MCP clients can discover the retry-safety contract from
+// tools/list and strict validators cannot strip it. Write-classified mirrors
+// the MCP annotation resolution (writes_user_data unless read_only_hint
+// overrides it), the same rule the startup enrichment pass enforces in
+// memory. A migration that seeds a write tool without the declaration fails
+// here instead of reaching production.
+func TestAgentToolIdempotencySchemaCoverage(t *testing.T) {
+	t.Parallel()
+
+	cat := replayAgentToolSeeds(t)
+
+	names := make([]string, 0, len(cat.rows))
+	for name := range cat.rows {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		row := cat.rows[name]
+
+		writeClassified := false
+		if w, ok := row.config["writes_user_data"].(bool); ok && w {
+			writeClassified = true
+		}
+		if ann, _ := row.config["mcp_annotations"].(map[string]any); ann != nil {
+			if ro, present := ann["read_only_hint"].(bool); present {
+				writeClassified = !ro
+			}
+		}
+
+		params, _ := row.config["parameters"].(map[string]any)
+		props, _ := params["properties"].(map[string]any)
+		frag, declared := props["client_operation_id"].(map[string]any)
+
+		if !writeClassified {
+			continue
+		}
+
+		if !declared {
+			t.Errorf("%s: write-classified tool does not declare client_operation_id (§103 schema discoverability)", name)
+			continue
+		}
+
+		if frag["type"] != "string" {
+			t.Errorf("%s: client_operation_id must be string-typed, got %v", name, frag["type"])
+		}
+		if ml, _ := frag["maxLength"].(float64); ml != 128 {
+			t.Errorf("%s: client_operation_id must carry maxLength 128, got %v", name, frag["maxLength"])
+		}
+
+		if req, _ := params["required"].([]any); req != nil {
+			for _, r := range req {
+				if r == "client_operation_id" {
+					t.Errorf("%s: client_operation_id must never be required", name)
+				}
+			}
 		}
 	}
 }

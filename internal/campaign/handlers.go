@@ -312,6 +312,11 @@ func (h *Handlers) writeServiceError(w http.ResponseWriter, err error) {
 		return
 	}
 
+	if errors.Is(err, ErrInvalidContentType) {
+		errpkg.WriteError(w, http.StatusBadRequest, "invalid_content_type", err.Error())
+		return
+	}
+
 	if errors.Is(err, ErrDisabled) {
 		errpkg.WriteError(w, http.StatusNotFound, "campaign_disabled", "AI Content Campaigns are not available")
 		return

@@ -33,6 +33,17 @@ SET status = @status,
 WHERE id = @id
 RETURNING *;
 
+-- name: TransitionContentCampaignStatus :one
+-- Atomic conditional status transition (§104 Concurrency): updates the row
+-- only when it is still in expected_status — zero rows (sqlc/pgx ErrNoRows)
+-- means a concurrent or repeated transition already claimed it.
+UPDATE content_campaigns
+SET status = @new_status,
+ updated_at = now()
+WHERE id = @id
+  AND status = @expected_status
+RETURNING *;
+
 -- =====================================================================
 -- Campaign items
 -- =====================================================================
