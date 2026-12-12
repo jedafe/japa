@@ -233,8 +233,13 @@ func canonicalJSON(v any) string {
 
 // clientOperationIDValidated extracts the key with validation: the second
 // return value is true when the key is present but invalid (non-string,
-// blank, or over 128 characters). Absent keys are valid with an empty
-// first return — the idempotency feature is simply off for the call.
+// blank — including the empty string — or over 128 characters). Absent or
+// explicit-null keys are valid with an empty first return: the idempotency
+// feature is simply off for the call. An empty-string key is NOT treated
+// as absent — a present-but-degenerate key means the client believes it
+// has retry protection it would not actually get (all operations sharing
+// "" would collide on the idempotency unique index), so the spec requires
+// rejection over silent degradation (§103: "never silently ignored").
 func clientOperationIDValidated(args json.RawMessage) (string, bool) {
 	var m map[string]any
 	if json.Unmarshal(args, &m) != nil {
@@ -250,7 +255,7 @@ func clientOperationIDValidated(args json.RawMessage) (string, bool) {
 	if !ok {
 		return "", true
 	}
-	if strings.TrimSpace(s) == "" && s != "" {
+	if strings.TrimSpace(s) == "" {
 		return "", true
 	}
 	if len(s) > 128 {

@@ -94,7 +94,7 @@ func TestClientOperationIDValidated(t *testing.T) {
 	}{
 		{"absent", `{"a":1}`, "", false},
 		{"valid", `{"client_operation_id":"op-1"}`, "op-1", false},
-		{"empty string is off", `{"client_operation_id":""}`, "", false},
+		{"empty string rejected", `{"client_operation_id":""}`, "", true},
 		{"whitespace only", `{"client_operation_id":"   "}`, "", true},
 		{"non-string", `{"client_operation_id":42}`, "", true},
 		{"too long", `{"client_operation_id":"` + strings.Repeat("x", 129) + `"}`, "", true},

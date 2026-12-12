@@ -128,6 +128,10 @@ func ContentCampaignRunHandler(deps *ToolDeps) ToolHandler {
 				return errorToolResult("invalid_status_transition", err.Error()), nil
 			}
 
+			if errors.Is(err, errpkg.ErrFeatureDisabled) {
+				return errorToolResult("campaign_disabled", err.Error()), nil
+			}
+
 			return errorToolResult("campaign_run_failed", err.Error()), nil
 		}
 

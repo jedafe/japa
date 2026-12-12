@@ -180,3 +180,24 @@ func TestContentCampaignRunHandler_NilDeps(t *testing.T) {
 		t.Fatalf("expected campaign_not_configured, got %q", got)
 	}
 }
+
+func TestContentCampaignRunHandler_FeatureDisabled(t *testing.T) {
+	t.Parallel()
+
+	campaignID := mustScanUUID(t, "880e8400-e29b-41d4-a716-446655440000")
+	stub := &stubCampaignService{
+		runErr: fmt.Errorf("campaign: %w", errpkg.ErrFeatureDisabled),
+	}
+	deps := &ToolDeps{Campaign: stub}
+	handler := ContentCampaignRunHandler(deps)
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]string{
+		"campaign_id": campaignID.String(),
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if code := toolErrorCode(t, res); code != "campaign_disabled" {
+		t.Fatalf("expected campaign_disabled machine code, got %q", code)
+	}
+}

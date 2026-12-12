@@ -276,6 +276,15 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 		return studio.Batch{}, nil, fmt.Errorf("campaign: get campaign: %w", err)
 	}
 
+	// Feature reachability gate, matching CreateCampaign/PlanCampaign — a
+	// disabled feature must not execute either. This predates the agent
+	// tool surface: previously only the admin REST route reached RunCampaign
+	// directly, and the gate gap meant campaigns stayed executable while the
+	// feature was toggled off.
+	if !s.isEnabled(ctx) {
+		return studio.Batch{}, nil, ErrDisabled
+	}
+
 	if _, err := s.store.TransitionCampaignStatus(ctx, campaignID, CampaignStatusPlanned, CampaignStatusGenerating); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return studio.Batch{}, nil, fmt.Errorf("campaign: %w: campaign must be planned to run (current: %s)", errpkg.ErrInvalidStatusTransition, campaign.Status)
@@ -287,9 +296,16 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 	// From here the campaign is 'generating'. Any failure before dispatch
 	// completes reverts it to 'planned' — the conditional transition in the
 	// reverse direction is a no-op when a concurrent status change (e.g.
-	// cancel) legitimately claimed the row first.
+	// cancel) legitimately claimed the row first. The revert runs on a
+	// cancellation-free context: when the failure IS the caller disconnecting
+	// mid-dispatch, reverting on the cancelled request context would itself
+	// fail and strand the campaign in 'generating' with no batch behind it.
+	// Batch creation is transactional (studio.CreateBatchWithJobs), so an
+	// error means nothing committed and the revert never re-exposes the
+	// campaign to a duplicate run.
 	revertToPlanned := func() {
-		if _, rerr := s.store.TransitionCampaignStatus(ctx, campaignID, CampaignStatusGenerating, CampaignStatusPlanned); rerr != nil && !errors.Is(rerr, pgx.ErrNoRows) {
+		revertCtx := context.WithoutCancel(ctx)
+		if _, rerr := s.store.TransitionCampaignStatus(revertCtx, campaignID, CampaignStatusGenerating, CampaignStatusPlanned); rerr != nil && !errors.Is(rerr, pgx.ErrNoRows) {
 			slog.Warn("campaign: revert to planned failed", "campaign_id", campaignID, "error", rerr)
 		}
 	}

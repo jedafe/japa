@@ -583,3 +583,31 @@ func TestCreateCampaignRejectsUnknownContentType(t *testing.T) {
 type enabledFeatureChecker struct{}
 
 func (enabledFeatureChecker) IsEnabled(ctx context.Context, key string) bool { return true }
+
+// disabledFeatureChecker implements FeatureChecker with every flag off.
+type disabledFeatureChecker struct{}
+
+func (disabledFeatureChecker) IsEnabled(ctx context.Context, key string) bool { return false }
+
+func TestRunCampaignFeatureDisabled(t *testing.T) {
+	store := &fakeRunStore{
+		status: CampaignStatusPlanned,
+		items: []gen.ContentCampaignItem{
+			{ID: pgtype.UUID{}, CampaignID: pgtype.UUID{}, ContentType: "blog_post", TopicPrompt: "x", Status: ItemStatusPlanned},
+		},
+	}
+	st := &fakeRunStudio{batchID: pgtype.UUID{}}
+	s := runTestService(store, st)
+	s.checker = disabledFeatureChecker{}
+
+	_, _, err := s.RunCampaign(t.Context(), pgtype.UUID{}, pgtype.UUID{})
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled feature must fail with ErrDisabled, got %v", err)
+	}
+	if len(store.transitionCalls) != 0 {
+		t.Fatalf("disabled run must not touch the status machine, got %v", store.transitionCalls)
+	}
+	if st.createCall != 0 {
+		t.Fatalf("disabled run must not create batches, got %d calls", st.createCall)
+	}
+}

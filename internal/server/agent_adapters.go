@@ -2670,6 +2670,10 @@ func (a *agentCampaignAdapter) CreateCampaign(ctx context.Context, userID pgtype
 func (a *agentCampaignAdapter) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (ai.CampaignRunResult, error) {
 	batch, jobs, err := a.svc.RunCampaign(ctx, userID, campaignID)
 	if err != nil {
+		if errors.Is(err, campaign.ErrDisabled) {
+			return ai.CampaignRunResult{}, fmt.Errorf("campaign: %w", errpkg.ErrFeatureDisabled)
+		}
+
 		return ai.CampaignRunResult{}, err
 	}
 

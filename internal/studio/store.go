@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Store wraps the database pool for studio_queries.
@@ -100,33 +101,122 @@ type JobListFilter struct {
 
 // CreateJob inserts a single studio_jobs row.
 func (s *Store) CreateJob(ctx context.Context, createdBy, batchID pgtype.UUID, in CreateJobInput) (Job, error) {
-	var j Job
-	err := s.db.Writer.QueryRow(ctx, `
-		INSERT INTO studio_jobs (batch_id, persona_id, content_type, guide_category,
-		                          topic_prompt, target_space_id, target_tags, intel_record_id,
-		                          ai_model, voice_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id, batch_id, persona_id, content_type, guide_category,
-		          topic_prompt, target_space_id, target_tags, intel_record_id,
-		          ai_model, voice_id, status, draft_content_id,
-		          review_id, generated_at, reviewed_at, published_at, error_message,
-		          created_by, created_at`, batchID, in.PersonaID, in.ContentType, in.GuideCategory, in.TopicPrompt, in.TargetSpaceID, in.TargetTags, in.IntelRecordID, in.AIModel, in.VoiceID, createdBy).Scan(
-		&j.ID, &j.BatchID, &j.PersonaID, &j.ContentType, &j.GuideCategory,
-		&j.TopicPrompt, &j.TargetSpaceID, &j.TargetTags, &j.IntelRecordID, &j.AIModel, &j.VoiceID, &j.Status, &j.DraftContentID,
-		&j.ReviewID, &j.GeneratedAt, &j.ReviewedAt, &j.PublishedAt, &j.ErrorMessage,
-		&j.CreatedBy, &j.CreatedAt,
-	)
+	row, err := gen.New(s.db.Writer).CreateStudioJob(ctx, jobParams(createdBy, batchID, in))
+	if err != nil {
+		return Job{}, err
+	}
 
-	return j, err
+	return jobFromGen(row), nil
 }
 
 // CreateBatch inserts a studio_batches row and returns it.
 func (s *Store) CreateBatch(ctx context.Context, createdBy pgtype.UUID, name string, description *string) (Batch, error) {
-	var b Batch
-	err := s.db.Writer.QueryRow(ctx, `
-		INSERT INTO studio_batches (name, description, created_by) VALUES ($1, $2, $3)
-		RETURNING id, name, description, created_by, created_at`, name, description, createdBy).Scan(&b.ID, &b.Name, &b.Description, &b.CreatedBy, &b.CreatedAt)
+	row, err := gen.New(s.db.Writer).CreateStudioBatch(ctx, gen.CreateStudioBatchParams{
+		Name:        name,
+		Description: description,
+		CreatedBy:   createdBy,
+	})
+	if err != nil {
+		return Batch{}, err
+	}
 
-	return b, err
+	return batchFromGen(row), nil
+}
+
+func batchFromGen(row gen.StudioBatch) Batch {
+	return Batch{
+		ID:          row.ID,
+		Name:        row.Name,
+		Description: row.Description,
+		CreatedBy:   row.CreatedBy,
+		CreatedAt:   row.CreatedAt.Time,
+	}
+}
+
+func jobFromGen(row gen.CreateStudioJobRow) Job {
+	return Job{
+		ID:             row.ID,
+		BatchID:        row.BatchID,
+		PersonaID:      row.PersonaID,
+		ContentType:    row.ContentType,
+		GuideCategory:  row.GuideCategory,
+		TopicPrompt:    row.TopicPrompt,
+		TargetSpaceID:  row.TargetSpaceID,
+		TargetTags:     row.TargetTags,
+		IntelRecordID:  row.IntelRecordID,
+		AIModel:        row.AiModel,
+		VoiceID:        row.VoiceID,
+		Status:         row.Status,
+		DraftContentID: row.DraftContentID,
+		ReviewID:       row.ReviewID,
+		GeneratedAt:    row.GeneratedAt,
+		ReviewedAt:     row.ReviewedAt,
+		PublishedAt:    row.PublishedAt,
+		ErrorMessage:   row.ErrorMessage,
+		CreatedBy:      row.CreatedBy,
+		CreatedAt:      row.CreatedAt.Time,
+	}
+}
+
+func jobParams(createdBy, batchID pgtype.UUID, in CreateJobInput) gen.CreateStudioJobParams {
+	// AIModel is a plain string in the input DTO — the pointer param preserves
+	// the legacy insert semantics exactly (empty string stays an empty string,
+	// never NULL).
+	return gen.CreateStudioJobParams{
+		BatchID:       batchID,
+		PersonaID:     in.PersonaID,
+		ContentType:   in.ContentType,
+		GuideCategory: in.GuideCategory,
+		TopicPrompt:   in.TopicPrompt,
+		TargetSpaceID: in.TargetSpaceID,
+		TargetTags:    in.TargetTags,
+		IntelRecordID: in.IntelRecordID,
+		AiModel:       &in.AIModel,
+		VoiceID:       in.VoiceID,
+		CreatedBy:     createdBy,
+	}
+}
+
+// CreateBatchWithJobs inserts the batch and every job in a single
+// transaction (§104 Concurrency amendment, 2026-12-12): either the batch and
+// all jobs commit together or nothing does. The pre-transactional per-job
+// leniency (skip-and-continue) let partial batches commit, which made
+// positional job-to-item linking in the campaign layer point at the wrong
+// studio jobs.
+func (s *Store) CreateBatchWithJobs(ctx context.Context, createdBy pgtype.UUID, name string, description *string, jobInputs []CreateJobInput) (Batch, []Job, error) {
+	type result struct {
+		batch Batch
+		jobs  []Job
+	}
+
+	res, err := db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (result, error) {
+		batchRow, err := q.CreateStudioBatch(ctx, gen.CreateStudioBatchParams{
+			Name:        name,
+			Description: description,
+			CreatedBy:   createdBy,
+		})
+		if err != nil {
+			return result{}, err
+		}
+
+		jobs := make([]Job, 0, len(jobInputs))
+
+		for _, jin := range jobInputs {
+			jobRow, err := q.CreateStudioJob(ctx, jobParams(createdBy, batchRow.ID, jin))
+			if err != nil {
+				return result{}, err
+			}
+
+			jobs = append(jobs, jobFromGen(jobRow))
+		}
+
+		return result{batch: batchFromGen(batchRow), jobs: jobs}, nil
+	})
+	if err != nil {
+		return Batch{}, nil, err
+	}
+
+	return res.batch, res.jobs, nil
 }
 
 // GetJob fetches a single job by ID within a platform.

@@ -217,28 +217,17 @@ func (s *Service) CreateBatch(ctx context.Context, createdBy pgtype.UUID, in Cre
 		return Batch{}, nil, errors.New("studio: batch must contain at least one job")
 	}
 
-	batch, err := s.store.CreateBatch(ctx, createdBy, in.Name, in.Description)
+	// Batch + jobs insert in a single transaction (§104 Concurrency
+	// amendment, 2026-12-12): either everything commits or nothing does.
+	// The previous per-job skip-and-continue leniency let partial batches
+	// commit — positional consumers (the campaign layer's item linking)
+	// then mapped items to the wrong jobs whenever an early job failed
+	// insertion. Generation is enqueued by the studio:run_batch task
+	// processor, not inline — this is the async batch pipeline per
+	// ADR-076 §2/§7.
+	batch, jobs, err := s.store.CreateBatchWithJobs(ctx, createdBy, in.Name, in.Description, in.Jobs)
 	if err != nil {
 		return Batch{}, nil, fmt.Errorf("studio: create batch: %w", err)
-	}
-
-	// Create all jobs in 'queued' status. Generation is enqueued by the
-	// studio:run_batch task processor, not inline — this is the async batch
-	// pipeline per ADR-076 §2/§7.
-	var jobs []Job
-
-	for _, jin := range in.Jobs {
-		job, err := s.store.CreateJob(ctx, createdBy, batch.ID, jin)
-		if err != nil {
-			slog.Warn("studio: create job in batch failed", "batch_id", batch.ID, "error", err)
-			continue
-		}
-
-		jobs = append(jobs, job)
-	}
-
-	if len(jobs) == 0 {
-		return batch, jobs, errors.New("studio: batch created but no jobs could be inserted")
 	}
 
 	// Enqueue a single studio:run_batch task — the processor fans out
