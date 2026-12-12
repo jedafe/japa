@@ -26,6 +26,7 @@ type stubStudioService struct {
 	publishTargetID pgtype.UUID
 	publishErr      error
 	routedCalls     int
+	refillCalls     int
 }
 
 func (s *stubStudioService) GetJob(ctx context.Context, id pgtype.UUID) (studio.Job, error) {
@@ -48,6 +49,10 @@ func (s *stubStudioService) MarkJobGenerated(ctx context.Context, jobID, draftCo
 func (s *stubStudioService) MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID) error {
 	s.routedCalls++
 	return nil
+}
+
+func (s *stubStudioService) MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string) (bool, error) {
+	return false, nil
 }
 
 func (s *stubStudioService) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error {
@@ -77,6 +82,11 @@ func (s *stubStudioService) ShouldAutoPublish(ctx context.Context, contentType, 
 
 func (s *stubStudioService) RunBatch(ctx context.Context, batchID pgtype.UUID) error {
 	return nil
+}
+
+func (s *stubStudioService) EnqueueRefillQueuedBatches(ctx context.Context) (int, error) {
+	s.refillCalls++
+	return 1, nil
 }
 
 func (s *stubStudioService) RetryFailed(ctx context.Context, jobID pgtype.UUID) error {
@@ -217,5 +227,38 @@ func TestGenerateJob_ToolTable_RegularUser_RoutesToHITL(t *testing.T) {
 
 	if studioStub.publishedCalls != 0 || studioStub.publishTable != "" {
 		t.Error("expected no direct publish for a user without agent.skip_hitl")
+	}
+}
+
+func TestGenerateJob_EnqueuesRefillForBatch(t *testing.T) {
+	t.Parallel()
+
+	adminID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000099")
+	batchID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000bb")
+	job := queuedArrivalJob(t, adminID)
+	job.BatchID = batchID
+
+	studioStub := &stubStudioService{job: job}
+	perms := &stubBypassChecker{granted: map[string]bool{"agent.skip_hitl": true}}
+
+	a := &studioDraftProcessorAdapter{
+		studio: studioStub,
+		perms:  perms,
+		personaStore: &stubPersonaResolverSrv{persona: gen.GetAIPersonaByIDRow{
+			UserID: mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000bb"),
+		}},
+		arrivalSvc: &stubArrivalGenerator{guideID: "00000000-0000-0000-0000-0000000000aa"},
+	}
+
+	if err := a.GenerateJob(t.Context(), job.ID); err != nil {
+		t.Fatalf("GenerateJob: %v", err)
+	}
+
+	// The refill chain (ADR-076 amendment): completing a job must re-enqueue
+	// run_batch for its batch so the next queued job is pulled into the
+	// freed concurrency slot — otherwise batches larger than
+	// studio.max_concurrent_jobs stall permanently.
+	if studioStub.refillCalls != 1 {
+		t.Fatalf("refill enqueues = %d, want exactly 1", studioStub.refillCalls)
 	}
 }

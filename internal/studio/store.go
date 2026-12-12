@@ -218,6 +218,12 @@ func (s *Store) CreateBatchWithJobs(ctx context.Context, createdBy pgtype.UUID, 
 	return res.batch, res.jobs, nil
 }
 
+// ListBatchesWithQueuedJobs returns the ids of all batches that still have
+// queued jobs — the refill-chain scan set (ADR-076 refill amendment).
+func (s *Store) ListBatchesWithQueuedJobs(ctx context.Context) ([]pgtype.UUID, error) {
+	return gen.New(s.db.Reader).ListStudioBatchesWithQueuedJobs(ctx)
+}
+
 // GetJob fetches a single job by ID within a platform.
 func (s *Store) GetJob(ctx context.Context, id pgtype.UUID) (Job, error) {
 	row, err := gen.New(s.db.Reader).GetStudioJob(ctx, id)
@@ -308,11 +314,16 @@ func (s *Store) DeleteJob(ctx context.Context, id pgtype.UUID) error {
 // completed ('published'/'rejected') — those states own live contents and
 // HITL review rows that must remain actionable. A no-op (0 rows) is not an
 // error: the job already progressed past the point where the failure matters.
-func (s *Store) MarkJobFailedIfActive(ctx context.Context, id pgtype.UUID, errMsg string) error {
-	return gen.New(s.db.Writer).MarkStudioJobFailedIfActive(ctx, gen.MarkStudioJobFailedIfActiveParams{
+func (s *Store) MarkJobFailedIfActive(ctx context.Context, id pgtype.UUID, errMsg string) (bool, error) {
+	rows, err := gen.New(s.db.Writer).MarkStudioJobFailedIfActive(ctx, gen.MarkStudioJobFailedIfActiveParams{
 		ErrorMessage: &errMsg,
 		ID:           id,
 	})
+	if err != nil {
+		return false, err
+	}
+
+	return rows > 0, nil
 }
 
 // UpdateJobStatus updates the status and optional error message.

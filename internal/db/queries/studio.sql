@@ -42,7 +42,7 @@ WHERE (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
 -- name: DeleteStudioJobIfCancellable :execrows
 DELETE FROM studio_jobs WHERE id = @id AND status IN ('queued','failed');
 
--- name: MarkStudioJobFailedIfActive :exec
+-- name: MarkStudioJobFailedIfActive :execrows
 -- Only transitions active-generation states — a late failure must not regress
 -- a job that already produced a draft or entered review.
 UPDATE studio_jobs SET status = 'failed', error_message = @error_message
@@ -120,3 +120,11 @@ UPDATE studio_jobs SET status = @status, reviewed_at = now(),
        hitl_reviewed_by = @hitl_reviewed_by, hitl_reviewed_at = now(),
        published_at = CASE WHEN @status = 'published' THEN now() ELSE published_at END
 WHERE id = @id;
+
+-- name: ListStudioBatchesWithQueuedJobs :many
+-- Refill-chain scan (ADR-076 refill amendment): the concurrency window is
+-- global across batches, so a completing job must re-trigger every batch
+-- that still has queued work — a batch starved at creation time (zero free
+-- slots) would otherwise never be re-triggered by completions in OTHER
+-- batches.
+SELECT DISTINCT batch_id FROM studio_jobs WHERE status = 'queued';

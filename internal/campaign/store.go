@@ -126,6 +126,38 @@ func (s *Store) CreateCampaignItemsAndFinalize(ctx context.Context, campaign gen
 	})
 }
 
+// ItemJobLink pairs a campaign item with the studio job generated for it.
+type ItemJobLink struct {
+	ItemID      pgtype.UUID
+	StudioJobID pgtype.UUID
+}
+
+// LinkCampaignItemsToStudioJobs marks every item queued and binds it to its
+// studio job in a single transaction: either all links commit or none do.
+// The pre-transactional per-item loop committed partial linkages on failure,
+// leaving unlinked items stuck in 'planned' forever — the generation sync
+// keys on studio_job_id, so an unlinked item never transitions and the
+// campaign wedges in 'generating'.
+func (s *Store) LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error {
+	_, err := db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (struct{}, error) {
+		for _, l := range links {
+			_, uerr := q.UpdateContentCampaignItem(ctx, gen.UpdateContentCampaignItemParams{
+				ID: l.ItemID,
+
+				Status:      ItemStatusQueued,
+				StudioJobID: l.StudioJobID,
+			})
+			if uerr != nil {
+				return struct{}{}, fmt.Errorf("campaign: link item to studio job: %w", uerr)
+			}
+		}
+
+		return struct{}{}, nil
+	})
+
+	return err
+}
+
 // UpdateCampaignStatus updates a campaign's status and optional plan_json.
 func (s *Store) UpdateCampaignStatus(ctx context.Context, id pgtype.UUID, status string, planJSON []byte) (gen.ContentCampaign, error) {
 	return s.write.UpdateContentCampaignStatus(ctx, gen.UpdateContentCampaignStatusParams{

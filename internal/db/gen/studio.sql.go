@@ -428,6 +428,35 @@ func (q *Queries) ListStudioBatches(ctx context.Context, arg ListStudioBatchesPa
 	return items, nil
 }
 
+const listStudioBatchesWithQueuedJobs = `-- name: ListStudioBatchesWithQueuedJobs :many
+SELECT DISTINCT batch_id FROM studio_jobs WHERE status = 'queued'
+`
+
+// Refill-chain scan (ADR-076 refill amendment): the concurrency window is
+// global across batches, so a completing job must re-trigger every batch
+// that still has queued work — a batch starved at creation time (zero free
+// slots) would otherwise never be re-triggered by completions in OTHER
+// batches.
+func (q *Queries) ListStudioBatchesWithQueuedJobs(ctx context.Context) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listStudioBatchesWithQueuedJobs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var batch_id pgtype.UUID
+		if err := rows.Scan(&batch_id); err != nil {
+			return nil, err
+		}
+		items = append(items, batch_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStudioJobs = `-- name: ListStudioJobs :many
 SELECT id, batch_id, persona_id, content_type, guide_category, topic_prompt, target_space_id, target_tags, status, draft_content_id, review_id, generated_at, reviewed_at, published_at, error_message, created_by, created_at, intel_record_id, ai_generated, ai_model, ai_generated_at, hitl_reviewed_by, hitl_reviewed_at, voice_id FROM studio_jobs
 WHERE ($1::text IS NULL OR status = $1)
@@ -502,7 +531,7 @@ func (q *Queries) ListStudioJobs(ctx context.Context, arg ListStudioJobsParams) 
 	return items, nil
 }
 
-const markStudioJobFailedIfActive = `-- name: MarkStudioJobFailedIfActive :exec
+const markStudioJobFailedIfActive = `-- name: MarkStudioJobFailedIfActive :execrows
 UPDATE studio_jobs SET status = 'failed', error_message = $1
 WHERE id = $2 AND status IN ('queued','generating')
 `
@@ -514,9 +543,12 @@ type MarkStudioJobFailedIfActiveParams struct {
 
 // Only transitions active-generation states — a late failure must not regress
 // a job that already produced a draft or entered review.
-func (q *Queries) MarkStudioJobFailedIfActive(ctx context.Context, arg MarkStudioJobFailedIfActiveParams) error {
-	_, err := q.db.Exec(ctx, markStudioJobFailedIfActive, arg.ErrorMessage, arg.ID)
-	return err
+func (q *Queries) MarkStudioJobFailedIfActive(ctx context.Context, arg MarkStudioJobFailedIfActiveParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markStudioJobFailedIfActive, arg.ErrorMessage, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const markStudioJobGeneratingCAS = `-- name: MarkStudioJobGeneratingCAS :execrows

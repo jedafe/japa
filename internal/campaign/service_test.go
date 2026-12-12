@@ -13,8 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
-	"github.com/jedafe/japa/internal/studio"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/studio"
 )
 
 func TestValidatePlan_Success(t *testing.T) {
@@ -304,6 +304,13 @@ func (f *fakeReviewSyncStore) ListCampaignItemsByCampaign(ctx context.Context, c
 	return []gen.ContentCampaignItem{f.item}, nil
 }
 
+// TransitionCampaignStatus mirrors the conditional-update semantics for the
+// completion path: the transition only lands when the campaign is still in
+// the expected status.
+func (f *fakeReviewSyncStore) TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error) {
+	return gen.ContentCampaign{ID: id, Status: newStatus}, nil
+}
+
 func (f *fakeReviewSyncStore) UpdateCampaignStatus(ctx context.Context, id pgtype.UUID, status string, planJSON []byte) (gen.ContentCampaign, error) {
 	return gen.ContentCampaign{ID: id, Status: status}, nil
 }
@@ -417,6 +424,8 @@ type fakeRunStore struct {
 	items           []gen.ContentCampaignItem
 	transitionCalls []string
 	updatedItems    int
+	linkedItems     int
+	linkErr         error
 }
 
 func (f *fakeRunStore) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
@@ -445,12 +454,28 @@ func (f *fakeRunStore) UpdateCampaignItem(ctx context.Context, params gen.Update
 	return gen.ContentCampaignItem{ID: params.ID, Status: params.Status}, nil
 }
 
+func (f *fakeRunStore) LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error {
+	if f.linkErr != nil {
+		return f.linkErr
+	}
+
+	f.linkedItems += len(links)
+
+	return nil
+}
+
 // fakeRunStudio implements the batch-creation surface with a failure toggle.
 type fakeRunStudio struct {
 	studioService
-	batchID    pgtype.UUID
-	createErr  error
-	createCall int
+	batchID     pgtype.UUID
+	createErr   error
+	createCall  int
+	cancelCalls int
+}
+
+func (f *fakeRunStudio) CancelJob(ctx context.Context, id pgtype.UUID) error {
+	f.cancelCalls++
+	return nil
 }
 
 func (f *fakeRunStudio) CreateBatch(ctx context.Context, createdBy pgtype.UUID, in studio.CreateBatchInput) (studio.Batch, []studio.Job, error) {
@@ -506,8 +531,8 @@ func TestRunCampaignHappyPath(t *testing.T) {
 	if store.status != CampaignStatusGenerating {
 		t.Fatalf("campaign must end generating, got %s", store.status)
 	}
-	if store.updatedItems != 1 {
-		t.Fatalf("expected 1 item update, got %d", store.updatedItems)
+	if store.linkedItems != 1 {
+		t.Fatalf("expected 1 linked item, got %d", store.linkedItems)
 	}
 	if len(store.transitionCalls) != 1 || store.transitionCalls[0] != "planned->generating" {
 		t.Fatalf("exactly one forward transition expected, got %v", store.transitionCalls)
@@ -609,5 +634,45 @@ func TestRunCampaignFeatureDisabled(t *testing.T) {
 	}
 	if st.createCall != 0 {
 		t.Fatalf("disabled run must not create batches, got %d calls", st.createCall)
+	}
+}
+
+func TestRunCampaignLinkFailureCompensates(t *testing.T) {
+	campaignID := pgtype.UUID{}
+	userID := pgtype.UUID{}
+	batchID := pgtype.UUID{}
+	itemID := pgtype.UUID{}
+	_ = itemID.Scan("660e8400-e29b-41d4-a716-446655440001")
+
+	store := &fakeRunStore{
+		status:  CampaignStatusPlanned,
+		linkErr: errors.New("db connection lost"),
+		items: []gen.ContentCampaignItem{
+			{ID: itemID, CampaignID: campaignID, ContentType: "blog_post", TopicPrompt: "x", Status: ItemStatusPlanned},
+		},
+	}
+	st := &fakeRunStudio{batchID: batchID}
+	s := runTestService(store, st)
+
+	_, _, err := s.RunCampaign(t.Context(), userID, campaignID)
+	if err == nil {
+		t.Fatal("linking failure must surface — the silent per-item swallow previously wedged campaigns")
+	}
+
+	// Compensation: every created job cancelled so a retry cannot duplicate
+	// generation, then the campaign reverts to planned.
+	if st.cancelCalls == 0 {
+		t.Fatal("linking failure must cancel the orphaned batch jobs")
+	}
+	if store.status != CampaignStatusPlanned {
+		t.Fatalf("campaign must revert to planned, got %s", store.status)
+	}
+	if len(store.transitionCalls) != 2 ||
+		store.transitionCalls[0] != "planned->generating" ||
+		store.transitionCalls[1] != "generating->planned" {
+		t.Fatalf("expected flip then revert, got %v", store.transitionCalls)
+	}
+	if store.linkedItems != 0 {
+		t.Fatalf("no items may be linked on failure, got %d", store.linkedItems)
 	}
 }

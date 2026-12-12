@@ -51,6 +51,7 @@ type storer interface {
 	GetCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.ContentCampaignItem, error)
 	GetCampaignItemByReviewID(ctx context.Context, reviewID pgtype.UUID) (gen.ContentCampaignItem, error)
 	UpdateCampaignItem(ctx context.Context, params gen.UpdateContentCampaignItemParams) (gen.ContentCampaignItem, error)
+	LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error
 	ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
 	ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error)
 	SpaceExists(ctx context.Context, id pgtype.UUID) (bool, error)
@@ -347,20 +348,38 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 		return studio.Batch{}, nil, fmt.Errorf("campaign: create studio batch: %w", err)
 	}
 
+	// Link items to their studio jobs transactionally — positional mapping
+	// is sound because batch creation is transactional (all jobs commit in
+	// input order or none do). The linkage itself must also be atomic: a
+	// partially linked batch leaves unlinked items stuck in 'planned'
+	// forever because generation sync keys on studio_job_id.
+	links := make([]ItemJobLink, 0, len(items))
 	for i, it := range items {
 		if i >= len(createdJobs) {
 			break
 		}
 
-		_, uerr := s.store.UpdateCampaignItem(ctx, gen.UpdateContentCampaignItemParams{
-			ID: it.ID,
+		links = append(links, ItemJobLink{ItemID: it.ID, StudioJobID: createdJobs[i].ID})
+	}
 
-			Status:      ItemStatusQueued,
-			StudioJobID: createdJobs[i].ID,
-		})
-		if uerr != nil {
-			slog.Warn("campaign: update item studio_job_id failed", "item_id", it.ID, "error", uerr)
+	if err := s.store.LinkCampaignItemsToStudioJobs(ctx, links); err != nil {
+		// The batch committed but nothing links to it — compensate:
+		// cancel every job (they are all still 'queued', hence cancellable)
+		// so a retry does not duplicate generation, then revert the
+		// campaign. A worker that claimed a job in the microsecond window
+		// before cancellation generates unattributed output — wasted
+		// spend, never incorrect state. Cancellation runs on a
+		// cancellation-free context for the same reason the revert does.
+		compCtx := context.WithoutCancel(ctx)
+		for _, j := range createdJobs {
+			if cerr := s.studio.CancelJob(compCtx, j.ID); cerr != nil && !errors.Is(cerr, studio.ErrJobNotCancellable) {
+				slog.Warn("campaign: compensate unlinkable batch: cancel job failed", "job_id", j.ID, "error", cerr)
+			}
 		}
+
+		revertToPlanned()
+
+		return studio.Batch{}, nil, fmt.Errorf("campaign: link items to studio jobs: %w", err)
 	}
 
 	return batch, createdJobs, nil
@@ -593,7 +612,13 @@ func (s *Service) maybeCompleteCampaign(ctx context.Context, campaignID pgtype.U
 		}
 	}
 
-	_, err = s.store.UpdateCampaignStatus(ctx, campaignID, CampaignStatusCompleted, nil)
+	// Atomic conditional transition: a concurrent cancel or failure that
+	// legitimately claimed the row first must not be overwritten back to
+	// 'completed' — the unconditional write raced exactly that way.
+	_, err = s.store.TransitionCampaignStatus(ctx, campaignID, CampaignStatusGenerating, CampaignStatusCompleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 
 	return err
 }

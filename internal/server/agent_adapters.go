@@ -1575,10 +1575,12 @@ type studioProcessorService interface {
 	MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error
 	MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID) error
 	MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error
+	MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string) (bool, error)
 	MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string) error
 	PublishToolTableDraft(ctx context.Context, actorID pgtype.UUID, targetTable string, targetID pgtype.UUID) error
 	ShouldAutoPublish(ctx context.Context, contentType, guideCategory string) bool
 	RunBatch(ctx context.Context, batchID pgtype.UUID) error
+	EnqueueRefillQueuedBatches(ctx context.Context) (int, error)
 	RetryFailed(ctx context.Context, jobID pgtype.UUID) error
 	RetryBatchFailed(ctx context.Context, batchID pgtype.UUID) (int, error)
 }
@@ -1626,6 +1628,60 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 		}
 
 		return fmt.Errorf("studio: generate: mark generating: %w", err)
+	}
+
+	// Refill chain (ADR-076 amendment): this job now holds one concurrency
+	// slot; when it leaves 'generating' — published, draft_ready, failed,
+	// or any error exit — the slot frees and the next queued job in the
+	// batch should be pulled in. Re-enqueue run_batch on every post-claim
+	// exit so the window slides until the batch drains. RunBatch re-reads
+	// the live active count and the generation CAS makes overlapping
+	// triggers benign duplicates, so the chain cannot over-enqueue. The
+	// enqueue is detached from the task context: a worker shutdown mid-exit
+	// must not break the chain. Best-effort — a lost trigger leaves jobs
+	// visibly queued (operator re-runs the batch) rather than silently
+	// duplicating output.
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		// Refill fan-out, not just this batch: the concurrency window is
+		// global, so other batches may be starved waiting for the slot
+		// this job is about to free (ADR-076 refill amendment).
+		if _, err := a.studio.EnqueueRefillQueuedBatches(rctx); err != nil {
+			slog.Warn("studio: generate: refill enqueue failed, batches may stall", "job_id", jobID, "error", err)
+		}
+	}()
+
+	// Retry-exhaustion closure: when this is the task's final asynq attempt,
+	// no retry is coming if it fails — an active job left behind would wedge
+	// in 'generating' forever, occupying concurrency-window capacity and
+	// stranding its campaign item in a non-terminal state. The transition is
+	// conditional, so success exits (already terminal, already synced through
+	// the success path) are unaffected; only a genuinely abandoned job is
+	// closed out, and only then does the item sync fire. (ADR-076 refill
+	// amendment)
+	// asynq exposes retry state as separate context helpers (v0.26): the
+	// final attempt is the one where Retried has reached MaxRetry — a
+	// failure there is archived, never re-run.
+	retried, rok := asynq.GetRetryCount(ctx)
+	maxRetry, mok := asynq.GetMaxRetry(ctx)
+	if rok && mok && retried >= maxRetry {
+		defer func() {
+			fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			msg := "generation retries exhausted"
+			marked, err := a.studio.MarkJobFailedIfActive(fctx, jobID, msg)
+			if err != nil {
+				slog.Warn("studio: generate: retry-exhaustion closure failed", "job_id", jobID, "error", err)
+				return
+			}
+			if marked {
+				slog.Warn("studio: generate: job closed after retry exhaustion", "job_id", jobID)
+				a.syncCampaignItem(fctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
+			}
+		}()
 	}
 
 	// Idempotency re-check after claiming: the job row was read before the

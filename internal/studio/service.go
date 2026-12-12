@@ -232,7 +232,7 @@ func (s *Service) CreateBatch(ctx context.Context, createdBy pgtype.UUID, in Cre
 
 	// Enqueue a single studio:run_batch task — the processor fans out
 	// individual content:generate_draft jobs respecting max_concurrent_jobs.
-	if err := s.enqueueRunBatch(ctx, batch.ID); err != nil {
+	if err := s.EnqueueRunBatch(ctx, batch.ID); err != nil {
 		slog.Warn("studio: enqueue run_batch failed, jobs remain queued", "batch_id", batch.ID, "error", err)
 	}
 
@@ -488,10 +488,45 @@ func (s *Service) enqueueGeneration(ctx context.Context, job Job) error {
 	return nil
 }
 
-// enqueueRunBatch enqueues a studio:run_batch task for the batch. The task
+// EnqueueRefillQueuedBatches re-triggers studio:run_batch for every batch
+// that still has queued jobs — the refill chain fan-out (ADR-076 refill
+// amendment). The concurrency window is global, so a completing job cannot
+// only re-trigger its own batch: a batch starved at creation time (zero
+// free slots) would never be re-triggered by completions in other batches
+// and would stall permanently. RunBatch is idempotent and re-reads live
+// state, so overlapping triggers are benign duplicates. Returns the number
+// of batches triggered.
+func (s *Service) EnqueueRefillQueuedBatches(ctx context.Context) (int, error) {
+	if s.enqueuer == nil {
+		return 0, errors.New("studio: no enqueuer configured")
+	}
+
+	batchIDs, err := s.store.ListBatchesWithQueuedJobs(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("studio: refill scan: %w", err)
+	}
+
+	triggered := 0
+
+	for _, batchID := range batchIDs {
+		if err := s.EnqueueRunBatch(ctx, batchID); err != nil {
+			slog.Warn("studio: refill enqueue failed for batch", "batch_id", batchID, "error", err)
+			continue
+		}
+
+		triggered++
+	}
+
+	return triggered, nil
+}
+
+// EnqueueRunBatch enqueues a studio:run_batch task for the batch. The task
 // processor fans out individual content:generate_draft jobs respecting
-// studio.max_concurrent_jobs (ADR-076 §2/§7).
-func (s *Service) enqueueRunBatch(ctx context.Context, batchID pgtype.UUID) error {
+// studio.max_concurrent_jobs (ADR-076 §2/§7). Exported for the refill
+// chain: every generation task enqueues a fresh run_batch for its batch
+// when it exits, so each completed job pulls the next queued job into
+// the freed concurrency slot (ADR-076 refill chain amendment).
+func (s *Service) EnqueueRunBatch(ctx context.Context, batchID pgtype.UUID) error {
 	if s.enqueuer == nil {
 		return errors.New("studio: no enqueuer configured")
 	}
@@ -627,6 +662,16 @@ func (s *Service) MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgt
 // active generation state, so a late failure from a redelivered task cannot
 // regress a job that already produced a draft or entered review.
 func (s *Service) MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string) error {
+	_, err := s.store.MarkJobFailedIfActive(ctx, jobID, errMsg)
+	return err
+}
+
+// MarkJobFailedIfActive is MarkJobFailed with the transition signal exposed:
+// it reports whether the row actually moved to 'failed'. The retry-exhaustion
+// closure needs this to decide whether the campaign-item sync must fire —
+// on a success exit the job is already terminal and the item was synced
+// through the success path.
+func (s *Service) MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string) (bool, error) {
 	return s.store.MarkJobFailedIfActive(ctx, jobID, errMsg)
 }
 
