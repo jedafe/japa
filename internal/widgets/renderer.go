@@ -910,8 +910,15 @@ func (r *Renderer) renderMentorSpotlight(ctx context.Context, w Widget) (json.Ra
 			_ = json.Unmarshal(gr.Goals, &goalsArr)
 		}
 
-		// The raw scan decoded the numeric into float64 — reproduce the same
-		// JSON number shape rather than emitting pgtype.Numeric's object form.
+		// The raw scan decoded the numeric into a non-pointer float64 — a
+		// NULL rating_avg errored the scan and failed the widget rather than
+		// emitting 0, so the same NULL guard applies here. Valid numerics
+		// reproduce the float JSON number shape rather than pgtype.Numeric's
+		// object form.
+		if !gr.RatingAvg.Valid {
+			return nil, fmt.Errorf("scanning mentor_spotlight: cannot scan NULL into rating_avg")
+		}
+
 		ratingAvg, _ := gr.RatingAvg.Float64Value()
 
 		items = append(items, map[string]any{
