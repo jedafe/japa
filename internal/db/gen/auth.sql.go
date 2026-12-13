@@ -326,6 +326,39 @@ func (q *Queries) GetAPIKeyByHash(ctx context.Context, keyHash string) (GetAPIKe
 	return i, err
 }
 
+const getActiveJWTSigningKeys = `-- name: GetActiveJWTSigningKeys :many
+SELECT kid, secret, created_at
+FROM jwt_signing_keys
+WHERE active = true
+ORDER BY created_at DESC
+`
+
+type GetActiveJWTSigningKeysRow struct {
+	Kid       string             `json:"kid"`
+	Secret    string             `json:"secret"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) GetActiveJWTSigningKeys(ctx context.Context) ([]GetActiveJWTSigningKeysRow, error) {
+	rows, err := q.db.Query(ctx, getActiveJWTSigningKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetActiveJWTSigningKeysRow
+	for rows.Next() {
+		var i GetActiveJWTSigningKeysRow
+		if err := rows.Scan(&i.Kid, &i.Secret, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getEmailVerificationByHash = `-- name: GetEmailVerificationByHash :one
 SELECT id, user_id, email, token_hash, expires_at, verified_at, created_at
 FROM email_verifications
@@ -787,6 +820,22 @@ func (q *Queries) IncrementAPIKeyUsage(ctx context.Context, id pgtype.UUID) erro
 	return err
 }
 
+const insertJWTSigningKey = `-- name: InsertJWTSigningKey :exec
+INSERT INTO jwt_signing_keys (kid, secret, active, created_at)
+VALUES ($1, $2, true, now())
+ON CONFLICT (kid) DO NOTHING
+`
+
+type InsertJWTSigningKeyParams struct {
+	Kid    string `json:"kid"`
+	Secret string `json:"secret"`
+}
+
+func (q *Queries) InsertJWTSigningKey(ctx context.Context, arg InsertJWTSigningKeyParams) error {
+	_, err := q.db.Exec(ctx, insertJWTSigningKey, arg.Kid, arg.Secret)
+	return err
+}
+
 const insertPasswordHistory = `-- name: InsertPasswordHistory :exec
 
 INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)
@@ -934,6 +983,17 @@ WHERE id = $1 AND email_verified_at IS NULL
 
 func (q *Queries) MarkEmailVerifiedByUserID(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, markEmailVerifiedByUserID, userID)
+	return err
+}
+
+const retireJWTSigningKey = `-- name: RetireJWTSigningKey :exec
+UPDATE jwt_signing_keys
+SET active = false, retired_at = now()
+WHERE kid = $1 AND active = true
+`
+
+func (q *Queries) RetireJWTSigningKey(ctx context.Context, kid string) error {
+	_, err := q.db.Exec(ctx, retireJWTSigningKey, kid)
 	return err
 }
 

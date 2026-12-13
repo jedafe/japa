@@ -1,11 +1,11 @@
 package auth
 
 import (
-	authcookies "github.com/jedafe/japa/internal/cookies"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	authcookies "github.com/jedafe/japa/internal/cookies"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -20,6 +20,8 @@ import (
 
 	"github.com/jedafe/japa/internal/clientip"
 	"github.com/jedafe/japa/internal/db"
+	"net/netip"
+
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/email"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -1399,12 +1401,45 @@ func (h *AuthHandlers) logFailedLoginAudit(ctx context.Context, email, ip string
 
 	meta, _ := json.Marshal(map[string]string{"email": email, "ip": ip})
 
-	_, err := h.Database.Writer.Exec(ctx, `
-		INSERT INTO audit_logs (action_type, target_type, metadata, ip_address) VALUES ('auth.login_failed', 'user', $1::jsonb, $2::inet)
-	`, meta, ip)
+	// The raw insert cast the ip string to inet server-side — an unparseable
+	// address errored the insert and landed on the warn path. The parse here
+	// reproduces that: no prefix, no insert, same warn.
+	ipPrefix, ipOK := parseAuditIP(ip)
+
+	if !ipOK {
+		slog.Warn("failed to write login_failed audit log", "error", "unparseable client ip")
+
+		return
+	}
+
+	targetType := "user"
+
+	_, err := gen.New(h.Database.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActionType: "auth.login_failed",
+		TargetType: &targetType,
+		Metadata:   meta,
+		IpAddress:  ipPrefix,
+	})
 	if err != nil {
 		slog.Warn("failed to write login_failed audit log", "error", err)
 	}
+}
+
+// parseAuditIP converts a client-ip string into the inet form audit_logs
+// stores — a full-length prefix for a bare address, or the prefix verbatim.
+func parseAuditIP(ip string) (*netip.Prefix, bool) {
+	if p, err := netip.ParsePrefix(ip); err == nil {
+		return &p, true
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return nil, false
+	}
+
+	p := netip.PrefixFrom(addr, addr.BitLen())
+
+	return &p, true
 }
 
 func rateLimitCheck(ctx context.Context, rdb valkeycompat.Cmdable, key string, maxRequests int, window time.Duration) (bool, error) {
@@ -1723,9 +1758,13 @@ func (h *AuthHandlers) HandleResetPassword(w http.ResponseWriter, r *http.Reques
 	if h.Database != nil {
 		meta, _ := json.Marshal(map[string]string{"user_id": rec.UserID.String()})
 
-		_, err := h.Database.Writer.Exec(r.Context(), `
-			INSERT INTO audit_logs (action_type, target_type, metadata) VALUES ('user.password_reset', 'user', $1::jsonb)
-		`, meta)
+		targetType := "user"
+
+		_, err := gen.New(h.Database.Writer).CreateAuditLog(r.Context(), gen.CreateAuditLogParams{
+			ActionType: "user.password_reset",
+			TargetType: &targetType,
+			Metadata:   meta,
+		})
 		if err != nil {
 			slog.Warn("reset-password: failed to write audit log", "error", err)
 		}

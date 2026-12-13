@@ -307,3 +307,19 @@ SELECT id, email, password_hash, username, profile_type, status, email_verified_
 FROM users
 WHERE id = @user_id
 LIMIT 1;
+
+-- name: GetActiveJWTSigningKeys :many
+SELECT kid, secret, created_at
+FROM jwt_signing_keys
+WHERE active = true
+ORDER BY created_at DESC;
+
+-- name: InsertJWTSigningKey :exec
+INSERT INTO jwt_signing_keys (kid, secret, active, created_at)
+VALUES (@kid, @secret, true, now())
+ON CONFLICT (kid) DO NOTHING;
+
+-- name: RetireJWTSigningKey :exec
+UPDATE jwt_signing_keys
+SET active = false, retired_at = now()
+WHERE kid = @kid AND active = true;
