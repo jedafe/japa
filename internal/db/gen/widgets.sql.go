@@ -215,3 +215,1018 @@ func (q *Queries) UpdateWidgetConfiguration(ctx context.Context, arg UpdateWidge
 	)
 	return i, err
 }
+
+const widgetAcademyTracks = `-- name: WidgetAcademyTracks :many
+SELECT lt.id, lt.title, lt.slug, lt.description, lt.difficulty, lt.cover_media_id,
+                 lt.sort_order,
+                 m.storage_bucket AS cover_storage_bucket,
+                 m.storage_path AS cover_storage_path
+          FROM academy_tracks lt
+          LEFT JOIN media m ON m.id = lt.cover_media_id AND m.deleted_at IS NULL
+          WHERE lt.is_published = true
+            AND ($1::text = '' OR lt.difficulty = $1)
+          ORDER BY lt.sort_order ASC, lt.created_at DESC
+          LIMIT $2::int
+`
+
+type WidgetAcademyTracksParams struct {
+	Difficulty string `json:"difficulty"`
+	LimitRows  int32  `json:"limit_rows"`
+}
+
+type WidgetAcademyTracksRow struct {
+	ID                 pgtype.UUID `json:"id"`
+	Title              string      `json:"title"`
+	Slug               string      `json:"slug"`
+	Description        *string     `json:"description"`
+	Difficulty         string      `json:"difficulty"`
+	CoverMediaID       pgtype.UUID `json:"cover_media_id"`
+	SortOrder          int32       `json:"sort_order"`
+	CoverStorageBucket *string     `json:"cover_storage_bucket"`
+	CoverStoragePath   *string     `json:"cover_storage_path"`
+}
+
+func (q *Queries) WidgetAcademyTracks(ctx context.Context, arg WidgetAcademyTracksParams) ([]WidgetAcademyTracksRow, error) {
+	rows, err := q.db.Query(ctx, widgetAcademyTracks, arg.Difficulty, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetAcademyTracksRow
+	for rows.Next() {
+		var i WidgetAcademyTracksRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.Description,
+			&i.Difficulty,
+			&i.CoverMediaID,
+			&i.SortOrder,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetAchievements = `-- name: WidgetAchievements :many
+SELECT c.id, c.title, c.slug, c.author_id, c.published_at,
+                 am.milestone_type, am.destination_space_id, am.is_anonymous,
+                 m.storage_bucket AS cover_storage_bucket,
+                 m.storage_path AS cover_storage_path
+          FROM contents c
+          JOIN achievement_meta am ON am.content_id = c.id
+          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+            AND m.deleted_at IS NULL
+          WHERE c.deleted_at IS NULL
+            AND c.status = 'published' AND c.content_type = 'achievement'
+            AND ($1::text = '' OR am.milestone_type = $1)
+          ORDER BY c.published_at DESC
+          LIMIT $2::int
+`
+
+type WidgetAchievementsParams struct {
+	MilestoneType string `json:"milestone_type"`
+	LimitRows     int32  `json:"limit_rows"`
+}
+
+type WidgetAchievementsRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Slug               string             `json:"slug"`
+	AuthorID           pgtype.UUID        `json:"author_id"`
+	PublishedAt        pgtype.Timestamptz `json:"published_at"`
+	MilestoneType      string             `json:"milestone_type"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	IsAnonymous        bool               `json:"is_anonymous"`
+	CoverStorageBucket *string            `json:"cover_storage_bucket"`
+	CoverStoragePath   *string            `json:"cover_storage_path"`
+}
+
+func (q *Queries) WidgetAchievements(ctx context.Context, arg WidgetAchievementsParams) ([]WidgetAchievementsRow, error) {
+	rows, err := q.db.Query(ctx, widgetAchievements, arg.MilestoneType, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetAchievementsRow
+	for rows.Next() {
+		var i WidgetAchievementsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.AuthorID,
+			&i.PublishedAt,
+			&i.MilestoneType,
+			&i.DestinationSpaceID,
+			&i.IsAnonymous,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetBlogPosts = `-- name: WidgetBlogPosts :many
+SELECT c.id, c.title, c.slug, c.author_id, c.space_id,
+                 c.view_count, c.comment_count, c.published_at,
+                 u.username AS author_username,
+                 m.storage_bucket AS featured_storage_bucket,
+                 m.storage_path AS featured_storage_path
+          FROM contents c
+          LEFT JOIN users u ON u.id = c.author_id
+          LEFT JOIN media m ON m.id = c.featured_image_id AND m.deleted_at IS NULL
+          WHERE c.deleted_at IS NULL
+            AND c.status = 'published' AND c.content_type = 'blog_post'
+            AND ($1::uuid IS NULL OR c.space_id = $1)
+          ORDER BY
+            CASE WHEN $2::text = 'popular' THEN c.view_count END DESC,
+            CASE WHEN $2::text = 'discussed' THEN c.comment_count END DESC,
+            c.published_at DESC
+          LIMIT $3::int
+`
+
+type WidgetBlogPostsParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	SortKey   string      `json:"sort_key"`
+	LimitRows int32       `json:"limit_rows"`
+}
+
+type WidgetBlogPostsRow struct {
+	ID                    pgtype.UUID        `json:"id"`
+	Title                 string             `json:"title"`
+	Slug                  string             `json:"slug"`
+	AuthorID              pgtype.UUID        `json:"author_id"`
+	SpaceID               pgtype.UUID        `json:"space_id"`
+	ViewCount             int32              `json:"view_count"`
+	CommentCount          int32              `json:"comment_count"`
+	PublishedAt           pgtype.Timestamptz `json:"published_at"`
+	AuthorUsername        *string            `json:"author_username"`
+	FeaturedStorageBucket *string            `json:"featured_storage_bucket"`
+	FeaturedStoragePath   *string            `json:"featured_storage_path"`
+}
+
+func (q *Queries) WidgetBlogPosts(ctx context.Context, arg WidgetBlogPostsParams) ([]WidgetBlogPostsRow, error) {
+	rows, err := q.db.Query(ctx, widgetBlogPosts, arg.SpaceID, arg.SortKey, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetBlogPostsRow
+	for rows.Next() {
+		var i WidgetBlogPostsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.AuthorID,
+			&i.SpaceID,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.PublishedAt,
+			&i.AuthorUsername,
+			&i.FeaturedStorageBucket,
+			&i.FeaturedStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetCommunityDigest = `-- name: WidgetCommunityDigest :many
+SELECT id, space_id, cadence, published_at
+          FROM digest_editions
+          WHERE status = 'published'
+            AND ($1::uuid IS NULL OR space_id = $1 OR space_id IS NULL)
+          ORDER BY space_id IS NULL, published_at DESC
+          LIMIT $2::int
+`
+
+type WidgetCommunityDigestParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	LimitRows int32       `json:"limit_rows"`
+}
+
+type WidgetCommunityDigestRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	SpaceID     pgtype.UUID        `json:"space_id"`
+	Cadence     string             `json:"cadence"`
+	PublishedAt pgtype.Timestamptz `json:"published_at"`
+}
+
+// Mirror GET /digest/latest semantics (§84): prefer the space's own edition,
+// fall back to the platform-wide one (audit BUG-010).
+func (q *Queries) WidgetCommunityDigest(ctx context.Context, arg WidgetCommunityDigestParams) ([]WidgetCommunityDigestRow, error) {
+	rows, err := q.db.Query(ctx, widgetCommunityDigest, arg.SpaceID, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetCommunityDigestRow
+	for rows.Next() {
+		var i WidgetCommunityDigestRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.SpaceID,
+			&i.Cadence,
+			&i.PublishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetCommunityOrganisations = `-- name: WidgetCommunityOrganisations :many
+SELECT id, name, slug, org_type, origin_community,
+                 destination_space_id, city_space_id, address,
+                 website_url, is_verified, is_active
+          FROM community_organisations
+          WHERE is_active = true AND deleted_at IS NULL
+            AND ($1::text = '' OR org_type = $1)
+            AND ($2::text = '' OR origin_community = $2)
+          ORDER BY is_verified DESC, name ASC
+          LIMIT $3::int
+`
+
+type WidgetCommunityOrganisationsParams struct {
+	OrgType         string `json:"org_type"`
+	OriginCommunity string `json:"origin_community"`
+	LimitRows       int32  `json:"limit_rows"`
+}
+
+type WidgetCommunityOrganisationsRow struct {
+	ID                 pgtype.UUID `json:"id"`
+	Name               string      `json:"name"`
+	Slug               string      `json:"slug"`
+	OrgType            string      `json:"org_type"`
+	OriginCommunity    *string     `json:"origin_community"`
+	DestinationSpaceID pgtype.UUID `json:"destination_space_id"`
+	CitySpaceID        pgtype.UUID `json:"city_space_id"`
+	Address            *string     `json:"address"`
+	WebsiteUrl         *string     `json:"website_url"`
+	IsVerified         bool        `json:"is_verified"`
+	IsActive           bool        `json:"is_active"`
+}
+
+func (q *Queries) WidgetCommunityOrganisations(ctx context.Context, arg WidgetCommunityOrganisationsParams) ([]WidgetCommunityOrganisationsRow, error) {
+	rows, err := q.db.Query(ctx, widgetCommunityOrganisations, arg.OrgType, arg.OriginCommunity, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetCommunityOrganisationsRow
+	for rows.Next() {
+		var i WidgetCommunityOrganisationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Slug,
+			&i.OrgType,
+			&i.OriginCommunity,
+			&i.DestinationSpaceID,
+			&i.CitySpaceID,
+			&i.Address,
+			&i.WebsiteUrl,
+			&i.IsVerified,
+			&i.IsActive,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetComparisons = `-- name: WidgetComparisons :many
+SELECT c.id, c.title, c.slug, c.published_at, cm.depth,
+       u.username AS author_username,
+       m.storage_bucket AS cover_storage_bucket,
+       m.storage_path AS cover_storage_path
+FROM contents c
+JOIN comparison_content_metadata cm ON cm.content_id = c.id
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+  AND m.deleted_at IS NULL
+WHERE c.deleted_at IS NULL
+  AND c.status = 'published'
+  AND c.content_type = 'comparison'
+  AND c.visibility = 'public'
+ORDER BY c.published_at DESC
+LIMIT $1::int
+`
+
+type WidgetComparisonsRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Slug               string             `json:"slug"`
+	PublishedAt        pgtype.Timestamptz `json:"published_at"`
+	Depth              string             `json:"depth"`
+	AuthorUsername     *string            `json:"author_username"`
+	CoverStorageBucket *string            `json:"cover_storage_bucket"`
+	CoverStoragePath   *string            `json:"cover_storage_path"`
+}
+
+func (q *Queries) WidgetComparisons(ctx context.Context, limitRows int32) ([]WidgetComparisonsRow, error) {
+	rows, err := q.db.Query(ctx, widgetComparisons, limitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetComparisonsRow
+	for rows.Next() {
+		var i WidgetComparisonsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.PublishedAt,
+			&i.Depth,
+			&i.AuthorUsername,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetFeaturedContent = `-- name: WidgetFeaturedContent :many
+SELECT c.id, c.title, c.slug, c.author_id, c.space_id, c.content_type,
+                 c.view_count, c.comment_count, c.published_at,
+                 cf.featured_order, cf.featured_until,
+                 m.storage_bucket AS cover_storage_bucket,
+                 m.storage_path AS cover_storage_path
+          FROM content_featured cf
+          JOIN contents c ON c.id = cf.content_id
+          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+            AND m.deleted_at IS NULL
+          WHERE c.deleted_at IS NULL
+            AND c.status = 'published'
+            AND (cf.featured_until IS NULL OR cf.featured_until > now())
+            AND ($1::uuid IS NULL OR c.space_id = $1)
+            AND ($2::text = '' OR c.content_type = $2)
+          ORDER BY
+            CASE WHEN $3::text = 'popular' THEN c.view_count END DESC,
+            CASE WHEN $3::text = 'discussed' THEN c.comment_count END DESC,
+            CASE WHEN $3::text = 'recent' THEN c.published_at END DESC,
+            cf.featured_order ASC,
+            c.published_at DESC
+          LIMIT $4::int
+`
+
+type WidgetFeaturedContentParams struct {
+	SpaceID     pgtype.UUID `json:"space_id"`
+	ContentType string      `json:"content_type"`
+	SortKey     string      `json:"sort_key"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+type WidgetFeaturedContentRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Slug               string             `json:"slug"`
+	AuthorID           pgtype.UUID        `json:"author_id"`
+	SpaceID            pgtype.UUID        `json:"space_id"`
+	ContentType        string             `json:"content_type"`
+	ViewCount          int32              `json:"view_count"`
+	CommentCount       int32              `json:"comment_count"`
+	PublishedAt        pgtype.Timestamptz `json:"published_at"`
+	FeaturedOrder      int32              `json:"featured_order"`
+	FeaturedUntil      pgtype.Timestamptz `json:"featured_until"`
+	CoverStorageBucket *string            `json:"cover_storage_bucket"`
+	CoverStoragePath   *string            `json:"cover_storage_path"`
+}
+
+func (q *Queries) WidgetFeaturedContent(ctx context.Context, arg WidgetFeaturedContentParams) ([]WidgetFeaturedContentRow, error) {
+	rows, err := q.db.Query(ctx, widgetFeaturedContent,
+		arg.SpaceID,
+		arg.ContentType,
+		arg.SortKey,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetFeaturedContentRow
+	for rows.Next() {
+		var i WidgetFeaturedContentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.AuthorID,
+			&i.SpaceID,
+			&i.ContentType,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.PublishedAt,
+			&i.FeaturedOrder,
+			&i.FeaturedUntil,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetFeaturedSpaces = `-- name: WidgetFeaturedSpaces :many
+SELECT s.id, s.name, s.slug, s.description,
+       m.storage_bucket AS logo_storage_bucket,
+       m.storage_path AS logo_storage_path
+FROM spaces s
+LEFT JOIN media m ON m.id = s.logo_media_id AND m.deleted_at IS NULL
+WHERE s.deleted_at IS NULL
+ORDER BY s.created_at DESC
+LIMIT $1::int
+`
+
+type WidgetFeaturedSpacesRow struct {
+	ID                pgtype.UUID `json:"id"`
+	Name              string      `json:"name"`
+	Slug              string      `json:"slug"`
+	Description       *string     `json:"description"`
+	LogoStorageBucket *string     `json:"logo_storage_bucket"`
+	LogoStoragePath   *string     `json:"logo_storage_path"`
+}
+
+func (q *Queries) WidgetFeaturedSpaces(ctx context.Context, limitRows int32) ([]WidgetFeaturedSpacesRow, error) {
+	rows, err := q.db.Query(ctx, widgetFeaturedSpaces, limitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetFeaturedSpacesRow
+	for rows.Next() {
+		var i WidgetFeaturedSpacesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Slug,
+			&i.Description,
+			&i.LogoStorageBucket,
+			&i.LogoStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetForumThreads = `-- name: WidgetForumThreads :many
+SELECT ft.id, ft.title, ft.slug, ft.author_user_id, ft.space_id,
+                 ft.solved, ft.vote_score, ft.reply_count, ft.view_count,
+                 ft.created_at
+          FROM forum_threads ft
+          WHERE ft.deleted_at IS NULL
+            AND ($1::text <> 'unanswered' OR (ft.solved = false AND ft.reply_count = 0))
+            AND ($2::uuid IS NULL OR ft.space_id = $2)
+          ORDER BY
+            CASE WHEN $1::text NOT IN ('recent', 'unanswered') THEN ft.vote_score END DESC,
+            ft.created_at DESC
+          LIMIT $3::int
+`
+
+type WidgetForumThreadsParams struct {
+	SortKey   string      `json:"sort_key"`
+	SpaceID   pgtype.UUID `json:"space_id"`
+	LimitRows int32       `json:"limit_rows"`
+}
+
+type WidgetForumThreadsRow struct {
+	ID           pgtype.UUID        `json:"id"`
+	Title        string             `json:"title"`
+	Slug         string             `json:"slug"`
+	AuthorUserID pgtype.UUID        `json:"author_user_id"`
+	SpaceID      pgtype.UUID        `json:"space_id"`
+	Solved       bool               `json:"solved"`
+	VoteScore    int32              `json:"vote_score"`
+	ReplyCount   int32              `json:"reply_count"`
+	ViewCount    int32              `json:"view_count"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) WidgetForumThreads(ctx context.Context, arg WidgetForumThreadsParams) ([]WidgetForumThreadsRow, error) {
+	rows, err := q.db.Query(ctx, widgetForumThreads, arg.SortKey, arg.SpaceID, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetForumThreadsRow
+	for rows.Next() {
+		var i WidgetForumThreadsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.AuthorUserID,
+			&i.SpaceID,
+			&i.Solved,
+			&i.VoteScore,
+			&i.ReplyCount,
+			&i.ViewCount,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetJobListings = `-- name: WidgetJobListings :many
+SELECT c.id, c.title, c.slug, c.author_id, c.space_id,
+                 c.field_values, c.published_at,
+                 m.storage_bucket AS cover_storage_bucket,
+                 m.storage_path AS cover_storage_path
+          FROM contents c
+          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+            AND m.deleted_at IS NULL
+          WHERE c.deleted_at IS NULL
+            AND c.status = 'published' AND c.content_type = 'job_listing'
+            AND ($1::uuid IS NULL OR c.space_id = $1)
+          ORDER BY c.published_at DESC
+          LIMIT $2::int
+`
+
+type WidgetJobListingsParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	LimitRows int32       `json:"limit_rows"`
+}
+
+type WidgetJobListingsRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Slug               string             `json:"slug"`
+	AuthorID           pgtype.UUID        `json:"author_id"`
+	SpaceID            pgtype.UUID        `json:"space_id"`
+	FieldValues        json.RawMessage    `json:"field_values"`
+	PublishedAt        pgtype.Timestamptz `json:"published_at"`
+	CoverStorageBucket *string            `json:"cover_storage_bucket"`
+	CoverStoragePath   *string            `json:"cover_storage_path"`
+}
+
+func (q *Queries) WidgetJobListings(ctx context.Context, arg WidgetJobListingsParams) ([]WidgetJobListingsRow, error) {
+	rows, err := q.db.Query(ctx, widgetJobListings, arg.SpaceID, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetJobListingsRow
+	for rows.Next() {
+		var i WidgetJobListingsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.AuthorID,
+			&i.SpaceID,
+			&i.FieldValues,
+			&i.PublishedAt,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetLatestContent = `-- name: WidgetLatestContent :many
+
+SELECT c.id, c.title, c.slug, c.author_id, c.space_id, c.content_type,
+                 c.view_count, c.comment_count, c.created_at,
+                 m.storage_bucket AS cover_storage_bucket,
+                 m.storage_path AS cover_storage_path
+          FROM contents c
+          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
+            AND m.deleted_at IS NULL
+          WHERE c.deleted_at IS NULL
+            AND c.status = 'published'
+            AND ($1::uuid IS NULL OR c.space_id = $1)
+            AND ($2::text = '' OR c.content_type = $2)
+            AND (NOT $3::bool OR c.is_pinned = true)
+          ORDER BY
+            CASE WHEN $4::text = 'popular' THEN c.view_count END DESC,
+            CASE WHEN $4::text = 'discussed' THEN c.comment_count END DESC,
+            c.created_at DESC
+          LIMIT $5::int
+`
+
+type WidgetLatestContentParams struct {
+	SpaceID     pgtype.UUID `json:"space_id"`
+	ContentType string      `json:"content_type"`
+	Featured    bool        `json:"featured"`
+	SortKey     string      `json:"sort_key"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+type WidgetLatestContentRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Slug               string             `json:"slug"`
+	AuthorID           pgtype.UUID        `json:"author_id"`
+	SpaceID            pgtype.UUID        `json:"space_id"`
+	ContentType        string             `json:"content_type"`
+	ViewCount          int32              `json:"view_count"`
+	CommentCount       int32              `json:"comment_count"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	CoverStorageBucket *string            `json:"cover_storage_bucket"`
+	CoverStoragePath   *string            `json:"cover_storage_path"`
+}
+
+// Widget renderer projections (§ sidebar widgets). Every renderer assembled
+// its query from a static base plus conditional AND clauses and, for the
+// sortable ones, a whitelisted ORDER BY fragment. The optional filters
+// encode as disarmable predicates — NULL/empty filter values make the arm
+// inert, row-identical to the omitted clause. The sort fragments encode as
+// per-position CASE arms: arms that do not match the active sort evaluate
+// to a constant NULL, which never participates in ordering, so each active
+// sort reproduces the exact key sequence the fragment carried. Scans that
+// targeted interface{} decoded to time.Time — the generated Timestamptz
+// converts with .Time at the boundary and jsonb scanned as []byte passes
+// through unchanged.
+func (q *Queries) WidgetLatestContent(ctx context.Context, arg WidgetLatestContentParams) ([]WidgetLatestContentRow, error) {
+	rows, err := q.db.Query(ctx, widgetLatestContent,
+		arg.SpaceID,
+		arg.ContentType,
+		arg.Featured,
+		arg.SortKey,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetLatestContentRow
+	for rows.Next() {
+		var i WidgetLatestContentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.AuthorID,
+			&i.SpaceID,
+			&i.ContentType,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.CreatedAt,
+			&i.CoverStorageBucket,
+			&i.CoverStoragePath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetMentorSpotlight = `-- name: WidgetMentorSpotlight :many
+SELECT mp.id, mp.user_id, mp.bio, mp.skills, mp.goals,
+       mp.rating_avg, mp.session_count,
+       u.username, COALESCE(up.display_name, '') AS display_name
+FROM mentorship_profiles mp
+JOIN users u ON u.id = mp.user_id AND u.status = 'active'
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE mp.is_mentor = true
+  AND mp.is_available = true
+ORDER BY mp.rating_avg DESC, mp.session_count DESC
+LIMIT $1::int
+`
+
+type WidgetMentorSpotlightRow struct {
+	ID           pgtype.UUID     `json:"id"`
+	UserID       pgtype.UUID     `json:"user_id"`
+	Bio          *string         `json:"bio"`
+	Skills       json.RawMessage `json:"skills"`
+	Goals        json.RawMessage `json:"goals"`
+	RatingAvg    pgtype.Numeric  `json:"rating_avg"`
+	SessionCount int32           `json:"session_count"`
+	Username     string          `json:"username"`
+	DisplayName  string          `json:"display_name"`
+}
+
+func (q *Queries) WidgetMentorSpotlight(ctx context.Context, limitRows int32) ([]WidgetMentorSpotlightRow, error) {
+	rows, err := q.db.Query(ctx, widgetMentorSpotlight, limitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetMentorSpotlightRow
+	for rows.Next() {
+		var i WidgetMentorSpotlightRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Bio,
+			&i.Skills,
+			&i.Goals,
+			&i.RatingAvg,
+			&i.SessionCount,
+			&i.Username,
+			&i.DisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetReviews = `-- name: WidgetReviews :many
+SELECT r.id, r.entity_type, r.entity_id, r.reviewer_user_id,
+                 r.rating, r.title, r.body, r.created_at,
+                 u.username AS reviewer_username
+          FROM reviews r
+          LEFT JOIN users u ON u.id = r.reviewer_user_id
+          WHERE r.status = 'published'
+            AND ($1::text = '' OR r.entity_type = $1)
+          ORDER BY r.created_at DESC
+          LIMIT $2::int
+`
+
+type WidgetReviewsParams struct {
+	EntityType string `json:"entity_type"`
+	LimitRows  int32  `json:"limit_rows"`
+}
+
+type WidgetReviewsRow struct {
+	ID               pgtype.UUID        `json:"id"`
+	EntityType       string             `json:"entity_type"`
+	EntityID         pgtype.UUID        `json:"entity_id"`
+	ReviewerUserID   pgtype.UUID        `json:"reviewer_user_id"`
+	Rating           int16              `json:"rating"`
+	Title            *string            `json:"title"`
+	Body             *string            `json:"body"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	ReviewerUsername *string            `json:"reviewer_username"`
+}
+
+func (q *Queries) WidgetReviews(ctx context.Context, arg WidgetReviewsParams) ([]WidgetReviewsRow, error) {
+	rows, err := q.db.Query(ctx, widgetReviews, arg.EntityType, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetReviewsRow
+	for rows.Next() {
+		var i WidgetReviewsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EntityType,
+			&i.EntityID,
+			&i.ReviewerUserID,
+			&i.Rating,
+			&i.Title,
+			&i.Body,
+			&i.CreatedAt,
+			&i.ReviewerUsername,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetSpaceMembers = `-- name: WidgetSpaceMembers :many
+SELECT sm.user_id, sm.joined_at,
+       u.username, COALESCE(up.display_name, '') AS display_name
+FROM space_members sm
+JOIN users u ON u.id = sm.user_id AND u.status = 'active'
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE sm.space_id = $1 AND sm.status = 'active'
+ORDER BY sm.joined_at DESC
+LIMIT $2::int
+`
+
+type WidgetSpaceMembersParams struct {
+	SpaceID   pgtype.UUID `json:"space_id"`
+	LimitRows int32       `json:"limit_rows"`
+}
+
+type WidgetSpaceMembersRow struct {
+	UserID      pgtype.UUID        `json:"user_id"`
+	JoinedAt    pgtype.Timestamptz `json:"joined_at"`
+	Username    string             `json:"username"`
+	DisplayName string             `json:"display_name"`
+}
+
+func (q *Queries) WidgetSpaceMembers(ctx context.Context, arg WidgetSpaceMembersParams) ([]WidgetSpaceMembersRow, error) {
+	rows, err := q.db.Query(ctx, widgetSpaceMembers, arg.SpaceID, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetSpaceMembersRow
+	for rows.Next() {
+		var i WidgetSpaceMembersRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.JoinedAt,
+			&i.Username,
+			&i.DisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetTrendingTags = `-- name: WidgetTrendingTags :many
+SELECT t.id, t.name, t.slug, COUNT(ct.content_id) AS usage_count
+FROM tags t
+LEFT JOIN content_tags ct ON ct.tag_id = t.id
+GROUP BY t.id, t.name, t.slug
+ORDER BY usage_count DESC, t.name ASC
+LIMIT $1::int
+`
+
+type WidgetTrendingTagsRow struct {
+	ID         pgtype.UUID `json:"id"`
+	Name       string      `json:"name"`
+	Slug       string      `json:"slug"`
+	UsageCount int64       `json:"usage_count"`
+}
+
+func (q *Queries) WidgetTrendingTags(ctx context.Context, limitRows int32) ([]WidgetTrendingTagsRow, error) {
+	rows, err := q.db.Query(ctx, widgetTrendingTags, limitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetTrendingTagsRow
+	for rows.Next() {
+		var i WidgetTrendingTagsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Slug,
+			&i.UsageCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetUpcomingEvents = `-- name: WidgetUpcomingEvents :many
+SELECT id, title, occurs_at, ends_at, status, COALESCE(timezone, 'UTC') AS timezone
+FROM calendar_entries
+WHERE status IN ('published', 'unverified')
+  AND (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (now() AT TIME ZONE COALESCE(timezone, 'UTC'))::date
+  AND deleted_at IS NULL
+ORDER BY occurs_at ASC
+LIMIT $1::int
+`
+
+type WidgetUpcomingEventsRow struct {
+	ID       pgtype.UUID        `json:"id"`
+	Title    string             `json:"title"`
+	OccursAt pgtype.Timestamptz `json:"occurs_at"`
+	EndsAt   pgtype.Timestamptz `json:"ends_at"`
+	Status   string             `json:"status"`
+	Timezone string             `json:"timezone"`
+}
+
+func (q *Queries) WidgetUpcomingEvents(ctx context.Context, limitRows int32) ([]WidgetUpcomingEventsRow, error) {
+	rows, err := q.db.Query(ctx, widgetUpcomingEvents, limitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetUpcomingEventsRow
+	for rows.Next() {
+		var i WidgetUpcomingEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.OccursAt,
+			&i.EndsAt,
+			&i.Status,
+			&i.Timezone,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const widgetUserLeaderboard = `-- name: WidgetUserLeaderboard :many
+SELECT u.id, u.username,
+       COALESCE(up.display_name, '') AS display_name,
+       COALESCE(up.avatar_url, '')  AS avatar_url,
+       COALESCE(SUM(wl.amount) FILTER (WHERE wl.amount > 0), 0)::bigint AS points
+FROM wallet_ledger wl
+JOIN users u ON u.id = wl.user_id
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE wl.ledger_type = 'points'
+  AND u.is_bot = false AND u.status = 'active'
+GROUP BY u.id, u.username, up.display_name, up.avatar_url
+ORDER BY points DESC
+LIMIT $1::int
+`
+
+type WidgetUserLeaderboardRow struct {
+	ID          pgtype.UUID `json:"id"`
+	Username    string      `json:"username"`
+	DisplayName string      `json:"display_name"`
+	AvatarUrl   string      `json:"avatar_url"`
+	Points      int64       `json:"points"`
+}
+
+func (q *Queries) WidgetUserLeaderboard(ctx context.Context, limitRows int32) ([]WidgetUserLeaderboardRow, error) {
+	rows, err := q.db.Query(ctx, widgetUserLeaderboard, limitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WidgetUserLeaderboardRow
+	for rows.Next() {
+		var i WidgetUserLeaderboardRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Username,
+			&i.DisplayName,
+			&i.AvatarUrl,
+			&i.Points,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

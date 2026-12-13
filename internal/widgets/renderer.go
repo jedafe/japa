@@ -9,9 +9,32 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/content"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/sidebars"
 )
+
+// tstzVal reproduces what the interface{} scan targets decoded — time.Time
+// for a live timestamp, nil for NULL — so the marshaled widget payloads keep
+// the exact JSON shape the raw-SQL renderers emitted.
+func tstzVal(t pgtype.Timestamptz) any {
+	if !t.Valid {
+		return nil
+	}
+
+	return t.Time
+}
+
+// nullableUUIDSpace converts the optional widget space filter into the
+// nullable parameter form — nil config means no constraint, exactly like the
+// omitted AND clause.
+func nullableUUIDSpace(spaceID *pgtype.UUID) pgtype.UUID {
+	if spaceID == nil {
+		return pgtype.UUID{}
+	}
+
+	return *spaceID
+}
 
 // Renderer executes the data-source query for a widget type.
 // Each widget type has a dedicated renderer that reads from the appropriate
@@ -224,86 +247,36 @@ func (r *Renderer) renderLatestContent(ctx context.Context, w Widget) (json.RawM
 		sortBy = "recent"
 	}
 
-	orderClause := "c.created_at DESC"
-
-	switch sortBy {
-	case "popular":
-		orderClause = "c.view_count DESC, c.created_at DESC"
-	case "discussed":
-		orderClause = "c.comment_count DESC, c.created_at DESC"
-	}
-
-	// Build the query dynamically — we use a fixed parameter set based on
-	// which filters are present to avoid SQL injection.
-	query := `SELECT c.id, c.title, c.slug, c.author_id, c.space_id, c.content_type,
-	                 c.view_count, c.comment_count, c.created_at,
-	                 m.storage_bucket AS cover_storage_bucket,
-	                 m.storage_path AS cover_storage_path
-	          FROM contents c
-	          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
-	            AND m.deleted_at IS NULL
-	          WHERE c.deleted_at IS NULL
-	            AND c.status = 'published'`
-	args := []any{}
-	argIdx := 1
-
-	if spaceID != nil {
-		query += fmt.Sprintf(" AND c.space_id = $%d", argIdx)
-
-		args = append(args, *spaceID)
-		argIdx++
-	}
-
-	if contentType != "" {
-		query += fmt.Sprintf(" AND c.content_type = $%d", argIdx)
-
-		args = append(args, contentType)
-		argIdx++
-	}
-
-	if featured {
-		query += " AND c.is_pinned = true"
-	}
-
-	query += fmt.Sprintf(" ORDER BY %s LIMIT $%d", orderClause, argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	// The optional space/type/featured filters encode as disarmable
+	// predicates in the generated query — inert exactly when the conditional
+	// clause would have been omitted. The sort key drives per-position CASE
+	// arms reproducing the fragment's key sequence.
+	rows, err := gen.New(r.reader).WidgetLatestContent(ctx, gen.WidgetLatestContentParams{
+		SpaceID:     nullableUUIDSpace(spaceID),
+		ContentType: contentType,
+		Featured:    featured,
+		SortKey:     sortBy,
+		LimitRows:   int32(limit),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering latest_content: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, authorID, spaceID pgtype.UUID
-
-		var title, slug, ct string
-
-		var viewCount, commentCount int32
-
-		var createdAt interface{}
-
-		var coverBucket, coverPath *string
-		if err := rows.Scan(&id, &title, &slug, &authorID, &spaceID, &ct,
-			&viewCount, &commentCount, &createdAt, &coverBucket, &coverPath); err != nil {
-			return nil, fmt.Errorf("scanning latest_content: %w", err)
-		}
-
+	for _, gr := range rows {
 		item := map[string]any{
-			"id":            id,
-			"title":         title,
-			"slug":          slug,
-			"author_id":     authorID,
-			"space_id":      spaceID,
-			"content_type":  ct,
-			"view_count":    viewCount,
-			"comment_count": commentCount,
-			"created_at":    createdAt,
+			"id":            gr.ID,
+			"title":         gr.Title,
+			"slug":          gr.Slug,
+			"author_id":     gr.AuthorID,
+			"space_id":      gr.SpaceID,
+			"content_type":  gr.ContentType,
+			"view_count":    gr.ViewCount,
+			"comment_count": gr.CommentCount,
+			"created_at":    tstzVal(gr.CreatedAt),
 		}
-		if url := coverImageURL(coverBucket, coverPath); url != "" {
+		if url := coverImageURL(gr.CoverStorageBucket, gr.CoverStoragePath); url != "" {
 			item["cover_image_url"] = url
 		}
 
@@ -317,38 +290,19 @@ func (r *Renderer) renderLatestContent(ctx context.Context, w Widget) (json.RawM
 func (r *Renderer) renderTrendingTags(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
-	rows, err := r.reader.Query(ctx, `
-		SELECT t.id, t.name, t.slug, COUNT(ct.content_id) AS usage_count
-		FROM tags t
-		LEFT JOIN content_tags ct ON ct.tag_id = t.id
-		
-		GROUP BY t.id, t.name, t.slug
-		ORDER BY usage_count DESC, t.name ASC
-		LIMIT $1
-	`, limit)
+	rows, err := gen.New(r.reader).WidgetTrendingTags(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rendering trending_tags: %w", err)
 	}
 
-	defer rows.Close()
-
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var name, slug string
-
-		var count int64
-		if err := rows.Scan(&id, &name, &slug, &count); err != nil {
-			return nil, fmt.Errorf("scanning trending_tags: %w", err)
-		}
-
+	for _, gr := range rows {
 		items = append(items, map[string]any{
-			"id":          id,
-			"name":        name,
-			"slug":        slug,
-			"usage_count": count,
+			"id":          gr.ID,
+			"name":        gr.Name,
+			"slug":        gr.Slug,
+			"usage_count": gr.UsageCount,
 		})
 	}
 
@@ -364,39 +318,22 @@ func (r *Renderer) renderSpaceMembers(ctx context.Context, w Widget) (json.RawMe
 		return json.Marshal([]map[string]any{})
 	}
 
-	rows, err := r.reader.Query(ctx, `
-		SELECT sm.user_id, sm.joined_at,
-		       u.username, COALESCE(up.display_name, '') AS display_name
-		FROM space_members sm
-		JOIN users u ON u.id = sm.user_id AND u.status = 'active'
-		LEFT JOIN user_profiles up ON up.user_id = u.id
-		WHERE sm.space_id = $1 AND sm.status = 'active'
-		ORDER BY sm.joined_at DESC
-		LIMIT $2
-	`, *spaceID, limit)
+	rows, err := gen.New(r.reader).WidgetSpaceMembers(ctx, gen.WidgetSpaceMembersParams{
+		SpaceID:   *spaceID,
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering space_members: %w", err)
 	}
 
-	defer rows.Close()
-
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var userID pgtype.UUID
-
-		var username, displayName string
-
-		var joinedAt interface{}
-		if err := rows.Scan(&userID, &joinedAt, &username, &displayName); err != nil {
-			return nil, fmt.Errorf("scanning space_members: %w", err)
-		}
-
+	for _, gr := range rows {
 		items = append(items, map[string]any{
-			"user_id":      userID,
-			"username":     username,
-			"display_name": displayName,
-			"joined_at":    joinedAt,
+			"user_id":      gr.UserID,
+			"username":     gr.Username,
+			"display_name": gr.DisplayName,
+			"joined_at":    tstzVal(gr.JoinedAt),
 		})
 	}
 
@@ -412,44 +349,20 @@ func (r *Renderer) renderSpaceMembers(ctx context.Context, w Widget) (json.RawMe
 func (r *Renderer) renderUserLeaderboard(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
-	rows, err := r.reader.Query(ctx, `
-		SELECT u.id, u.username,
-		       COALESCE(up.display_name, '') AS display_name,
-		       COALESCE(up.avatar_url, '')  AS avatar_url,
-		       COALESCE(SUM(wl.amount) FILTER (WHERE wl.amount > 0), 0)::bigint AS points
-		FROM wallet_ledger wl
-		JOIN users u ON u.id = wl.user_id
-		LEFT JOIN user_profiles up ON up.user_id = u.id
-		WHERE wl.ledger_type = 'points'
-		  AND u.is_bot = false AND u.status = 'active'
-		GROUP BY u.id, u.username, up.display_name, up.avatar_url
-		ORDER BY points DESC
-		LIMIT $1
-	`, limit)
+	rows, err := gen.New(r.reader).WidgetUserLeaderboard(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rendering user_leaderboard: %w", err)
 	}
 
-	defer rows.Close()
-
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var username, displayName, avatarURL string
-
-		var points int64
-		if err := rows.Scan(&id, &username, &displayName, &avatarURL, &points); err != nil {
-			return nil, fmt.Errorf("scanning user_leaderboard: %w", err)
-		}
-
+	for _, gr := range rows {
 		items = append(items, map[string]any{
-			"id":           id,
-			"username":     username,
-			"display_name": displayName,
-			"avatar_url":   avatarURL,
-			"points":       points,
+			"id":           gr.ID,
+			"username":     gr.Username,
+			"display_name": gr.DisplayName,
+			"avatar_url":   gr.AvatarUrl,
+			"points":       gr.Points,
 		})
 	}
 
@@ -469,48 +382,24 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 	// The upcoming window is anchored to CURRENT_DATE, not now(): entries are
 	// floating wall times (ADR-094), so a same-day entry stays "upcoming" all
 	// day rather than vanishing the instant its wall time passes.
-	rows, err := r.reader.Query(ctx, `
-		SELECT id, title, occurs_at, ends_at, status, COALESCE(timezone, 'UTC')
-		FROM calendar_entries
-		WHERE status IN ('published', 'unverified')
-		  AND (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (now() AT TIME ZONE COALESCE(timezone, 'UTC'))::date
-		  AND deleted_at IS NULL
-		ORDER BY occurs_at ASC
-		LIMIT $1
-	`, limit)
+	rows, err := gen.New(r.reader).WidgetUpcomingEvents(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rendering upcoming_events: %w", err)
 	}
 
-	defer rows.Close()
-
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var title string
-
-		var occursAt, endsAt interface{}
-
-		var status string
-
-		var timezone string
-
-		if err := rows.Scan(&id, &title, &occursAt, &endsAt, &status, &timezone); err != nil {
-			return nil, fmt.Errorf("scanning upcoming_events: %w", err)
-		}
-
+	for _, gr := range rows {
 		items = append(items, map[string]any{
-			"id":        id,
-			"title":     title,
-			"url":       "/calendar/" + id.String(),
-			"starts_at": occursAt,
-			"ends_at":   endsAt,
-			"timezone":  timezone,
+			"id":        gr.ID,
+			"title":     gr.Title,
+			"url":       "/calendar/" + gr.ID.String(),
+			"starts_at": tstzVal(gr.OccursAt),
+			"ends_at":   tstzVal(gr.EndsAt),
+			"timezone":  gr.Timezone,
 			// ADR-094: unverified entries stay visible but must carry the
 			// warning affordance — the widget badge keys off this field.
-			"status": status,
+			"status": gr.Status,
 		})
 	}
 
@@ -521,43 +410,21 @@ func (r *Renderer) renderUpcomingEvents(ctx context.Context, w Widget) (json.Raw
 func (r *Renderer) renderFeaturedSpaces(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
-	rows, err := r.reader.Query(ctx, `
-		SELECT s.id, s.name, s.slug, s.description,
-		       m.storage_bucket AS logo_storage_bucket,
-		       m.storage_path AS logo_storage_path
-		FROM spaces s
-		LEFT JOIN media m ON m.id = s.logo_media_id AND m.deleted_at IS NULL
-		WHERE s.deleted_at IS NULL
-		ORDER BY s.created_at DESC
-		LIMIT $1
-	`, limit)
+	rows, err := gen.New(r.reader).WidgetFeaturedSpaces(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rendering featured_spaces: %w", err)
 	}
 
-	defer rows.Close()
-
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var name, slug string
-
-		var description *string
-
-		var logoBucket, logoPath *string
-		if err := rows.Scan(&id, &name, &slug, &description, &logoBucket, &logoPath); err != nil {
-			return nil, fmt.Errorf("scanning featured_spaces: %w", err)
-		}
-
+	for _, gr := range rows {
 		item := map[string]any{
-			"id":          id,
-			"name":        name,
-			"slug":        slug,
-			"description": description,
+			"id":          gr.ID,
+			"name":        gr.Name,
+			"slug":        gr.Slug,
+			"description": gr.Description,
 		}
-		if url := coverImageURL(logoBucket, logoPath); url != "" {
+		if url := coverImageURL(gr.LogoStorageBucket, gr.LogoStoragePath); url != "" {
 			item["logo_url"] = url
 		}
 
@@ -603,90 +470,38 @@ func (r *Renderer) renderFeaturedContent(ctx context.Context, w Widget) (json.Ra
 		sortBy = "featured"
 	}
 
-	orderClause := "cf.featured_order ASC, c.published_at DESC"
-
-	switch sortBy {
-	case "recent":
-		orderClause = "c.published_at DESC, cf.featured_order ASC"
-	case "popular":
-		orderClause = "c.view_count DESC, cf.featured_order ASC"
-	case "discussed":
-		orderClause = "c.comment_count DESC, cf.featured_order ASC"
-	}
-
-	query := `SELECT c.id, c.title, c.slug, c.author_id, c.space_id, c.content_type,
-	                 c.view_count, c.comment_count, c.published_at,
-	                 cf.featured_order, cf.featured_until,
-	                 m.storage_bucket AS cover_storage_bucket,
-	                 m.storage_path AS cover_storage_path
-	          FROM content_featured cf
-	          JOIN contents c ON c.id = cf.content_id
-	          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
-	            AND m.deleted_at IS NULL
-	          WHERE c.deleted_at IS NULL
-	            AND c.status = 'published'
-	            AND (cf.featured_until IS NULL OR cf.featured_until > now())`
-	args := []any{}
-	argIdx := 1
-
-	if spaceID != nil {
-		query += fmt.Sprintf(" AND c.space_id = $%d", argIdx)
-
-		args = append(args, *spaceID)
-		argIdx++
-	}
-
-	if contentType != "" {
-		query += fmt.Sprintf(" AND c.content_type = $%d", argIdx)
-
-		args = append(args, contentType)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY %s LIMIT $%d", orderClause, argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	// The CASE-arm sort reproduces each whitelisted fragment's key sequence:
+	// 'recent'/'popular'/'discussed' order their metric first with
+	// featured_order as the tiebreak, every other key falls through to the
+	// featured_order-first default — arms that do not match are constant
+	// NULL and never participate in ordering.
+	rows, err := gen.New(r.reader).WidgetFeaturedContent(ctx, gen.WidgetFeaturedContentParams{
+		SpaceID:     nullableUUIDSpace(spaceID),
+		ContentType: contentType,
+		SortKey:     sortBy,
+		LimitRows:   limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering featured_content: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, authorID, spaceID pgtype.UUID
-
-		var title, slug, ct string
-
-		var viewCount, commentCount int32
-
-		var featuredOrder int32
-
-		var publishedAt, featuredUntil interface{}
-
-		var coverBucket, coverPath *string
-		if err := rows.Scan(&id, &title, &slug, &authorID, &spaceID, &ct,
-			&viewCount, &commentCount, &publishedAt,
-			&featuredOrder, &featuredUntil, &coverBucket, &coverPath); err != nil {
-			return nil, fmt.Errorf("scanning featured_content: %w", err)
-		}
-
+	for _, gr := range rows {
 		item := map[string]any{
-			"id":             id,
-			"title":          title,
-			"slug":           slug,
-			"author_id":      authorID,
-			"space_id":       spaceID,
-			"content_type":   ct,
-			"view_count":     viewCount,
-			"comment_count":  commentCount,
-			"published_at":   publishedAt,
-			"featured_order": featuredOrder,
-			"featured_until": featuredUntil,
+			"id":             gr.ID,
+			"title":          gr.Title,
+			"slug":           gr.Slug,
+			"author_id":      gr.AuthorID,
+			"space_id":       gr.SpaceID,
+			"content_type":   gr.ContentType,
+			"view_count":     gr.ViewCount,
+			"comment_count":  gr.CommentCount,
+			"published_at":   tstzVal(gr.PublishedAt),
+			"featured_order": gr.FeaturedOrder,
+			"featured_until": tstzVal(gr.FeaturedUntil),
 		}
-		if url := coverImageURL(coverBucket, coverPath); url != "" {
+		if url := coverImageURL(gr.CoverStorageBucket, gr.CoverStoragePath); url != "" {
 			item["cover_image_url"] = url
 		}
 
@@ -707,75 +522,36 @@ func (r *Renderer) renderBlogPosts(ctx context.Context, w Widget) (json.RawMessa
 		sortBy = "recent"
 	}
 
-	orderClause := "c.published_at DESC"
-
-	switch sortBy {
-	case "popular":
-		orderClause = "c.view_count DESC, c.published_at DESC"
-	case "discussed":
-		orderClause = "c.comment_count DESC, c.published_at DESC"
-	}
-
-	query := `SELECT c.id, c.title, c.slug, c.author_id, c.space_id,
-	                 c.view_count, c.comment_count, c.published_at,
-	                 u.username AS author_username,
-	                 m.storage_bucket AS featured_storage_bucket,
-	                 m.storage_path AS featured_storage_path
-	          FROM contents c
-	          LEFT JOIN users u ON u.id = c.author_id
-	          LEFT JOIN media m ON m.id = c.featured_image_id AND m.deleted_at IS NULL
-	          WHERE c.deleted_at IS NULL
-	            AND c.status = 'published' AND c.content_type = 'blog_post'`
-	args := []any{}
-
-	argIdx := 1
-	if spaceID != nil {
-		query += fmt.Sprintf(" AND c.space_id = $%d", argIdx)
-
-		args = append(args, *spaceID)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY %s LIMIT $%d", orderClause, argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetBlogPosts(ctx, gen.WidgetBlogPostsParams{
+		SpaceID:   nullableUUIDSpace(spaceID),
+		SortKey:   sortBy,
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering blog_posts: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, authorID, spaceID pgtype.UUID
-
-		var title, slug, authorUsername string
-
-		var viewCount, commentCount int32
-
-		var publishedAt interface{}
-
-		var featuredBucket, featuredPath *string
-		if err := rows.Scan(&id, &title, &slug, &authorID, &spaceID,
-			&viewCount, &commentCount, &publishedAt, &authorUsername,
-			&featuredBucket, &featuredPath); err != nil {
-			return nil, fmt.Errorf("scanning blog_posts: %w", err)
+	for _, gr := range rows {
+		if gr.AuthorUsername == nil {
+			// The raw scan targeted a non-pointer string — a missing author
+			// join errored the scan rather than emitting a null username.
+			return nil, fmt.Errorf("scanning blog_posts: cannot scan NULL into author_username")
 		}
 
 		item := map[string]any{
-			"id":              id,
-			"title":           title,
-			"slug":            slug,
-			"author_id":       authorID,
-			"author_username": authorUsername,
-			"space_id":        spaceID,
-			"view_count":      viewCount,
-			"comment_count":   commentCount,
-			"published_at":    publishedAt,
+			"id":              gr.ID,
+			"title":           gr.Title,
+			"slug":            gr.Slug,
+			"author_id":       gr.AuthorID,
+			"author_username": *gr.AuthorUsername,
+			"space_id":        gr.SpaceID,
+			"view_count":      gr.ViewCount,
+			"comment_count":   gr.CommentCount,
+			"published_at":    tstzVal(gr.PublishedAt),
 		}
-		if url := coverImageURL(featuredBucket, featuredPath); url != "" {
+		if url := coverImageURL(gr.FeaturedStorageBucket, gr.FeaturedStoragePath); url != "" {
 			item["featured_image_url"] = url
 		}
 
@@ -796,72 +572,33 @@ func (r *Renderer) renderForumThreads(ctx context.Context, w Widget) (json.RawMe
 		sortBy = "hot"
 	}
 
-	orderClause := "vote_score DESC, created_at DESC"
-
-	switch sortBy {
-	case "recent":
-		orderClause = "created_at DESC"
-	case "unanswered":
-		orderClause = "created_at DESC"
-	}
-
-	query := `SELECT ft.id, ft.title, ft.slug, ft.author_user_id, ft.space_id,
-	                 ft.solved, ft.vote_score, ft.reply_count, ft.view_count,
-	                 ft.created_at
-	          FROM forum_threads ft
-	          WHERE ft.deleted_at IS NULL`
-	if sortBy == "unanswered" {
-		query += " AND ft.solved = false AND ft.reply_count = 0"
-	}
-
-	args := []any{}
-
-	argIdx := 1
-	if spaceID != nil {
-		query += fmt.Sprintf(" AND ft.space_id = $%d", argIdx)
-
-		args = append(args, *spaceID)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY %s LIMIT $%d", orderClause, argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	// 'recent' and 'unanswered' order by recency alone; every other key —
+	// including unrecognized ones — falls through to the vote-first hot
+	// ordering exactly like the initial orderClause value did. The
+	// unanswered filter keys off the same sort value the concatenation used.
+	rows, err := gen.New(r.reader).WidgetForumThreads(ctx, gen.WidgetForumThreadsParams{
+		SortKey:   sortBy,
+		SpaceID:   nullableUUIDSpace(spaceID),
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering forum_threads: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, authorUserID, spaceID pgtype.UUID
-
-		var title, slug string
-
-		var solved bool
-
-		var voteScore, replyCount, viewCount int32
-
-		var createdAt interface{}
-		if err := rows.Scan(&id, &title, &slug, &authorUserID, &spaceID,
-			&solved, &voteScore, &replyCount, &viewCount, &createdAt); err != nil {
-			return nil, fmt.Errorf("scanning forum_threads: %w", err)
-		}
-
+	for _, gr := range rows {
 		items = append(items, map[string]any{
-			"id":          id,
-			"title":       title,
-			"slug":        slug,
-			"author_id":   authorUserID,
-			"space_id":    spaceID,
-			"solved":      solved,
-			"vote_score":  voteScore,
-			"reply_count": replyCount,
-			"view_count":  viewCount,
-			"created_at":  createdAt,
+			"id":          gr.ID,
+			"title":       gr.Title,
+			"slug":        gr.Slug,
+			"author_id":   gr.AuthorUserID,
+			"space_id":    gr.SpaceID,
+			"solved":      gr.Solved,
+			"vote_score":  gr.VoteScore,
+			"reply_count": gr.ReplyCount,
+			"view_count":  gr.ViewCount,
+			"created_at":  tstzVal(gr.CreatedAt),
 		})
 	}
 
@@ -874,67 +611,32 @@ func (r *Renderer) renderJobListings(ctx context.Context, w Widget) (json.RawMes
 	limit := widgetConfigLimit(w.Config)
 	spaceID := widgetConfigSpaceID(w.Config)
 
-	query := `SELECT c.id, c.title, c.slug, c.author_id, c.space_id,
-	                 c.field_values, c.published_at,
-	                 m.storage_bucket AS cover_storage_bucket,
-	                 m.storage_path AS cover_storage_path
-	          FROM contents c
-	          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
-	            AND m.deleted_at IS NULL
-	          WHERE c.deleted_at IS NULL
-	            AND c.status = 'published' AND c.content_type = 'job_listing'`
-	args := []any{}
-
-	argIdx := 1
-	if spaceID != nil {
-		query += fmt.Sprintf(" AND c.space_id = $%d", argIdx)
-
-		args = append(args, *spaceID)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY c.published_at DESC LIMIT $%d", argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetJobListings(ctx, gen.WidgetJobListingsParams{
+		SpaceID:   nullableUUIDSpace(spaceID),
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering job_listings: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, authorID, spaceID pgtype.UUID
-
-		var title, slug string
-
-		var fieldValues []byte
-
-		var publishedAt interface{}
-
-		var coverBucket, coverPath *string
-		if err := rows.Scan(&id, &title, &slug, &authorID, &spaceID,
-			&fieldValues, &publishedAt, &coverBucket, &coverPath); err != nil {
-			return nil, fmt.Errorf("scanning job_listings: %w", err)
-		}
-
+	for _, gr := range rows {
 		var fv map[string]any
-		if len(fieldValues) > 0 {
-			_ = json.Unmarshal(fieldValues, &fv)
+		if len(gr.FieldValues) > 0 {
+			_ = json.Unmarshal(gr.FieldValues, &fv)
 		}
 
 		item := map[string]any{
-			"id":           id,
-			"title":        title,
-			"slug":         slug,
-			"author_id":    authorID,
-			"space_id":     spaceID,
+			"id":           gr.ID,
+			"title":        gr.Title,
+			"slug":         gr.Slug,
+			"author_id":    gr.AuthorID,
+			"space_id":     gr.SpaceID,
 			"field_values": fv,
-			"published_at": publishedAt,
+			"published_at": tstzVal(gr.PublishedAt),
 		}
-		if url := coverImageURL(coverBucket, coverPath); url != "" {
+		if url := coverImageURL(gr.CoverStorageBucket, gr.CoverStoragePath); url != "" {
 			item["cover_image_url"] = url
 		}
 
@@ -951,64 +653,28 @@ func (r *Renderer) renderAchievements(ctx context.Context, w Widget) (json.RawMe
 	limit := widgetConfigLimit(w.Config)
 	milestoneType := widgetConfigString(w.Config, "milestone_type")
 
-	query := `SELECT c.id, c.title, c.slug, c.author_id, c.published_at,
-	                 am.milestone_type, am.destination_space_id, am.is_anonymous,
-	                 m.storage_bucket AS cover_storage_bucket,
-	                 m.storage_path AS cover_storage_path
-	          FROM contents c
-	          JOIN achievement_meta am ON am.content_id = c.id
-	          LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
-	            AND m.deleted_at IS NULL
-	          WHERE c.deleted_at IS NULL
-	            AND c.status = 'published' AND c.content_type = 'achievement'`
-	args := []any{}
-
-	argIdx := 1
-	if milestoneType != "" {
-		query += fmt.Sprintf(" AND am.milestone_type = $%d", argIdx)
-
-		args = append(args, milestoneType)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY c.published_at DESC LIMIT $%d", argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetAchievements(ctx, gen.WidgetAchievementsParams{
+		MilestoneType: milestoneType,
+		LimitRows:     limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering achievements: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, authorID, destSpaceID pgtype.UUID
-
-		var title, slug, milestone string
-
-		var isAnonymous bool
-
-		var publishedAt interface{}
-
-		var coverBucket, coverPath *string
-		if err := rows.Scan(&id, &title, &slug, &authorID, &publishedAt,
-			&milestone, &destSpaceID, &isAnonymous, &coverBucket, &coverPath); err != nil {
-			return nil, fmt.Errorf("scanning achievements: %w", err)
-		}
-
+	for _, gr := range rows {
 		item := map[string]any{
-			"id":                   id,
-			"title":                title,
-			"slug":                 slug,
-			"author_id":            authorID,
-			"milestone_type":       milestone,
-			"destination_space_id": destSpaceID,
-			"is_anonymous":         isAnonymous,
-			"published_at":         publishedAt,
+			"id":                   gr.ID,
+			"title":                gr.Title,
+			"slug":                 gr.Slug,
+			"author_id":            gr.AuthorID,
+			"published_at":         tstzVal(gr.PublishedAt),
+			"milestone_type":       gr.MilestoneType,
+			"destination_space_id": gr.DestinationSpaceID,
+			"is_anonymous":         gr.IsAnonymous,
 		}
-		if url := coverImageURL(coverBucket, coverPath); url != "" {
+		if url := coverImageURL(gr.CoverStorageBucket, gr.CoverStoragePath); url != "" {
 			item["cover_image_url"] = url
 		}
 
@@ -1026,62 +692,27 @@ func (r *Renderer) renderAcademyTracks(ctx context.Context, w Widget) (json.RawM
 	limit := widgetConfigLimit(w.Config)
 	difficulty := widgetConfigString(w.Config, "difficulty")
 
-	query := `SELECT lt.id, lt.title, lt.slug, lt.description, lt.difficulty, lt.cover_media_id,
-	                 lt.sort_order,
-	                 m.storage_bucket AS cover_storage_bucket,
-	                 m.storage_path AS cover_storage_path
-	          FROM academy_tracks lt
-	          LEFT JOIN media m ON m.id = lt.cover_media_id AND m.deleted_at IS NULL
-	          WHERE lt.is_published = true`
-	args := []any{}
-
-	argIdx := 1
-	if difficulty != "" {
-		query += fmt.Sprintf(" AND lt.difficulty = $%d", argIdx)
-
-		args = append(args, difficulty)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY lt.sort_order ASC, lt.created_at DESC LIMIT $%d", argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetAcademyTracks(ctx, gen.WidgetAcademyTracksParams{
+		Difficulty: difficulty,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering academy_tracks: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var title, slug, difficulty string
-
-		var description *string
-
-		var coverMediaID pgtype.UUID
-
-		var sortOrder int32
-
-		var coverBucket, coverPath *string
-		if err := rows.Scan(&id, &title, &slug, &description, &difficulty,
-			&coverMediaID, &sortOrder, &coverBucket, &coverPath); err != nil {
-			return nil, fmt.Errorf("scanning academy_tracks: %w", err)
-		}
-
+	for _, gr := range rows {
 		item := map[string]any{
-			"id":             id,
-			"title":          title,
-			"slug":           slug,
-			"description":    description,
-			"difficulty":     difficulty,
-			"cover_media_id": coverMediaID,
-			"sort_order":     sortOrder,
+			"id":             gr.ID,
+			"title":          gr.Title,
+			"slug":           gr.Slug,
+			"description":    gr.Description,
+			"difficulty":     gr.Difficulty,
+			"cover_media_id": gr.CoverMediaID,
+			"sort_order":     gr.SortOrder,
 		}
-		if url := coverImageURL(coverBucket, coverPath); url != "" {
+		if url := coverImageURL(gr.CoverStorageBucket, gr.CoverStoragePath); url != "" {
 			item["cover_image_url"] = url
 		}
 
@@ -1097,48 +728,18 @@ func (r *Renderer) renderCommunityDigest(ctx context.Context, w Widget) (json.Ra
 	limit := widgetConfigLimit(w.Config)
 	spaceID := widgetConfigSpaceID(w.Config)
 
-	query := `SELECT id, space_id, cadence, published_at
-	          FROM digest_editions
-	          WHERE status = 'published'`
-	args := []any{}
-
-	argIdx := 1
-	if spaceID != nil {
-		// Mirror GET /digest/latest semantics (§84): prefer the Space's
-		// own edition, fall back to the platform-wide one when the space
-		// has none yet (audit BUG-010 — exact-match used to return an
-		// empty widget).
-		query += fmt.Sprintf(" AND (space_id = $%d OR space_id IS NULL)", argIdx)
-
-		args = append(args, *spaceID)
-		argIdx++
-	}
-
-	// space-specific rows sort first (space_id IS NULL → false before
-	// true); recency decides within each scope.
-	query += fmt.Sprintf(" ORDER BY space_id IS NULL, published_at DESC LIMIT $%d", argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetCommunityDigest(ctx, gen.WidgetCommunityDigestParams{
+		SpaceID:   nullableUUIDSpace(spaceID),
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering community_digest: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var spaceID pgtype.UUID
-
-		var cadence string
-
-		var publishedAt interface{}
-		if err := rows.Scan(&id, &spaceID, &cadence, &publishedAt); err != nil {
-			return nil, fmt.Errorf("scanning community_digest: %w", err)
-		}
+	for _, gr := range rows {
+		publishedAt := tstzVal(gr.PublishedAt)
 
 		// The sidebar item renderer reads item.title for the row label
 		// (item.title ?? item.name ?? item.tag ?? item.username) — a digest
@@ -1147,7 +748,7 @@ func (r *Renderer) renderCommunityDigest(ctx context.Context, w Widget) (json.Ra
 		// content payload, mail state, and scheduling metadata stay server-
 		// side (audit BUG-016 — slim widget payload).
 		label := "Weekly Community Digest"
-		if cadence == "monthly" {
+		if gr.Cadence == "monthly" {
 			label = "Monthly Community Digest"
 		}
 		if ts, ok := publishedAt.(time.Time); ok && !ts.IsZero() {
@@ -1155,11 +756,11 @@ func (r *Renderer) renderCommunityDigest(ctx context.Context, w Widget) (json.Ra
 		}
 
 		items = append(items, map[string]any{
-			"id":           id,
+			"id":           gr.ID,
 			"title":        label,
-			"space_id":     spaceID,
+			"space_id":     gr.SpaceID,
 			"published_at": publishedAt,
-			"url":          "/digest/" + id.String(),
+			"url":          "/digest/" + gr.ID.String(),
 		})
 	}
 
@@ -1172,59 +773,33 @@ func (r *Renderer) renderReviews(ctx context.Context, w Widget) (json.RawMessage
 	limit := widgetConfigLimit(w.Config)
 	entityType := widgetConfigString(w.Config, "entity_type")
 
-	query := `SELECT r.id, r.entity_type, r.entity_id, r.reviewer_user_id,
-	                 r.rating, r.title, r.body, r.created_at,
-	                 u.username AS reviewer_username
-	          FROM reviews r
-	          LEFT JOIN users u ON u.id = r.reviewer_user_id
-	          WHERE r.status = 'published'`
-	args := []any{}
-
-	argIdx := 1
-	if entityType != "" {
-		query += fmt.Sprintf(" AND r.entity_type = $%d", argIdx)
-
-		args = append(args, entityType)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY r.created_at DESC LIMIT $%d", argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetReviews(ctx, gen.WidgetReviewsParams{
+		EntityType: entityType,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering reviews: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, entityID, reviewerUserID pgtype.UUID
-
-		var entityType, reviewerUsername string
-
-		var rating int16
-
-		var title, body *string
-
-		var createdAt interface{}
-		if err := rows.Scan(&id, &entityType, &entityID, &reviewerUserID,
-			&rating, &title, &body, &createdAt, &reviewerUsername); err != nil {
-			return nil, fmt.Errorf("scanning reviews: %w", err)
+	for _, gr := range rows {
+		if gr.ReviewerUsername == nil {
+			// The raw scan targeted a non-pointer string — a missing reviewer
+			// join errored the scan rather than emitting a null username.
+			return nil, fmt.Errorf("scanning reviews: cannot scan NULL into reviewer_username")
 		}
 
 		items = append(items, map[string]any{
-			"id":                id,
-			"entity_type":       entityType,
-			"entity_id":         entityID,
-			"reviewer_id":       reviewerUserID,
-			"reviewer_username": reviewerUsername,
-			"rating":            rating,
-			"title":             title,
-			"body":              body,
-			"created_at":        createdAt,
+			"id":                gr.ID,
+			"entity_type":       gr.EntityType,
+			"entity_id":         gr.EntityID,
+			"reviewer_id":       gr.ReviewerUserID,
+			"reviewer_username": *gr.ReviewerUsername,
+			"rating":            gr.Rating,
+			"title":             gr.Title,
+			"body":              gr.Body,
+			"created_at":        tstzVal(gr.CreatedAt),
 		})
 	}
 
@@ -1241,57 +816,26 @@ func (r *Renderer) renderReviews(ctx context.Context, w Widget) (json.RawMessage
 func (r *Renderer) renderComparisons(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
-	rows, err := r.reader.Query(ctx, `
-		SELECT c.id, c.title, c.slug, c.published_at, cm.depth,
-		       u.username AS author_username,
-		       m.storage_bucket AS cover_storage_bucket,
-		       m.storage_path AS cover_storage_path
-		FROM contents c
-		JOIN comparison_content_metadata cm ON cm.content_id = c.id
-		LEFT JOIN users u ON u.id = c.author_id
-		LEFT JOIN media m ON m.id = COALESCE(c.featured_image_id, c.header_image_id)
-		  AND m.deleted_at IS NULL
-		WHERE c.deleted_at IS NULL
-		  AND c.status = 'published'
-		  AND c.content_type = 'comparison'
-		  AND c.visibility = 'public'
-		ORDER BY c.published_at DESC
-		LIMIT $1
-	`, limit)
+	rows, err := gen.New(r.reader).WidgetComparisons(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rendering comparisons: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var title, slug, depth string
-
-		var publishedAt interface{}
-
-		var authorUsername *string
-
-		var coverBucket, coverPath *string
-		if err := rows.Scan(&id, &title, &slug, &publishedAt, &depth,
-			&authorUsername, &coverBucket, &coverPath); err != nil {
-			return nil, fmt.Errorf("scanning comparisons: %w", err)
-		}
-
+	for _, gr := range rows {
 		item := map[string]any{
-			"id":           id,
-			"title":        title,
-			"slug":         slug,
+			"id":           gr.ID,
+			"title":        gr.Title,
+			"slug":         gr.Slug,
 			"content_type": "comparison",
-			"depth":        depth,
-			"published_at": publishedAt,
+			"depth":        gr.Depth,
+			"published_at": tstzVal(gr.PublishedAt),
 		}
-		if authorUsername != nil && *authorUsername != "" {
-			item["author_username"] = *authorUsername
+		if gr.AuthorUsername != nil && *gr.AuthorUsername != "" {
+			item["author_username"] = *gr.AuthorUsername
 		}
-		if url := coverImageURL(coverBucket, coverPath); url != "" {
+		if url := coverImageURL(gr.CoverStorageBucket, gr.CoverStoragePath); url != "" {
 			item["cover_image_url"] = url
 		}
 
@@ -1308,66 +852,36 @@ func (r *Renderer) renderCommunityOrganisations(ctx context.Context, w Widget) (
 	orgType := widgetConfigString(w.Config, "org_type")
 	originCommunity := widgetConfigString(w.Config, "origin_community")
 
-	query := `SELECT id, name, slug, org_type, origin_community,
-	                 destination_space_id, city_space_id, address,
-	                 website_url, is_verified, is_active
-	          FROM community_organisations
-	          WHERE is_active = true AND deleted_at IS NULL`
-	args := []any{}
-
-	argIdx := 1
-	if orgType != "" {
-		query += fmt.Sprintf(" AND org_type = $%d", argIdx)
-
-		args = append(args, orgType)
-		argIdx++
-	}
-
-	if originCommunity != "" {
-		query += fmt.Sprintf(" AND origin_community = $%d", argIdx)
-
-		args = append(args, originCommunity)
-		argIdx++
-	}
-
-	query += fmt.Sprintf(" ORDER BY is_verified DESC, name ASC LIMIT $%d", argIdx)
-
-	args = append(args, limit)
-
-	rows, err := r.reader.Query(ctx, query, args...)
+	rows, err := gen.New(r.reader).WidgetCommunityOrganisations(ctx, gen.WidgetCommunityOrganisationsParams{
+		OrgType:         orgType,
+		OriginCommunity: originCommunity,
+		LimitRows:       limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rendering community_organisations: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, destSpaceID, citySpaceID pgtype.UUID
-
-		var name, slug, orgType, originCommunity string
-
-		var address, websiteURL *string
-
-		var isVerified, isActive bool
-		if err := rows.Scan(&id, &name, &slug, &orgType, &originCommunity,
-			&destSpaceID, &citySpaceID, &address, &websiteURL,
-			&isVerified, &isActive); err != nil {
-			return nil, fmt.Errorf("scanning community_organisations: %w", err)
+	for _, gr := range rows {
+		if gr.OriginCommunity == nil {
+			// The raw scan targeted a non-pointer string — a NULL
+			// origin_community errored the scan rather than emitting null.
+			return nil, fmt.Errorf("scanning community_organisations: cannot scan NULL into origin_community")
 		}
 
 		items = append(items, map[string]any{
-			"id":                   id,
-			"name":                 name,
-			"slug":                 slug,
-			"org_type":             orgType,
-			"origin_community":     originCommunity,
-			"destination_space_id": destSpaceID,
-			"city_space_id":        citySpaceID,
-			"address":              address,
-			"website_url":          websiteURL,
-			"is_verified":          isVerified,
-			"is_active":            isActive,
+			"id":                   gr.ID,
+			"name":                 gr.Name,
+			"slug":                 gr.Slug,
+			"org_type":             gr.OrgType,
+			"origin_community":     *gr.OriginCommunity,
+			"destination_space_id": gr.DestinationSpaceID,
+			"city_space_id":        gr.CitySpaceID,
+			"address":              gr.Address,
+			"website_url":          gr.WebsiteUrl,
+			"is_verified":          gr.IsVerified,
+			"is_active":            gr.IsActive,
 		})
 	}
 
@@ -1379,61 +893,37 @@ func (r *Renderer) renderCommunityOrganisations(ctx context.Context, w Widget) (
 func (r *Renderer) renderMentorSpotlight(ctx context.Context, w Widget) (json.RawMessage, error) {
 	limit := widgetConfigLimit(w.Config)
 
-	rows, err := r.reader.Query(ctx, `
-		SELECT mp.id, mp.user_id, mp.bio, mp.skills, mp.goals,
-		       mp.rating_avg, mp.session_count,
-		       u.username, COALESCE(up.display_name, '') AS display_name
-		FROM mentorship_profiles mp
-		JOIN users u ON u.id = mp.user_id AND u.status = 'active'
-		LEFT JOIN user_profiles up ON up.user_id = u.id
-		WHERE mp.is_mentor = true
-		  AND mp.is_available = true
-		ORDER BY mp.rating_avg DESC, mp.session_count DESC
-		LIMIT $1
-	`, limit)
+	rows, err := gen.New(r.reader).WidgetMentorSpotlight(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rendering mentor_spotlight: %w", err)
 	}
-	defer rows.Close()
 
 	items := make([]map[string]any, 0)
 
-	for rows.Next() {
-		var id, userID pgtype.UUID
-
-		var username, displayName string
-
-		var bio *string
-
-		var skills, goals []byte
-
-		var ratingAvg float64
-
-		var sessionCount int32
-		if err := rows.Scan(&id, &userID, &bio, &skills, &goals,
-			&ratingAvg, &sessionCount, &username, &displayName); err != nil {
-			return nil, fmt.Errorf("scanning mentor_spotlight: %w", err)
-		}
-
+	for _, gr := range rows {
 		var skillsArr, goalsArr []any
-		if len(skills) > 0 {
-			_ = json.Unmarshal(skills, &skillsArr)
+		if len(gr.Skills) > 0 {
+			_ = json.Unmarshal(gr.Skills, &skillsArr)
 		}
 
-		if len(goals) > 0 {
-			_ = json.Unmarshal(goals, &goalsArr)
+		if len(gr.Goals) > 0 {
+			_ = json.Unmarshal(gr.Goals, &goalsArr)
 		}
+
+		// The raw scan decoded the numeric into float64 — reproduce the same
+		// JSON number shape rather than emitting pgtype.Numeric's object form.
+		ratingAvg, _ := gr.RatingAvg.Float64Value()
 
 		items = append(items, map[string]any{
-			"id":            id,
-			"user_id":       userID,
-			"username":      username,
-			"display_name":  displayName,
-			"bio":           bio,
+			"id":            gr.ID,
+			"user_id":       gr.UserID,
+			"username":      gr.Username,
+			"display_name":  gr.DisplayName,
+			"bio":           gr.Bio,
 			"skills":        skillsArr,
 			"goals":         goalsArr,
-			"rating_avg":    ratingAvg,
-			"session_count": sessionCount,
+			"rating_avg":    ratingAvg.Float64,
+			"session_count": gr.SessionCount,
 		})
 	}
 
