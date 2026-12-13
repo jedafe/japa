@@ -2042,13 +2042,6 @@ func (s *Store) ListTypeParentIDs(ctx context.Context, spaceTypeID pgtype.UUID) 
 	return ids, nil
 }
 
-// wikiRevisionWordsSQL counts a revision's words for the §43 min-words
-// floor. Migration 001297's immutable wiki_revision_word_count mirrors the
-// Go reference (bots.TipTapText + strings.Fields) — the pre-fix expression
-// double-counted TipTap text nodes through the jsonpath ** accessor, so
-// batch gates disagreed with the detail endpoint on borderline pages.
-const wikiRevisionWordsSQL = `wiki_revision_word_count(wr.content)`
-
 // HasApprovedPage reports whether the space has at least one active page whose
 // LATEST approved non-fields revision meets the §43 min-words threshold — the
 // same contract as PageIndexStates and the reader's dto.Indexable. The pre-fix
@@ -2056,17 +2049,10 @@ const wikiRevisionWordsSQL = `wiki_revision_word_count(wr.content)`
 // a thin latest one, diverging from the floor contract on exactly the pages
 // the guest redirect uses.
 func (s *Store) HasApprovedPage(ctx context.Context, spaceID pgtype.UUID, minWords int) bool {
-	var ok bool
-	err := s.pool.Reader.QueryRow(ctx,
-		`SELECT EXISTS (
-		     SELECT 1 FROM wiki_pages wp
-		     WHERE wp.space_id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL
-		       AND (SELECT `+wikiRevisionWordsSQL+`
-		            FROM wiki_revisions wr
-		            WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-		              AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		            ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2
-		 )`, spaceID, minWords).Scan(&ok)
+	ok, err := s.read.WikiSpaceHasApprovedPage(ctx, gen.WikiSpaceHasApprovedPageParams{
+		SpaceID:  spaceID,
+		MinWords: int32(minWords),
+	})
 	if err != nil {
 		slog.Warn("wiki: approved-page check failed", "space_id", spaceID.String(), "error", err)
 	}
@@ -2081,29 +2067,16 @@ func (s *Store) HasApprovedPage(ctx context.Context, spaceID pgtype.UUID, minWor
 // payload uses it so the frontend can nofollow links to stub/thin pages.
 func (s *Store) PageIndexStates(ctx context.Context, spaceID pgtype.UUID, minWords int) (map[string]bool, error) {
 	out := map[string]bool{}
-	rows, err := s.pool.Reader.Query(ctx,
-		`SELECT wp.slug, COALESCE((
-		     SELECT `+wikiRevisionWordsSQL+` >= $2
-		     FROM wiki_revisions wr
-		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
-		 ), false)
-		 FROM wiki_pages wp
-		 WHERE wp.space_id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL`,
-		spaceID, minWords)
+	genRows, err := s.read.WikiPageIndexStates(ctx, gen.WikiPageIndexStatesParams{
+		SpaceID:  spaceID,
+		MinWords: int32(minWords),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("wiki: page index states: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var slug string
-		var ok bool
-		if err := rows.Scan(&slug, &ok); err != nil {
-			return nil, fmt.Errorf("wiki: page index states scan: %w", err)
-		}
-		out[slug] = ok
+	for _, gr := range genRows {
+		out[gr.Slug] = gr.Indexable
 	}
 
 	return out, nil
@@ -2118,30 +2091,18 @@ func (s *Store) EntityPageIndexStates(ctx context.Context, entityType string, en
 	if len(entityIDs) == 0 {
 		return out, nil
 	}
-	rows, err := s.pool.Reader.Query(ctx,
-		`SELECT wp.entity_id, COALESCE((
-		     SELECT `+wikiRevisionWordsSQL+` >= $3
-		     FROM wiki_revisions wr
-		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
-		 ), false)
-		 FROM wiki_pages wp
-		 WHERE wp.entity_type = $1 AND wp.entity_id = ANY($2::uuid[]) AND wp.slug = $4
-		   AND wp.is_active = true AND wp.deleted_at IS NULL`,
-		entityType, entityIDs, minWords, pageSlug)
+	genRows, err := s.read.WikiEntityPageIndexStates(ctx, gen.WikiEntityPageIndexStatesParams{
+		MinWords:   int32(minWords),
+		EntityType: &entityType,
+		EntityIds:  entityIDs,
+		Slug:       pageSlug,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("wiki: entity page index states: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var id pgtype.UUID
-		var ok bool
-		if err := rows.Scan(&id, &ok); err != nil {
-			return nil, fmt.Errorf("wiki: entity page index states scan: %w", err)
-		}
-		out[id.String()] = ok
+	for _, gr := range genRows {
+		out[gr.EntityID.String()] = gr.Indexable
 	}
 
 	return out, nil

@@ -414,6 +414,23 @@ func (q *Queries) AdminListWikiRevisions(ctx context.Context, arg AdminListWikiR
 	return items, nil
 }
 
+const annotateCustomFieldValueWikiSource = `-- name: AnnotateCustomFieldValueWikiSource :exec
+UPDATE custom_field_values SET source = 'wiki' WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3
+`
+
+type AnnotateCustomFieldValueWikiSourceParams struct {
+	FieldID    pgtype.UUID `json:"field_id"`
+	EntityType string      `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+// Provenance annotation for cfv rows written by wiki field ops
+// (guide-tool-binding.md) — tx-bound at the call site.
+func (q *Queries) AnnotateCustomFieldValueWikiSource(ctx context.Context, arg AnnotateCustomFieldValueWikiSourceParams) error {
+	_, err := q.db.Exec(ctx, annotateCustomFieldValueWikiSource, arg.FieldID, arg.EntityType, arg.EntityID)
+	return err
+}
+
 const approveWikiRevision = `-- name: ApproveWikiRevision :one
 UPDATE wiki_revisions
 SET status = 'approved', reviewed_by = $1, reviewed_at = now(),
@@ -4294,6 +4311,54 @@ func (q *Queries) ListWikiTopicPresentation(ctx context.Context) ([]ListWikiTopi
 	return items, nil
 }
 
+const mergeFieldValuesBanks = `-- name: MergeFieldValuesBanks :exec
+UPDATE banks SET field_values = field_values || jsonb_build_object(cast($1 AS text), cast($2 AS jsonb)) WHERE id = $3
+`
+
+type MergeFieldValuesBanksParams struct {
+	FieldKey  string          `json:"field_key"`
+	ValueJson json.RawMessage `json:"value_json"`
+	ID        pgtype.UUID     `json:"id"`
+}
+
+func (q *Queries) MergeFieldValuesBanks(ctx context.Context, arg MergeFieldValuesBanksParams) error {
+	_, err := q.db.Exec(ctx, mergeFieldValuesBanks, arg.FieldKey, arg.ValueJson, arg.ID)
+	return err
+}
+
+const mergeFieldValuesContents = `-- name: MergeFieldValuesContents :exec
+UPDATE contents SET field_values = field_values || jsonb_build_object(cast($1 AS text), cast($2 AS jsonb)) WHERE id = $3
+`
+
+type MergeFieldValuesContentsParams struct {
+	FieldKey  string          `json:"field_key"`
+	ValueJson json.RawMessage `json:"value_json"`
+	ID        pgtype.UUID     `json:"id"`
+}
+
+// Denormalized cfv merge into contents.field_values (one of the three
+// whitelisted entityFieldValuesTable targets — unrolled from the dynamic
+// table interpolation, same shape as the gdpr hitl unroll).
+func (q *Queries) MergeFieldValuesContents(ctx context.Context, arg MergeFieldValuesContentsParams) error {
+	_, err := q.db.Exec(ctx, mergeFieldValuesContents, arg.FieldKey, arg.ValueJson, arg.ID)
+	return err
+}
+
+const mergeFieldValuesOrganizations = `-- name: MergeFieldValuesOrganizations :exec
+UPDATE organizations SET field_values = field_values || jsonb_build_object(cast($1 AS text), cast($2 AS jsonb)) WHERE id = $3
+`
+
+type MergeFieldValuesOrganizationsParams struct {
+	FieldKey  string          `json:"field_key"`
+	ValueJson json.RawMessage `json:"value_json"`
+	ID        pgtype.UUID     `json:"id"`
+}
+
+func (q *Queries) MergeFieldValuesOrganizations(ctx context.Context, arg MergeFieldValuesOrganizationsParams) error {
+	_, err := q.db.Exec(ctx, mergeFieldValuesOrganizations, arg.FieldKey, arg.ValueJson, arg.ID)
+	return err
+}
+
 const pruneWikiRevisions = `-- name: PruneWikiRevisions :exec
 UPDATE wiki_revisions wr
 SET deleted_at = now()
@@ -4821,6 +4886,59 @@ func (q *Queries) UpsertWikiPageFeedback(ctx context.Context, arg UpsertWikiPage
 	return id, err
 }
 
+const wikiEntityPageIndexStates = `-- name: WikiEntityPageIndexStates :many
+SELECT wp.entity_id, cast(COALESCE((
+  SELECT wiki_revision_word_count(wr.content) >= $1::int
+  FROM wiki_revisions wr
+  WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+    AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+  ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
+), false) AS boolean) AS indexable
+FROM wiki_pages wp
+WHERE wp.entity_type = $2 AND wp.entity_id = ANY(cast(cast($3 AS text[]) AS uuid[])) AND wp.slug = $4
+  AND wp.is_active = true AND wp.deleted_at IS NULL
+`
+
+type WikiEntityPageIndexStatesParams struct {
+	MinWords   int32    `json:"min_words"`
+	EntityType *string  `json:"entity_type"`
+	EntityIds  []string `json:"entity_ids"`
+	Slug       string   `json:"slug"`
+}
+
+type WikiEntityPageIndexStatesRow struct {
+	EntityID  pgtype.UUID `json:"entity_id"`
+	Indexable bool        `json:"indexable"`
+}
+
+// Entity-scoped variant keyed by entity id for the /wiki/e/{type}/{entity}/{page}
+// link target. The ids arrive as text[] and cast to uuid[] in SQL so the Go
+// boundary keeps the original []string shape — validation identical.
+func (q *Queries) WikiEntityPageIndexStates(ctx context.Context, arg WikiEntityPageIndexStatesParams) ([]WikiEntityPageIndexStatesRow, error) {
+	rows, err := q.db.Query(ctx, wikiEntityPageIndexStates,
+		arg.MinWords,
+		arg.EntityType,
+		arg.EntityIds,
+		arg.Slug,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WikiEntityPageIndexStatesRow
+	for rows.Next() {
+		var i WikiEntityPageIndexStatesRow
+		if err := rows.Scan(&i.EntityID, &i.Indexable); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const wikiPageExists = `-- name: WikiPageExists :one
 SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1) AS exists
 `
@@ -4832,6 +4950,50 @@ func (q *Queries) WikiPageExists(ctx context.Context, id pgtype.UUID) (bool, err
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const wikiPageIndexStates = `-- name: WikiPageIndexStates :many
+SELECT wp.slug, cast(COALESCE((
+  SELECT wiki_revision_word_count(wr.content) >= $1::int
+  FROM wiki_revisions wr
+  WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+    AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+  ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
+), false) AS boolean) AS indexable
+FROM wiki_pages wp
+WHERE wp.space_id = $2 AND wp.is_active = true AND wp.deleted_at IS NULL
+`
+
+type WikiPageIndexStatesParams struct {
+	MinWords int32       `json:"min_words"`
+	SpaceID  pgtype.UUID `json:"space_id"`
+}
+
+type WikiPageIndexStatesRow struct {
+	Slug      string `json:"slug"`
+	Indexable bool   `json:"indexable"`
+}
+
+// §43 indexable flag per active page in a space, keyed by slug — the same
+// latest-approved-revision word-floor contract as WikiSpaceHasApprovedPage.
+func (q *Queries) WikiPageIndexStates(ctx context.Context, arg WikiPageIndexStatesParams) ([]WikiPageIndexStatesRow, error) {
+	rows, err := q.db.Query(ctx, wikiPageIndexStates, arg.MinWords, arg.SpaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WikiPageIndexStatesRow
+	for rows.Next() {
+		var i WikiPageIndexStatesRow
+		if err := rows.Scan(&i.Slug, &i.Indexable); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const wikiPageRowExistsBySlug = `-- name: WikiPageRowExistsBySlug :one
@@ -4886,6 +5048,33 @@ SELECT EXISTS(SELECT 1 FROM wiki_revisions WHERE id = $1) AS exists
 // revision_not_found from 409 revision_not_deleted.
 func (q *Queries) WikiRevisionExists(ctx context.Context, id pgtype.UUID) (bool, error) {
 	row := q.db.QueryRow(ctx, wikiRevisionExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const wikiSpaceHasApprovedPage = `-- name: WikiSpaceHasApprovedPage :one
+SELECT EXISTS (
+  SELECT 1 FROM wiki_pages wp
+  WHERE wp.space_id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL
+    AND (SELECT wiki_revision_word_count(wr.content)
+         FROM wiki_revisions wr
+         WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+           AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+         ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= $2::int
+)
+`
+
+type WikiSpaceHasApprovedPageParams struct {
+	SpaceID  pgtype.UUID `json:"space_id"`
+	MinWords int32       `json:"min_words"`
+}
+
+// §43 min-words gate: true when the space has at least one active page whose
+// latest approved non-fields revision meets the floor — the same contract as
+// WikiPageIndexStates and the reader's dto.Indexable.
+func (q *Queries) WikiSpaceHasApprovedPage(ctx context.Context, arg WikiSpaceHasApprovedPageParams) (bool, error) {
+	row := q.db.QueryRow(ctx, wikiSpaceHasApprovedPage, arg.SpaceID, arg.MinWords)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err

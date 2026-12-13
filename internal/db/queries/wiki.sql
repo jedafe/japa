@@ -1482,3 +1482,62 @@ ORDER BY s.name LIMIT 500;
 -- name: GetWikiPageCreatorID :one
 -- Author of the page's thread anchor — created_by is NULL on seeded pages.
 SELECT created_by FROM wiki_pages WHERE id = @id;
+
+-- name: WikiSpaceHasApprovedPage :one
+-- §43 min-words gate: true when the space has at least one active page whose
+-- latest approved non-fields revision meets the floor — the same contract as
+-- WikiPageIndexStates and the reader's dto.Indexable.
+SELECT EXISTS (
+  SELECT 1 FROM wiki_pages wp
+  WHERE wp.space_id = @space_id AND wp.is_active = true AND wp.deleted_at IS NULL
+    AND (SELECT wiki_revision_word_count(wr.content)
+         FROM wiki_revisions wr
+         WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+           AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+         ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1) >= @min_words::int
+);
+
+-- name: WikiPageIndexStates :many
+-- §43 indexable flag per active page in a space, keyed by slug — the same
+-- latest-approved-revision word-floor contract as WikiSpaceHasApprovedPage.
+SELECT wp.slug, cast(COALESCE((
+  SELECT wiki_revision_word_count(wr.content) >= @min_words::int
+  FROM wiki_revisions wr
+  WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+    AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+  ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
+), false) AS boolean) AS indexable
+FROM wiki_pages wp
+WHERE wp.space_id = @space_id AND wp.is_active = true AND wp.deleted_at IS NULL;
+
+-- name: WikiEntityPageIndexStates :many
+-- Entity-scoped variant keyed by entity id for the /wiki/e/{type}/{entity}/{page}
+-- link target. The ids arrive as text[] and cast to uuid[] in SQL so the Go
+-- boundary keeps the original []string shape — validation identical.
+SELECT wp.entity_id, cast(COALESCE((
+  SELECT wiki_revision_word_count(wr.content) >= @min_words::int
+  FROM wiki_revisions wr
+  WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+    AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+  ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
+), false) AS boolean) AS indexable
+FROM wiki_pages wp
+WHERE wp.entity_type = @entity_type AND wp.entity_id = ANY(cast(cast(@entity_ids AS text[]) AS uuid[])) AND wp.slug = @slug
+  AND wp.is_active = true AND wp.deleted_at IS NULL;
+
+-- name: AnnotateCustomFieldValueWikiSource :exec
+-- Provenance annotation for cfv rows written by wiki field ops
+-- (guide-tool-binding.md) — tx-bound at the call site.
+UPDATE custom_field_values SET source = 'wiki' WHERE field_id = @field_id AND entity_type = @entity_type AND entity_id = @entity_id;
+
+-- name: MergeFieldValuesContents :exec
+-- Denormalized cfv merge into contents.field_values (one of the three
+-- whitelisted entityFieldValuesTable targets — unrolled from the dynamic
+-- table interpolation, same shape as the gdpr hitl unroll).
+UPDATE contents SET field_values = field_values || jsonb_build_object(cast(@field_key AS text), cast(@value_json AS jsonb)) WHERE id = @id;
+
+-- name: MergeFieldValuesOrganizations :exec
+UPDATE organizations SET field_values = field_values || jsonb_build_object(cast(@field_key AS text), cast(@value_json AS jsonb)) WHERE id = @id;
+
+-- name: MergeFieldValuesBanks :exec
+UPDATE banks SET field_values = field_values || jsonb_build_object(cast(@field_key AS text), cast(@value_json AS jsonb)) WHERE id = @id;

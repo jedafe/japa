@@ -139,12 +139,12 @@ func applySetValue(ctx context.Context, q *gen.Queries, tx pgx.Tx, op FieldOp, s
 
 	// Provenance annotation (guide-tool-binding.md — every CFV writer
 	// annotates source). Tx-local so it commits or rolls back with the
-	// upsert; kept out of the sqlc query to avoid regenerating for a
-	// single-constant write.
-	if _, err := tx.Exec(ctx,
-		"UPDATE custom_field_values SET source = 'wiki' WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3",
-		params.FieldID, customfields.ValueEntityType(op.EntityType), entityID,
-	); err != nil {
+	// upsert.
+	if err := q.AnnotateCustomFieldValueWikiSource(ctx, gen.AnnotateCustomFieldValueWikiSourceParams{
+		FieldID:    params.FieldID,
+		EntityType: string(customfields.ValueEntityType(op.EntityType)),
+		EntityID:   entityID,
+	}); err != nil {
 		return fmt.Errorf("annotate cfv source for %q: %w", op.FieldKey, err)
 	}
 
@@ -158,10 +158,24 @@ func applySetValue(ctx context.Context, q *gen.Queries, tx pgx.Tx, op FieldOp, s
 	// mismatch here is logged by the caller-side audit, not silently kept.
 	if table, ok := entityFieldValuesTable[op.EntityType]; ok {
 		denorm := denormValueJSON(params, op.Value)
-		if _, err := tx.Exec(ctx,
-			"UPDATE "+table+" SET field_values = field_values || jsonb_build_object($1, $2::jsonb) WHERE id = $3",
-			op.FieldKey, string(denorm), entityID,
-		); err != nil {
+		mergeParams := gen.MergeFieldValuesContentsParams{
+			FieldKey:  op.FieldKey,
+			ValueJson: denorm,
+			ID:        entityID,
+		}
+
+		var err error
+
+		switch table {
+		case "contents":
+			err = q.MergeFieldValuesContents(ctx, mergeParams)
+		case "organizations":
+			err = q.MergeFieldValuesOrganizations(ctx, gen.MergeFieldValuesOrganizationsParams(mergeParams))
+		case "banks":
+			err = q.MergeFieldValuesBanks(ctx, gen.MergeFieldValuesBanksParams(mergeParams))
+		}
+
+		if err != nil {
 			return fmt.Errorf("denorm merge into %s.field_values: %w", table, err)
 		}
 

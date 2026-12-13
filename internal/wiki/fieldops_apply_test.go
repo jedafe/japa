@@ -304,9 +304,21 @@ func TestApplyOps_ExecutesOpsInOrder(t *testing.T) {
 		}
 	}
 
-	// The denorm merge passes field_key, raw JSON value, entity UUID.
+	// The denorm merge passes field_key, raw JSON value, entity UUID. The
+	// generated query types the value param json.RawMessage — the wire bytes
+	// are identical to the pre-conversion string.
 	merge := tx.calls[5]
-	if merge.args[0] != "headcount" || merge.args[1] != "42" {
+
+	var mergeValue string
+
+	switch v := merge.args[1].(type) {
+	case string:
+		mergeValue = v
+	case json.RawMessage:
+		mergeValue = string(v)
+	}
+
+	if merge.args[0] != "headcount" || mergeValue != "42" {
 		t.Fatalf("denorm merge args: %#v", merge.args)
 	}
 
