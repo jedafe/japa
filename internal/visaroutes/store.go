@@ -143,109 +143,103 @@ type ListFilter struct {
 	Offset             int32
 }
 
-// routeSelect is the shared SELECT for all route queries. It joins
-// spaces for the destination name/geo_code, the latest
-// visa_processing_stats bucket for the §83 "typical processing time"
-// column, contents guide_id for the §70 checklist deep link, and users
-// for the HITL reviewer handle.
-const routeSelect = `
-SELECT vr.id, vr.destination_space_id,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       vr.visa_category, vr.name, vr.slug, vr.eligibility_summary,
-       vr.requirements_json, vr.typical_fee_usd, vr.path_to_pr,
-       vr.renewal_terms, vr.restrictions, vr.gov_source_url,
-       vr.source_url_last_checked, vr.status, vr.is_active,
-       vr.ai_generated, vr.ai_model, vr.ai_prompt_hash,
-       vr.hitl_reviewed_by, vr.hitl_reviewed_at, vr.hitl_review_notes,
-       vr.is_japabot_indexed, vr.guide_id, cg.title AS guide_title,
-       -- 'deleted' folds deleted_at into one admin-facing lifecycle field
-       -- so operators can tell a permanently-dead link (archived/deleted)
-       -- from one that will go live on publish (draft/in_review/scheduled).
-       CASE WHEN cg.deleted_at IS NOT NULL THEN 'deleted' ELSE cg.status END AS guide_status,
-       CASE WHEN cg.content_type = 'guide'
-             AND cg.guide_category = 'visa'
-             AND cg.status = 'published'
-             AND cg.deleted_at IS NULL
-            THEN cg.id
-       END AS checklist_guide_id,
-       vps.median_days, vps.sample_count, vps.period_start,
-       rev.username AS hitl_reviewer_username,
-       vr.created_at, vr.updated_at
-FROM visa_routes vr
-LEFT JOIN spaces ds ON ds.id = vr.destination_space_id
--- §70 checklist deep link: guide_title/checklist_guide_id join the raw
--- guide_id without status predicates — the CASE is the effective-link
--- gate (the CTA must never surface a guide the checklist API can't
--- resolve: unpublished guides 404 there).
-LEFT JOIN contents cg ON cg.id = vr.guide_id
-LEFT JOIN LATERAL (
-    SELECT median_days, sample_count, period_start
-    FROM visa_processing_stats vps
-    WHERE vps.destination_space_id = vr.destination_space_id
-      AND vps.visa_category = vr.visa_category
-    ORDER BY vps.period_start DESC, vps.sample_count DESC
-    LIMIT 1
-) vps ON true
-LEFT JOIN users rev ON rev.id = vr.hitl_reviewed_by
-`
-
 // VisaGuideExists reports whether id is a live visa guide — the write-side
 // contract for guide_id (§70). Any status except 'archived' qualifies:
 // draft/in_review/scheduled can still publish (the read-side
 // checklist_guide_id gate hides the link until then), but an archived
 // guide is retired — linking it would park a permanently-pending CTA.
 func (s *Store) VisaGuideExists(ctx context.Context, id pgtype.UUID) (bool, error) {
-	const q = `
-SELECT EXISTS (
-    SELECT 1 FROM contents
-    WHERE id = $1
-      AND content_type = 'guide'
-      AND guide_category = 'visa'
-      AND status <> 'archived'
-      AND deleted_at IS NULL
-)
-`
-
-	var ok bool
-	if err := s.pool.Reader.QueryRow(ctx, q, id).Scan(&ok); err != nil {
+	ok, err := gen.New(s.pool.Reader).VisaGuideExistsForRoute(ctx, id)
+	if err != nil {
 		return false, fmt.Errorf("visaroutes: guide exists: %w", err)
 	}
 
 	return ok, nil
 }
 
-// routeScanDests returns the scan destinations matching routeSelect's
-// column order, for use with both QueryRow.Scan and Rows.Scan.
-func routeScanDests(r *RouteRow) []any {
-	return []any{
-		&r.ID, &r.DestinationSpaceID,
-		&r.DestSpaceName, &r.DestSpaceCode,
-		&r.VisaCategory, &r.Name, &r.Slug, &r.EligibilitySummary,
-		&r.RequirementsJSON, &r.TypicalFeeUSD, &r.PathToPR,
-		&r.RenewalTerms, &r.Restrictions, &r.GovSourceURL,
-		&r.SourceURLLastChecked, &r.Status, &r.IsActive,
-		&r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.IsJapabotIndexed, &r.GuideID, &r.GuideTitle, &r.GuideStatus, &r.ChecklistGuideID,
-		&r.ProcessingMedianDays, &r.ProcessingSampleCnt, &r.ProcessingPeriod,
-		&r.HITLReviewerUsername,
-		&r.CreatedAt, &r.UpdatedAt,
+// floatPtrToNumeric binds the write direction — nil encodes NULL through
+// the COALESCE arms exactly like an omitted SET clause.
+func floatPtrToNumeric(v *float64) pgtype.Numeric {
+	if v == nil {
+		return pgtype.Numeric{}
+	}
+	var n pgtype.Numeric
+	_ = n.Scan(*v)
+	return n
+}
+
+// numericToFloatPtr converts a nullable numeric into the domain's *float64 —
+// the hand-written scans let pgx bridge numeric→float directly.
+func numericToFloatPtr(v pgtype.Numeric) *float64 {
+	if !v.Valid {
+		return nil
+	}
+	f, err := v.Float64Value()
+	if err != nil {
+		return nil
+	}
+	out := f.Float64
+	return &out
+}
+
+// numericToInt4 converts the lateral-carried sample_count (selected as
+// numeric for scan NULL-safety — sqlc cannot propagate join nullability
+// through LATERAL) back into the domain's pgtype.Int4.
+func numericToInt4(v pgtype.Numeric) pgtype.Int4 {
+	if !v.Valid {
+		return pgtype.Int4{}
+	}
+	i64, err := v.Int64Value()
+	if err != nil {
+		return pgtype.Int4{}
+	}
+	return pgtype.Int4{Int32: int32(i64.Int64), Valid: true}
+}
+
+// guideStatusCase recomputes the original SQL CASE — a deleted guide reports
+// 'deleted' regardless of status — from the decomposed nullable columns.
+func guideStatusCase(deletedAt pgtype.Timestamptz, rawStatus *string) *string {
+	if deletedAt.Valid {
+		deleted := "deleted"
+		return &deleted
+	}
+	return rawStatus
+}
+
+// routeRowFromFields assembles the 35-field joined row — one mapper shared
+// by the public list, detail, comparison, and admin-list conversions.
+func routeRowFromFields(id, destinationSpaceID pgtype.UUID, destSpaceName, destSpaceCode *string,
+	visaCategory, name, slug string, eligibilitySummary *string, requirementsJSON []byte,
+	typicalFeeUSD pgtype.Numeric, pathToPR, renewalTerms, restrictions *string, govSourceURL string,
+	sourceURLLastChecked pgtype.Date, status string, isActive, aiGenerated bool,
+	aiModel, aiPromptHash *string, hitlReviewedBy pgtype.UUID, hitlReviewedAt pgtype.Timestamptz,
+	hitlReviewNotes *string, isJapabotIndexed *bool, guideID pgtype.UUID,
+	guideTitle *string, guideDeletedAt pgtype.Timestamptz, guideRawStatus *string, checklistGuideID pgtype.UUID,
+	medianDays, sampleCount pgtype.Numeric, periodStart pgtype.Date,
+	hitlReviewerUsername *string, createdAt, updatedAt pgtype.Timestamptz) RouteRow {
+	return RouteRow{
+		ID: id, DestinationSpaceID: destinationSpaceID, DestSpaceName: destSpaceName,
+		DestSpaceCode: destSpaceCode, VisaCategory: visaCategory, Name: name, Slug: slug,
+		EligibilitySummary: eligibilitySummary, RequirementsJSON: requirementsJSON,
+		TypicalFeeUSD: numericToFloatPtr(typicalFeeUSD), PathToPR: pathToPR,
+		RenewalTerms: renewalTerms, Restrictions: restrictions, GovSourceURL: govSourceURL,
+		SourceURLLastChecked: sourceURLLastChecked, Status: status, IsActive: isActive,
+		AIGenerated: aiGenerated, AIModel: aiModel, AIPromptHash: aiPromptHash,
+		HITLReviewedBy: hitlReviewedBy, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		IsJapabotIndexed: japabotIndexedOrDefault(isJapabotIndexed), GuideID: guideID,
+		GuideTitle: guideTitle, GuideStatus: guideStatusCase(guideDeletedAt, guideRawStatus),
+		ChecklistGuideID:     checklistGuideID,
+		ProcessingMedianDays: medianDays, ProcessingSampleCnt: numericToInt4(sampleCount),
+		ProcessingPeriod:     periodStart,
+		HITLReviewerUsername: hitlReviewerUsername, CreatedAt: createdAt, UpdatedAt: updatedAt,
 	}
 }
 
-// educationOrdinal maps a free-text education level to a rank so the
-// ?education= filter expresses "route's min_education <= user's level"
-// (rule-based matching, §90). Unknown route values rank 0 (no
-// constraint); an unrecognized user level ranks high (matches all).
-const educationOrdinalSQL = `
-CASE lower(COALESCE(%s, ''))
-    WHEN 'none' THEN 0 WHEN 'high_school' THEN 1 WHEN 'secondary' THEN 1
-    WHEN 'diploma' THEN 2 WHEN 'associate' THEN 2
-    WHEN 'bachelor' THEN 3 WHEN 'degree' THEN 3 WHEN 'bachelors' THEN 3
-    WHEN 'master' THEN 4 WHEN 'masters' THEN 4 WHEN 'mba' THEN 4
-    WHEN 'phd' THEN 5 WHEN 'doctorate' THEN 5
-    ELSE %d
-END`
+// japabotIndexedOrDefault normalizes the schema-nullable flag exactly as
+// the hand-written bool scans did — NULL (never written, but legal) is false.
+func japabotIndexedOrDefault(v *bool) bool {
+	return v != nil && *v
+}
 
 // List returns published, active visa routes for the public listing,
 // optionally filtered by destination space. Profile attributes are
@@ -254,171 +248,76 @@ END`
 // eligible_countries/eligible_nationalities/origin_countries} — legacy
 // flat keys ("profession"/"education") are honored as fallbacks.
 func (s *Store) List(ctx context.Context, f ListFilter) ([]RouteRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	// reqJSON guards every requirements_json access below: a stored
-	// scalar or array would make -> and jsonb_each raise "cannot extract
-	// field from a non-object" and fail the whole list. Malformed rows
-	// degrade to '{}' — i.e. "no constraints" — rather than erroring.
-	reqJSON := "CASE WHEN jsonb_typeof(requirements_json) = 'object' THEN requirements_json ELSE '{}'::jsonb END"
-
-	conditions = append(conditions, "vr.status = 'published'")
-	conditions = append(conditions, "vr.is_active = true")
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("vr.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.Profession != "" {
-		conditions = append(conditions, fmt.Sprintf(`(
-  (jsonb_typeof(%[1]s->'profession_groups') = 'array'
-   AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(%[1]s->'profession_groups') AS pg
-               WHERE pg ILIKE '%%' || $%[2]d || '%%'))
-  OR COALESCE(%[1]s->>'profession', '') ILIKE '%%' || $%[2]d || '%%'
-)`, reqJSON, argIdx))
-		args = append(args, f.Profession)
-		argIdx++
-	}
-
-	if f.Education != "" {
-		routeOrd := fmt.Sprintf(educationOrdinalSQL, reqJSON+"->>'min_education'", 0)
-		userOrd := fmt.Sprintf(educationOrdinalSQL, "$"+fmt.Sprint(argIdx), 99)
-		conditions = append(conditions, fmt.Sprintf(`(
-  %s <= %s
-  OR COALESCE(%[3]s->>'education', '') ILIKE '%%' || $%[4]d || '%%'
-  OR (jsonb_typeof(%[3]s->'education_levels') = 'array'
-      AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(%[3]s->'education_levels') AS el
-                  WHERE el ILIKE '%%' || $%[4]d || '%%'))
-)`, routeOrd, userOrd, reqJSON, argIdx))
-		args = append(args, f.Education)
-		argIdx++
-	}
-
-	if f.ExperienceYears > 0 {
-		// Rows without an experience_years key should match (no minimum
-		// requirement). The ~ '^\d+$' guard keeps non-numeric stored
-		// values ("3-5", "5+") from erroring the whole list — malformed
-		// values are treated as "no constraint" rather than excluded.
-		conditions = append(conditions, fmt.Sprintf(
-			"(NOT %[1]s ? 'experience_years' OR COALESCE(%[1]s->>'experience_years', '') !~ '^\\d+$' OR (%[1]s->>'experience_years')::int <= $%[2]d)",
-			reqJSON, argIdx,
-		))
-
-		args = append(args, f.ExperienceYears)
-		argIdx++
-	}
-
-	if f.Age > 0 {
-		// age_range {min,max}: missing/malformed bound = unbounded.
-		conditions = append(conditions, fmt.Sprintf(`(NOT %[1]s ? 'age_range'
-  OR (
-    (%[1]s->'age_range'->>'min' IS NULL
-     OR %[1]s->'age_range'->>'min' !~ '^\d+$'
-     OR (%[1]s->'age_range'->>'min')::int <= $%[2]d)
-    AND
-    (%[1]s->'age_range'->>'max' IS NULL
-     OR %[1]s->'age_range'->>'max' !~ '^\d+$'
-     OR (%[1]s->'age_range'->>'max')::int >= $%[2]d)
-  ))`, reqJSON, argIdx, argIdx))
-		args = append(args, f.Age)
-		argIdx++
-	}
-
-	if len(f.OriginTerms) > 0 {
-		// Nationality-specific eligibility (§90 Geo Awareness): routes
-		// carrying an eligible_* origin restriction only match when the
-		// resolved origin geo_code or name appears in the restriction
-		// list (array or scalar); unrestricted routes always match.
-		ph1 := argIdx
-		ph2 := argIdx + 1
-		// The geo_code term ($ph1) is matched by equality — a code is an
-		// atomic token, so substring matching lets "US" hit "AUSTRALIA" or
-		// "IN" hit "GUINEA"/"CHINA"/"SPAIN". The display-name term ($ph2)
-		// stays substring so stored demonyms ("Nigerian citizens") still
-		// match "Nigeria".
-		conditions = append(conditions, fmt.Sprintf(`(NOT (%[5]s ?| '{eligible_countries,eligible_nationalities,origin_countries}'::text[])
-  OR EXISTS (
-    SELECT 1 FROM jsonb_each(%[5]s) AS e(k, v)
-    WHERE e.k = ANY('{eligible_countries,eligible_nationalities,origin_countries}'::text[])
-      AND (
-        (jsonb_typeof(e.v) = 'array' AND EXISTS (
-           SELECT 1 FROM jsonb_array_elements_text(e.v) AS c
-           WHERE lower(c) = lower($%[1]d) OR c ILIKE '%%' || $%[2]d || '%%'))
-        OR (jsonb_typeof(e.v) = 'string' AND (
-           lower(e.v #>> '{}') = lower($%[3]d) OR e.v #>> '{}' ILIKE '%%' || $%[4]d || '%%'))
-      )
-  ))`, ph1, ph2, ph1, ph2, reqJSON))
-		code, name := f.OriginTerms[0], f.OriginTerms[0]
-		if len(f.OriginTerms) > 1 {
-			name = f.OriginTerms[1]
-		}
-		args = append(args, code, name)
-		argIdx += 2
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := routeSelect + fmt.Sprintf(`
-WHERE %s
-ORDER BY vr.name ASC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	// Origin terms (geo_code, display-name) — absent terms disable the arm
+	// entirely, matching the original's missing condition. When only one
+	// term resolves, both slots carry it (the original's single-term
+	// fallback — a geo_code is matched by equality in either slot).
+	hasOrigin := len(f.OriginTerms) > 0
+	originCode, originName := "", ""
+	if hasOrigin {
+		originCode = f.OriginTerms[0]
+		originName = f.OriginTerms[0]
+		if len(f.OriginTerms) > 1 {
+			originName = f.OriginTerms[1]
+		}
+	}
 
-	args = append(args, limit, offset)
+	params := gen.ListVisaRoutesParams{
+		DestSpace:       f.DestinationSpaceID,
+		Profession:      f.Profession,
+		Education:       f.Education,
+		ExperienceYears: f.ExperienceYears,
+		Age:             f.Age,
+		HasOrigin:       hasOrigin,
+		OriginCode:      originCode,
+		OriginName:      originName,
+		LimitRows:       limit,
+		OffsetRows:      offset,
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListVisaRoutes(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("visaroutes: list: %w", err)
 	}
-	defer rows.Close()
 
-	var out []RouteRow
-
-	for rows.Next() {
-		var r RouteRow
-		if err := rows.Scan(routeScanDests(&r)...); err != nil {
-			return nil, 0, fmt.Errorf("visaroutes: scan route row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]RouteRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out,
+			routeRowFromFields(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+				row.VisaCategory, row.Name, row.Slug, row.EligibilitySummary, row.RequirementsJson,
+				row.TypicalFeeUsd, row.PathToPr, row.RenewalTerms, row.Restrictions, row.GovSourceUrl,
+				row.SourceUrlLastChecked, row.Status, row.IsActive, row.AiGenerated,
+				row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt,
+				row.HitlReviewNotes, row.IsJapabotIndexed, row.GuideID,
+				row.GuideTitle, row.GuideDeletedAt, row.GuideRawStatus, row.ChecklistGuideID,
+				row.MedianDays, row.SampleCount, row.PeriodStart,
+				row.HitlReviewerUsername, row.CreatedAt, row.UpdatedAt))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("visaroutes: iterate route rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM visa_routes vr WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("visaroutes: count routes: %w", err)
+	total, err := gen.New(s.pool.Reader).CountVisaRoutes(ctx, gen.CountVisaRoutesParams{
+		DestSpace:       params.DestSpace,
+		Profession:      params.Profession,
+		Education:       params.Education,
+		ExperienceYears: params.ExperienceYears,
+		Age:             params.Age,
+		HasOrigin:       params.HasOrigin,
+		OriginCode:      params.OriginCode,
+		OriginName:      params.OriginName,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("visaroutes: count: %w", err)
 	}
 
 	return out, total, nil
@@ -427,14 +326,7 @@ SELECT COUNT(*) FROM visa_routes vr WHERE %s
 // GetByID returns a single visa route by its primary key. Public callers
 // should filter to published+active; admin callers may fetch any row.
 func (s *Store) GetByID(ctx context.Context, id pgtype.UUID) (RouteRow, error) {
-	const q = routeSelect + `
-WHERE vr.id = $1
-LIMIT 1
-`
-
-	var r RouteRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(routeScanDests(&r)...)
+	row, err := gen.New(s.pool.Reader).GetVisaRouteByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RouteRow{}, pgx.ErrNoRows
@@ -443,7 +335,15 @@ LIMIT 1
 		return RouteRow{}, fmt.Errorf("visaroutes: get by id: %w", err)
 	}
 
-	return r, nil
+	return routeRowFromFields(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+		row.VisaCategory, row.Name, row.Slug, row.EligibilitySummary, row.RequirementsJson,
+		row.TypicalFeeUsd, row.PathToPr, row.RenewalTerms, row.Restrictions, row.GovSourceUrl,
+		row.SourceUrlLastChecked, row.Status, row.IsActive, row.AiGenerated,
+		row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt,
+		row.HitlReviewNotes, row.IsJapabotIndexed, row.GuideID,
+		row.GuideTitle, row.GuideDeletedAt, row.GuideRawStatus, row.ChecklistGuideID,
+		row.MedianDays, row.SampleCount, row.PeriodStart,
+		row.HitlReviewerUsername, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // GetBySlug returns a single visa route by its slug. The slug is unique
@@ -453,24 +353,30 @@ LIMIT 1
 // resolves arbitrarily). Public callers should filter to
 // published+active; admin callers may fetch any row.
 func (s *Store) GetBySlug(ctx context.Context, slug string, destSpaceID pgtype.UUID) (RouteRow, error) {
-	var r RouteRow
-	var err error
+	q := gen.New(s.pool.Reader)
 
 	if destSpaceID.Valid {
-		const q = routeSelect + `
-WHERE vr.slug = $1 AND vr.destination_space_id = $2
-LIMIT 1
-`
-		err = s.pool.Reader.QueryRow(ctx, q, slug, destSpaceID).Scan(routeScanDests(&r)...)
-	} else {
-		const q = routeSelect + `
-WHERE vr.slug = $1
-ORDER BY vr.created_at ASC
-LIMIT 1
-`
-		err = s.pool.Reader.QueryRow(ctx, q, slug).Scan(routeScanDests(&r)...)
+		row, err := q.GetVisaRouteBySlugDest(ctx, gen.GetVisaRouteBySlugDestParams{Slug: slug, DestSpace: destSpaceID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return RouteRow{}, pgx.ErrNoRows
+			}
+
+			return RouteRow{}, fmt.Errorf("visaroutes: get by slug: %w", err)
+		}
+
+		return routeRowFromFields(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+			row.VisaCategory, row.Name, row.Slug, row.EligibilitySummary, row.RequirementsJson,
+			row.TypicalFeeUsd, row.PathToPr, row.RenewalTerms, row.Restrictions, row.GovSourceUrl,
+			row.SourceUrlLastChecked, row.Status, row.IsActive, row.AiGenerated,
+			row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt,
+			row.HitlReviewNotes, row.IsJapabotIndexed, row.GuideID,
+			row.GuideTitle, row.GuideDeletedAt, row.GuideRawStatus, row.ChecklistGuideID,
+			row.MedianDays, row.SampleCount, row.PeriodStart,
+			row.HitlReviewerUsername, row.CreatedAt, row.UpdatedAt), nil
 	}
 
+	row, err := q.GetVisaRouteBySlugOnly(ctx, slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RouteRow{}, pgx.ErrNoRows
@@ -479,50 +385,37 @@ LIMIT 1
 		return RouteRow{}, fmt.Errorf("visaroutes: get by slug: %w", err)
 	}
 
-	return r, nil
+	return routeRowFromFields(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+		row.VisaCategory, row.Name, row.Slug, row.EligibilitySummary, row.RequirementsJson,
+		row.TypicalFeeUsd, row.PathToPr, row.RenewalTerms, row.Restrictions, row.GovSourceUrl,
+		row.SourceUrlLastChecked, row.Status, row.IsActive, row.AiGenerated,
+		row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt,
+		row.HitlReviewNotes, row.IsJapabotIndexed, row.GuideID,
+		row.GuideTitle, row.GuideDeletedAt, row.GuideRawStatus, row.ChecklistGuideID,
+		row.MedianDays, row.SampleCount, row.PeriodStart,
+		row.HitlReviewerUsername, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // GetByIDs returns multiple visa routes by their primary keys (used by
 // the compare endpoint). Missing IDs are silently omitted.
 func (s *Store) GetByIDs(ctx context.Context, ids []pgtype.UUID) ([]RouteRow, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-
-	args := make([]any, 0, len(ids))
-	placeholders := make([]string, 0, len(ids))
-
-	for i, id := range ids {
-		args = append(args, id)
-		placeholders = append(placeholders, fmt.Sprintf("$%d", i+1))
-	}
-
-	q := routeSelect + fmt.Sprintf(`
-WHERE vr.id IN (%s)
-  AND vr.status = 'published' AND vr.is_active = true
-ORDER BY vr.name ASC
-`, strings.Join(placeholders, ", "))
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).GetVisaRoutesByIDs(ctx, ids)
 	if err != nil {
 		return nil, fmt.Errorf("visaroutes: get by ids: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []RouteRow
-
-	for rows.Next() {
-		var r RouteRow
-		if err := rows.Scan(routeScanDests(&r)...); err != nil {
-			return nil, fmt.Errorf("visaroutes: scan route row (by ids): %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("visaroutes: iterate route rows (by ids): %w", err)
+	out := make([]RouteRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out,
+			routeRowFromFields(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+				row.VisaCategory, row.Name, row.Slug, row.EligibilitySummary, row.RequirementsJson,
+				row.TypicalFeeUsd, row.PathToPr, row.RenewalTerms, row.Restrictions, row.GovSourceUrl,
+				row.SourceUrlLastChecked, row.Status, row.IsActive, row.AiGenerated,
+				row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt,
+				row.HitlReviewNotes, row.IsJapabotIndexed, row.GuideID,
+				row.GuideTitle, row.GuideDeletedAt, row.GuideRawStatus, row.ChecklistGuideID,
+				row.MedianDays, row.SampleCount, row.PeriodStart,
+				row.HitlReviewerUsername, row.CreatedAt, row.UpdatedAt))
 	}
 
 	return out, nil
@@ -544,113 +437,89 @@ type AdminListFilter struct {
 // AdminList returns all visa routes (any status, active or inactive) for
 // the admin management view.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]RouteRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("vr.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("vr.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.IsActive != nil {
-		conditions = append(conditions, fmt.Sprintf("vr.is_active = $%d", argIdx))
-		args = append(args, *f.IsActive)
-		argIdx++
-	}
-
-	if f.VisaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("vr.visa_category = $%d", argIdx))
-		args = append(args, f.VisaCategory)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("vr.name ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// Sort: whitelist of allowed columns to prevent SQL injection via
-	// user-supplied sort param (geo-aware-tool-pattern.md admin list).
-	// Default: created_at DESC.
-	orderClause := "vr.created_at DESC"
-
+	// Sort resolution exactly as the original whitelist: unknown keys fall
+	// back to created_at DESC regardless of the requested direction.
+	// IsActive nil means unfiltered — the tri-state rides the active_set
+	// flag so filtering FOR is_active=false stays distinguishable.
+	sortKey := "vr.created_at"
+	sortDir := "desc"
 	if col, ok := adminSortColumn(f.Sort); ok {
-		dir := "DESC"
+		sortKey = col
 		if strings.EqualFold(f.Order, "asc") {
-			dir = "ASC"
+			sortDir = "asc"
 		}
-
-		orderClause = col + " " + dir
 	}
 
-	listQuery := routeSelect + fmt.Sprintf(`
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderClause, argIdx, argIdx+1)
+	activeSet := f.IsActive != nil
+	activeValue := false
+	if activeSet {
+		activeValue = *f.IsActive
+	}
 
-	args = append(args, limit, offset)
+	q := f.Q
+	if q != "" {
+		q = "%" + q + "%"
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	params := gen.AdminListVisaRoutesParams{
+		DestSpace:    f.DestinationSpaceID,
+		Status:       f.Status,
+		ActiveSet:    activeSet,
+		ActiveValue:  activeValue,
+		VisaCategory: f.VisaCategory,
+		Q:            q,
+		SortKey:      sortKey,
+		SortDir:      sortDir,
+		LimitRows:    limit,
+		OffsetRows:   offset,
+	}
+
+	rows, err := gen.New(s.pool.Reader).AdminListVisaRoutes(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("visaroutes: admin list: %w", err)
 	}
-	defer rows.Close()
 
-	var out []RouteRow
-
-	for rows.Next() {
-		var r RouteRow
-		if err := rows.Scan(routeScanDests(&r)...); err != nil {
-			return nil, 0, fmt.Errorf("visaroutes: admin scan route row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]RouteRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out,
+			routeRowFromFields(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+				row.VisaCategory, row.Name, row.Slug, row.EligibilitySummary, row.RequirementsJson,
+				row.TypicalFeeUsd, row.PathToPr, row.RenewalTerms, row.Restrictions, row.GovSourceUrl,
+				row.SourceUrlLastChecked, row.Status, row.IsActive, row.AiGenerated,
+				row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt,
+				row.HitlReviewNotes, row.IsJapabotIndexed, row.GuideID,
+				row.GuideTitle, row.GuideDeletedAt, row.GuideRawStatus, row.ChecklistGuideID,
+				row.MedianDays, row.SampleCount, row.PeriodStart,
+				row.HitlReviewerUsername, row.CreatedAt, row.UpdatedAt))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("visaroutes: admin iterate route rows: %w", err)
+	countQ := f.Q
+	if countQ != "" {
+		countQ = "%" + countQ + "%"
 	}
 
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM visa_routes vr WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("visaroutes: admin count routes: %w", err)
+	total, err := gen.New(s.pool.Reader).CountAdminVisaRoutes(ctx, gen.CountAdminVisaRoutesParams{
+		DestSpace:    params.DestSpace,
+		Status:       params.Status,
+		ActiveSet:    params.ActiveSet,
+		ActiveValue:  params.ActiveValue,
+		VisaCategory: params.VisaCategory,
+		Q:            countQ,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("visaroutes: admin count: %w", err)
 	}
 
 	return out, total, nil
@@ -686,33 +555,31 @@ func (s *Store) Create(ctx context.Context, input CreateRoute) (RouteRow, error)
 	if status == "" {
 		status = StatusDraft
 	}
-
 	requirementsJSON := input.RequirementsJSON
 	if requirementsJSON == nil {
 		requirementsJSON = []byte("{}")
 	}
 
-	const q = `
-INSERT INTO visa_routes (
-    destination_space_id, visa_category, name, slug,
-    eligibility_summary, requirements_json, typical_fee_usd, path_to_pr,
-    renewal_terms, restrictions, gov_source_url, source_url_last_checked,
-    status, is_active, ai_generated, ai_model, ai_prompt_hash, guide_id
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-RETURNING id
-`
-
-	var id pgtype.UUID
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		input.DestinationSpaceID, input.VisaCategory,
-		input.Name, input.Slug, input.EligibilitySummary, requirementsJSON,
-		input.TypicalFeeUSD, input.PathToPR, input.RenewalTerms,
-		input.Restrictions, input.GovSourceURL, input.SourceURLLastChecked,
-		status, input.IsActive, input.AIGenerated, input.AIModel,
-		input.AIPromptHash, input.GuideID,
-	).Scan(&id)
+	id, err := gen.New(s.pool.Writer).CreateVisaRoute(ctx, gen.CreateVisaRouteParams{
+		DestinationSpaceID:   input.DestinationSpaceID,
+		VisaCategory:         input.VisaCategory,
+		Name:                 input.Name,
+		Slug:                 input.Slug,
+		EligibilitySummary:   input.EligibilitySummary,
+		RequirementsJson:     requirementsJSON,
+		TypicalFeeUsd:        floatPtrToNumeric(input.TypicalFeeUSD),
+		PathToPr:             input.PathToPR,
+		RenewalTerms:         input.RenewalTerms,
+		Restrictions:         input.Restrictions,
+		GovSourceUrl:         input.GovSourceURL,
+		SourceUrlLastChecked: input.SourceURLLastChecked,
+		Status:               status,
+		IsActive:             input.IsActive,
+		AiGenerated:          input.AIGenerated,
+		AiModel:              input.AIModel,
+		AiPromptHash:         input.AIPromptHash,
+		GuideID:              input.GuideID,
+	})
 	if err != nil {
 		if isDuplicateKey(err) {
 			return RouteRow{}, ErrDuplicateSlug
@@ -750,134 +617,57 @@ type UpdateRoute struct {
 // Update applies a partial update to a visa route and returns the
 // updated row.
 func (s *Store) Update(ctx context.Context, id pgtype.UUID, input UpdateRoute) (RouteRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if input.DestinationSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, *input.DestinationSpaceID)
-		argIdx++
-	}
-
-	if input.VisaCategory != nil {
-		sets = append(sets, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, *input.VisaCategory)
-		argIdx++
-	}
-
-	if input.Name != nil {
-		sets = append(sets, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *input.Name)
-		argIdx++
-	}
-
-	if input.Slug != nil {
-		sets = append(sets, fmt.Sprintf("slug = $%d", argIdx))
-		args = append(args, *input.Slug)
-		argIdx++
-	}
-
-	if input.EligibilitySummary != nil {
-		sets = append(sets, fmt.Sprintf("eligibility_summary = $%d", argIdx))
-		args = append(args, *input.EligibilitySummary)
-		argIdx++
-	}
-
-	if input.RequirementsJSON != nil {
-		sets = append(sets, fmt.Sprintf("requirements_json = $%d", argIdx))
-		args = append(args, input.RequirementsJSON)
-		argIdx++
-	}
-
-	if input.TypicalFeeUSD != nil {
-		sets = append(sets, fmt.Sprintf("typical_fee_usd = $%d", argIdx))
-		args = append(args, *input.TypicalFeeUSD)
-		argIdx++
-	}
-
-	if input.PathToPR != nil {
-		sets = append(sets, fmt.Sprintf("path_to_pr = $%d", argIdx))
-		args = append(args, *input.PathToPR)
-		argIdx++
-	}
-
-	if input.RenewalTerms != nil {
-		sets = append(sets, fmt.Sprintf("renewal_terms = $%d", argIdx))
-		args = append(args, *input.RenewalTerms)
-		argIdx++
-	}
-
-	if input.Restrictions != nil {
-		sets = append(sets, fmt.Sprintf("restrictions = $%d", argIdx))
-		args = append(args, *input.Restrictions)
-		argIdx++
-	}
-
-	if input.GovSourceURL != nil {
-		sets = append(sets, fmt.Sprintf("gov_source_url = $%d", argIdx))
-		args = append(args, *input.GovSourceURL)
-		argIdx++
-	}
-
-	if input.SourceURLLastChecked != nil {
-		sets = append(sets, fmt.Sprintf("source_url_last_checked = $%d", argIdx))
-		args = append(args, *input.SourceURLLastChecked)
-		argIdx++
-	}
-
-	if input.Status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *input.Status)
-		argIdx++
-	}
-
-	if input.IsActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *input.IsActive)
-		argIdx++
-	}
-
-	if input.AIGenerated != nil {
-		sets = append(sets, fmt.Sprintf("ai_generated = $%d", argIdx))
-		args = append(args, *input.AIGenerated)
-		argIdx++
-	}
-
-	if input.AIModel != nil {
-		sets = append(sets, fmt.Sprintf("ai_model = $%d", argIdx))
-		args = append(args, *input.AIModel)
-		argIdx++
-	}
-
-	if input.AIPromptHash != nil {
-		sets = append(sets, fmt.Sprintf("ai_prompt_hash = $%d", argIdx))
-		args = append(args, *input.AIPromptHash)
-		argIdx++
-	}
-
-	if input.GuideID != nil {
-		sets = append(sets, fmt.Sprintf("guide_id = $%d", argIdx))
-		args = append(args, *input.GuideID)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if input.DestinationSpaceID == nil && input.VisaCategory == nil && input.Name == nil &&
+		input.Slug == nil && input.EligibilitySummary == nil && input.RequirementsJSON == nil &&
+		input.TypicalFeeUSD == nil && input.PathToPR == nil && input.RenewalTerms == nil &&
+		input.Restrictions == nil && input.GovSourceURL == nil && input.SourceURLLastChecked == nil &&
+		input.Status == nil && input.IsActive == nil && input.AIGenerated == nil &&
+		input.AIModel == nil && input.AIPromptHash == nil && input.GuideID == nil {
 		return s.GetByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
+	var destSpace pgtype.UUID
+	if input.DestinationSpaceID != nil {
+		destSpace = *input.DestinationSpaceID
+	}
 
-	args = append(args, id)
-	q := fmt.Sprintf(`
-UPDATE visa_routes
-SET %s
-WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
+	var lastChecked pgtype.Date
+	if input.SourceURLLastChecked != nil {
+		lastChecked = *input.SourceURLLastChecked
+	}
 
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	// guide_id tri-state: nil pointer → unchanged; invalid UUID → NULL
+	// (unlink); valid UUID → set. The clear wins because the COALESCE arm
+	// cannot encode it — same asymmetry as the city clear in housing.
+	var guideID pgtype.UUID
+	clearGuide := false
+	if input.GuideID != nil {
+		guideID = *input.GuideID
+		clearGuide = !input.GuideID.Valid
+	}
+
+	cmd, err := gen.New(s.pool.Writer).UpdateVisaRoute(ctx, gen.UpdateVisaRouteParams{
+		DestinationSpaceID:   destSpace,
+		VisaCategory:         input.VisaCategory,
+		Name:                 input.Name,
+		Slug:                 input.Slug,
+		EligibilitySummary:   input.EligibilitySummary,
+		RequirementsJson:     input.RequirementsJSON,
+		TypicalFeeUsd:        floatPtrToNumeric(input.TypicalFeeUSD),
+		PathToPr:             input.PathToPR,
+		RenewalTerms:         input.RenewalTerms,
+		Restrictions:         input.Restrictions,
+		GovSourceUrl:         input.GovSourceURL,
+		SourceUrlLastChecked: lastChecked,
+		Status:               input.Status,
+		IsActive:             input.IsActive,
+		AiGenerated:          input.AIGenerated,
+		AiModel:              input.AIModel,
+		AiPromptHash:         input.AIPromptHash,
+		ClearGuideID:         clearGuide,
+		GuideID:              guideID,
+		ID:                   id,
+	})
 	if err != nil {
 		if isDuplicateKey(err) {
 			return RouteRow{}, ErrDuplicateSlug
@@ -886,7 +676,7 @@ WHERE id = $%d
 		return RouteRow{}, fmt.Errorf("visaroutes: update: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return RouteRow{}, pgx.ErrNoRows
 	}
 
@@ -900,23 +690,16 @@ WHERE id = $%d
 // generated is_japabot_indexed column. Returns the updated row so the
 // caller can return the full record per ADR-088.
 func (s *Store) Approve(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) (RouteRow, error) {
-	const q = `
-UPDATE visa_routes
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'published',
-    is_active = true,
-    updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).ApproveVisaRoute(ctx, gen.ApproveVisaRouteParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return RouteRow{}, fmt.Errorf("visaroutes: approve: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return RouteRow{}, pgx.ErrNoRows
 	}
 
@@ -925,18 +708,12 @@ WHERE id = $1
 
 // Deactivate soft-deletes a visa route by setting is_active = false.
 func (s *Store) Deactivate(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE visa_routes
-SET is_active = false, updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeactivateVisaRoute(ctx, id)
 	if err != nil {
 		return fmt.Errorf("visaroutes: deactivate: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -960,18 +737,7 @@ func (s *Store) ResolveSpaceID(ctx context.Context, raw string) (pgtype.UUID, er
 		return id, nil
 	}
 
-	const q = `
-SELECT id
-FROM spaces
-WHERE level = 'country'
-  AND status = 'active'
-  AND deleted_at IS NULL
-  AND (upper(geo_code) = upper($1) OR slug = $1)
-ORDER BY created_at ASC
-LIMIT 1
-`
-
-	err := s.pool.Reader.QueryRow(ctx, q, raw).Scan(&id)
+	id, err := gen.New(s.pool.Reader).ResolveVisaSpaceID(ctx, raw)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pgtype.UUID{}, pgx.ErrNoRows
@@ -995,10 +761,8 @@ func (s *Store) OriginTerms(ctx context.Context, raw string) ([]string, error) {
 
 	var id pgtype.UUID
 	if err := id.Scan(raw); err == nil && id.Valid {
-		const q = `SELECT geo_code, name FROM spaces WHERE id = $1`
-
-		var code, name *string
-		if err := s.pool.Reader.QueryRow(ctx, q, id).Scan(&code, &name); err != nil {
+		row, err := gen.New(s.pool.Reader).VisaSpaceGeoAndName(ctx, id)
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, nil
 			}
@@ -1006,23 +770,11 @@ func (s *Store) OriginTerms(ctx context.Context, raw string) ([]string, error) {
 			return nil, fmt.Errorf("visaroutes: resolve origin: %w", err)
 		}
 
-		return originTerms(code, name), nil
+		name := row.Name
+		return originTerms(row.GeoCode, &name), nil
 	}
 
-	const q = `
-SELECT geo_code, name
-FROM spaces
-WHERE level = 'country'
-  AND status = 'active'
-  AND deleted_at IS NULL
-  AND (upper(geo_code) = upper($1) OR slug = $1 OR name ILIKE $1)
-ORDER BY created_at ASC
-LIMIT 1
-`
-
-	var code, name *string
-
-	err := s.pool.Reader.QueryRow(ctx, q, raw).Scan(&code, &name)
+	row, err := gen.New(s.pool.Reader).VisaSpaceTermsByRaw(ctx, raw)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return []string{raw}, nil // unmatched — match the raw term only
@@ -1031,7 +783,8 @@ LIMIT 1
 		return nil, fmt.Errorf("visaroutes: resolve origin: %w", err)
 	}
 
-	return originTerms(code, name), nil
+	name := row.Name
+	return originTerms(row.GeoCode, &name), nil
 }
 
 func originTerms(code, name *string) []string {
