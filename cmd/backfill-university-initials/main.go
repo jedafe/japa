@@ -83,7 +83,6 @@ func main() {
 		entries = append(entries, backfillEntry{SpaceID: gr.ID, Name: gr.Name, Website: gr.Website})
 	}
 
-
 	slog.Info("found university spaces", "count", len(entries))
 
 	updated := 0

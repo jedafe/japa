@@ -84,7 +84,6 @@ func main() {
 		unis = append(unis, uni{id: gr.ID, name: gr.Name, geoCode: gr.GeoCode})
 	}
 
-
 	slog.Info("found university spaces", "count", len(unis), "dry_run", *dryRun, "purge", *purge)
 
 	// Resolve each uni's geo_code to its country space ID once — most unis
