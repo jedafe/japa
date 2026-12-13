@@ -440,3 +440,18 @@ RETURNING *;
 -- name: GetWalletRecoveryCaseBySource :one
 SELECT * FROM wallet_recovery_cases
 WHERE kind = @kind AND source_id = @source_id;
+
+-- name: WalletAdvisoryXactLock :exec
+-- Transaction-scoped advisory lock serializing concurrent writes against
+-- one wallet. Must run inside the mutating transaction — gen.New(tx)
+-- shares the connection by construction.
+SELECT pg_advisory_xact_lock(hashtextextended(@key, 0));
+
+-- name: SumActivityEarnsToday :one
+-- amount > 0: penalty entries (negative 'earn', ADR-136) must not refund
+-- cap headroom. The 'activity::%' key prefix scopes to activity-event
+-- earns only (Section 28) — reward earns never consume the daily cap.
+SELECT CAST(COALESCE(SUM(amount), 0) AS bigint) AS earned FROM wallet_ledger
+WHERE user_id = @user_id AND ledger_type = 'points' AND amount > 0
+  AND operation = 'earn' AND created_at >= CURRENT_DATE
+  AND idempotency_key LIKE 'activity::%';

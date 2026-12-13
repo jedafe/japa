@@ -1446,6 +1446,23 @@ func (q *Queries) ResolveWalletRecoveryCase(ctx context.Context, arg ResolveWall
 	return i, err
 }
 
+const sumActivityEarnsToday = `-- name: SumActivityEarnsToday :one
+SELECT CAST(COALESCE(SUM(amount), 0) AS bigint) AS earned FROM wallet_ledger
+WHERE user_id = $1 AND ledger_type = 'points' AND amount > 0
+  AND operation = 'earn' AND created_at >= CURRENT_DATE
+  AND idempotency_key LIKE 'activity::%'
+`
+
+// amount > 0: penalty entries (negative 'earn', ADR-136) must not refund
+// cap headroom. The 'activity::%' key prefix scopes to activity-event
+// earns only (Section 28) — reward earns never consume the daily cap.
+func (q *Queries) SumActivityEarnsToday(ctx context.Context, userID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, sumActivityEarnsToday, userID)
+	var earned int64
+	err := row.Scan(&earned)
+	return earned, err
+}
+
 const toggleActivityRule = `-- name: ToggleActivityRule :one
 UPDATE activity_point_rules
 SET is_enabled = NOT is_enabled, updated_at = now()
@@ -1645,4 +1662,16 @@ func (q *Queries) UpsertWalletSettings(ctx context.Context, arg UpsertWalletSett
 		&i.EnableEarning,
 	)
 	return i, err
+}
+
+const walletAdvisoryXactLock = `-- name: WalletAdvisoryXactLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
+`
+
+// Transaction-scoped advisory lock serializing concurrent writes against
+// one wallet. Must run inside the mutating transaction — gen.New(tx)
+// shares the connection by construction.
+func (q *Queries) WalletAdvisoryXactLock(ctx context.Context, key string) error {
+	_, err := q.db.Exec(ctx, walletAdvisoryXactLock, key)
+	return err
 }

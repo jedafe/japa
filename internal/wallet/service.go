@@ -217,7 +217,7 @@ func (s *Service) processActivityEvent(ctx context.Context, eventID pgtype.UUID)
 
 	// Serialize concurrent balance mutations for this user.
 	lockKey := "wallet::" + event.UserID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -412,7 +412,6 @@ func (s *Service) processActivityEvent(ctx context.Context, eventID pgtype.UUID)
 	}
 
 	if dailyCap > 0 {
-		var earnedToday int64
 
 		// amount > 0: penalty entries (negative 'earn', ADR-136) must not
 		// refund cap headroom — the cap throttles points earned, not net
@@ -421,12 +420,8 @@ func (s *Service) processActivityEvent(ctx context.Context, eventID pgtype.UUID)
 		// through wallet:award_points ('award::'/'one_time::' keys: badge
 		// points_reward, challenge reward_points, checklist/referral/
 		// scholarship grants) are real achievements and never consume cap.
-		row := tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger
-			WHERE user_id = $1 AND ledger_type = 'points' AND amount > 0
-			  AND operation = 'earn' AND created_at >= CURRENT_DATE
-			  AND idempotency_key LIKE 'activity::%'`, event.UserID)
-		if qerr := row.Scan(&earnedToday); qerr != nil {
+		earnedToday, qerr := gen.New(tx).SumActivityEarnsToday(ctx, event.UserID)
+		if qerr != nil {
 			return fmt.Errorf("checking daily earning cap: %w", qerr)
 		}
 
@@ -654,7 +649,7 @@ func (s *Service) SpendCredits(ctx context.Context, userID pgtype.UUID, input Sp
 
 	// Serialize concurrent balance mutations for this user. See AUDIT-BE-005.
 	lockKey := "wallet::" + userID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return 0, fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -748,7 +743,7 @@ func (s *Service) AdminAdjustBalance(ctx context.Context, actorUserID pgtype.UUI
 
 	// Serialize concurrent balance mutations for the target user. See AUDIT-BE-005.
 	lockKey := "wallet::" + targetUserID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return 0, fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -892,7 +887,7 @@ func (s *Service) adminReversePointsEntry(ctx context.Context, actorUserID, entr
 
 	// Same per-user lock as AdminAdjustBalance (AUDIT-BE-005).
 	lockKey := "wallet::" + original.UserID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return 0, fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -987,7 +982,7 @@ func (s *Service) adminRefundCreditEntry(ctx context.Context, actorUserID, entry
 	qtx := ledger.New(s.store.write.WithTx(tx))
 
 	lockKey := "wallet::" + merged.UserID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return 0, fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
