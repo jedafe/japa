@@ -13,12 +13,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Store is the data-access layer for achievement_meta and achievement listing
@@ -84,10 +84,8 @@ type AchievementRow struct {
 // space identified by id, or pgx.ErrNoRows if not found. Used by the service
 // to validate that destination_space_id is a country-level space (§89).
 func (s *Store) GetSpaceLevel(ctx context.Context, id pgtype.UUID) (string, error) {
-	const q = `SELECT level FROM spaces WHERE id = $1 AND deleted_at IS NULL`
-
-	var level string
-	if err := s.pool.Reader.QueryRow(ctx, q, id).Scan(&level); err != nil {
+	level, err := gen.New(s.pool.Reader).GetAchievementSpaceLevel(ctx, id)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", pgx.ErrNoRows
 		}
@@ -100,19 +98,13 @@ func (s *Store) GetSpaceLevel(ctx context.Context, id pgtype.UUID) (string, erro
 
 // CreateMeta inserts a new achievement_meta row linked to a contents row.
 func (s *Store) CreateMeta(ctx context.Context, meta AchievementMeta) error {
-	const q = `
-INSERT INTO achievement_meta (
-    content_id, milestone_type, destination_space_id,
-    origin_space_id, is_anonymous
-) VALUES ($1, $2, $3, $4, $5)
-`
-
-	_, err := s.pool.Writer.Exec(
-		ctx, q,
-		meta.ContentID, meta.MilestoneType,
-		meta.DestinationSpaceID, meta.OriginSpaceID, meta.IsAnonymous,
-	)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).CreateAchievementMeta(ctx, gen.CreateAchievementMetaParams{
+		ContentID:          meta.ContentID,
+		MilestoneType:      meta.MilestoneType,
+		DestinationSpaceID: meta.DestinationSpaceID,
+		OriginSpaceID:      meta.OriginSpaceID,
+		IsAnonymous:        meta.IsAnonymous,
+	}); err != nil {
 		return fmt.Errorf("achievement: create achievement_meta: %w", err)
 	}
 
@@ -121,19 +113,7 @@ INSERT INTO achievement_meta (
 
 // GetMeta retrieves the achievement_meta row for a given content_id.
 func (s *Store) GetMeta(ctx context.Context, contentID pgtype.UUID) (AchievementMeta, error) {
-	const q = `
-SELECT id, content_id, milestone_type, destination_space_id,
-       origin_space_id, is_anonymous, created_at
-FROM achievement_meta
-WHERE content_id = $1
-`
-
-	var m AchievementMeta
-
-	err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(
-		&m.ID, &m.ContentID, &m.MilestoneType,
-		&m.DestinationSpaceID, &m.OriginSpaceID, &m.IsAnonymous, &m.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetAchievementMeta(ctx, contentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AchievementMeta{}, pgx.ErrNoRows
@@ -142,28 +122,23 @@ WHERE content_id = $1
 		return AchievementMeta{}, fmt.Errorf("achievement: get achievement_meta: %w", err)
 	}
 
-	return m, nil
+	return AchievementMeta{
+		ID: row.ID, ContentID: row.ContentID, MilestoneType: strPtr(row.MilestoneType),
+		DestinationSpaceID: row.DestinationSpaceID, OriginSpaceID: row.OriginSpaceID,
+		IsAnonymous: row.IsAnonymous, CreatedAt: row.CreatedAt,
+	}, nil
 }
 
 // UpdateMeta updates the mutable structured fields on an achievement_meta row.
 // Called when the author edits their achievement.
 func (s *Store) UpdateMeta(ctx context.Context, contentID pgtype.UUID, meta AchievementMeta) error {
-	const q = `
-UPDATE achievement_meta
-SET milestone_type = $2,
-    destination_space_id = $3,
-    origin_space_id = $4,
-    is_anonymous = $5
-WHERE content_id = $1
-`
-
-	_, err := s.pool.Writer.Exec(
-		ctx, q,
-		contentID,
-		meta.MilestoneType, meta.DestinationSpaceID, meta.OriginSpaceID,
-		meta.IsAnonymous,
-	)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).UpdateAchievementMeta(ctx, gen.UpdateAchievementMetaParams{
+		MilestoneType:      meta.MilestoneType,
+		DestinationSpaceID: meta.DestinationSpaceID,
+		OriginSpaceID:      meta.OriginSpaceID,
+		IsAnonymous:        meta.IsAnonymous,
+		ContentID:          contentID,
+	}); err != nil {
 		return fmt.Errorf("achievement: update achievement_meta: %w", err)
 	}
 
@@ -185,188 +160,135 @@ type ListAchievementsFilter struct {
 // (origin + destination) + users (author name/avatar). Sort "top" orders by
 // view_count + reaction count; "latest" orders by published_at DESC.
 func (s *Store) ListAchievements(ctx context.Context, f ListAchievementsFilter) ([]AchievementRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, fmt.Sprintf("c.content_type = $%d", argIdx))
-	args = append(args, "achievement")
-	argIdx++
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("c.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else {
-		conditions = append(conditions, "c.status = 'published'")
-	}
-
-	conditions = append(conditions, "c.deleted_at IS NULL")
-
-	if f.DestSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("am.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestSpaceID)
-		argIdx++
-	}
-
-	if f.MilestoneType != "" {
-		conditions = append(conditions, fmt.Sprintf("am.milestone_type = $%d", argIdx))
-		args = append(args, f.MilestoneType)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	orderClause := "c.published_at DESC NULLS LAST, c.created_at DESC"
-	if f.Sort == "top" {
-		orderClause = "c.view_count DESC, c.comment_count DESC, c.published_at DESC"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       (SELECT COUNT(*) FROM reactions r
-        WHERE r.entity_id = c.id
-          AND r.entity_type = 'content') AS reaction_count,
-       c.published_at, c.created_at, c.updated_at,
-       am.milestone_type,
-       am.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       am.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       am.is_anonymous,
-       u.username AS author_name, up.avatar_url AS author_avatar,
-       u.verified AS author_verified, u.verification_type AS author_verification_type,
-       c.seo_indexable
-FROM contents c
-JOIN achievement_meta am ON am.content_id = c.id
-LEFT JOIN spaces os ON os.id = am.origin_space_id
-JOIN spaces ds ON ds.id = am.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderClause, argIdx, argIdx+1)
+	sortKey := f.Sort
+	if sortKey != "top" {
+		sortKey = ""
+	}
 
-	args = append(args, limit, offset)
+	params := gen.ListAchievementsParams{
+		Status:        f.Status,
+		DestSpaceID:   f.DestSpaceID,
+		MilestoneType: f.MilestoneType,
+		SortKey:       sortKey,
+		LimitRows:     limit,
+		OffsetRows:    offset,
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListAchievements(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("achievement: list achievements: %w", err)
 	}
-	defer rows.Close()
 
-	var out []AchievementRow
-
-	for rows.Next() {
-		var r AchievementRow
-		if err := rows.Scan(
-			&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount, &r.ReactionCount,
-			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-			&r.MilestoneType,
-			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.IsAnonymous,
-			&r.AuthorName, &r.AuthorAvatar,
-			&r.AuthorVerified, &r.AuthorVerificationType, &r.SeoIndexable,
-		); err != nil {
-			return nil, 0, fmt.Errorf("achievement: scan achievement row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]AchievementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, listAchievementRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("achievement: iterate achievement rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM contents c
-JOIN achievement_meta am ON am.content_id = c.id
-WHERE %s
-`, whereClause)
-	// Rebuild count args without limit/offset (same conditions, fewer params).
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAchievements(ctx, gen.CountAchievementsParams{
+		Status:        params.Status,
+		DestSpaceID:   params.DestSpaceID,
+		MilestoneType: params.MilestoneType,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("achievement: count achievements: %w", err)
 	}
 
 	return out, total, nil
 }
 
-// achievementSelectColumns is the shared column list + joins for the
-// achievement detail query, used by both GetBySlug and GetByID. Includes a
-// correlated reaction_count subquery (§29 polymorphic reactions, entity_type
-// 'content') so every detail response surfaces the true reaction count.
-const achievementSelectColumns = `
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       (SELECT COUNT(*) FROM reactions r
-        WHERE r.entity_id = c.id
-          AND r.entity_type = 'content') AS reaction_count,
-       c.published_at, c.created_at, c.updated_at,
-       am.milestone_type,
-       am.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       am.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       am.is_anonymous,
-       u.username AS author_name, up.avatar_url AS author_avatar,
-       u.verified AS author_verified, u.verification_type AS author_verification_type,
-       c.seo_indexable
-FROM contents c
-JOIN achievement_meta am ON am.content_id = c.id
-LEFT JOIN spaces os ON os.id = am.origin_space_id
-JOIN spaces ds ON ds.id = am.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-`
 
-// scanAchievementRow scans a single achievement detail row into an AchievementRow.
-func scanAchievementRow(row pgx.Row) (AchievementRow, error) {
-	var r AchievementRow
-	if err := row.Scan(
-		&r.ID,
-		&r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-		&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount, &r.ReactionCount,
-		&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-		&r.MilestoneType,
-		&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-		&r.IsAnonymous,
-		&r.AuthorName, &r.AuthorAvatar,
-		&r.AuthorVerified, &r.AuthorVerificationType,
-		&r.SeoIndexable,
-	); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return AchievementRow{}, pgx.ErrNoRows
-		}
-
-		return AchievementRow{}, err
-	}
-
-	return r, nil
+func strPtr(v string) *string {
+	return &v
 }
+
+// achievementRowFromParts maps one generated row to the domain shape; the
+// count subquery arrives as bigint exactly as pgx scanned it into int32.
+func achievementRowFromParts(id, authorID pgtype.UUID, title, slug, body, bodyHTML,
+	status, visibility string, viewCount, commentCount int32, reactionCount int64,
+	publishedAt, createdAt, updatedAt pgtype.Timestamptz,
+	milestoneType string, originSpaceID pgtype.UUID, originSpaceName, originSpaceCode *string,
+	destSpaceID pgtype.UUID, destSpaceName string, destSpaceCode *string,
+	isAnonymous bool, authorName, authorAvatar *string, authorVerified *bool,
+	authorVerificationType *string, seoIndexable bool) AchievementRow {
+	return AchievementRow{
+		ID: id, AuthorID: authorID, Title: title, Slug: slug, Body: body, BodyHTML: bodyHTML,
+		Status: status, Visibility: visibility, ViewCount: viewCount, CommentCount: commentCount,
+		ReactionCount: int32(reactionCount), SeoIndexable: seoIndexable,
+		PublishedAt: publishedAt, CreatedAt: createdAt, UpdatedAt: updatedAt,
+		MilestoneType: strPtr(milestoneType), OriginSpaceID: originSpaceID,
+		OriginSpaceName: originSpaceName, OriginSpaceCode: originSpaceCode,
+		DestSpaceID: destSpaceID, DestSpaceName: strPtr(destSpaceName), DestSpaceCode: destSpaceCode,
+		IsAnonymous: isAnonymous, AuthorName: authorName, AuthorAvatar: authorAvatar,
+		AuthorVerified: authorVerified, AuthorVerificationType: authorVerificationType,
+	}
+}
+
+func listAchievementRowFromGen(row gen.ListAchievementsRow) AchievementRow {
+	return achievementRowFromParts(row.ID, row.AuthorID, row.Title, row.Slug, row.Body, row.BodyHtml,
+		row.Status, row.Visibility, row.ViewCount, row.CommentCount, row.ReactionCount,
+		row.PublishedAt, row.CreatedAt, row.UpdatedAt, row.MilestoneType, row.OriginSpaceID,
+		row.OriginSpaceName, row.OriginSpaceCode, row.DestinationSpaceID, row.DestSpaceName,
+		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
+		row.AuthorVerificationType, row.SeoIndexable)
+}
+
+func slugAchievementRowFromGen(row gen.GetAchievementBySlugRow) AchievementRow {
+	return achievementRowFromParts(row.ID, row.AuthorID, row.Title, row.Slug, row.Body, row.BodyHtml,
+		row.Status, row.Visibility, row.ViewCount, row.CommentCount, row.ReactionCount,
+		row.PublishedAt, row.CreatedAt, row.UpdatedAt, row.MilestoneType, row.OriginSpaceID,
+		row.OriginSpaceName, row.OriginSpaceCode, row.DestinationSpaceID, row.DestSpaceName,
+		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
+		row.AuthorVerificationType, row.SeoIndexable)
+}
+
+func idAchievementRowFromGen(row gen.GetAchievementByIDRow) AchievementRow {
+	return achievementRowFromParts(row.ID, row.AuthorID, row.Title, row.Slug, row.Body, row.BodyHtml,
+		row.Status, row.Visibility, row.ViewCount, row.CommentCount, row.ReactionCount,
+		row.PublishedAt, row.CreatedAt, row.UpdatedAt, row.MilestoneType, row.OriginSpaceID,
+		row.OriginSpaceName, row.OriginSpaceCode, row.DestinationSpaceID, row.DestSpaceName,
+		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
+		row.AuthorVerificationType, row.SeoIndexable)
+}
+
+func anyStatusAchievementRowFromGen(row gen.GetAchievementByIDAnyStatusRow) AchievementRow {
+	return achievementRowFromParts(row.ID, row.AuthorID, row.Title, row.Slug, row.Body, row.BodyHtml,
+		row.Status, row.Visibility, row.ViewCount, row.CommentCount, row.ReactionCount,
+		row.PublishedAt, row.CreatedAt, row.UpdatedAt, row.MilestoneType, row.OriginSpaceID,
+		row.OriginSpaceName, row.OriginSpaceCode, row.DestinationSpaceID, row.DestSpaceName,
+		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
+		row.AuthorVerificationType, row.SeoIndexable)
+}
+
+func spaceAchievementRowFromGen(row gen.ListAchievementsBySpaceRow) AchievementRow {
+	return achievementRowFromParts(row.ID, row.AuthorID, row.Title, row.Slug, row.Body, row.BodyHtml,
+		row.Status, row.Visibility, row.ViewCount, row.CommentCount, row.ReactionCount,
+		row.PublishedAt, row.CreatedAt, row.UpdatedAt, row.MilestoneType, row.OriginSpaceID,
+		row.OriginSpaceName, row.OriginSpaceCode, row.DestinationSpaceID, row.DestSpaceName,
+		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
+		row.AuthorVerificationType, row.SeoIndexable)
+}
+
+func adminAchievementRowFromGen(row gen.AdminListAchievementsRow) AchievementRow {
+	return achievementRowFromParts(row.ID, row.AuthorID, row.Title, row.Slug, row.Body, row.BodyHtml,
+		row.Status, row.Visibility, row.ViewCount, row.CommentCount, row.ReactionCount,
+		row.PublishedAt, row.CreatedAt, row.UpdatedAt, row.MilestoneType, row.OriginSpaceID,
+		row.OriginSpaceName, row.OriginSpaceCode, row.DestinationSpaceID, row.DestSpaceName,
+		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
+		row.AuthorVerificationType, row.SeoIndexable)
+}
+
 
 // GetBySlug returns a single achievement by its slug. Only published
 // achievements are visible to the public; an unpublished (e.g. admin-
@@ -374,26 +296,15 @@ func scanAchievementRow(row pgx.Row) (AchievementRow, error) {
 // (invalid) viewerID for anonymous access. Joins contents + achievement_meta
 // + spaces + users.
 func (s *Store) GetBySlug(ctx context.Context, slug string, viewerID pgtype.UUID) (AchievementRow, error) {
-	q := achievementSelectColumns + `
-WHERE c.slug = $1 AND c.content_type = 'achievement'
-  AND c.deleted_at IS NULL
-  AND (c.status = 'published'`
-	args := []any{slug}
-
-	if viewerID.Valid {
-		q += ` OR c.author_id = $2::uuid`
-
-		args = append(args, viewerID)
-	}
-
-	q += ")\nLIMIT 1\n"
-
-	r, err := scanAchievementRow(s.pool.Reader.QueryRow(ctx, q, args...))
+	row, err := gen.New(s.pool.Reader).GetAchievementBySlug(ctx, gen.GetAchievementBySlugParams{
+		Slug:     slug,
+		ViewerID: viewerID,
+	})
 	if err != nil {
 		return AchievementRow{}, fmt.Errorf("achievement: get by slug: %w", err)
 	}
 
-	return r, nil
+	return slugAchievementRowFromGen(row), nil
 }
 
 // GetByID returns a single achievement by its content id, with the same
@@ -402,26 +313,15 @@ WHERE c.slug = $1 AND c.content_type = 'achievement'
 // (reaction_count, space names, author info) instead of the partial
 // metaToDTO shape.
 func (s *Store) GetByID(ctx context.Context, contentID, viewerID pgtype.UUID) (AchievementRow, error) {
-	q := achievementSelectColumns + `
-WHERE c.id = $1 AND c.content_type = 'achievement'
-  AND c.deleted_at IS NULL
-  AND (c.status = 'published'`
-	args := []any{contentID}
-
-	if viewerID.Valid {
-		q += ` OR c.author_id = $2::uuid`
-
-		args = append(args, viewerID)
-	}
-
-	q += ")\nLIMIT 1\n"
-
-	r, err := scanAchievementRow(s.pool.Reader.QueryRow(ctx, q, args...))
+	row, err := gen.New(s.pool.Reader).GetAchievementByID(ctx, gen.GetAchievementByIDParams{
+		ID:       contentID,
+		ViewerID: viewerID,
+	})
 	if err != nil {
 		return AchievementRow{}, fmt.Errorf("achievement: get by id: %w", err)
 	}
 
-	return r, nil
+	return idAchievementRowFromGen(row), nil
 }
 
 // GetByIDAnyStatus returns a single achievement by its content id regardless
@@ -429,18 +329,12 @@ WHERE c.id = $1 AND c.content_type = 'achievement'
 // caller must hold the achievement.moderate permission (enforced at the
 // route level).
 func (s *Store) GetByIDAnyStatus(ctx context.Context, contentID pgtype.UUID) (AchievementRow, error) {
-	q := achievementSelectColumns + `
-WHERE c.id = $1 AND c.content_type = 'achievement'
-  AND c.deleted_at IS NULL
-LIMIT 1
-`
-
-	r, err := scanAchievementRow(s.pool.Reader.QueryRow(ctx, q, contentID))
+	row, err := gen.New(s.pool.Reader).GetAchievementByIDAnyStatus(ctx, contentID)
 	if err != nil {
 		return AchievementRow{}, fmt.Errorf("achievement: get by id (admin): %w", err)
 	}
 
-	return r, nil
+	return anyStatusAchievementRowFromGen(row), nil
 }
 
 // ListBySpace returns published achievements filed in the Space identified by
@@ -449,70 +343,21 @@ func (s *Store) ListBySpace(ctx context.Context, spaceSlug string, limit int32) 
 	if limit <= 0 {
 		limit = 10
 	}
-
 	if limit > 50 {
 		limit = 50
 	}
 
-	const q = `
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       (SELECT COUNT(*) FROM reactions r
-        WHERE r.entity_id = c.id
-          AND r.entity_type = 'content') AS reaction_count,
-       c.published_at, c.created_at, c.updated_at,
-       am.milestone_type,
-       am.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       am.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       am.is_anonymous,
-       u.username AS author_name, up.avatar_url AS author_avatar,
-       u.verified AS author_verified, u.verification_type AS author_verification_type,
-       c.seo_indexable
-FROM contents c
-JOIN achievement_meta am ON am.content_id = c.id
-LEFT JOIN spaces os ON os.id = am.origin_space_id
-JOIN spaces ds ON ds.id = am.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-WHERE c.content_type = 'achievement'
-  AND c.status = 'published' AND c.deleted_at IS NULL
-  AND ds.slug = $1
-  AND ds.deleted_at IS NULL AND ds.status = 'active' AND ds.visibility = 'public'
-ORDER BY c.published_at DESC NULLS LAST, c.created_at DESC
-LIMIT $2
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, spaceSlug, limit)
+	rows, err := gen.New(s.pool.Reader).ListAchievementsBySpace(ctx, gen.ListAchievementsBySpaceParams{
+		Slug:      spaceSlug,
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("achievement: list by space: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []AchievementRow
-
-	for rows.Next() {
-		var r AchievementRow
-		if err := rows.Scan(
-			&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount, &r.ReactionCount,
-			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-			&r.MilestoneType,
-			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.IsAnonymous,
-			&r.AuthorName, &r.AuthorAvatar,
-			&r.AuthorVerified, &r.AuthorVerificationType,
-			&r.SeoIndexable,
-		); err != nil {
-			return nil, fmt.Errorf("achievement: list by space scan: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("achievement: list by space iterate: %w", err)
+	out := make([]AchievementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, spaceAchievementRowFromGen(row))
 	}
 
 	return out, nil
@@ -529,124 +374,42 @@ type AdminListFilter struct {
 
 // AdminList returns all achievements (any status) for the moderation queue.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]AchievementRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, fmt.Sprintf("c.content_type = $%d", argIdx))
-	args = append(args, "achievement")
-	argIdx++
-
-	conditions = append(conditions, "c.deleted_at IS NULL")
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("c.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.MilestoneType != "" {
-		conditions = append(conditions, fmt.Sprintf("am.milestone_type = $%d", argIdx))
-		args = append(args, f.MilestoneType)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("c.title ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       (SELECT COUNT(*) FROM reactions r
-        WHERE r.entity_id = c.id
-          AND r.entity_type = 'content') AS reaction_count,
-       c.published_at, c.created_at, c.updated_at,
-       am.milestone_type,
-       am.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       am.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       am.is_anonymous,
-       u.username AS author_name, up.avatar_url AS author_avatar,
-       u.verified AS author_verified, u.verification_type AS author_verification_type,
-       c.seo_indexable
-FROM contents c
-JOIN achievement_meta am ON am.content_id = c.id
-LEFT JOIN spaces os ON os.id = am.origin_space_id
-JOIN spaces ds ON ds.id = am.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-WHERE %s
-ORDER BY c.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	params := gen.AdminListAchievementsParams{
+		Status:        f.Status,
+		MilestoneType: f.MilestoneType,
+		Q:             f.Q,
+		LimitRows:     limit,
+		OffsetRows:    offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListAchievements(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("achievement: admin list: %w", err)
 	}
-	defer rows.Close()
 
-	var out []AchievementRow
-
-	for rows.Next() {
-		var r AchievementRow
-		if err := rows.Scan(
-			&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount, &r.ReactionCount,
-			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-			&r.MilestoneType,
-			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.IsAnonymous,
-			&r.AuthorName, &r.AuthorAvatar,
-			&r.AuthorVerified, &r.AuthorVerificationType,
-			&r.SeoIndexable,
-		); err != nil {
-			return nil, 0, fmt.Errorf("achievement: admin scan achievement row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]AchievementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, adminAchievementRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("achievement: admin iterate achievement rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM contents c
-JOIN achievement_meta am ON am.content_id = c.id
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminCountAchievements(ctx, gen.AdminCountAchievementsParams{
+		Status:        params.Status,
+		MilestoneType: params.MilestoneType,
+		Q:             params.Q,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("achievement: admin count achievements: %w", err)
 	}
 
