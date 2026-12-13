@@ -308,16 +308,21 @@ func (s *Service) ListSubscribersFiltered(ctx context.Context, status, search st
 func (s *Service) GetSubscriber(ctx context.Context, id pgtype.UUID) (Subscriber, error) {
 	var sub Subscriber
 
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT id, email, user_id, status, digest_enabled, campaign_enabled,
-		       subscribed_at, unsubscribed_at, source, created_at
-		FROM newsletter_subscribers
-		WHERE id = $1
-	`, id).Scan(&sub.ID, &sub.Email, &sub.UserID, &sub.Status,
-		&sub.DigestEnabled, &sub.CampaignEnabled, &sub.SubscribedAt, &sub.UnsubscribedAt,
-		&sub.Source, &sub.CreatedAt)
+	row, err := gen.New(s.db.Reader).GetNewsletterSubscriberByID(ctx, id)
 	if err != nil {
 		return Subscriber{}, fmt.Errorf("fetching newsletter subscriber %s: %w", id, err)
+	}
+	var userID *pgtype.UUID
+	if row.UserID.Valid {
+		u := row.UserID
+		userID = &u
+	}
+
+	sub = Subscriber{
+		ID: row.ID, Email: row.Email, UserID: userID, Status: row.Status,
+		DigestEnabled: row.DigestEnabled, CampaignEnabled: row.CampaignEnabled,
+		SubscribedAt: row.SubscribedAt, UnsubscribedAt: row.UnsubscribedAt,
+		Source: row.Source, CreatedAt: row.CreatedAt,
 	}
 
 	return sub, nil
@@ -325,15 +330,12 @@ func (s *Service) GetSubscriber(ctx context.Context, id pgtype.UUID) (Subscriber
 
 // DeleteSubscriber removes a newsletter subscriber.
 func (s *Service) DeleteSubscriber(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.db.Writer.Exec(ctx, `
-		DELETE FROM newsletter_subscribers
-		WHERE id = $1
-	`, id)
+	tag, err := gen.New(s.db.Writer).DeleteNewsletterSubscriber(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting newsletter subscriber %s: %w", id, err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return fmt.Errorf("newsletter subscriber %s not found", id)
 	}
 
@@ -541,18 +543,23 @@ func (s *Service) siteBaseURL(ctx context.Context) string {
 func (s *Service) GetCampaign(ctx context.Context, id pgtype.UUID) (Campaign, error) {
 	var c Campaign
 
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT id, name, subject, html, preview_text, body, segment, segment_id,
-		       status, scheduled_at, sent_at, recipient_count, open_count, click_count,
-		       created_by, created_at, updated_at
-		FROM newsletter_campaigns
-		WHERE id = $1
-	`, id).Scan(&c.ID, &c.Name, &c.Subject, &c.HTML, &c.PreviewText,
-		&c.Body, &c.Segment, &c.SegmentID, &c.Status, &c.ScheduledAt, &c.SentAt,
-		&c.RecipientCount, &c.OpenCount, &c.ClickCount, &c.CreatedBy, &c.CreatedAt,
-		&c.UpdatedAt)
+	row, err := gen.New(s.db.Reader).GetNewsletterCampaignByID(ctx, id)
 	if err != nil {
 		return Campaign{}, fmt.Errorf("fetching newsletter campaign %s: %w", id, err)
+	}
+	var sentAt *pgtype.Timestamptz
+	if row.SentAt.Valid {
+		t := row.SentAt
+		sentAt = &t
+	}
+
+	c = Campaign{
+		ID: row.ID, Name: row.Name, Subject: row.Subject, HTML: row.Html,
+		PreviewText: row.PreviewText, Body: row.Body, Segment: row.Segment,
+		SegmentID: row.SegmentID, Status: row.Status, ScheduledAt: row.ScheduledAt,
+		SentAt: sentAt, RecipientCount: row.RecipientCount, OpenCount: row.OpenCount,
+		ClickCount: row.ClickCount, CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt,
+		UpdatedAt: row.UpdatedAt,
 	}
 
 	return c, nil
@@ -616,15 +623,12 @@ func (s *Service) DeleteCampaign(ctx context.Context, id pgtype.UUID) error {
 	// the running task (its lease checks start failing) and drop the
 	// send_state audit trail (ON DELETE CASCADE) while mail is still
 	// going out.
-	tag, err := s.db.Writer.Exec(ctx, `
-		DELETE FROM newsletter_campaigns
-		WHERE id = $1 AND status != 'sending'
-	`, id)
+	tag, err := gen.New(s.db.Writer).DeleteNewsletterCampaign(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting newsletter campaign %s: %w", id, err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return fmt.Errorf("newsletter campaign %s not found or currently sending", id)
 	}
 
@@ -684,8 +688,7 @@ func (s *Service) UpdateCampaign(ctx context.Context, id pgtype.UUID, input Upda
 	// by a later {status:'scheduled'} PATCH. COALESCE can't express
 	// "set NULL", so clear it with a follow-up write (§62 invariant).
 	if campaign.Status == CampaignDraft && campaign.ScheduledAt.Valid {
-		if _, cerr := s.db.Writer.Exec(ctx,
-			`UPDATE newsletter_campaigns SET scheduled_at = NULL WHERE id = $1`, id); cerr != nil {
+		if cerr := gen.New(s.db.Writer).ClearNewsletterCampaignSchedule(ctx, id); cerr != nil {
 			slog.Warn("newsletter: clear stale scheduled_at failed", "campaign_id", id.String(), "error", cerr)
 		} else {
 			campaign.ScheduledAt = pgtype.Timestamptz{}
@@ -781,8 +784,7 @@ func (s *Service) GetPreferencesForUser(ctx context.Context, userID pgtype.UUID)
 	}
 
 	var email string
-	if err := s.db.Reader.QueryRow(ctx,
-		`SELECT email FROM users WHERE id = $1`, userID).Scan(&email); err != nil {
+	if email, err = gen.New(s.db.Reader).GetNewsletterUserEmail(ctx, userID); err != nil {
 		return gen.NewsletterSubscriber{}, err
 	}
 	if email == "" {
@@ -801,9 +803,10 @@ func (s *Service) GetPreferencesForUser(ctx context.Context, userID pgtype.UUID)
 	}
 
 	if !sub.UserID.Valid {
-		if _, lerr := s.db.Writer.Exec(ctx,
-			`UPDATE newsletter_subscribers SET user_id = $1 WHERE id = $2 AND user_id IS NULL`,
-			userID, sub.ID); lerr != nil {
+		if lerr := gen.New(s.db.Writer).LinkNewsletterSubscriberToUser(ctx, gen.LinkNewsletterSubscriberToUserParams{
+			UserID: userID,
+			ID:     sub.ID,
+		}); lerr != nil {
 			slog.Warn("newsletter: link subscriber to user failed", "subscriber_id", sub.ID, "error", lerr)
 		} else {
 			sub.UserID = userID
@@ -966,44 +969,33 @@ func (s *Service) AdminListCampaigns(ctx context.Context, status, search string,
 	// #nosec G115 // value bounded by caller
 	offset := int32((page - 1) * limit)
 
-	const query = `SELECT id, name, subject, html, status, sent_at, created_at, updated_at,
-			preview_text, body, segment, segment_id, scheduled_at, recipient_count,
-			open_count, click_count, created_by, send_id
-		FROM newsletter_campaigns
-		WHERE ($1::text = '' OR status = $1)
-		  AND ($2::text = '' OR name ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%')
-		ORDER BY created_at DESC
-		LIMIT $4 OFFSET $3`
-
-	rows, err := s.db.Reader.Query(ctx, query, status, search, offset, int32(limit))
+	rows, err := gen.New(s.db.Reader).AdminListNewsletterCampaigns(ctx, gen.AdminListNewsletterCampaignsParams{
+		Status:     status,
+		Search:     search,
+		OffsetRows: offset,
+		LimitRows:  int32(limit),
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("newsletter: admin list campaigns: %w", err)
 	}
-	defer rows.Close()
 
-	var items []gen.NewsletterCampaign
-	for rows.Next() {
-		var i gen.NewsletterCampaign
-		if err := rows.Scan(
-			&i.ID, &i.Name, &i.Subject, &i.Html, &i.Status, &i.SentAt,
-			&i.CreatedAt, &i.UpdatedAt, &i.PreviewText, &i.Body, &i.Segment,
-			&i.SegmentID, &i.ScheduledAt, &i.RecipientCount, &i.OpenCount,
-			&i.ClickCount, &i.CreatedBy, &i.SendID,
-		); err != nil {
-			return nil, 0, fmt.Errorf("newsletter: scan campaign row: %w", err)
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("newsletter: admin list campaigns: %w", err)
+	items := make([]gen.NewsletterCampaign, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, gen.NewsletterCampaign{
+			ID: row.ID, Name: row.Name, Subject: row.Subject, Html: row.Html,
+			Status: row.Status, SentAt: row.SentAt, CreatedAt: row.CreatedAt,
+			UpdatedAt: row.UpdatedAt, PreviewText: row.PreviewText, Body: row.Body,
+			Segment: row.Segment, SegmentID: row.SegmentID, ScheduledAt: row.ScheduledAt,
+			RecipientCount: row.RecipientCount, OpenCount: row.OpenCount,
+			ClickCount: row.ClickCount, CreatedBy: row.CreatedBy, SendID: row.SendID,
+		})
 	}
 
-	var total int64
-	if err := s.db.Reader.QueryRow(ctx, `
-		SELECT COUNT(*) FROM newsletter_campaigns
-		WHERE ($1::text = '' OR status = $1)
-		  AND ($2::text = '' OR name ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%')
-	`, status, search).Scan(&total); err != nil {
+	total, err := gen.New(s.db.Reader).AdminCountNewsletterCampaigns(ctx, gen.AdminCountNewsletterCampaignsParams{
+		Status: status,
+		Search: search,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("newsletter: admin count campaigns: %w", err)
 	}
 
