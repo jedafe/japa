@@ -14,6 +14,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // federationProvisioner is the seam the auto-opt-in handler provisions
@@ -123,23 +124,10 @@ var listActiveUserIDs = func(ctx context.Context, after pgtype.UUID, limit int) 
 	if dbPool == nil {
 		return nil, fmt.Errorf("db pool not registered")
 	}
-	rows, err := dbPool.Reader.Query(ctx,
-		`SELECT id FROM users WHERE status = 'active' AND id > $1 ORDER BY id LIMIT $2`,
-		after, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var ids []pgtype.UUID
-	for rows.Next() {
-		var id pgtype.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return gen.New(dbPool.Reader).ListActiveUserIDsAfter(ctx, gen.ListActiveUserIDsAfterParams{
+		After:     after,
+		LimitRows: int32(limit),
+	})
 }
 
 // enqueueBackfillContinuation self-enqueues the next page of

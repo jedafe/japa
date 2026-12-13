@@ -992,9 +992,8 @@ func HandlePaymentsExpirePendingCheckouts(ctx context.Context, _ *asynq.Task) er
 	// 'payments.pending_checkout_ttl_hours' (default 48h).
 	ttlHours := int64(48)
 	var raw string
-	if err := dbPool.Reader.QueryRow(ctx,
-		`SELECT value::text FROM system_settings WHERE key = $1`,
-		"payments.pending_checkout_ttl_hours").Scan(&raw); err == nil {
+	if raw2, err := gen.New(dbPool.Reader).GetSystemSettingValueText(ctx, "payments.pending_checkout_ttl_hours"); err == nil {
+		raw = raw2
 		raw = strings.Trim(raw, `"`)
 		if n, cerr := strconv.ParseInt(raw, 10, 64); cerr == nil && n > 0 {
 			ttlHours = n
@@ -1415,9 +1414,8 @@ func HandleFormExpirePendingSubmissions(ctx context.Context, _ *asynq.Task) erro
 
 	var raw string
 
-	if err := dbPool.Reader.QueryRow(ctx,
-		`SELECT value::text FROM system_settings WHERE key = $1`,
-		"forms.pending_payment_ttl_hours").Scan(&raw); err == nil {
+	if raw2, err := gen.New(dbPool.Reader).GetSystemSettingValueText(ctx, "forms.pending_payment_ttl_hours"); err == nil {
+		raw = raw2
 		raw = strings.Trim(raw, `"`)
 
 		if n, cerr := strconv.Atoi(raw); cerr == nil && n > 0 {
@@ -1425,17 +1423,14 @@ func HandleFormExpirePendingSubmissions(ctx context.Context, _ *asynq.Task) erro
 		}
 	}
 
-	res, err := dbPool.Writer.Exec(ctx,
-		`UPDATE form_submissions SET status = 'expired'
-		 WHERE status = 'pending_payment'
-		   AND created_at < now() - make_interval(hours => $1)`, ttlHours)
+	affected, err := gen.New(dbPool.Writer).ExpirePendingPaymentFormSubmissions(ctx, int32(ttlHours))
 	if err != nil {
 		slog.Error("task:form:expire_pending_submissions: sweep failed", "error", err)
 		return err
 	}
 
-	if n := res.RowsAffected(); n > 0 {
-		slog.Info("task:form:expire_pending_submissions: expired submissions", "count", n, "ttl_hours", ttlHours)
+	if affected > 0 {
+		slog.Info("task:form:expire_pending_submissions: expired submissions", "count", affected, "ttl_hours", ttlHours)
 	}
 
 	return nil
@@ -7119,30 +7114,19 @@ func HandleMaintenancePruneOAuthRecords(ctx context.Context, _ *asynq.Task) erro
 		idleDays = appSettings.GetIntOr(ctx, "mcp.oauth_client_idle_days", 30)
 	}
 
+	// The four sweep statements are compile-time constants — they unroll
+	// into generated queries carrying the same make_interval(days) shape.
+	qw := gen.New(dbPool.Writer)
+
 	sweeps := []struct {
-		name  string
-		days  int
-		query string
+		name string
+		days int
+		exec func(context.Context, int32) (int64, error)
 	}{
-		{
-			"authorization_codes", recordDays,
-			`DELETE FROM oauth_authorization_codes WHERE expires_at < now() - make_interval(days => $1)`,
-		},
-		{
-			"expired_tokens", recordDays,
-			`DELETE FROM oauth_tokens WHERE revoked_at IS NULL AND expires_at < now() - make_interval(days => $1)`,
-		},
-		{
-			"revoked_tokens", revokedDays,
-			`DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND revoked_at < now() - make_interval(days => $1)`,
-		},
-		{
-			"idle_clients", idleDays,
-			`DELETE FROM oauth_clients c
-			 WHERE c.created_at < now() - make_interval(days => $1)
-			   AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id)
-			   AND NOT EXISTS (SELECT 1 FROM oauth_authorization_codes ac WHERE ac.client_id = c.client_id)`,
-		},
+		{"authorization_codes", recordDays, qw.PruneOAuthAuthorizationCodes},
+		{"expired_tokens", recordDays, qw.PruneExpiredOAuthTokens},
+		{"revoked_tokens", revokedDays, qw.PruneRevokedOAuthTokens},
+		{"idle_clients", idleDays, qw.PruneIdleOAuthClients},
 	}
 
 	for _, s := range sweeps {
@@ -7150,14 +7134,14 @@ func HandleMaintenancePruneOAuthRecords(ctx context.Context, _ *asynq.Task) erro
 			continue
 		}
 
-		tag, err := dbPool.Writer.Exec(ctx, s.query, s.days)
+		affected, err := s.exec(ctx, int32(s.days))
 		if err != nil {
 			slog.Error("maintenance:prune_oauth_records failed", "sweep", s.name, "error", err)
 			return err
 		}
 
-		if tag.RowsAffected() > 0 {
-			slog.Info("maintenance:prune_oauth_records swept", "sweep", s.name, "deleted", tag.RowsAffected())
+		if affected > 0 {
+			slog.Info("maintenance:prune_oauth_records swept", "sweep", s.name, "deleted", affected)
 		}
 	}
 
@@ -7840,7 +7824,7 @@ func creditCommissionTx(ctx context.Context, tx pgx.Tx, memberUserID, linkID, pa
 	// colon) — a single-colon key hashes to a different advisory lock and the
 	// two paths would run concurrently, corrupting resulting_balance (ALG-023).
 	lockKey := "wallet::" + memberUserID.String()
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err := qtx.WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return false, fmt.Errorf("affiliate:credit_commission: acquiring wallet lock: %w", err)
 	}
 
@@ -8380,25 +8364,11 @@ func HandleHonchoRetentionSweep(ctx context.Context, _ *asynq.Task) error {
 	deleted := 0
 
 	for offset := 0; ; offset += 500 {
-		rows, err := dbPool.Reader.Query(ctx,
-			`SELECT id FROM users WHERE deleted_at IS NULL ORDER BY id LIMIT 500 OFFSET $1`, offset)
+		ids, err := gen.New(dbPool.Reader).ListUserIDsForRetentionSweep(ctx, int32(offset))
 		if err != nil {
 			slog.Error("task:honcho:retention_sweep: user page failed", "offset", offset, "error", err)
 			return err
 		}
-
-		var ids []pgtype.UUID
-		for rows.Next() {
-			var id pgtype.UUID
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-
-			ids = append(ids, id)
-		}
-
-		rows.Close()
 
 		if len(ids) == 0 {
 			break
@@ -8453,19 +8423,19 @@ func HandleGeoPopulateScope(ctx context.Context, t *asynq.Task) error {
 	if p.Limit <= 0 || p.Limit > 500 {
 		p.Limit = 200
 	}
-	rows, err := dbPool.Reader.Query(ctx,
-		`SELECT id FROM spaces
-		 WHERE geo_code = $1 AND level = $2 AND header_image_id IS NULL
-		   AND deleted_at IS NULL AND status = 'active'
-		 ORDER BY created_at LIMIT $3`, p.GeoCode, p.Level, p.Limit)
+	spaceIDs, err := gen.New(dbPool.Reader).ListSpaceIDsMissingHeaderImage(ctx, gen.ListSpaceIDsMissingHeaderImageParams{
+		GeoCode:   &p.GeoCode,
+		Level:     p.Level,
+		LimitRows: int32(p.Limit),
+	})
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+
 	n := 0
-	for rows.Next() {
-		var id pgtype.UUID
-		if err := rows.Scan(&id); err != nil {
+
+	for _, id := range spaceIDs {
+		if !id.Valid {
 			continue
 		}
 		payload, _ := json.Marshal(map[string]string{"version": "1", "space_id": id.String()})

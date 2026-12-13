@@ -108,7 +108,7 @@ func creditAuthorCommissionTx(ctx context.Context, row gen.GetAffiliateContentCo
 	// colon) — a single-colon key hashes to a different advisory lock and the
 	// two paths would run concurrently, corrupting resulting_balance (ALG-023).
 	lockKey := "wallet::" + row.AuthorUserID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = qtx.WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("affiliate: acquiring wallet lock: %w", err)
 	}
 

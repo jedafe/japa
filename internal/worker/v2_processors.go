@@ -1157,15 +1157,17 @@ func HandleMutualAidExpire(ctx context.Context, _ *asynq.Task) error {
 		func(ctx context.Context) (int64, error) { return mutualAidProcessor.ExpirePosts(ctx) })
 }
 
-// linkCheckSpec configures a check_links sweep: the select query returning
-// (id, url) rows, the update query that stamps source_url_last_checked, and
-// the log labels for the entity being checked.
+// linkCheckSpec configures a check_links sweep: the select closure returning
+// (id, url) rows, the update closure that stamps source_url_last_checked, and
+// the log labels for the entity being checked. The closures wrap generated
+// queries — the spec tables they replace were compile-time constants, so the
+// unroll preserves behavior exactly.
 type linkCheckSpec struct {
-	selectQ   string
-	updateQ   string
-	idLabel   string
-	urlColumn string
-	noun      string
+	selectLinks   func(ctx context.Context) ([]checkedLink, error)
+	markChecked   func(ctx context.Context) error
+	idLabel       string
+	urlColumn     string
+	noun          string
 
 	// notifyPerm fans an in-app notification out to every holder of this
 	// permission node when a checked URL 404s (§90: "404 response → admin
@@ -1196,31 +1198,9 @@ func checkBrokenLinks(ctx context.Context, taskName string, spec linkCheckSpec) 
 		return nil
 	}
 
-	rows, err := dbPool.Reader.Query(ctx, spec.selectQ)
+	items, err := spec.selectLinks(ctx)
 	if err != nil {
 		return fmt.Errorf("task:%s: query %s: %w", taskName, spec.noun, err)
-	}
-
-	defer rows.Close()
-
-	var items []checkedLink
-
-	for rows.Next() {
-		var it checkedLink
-
-		var urlPtr *string
-		if err := rows.Scan(&it.id, &urlPtr); err != nil {
-			return fmt.Errorf("task:%s: scan row: %w", taskName, err)
-		}
-
-		if urlPtr != nil {
-			it.url = *urlPtr
-			items = append(items, it)
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("task:%s: iterate rows: %w", taskName, err)
 	}
 
 	// SSRF-safe client (linkpreview): dial-time private-IP block on every
@@ -1281,7 +1261,7 @@ func checkBrokenLinks(ctx context.Context, taskName string, spec linkCheckSpec) 
 
 	// Update source_url_last_checked for all checked rows.
 	if len(items) > 0 {
-		if _, err := dbPool.Writer.Exec(ctx, spec.updateQ); err != nil {
+		if err := spec.markChecked(ctx); err != nil {
 			slog.Error("task:"+taskName+": update last_checked failed", "error", err)
 		}
 	}
@@ -1364,20 +1344,25 @@ func notifyBrokenLinks(ctx context.Context, taskName string, spec linkCheckSpec,
 // pathway.
 func HandleCredentialsCheckLinks(ctx context.Context, _ *asynq.Task) error {
 	return checkBrokenLinks(ctx, "credentials:check_links", linkCheckSpec{
-		selectQ: `
-SELECT id, regulatory_body_url
-FROM credential_pathways
-WHERE is_active = true
-  AND regulatory_body_url IS NOT NULL
-  AND regulatory_body_url != ''
-`,
-		updateQ: `
-UPDATE credential_pathways
-SET source_url_last_checked = now()::date, updated_at = now()
-WHERE is_active = true
-  AND regulatory_body_url IS NOT NULL
-  AND regulatory_body_url != ''
-`,
+		selectLinks: func(ctx context.Context) ([]checkedLink, error) {
+			genRows, err := gen.New(dbPool.Reader).ListCredentialPathwayLinksForCheck(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			var items []checkedLink
+
+			for _, gr := range genRows {
+				if gr.RegulatoryBodyUrl != nil {
+					items = append(items, checkedLink{id: gr.ID, url: *gr.RegulatoryBodyUrl})
+				}
+			}
+
+			return items, nil
+		},
+		markChecked: func(ctx context.Context) error {
+			return gen.New(dbPool.Writer).MarkCredentialPathwaysLinkChecked(ctx)
+		},
 		idLabel:   "pathway_id",
 		urlColumn: "regulatory_body_url",
 		noun:      "pathways",
@@ -1390,22 +1375,22 @@ WHERE is_active = true
 // source_url_last_checked to today for each checked route.
 func HandleVisaRoutesCheckLinks(ctx context.Context, _ *asynq.Task) error {
 	return checkBrokenLinks(ctx, "visa_routes:check_links", linkCheckSpec{
-		selectQ: `
-SELECT id, gov_source_url
-FROM visa_routes
-WHERE is_active = true
-  AND status = 'published'
-  AND gov_source_url IS NOT NULL
-  AND gov_source_url != ''
-`,
-		updateQ: `
-UPDATE visa_routes
-SET source_url_last_checked = now()::date, updated_at = now()
-WHERE is_active = true
-  AND status = 'published'
-  AND gov_source_url IS NOT NULL
-  AND gov_source_url != ''
-`,
+		selectLinks: func(ctx context.Context) ([]checkedLink, error) {
+			genRows, err := gen.New(dbPool.Reader).ListVisaRouteLinksForCheck(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			items := make([]checkedLink, 0, len(genRows))
+			for _, gr := range genRows {
+				items = append(items, checkedLink{id: gr.ID, url: gr.GovSourceUrl})
+			}
+
+			return items, nil
+		},
+		markChecked: func(ctx context.Context) error {
+			return gen.New(dbPool.Writer).MarkVisaRoutesLinkChecked(ctx)
+		},
 		idLabel:   "route_id",
 		urlColumn: "gov_source_url",
 		noun:      "routes",
@@ -1563,30 +1548,11 @@ func HandleDigestGenerate(ctx context.Context, t *asynq.Task) error {
 		if appSettings != nil {
 			recentDays = appSettings.GetIntOr(ctx, "digest.recent_window_days", recentDays)
 		}
-		rows, err := dbPool.Reader.Query(ctx, `
-SELECT DISTINCT active_spaces.space_id FROM (
-	SELECT space_id FROM contents
-	 WHERE space_id IS NOT NULL AND status = 'published' AND deleted_at IS NULL
-	   AND created_at >= now() - make_interval(days => $1)
-	UNION
-	SELECT space_id FROM forum_threads
-	 WHERE space_id IS NOT NULL AND deleted_at IS NULL
-	   AND created_at >= now() - make_interval(days => $1)
-) active_spaces
-JOIN spaces sp ON sp.id = active_spaces.space_id AND sp.deleted_at IS NULL
-LIMIT 100`, recentDays)
+		spaceIDs, err := gen.New(dbPool.Reader).ListDigestActiveSpaceIDs(ctx, int32(recentDays))
 		if err != nil {
 			slog.Warn("task:digest:generate: active space scan failed", "error", err)
 			return nil
 		}
-		var spaceIDs []pgtype.UUID
-		for rows.Next() {
-			var sid pgtype.UUID
-			if err := rows.Scan(&sid); err == nil && sid.Valid {
-				spaceIDs = append(spaceIDs, sid)
-			}
-		}
-		rows.Close()
 
 		for _, sid := range spaceIDs {
 			if err := digestProcessor.GenerateEdition(ctx, sid); err != nil {
