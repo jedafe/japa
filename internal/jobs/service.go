@@ -355,20 +355,12 @@ func (s *Service) IsOrgMember(ctx context.Context, userID, orgID pgtype.UUID, al
 	if len(allowedRoles) == 0 {
 		return false, nil
 	}
-	// Build the ANY array literal safely from the allowed roles.
-	args := []any{userID, orgID}
-	query := `
-		SELECT EXISTS (
-			SELECT 1 FROM organization_members
-			WHERE user_id = $1 AND organization_id = $2
-			  AND role = ANY($3)
-		)`
-
-	args = append(args, allowedRoles)
-
-	var exists bool
-
-	if err := s.store.pool.Reader.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
+	exists, err := gen.New(s.store.pool.Reader).IsOrgMemberWithRoles(ctx, gen.IsOrgMemberWithRolesParams{
+		UserID:         userID,
+		OrganizationID: orgID,
+		Roles:          allowedRoles,
+	})
+	if err != nil {
 		return false, fmt.Errorf("jobs: is org member: %w", err)
 	}
 
@@ -395,46 +387,30 @@ type JobFieldOption struct {
 // /custom-field-groups is auth-gated so guests can't reach the definitions
 // through the admin surface.
 func (s *Service) FieldOptions(ctx context.Context) (map[string][]JobFieldOption, error) {
-	rows, err := s.store.pool.Reader.Query(ctx, `
-		SELECT cf.key, cf.options
-		FROM custom_fields cf
-		JOIN custom_field_groups g ON g.id = cf.group_id
-		WHERE g.slug = 'job_listing_fields' AND cf.field_type = 'select'`)
+	rows, err := gen.New(s.store.pool.Reader).ListJobFieldSelectOptions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: field options: %w", err)
 	}
-	defer rows.Close()
 
 	out := make(map[string][]JobFieldOption)
-	for rows.Next() {
-		var (
-			key     string
-			options []byte
-		)
-		if err := rows.Scan(&key, &options); err != nil {
-			return nil, fmt.Errorf("jobs: field options: scan: %w", err)
-		}
+	for _, r := range rows {
 		var opts []JobFieldOption
-		if err := json.Unmarshal(options, &opts); err == nil && len(opts) > 0 {
-			out[key] = opts
+		if err := json.Unmarshal(r.Options, &opts); err == nil && len(opts) > 0 {
+			out[r.Key] = opts
 		}
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // JobBelongsToOrg returns true if the job (content) is a job_listing in the
 // platform owned by orgID. Used to authorize application routes so a caller
 // cannot reach a job's applications through a different org's ID (JOBS-012).
 func (s *Service) JobBelongsToOrg(ctx context.Context, jobID, orgID pgtype.UUID) (bool, error) {
-	var exists bool
-
-	err := s.store.pool.Reader.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM contents
-			WHERE id = $1 AND organization_id = $2
-			  AND content_type = 'job_listing' AND deleted_at IS NULL
-		)`, jobID, orgID).Scan(&exists)
+	exists, err := gen.New(s.store.pool.Reader).JobBelongsToOrg(ctx, gen.JobBelongsToOrgParams{
+		ID:             jobID,
+		OrganizationID: orgID,
+	})
 	if err != nil {
 		return false, fmt.Errorf("jobs: job belongs to org: %w", err)
 	}
@@ -459,213 +435,28 @@ func (s *Service) FindJobs(ctx context.Context, filters JobFilters) ([]JobResult
 
 	offset := (filters.Page - 1) * filters.Limit
 
-	var (
-		clauses []string
-		args    []any
-		argIdx  = 1
-	)
-
-	// Base clauses — platform + content_type + published + not soft-deleted.
-	// custom_field_values is EAV (field_id → custom_fields.id, entity_type,
-	// entity_id); filters join through custom_fields to resolve the key.
-	// By default listings whose application_deadline is past are hidden;
-	// ?include_expired=true disables that clause (J10).
-	clauses = append(
-		clauses,
-		"c.content_type = 'job_listing'",
-		"c.status = 'published'",
-		"c.deleted_at IS NULL",
-	)
-	if !filters.IncludeExpired {
-		clauses = append(clauses, `
-			NOT EXISTS (
-				SELECT 1 FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'application_deadline'
-				  AND (
-					cfv.value_date < now()
-					OR CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
-					        THEN cfv.value_text::timestamptz END < now()
-				  )
-			)`)
+	q := gen.New(s.store.pool.Reader)
+	params := gen.FindJobsParams{
+		IncludeExpired:  filters.IncludeExpired,
+		Q:               filters.Q,
+		Country:         filters.Country,
+		JobType:         filters.JobType,
+		LocationType:    filters.LocationType,
+		VisaSponsorship: filters.VisaSponsorship,
+		Sort:            filters.Sort,
+		Lim:             int32(filters.Limit), //nolint:gosec // G115: bounded by caller
+		Off:             int32(offset),        //nolint:gosec // G115: bounded
 	}
 
-	argIdx = 1
-
-	if filters.Q != "" {
-		// Match title and body — title-only search missed listings whose
-		// role terms live in the description.
-		clauses = append(clauses, fmt.Sprintf("(c.title ILIKE $%d OR c.body ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+filters.Q+"%")
-		argIdx++
-	}
-
-	// custom_field_values filters are applied via EXISTS subqueries so each
-	// filter is independent. Each joins custom_fields to resolve the key and
-	// scopes by platform to avoid cross-platform field-id collision.
-	if filters.Country != "" {
-		clauses = append(clauses, fmt.Sprintf(`
-			EXISTS (
-				SELECT 1 FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'country'
-				  AND cfv.value_text = $%d
-			)`, argIdx))
-
-		args = append(args, filters.Country)
-		argIdx++
-	}
-
-	if filters.JobType != "" {
-		clauses = append(clauses, fmt.Sprintf(`
-			EXISTS (
-				SELECT 1 FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'job_type'
-				  AND cfv.value_text = $%d
-			)`, argIdx))
-
-		args = append(args, filters.JobType)
-		argIdx++
-	}
-
-	if filters.LocationType != "" {
-		clauses = append(clauses, fmt.Sprintf(`
-			EXISTS (
-				SELECT 1 FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'location_type'
-				  AND cfv.value_text = $%d
-			)`, argIdx))
-
-		args = append(args, filters.LocationType)
-		argIdx++
-	}
-
-	if filters.VisaSponsorship != nil {
-		clauses = append(clauses, fmt.Sprintf(`
-			EXISTS (
-				SELECT 1 FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'visa_sponsorship'
-				  AND cfv.value_bool = $%d
-			)`, argIdx))
-
-		args = append(args, *filters.VisaSponsorship)
-		argIdx++
-	}
-
-	// Sort order — default to newest.
-	orderClause := "c.published_at DESC NULLS LAST"
-
-	switch filters.Sort {
-	case "deadline_asc":
-		// Join to the application_deadline custom field value for sorting.
-		orderClause = "deadline_val ASC NULLS LAST"
-	case "salary_desc":
-		// Join to the salary_max custom field value for sorting.
-		orderClause = "salary_val DESC NULLS LAST"
-	case "newest":
-		orderClause = "c.published_at DESC NULLS LAST"
-	default:
-		orderClause = "c.published_at DESC NULLS LAST"
-	}
-
-	// Optional LEFT JOINs for sort columns. Each joins custom_fields to
-	// resolve the key (EAV schema).
-	deadlineJoin := ""
-	if filters.Sort == "deadline_asc" {
-		deadlineJoin = `
-			LEFT JOIN LATERAL (
-				SELECT cfv.value_text AS deadline_val
-				FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'application_deadline'
-				LIMIT 1
-			) dl ON true`
-	}
-
-	salaryJoin := ""
-	if filters.Sort == "salary_desc" {
-		salaryJoin = `
-			LEFT JOIN LATERAL (
-				SELECT cfv.value_number AS salary_val
-				FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'salary_max'
-				LIMIT 1
-			) sl ON true`
-	}
-
-	whereClause := strings.Join(clauses, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// Count query (no limit/offset).
-	countSQL := "\n\t\tSELECT COUNT(*) FROM contents c\n\t\tWHERE " + whereClause
-
-	// Data query with field value extraction via JSON aggregation. The
-	// aggregation joins custom_fields to resolve the key (EAV schema).
-	// Org/user/media LEFT JOINs resolve the poster block (avatar/name/link
-	// fallback for finder cards) in one round-trip.
-	dataSQL := fmt.Sprintf(`
-		SELECT
-			c.id, c.title, c.slug, c.intel_record_id, substring(c.body from 1 for 300),
-			COALESCE(
-				(SELECT json_object_agg(cf.key,
-					CASE
-						WHEN cfv.value_text IS NOT NULL THEN cfv.value_text
-						WHEN cfv.value_number IS NOT NULL THEN cfv.value_number::text
-						WHEN cfv.value_bool IS NOT NULL THEN cfv.value_bool::text
-						ELSE ''
-					END
-				) FROM custom_field_values cfv
-				  JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				  WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				),
-				'{}'::json
-			) AS field_values,
-			c.published_at,
-			(SELECT COUNT(*) FROM job_applications ja
-				WHERE ja.job_id = c.id AND ja.status <> 'withdrawn') AS applicant_count,
-			c.organization_id, o.slug, o.name, o.verified, o.website_url,
-			om.storage_bucket, om.storage_path,
-			c.author_id, u.username, up.display_name, up.avatar_url
-		FROM contents c
-		LEFT JOIN organizations o ON o.id = c.organization_id
-		LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
-		LEFT JOIN users u ON u.id = c.author_id
-		LEFT JOIN user_profiles up ON up.user_id = c.author_id
-		%s
-		%s
-		WHERE %s
-		ORDER BY %s
-		LIMIT $%d OFFSET $%d`,
-		deadlineJoin, salaryJoin, whereClause, orderClause, argIdx, argIdx+1)
-
-	args = append(args, filters.Limit, offset)
-
-	pool := s.store.pool.Reader
-
-	// Execute count query.
-	var total int64
-	if err := pool.QueryRow(ctx, countSQL, args[:len(args)-2]...).Scan(&total); err != nil {
+	total, err := q.CountFindJobs(ctx, gen.CountFindJobsParams{
+		IncludeExpired:  params.IncludeExpired,
+		Q:               params.Q,
+		Country:         params.Country,
+		JobType:         params.JobType,
+		LocationType:    params.LocationType,
+		VisaSponsorship: params.VisaSponsorship,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("jobs: find: count: %w", err)
 	}
 
@@ -673,78 +464,36 @@ func (s *Service) FindJobs(ctx context.Context, filters JobFilters) ([]JobResult
 		return []JobResult{}, 0, nil
 	}
 
-	// Execute data query.
-	rows, err := pool.Query(ctx, dataSQL, args...)
+	rows, err := q.FindJobs(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("jobs: find: query: %w", err)
 	}
-	defer rows.Close()
 
-	results := make([]JobResult, 0)
-
-	for rows.Next() {
-		var (
-			id            pgtype.UUID
-			title         string
-			slug          string
-			intelRecordID pgtype.UUID
-			body          *string
-			fieldValues   []byte
-			publishedAt   pgtype.Timestamptz
-			appCount      int64
-			orgID         pgtype.UUID
-			orgSlug       *string
-			orgName       *string
-			orgVerified   *bool
-			orgWebsite    *string
-			logoBucket    *string
-			logoPath      *string
-			authorID      pgtype.UUID
-			username      *string
-			displayName   *string
-			avatarURL     *string
-		)
-
-		if err := rows.Scan(
-			&id, &title, &slug, &intelRecordID, &body, &fieldValues, &publishedAt,
-			&appCount,
-			&orgID, &orgSlug, &orgName, &orgVerified, &orgWebsite,
-			&logoBucket, &logoPath,
-			&authorID, &username, &displayName, &avatarURL,
-		); err != nil {
-			return nil, 0, fmt.Errorf("jobs: find: scan: %w", err)
-		}
-
+	results := make([]JobResult, 0, len(rows))
+	for _, row := range rows {
 		fvMap := make(map[string]string)
-		if len(fieldValues) > 0 {
-			_ = json.Unmarshal(fieldValues, &fvMap)
+		if len(row.FieldValues) > 0 {
+			_ = json.Unmarshal(row.FieldValues, &fvMap)
 		}
 
 		publishedStr := ""
-		if publishedAt.Valid {
-			publishedStr = publishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
+		if row.PublishedAt.Valid {
+			publishedStr = row.PublishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
 		}
 
-		bodyStr := ""
-		if body != nil {
-			bodyStr = *body
-		}
+		bodyStr := row.BodyExcerpt
 
 		results = append(results, JobResult{
-			ID:             id.String(),
-			Title:          title,
-			Slug:           slug,
+			ID:             row.ID.String(),
+			Title:          row.Title,
+			Slug:           row.Slug,
 			Summary:        deriveSummary(bodyStr),
 			FieldValues:    fvMap,
 			PublishedAt:    publishedStr,
-			ApplicantCount: appCount,
-			Poster:         jobPosterFromRow(orgID, authorID, orgSlug, orgName, orgVerified, orgWebsite, logoBucket, logoPath, username, displayName, avatarURL),
-			intelRecordID:  intelRecordID,
+			ApplicantCount: row.ApplicantCount,
+			Poster:         jobPosterFromRow(row.OrganizationID, row.AuthorID, row.OrgSlug, row.OrgName, row.OrgVerified, row.OrgWebsite, row.LogoBucket, row.LogoPath, row.Username, row.DisplayName, row.AvatarUrl),
+			intelRecordID:  row.IntelRecordID,
 		})
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("jobs: find: rows: %w", err)
 	}
 
 	recordIDs := make([]pgtype.UUID, 0, len(results))
@@ -774,6 +523,8 @@ func (s *Service) FindJobs(ctx context.Context, filters JobFilters) ([]JobResult
 
 	return results, total, nil
 }
+
+func strPtrJobs(v string) *string { return &v }
 
 // jobPosterFromRow builds the poster block for a listing: the owning
 // organization when set, else the author user. Returns nil when neither
@@ -830,42 +581,6 @@ func jobPosterFromRow(
 
 // GetJobDetail returns a single job listing with all its custom field values.
 func (s *Service) GetJobDetail(ctx context.Context, slug string) (JobDetail, error) {
-	query := `
-		SELECT
-			c.id, c.title, c.slug, c.body, c.organization_id, c.intel_record_id,
-			COALESCE(
-				(SELECT json_object_agg(cf.key,
-					CASE
-						WHEN cfv.value_text IS NOT NULL THEN cfv.value_text
-						WHEN cfv.value_number IS NOT NULL THEN cfv.value_number::text
-						WHEN cfv.value_bool IS NOT NULL THEN cfv.value_bool::text
-						ELSE ''
-					END
-				) FROM custom_field_values cfv
-				  JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				  WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				),
-				'{}'::json
-			) AS field_values,
-			c.published_at,
-			c.seo_indexable, c.visibility,
-			c.author_id,
-			o.slug, o.name, o.verified, o.website_url,
-			om.storage_bucket, om.storage_path,
-			u.username, up.display_name, up.avatar_url,
-			(SELECT COUNT(*) FROM job_applications ja
-				WHERE ja.job_id = c.id AND ja.status <> 'withdrawn') AS applicant_count
-		FROM contents c
-		LEFT JOIN organizations o ON o.id = c.organization_id
-		LEFT JOIN media om ON om.id = o.logo_media_id AND om.deleted_at IS NULL
-		LEFT JOIN users u ON u.id = c.author_id
-		LEFT JOIN user_profiles up ON up.user_id = c.author_id
-		WHERE c.content_type = 'job_listing'
-		  AND c.status = 'published'
-		  AND c.deleted_at IS NULL
-		  AND c.slug = $1
-		LIMIT 1`
 
 	var (
 		id            pgtype.UUID
@@ -891,15 +606,7 @@ func (s *Service) GetJobDetail(ctx context.Context, slug string) (JobDetail, err
 		appCount      int64
 	)
 
-	err := s.store.pool.Reader.QueryRow(ctx, query, slug).Scan(
-		&id, &title, &slugOut, &body, &orgID, &intelRecordID, &fieldValues, &publishedAt,
-		&seoIndexable, &visibility,
-		&authorID,
-		&orgSlug, &orgName, &orgVerified, &orgWebsite,
-		&logoBucket, &logoPath,
-		&username, &displayName, &avatarURL,
-		&appCount,
-	)
+	row, err := gen.New(s.store.pool.Reader).GetJobDetailBySlug(ctx, slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return JobDetail{}, ErrJobNotFound
@@ -907,6 +614,18 @@ func (s *Service) GetJobDetail(ctx context.Context, slug string) (JobDetail, err
 
 		return JobDetail{}, fmt.Errorf("jobs: get job detail: %w", err)
 	}
+
+	id, title, slugOut = row.ID, row.Title, row.Slug
+	body = strPtrJobs(row.Body)
+	orgID, intelRecordID = row.OrganizationID, row.IntelRecordID
+	fieldValues = []byte(row.FieldValues)
+	publishedAt = row.PublishedAt
+	seoIndexable, visibility = row.SeoIndexable, row.Visibility
+	authorID = row.AuthorID
+	orgSlug, orgName, orgVerified, orgWebsite = row.OrgSlug, row.OrgName, row.OrgVerified, row.OrgWebsite
+	logoBucket, logoPath = row.LogoBucket, row.LogoPath
+	username, displayName, avatarURL = row.Username, row.DisplayName, row.AvatarUrl
+	appCount = row.ApplicantCount
 
 	fvMap := make(map[string]string)
 	if len(fieldValues) > 0 {
@@ -1117,42 +836,10 @@ func (s *Service) ListOrgJobs(ctx context.Context, orgID pgtype.UUID, page, limi
 
 	offset := (page - 1) * limit
 
-	countSQL := `
-		SELECT COUNT(*) FROM contents c
-		WHERE c.organization_id = $1
-		  AND c.content_type = 'job_listing' AND c.status = 'published'
-		  AND c.deleted_at IS NULL`
+	q := gen.New(s.store.pool.Reader)
 
-	dataSQL := `
-		SELECT
-			c.id, c.title, c.slug,
-			COALESCE(
-				(SELECT json_object_agg(cf.key,
-					CASE
-						WHEN cfv.value_text IS NOT NULL THEN cfv.value_text
-						WHEN cfv.value_number IS NOT NULL THEN cfv.value_number::text
-						WHEN cfv.value_bool IS NOT NULL THEN cfv.value_bool::text
-						ELSE ''
-					END
-				) FROM custom_field_values cfv
-				  JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				  WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				),
-				'{}'::json
-			) AS field_values,
-			c.published_at
-		FROM contents c
-		WHERE c.organization_id = $1
-		  AND c.content_type = 'job_listing' AND c.status = 'published'
-		  AND c.deleted_at IS NULL
-		ORDER BY c.published_at DESC NULLS LAST
-		LIMIT $2 OFFSET $3`
-
-	pool := s.store.pool.Reader
-
-	var total int64
-	if err := pool.QueryRow(ctx, countSQL, orgID).Scan(&total); err != nil {
+	total, err := q.CountOrgJobs(ctx, orgID)
+	if err != nil {
 		return nil, 0, fmt.Errorf("jobs: list org jobs: count: %w", err)
 	}
 
@@ -1160,49 +847,36 @@ func (s *Service) ListOrgJobs(ctx context.Context, orgID pgtype.UUID, page, limi
 		return []JobResult{}, 0, nil
 	}
 
-	rows, err := pool.Query(ctx, dataSQL, orgID, limit, offset)
+	rows, err := q.ListOrgJobs(ctx, gen.ListOrgJobsParams{
+		OrganizationID: orgID,
+		Lim:            int32(limit),  //nolint:gosec // G115: bounded
+		Off:            int32(offset), //nolint:gosec // G115: bounded
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("jobs: list org jobs: query: %w", err)
 	}
-	defer rows.Close()
 
-	results := make([]JobResult, 0)
+	results := make([]JobResult, 0, len(rows))
 
-	for rows.Next() {
-		var (
-			id          pgtype.UUID
-			title       string
-			slug        string
-			fieldValues []byte
-			publishedAt pgtype.Timestamptz
-		)
-
-		if err := rows.Scan(&id, &title, &slug, &fieldValues, &publishedAt); err != nil {
-			return nil, 0, fmt.Errorf("jobs: list org jobs: scan: %w", err)
-		}
-
+	for _, row := range rows {
 		fvMap := make(map[string]string)
-		if len(fieldValues) > 0 {
-			_ = json.Unmarshal(fieldValues, &fvMap)
+		if len(row.FieldValues) > 0 {
+			_ = json.Unmarshal(row.FieldValues, &fvMap)
 		}
 
 		publishedStr := ""
-		if publishedAt.Valid {
-			publishedStr = publishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
+		if row.PublishedAt.Valid {
+			publishedStr = row.PublishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
 		}
 
 		results = append(results, JobResult{
-			ID:          id.String(),
-			Title:       title,
-			Slug:        slug,
+			ID:          row.ID.String(),
+			Title:       row.Title,
+			Slug:        row.Slug,
 			Summary:     "",
 			FieldValues: fvMap,
 			PublishedAt: publishedStr,
 		})
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("jobs: list org jobs: rows: %w", err)
 	}
 
 	return results, total, nil
@@ -1234,7 +908,7 @@ func (s *Service) CreateJobListing(ctx context.Context, orgID, authorID pgtype.U
 		}
 	}
 
-	var publishedExpr any = "now()"
+	var publishedExpr pgtype.Timestamptz
 
 	var publishedStr string
 
@@ -1274,11 +948,15 @@ func (s *Service) CreateJobListing(ctx context.Context, orgID, authorID pgtype.U
 			trySlug = slugpkg.WithSuffixText(slug, uuid.NewString()[:8])
 		}
 
-		err = s.store.pool.Writer.QueryRow(ctx, `
-			INSERT INTO contents (organization_id, author_id, content_type, title, slug, body, content_hash, status, published_at)
-			VALUES ($1, $2, 'job_listing', $3, $4, $5, $6, 'published', $7)
-			RETURNING id`,
-			orgID, authorID, title, trySlug, body, contentHash, publishedExpr).Scan(&contentID)
+		contentID, err = gen.New(s.store.pool.Writer).InsertJobListingContent(ctx, gen.InsertJobListingContentParams{
+			OrganizationID: orgID,
+			AuthorID:       authorID,
+			Title:          title,
+			Slug:           trySlug,
+			Body:           body,
+			ContentHash:    contentHash,
+			PublishedAt:    publishedExpr,
+		})
 		if err == nil {
 			slug = trySlug
 			break
@@ -1327,44 +1005,11 @@ func (s *Service) CreateJobListing(ctx context.Context, orgID, authorID pgtype.U
 // platform and organization. Used by the public update flow to verify ownership
 // and to re-fetch the updated row.
 func (s *Service) GetJobByID(ctx context.Context, orgID, jobID pgtype.UUID) (JobDetail, error) {
-	query := `
-		SELECT
-			c.id, c.title, c.slug, c.body,
-			COALESCE(
-				(SELECT json_object_agg(cf.key,
-					CASE
-						WHEN cfv.value_text IS NOT NULL THEN cfv.value_text
-						WHEN cfv.value_number IS NOT NULL THEN cfv.value_number::text
-						WHEN cfv.value_bool IS NOT NULL THEN cfv.value_bool::text
-						ELSE ''
-					END
-				) FROM custom_field_values cfv
-				  JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				  WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				),
-				'{}'::json
-			) AS field_values,
-			c.published_at
-		FROM contents c
-		WHERE c.organization_id = $1
-		  AND c.id = $2
-		  AND c.content_type = 'job_listing'
-		  AND c.deleted_at IS NULL
-		LIMIT 1`
 
-	var (
-		id          pgtype.UUID
-		title       string
-		slugOut     string
-		body        *string
-		fieldValues []byte
-		publishedAt pgtype.Timestamptz
-	)
-
-	err := s.store.pool.Writer.QueryRow(ctx, query, orgID, jobID).Scan(
-		&id, &title, &slugOut, &body, &fieldValues, &publishedAt,
-	)
+	row, err := gen.New(s.store.pool.Writer).GetOrgJobByID(ctx, gen.GetOrgJobByIDParams{
+		OrganizationID: orgID,
+		ID:             jobID,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return JobDetail{}, pgx.ErrNoRows
@@ -1374,24 +1019,21 @@ func (s *Service) GetJobByID(ctx context.Context, orgID, jobID pgtype.UUID) (Job
 	}
 
 	fvMap := make(map[string]string)
-	if len(fieldValues) > 0 {
-		_ = json.Unmarshal(fieldValues, &fvMap)
+	if len(row.FieldValues) > 0 {
+		_ = json.Unmarshal(row.FieldValues, &fvMap)
 	}
 
-	bodyStr := ""
-	if body != nil {
-		bodyStr = *body
-	}
+	bodyStr := row.Body
 
 	publishedStr := ""
-	if publishedAt.Valid {
-		publishedStr = publishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
+	if row.PublishedAt.Valid {
+		publishedStr = row.PublishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
 	}
 
 	return JobDetail{
-		ID:             id.String(),
-		Title:          title,
-		Slug:           slugOut,
+		ID:             row.ID.String(),
+		Title:          row.Title,
+		Slug:           row.Slug,
 		Summary:        deriveSummary(bodyStr),
 		Body:           bodyStr,
 		FieldValues:    fvMap,
@@ -1486,30 +1128,18 @@ func (s *Service) UpdateJobListing(ctx context.Context, orgID, jobID, callerID p
 		contentHash = &h
 	}
 
-	setParts := []string{"updated_at = now()", "title = $2", "slug = $3", "body = $4", "content_hash = $5"}
-	args := []any{jobID, title, slug, body, contentHash}
-	argIdx := 6
-
-	if publishedAt.Valid {
-		setParts = append(setParts, fmt.Sprintf("published_at = $%d", argIdx))
-		args = append(args, publishedAt)
-		argIdx++
-	}
-
-	// Add the organization predicate last so the UPDATE can only touch rows
-	// that belong to the caller's org.
-	orgIdx := argIdx
-
-	args = append(args, orgID)
-	argIdx++
-
-	query := fmt.Sprintf(`
-		UPDATE contents SET %s
-		WHERE id = $1 AND organization_id = $%d
-		  AND content_type = 'job_listing' AND deleted_at IS NULL`,
-		strings.Join(setParts, ", "), orgIdx)
-
-	cmd, err := s.store.pool.Writer.Exec(ctx, query, args...)
+	// published_at rides the COALESCE arm: invalid (unset) means keep the
+	// existing value — the pre-conversion conditional SET part. narg types
+	// as pgtype.Timestamptz whose Valid bit carries exactly that.
+	rows, err := gen.New(s.store.pool.Writer).UpdateJobListingContent(ctx, gen.UpdateJobListingContentParams{
+		Title:          title,
+		Slug:           slug,
+		Body:           body,
+		ContentHash:    contentHash,
+		PublishedAt:    publishedAt,
+		OrganizationID: orgID,
+		ID:             jobID,
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -1519,7 +1149,7 @@ func (s *Service) UpdateJobListing(ctx context.Context, orgID, jobID, callerID p
 		return JobDetail{}, fmt.Errorf("jobs: update listing: update content: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rows == 0 {
 		return JobDetail{}, pgx.ErrNoRows
 	}
 
@@ -1764,14 +1394,10 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 	// job_listing_fields group) so PATCH callers can unset e.g. salary_max.
 	// Without this, cleared values persist forever (JOBS clear-on-empty).
 	if value == "" {
-		_, err := s.store.pool.Writer.Exec(ctx, `
-			DELETE FROM custom_field_values cfv
-			USING custom_fields cf
-			WHERE cf.id = cfv.field_id
-			  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-			  AND cf.key = $2
-			  AND cfv.entity_type = 'content' AND cfv.entity_id = $1`,
-			contentID, key)
+		err := gen.New(s.store.pool.Writer).DeleteJobFieldValue(ctx, gen.DeleteJobFieldValueParams{
+			Key:      key,
+			EntityID: contentID,
+		})
 		if err != nil {
 			return fmt.Errorf("jobs: field value delete %s: %w", key, err)
 		}
@@ -1803,50 +1429,29 @@ func (s *Service) upsertJobFieldValue(ctx context.Context, contentID pgtype.UUID
 	switch ft {
 	case fieldTypeBoolean:
 		b := parseJobBool(value)
-		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool, source)
-			SELECT cf.id, 'content', $1, $3, 'community'
-			FROM custom_fields cf
-			WHERE cf.key = $2
-			  AND EXISTS (
-				SELECT 1 FROM contents c
-				WHERE c.id = $1 AND c.content_type = 'job_listing'
-			  )
-			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_bool = $3, source = EXCLUDED.source, updated_at = now()`,
-			contentID, key, b); err != nil {
+		if err := gen.New(s.store.pool.Writer).UpsertJobFieldValueBool(ctx, gen.UpsertJobFieldValueBoolParams{
+			EntityID:  contentID,
+			Key:       key,
+			ValueBool: &b,
+		}); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
 	case fieldTypeNumber:
-		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_number, source)
-			SELECT cf.id, 'content', $1, $3::numeric, 'community'
-			FROM custom_fields cf
-			WHERE cf.key = $2
-			  AND EXISTS (
-				SELECT 1 FROM contents c
-				WHERE c.id = $1 AND c.content_type = 'job_listing'
-			  )
-			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_number = $3::numeric, source = EXCLUDED.source, updated_at = now()`,
-			contentID, key, value); err != nil {
+		if err := gen.New(s.store.pool.Writer).UpsertJobFieldValueNumber(ctx, gen.UpsertJobFieldValueNumberParams{
+			EntityID:  contentID,
+			Key:       key,
+			ValueText: value,
+		}); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
 	default:
-		if _, err := s.store.pool.Writer.Exec(ctx, `
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text, source)
-			SELECT cf.id, 'content', $1, $3, 'community'
-			FROM custom_fields cf
-			WHERE cf.key = $2
-			  AND EXISTS (
-				SELECT 1 FROM contents c
-				WHERE c.id = $1 AND c.content_type = 'job_listing'
-			  )
-			ON CONFLICT (field_id, entity_type, entity_id)
-			DO UPDATE SET value_text = $3, source = EXCLUDED.source, updated_at = now()`,
-			contentID, key, value); err != nil {
+		if err := gen.New(s.store.pool.Writer).UpsertJobFieldValueText(ctx, gen.UpsertJobFieldValueTextParams{
+			EntityID:  contentID,
+			Key:       key,
+			ValueText: &value,
+		}); err != nil {
 			slog.Warn("jobs: field value upsert failed", "field_key", key, "error", err)
 			return fmt.Errorf("jobs: field value upsert %s: %w", key, err)
 		}
@@ -1868,29 +1473,14 @@ func (s *Service) ApplyToJob(ctx context.Context, jobID, applicantID pgtype.UUID
 		deadlineHit bool
 	)
 
-	err := s.store.pool.Reader.QueryRow(ctx, `
-		SELECT c.status,
-			EXISTS (
-				SELECT 1 FROM custom_field_values cfv
-				JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				  AND cf.key = 'application_deadline'
-				  AND (
-					cfv.value_date < now()
-					OR CASE WHEN cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
-					        THEN cfv.value_text::timestamptz END < now()
-				  )
-			)
-		FROM contents c
-		WHERE c.id = $1 AND c.content_type = 'job_listing' AND c.deleted_at IS NULL`,
-		jobID).Scan(&status, &deadlineHit)
+	gate, err := gen.New(s.store.pool.Reader).GetJobApplicationGate(ctx, jobID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return gen.JobApplication{}, ErrJobNotFound
 		}
 		return gen.JobApplication{}, fmt.Errorf("jobs: apply: job lookup: %w", err)
 	}
+	status, deadlineHit = gate.Status, gate.DeadlineHit
 
 	if status != "published" || deadlineHit {
 		return gen.JobApplication{}, ErrJobNotOpen
@@ -1902,10 +1492,7 @@ func (s *Service) ApplyToJob(ctx context.Context, jobID, applicantID pgtype.UUID
 		// The submission must belong to the caller — otherwise an applicant
 		// could attach someone else's form submission (CV/cover letter PII)
 		// to their own application for the employer to read.
-		var owner pgtype.UUID
-		err := s.store.pool.Reader.QueryRow(ctx, `
-			SELECT user_id FROM form_submissions WHERE id = $1`,
-			*submissionID).Scan(&owner)
+		owner, err := gen.New(s.store.pool.Reader).GetFormSubmissionOwner(ctx, pgtype.UUID{Bytes: *submissionID, Valid: true})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return gen.JobApplication{}, fmt.Errorf("%w: submission does not exist", ErrInvalidFieldValue)
@@ -1959,18 +1546,10 @@ func (s *Service) ViewerApplicationForJob(ctx context.Context, jobID, applicantI
 
 // findExistingApplication looks up an existing application for the user+job.
 func (s *Service) findExistingApplication(ctx context.Context, jobID, applicantID pgtype.UUID) (gen.JobApplication, error) {
-	query := `
-		SELECT id, job_id, applicant_id, submission_id, status, employer_notes, applied_at, status_updated_at
-		FROM job_applications
-		WHERE job_id = $1 AND applicant_id = $2
-		LIMIT 1`
-
-	var app gen.JobApplication
-
-	err := s.store.pool.Reader.QueryRow(ctx, query, jobID, applicantID).Scan(
-		&app.ID, &app.JobID, &app.ApplicantID, &app.SubmissionID,
-		&app.Status, &app.EmployerNotes, &app.AppliedAt, &app.StatusUpdatedAt,
-	)
+	app, err := gen.New(s.store.pool.Reader).FindJobApplication(ctx, gen.FindJobApplicationParams{
+		JobID:       jobID,
+		ApplicantID: applicantID,
+	})
 	if err != nil {
 		return gen.JobApplication{}, err
 	}
@@ -2153,34 +1732,29 @@ func (s *Service) AdminListJobs(ctx context.Context, status, q, sort, sortDir st
 
 	offset := (page - 1) * limit
 
-	// Build the WHERE clause — always platform + content_type + not
-	// soft-deleted, optionally status. Admin can see archived listings via
-	// the status filter; soft-deleted rows are excluded entirely.
-	whereClause := "c.content_type = 'job_listing' AND c.deleted_at IS NULL"
-	args := []any{}
-
-	argIdx := 1
-	if status != "" {
-		whereClause += fmt.Sprintf(" AND c.status = $%d", argIdx)
-
-		args = append(args, status)
-		argIdx++
+	// Canonicalize the whitelist-validated sort into a 'col:dir' key —
+	// unknown sorts collapse to the empty key whose arms all skip, leaving
+	// the trailing created_at DESC fallback exactly as before.
+	sortKey := ""
+	if _, ok := map[string]bool{"title": true, "status": true, "created_at": true}[sort]; ok {
+		dir := "asc"
+		if sortDir == "desc" {
+			dir = "desc"
+		}
+		sortKey = sort + ":" + dir
 	}
 
-	// Admin DataTable search box sends ?q= — filter on title (JOBS-017).
-	if q != "" {
-		whereClause += fmt.Sprintf(" AND c.title ILIKE $%d", argIdx)
-
-		args = append(args, "%"+q+"%")
-		argIdx++
+	qry := gen.New(s.store.pool.Reader)
+	params := gen.AdminListJobsParams{
+		Status:  status,
+		Q:       q,
+		SortKey: sortKey,
+		Lim:     int32(limit),  //nolint:gosec // G115: bounded
+		Off:     int32(offset), //nolint:gosec // G115: bounded
 	}
 
-	// Count query.
-	countSQL := "SELECT COUNT(*) FROM contents c WHERE " + whereClause
-
-	var total int64
-
-	if err := s.store.pool.Reader.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+	total, err := qry.CountAdminJobs(ctx, gen.CountAdminJobsParams{Status: status, Q: q})
+	if err != nil {
 		return nil, 0, fmt.Errorf("jobs: admin list jobs: count: %w", err)
 	}
 
@@ -2188,131 +1762,50 @@ func (s *Service) AdminListJobs(ctx context.Context, status, q, sort, sortDir st
 		return []AdminJobListing{}, 0, nil
 	}
 
-	// Sortable columns are allowlisted — never interpolate the raw sort
-	// param into SQL. Unknown sorts fall back to newest-first so an out-
-	// of-contract value degrades gracefully instead of 500ing.
-	orderClause := " ORDER BY c.created_at DESC"
-	if col, ok := map[string]string{
-		"title":      "c.title",
-		"status":     "c.status",
-		"created_at": "c.created_at",
-	}[sort]; ok {
-		dir := "ASC"
-		if sortDir == "desc" {
-			dir = "DESC"
-		}
-		orderClause = fmt.Sprintf(" ORDER BY %s %s, c.created_at DESC", col, dir)
-	}
-
-	// Data query — extract field values via JSON aggregation, joining
-	// custom_field_values → custom_fields to resolve the field key. The
-	// is_featured flag is read from the same join.
-	dataSQL := fmt.Sprintf(`
-		SELECT
-			c.id, c.title, c.slug, c.body, c.status,
-			COALESCE(
-				(SELECT cfv.value_bool
-				 FROM custom_field_values cfv
-				 JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				 WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id
-				   AND cf.key = 'is_featured'
-				 LIMIT 1),
-				false
-			) AS is_featured,
-			c.organization_id, c.author_id,
-			COALESCE(
-				(SELECT json_object_agg(cf.key,
-					CASE
-						WHEN cfv.value_text IS NOT NULL THEN cfv.value_text
-						WHEN cfv.value_number IS NOT NULL THEN cfv.value_number::text
-						WHEN cfv.value_bool IS NOT NULL THEN cfv.value_bool::text
-						ELSE ''
-					END
-				) FROM custom_field_values cfv
-				  JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-				  WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id),
-				'{}'::json
-			) AS field_values,
-			c.published_at, c.created_at
-		FROM contents c
-		WHERE %s
-		%s
-		LIMIT $%d OFFSET $%d`,
-		whereClause, orderClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.store.pool.Reader.Query(ctx, dataSQL, args...)
+	rows, err := qry.AdminListJobs(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("jobs: admin list jobs: query: %w", err)
 	}
-	defer rows.Close()
 
-	results := make([]AdminJobListing, 0)
+	results := make([]AdminJobListing, 0, len(rows))
 
-	for rows.Next() {
-		var (
-			id            pgtype.UUID
-			title         string
-			slug          string
-			bodyStr       string
-			contentStatus string
-			isFeatured    bool
-			orgID         pgtype.UUID
-			authorID      pgtype.UUID
-			fieldValues   []byte
-			publishedAt   pgtype.Timestamptz
-			createdAt     pgtype.Timestamptz
-		)
-
-		if err := rows.Scan(&id, &title, &slug, &bodyStr, &contentStatus,
-			&isFeatured, &orgID, &authorID, &fieldValues,
-			&publishedAt, &createdAt); err != nil {
-			return nil, 0, fmt.Errorf("jobs: admin list jobs: scan: %w", err)
-		}
-
+	for _, row := range rows {
 		fvMap := make(map[string]string)
-		if len(fieldValues) > 0 {
-			_ = json.Unmarshal(fieldValues, &fvMap)
+		if len(row.FieldValues) > 0 {
+			_ = json.Unmarshal(row.FieldValues, &fvMap)
 		}
 
 		publishedStr := ""
-		if publishedAt.Valid {
-			publishedStr = publishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
+		if row.PublishedAt.Valid {
+			publishedStr = row.PublishedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
 		}
 
 		createdStr := ""
-		if createdAt.Valid {
-			createdStr = createdAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
+		if row.CreatedAt.Valid {
+			createdStr = row.CreatedAt.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
 		}
 
 		listing := AdminJobListing{
-			ID:          id.String(),
-			Title:       title,
-			Slug:        slug,
-			Summary:     deriveSummary(bodyStr),
-			Body:        bodyStr,
-			Status:      contentStatus,
-			IsFeatured:  isFeatured,
+			ID:          row.ID.String(),
+			Title:       row.Title,
+			Slug:        row.Slug,
+			Summary:     deriveSummary(row.Body),
+			Body:        row.Body,
+			Status:      row.Status,
+			IsFeatured:  row.IsFeatured,
 			FieldValues: fvMap,
 			PublishedAt: publishedStr,
 			CreatedAt:   createdStr,
 		}
-		if orgID.Valid {
-			listing.OrganizationID = orgID.String()
+		if row.OrganizationID.Valid {
+			listing.OrganizationID = row.OrganizationID.String()
 		}
 
-		if authorID.Valid {
-			listing.AuthorID = authorID.String()
+		if row.AuthorID.Valid {
+			listing.AuthorID = row.AuthorID.String()
 		}
 
 		results = append(results, listing)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("jobs: admin list jobs: rows: %w", err)
 	}
 
 	return results, total, nil
@@ -2322,35 +1815,18 @@ func (s *Service) AdminListJobs(ctx context.Context, status, q, sort, sortDir st
 // by content status (published, archived, draft) for a platform. Soft-deleted
 // rows are excluded so the counts match the admin list's deleted_at filter.
 func (s *Service) AdminJobStatusDistribution(ctx context.Context) (map[string]int64, error) {
-	query := `
-		SELECT status, COUNT(*) AS count
-		FROM contents
-		WHERE content_type = 'job_listing'
-		  AND deleted_at IS NULL
-		GROUP BY status
-		ORDER BY count DESC`
-
-	rows, err := s.store.pool.Reader.Query(ctx, query)
+	rows, err := gen.New(s.store.pool.Reader).AdminJobStatusDistribution(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: admin job status distribution: %w", err)
 	}
 
-	defer rows.Close()
-
 	dist := make(map[string]int64)
 
-	for rows.Next() {
-		var status string
-
-		var count int64
-		if err := rows.Scan(&status, &count); err != nil {
-			return nil, fmt.Errorf("jobs: admin job status distribution: scan: %w", err)
-		}
-
-		dist[status] = count
+	for _, row := range rows {
+		dist[row.Status] = row.Count
 	}
 
-	return dist, rows.Err()
+	return dist, nil
 }
 
 // AdminApplicationStatusDistribution returns the count of applications grouped
@@ -2404,12 +1880,8 @@ func (s *Service) ToggleFeature(ctx context.Context, jobID pgtype.UUID) (bool, e
 	// The upsert's WHERE EXISTS guard silently no-ops on missing ids and
 	// ON CONFLICT ignores it anyway — check existence + liveness up front so
 	// a missing/deleted listing gets a real 404 and cannot be featured.
-	var exists bool
-	if err := s.store.pool.Reader.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM contents
-			WHERE id = $1 AND content_type = 'job_listing' AND deleted_at IS NULL
-		)`, jobID).Scan(&exists); err != nil {
+	exists, err := gen.New(s.store.pool.Reader).JobListingExistsLive(ctx, jobID)
+	if err != nil {
 		return false, fmt.Errorf("jobs: toggle feature: exists: %w", err)
 	}
 
@@ -2419,22 +1891,7 @@ func (s *Service) ToggleFeature(ctx context.Context, jobID pgtype.UUID) (bool, e
 
 	// Read the current value — verify platform + content_type = job_listing.
 	// Join custom_field_values → custom_fields to resolve the field key.
-	var current bool
-
-	err := s.store.pool.Reader.QueryRow(ctx, `
-		SELECT COALESCE(
-			(SELECT cfv.value_bool
-			 FROM custom_field_values cfv
-			 JOIN custom_fields cf ON cf.id = cfv.field_id
-				  AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')
-			 JOIN contents c ON c.id = cfv.entity_id
-			 WHERE cfv.entity_type = 'content' AND cfv.entity_id = $1
-			   
-			   AND c.content_type = 'job_listing'
-			   AND cf.key = 'is_featured'
-			 LIMIT 1),
-			false
-		)`, jobID).Scan(&current)
+	current, err := gen.New(s.store.pool.Reader).GetJobFeaturedValue(ctx, jobID)
 	if err != nil {
 		return false, fmt.Errorf("jobs: toggle feature: read: %w", err)
 	}
@@ -2443,27 +1900,16 @@ func (s *Service) ToggleFeature(ctx context.Context, jobID pgtype.UUID) (bool, e
 
 	// Resolve the custom_fields.id for 'is_featured' in this platform, then
 	// upsert the custom_field_values row.
-	var fieldID pgtype.UUID
-
-	err = s.store.pool.Writer.QueryRow(ctx, `
-		SELECT cf.id FROM custom_fields cf
-		JOIN custom_field_groups g ON g.id = cf.group_id
-		WHERE g.slug = 'job_listing_fields' AND cf.key = 'is_featured'
-		LIMIT 1`).Scan(&fieldID)
+	fieldID, err := gen.New(s.store.pool.Writer).GetJobFeaturedFieldID(ctx)
 	if err != nil {
 		return false, fmt.Errorf("jobs: toggle feature: resolve field id: %w", err)
 	}
 
-	_, err = s.store.pool.Writer.Exec(ctx, `
-		INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_bool, source)
-		SELECT $1, 'content', $2, $3, 'admin'
-		WHERE EXISTS (
-			SELECT 1 FROM contents c
-			WHERE c.id = $2 AND c.content_type = 'job_listing'
-		)
-		ON CONFLICT (field_id, entity_type, entity_id)
-		DO UPDATE SET value_bool = $3, source = EXCLUDED.source, updated_at = now()`,
-		fieldID, jobID, newVal)
+	err = gen.New(s.store.pool.Writer).UpsertJobFeaturedValue(ctx, gen.UpsertJobFeaturedValueParams{
+		FieldID:   fieldID,
+		EntityID:  jobID,
+		ValueBool: &newVal,
+	})
 	if err != nil {
 		return false, fmt.Errorf("jobs: toggle feature: upsert: %w", err)
 	}
@@ -2493,54 +1939,32 @@ func (s *Service) AdminUpdateJob(ctx context.Context, jobID pgtype.UUID, title, 
 	// Fetch the slug before update so the edge purge can target the
 	// canonical detail URL (ADR-134) — this path writes contents directly.
 	var jobSlug string
-	if err := s.store.pool.Reader.QueryRow(ctx,
-		`SELECT slug FROM contents WHERE id = $1 AND content_type = 'job_listing'`, jobID,
-	).Scan(&jobSlug); err != nil {
+	if sl, err := gen.New(s.store.pool.Reader).GetJobSlugForPurge(ctx, jobID); err != nil {
 		slog.Warn("jobs: admin update: pre-update slug read failed — purge will send tags only",
 			"job_id", jobID.String(), "error", err)
+	} else {
+		jobSlug = sl
 	}
 
-	// Build the SET clause dynamically based on which fields are provided.
-	// summary is intentionally ignored — no such column (JOBS-004).
-	setParts := []string{"updated_at = now()"}
-	args := []interface{}{jobID}
-
-	argIdx := 2
-	if title != nil {
-		setParts = append(setParts, fmt.Sprintf("title = $%d", argIdx))
-		args = append(args, *title)
-		argIdx++
-	}
-
+	// summary is intentionally ignored — no such column (JOBS-004). Each
+	// provided field rides a COALESCE arm (nil = untouched); content_hash
+	// recomputes Go-side when body changes (Rule 12) and is NULL for empty
+	// bodies — the unique index is partial (WHERE content_hash IS NOT NULL).
+	var contentHash *string
 	if body != nil {
-		setParts = append(setParts, fmt.Sprintf("body = $%d", argIdx))
-		args = append(args, *body)
-		argIdx++
-		// Rule 12: recompute content_hash when body changes; NULL for empty
-		// bodies — the unique index is partial (WHERE content_hash IS NOT NULL).
-		setParts = append(setParts, fmt.Sprintf("content_hash = $%d", argIdx))
-
-		if strings.TrimSpace(*body) == "" {
-			args = append(args, nil)
-		} else {
-			args = append(args, content.ComputeContentHash(*body))
+		if strings.TrimSpace(*body) != "" {
+			h := content.ComputeContentHash(*body)
+			contentHash = &h
 		}
-
-		argIdx++
 	}
 
-	if status != nil {
-		setParts = append(setParts, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *status)
-		argIdx++
-	}
-
-	query := fmt.Sprintf(`
-		UPDATE contents SET %s
-		WHERE id = $1 AND content_type = 'job_listing'`,
-		strings.Join(setParts, ", "))
-
-	tag, err := s.store.pool.Writer.Exec(ctx, query, args...)
+	tag, err := gen.New(s.store.pool.Writer).AdminUpdateJobContent(ctx, gen.AdminUpdateJobContentParams{
+		Title:       title,
+		Body:        body,
+		ContentHash: contentHash,
+		Status:      status,
+		ID:          jobID,
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -2552,7 +1976,7 @@ func (s *Service) AdminUpdateJob(ctx context.Context, jobID pgtype.UUID, title, 
 
 	// UPDATE on a missing or non-job_listing id matched nothing — surface a
 	// real 404 instead of reporting success.
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return ErrJobNotFound
 	}
 
@@ -2578,23 +2002,20 @@ func (s *Service) AdminDeleteJob(ctx context.Context, jobID pgtype.UUID) error {
 	// Fetch the slug first so the edge purge can target the canonical
 	// detail URL — a deleted listing must leave the edge cache (ADR-134).
 	var jobSlug string
-	if err := s.store.pool.Reader.QueryRow(ctx,
-		`SELECT slug FROM contents WHERE id = $1 AND content_type = 'job_listing'`, jobID,
-	).Scan(&jobSlug); err != nil {
+	if sl, err := gen.New(s.store.pool.Reader).GetJobSlugForPurge(ctx, jobID); err != nil {
 		slog.Warn("jobs: admin delete: pre-delete slug read failed — purge will send tags only",
 			"job_id", jobID.String(), "error", err)
+	} else {
+		jobSlug = sl
 	}
 
-	tag, err := s.store.pool.Writer.Exec(ctx, `
-		UPDATE contents SET deleted_at = now(), updated_at = now()
-		WHERE id = $1 AND content_type = 'job_listing' AND deleted_at IS NULL`,
-		jobID)
+	rowsAffected, err := gen.New(s.store.pool.Writer).SoftDeleteJobListing(ctx, jobID)
 	if err != nil {
 		return fmt.Errorf("jobs: admin delete: %w", err)
 	}
 
 	// Missing, wrong content_type, or already soft-deleted — nothing matched.
-	if tag.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrJobNotFound
 	}
 
