@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 
 	"github.com/jedafe/japa/internal/config"
@@ -104,27 +104,16 @@ func (h *Handlers) HandleQueue(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(r.URL.Query().Get("q"))
 
 	// Count total matching rows for pagination meta.
-	var total int
-
-	countArgs := []interface{}{}
-
-	countQuery := `SELECT count(*) FROM content_reviews cr
-		 JOIN contents c ON c.id = cr.content_id
-		 JOIN users u ON u.id = c.author_id
-		 WHERE cr.source = 'persona_action' AND cr.status = 'pending' AND cr.deleted_at IS NULL`
-	if search != "" {
-		countQuery += ` AND (u.username ILIKE '%' || $1 || '%' OR c.content_type ILIKE '%' || $1 || '%')`
-
-		countArgs = append(countArgs, search)
-	}
-
-	if err := h.database.Reader.QueryRow(r.Context(), countQuery, countArgs...).Scan(&total); err != nil {
+	total64, err := gen.New(h.database.Reader).CountPersonaActionReviewQueue(r.Context(), search)
+	if err != nil {
 		errpkg.WriteJSON(w, http.StatusInternalServerError, map[string]any{
 			"error": map[string]any{"code": "queue_count_failed", "message": err.Error(), "status": 500},
 		})
 
 		return
 	}
+
+	total := int(total64)
 
 	// Build the order-by clause from the parsed sort. Whitelisted columns
 	// prevent SQL injection (the sort value is validated against the
@@ -135,37 +124,15 @@ func (h *Handlers) HandleQueue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	offset := (page - 1) * pageSize
-	// Build args starting with only. pageSize and offset are
-	// appended at the end after all WHERE-clause params, so placeholder
-	// indices for LIMIT/OFFSET are correct regardless of whether search
-	// is present (BUG-002 — previously pageSize/offset were in the initial
-	// args, causing $2=search to receive pageSize and $3=LIMIT to receive
-	// offset when search was provided).
-	listArgs := []interface{}{}
-	listQuery := `SELECT cr.id, cr.content_id, c.content_type,
-			        COALESCE(cr.persona_payload->>'action_type', '') AS action_type,
-			        c.title, left(COALESCE(c.body, ''), 240) AS body_preview,
-			        COALESCE(cr.persona_payload->>'target_content_id', '') AS target_content_id,
-			        cr.status, cr.created_at,
-			        u.username as persona_name
-			 FROM content_reviews cr
-			 JOIN contents c ON c.id = cr.content_id
-			 JOIN users u ON u.id = c.author_id
-			 WHERE cr.source = 'persona_action' AND cr.status = 'pending' AND cr.deleted_at IS NULL`
-	argIdx := 1
-
-	if search != "" {
-		listQuery += ` AND (u.username ILIKE '%' || $` + strconv.Itoa(argIdx) + ` || '%' OR c.content_type ILIKE '%' || $` + strconv.Itoa(argIdx) + ` || '%')`
-
-		listArgs = append(listArgs, search)
-		argIdx++
-	}
-
-	listQuery += ` ORDER BY ` + orderCol + ` ` + sortDir + ` LIMIT $` + strconv.Itoa(argIdx) + ` OFFSET $` + strconv.Itoa(argIdx+1)
-
-	listArgs = append(listArgs, pageSize, offset)
-
-	rows, err := h.database.Reader.Query(r.Context(), listQuery, listArgs...)
+	// The whitelisted orderCol+sortDir fragment passes through as a single
+	// sort key — the generated query fires exactly one CASE arm per
+	// column/direction combination, matching the interpolated original.
+	genRows, err := gen.New(h.database.Reader).ListPersonaActionReviewQueue(r.Context(), gen.ListPersonaActionReviewQueueParams{
+		Search:     search,
+		SortKey:    orderCol + " " + sortDir,
+		OffsetRows: int32(offset),
+		LimitRows:  int32(pageSize),
+	})
 	if err != nil {
 		errpkg.WriteJSON(w, http.StatusInternalServerError, map[string]any{
 			"error": map[string]any{"code": "queue_query_failed", "message": err.Error(), "status": 500},
@@ -173,20 +140,22 @@ func (h *Handlers) HandleQueue(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	defer rows.Close()
 
 	items := make([]QueueItem, 0, pageSize)
 
-	for rows.Next() {
+	for _, gr := range genRows {
 		var item QueueItem
 
-		var reviewID, contentID pgtype.UUID
-		if err := rows.Scan(&reviewID, &contentID, &item.ContentType, &item.ActionType, &item.Title, &item.BodyPreview, &item.TargetContentID, &item.Status, &item.CreatedAt, &item.PersonaName); err != nil {
-			continue
-		}
-
-		item.ReviewID = reviewID.String()
-		item.ContentID = contentID.String()
+		item.ContentType = gr.ContentType
+		item.ActionType = gr.ActionType
+		item.Title = gr.Title
+		item.BodyPreview = gr.BodyPreview
+		item.TargetContentID = gr.TargetContentID
+		item.Status = gr.Status
+		item.CreatedAt = gr.CreatedAt
+		item.PersonaName = gr.PersonaName
+		item.ReviewID = gr.ID.String()
+		item.ContentID = gr.ContentID.String()
 		items = append(items, item)
 	}
 
@@ -211,8 +180,8 @@ func (h *Handlers) HandleQueue(w http.ResponseWriter, r *http.Request) {
 // BUG-005) and the global cap (read from system_settings
 // participation.global_daily_cap, BUG-013).
 func (h *Handlers) HandleStats(w http.ResponseWriter, r *http.Request) {
-	var activePersonas int
-	_ = h.database.Reader.QueryRow(r.Context(), `SELECT count(*) FROM ai_personas WHERE status = 'active'`).Scan(&activePersonas)
+	activePersonas64, _ := gen.New(h.database.Reader).CountActivePersonas(r.Context())
+	activePersonas := int(activePersonas64)
 
 	// Synthetic actions today from the Valkey global daily counter
 	// (jc:persona:global:{date}, §76). A SPA cannot query

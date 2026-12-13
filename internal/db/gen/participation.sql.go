@@ -12,6 +12,40 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countActivePersonas = `-- name: CountActivePersonas :one
+SELECT count(*) FROM ai_personas WHERE status = 'active'
+`
+
+func (q *Queries) CountActivePersonas(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countActivePersonas)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countPersonaActionReviewQueue = `-- name: CountPersonaActionReviewQueue :one
+
+SELECT count(*) FROM content_reviews cr
+ JOIN contents c ON c.id = cr.content_id
+ JOIN users u ON u.id = c.author_id
+ WHERE cr.source = 'persona_action' AND cr.status = 'pending' AND cr.deleted_at IS NULL
+   AND ($1::text = '' OR (u.username ILIKE '%' || $1 || '%' OR c.content_type ILIKE '%' || $1 || '%'))
+`
+
+// Participation queue + persona candidate queries — converted from the
+// inline SQL in internal/participation. The queue's whitelisted sort
+// fragment passes as a single sort key firing one CASE arm per
+// column/direction combination (the achievement.sql dynamic-sort pattern).
+// created_at casts to ::text in SQL so the string scan target receives the
+// same bytes pgx's text decode produced. The eligible-content optional
+// filters encode empty-list-means-no-constraint through COALESCE cardinality.
+func (q *Queries) CountPersonaActionReviewQueue(ctx context.Context, search string) (int64, error) {
+	row := q.db.QueryRow(ctx, countPersonaActionReviewQueue, search)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const existsPendingPersonaAction = `-- name: ExistsPendingPersonaAction :one
 SELECT EXISTS (
   SELECT 1
@@ -449,6 +483,230 @@ func (q *Queries) ListFormFieldSpecs(ctx context.Context, formID pgtype.UUID) ([
 		return nil, err
 	}
 	return items, nil
+}
+
+const listPersonaActionReviewQueue = `-- name: ListPersonaActionReviewQueue :many
+SELECT cr.id, cr.content_id, c.content_type,
+        cast(COALESCE(cr.persona_payload->>'action_type', '') AS text) AS action_type,
+        c.title, left(COALESCE(c.body, ''), 240) AS body_preview,
+        cast(COALESCE(cr.persona_payload->>'target_content_id', '') AS text) AS target_content_id,
+        cr.status, cr.created_at::text AS created_at,
+        u.username as persona_name
+ FROM content_reviews cr
+ JOIN contents c ON c.id = cr.content_id
+ JOIN users u ON u.id = c.author_id
+ WHERE cr.source = 'persona_action' AND cr.status = 'pending' AND cr.deleted_at IS NULL
+   AND ($1::text = '' OR (u.username ILIKE '%' || $1 || '%' OR c.content_type ILIKE '%' || $1 || '%'))
+ ORDER BY
+   CASE WHEN $2::text = 'created_at ASC' THEN cr.created_at END ASC,
+   CASE WHEN $2::text = 'created_at DESC' THEN cr.created_at END DESC,
+   CASE WHEN $2::text = 'u.username ASC' THEN u.username END ASC,
+   CASE WHEN $2::text = 'u.username DESC' THEN u.username END DESC,
+   CASE WHEN $2::text = 'content_type ASC' THEN c.content_type END ASC,
+   CASE WHEN $2::text = 'content_type DESC' THEN c.content_type END DESC,
+   CASE WHEN $2::text = 'status ASC' THEN cr.status END ASC,
+   CASE WHEN $2::text = 'status DESC' THEN cr.status END DESC
+ LIMIT $4 OFFSET $3
+`
+
+type ListPersonaActionReviewQueueParams struct {
+	Search     string `json:"search"`
+	SortKey    string `json:"sort_key"`
+	OffsetRows int32  `json:"offset_rows"`
+	LimitRows  int32  `json:"limit_rows"`
+}
+
+type ListPersonaActionReviewQueueRow struct {
+	ID              pgtype.UUID `json:"id"`
+	ContentID       pgtype.UUID `json:"content_id"`
+	ContentType     string      `json:"content_type"`
+	ActionType      string      `json:"action_type"`
+	Title           string      `json:"title"`
+	BodyPreview     string      `json:"body_preview"`
+	TargetContentID string      `json:"target_content_id"`
+	Status          string      `json:"status"`
+	CreatedAt       string      `json:"created_at"`
+	PersonaName     string      `json:"persona_name"`
+}
+
+func (q *Queries) ListPersonaActionReviewQueue(ctx context.Context, arg ListPersonaActionReviewQueueParams) ([]ListPersonaActionReviewQueueRow, error) {
+	rows, err := q.db.Query(ctx, listPersonaActionReviewQueue,
+		arg.Search,
+		arg.SortKey,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPersonaActionReviewQueueRow
+	for rows.Next() {
+		var i ListPersonaActionReviewQueueRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContentID,
+			&i.ContentType,
+			&i.ActionType,
+			&i.Title,
+			&i.BodyPreview,
+			&i.TargetContentID,
+			&i.Status,
+			&i.CreatedAt,
+			&i.PersonaName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPersonaEligibleContent = `-- name: ListPersonaEligibleContent :many
+SELECT c.id, c.space_id, COALESCE(c.guide_category, '') AS guide_category,
+       cast(COALESCE(
+           (SELECT array_agg(t.name) FROM content_tags ct
+            JOIN tags t ON t.id = ct.tag_id
+            WHERE ct.content_id = c.id ),
+           '{}'
+       ) AS text[]) AS tags,
+       c.author_id, c.created_at, c.title, left(COALESCE(c.body, ''), 3000) AS body, c.content_type,
+       EXISTS(SELECT 1 FROM forum_threads ft WHERE ft.content_id = c.id) AS has_forum_thread
+FROM contents c
+WHERE c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND c.created_at <= $1
+  AND ($2::boolean = false OR c.author_id != $3)
+  AND (COALESCE(cardinality($4::text[]), 0) = 0 OR c.content_type = ANY($4))
+  AND (COALESCE(cardinality($5::text[]), 0) = 0 OR EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = c.space_id AND sp.slug = ANY($5)))
+  AND (COALESCE(cardinality($6::text[]), 0) = 0 OR NOT EXISTS (SELECT 1 FROM users au WHERE au.id = c.author_id AND au.username = ANY($6)))
+ORDER BY (
+	(SELECT count(*) FROM comments cm WHERE cm.content_id = c.id AND cm.deleted_at IS NULL) +
+	(SELECT count(*) FROM reactions r WHERE r.entity_type = 'content' AND r.entity_id = c.id)
+) ASC, c.created_at DESC LIMIT 50
+`
+
+type ListPersonaEligibleContentParams struct {
+	MinAge         pgtype.Timestamptz `json:"min_age"`
+	AvoidOwn       bool               `json:"avoid_own"`
+	AuthorID       pgtype.UUID        `json:"author_id"`
+	ContentTypes   []string           `json:"content_types"`
+	EligibleSpaces []string           `json:"eligible_spaces"`
+	AvoidAuthors   []string           `json:"avoid_authors"`
+}
+
+type ListPersonaEligibleContentRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	SpaceID        pgtype.UUID        `json:"space_id"`
+	GuideCategory  string             `json:"guide_category"`
+	Tags           []string           `json:"tags"`
+	AuthorID       pgtype.UUID        `json:"author_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	Title          string             `json:"title"`
+	Body           string             `json:"body"`
+	ContentType    string             `json:"content_type"`
+	HasForumThread bool               `json:"has_forum_thread"`
+}
+
+// §76 / ADR-077 §2 candidate scan: recency-and-engagement-gap ordering,
+// optional filters inert when their policy input is empty (cardinality 0
+// covers both empty and NULL arrays).
+func (q *Queries) ListPersonaEligibleContent(ctx context.Context, arg ListPersonaEligibleContentParams) ([]ListPersonaEligibleContentRow, error) {
+	rows, err := q.db.Query(ctx, listPersonaEligibleContent,
+		arg.MinAge,
+		arg.AvoidOwn,
+		arg.AuthorID,
+		arg.ContentTypes,
+		arg.EligibleSpaces,
+		arg.AvoidAuthors,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPersonaEligibleContentRow
+	for rows.Next() {
+		var i ListPersonaEligibleContentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.SpaceID,
+			&i.GuideCategory,
+			&i.Tags,
+			&i.AuthorID,
+			&i.CreatedAt,
+			&i.Title,
+			&i.Body,
+			&i.ContentType,
+			&i.HasForumThread,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const personaBookmarkExists = `-- name: PersonaBookmarkExists :one
+SELECT EXISTS(SELECT 1 FROM bookmarks WHERE user_id = $1 AND entity_type = $2 AND entity_id = $3)
+`
+
+type PersonaBookmarkExistsParams struct {
+	UserID     pgtype.UUID `json:"user_id"`
+	EntityType string      `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+func (q *Queries) PersonaBookmarkExists(ctx context.Context, arg PersonaBookmarkExistsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, personaBookmarkExists, arg.UserID, arg.EntityType, arg.EntityID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const personaFollowExists = `-- name: PersonaFollowExists :one
+SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND entity_type = $2 AND entity_id = $3)
+`
+
+type PersonaFollowExistsParams struct {
+	UserID     pgtype.UUID `json:"user_id"`
+	EntityType string      `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+func (q *Queries) PersonaFollowExists(ctx context.Context, arg PersonaFollowExistsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, personaFollowExists, arg.UserID, arg.EntityType, arg.EntityID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const personaReactionExists = `-- name: PersonaReactionExists :one
+SELECT EXISTS(SELECT 1 FROM reactions WHERE user_id = $1 AND entity_type = $2 AND entity_id = $3 AND reaction_key = $4)
+`
+
+type PersonaReactionExistsParams struct {
+	UserID      pgtype.UUID `json:"user_id"`
+	EntityType  string      `json:"entity_type"`
+	EntityID    pgtype.UUID `json:"entity_id"`
+	ReactionKey string      `json:"reaction_key"`
+}
+
+func (q *Queries) PersonaReactionExists(ctx context.Context, arg PersonaReactionExistsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, personaReactionExists,
+		arg.UserID,
+		arg.EntityType,
+		arg.EntityID,
+		arg.ReactionKey,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const publishContentReturningType = `-- name: PublishContentReturningType :one

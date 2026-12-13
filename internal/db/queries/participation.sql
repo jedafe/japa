@@ -153,3 +153,79 @@ RETURNING id;
 -- operator can approve it manually.
 UPDATE content_reviews SET status = 'pending', updated_at = now()
 WHERE id = @id AND source = 'persona_action';
+
+-- Participation queue + persona candidate queries — converted from the
+-- inline SQL in internal/participation. The queue's whitelisted sort
+-- fragment passes as a single sort key firing one CASE arm per
+-- column/direction combination (the achievement.sql dynamic-sort pattern).
+-- created_at casts to ::text in SQL so the string scan target receives the
+-- same bytes pgx's text decode produced. The eligible-content optional
+-- filters encode empty-list-means-no-constraint through COALESCE cardinality.
+
+-- name: CountPersonaActionReviewQueue :one
+SELECT count(*) FROM content_reviews cr
+ JOIN contents c ON c.id = cr.content_id
+ JOIN users u ON u.id = c.author_id
+ WHERE cr.source = 'persona_action' AND cr.status = 'pending' AND cr.deleted_at IS NULL
+   AND (@search::text = '' OR (u.username ILIKE '%' || @search || '%' OR c.content_type ILIKE '%' || @search || '%'));
+
+-- name: ListPersonaActionReviewQueue :many
+SELECT cr.id, cr.content_id, c.content_type,
+        cast(COALESCE(cr.persona_payload->>'action_type', '') AS text) AS action_type,
+        c.title, left(COALESCE(c.body, ''), 240) AS body_preview,
+        cast(COALESCE(cr.persona_payload->>'target_content_id', '') AS text) AS target_content_id,
+        cr.status, cr.created_at::text AS created_at,
+        u.username as persona_name
+ FROM content_reviews cr
+ JOIN contents c ON c.id = cr.content_id
+ JOIN users u ON u.id = c.author_id
+ WHERE cr.source = 'persona_action' AND cr.status = 'pending' AND cr.deleted_at IS NULL
+   AND (@search::text = '' OR (u.username ILIKE '%' || @search || '%' OR c.content_type ILIKE '%' || @search || '%'))
+ ORDER BY
+   CASE WHEN @sort_key::text = 'created_at ASC' THEN cr.created_at END ASC,
+   CASE WHEN @sort_key::text = 'created_at DESC' THEN cr.created_at END DESC,
+   CASE WHEN @sort_key::text = 'u.username ASC' THEN u.username END ASC,
+   CASE WHEN @sort_key::text = 'u.username DESC' THEN u.username END DESC,
+   CASE WHEN @sort_key::text = 'content_type ASC' THEN c.content_type END ASC,
+   CASE WHEN @sort_key::text = 'content_type DESC' THEN c.content_type END DESC,
+   CASE WHEN @sort_key::text = 'status ASC' THEN cr.status END ASC,
+   CASE WHEN @sort_key::text = 'status DESC' THEN cr.status END DESC
+ LIMIT @limit_rows OFFSET @offset_rows;
+
+-- name: CountActivePersonas :one
+SELECT count(*) FROM ai_personas WHERE status = 'active';
+
+-- name: ListPersonaEligibleContent :many
+-- §76 / ADR-077 §2 candidate scan: recency-and-engagement-gap ordering,
+-- optional filters inert when their policy input is empty (cardinality 0
+-- covers both empty and NULL arrays).
+SELECT c.id, c.space_id, COALESCE(c.guide_category, '') AS guide_category,
+       cast(COALESCE(
+           (SELECT array_agg(t.name) FROM content_tags ct
+            JOIN tags t ON t.id = ct.tag_id
+            WHERE ct.content_id = c.id ),
+           '{}'
+       ) AS text[]) AS tags,
+       c.author_id, c.created_at, c.title, left(COALESCE(c.body, ''), 3000) AS body, c.content_type,
+       EXISTS(SELECT 1 FROM forum_threads ft WHERE ft.content_id = c.id) AS has_forum_thread
+FROM contents c
+WHERE c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND c.created_at <= @min_age
+  AND (@avoid_own::boolean = false OR c.author_id != @author_id)
+  AND (COALESCE(cardinality(@content_types::text[]), 0) = 0 OR c.content_type = ANY(@content_types))
+  AND (COALESCE(cardinality(@eligible_spaces::text[]), 0) = 0 OR EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = c.space_id AND sp.slug = ANY(@eligible_spaces)))
+  AND (COALESCE(cardinality(@avoid_authors::text[]), 0) = 0 OR NOT EXISTS (SELECT 1 FROM users au WHERE au.id = c.author_id AND au.username = ANY(@avoid_authors)))
+ORDER BY (
+	(SELECT count(*) FROM comments cm WHERE cm.content_id = c.id AND cm.deleted_at IS NULL) +
+	(SELECT count(*) FROM reactions r WHERE r.entity_type = 'content' AND r.entity_id = c.id)
+) ASC, c.created_at DESC LIMIT 50;
+
+-- name: PersonaFollowExists :one
+SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = @user_id AND entity_type = @entity_type AND entity_id = @entity_id);
+
+-- name: PersonaReactionExists :one
+SELECT EXISTS(SELECT 1 FROM reactions WHERE user_id = @user_id AND entity_type = @entity_type AND entity_id = @entity_id AND reaction_key = @reaction_key);
+
+-- name: PersonaBookmarkExists :one
+SELECT EXISTS(SELECT 1 FROM bookmarks WHERE user_id = @user_id AND entity_type = @entity_type AND entity_id = @entity_id);

@@ -832,82 +832,36 @@ func (s *Service) findEligibleContent(ctx context.Context, persona personas.Pers
 		}
 	}
 
-	query := `SELECT c.id, c.space_id, COALESCE(c.guide_category, '') AS guide_category,
-	          COALESCE(
-	              (SELECT array_agg(t.name) FROM content_tags ct
-	               JOIN tags t ON t.id = ct.tag_id
-	               WHERE ct.content_id = c.id ),
-	              '{}'
-	          ) AS tags,
-	          c.author_id, c.created_at, c.title, left(COALESCE(c.body, ''), 3000) AS body, c.content_type,
-	          EXISTS(SELECT 1 FROM forum_threads ft WHERE ft.content_id = c.id) AS has_forum_thread
-	          FROM contents c
-	          WHERE c.status = 'published'
-	            AND c.deleted_at IS NULL
-	            AND c.created_at <= $1`
-	args := []interface{}{minAge}
-	argIdx := 2
-
-	if policy.AvoidOwnContent {
-		query += ` AND c.author_id != $` + strconv.Itoa(argIdx)
-
-		args = append(args, userID)
-		argIdx++
-	}
-
-	if len(policy.EligibleContentTypes) > 0 {
-		query += ` AND c.content_type = ANY($` + strconv.Itoa(argIdx) + `)`
-
-		args = append(args, policy.EligibleContentTypes)
-		argIdx++
-	}
-
-	// eligible_spaces: empty = all spaces. When set, restrict to contents
-	// whose space slug is in the list (BUG-007 — previously ignored).
-	if len(policy.EligibleSpaces) > 0 {
-		query += ` AND EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = c.space_id AND sp.slug = ANY($` + strconv.Itoa(argIdx) + `))`
-
-		args = append(args, policy.EligibleSpaces)
-		argIdx++
-	}
-
-	// avoid_recent_authors: list of usernames to never engage with
-	// (BUG-007 — previously ignored). users.username is the identifier.
-	if len(policy.AvoidRecentAuthors) > 0 {
-		query += ` AND NOT EXISTS (SELECT 1 FROM users au WHERE au.id = c.author_id AND au.username = ANY($` + strconv.Itoa(argIdx) + `))`
-
-		args = append(args, policy.AvoidRecentAuthors)
-		argIdx++
-	}
-
-	// §76 / ADR-077 §2: score by recency and engagement gap — prefer content
-	// with fewer comments/reactions (adds value where missing). Order by
-	// engagement ascending, then recency descending (BUG-006 — previously
-	// only ordered by created_at DESC, always targeting the newest content).
-	query += ` ORDER BY (
-		(SELECT count(*) FROM comments cm WHERE cm.content_id = c.id AND cm.deleted_at IS NULL) +
-		(SELECT count(*) FROM reactions r WHERE r.entity_type = 'content' AND r.entity_id = c.id)
-	) ASC, c.created_at DESC LIMIT 50`
-
-	rows, err := s.db.Reader.Query(ctx, query, args...)
+	// The four policy filters are optional in the generated query exactly as
+	// they were in the dynamic assembly: avoid-own inert when false, and the
+	// list filters inert when empty (COALESCE cardinality 0 covers nil).
+	genRows, err := gen.New(s.db.Reader).ListPersonaEligibleContent(ctx, gen.ListPersonaEligibleContentParams{
+		MinAge:         pgtype.Timestamptz{Time: minAge, Valid: true},
+		AvoidOwn:       policy.AvoidOwnContent,
+		AuthorID:       userID,
+		ContentTypes:   policy.EligibleContentTypes,
+		EligibleSpaces: policy.EligibleSpaces,
+		AvoidAuthors:   policy.AvoidRecentAuthors,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var results []eligibleContent
 
-	for rows.Next() {
-		var c eligibleContent
-		if err := rows.Scan(&c.ID, &c.SpaceID, &c.GuideCategory, &c.Tags, &c.AuthorID, &c.CreatedAt, &c.Title, &c.Body, &c.ContentType, &c.HasForumThread); err != nil {
-			return nil, err
-		}
-
-		results = append(results, c)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
+	for _, gr := range genRows {
+		results = append(results, eligibleContent{
+			ID:             gr.ID,
+			SpaceID:        gr.SpaceID,
+			GuideCategory:  gr.GuideCategory,
+			Tags:           gr.Tags,
+			AuthorID:       gr.AuthorID,
+			CreatedAt:      gr.CreatedAt.Time,
+			Title:          gr.Title,
+			Body:           gr.Body,
+			ContentType:    gr.ContentType,
+			HasForumThread: gr.HasForumThread,
+		})
 	}
 
 	// Cache the results for 15 minutes (§76).
@@ -1603,26 +1557,40 @@ func (s *Service) actionAlreadyCompleted(ctx context.Context, userID pgtype.UUID
 		return false, nil
 	}
 
-	var query string
+	qr := gen.New(s.db.Reader)
+
+	var exists bool
+
+	var err error
+
 	switch payload.ActionType {
 	case "follow":
-		query = `SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND entity_type = $2 AND entity_id = $3)`
+		exists, err = qr.PersonaFollowExists(ctx, gen.PersonaFollowExistsParams{
+			UserID:     userID,
+			EntityType: payload.TargetEntityType,
+			EntityID:   entityID,
+		})
 	case "react":
-		query = `SELECT EXISTS(SELECT 1 FROM reactions WHERE user_id = $1 AND entity_type = $2 AND entity_id = $3 AND reaction_key = $4)`
+		exists, err = qr.PersonaReactionExists(ctx, gen.PersonaReactionExistsParams{
+			UserID:      userID,
+			EntityType:  payload.TargetEntityType,
+			EntityID:    entityID,
+			ReactionKey: payload.ReactionKey,
+		})
 	case "bookmark":
-		query = `SELECT EXISTS(SELECT 1 FROM bookmarks WHERE user_id = $1 AND entity_type = $2 AND entity_id = $3)`
+		exists, err = qr.PersonaBookmarkExists(ctx, gen.PersonaBookmarkExistsParams{
+			UserID:     userID,
+			EntityType: payload.TargetEntityType,
+			EntityID:   entityID,
+		})
 	default:
 		return false, nil
 	}
 
-	args := []any{userID, payload.TargetEntityType, entityID}
-	if payload.ActionType == "react" {
-		args = append(args, payload.ReactionKey)
-	}
-	var exists bool
-	if err := s.db.Reader.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
+	if err != nil {
 		return false, fmt.Errorf("check completed persona action: %w", err)
 	}
+
 	return exists, nil
 }
 
