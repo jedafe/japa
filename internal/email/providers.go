@@ -58,10 +58,6 @@ func NewProviderStore(read, write *pgxpool.Pool) *ProviderStore {
 	return &ProviderStore{read: read, write: write}
 }
 
-// providerColumns is the shared SELECT/RETURNING column list.
-const providerColumns = `id, name, provider_type, api_key_encrypted,
-		base_url, config, categories, priority, enabled, created_at, updated_at`
-
 // maskSecret returns a masked representation of a secret for display.
 // Secrets of ≤12 chars are fully masked — first4+last4 would reveal 8 of
 // their ≤12 characters, i.e. nearly the entire secret.
@@ -77,55 +73,46 @@ func maskSecret(key string) string {
 	return key[:4] + "****" + key[len(key)-4:]
 }
 
-// scanProviderConfig scans a row into a ProviderConfig, deriving the masked
-// secret from the encrypted value (decrypted first, then masked).
-func (s *ProviderStore) scanProviderConfig(row interface {
-	Scan(dest ...any) error
-},
-) (ProviderConfig, error) {
+// providerConfigFromRow maps the generated row into the domain config,
+// deriving the masked secret from the encrypted value (decrypted first,
+// then masked).
+func providerConfigFromRow(r gen.EmailProvider) ProviderConfig {
 	var pc ProviderConfig
 
-	var configJSON, categoriesJSON []byte
-
-	var encryptedKey string
-
-	if err := row.Scan(
-		&pc.ID, &pc.Name, &pc.ProviderType,
-		&encryptedKey, &pc.BaseURL, &configJSON, &categoriesJSON,
-		&pc.Priority, &pc.Enabled, &pc.CreatedAt, &pc.UpdatedAt,
-	); err != nil {
-		return ProviderConfig{}, fmt.Errorf("scanning email_provider: %w", err)
-	}
-
-	pc.APIKeyEncrypted = encryptedKey
+	pc.ID = r.ID
+	pc.Name = r.Name
+	pc.ProviderType = r.ProviderType
+	pc.APIKeyEncrypted = r.ApiKeyEncrypted
+	pc.BaseURL = r.BaseUrl
+	pc.Priority = int(r.Priority)
+	pc.Enabled = r.Enabled
+	pc.CreatedAt = r.CreatedAt.Time
+	pc.UpdatedAt = r.UpdatedAt.Time
 
 	// Decrypt the secret for masking (best-effort — if decryption fails,
 	// show a placeholder so the UI still works).
-	if encryptedKey != "" {
-		if plain, err := crypto.Decrypt(encryptedKey); err == nil {
+	if r.ApiKeyEncrypted != "" {
+		if plain, err := crypto.Decrypt(r.ApiKeyEncrypted); err == nil {
 			pc.APIKeyMasked = maskSecret(plain)
 		} else {
 			pc.APIKeyMasked = "****"
 		}
 	}
 
-	if len(configJSON) > 0 {
-		_ = json.Unmarshal(configJSON, &pc.Config)
+	if len(r.Config) > 0 {
+		_ = json.Unmarshal(r.Config, &pc.Config)
 	}
-
 	if pc.Config == nil {
 		pc.Config = map[string]string{}
 	}
-
-	if len(categoriesJSON) > 0 {
-		_ = json.Unmarshal(categoriesJSON, &pc.Categories)
+	if len(r.Categories) > 0 {
+		_ = json.Unmarshal(r.Categories, &pc.Categories)
 	}
-
 	if pc.Categories == nil {
 		pc.Categories = []string{}
 	}
 
-	return pc, nil
+	return pc
 }
 
 // ListProviders returns all email provider configs, ordered by priority
@@ -142,28 +129,18 @@ func (s *ProviderStore) ListProvidersForUpdate(ctx context.Context) ([]ProviderC
 }
 
 func (s *ProviderStore) listProviders(ctx context.Context, pool *pgxpool.Pool) ([]ProviderConfig, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT `+providerColumns+`
-		FROM email_providers
-		ORDER BY priority ASC, name ASC
-	`)
+	rows, err := gen.New(pool).ListEmailProvidersOrdered(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing email_providers: %w", err)
 	}
-	defer rows.Close()
 
 	var providers []ProviderConfig
 
-	for rows.Next() {
-		pc, err := s.scanProviderConfig(rows)
-		if err != nil {
-			return nil, err
-		}
-
-		providers = append(providers, pc)
+	for _, r := range rows {
+		providers = append(providers, providerConfigFromRow(r))
 	}
 
-	return providers, rows.Err()
+	return providers, nil
 }
 
 // GetProvider returns a single email provider config by ID.
@@ -179,13 +156,12 @@ func (s *ProviderStore) GetProviderForUpdate(ctx context.Context, id pgtype.UUID
 }
 
 func (s *ProviderStore) getProvider(ctx context.Context, pool *pgxpool.Pool, id pgtype.UUID) (ProviderConfig, error) {
-	row := pool.QueryRow(ctx, `
-		SELECT `+providerColumns+`
-		FROM email_providers
-		WHERE id = $1
-	`, id)
+	r, err := gen.New(pool).GetEmailProvider(ctx, id)
+	if err != nil {
+		return ProviderConfig{}, fmt.Errorf("scanning email_provider: %w", err)
+	}
 
-	return s.scanProviderConfig(row)
+	return providerConfigFromRow(r), nil
 }
 
 // CreateProviderInput is the payload for creating a new provider config.
@@ -221,14 +197,21 @@ func (s *ProviderStore) CreateProvider(ctx context.Context, input CreateProvider
 		categoriesJSON = []byte("[]")
 	}
 
-	row := s.write.QueryRow(ctx, `
-		INSERT INTO email_providers
-			(name, provider_type, api_key_encrypted, base_url, config, categories, priority, enabled)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)
-		RETURNING `+providerColumns+`
-	`, input.Name, input.ProviderType, encryptedKey, input.BaseURL, configJSON, categoriesJSON, input.Priority, input.Enabled)
+	r, err := gen.New(s.write).InsertEmailProvider(ctx, gen.InsertEmailProviderParams{
+		Name:            input.Name,
+		ProviderType:    input.ProviderType,
+		ApiKeyEncrypted: encryptedKey,
+		BaseUrl:         input.BaseURL,
+		Config:          configJSON,
+		Categories:      categoriesJSON,
+		Priority:        int32(input.Priority),
+		Enabled:         input.Enabled,
+	})
+	if err != nil {
+		return ProviderConfig{}, fmt.Errorf("scanning email_provider: %w", err)
+	}
 
-	return s.scanProviderConfig(row)
+	return providerConfigFromRow(r), nil
 }
 
 // UpdateProviderInput is the payload for updating a provider config.
@@ -244,12 +227,6 @@ type UpdateProviderInput struct {
 	Categories   *[]string
 	Priority     *int
 	Enabled      *bool
-}
-
-// rowQuerier is satisfied by *pgxpool.Pool and pgx.Tx so the update builder
-// can run inside or outside a transaction.
-type rowQuerier interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
 // UpdateProviderWithLock atomically reads the row FOR UPDATE, hands it and
@@ -270,12 +247,7 @@ func (s *ProviderStore) UpdateProviderWithLock(ctx context.Context, id pgtype.UU
 	// stranding the tx on the connection until the pool destroys it.
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	existing, err := s.scanProviderConfig(tx.QueryRow(ctx, `
-		SELECT `+providerColumns+`
-		FROM email_providers
-		WHERE id = $1
-		FOR UPDATE
-	`, id))
+	fuRow, err := gen.New(tx).GetEmailProviderForUpdate(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ProviderConfig{}, errors.New("not_found: provider not found")
@@ -283,6 +255,8 @@ func (s *ProviderStore) UpdateProviderWithLock(ctx context.Context, id pgtype.UU
 
 		return ProviderConfig{}, err
 	}
+
+	existing := providerConfigFromRow(fuRow)
 
 	var storedSecret string
 
@@ -316,84 +290,53 @@ func (s *ProviderStore) UpdateProviderWithLock(ctx context.Context, id pgtype.UU
 // (inside its transaction). There is deliberately no exported non-transactional
 // variant: every update path must hold the row lock for read-merge-write
 // correctness.
-func (s *ProviderStore) updateProvider(ctx context.Context, q rowQuerier, input UpdateProviderInput) (ProviderConfig, error) {
-	setParts := []string{"updated_at = now()"}
-	args := []any{input.ID}
-	argIdx := 2 // $1=id, $2+
+func (s *ProviderStore) updateProvider(ctx context.Context, q gen.DBTX, input UpdateProviderInput) (ProviderConfig, error) {
+	params := gen.UpdateEmailProviderParams{ID: input.ID}
 
 	if input.Name != nil {
-		setParts = append(setParts, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *input.Name)
-		argIdx++
+		params.Name = input.Name
 	}
-
 	if input.ProviderType != nil {
-		setParts = append(setParts, fmt.Sprintf("provider_type = $%d", argIdx))
-		args = append(args, *input.ProviderType)
-		argIdx++
+		params.ProviderType = input.ProviderType
 	}
-
 	if input.Secret != nil {
-		var stored string
 		// An explicit empty string clears the stored secret (passwordless
-		// SMTP). nil leaves the column untouched.
+		// SMTP). nil leaves the column untouched via the COALESCE arm.
+		stored := ""
 		if *input.Secret != "" {
 			encrypted, err := crypto.Encrypt(*input.Secret)
 			if err != nil {
 				return ProviderConfig{}, fmt.Errorf("encrypting secret: %w", err)
 			}
-
 			stored = encrypted
 		}
-
-		setParts = append(setParts, fmt.Sprintf("api_key_encrypted = $%d", argIdx))
-		args = append(args, stored)
-		argIdx++
+		params.ApiKeyEncrypted = &stored
 	}
-
 	if input.BaseURL != nil {
-		setParts = append(setParts, fmt.Sprintf("base_url = $%d", argIdx))
-		args = append(args, *input.BaseURL)
-		argIdx++
+		params.BaseUrl = input.BaseURL
 	}
-
 	if input.Config != nil {
 		configJSON, _ := json.Marshal(*input.Config)
-
-		setParts = append(setParts, fmt.Sprintf("config = $%d::jsonb", argIdx))
-		args = append(args, configJSON)
-		argIdx++
+		params.Config = configJSON
 	}
-
 	if input.Categories != nil {
 		categoriesJSON, _ := json.Marshal(*input.Categories)
-
-		setParts = append(setParts, fmt.Sprintf("categories = $%d::jsonb", argIdx))
-		args = append(args, categoriesJSON)
-		argIdx++
+		params.Categories = categoriesJSON
 	}
-
 	if input.Priority != nil {
-		setParts = append(setParts, fmt.Sprintf("priority = $%d", argIdx))
-		args = append(args, *input.Priority)
-		argIdx++
+		p := int32(*input.Priority)
+		params.Priority = &p
 	}
-
 	if input.Enabled != nil {
-		setParts = append(setParts, fmt.Sprintf("enabled = $%d", argIdx))
-		args = append(args, *input.Enabled)
-		argIdx++
+		params.Enabled = input.Enabled
 	}
 
-	query := fmt.Sprintf(`
-		UPDATE email_providers SET %s
-		WHERE id = $1
-		RETURNING `+providerColumns+`
-	`, strings.Join(setParts, ", "))
+	r, err := gen.New(q).UpdateEmailProvider(ctx, params)
+	if err != nil {
+		return ProviderConfig{}, fmt.Errorf("scanning email_provider: %w", err)
+	}
 
-	row := q.QueryRow(ctx, query, args...)
-
-	return s.scanProviderConfig(row)
+	return providerConfigFromRow(r), nil
 }
 
 // DeleteProvider removes a provider config by ID.
@@ -425,9 +368,7 @@ func (s *ProviderStore) GetDecryptedSecretForUpdate(ctx context.Context, id pgty
 func (s *ProviderStore) getDecryptedSecret(ctx context.Context, pool *pgxpool.Pool, id pgtype.UUID) (string, error) {
 	var encrypted string
 
-	err := pool.QueryRow(ctx, `
-		SELECT api_key_encrypted FROM email_providers WHERE id = $1
-	`, id).Scan(&encrypted)
+	encrypted, err := gen.New(pool).GetEmailProviderEncryptedKey(ctx, id)
 	if err != nil {
 		return "", fmt.Errorf("getting provider secret: %w", err)
 	}
