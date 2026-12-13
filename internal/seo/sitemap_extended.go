@@ -57,46 +57,21 @@ func (h *SitemapHandler) ServeUniversitiesSitemap(w http.ResponseWriter, r *http
 		minContent = bots.DefaultSitemapQualityConfig().MinPosts
 	}
 
-	// minContent == 0 disables the gate (list all active universities).
-	gate := ``
-	args := []any{}
-	if minContent > 0 {
-		gate = ` AND s.post_count + (
-		       SELECT count(*) FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
-		       WHERE c.space_id = s.id AND c.status = 'published'
-		         AND c.deleted_at IS NULL AND c.visibility = 'public'
-		   ) >= $1`
-		args = append(args, minContent)
-	}
-
-	rows, err := h.reader.Query(r.Context(), `SELECT s.slug, s.updated_at
-		 FROM spaces s
-		 JOIN space_types st ON st.id = s.space_type_id AND s.level = 'university'
-		 WHERE s.status = 'active' AND s.deleted_at IS NULL AND s.visibility = 'public'`+
-		gate+`
-		 ORDER BY s.updated_at DESC
-		 LIMIT 50000`, args...)
+	// minContent <= 0 disables the gate — the generated query's disarmed
+	// predicate is row-identical to the concatenation it replaces.
+	rows, err := gen.New(h.reader).ListUniversitiesForSitemap(r.Context(), int32(minContent))
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var slug string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&slug, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/universities/%s", base, slug),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/universities/%s", base, gr.Slug),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.7",
 		})
@@ -129,34 +104,19 @@ func (h *SitemapHandler) ServeUniversityCoursesSitemap(w http.ResponseWriter, r 
 		return
 	}
 
-	rows, err := h.reader.Query(r.Context(), `SELECT s.slug, o.slug, o.updated_at
-		 FROM university_course_offerings o
-		 JOIN spaces s ON s.id = o.university_id AND s.deleted_at IS NULL
-		 JOIN university_course_catalog c ON c.id = o.course_id AND c.deleted_at IS NULL
-		 WHERE o.deleted_at IS NULL AND o.is_published = true AND c.is_published = true
-		 ORDER BY o.updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListUniversityCoursesForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var uniSlug, offeringSlug string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&uniSlug, &offeringSlug, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/universities/%s/courses/%s", base, uniSlug, offeringSlug),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/universities/%s/courses/%s", base, gr.Slug, gr.Slug_2),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.6",
 		})
@@ -280,36 +240,19 @@ func (h *SitemapHandler) ServeScholarshipsSitemap(w http.ResponseWriter, r *http
 		return
 	}
 
-	rows, err := h.reader.Query(r.Context(), `SELECT s.slug, GREATEST(s.updated_at, COALESCE(c.updated_at, s.updated_at)) AS updated_at
-		 FROM scholarships s
-		 LEFT JOIN contents c ON c.id = s.guide_id
-		 WHERE s.slug <> ''
-		   AND (c.id IS NULL OR (c.status = 'published' AND c.deleted_at IS NULL
-		       AND c.visibility = 'public' AND c.seo_indexable = true
-		       AND c.guide_category = 'scholarship'))
-		 ORDER BY updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListScholarshipsForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var slug string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&slug, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/scholarship/%s", base, slug),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/scholarship/%s", base, gr.Slug),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.6",
 		})
@@ -416,25 +359,11 @@ func (h *SitemapHandler) ServeWikiSitemap(w http.ResponseWriter, r *http.Request
 	// (seeded pages still awaiting first content) return 200 but carry no
 	// content, so listing them would push thin pages at crawlers.
 	// kind='fields' revisions hold field ops only, never page prose (§80).
-	rows, err := h.reader.Query(r.Context(), `SELECT sp.slug, wp.slug, wp.updated_at,
-		        COALESCE(rev.content, '{}'::jsonb)
-		 FROM wiki_pages wp
-		 JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL
-		 JOIN LATERAL (
-		     SELECT wr.content FROM wiki_revisions wr
-		     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-		       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-		     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
-		 ) rev ON true
-		 WHERE wp.is_active = true AND wp.deleted_at IS NULL
-		 ORDER BY wp.updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListWikiPagesForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
-
-	defer rows.Close()
 
 	minWords := 250
 	if h.settings != nil {
@@ -446,15 +375,10 @@ func (h *SitemapHandler) ServeWikiSitemap(w http.ResponseWriter, r *http.Request
 
 	seenSpaces := make(map[string]string)
 
-	for rows.Next() {
-		var spaceSlug, pageSlug string
-
-		var updatedAt time.Time
-
-		var revContent []byte
-		if err := rows.Scan(&spaceSlug, &pageSlug, &updatedAt, &revContent); err != nil {
-			continue
-		}
+	for _, gr := range rows {
+		spaceSlug, pageSlug := gr.SpaceSlug, gr.Slug
+		updatedAt := gr.UpdatedAt.Time
+		revContent := []byte(gr.RevContent)
 
 		// Word floor mirrors wiki.Service's dto.Indexable contract — pages
 		// under the floor render noindex,follow and must not be advertised.
@@ -750,32 +674,19 @@ func (h *SitemapHandler) ServeCalendarSitemap(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	rows, err := h.reader.Query(r.Context(), `SELECT id, updated_at
-		 FROM calendar_entries
-		 WHERE status = 'published' AND deleted_at IS NULL
-		 ORDER BY updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListCalendarEntriesForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var id string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&id, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/calendar/%s", base, id),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/calendar/%s", base, gr.ID.String()),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.5",
 		})
@@ -801,32 +712,19 @@ func (h *SitemapHandler) ServeScamAlertsSitemap(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	rows, err := h.reader.Query(r.Context(), `SELECT id, updated_at
-		 FROM scam_reports
-		 WHERE status = 'confirmed' AND deleted_at IS NULL
-		 ORDER BY updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListScamReportsForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var id string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&id, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/scam-alerts/%s", base, id),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/scam-alerts/%s", base, gr.ID.String()),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.5",
 		})

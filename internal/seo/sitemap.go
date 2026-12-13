@@ -489,44 +489,19 @@ func (h *SitemapHandler) ServeSpacesSitemap(w http.ResponseWriter, r *http.Reque
 
 	cfg := h.sitemapQualityConfig(r.Context())
 
-	rows, err := h.reader.Query(r.Context(), `SELECT s.slug, s.updated_at, s.member_count, s.post_count,
-		        COALESCE(fc.forum_count, 0), COALESCE(qc.question_count, 0)
-		 FROM spaces s
-		 LEFT JOIN (
-		     SELECT c.space_id, count(*) AS forum_count
-		     FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
-		     WHERE c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
-		     GROUP BY c.space_id
-		 ) fc ON fc.space_id = s.id
-		 LEFT JOIN (
-		     SELECT c.space_id, count(*) AS question_count
-		     FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
-		     WHERE c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
-		       AND ft.solved = true
-		     GROUP BY c.space_id
-		 ) qc ON qc.space_id = s.id
-		 WHERE s.status = 'active' AND s.deleted_at IS NULL AND s.visibility = 'public'
-		 ORDER BY s.updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListSpacesForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var slug string
-
-		var updatedAt time.Time
-
-		var memberCount, postCount, forumCount, questionCount int
-		if err := rows.Scan(&slug, &updatedAt, &memberCount, &postCount, &forumCount, &questionCount); err != nil {
-			continue
-		}
+	for _, gr := range rows {
+		slug := gr.Slug
+		updatedAt := gr.UpdatedAt.Time
+		memberCount, postCount, forumCount, questionCount := int(gr.MemberCount), int(gr.PostCount), int(gr.ForumCount), int(gr.QuestionCount)
 
 		if !bots.IsSpaceIndexable(memberCount, postCount, forumCount, questionCount,
 			cfg.MinMembers, cfg.MinPosts, cfg.MinForums, cfg.MinQuestions) {
@@ -558,39 +533,18 @@ func (h *SitemapHandler) ServeTagsSitemap(w http.ResponseWriter, r *http.Request
 		minContent = bots.DefaultSitemapQualityConfig().TagMinContent
 	}
 
-	query := `SELECT slug FROM tags ORDER BY name LIMIT 50000`
-	args := []any{}
-	if minContent > 0 {
-		// Live count, not the denormalized tags.content_count — that counter
-		// includes draft/non-public/deleted content, so a tag could pass the
-		// gate with zero indexable items.
-		query = `SELECT t.slug FROM tags t
-		 WHERE (SELECT count(*) FROM content_tags ct
-		        JOIN contents c ON c.id = ct.content_id
-		        WHERE ct.tag_id = t.id AND c.status = 'published'
-		          AND c.visibility = 'public' AND c.deleted_at IS NULL
-		          AND c.seo_indexable = true) >= $1
-		 ORDER BY t.name LIMIT 50000`
-		args = append(args, minContent)
-	}
-
-	rows, err := h.reader.Query(r.Context(), query, args...)
+	// minContent <= 0 disables the gate — the generated query's disarmed
+	// predicate is row-identical to the ungated variant it replaces.
+	tagRows, err := gen.New(h.reader).ListTagsForSitemap(r.Context(), int32(minContent))
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var slug string
-		if err := rows.Scan(&slug); err != nil {
-			continue
-		}
-
+	for _, slug := range tagRows {
 		entries = append(entries, urlEntry{
 			Loc:        fmt.Sprintf("%s/tags/%s", base, slug),
 			ChangeFreq: "monthly",
@@ -633,61 +587,32 @@ func (h *SitemapHandler) ServeDealsSitemap(w http.ResponseWriter, r *http.Reques
 		Priority:   "0.6",
 	})
 
-	rows, err := h.reader.Query(r.Context(), `SELECT c.slug, COALESCE(ap.slug, 'japaconnect'), c.updated_at
-		 FROM coupons c
-		 LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
-		 WHERE c.status = 'active' AND (c.expires_at IS NULL OR c.expires_at > now())
-		   AND (ap.id IS NULL OR ap.is_active)
-		 ORDER BY c.updated_at DESC
-		 LIMIT 50000`)
+	dealRows, err := gen.New(h.reader).ListLiveDealsForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	for rows.Next() {
-		var slug, providerSlug string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&slug, &providerSlug, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range dealRows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/deal/%s/%s", base, providerSlug, slug),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/deal/%s/%s", base, gr.ProviderSlug, gr.Slug),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.5",
 		})
 	}
 
-	rows.Close()
-
 	// Partner landing pages for active providers with at least one live deal.
-	prows, err := h.reader.Query(r.Context(), `SELECT ap.slug, MAX(c.updated_at)
-		 FROM affiliate_providers ap
-		 JOIN coupons c ON c.provider_id = ap.id
-		  AND c.status = 'active' AND (c.expires_at IS NULL OR c.expires_at > now())
-		 WHERE ap.is_active
-		 GROUP BY ap.slug`)
+	prows, err := gen.New(h.reader).ListDealProviderLandingsForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer prows.Close()
-
-	for prows.Next() {
-		var slug string
-
-		var updatedAt time.Time
-		if err := prows.Scan(&slug, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range prows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/deal/%s", base, slug),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/deal/%s", base, gr.Slug),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.5",
 		})
@@ -714,26 +639,16 @@ func (h *SitemapHandler) ServeProductsSitemap(w http.ResponseWriter, r *http.Req
 		Priority:   "0.6",
 	}}
 
-	rows, err := h.reader.Query(r.Context(), `SELECT slug, updated_at
-		 FROM products
-		 WHERE deleted_at IS NULL AND slug <> ''
-		 ORDER BY updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListProductsForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var slug string
-		var updatedAt time.Time
-		if err := rows.Scan(&slug, &updatedAt); err != nil {
-			continue
-		}
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/product/%s", base, slug),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/product/%s", base, gr.Slug),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "weekly",
 			Priority:   "0.5",
 		})
@@ -854,51 +769,24 @@ func (h *SitemapHandler) ServeUsersSitemap(w http.ResponseWriter, r *http.Reques
 		minPosts = bots.DefaultSitemapQualityConfig().UserMinPosts
 	}
 
-	// minPosts == 0 disables the gate (list all indexable users).
-	postsGate := ``
-	args := []any{}
-	if minPosts > 0 {
-		postsGate = ` AND (SELECT count(*) FROM contents c
-		        WHERE c.author_id = u.id AND c.status = 'published'
-		          AND c.visibility = 'public' AND c.deleted_at IS NULL) >= $1`
-		args = append(args, minPosts)
-	}
-
 	// profile_visibility is enforced on the public endpoint (§19/§50) —
 	// 'members'/'followers' profiles 403 for anonymous crawlers, so they
-	// must not be advertised in the sitemap.
-	rows, err := h.reader.Query(r.Context(), `SELECT u.username, u.updated_at FROM users u
-		 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
-		 WHERE u.status = 'active'
-		   AND COALESCE(ups.profile_visibility, 'public') = 'public'
-		   AND (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = u.id)
-		     OR EXISTS (SELECT 1 FROM user_group_memberships ugm
-		                JOIN user_groups ug ON ug.id = ugm.group_id
-		                WHERE ugm.user_id = u.id AND ug.allow_search_indexing))`+
-		postsGate+`
-		 ORDER BY u.updated_at DESC
-		 LIMIT 50000`, args...)
+	// must not be advertised in the sitemap. minPosts <= 0 disables the posts
+	// gate — the generated query's disarmed predicate is row-identical to the
+	// concatenation it replaces.
+	rows, err := gen.New(h.reader).ListIndexableUsersForSitemap(r.Context(), int32(minPosts))
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	base := h.baseURL(r)
 	entries := make([]urlEntry, 0)
 
-	for rows.Next() {
-		var username string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&username, &updatedAt); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		entries = append(entries, urlEntry{
-			Loc:        fmt.Sprintf("%s/u/%s", base, username),
-			LastMod:    updatedAt.Format(time.RFC3339),
+			Loc:        fmt.Sprintf("%s/u/%s", base, gr.Username),
+			LastMod:    gr.UpdatedAt.Time.Format(time.RFC3339),
 			ChangeFreq: "monthly",
 			Priority:   "0.6",
 		})
@@ -948,33 +836,17 @@ func (h *SitemapHandler) ServeImagesSitemap(w http.ResponseWriter, r *http.Reque
 
 	base := h.baseURL(r)
 
-	rows, err := h.reader.Query(r.Context(), `SELECT c.slug, c.content_type, c.updated_at, c.title,
-		        m.storage_bucket, m.storage_path, COALESCE(m.alt_text, c.title)
-		 FROM contents c
-		 JOIN media m ON c.featured_image_id = m.id
-		 WHERE c.status = 'published'
-		   AND c.deleted_at IS NULL
-		   AND c.visibility = 'public' AND c.seo_indexable = true
-		   AND c.featured_image_id IS NOT NULL
-		   AND m.deleted_at IS NULL AND m.confirmed = true
-		 ORDER BY c.updated_at DESC
-		 LIMIT 50000`)
+	rows, err := gen.New(h.reader).ListImageContentForSitemap(r.Context())
 	if err != nil {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to generate image sitemap")
 		return
 	}
 
-	defer rows.Close()
-
 	entries := make([]imageURLEntry, 0)
 
-	for rows.Next() {
-		var slug, contentType, title, storageBucket, storagePath, altText string
-
-		var updatedAt time.Time
-		if err := rows.Scan(&slug, &contentType, &updatedAt, &title, &storageBucket, &storagePath, &altText); err != nil {
-			continue
-		}
+	for _, gr := range rows {
+		slug, contentType, title, storageBucket, storagePath, altText := gr.Slug, gr.ContentType, gr.Title, gr.StorageBucket, gr.StoragePath, gr.AltText
+		updatedAt := gr.UpdatedAt.Time
 
 		// §42: a disabled feature's content type 404s — its image URLs must
 		// not be advertised to crawlers (shared doc → global flag state).
@@ -1078,57 +950,42 @@ func (h *SitemapHandler) serveSitemapBytes(w http.ResponseWriter, r *http.Reques
 func (h *SitemapHandler) ValidateSEO(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
-	// Query the contents row with render-time resolution (Section 26).
-	// Uses raw pgxpool (the handler's existing pattern) until the
-	// sidebar_widgets sqlc blocker is resolved; the equivalent sqlc query
-	// is documented in internal/db/queries/seo.sql (GetContentSEOByID).
-	const q = `
-		SELECT c.id, c.title, c.slug, c.content_type, c.body, c.visibility, c.seo_indexable,
-		       c.status, c.comment_count, c.share_count,
-		       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
-		       COALESCE(c.meta_title, '') AS meta_title,
-		       COALESCE(c.meta_description, '') AS meta_description,
-		       COALESCE(c.og_image_url, '') AS og_image_url,
-		       COALESCE(c.canonical_url, '') AS canonical_url,
-		       COALESCE(c.meta_title, c.title) AS og_title,
-		       COALESCE(c.meta_description, '') AS og_description,
-		       COALESCE(jt.template, '{}'::jsonb) AS jsonld_template
-		FROM contents c
-		LEFT JOIN content_type_jsonld_templates jt
-		       ON jt.content_type = c.content_type
-		      AND jt.is_active = true
-		WHERE c.id = $1`
+	// Query the contents row with render-time resolution (Section 26) through
+	// the generated query — an id that does not parse as a uuid can never
+	// match, so it lands on the same not-found path as a missing row.
+	var contentUUID pgtype.UUID
 
-	var (
-		contentID      string
-		title          string
-		slug           string
-		contentType    string
-		body           string
-		visibility     string
-		seoIndexable   bool
-		status         string
-		commentCount   int
-		shareCount     int
-		reactionCount  int
-		metaTitle      string
-		metaDesc       string
-		ogImageURL     string
-		canonicalURL   string
-		ogTitle        string
-		ogDescription  string
-		jsonldTemplate []byte
-	)
+	if err := contentUUID.Scan(id); err != nil {
+		errpkg.WriteError(w, http.StatusNotFound, "not_found", "Content not found")
+		return
+	}
 
-	err := h.reader.QueryRow(r.Context(), q, id).Scan(
-		&contentID, &title, &slug, &contentType, &body, &visibility, &seoIndexable,
-		&status, &commentCount, &shareCount, &reactionCount,
-		&metaTitle, &metaDesc, &ogImageURL, &canonicalURL, &ogTitle, &ogDescription, &jsonldTemplate,
-	)
+	gr, err := gen.New(h.reader).GetContentSEOByID(r.Context(), contentUUID)
 	if err != nil {
 		errpkg.WriteError(w, http.StatusNotFound, "not_found", "Content not found")
 		return
 	}
+
+	var (
+		contentID      = gr.ID.String()
+		title          = gr.Title
+		slug           = gr.Slug
+		contentType    = gr.ContentType
+		body           = gr.Body
+		visibility     = gr.Visibility
+		seoIndexable   = gr.SeoIndexable
+		status         = gr.Status
+		commentCount   = int(gr.CommentCount)
+		shareCount     = int(gr.ShareCount)
+		reactionCount  = int(gr.ReactionCount)
+		metaTitle      = gr.MetaTitle
+		metaDesc       = gr.MetaDescription
+		ogImageURL     = gr.OgImageUrl
+		canonicalURL   = gr.CanonicalUrl
+		ogTitle        = gr.OgTitle
+		ogDescription  = gr.OgDescription
+		jsonldTemplate = []byte(gr.JsonldTemplate)
+	)
 
 	// Resolve metadata per Section 26 ResolveMetadata.
 	resolvedMetaTitle := metaTitle

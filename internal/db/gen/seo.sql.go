@@ -14,17 +14,19 @@ import (
 
 const getContentSEOByID = `-- name: GetContentSEOByID :one
 SELECT c.id, c.title, c.slug, c.content_type, c.body, c.visibility, c.seo_indexable,
- COALESCE(c.meta_title, '') AS meta_title,
- COALESCE(c.meta_description, '') AS meta_description,
- COALESCE(c.og_image_url, '') AS og_image_url,
- COALESCE(c.canonical_url, '') AS canonical_url,
- COALESCE(c.meta_title, c.title) AS og_title,
- COALESCE(c.meta_description, '') AS og_description,
- COALESCE(jt.template, '{}'::jsonb) AS jsonld_template
+       c.status, c.comment_count, c.share_count,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       COALESCE(c.meta_title, '') AS meta_title,
+       COALESCE(c.meta_description, '') AS meta_description,
+       COALESCE(c.og_image_url, '') AS og_image_url,
+       COALESCE(c.canonical_url, '') AS canonical_url,
+       COALESCE(c.meta_title, c.title) AS og_title,
+       COALESCE(c.meta_description, '') AS og_description,
+       COALESCE(jt.template, '{}'::jsonb) AS jsonld_template
 FROM contents c
 LEFT JOIN content_type_jsonld_templates jt
- ON jt.content_type = c.content_type
- AND jt.is_active = true
+       ON jt.content_type = c.content_type
+      AND jt.is_active = true
 WHERE c.id = $1
 `
 
@@ -36,6 +38,10 @@ type GetContentSEOByIDRow struct {
 	Body            string          `json:"body"`
 	Visibility      string          `json:"visibility"`
 	SeoIndexable    bool            `json:"seo_indexable"`
+	Status          string          `json:"status"`
+	CommentCount    int32           `json:"comment_count"`
+	ShareCount      int32           `json:"share_count"`
+	ReactionCount   int32           `json:"reaction_count"`
 	MetaTitle       string          `json:"meta_title"`
 	MetaDescription string          `json:"meta_description"`
 	OgImageUrl      string          `json:"og_image_url"`
@@ -46,9 +52,8 @@ type GetContentSEOByIDRow struct {
 }
 
 // Admin SEO validation (Section 26): fetches a single content row by id with
-// render-time resolution. NOTE: the ValidateSEO handler currently uses an
-// equivalent inline query (see internal/seo/sitemap.go) because it also needs
-// engagement counts this query does not project. Keep the two in sync.
+// render-time resolution including the engagement counts the validate
+// preview scores against.
 func (q *Queries) GetContentSEOByID(ctx context.Context, contentID pgtype.UUID) (GetContentSEOByIDRow, error) {
 	row := q.db.QueryRow(ctx, getContentSEOByID, contentID)
 	var i GetContentSEOByIDRow
@@ -60,6 +65,10 @@ func (q *Queries) GetContentSEOByID(ctx context.Context, contentID pgtype.UUID) 
 		&i.Body,
 		&i.Visibility,
 		&i.SeoIndexable,
+		&i.Status,
+		&i.CommentCount,
+		&i.ShareCount,
+		&i.ReactionCount,
 		&i.MetaTitle,
 		&i.MetaDescription,
 		&i.OgImageUrl,
@@ -290,6 +299,39 @@ func (q *Queries) ListBankSitemapEntities(ctx context.Context, ids []string) ([]
 	return items, nil
 }
 
+const listCalendarEntriesForSitemap = `-- name: ListCalendarEntriesForSitemap :many
+SELECT id, updated_at
+ FROM calendar_entries
+ WHERE status = 'published' AND deleted_at IS NULL
+ ORDER BY updated_at DESC
+ LIMIT 50000
+`
+
+type ListCalendarEntriesForSitemapRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListCalendarEntriesForSitemap(ctx context.Context) ([]ListCalendarEntriesForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listCalendarEntriesForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCalendarEntriesForSitemapRow
+	for rows.Next() {
+		var i ListCalendarEntriesForSitemapRow
+		if err := rows.Scan(&i.ID, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCourseOfferingSitemapEntities = `-- name: ListCourseOfferingSitemapEntities :many
 SELECT id::text, slug, '' AS disc FROM university_course_offerings WHERE id::text = ANY($1::text[]) AND deleted_at IS NULL AND is_published = true AND slug <> ''
 `
@@ -310,6 +352,40 @@ func (q *Queries) ListCourseOfferingSitemapEntities(ctx context.Context, ids []s
 	for rows.Next() {
 		var i ListCourseOfferingSitemapEntitiesRow
 		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDealProviderLandingsForSitemap = `-- name: ListDealProviderLandingsForSitemap :many
+SELECT ap.slug, cast(MAX(c.updated_at) AS timestamptz) AS updated_at
+ FROM affiliate_providers ap
+ JOIN coupons c ON c.provider_id = ap.id
+  AND c.status = 'active' AND (c.expires_at IS NULL OR c.expires_at > now())
+ WHERE ap.is_active
+ GROUP BY ap.slug
+`
+
+type ListDealProviderLandingsForSitemapRow struct {
+	Slug      string             `json:"slug"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListDealProviderLandingsForSitemap(ctx context.Context) ([]ListDealProviderLandingsForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listDealProviderLandingsForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDealProviderLandingsForSitemapRow
+	for rows.Next() {
+		var i ListDealProviderLandingsForSitemapRow
+		if err := rows.Scan(&i.Slug, &i.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -385,6 +461,139 @@ func (q *Queries) ListExpiredJobListingSlugs(ctx context.Context) ([]string, err
 	return items, nil
 }
 
+const listImageContentForSitemap = `-- name: ListImageContentForSitemap :many
+SELECT c.slug, c.content_type, c.updated_at, c.title,
+        m.storage_bucket, m.storage_path, COALESCE(m.alt_text, c.title) AS alt_text
+ FROM contents c
+ JOIN media m ON c.featured_image_id = m.id
+ WHERE c.status = 'published'
+   AND c.deleted_at IS NULL
+   AND c.visibility = 'public' AND c.seo_indexable = true
+   AND c.featured_image_id IS NOT NULL
+   AND m.deleted_at IS NULL AND m.confirmed = true
+ ORDER BY c.updated_at DESC
+ LIMIT 50000
+`
+
+type ListImageContentForSitemapRow struct {
+	Slug          string             `json:"slug"`
+	ContentType   string             `json:"content_type"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	Title         string             `json:"title"`
+	StorageBucket string             `json:"storage_bucket"`
+	StoragePath   string             `json:"storage_path"`
+	AltText       string             `json:"alt_text"`
+}
+
+func (q *Queries) ListImageContentForSitemap(ctx context.Context) ([]ListImageContentForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listImageContentForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListImageContentForSitemapRow
+	for rows.Next() {
+		var i ListImageContentForSitemapRow
+		if err := rows.Scan(
+			&i.Slug,
+			&i.ContentType,
+			&i.UpdatedAt,
+			&i.Title,
+			&i.StorageBucket,
+			&i.StoragePath,
+			&i.AltText,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listIndexableUsersForSitemap = `-- name: ListIndexableUsersForSitemap :many
+SELECT u.username, u.updated_at FROM users u
+ LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
+ WHERE u.status = 'active'
+   AND COALESCE(ups.profile_visibility, 'public') = 'public'
+   AND (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = u.id)
+     OR EXISTS (SELECT 1 FROM user_group_memberships ugm
+                JOIN user_groups ug ON ug.id = ugm.group_id
+                WHERE ugm.user_id = u.id AND ug.allow_search_indexing))
+   AND ($1::int <= 0 OR (SELECT count(*) FROM contents c
+        WHERE c.author_id = u.id AND c.status = 'published'
+          AND c.visibility = 'public' AND c.deleted_at IS NULL) >= $1)
+ ORDER BY u.updated_at DESC
+ LIMIT 50000
+`
+
+type ListIndexableUsersForSitemapRow struct {
+	Username  string             `json:"username"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+// §26 gate: indexable when no group or at least one indexing-allowed group;
+// profile_visibility enforced per §19/§50 — 'members'/'followers' profiles
+// 403 for anonymous crawlers and must not be advertised. min_posts <= 0
+// disables the posts gate.
+func (q *Queries) ListIndexableUsersForSitemap(ctx context.Context, minPosts int32) ([]ListIndexableUsersForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listIndexableUsersForSitemap, minPosts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListIndexableUsersForSitemapRow
+	for rows.Next() {
+		var i ListIndexableUsersForSitemapRow
+		if err := rows.Scan(&i.Username, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLiveDealsForSitemap = `-- name: ListLiveDealsForSitemap :many
+SELECT c.slug, COALESCE(ap.slug, 'japaconnect') AS provider_slug, c.updated_at
+ FROM coupons c
+ LEFT JOIN affiliate_providers ap ON ap.id = c.provider_id
+ WHERE c.status = 'active' AND (c.expires_at IS NULL OR c.expires_at > now())
+   AND (ap.id IS NULL OR ap.is_active)
+ ORDER BY c.updated_at DESC
+ LIMIT 50000
+`
+
+type ListLiveDealsForSitemapRow struct {
+	Slug         string             `json:"slug"`
+	ProviderSlug string             `json:"provider_slug"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListLiveDealsForSitemap(ctx context.Context) ([]ListLiveDealsForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listLiveDealsForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLiveDealsForSitemapRow
+	for rows.Next() {
+		var i ListLiveDealsForSitemapRow
+		if err := rows.Scan(&i.Slug, &i.ProviderSlug, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOrganizationSitemapEntities = `-- name: ListOrganizationSitemapEntities :many
 SELECT id::text, slug, COALESCE(org_type, '') AS disc FROM organizations WHERE id::text = ANY($1::text[]) AND deleted_at IS NULL AND status = 'active' AND slug <> ''
 `
@@ -405,6 +614,39 @@ func (q *Queries) ListOrganizationSitemapEntities(ctx context.Context, ids []str
 	for rows.Next() {
 		var i ListOrganizationSitemapEntitiesRow
 		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProductsForSitemap = `-- name: ListProductsForSitemap :many
+SELECT slug, updated_at
+ FROM products
+ WHERE deleted_at IS NULL AND slug <> ''
+ ORDER BY updated_at DESC
+ LIMIT 50000
+`
+
+type ListProductsForSitemapRow struct {
+	Slug      string             `json:"slug"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListProductsForSitemap(ctx context.Context) ([]ListProductsForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listProductsForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListProductsForSitemapRow
+	for rows.Next() {
+		var i ListProductsForSitemapRow
+		if err := rows.Scan(&i.Slug, &i.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -445,6 +687,39 @@ func (q *Queries) ListProgramSitemapEntities(ctx context.Context, ids []string) 
 	return items, nil
 }
 
+const listScamReportsForSitemap = `-- name: ListScamReportsForSitemap :many
+SELECT id, updated_at
+ FROM scam_reports
+ WHERE status = 'confirmed' AND deleted_at IS NULL
+ ORDER BY updated_at DESC
+ LIMIT 50000
+`
+
+type ListScamReportsForSitemapRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListScamReportsForSitemap(ctx context.Context) ([]ListScamReportsForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listScamReportsForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListScamReportsForSitemapRow
+	for rows.Next() {
+		var i ListScamReportsForSitemapRow
+		if err := rows.Scan(&i.ID, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listScholarshipSitemapEntities = `-- name: ListScholarshipSitemapEntities :many
 SELECT id::text, slug, '' AS disc FROM scholarships WHERE id::text = ANY($1::text[]) AND slug <> ''
 `
@@ -465,6 +740,217 @@ func (q *Queries) ListScholarshipSitemapEntities(ctx context.Context, ids []stri
 	for rows.Next() {
 		var i ListScholarshipSitemapEntitiesRow
 		if err := rows.Scan(&i.ID, &i.Slug, &i.Disc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScholarshipsForSitemap = `-- name: ListScholarshipsForSitemap :many
+SELECT s.slug, cast(GREATEST(s.updated_at, COALESCE(c.updated_at, s.updated_at)) AS timestamptz) AS updated_at
+ FROM scholarships s
+ LEFT JOIN contents c ON c.id = s.guide_id
+ WHERE s.slug <> ''
+   AND (c.id IS NULL OR (c.status = 'published' AND c.deleted_at IS NULL
+       AND c.visibility = 'public' AND c.seo_indexable = true
+       AND c.guide_category = 'scholarship'))
+ ORDER BY GREATEST(s.updated_at, COALESCE(c.updated_at, s.updated_at)) DESC
+ LIMIT 50000
+`
+
+type ListScholarshipsForSitemapRow struct {
+	Slug      string             `json:"slug"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListScholarshipsForSitemap(ctx context.Context) ([]ListScholarshipsForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listScholarshipsForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListScholarshipsForSitemapRow
+	for rows.Next() {
+		var i ListScholarshipsForSitemapRow
+		if err := rows.Scan(&i.Slug, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSpacesForSitemap = `-- name: ListSpacesForSitemap :many
+
+SELECT s.slug, s.updated_at, s.member_count, s.post_count,
+        COALESCE(fc.forum_count, 0) AS forum_count, COALESCE(qc.question_count, 0) AS question_count
+ FROM spaces s
+ LEFT JOIN (
+     SELECT c.space_id, count(*) AS forum_count
+     FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
+     WHERE c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
+     GROUP BY c.space_id
+ ) fc ON fc.space_id = s.id
+ LEFT JOIN (
+     SELECT c.space_id, count(*) AS question_count
+     FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
+     WHERE c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
+       AND ft.solved = true
+     GROUP BY c.space_id
+ ) qc ON qc.space_id = s.id
+ WHERE s.status = 'active' AND s.deleted_at IS NULL AND s.visibility = 'public'
+ ORDER BY s.updated_at DESC
+ LIMIT 50000
+`
+
+type ListSpacesForSitemapRow struct {
+	Slug          string             `json:"slug"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	MemberCount   int32              `json:"member_count"`
+	PostCount     int32              `json:"post_count"`
+	ForumCount    int64              `json:"forum_count"`
+	QuestionCount int64              `json:"question_count"`
+}
+
+// Sitemap row projections — converted from the inline SQL in
+// internal/seo/sitemap.go and sitemap_extended.go. Quality gates that were
+// conditional string concatenation encode as disarmable predicates:
+// a gate value <= 0 disables the constraint exactly like the omitted clause.
+// updated_at scans land in pgtype.Timestamptz and convert to time.Time at
+// the boundary — the same instant the direct scan decoded.
+func (q *Queries) ListSpacesForSitemap(ctx context.Context) ([]ListSpacesForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listSpacesForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpacesForSitemapRow
+	for rows.Next() {
+		var i ListSpacesForSitemapRow
+		if err := rows.Scan(
+			&i.Slug,
+			&i.UpdatedAt,
+			&i.MemberCount,
+			&i.PostCount,
+			&i.ForumCount,
+			&i.QuestionCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTagsForSitemap = `-- name: ListTagsForSitemap :many
+SELECT t.slug FROM tags t
+ WHERE ($1::int <= 0 OR (SELECT count(*) FROM content_tags ct
+        JOIN contents c ON c.id = ct.content_id
+        WHERE ct.tag_id = t.id AND c.status = 'published'
+          AND c.visibility = 'public' AND c.deleted_at IS NULL
+          AND c.seo_indexable = true) >= $1)
+ ORDER BY t.name LIMIT 50000
+`
+
+// Live count, not the denormalized tags.content_count — that counter
+// includes draft/non-public/deleted content, so a tag could pass the gate
+// with zero indexable items. min_content <= 0 disables the gate.
+func (q *Queries) ListTagsForSitemap(ctx context.Context, minContent int32) ([]string, error) {
+	rows, err := q.db.Query(ctx, listTagsForSitemap, minContent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			return nil, err
+		}
+		items = append(items, slug)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUniversitiesForSitemap = `-- name: ListUniversitiesForSitemap :many
+SELECT s.slug, s.updated_at
+ FROM spaces s
+ JOIN space_types st ON st.id = s.space_type_id AND s.level = 'university'
+ WHERE s.status = 'active' AND s.deleted_at IS NULL AND s.visibility = 'public'
+   AND ($1::int <= 0 OR s.post_count + (
+       SELECT count(*) FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
+       WHERE c.space_id = s.id AND c.status = 'published'
+         AND c.deleted_at IS NULL AND c.visibility = 'public'
+   ) >= $1)
+ ORDER BY s.updated_at DESC
+ LIMIT 50000
+`
+
+type ListUniversitiesForSitemapRow struct {
+	Slug      string             `json:"slug"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+// min_content <= 0 disables the gate (list all active universities).
+func (q *Queries) ListUniversitiesForSitemap(ctx context.Context, minContent int32) ([]ListUniversitiesForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listUniversitiesForSitemap, minContent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUniversitiesForSitemapRow
+	for rows.Next() {
+		var i ListUniversitiesForSitemapRow
+		if err := rows.Scan(&i.Slug, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUniversityCoursesForSitemap = `-- name: ListUniversityCoursesForSitemap :many
+SELECT s.slug, o.slug, o.updated_at
+ FROM university_course_offerings o
+ JOIN spaces s ON s.id = o.university_id AND s.deleted_at IS NULL
+ JOIN university_course_catalog c ON c.id = o.course_id AND c.deleted_at IS NULL
+ WHERE o.deleted_at IS NULL AND o.is_published = true AND c.is_published = true
+ ORDER BY o.updated_at DESC
+ LIMIT 50000
+`
+
+type ListUniversityCoursesForSitemapRow struct {
+	Slug      string             `json:"slug"`
+	Slug_2    string             `json:"slug_2"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListUniversityCoursesForSitemap(ctx context.Context) ([]ListUniversityCoursesForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listUniversityCoursesForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUniversityCoursesForSitemapRow
+	for rows.Next() {
+		var i ListUniversityCoursesForSitemapRow
+		if err := rows.Scan(&i.Slug, &i.Slug_2, &i.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -584,6 +1070,56 @@ func (q *Queries) ListWikiEntityTypeConfigs(ctx context.Context) ([]ListWikiEnti
 	for rows.Next() {
 		var i ListWikiEntityTypeConfigsRow
 		if err := rows.Scan(&i.Slug, &i.EntityKind, &i.EntityDiscriminator); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWikiPagesForSitemap = `-- name: ListWikiPagesForSitemap :many
+SELECT sp.slug AS space_slug, wp.slug, wp.updated_at,
+        COALESCE(rev.content, '{}'::jsonb) AS rev_content
+ FROM wiki_pages wp
+ JOIN spaces sp ON sp.id = wp.space_id AND sp.deleted_at IS NULL
+ JOIN LATERAL (
+     SELECT wr.content FROM wiki_revisions wr
+     WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
+       AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
+     ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1
+ ) rev ON true
+ WHERE wp.is_active = true AND wp.deleted_at IS NULL
+ ORDER BY wp.updated_at DESC
+ LIMIT 50000
+`
+
+type ListWikiPagesForSitemapRow struct {
+	SpaceSlug  string             `json:"space_slug"`
+	Slug       string             `json:"slug"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	RevContent json.RawMessage    `json:"rev_content"`
+}
+
+// Only pages with an approved prose revision are indexable — stubs carry no
+// content. kind='fields' revisions hold field ops only, never prose (§80).
+func (q *Queries) ListWikiPagesForSitemap(ctx context.Context) ([]ListWikiPagesForSitemapRow, error) {
+	rows, err := q.db.Query(ctx, listWikiPagesForSitemap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWikiPagesForSitemapRow
+	for rows.Next() {
+		var i ListWikiPagesForSitemapRow
+		if err := rows.Scan(
+			&i.SpaceSlug,
+			&i.Slug,
+			&i.UpdatedAt,
+			&i.RevContent,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
