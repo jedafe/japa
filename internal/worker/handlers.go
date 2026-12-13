@@ -4636,7 +4636,6 @@ func HandleScholarshipSyncFromGuide(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-
 // HandleScholarshipBackfillGuideStubs creates draft editorial wrappers for
 // scholarship projections that predate the stub invariant. Processes one
 // batch per invocation; re-enqueue until the sweep reports zero remaining.
@@ -7084,15 +7083,12 @@ func HandleMaintenancePruneAgentIdempotency(ctx context.Context, _ *asynq.Task) 
 		return nil
 	}
 
-	tag, err := dbPool.Writer.Exec(ctx, `
-		DELETE FROM public.agent_operation_idempotency
-		WHERE (status != 'in_progress' AND completed_at < now() - make_interval(days => $1))
-			OR (status = 'in_progress' AND created_at < now() - make_interval(days => $1))`, days)
+	tag, err := gen.New(dbPool.Writer).SweepAgentOperationIdempotency(ctx, int32(days))
 	if err != nil {
 		return fmt.Errorf("maintenance:prune_agent_idempotency: %w", err)
 	}
 
-	slog.Info("maintenance:prune_agent_idempotency — sweep complete", "deleted", tag.RowsAffected(), "retention_days", days)
+	slog.Info("maintenance:prune_agent_idempotency — sweep complete", "deleted", tag, "retention_days", days)
 
 	return nil
 }

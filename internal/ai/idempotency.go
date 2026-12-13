@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Ref: .jeos/sections/103-ai-agent-executor.md (Executor-Level Write
@@ -43,78 +45,79 @@ func (s *Store) TryStartOperation(ctx context.Context, userID pgtype.UUID, toolN
 	// the delete (the conflict would persist and the row would vanish
 	// without a replacement). Two statements race safely — the DELETE is
 	// idempotent and the unique constraint still arbitrates ownership.
-	if _, err := s.write.Exec(ctx, `
-		DELETE FROM public.agent_operation_idempotency
-		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3
-			AND status = 'in_progress'
-			AND created_at < now() - make_interval(mins => COALESCE(
-				(SELECT (value #>> '{}')::int FROM public.system_settings
-					WHERE key = 'agent.idempotency_stale_minutes'), 15))`,
-		userID, toolName, opID); err != nil {
+	if err := gen.New(s.write).ReclaimStaleAgentOperation(ctx, gen.ReclaimStaleAgentOperationParams{
+		UserID:            userID,
+		ToolName:          toolName,
+		ClientOperationID: opID,
+	}); err != nil {
 		return nil, false, fmt.Errorf("reclaiming stale idempotent operation: %w", err)
 	}
 
-	tag, err := s.write.Exec(ctx, `
-		INSERT INTO public.agent_operation_idempotency
-			(user_id, tool_name, client_operation_id, request_hash, status)
-		VALUES ($1, $2, $3, $4, 'in_progress')
-		ON CONFLICT (user_id, tool_name, client_operation_id) DO NOTHING`,
-		userID, toolName, opID, hash)
+	tag, err := gen.New(s.write).TryInsertAgentOperation(ctx, gen.TryInsertAgentOperationParams{
+		UserID:            userID,
+		ToolName:          toolName,
+		ClientOperationID: opID,
+		RequestHash:       hash,
+	})
 	if err != nil {
 		return nil, false, fmt.Errorf("starting idempotent operation: %w", err)
 	}
 
-	if tag.RowsAffected() == 1 {
+	if tag == 1 {
 		return nil, true, nil
 	}
 
 	rec = &OperationRecord{}
-	var content, meta []byte
-	err = s.write.QueryRow(ctx, `
-		SELECT request_hash, status, response_content, response_metadata
-		FROM public.agent_operation_idempotency
-		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
-		userID, toolName, opID).
-		Scan(&rec.RequestHash, &rec.Status, &content, &meta)
+	row, err := gen.New(s.write).GetAgentOperation(ctx, gen.GetAgentOperationParams{
+		UserID:            userID,
+		ToolName:          toolName,
+		ClientOperationID: opID,
+	})
 	if err == pgx.ErrNoRows {
 		// The row vanished between our conflicting INSERT and this SELECT —
 		// the first owner abandoned (or the sweep reclaimed) mid-handshake.
 		// Retrying the insert re-establishes protection; falling through
 		// unprotected would duplicate the very write the key exists to
 		// guard.
-		tag, err = s.write.Exec(ctx, `
-			INSERT INTO public.agent_operation_idempotency
-				(user_id, tool_name, client_operation_id, request_hash, status)
-			VALUES ($1, $2, $3, $4, 'in_progress')
-			ON CONFLICT (user_id, tool_name, client_operation_id) DO NOTHING`,
-			userID, toolName, opID, hash)
+		tag, err = gen.New(s.write).TryInsertAgentOperation(ctx, gen.TryInsertAgentOperationParams{
+			UserID:            userID,
+			ToolName:          toolName,
+			ClientOperationID: opID,
+			RequestHash:       hash,
+		})
 		if err != nil {
 			return nil, false, fmt.Errorf("restarting idempotent operation: %w", err)
 		}
-		if tag.RowsAffected() == 1 {
+
+		if tag == 1 {
 			return nil, true, nil
 		}
 
 		// A concurrent retry won the re-insert — read its row and treat
 		// this as a conflict.
-		err = s.write.QueryRow(ctx, `
-			SELECT request_hash, status, response_content, response_metadata
-			FROM public.agent_operation_idempotency
-			WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
-			userID, toolName, opID).
-			Scan(&rec.RequestHash, &rec.Status, &content, &meta)
+		row, err = gen.New(s.write).GetAgentOperation(ctx, gen.GetAgentOperationParams{
+			UserID:            userID,
+			ToolName:          toolName,
+			ClientOperationID: opID,
+		})
 	}
+
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			// Extremely narrow residual race — fail closed rather than
 			// execute without protection.
 			return nil, false, fmt.Errorf("idempotent operation row unstable for %q", opID)
 		}
+
 		return nil, false, fmt.Errorf("reading idempotent operation: %w", err)
 	}
 
-	rec.ResponseContent = content
-	rec.ResponseMetadata = meta
+	rec.RequestHash = row.RequestHash
+	rec.Status = row.Status
+	if row.ResponseContent != nil {
+		rec.ResponseContent = []byte(*row.ResponseContent)
+	}
+	rec.ResponseMetadata = row.ResponseMetadata
 
 	return rec, false, nil
 }
@@ -126,13 +129,20 @@ func (s *Store) CompleteOperation(ctx context.Context, userID pgtype.UUID, toolN
 		content = []byte("{}")
 	}
 
-	_, err := s.write.Exec(ctx, `
-		UPDATE public.agent_operation_idempotency
-		SET status = $4, response_content = $5, response_metadata = $6,
-			completed_at = now()
-		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3`,
-		userID, toolName, opID, status, content, metadata)
-	if err != nil {
+	var contentText *string
+	if content != nil {
+		t := string(content)
+		contentText = &t
+	}
+
+	if err := gen.New(s.write).CompleteAgentOperation(ctx, gen.CompleteAgentOperationParams{
+		Status:            status,
+		ResponseContent:   contentText,
+		ResponseMetadata:  metadata,
+		UserID:            userID,
+		ToolName:          toolName,
+		ClientOperationID: opID,
+	}); err != nil {
 		return fmt.Errorf("completing idempotent operation: %w", err)
 	}
 
@@ -143,12 +153,11 @@ func (s *Store) CompleteOperation(ctx context.Context, userID pgtype.UUID, toolN
 // used when the handler failed with an infrastructure error before
 // producing a deterministic result.
 func (s *Store) AbandonOperation(ctx context.Context, userID pgtype.UUID, toolName, opID string) error {
-	_, err := s.write.Exec(ctx, `
-		DELETE FROM public.agent_operation_idempotency
-		WHERE user_id = $1 AND tool_name = $2 AND client_operation_id = $3
-			AND status = 'in_progress'`,
-		userID, toolName, opID)
-	if err != nil {
+	if err := gen.New(s.write).AbandonAgentOperation(ctx, gen.AbandonAgentOperationParams{
+		UserID:            userID,
+		ToolName:          toolName,
+		ClientOperationID: opID,
+	}); err != nil {
 		return fmt.Errorf("abandoning idempotent operation: %w", err)
 	}
 
