@@ -382,6 +382,16 @@ type APIKeyUpdateFields struct {
 	Scopes        *[]string
 }
 
+// strPtrIfNonEmpty carries the string-field presence rule into the
+// nullable-parameter form — nil unless the value is a non-empty string.
+func strPtrIfNonEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+
+	return &s
+}
+
 // ErrNoFieldsToUpdate is returned by UpdateAPIKeyFields when no updatable
 // fields were provided. Callers should map this to a 400/422 response.
 var ErrNoFieldsToUpdate = errors.New("no fields to update")
@@ -404,55 +414,34 @@ var apiKeyUpdateColumns = map[string]string{
 // user-supplied column names ever reach the SQL string.
 // Platform-scoped to prevent cross-platform modification (PUB-004).
 func (s *Service) UpdateAPIKeyFields(ctx context.Context, keyID pgtype.UUID, fields APIKeyUpdateFields) (int64, error) {
-	provided := map[string]any{
-		"name":            fields.Name,
-		"status":          fields.Status,
-		"rate_limit_tier": fields.RateLimitTier,
-		"notes":           fields.Notes,
+	// Presence encodes as nullable parameters with COALESCE disarms in the
+	// generated query — NULL leaves the column untouched exactly like the
+	// omitted SET clause. Text fields null out when empty (empty strings
+	// were never written); scopes null only when the pointer is absent —
+	// a non-nil pointer replaces the list even when empty, matching the
+	// out-of-loop concatenation.
+	params := gen.UpdateAPIKeyFieldsParams{
+		ID:           keyID,
+		Name:         strPtrIfNonEmpty(fields.Name),
+		Status:       strPtrIfNonEmpty(fields.Status),
+		RateLimitTier: strPtrIfNonEmpty(fields.RateLimitTier),
+		Notes:        strPtrIfNonEmpty(fields.Notes),
 	}
-
-	setClauses := []string{"updated_at = now()"}
-	args := []any{keyID}
-	argIdx := 2 // $1 is keyID
-
-	for field, val := range provided {
-		s, ok := val.(string)
-		if !ok || s == "" {
-			continue
-		}
-
-		col, ok := apiKeyUpdateColumns[field]
-		if !ok {
-			continue // unknown field — allowlist drops it
-		}
-
-		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", col, argIdx))
-		args = append(args, s)
-		argIdx++
-	}
-
-	// Scopes is handled outside the string loop: it is a text[] column and
-	// a non-nil pointer means "replace the scope list" even when empty is
-	// rejected upstream.
 	if fields.Scopes != nil {
-		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", apiKeyUpdateColumns["scopes"], argIdx))
-		args = append(args, *fields.Scopes)
-		argIdx++
+		params.Scopes = *fields.Scopes
 	}
 
-	// Only updated_at — no user fields provided.
-	if len(setClauses) == 1 {
+	// Only updated_at would stamp — no user fields provided.
+	if params.Name == nil && params.Status == nil && params.RateLimitTier == nil && params.Notes == nil && fields.Scopes == nil {
 		return 0, ErrNoFieldsToUpdate
 	}
 
-	query := fmt.Sprintf("UPDATE api_keys SET %s WHERE id = $1", strings.Join(setClauses, ", "))
-
-	tag, err := s.store.dbPool.Exec(ctx, query, args...)
+	affected, err := gen.New(s.store.dbPool).UpdateAPIKeyFields(ctx, params)
 	if err != nil {
 		return 0, fmt.Errorf("update api key fields: %w", err)
 	}
 
-	return tag.RowsAffected(), nil
+	return affected, nil
 }
 
 // keyCountSettingsReader reads the api.keys.max_per_user system setting.

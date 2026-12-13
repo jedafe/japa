@@ -137,3 +137,19 @@ WHERE c.status = 'published'
   AND c.auto_hidden = false
 ORDER BY c.published_at DESC NULLS LAST, c.created_at DESC
 LIMIT @limit_rows OFFSET @offset_rows;
+
+-- name: UpdateAPIKeyFields :execrows
+-- The partial key update concatenated SET clauses per present field under
+-- a strict column allowlist. Presence now encodes as nullable parameters
+-- with COALESCE disarms — text fields arrive NULL when empty (empty was
+-- never written), scopes NULL when the pointer was absent (a non-nil
+-- pointer replaces the list even when empty). updated_at stamps
+-- unconditionally exactly like the always-present initial clause.
+UPDATE api_keys
+SET name = COALESCE(sqlc.narg('name')::text, name),
+    status = COALESCE(sqlc.narg('status')::text, status),
+    rate_limit_tier = COALESCE(sqlc.narg('rate_limit_tier')::text, rate_limit_tier),
+    notes = COALESCE(sqlc.narg('notes')::text, notes),
+    scopes = COALESCE(sqlc.narg('scopes')::text[], scopes),
+    updated_at = now()
+WHERE id = @id;

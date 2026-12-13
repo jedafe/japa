@@ -638,6 +638,47 @@ func (q *Queries) SetAPIKeyStatus(ctx context.Context, arg SetAPIKeyStatusParams
 	return err
 }
 
+const updateAPIKeyFields = `-- name: UpdateAPIKeyFields :execrows
+UPDATE api_keys
+SET name = COALESCE($1::text, name),
+    status = COALESCE($2::text, status),
+    rate_limit_tier = COALESCE($3::text, rate_limit_tier),
+    notes = COALESCE($4::text, notes),
+    scopes = COALESCE($5::text[], scopes),
+    updated_at = now()
+WHERE id = $6
+`
+
+type UpdateAPIKeyFieldsParams struct {
+	Name          *string     `json:"name"`
+	Status        *string     `json:"status"`
+	RateLimitTier *string     `json:"rate_limit_tier"`
+	Notes         *string     `json:"notes"`
+	Scopes        []string    `json:"scopes"`
+	ID            pgtype.UUID `json:"id"`
+}
+
+// The partial key update concatenated SET clauses per present field under
+// a strict column allowlist. Presence now encodes as nullable parameters
+// with COALESCE disarms — text fields arrive NULL when empty (empty was
+// never written), scopes NULL when the pointer was absent (a non-nil
+// pointer replaces the list even when empty). updated_at stamps
+// unconditionally exactly like the always-present initial clause.
+func (q *Queries) UpdateAPIKeyFields(ctx context.Context, arg UpdateAPIKeyFieldsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateAPIKeyFields,
+		arg.Name,
+		arg.Status,
+		arg.RateLimitTier,
+		arg.Notes,
+		arg.Scopes,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateAPIKeyNameForOwner = `-- name: UpdateAPIKeyNameForOwner :execrows
 UPDATE api_keys SET name = $1, updated_at = now()
 WHERE id = $2 AND user_id = $3
