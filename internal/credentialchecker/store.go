@@ -182,33 +182,55 @@ type UpdatePathwayInput struct {
 }
 
 // ListProfessions returns all credential_professions rows ordered by name.
-func (s *Store) ListProfessions(ctx context.Context) ([]ProfessionRow, error) {
-	const q = `
-SELECT id, slug, name, category
-FROM credential_professions
-ORDER BY name ASC
-`
+func isJapabotIndexed(v *bool) bool {
+	return v != nil && *v
+}
 
-	rows, err := s.pool.Reader.Query(ctx, q)
+func pathwayRowFromGen(id, professionID pgtype.UUID, professionSlug, professionName string, professionCategory *string,
+	issuingSpaceID pgtype.UUID, issuingSpaceName, issuingSpaceCode *string,
+	destinationSpaceID pgtype.UUID, destinationSpaceName, destinationSpaceCode *string,
+	regulatoryBody string, regulatoryBodyURL *string, pathwayType string,
+	timelineEstimate, costEstimateUSD *string, pathwayDescription string, pathwaySteps json.RawMessage,
+	officialApplicationURL *string, sourceURLLastChecked pgtype.Date,
+	status string, isActive, aiGenerated bool, aiModel, aiPromptHash *string,
+	hitlReviewedBy pgtype.UUID, hitlReviewedAt pgtype.Timestamptz, hitlReviewNotes *string,
+	isJapabotIndexed bool, createdAt, updatedAt pgtype.Timestamptz, hitlReviewedByName *string) PathwayRow {
+	return PathwayRow{
+		ID: id, ProfessionID: professionID,
+		ProfessionSlug: professionSlug, ProfessionName: professionName, ProfessionCategory: professionCategory,
+		IssuingSpaceID: issuingSpaceID, IssuingSpaceName: issuingSpaceName, IssuingSpaceCode: issuingSpaceCode,
+		DestinationSpaceID: destinationSpaceID, DestinationSpaceName: destinationSpaceName, DestinationSpaceCode: destinationSpaceCode,
+		RegulatoryBody: regulatoryBody, RegulatoryBodyURL: regulatoryBodyURL, PathwayType: pathwayType,
+		TimelineEstimate: timelineEstimate, CostEstimateUSD: costEstimateUSD, PathwayDescription: pathwayDescription,
+		PathwaySteps:           pathwaySteps,
+		OfficialApplicationURL: officialApplicationURL, SourceURLLastChecked: sourceURLLastChecked,
+		Status: status, IsActive: isActive, AIGenerated: aiGenerated, AIModel: aiModel, AIPromptHash: aiPromptHash,
+		HITLReviewedBy: hitlReviewedBy, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		IsJapabotIndexed: isJapabotIndexed, CreatedAt: createdAt, UpdatedAt: updatedAt,
+		HITLReviewedByName: hitlReviewedByName,
+	}
+}
+
+func noteRowFromGen(id, pathwayID, userID pgtype.UUID, userName *string, userVerified *bool,
+	userVerificationType *string, note string, upvotes int32, status string,
+	createdAt pgtype.Timestamptz, professionName, destinationSpaceName *string) CommunityNoteRow {
+	return CommunityNoteRow{
+		ID: id, PathwayID: pathwayID, UserID: userID, UserName: userName,
+		UserVerified: userVerified, UserVerificationType: userVerificationType,
+		Note: note, Upvotes: upvotes, Status: status, CreatedAt: createdAt,
+		ProfessionName: professionName, DestinationSpaceName: destinationSpaceName,
+	}
+}
+
+func (s *Store) ListProfessions(ctx context.Context) ([]ProfessionRow, error) {
+	rows, err := gen.New(s.pool.Reader).ListCredentialProfessions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("credentialchecker: list professions: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []ProfessionRow
-
-	for rows.Next() {
-		var r ProfessionRow
-		if err := rows.Scan(&r.ID, &r.Slug, &r.Name, &r.Category); err != nil {
-			return nil, fmt.Errorf("credentialchecker: scan profession row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("credentialchecker: iterate profession rows: %w", err)
+	out := make([]ProfessionRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ProfessionRow{ID: row.ID, Slug: row.Slug, Name: row.Name, Category: row.Category})
 	}
 
 	return out, nil
@@ -217,35 +239,19 @@ ORDER BY name ASC
 // GetProfessionByID returns a single profession by ID. Used by
 // GeneratePathwayDraft to build the AI generation prompt.
 func (s *Store) GetProfessionByID(ctx context.Context, id pgtype.UUID) (ProfessionRow, error) {
-	const q = `
-SELECT id, slug, name, category
-FROM credential_professions
-WHERE id = $1
-`
-
-	var r ProfessionRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(&r.ID, &r.Slug, &r.Name, &r.Category)
+	row, err := gen.New(s.pool.Reader).GetCredentialProfessionByID(ctx, id)
 	if err != nil {
 		return ProfessionRow{}, fmt.Errorf("credentialchecker: get profession by id: %w", err)
 	}
 
-	return r, nil
+	return ProfessionRow{ID: row.ID, Slug: row.Slug, Name: row.Name, Category: row.Category}, nil
 }
 
 // GetProfessionBySlug returns a single profession by slug. Used by the
 // Studio routing adapter to resolve a profession from the job's
 // guide_category or topic_prompt.
 func (s *Store) GetProfessionBySlug(ctx context.Context, slug string) (ProfessionRow, error) {
-	const q = `
-SELECT id, slug, name, category
-FROM credential_professions
-WHERE slug = $1
-`
-
-	var r ProfessionRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, slug).Scan(&r.ID, &r.Slug, &r.Name, &r.Category)
+	row, err := gen.New(s.pool.Reader).GetCredentialProfessionBySlug(ctx, slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ProfessionRow{}, pgx.ErrNoRows
@@ -254,7 +260,7 @@ WHERE slug = $1
 		return ProfessionRow{}, fmt.Errorf("credentialchecker: get profession by slug: %w", err)
 	}
 
-	return r, nil
+	return ProfessionRow{ID: row.ID, Slug: row.Slug, Name: row.Name, Category: row.Category}, nil
 }
 
 // SpaceNameRow holds the name of a single space, used by GeneratePathwayDraft
@@ -267,25 +273,14 @@ type SpaceNameRow struct {
 // GetSpaceNames returns the names of the issuing and destination spaces
 // for the given IDs. Used by GeneratePathwayDraft to build the AI prompt.
 func (s *Store) GetSpaceNames(ctx context.Context, issuingSpaceID, destSpaceID pgtype.UUID) (issuingName, destName string, err error) {
-	const q = `
-SELECT id, name FROM spaces WHERE id = ANY($1)
-`
-
 	ids := []pgtype.UUID{issuingSpaceID, destSpaceID}
 
-	rows, err := s.pool.Reader.Query(ctx, q, ids)
+	rows, err := gen.New(s.pool.Reader).GetSpaceNamesByIDs(ctx, ids)
 	if err != nil {
 		return "", "", fmt.Errorf("credentialchecker: get space names: %w", err)
 	}
 
-	defer rows.Close()
-
-	for rows.Next() {
-		var r SpaceNameRow
-		if err := rows.Scan(&r.ID, &r.Name); err != nil {
-			return "", "", fmt.Errorf("credentialchecker: scan space name: %w", err)
-		}
-
+	for _, r := range rows {
 		if r.ID == issuingSpaceID {
 			issuingName = r.Name
 		}
@@ -293,10 +288,6 @@ SELECT id, name FROM spaces WHERE id = ANY($1)
 		if r.ID == destSpaceID {
 			destName = r.Name
 		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return "", "", fmt.Errorf("credentialchecker: iterate space names: %w", err)
 	}
 
 	return issuingName, destName, nil
@@ -326,62 +317,13 @@ type ListPathwaysFilter struct {
 // The query joins credential_pathways + credential_professions + spaces
 // (issuing + destination).
 func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]PathwayRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("p.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else if !f.AllStatuses {
-		conditions = append(conditions, "p.status = 'published'")
-	}
-
-	if f.IsActive != nil {
-		conditions = append(conditions, fmt.Sprintf("p.is_active = $%d", argIdx))
-		args = append(args, *f.IsActive)
-		argIdx++
-	} else if !f.IncludeInactive {
-		conditions = append(conditions, "p.is_active = true")
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("p.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.IssuingSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("p.issuing_space_id = $%d", argIdx))
-		args = append(args, f.IssuingSpaceID)
-		argIdx++
-	}
-
-	if f.ProfessionID.Valid {
-		conditions = append(conditions, fmt.Sprintf("p.profession_id = $%d", argIdx))
-		args = append(args, f.ProfessionID)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("(pr.name ILIKE $%d OR p.regulatory_body ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// id tiebreak keeps pagination stable: seed writes share one
-	// transaction timestamp, and scan-style consumers page the whole corpus.
-	orderBy := "p.updated_at DESC, p.id"
-	if col, dir, ok := parsePathwaySort(f.Sort); ok {
-		orderBy = col + " " + dir
+	// Sort whitelist: the key must exist in pathwaySortColumns — anything
+	// else falls back to the default updated_at ordering inside the static
+	// query (empty key hits the default CASE arm).
+	sortKey, sortDir := "", ""
+	if key, dir, ok := parsePathwaySort(f.Sort); ok {
+		sortKey = key
+		sortDir = dir
 	}
 
 	limit := f.Limit
@@ -398,81 +340,50 @@ func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]Pathw
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT p.id, p.profession_id,
-       pr.slug AS profession_slug, pr.name AS profession_name, pr.category AS profession_category,
-       p.issuing_space_id, iss.name AS issuing_space_name, iss.geo_code AS issuing_space_code,
-       p.destination_space_id, dst.name AS destination_space_name, dst.geo_code AS destination_space_code,
-       p.regulatory_body, p.regulatory_body_url, p.pathway_type,
-       p.timeline_estimate, p.cost_estimate_usd, p.pathway_description,
-       p.pathway_steps,
-       p.official_application_url, p.source_url_last_checked,
-       p.status, p.is_active, p.ai_generated, p.ai_model, p.ai_prompt_hash,
-       p.hitl_reviewed_by, p.hitl_reviewed_at, p.hitl_review_notes,
-       p.is_japabot_indexed, p.created_at, p.updated_at,
-       rev.username AS hitl_reviewed_by_name
-FROM credential_pathways p
-JOIN credential_professions pr ON pr.id = p.profession_id
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces dst ON dst.id = p.destination_space_id
-LEFT JOIN users rev ON rev.id = p.hitl_reviewed_by
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderBy, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListCredentialPathways(ctx, gen.ListCredentialPathwaysParams{
+		Status:          f.Status,
+		AllStatuses:     f.AllStatuses,
+		IsActive:        f.IsActive,
+		IncludeInactive: f.IncludeInactive,
+		DestSpace:       f.DestinationSpaceID,
+		IssuingSpace:    f.IssuingSpaceID,
+		Profession:      f.ProfessionID,
+		Q:               f.Q,
+		SortKey:         sortKey,
+		SortDir:         sortDir,
+		LimitRows:       limit,
+		OffsetRows:      offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("credentialchecker: list pathways: %w", err)
 	}
-	defer rows.Close()
 
-	var out []PathwayRow
-
-	for rows.Next() {
-		var r PathwayRow
-		if err := rows.Scan(
-			&r.ID, &r.ProfessionID,
-			&r.ProfessionSlug, &r.ProfessionName, &r.ProfessionCategory,
-			&r.IssuingSpaceID, &r.IssuingSpaceName, &r.IssuingSpaceCode,
-			&r.DestinationSpaceID, &r.DestinationSpaceName, &r.DestinationSpaceCode,
-			&r.RegulatoryBody, &r.RegulatoryBodyURL, &r.PathwayType,
-			&r.TimelineEstimate, &r.CostEstimateUSD, &r.PathwayDescription,
-			&r.PathwaySteps,
-			&r.OfficialApplicationURL, &r.SourceURLLastChecked,
-			&r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-			&r.HITLReviewedByName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("credentialchecker: scan pathway row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]PathwayRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, pathwayRowFromGen(
+			row.ID, row.ProfessionID, row.ProfessionSlug, row.ProfessionName, row.ProfessionCategory,
+			row.IssuingSpaceID, row.IssuingSpaceName, row.IssuingSpaceCode,
+			row.DestinationSpaceID, row.DestinationSpaceName, row.DestinationSpaceCode,
+			row.RegulatoryBody, row.RegulatoryBodyUrl, row.PathwayType,
+			row.TimelineEstimate, row.CostEstimateUsd, row.PathwayDescription, row.PathwaySteps,
+			row.OfficialApplicationUrl, row.SourceUrlLastChecked,
+			row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+			row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+			isJapabotIndexed(row.IsJapabotIndexed), row.CreatedAt, row.UpdatedAt, row.HitlReviewedByName,
+		))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("credentialchecker: iterate pathway rows: %w", err)
-	}
-
-	// The professions join is only needed by the q filter — skip it in the
-	// count when unused so the count stays cheap.
-	countJoin := ""
-	if f.Q != "" {
-		countJoin = " JOIN credential_professions pr ON pr.id = p.profession_id"
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM credential_pathways p%s
-WHERE %s
-`, countJoin, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountCredentialPathways(ctx, gen.CountCredentialPathwaysParams{
+		Status:          f.Status,
+		AllStatuses:     f.AllStatuses,
+		IsActive:        f.IsActive,
+		IncludeInactive: f.IncludeInactive,
+		DestSpace:       f.DestinationSpaceID,
+		IssuingSpace:    f.IssuingSpaceID,
+		Profession:      f.ProfessionID,
+		Q:               f.Q,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("credentialchecker: count pathways: %w", err)
 	}
 
@@ -482,44 +393,7 @@ WHERE %s
 // GetPathwayByID returns a single credential pathway by its id, joining
 // credential_professions + spaces (issuing + destination).
 func (s *Store) GetPathwayByID(ctx context.Context, id pgtype.UUID) (PathwayRow, error) {
-	const q = `
-SELECT p.id, p.profession_id,
-       pr.slug AS profession_slug, pr.name AS profession_name, pr.category AS profession_category,
-       p.issuing_space_id, iss.name AS issuing_space_name, iss.geo_code AS issuing_space_code,
-       p.destination_space_id, dst.name AS destination_space_name, dst.geo_code AS destination_space_code,
-       p.regulatory_body, p.regulatory_body_url, p.pathway_type,
-       p.timeline_estimate, p.cost_estimate_usd, p.pathway_description,
-       p.pathway_steps,
-       p.official_application_url, p.source_url_last_checked,
-       p.status, p.is_active, p.ai_generated, p.ai_model, p.ai_prompt_hash,
-       p.hitl_reviewed_by, p.hitl_reviewed_at, p.hitl_review_notes,
-       p.is_japabot_indexed, p.created_at, p.updated_at,
-       rev.username AS hitl_reviewed_by_name
-FROM credential_pathways p
-JOIN credential_professions pr ON pr.id = p.profession_id
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces dst ON dst.id = p.destination_space_id
-LEFT JOIN users rev ON rev.id = p.hitl_reviewed_by
-WHERE p.id = $1
-LIMIT 1
-`
-
-	var r PathwayRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.ProfessionID,
-		&r.ProfessionSlug, &r.ProfessionName, &r.ProfessionCategory,
-		&r.IssuingSpaceID, &r.IssuingSpaceName, &r.IssuingSpaceCode,
-		&r.DestinationSpaceID, &r.DestinationSpaceName, &r.DestinationSpaceCode,
-		&r.RegulatoryBody, &r.RegulatoryBodyURL, &r.PathwayType,
-		&r.TimelineEstimate, &r.CostEstimateUSD, &r.PathwayDescription,
-		&r.PathwaySteps,
-		&r.OfficialApplicationURL, &r.SourceURLLastChecked,
-		&r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-		&r.HITLReviewedByName,
-	)
+	row, err := gen.New(s.pool.Reader).GetCredentialPathwayByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PathwayRow{}, pgx.ErrNoRows
@@ -528,49 +402,33 @@ LIMIT 1
 		return PathwayRow{}, fmt.Errorf("credentialchecker: get pathway by id: %w", err)
 	}
 
-	return r, nil
+	return pathwayRowFromGen(
+		row.ID, row.ProfessionID, row.ProfessionSlug, row.ProfessionName, row.ProfessionCategory,
+		row.IssuingSpaceID, row.IssuingSpaceName, row.IssuingSpaceCode,
+		row.DestinationSpaceID, row.DestinationSpaceName, row.DestinationSpaceCode,
+		row.RegulatoryBody, row.RegulatoryBodyUrl, row.PathwayType,
+		row.TimelineEstimate, row.CostEstimateUsd, row.PathwayDescription, row.PathwaySteps,
+		row.OfficialApplicationUrl, row.SourceUrlLastChecked,
+		row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		isJapabotIndexed(row.IsJapabotIndexed), row.CreatedAt, row.UpdatedAt, row.HitlReviewedByName,
+	), nil
 }
 
 // GetPathwayNotes returns published community notes for a pathway, joined
 // with the submitting user's username. Ordered by upvotes DESC then
 // created_at DESC.
 func (s *Store) GetPathwayNotes(ctx context.Context, pathwayID pgtype.UUID) ([]CommunityNoteRow, error) {
-	const q = `
-SELECT n.id, n.pathway_id, n.user_id, u.username AS user_name,
-       u.verified AS user_verified, u.verification_type AS user_verification_type,
-       n.note, n.upvotes, n.status, n.created_at
-FROM credential_community_notes n
-JOIN credential_pathways p ON p.id = n.pathway_id
-LEFT JOIN users u ON u.id = n.user_id
-WHERE n.pathway_id = $1 AND n.status = 'published' AND n.deleted_at IS NULL
-ORDER BY n.upvotes DESC, n.created_at DESC
-LIMIT 200
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, pathwayID)
+	rows, err := gen.New(s.pool.Reader).GetCredentialPathwayNotes(ctx, pathwayID)
 	if err != nil {
 		return nil, fmt.Errorf("credentialchecker: get pathway notes: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []CommunityNoteRow
-
-	for rows.Next() {
-		var r CommunityNoteRow
-		if err := rows.Scan(
-			&r.ID, &r.PathwayID, &r.UserID, &r.UserName,
-			&r.UserVerified, &r.UserVerificationType,
-			&r.Note, &r.Upvotes, &r.Status, &r.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("credentialchecker: scan note row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("credentialchecker: iterate note rows: %w", err)
+	out := make([]CommunityNoteRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, noteRowFromGen(row.ID, row.PathwayID, row.UserID, row.UserName,
+			row.UserVerified, row.UserVerificationType, row.Note, row.Upvotes, row.Status,
+			row.CreatedAt, nil, nil))
 	}
 
 	return out, nil
@@ -588,18 +446,6 @@ func (s *Store) CreatePathway(ctx context.Context, input CreatePathwayInput) (pg
 		status = StatusDraft
 	}
 
-	const q = `
-INSERT INTO credential_pathways (
-    profession_id, issuing_space_id, destination_space_id,
-    regulatory_body, regulatory_body_url, pathway_type,
-    timeline_estimate, cost_estimate_usd, pathway_description,
-    pathway_steps,
-    official_application_url, source_url_last_checked,
-    status, is_active, ai_generated, ai_model, ai_prompt_hash, guide_id
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-RETURNING id
-`
-
 	steps := input.PathwaySteps
 	if len(steps) == 0 {
 		steps = json.RawMessage("[]")
@@ -615,18 +461,31 @@ RETURNING id
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var id pgtype.UUID
+	var guideID pgtype.UUID
+	if input.GuideID.Valid {
+		guideID = input.GuideID
+	}
 
-	err = tx.QueryRow(
-		ctx, q,
-		input.ProfessionID, input.IssuingSpaceID, input.DestinationSpaceID,
-		input.RegulatoryBody, input.RegulatoryBodyURL, input.PathwayType,
-		input.TimelineEstimate, input.CostEstimateUSD, input.PathwayDescription,
-		steps,
-		input.OfficialApplicationURL, input.SourceURLLastChecked,
-		status, input.IsActive, input.AIGenerated, input.AIModel, input.AIPromptHash,
-		nullUUID(input.GuideID),
-	).Scan(&id)
+	id, err := gen.New(tx).CreateCredentialPathway(ctx, gen.CreateCredentialPathwayParams{
+		ProfessionID:           input.ProfessionID,
+		IssuingSpaceID:         input.IssuingSpaceID,
+		DestinationSpaceID:     input.DestinationSpaceID,
+		RegulatoryBody:         input.RegulatoryBody,
+		RegulatoryBodyUrl:      input.RegulatoryBodyURL,
+		PathwayType:            input.PathwayType,
+		TimelineEstimate:       input.TimelineEstimate,
+		CostEstimateUsd:        input.CostEstimateUSD,
+		PathwayDescription:     input.PathwayDescription,
+		PathwaySteps:           steps,
+		OfficialApplicationUrl: input.OfficialApplicationURL,
+		SourceUrlLastChecked:   input.SourceURLLastChecked,
+		Status:                 status,
+		IsActive:               input.IsActive,
+		AiGenerated:            input.AIGenerated,
+		AiModel:                input.AIModel,
+		AiPromptHash:           input.AIPromptHash,
+		GuideID:                guideID,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: %w", err)
 	}
@@ -657,88 +516,39 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 		*input.PathwaySteps = normalized
 	}
 
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	addSet := func(col string, val any) {
-		sets = append(sets, fmt.Sprintf("%s = $%d", col, argIdx))
-		args = append(args, val)
-		argIdx++
-	}
-
-	if input.ProfessionID != nil {
-		addSet("profession_id", *input.ProfessionID)
-	}
-
-	if input.ClearIssuingSpaceID {
-		addSet("issuing_space_id", nil)
-	} else if input.IssuingSpaceID != nil {
-		addSet("issuing_space_id", *input.IssuingSpaceID)
-	}
-
-	if input.DestinationSpaceID != nil {
-		addSet("destination_space_id", *input.DestinationSpaceID)
-	}
-
-	if input.RegulatoryBody != nil {
-		addSet("regulatory_body", *input.RegulatoryBody)
-	}
-
-	if input.RegulatoryBodyURL != nil {
-		addSet("regulatory_body_url", *input.RegulatoryBodyURL)
-	}
-
-	if input.PathwayType != nil {
-		addSet("pathway_type", *input.PathwayType)
-	}
-
-	if input.TimelineEstimate != nil {
-		addSet("timeline_estimate", *input.TimelineEstimate)
-	}
-
-	if input.CostEstimateUSD != nil {
-		addSet("cost_estimate_usd", *input.CostEstimateUSD)
-	}
-
-	if input.PathwayDescription != nil {
-		addSet("pathway_description", *input.PathwayDescription)
-	}
-
-	if input.PathwaySteps != nil {
-		addSet("pathway_steps", *input.PathwaySteps)
-	}
-
-	if input.OfficialApplicationURL != nil {
-		addSet("official_application_url", *input.OfficialApplicationURL)
-	}
-
-	if input.SourceURLLastChecked != nil {
-		addSet("source_url_last_checked", *input.SourceURLLastChecked)
-	}
-
-	if input.Status != nil {
-		addSet("status", *input.Status)
-	}
-
-	if input.IsActive != nil {
-		addSet("is_active", *input.IsActive)
-	}
-
-	if len(sets) == 0 {
+	// The original dynamic builder returned without writing when every
+	// input was nil; the static form must preserve that no-op — otherwise
+	// an empty patch would still bump updated_at and fire provenance work.
+	if input.ProfessionID == nil && !input.ClearIssuingSpaceID && input.IssuingSpaceID == nil &&
+		input.DestinationSpaceID == nil && input.RegulatoryBody == nil && input.RegulatoryBodyURL == nil &&
+		input.PathwayType == nil && input.TimelineEstimate == nil && input.CostEstimateUSD == nil &&
+		input.PathwayDescription == nil && input.PathwaySteps == nil && input.OfficialApplicationURL == nil &&
+		input.SourceURLLastChecked == nil && input.Status == nil && input.IsActive == nil {
 		return nil
 	}
 
-	sets = append(sets, "updated_at = now()")
+	// Nil-means-unchanged adapters: pgtype zero values encode NULL and
+	// ride the COALESCE arms exactly like an omitted SET clause.
+	var professionID, issuingSpaceID, destinationSpaceID pgtype.UUID
+	if input.ProfessionID != nil {
+		professionID = *input.ProfessionID
+	}
+	if input.IssuingSpaceID != nil {
+		issuingSpaceID = *input.IssuingSpaceID
+	}
+	if input.DestinationSpaceID != nil {
+		destinationSpaceID = *input.DestinationSpaceID
+	}
 
-	args = append(args, id)
-	q := fmt.Sprintf(`
-UPDATE credential_pathways
-SET %s
-WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
+	var sourceURLLastChecked pgtype.Date
+	if input.SourceURLLastChecked != nil {
+		sourceURLLastChecked = *input.SourceURLLastChecked
+	}
+
+	var steps json.RawMessage
+	if input.PathwaySteps != nil {
+		steps = *input.PathwaySteps
+	}
 
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
@@ -750,22 +560,34 @@ WHERE id = $%d
 	// Write convergence (guide-tool-binding.md rule 4): pre-update scalars
 	// are read inside the tx so provenance mirrors only flip for values
 	// this write actually changed.
-	var prev struct {
-		regBody, ptype, timeline, cost, officialURL *string
-	}
-	if err := tx.QueryRow(ctx,
-		"SELECT regulatory_body, pathway_type, timeline_estimate, cost_estimate_usd, official_application_url FROM credential_pathways WHERE id = $1",
-		id,
-	).Scan(&prev.regBody, &prev.ptype, &prev.timeline, &prev.cost, &prev.officialURL); err != nil {
+	prevRow, err := gen.New(tx).GetCredentialPathwayWriteScalars(ctx, id)
+	if err != nil {
 		return fmt.Errorf("credentialchecker: update pathway: pre-read: %w", err)
 	}
 
-	cmd, err := tx.Exec(ctx, q, args...)
+	cmd, err := gen.New(tx).UpdateCredentialPathway(ctx, gen.UpdateCredentialPathwayParams{
+		ProfessionID:           professionID,
+		ClearIssuing:           input.ClearIssuingSpaceID,
+		IssuingSpaceID:         issuingSpaceID,
+		DestinationSpaceID:     destinationSpaceID,
+		RegulatoryBody:         input.RegulatoryBody,
+		RegulatoryBodyUrl:      input.RegulatoryBodyURL,
+		PathwayType:            input.PathwayType,
+		TimelineEstimate:       input.TimelineEstimate,
+		CostEstimateUsd:        input.CostEstimateUSD,
+		PathwayDescription:     input.PathwayDescription,
+		PathwaySteps:           steps,
+		OfficialApplicationUrl: input.OfficialApplicationURL,
+		SourceUrlLastChecked:   sourceURLLastChecked,
+		Status:                 input.Status,
+		IsActive:               input.IsActive,
+		ID:                     id,
+	})
 	if err != nil {
 		return fmt.Errorf("credentialchecker: update pathway: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -785,11 +607,11 @@ WHERE id = $%d
 		in   *string
 		prev *string
 	}{
-		{"regulatory_body", input.RegulatoryBody, prev.regBody},
-		{"pathway_type", input.PathwayType, prev.ptype},
-		{"timeline_estimate", input.TimelineEstimate, prev.timeline},
-		{"cost_estimate", input.CostEstimateUSD, prev.cost},
-		{"official_application_url", input.OfficialApplicationURL, prev.officialURL},
+		{"regulatory_body", input.RegulatoryBody, &prevRow.RegulatoryBody},
+		{"pathway_type", input.PathwayType, &prevRow.PathwayType},
+		{"timeline_estimate", input.TimelineEstimate, prevRow.TimelineEstimate},
+		{"cost_estimate", input.CostEstimateUSD, prevRow.CostEstimateUsd},
+		{"official_application_url", input.OfficialApplicationURL, prevRow.OfficialApplicationUrl},
 	}
 	for _, m := range mirrors {
 		if m.in == nil || !strPtrDiff(m.prev, m.in) {
@@ -818,17 +640,8 @@ func strPtrDiff(a, b *string) bool {
 // pathwayStepsFieldID resolves the shared guide_credential_fields schema
 // field used for the tool entity's pathway_steps CFV row.
 func pathwayStepsFieldID(ctx context.Context, tx pgx.Tx) (pgtype.UUID, error) {
-	const q = `
-SELECT f.id
-FROM custom_fields f
-JOIN custom_field_groups g ON g.id = f.group_id
-WHERE g.slug = 'guide_credential_fields'
-  AND f.key = 'pathway_steps'
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := tx.QueryRow(ctx, q).Scan(&id); err != nil {
+	id, err := gen.New(tx).GetPathwayStepsFieldID(ctx)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -856,21 +669,12 @@ func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, 
 // leaves the typed value columns NULL; conflict updates clear them so a
 // repeater value can never split across storage slots.
 func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte, source string) error {
-	const q = `
-INSERT INTO custom_field_values (
-    field_id, entity_type, entity_id, value_json, source, created_at, updated_at
-) VALUES ($1, 'credential_pathway', $2, $3, NULLIF($4, ''), now(), now())
-ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
-SET value_text = NULL,
-    value_number = NULL,
-    value_bool = NULL,
-    value_date = NULL,
-    value_json = EXCLUDED.value_json,
-    source = EXCLUDED.source,
-    updated_at = now()
-`
-
-	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps, source); err != nil {
+	if err := gen.New(tx).UpsertPathwayStepsCFV(ctx, gen.UpsertPathwayStepsCFVParams{
+		FieldID:   fieldID,
+		EntityID:  pathwayID,
+		ValueJson: steps,
+		Source:    source,
+	}); err != nil {
 		return fmt.Errorf("credentialchecker: upsert pathway_steps cfv: %w", err)
 	}
 
@@ -882,17 +686,12 @@ SET value_text = NULL,
 // eca_guides: agent and admin callers can't hard-delete live content.
 // Returns pgx.ErrNoRows if the row does not exist or is published.
 func (s *Store) DeletePathway(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-DELETE FROM credential_pathways
-WHERE id = $1 AND status IN ('draft','ai_draft','pending','rejected')
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteCredentialPathway(ctx, id)
 	if err != nil {
 		return fmt.Errorf("credentialchecker: delete pathway: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -903,23 +702,16 @@ WHERE id = $1 AND status IN ('draft','ai_draft','pending','rejected')
 // hitl_reviewed_at = now(), status = 'published', and optional review
 // notes. Returns pgx.ErrNoRows if the row does not exist for the platform.
 func (s *Store) ApprovePathway(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	const q = `
-UPDATE credential_pathways
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'published',
-    is_active = true,
-    updated_at = now()
-WHERE id = $1 AND status IN ('draft','ai_draft','pending')
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).ApproveCredentialPathway(ctx, gen.ApproveCredentialPathwayParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("credentialchecker: approve pathway: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -930,23 +722,16 @@ WHERE id = $1 AND status IN ('draft','ai_draft','pending')
 // Mirrors ecaguide.RejectGuide — the reviewer who rejected is recorded so
 // the queue keeps an audit trail (ADR-088).
 func (s *Store) RejectPathway(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	const q = `
-UPDATE credential_pathways
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'rejected',
-    is_active = false,
-    updated_at = now()
-WHERE id = $1 AND status IN ('draft','ai_draft','pending')
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).RejectCredentialPathway(ctx, gen.RejectCredentialPathwayParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("credentialchecker: reject pathway: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -957,22 +742,17 @@ WHERE id = $1 AND status IN ('draft','ai_draft','pending')
 // submissions are 'pending' so they only appear publicly after admin
 // moderation flips them to 'published'.
 func (s *Store) CreateNote(ctx context.Context, pathwayID, userID pgtype.UUID, note, status string) (pgtype.UUID, pgtype.Timestamptz, error) {
-	const q = `
-INSERT INTO credential_community_notes (pathway_id, user_id, note, status)
-VALUES ($1, $2, $3, $4)
-RETURNING id, created_at
-`
-
-	var id pgtype.UUID
-
-	var createdAt pgtype.Timestamptz
-
-	err := s.pool.Writer.QueryRow(ctx, q, pathwayID, userID, note, status).Scan(&id, &createdAt)
+	row, err := gen.New(s.pool.Writer).CreateCredentialNote(ctx, gen.CreateCredentialNoteParams{
+		PathwayID: pathwayID,
+		UserID:    userID,
+		Note:      note,
+		Status:    status,
+	})
 	if err != nil {
 		return pgtype.UUID{}, pgtype.Timestamptz{}, fmt.Errorf("credentialchecker: create note: %w", err)
 	}
 
-	return id, createdAt, nil
+	return row.ID, row.CreatedAt, nil
 }
 
 // CreateProfessionInput holds the fields for inserting a profession.
@@ -984,22 +764,16 @@ type CreateProfessionInput struct {
 
 // CreateProfession inserts a new credential_professions row.
 func (s *Store) CreateProfession(ctx context.Context, in CreateProfessionInput) (ProfessionRow, error) {
-	const q = `
-INSERT INTO credential_professions (slug, name, category)
-VALUES ($1, $2, $3)
-RETURNING id, slug, name, category
-`
-
-	var r ProfessionRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, in.Slug, in.Name, in.Category).Scan(
-		&r.ID, &r.Slug, &r.Name, &r.Category,
-	)
+	row, err := gen.New(s.pool.Writer).CreateCredentialProfession(ctx, gen.CreateCredentialProfessionParams{
+		Slug:     in.Slug,
+		Name:     in.Name,
+		Category: in.Category,
+	})
 	if err != nil {
 		return ProfessionRow{}, fmt.Errorf("credentialchecker: create profession: %w", err)
 	}
 
-	return r, nil
+	return ProfessionRow{ID: row.ID, Slug: row.Slug, Name: row.Name, Category: row.Category}, nil
 }
 
 // UpdateProfessionInput holds the mutable fields for a profession update.
@@ -1011,53 +785,22 @@ type UpdateProfessionInput struct {
 
 // UpdateProfession updates a credential_professions row by id.
 func (s *Store) UpdateProfession(ctx context.Context, id pgtype.UUID, in UpdateProfessionInput) (ProfessionRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.Slug != nil {
-		sets = append(sets, fmt.Sprintf("slug = $%d", argIdx))
-		args = append(args, *in.Slug)
-		argIdx++
-	}
-
-	if in.Name != nil {
-		sets = append(sets, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *in.Name)
-		argIdx++
-	}
-
-	if in.Category != nil {
-		sets = append(sets, fmt.Sprintf("category = $%d", argIdx))
-		args = append(args, *in.Category)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	// All-nil input is a no-op read in the original builder — preserved.
+	if in.Slug == nil && in.Name == nil && in.Category == nil {
 		return s.GetProfessionByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
-
-	q := fmt.Sprintf(
-		"UPDATE credential_professions SET %s WHERE id = $%d RETURNING id, slug, name, category",
-		strings.Join(sets, ", "),
-		argIdx,
-	)
-
-	var r ProfessionRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&r.ID, &r.Slug, &r.Name, &r.Category,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateCredentialProfession(ctx, gen.UpdateCredentialProfessionParams{
+		Slug:     in.Slug,
+		Name:     in.Name,
+		Category: in.Category,
+		ID:       id,
+	})
 	if err != nil {
 		return ProfessionRow{}, fmt.Errorf("credentialchecker: update profession: %w", err)
 	}
 
-	return r, nil
+	return ProfessionRow{ID: row.ID, Slug: row.Slug, Name: row.Name, Category: row.Category}, nil
 }
 
 // DeleteProfession deletes a credential_professions row by id.
@@ -1091,8 +834,7 @@ var pathwaySortColumns = map[string]string{
 func parsePathwaySort(param string) (string, string, bool) {
 	key, dir, _ := strings.Cut(param, ":")
 
-	col, ok := pathwaySortColumns[key]
-	if !ok {
+	if _, ok := pathwaySortColumns[key]; !ok {
 		return "", "", false
 	}
 
@@ -1100,78 +842,31 @@ func parsePathwaySort(param string) (string, string, bool) {
 		dir = "desc"
 	}
 
-	return col, dir, true
+	return key, dir, true
 }
 
 // AdminListNotes returns community notes for the admin moderation queue,
 // joined with the author username and pathway context (profession +
 // destination) so reviewers can judge the note without a second query.
 func (s *Store) AdminListNotes(ctx context.Context, status string, limit, offset int32) ([]CommunityNoteRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, "n.deleted_at IS NULL")
-
-	if status != "" {
-		conditions = append(conditions, fmt.Sprintf("n.status = $%d", argIdx))
-		args = append(args, status)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-
-	listQuery := fmt.Sprintf(`
-SELECT n.id, n.pathway_id, n.user_id, u.username AS user_name,
-       u.verified AS user_verified, u.verification_type AS user_verification_type,
-       n.note, n.upvotes, n.status, n.created_at,
-       pr.name AS profession_name, dst.name AS destination_space_name
-FROM credential_community_notes n
-JOIN credential_pathways p ON p.id = n.pathway_id
-JOIN credential_professions pr ON pr.id = p.profession_id
-LEFT JOIN spaces dst ON dst.id = p.destination_space_id
-LEFT JOIN users u ON u.id = n.user_id
-WHERE %s
-ORDER BY n.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListCredentialNotes(ctx, gen.AdminListCredentialNotesParams{
+		Status:     status,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("credentialchecker: admin list notes: %w", err)
 	}
-	defer rows.Close()
 
-	var out []CommunityNoteRow
-
-	for rows.Next() {
-		var r CommunityNoteRow
-		if err := rows.Scan(
-			&r.ID, &r.PathwayID, &r.UserID, &r.UserName,
-			&r.UserVerified, &r.UserVerificationType,
-			&r.Note, &r.Upvotes, &r.Status, &r.CreatedAt,
-			&r.ProfessionName, &r.DestinationSpaceName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("credentialchecker: scan admin note row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]CommunityNoteRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, noteRowFromGen(row.ID, row.PathwayID, row.UserID, row.UserName,
+			row.UserVerified, row.UserVerificationType, row.Note, row.Upvotes, row.Status,
+			row.CreatedAt, &row.ProfessionName, row.DestinationSpaceName))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("credentialchecker: iterate admin note rows: %w", err)
-	}
-
-	var total int64
-
-	countQuery := fmt.Sprintf(
-		`SELECT COUNT(*) FROM credential_community_notes n WHERE %s`, whereClause)
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, args[:len(args)-2]...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAdminCredentialNotes(ctx, status)
+	if err != nil {
 		return nil, 0, fmt.Errorf("credentialchecker: count admin notes: %w", err)
 	}
 
@@ -1182,30 +877,19 @@ LIMIT $%d OFFSET $%d
 // 'rejected' to reject). Returns pgx.ErrNoRows when the note does not
 // exist or is already deleted.
 func (s *Store) ModerateNote(ctx context.Context, id pgtype.UUID, status string) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE credential_community_notes
-SET status = $2
-WHERE id = $1 AND deleted_at IS NULL
-`, id, status)
+	cmd, err := gen.New(s.pool.Writer).ModerateCredentialNote(ctx, gen.ModerateCredentialNoteParams{
+		Status: status,
+		ID:     id,
+	})
 	if err != nil {
 		return fmt.Errorf("credentialchecker: moderate note: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
 	return nil
-}
-
-// nullUUID renders a pgtype.UUID for INSERT/UPDATE — an invalid value
-// yields nil so the column lands NULL.
-func nullUUID(id pgtype.UUID) any {
-	if !id.Valid {
-		return nil
-	}
-
-	return id
 }
 
 // ── Editorial integration helpers (§94 — /studio/create?type=guide) ────
@@ -1219,17 +903,8 @@ func nullUUID(id pgtype.UUID) any {
 // geo_code (case-insensitive) — the reverse of the /geo/countries list
 // the editorial guide fields are sourced from.
 func (s *Store) SpaceIDByCountryGeoCode(ctx context.Context, geoCode string) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM spaces
-WHERE level = 'country'
-  AND UPPER(geo_code) = UPPER($1)
-  AND deleted_at IS NULL
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, geoCode).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).CredentialSpaceIDByCountryGeoCode(ctx, geoCode)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -1241,17 +916,8 @@ LIMIT 1
 // content row (conventions/guide-tool-binding.md precedence step 1).
 // Returns pgx.ErrNoRows when nothing is canonically bound.
 func (s *Store) PublishedPathwayIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM credential_pathways
-WHERE guide_id = $1
-  AND status = 'published'
-  AND is_active = true
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).PublishedPathwayIDForContent(ctx, contentID)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -1262,15 +928,8 @@ LIMIT 1
 // (case-insensitive) — the profession field in editorial guides stores
 // the slug, matching the ?profession= public filter convention.
 func (s *Store) ProfessionIDBySlug(ctx context.Context, slug string) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM credential_professions
-WHERE LOWER(slug) = LOWER($1)
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, slug).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).CredentialProfessionIDBySlug(ctx, slug)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -1283,17 +942,12 @@ LIMIT 1
 // duplicates it. Read off Writer: this feeds a write decision.
 // Returns pgx.ErrNoRows when no pathway matches.
 func (s *Store) PathwayIDForCombination(ctx context.Context, professionID, issuingSpaceID, destinationSpaceID pgtype.UUID) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM credential_pathways
-WHERE profession_id = $1
-  AND issuing_space_id = $2
-  AND destination_space_id = $3
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Writer.QueryRow(ctx, q, professionID, issuingSpaceID, destinationSpaceID).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Writer).PathwayIDForCombination(ctx, gen.PathwayIDForCombinationParams{
+		ProfessionID:       professionID,
+		IssuingSpaceID:     issuingSpaceID,
+		DestinationSpaceID: destinationSpaceID,
+	})
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -1312,14 +966,10 @@ func (s *Store) LinkPathwayToContent(ctx context.Context, pathwayID, contentID p
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE contents
-		SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('pathway_id', $2::text),
-		    updated_at = now()
-		WHERE id = $1
-		  AND content_type = 'guide'
-		  AND guide_category = 'credential'
-		  AND deleted_at IS NULL`, contentID, pathwayID.String()); err != nil {
+	if err := gen.New(tx).BackfillGuidePathwayID(ctx, gen.BackfillGuidePathwayIDParams{
+		PathwayText: pathwayID.String(),
+		ContentID:   contentID,
+	}); err != nil {
 		return fmt.Errorf("credentialchecker: backfill guide pathway_id: %w", err)
 	}
 
@@ -1327,14 +977,14 @@ func (s *Store) LinkPathwayToContent(ctx context.Context, pathwayID, contentID p
 	// guide. COALESCE keeps repeated publication idempotent and preserves the
 	// oldest claimed relationship; the new content still carries its explicit
 	// mirror for fallback resolution.
-	cmd, err := tx.Exec(ctx, `
-		UPDATE credential_pathways
-		SET guide_id = COALESCE(guide_id, $2), updated_at = now()
-		WHERE id = $1`, pathwayID, contentID)
+	cmd, err := gen.New(tx).LinkPathwayGuideID(ctx, gen.LinkPathwayGuideIDParams{
+		ContentID: contentID,
+		PathwayID: pathwayID,
+	})
 	if err != nil {
 		return fmt.Errorf("credentialchecker: link pathway to content: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1364,28 +1014,12 @@ func (s *Store) GuideSlugForPathway(ctx context.Context, p PathwayRow) (string, 
 		destGeo = p.DestinationSpaceCode
 	}
 
-	const q = `
-SELECT c.slug FROM contents c
-WHERE c.content_type = 'guide'
-  AND c.guide_category = 'credential'
-  AND c.status = 'published'
-  AND c.deleted_at IS NULL
-  AND (
-      c.field_values->>'pathway_id' = $1
-      OR c.id = (SELECT guide_id FROM credential_pathways WHERE id = $1::uuid)
-      OR (
-          COALESCE(BTRIM(c.field_values->>'pathway_id'), '') = ''
-          AND LOWER(c.field_values->>'profession') = LOWER($2::text)
-          AND UPPER(c.field_values->>'issuing_country') = UPPER($3::text)
-          AND UPPER(c.field_values->>'destination_country') = UPPER($4::text)
-      )
-  )
-ORDER BY (c.field_values->>'pathway_id' = $1) DESC, c.created_at, c.id
-LIMIT 1
-`
-
-	var slug string
-	err := s.pool.Reader.QueryRow(ctx, q, p.ID.String(), p.ProfessionSlug, issGeo, destGeo).Scan(&slug)
+	slug, err := gen.New(s.pool.Reader).GuideSlugForPathway(ctx, gen.GuideSlugForPathwayParams{
+		PathwayText:    p.ID.String(),
+		ProfessionSlug: p.ProfessionSlug,
+		IssuingGeo:     issGeo,
+		DestGeo:        destGeo,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
