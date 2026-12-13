@@ -30,17 +30,58 @@ func NewStore(dbPool *pgxpool.Pool) *Store {
 	return &Store{dbPool: dbPool}
 }
 
+// tstzVal maps the domain nullable-pointer timestamptz onto the generated
+// Valid-flag shape for write params: nil writes SQL NULL.
+func tstzVal(t *pgtype.Timestamptz) pgtype.Timestamptz {
+	if t == nil {
+		return pgtype.Timestamptz{}
+	}
+
+	return *t
+}
+
+// tstzPtr is the inverse for read rows — an invalid (NULL) value becomes nil
+// exactly as the direct scan into **pgtype.Timestamptz produced.
+func tstzPtr(t pgtype.Timestamptz) *pgtype.Timestamptz {
+	if !t.Valid {
+		return nil
+	}
+
+	return &t
+}
+
+// apiKeyRowFromGen maps the shared 12-column api_keys projection onto the
+// internal row type — the pointer timestamptz fields convert through tstzPtr.
+func apiKeyRowFromGen(gr gen.ListAllAPIKeysRow) apiKeyRow {
+	return apiKeyRow{
+		ID:            gr.ID,
+		UserID:        gr.UserID,
+		Name:          gr.Name,
+		KeyPrefix:     gr.KeyPrefix,
+		Scopes:        gr.Scopes,
+		RateLimitTier: gr.RateLimitTier,
+		Status:        gr.Status,
+		LastUsedAt:    tstzPtr(gr.LastUsedAt),
+		RequestCount:  gr.RequestCount,
+		ExpiresAt:     tstzPtr(gr.ExpiresAt),
+		CreatedAt:     gr.CreatedAt,
+		UpdatedAt:     gr.UpdatedAt,
+	}
+}
+
 // create inserts a new API key row.
 func (s *Store) create(ctx context.Context, params createParams) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	err := s.dbPool.QueryRow(ctx, `
-		INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes, rate_limit_tier, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id
-	`, params.UserID, params.Name, params.KeyPrefix, params.KeyHash,
-		params.Scopes, params.RateLimitTier, params.ExpiresAt).Scan(&id)
+	row, err := gen.New(s.dbPool).CreateAPIKey(ctx, gen.CreateAPIKeyParams{
+		UserID:        params.UserID,
+		Name:          params.Name,
+		KeyPrefix:     params.KeyPrefix,
+		KeyHash:       params.KeyHash,
+		Scopes:        params.Scopes,
+		RateLimitTier: params.RateLimitTier,
+		ExpiresAt:     tstzVal(params.ExpiresAt),
+	})
 
-	return id, err
+	return row.ID, err
 }
 
 type createParams struct {
@@ -64,99 +105,77 @@ type TierResolver interface {
 func (s *Store) findByHash(ctx context.Context, keyHash string) (*apiKeyRow, error) {
 	var row apiKeyRow
 
-	err := s.dbPool.QueryRow(ctx, `
-		SELECT id, user_id, name, key_prefix, scopes, rate_limit_tier, status, last_used_at, request_count, expires_at, created_at, updated_at
-		FROM api_keys
-		WHERE key_hash = $1 AND status = 'active'
-	`, keyHash).Scan(&row.ID, &row.UserID, &row.Name, &row.KeyPrefix,
-		&row.Scopes, &row.RateLimitTier, &row.Status, &row.LastUsedAt,
-		&row.RequestCount, &row.ExpiresAt, &row.CreatedAt, &row.UpdatedAt)
+	gr, err := gen.New(s.dbPool).GetAPIKeyByHash(ctx, keyHash)
 	if err != nil {
 		return nil, err
 	}
+
+	row = apiKeyRowFromGen(gen.ListAllAPIKeysRow{
+		ID:            gr.ID,
+		UserID:        gr.UserID,
+		Name:          gr.Name,
+		KeyPrefix:     gr.KeyPrefix,
+		Scopes:        gr.Scopes,
+		RateLimitTier: gr.RateLimitTier,
+		Status:        gr.Status,
+		LastUsedAt:    gr.LastUsedAt,
+		RequestCount:  gr.RequestCount,
+		ExpiresAt:     gr.ExpiresAt,
+		CreatedAt:     gr.CreatedAt,
+		UpdatedAt:     gr.UpdatedAt,
+	})
 
 	return &row, nil
 }
 
 // incrementUsage updates request_count and last_used_at atomically.
 func (s *Store) incrementUsage(ctx context.Context, keyID pgtype.UUID) error {
-	_, err := s.dbPool.Exec(ctx, `
-		UPDATE api_keys
-		SET request_count = request_count + 1, last_used_at = now(), updated_at = now()
-		WHERE id = $1
-	`, keyID)
-
-	return err
+	return gen.New(s.dbPool).IncrementAPIKeyUsage(ctx, keyID)
 }
 
 // listByUser returns all API keys for a user (without the hash).
 func (s *Store) listByUser(ctx context.Context, userID pgtype.UUID) ([]apiKeyRow, error) {
-	rows, err := s.dbPool.Query(ctx, `
-		SELECT id, user_id, name, key_prefix, scopes, rate_limit_tier, status, last_used_at, request_count, expires_at, created_at, updated_at
-		FROM api_keys
-		WHERE user_id = $1
-		ORDER BY created_at DESC
-	`, userID)
+	genRows, err := gen.New(s.dbPool).ListAPIKeysByUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var result []apiKeyRow
 
-	for rows.Next() {
-		var row apiKeyRow
-		if err := rows.Scan(&row.ID, &row.UserID, &row.Name, &row.KeyPrefix,
-			&row.Scopes, &row.RateLimitTier, &row.Status, &row.LastUsedAt,
-			&row.RequestCount, &row.ExpiresAt, &row.CreatedAt, &row.UpdatedAt); err != nil {
-			return nil, err
-		}
-
-		result = append(result, row)
+	for _, gr := range genRows {
+		result = append(result, apiKeyRowFromGen(gen.ListAllAPIKeysRow(gr)))
 	}
 
-	return result, rows.Err()
+	return result, nil
 }
 
 // listAll returns all API keys for the current platform (admin view).
 // Platform-scoped to prevent cross-platform data bleed (PUB-005).
 func (s *Store) listAll(ctx context.Context, limit, offset int32) ([]apiKeyRow, error) {
-	rows, err := s.dbPool.Query(ctx, `
-		SELECT id, user_id, name, key_prefix, scopes, rate_limit_tier, status, last_used_at, request_count, expires_at, created_at, updated_at
-		FROM api_keys
-		ORDER BY created_at DESC
-		LIMIT $1 OFFSET $2
-	`, limit, offset)
+	genRows, err := gen.New(s.dbPool).ListAllAPIKeys(ctx, gen.ListAllAPIKeysParams{
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var result []apiKeyRow
 
-	for rows.Next() {
-		var row apiKeyRow
-		if err := rows.Scan(&row.ID, &row.UserID, &row.Name, &row.KeyPrefix,
-			&row.Scopes, &row.RateLimitTier, &row.Status, &row.LastUsedAt,
-			&row.RequestCount, &row.ExpiresAt, &row.CreatedAt, &row.UpdatedAt); err != nil {
-			return nil, err
-		}
-
-		result = append(result, row)
+	for _, gr := range genRows {
+		result = append(result, apiKeyRowFromGen(gr))
 	}
 
-	return result, rows.Err()
+	return result, nil
 }
 
 // setStatus updates the status of an API key (active/suspended/revoked).
 // Platform-scoped to prevent cross-platform modification (PUB-003).
 func (s *Store) setStatus(ctx context.Context, keyID pgtype.UUID, status string) error {
-	_, err := s.dbPool.Exec(ctx, `
-		UPDATE api_keys SET status = $1, updated_at = now()
-		WHERE id = $2
-	`, status, keyID)
-
-	return err
+	return gen.New(s.dbPool).SetAPIKeyStatus(ctx, gen.SetAPIKeyStatusParams{
+		Status: status,
+		ID:     keyID,
+	})
 }
 
 // revokeKey marks an API key as revoked and records the revocation audit
@@ -164,13 +183,10 @@ func (s *Store) setStatus(ctx context.Context, keyID pgtype.UUID, status string)
 // for audit traceability (BUG-006 fix: setStatus only set status, not the
 // audit columns).
 func (s *Store) revokeKey(ctx context.Context, keyID, revokedBy pgtype.UUID) error {
-	_, err := s.dbPool.Exec(ctx, `
-		UPDATE api_keys
-		SET status = 'revoked', revoked_at = now(), revoked_by = $1, updated_at = now()
-		WHERE id = $2
-	`, revokedBy, keyID)
-
-	return err
+	return gen.New(s.dbPool).RevokeAPIKeyAudited(ctx, gen.RevokeAPIKeyAuditedParams{
+		RevokedBy: revokedBy,
+		ID:        keyID,
+	})
 }
 
 // apiKeyRow is the internal row type for API key queries.
@@ -194,109 +210,67 @@ func (s *Store) getAnalytics(ctx context.Context) (*APIKeyAnalytics, error) {
 	analytics := &APIKeyAnalytics{}
 
 	// Total counts by status.
-	err := s.dbPool.QueryRow(ctx, `
-		SELECT
-			count(*) FILTER (WHERE status = 'active'),
-			count(*) FILTER (WHERE status = 'suspended'),
-			count(*) FILTER (WHERE status = 'revoked'),
-			coalesce(sum(request_count), 0)
-		FROM api_keys
-	`).Scan(&analytics.ActiveKeys, &analytics.SuspendedKeys, &analytics.RevokedKeys, &analytics.TotalRequests)
+	totals, err := gen.New(s.dbPool).GetAPIKeyAnalyticsTotals(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get analytics totals: %w", err)
 	}
 
+	analytics.ActiveKeys = totals.ActiveKeys
+	analytics.SuspendedKeys = totals.SuspendedKeys
+	analytics.RevokedKeys = totals.RevokedKeys
+	analytics.TotalRequests = totals.TotalRequests
+
 	analytics.TotalKeys = analytics.ActiveKeys + analytics.SuspendedKeys + analytics.RevokedKeys
 
 	// Top keys by volume (top 10).
-	rows, err := s.dbPool.Query(ctx, `
-		SELECT id, name, key_prefix, request_count, status
-		FROM api_keys
-		WHERE request_count > 0
-		ORDER BY request_count DESC
-		LIMIT 10
-	`)
+	topRows, err := gen.New(s.dbPool).ListTopAPIKeysByVolume(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get top keys: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var v APIKeyVolume
-
-		var id pgtype.UUID
-		if err := rows.Scan(&id, &v.Name, &v.KeyPrefix, &v.RequestCount, &v.Status); err != nil {
-			return nil, fmt.Errorf("scan top key: %w", err)
-		}
-
-		v.ID = id.String()
-		analytics.TopKeys = append(analytics.TopKeys, v)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
+	for _, tr := range topRows {
+		analytics.TopKeys = append(analytics.TopKeys, APIKeyVolume{
+			ID:           tr.ID.String(),
+			Name:         tr.Name,
+			KeyPrefix:    tr.KeyPrefix,
+			RequestCount: tr.RequestCount,
+			Status:       tr.Status,
+		})
 	}
 
 	// Zero usage keys.
-	rows2, err := s.dbPool.Query(ctx, `
-		SELECT id, name, key_prefix, request_count, status
-		FROM api_keys
-		WHERE request_count = 0 AND status = 'active'
-		ORDER BY created_at DESC
-		LIMIT 10
-	`)
+	zeroRows, err := gen.New(s.dbPool).ListZeroUsageAPIKeys(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get zero usage keys: %w", err)
 	}
-	defer rows2.Close()
 
-	for rows2.Next() {
-		var v APIKeyVolume
-
-		var id pgtype.UUID
-		if err := rows2.Scan(&id, &v.Name, &v.KeyPrefix, &v.RequestCount, &v.Status); err != nil {
-			return nil, fmt.Errorf("scan zero usage key: %w", err)
-		}
-
-		v.ID = id.String()
-		analytics.ZeroUsageKeys = append(analytics.ZeroUsageKeys, v)
-	}
-
-	if err := rows2.Err(); err != nil {
-		return nil, err
+	for _, zr := range zeroRows {
+		analytics.ZeroUsageKeys = append(analytics.ZeroUsageKeys, APIKeyVolume{
+			ID:           zr.ID.String(),
+			Name:         zr.Name,
+			KeyPrefix:    zr.KeyPrefix,
+			RequestCount: zr.RequestCount,
+			Status:       zr.Status,
+		})
 	}
 
 	// Recent activity (last 7 days).
-	rows3, err := s.dbPool.Query(ctx, `
-		SELECT key_prefix, last_used_at, request_count
-		FROM api_keys
-		WHERE last_used_at IS NOT NULL
-		  AND last_used_at > now() - interval '7 days'
-		ORDER BY last_used_at DESC
-		LIMIT 20
-	`)
+	activityRows, err := gen.New(s.dbPool).ListRecentAPIKeyActivity(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get recent activity: %w", err)
 	}
-	defer rows3.Close()
 
-	for rows3.Next() {
+	for _, ar := range activityRows {
 		var a APIKeyActivity
 
-		var lastUsed pgtype.Timestamptz
-		if err := rows3.Scan(&a.KeyPrefix, &lastUsed, &a.RequestCount); err != nil {
-			return nil, fmt.Errorf("scan recent activity: %w", err)
-		}
+		a.KeyPrefix = ar.KeyPrefix
+		a.RequestCount = ar.RequestCount
 
-		if lastUsed.Valid {
-			a.LastUsedAt = lastUsed.Time.Format(time.RFC3339)
+		if ar.LastUsedAt.Valid {
+			a.LastUsedAt = ar.LastUsedAt.Time.Format(time.RFC3339)
 		}
 
 		analytics.RecentActivity = append(analytics.RecentActivity, a)
-	}
-
-	if err := rows3.Err(); err != nil {
-		return nil, err
 	}
 
 	return analytics, nil
@@ -569,12 +543,12 @@ func (s *Service) CreateAPIKeyForUser(ctx context.Context, callerID, ownerID pgt
 
 	var currentCount int
 
-	err := s.store.dbPool.QueryRow(ctx, `
-		SELECT count(*) FROM api_keys WHERE user_id = $1 AND status = 'active'
-	`, ownerID).Scan(&currentCount)
+	count, err := gen.New(s.store.dbPool).CountActiveAPIKeysByUser(ctx, ownerID)
 	if err != nil {
 		return CreateAPIKeyResponse{}, fmt.Errorf("count api keys: %w", err)
 	}
+
+	currentCount = int(count)
 
 	// Negative limit means unlimited (tiers.QuotaLimit convention, e.g. the
 	// super_admin default of -1) — skip enforcement entirely.
@@ -711,11 +685,7 @@ func (s *Service) ListAllAPIKeys(ctx context.Context, limit, offset int32) ([]AP
 // recording the revocation audit trail (revoked_at + revoked_by).
 func (s *Service) RevokeAPIKey(ctx context.Context, userID, keyID pgtype.UUID) error {
 	// Verify the key belongs to the user.
-	var ownerID pgtype.UUID
-
-	err := s.store.dbPool.QueryRow(ctx, `
-		SELECT user_id FROM api_keys WHERE id = $1
-	`, keyID).Scan(&ownerID)
+	ownerID, err := gen.New(s.store.dbPool).GetAPIKeyOwnerID(ctx, keyID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errors.New("api key not found")
@@ -744,14 +714,12 @@ func (s *Service) UnsuspendAPIKey(ctx context.Context, keyID pgtype.UUID) error 
 // DeleteAPIKey permanently deletes an API key (super_admin only).
 // Platform-scoped to prevent cross-platform destruction (PUB-002).
 func (s *Service) DeleteAPIKey(ctx context.Context, keyID pgtype.UUID) error {
-	tag, err := s.store.dbPool.Exec(ctx, `
-		DELETE FROM api_keys WHERE id = $1
-	`, keyID)
+	affected, err := gen.New(s.store.dbPool).DeleteAPIKeyByID(ctx, keyID)
 	if err != nil {
 		return fmt.Errorf("delete api key: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return errors.New("api key not found")
 	}
 
@@ -766,9 +734,7 @@ func (s *Service) DeleteAPIKeys(ctx context.Context, keyIDs []pgtype.UUID) error
 	}
 
 	// Build the query with ANY for efficient batch delete.
-	_, err := s.store.dbPool.Exec(ctx, `
-		DELETE FROM api_keys WHERE id = ANY($1)
-	`, keyIDs)
+	err := gen.New(s.store.dbPool).DeleteAPIKeysByIDs(ctx, keyIDs)
 	if err != nil {
 		return fmt.Errorf("delete api keys: %w", err)
 	}
@@ -791,13 +757,11 @@ func (s *Service) AddAllowedIP(ctx context.Context, keyID pgtype.UUID, cidr, des
 		return errors.New("cidr is required")
 	}
 	// Validate the CIDR/IP by attempting to parse it as inet.
-	var id pgtype.UUID
-
-	err := s.store.dbPool.QueryRow(ctx, `
-		INSERT INTO api_key_ip_allowlist (api_key_id, cidr, description)
-		VALUES ($1, $2::inet, $3)
-		RETURNING id
-	`, keyID, cidr, description).Scan(&id)
+	_, err := gen.New(s.store.dbPool).InsertAPIKeyIPAllowlistEntry(ctx, gen.InsertAPIKeyIPAllowlistEntryParams{
+		ApiKeyID:    keyID,
+		Cidr:        cidr,
+		Description: &description,
+	})
 	if err != nil {
 		return fmt.Errorf("add allowed IP: %w", err)
 	}
@@ -807,15 +771,15 @@ func (s *Service) AddAllowedIP(ctx context.Context, keyID pgtype.UUID, cidr, des
 
 // RemoveAllowedIP removes an IP allowlist entry by its ID.
 func (s *Service) RemoveAllowedIP(ctx context.Context, keyID, ipID pgtype.UUID) error {
-	tag, err := s.store.dbPool.Exec(ctx, `
-		DELETE FROM api_key_ip_allowlist
-		WHERE id = $1 AND api_key_id = $2
-	`, ipID, keyID)
+	affected, err := gen.New(s.store.dbPool).DeleteAPIKeyIPAllowlistEntry(ctx, gen.DeleteAPIKeyIPAllowlistEntryParams{
+		ID:       ipID,
+		ApiKeyID: keyID,
+	})
 	if err != nil {
 		return fmt.Errorf("remove allowed IP: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return errors.New("allowlist entry not found")
 	}
 
@@ -824,36 +788,24 @@ func (s *Service) RemoveAllowedIP(ctx context.Context, keyID, ipID pgtype.UUID) 
 
 // ListAllowedIPs returns all IP allowlist entries for a given API key.
 func (s *Service) ListAllowedIPs(ctx context.Context, keyID pgtype.UUID) ([]APIKeyIPAllowlist, error) {
-	rows, err := s.store.dbPool.Query(ctx, `
-		SELECT id, api_key_id, cidr::text, coalesce(description, ''), created_at
-		FROM api_key_ip_allowlist
-		WHERE api_key_id = $1
-		ORDER BY created_at ASC
-	`, keyID)
+	genRows, err := gen.New(s.store.dbPool).ListAPIKeyIPAllowlist(ctx, keyID)
 	if err != nil {
 		return nil, fmt.Errorf("list allowed IPs: %w", err)
 	}
-	defer rows.Close()
 
 	var result []APIKeyIPAllowlist
 
-	for rows.Next() {
-		var entry APIKeyIPAllowlist
-
-		var id, apiKeyID pgtype.UUID
-
-		var createdAt pgtype.Timestamptz
-		if err := rows.Scan(&id, &apiKeyID, &entry.CIDR, &entry.Description, &createdAt); err != nil {
-			return nil, fmt.Errorf("scan allowed IP: %w", err)
-		}
-
-		entry.ID = id.String()
-		entry.APIKeyID = apiKeyID.String()
-		entry.CreatedAt = createdAt.Time.Format(time.RFC3339)
-		result = append(result, entry)
+	for _, gr := range genRows {
+		result = append(result, APIKeyIPAllowlist{
+			ID:          gr.ID.String(),
+			APIKeyID:    gr.ApiKeyID.String(),
+			CIDR:        gr.Cidr,
+			Description: gr.Description,
+			CreatedAt:   gr.CreatedAt.Time.Format(time.RFC3339),
+		})
 	}
 
-	return result, rows.Err()
+	return result, nil
 }
 
 // HasIPAccess checks if a given IP address is permitted by the key's allowlist.
@@ -861,26 +813,26 @@ func (s *Service) ListAllowedIPs(ctx context.Context, keyID pgtype.UUID) ([]APIK
 func (s *Service) HasIPAccess(ctx context.Context, keyID pgtype.UUID, clientIP string) (bool, error) {
 	var count int
 
-	err := s.store.dbPool.QueryRow(ctx, `
-		SELECT count(*) FROM api_key_ip_allowlist WHERE api_key_id = $1
-	`, keyID).Scan(&count)
+	count64, err := gen.New(s.store.dbPool).CountAPIKeyIPAllowlistEntries(ctx, keyID)
 	if err != nil {
 		return false, fmt.Errorf("check IP access: %w", err)
 	}
+
+	count = int(count64)
 	// No allowlist entries means unrestricted access.
 	if count == 0 {
 		return true, nil
 	}
 
-	var allowed int
-
-	err = s.store.dbPool.QueryRow(ctx, `
-		SELECT count(*) FROM api_key_ip_allowlist
-		WHERE api_key_id = $1 AND $2::inet <<= cidr
-	`, keyID, clientIP).Scan(&allowed)
+	allowed64, err := gen.New(s.store.dbPool).CountAPIKeyIPAllowlistMatches(ctx, gen.CountAPIKeyIPAllowlistMatchesParams{
+		ApiKeyID: keyID,
+		ClientIp: clientIP,
+	})
 	if err != nil {
 		return false, fmt.Errorf("check IP against allowlist: %w", err)
 	}
+
+	allowed := int(allowed64)
 
 	return allowed > 0, nil
 }
@@ -891,12 +843,12 @@ func (s *Service) HasIPAccess(ctx context.Context, keyID pgtype.UUID, clientIP s
 func (s *Service) HasIPRestrictions(ctx context.Context, keyID pgtype.UUID) (bool, error) {
 	var count int
 
-	err := s.store.dbPool.QueryRow(ctx, `
-		SELECT count(*) FROM api_key_ip_allowlist WHERE api_key_id = $1
-	`, keyID).Scan(&count)
+	count64, err := gen.New(s.store.dbPool).CountAPIKeyIPAllowlistEntries(ctx, keyID)
 	if err != nil {
 		return false, fmt.Errorf("check IP restrictions: %w", err)
 	}
+
+	count = int(count64)
 
 	return count > 0, nil
 }
@@ -911,14 +863,21 @@ func (s *Service) HasIPRestrictions(ctx context.Context, keyID pgtype.UUID) (boo
 func (s *Service) GetOwnAPIKey(ctx context.Context, userID, keyID pgtype.UUID) (APIKey, error) {
 	var key APIKey
 
-	err := s.store.dbPool.QueryRow(ctx,
-		`SELECT id, name, key_prefix, scopes, status, created_at, last_used_at
-		 FROM api_keys WHERE id = $1 AND user_id = $2`,
-		keyID, userID).
-		Scan(&key.ID, &key.Name, &key.KeyPrefix, &key.Scopes, &key.Status, &key.CreatedAt, &key.LastUsedAt)
+	gr, err := gen.New(s.store.dbPool).GetAPIKeyForOwner(ctx, gen.GetAPIKeyForOwnerParams{
+		ID:     keyID,
+		UserID: userID,
+	})
 	if err != nil {
 		return APIKey{}, err
 	}
+
+	key.ID = gr.ID.String()
+	key.Name = gr.Name
+	key.KeyPrefix = gr.KeyPrefix
+	key.Scopes = gr.Scopes
+	key.Status = gr.Status
+	key.CreatedAt = gr.CreatedAt
+	key.LastUsedAt = tstzPtr(gr.LastUsedAt)
 
 	return key, nil
 }
@@ -928,14 +887,16 @@ func (s *Service) GetOwnAPIKey(ctx context.Context, userID, keyID pgtype.UUID) (
 // Scope changes are NOT allowed via self-service (PUB-001 — admin approval
 // required per Section 47 line 182).
 func (s *Service) UpdateOwnAPIKeyName(ctx context.Context, userID, keyID pgtype.UUID, name string) (int64, error) {
-	tag, err := s.store.dbPool.Exec(ctx,
-		`UPDATE api_keys SET name = $3, updated_at = now()
-		 WHERE id = $1 AND user_id = $2`, keyID, userID, name)
+	affected, err := gen.New(s.store.dbPool).UpdateAPIKeyNameForOwner(ctx, gen.UpdateAPIKeyNameForOwnerParams{
+		Name:   name,
+		ID:     keyID,
+		UserID: userID,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("update own api key: %w", err)
 	}
 
-	return tag.RowsAffected(), nil
+	return affected, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -974,11 +935,7 @@ func (s *Service) RemoveAllowedIPForUser(ctx context.Context, userID, keyID, ipI
 // otherwise. Centralises the ownership check that was previously duplicated
 // as raw SQL in every IP-allowlist handler (PUB-011).
 func (s *Service) verifyKeyOwnership(ctx context.Context, userID, keyID pgtype.UUID) error {
-	var ownerID pgtype.UUID
-
-	err := s.store.dbPool.QueryRow(ctx, `
-		SELECT user_id FROM api_keys WHERE id = $1
-	`, keyID).Scan(&ownerID)
+	ownerID, err := gen.New(s.store.dbPool).GetAPIKeyOwnerID(ctx, keyID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errors.New("api key not found")
@@ -1009,37 +966,25 @@ func (s *Service) SearchContent(ctx context.Context, query string, limit, offset
 	escaped = strings.ReplaceAll(escaped, "_", "\\_")
 	pattern := "%" + escaped + "%"
 
-	rows, err := s.store.dbPool.Query(ctx, `
-		SELECT id, title, slug, content_type, status, created_at
-		FROM contents
-		WHERE status = 'published' AND visibility = 'public' AND deleted_at IS NULL AND title ILIKE $1 ESCAPE '\'
-		ORDER BY created_at DESC
-		LIMIT $2 OFFSET $3
-	`, pattern, limit, offset)
+	genRows, err := gen.New(s.store.dbPool).SearchPublishedPublicContentByTitle(ctx, gen.SearchPublishedPublicContentByTitleParams{
+		Pattern:    pattern,
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("search content: %w", err)
 	}
-	defer rows.Close()
 
 	var results []map[string]any
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var title, slug, contentType, status string
-
-		var createdAt pgtype.Timestamptz
-		if err := rows.Scan(&id, &title, &slug, &contentType, &status, &createdAt); err != nil {
-			return nil, fmt.Errorf("search content scan: %w", err)
-		}
-
+	for _, gr := range genRows {
 		results = append(results, map[string]any{
-			"id":           id.String(),
-			"title":        title,
-			"slug":         slug,
-			"content_type": contentType,
-			"status":       status,
-			"created_at":   createdAt,
+			"id":           gr.ID.String(),
+			"title":        gr.Title,
+			"slug":         gr.Slug,
+			"content_type": gr.ContentType,
+			"status":       gr.Status,
+			"created_at":   gr.CreatedAt,
 		})
 	}
 
@@ -1047,7 +992,7 @@ func (s *Service) SearchContent(ctx context.Context, query string, limit, offset
 		results = []map[string]any{}
 	}
 
-	return results, rows.Err()
+	return results, nil
 }
 
 // ListPublishedContent returns a paginated list of published, public content.
@@ -1056,70 +1001,41 @@ func (s *Service) SearchContent(ctx context.Context, query string, limit, offset
 // private/member-only content (Section 47, api.read.content scope).
 // Ref: japaconnect-engineering/sections/47-public-api-developer-portal.md.
 func (s *Service) ListPublishedContent(ctx context.Context, limit, offset int32) ([]map[string]any, error) {
-	rows, err := s.store.dbPool.Query(ctx, `
-		SELECT c.id, c.title, c.slug, c.content_type, c.author_id, c.space_id,
-		       c.view_count, c.comment_count, c.read_time_minutes,
-		       c.published_at, c.created_at,
-		       u.username AS author_username,
-		       s.name AS space_name
-		FROM contents c
-		LEFT JOIN users u ON u.id = c.author_id
-		LEFT JOIN spaces s ON s.id = c.space_id
-		WHERE c.status = 'published'
-		  AND c.visibility = 'public'
-		  AND c.deleted_at IS NULL
-		  AND c.auto_hidden = false
-		ORDER BY c.published_at DESC NULLS LAST, c.created_at DESC
-		LIMIT $1 OFFSET $2
-	`, limit, offset)
+	genRows, err := gen.New(s.store.dbPool).ListPublishedPublicContent(ctx, gen.ListPublishedPublicContentParams{
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list published content: %w", err)
 	}
-	defer rows.Close()
 
 	var results []map[string]any
 
-	for rows.Next() {
-		var id, authorID, spaceID pgtype.UUID
-
-		var title, slug, contentType string
-
-		var viewCount, commentCount, readTime int32
-
-		var publishedAt, createdAt pgtype.Timestamptz
-
-		var authorUsername, spaceName *string
-		if err := rows.Scan(&id, &title, &slug, &contentType, &authorID, &spaceID,
-			&viewCount, &commentCount, &readTime,
-			&publishedAt, &createdAt,
-			&authorUsername, &spaceName); err != nil {
-			return nil, fmt.Errorf("list published content scan: %w", err)
-		}
-
+	for _, gr := range genRows {
 		// §42: skip content types hidden or disabled for this caller.
-		if s.contentTypeHidden(ctx, contentType) {
+		if s.contentTypeHidden(ctx, gr.ContentType) {
 			continue
 		}
 
 		item := map[string]any{
-			"id":            id.String(),
-			"title":         title,
-			"slug":          slug,
-			"content_type":  contentType,
-			"author_id":     authorID.String(),
-			"space_id":      spaceID.String(),
-			"view_count":    viewCount,
-			"comment_count": commentCount,
-			"read_time":     readTime,
-			"published_at":  publishedAt,
-			"created_at":    createdAt,
+			"id":            gr.ID.String(),
+			"title":         gr.Title,
+			"slug":          gr.Slug,
+			"content_type":  gr.ContentType,
+			"author_id":     gr.AuthorID.String(),
+			"space_id":      gr.SpaceID.String(),
+			"view_count":    gr.ViewCount,
+			"comment_count": gr.CommentCount,
+			"read_time":     gr.ReadTimeMinutes,
+			"published_at":  gr.PublishedAt,
+			"created_at":    gr.CreatedAt,
 		}
-		if authorUsername != nil {
-			item["author_username"] = *authorUsername
+		if gr.AuthorUsername != nil {
+			item["author_username"] = *gr.AuthorUsername
 		}
 
-		if spaceName != nil {
-			item["space_name"] = *spaceName
+		if gr.SpaceName != nil {
+			item["space_name"] = *gr.SpaceName
 		}
 
 		results = append(results, item)
@@ -1129,7 +1045,7 @@ func (s *Service) ListPublishedContent(ctx context.Context, limit, offset int32)
 		results = []map[string]any{}
 	}
 
-	return results, rows.Err()
+	return results, nil
 }
 
 // RotateAPIKey generates a new API key with the same name, scopes, and
@@ -1141,13 +1057,7 @@ func (s *Service) RotateAPIKey(ctx context.Context, userID, keyID pgtype.UUID) (
 	// Verify the key exists and belongs to the user.
 	var row apiKeyRow
 
-	err := s.store.dbPool.QueryRow(ctx, `
-		SELECT id, user_id, name, key_prefix, scopes, rate_limit_tier, status, last_used_at, request_count, expires_at, created_at, updated_at
-		FROM api_keys
-		WHERE id = $1
-	`, keyID).Scan(&row.ID, &row.UserID, &row.Name, &row.KeyPrefix,
-		&row.Scopes, &row.RateLimitTier, &row.Status, &row.LastUsedAt,
-		&row.RequestCount, &row.ExpiresAt, &row.CreatedAt, &row.UpdatedAt)
+	gr, err := gen.New(s.store.dbPool).GetAPIKeyByID(ctx, keyID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, errors.New("api key not found")
@@ -1155,6 +1065,8 @@ func (s *Service) RotateAPIKey(ctx context.Context, userID, keyID pgtype.UUID) (
 
 		return nil, fmt.Errorf("rotate api key: %w", err)
 	}
+
+	row = apiKeyRowFromGen(gen.ListAllAPIKeysRow(gr))
 
 	if row.UserID != userID {
 		return nil, errors.New("api key does not belong to user")
@@ -1169,14 +1081,12 @@ func (s *Service) RotateAPIKey(ctx context.Context, userID, keyID pgtype.UUID) (
 
 	var currentCount int
 
-	err = s.store.dbPool.QueryRow(ctx, `
-		SELECT count(*) FROM api_keys
-		WHERE user_id = $1 AND status = 'active'
-		  AND (expires_at IS NULL OR expires_at > now())
-	`, userID).Scan(&currentCount)
+	activeCount, err := gen.New(s.store.dbPool).CountActiveUnexpiredAPIKeysByUser(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("rotate api key: count active keys: %w", err)
 	}
+
+	currentCount = int(activeCount)
 	// The old key is still active (will be expired in the tx below), and the
 	// new key adds 1. So the post-rotation active count is currentCount + 1.
 	// We allow rotation if currentCount + 1 <= limit, i.e., currentCount < limit.
@@ -1211,28 +1121,32 @@ func (s *Service) RotateAPIKey(ctx context.Context, userID, keyID pgtype.UUID) (
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	qtx := gen.New(tx)
+
 	// Expire the old key.
-	_, err = tx.Exec(ctx, `
-		UPDATE api_keys
-		SET expires_at = $1, updated_at = now()
-		WHERE id = $2
-	`, graceTstz, keyID)
+	err = qtx.ExpireAPIKey(ctx, gen.ExpireAPIKeyParams{
+		ExpiresAt: tstzVal(graceTstz),
+		ID:        keyID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rotate api key: expire old key: %w", err)
 	}
 
 	// Insert the new key.
-	var newID pgtype.UUID
-
-	err = tx.QueryRow(ctx, `
-		INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes, rate_limit_tier, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id
-	`, userID, row.Name, keyPrefix, keyHash,
-		row.Scopes, row.RateLimitTier, row.ExpiresAt).Scan(&newID)
+	newRow, err := qtx.CreateAPIKey(ctx, gen.CreateAPIKeyParams{
+		UserID:        userID,
+		Name:          row.Name,
+		KeyPrefix:     keyPrefix,
+		KeyHash:       keyHash,
+		Scopes:        row.Scopes,
+		RateLimitTier: row.RateLimitTier,
+		ExpiresAt:     tstzVal(row.ExpiresAt),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("rotate api key: create new key: %w", err)
 	}
+
+	newID := newRow.ID
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("rotate api key: commit: %w", err)
