@@ -73,36 +73,17 @@ func main() {
 		geoCode string
 	}
 
-	rows, err := database.Reader.Query(ctx, `
-		SELECT s.id, s.name, COALESCE(s.geo_code, '')
-		FROM spaces s
-		JOIN space_types st ON st.id = s.space_type_id
-		WHERE st.slug = 'education' AND s.level = 'university' AND s.deleted_at IS NULL
-		ORDER BY s.id
-	`)
+	uniRows, err := q.BackfillUniGeoUniversities(ctx)
 	if err != nil {
 		slog.Error("failed to query university spaces", "error", err)
 		os.Exit(1)
 	}
-
 	var unis []uni
 
-	for rows.Next() {
-		var u uni
-		if err := rows.Scan(&u.id, &u.name, &u.geoCode); err != nil {
-			slog.Warn("skipping row: scan error", "error", err)
-			continue
-		}
-
-		unis = append(unis, u)
+	for _, gr := range uniRows {
+		unis = append(unis, uni{id: gr.ID, name: gr.Name, geoCode: gr.GeoCode})
 	}
 
-	rows.Close()
-
-	if err := rows.Err(); err != nil {
-		slog.Error("row iteration error", "error", err)
-		os.Exit(1)
-	}
 
 	slog.Info("found university spaces", "count", len(unis), "dry_run", *dryRun, "purge", *purge)
 
@@ -190,24 +171,15 @@ func main() {
 	geoParent := map[pgtype.UUID]bool{}
 
 	if len(uniqueParents) > 0 {
-		lvlRows, err := database.Reader.Query(ctx, `SELECT id, level FROM spaces WHERE id = ANY($1)`, uniqueParents)
+		lvlRows, err := q.BackfillUniGeoSpaceLevels(ctx, uniqueParents)
 		if err != nil {
 			slog.Error("failed to resolve parent levels", "error", err)
 			os.Exit(1)
 		}
 
-		for lvlRows.Next() {
-			var id pgtype.UUID
-
-			var level string
-			if err := lvlRows.Scan(&id, &level); err != nil {
-				continue
-			}
-
-			geoParent[id] = geoLevels[level]
+		for _, gr := range lvlRows {
+			geoParent[gr.ID] = geoLevels[gr.Level]
 		}
-
-		lvlRows.Close()
 	}
 
 	// Pass 3 — insert missing junction rows in a single transaction. Inside a
@@ -266,16 +238,7 @@ func main() {
 	// country ancestor and drop the edge unless it belongs to the uni's own
 	// geo_code country. Universities without a resolvable geo_code country are
 	// left untouched (no reliable anchor).
-	edgeRows, err := database.Reader.Query(ctx, `
-		SELECT sps.space_id, sps.parent_space_id
-		FROM space_parent_spaces sps
-		JOIN spaces sp ON sp.id = sps.parent_space_id
-		JOIN spaces su ON su.id = sps.space_id
-		JOIN space_types st ON st.id = su.space_type_id
-		WHERE st.slug = 'education' AND su.level = 'university'
-		  AND su.deleted_at IS NULL AND sp.deleted_at IS NULL
-		  AND sp.level IN ('country', 'state', 'city')
-	`)
+	edgeRows, err := q.BackfillUniGeoEdges(ctx)
 	if err != nil {
 		slog.Error("failed to query existing geo edges", "error", err)
 		os.Exit(1)
@@ -285,17 +248,10 @@ func main() {
 
 	parentSet := map[pgtype.UUID]struct{}{}
 
-	for edgeRows.Next() {
-		var e link
-		if err := edgeRows.Scan(&e.spaceID, &e.parentID); err != nil {
-			continue
-		}
-
-		edges = append(edges, e)
-		parentSet[e.parentID] = struct{}{}
+	for _, gr := range edgeRows {
+		edges = append(edges, link{spaceID: gr.SpaceID, parentID: gr.ParentSpaceID})
+		parentSet[gr.ParentSpaceID] = struct{}{}
 	}
-
-	edgeRows.Close()
 
 	parentIDsAll := make([]pgtype.UUID, 0, len(parentSet))
 	for pid := range parentSet {

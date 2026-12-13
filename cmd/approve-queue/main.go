@@ -13,6 +13,8 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 func main() {
@@ -37,8 +39,14 @@ func main() {
 	// Dev reviewer identity — the synthetic Deleted User sentinel.
 	reviewer := "ffffffff-0000-0000-0000-000000000001"
 
-	rows, err := conn.Query(ctx,
-		`SELECT id, entity_type FROM intel_records WHERE status = 'review_required'`)
+	var reviewerUUID pgtype.UUID
+	if err := reviewerUUID.Scan(reviewer); err != nil {
+		panic(err)
+	}
+
+	q := gen.New(conn)
+
+	rowList, err := q.ApproveQueueListReviewRecords(ctx)
 	if err != nil {
 		panic(err)
 	}
@@ -47,14 +55,9 @@ func main() {
 		kind string
 	}
 	var recs []rec
-	for rows.Next() {
-		var r rec
-		if err := rows.Scan(&r.id, &r.kind); err != nil {
-			panic(err)
-		}
-		recs = append(recs, r)
+	for _, gr := range rowList {
+		recs = append(recs, rec{id: gr.ID, kind: gr.EntityType})
 	}
-	rows.Close()
 	fmt.Printf("found %d records awaiting review\n", len(recs))
 
 	client := asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr})
@@ -62,24 +65,23 @@ func main() {
 
 	approved, enqueued := 0, 0
 	for _, r := range recs {
-		tag, err := conn.Exec(ctx,
-			`UPDATE intel_records SET status = 'approved'
-			 WHERE id = $1 AND status = 'review_required'`, r.id)
+		affected, err := q.ApproveQueueApproveRecord(ctx, r.id)
 		if err != nil {
 			fmt.Printf("  %s update failed: %v\n", r.id.String(), err)
 			continue
 		}
-		if tag.RowsAffected() == 0 {
+		if affected == 0 {
 			fmt.Printf("  %s skipped (no longer review_required)\n", r.id.String())
 			continue
 		}
 		approved++
 
 		note := "approved by reviewer (dev bulk-approve)"
-		if _, err := conn.Exec(ctx,
-			`INSERT INTO intel_review_log (intel_record_id, actor_user_id, action, field_changes, note)
-			 VALUES ($1, $2::uuid, 'approve', '[]'::jsonb, $3)`,
-			r.id, reviewer, note); err != nil {
+		if err := q.ApproveQueueInsertReviewLog(ctx, gen.ApproveQueueInsertReviewLogParams{
+			IntelRecordID: r.id,
+			ActorUserID:   reviewerUUID,
+			Note:          &note,
+		}); err != nil {
 			fmt.Printf("  %s review log failed: %v\n", r.id.String(), err)
 		}
 

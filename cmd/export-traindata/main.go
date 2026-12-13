@@ -46,8 +46,10 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/rag"
 )
 
@@ -537,40 +539,21 @@ func fnvString(s string) uint64 {
 // ---------------------------------------------------------------------------
 
 func forumQA(ctx context.Context, pool *pgxpool.Pool, system string, minVotes int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT t.title, t.body::text, r.body::text
-		FROM forum_threads t
-		JOIN LATERAL (
-			SELECT body FROM forum_replies
-			WHERE thread_id = t.id AND deleted_at IS NULL
-			ORDER BY (ama_approved_at IS NOT NULL) DESC, vote_score DESC
-			LIMIT 1
-		) r ON true
-		WHERE t.solved = true
-		  AND t.deleted_at IS NULL
-		  AND t.vote_score >= $1
-		ORDER BY t.vote_score DESC
-	`, minVotes)
+	rows, err := gen.New(pool).ExportTraindataForumThreads(ctx, int32(minVotes))
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var title, qBody, aBody string
-		if err := rows.Scan(&title, &qBody, &aBody); err != nil {
-			return nil, err
-		}
-
-		question := strings.TrimSpace(title + "\n\n" + bodyText(qBody))
-		if ex, ok := newExample(system, question, bodyText(aBody)); ok {
+	for _, gr := range rows {
+		question := strings.TrimSpace(gr.Title + "\n\n" + bodyText(string(gr.Body)))
+		if ex, ok := newExample(system, question, bodyText(string(gr.Body_2))); ok {
 			exs = append(exs, ex)
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -578,33 +561,22 @@ func forumQA(ctx context.Context, pool *pgxpool.Pool, system string, minVotes in
 // ---------------------------------------------------------------------------
 
 func housingGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT ds.name, cs.name, g.accommodation_type,
-		       g.rent_ranges::text, g.landlord_requirements,
-		       g.search_platforms::text, g.scam_categories, g.tips
-		FROM housing_guides g
-		JOIN spaces ds ON ds.id = g.destination_space_id
-		LEFT JOIN spaces cs ON cs.id = g.city_space_id
-		WHERE g.status = 'published' AND g.is_active
-	`)
+	rows, err := gen.New(pool).ExportTraindataHousingGuides(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var dest string
-
-		var city, accType, landlordReqs, tips *string
-
-		var rentRanges, platforms []byte
-
-		var scamCats []string
-		if err := rows.Scan(&dest, &city, &accType, &rentRanges, &landlordReqs, &platforms, &scamCats, &tips); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		dest := gr.Name
+		city := gr.Name_2
+		accType := gr.AccommodationType
+		landlordReqs := gr.LandlordRequirements
+		tips := gr.Tips
+		rentRanges := []byte(gr.RentRanges)
+		platforms := []byte(gr.SearchPlatforms)
+		scamCats := gr.ScamCategories
 
 		where := dest
 		if city != nil && *city != "" {
@@ -647,7 +619,7 @@ func housingGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -655,31 +627,17 @@ func housingGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int
 // ---------------------------------------------------------------------------
 
 func ecaGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT ds.name, p.name, g.purpose, g.pathway_steps::text,
-		       g.fee_estimate, g.currency, g.timeline_estimate,
-		       g.documents_required::text, g.official_url
-		FROM eca_guides g
-		JOIN spaces ds ON ds.id = g.destination_space_id
-		JOIN eca_providers p ON p.id = g.provider_id
-		WHERE g.status = 'published' AND g.is_active
-	`)
+	rows, err := gen.New(pool).ExportTraindataECAGuides(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var dest, provider, purpose string
-
-		var fee, currency, timeline, officialURL *string
-
-		var steps, docs []byte
-		if err := rows.Scan(&dest, &provider, &purpose, &steps, &fee, &currency, &timeline, &docs, &officialURL); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		dest, provider, purpose := gr.Name, gr.Name_2, gr.Purpose
+		fee, currency, timeline, officialURL := gr.FeeEstimate, gr.Currency, gr.TimelineEstimate, gr.OfficialUrl
+		steps, docs := []byte(gr.PathwaySteps), []byte(gr.DocumentsRequired)
 
 		var ans strings.Builder
 
@@ -718,7 +676,7 @@ func ecaGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -726,32 +684,17 @@ func ecaGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([
 // ---------------------------------------------------------------------------
 
 func taxGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT os.name, ds.name, g.employment_status, g.residency_trigger,
-		       g.worldwide_income_taxed, g.first_year_obligations, g.action_checklist::text
-		FROM tax_obligation_guides g
-		JOIN spaces os ON os.id = g.origin_space_id
-		JOIN spaces ds ON ds.id = g.destination_space_id
-		WHERE g.status = 'published' AND g.is_active
-	`)
+	rows, err := gen.New(pool).ExportTraindataTaxGuides(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var origin, dest, empStatus string
-
-		var trigger, firstYear *string
-
-		var worldwide *bool
-
-		var checklist []byte
-		if err := rows.Scan(&origin, &dest, &empStatus, &trigger, &worldwide, &firstYear, &checklist); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		origin, dest, empStatus := gr.Name, gr.Name_2, gr.EmploymentStatus
+		trigger, worldwide, firstYear := gr.ResidencyTrigger, gr.WorldwideIncomeTaxed, gr.FirstYearObligations
+		checklist := []byte(gr.ActionChecklist)
 
 		var ans strings.Builder
 
@@ -785,7 +728,7 @@ func taxGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -793,18 +736,10 @@ func taxGuides(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([
 // ---------------------------------------------------------------------------
 
 func arrivalChecklists(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT g.id, ds.name, g.visa_category, i.phase, i.title, i.description, i.official_link
-		FROM arrival_checklist_guides g
-		JOIN spaces ds ON ds.id = g.destination_space_id
-		JOIN arrival_checklist_items i ON i.guide_id = g.id
-		WHERE g.status = 'published' AND g.is_active AND NOT i.is_flagged
-		ORDER BY g.id, i.sort_order
-	`)
+	rows, err := gen.New(pool).ExportTraindataArrivalChecklists(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	type item struct {
 		phase, title, desc, link string
@@ -858,13 +793,10 @@ func arrivalChecklists(ctx context.Context, pool *pgxpool.Pool, system string, _
 		items = items[:0]
 	}
 
-	for rows.Next() {
-		var id, dest, phase, title string
-
-		var visa, desc, link *string
-		if err := rows.Scan(&id, &dest, &visa, &phase, &title, &desc, &link); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		// The raw scan text-decoded the uuid — canonical lowercase either way.
+		id, dest, phase, title := gr.ID.String(), gr.Name, gr.Phase, gr.Title
+		visa, desc, link := gr.VisaCategory, gr.Description, gr.OfficialLink
 
 		if id != curID {
 			flush()
@@ -886,7 +818,7 @@ func arrivalChecklists(ctx context.Context, pool *pgxpool.Pool, system string, _
 
 	flush()
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -895,31 +827,17 @@ func arrivalChecklists(ctx context.Context, pool *pgxpool.Pool, system string, _
 // ---------------------------------------------------------------------------
 
 func scamReports(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT r.scam_type, s.name, count(*) AS n,
-		       array_agg(LEFT(r.description, 300) ORDER BY r.created_at DESC)
-		FROM scam_reports r
-		JOIN spaces s ON s.id = r.destination_space_id
-		WHERE r.status = 'confirmed' AND r.deleted_at IS NULL
-		GROUP BY r.scam_type, s.name
-		HAVING count(*) >= 1
-	`)
+	rows, err := gen.New(pool).ExportTraindataScamReports(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var scamType, dest string
-
-		var n int
-
-		var descs []string
-		if err := rows.Scan(&scamType, &dest, &n, &descs); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		scamType, dest := gr.ScamType, gr.Name
+		n := int(gr.N)
+		descs := gr.Column4
 
 		var ans strings.Builder
 
@@ -942,7 +860,7 @@ func scamReports(ctx context.Context, pool *pgxpool.Pool, system string, _ int) 
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -950,31 +868,16 @@ func scamReports(ctx context.Context, pool *pgxpool.Pool, system string, _ int) 
 // ---------------------------------------------------------------------------
 
 func wikiPages(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT p.title, r.content::text, s.name
-		FROM wiki_pages p
-		JOIN spaces s ON s.id = p.space_id
-		JOIN LATERAL (
-			SELECT content FROM wiki_revisions
-			WHERE wiki_page_id = p.id AND status = 'approved'
-			ORDER BY created_at DESC LIMIT 1
-		) r ON true
-		WHERE p.is_active AND NOT p.is_locked
-	`)
+	rows, err := gen.New(pool).ExportTraindataWikiPages(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var title, dest string
-
-		var content []byte
-		if err := rows.Scan(&title, &content, &dest); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		title, dest := gr.Title, gr.Name
+		content := []byte(gr.Content)
 
 		q := fmt.Sprintf("What should I know about %s in %s?", title, dest)
 		if ex, ok := newExample(system, q, stripTitlePrefix(bodyText(string(content)), title)); ok {
@@ -982,7 +885,7 @@ func wikiPages(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -991,27 +894,16 @@ func wikiPages(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([
 // ---------------------------------------------------------------------------
 
 func lessons(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT l.title, l.content, t.title
-		FROM academy_lessons l
-		JOIN academy_modules m ON m.id = l.module_id
-		JOIN academy_tracks t ON t.id = m.track_id
-		WHERE l.is_published AND t.is_published AND l.lesson_type = 'article'
-	`)
+	rows, err := gen.New(pool).ExportTraindataAcademyLessons(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var title, trackTitle string
-
-		var content *string
-		if err := rows.Scan(&title, &content, &trackTitle); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		title := gr.Title
+		content := gr.Content
 
 		if content == nil {
 			continue
@@ -1023,7 +915,7 @@ func lessons(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]e
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,25 +923,15 @@ func lessons(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]e
 // ---------------------------------------------------------------------------
 
 func publishedContents(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT title, body FROM contents
-		WHERE status = 'published' AND visibility = 'public'
-		  AND content_type IN ('guide', 'article')
-		  AND NOT auto_hidden
-		  AND length(body) > 500
-	`)
+	rows, err := gen.New(pool).ExportTraindataContents(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var exs []example
 
-	for rows.Next() {
-		var title, body string
-		if err := rows.Scan(&title, &body); err != nil {
-			return nil, err
-		}
+	for _, gr := range rows {
+		title, body := gr.Title, gr.Body
 
 		q := fmt.Sprintf("Tell me about %s.", title)
 		if ex, ok := newExample(system, q, stripTitlePrefix(bodyText(body), title)); ok {
@@ -1057,7 +939,7 @@ func publishedContents(ctx context.Context, pool *pgxpool.Pool, system string, _
 		}
 	}
 
-	return exs, rows.Err()
+	return exs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,59 +959,44 @@ func publishedContents(ctx context.Context, pool *pgxpool.Pool, system string, _
 // that actually ran a successful tool call when questions repeat.
 // ---------------------------------------------------------------------------
 
-// sessionStaffFilter excludes sessions owned by staff-role accounts or AI
-// personas. Appended to session queries unless -sessions-include-staff.
-const sessionStaffFilter = `
-	  AND NOT EXISTS (
-	    SELECT 1
-	    FROM user_group_memberships m
-	    JOIN group_roles gr ON gr.group_id = m.group_id
-	    JOIN user_roles r ON r.id = gr.role_id
-	    WHERE m.user_id = s.user_id
-	      AND r.slug = ANY ('{super_admin,super_admin_role,admin-group-role,admin,staff,moderator}'::text[])
-	  )
-	  AND NOT EXISTS (SELECT 1 FROM ai_personas ap WHERE ap.user_id = s.user_id)`
-
 func sessionSource(includeStaff bool) func(context.Context, *pgxpool.Pool, string, int) ([]example, error) {
 	return func(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-		filter := sessionStaffFilter
+		type sessionRow struct {
+			prompt, summary string
+		}
+
+		var rows []sessionRow
+
 		if includeStaff {
-			filter = ""
-		}
-
-		rows, err := pool.Query(ctx, `
-			SELECT s.prompt, s.result_summary
-			FROM ai_agent_sessions s
-			WHERE s.status = 'completed'
-			  AND s.error_message IS NULL
-			  AND s.result_summary IS NOT NULL
-			  AND length(s.prompt) >= 20
-			  AND length(s.result_summary) >= 40
-			`+filter+`
-			ORDER BY EXISTS (
-			    SELECT 1 FROM ai_agent_tool_calls t
-			    WHERE t.session_id = s.id AND t.status = 'success'
-			) DESC, s.created_at DESC
-		`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-
-		var exs []example
-
-		for rows.Next() {
-			var prompt, summary string
-			if err := rows.Scan(&prompt, &summary); err != nil {
+			genRows, err := gen.New(pool).ExportTraindataSessionsIncludeStaff(ctx)
+			if err != nil {
 				return nil, err
 			}
 
-			if ex, ok := newExample(system, prompt, summary); ok {
+			for _, gr := range genRows {
+				// result_summary is constrained non-null by the query WHERE.
+				rows = append(rows, sessionRow{gr.Prompt, *gr.ResultSummary})
+			}
+		} else {
+			genRows, err := gen.New(pool).ExportTraindataSessionsNoStaff(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			for _, gr := range genRows {
+				rows = append(rows, sessionRow{gr.Prompt, *gr.ResultSummary})
+			}
+		}
+
+		var exs []example
+
+		for _, gr := range rows {
+			if ex, ok := newExample(system, gr.prompt, gr.summary); ok {
 				exs = append(exs, ex)
 			}
 		}
 
-		return exs, rows.Err()
+		return exs, nil
 	}
 }
 
@@ -1161,28 +1028,43 @@ func truncateRunes(s string, n int) string {
 
 func traceSource(includeStaff bool, toolRole string) func(context.Context, *pgxpool.Pool, string, int) ([]example, error) {
 	return func(ctx context.Context, pool *pgxpool.Pool, system string, _ int) ([]example, error) {
-		filter := sessionStaffFilter
-		if includeStaff {
-			filter = ""
+		type traceRow struct {
+			id, prompt, summary, name, status string
+			args, result                      []byte
+			errMsg                            *string
 		}
 
-		rows, err := pool.Query(ctx, `
-			SELECT s.id, s.prompt, s.result_summary,
-			       t.tool_name, t.arguments, t.result, t.status, t.error_message
-			FROM ai_agent_sessions s
-			JOIN ai_agent_tool_calls t ON t.session_id = s.id
-			WHERE s.status = 'completed'
-			  AND s.error_message IS NULL
-			  AND s.result_summary IS NOT NULL
-			  AND length(s.prompt) >= 20
-			  AND length(s.result_summary) >= 40
-			`+filter+`
-			ORDER BY s.id, t.created_at ASC
-		`)
-		if err != nil {
-			return nil, err
+		var rows []traceRow
+
+		push := func(id fmt.Stringer, prompt string, summary *string, name string, args, result []byte, status string, errMsg *string) {
+			// The raw scan text-decoded the uuid — canonical either way;
+			// result_summary is constrained non-null by the query WHERE.
+			rows = append(rows, traceRow{
+				id: id.String(), prompt: prompt, summary: *summary,
+				name: name, args: args, result: result,
+				status: status, errMsg: errMsg,
+			})
 		}
-		defer rows.Close()
+
+		if includeStaff {
+			genRows, err := gen.New(pool).ExportTraindataTracesIncludeStaff(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			for _, gr := range genRows {
+				push(gr.ID, gr.Prompt, gr.ResultSummary, gr.ToolName, []byte(gr.Arguments), []byte(gr.Result), gr.Status, gr.ErrorMessage)
+			}
+		} else {
+			genRows, err := gen.New(pool).ExportTraindataTracesNoStaff(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			for _, gr := range genRows {
+				push(gr.ID, gr.Prompt, gr.ResultSummary, gr.ToolName, []byte(gr.Arguments), []byte(gr.Result), gr.Status, gr.ErrorMessage)
+			}
+		}
 
 		type call struct {
 			name   string
@@ -1201,15 +1083,10 @@ func traceSource(includeStaff bool, toolRole string) func(context.Context, *pgxp
 
 		var curID string
 
-		for rows.Next() {
-			var id, prompt, summary, name, status string
-
-			var args, result []byte
-
-			var errMsg *string
-			if err := rows.Scan(&id, &prompt, &summary, &name, &args, &result, &status, &errMsg); err != nil {
-				return nil, err
-			}
+		for _, gr := range rows {
+			id, prompt, summary, name, status := gr.id, gr.prompt, gr.summary, gr.name, gr.status
+			args, result := gr.args, gr.result
+			errMsg := gr.errMsg
 
 			if id != curID {
 				sessions = append(sessions, sess{prompt: prompt, summary: summary})
@@ -1223,10 +1100,6 @@ func traceSource(includeStaff bool, toolRole string) func(context.Context, *pgxp
 
 			cur := &sessions[len(sessions)-1]
 			cur.calls = append(cur.calls, c)
-		}
-
-		if err := rows.Err(); err != nil {
-			return nil, err
 		}
 
 		var exs []example

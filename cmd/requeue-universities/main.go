@@ -16,6 +16,8 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -44,57 +46,30 @@ func main() {
 	}
 	defer pool.Close()
 
-	var rows interface {
-		Next() bool
-		Scan(...any) error
-		Close()
-		Err() error
-	}
+	var rows []string
+
+	q := gen.New(pool)
+	bg := context.Background()
 
 	switch {
 	case *slug != "":
-		rows, err = pool.Query(context.Background(), `
-			SELECT id::text
-			FROM spaces
-			WHERE slug = $1
-			  AND deleted_at IS NULL
-		`, *slug)
+		rows, err = q.RequeueSpacesBySlug(bg, *slug)
 	case *types != "":
-		rows, err = pool.Query(context.Background(), `
-			SELECT s.id::text
-			FROM spaces s
-			JOIN space_types st ON st.id = s.space_type_id
-			WHERE st.slug = ANY($1)
-			  AND s.deleted_at IS NULL
-			  AND (s.logo_media_id IS NULL OR s.header_image_id IS NULL)
-		`, strings.Split(*types, ","))
+		rows, err = q.RequeueSpacesByTypesMissingMedia(bg, strings.Split(*types, ","))
 	default:
-		rows, err = pool.Query(context.Background(), `
-			SELECT id::text
-			FROM spaces
-			WHERE space_type_id = (SELECT id FROM space_types WHERE slug='university')
-			  AND deleted_at IS NULL
-			  AND (wiki_content IS NULL OR wiki_content = '{}'::jsonb)
-		`)
+		rows, err = q.RequeueUniversitiesMissingWiki(bg)
 	}
 
 	if err != nil {
 		log.Fatalf("querying spaces: %v", err)
 	}
 
-	defer rows.Close()
-
 	client := asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr, DB: 0})
 	defer client.Close()
 
 	count := 0
 
-	for rows.Next() {
-		var spaceID string
-		if err := rows.Scan(&spaceID); err != nil {
-			log.Printf("scan error: %v", err)
-			continue
-		}
+	for _, spaceID := range rows {
 
 		// Payload shape matches the canonical space:auto_populate contract
 		// (version marker + space_id); TaskOpts restores the registered
@@ -119,10 +94,6 @@ func main() {
 		if count%5000 == 0 {
 			log.Printf("enqueued %d...", count)
 		}
-	}
-
-	if err := rows.Err(); err != nil {
-		log.Fatalf("rows error: %v", err)
 	}
 
 	fmt.Printf("Enqueued %d space:auto_populate tasks\n", count)

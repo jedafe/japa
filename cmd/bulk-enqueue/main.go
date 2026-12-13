@@ -22,6 +22,8 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -55,37 +57,25 @@ func main() {
 	}
 	defer pool.Close()
 
-	var query, taskType string
+	var queryKind, taskType string
 	var payloadFor func(spaceID string) map[string]any
 
 	switch *mode {
 	case "facts":
 		taskType = worker.TypeWikiPopulateFacts
-		query = `
-			SELECT s.id::text FROM spaces s
-			JOIN space_types st ON st.id = s.space_type_id
-			WHERE s.deleted_at IS NULL
-			  AND st.slug IN ('country','state','city','education')`
+		queryKind = "facts"
 		payloadFor = func(id string) map[string]any {
 			return map[string]any{"space_id": id}
 		}
 	case "attractions":
 		taskType = worker.TypeWikiSeedAttractions
-		query = `
-			SELECT s.id::text FROM spaces s
-			JOIN space_types st ON st.id = s.space_type_id
-			WHERE s.deleted_at IS NULL AND st.slug = 'country'`
+		queryKind = "attractions"
 		payloadFor = func(id string) map[string]any {
 			return map[string]any{"parent_space_id": id, "limit": *limit}
 		}
 	case "universities":
 		taskType = worker.TypeSpaceAutoPopulate
-		query = `
-			SELECT s.id::text FROM spaces s
-			JOIN space_types st ON st.id = s.space_type_id
-			WHERE s.deleted_at IS NULL AND st.slug = 'education'
-			  AND (s.logo_media_id IS NULL OR s.header_image_id IS NULL
-			       OR s.wiki_content IS NULL OR s.wiki_content = '{}'::jsonb)`
+		queryKind = "universities"
 		payloadFor = func(id string) map[string]any {
 			return map[string]any{"version": "1", "space_id": id}
 		}
@@ -110,22 +100,28 @@ func main() {
 		log.Fatal("-mode must be one of: facts, attractions, universities, federation")
 	}
 
-	rows, err := pool.Query(context.Background(), query)
+	q := gen.New(pool)
+	bg := context.Background()
+
+	var rows []string
+
+	switch queryKind {
+	case "facts":
+		rows, err = q.BulkEnqueueGeoTypeSpaces(bg)
+	case "attractions":
+		rows, err = q.BulkEnqueueCountrySpaces(bg)
+	default:
+		rows, err = q.BulkEnqueueUniversitiesMissingContent(bg)
+	}
 	if err != nil {
 		log.Fatalf("querying spaces: %v", err)
 	}
-	defer rows.Close()
 
 	client := asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr, DB: redisDB})
 	defer client.Close()
 
 	count, errs := 0, 0
-	for rows.Next() {
-		var spaceID string
-		if err := rows.Scan(&spaceID); err != nil {
-			log.Printf("scan error: %v", err)
-			continue
-		}
+	for _, spaceID := range rows {
 		if *dryRun {
 			count++
 			continue
@@ -140,9 +136,6 @@ func main() {
 		if count%5000 == 0 {
 			log.Printf("enqueued %d...", count)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		log.Fatalf("rows error: %v", err)
 	}
 
 	fmt.Printf("mode=%s task=%s processed=%d errors=%d\n", *mode, taskType, count, errs)

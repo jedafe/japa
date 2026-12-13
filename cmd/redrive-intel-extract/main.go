@@ -26,6 +26,8 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -66,23 +68,11 @@ func main() {
 	// all, or every record is an empty stub. Records with real extractions —
 	// including off_topic and rejected ones — mean the doc was already
 	// processed and must not be redriven.
-	rows, err := conn.Query(ctx, `
-		SELECT d.id, d.channel_id
-		FROM intel_raw_documents d
-		WHERE d.source_id = $1
-		  AND (d.content_type IS NULL OR d.content_type <> 'application/x-intel-manifest')
-		  AND NOT EXISTS (
-		    SELECT 1 FROM intel_records r
-		    WHERE r.raw_document_id = d.id
-		      AND r.extracted <> '{}'::jsonb
-		  )
-		ORDER BY d.retrieved_at
-	`, *sourceID)
+	rows, err := gen.New(conn).RedriveUnprocessedIntelDocs(ctx, sourceUUID)
 	if err != nil {
 		slog.Error("failed to query raw documents", "error", err)
 		os.Exit(1)
 	}
-	defer rows.Close()
 
 	type doc struct {
 		id        string
@@ -91,19 +81,14 @@ func main() {
 
 	var docs []doc
 
-	for rows.Next() {
-		var d doc
-		if err := rows.Scan(&d.id, &d.channelID); err != nil {
-			slog.Warn("skipping row: scan error", "error", err)
-			continue
+	for _, gr := range rows {
+		// The raw scan text-decoded the uuid — canonical lowercase either way.
+		d := doc{id: gr.ID.String()}
+		if gr.ChannelID.Valid {
+			s := gr.ChannelID.String()
+			d.channelID = &s
 		}
-
 		docs = append(docs, d)
-	}
-
-	if err := rows.Err(); err != nil {
-		slog.Error("row iteration error", "error", err)
-		os.Exit(1)
 	}
 
 	if len(docs) == 0 {

@@ -12,10 +12,10 @@
 package main
 
 import (
-	"errors"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,7 +24,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/jedafe/japa/internal/ai"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 type distillOptions struct {
@@ -127,97 +129,44 @@ func loadTeacherConfig(ctx context.Context, pool *pgxpool.Pool, name string) (ap
 // seeds, most-viewed first so scarce API budget goes to content that
 // matters.
 func loadSeedDocuments(ctx context.Context, pool *pgxpool.Pool, maxDocs int) ([]seedDoc, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT content_type, title, body FROM contents
-		WHERE status = 'published' AND visibility = 'public'
-		  AND content_type IN ('guide', 'article')
-		  AND NOT auto_hidden AND length(body) > 500
-		ORDER BY view_count DESC NULLS LAST, published_at DESC
-		LIMIT $1
-	`, maxDocs)
+	rows, err := gen.New(pool).ExportDistillContentsSeeds(ctx, int32(maxDocs))
 	if err != nil {
 		return nil, fmt.Errorf("loading contents seeds: %w", err)
 	}
 
 	var docs []seedDoc
 
-	for rows.Next() {
-		var kind, title, body string
-		if err := rows.Scan(&kind, &title, &body); err != nil {
-			rows.Close()
-			return nil, err
-		}
-
-		if t := stripTitlePrefix(bodyText(body), title); t != "" {
-			docs = append(docs, seedDoc{Kind: kind, Title: title, Body: t})
+	for _, gr := range rows {
+		if t := stripTitlePrefix(bodyText(gr.Body), gr.Title); t != "" {
+			docs = append(docs, seedDoc{Kind: gr.ContentType, Title: gr.Title, Body: t})
 		}
 	}
 
-	rows.Close()
-
 	// Wiki pages — destination context makes the questions concrete.
-	wrows, err := pool.Query(ctx, `
-		SELECT p.title, r.content::text, s.name
-		FROM wiki_pages p
-		JOIN spaces s ON s.id = p.space_id
-		JOIN LATERAL (
-			SELECT content FROM wiki_revisions
-			WHERE wiki_page_id = p.id AND status = 'approved'
-			ORDER BY created_at DESC LIMIT 1
-		) r ON true
-		WHERE p.is_active AND NOT p.is_locked
-		ORDER BY p.updated_at DESC
-	`)
+	wrows, err := gen.New(pool).ExportDistillWikiSeeds(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading wiki seeds: %w", err)
 	}
 
-	for wrows.Next() {
-		var title, dest string
-
-		var content []byte
-		if err := wrows.Scan(&title, &content, &dest); err != nil {
-			wrows.Close()
-			return nil, err
-		}
-
-		if t := stripTitlePrefix(bodyText(string(content)), title); t != "" {
-			docs = append(docs, seedDoc{Kind: "wiki", Title: title, Context: dest, Body: t})
+	for _, gr := range wrows {
+		if t := stripTitlePrefix(bodyText(string(gr.Content)), gr.Title); t != "" {
+			docs = append(docs, seedDoc{Kind: "wiki", Title: gr.Title, Context: gr.Name, Body: t})
 		}
 	}
 
-	wrows.Close()
-
 	// Lessons — curriculum text, strongest teaching signal per token.
-	lrows, err := pool.Query(ctx, `
-		SELECT l.title, l.content, t.title
-		FROM academy_lessons l
-		JOIN academy_modules m ON m.id = l.module_id
-		JOIN academy_tracks t ON t.id = m.track_id
-		WHERE l.is_published AND t.is_published AND l.lesson_type = 'article'
-		  AND length(l.content) > 500
-	`)
+	lrows, err := gen.New(pool).ExportDistillLessonSeeds(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading lesson seeds: %w", err)
 	}
 
-	for lrows.Next() {
-		var title, track string
-
-		var content *string
-		if err := lrows.Scan(&title, &content, &track); err != nil {
-			lrows.Close()
-			return nil, err
-		}
-
-		if content != nil {
-			if t := stripTitlePrefix(bodyText(*content), title); t != "" {
-				docs = append(docs, seedDoc{Kind: "lesson", Title: title, Context: track, Body: t})
+	for _, gr := range lrows {
+		if gr.Content != nil {
+			if t := stripTitlePrefix(bodyText(*gr.Content), gr.Title); t != "" {
+				docs = append(docs, seedDoc{Kind: "lesson", Title: gr.Title, Context: gr.Title_2, Body: t})
 			}
 		}
 	}
-
-	lrows.Close()
 
 	return docs, nil
 }

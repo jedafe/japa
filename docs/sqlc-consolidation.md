@@ -41,7 +41,7 @@ contract that sqlc models.
 
 | File | Sites | What it is |
 |---|---|---|
-| `internal/control/handlers.go` | 21 | pg-stats/system-catalog introspection for the control panel's infrastructure dashboards |
+| `internal/control/handlers.go` | 8 | pg-stats/system-catalog introspection for the control panel's infrastructure dashboards — verified unanalyzable by direct probe (the other 13 sites in this file were ordinary relational SQL misclassified with them in the first pass; those are generated queries now) |
 | `internal/db/forcedelete.go` | 7 | recursive inbound-FK enumeration for admin/GDPR hard delete — the FK set moves with every migration, which is exactly why it is enumerated rather than hand-maintained |
 
 ### Migration tooling (`tooling`)
@@ -65,6 +65,31 @@ survives the sqlc analyzer.
 | File | Sites | What it is |
 |---|---|---|
 | `internal/spaces/attraction_seeder.go` | 1 | SPARQL for the Wikidata seeder — the detector matches its `SELECT` keyword |
+
+## Operational tooling (`cmd/`)
+
+The `cmd/` operational binaries (seeds, backfills, queue redrivers, training-data
+exports) were converted in the final campaign pass — every one of their ~45 inline
+sites was ordinary static SQL and now generates from `internal/db/queries/cmdtools.sql`.
+They carry **no registry entries**: the ratchet scans `cmd/` with zero tolerance, so
+any hand-written SQL appearing there fails `make check-raw-sql` outright.
+
+Conversion notes specific to the tooling:
+
+- The export-traindata scans reproduced pgx decode behavior exactly: uuid text-decode
+  via `pgtype.UUID.String()` (canonical lowercase either way), and jsonb columns scanned
+  without `::text` casts — verified against the pgx source that NULL into `*[]byte`
+  nil-sets without erroring in both text and binary scan plans, matching
+  `json.RawMessage`'s nil-on-NULL behavior.
+- The staff-exclusion filter on agent-session queries unrolled into
+  `…NoStaff`/`…IncludeStaff` query pairs selected at the same branch the fragment
+  was concatenated.
+- `seed-geo-cities`' batch insert was converted to uniform per-row `:exec` calls —
+  maximal fidelity with the original `batch.Queue` flush behavior.
+
+Test files (`*_test.go`) are deliberately excluded from the ratchet: integration
+fixtures build schema scaffolding and assertions against ephemeral test databases —
+not application queries. The rationale is documented in the detector header.
 
 ## Conversion patterns established by the campaign
 

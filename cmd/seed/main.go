@@ -18,6 +18,7 @@ import (
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Seeded UUIDs — must match the values in the migration seed data.
@@ -90,7 +91,7 @@ func run() error {
 	// ── Check if admin already exists (idempotent) ─────────────────────
 	var existingID pgtype.UUID
 
-	err = database.Reader.QueryRow(ctx, `SELECT id FROM users WHERE email = $1`, adminEmail).Scan(&existingID)
+	existingID, err = gen.New(database.Reader).SeedUserByEmail(ctx, adminEmail)
 
 	var userID pgtype.UUID
 
@@ -105,8 +106,11 @@ func run() error {
 			return fmt.Errorf("hashing password: %w", err)
 		}
 
-		err = database.Writer.QueryRow(ctx, `INSERT INTO users (email, username, password_hash, profile_type, status) VALUES ($1, $2, $3, 'regular', 'active')
-			 RETURNING id`, adminEmail, adminUsername, hash).Scan(&userID)
+		userID, err = gen.New(database.Writer).SeedInsertUser(ctx, gen.SeedInsertUserParams{
+			Email:        adminEmail,
+			Username:     adminUsername,
+			PasswordHash: &hash,
+		})
 		if err != nil {
 			return fmt.Errorf("creating admin user: %w", err)
 		}
@@ -114,7 +118,12 @@ func run() error {
 		fmt.Printf("seed: created admin user %s (%s)\n", adminEmail, userID.String())
 
 		// ── Create user profile ────────────────────────────────────────
-		_, err = database.Writer.Exec(ctx, `INSERT INTO user_profiles (user_id, display_name) VALUES ($1, $2)`, userID, adminDisplayName)
+		displayName := adminDisplayName
+
+		err = gen.New(database.Writer).SeedInsertUserProfile(ctx, gen.SeedInsertUserProfileParams{
+			UserID:      userID,
+			DisplayName: &displayName,
+		})
 		if err != nil {
 			return fmt.Errorf("creating admin profile: %w", err)
 		}
@@ -132,8 +141,10 @@ func run() error {
 	} {
 		gid := parseUUID(groupPair.id)
 
-		_, err = database.Writer.Exec(ctx, `INSERT INTO user_group_memberships (user_id, group_id) VALUES ($1, $2)
-			 ON CONFLICT (user_id, group_id) DO NOTHING`, userID, gid)
+		err = gen.New(database.Writer).SeedInsertGroupMembership(ctx, gen.SeedInsertGroupMembershipParams{
+			UserID:  userID,
+			GroupID: gid,
+		})
 		if err != nil {
 			return fmt.Errorf("adding admin to %s group: %w", groupPair.name, err)
 		}
@@ -147,20 +158,21 @@ func run() error {
 	for _, s := range defaultSpaces {
 		var spaceID pgtype.UUID
 
-		err = database.Writer.QueryRow(ctx, `INSERT INTO spaces (
-				space_type_id, name, slug, description, level,
-				visibility, posting_perm, replying_perm, commenting_perm, joining_perm, status
-			) VALUES ($1, $2, $3, $4, 'country',
-				'public', 'open', 'open', 'open', 'open', 'active')
-			ON CONFLICT (slug) WHERE deleted_at IS NULL DO UPDATE SET slug = EXCLUDED.slug
-			RETURNING id`, stID, s.Name, s.Slug, s.Description).Scan(&spaceID)
+		spaceID, err = gen.New(database.Writer).SeedInsertCountrySpace(ctx, gen.SeedInsertCountrySpaceParams{
+			SpaceTypeID: stID,
+			Name:        s.Name,
+			Slug:        s.Slug,
+			Description: &s.Description,
+		})
 		if err != nil {
 			return fmt.Errorf("creating space %s: %w", s.Slug, err)
 		}
 
 		// Add admin as member of the space.
-		_, err = database.Writer.Exec(ctx, `INSERT INTO space_members (space_id, user_id, role) VALUES ($1, $2, 'admin')
-			 ON CONFLICT (space_id, user_id) DO NOTHING`, spaceID, userID)
+		err = gen.New(database.Writer).SeedInsertSpaceMember(ctx, gen.SeedInsertSpaceMemberParams{
+			SpaceID: spaceID,
+			UserID:  userID,
+		})
 		if err != nil {
 			return fmt.Errorf("adding admin to space %s: %w", s.Slug, err)
 		}
@@ -169,8 +181,7 @@ func run() error {
 	}
 
 	// ── Create user preferences ────────────────────────────────────────
-	_, err = database.Writer.Exec(ctx, `INSERT INTO user_preferences (user_id, dark_mode, language) VALUES ($1, 'system', 'en-NG')
-		 ON CONFLICT (user_id) DO NOTHING`, userID)
+	err = gen.New(database.Writer).SeedInsertUserPreferences(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("creating user preferences: %w", err)
 	}

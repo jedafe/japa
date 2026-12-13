@@ -18,6 +18,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/universities"
 )
 
@@ -45,10 +47,12 @@ func main() {
 	defer conn.Close(ctx)
 
 	// Find the deterministic initials field ID. We look it up by key for safety.
+	q := gen.New(conn)
+
 	var initialsFieldID pgtype.UUID
-	if err := conn.QueryRow(ctx, `
-		SELECT id FROM custom_fields WHERE key = 'initials' LIMIT 1
-	`).Scan(&initialsFieldID); err != nil {
+	if fid, err := q.InitialsCustomFieldID(ctx, "initials"); err == nil {
+		initialsFieldID = fid
+	} else {
 		// Fall back to the migration 000288 deterministic UUID.
 		if serr := initialsFieldID.Scan("00000000-0000-0000-0000-000000000090"); serr != nil {
 			slog.Error("failed to resolve initials field id", "error", serr)
@@ -57,53 +61,28 @@ func main() {
 	}
 
 	var websiteFieldID pgtype.UUID
-	if err := conn.QueryRow(ctx, `
-		SELECT id FROM custom_fields WHERE key = 'official_website_url' LIMIT 1
-	`).Scan(&websiteFieldID); err != nil {
+	if fid, err := q.InitialsCustomFieldID(ctx, "official_website_url"); err == nil {
+		websiteFieldID = fid
+	} else {
 		if serr := websiteFieldID.Scan("00000000-0000-0000-0000-000000000091"); serr != nil {
 			slog.Error("failed to resolve website field id", "error", serr)
 			os.Exit(1)
 		}
 	}
 
-	rows, err := conn.Query(ctx, `
-		SELECT s.id, s.name, COALESCE(cfv.value_text, '') AS website
-		FROM spaces s
-		JOIN space_types st ON st.id = s.space_type_id
-		LEFT JOIN custom_field_values cfv ON cfv.entity_id = s.id
-		  AND cfv.entity_type = 'space'
-		  AND cfv.field_id = $1
-		WHERE st.slug = 'university'
-		ORDER BY s.id
-	`, websiteFieldID)
+	rows, err := q.InitialsListUniversities(ctx, websiteFieldID)
 	if err != nil {
 		slog.Error("failed to query university spaces", "error", err)
 		os.Exit(1)
 	}
-	defer rows.Close()
 
 	var entries []backfillEntry
 
-	for rows.Next() {
-		var e backfillEntry
-
-		var website *string
-		if err := rows.Scan(&e.SpaceID, &e.Name, &website); err != nil {
-			slog.Warn("skipping row: scan error", "error", err)
-			continue
-		}
-
-		if website != nil {
-			e.Website = *website
-		}
-
-		entries = append(entries, e)
+	for _, gr := range rows {
+		// COALESCE never yields NULL — the original nil check was unreachable.
+		entries = append(entries, backfillEntry{SpaceID: gr.ID, Name: gr.Name, Website: gr.Website})
 	}
 
-	if err := rows.Err(); err != nil {
-		slog.Error("row iteration error", "error", err)
-		os.Exit(1)
-	}
 
 	slog.Info("found university spaces", "count", len(entries))
 
@@ -117,45 +96,25 @@ func main() {
 
 		batch := entries[i:end]
 
-		var sb strings.Builder
+		spaceIDs := make([]pgtype.UUID, 0, len(batch))
+		initialsValues := make([]string, 0, len(batch))
 
-		sb.WriteString(`
-			INSERT INTO custom_field_values (field_id, entity_type, entity_id, value_text)
-			SELECT $1, 'space', s.id, v.initials
-			FROM spaces s
-			JOIN (VALUES
-		`)
-
-		args := make([]interface{}, 0, len(batch)*3+1)
-		args = append(args, initialsFieldID)
-
-		for j, e := range batch {
-			if j > 0 {
-				sb.WriteString(", ")
-			}
-
-			base := j*2 + 2
-			fmt.Fprintf(&sb, "($%d::uuid, $%d::text)", base, base+1)
-
-			initials := universities.DeriveInitials(e.Name, nil, []string{e.Website})
-			args = append(args, e.SpaceID, initials)
+		for _, e := range batch {
+			spaceIDs = append(spaceIDs, e.SpaceID)
+			initialsValues = append(initialsValues, universities.DeriveInitials(e.Name, nil, []string{e.Website}))
 		}
 
-		sb.WriteString(`) AS v(space_id, initials)
-			ON s.id = v.space_id
-		`)
-		sb.WriteString(`
-			ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
-			SET value_text = EXCLUDED.value_text, updated_at = now()
-		`)
-
-		ct, err := conn.Exec(ctx, sb.String(), args...)
+		affected, err := q.InitialsBatchUpsert(ctx, gen.InitialsBatchUpsertParams{
+			FieldID:        initialsFieldID,
+			SpaceIds:       spaceIDs,
+			InitialsValues: initialsValues,
+		})
 		if err != nil {
 			slog.Error("batch upsert failed", "batch_start", i, "error", err)
 			os.Exit(1)
 		}
 
-		updated += int(ct.RowsAffected())
+		updated += int(affected)
 	}
 
 	slog.Info("backfill complete", "updated", updated)

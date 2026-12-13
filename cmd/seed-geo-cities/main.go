@@ -51,7 +51,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/text/runes"
 	"golang.org/x/text/transform"
@@ -59,16 +58,10 @@ import (
 
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
-
-const insertSpaceSQL = `INSERT INTO spaces (id, parent_id, space_type_id, name, slug, geo_code, level,
-	visibility, posting_perm, replying_perm, commenting_perm, joining_perm, status)
-	VALUES ($1,$2,$3,$4,$5,$6,'city','public','open','open','open','open','active')`
-
-const insertParentSQL = `INSERT INTO space_parent_spaces (space_id, parent_space_id)
-	VALUES ($1,$2) ON CONFLICT DO NOTHING`
 
 // cityRow is one line of db/seed/cities_5000.tsv.
 type cityRow struct {
@@ -238,11 +231,7 @@ func main() {
 	}
 
 	// ── Load existing geo hierarchy ────────────────────────────────────
-	geoRows, err := database.Reader.Query(ctx, `
-		SELECT id, name, slug, COALESCE(geo_code, ''), level, parent_id
-		FROM spaces
-		WHERE level IN ('country','state','city') AND deleted_at IS NULL
-	`)
+	geoRows, err := gen.New(database.Reader).SeedGeoListGeoSpaces(ctx)
 	if err != nil {
 		slog.Error("failed to load geo spaces", "error", err)
 		os.Exit(1)
@@ -250,21 +239,8 @@ func main() {
 
 	var geo []geoRow
 
-	for geoRows.Next() {
-		var g geoRow
-		if err := geoRows.Scan(&g.id, &g.name, &g.slug, &g.geoCode, &g.level, &g.parentID); err != nil {
-			slog.Warn("skipping geo row: scan error", "error", err)
-			continue
-		}
-
-		geo = append(geo, g)
-	}
-
-	geoRows.Close()
-
-	if err := geoRows.Err(); err != nil {
-		slog.Error("geo row iteration failed", "error", err)
-		os.Exit(1)
+	for _, gr := range geoRows {
+		geo = append(geo, geoRow{id: gr.ID, name: gr.Name, slug: gr.Slug, geoCode: gr.GeoCode, level: gr.Level, parentID: gr.ParentID})
 	}
 
 	countryByCode := map[string]pgtype.UUID{} // upper(ISO) -> country id
@@ -593,23 +569,14 @@ func main() {
 			os.Exit(1)
 		}
 
-		batch := &pgx.Batch{}
-		for _, r := range chunk {
-			batch.Queue(`UPDATE spaces SET status = 'deleted', deleted_at = now(), updated_at = now() WHERE id = $1`, r.id)
-		}
-
-		br := tx.SendBatch(ctx, batch)
+		qtx := gen.New(tx)
 
 		var batchErr error
 
-		for range batch.Len() {
-			if _, err := br.Exec(); err != nil && batchErr == nil {
+		for _, r := range chunk {
+			if err := qtx.SeedGeoRetireSpace(ctx, r.id); err != nil && batchErr == nil {
 				batchErr = err
 			}
-		}
-
-		if cerr := br.Close(); cerr != nil && batchErr == nil {
-			batchErr = cerr
 		}
 
 		if batchErr != nil {
@@ -638,25 +605,23 @@ func main() {
 			os.Exit(1)
 		}
 
-		batch := &pgx.Batch{}
-		for _, r := range chunk {
-			batch.Queue(`UPDATE spaces SET parent_id = $2, updated_at = now() WHERE id = $1`, r.id, r.newParent)
-			batch.Queue(`DELETE FROM space_parent_spaces WHERE space_id = $1 AND parent_space_id = $2`, r.id, r.oldParent)
-			batch.Queue(insertParentSQL, r.id, r.newParent)
-		}
-
-		br := tx.SendBatch(ctx, batch)
+		qtx := gen.New(tx)
 
 		var batchErr error
 
-		for range batch.Len() {
-			if _, err := br.Exec(); err != nil && batchErr == nil {
+		for _, r := range chunk {
+			// Same per-item statement sequence the interleaved batch carried —
+			// update, delete the old junction, insert the new one — now plain
+			// per-row execs inside the same chunked transaction.
+			if err := qtx.SeedGeoReparentSpace(ctx, gen.SeedGeoReparentSpaceParams{ID: r.id, ParentID: r.newParent}); err != nil && batchErr == nil {
 				batchErr = err
 			}
-		}
-
-		if cerr := br.Close(); cerr != nil && batchErr == nil {
-			batchErr = cerr
+			if err := qtx.SeedGeoDeleteParentLink(ctx, gen.SeedGeoDeleteParentLinkParams{SpaceID: r.id, ParentSpaceID: r.oldParent}); err != nil && batchErr == nil {
+				batchErr = err
+			}
+			if err := qtx.SeedGeoInsertParentSpace(ctx, gen.SeedGeoInsertParentSpaceParams{SpaceID: r.id, ParentSpaceID: r.newParent}); err != nil && batchErr == nil {
+				batchErr = err
+			}
 		}
 
 		if batchErr != nil {
@@ -687,24 +652,20 @@ func main() {
 			os.Exit(1)
 		}
 
-		batch := &pgx.Batch{}
-		for _, p := range chunk {
-			batch.Queue(insertSpaceSQL, p.id, p.parentID, cityTypeID, p.name, p.slug, p.geoCode)
-			batch.Queue(insertParentSQL, p.id, p.parentID)
-		}
-
-		br := tx.SendBatch(ctx, batch)
+		qtx := gen.New(tx)
 
 		var batchErr error
 
-		for range batch.Len() {
-			if _, err := br.Exec(); err != nil && batchErr == nil {
+		for _, p := range chunk {
+			if err := qtx.SeedGeoCityInsertSpace(ctx, gen.SeedGeoCityInsertSpaceParams{
+				ID: p.id, ParentID: p.parentID, SpaceTypeID: cityTypeID,
+				Name: p.name, Slug: p.slug, GeoCode: &p.geoCode,
+			}); err != nil && batchErr == nil {
 				batchErr = err
 			}
-		}
-
-		if cerr := br.Close(); cerr != nil && batchErr == nil {
-			batchErr = cerr
+			if err := qtx.SeedGeoInsertParentSpace(ctx, gen.SeedGeoInsertParentSpaceParams{SpaceID: p.id, ParentSpaceID: p.parentID}); err != nil && batchErr == nil {
+				batchErr = err
+			}
 		}
 
 		if batchErr != nil {
@@ -737,9 +698,10 @@ func main() {
 			continue
 		}
 
-		if _, err := database.Writer.Exec(ctx,
-			`UPDATE spaces SET geo_code = $1, updated_at = now() WHERE id = $2 AND (geo_code IS NULL OR geo_code = '')`,
-			code, c.id); err != nil {
+		if err := gen.New(database.Writer).SeedGeoBackfillGeoCode(ctx, gen.SeedGeoBackfillGeoCodeParams{
+			GeoCode: &code,
+			ID:      c.id,
+		}); err != nil {
 			slog.Warn("geo_code backfill failed", "city", c.name, "error", err)
 			continue
 		}
@@ -803,34 +765,24 @@ func main() {
 
 // lookupCityTypeID returns the 'city' space_types id.
 func lookupCityTypeID(ctx context.Context, database *db.DB) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	err := database.Reader.QueryRow(ctx,
-		`SELECT id FROM space_types WHERE slug = 'city'`).Scan(&id)
-
-	return id, err
+	return gen.New(database.Reader).SeedGeoCityTypeID(ctx)
 }
 
 // liveSlugs returns every slug held by a non-deleted space (the unique index
 // scope) so generated slugs never collide.
 func liveSlugs(ctx context.Context, database *db.DB) (map[string]struct{}, error) {
-	rows, err := database.Reader.Query(ctx, `SELECT slug FROM spaces WHERE deleted_at IS NULL`)
+	rows, err := gen.New(database.Reader).SeedGeoLiveSlugs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	set := map[string]struct{}{}
 
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			continue
-		}
-
+	for _, s := range rows {
 		set[s] = struct{}{}
 	}
 
-	return set, rows.Err()
+	return set, nil
 }
 
 // resolveState finds the state space for a city inside its country.

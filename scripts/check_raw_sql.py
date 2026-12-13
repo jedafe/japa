@@ -17,6 +17,17 @@ into db/queries/*.sql, run `make sqlc-gen`, and lower the count here.
 Detector: strips struct tags, then scans backtick string literals for SQL
 keywords and double-quoted strings opening with a SQL keyword. Counts are
 string-literal sites, not exact executable-statement counts.
+
+Coverage: internal/ and cmd/. The cmd/ operational tools were converted in
+the final campaign pass — they carry no registry entries, so any inline SQL
+there fails the ratchet outright.
+
+Test files (*_test.go) are deliberately excluded: integration fixtures build
+schema scaffolding, truncation harnesses, and throwaway assertions against
+ephemeral test databases — they are not application queries, never execute
+against production data, and forcing them through sqlc would mean generating
+dead queries for DDL the migrations already own. Their SQL is test
+scaffolding, in the same class as the migrate-tooling exception.
 """
 import re
 import subprocess
@@ -114,7 +125,7 @@ def count_file(path):
 
 def main():
     out = subprocess.run(
-        ["git", "ls-files", "internal/"], capture_output=True, text=True, cwd=REPO
+        ["git", "ls-files", "internal/", "cmd/"], capture_output=True, text=True, cwd=REPO
     )
     failures = []
     total = 0

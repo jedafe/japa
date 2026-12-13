@@ -11,6 +11,8 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -31,17 +33,11 @@ func main() {
 	defer conn.Close(ctx)
 
 	// Fetch all published content items.
-	rows, err := conn.Query(ctx, `
-		SELECT c.id, c.author_id, COALESCE(c.content_type, 'blog_post')
-		FROM contents c
-		WHERE c.status = 'published'
-		ORDER BY c.created_at
-	`)
+	rows, err := gen.New(conn).BackfillFeedsListPublishedContent(ctx)
 	if err != nil {
 		slog.Error("failed to query published content", "error", err)
 		os.Exit(1)
 	}
-	defer rows.Close()
 
 	type contentRow struct {
 		ContentID pgtype.UUID
@@ -52,19 +48,12 @@ func main() {
 
 	var items []contentRow
 
-	for rows.Next() {
-		var item contentRow
-		if err := rows.Scan(&item.ContentID, &item.AuthorID, &item.ContentType); err != nil {
-			slog.Warn("skipping row: scan error", "error", err)
-			continue
-		}
-
-		items = append(items, item)
-	}
-
-	if err := rows.Err(); err != nil {
-		slog.Error("row iteration error", "error", err)
-		os.Exit(1)
+	for _, gr := range rows {
+		items = append(items, contentRow{
+			ContentID:   gr.ID,
+			AuthorID:    gr.AuthorID,
+			ContentType: gr.ContentType,
+		})
 	}
 
 	if len(items) == 0 {

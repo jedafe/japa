@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/db/gen"
+
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -30,21 +32,11 @@ func main() {
 	}
 	defer conn.Close(ctx)
 
-	rows, err := conn.Query(ctx, `
-		SELECT id
-		FROM intel_sources
-		WHERE status = 'active'
-		  AND enabled = true
-		  AND (description IS NULL OR description = ''
-		       OR logo_url IS NULL OR logo_url = ''
-		       OR keywords IS NULL OR keywords = '{}')
-		ORDER BY created_at
-	`)
+	rows, err := gen.New(conn).BackfillSourcesMissingMetadata(ctx)
 	if err != nil {
 		slog.Error("failed to query sources missing metadata", "error", err)
 		os.Exit(1)
 	}
-	defer rows.Close()
 
 	type sourceRow struct {
 		ID pgtype.UUID
@@ -52,19 +44,8 @@ func main() {
 
 	var sources []sourceRow
 
-	for rows.Next() {
-		var s sourceRow
-		if err := rows.Scan(&s.ID); err != nil {
-			slog.Warn("skipping row: scan error", "error", err)
-			continue
-		}
-
-		sources = append(sources, s)
-	}
-
-	if err := rows.Err(); err != nil {
-		slog.Error("row iteration error", "error", err)
-		os.Exit(1)
+	for _, gr := range rows {
+		sources = append(sources, sourceRow{ID: gr})
 	}
 
 	if len(sources) == 0 {
