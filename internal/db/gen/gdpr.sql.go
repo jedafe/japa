@@ -1089,6 +1089,52 @@ func (q *Queries) ExpireDataExport(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
+const gdprAnonymizeSharedVisaTimelines = `-- name: GdprAnonymizeSharedVisaTimelines :exec
+UPDATE visa_timelines
+SET user_id = NULL, anonymised_at = now(), updated_at = now()
+WHERE user_id = $1 AND is_shared = TRUE AND deleted_at IS NULL
+`
+
+// §83/ADR-091: shared timelines feed the anonymised visa_processing_stats
+// aggregate and survive with user_id nullified + anonymised_at stamped.
+func (q *Queries) GdprAnonymizeSharedVisaTimelines(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprAnonymizeSharedVisaTimelines, userID)
+	return err
+}
+
+const gdprDeleteAIAgentSessions = `-- name: GdprDeleteAIAgentSessions :exec
+DELETE FROM ai_agent_sessions
+WHERE user_id = $1
+`
+
+// BUG-006/BUG-007 §103/ADR-111: prompts + tool-call payloads are personal
+// data; ai_agent_tool_calls cascades on session_id.
+func (q *Queries) GdprDeleteAIAgentSessions(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteAIAgentSessions, userID)
+	return err
+}
+
+const gdprDeleteAIConversations = `-- name: GdprDeleteAIConversations :exec
+DELETE FROM ai_conversations
+WHERE user_id = $1
+`
+
+// ADR-130 unified transcripts; ai_messages cascades on conversation_id.
+func (q *Queries) GdprDeleteAIConversations(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteAIConversations, userID)
+	return err
+}
+
+const gdprDeleteAIProjects = `-- name: GdprDeleteAIProjects :exec
+DELETE FROM ai_projects
+WHERE user_id = $1
+`
+
+func (q *Queries) GdprDeleteAIProjects(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteAIProjects, userID)
+	return err
+}
+
 const gdprDeleteAdEventsByUser = `-- name: GdprDeleteAdEventsByUser :exec
 DELETE FROM ad_events WHERE user_id = $1
 `
@@ -1204,6 +1250,57 @@ func (q *Queries) GdprDeleteForumBookmarksByUser(ctx context.Context, userID pgt
 	return err
 }
 
+const gdprDeleteJobApplications = `-- name: GdprDeleteJobApplications :exec
+DELETE FROM job_applications
+WHERE applicant_id = $1
+`
+
+// BUG-JOBS-013/§63: employer_notes may carry applicant PII; the rows
+// cascade at hard-delete but must be gone before the retention window.
+func (q *Queries) GdprDeleteJobApplications(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteJobApplications, userID)
+	return err
+}
+
+const gdprDeleteNewsletterSubscriberPII = `-- name: GdprDeleteNewsletterSubscriberPII :exec
+DELETE FROM newsletter_subscribers
+WHERE user_id = $1 OR lower(email) = lower($2)
+`
+
+type GdprDeleteNewsletterSubscriberPIIParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Email  string      `json:"email"`
+}
+
+// BUG-015: the email match also covers guest-subscribed rows whose user_id
+// stayed NULL and rows linked to a recycled account.
+func (q *Queries) GdprDeleteNewsletterSubscriberPII(ctx context.Context, arg GdprDeleteNewsletterSubscriberPIIParams) error {
+	_, err := q.db.Exec(ctx, gdprDeleteNewsletterSubscriberPII, arg.UserID, arg.Email)
+	return err
+}
+
+const gdprDeleteOAuthAuthorizationCodes = `-- name: GdprDeleteOAuthAuthorizationCodes :exec
+DELETE FROM oauth_authorization_codes
+WHERE user_id = $1
+`
+
+func (q *Queries) GdprDeleteOAuthAuthorizationCodes(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteOAuthAuthorizationCodes, userID)
+	return err
+}
+
+const gdprDeleteOAuthTokensByUser = `-- name: GdprDeleteOAuthTokensByUser :exec
+DELETE FROM oauth_tokens
+WHERE user_id = $1
+`
+
+// §120: a live refresh-token chain would keep minting access tokens for an
+// erased account through the retention window.
+func (q *Queries) GdprDeleteOAuthTokensByUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteOAuthTokensByUser, userID)
+	return err
+}
+
 const gdprDeleteReactionsByUser = `-- name: GdprDeleteReactionsByUser :exec
 DELETE FROM reactions WHERE user_id = $1
 `
@@ -1213,6 +1310,40 @@ DELETE FROM reactions WHERE user_id = $1
 // self-documenting and survives future schema changes. Ref: BUG-011.
 func (q *Queries) GdprDeleteReactionsByUser(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, gdprDeleteReactionsByUser, userID)
+	return err
+}
+
+const gdprDeleteRemittanceRateAlerts = `-- name: GdprDeleteRemittanceRateAlerts :exec
+DELETE FROM remittance_rate_alerts
+WHERE user_id = $1
+`
+
+// Section 74/ADR-075: rate alert subscriptions reveal financial interests
+// and could fire notifications to a deleted account mid-retention.
+func (q *Queries) GdprDeleteRemittanceRateAlerts(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteRemittanceRateAlerts, userID)
+	return err
+}
+
+const gdprDeleteRoadmapVotesByUser = `-- name: GdprDeleteRoadmapVotesByUser :exec
+DELETE FROM roadmap_votes
+WHERE user_id = $1
+`
+
+// §113: votes stay keyed to the erased account through the retention window
+// unless deleted at anonymize — the CASCADE only fires at hard-delete.
+func (q *Queries) GdprDeleteRoadmapVotesByUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteRoadmapVotesByUser, userID)
+	return err
+}
+
+const gdprDeleteScamAlertSubscriptions = `-- name: GdprDeleteScamAlertSubscriptions :exec
+DELETE FROM scam_alert_subscriptions
+WHERE user_id = $1
+`
+
+func (q *Queries) GdprDeleteScamAlertSubscriptions(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteScamAlertSubscriptions, userID)
 	return err
 }
 
@@ -1248,6 +1379,17 @@ func (q *Queries) GdprDeleteUnifiedForumBookmarksByUser(ctx context.Context, use
 	return err
 }
 
+const gdprDeleteUserAIKeys = `-- name: GdprDeleteUserAIKeys :exec
+DELETE FROM user_ai_keys
+WHERE user_id = $1
+`
+
+// BYOK key store — a live key chain must not survive erasure.
+func (q *Queries) GdprDeleteUserAIKeys(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteUserAIKeys, userID)
+	return err
+}
+
 const gdprDeleteUserContentViews = `-- name: GdprDeleteUserContentViews :exec
 DELETE FROM user_content_views WHERE user_id = $1
 `
@@ -1260,6 +1402,31 @@ func (q *Queries) GdprDeleteUserContentViews(ctx context.Context, userID pgtype.
 	return err
 }
 
+const gdprDeleteUserTrendingSnapshots = `-- name: GdprDeleteUserTrendingSnapshots :exec
+DELETE FROM trending_snapshots
+WHERE entity_type = 'user' AND entity_id = $1
+`
+
+// BUG-011: polymorphic entity_id has no FK — delete the user's trending
+// presence explicitly.
+func (q *Queries) GdprDeleteUserTrendingSnapshots(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprDeleteUserTrendingSnapshots, userID)
+	return err
+}
+
+const gdprDeleteWebhookDeliveriesWithUserPII = `-- name: GdprDeleteWebhookDeliveriesWithUserPII :exec
+DELETE FROM webhook_deliveries
+WHERE payload::text LIKE '%' || $1::text || '%'
+`
+
+// BUG-018: delivery payloads may embed the user's UUID; delete any row
+// whose payload text contains it (§12, §15). Positional $1 — the ::text
+// cast expression shape is one sqlc's named-parameter rewrite corrupts.
+func (q *Queries) GdprDeleteWebhookDeliveriesWithUserPII(ctx context.Context, dollar_1 string) error {
+	_, err := q.db.Exec(ctx, gdprDeleteWebhookDeliveriesWithUserPII, dollar_1)
+	return err
+}
+
 const gdprDeleteWikiPageFeedbackByUser = `-- name: GdprDeleteWikiPageFeedbackByUser :exec
 DELETE FROM wiki_page_feedback WHERE user_id = $1
 `
@@ -1267,6 +1434,19 @@ DELETE FROM wiki_page_feedback WHERE user_id = $1
 // E-009: deletes wiki_page_feedback rows (§80 helpful votes).
 func (q *Queries) GdprDeleteWikiPageFeedbackByUser(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, gdprDeleteWikiPageFeedbackByUser, userID)
+	return err
+}
+
+const gdprEnableLedgerErasure = `-- name: GdprEnableLedgerErasure :exec
+SET LOCAL wallet.allow_ledger_mutation = 'on'
+`
+
+// Bypass the ledger-immutability trigger for the erasure transaction only:
+// the user-row DELETE cascades wallet_ledger/credits_ledger rows and SET
+// NULLs actor_user_id, both of which migration 000996's trigger rejects.
+// Erasure is the one legitimate mutation path (migration 000997).
+func (q *Queries) GdprEnableLedgerErasure(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, gdprEnableLedgerErasure)
 	return err
 }
 
@@ -1309,6 +1489,20 @@ func (q *Queries) GdprExportAIAgentToolCalls(ctx context.Context, userID pgtype.
 	return data, err
 }
 
+const gdprExportAIConversations = `-- name: GdprExportAIConversations :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, user_id, title, created_at, updated_at, deleted_at, legacy_ref, project_id, anchor FROM ai_conversations WHERE user_id = $1) t
+`
+
+// BUG-AI-001 (ADR-130): SELECT * carries verbatim — the export tracks the
+// schema rather than pinning a column list.
+func (q *Queries) GdprExportAIConversations(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportAIConversations, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
 const gdprExportAIHITLReviews = `-- name: GdprExportAIHITLReviews :one
 SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (
@@ -1324,6 +1518,32 @@ FROM (
 // Ref: japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md, §20
 func (q *Queries) GdprExportAIHITLReviews(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
 	row := q.db.QueryRow(ctx, gdprExportAIHITLReviews, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportAIMessages = `-- name: GdprExportAIMessages :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT m.id, m.conversation_id, m.role, m.content, m.model, m.voice_id, m.tokens_used, m.cost_usd, m.agent_session_id, m.created_at FROM ai_messages m
+      JOIN ai_conversations c ON c.id = m.conversation_id
+      WHERE c.user_id = $1) t
+`
+
+func (q *Queries) GdprExportAIMessages(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportAIMessages, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportAIProjects = `-- name: GdprExportAIProjects :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, user_id, name, instructions, default_model, default_tone, default_voice_id, default_tools, created_at, updated_at, deleted_at FROM ai_projects WHERE user_id = $1) t
+`
+
+func (q *Queries) GdprExportAIProjects(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportAIProjects, userID)
 	var data interface{}
 	err := row.Scan(&data)
 	return data, err
@@ -1390,6 +1610,55 @@ FROM (SELECT id, user_id, badge_id, current_count, updated_at FROM badge_progres
 // §64 v2: locked-badge progress tracking rows for the user.
 func (q *Queries) GdprExportBadgeProgress(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
 	row := q.db.QueryRow(ctx, gdprExportBadgeProgress, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportCRSScoreHistory = `-- name: GdprExportCRSScoreHistory :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, score, inputs, breakdown, created_at
+      FROM crs_score_history
+      WHERE user_id = $1) t
+`
+
+// §107 (ADR-118).
+func (q *Queries) GdprExportCRSScoreHistory(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportCRSScoreHistory, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportCVFormatSessions = `-- name: GdprExportCVFormatSessions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, user_id, origin_space_id, destination_space_id,
+             input_text, output_text, output_format, status, ai_model,
+             tokens_used, created_at, expires_at
+      FROM cv_format_sessions
+      WHERE user_id = $1) t
+`
+
+// §95 BUG-014.
+func (q *Queries) GdprExportCVFormatSessions(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportCVFormatSessions, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportCommunityOrganisations = `-- name: GdprExportCommunityOrganisations :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, name, slug, org_type, origin_community,
+             destination_space_id, status, claim_status, is_verified,
+             is_community_submitted, submitted_by, created_at, updated_at
+      FROM community_organisations
+      WHERE submitted_by = $1 AND deleted_at IS NULL) t
+`
+
+// §101 BUG-016.
+func (q *Queries) GdprExportCommunityOrganisations(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportCommunityOrganisations, userID)
 	var data interface{}
 	err := row.Scan(&data)
 	return data, err
@@ -1462,6 +1731,24 @@ func (q *Queries) GdprExportInstructorProfiles(ctx context.Context, userID pgtyp
 	return data, err
 }
 
+const gdprExportLanguageScoreStories = `-- name: GdprExportLanguageScoreStories :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, test_id, starting_level, final_score,
+             destination_space_id, prep_duration_weeks, resources_used,
+             advice, status, created_at
+      FROM language_score_stories
+      WHERE user_id = $1 AND deleted_at IS NULL
+      ORDER BY created_at DESC) t
+`
+
+// §99 BUG-004.
+func (q *Queries) GdprExportLanguageScoreStories(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportLanguageScoreStories, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
 const gdprExportModerationAppeals = `-- name: GdprExportModerationAppeals :one
 SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (
@@ -1477,6 +1764,39 @@ FROM (
 // portability export must include them even though erasure anonymizes the text.
 func (q *Queries) GdprExportModerationAppeals(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
 	row := q.db.QueryRow(ctx, gdprExportModerationAppeals, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportMutualAidPosts = `-- name: GdprExportMutualAidPosts :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, post_type, category, title, description,
+             destination_space_id, city_space_id, status, is_fulfilled,
+             expires_at, created_at, updated_at
+      FROM mutual_aid_posts
+      WHERE user_id = $1 AND deleted_at IS NULL
+      ORDER BY created_at DESC) t
+`
+
+// §85 BUG-005.
+func (q *Queries) GdprExportMutualAidPosts(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportMutualAidPosts, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportOAuthGrants = `-- name: GdprExportOAuthGrants :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT client_id, scope, token_type, expires_at, revoked_at, created_at
+      FROM oauth_tokens WHERE user_id = $1) t
+`
+
+// BUG-MCP-001: grant metadata only — token hashes are credential material,
+// not portable data.
+func (q *Queries) GdprExportOAuthGrants(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportOAuthGrants, userID)
 	var data interface{}
 	err := row.Scan(&data)
 	return data, err
@@ -1644,6 +1964,23 @@ func (q *Queries) GdprExportReferralsAsReferrer(ctx context.Context, userID pgty
 	return data, err
 }
 
+const gdprExportRemittanceRateAlerts = `-- name: GdprExportRemittanceRateAlerts :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, send_currency, receive_currency, target_rate, direction,
+             is_active, last_triggered_at, created_at
+      FROM remittance_rate_alerts
+      WHERE user_id = $1
+      ORDER BY created_at DESC) t
+`
+
+// §74/ADR-075.
+func (q *Queries) GdprExportRemittanceRateAlerts(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportRemittanceRateAlerts, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
 const gdprExportRevenueSplits = `-- name: GdprExportRevenueSplits :one
 SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (
@@ -1664,6 +2001,74 @@ func (q *Queries) GdprExportRevenueSplits(ctx context.Context, userID pgtype.UUI
 	return data, err
 }
 
+const gdprExportRoadmapSubmissions = `-- name: GdprExportRoadmapSubmissions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, title, slug, summary, status, created_at FROM roadmap_items WHERE submitted_by = $1) t
+`
+
+func (q *Queries) GdprExportRoadmapSubmissions(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportRoadmapSubmissions, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportRoadmapVotes = `-- name: GdprExportRoadmapVotes :one
+
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT item_id, created_at FROM roadmap_votes WHERE user_id = $1) t
+`
+
+// ===========================================================================
+// Export projections — converted from inline dynamic-scan SQL in the gdpr
+// service to the file's established json_agg pattern. Row keys remain the
+// column names (row_to_json), ordering clauses carry verbatim into the
+// derived table, and ai_projects.default_tools now embeds as a JSON array
+// instead of the base64 blob pgx's dynamic scan produced — the portability
+// document's contract is embedded objects everywhere else.
+// ===========================================================================
+func (q *Queries) GdprExportRoadmapVotes(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportRoadmapVotes, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportScamAlertSubscriptions = `-- name: GdprExportScamAlertSubscriptions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT user_id, destination_space_id, created_at
+      FROM scam_alert_subscriptions
+      WHERE user_id = $1
+      ORDER BY created_at DESC) t
+`
+
+func (q *Queries) GdprExportScamAlertSubscriptions(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportScamAlertSubscriptions, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportScamReports = `-- name: GdprExportScamReports :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, scam_type, destination_space_id, origin_space_id,
+             origin_community, platform_used, approximate_date, amount_range,
+             description, reported_to_authorities, status, moderator_note,
+             is_pinned, pinned_space_id, reviewed_by, reviewed_at,
+             created_at, updated_at
+      FROM scam_reports
+      WHERE reporter_id = $1
+      ORDER BY created_at DESC) t
+`
+
+// §81.
+func (q *Queries) GdprExportScamReports(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportScamReports, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
 const gdprExportServiceEscrows = `-- name: GdprExportServiceEscrows :one
 SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (SELECT e.id, e.booking_id, e.vault_address, e.asset, e.amount_minor,
@@ -1676,6 +2081,22 @@ FROM (SELECT e.id, e.booking_id, e.vault_address, e.asset, e.amount_minor,
 
 func (q *Queries) GdprExportServiceEscrows(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
 	row := q.db.QueryRow(ctx, gdprExportServiceEscrows, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportSopDrafts = `-- name: GdprExportSopDrafts :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, purpose, program, institution, title, inputs,
+             generated_text, status, ai_model, version, created_at
+      FROM sop_drafts
+      WHERE user_id = $1) t
+`
+
+// §110 (ADR-121).
+func (q *Queries) GdprExportSopDrafts(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportSopDrafts, userID)
 	var data interface{}
 	err := row.Scan(&data)
 	return data, err
@@ -2892,6 +3313,118 @@ func (q *Queries) GdprExportUserWikiPageFeedback(ctx context.Context, userID pgt
 	return data, err
 }
 
+const gdprExportWikiPages = `-- name: GdprExportWikiPages :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, space_id, slug, title, category,
+             is_active, is_featured, is_locked, created_at, updated_at
+      FROM wiki_pages
+      WHERE created_by = $1
+      ORDER BY created_at DESC) t
+`
+
+// §80 BUG-022.
+func (q *Queries) GdprExportWikiPages(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportWikiPages, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprExportWikiRevisions = `-- name: GdprExportWikiRevisions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, wiki_page_id, summary, status,
+             ai_generated, ai_model, created_at
+      FROM wiki_revisions
+      WHERE (submitted_by = $1 OR reviewed_by = $1 OR hitl_reviewed_by = $1)
+      ORDER BY created_at DESC) t
+`
+
+func (q *Queries) GdprExportWikiRevisions(ctx context.Context, userID pgtype.UUID) (interface{}, error) {
+	row := q.db.QueryRow(ctx, gdprExportWikiRevisions, userID)
+	var data interface{}
+	err := row.Scan(&data)
+	return data, err
+}
+
+const gdprGetUserDigestNames = `-- name: GdprGetUserDigestNames :one
+SELECT u.username, COALESCE(up.display_name, '') AS display_name
+FROM users u
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE u.id = $1
+`
+
+type GdprGetUserDigestNamesRow struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+}
+
+// BUG-DIGEST-001: digest editions snapshot username + display_name into
+// content.new_members — erasure must scrub both spellings of the key.
+func (q *Queries) GdprGetUserDigestNames(ctx context.Context, userID pgtype.UUID) (GdprGetUserDigestNamesRow, error) {
+	row := q.db.QueryRow(ctx, gdprGetUserDigestNames, userID)
+	var i GdprGetUserDigestNamesRow
+	err := row.Scan(&i.Username, &i.DisplayName)
+	return i, err
+}
+
+const gdprGetUserEmailForErasure = `-- name: GdprGetUserEmailForErasure :one
+SELECT email FROM users WHERE id = $1
+`
+
+// Newsletter subscriber PII matching keys on the email as well as user_id —
+// guest-subscribed rows never had user_id linked.
+func (q *Queries) GdprGetUserEmailForErasure(ctx context.Context, userID pgtype.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, gdprGetUserEmailForErasure, userID)
+	var email string
+	err := row.Scan(&email)
+	return email, err
+}
+
+const gdprListFollowTargets = `-- name: GdprListFollowTargets :many
+SELECT entity_type, entity_id FROM follows WHERE follower_id = $1
+`
+
+type GdprListFollowTargetsRow struct {
+	EntityType string      `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+// scrubFollowsForErasure step 1: collect the targets of the user's outgoing
+// follows so their denormalized follower_count can be repaired.
+func (q *Queries) GdprListFollowTargets(ctx context.Context, userID pgtype.UUID) ([]GdprListFollowTargetsRow, error) {
+	rows, err := q.db.Query(ctx, gdprListFollowTargets, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GdprListFollowTargetsRow
+	for rows.Next() {
+		var i GdprListFollowTargetsRow
+		if err := rows.Scan(&i.EntityType, &i.EntityID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const gdprNullifyAIHITLReviewer = `-- name: GdprNullifyAIHITLReviewer :exec
+UPDATE ai_hitl_reviews
+SET reviewer_id = NULL,
+    human_feedback = NULL
+WHERE reviewer_id = $1
+`
+
+// BUG-008: reviewer_id has no ON DELETE clause; the review rows survive
+// for audit with attribution + human_feedback PII cleared.
+func (q *Queries) GdprNullifyAIHITLReviewer(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifyAIHITLReviewer, userID)
+	return err
+}
+
 const gdprNullifyAdCampaignCreator = `-- name: GdprNullifyAdCampaignCreator :exec
 UPDATE ad_campaigns SET created_by = NULL WHERE created_by = $1
 `
@@ -2902,6 +3435,72 @@ UPDATE ad_campaigns SET created_by = NULL WHERE created_by = $1
 // row is preserved (it may belong to an organization). Ref: Section 25/61.
 func (q *Queries) GdprNullifyAdCampaignCreator(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, gdprNullifyAdCampaignCreator, userID)
+	return err
+}
+
+const gdprNullifyDocPageUserRefs = `-- name: GdprNullifyDocPageUserRefs :exec
+UPDATE doc_pages SET last_reviewed_by = NULL, created_by = NULL
+WHERE last_reviewed_by = $1 OR created_by = $1
+`
+
+// doc_pages.last_reviewed_by/created_by have no ON DELETE clause; the pages
+// are platform content and survive (§44, ADR-014).
+func (q *Queries) GdprNullifyDocPageUserRefs(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifyDocPageUserRefs, userID)
+	return err
+}
+
+const gdprNullifyFeatureFlagUpdater = `-- name: GdprNullifyFeatureFlagUpdater :exec
+UPDATE feature_flags SET updated_by = NULL
+WHERE updated_by = $1
+`
+
+// feature_flags.updated_by has no ON DELETE clause — without nullification
+// the user-row DELETE fails for any admin who toggled a flag (ADR-057/§42).
+func (q *Queries) GdprNullifyFeatureFlagUpdater(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifyFeatureFlagUpdater, userID)
+	return err
+}
+
+const gdprNullifyPageCreator = `-- name: GdprNullifyPageCreator :exec
+UPDATE pages SET created_by = NULL
+WHERE created_by = $1
+`
+
+// Page Builder pages are platform CMS content, not user PII (§16/§15).
+func (q *Queries) GdprNullifyPageCreator(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifyPageCreator, userID)
+	return err
+}
+
+const gdprNullifyRoadmapApprover = `-- name: GdprNullifyRoadmapApprover :exec
+UPDATE roadmap_items
+SET approved_by = NULL WHERE approved_by = $1
+`
+
+func (q *Queries) GdprNullifyRoadmapApprover(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifyRoadmapApprover, userID)
+	return err
+}
+
+const gdprNullifyRoadmapSubmitter = `-- name: GdprNullifyRoadmapSubmitter :exec
+UPDATE roadmap_items
+SET submitted_by = NULL WHERE submitted_by = $1
+`
+
+func (q *Queries) GdprNullifyRoadmapSubmitter(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifyRoadmapSubmitter, userID)
+	return err
+}
+
+const gdprNullifySearchAnalyticsUser = `-- name: GdprNullifySearchAnalyticsUser :exec
+UPDATE search_analytics SET user_id = NULL
+WHERE user_id = $1
+`
+
+// BUG-010: sever the PII link while the aggregate analytics survive.
+func (q *Queries) GdprNullifySearchAnalyticsUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprNullifySearchAnalyticsUser, userID)
 	return err
 }
 
@@ -2926,6 +3525,51 @@ UPDATE studio_jobs SET created_by = NULL WHERE created_by = $1
 // have generated content in the review queue). Ref: Section 75, GDPR erasure.
 func (q *Queries) GdprNullifyStudioJobCreator(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, gdprNullifyStudioJobCreator, userID)
+	return err
+}
+
+const gdprPurgeEmbeddingsForDeletedContent = `-- name: GdprPurgeEmbeddingsForDeletedContent :exec
+DELETE FROM content_embeddings
+WHERE entity_type = 'content'
+  AND entity_id IN (
+      SELECT id FROM contents
+      WHERE contents.author_id = $1 AND deleted_at IS NOT NULL
+  )
+`
+
+// BUG-003 §69: embeddings of the user's soft-deleted content are orphaned
+// PII — content_embeddings is polymorphic, no cascade fires.
+func (q *Queries) GdprPurgeEmbeddingsForDeletedContent(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprPurgeEmbeddingsForDeletedContent, userID)
+	return err
+}
+
+const gdprPurgeEmbeddingsForUserThreads = `-- name: GdprPurgeEmbeddingsForUserThreads :exec
+DELETE FROM content_embeddings
+WHERE entity_type = 'forum_thread'
+  AND entity_id IN (
+      SELECT id FROM forum_threads
+      WHERE author_user_id = $1
+  )
+`
+
+// BUG-003 (rag-audit): forum-thread embeddings carry the user's words.
+func (q *Queries) GdprPurgeEmbeddingsForUserThreads(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprPurgeEmbeddingsForUserThreads, userID)
+	return err
+}
+
+const gdprReassignCRSRulesetHitlReviewer = `-- name: GdprReassignCRSRulesetHitlReviewer :exec
+UPDATE crs_rulesets SET hitl_reviewed_by = $1 WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignCRSRulesetHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignCRSRulesetHitlReviewer(ctx context.Context, arg GdprReassignCRSRulesetHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignCRSRulesetHitlReviewer, arg.TargetUserID, arg.UserID)
 	return err
 }
 
@@ -2962,6 +3606,467 @@ type GdprReassignCalendarEntriesSubmittedByParams struct {
 // erasure (BUG-025). The entries are community content, not user PII.
 func (q *Queries) GdprReassignCalendarEntriesSubmittedBy(ctx context.Context, arg GdprReassignCalendarEntriesSubmittedByParams) error {
 	_, err := q.db.Exec(ctx, gdprReassignCalendarEntriesSubmittedBy, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignCommunityOrgHitlReviewer = `-- name: GdprReassignCommunityOrgHitlReviewer :exec
+UPDATE community_organisations
+SET hitl_reviewed_by = $1
+WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignCommunityOrgHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignCommunityOrgHitlReviewer(ctx context.Context, arg GdprReassignCommunityOrgHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignCommunityOrgHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignCommunityOrgReviewer = `-- name: GdprReassignCommunityOrgReviewer :exec
+UPDATE community_organisations
+SET reviewed_by = $1
+WHERE reviewed_by = $2
+`
+
+type GdprReassignCommunityOrgReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignCommunityOrgReviewer(ctx context.Context, arg GdprReassignCommunityOrgReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignCommunityOrgReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignCommunityOrgSubmitter = `-- name: GdprReassignCommunityOrgSubmitter :exec
+UPDATE community_organisations
+SET submitted_by = $1
+WHERE submitted_by = $2
+`
+
+type GdprReassignCommunityOrgSubmitterParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §101/ADR-109 BUG-016: community-submitted org entries survive erasure
+// under the placeholder.
+func (q *Queries) GdprReassignCommunityOrgSubmitter(ctx context.Context, arg GdprReassignCommunityOrgSubmitterParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignCommunityOrgSubmitter, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignCredentialPathwayHitlReviewer = `-- name: GdprReassignCredentialPathwayHitlReviewer :exec
+UPDATE credential_pathways SET hitl_reviewed_by = $1 WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignCredentialPathwayHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignCredentialPathwayHitlReviewer(ctx context.Context, arg GdprReassignCredentialPathwayHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignCredentialPathwayHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignECACommunityUpdateReviewer = `-- name: GdprReassignECACommunityUpdateReviewer :exec
+UPDATE eca_community_updates
+SET reviewed_by = $1
+WHERE reviewed_by = $2
+`
+
+type GdprReassignECACommunityUpdateReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignECACommunityUpdateReviewer(ctx context.Context, arg GdprReassignECACommunityUpdateReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignECACommunityUpdateReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignECACommunityUpdateUser = `-- name: GdprReassignECACommunityUpdateUser :exec
+UPDATE eca_community_updates
+SET user_id = $1
+WHERE user_id = $2 AND deleted_at IS NULL
+`
+
+type GdprReassignECACommunityUpdateUserParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §109/ADR-120: approved updates are community content — they survive
+// anonymised under the placeholder.
+func (q *Queries) GdprReassignECACommunityUpdateUser(ctx context.Context, arg GdprReassignECACommunityUpdateUserParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignECACommunityUpdateUser, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignECAGuideHitlReviewer = `-- name: GdprReassignECAGuideHitlReviewer :exec
+UPDATE eca_guides SET hitl_reviewed_by = $1 WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignECAGuideHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignECAGuideHitlReviewer(ctx context.Context, arg GdprReassignECAGuideHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignECAGuideHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignHousingGuideHitlReviewer = `-- name: GdprReassignHousingGuideHitlReviewer :exec
+UPDATE housing_guides
+SET hitl_reviewed_by = $1
+WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignHousingGuideHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §96/ADR-104: stable deleted-user attribution on the HITL audit trail.
+func (q *Queries) GdprReassignHousingGuideHitlReviewer(ctx context.Context, arg GdprReassignHousingGuideHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignHousingGuideHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignPOFRequirementHitlReviewer = `-- name: GdprReassignPOFRequirementHitlReviewer :exec
+UPDATE pof_requirements SET hitl_reviewed_by = $1 WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignPOFRequirementHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignPOFRequirementHitlReviewer(ctx context.Context, arg GdprReassignPOFRequirementHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignPOFRequirementHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignSOPSampleHitlReviewer = `-- name: GdprReassignSOPSampleHitlReviewer :exec
+UPDATE sop_samples SET hitl_reviewed_by = $1 WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignSOPSampleHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignSOPSampleHitlReviewer(ctx context.Context, arg GdprReassignSOPSampleHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignSOPSampleHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignScamReportReporter = `-- name: GdprReassignScamReportReporter :exec
+UPDATE scam_reports
+SET reporter_id = $1, updated_at = now()
+WHERE reporter_id = $2
+`
+
+type GdprReassignScamReportReporterParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §81/ADR-089: confirmed reports survive with a stable deleted-user
+// attribution rather than an anonymous NULL.
+func (q *Queries) GdprReassignScamReportReporter(ctx context.Context, arg GdprReassignScamReportReporterParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignScamReportReporter, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignTaxGuideHitlReviewer = `-- name: GdprReassignTaxGuideHitlReviewer :exec
+UPDATE tax_obligation_guides
+SET hitl_reviewed_by = $1
+WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignTaxGuideHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §100/ADR-108.
+func (q *Queries) GdprReassignTaxGuideHitlReviewer(ctx context.Context, arg GdprReassignTaxGuideHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignTaxGuideHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignVisaRouteHitlReviewer = `-- name: GdprReassignVisaRouteHitlReviewer :exec
+UPDATE visa_routes
+SET hitl_reviewed_by = $1
+WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignVisaRouteHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §90/ADR-098.
+func (q *Queries) GdprReassignVisaRouteHitlReviewer(ctx context.Context, arg GdprReassignVisaRouteHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignVisaRouteHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignWikiPageCreator = `-- name: GdprReassignWikiPageCreator :exec
+UPDATE wiki_pages
+SET created_by = $1, updated_at = now()
+WHERE created_by = $2
+`
+
+type GdprReassignWikiPageCreatorParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+// §80/ADR-088 BUG-006/BUG-022: wiki content is collaborative — it survives
+// with a stable deleted-user attribution rather than an anonymous NULL.
+func (q *Queries) GdprReassignWikiPageCreator(ctx context.Context, arg GdprReassignWikiPageCreatorParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignWikiPageCreator, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignWikiRevisionHitlReviewer = `-- name: GdprReassignWikiRevisionHitlReviewer :exec
+UPDATE wiki_revisions
+SET hitl_reviewed_by = $1
+WHERE hitl_reviewed_by = $2
+`
+
+type GdprReassignWikiRevisionHitlReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignWikiRevisionHitlReviewer(ctx context.Context, arg GdprReassignWikiRevisionHitlReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignWikiRevisionHitlReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignWikiRevisionReviewer = `-- name: GdprReassignWikiRevisionReviewer :exec
+UPDATE wiki_revisions
+SET reviewed_by = $1
+WHERE reviewed_by = $2
+`
+
+type GdprReassignWikiRevisionReviewerParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignWikiRevisionReviewer(ctx context.Context, arg GdprReassignWikiRevisionReviewerParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignWikiRevisionReviewer, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprReassignWikiRevisionSubmitter = `-- name: GdprReassignWikiRevisionSubmitter :exec
+UPDATE wiki_revisions
+SET submitted_by = $1
+WHERE submitted_by = $2
+`
+
+type GdprReassignWikiRevisionSubmitterParams struct {
+	TargetUserID pgtype.UUID `json:"target_user_id"`
+	UserID       pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) GdprReassignWikiRevisionSubmitter(ctx context.Context, arg GdprReassignWikiRevisionSubmitterParams) error {
+	_, err := q.db.Exec(ctx, gdprReassignWikiRevisionSubmitter, arg.TargetUserID, arg.UserID)
+	return err
+}
+
+const gdprRecountIntelSourceFollowerCounts = `-- name: GdprRecountIntelSourceFollowerCounts :exec
+UPDATE intel_sources e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'source' AND f.entity_id = e.id
+) WHERE e.id = ANY($1)
+`
+
+func (q *Queries) GdprRecountIntelSourceFollowerCounts(ctx context.Context, ids []pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprRecountIntelSourceFollowerCounts, ids)
+	return err
+}
+
+const gdprRecountOrganizationFollowerCounts = `-- name: GdprRecountOrganizationFollowerCounts :exec
+UPDATE organizations e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'organization' AND f.entity_id = e.id
+) WHERE e.id = ANY($1)
+`
+
+func (q *Queries) GdprRecountOrganizationFollowerCounts(ctx context.Context, ids []pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprRecountOrganizationFollowerCounts, ids)
+	return err
+}
+
+const gdprRecountSpaceFollowerCounts = `-- name: GdprRecountSpaceFollowerCounts :exec
+UPDATE spaces e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'space' AND f.entity_id = e.id
+) WHERE e.id = ANY($1)
+`
+
+func (q *Queries) GdprRecountSpaceFollowerCounts(ctx context.Context, ids []pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprRecountSpaceFollowerCounts, ids)
+	return err
+}
+
+const gdprRecountTagFollowerCounts = `-- name: GdprRecountTagFollowerCounts :exec
+UPDATE tags e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'tag' AND f.entity_id = e.id
+) WHERE e.id = ANY($1)
+`
+
+func (q *Queries) GdprRecountTagFollowerCounts(ctx context.Context, ids []pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprRecountTagFollowerCounts, ids)
+	return err
+}
+
+const gdprRecountUserFollowerCounts = `-- name: GdprRecountUserFollowerCounts :exec
+UPDATE users e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'user' AND f.entity_id = e.id
+) WHERE e.id = ANY($1)
+`
+
+// Authoritative recount per affected entity — self-heals prior drift.
+// sqlc.slice emits ANY($1) verbatim with a []pgtype.UUID param — one
+// static query per entity table, unrolled from the fixed five-entry
+// entityTables map.
+func (q *Queries) GdprRecountUserFollowerCounts(ctx context.Context, ids []pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprRecountUserFollowerCounts, ids)
+	return err
+}
+
+const gdprRevokeAPIKeys = `-- name: GdprRevokeAPIKeys :exec
+
+UPDATE api_keys
+SET status = 'revoked', revoked_at = now(), revoked_by = user_id, updated_at = now()
+WHERE user_id = $1 AND status = 'active'
+`
+
+// ===========================================================================
+// Erasure pipeline execs — converted from inline SQL in the gdpr service.
+// The statements carry verbatim; two-uuid reassignments use the file's
+// @user_id/@target_user_id convention. Dynamic table-name loops (HITL
+// reviewer reassignment, digest-edition section keys, follower recounts)
+// unroll into one static query per table — the loop keys were already a
+// fixed constant set, so the generated coverage is identical.
+// ===========================================================================
+// BUG-008: revoke all of the user's API keys during the anonymization phase
+// so they cannot authenticate during the retention_wait window.
+func (q *Queries) GdprRevokeAPIKeys(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprRevokeAPIKeys, userID)
+	return err
+}
+
+const gdprScrubCRSScoreHistory = `-- name: GdprScrubCRSScoreHistory :exec
+UPDATE crs_score_history
+SET inputs = '{}'::jsonb, breakdown = '[]'::jsonb
+WHERE user_id = $1
+`
+
+// §107/ADR-118.
+func (q *Queries) GdprScrubCRSScoreHistory(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprScrubCRSScoreHistory, userID)
+	return err
+}
+
+const gdprScrubCVFormatSessions = `-- name: GdprScrubCVFormatSessions :exec
+UPDATE cv_format_sessions
+SET input_text = '[scrubbed]',
+    output_text = NULL
+WHERE user_id = $1
+`
+
+// BUG-017/§95/ADR-103: input_text (the user's full CV) and output_text must
+// not be recoverable during the retention window.
+func (q *Queries) GdprScrubCVFormatSessions(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprScrubCVFormatSessions, userID)
+	return err
+}
+
+const gdprScrubChecklistProgressNotes = `-- name: GdprScrubChecklistProgressNotes :exec
+UPDATE checklist_progress
+SET notes = NULL
+WHERE user_id = $1 AND notes IS NOT NULL
+`
+
+// Section 70/§92: clear free-text checklist notes (visa + arrival).
+func (q *Queries) GdprScrubChecklistProgressNotes(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprScrubChecklistProgressNotes, userID)
+	return err
+}
+
+const gdprScrubContentImportSourceURL = `-- name: GdprScrubContentImportSourceURL :exec
+UPDATE content_imports
+SET source_url = NULL
+WHERE user_id = $1 AND source_url IS NOT NULL
+`
+
+// Section 65/ADR-083: source_url may embed the user's external identity
+// (e.g. medium.com/@username); clear it ahead of the retention window.
+func (q *Queries) GdprScrubContentImportSourceURL(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprScrubContentImportSourceURL, userID)
+	return err
+}
+
+const gdprScrubSavedScholarshipNotes = `-- name: GdprScrubSavedScholarshipNotes :exec
+UPDATE saved_scholarships
+SET notes = NULL
+WHERE user_id = $1 AND notes IS NOT NULL
+`
+
+// Section 73/ADR-073: clear free-text application notes so they are not
+// recoverable during the retention window.
+func (q *Queries) GdprScrubSavedScholarshipNotes(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprScrubSavedScholarshipNotes, userID)
+	return err
+}
+
+const gdprScrubSopDrafts = `-- name: GdprScrubSopDrafts :exec
+UPDATE sop_drafts
+SET inputs = '{}'::jsonb, generated_text = NULL, updated_at = now()
+WHERE user_id = $1
+`
+
+// §110/ADR-121.
+func (q *Queries) GdprScrubSopDrafts(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprScrubSopDrafts, userID)
+	return err
+}
+
+const gdprSoftDeleteAppointmentAlerts = `-- name: GdprSoftDeleteAppointmentAlerts :exec
+UPDATE appointment_alerts
+SET deleted_at = now(), updated_at = now(), status = 'expired'
+WHERE user_id = $1 AND deleted_at IS NULL
+`
+
+// Section 91/ADR-099: user content — soft-delete per Rule 11; the nightly
+// embassy:expire_checks sweep already transitions soft-deleted rows.
+func (q *Queries) GdprSoftDeleteAppointmentAlerts(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprSoftDeleteAppointmentAlerts, userID)
+	return err
+}
+
+const gdprSoftDeletePrivateVisaTimelines = `-- name: GdprSoftDeletePrivateVisaTimelines :exec
+UPDATE visa_timelines
+SET deleted_at = now(), updated_at = now()
+WHERE user_id = $1 AND is_shared = FALSE AND deleted_at IS NULL
+`
+
+func (q *Queries) GdprSoftDeletePrivateVisaTimelines(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, gdprSoftDeletePrivateVisaTimelines, userID)
 	return err
 }
 

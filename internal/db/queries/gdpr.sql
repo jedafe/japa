@@ -1826,3 +1826,494 @@ SET motivation = '',
     decline_reason = NULL,
     updated_at = now()
 WHERE user_id = @user_id;
+
+-- ===========================================================================
+-- Erasure pipeline execs — converted from inline SQL in the gdpr service.
+-- The statements carry verbatim; two-uuid reassignments use the file's
+-- @user_id/@target_user_id convention. Dynamic table-name loops (HITL
+-- reviewer reassignment, digest-edition section keys, follower recounts)
+-- unroll into one static query per table — the loop keys were already a
+-- fixed constant set, so the generated coverage is identical.
+-- ===========================================================================
+
+-- name: GdprRevokeAPIKeys :exec
+-- BUG-008: revoke all of the user's API keys during the anonymization phase
+-- so they cannot authenticate during the retention_wait window.
+UPDATE api_keys
+SET status = 'revoked', revoked_at = now(), revoked_by = user_id, updated_at = now()
+WHERE user_id = @user_id AND status = 'active';
+
+-- name: GdprScrubSavedScholarshipNotes :exec
+-- Section 73/ADR-073: clear free-text application notes so they are not
+-- recoverable during the retention window.
+UPDATE saved_scholarships
+SET notes = NULL
+WHERE user_id = @user_id AND notes IS NOT NULL;
+
+-- name: GdprScrubContentImportSourceURL :exec
+-- Section 65/ADR-083: source_url may embed the user's external identity
+-- (e.g. medium.com/@username); clear it ahead of the retention window.
+UPDATE content_imports
+SET source_url = NULL
+WHERE user_id = @user_id AND source_url IS NOT NULL;
+
+-- name: GdprScrubChecklistProgressNotes :exec
+-- Section 70/§92: clear free-text checklist notes (visa + arrival).
+UPDATE checklist_progress
+SET notes = NULL
+WHERE user_id = @user_id AND notes IS NOT NULL;
+
+-- name: GdprDeleteRemittanceRateAlerts :exec
+-- Section 74/ADR-075: rate alert subscriptions reveal financial interests
+-- and could fire notifications to a deleted account mid-retention.
+DELETE FROM remittance_rate_alerts
+WHERE user_id = @user_id;
+
+-- name: GdprDeleteRoadmapVotesByUser :exec
+-- §113: votes stay keyed to the erased account through the retention window
+-- unless deleted at anonymize — the CASCADE only fires at hard-delete.
+DELETE FROM roadmap_votes
+WHERE user_id = @user_id;
+
+-- name: GdprNullifyRoadmapSubmitter :exec
+UPDATE roadmap_items
+SET submitted_by = NULL WHERE submitted_by = @user_id;
+
+-- name: GdprNullifyRoadmapApprover :exec
+UPDATE roadmap_items
+SET approved_by = NULL WHERE approved_by = @user_id;
+
+-- name: GdprSoftDeleteAppointmentAlerts :exec
+-- Section 91/ADR-099: user content — soft-delete per Rule 11; the nightly
+-- embassy:expire_checks sweep already transitions soft-deleted rows.
+UPDATE appointment_alerts
+SET deleted_at = now(), updated_at = now(), status = 'expired'
+WHERE user_id = @user_id AND deleted_at IS NULL;
+
+-- name: GdprNullifySearchAnalyticsUser :exec
+-- BUG-010: sever the PII link while the aggregate analytics survive.
+UPDATE search_analytics SET user_id = NULL
+WHERE user_id = @user_id;
+
+-- name: GdprNullifyFeatureFlagUpdater :exec
+-- feature_flags.updated_by has no ON DELETE clause — without nullification
+-- the user-row DELETE fails for any admin who toggled a flag (ADR-057/§42).
+UPDATE feature_flags SET updated_by = NULL
+WHERE updated_by = @user_id;
+
+-- name: GdprNullifyDocPageUserRefs :exec
+-- doc_pages.last_reviewed_by/created_by have no ON DELETE clause; the pages
+-- are platform content and survive (§44, ADR-014).
+UPDATE doc_pages SET last_reviewed_by = NULL, created_by = NULL
+WHERE last_reviewed_by = @user_id OR created_by = @user_id;
+
+-- name: GdprNullifyPageCreator :exec
+-- Page Builder pages are platform CMS content, not user PII (§16/§15).
+UPDATE pages SET created_by = NULL
+WHERE created_by = @user_id;
+
+-- name: GdprDeleteUserTrendingSnapshots :exec
+-- BUG-011: polymorphic entity_id has no FK — delete the user's trending
+-- presence explicitly.
+DELETE FROM trending_snapshots
+WHERE entity_type = 'user' AND entity_id = @user_id;
+
+-- name: GdprDeleteWebhookDeliveriesWithUserPII :exec
+-- BUG-018: delivery payloads may embed the user's UUID; delete any row
+-- whose payload text contains it (§12, §15). Positional $1 — the ::text
+-- cast expression shape is one sqlc's named-parameter rewrite corrupts.
+DELETE FROM webhook_deliveries
+WHERE payload::text LIKE '%' || $1::text || '%';
+
+-- name: GdprReassignScamReportReporter :exec
+-- §81/ADR-089: confirmed reports survive with a stable deleted-user
+-- attribution rather than an anonymous NULL.
+UPDATE scam_reports
+SET reporter_id = @target_user_id, updated_at = now()
+WHERE reporter_id = @user_id;
+
+-- name: GdprDeleteScamAlertSubscriptions :exec
+DELETE FROM scam_alert_subscriptions
+WHERE user_id = @user_id;
+
+-- name: GdprAnonymizeSharedVisaTimelines :exec
+-- §83/ADR-091: shared timelines feed the anonymised visa_processing_stats
+-- aggregate and survive with user_id nullified + anonymised_at stamped.
+UPDATE visa_timelines
+SET user_id = NULL, anonymised_at = now(), updated_at = now()
+WHERE user_id = @user_id AND is_shared = TRUE AND deleted_at IS NULL;
+
+-- name: GdprSoftDeletePrivateVisaTimelines :exec
+UPDATE visa_timelines
+SET deleted_at = now(), updated_at = now()
+WHERE user_id = @user_id AND is_shared = FALSE AND deleted_at IS NULL;
+
+-- name: GdprReassignCommunityOrgSubmitter :exec
+-- §101/ADR-109 BUG-016: community-submitted org entries survive erasure
+-- under the placeholder.
+UPDATE community_organisations
+SET submitted_by = @target_user_id
+WHERE submitted_by = @user_id;
+
+-- name: GdprReassignCommunityOrgReviewer :exec
+UPDATE community_organisations
+SET reviewed_by = @target_user_id
+WHERE reviewed_by = @user_id;
+
+-- name: GdprReassignCommunityOrgHitlReviewer :exec
+UPDATE community_organisations
+SET hitl_reviewed_by = @target_user_id
+WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignHousingGuideHitlReviewer :exec
+-- §96/ADR-104: stable deleted-user attribution on the HITL audit trail.
+UPDATE housing_guides
+SET hitl_reviewed_by = @target_user_id
+WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignTaxGuideHitlReviewer :exec
+-- §100/ADR-108.
+UPDATE tax_obligation_guides
+SET hitl_reviewed_by = @target_user_id
+WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignVisaRouteHitlReviewer :exec
+-- §90/ADR-098.
+UPDATE visa_routes
+SET hitl_reviewed_by = @target_user_id
+WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprScrubCVFormatSessions :exec
+-- BUG-017/§95/ADR-103: input_text (the user's full CV) and output_text must
+-- not be recoverable during the retention window.
+UPDATE cv_format_sessions
+SET input_text = '[scrubbed]',
+    output_text = NULL
+WHERE user_id = @user_id;
+
+-- name: GdprScrubSopDrafts :exec
+-- §110/ADR-121.
+UPDATE sop_drafts
+SET inputs = '{}'::jsonb, generated_text = NULL, updated_at = now()
+WHERE user_id = @user_id;
+
+-- name: GdprScrubCRSScoreHistory :exec
+-- §107/ADR-118.
+UPDATE crs_score_history
+SET inputs = '{}'::jsonb, breakdown = '[]'::jsonb
+WHERE user_id = @user_id;
+
+-- name: GdprReassignECACommunityUpdateUser :exec
+-- §109/ADR-120: approved updates are community content — they survive
+-- anonymised under the placeholder.
+UPDATE eca_community_updates
+SET user_id = @target_user_id
+WHERE user_id = @user_id AND deleted_at IS NULL;
+
+-- name: GdprReassignCRSRulesetHitlReviewer :exec
+UPDATE crs_rulesets SET hitl_reviewed_by = @target_user_id WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignPOFRequirementHitlReviewer :exec
+UPDATE pof_requirements SET hitl_reviewed_by = @target_user_id WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignECAGuideHitlReviewer :exec
+UPDATE eca_guides SET hitl_reviewed_by = @target_user_id WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignSOPSampleHitlReviewer :exec
+UPDATE sop_samples SET hitl_reviewed_by = @target_user_id WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignCredentialPathwayHitlReviewer :exec
+UPDATE credential_pathways SET hitl_reviewed_by = @target_user_id WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprReassignECACommunityUpdateReviewer :exec
+UPDATE eca_community_updates
+SET reviewed_by = @target_user_id
+WHERE reviewed_by = @user_id;
+
+-- name: GdprGetUserEmailForErasure :one
+-- Newsletter subscriber PII matching keys on the email as well as user_id —
+-- guest-subscribed rows never had user_id linked.
+SELECT email FROM users WHERE id = @user_id;
+
+-- name: GdprDeleteNewsletterSubscriberPII :exec
+-- BUG-015: the email match also covers guest-subscribed rows whose user_id
+-- stayed NULL and rows linked to a recycled account.
+DELETE FROM newsletter_subscribers
+WHERE user_id = @user_id OR lower(email) = lower(@email);
+
+-- name: GdprGetUserDigestNames :one
+-- BUG-DIGEST-001: digest editions snapshot username + display_name into
+-- content.new_members — erasure must scrub both spellings of the key.
+SELECT u.username, COALESCE(up.display_name, '') AS display_name
+FROM users u
+LEFT JOIN user_profiles up ON up.user_id = u.id
+WHERE u.id = @user_id;
+
+-- name: GdprDeleteJobApplications :exec
+-- BUG-JOBS-013/§63: employer_notes may carry applicant PII; the rows
+-- cascade at hard-delete but must be gone before the retention window.
+DELETE FROM job_applications
+WHERE applicant_id = @user_id;
+
+-- name: GdprDeleteAIAgentSessions :exec
+-- BUG-006/BUG-007 §103/ADR-111: prompts + tool-call payloads are personal
+-- data; ai_agent_tool_calls cascades on session_id.
+DELETE FROM ai_agent_sessions
+WHERE user_id = @user_id;
+
+-- name: GdprDeleteAIConversations :exec
+-- ADR-130 unified transcripts; ai_messages cascades on conversation_id.
+DELETE FROM ai_conversations
+WHERE user_id = @user_id;
+
+-- name: GdprDeleteAIProjects :exec
+DELETE FROM ai_projects
+WHERE user_id = @user_id;
+
+-- name: GdprDeleteUserAIKeys :exec
+-- BYOK key store — a live key chain must not survive erasure.
+DELETE FROM user_ai_keys
+WHERE user_id = @user_id;
+
+-- name: GdprDeleteOAuthAuthorizationCodes :exec
+DELETE FROM oauth_authorization_codes
+WHERE user_id = @user_id;
+
+-- name: GdprDeleteOAuthTokensByUser :exec
+-- §120: a live refresh-token chain would keep minting access tokens for an
+-- erased account through the retention window.
+DELETE FROM oauth_tokens
+WHERE user_id = @user_id;
+
+-- name: GdprNullifyAIHITLReviewer :exec
+-- BUG-008: reviewer_id has no ON DELETE clause; the review rows survive
+-- for audit with attribution + human_feedback PII cleared.
+UPDATE ai_hitl_reviews
+SET reviewer_id = NULL,
+    human_feedback = NULL
+WHERE reviewer_id = @user_id;
+
+-- name: GdprPurgeEmbeddingsForDeletedContent :exec
+-- BUG-003 §69: embeddings of the user's soft-deleted content are orphaned
+-- PII — content_embeddings is polymorphic, no cascade fires.
+DELETE FROM content_embeddings
+WHERE entity_type = 'content'
+  AND entity_id IN (
+      SELECT id FROM contents
+      WHERE contents.author_id = @user_id AND deleted_at IS NOT NULL
+  );
+
+-- name: GdprPurgeEmbeddingsForUserThreads :exec
+-- BUG-003 (rag-audit): forum-thread embeddings carry the user's words.
+DELETE FROM content_embeddings
+WHERE entity_type = 'forum_thread'
+  AND entity_id IN (
+      SELECT id FROM forum_threads
+      WHERE author_user_id = @user_id
+  );
+
+-- name: GdprReassignWikiPageCreator :exec
+-- §80/ADR-088 BUG-006/BUG-022: wiki content is collaborative — it survives
+-- with a stable deleted-user attribution rather than an anonymous NULL.
+UPDATE wiki_pages
+SET created_by = @target_user_id, updated_at = now()
+WHERE created_by = @user_id;
+
+-- name: GdprReassignWikiRevisionSubmitter :exec
+UPDATE wiki_revisions
+SET submitted_by = @target_user_id
+WHERE submitted_by = @user_id;
+
+-- name: GdprReassignWikiRevisionReviewer :exec
+UPDATE wiki_revisions
+SET reviewed_by = @target_user_id
+WHERE reviewed_by = @user_id;
+
+-- name: GdprReassignWikiRevisionHitlReviewer :exec
+UPDATE wiki_revisions
+SET hitl_reviewed_by = @target_user_id
+WHERE hitl_reviewed_by = @user_id;
+
+-- name: GdprEnableLedgerErasure :exec
+-- Bypass the ledger-immutability trigger for the erasure transaction only:
+-- the user-row DELETE cascades wallet_ledger/credits_ledger rows and SET
+-- NULLs actor_user_id, both of which migration 000996's trigger rejects.
+-- Erasure is the one legitimate mutation path (migration 000997).
+SET LOCAL wallet.allow_ledger_mutation = 'on';
+
+-- name: GdprListFollowTargets :many
+-- scrubFollowsForErasure step 1: collect the targets of the user's outgoing
+-- follows so their denormalized follower_count can be repaired.
+SELECT entity_type, entity_id FROM follows WHERE follower_id = @user_id;
+
+-- name: GdprRecountUserFollowerCounts :exec
+-- Authoritative recount per affected entity — self-heals prior drift.
+-- sqlc.slice emits ANY($1) verbatim with a []pgtype.UUID param — one
+-- static query per entity table, unrolled from the fixed five-entry
+-- entityTables map.
+UPDATE users e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'user' AND f.entity_id = e.id
+) WHERE e.id = ANY(sqlc.slice('ids'));
+
+-- name: GdprRecountSpaceFollowerCounts :exec
+UPDATE spaces e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'space' AND f.entity_id = e.id
+) WHERE e.id = ANY(sqlc.slice('ids'));
+
+-- name: GdprRecountTagFollowerCounts :exec
+UPDATE tags e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'tag' AND f.entity_id = e.id
+) WHERE e.id = ANY(sqlc.slice('ids'));
+
+-- name: GdprRecountOrganizationFollowerCounts :exec
+UPDATE organizations e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'organization' AND f.entity_id = e.id
+) WHERE e.id = ANY(sqlc.slice('ids'));
+
+-- name: GdprRecountIntelSourceFollowerCounts :exec
+UPDATE intel_sources e SET follower_count = (
+	SELECT COUNT(*) FROM follows f
+	WHERE f.entity_type = 'source' AND f.entity_id = e.id
+) WHERE e.id = ANY(sqlc.slice('ids'));
+
+-- ===========================================================================
+-- Export projections — converted from inline dynamic-scan SQL in the gdpr
+-- service to the file's established json_agg pattern. Row keys remain the
+-- column names (row_to_json), ordering clauses carry verbatim into the
+-- derived table, and ai_projects.default_tools now embeds as a JSON array
+-- instead of the base64 blob pgx's dynamic scan produced — the portability
+-- document's contract is embedded objects everywhere else.
+-- ===========================================================================
+
+-- name: GdprExportRoadmapVotes :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT item_id, created_at FROM roadmap_votes WHERE user_id = @user_id) t;
+
+-- name: GdprExportRoadmapSubmissions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, title, slug, summary, status, created_at FROM roadmap_items WHERE submitted_by = @user_id) t;
+
+-- name: GdprExportMutualAidPosts :one
+-- §85 BUG-005.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, post_type, category, title, description,
+             destination_space_id, city_space_id, status, is_fulfilled,
+             expires_at, created_at, updated_at
+      FROM mutual_aid_posts
+      WHERE user_id = @user_id AND deleted_at IS NULL
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportLanguageScoreStories :one
+-- §99 BUG-004.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, test_id, starting_level, final_score,
+             destination_space_id, prep_duration_weeks, resources_used,
+             advice, status, created_at
+      FROM language_score_stories
+      WHERE user_id = @user_id AND deleted_at IS NULL
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportScamReports :one
+-- §81.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, scam_type, destination_space_id, origin_space_id,
+             origin_community, platform_used, approximate_date, amount_range,
+             description, reported_to_authorities, status, moderator_note,
+             is_pinned, pinned_space_id, reviewed_by, reviewed_at,
+             created_at, updated_at
+      FROM scam_reports
+      WHERE reporter_id = @user_id
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportScamAlertSubscriptions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT user_id, destination_space_id, created_at
+      FROM scam_alert_subscriptions
+      WHERE user_id = @user_id
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportCommunityOrganisations :one
+-- §101 BUG-016.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, name, slug, org_type, origin_community,
+             destination_space_id, status, claim_status, is_verified,
+             is_community_submitted, submitted_by, created_at, updated_at
+      FROM community_organisations
+      WHERE submitted_by = @user_id AND deleted_at IS NULL) t;
+
+-- name: GdprExportCVFormatSessions :one
+-- §95 BUG-014.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, user_id, origin_space_id, destination_space_id,
+             input_text, output_text, output_format, status, ai_model,
+             tokens_used, created_at, expires_at
+      FROM cv_format_sessions
+      WHERE user_id = @user_id) t;
+
+-- name: GdprExportSopDrafts :one
+-- §110 (ADR-121).
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, purpose, program, institution, title, inputs,
+             generated_text, status, ai_model, version, created_at
+      FROM sop_drafts
+      WHERE user_id = @user_id) t;
+
+-- name: GdprExportCRSScoreHistory :one
+-- §107 (ADR-118).
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, score, inputs, breakdown, created_at
+      FROM crs_score_history
+      WHERE user_id = @user_id) t;
+
+-- name: GdprExportRemittanceRateAlerts :one
+-- §74/ADR-075.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, send_currency, receive_currency, target_rate, direction,
+             is_active, last_triggered_at, created_at
+      FROM remittance_rate_alerts
+      WHERE user_id = @user_id
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportWikiPages :one
+-- §80 BUG-022.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, space_id, slug, title, category,
+             is_active, is_featured, is_locked, created_at, updated_at
+      FROM wiki_pages
+      WHERE created_by = @user_id
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportWikiRevisions :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT id, wiki_page_id, summary, status,
+             ai_generated, ai_model, created_at
+      FROM wiki_revisions
+      WHERE (submitted_by = @user_id OR reviewed_by = @user_id OR hitl_reviewed_by = @user_id)
+      ORDER BY created_at DESC) t;
+
+-- name: GdprExportAIConversations :one
+-- BUG-AI-001 (ADR-130): SELECT * carries verbatim — the export tracks the
+-- schema rather than pinning a column list.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT * FROM ai_conversations WHERE user_id = @user_id) t;
+
+-- name: GdprExportAIMessages :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT m.* FROM ai_messages m
+      JOIN ai_conversations c ON c.id = m.conversation_id
+      WHERE c.user_id = @user_id) t;
+
+-- name: GdprExportAIProjects :one
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT * FROM ai_projects WHERE user_id = @user_id) t;
+
+-- name: GdprExportOAuthGrants :one
+-- BUG-MCP-001: grant metadata only — token hashes are credential material,
+-- not portable data.
+SELECT coalesce(json_agg(t), '[]'::json) AS data
+FROM (SELECT client_id, scope, token_type, expires_at, revoked_at, created_at
+      FROM oauth_tokens WHERE user_id = @user_id) t;

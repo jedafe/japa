@@ -843,11 +843,7 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 		// until the hard-delete cascade removed them). Best-effort: a
 		// failure logs a warning but does not abort — the user row is
 		// already anonymized.
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE api_keys
-			SET status = 'revoked', revoked_at = now(), revoked_by = user_id, updated_at = now()
-			WHERE user_id = $1 AND status = 'active'
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprRevokeAPIKeys(ctx, request.UserID); err != nil {
 			slog.Warn("failed to revoke api keys during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 
@@ -864,11 +860,7 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 	// free-text application notes must be cleared now so they are not
 	// recoverable during the retention window. Best-effort.
 	if step == deletionStepAnonymized {
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE saved_scholarships
-			SET notes = NULL
-			WHERE user_id = $1 AND notes IS NOT NULL
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprScrubSavedScholarshipNotes(ctx, request.UserID); err != nil {
 			slog.Warn("failed to scrub saved_scholarships notes during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 	}
@@ -880,11 +872,7 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 	// must be cleared now so it is not recoverable during the retention
 	// window. Best-effort.
 	if step == deletionStepAnonymized {
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE content_imports
-			SET source_url = NULL
-			WHERE user_id = $1 AND source_url IS NOT NULL
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprScrubContentImportSourceURL(ctx, request.UserID); err != nil {
 			slog.Warn("failed to scrub content_imports source_url during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 	}
@@ -895,11 +883,7 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 	// checklist notes (visa + arrival) must be cleared now so they are not
 	// recoverable during the retention window. Best-effort.
 	if step == deletionStepAnonymized {
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE checklist_progress
-			SET notes = NULL
-			WHERE user_id = $1 AND notes IS NOT NULL
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprScrubChecklistProgressNotes(ctx, request.UserID); err != nil {
 			slog.Warn("failed to scrub checklist_progress notes during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 	}
@@ -912,10 +896,7 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 	// window. Deletion (not anonymization) is correct because alerts have no
 	// free-text PII and are useless to a deleted user. Best-effort.
 	if step == deletionStepAnonymized {
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM remittance_rate_alerts
-			WHERE user_id = $1
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprDeleteRemittanceRateAlerts(ctx, request.UserID); err != nil {
 			slog.Warn("failed to delete remittance_rate_alerts during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 	}
@@ -925,22 +906,13 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 	// step keeps the user row, so votes would otherwise stay keyed to the
 	// erased account through the retention window.
 	if step == deletionStepAnonymized {
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM roadmap_votes
-			WHERE user_id = $1
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprDeleteRoadmapVotesByUser(ctx, request.UserID); err != nil {
 			slog.Warn("failed to delete roadmap_votes during deletion", "user_id", request.UserID.String(), "error", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE roadmap_items
-			SET submitted_by = NULL WHERE submitted_by = $1
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprNullifyRoadmapSubmitter(ctx, request.UserID); err != nil {
 			slog.Warn("failed to detach roadmap submitter during deletion", "user_id", request.UserID.String(), "error", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE roadmap_items
-			SET approved_by = NULL WHERE approved_by = $1
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprNullifyRoadmapApprover(ctx, request.UserID); err != nil {
 			slog.Warn("failed to detach roadmap approver during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 	}
@@ -955,11 +927,7 @@ func (s *Service) ProcessAccountDeletion(ctx context.Context, requestID pgtype.U
 	// nightly embassy:expire_checks sweep already transitions soft-deleted
 	// rows. Best-effort.
 	if step == deletionStepAnonymized {
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE appointment_alerts
-			SET deleted_at = now(), updated_at = now(), status = 'expired'
-			WHERE user_id = $1 AND deleted_at IS NULL
-		`, request.UserID); err != nil {
+		if err := gen.New(s.db.Writer).GdprSoftDeleteAppointmentAlerts(ctx, request.UserID); err != nil {
 			slog.Warn("failed to soft-delete appointment_alerts during deletion", "user_id", request.UserID.String(), "error", err)
 		}
 	}
@@ -1233,7 +1201,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// (ON DELETE CASCADE) and SET NULLs actor_user_id, both of which the
 		// 000996 trigger would otherwise reject. Erasure is the one
 		// legitimate mutation path (migration 000997).
-		if _, err := tx.Exec(ctx, "SET LOCAL wallet.allow_ledger_mutation = 'on'"); err != nil {
+		if err := q.GdprEnableLedgerErasure(ctx); err != nil {
 			return fmt.Errorf("enabling ledger erasure bypass: %w", err)
 		}
 
@@ -1879,10 +1847,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// rows so the search analytics (zero-result detection, trending
 		// queries) survive for platform insights while severing the PII link.
 		// Ref: Section 53; ADR-014.
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE search_analytics SET user_id = NULL
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprNullifySearchAnalyticsUser(ctx, userID); err != nil {
 			return fmt.Errorf("nullifying search_analytics user_id: %w", err)
 		}
 
@@ -1891,10 +1856,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// (defaults to NO ACTION). Without this nullification, the final
 		// HardDeleteUser DELETE fails with a FK violation for any admin who
 		// has toggled a feature flag. Ref: ADR-057; Section 42.
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE feature_flags SET updated_by = NULL
-			WHERE updated_by = $1
-		`, userID); err != nil {
+		if err := q.GdprNullifyFeatureFlagUpdater(ctx, userID); err != nil {
 			return fmt.Errorf("nullifying feature_flags updated_by: %w", err)
 		}
 
@@ -1903,10 +1865,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Without this, the HardDeleteUser DELETE fails with a FK violation for
 		// any admin who has approved/published doc pages. The doc pages themselves
 		// are retained (they are platform content, not user PII). Ref: §44; ADR-014.
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE doc_pages SET last_reviewed_by = NULL, created_by = NULL
-			WHERE last_reviewed_by = $1 OR created_by = $1
-		`, userID); err != nil {
+		if err := q.GdprNullifyDocPageUserRefs(ctx, userID); err != nil {
 			return fmt.Errorf("nullifying doc_pages last_reviewed_by: %w", err)
 		}
 
@@ -1916,10 +1875,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// fails with a FK violation for any admin who has created page-builder
 		// pages. The pages themselves are retained (they are platform CMS content,
 		// not user PII). Ref: §16; §15 GDPR erasure.
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE pages SET created_by = NULL
-			WHERE created_by = $1
-		`, userID); err != nil {
+		if err := q.GdprNullifyPageCreator(ctx, userID); err != nil {
 			return fmt.Errorf("nullifying pages created_by: %w", err)
 		}
 
@@ -1927,10 +1883,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// user via entity_id (no FK — polymorphic). Delete them so the user's
 		// trending presence does not survive erasure.
 		// Ref: Section 53; ADR-014.
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM trending_snapshots
-			WHERE entity_type = 'user' AND entity_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteUserTrendingSnapshots(ctx, userID); err != nil {
 			return fmt.Errorf("deleting trending_snapshots for user: %w", err)
 		}
 
@@ -1941,10 +1894,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// contains the user's UUID so PII does not survive erasure. The
 		// webhook_endpoints themselves are platform config and survive with
 		// created_by nullified. Ref: §12; §15 GDPR erasure.
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM webhook_deliveries
-			WHERE payload::text LIKE '%' || $1::text || '%'
-		`, userID); err != nil {
+		if err := q.GdprDeleteWebhookDeliveriesWithUserPII(ctx, userID.String()); err != nil {
 			return fmt.Errorf("deleting webhook_deliveries with user PII: %w", err)
 		}
 
@@ -1982,7 +1932,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// user is no longer attributable.
 		// Ref: japaconnect-engineering/sections/85-mutual-aid-board.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if err := gen.New(s.db.Writer).ReassignMutualAidPostsToPlaceholder(ctx, gen.ReassignMutualAidPostsToPlaceholderParams{UserID: userID, Placeholder: deletedUserPlaceholder}); err != nil {
+		if err := q.ReassignMutualAidPostsToPlaceholder(ctx, gen.ReassignMutualAidPostsToPlaceholderParams{UserID: userID, Placeholder: deletedUserPlaceholder}); err != nil {
 			return fmt.Errorf("reassigning mutual_aid_posts user_id: %w", err)
 		}
 
@@ -1995,7 +1945,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// alone — they are already anonymised by the soft-delete pathway.
 		// Ref: japaconnect-engineering/sections/99-language-test-hub.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if err := gen.New(s.db.Writer).ReassignLanguageScoreStoriesToPlaceholder(ctx, gen.ReassignLanguageScoreStoriesToPlaceholderParams{UserID: userID, Placeholder: deletedUserPlaceholder}); err != nil {
+		if err := q.ReassignLanguageScoreStoriesToPlaceholder(ctx, gen.ReassignLanguageScoreStoriesToPlaceholderParams{UserID: userID, Placeholder: deletedUserPlaceholder}); err != nil {
 			return fmt.Errorf("reassigning language_score_stories user_id: %w", err)
 		}
 
@@ -2008,17 +1958,12 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// pure user PII (subscription preferences) and is deleted outright.
 		// Ref: japaconnect-engineering/sections/81-scam-alert-board.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE scam_reports
-			SET reporter_id = $2, updated_at = now()
-			WHERE reporter_id = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignScamReportReporter(ctx, gen.GdprReassignScamReportReporterParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning scam_reports reporter_id: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM scam_alert_subscriptions
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteScamAlertSubscriptions(ctx, userID); err != nil {
 			return fmt.Errorf("deleting scam_alert_subscriptions for user: %w", err)
 		}
 
@@ -2034,18 +1979,10 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// parent timeline (ON DELETE CASCADE).
 		// Ref: japaconnect-engineering/sections/83-visa-timeline-tracker.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE visa_timelines
-			SET user_id = NULL, anonymised_at = now(), updated_at = now()
-			WHERE user_id = $1 AND is_shared = TRUE AND deleted_at IS NULL
-		`, userID); err != nil {
+		if err := q.GdprAnonymizeSharedVisaTimelines(ctx, userID); err != nil {
 			return fmt.Errorf("anonymising shared visa_timelines: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE visa_timelines
-			SET deleted_at = now(), updated_at = now()
-			WHERE user_id = $1 AND is_shared = FALSE AND deleted_at IS NULL
-		`, userID); err != nil {
+		if err := q.GdprSoftDeletePrivateVisaTimelines(ctx, userID); err != nil {
 			return fmt.Errorf("soft-deleting private visa_timelines: %w", err)
 		}
 
@@ -2056,26 +1993,20 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// attribution is preserved rather than silently lost.
 		// Ref: japaconnect-engineering/sections/101-diaspora-community-locator.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE community_organisations
-			SET submitted_by = $2
-			WHERE submitted_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignCommunityOrgSubmitter(ctx, gen.GdprReassignCommunityOrgSubmitterParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning community_organisations submitted_by: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE community_organisations
-			SET reviewed_by = $2
-			WHERE reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignCommunityOrgReviewer(ctx, gen.GdprReassignCommunityOrgReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning community_organisations reviewed_by: %w", err)
 		}
 		// Also reassign hitl_reviewed_by (ADR-088 AI generation column).
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE community_organisations
-			SET hitl_reviewed_by = $2
-			WHERE hitl_reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignCommunityOrgHitlReviewer(ctx, gen.GdprReassignCommunityOrgHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning community_organisations hitl_reviewed_by: %w", err)
 		}
 
@@ -2088,11 +2019,9 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Ref: japaconnect-engineering/sections/96-housing-guide.md
 		// japaconnect-engineering/adr/ADR-104-housing-guide.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE housing_guides
-			SET hitl_reviewed_by = $2
-			WHERE hitl_reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignHousingGuideHitlReviewer(ctx, gen.GdprReassignHousingGuideHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning housing_guides hitl_reviewed_by: %w", err)
 		}
 
@@ -2105,11 +2034,9 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Ref: japaconnect-engineering/sections/100-tax-calculator.md
 		// japaconnect-engineering/adr/ADR-108-tax-calculator.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE tax_obligation_guides
-			SET hitl_reviewed_by = $2
-			WHERE hitl_reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignTaxGuideHitlReviewer(ctx, gen.GdprReassignTaxGuideHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning tax_obligation_guides hitl_reviewed_by: %w", err)
 		}
 
@@ -2122,11 +2049,9 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Ref: japaconnect-engineering/sections/90-visa-route-comparison.md
 		// japaconnect-engineering/adr/ADR-098-visa-route-comparison.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE visa_routes
-			SET hitl_reviewed_by = $2
-			WHERE hitl_reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignVisaRouteHitlReviewer(ctx, gen.GdprReassignVisaRouteHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning visa_routes hitl_reviewed_by: %w", err)
 		}
 
@@ -2137,12 +2062,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// output_text (the formatted CV) must be cleared now so they
 		// are not recoverable during the retention window. Best-effort:
 		// a failure logs a warning but does not abort.
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE cv_format_sessions
-			SET input_text = '[scrubbed]',
-			    output_text = NULL
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := gen.New(s.db.Writer).GdprScrubCVFormatSessions(ctx, userID); err != nil {
 			slog.Warn("failed to scrub cv_format_sessions PII during deletion", "user_id", userID.String(), "error", err)
 		}
 
@@ -2159,42 +2079,47 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// japaconnect-engineering/sections/108-pof-calculator.md
 		// japaconnect-engineering/sections/109-eca-guide.md
 		// japaconnect-engineering/sections/110-sop-generator.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE sop_drafts
-			SET inputs = '{}'::jsonb, generated_text = NULL, updated_at = now()
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := gen.New(s.db.Writer).GdprScrubSopDrafts(ctx, userID); err != nil {
 			slog.Warn("failed to scrub sop_drafts PII during deletion", "user_id", userID.String(), "error", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE crs_score_history
-			SET inputs = '{}'::jsonb, breakdown = '[]'::jsonb
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := gen.New(s.db.Writer).GdprScrubCRSScoreHistory(ctx, userID); err != nil {
 			slog.Warn("failed to scrub crs_score_history PII during deletion", "user_id", userID.String(), "error", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE eca_community_updates
-			SET user_id = $2
-			WHERE user_id = $1 AND deleted_at IS NULL
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignECACommunityUpdateUser(ctx, gen.GdprReassignECACommunityUpdateUserParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning eca_community_updates user_id: %w", err)
 		}
-		for _, tbl := range []string{
-			"crs_rulesets", "pof_requirements", "eca_guides", "sop_samples",
-			"credential_pathways",
-		} {
-			if _, err := s.db.Writer.Exec(ctx, fmt.Sprintf(
-				`UPDATE %s SET hitl_reviewed_by = $2 WHERE hitl_reviewed_by = $1`, tbl),
-				userID, deletedUserPlaceholder); err != nil {
-				return fmt.Errorf("reassigning %s hitl_reviewed_by: %w", tbl, err)
-			}
+		// The dynamic table-name loop unrolls into static sqlc queries in the
+		// original iteration order — the key set was always a fixed constant.
+		if err := q.GdprReassignCRSRulesetHitlReviewer(ctx, gen.GdprReassignCRSRulesetHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
+			return fmt.Errorf("reassigning crs_rulesets hitl_reviewed_by: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE eca_community_updates
-			SET reviewed_by = $2
-			WHERE reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignPOFRequirementHitlReviewer(ctx, gen.GdprReassignPOFRequirementHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
+			return fmt.Errorf("reassigning pof_requirements hitl_reviewed_by: %w", err)
+		}
+		if err := q.GdprReassignECAGuideHitlReviewer(ctx, gen.GdprReassignECAGuideHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
+			return fmt.Errorf("reassigning eca_guides hitl_reviewed_by: %w", err)
+		}
+		if err := q.GdprReassignSOPSampleHitlReviewer(ctx, gen.GdprReassignSOPSampleHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
+			return fmt.Errorf("reassigning sop_samples hitl_reviewed_by: %w", err)
+		}
+		if err := q.GdprReassignCredentialPathwayHitlReviewer(ctx, gen.GdprReassignCredentialPathwayHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
+			return fmt.Errorf("reassigning credential_pathways hitl_reviewed_by: %w", err)
+		}
+		if err := q.GdprReassignECACommunityUpdateReviewer(ctx, gen.GdprReassignECACommunityUpdateReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning eca_community_updates reviewed_by: %w", err)
 		}
 
@@ -2230,13 +2155,10 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Ref: japaconnect-engineering/sections/62-newsletter-digest.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
 		// japaconnect-engineering/adr/ADR-080-newsletter-digest.md
-		var newsletterEmail string
-		_ = s.db.Reader.QueryRow(ctx,
-			`SELECT email FROM users WHERE id = $1`, userID).Scan(&newsletterEmail)
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM newsletter_subscribers
-			WHERE user_id = $1 OR lower(email) = lower($2)
-		`, userID, newsletterEmail); err != nil {
+		newsletterEmail, _ := gen.New(s.db.Reader).GdprGetUserEmailForErasure(ctx, userID)
+		if err := q.GdprDeleteNewsletterSubscriberPII(ctx, gen.GdprDeleteNewsletterSubscriberPIIParams{
+			UserID: userID, Email: newsletterEmail,
+		}); err != nil {
 			return fmt.Errorf("deleting newsletter_subscribers for user: %w", err)
 		}
 
@@ -2246,12 +2168,10 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// or the name persists in a public artefact forever. Rewrite the
 		// section dropping entries whose username/display_name matches.
 		var digestUname, digestDname string
-		_ = s.db.Reader.QueryRow(ctx, `
-			SELECT u.username, COALESCE(up.display_name, '')
-			FROM users u
-			LEFT JOIN user_profiles up ON up.user_id = u.id
-			WHERE u.id = $1
-		`, userID).Scan(&digestUname, &digestDname)
+		if names, namesErr := gen.New(s.db.Reader).GdprGetUserDigestNames(ctx, userID); namesErr == nil {
+			digestUname = names.Username
+			digestDname = names.DisplayName
+		}
 
 		if digestUname != "" {
 			// Scrub BOTH the canonical 'new_members' key and the legacy
@@ -2260,7 +2180,11 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 			// legacy-keyed edition would retain the erased member's PII
 			// (audit BUG-021).
 			for _, sectionKey := range []string{"new_members", "members"} {
-				if _, err := s.db.Writer.Exec(ctx, fmt.Sprintf(`
+				// Structural exception: sqlc's analyzer cannot model
+				// jsonb_array_elements column references in any aliasing
+				// form, so the scrub stays raw — tx-bound like the rest of
+				// the erasure pipeline.
+				if _, err := tx.Exec(ctx, fmt.Sprintf(`
 					UPDATE digest_editions
 					SET content = jsonb_set(
 						content, '{%s}',
@@ -2291,10 +2215,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// closes. submission_id → form_submissions PII is handled separately
 		// (BUG-019). Ref: japaconnect-engineering/sections/63-jobs-board.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM job_applications
-			WHERE applicant_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteJobApplications(ctx, userID); err != nil {
 			return fmt.Errorf("deleting job_applications for user: %w", err)
 		}
 
@@ -2310,10 +2231,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// ai_agent_sessions via ON DELETE CASCADE on session_id.
 		// Ref: japaconnect-engineering/sections/103-ai-agent-executor.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM ai_agent_sessions
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteAIAgentSessions(ctx, userID); err != nil {
 			return fmt.Errorf("deleting ai_agent_sessions for user: %w", err)
 		}
 
@@ -2329,38 +2247,23 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Ref: japaconnect-engineering/sections/120-mcp-agent-distribution.md
 		// japaconnect-engineering/sections/103-ai-agent-executor.md (ADR-130)
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM ai_conversations
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteAIConversations(ctx, userID); err != nil {
 			return fmt.Errorf("deleting ai_conversations for user: %w", err)
 		}
 
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM ai_projects
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteAIProjects(ctx, userID); err != nil {
 			return fmt.Errorf("deleting ai_projects for user: %w", err)
 		}
 
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM user_ai_keys
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteUserAIKeys(ctx, userID); err != nil {
 			return fmt.Errorf("deleting user_ai_keys for user: %w", err)
 		}
 
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM oauth_authorization_codes
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteOAuthAuthorizationCodes(ctx, userID); err != nil {
 			return fmt.Errorf("deleting oauth_authorization_codes for user: %w", err)
 		}
 
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM oauth_tokens
-			WHERE user_id = $1
-		`, userID); err != nil {
+		if err := q.GdprDeleteOAuthTokensByUser(ctx, userID); err != nil {
 			return fmt.Errorf("deleting oauth_tokens for user: %w", err)
 		}
 
@@ -2372,12 +2275,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// only the reviewer attribution is anonymized.
 		// Ref: japaconnect-engineering/sections/20-ai-core.md (HITL)
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE ai_hitl_reviews
-			SET reviewer_id = NULL,
-			    human_feedback = NULL
-			WHERE reviewer_id = $1
-		`, userID); err != nil {
+		if err := q.GdprNullifyAIHITLReviewer(ctx, userID); err != nil {
 			return fmt.Errorf("nullifying ai_hitl_reviews reviewer_id: %w", err)
 		}
 
@@ -2391,14 +2289,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// entity_id), so ON DELETE CASCADE does not fire.
 		// Ref: japaconnect-engineering/sections/69-rag-knowledge-layer.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM content_embeddings
-			WHERE entity_type = 'content'
-			  AND entity_id IN (
-			      SELECT id FROM contents
-			      WHERE author_id = $1 AND deleted_at IS NOT NULL
-			  )
-		`, userID); err != nil {
+		if err := q.GdprPurgeEmbeddingsForDeletedContent(ctx, userID); err != nil {
 			return fmt.Errorf("purging content_embeddings for soft-deleted content: %w", err)
 		}
 
@@ -2413,14 +2304,7 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// purged here — they are not user PII.
 		// Ref: japaconnect-engineering/sections/69-rag-knowledge-layer.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			DELETE FROM content_embeddings
-			WHERE entity_type = 'forum_thread'
-			  AND entity_id IN (
-			      SELECT id FROM forum_threads
-			      WHERE author_user_id = $1
-			  )
-		`, userID); err != nil {
+		if err := q.GdprPurgeEmbeddingsForUserThreads(ctx, userID); err != nil {
 			return fmt.Errorf("purging content_embeddings for user forum threads: %w", err)
 		}
 
@@ -2473,32 +2357,24 @@ func (s *Service) hardDeleteUser(ctx context.Context, userID pgtype.UUID) error 
 		// Ref: japaconnect-engineering/sections/80-destination-wiki.md
 		// japaconnect-engineering/adr/ADR-088-destination-wiki.md
 		// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE wiki_pages
-			SET created_by = $2, updated_at = now()
-			WHERE created_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignWikiPageCreator(ctx, gen.GdprReassignWikiPageCreatorParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning wiki_pages created_by: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE wiki_revisions
-			SET submitted_by = $2
-			WHERE submitted_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignWikiRevisionSubmitter(ctx, gen.GdprReassignWikiRevisionSubmitterParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning wiki_revisions submitted_by: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE wiki_revisions
-			SET reviewed_by = $2
-			WHERE reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignWikiRevisionReviewer(ctx, gen.GdprReassignWikiRevisionReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning wiki_revisions reviewed_by: %w", err)
 		}
-		if _, err := s.db.Writer.Exec(ctx, `
-			UPDATE wiki_revisions
-			SET hitl_reviewed_by = $2
-			WHERE hitl_reviewed_by = $1
-		`, userID, deletedUserPlaceholder); err != nil {
+		if err := q.GdprReassignWikiRevisionHitlReviewer(ctx, gen.GdprReassignWikiRevisionHitlReviewerParams{
+			UserID: userID, TargetUserID: deletedUserPlaceholder,
+		}); err != nil {
 			return fmt.Errorf("reassigning wiki_revisions hitl_reviewed_by: %w", err)
 		}
 
@@ -3065,8 +2941,17 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	}
 
 	// Roadmap votes + submissions (§113) — previously unexported.
-	export.RoadmapVotes = s.exportRows(ctx, `SELECT item_id, created_at FROM roadmap_votes WHERE user_id = $1`, userID, "roadmap_votes")
-	export.RoadmapSubmissions = s.exportRows(ctx, `SELECT id, title, slug, summary, status, created_at FROM roadmap_items WHERE submitted_by = $1`, userID, "roadmap_items")
+	if rows, err := s.store.gdprExportRoadmapVotes(ctx, userID); err == nil {
+		export.RoadmapVotes = rows
+	} else {
+		slog.Warn("failed to collect roadmap_votes for export", "user_id", userID.String(), "error", err)
+	}
+
+	if rows, err := s.store.gdprExportRoadmapSubmissions(ctx, userID); err == nil {
+		export.RoadmapSubmissions = rows
+	} else {
+		slog.Warn("failed to collect roadmap_items for export", "user_id", userID.String(), "error", err)
+	}
 
 	// Forum votes cast by the user.
 	if rows, err := s.store.gdprExportUserForumVotes(ctx, userID); err == nil {
@@ -3456,26 +3341,8 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	}
 
 	// BUG-005: export mutual_aid_posts authored by the user. Ref: §85.
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, post_type, category, title, description,
-		       destination_space_id, city_space_id, status, is_fulfilled,
-		       expires_at, created_at, updated_at
-		FROM mutual_aid_posts
-		WHERE user_id = $1 AND deleted_at IS NULL
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			row := make(map[string]interface{})
-			cols, _ := rows.Values()
-
-			for i, col := range rows.FieldDescriptions() {
-				row[string(col.Name)] = cols[i]
-			}
-
-			export.MutualAidPosts = append(export.MutualAidPosts, row)
-		}
+	if rows, err := s.store.gdprExportMutualAidPosts(ctx, userID); err == nil {
+		export.MutualAidPosts = rows
 	} else {
 		slog.Warn("failed to collect mutual_aid_posts for export", "user_id", userID.String(), "error", err)
 	}
@@ -3484,26 +3351,8 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// GDPR data export includes their community score-story contributions.
 	// Ref: japaconnect-engineering/sections/99-language-test-hub.md
 	// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, test_id, starting_level, final_score,
-		       destination_space_id, prep_duration_weeks, resources_used,
-		       advice, status, created_at
-		FROM language_score_stories
-		WHERE user_id = $1 AND deleted_at IS NULL
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			row := make(map[string]interface{})
-			cols, _ := rows.Values()
-
-			for i, col := range rows.FieldDescriptions() {
-				row[string(col.Name)] = cols[i]
-			}
-
-			export.LanguageScoreStories = append(export.LanguageScoreStories, row)
-		}
+	if rows, err := s.store.gdprExportLanguageScoreStories(ctx, userID); err == nil {
+		export.LanguageScoreStories = rows
 	} else {
 		slog.Warn("failed to collect language_score_stories for export", "user_id", userID.String(), "error", err)
 	}
@@ -3511,98 +3360,22 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// §81: export scam_reports filed by the user + their scam-alert
 	// subscriptions so the GDPR data export includes their scam-alert
 	// activity. Ref: japaconnect-engineering/sections/81-scam-alert-board.md
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, scam_type, destination_space_id, origin_space_id,
-		       origin_community, platform_used, approximate_date, amount_range,
-		       description, reported_to_authorities, status, moderator_note,
-		       is_pinned, pinned_space_id, reviewed_by, reviewed_at,
-		       created_at, updated_at
-		FROM scam_reports
-		WHERE reporter_id = $1
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			row := make(map[string]interface{})
-			cols, _ := rows.Values()
-
-			for i, col := range rows.FieldDescriptions() {
-				row[string(col.Name)] = cols[i]
-			}
-
-			export.ScamReports = append(export.ScamReports, row)
-		}
+	if rows, err := s.store.gdprExportScamReports(ctx, userID); err == nil {
+		export.ScamReports = rows
 	} else {
 		slog.Warn("failed to collect scam_reports for export", "user_id", userID.String(), "error", err)
 	}
 
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT user_id, destination_space_id, created_at
-		FROM scam_alert_subscriptions
-		WHERE user_id = $1
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			row := make(map[string]interface{})
-			cols, _ := rows.Values()
-
-			for i, col := range rows.FieldDescriptions() {
-				row[string(col.Name)] = cols[i]
-			}
-
-			export.ScamAlertSubscriptions = append(export.ScamAlertSubscriptions, row)
-		}
+	if rows, err := s.store.gdprExportScamAlertSubscriptions(ctx, userID); err == nil {
+		export.ScamAlertSubscriptions = rows
 	} else {
 		slog.Warn("failed to collect scam_alert_subscriptions for export", "user_id", userID.String(), "error", err)
 	}
 
 	// BUG-016: export community_organisations submitted by the user so the
 	// GDPR data export includes community-submitted org entries. Ref: §101.
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, name, slug, org_type, origin_community,
-		       destination_space_id, status, claim_status, is_verified,
-		       is_community_submitted, submitted_by, created_at, updated_at
-		FROM community_organisations
-		WHERE submitted_by = $1 AND deleted_at IS NULL
-	`, userID); err == nil {
-		collected := []map[string]interface{}{}
-
-		for rows.Next() {
-			m := map[string]interface{}{}
-
-			var id, destSpaceID, submittedBy pgtype.UUID
-
-			var name, slug, orgType, originCommunity, status, claimStatus string
-
-			var isVerified, isCommunitySubmitted bool
-
-			var createdAt, updatedAt pgtype.Timestamptz
-			if scanErr := rows.Scan(&id, &name, &slug, &orgType, &originCommunity,
-				&destSpaceID, &status, &claimStatus, &isVerified, &isCommunitySubmitted,
-				&submittedBy, &createdAt, &updatedAt); scanErr == nil {
-				m["id"] = id
-				m["name"] = name
-				m["slug"] = slug
-				m["org_type"] = orgType
-				m["origin_community"] = originCommunity
-				m["destination_space_id"] = destSpaceID
-				m["status"] = status
-				m["claim_status"] = claimStatus
-				m["is_verified"] = isVerified
-				m["is_community_submitted"] = isCommunitySubmitted
-				m["submitted_by"] = submittedBy
-				m["created_at"] = createdAt
-				m["updated_at"] = updatedAt
-				collected = append(collected, m)
-			}
-		}
-
-		rows.Close()
-
-		export.CommunityOrganisations = collected
+	if rows, err := s.store.gdprExportCommunityOrganisations(ctx, userID); err == nil {
+		export.CommunityOrganisations = rows
 	} else {
 		slog.Warn("failed to collect community_organisations for export", "user_id", userID.String(), "error", err)
 	}
@@ -3611,66 +3384,8 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// data export includes their CV formatting session history. The
 	// input_text and output_text fields contain the user's CV content.
 	// Ref: §95, ADR-103.
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, user_id, origin_space_id, destination_space_id,
-		       input_text, output_text, output_format, status, ai_model,
-		       tokens_used, created_at, expires_at
-		FROM cv_format_sessions
-		WHERE user_id = $1
-	`, userID); err == nil {
-		collected := []map[string]interface{}{}
-
-		for rows.Next() {
-			var (
-				id, userID2, originSpaceID, destSpaceID pgtype.UUID
-				inputText, outputFormat, status         string
-				outputText, aiModel                     *string
-				tokensUsed                              *int32
-				createdAt, expiresAt                    pgtype.Timestamptz
-			)
-
-			if err := rows.Scan(
-				&id, &userID2, &originSpaceID, &destSpaceID,
-				&inputText, &outputText, &outputFormat, &status, &aiModel,
-				&tokensUsed, &createdAt, &expiresAt,
-			); err != nil {
-				slog.Warn("failed to scan cv_format_sessions row for export", "user_id", userID.String(), "error", err)
-				continue
-			}
-
-			m := map[string]interface{}{
-				"id": id.String(),
-
-				"user_id":              userID2.String(),
-				"destination_space_id": destSpaceID.String(),
-				"input_text":           inputText,
-				"output_format":        outputFormat,
-				"status":               status,
-				"created_at":           createdAt.Time,
-				"expires_at":           expiresAt.Time,
-			}
-			if originSpaceID.Valid {
-				m["origin_space_id"] = originSpaceID.String()
-			}
-
-			if outputText != nil {
-				m["output_text"] = *outputText
-			}
-
-			if aiModel != nil {
-				m["ai_model"] = *aiModel
-			}
-
-			if tokensUsed != nil {
-				m["tokens_used"] = *tokensUsed
-			}
-
-			collected = append(collected, m)
-		}
-
-		rows.Close()
-
-		export.CvFormatSessions = collected
+	if rows, err := s.store.gdprExportCVFormatSessions(ctx, userID); err == nil {
+		export.CvFormatSessions = rows
 	} else {
 		slog.Warn("failed to collect cv_format_sessions for export", "user_id", userID.String(), "error", err)
 	}
@@ -3678,158 +3393,22 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// §§107–110: export sop_drafts (generated text + inputs are user data)
 	// and crs_score_history so the GDPR export covers the new tool tables.
 	// Ref: §110 (ADR-121), §107 (ADR-118), §19.
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, purpose, program, institution, title, inputs,
-		       generated_text, status, ai_model, version, created_at
-		FROM sop_drafts
-		WHERE user_id = $1
-	`, userID); err == nil {
-		collected := []map[string]interface{}{}
-
-		for rows.Next() {
-			var (
-				id            pgtype.UUID
-				purpose       string
-				program       *string
-				institution   *string
-				title         *string
-				inputs        []byte
-				generatedText *string
-				status        string
-				aiModel       *string
-				version       int32
-				createdAt     pgtype.Timestamptz
-			)
-
-			if err := rows.Scan(&id, &purpose, &program, &institution, &title,
-				&inputs, &generatedText, &status, &aiModel, &version, &createdAt); err != nil {
-				slog.Warn("failed to scan sop_drafts row for export", "user_id", userID.String(), "error", err)
-				continue
-			}
-
-			m := map[string]interface{}{
-				"id":         id.String(),
-				"purpose":    purpose,
-				"status":     status,
-				"version":    version,
-				"inputs":     json.RawMessage(inputs),
-				"created_at": createdAt.Time,
-			}
-			if program != nil {
-				m["program"] = *program
-			}
-
-			if institution != nil {
-				m["institution"] = *institution
-			}
-
-			if title != nil {
-				m["title"] = *title
-			}
-
-			if generatedText != nil {
-				m["generated_text"] = *generatedText
-			}
-
-			if aiModel != nil {
-				m["ai_model"] = *aiModel
-			}
-
-			collected = append(collected, m)
-		}
-
-		rows.Close()
-
-		export.SopDrafts = collected
+	if rows, err := s.store.gdprExportSopDrafts(ctx, userID); err == nil {
+		export.SopDrafts = rows
 	} else {
 		slog.Warn("failed to collect sop_drafts for export", "user_id", userID.String(), "error", err)
 	}
 
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, score, inputs, breakdown, created_at
-		FROM crs_score_history
-		WHERE user_id = $1
-	`, userID); err == nil {
-		collected := []map[string]interface{}{}
-
-		for rows.Next() {
-			var (
-				id        pgtype.UUID
-				score     int32
-				inputs    []byte
-				breakdown []byte
-				createdAt pgtype.Timestamptz
-			)
-
-			if err := rows.Scan(&id, &score, &inputs, &breakdown, &createdAt); err != nil {
-				slog.Warn("failed to scan crs_score_history row for export", "user_id", userID.String(), "error", err)
-				continue
-			}
-
-			collected = append(collected, map[string]interface{}{
-				"id":         id.String(),
-				"score":      score,
-				"inputs":     json.RawMessage(inputs),
-				"breakdown":  json.RawMessage(breakdown),
-				"created_at": createdAt.Time,
-			})
-		}
-
-		rows.Close()
-
-		export.CrsScoreHistory = collected
+	if rows, err := s.store.gdprExportCRSScoreHistory(ctx, userID); err == nil {
+		export.CrsScoreHistory = rows
 	} else {
 		slog.Warn("failed to collect crs_score_history for export", "user_id", userID.String(), "error", err)
 	}
 
 	// Collect remittance_rate_alerts (§74, ADR-075 — user's rate alert
 	// subscriptions reveal financial interests and are user data per §15).
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, send_currency, receive_currency, target_rate, direction,
-		       is_active, last_triggered_at, created_at
-		FROM remittance_rate_alerts
-		WHERE user_id = $1
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		collected := make([]map[string]interface{}, 0)
-
-		for rows.Next() {
-			var (
-				id              pgtype.UUID
-				sendCurrency    string
-				receiveCurrency string
-				targetRate      pgtype.Numeric
-				direction       string
-				isActive        bool
-				lastTriggered   pgtype.Timestamptz
-				createdAt       pgtype.Timestamptz
-			)
-
-			if err := rows.Scan(&id, &sendCurrency, &receiveCurrency, &targetRate,
-				&direction, &isActive, &lastTriggered, &createdAt); err != nil {
-				slog.Warn("failed to scan remittance_rate_alerts row for export", "user_id", userID.String(), "error", err)
-				continue
-			}
-
-			m := map[string]interface{}{
-				"id":               id.String(),
-				"send_currency":    sendCurrency,
-				"receive_currency": receiveCurrency,
-				"target_rate":      targetRate,
-				"direction":        direction,
-				"is_active":        isActive,
-				"created_at":       createdAt.Time,
-			}
-			if lastTriggered.Valid {
-				m["last_triggered_at"] = lastTriggered.Time
-			}
-
-			collected = append(collected, m)
-		}
-
-		rows.Close()
-
-		export.RemittanceRateAlerts = collected
+	if rows, err := s.store.gdprExportRemittanceRateAlerts(ctx, userID); err == nil {
+		export.RemittanceRateAlerts = rows
 	} else {
 		slog.Warn("failed to collect remittance_rate_alerts for export", "user_id", userID.String(), "error", err)
 	}
@@ -3860,48 +3439,14 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// Destination Wiki contributions (§80, ADR-088).
 	// Ref: japaconnect-engineering/sections/80-destination-wiki.md
 	// japaconnect-engineering/sections/19-gdpr-ndpr-compliance.md
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, space_id, slug, title, category,
-		       is_active, is_featured, is_locked, created_at, updated_at
-		FROM wiki_pages
-		WHERE created_by = $1
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			row := make(map[string]interface{})
-			cols, _ := rows.Values()
-
-			for i, col := range rows.FieldDescriptions() {
-				row[string(col.Name)] = cols[i]
-			}
-
-			export.WikiPages = append(export.WikiPages, row)
-		}
+	if rows, err := s.store.gdprExportWikiPages(ctx, userID); err == nil {
+		export.WikiPages = rows
 	} else {
 		slog.Warn("failed to collect wiki_pages for export", "user_id", userID.String(), "error", err)
 	}
 
-	if rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, wiki_page_id, summary, status,
-		       ai_generated, ai_model, created_at
-		FROM wiki_revisions
-		WHERE (submitted_by = $1 OR reviewed_by = $1 OR hitl_reviewed_by = $1)
-		ORDER BY created_at DESC
-	`, userID); err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			row := make(map[string]interface{})
-			cols, _ := rows.Values()
-
-			for i, col := range rows.FieldDescriptions() {
-				row[string(col.Name)] = cols[i]
-			}
-
-			export.WikiRevisions = append(export.WikiRevisions, row)
-		}
+	if rows, err := s.store.gdprExportWikiRevisions(ctx, userID); err == nil {
+		export.WikiRevisions = rows
 	} else {
 		slog.Warn("failed to collect wiki_revisions for export", "user_id", userID.String(), "error", err)
 	}
@@ -3939,24 +3484,19 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// they hold the same class of user PII as the legacy agent sessions
 	// (free-text prompts, replies, instructions) and must travel with the
 	// portability export. Best-effort like the other AI collections.
-	if rows, err := s.collectTableForExport(ctx,
-		`SELECT * FROM ai_conversations WHERE user_id = $1`, userID); err == nil {
+	if rows, err := s.store.gdprExportAIConversations(ctx, userID); err == nil {
 		export.AIConversations = rows
 	} else {
 		slog.Warn("failed to collect ai_conversations for export", "user_id", userID.String(), "error", err)
 	}
 
-	if rows, err := s.collectTableForExport(ctx,
-		`SELECT m.* FROM ai_messages m
-		 JOIN ai_conversations c ON c.id = m.conversation_id
-		 WHERE c.user_id = $1`, userID); err == nil {
+	if rows, err := s.store.gdprExportAIMessages(ctx, userID); err == nil {
 		export.AIMessages = rows
 	} else {
 		slog.Warn("failed to collect ai_messages for export", "user_id", userID.String(), "error", err)
 	}
 
-	if rows, err := s.collectTableForExport(ctx,
-		`SELECT * FROM ai_projects WHERE user_id = $1`, userID); err == nil {
+	if rows, err := s.store.gdprExportAIProjects(ctx, userID); err == nil {
 		export.AIProjects = rows
 	} else {
 		slog.Warn("failed to collect ai_projects for export", "user_id", userID.String(), "error", err)
@@ -3965,9 +3505,7 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	// BUG-MCP-001: export the user's OAuth grant metadata (client, scope,
 	// token type, lifecycle timestamps). Token hashes are deliberately
 	// excluded — they are credential material, not portable data.
-	if rows, err := s.collectTableForExport(ctx,
-		`SELECT client_id, scope, token_type, expires_at, revoked_at, created_at
-		 FROM oauth_tokens WHERE user_id = $1`, userID); err == nil {
+	if rows, err := s.store.gdprExportOAuthGrants(ctx, userID); err == nil {
 		export.OAuthGrants = rows
 	} else {
 		slog.Warn("failed to collect oauth_tokens for export", "user_id", userID.String(), "error", err)
@@ -3984,34 +3522,6 @@ func (s *Service) collectUserData(ctx context.Context, userID pgtype.UUID) (*Use
 	return export, nil
 }
 
-// collectTableForExport runs a user-scoped SELECT and maps each row to a
-// column-name → value map for the portability export. Used for tables that
-// have no sqlc gdprExport query (the newer ADR-130/§120 rows).
-func (s *Service) collectTableForExport(ctx context.Context, query string, userID pgtype.UUID) ([]map[string]interface{}, error) {
-	rows, err := s.db.Reader.Query(ctx, query, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []map[string]interface{}
-	for rows.Next() {
-		vals, err := rows.Values()
-		if err != nil {
-			return nil, err
-		}
-
-		descs := rows.FieldDescriptions()
-		m := make(map[string]interface{}, len(descs))
-		for i, d := range descs {
-			m[string(d.Name)] = vals[i]
-		}
-		out = append(out, m)
-	}
-
-	return out, rows.Err()
-}
-
 // scrubFollowsForErasure removes a user's entire follow graph and repairs the
 // denormalized follower_count on every entity they followed. Used by both the
 // anonymize step (BUG-032 — edges must not survive the retention window) and
@@ -4024,27 +3534,10 @@ func (s *Service) collectTableForExport(ctx context.Context, query string, userI
 // the follows table. The recount is authoritative, so it self-heals any
 // prior drift on those entities.
 func (s *Service) scrubFollowsForErasure(ctx context.Context, userID pgtype.UUID) error {
-	type followTarget struct {
-		entityType string
-		entityID   pgtype.UUID
-	}
-
-	targetRows, err := s.db.Writer.Query(ctx,
-		`SELECT entity_type, entity_id FROM follows WHERE follower_id = $1`, userID)
+	targets, err := gen.New(s.db.Writer).GdprListFollowTargets(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("collecting follow targets: %w", err)
 	}
-
-	var targets []followTarget
-	for targetRows.Next() {
-		var t followTarget
-		if err := targetRows.Scan(&t.entityType, &t.entityID); err != nil {
-			targetRows.Close()
-			return fmt.Errorf("scanning follow target: %w", err)
-		}
-		targets = append(targets, t)
-	}
-	targetRows.Close()
 
 	tx, err := s.db.Writer.Begin(ctx)
 	if err != nil {
@@ -4070,63 +3563,36 @@ func (s *Service) scrubFollowsForErasure(ctx context.Context, userID pgtype.UUID
 	}
 
 	// Recount each affected entity's follower_count from the follows table.
-	entityTables := map[string]string{
-		"user":         "users",
-		"space":        "spaces",
-		"tag":          "tags",
-		"organization": "organizations",
-		"source":       "intel_sources",
-	}
-
+	// The dynamic table/entity-type interpolation unrolls into one static
+	// sqlc query per entity table — the key set was always the fixed
+	// five-entry entityTables map; unknown types skip exactly as before.
 	byType := map[string][]pgtype.UUID{}
 	for _, t := range targets {
-		byType[t.entityType] = append(byType[t.entityType], t.entityID)
+		byType[t.EntityType] = append(byType[t.EntityType], t.EntityID)
 	}
 
 	for entityType, ids := range byType {
-		table, ok := entityTables[entityType]
-		if !ok {
+		var recountErr error
+		switch entityType {
+		case "user":
+			recountErr = q.GdprRecountUserFollowerCounts(ctx, ids)
+		case "space":
+			recountErr = q.GdprRecountSpaceFollowerCounts(ctx, ids)
+		case "tag":
+			recountErr = q.GdprRecountTagFollowerCounts(ctx, ids)
+		case "organization":
+			recountErr = q.GdprRecountOrganizationFollowerCounts(ctx, ids)
+		case "source":
+			recountErr = q.GdprRecountIntelSourceFollowerCounts(ctx, ids)
+		default:
 			continue
 		}
-
-		if _, err := tx.Exec(ctx, fmt.Sprintf(
-			`UPDATE %s e SET follower_count = (
-				SELECT COUNT(*) FROM follows f
-				WHERE f.entity_type = '%s' AND f.entity_id = e.id
-			) WHERE e.id = ANY($1)`,
-			table, entityType), ids); err != nil {
-			return fmt.Errorf("recounting %s follower counts: %w", entityType, err)
+		if recountErr != nil {
+			return fmt.Errorf("recounting %s follower counts: %w", entityType, recountErr)
 		}
 	}
 
 	return tx.Commit(ctx)
-}
-
-// exportRows runs a per-user SELECT and returns the rows as generic maps for
-// the data-export JSON document. Missing/failed tables degrade to nil — the
-// export is best-effort and never aborts on one collector.
-func (s *Service) exportRows(ctx context.Context, query string, userID pgtype.UUID, label string) []map[string]interface{} {
-	rows, err := s.db.Reader.Query(ctx, query, userID)
-	if err != nil {
-		slog.Warn("failed to collect "+label+" for export", "user_id", userID.String(), "error", err)
-		return nil
-	}
-	defer rows.Close()
-
-	cols := rows.FieldDescriptions()
-	out := make([]map[string]interface{}, 0)
-	for rows.Next() {
-		vals, err := rows.Values()
-		if err != nil {
-			return out
-		}
-		m := make(map[string]interface{}, len(cols))
-		for i, c := range cols {
-			m[string(c.Name)] = vals[i]
-		}
-		out = append(out, m)
-	}
-	return out
 }
 
 // strFromPtr dereferences a *string for sync sources ("" when nil).

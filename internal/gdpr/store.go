@@ -973,3 +973,76 @@ func (s *Store) gdprExportReferralsAsReferrer(ctx context.Context, userID pgtype
 func (s *Store) gdprExportReferralsAsReferee(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
 	return exportJSONSlice(ctx, s.read.GdprExportReferralsAsReferee, userID)
 }
+
+// ---------------------------------------------------------------------------
+// GDPR Data Export — converted inline projections (§§74–113 tails + ADR-130)
+// All return the json_agg document decoded by the shared helpers above.
+// ---------------------------------------------------------------------------
+
+func (s *Store) gdprExportRoadmapVotes(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportRoadmapVotes, userID)
+}
+
+func (s *Store) gdprExportRoadmapSubmissions(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportRoadmapSubmissions, userID)
+}
+
+func (s *Store) gdprExportMutualAidPosts(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportMutualAidPosts, userID)
+}
+
+func (s *Store) gdprExportLanguageScoreStories(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportLanguageScoreStories, userID)
+}
+
+func (s *Store) gdprExportScamReports(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportScamReports, userID)
+}
+
+func (s *Store) gdprExportScamAlertSubscriptions(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportScamAlertSubscriptions, userID)
+}
+
+func (s *Store) gdprExportCommunityOrganisations(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportCommunityOrganisations, userID)
+}
+
+func (s *Store) gdprExportCVFormatSessions(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportCVFormatSessions, userID)
+}
+
+func (s *Store) gdprExportSopDrafts(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportSopDrafts, userID)
+}
+
+func (s *Store) gdprExportCRSScoreHistory(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportCRSScoreHistory, userID)
+}
+
+func (s *Store) gdprExportRemittanceRateAlerts(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportRemittanceRateAlerts, userID)
+}
+
+func (s *Store) gdprExportWikiPages(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportWikiPages, userID)
+}
+
+func (s *Store) gdprExportWikiRevisions(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportWikiRevisions, userID)
+}
+
+func (s *Store) gdprExportAIConversations(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportAIConversations, userID)
+}
+
+func (s *Store) gdprExportAIMessages(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportAIMessages, userID)
+}
+
+func (s *Store) gdprExportAIProjects(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportAIProjects, userID)
+}
+
+func (s *Store) gdprExportOAuthGrants(ctx context.Context, userID pgtype.UUID) ([]map[string]interface{}, error) {
+	return exportJSONSlice(ctx, s.read.GdprExportOAuthGrants, userID)
+}
