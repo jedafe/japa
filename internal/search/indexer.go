@@ -1030,6 +1030,27 @@ type languageTestReqRow struct {
 	isJapabotIndexed   bool
 }
 
+// indexerUUIDString renders a pgtype.UUID in the canonical hyphenated form
+// — identical to the text representation pgx produced when scanning uuid
+// columns straight into strings.
+func indexerUUIDString(u pgtype.UUID) string {
+	if !u.Valid {
+		return ""
+	}
+	b := u.Bytes
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// nullableUUIDString renders a possibly-invalid uuid as a string pointer —
+// nil for NULL, matching the original scan-into-*string shape.
+func nullableUUIDString(u pgtype.UUID) *string {
+	if !u.Valid {
+		return nil
+	}
+	s := indexerUUIDString(u)
+	return &s
+}
+
 // fetchLanguageTestRequirement reads a single requirement row joined with
 // its language_tests parent. Uses the pool directly because the
 // languagetesthub feature has no sqlc-generated queries.
@@ -1042,20 +1063,11 @@ func (ix *Indexer) fetchLanguageTestRequirement(ctx context.Context, reqID [16]b
 
 	var r languageTestReqRow
 
-	var visaCategory *string
+	var ltID pgtype.UUID
+	copy(ltID.Bytes[:], reqID[:])
+	ltID.Valid = true
 
-	err = conn.QueryRow(ctx, `
-		SELECT r.id, lt.slug, lt.name,
-		       r.minimum_score, r.destination_space_id,
-		       r.visa_category, r.status, r.is_japabot_indexed
-		FROM language_test_requirements r
-		JOIN language_tests lt ON lt.id = r.test_id
-		WHERE r.id = $1
-	`, reqID).Scan(
-		&r.id, &r.testSlug, &r.testName,
-		&r.minimumScore, &r.destinationSpaceID,
-		&visaCategory, &r.status, &r.isJapabotIndexed,
-	)
+	gr, err := gen.New(conn).GetLanguageTestReqIndexRow(ctx, ltID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -1064,9 +1076,16 @@ func (ix *Indexer) fetchLanguageTestRequirement(ctx context.Context, reqID [16]b
 		return nil, err
 	}
 
-	if visaCategory != nil {
-		r.visaCategory = *visaCategory
+	r.id = indexerUUIDString(gr.ID)
+	r.testSlug = gr.Slug
+	r.testName = gr.Name
+	r.minimumScore = gr.MinimumScore
+	r.destinationSpaceID = indexerUUIDString(gr.DestinationSpaceID)
+	if gr.VisaCategory != nil {
+		r.visaCategory = *gr.VisaCategory
 	}
+	r.status = gr.Status
+	r.isJapabotIndexed = gr.IsJapabotIndexed
 
 	return &r, nil
 }
@@ -1092,7 +1111,6 @@ func (ix *Indexer) DeleteDocument(ctx context.Context, indexName string, id [16]
 
 	return nil
 }
-
 
 // ---------------------------------------------------------------------------
 // Scholarships (§73, ADR-112) — finder text search documents.
@@ -2018,26 +2036,11 @@ func (ix *Indexer) IndexPofRequirement(ctx context.Context, reqID [16]byte) erro
 		return errors.New("search:index: no database pool for pof_requirements fetch")
 	}
 
-	var (
-		id        string
-		destID    string
-		destName  *string
-		visaType  string
-		label     string
-		currency  string
-		notes     *string
-		status    string
-		indexable bool
-	)
+	var xID pgtype.UUID
+	copy(xID.Bytes[:], reqID[:])
+	xID.Valid = true
 
-	err := ix.pool.Reader.QueryRow(ctx, `
-		SELECT p.id, p.destination_space_id, s.name, p.visa_type,
-		       p.program_label, p.currency, p.notes, p.status,
-		       (p.is_japabot_indexed AND p.status = 'published' AND p.is_active)
-		FROM pof_requirements p
-		LEFT JOIN spaces s ON s.id = p.destination_space_id
-		WHERE p.id = $1`, reqID).Scan(
-		&id, &destID, &destName, &visaType, &label, &currency, &notes, &status, &indexable)
+	gr, err := gen.New(ix.pool.Reader).GetPofRequirementIndexRow(ctx, xID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ix.DeleteDocument(ctx, IndexPofRequirements, reqID)
@@ -2046,9 +2049,22 @@ func (ix *Indexer) IndexPofRequirement(ctx context.Context, reqID [16]byte) erro
 		return fmt.Errorf("fetching pof_requirement for index: %w", err)
 	}
 
-	if !indexable {
+	// The boolean expression is non-nullable in practice — every operand
+	// column is NOT NULL — but sqlc erases nullability through the derived
+	// expression; a NULL row would have errored the original scan, so a nil
+	// here is treated as non-indexable, the safest degeneration.
+	if gr.Indexable == nil || !*gr.Indexable {
 		return ix.DeleteDocument(ctx, IndexPofRequirements, reqID)
 	}
+
+	id := indexerUUIDString(gr.ID)
+	destID := indexerUUIDString(gr.DestinationSpaceID)
+	destName := gr.Name
+	visaType := gr.VisaType
+	label := gr.ProgramLabel
+	currency := gr.Currency
+	notes := gr.Notes
+	status := gr.Status
 
 	doc := pofRequirementDocument{
 		ID:                 id,
@@ -2104,25 +2120,11 @@ func (ix *Indexer) IndexEcaGuide(ctx context.Context, guideID [16]byte) error {
 		return errors.New("search:index: no database pool for eca_guides fetch")
 	}
 
-	var (
-		id, destID         string
-		destName, provSlug *string
-		provName           *string
-		purpose            string
-		timeline, fee      *string
-		status             string
-		indexable          bool
-	)
+	var xID pgtype.UUID
+	copy(xID.Bytes[:], guideID[:])
+	xID.Valid = true
 
-	err := ix.pool.Reader.QueryRow(ctx, `
-		SELECT g.id, g.destination_space_id, s.name, p.slug, p.name,
-		       g.purpose, g.timeline_estimate, g.fee_estimate, g.status,
-		       (g.is_japabot_indexed AND g.status = 'published' AND g.is_active)
-		FROM eca_guides g
-		LEFT JOIN spaces s ON s.id = g.destination_space_id
-		LEFT JOIN eca_providers p ON p.id = g.provider_id
-		WHERE g.id = $1`, guideID).Scan(
-		&id, &destID, &destName, &provSlug, &provName, &purpose, &timeline, &fee, &status, &indexable)
+	gr, err := gen.New(ix.pool.Reader).GetEcaGuideIndexRow(ctx, xID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ix.DeleteDocument(ctx, IndexEcaGuides, guideID)
@@ -2131,9 +2133,19 @@ func (ix *Indexer) IndexEcaGuide(ctx context.Context, guideID [16]byte) error {
 		return fmt.Errorf("fetching eca_guide for index: %w", err)
 	}
 
-	if !indexable {
+	if gr.Indexable == nil || !*gr.Indexable {
 		return ix.DeleteDocument(ctx, IndexEcaGuides, guideID)
 	}
+
+	id := indexerUUIDString(gr.ID)
+	destID := indexerUUIDString(gr.DestinationSpaceID)
+	destName := gr.Name
+	provSlug := gr.Slug
+	provName := gr.Name_2
+	purpose := gr.Purpose
+	timeline := gr.TimelineEstimate
+	fee := gr.FeeEstimate
+	status := gr.Status
 
 	doc := ecaGuideDocument{
 		ID:                 id,
@@ -2199,22 +2211,11 @@ func (ix *Indexer) IndexSopSample(ctx context.Context, sampleID [16]byte) error 
 		return errors.New("search:index: no database pool for sop_samples fetch")
 	}
 
-	var (
-		id, destID      string
-		destName, field *string
-		level, title    string
-		body, status    string
-		indexable       bool
-	)
+	var xID pgtype.UUID
+	copy(xID.Bytes[:], sampleID[:])
+	xID.Valid = true
 
-	err := ix.pool.Reader.QueryRow(ctx, `
-		SELECT p.id, p.destination_space_id, s.name, p.program_level,
-		       p.field_of_study, p.title, p.body, p.status,
-		       (p.is_japabot_indexed AND p.status = 'published')
-		FROM sop_samples p
-		LEFT JOIN spaces s ON s.id = p.destination_space_id
-		WHERE p.id = $1`, sampleID).Scan(
-		&id, &destID, &destName, &level, &field, &title, &body, &status, &indexable)
+	gr, err := gen.New(ix.pool.Reader).GetSopSampleIndexRow(ctx, xID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ix.DeleteDocument(ctx, IndexSopSamples, sampleID)
@@ -2223,9 +2224,18 @@ func (ix *Indexer) IndexSopSample(ctx context.Context, sampleID [16]byte) error 
 		return fmt.Errorf("fetching sop_sample for index: %w", err)
 	}
 
-	if !indexable {
+	if gr.Indexable == nil || !*gr.Indexable {
 		return ix.DeleteDocument(ctx, IndexSopSamples, sampleID)
 	}
+
+	id := indexerUUIDString(gr.ID)
+	destID := indexerUUIDString(gr.DestinationSpaceID)
+	destName := gr.Name
+	level := gr.ProgramLevel
+	field := gr.FieldOfStudy
+	title := gr.Title
+	body := gr.Body
+	status := gr.Status
 
 	doc := sopSampleDocument{
 		ID:                 id,
@@ -2286,34 +2296,11 @@ func (ix *Indexer) IndexCredentialPathway(ctx context.Context, pathwayID [16]byt
 		return errors.New("search:index: no database pool for credential_pathways fetch")
 	}
 
-	var (
-		id, profID, destID string
-		issID              *string
-		profSlug, profName string
-		issName, destName  *string
-		regBody, pathType  string
-		timeline           *string
-		status             string
-		indexable          bool
-	)
+	var xID pgtype.UUID
+	copy(xID.Bytes[:], pathwayID[:])
+	xID.Valid = true
 
-	err := ix.pool.Reader.QueryRow(ctx, `
-		SELECT p.id, p.profession_id, pr.slug, pr.name,
-		       p.issuing_space_id, iss.name,
-		       p.destination_space_id, dst.name,
-		       p.regulatory_body, p.pathway_type, p.timeline_estimate,
-		       p.status,
-		       (p.is_japabot_indexed AND p.status = 'published' AND p.is_active)
-		FROM credential_pathways p
-		JOIN credential_professions pr ON pr.id = p.profession_id
-		LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-		LEFT JOIN spaces dst ON dst.id = p.destination_space_id
-		WHERE p.id = $1`, pathwayID).Scan(
-		&id, &profID, &profSlug, &profName,
-		&issID, &issName,
-		&destID, &destName,
-		&regBody, &pathType, &timeline,
-		&status, &indexable)
+	gr, err := gen.New(ix.pool.Reader).GetCredentialPathwayIndexRow(ctx, xID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ix.DeleteDocument(ctx, IndexCredentialPathways, pathwayID)
@@ -2322,9 +2309,22 @@ func (ix *Indexer) IndexCredentialPathway(ctx context.Context, pathwayID [16]byt
 		return fmt.Errorf("fetching credential_pathway for index: %w", err)
 	}
 
-	if !indexable {
+	if gr.Indexable == nil || !*gr.Indexable {
 		return ix.DeleteDocument(ctx, IndexCredentialPathways, pathwayID)
 	}
+
+	id := indexerUUIDString(gr.ID)
+	profID := indexerUUIDString(gr.ProfessionID)
+	profSlug := gr.Slug
+	profName := gr.Name
+	issID := nullableUUIDString(gr.IssuingSpaceID)
+	issName := gr.IssuingSpaceName
+	destID := indexerUUIDString(gr.DestinationSpaceID)
+	destName := gr.DestinationSpaceName
+	regBody := gr.RegulatoryBody
+	pathType := gr.PathwayType
+	timeline := gr.TimelineEstimate
+	status := gr.Status
 
 	doc := credentialPathwayDocument{
 		ID:                 id,
@@ -2395,30 +2395,11 @@ func (ix *Indexer) IndexHousingGuide(ctx context.Context, guideID [16]byte) erro
 		return errors.New("search:index: no database pool for housing_guides fetch")
 	}
 
-	var (
-		id, destID       string
-		destName         *string
-		cityID, cityName *string
-		accomType, tips  *string
-		scamCategories   []string
-		status           string
-		indexable        bool
-	)
+	var xID pgtype.UUID
+	copy(xID.Bytes[:], guideID[:])
+	xID.Valid = true
 
-	err := ix.pool.Reader.QueryRow(ctx, `
-		SELECT g.id, g.destination_space_id, dst.name,
-		       g.city_space_id, cs.name,
-		       g.accommodation_type, g.scam_categories, g.tips,
-		       g.status,
-		       (g.is_japabot_indexed AND g.status = 'published' AND g.is_active)
-		FROM housing_guides g
-		LEFT JOIN spaces dst ON dst.id = g.destination_space_id
-		LEFT JOIN spaces cs ON cs.id = g.city_space_id
-		WHERE g.id = $1`, guideID).Scan(
-		&id, &destID, &destName,
-		&cityID, &cityName,
-		&accomType, &scamCategories, &tips,
-		&status, &indexable)
+	gr, err := gen.New(ix.pool.Reader).GetHousingGuideIndexRow(ctx, xID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ix.DeleteDocument(ctx, IndexHousingGuides, guideID)
@@ -2427,9 +2408,19 @@ func (ix *Indexer) IndexHousingGuide(ctx context.Context, guideID [16]byte) erro
 		return fmt.Errorf("fetching housing_guide for index: %w", err)
 	}
 
-	if !indexable {
+	if gr.Indexable == nil || !*gr.Indexable {
 		return ix.DeleteDocument(ctx, IndexHousingGuides, guideID)
 	}
+
+	id := indexerUUIDString(gr.ID)
+	destID := indexerUUIDString(gr.DestinationSpaceID)
+	destName := gr.DestinationSpaceName
+	cityID := nullableUUIDString(gr.CitySpaceID)
+	cityName := gr.CitySpaceName
+	accomType := gr.AccommodationType
+	scamCategories := gr.ScamCategories
+	tips := gr.Tips
+	status := gr.Status
 
 	doc := housingGuideDocument{
 		ID:                 id,
