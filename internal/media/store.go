@@ -526,10 +526,7 @@ type ScanMediaRow struct {
 // UpdateMediaStoragePath updates the storage path for a media item.
 // Used after video processing to point to the new file location.
 func (s *Store) UpdateMediaStoragePath(ctx context.Context, id pgtype.UUID, storagePath string) error {
-	_, err := s.writePool.Exec(ctx, `
-		UPDATE media SET storage_path = $1 WHERE id = $2 AND deleted_at IS NULL
-	`, storagePath, id)
-	if err != nil {
+	if err := s.write.UpdateMediaStoragePath(ctx, gen.UpdateMediaStoragePathParams{StoragePath: storagePath, ID: id}); err != nil {
 		return fmt.Errorf("updating media storage path: %w", err)
 	}
 
@@ -569,19 +566,37 @@ func (s *Store) ListMediaForOptimization(ctx context.Context, params gen.ListMed
 	return rows, nil
 }
 
+// uuidBytesToPgtype converts the scan pipeline's raw 16-byte UUID form into
+// the pgtype wrapper sqlc-generated queries bind.
+func uuidBytesToPgtype(b []byte) (pgtype.UUID, error) {
+	var u pgtype.UUID
+	if len(b) != 16 {
+		return u, fmt.Errorf("uuid byte length %d", len(b))
+	}
+	copy(u.Bytes[:], b)
+	u.Valid = true
+	return u, nil
+}
+
 // GetMediaForScan retrieves a media item by ID for the background virus
 // scan worker.
 func (s *Store) GetMediaForScan(ctx context.Context, mediaID []byte) (ScanMediaRow, error) {
 	var row ScanMediaRow
 
-	err := s.readPool.QueryRow(ctx, `
-		SELECT storage_bucket, storage_path, original_filename, uploader_user_id::text
-		FROM media
-		WHERE id = $1 AND deleted_at IS NULL
-	`, mediaID).Scan(&row.StorageBucket, &row.StoragePath, &row.OriginalFilename, &row.UploaderUserID)
+	uid, err := uuidBytesToPgtype(mediaID)
 	if err != nil {
 		return ScanMediaRow{}, fmt.Errorf("getting media for scan: %w", err)
 	}
+
+	gr, err := s.read.GetMediaForScan(ctx, uid)
+	if err != nil {
+		return ScanMediaRow{}, fmt.Errorf("getting media for scan: %w", err)
+	}
+
+	row.StorageBucket = gr.StorageBucket
+	row.StoragePath = gr.StoragePath
+	row.OriginalFilename = gr.OriginalFilename
+	row.UploaderUserID = gr.UploaderUserID
 
 	return row, nil
 }
@@ -589,10 +604,12 @@ func (s *Store) GetMediaForScan(ctx context.Context, mediaID []byte) (ScanMediaR
 // ConfirmMediaByID marks a media item as confirmed.
 // Used by the background scan processor after a clean virus scan.
 func (s *Store) ConfirmMediaByID(ctx context.Context, mediaID []byte) error {
-	_, err := s.writePool.Exec(ctx, `
-		UPDATE media SET confirmed = true WHERE id = $1 AND deleted_at IS NULL
-	`, mediaID)
+	uid, err := uuidBytesToPgtype(mediaID)
 	if err != nil {
+		return fmt.Errorf("confirming media by ID: %w", err)
+	}
+
+	if err := s.write.ConfirmLiveMedia(ctx, uid); err != nil {
 		return fmt.Errorf("confirming media by ID: %w", err)
 	}
 
@@ -602,13 +619,12 @@ func (s *Store) ConfirmMediaByID(ctx context.Context, mediaID []byte) error {
 // RejectMediaByID soft-deletes a media item and logs the virus name.
 // Used by the background scan processor when ClamAV detects malware.
 func (s *Store) RejectMediaByID(ctx context.Context, mediaID []byte, virusName string) error {
-	_, err := s.writePool.Exec(ctx, `
-		UPDATE media
-		SET deleted_at = now(),
-		    alt_text = coalesce(alt_text, '') || ' [REJECTED: ' || $2 || ']'
-		WHERE id = $1 AND deleted_at IS NULL
-	`, mediaID, virusName)
+	uid, err := uuidBytesToPgtype(mediaID)
 	if err != nil {
+		return fmt.Errorf("rejecting media by ID: %w", err)
+	}
+
+	if err := s.write.RejectMediaByIDAndVirus(ctx, gen.RejectMediaByIDAndVirusParams{VirusName: &virusName, ID: uid}); err != nil {
 		return fmt.Errorf("rejecting media by ID: %w", err)
 	}
 
@@ -618,13 +634,12 @@ func (s *Store) RejectMediaByID(ctx context.Context, mediaID []byte, virusName s
 // QuarantineMedia marks a media item as quarantined.
 // This allows admins to review false positives before permanent removal.
 func (s *Store) QuarantineMedia(ctx context.Context, mediaID []byte, reason string) error {
-	_, err := s.writePool.Exec(ctx, `
-		UPDATE media
-		SET quarantine_reason = $2,
-		    quarantined_at = now()
-		WHERE id = $1 AND deleted_at IS NULL
-	`, mediaID, reason)
+	uid, err := uuidBytesToPgtype(mediaID)
 	if err != nil {
+		return fmt.Errorf("quarantining media by ID: %w", err)
+	}
+
+	if err := s.write.QuarantineMediaByID(ctx, gen.QuarantineMediaByIDParams{Reason: &reason, ID: uid}); err != nil {
 		return fmt.Errorf("quarantining media by ID: %w", err)
 	}
 
@@ -709,28 +724,30 @@ func (s *Store) ListQuarantined(ctx context.Context, limit, offset int32) ([]Qua
 
 // GetQuarantinedMedia returns a single quarantined media item by ID.
 func (s *Store) GetQuarantinedMedia(ctx context.Context, mediaID pgtype.UUID) (QuarantinedMedia, error) {
-	var m QuarantinedMedia
-
-	err := s.readPool.QueryRow(ctx, `
-		SELECT id, uploader_user_id, original_filename, mime_type,
-		       file_size_bytes, width_px, height_px, duration_secs, storage_path,
-		       storage_bucket, alt_text, caption, confirmed, deleted_at,
-		       quarantine_reason, quarantined_at, reviewed_by, reviewed_at,
-		       created_at
-		FROM media
-		WHERE id = $1
-		  AND quarantine_reason IS NOT NULL
-		  AND deleted_at IS NULL
-	`, mediaID).Scan(
-		&m.ID, &m.UploaderUserID, &m.OriginalFilename, &m.MimeType,
-		&m.FileSizeBytes, &m.WidthPx, &m.HeightPx, &m.DurationSecs, &m.StoragePath,
-		&m.StorageBucket, &m.AltText, &m.Caption, &m.Confirmed, &m.DeletedAt,
-		&m.QuarantineReason, &m.QuarantinedAt, &m.ReviewedBy, &m.ReviewedAt,
-		&m.CreatedAt,
-	)
+	gr, err := s.read.GetQuarantinedMediaRow(ctx, mediaID)
 	if err != nil {
 		return QuarantinedMedia{}, fmt.Errorf("getting quarantined media: %w", err)
 	}
 
-	return m, nil
+	return QuarantinedMedia{
+		ID:               gr.ID,
+		UploaderUserID:   gr.UploaderUserID,
+		OriginalFilename: gr.OriginalFilename,
+		MimeType:         gr.MimeType,
+		FileSizeBytes:    gr.FileSizeBytes,
+		WidthPx:          gr.WidthPx,
+		HeightPx:         gr.HeightPx,
+		DurationSecs:     gr.DurationSecs,
+		StoragePath:      gr.StoragePath,
+		StorageBucket:    gr.StorageBucket,
+		AltText:          gr.AltText,
+		Caption:          gr.Caption,
+		Confirmed:        gr.Confirmed,
+		DeletedAt:        gr.DeletedAt,
+		QuarantineReason: gr.QuarantineReason,
+		QuarantinedAt:    gr.QuarantinedAt,
+		ReviewedBy:       gr.ReviewedBy,
+		ReviewedAt:       gr.ReviewedAt,
+		CreatedAt:        gr.CreatedAt,
+	}, nil
 }

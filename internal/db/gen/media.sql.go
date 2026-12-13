@@ -114,6 +114,17 @@ func (q *Queries) ClearMediaMissingByObject(ctx context.Context, arg ClearMediaM
 	return err
 }
 
+const confirmLiveMedia = `-- name: ConfirmLiveMedia :exec
+UPDATE media SET confirmed = true WHERE id = $1 AND deleted_at IS NULL
+`
+
+// Scan-path confirmation — unlike ConfirmMedia, refuses to confirm a
+// soft-deleted row.
+func (q *Queries) ConfirmLiveMedia(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, confirmLiveMedia, id)
+	return err
+}
+
 const confirmMedia = `-- name: ConfirmMedia :exec
 
 UPDATE media SET confirmed = true WHERE id = $1
@@ -464,6 +475,92 @@ func (q *Queries) GetMediaByStoragePath(ctx context.Context, storagePath string)
 		&i.RejectedAt,
 		&i.Flagged,
 		&i.MissingAt,
+	)
+	return i, err
+}
+
+const getMediaForScan = `-- name: GetMediaForScan :one
+SELECT storage_bucket, storage_path, original_filename, uploader_user_id::text AS uploader_user_id
+FROM media
+WHERE id = $1 AND deleted_at IS NULL
+`
+
+type GetMediaForScanRow struct {
+	StorageBucket    string `json:"storage_bucket"`
+	StoragePath      string `json:"storage_path"`
+	OriginalFilename string `json:"original_filename"`
+	UploaderUserID   string `json:"uploader_user_id"`
+}
+
+func (q *Queries) GetMediaForScan(ctx context.Context, id pgtype.UUID) (GetMediaForScanRow, error) {
+	row := q.db.QueryRow(ctx, getMediaForScan, id)
+	var i GetMediaForScanRow
+	err := row.Scan(
+		&i.StorageBucket,
+		&i.StoragePath,
+		&i.OriginalFilename,
+		&i.UploaderUserID,
+	)
+	return i, err
+}
+
+const getQuarantinedMediaRow = `-- name: GetQuarantinedMediaRow :one
+SELECT id, uploader_user_id, original_filename, mime_type,
+       file_size_bytes, width_px, height_px, duration_secs, storage_path,
+       storage_bucket, alt_text, caption, confirmed, deleted_at,
+       quarantine_reason, quarantined_at, reviewed_by, reviewed_at,
+       created_at
+FROM media
+WHERE id = $1
+  AND quarantine_reason IS NOT NULL
+  AND deleted_at IS NULL
+`
+
+type GetQuarantinedMediaRowRow struct {
+	ID               pgtype.UUID        `json:"id"`
+	UploaderUserID   pgtype.UUID        `json:"uploader_user_id"`
+	OriginalFilename string             `json:"original_filename"`
+	MimeType         string             `json:"mime_type"`
+	FileSizeBytes    int64              `json:"file_size_bytes"`
+	WidthPx          *int32             `json:"width_px"`
+	HeightPx         *int32             `json:"height_px"`
+	DurationSecs     pgtype.Numeric     `json:"duration_secs"`
+	StoragePath      string             `json:"storage_path"`
+	StorageBucket    string             `json:"storage_bucket"`
+	AltText          *string            `json:"alt_text"`
+	Caption          *string            `json:"caption"`
+	Confirmed        bool               `json:"confirmed"`
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	QuarantineReason *string            `json:"quarantine_reason"`
+	QuarantinedAt    pgtype.Timestamptz `json:"quarantined_at"`
+	ReviewedBy       pgtype.UUID        `json:"reviewed_by"`
+	ReviewedAt       pgtype.Timestamptz `json:"reviewed_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) GetQuarantinedMediaRow(ctx context.Context, id pgtype.UUID) (GetQuarantinedMediaRowRow, error) {
+	row := q.db.QueryRow(ctx, getQuarantinedMediaRow, id)
+	var i GetQuarantinedMediaRowRow
+	err := row.Scan(
+		&i.ID,
+		&i.UploaderUserID,
+		&i.OriginalFilename,
+		&i.MimeType,
+		&i.FileSizeBytes,
+		&i.WidthPx,
+		&i.HeightPx,
+		&i.DurationSecs,
+		&i.StoragePath,
+		&i.StorageBucket,
+		&i.AltText,
+		&i.Caption,
+		&i.Confirmed,
+		&i.DeletedAt,
+		&i.QuarantineReason,
+		&i.QuarantinedAt,
+		&i.ReviewedBy,
+		&i.ReviewedAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -1575,7 +1672,7 @@ func (q *Queries) UpdateMediaStorage(ctx context.Context, arg UpdateMediaStorage
 }
 
 const updateMediaStoragePath = `-- name: UpdateMediaStoragePath :exec
-UPDATE media SET storage_path = $1 WHERE id = $2
+UPDATE media SET storage_path = $1 WHERE id = $2 AND deleted_at IS NULL
 `
 
 type UpdateMediaStoragePathParams struct {

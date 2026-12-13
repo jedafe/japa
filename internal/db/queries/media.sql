@@ -65,7 +65,7 @@ WHERE id = @id
  AND deleted_at IS NULL;
 
 -- name: UpdateMediaStoragePath :exec
-UPDATE media SET storage_path = @storage_path WHERE id = @id;
+UPDATE media SET storage_path = @storage_path WHERE id = @id AND deleted_at IS NULL;
 
 -- name: SoftDeleteMedia :exec
 -- Admin delete — no ownership filter (gated by media.delete_any).
@@ -424,3 +424,24 @@ FROM media
 WHERE deleted_at IS NULL AND id > @after_id
 ORDER BY id ASC
 LIMIT @row_limit;
+
+-- name: ConfirmLiveMedia :exec
+-- Scan-path confirmation — unlike ConfirmMedia, refuses to confirm a
+-- soft-deleted row.
+UPDATE media SET confirmed = true WHERE id = @id AND deleted_at IS NULL;
+
+-- name: GetMediaForScan :one
+SELECT storage_bucket, storage_path, original_filename, uploader_user_id::text AS uploader_user_id
+FROM media
+WHERE id = @id AND deleted_at IS NULL;
+
+-- name: GetQuarantinedMediaRow :one
+SELECT id, uploader_user_id, original_filename, mime_type,
+       file_size_bytes, width_px, height_px, duration_secs, storage_path,
+       storage_bucket, alt_text, caption, confirmed, deleted_at,
+       quarantine_reason, quarantined_at, reviewed_by, reviewed_at,
+       created_at
+FROM media
+WHERE id = @id
+  AND quarantine_reason IS NOT NULL
+  AND deleted_at IS NULL;
