@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Requirement statuses.
@@ -65,150 +66,128 @@ type RequirementRow struct {
 	UpdatedAt            pgtype.Timestamptz
 }
 
-const reqSelect = `
-	SELECT p.id, p.destination_space_id, s.name, s.geo_code,
-	       p.visa_type, p.program_label, p.amount_schedule, p.currency,
-	       p.funds_must_be_liquid, p.accepted_proof, p.notes,
-	       p.effective_date, p.source_url, p.source_url_last_checked,
-	       p.status, p.is_active, p.ai_generated, p.hitl_reviewed_at,
-	       p.is_japabot_indexed, p.created_at, p.updated_at
-	FROM pof_requirements p
-	LEFT JOIN spaces s ON s.id = p.destination_space_id`
-
-func scanRequirements(rows pgx.Rows) ([]RequirementRow, error) {
-	var out []RequirementRow
-
-	for rows.Next() {
-		var r RequirementRow
-		if err := rows.Scan(&r.ID, &r.DestinationSpaceID, &r.DestinationSpaceName, &r.DestinationSpaceCode,
-			&r.VisaType, &r.ProgramLabel, &r.AmountSchedule, &r.Currency,
-			&r.FundsMustBeLiquid, &r.AcceptedProof, &r.Notes,
-			&r.EffectiveDate, &r.SourceURL, &r.SourceURLLastChecked,
-			&r.Status, &r.IsActive, &r.AIGenerated, &r.HITLReviewedAt,
-			&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt); err != nil {
-			return nil, err
-		}
-
-		out = append(out, r)
+func requirementsFromGen(rows []gen.ListPublishedPofRequirementsRow) []RequirementRow {
+	out := make([]RequirementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, requirementRowFields(
+			row.ID, row.DestinationSpaceID, row.Name, row.GeoCode,
+			row.VisaType, row.ProgramLabel, row.AmountSchedule, row.Currency,
+			row.FundsMustBeLiquid, row.AcceptedProof, row.Notes,
+			row.EffectiveDate, row.SourceUrl, row.SourceUrlLastChecked,
+			row.Status, row.IsActive, row.AiGenerated, row.HitlReviewedAt,
+			row.IsJapabotIndexed, row.CreatedAt, row.UpdatedAt))
 	}
 
-	return out, rows.Err()
+	return out
+}
+
+func requirementRowFields(
+	id, destSpaceID pgtype.UUID, name, geoCode *string,
+	visaType, programLabel string, amountSchedule []byte, currency string,
+	liquid bool, acceptedProof []byte, notes *string,
+	effectiveDate pgtype.Date, sourceURL *string, lastChecked pgtype.Date,
+	status string, isActive bool, aiGenerated bool, hitlReviewedAt pgtype.Timestamptz,
+	japabotIndexed *bool, createdAt, updatedAt pgtype.Timestamptz,
+) RequirementRow {
+	// The scan targets are pgtype.Bool/bool — non-null columns decode
+	// identically; a null is_japabot_indexed reads false as it did in the
+	// original scan-into-bool shape (which errored — unreachable in
+	// practice since every insert writes the column).
+	indexed := false
+	if japabotIndexed != nil {
+		indexed = *japabotIndexed
+	}
+
+	return RequirementRow{
+		ID: id, DestinationSpaceID: destSpaceID, DestinationSpaceName: name, DestinationSpaceCode: geoCode,
+		VisaType: visaType, ProgramLabel: programLabel, AmountSchedule: amountSchedule, Currency: currency,
+		FundsMustBeLiquid: pgtype.Bool{Bool: liquid, Valid: true}, AcceptedProof: acceptedProof, Notes: notes,
+		EffectiveDate: effectiveDate, SourceURL: sourceURL, SourceURLLastChecked: lastChecked,
+		Status: status, IsActive: pgtype.Bool{Bool: isActive, Valid: true}, AIGenerated: aiGenerated, HITLReviewedAt: hitlReviewedAt,
+		IsJapabotIndexed: indexed, CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
 }
 
 // ListRequirements returns published, active requirements filtered by
 // destination and/or visa type. Public.
 func (s *Store) ListRequirements(ctx context.Context, destSpaceID pgtype.UUID, visaType string) ([]RequirementRow, error) {
-	q := reqSelect + ` WHERE p.status = 'published' AND p.is_active`
-
-	args := []any{}
-	if destSpaceID.Valid {
-		args = append(args, destSpaceID)
-		q += ` AND p.destination_space_id = $` + n(len(args))
-	}
-
-	if visaType != "" {
-		args = append(args, visaType)
-		q += ` AND p.visa_type = $` + n(len(args))
-	}
-
-	q += ` ORDER BY s.name, p.visa_type, p.program_label`
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).ListPublishedPofRequirements(ctx, gen.ListPublishedPofRequirementsParams{
+		DestinationSpaceID: destSpaceID,
+		VisaType:           visaType,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	defer rows.Close()
-
-	return scanRequirements(rows)
+	return requirementsFromGen(rows), nil
 }
 
 // DistinctVisaTypes returns the visa types present for a destination —
 // filter options for the UI (Rule 16: options come from the API).
 func (s *Store) DistinctVisaTypes(ctx context.Context, destSpaceID pgtype.UUID) ([]string, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT DISTINCT visa_type FROM pof_requirements
-		WHERE status = 'published' AND is_active AND destination_space_id = $1
-		ORDER BY visa_type`, destSpaceID)
+	out, err := gen.New(s.pool.Reader).DistinctPofVisaTypes(ctx, destSpaceID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var out []string
-
-	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
-		}
-
-		out = append(out, v)
-	}
-
-	return out, rows.Err()
+	return out, nil
 }
 
 // AdminListRequirements returns requirements in any status (admin).
 // q matches program_label/visa_type (ILIKE); sort+order select a
 // whitelisted column — unknown keys fall back to updated_at DESC.
 func (s *Store) AdminListRequirements(ctx context.Context, destSpaceID pgtype.UUID, visaType, status, q, sort, order string, page, limit int32) ([]RequirementRow, int64, error) {
-	where := ` WHERE true`
-	args := []any{}
-
-	add := func(cond string, v any) {
-		args = append(args, v)
-		where += ` AND ` + cond + ` = $` + n(len(args))
-	}
-	if destSpaceID.Valid {
-		add(`p.destination_space_id`, destSpaceID)
-	}
-
-	if visaType != "" {
-		add(`p.visa_type`, visaType)
-	}
-
-	if status != "" {
-		add(`p.status`, status)
-	}
-
-	if q != "" {
-		args = append(args, q)
-		where += ` AND (p.program_label ILIKE '%' || $` + n(len(args)) + ` || '%' OR p.visa_type ILIKE '%' || $` + n(len(args)) + ` || '%')`
-	}
-
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx,
-		`SELECT count(*) FROM pof_requirements p`+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-
-	// Sort: whitelist of allowed columns to prevent SQL injection via
-	// user-supplied sort param (geo-aware-tool-pattern.md admin list).
-	orderClause := "p.updated_at DESC"
-
-	if col, ok := adminSortColumn(sort); ok {
-		dir := "DESC"
-		if strings.EqualFold(order, "asc") {
-			dir = "ASC"
+	// Sort keys are whitelisted in Go before binding — unknown keys fall
+	// back to updated_at DESC, matching the original builder.
+	sortKey := ""
+	if _, ok := adminSortColumn(sort); ok {
+		sortKey = strings.ToLower(sort)
+		if sortKey == "destination_space_name" {
+			sortKey = "destination"
 		}
-
-		orderClause = col + " " + dir
 	}
 
-	args = append(args, limit, (page-1)*limit)
+	orderDir := "desc"
+	if strings.EqualFold(order, "asc") {
+		orderDir = "asc"
+	}
 
-	rows, err := s.pool.Reader.Query(ctx,
-		reqSelect+where+` ORDER BY `+orderClause+` LIMIT $`+n(len(args)-1)+` OFFSET $`+n(len(args)), args...)
+	total, err := gen.New(s.pool.Reader).AdminCountPofRequirements(ctx, gen.AdminCountPofRequirementsParams{
+		DestinationSpaceID: destSpaceID,
+		VisaType:           visaType,
+		Status:             status,
+		Q:                  q,
+	})
 	if err != nil {
 		return nil, 0, err
 	}
 
-	defer rows.Close()
+	rows, err := gen.New(s.pool.Reader).AdminListPofRequirements(ctx, gen.AdminListPofRequirementsParams{
+		DestinationSpaceID: destSpaceID,
+		VisaType:           visaType,
+		Status:             status,
+		Q:                  q,
+		SortKey:            sortKey,
+		SortDir:            orderDir,
+		LimitRows:          limit,
+		OffsetRows:         (page - 1) * limit,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
 
-	reqs, err := scanRequirements(rows)
+	out := make([]RequirementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, requirementRowFields(
+			row.ID, row.DestinationSpaceID, row.Name, row.GeoCode,
+			row.VisaType, row.ProgramLabel, row.AmountSchedule, row.Currency,
+			row.FundsMustBeLiquid, row.AcceptedProof, row.Notes,
+			row.EffectiveDate, row.SourceUrl, row.SourceUrlLastChecked,
+			row.Status, row.IsActive, row.AiGenerated, row.HitlReviewedAt,
+			row.IsJapabotIndexed, row.CreatedAt, row.UpdatedAt))
+	}
 
-	return reqs, total, err
+	return out, total, nil
 }
 
 // adminSortColumn maps a user-supplied sort key to a qualified column
@@ -239,49 +218,70 @@ func adminSortColumn(key string) (string, bool) {
 
 // CreateRequirement inserts a requirement (admin).
 func (s *Store) CreateRequirement(ctx context.Context, r RequirementRow) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	err := s.pool.Writer.QueryRow(ctx, `
-		INSERT INTO pof_requirements
-		  (destination_space_id, visa_type, program_label, amount_schedule,
-		   currency, funds_must_be_liquid, accepted_proof, notes,
-		   effective_date, source_url, status, ai_generated)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12)
-		RETURNING id`,
-		r.DestinationSpaceID, r.VisaType, r.ProgramLabel, r.AmountSchedule,
-		r.Currency, r.FundsMustBeLiquid, r.AcceptedProof, r.Notes,
-		r.EffectiveDate, strOrEmpty(r.SourceURL), r.Status, r.AIGenerated).Scan(&id)
-
-	return id, err
+	return gen.New(s.pool.Writer).InsertPofRequirement(ctx, gen.InsertPofRequirementParams{
+		DestinationSpaceID: r.DestinationSpaceID,
+		VisaType:           r.VisaType,
+		ProgramLabel:       r.ProgramLabel,
+		AmountSchedule:     r.AmountSchedule,
+		Currency:           r.Currency,
+		FundsMustBeLiquid:  r.FundsMustBeLiquid.Bool,
+		AcceptedProof:      r.AcceptedProof,
+		Notes:              r.Notes,
+		EffectiveDate:      r.EffectiveDate,
+		SourceUrl:          strOrEmpty(r.SourceURL),
+		Status:             r.Status,
+		AiGenerated:        r.AIGenerated,
+	})
 }
 
 // UpdateRequirement applies a partial update (admin). Only non-nil fields
 // change; NULL JSONB fields are left untouched via COALESCE.
 func (s *Store) UpdateRequirement(ctx context.Context, id pgtype.UUID, r RequirementRow) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		UPDATE pof_requirements SET
-		  destination_space_id = COALESCE($13, destination_space_id),
-		  visa_type = COALESCE(NULLIF($2,''), visa_type),
-		  program_label = COALESCE(NULLIF($3,''), program_label),
-		  amount_schedule = COALESCE($4, amount_schedule),
-		  currency = COALESCE(NULLIF($5,''), currency),
-		  funds_must_be_liquid = COALESCE($6, funds_must_be_liquid),
-		  accepted_proof = COALESCE($7, accepted_proof),
-		  notes = COALESCE($8, notes),
-		  effective_date = COALESCE($9, effective_date),
-		  source_url = COALESCE($10, source_url),
-		  status = COALESCE(NULLIF($11,''), status),
-		  is_active = COALESCE($12, is_active),
-		  updated_at = now()
-		WHERE id = $1`,
-		id, r.VisaType, r.ProgramLabel, nullBytes(r.AmountSchedule),
-		r.Currency, r.FundsMustBeLiquid, nullBytes(r.AcceptedProof),
-		r.Notes, nullDate(r.EffectiveDate), r.SourceURL, r.Status, r.IsActive,
-		nullUUID(r.DestinationSpaceID))
+	// Nil-means-unchanged adapters: empty byte slices, invalid pgtype
+	// values, and empty strings all rode as NULL in the original — the
+	// COALESCE arms fell through and the column survived.
+	var liquid *bool
+	if r.FundsMustBeLiquid.Valid {
+		v := r.FundsMustBeLiquid.Bool
+		liquid = &v
+	}
+
+	var isActive *bool
+	if r.IsActive.Valid {
+		v := r.IsActive.Bool
+		isActive = &v
+	}
+
+	var amountSchedule []byte
+	if len(r.AmountSchedule) > 0 {
+		amountSchedule = r.AmountSchedule
+	}
+
+	var acceptedProof []byte
+	if len(r.AcceptedProof) > 0 {
+		acceptedProof = r.AcceptedProof
+	}
+
+	res, err := gen.New(s.pool.Writer).UpdatePofRequirement(ctx, gen.UpdatePofRequirementParams{
+		DestinationSpaceID: r.DestinationSpaceID,
+		VisaType:           r.VisaType,
+		ProgramLabel:       r.ProgramLabel,
+		AmountSchedule:     amountSchedule,
+		Currency:           r.Currency,
+		FundsMustBeLiquid:  liquid,
+		AcceptedProof:      acceptedProof,
+		Notes:              r.Notes,
+		EffectiveDate:      r.EffectiveDate,
+		SourceUrl:          r.SourceURL,
+		Status:             r.Status,
+		IsActive:           isActive,
+		ID:                 id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -292,16 +292,16 @@ func (s *Store) UpdateRequirement(ctx context.Context, id pgtype.UUID, r Require
 // review may be approved — re-approving published rows or resurrecting
 // rejected ones is rejected by the status guard.
 func (s *Store) ApproveRequirement(ctx context.Context, id, reviewerID pgtype.UUID, notes string) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		UPDATE pof_requirements
-		SET status = 'published', hitl_reviewed_by = $2, hitl_reviewed_at = now(),
-		    hitl_review_notes = NULLIF($3,''), updated_at = now()
-		WHERE id = $1 AND status IN ('draft','ai_draft','pending')`, id, reviewerID, notes)
+	res, err := gen.New(s.pool.Writer).ApprovePofRequirement(ctx, gen.ApprovePofRequirementParams{
+		HitlReviewedBy:  reviewerID,
+		HitlReviewNotes: notes,
+		ID:              id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -309,23 +309,6 @@ func (s *Store) ApproveRequirement(ctx context.Context, id, reviewerID pgtype.UU
 }
 
 // helpers — arg placeholders and nullable coercion
-
-func n(i int) string {
-	if i < 1 {
-		i = 1
-	}
-	// positional params are small ints; format without strconv import churn
-	digits := [4]byte{}
-
-	p := len(digits)
-	for i > 0 {
-		p--
-		digits[p] = byte('0' + i%10)
-		i /= 10
-	}
-
-	return string(digits[p:])
-}
 
 func strOrEmpty(s *string) string {
 	if s == nil {
@@ -335,63 +318,32 @@ func strOrEmpty(s *string) string {
 	return *s
 }
 
-func nullBytes(b []byte) any {
-	if len(b) == 0 {
-		return nil
-	}
-
-	return b
-}
-
-func nullDate(d pgtype.Date) any {
-	if !d.Valid {
-		return nil
-	}
-
-	return d
-}
-
-func nullUUID(u pgtype.UUID) any {
-	if !u.Valid {
-		return nil
-	}
-
-	return u
-}
-
 // GetRequirement returns a requirement by ID regardless of status
 // (admin detail view).
 func (s *Store) GetRequirement(ctx context.Context, id pgtype.UUID) (RequirementRow, error) {
-	rows, err := s.pool.Reader.Query(ctx, reqSelect+` WHERE p.id = $1`, id)
+	row, err := gen.New(s.pool.Reader).GetPofRequirementByID(ctx, id)
 	if err != nil {
 		return RequirementRow{}, err
 	}
 
-	defer rows.Close()
-
-	out, err := scanRequirements(rows)
-	if err != nil {
-		return RequirementRow{}, err
-	}
-
-	if len(out) == 0 {
-		return RequirementRow{}, pgx.ErrNoRows
-	}
-
-	return out[0], nil
+	return requirementRowFields(
+		row.ID, row.DestinationSpaceID, row.Name, row.GeoCode,
+		row.VisaType, row.ProgramLabel, row.AmountSchedule, row.Currency,
+		row.FundsMustBeLiquid, row.AcceptedProof, row.Notes,
+		row.EffectiveDate, row.SourceUrl, row.SourceUrlLastChecked,
+		row.Status, row.IsActive, row.AiGenerated, row.HitlReviewedAt,
+		row.IsJapabotIndexed, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // DeleteRequirement removes a non-published requirement. Published rows
 // are protected — they feed the public calculator.
 func (s *Store) DeleteRequirement(ctx context.Context, id pgtype.UUID) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		DELETE FROM pof_requirements
-		WHERE id = $1 AND status IN ('draft','ai_draft','pending','rejected')`, id)
+	res, err := gen.New(s.pool.Writer).DeletePofRequirement(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -402,16 +354,16 @@ func (s *Store) DeleteRequirement(ctx context.Context, id pgtype.UUID) error {
 // Published rows are protected — a live requirement is withdrawn via
 // is_active, not rejected back into the review queue.
 func (s *Store) RejectRequirement(ctx context.Context, id, reviewerID pgtype.UUID, notes string) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		UPDATE pof_requirements
-		SET status = 'rejected', hitl_reviewed_by = $2, hitl_reviewed_at = now(),
-		    hitl_review_notes = NULLIF($3,''), updated_at = now()
-		WHERE id = $1 AND status IN ('draft','ai_draft','pending')`, id, reviewerID, notes)
+	res, err := gen.New(s.pool.Writer).RejectPofRequirement(ctx, gen.RejectPofRequirementParams{
+		HitlReviewedBy:  reviewerID,
+		HitlReviewNotes: notes,
+		ID:              id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
