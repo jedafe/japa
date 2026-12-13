@@ -391,23 +391,23 @@ func (s *Service) ResolveTargetUser(ctx context.Context, entityType string, enti
 		return entityID, true, nil
 	}
 
-	var query string
+	// The per-type owner probes unroll into generated queries — the scan
+	// target is pgtype.UUID directly, byte-identical to the manual [16]byte
+	// assembly the raw scan performed.
+	resolve := map[string]func(context.Context, pgtype.UUID) (pgtype.UUID, error){
+		EntityTypeContent:    s.read.ReportTargetContentAuthorID,
+		EntityTypeComment:    s.read.ReportTargetCommentAuthorID,
+		EntityTypeMessage:    s.read.ReportTargetMessageSenderID,
+		EntityTypeForumReply: s.read.ReportTargetForumReplyAuthorID,
+	}
 
-	switch entityType {
-	case EntityTypeContent:
-		query = `SELECT author_id FROM contents WHERE id = $1`
-	case EntityTypeComment:
-		query = `SELECT author_user_id FROM comments WHERE id = $1`
-	case EntityTypeMessage:
-		query = `SELECT sender_id FROM dm_messages WHERE id = $1`
-	case EntityTypeForumReply:
-		query = `SELECT author_user_id FROM forum_replies WHERE id = $1`
-	default:
+	probe, ok := resolve[entityType]
+	if !ok {
 		return userID, false, nil
 	}
 
-	var raw [16]byte
-	if err := s.db.Reader.QueryRow(ctx, query, entityID).Scan(&raw); err != nil {
+	resolved, err := probe(ctx, entityID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return userID, false, nil
 		}
@@ -415,33 +415,30 @@ func (s *Service) ResolveTargetUser(ctx context.Context, entityType string, enti
 		return userID, false, fmt.Errorf("resolving report target user: %w", err)
 	}
 
-	userID.Bytes = raw
-	userID.Valid = true
-
-	return userID, true, nil
+	return resolved, true, nil
 }
 
-// entityExistsQueries maps entity_type to an EXISTS probe against the entity's
-// table. Soft-deleted rows count as absent — a tombstoned comment or reply is
-// no longer reportable (mirrors the frontend tombstone guards).
-var entityExistsQueries = map[string]string{
-	EntityTypeContent:    `SELECT EXISTS(SELECT 1 FROM contents WHERE id = $1 AND deleted_at IS NULL)`,
-	EntityTypeComment:    `SELECT EXISTS(SELECT 1 FROM comments WHERE id = $1 AND deleted_at IS NULL)`,
-	EntityTypeUser:       `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`,
-	EntityTypeSpace:      `SELECT EXISTS(SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)`,
-	EntityTypeMessage:    `SELECT EXISTS(SELECT 1 FROM dm_messages WHERE id = $1 AND deleted_at IS NULL)`,
-	EntityTypeSource:     `SELECT EXISTS(SELECT 1 FROM intel_sources WHERE id = $1)`,
-	EntityTypeForumReply: `SELECT EXISTS(SELECT 1 FROM forum_replies WHERE id = $1 AND deleted_at IS NULL)`,
-}
-
+// entityExists probes the entity type's table through the unrolled generated
+// EXISTS queries. Soft-deleted rows count as absent — a tombstoned comment
+// or reply is no longer reportable (mirrors the frontend tombstone guards).
 func (s *Service) entityExists(ctx context.Context, entityType string, entityID pgtype.UUID) (bool, error) {
-	query, ok := entityExistsQueries[entityType]
+	probes := map[string]func(context.Context, pgtype.UUID) (bool, error){
+		EntityTypeContent:    s.read.ReportContentExists,
+		EntityTypeComment:    s.read.ReportCommentExists,
+		EntityTypeUser:       s.read.ReportUserExists,
+		EntityTypeSpace:      s.read.ReportSpaceExists,
+		EntityTypeMessage:    s.read.ReportMessageExists,
+		EntityTypeSource:     s.read.ReportSourceExists,
+		EntityTypeForumReply: s.read.ReportForumReplyExists,
+	}
+
+	probe, ok := probes[entityType]
 	if !ok {
 		return false, nil
 	}
 
-	var exists bool
-	if err := s.db.Reader.QueryRow(ctx, query, entityID).Scan(&exists); err != nil {
+	exists, err := probe(ctx, entityID)
+	if err != nil {
 		return false, fmt.Errorf("checking %s existence: %w", entityType, err)
 	}
 
@@ -452,14 +449,11 @@ func (s *Service) entityExists(ctx context.Context, entityType string, entityID 
 // the user participates in — enforced on the DM report route so reports
 // cannot be filed against arbitrary message UUIDs.
 func (s *Service) IsDMParticipant(ctx context.Context, conversationID, messageID, userID pgtype.UUID) (bool, error) {
-	var ok bool
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM dm_messages m
-			JOIN dm_conversations c ON c.id = m.conversation_id
-			WHERE m.id = $1 AND m.conversation_id = $2
-			  AND (c.participant_1_id = $3 OR c.participant_2_id = $3)
-		)`, messageID, conversationID, userID).Scan(&ok)
+	ok, err := s.read.ReportIsDMParticipant(ctx, gen.ReportIsDMParticipantParams{
+		MessageID:      messageID,
+		ConversationID: conversationID,
+		UserID:         userID,
+	})
 	if err != nil {
 		return false, fmt.Errorf("checking dm participation: %w", err)
 	}

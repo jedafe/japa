@@ -973,6 +973,154 @@ func (q *Queries) ListReportsByReporter(ctx context.Context, arg ListReportsByRe
 	return items, nil
 }
 
+const reportCommentExists = `-- name: ReportCommentExists :one
+SELECT EXISTS(SELECT 1 FROM comments WHERE id = $1 AND deleted_at IS NULL)
+`
+
+func (q *Queries) ReportCommentExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportCommentExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportContentExists = `-- name: ReportContentExists :one
+SELECT EXISTS(SELECT 1 FROM contents WHERE id = $1 AND deleted_at IS NULL)
+`
+
+func (q *Queries) ReportContentExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportContentExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportForumReplyExists = `-- name: ReportForumReplyExists :one
+SELECT EXISTS(SELECT 1 FROM forum_replies WHERE id = $1 AND deleted_at IS NULL)
+`
+
+func (q *Queries) ReportForumReplyExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportForumReplyExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportIsDMParticipant = `-- name: ReportIsDMParticipant :one
+SELECT EXISTS(
+	SELECT 1 FROM dm_messages m
+	JOIN dm_conversations c ON c.id = m.conversation_id
+	WHERE m.id = $1 AND m.conversation_id = $2
+	  AND (c.participant_1_id = $3 OR c.participant_2_id = $3)
+)
+`
+
+type ReportIsDMParticipantParams struct {
+	MessageID      pgtype.UUID `json:"message_id"`
+	ConversationID pgtype.UUID `json:"conversation_id"`
+	UserID         pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) ReportIsDMParticipant(ctx context.Context, arg ReportIsDMParticipantParams) (bool, error) {
+	row := q.db.QueryRow(ctx, reportIsDMParticipant, arg.MessageID, arg.ConversationID, arg.UserID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportMessageExists = `-- name: ReportMessageExists :one
+SELECT EXISTS(SELECT 1 FROM dm_messages WHERE id = $1 AND deleted_at IS NULL)
+`
+
+func (q *Queries) ReportMessageExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportMessageExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportSourceExists = `-- name: ReportSourceExists :one
+SELECT EXISTS(SELECT 1 FROM intel_sources WHERE id = $1)
+`
+
+func (q *Queries) ReportSourceExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportSourceExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportSpaceExists = `-- name: ReportSpaceExists :one
+SELECT EXISTS(SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)
+`
+
+func (q *Queries) ReportSpaceExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportSpaceExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const reportTargetCommentAuthorID = `-- name: ReportTargetCommentAuthorID :one
+SELECT author_user_id FROM comments WHERE id = $1
+`
+
+func (q *Queries) ReportTargetCommentAuthorID(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, reportTargetCommentAuthorID, id)
+	var author_user_id pgtype.UUID
+	err := row.Scan(&author_user_id)
+	return author_user_id, err
+}
+
+const reportTargetContentAuthorID = `-- name: ReportTargetContentAuthorID :one
+
+SELECT author_id FROM contents WHERE id = $1
+`
+
+// Report-target resolution + existence probes — unrolled from the
+// entity-type dispatch maps in internal/reports/reports.go. Each probe is a
+// compile-time constant selected by entity type; the unroll preserves the
+// exact per-type statement shapes including the soft-delete guards.
+func (q *Queries) ReportTargetContentAuthorID(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, reportTargetContentAuthorID, id)
+	var author_id pgtype.UUID
+	err := row.Scan(&author_id)
+	return author_id, err
+}
+
+const reportTargetForumReplyAuthorID = `-- name: ReportTargetForumReplyAuthorID :one
+SELECT author_user_id FROM forum_replies WHERE id = $1
+`
+
+func (q *Queries) ReportTargetForumReplyAuthorID(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, reportTargetForumReplyAuthorID, id)
+	var author_user_id pgtype.UUID
+	err := row.Scan(&author_user_id)
+	return author_user_id, err
+}
+
+const reportTargetMessageSenderID = `-- name: ReportTargetMessageSenderID :one
+SELECT sender_id FROM dm_messages WHERE id = $1
+`
+
+func (q *Queries) ReportTargetMessageSenderID(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, reportTargetMessageSenderID, id)
+	var sender_id pgtype.UUID
+	err := row.Scan(&sender_id)
+	return sender_id, err
+}
+
+const reportUserExists = `-- name: ReportUserExists :one
+SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)
+`
+
+func (q *Queries) ReportUserExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, reportUserExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const resolveReportIfOpen = `-- name: ResolveReportIfOpen :one
 UPDATE content_reports
 SET status = $1, reviewed_by = $2, resolution_note = $3,

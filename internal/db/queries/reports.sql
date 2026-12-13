@@ -369,3 +369,49 @@ LEFT JOIN contents rc       ON rc.id = rt.content_id
 LEFT JOIN spaces sp         ON sp.id = COALESCE(c.space_id, pc.space_id, rc.space_id)
 LEFT JOIN users au          ON au.id = COALESCE(c.author_id, cm.author_user_id, dm.sender_id, fr.author_user_id)
 WHERE cr.id = @id;
+
+-- Report-target resolution + existence probes — unrolled from the
+-- entity-type dispatch maps in internal/reports/reports.go. Each probe is a
+-- compile-time constant selected by entity type; the unroll preserves the
+-- exact per-type statement shapes including the soft-delete guards.
+
+-- name: ReportTargetContentAuthorID :one
+SELECT author_id FROM contents WHERE id = @id;
+
+-- name: ReportTargetCommentAuthorID :one
+SELECT author_user_id FROM comments WHERE id = @id;
+
+-- name: ReportTargetMessageSenderID :one
+SELECT sender_id FROM dm_messages WHERE id = @id;
+
+-- name: ReportTargetForumReplyAuthorID :one
+SELECT author_user_id FROM forum_replies WHERE id = @id;
+
+-- name: ReportContentExists :one
+SELECT EXISTS(SELECT 1 FROM contents WHERE id = @id AND deleted_at IS NULL);
+
+-- name: ReportCommentExists :one
+SELECT EXISTS(SELECT 1 FROM comments WHERE id = @id AND deleted_at IS NULL);
+
+-- name: ReportUserExists :one
+SELECT EXISTS(SELECT 1 FROM users WHERE id = @id);
+
+-- name: ReportSpaceExists :one
+SELECT EXISTS(SELECT 1 FROM spaces WHERE id = @id AND deleted_at IS NULL);
+
+-- name: ReportMessageExists :one
+SELECT EXISTS(SELECT 1 FROM dm_messages WHERE id = @id AND deleted_at IS NULL);
+
+-- name: ReportSourceExists :one
+SELECT EXISTS(SELECT 1 FROM intel_sources WHERE id = @id);
+
+-- name: ReportForumReplyExists :one
+SELECT EXISTS(SELECT 1 FROM forum_replies WHERE id = @id AND deleted_at IS NULL);
+
+-- name: ReportIsDMParticipant :one
+SELECT EXISTS(
+	SELECT 1 FROM dm_messages m
+	JOIN dm_conversations c ON c.id = m.conversation_id
+	WHERE m.id = @message_id AND m.conversation_id = @conversation_id
+	  AND (c.participant_1_id = @user_id OR c.participant_2_id = @user_id)
+);
