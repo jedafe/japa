@@ -226,38 +226,14 @@ type AdminListAssessmentResultsFilter struct {
 // column. Admin-only. Uses a hand-written query (not sqlc) so the ORDER BY
 // clause can be built from a sanitized sort key + direction.
 func (s *Store) AdminListAssessmentResults(ctx context.Context, f AdminListAssessmentResultsFilter) ([]AdminListAssessmentResultsRow, int64, error) {
-	var conditions []string
-
-	var args []any
-
-	argIdx := 1
-
-	if f.MinScore != 0 {
-		conditions = append(conditions, fmt.Sprintf("ar.total_score >= $%d", argIdx))
-		args = append(args, f.MinScore)
-		argIdx++
+	sortKey := f.Sort
+	if adminAssessmentSortColumns[sortKey] == "" {
+		sortKey = "created_at"
 	}
 
-	if f.MaxScore != 0 {
-		conditions = append(conditions, fmt.Sprintf("ar.total_score <= $%d", argIdx))
-		args = append(args, f.MaxScore)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// Build ORDER BY from whitelisted sort column + direction.
-	sortCol := adminAssessmentSortColumns[f.Sort]
-	if sortCol == "" {
-		sortCol = "ar.created_at"
-	}
-
-	orderDir := "DESC"
+	orderDir := "desc"
 	if strings.ToUpper(f.Order) == "ASC" {
-		orderDir = "ASC"
+		orderDir = "asc"
 	}
 
 	limit := f.Limit
@@ -274,70 +250,36 @@ func (s *Store) AdminListAssessmentResults(ctx context.Context, f AdminListAsses
 		offset = 0
 	}
 
-	listQ := fmt.Sprintf(`
-SELECT
-    ar.id, ar.user_id, ar.submission_id, ar.total_score,
-    ar.threshold_label, ar.created_at,
-    u.username AS username
-FROM assessment_results ar
-LEFT JOIN users u ON u.id = ar.user_id
-WHERE %s
-ORDER BY %s %s, ar.id DESC
-LIMIT $%d OFFSET $%d`,
-		whereClause, sortCol, orderDir, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := s.queries.AdminListAssessmentResults(ctx, gen.AdminListAssessmentResultsParams{
+		MinScore:   f.MinScore,
+		MaxScore:   f.MaxScore,
+		SortKey:    sortKey,
+		SortDir:    orderDir,
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("assessment: admin list results: %w", err)
 	}
-	defer rows.Close()
 
-	results := make([]AdminListAssessmentResultsRow, 0)
-
-	for rows.Next() {
-		var r AdminListAssessmentResultsRow
-		if err := rows.Scan(
-			&r.ID, &r.UserID, &r.SubmissionID, &r.TotalScore,
-			&r.ThresholdLabel, &r.CreatedAt,
-			&r.Username,
-		); err != nil {
-			return nil, 0, fmt.Errorf("assessment: admin list results: scan: %w", err)
-		}
-
-		results = append(results, r)
+	results := make([]AdminListAssessmentResultsRow, 0, len(rows))
+	for _, row := range rows {
+		results = append(results, AdminListAssessmentResultsRow{
+			ID:             row.ID,
+			UserID:         row.UserID,
+			SubmissionID:   row.SubmissionID,
+			TotalScore:     row.TotalScore,
+			ThresholdLabel: row.ThresholdLabel,
+			CreatedAt:      row.CreatedAt,
+			Username:       row.Username,
+		})
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("assessment: admin list results: rows: %w", err)
-	}
-
-	// Count query for pagination total.
-	countConditions := conditions[:0]
-
-	var countArgs []any
-
-	if f.MinScore != 0 {
-		countConditions = append(countConditions, fmt.Sprintf("total_score >= $%d", len(countArgs)+1))
-		countArgs = append(countArgs, f.MinScore)
-	}
-
-	if f.MaxScore != 0 {
-		countConditions = append(countConditions, fmt.Sprintf("total_score <= $%d", len(countArgs)+1))
-		countArgs = append(countArgs, f.MaxScore)
-	}
-
-	countWhere := strings.Join(countConditions, " AND ")
-	if countWhere == "" {
-		countWhere = "1=1"
-	}
-
-	countQ := "SELECT COUNT(*) FROM assessment_results WHERE " + countWhere
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQ, countArgs...).Scan(&total); err != nil {
+	total, err := s.queries.AdminCountAssessmentResults(ctx, gen.AdminCountAssessmentResultsParams{
+		MinScore: f.MinScore,
+		MaxScore: f.MaxScore,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("assessment: admin count results: %w", err)
 	}
 
@@ -491,11 +433,10 @@ func (s *Store) CreateAssessmentForm(ctx context.Context, in CreateAssessmentInp
 		scoringConfig = b
 	}
 
-	if _, err := s.pool.Writer.Exec(ctx, `
-		UPDATE forms
-		SET form_type = 'assessment', scoring_config = $1
-		WHERE id = $2
-	`, scoringConfig, created.ID); err != nil {
+	if err := s.writeQueries.SetAssessmentFormMetadata(ctx, gen.SetAssessmentFormMetadataParams{
+		ScoringConfig: scoringConfig,
+		ID:            created.ID,
+	}); err != nil {
 		return gen.Form{}, fmt.Errorf("assessment: set assessment form metadata: %w", err)
 	}
 
@@ -511,11 +452,7 @@ func (s *Store) CreateAssessmentForm(ctx context.Context, in CreateAssessmentInp
 // demoteOtherActiveAssessmentForms demotes every other active assessment
 // form to 'draft' so exactly one questionnaire is live at a time.
 func (s *Store) demoteOtherActiveAssessmentForms(ctx context.Context, keepID pgtype.UUID) error {
-	if _, err := s.pool.Writer.Exec(ctx, `
-		UPDATE forms
-		SET status = 'draft'
-		WHERE form_type = 'assessment' AND status = 'active' AND id <> $1
-	`, keepID); err != nil {
+	if err := s.writeQueries.DemoteOtherActiveAssessmentForms(ctx, keepID); err != nil {
 		return fmt.Errorf("assessment: demote other active forms: %w", err)
 	}
 
@@ -580,11 +517,10 @@ func (s *Store) UpdateAssessmentForm(ctx context.Context, id pgtype.UUID, in Upd
 	}
 
 	if in.Slug != nil {
-		if _, err := s.pool.Writer.Exec(ctx, `
-			UPDATE forms
-			SET slug = $1
-			WHERE id = $2 AND is_system = false
-		`, *in.Slug, id); err != nil {
+		if err := s.writeQueries.UpdateAssessmentFormSlug(ctx, gen.UpdateAssessmentFormSlugParams{
+			Slug: *in.Slug,
+			ID:   id,
+		}); err != nil {
 			return gen.Form{}, fmt.Errorf("assessment: update slug: %w", err)
 		}
 	}
@@ -595,21 +531,19 @@ func (s *Store) UpdateAssessmentForm(ctx context.Context, id pgtype.UUID, in Upd
 			return gen.Form{}, fmt.Errorf("assessment: marshal scoring_config: %w", err)
 		}
 
-		if _, err := s.pool.Writer.Exec(ctx, `
-			UPDATE forms
-			SET scoring_config = $1
-			WHERE id = $2
-		`, b, id); err != nil {
+		if err := s.writeQueries.UpdateAssessmentFormScoringConfig(ctx, gen.UpdateAssessmentFormScoringConfigParams{
+			ScoringConfig: b,
+			ID:            id,
+		}); err != nil {
 			return gen.Form{}, fmt.Errorf("assessment: update scoring_config: %w", err)
 		}
 	}
 
 	if in.SpaceID.Valid {
-		if _, err := s.pool.Writer.Exec(ctx, `
-			UPDATE forms
-			SET space_id = $1
-			WHERE id = $2
-		`, in.SpaceID, id); err != nil {
+		if err := s.writeQueries.UpdateAssessmentFormSpace(ctx, gen.UpdateAssessmentFormSpaceParams{
+			SpaceID: in.SpaceID,
+			ID:      id,
+		}); err != nil {
 			return gen.Form{}, fmt.Errorf("assessment: update space_id: %w", err)
 		}
 	}
@@ -635,21 +569,7 @@ func (s *Store) DeleteAssessmentForm(ctx context.Context, id pgtype.UUID) error 
 // GetAssessmentFormByID returns a full forms row including form_type and
 // scoring_config for the given platform and id.
 func (s *Store) GetAssessmentFormByID(ctx context.Context, id pgtype.UUID) (gen.Form, error) {
-	const q = `
-SELECT id, name, slug, description, is_multi_step, submit_label,
-       success_message, status, is_system, created_at, space_id, form_type,
-       scoring_config, submission_fee_credits
-FROM forms
-WHERE id = $1
-`
-
-	var f gen.Form
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&f.ID, &f.Name, &f.Slug, &f.Description, &f.IsMultiStep,
-		&f.SubmitLabel, &f.SuccessMessage, &f.Status, &f.IsSystem, &f.CreatedAt,
-		&f.SpaceID, &f.FormType, &f.ScoringConfig, &f.SubmissionFeeCredits,
-	)
+	f, err := s.queries.GetAssessmentFormRowByID(ctx, id)
 	if err != nil {
 		return gen.Form{}, fmt.Errorf("assessment: get assessment form by id: %w", err)
 	}
@@ -729,9 +649,7 @@ func strPtrOrNil(s string) *string {
 // MarkSubmissionScored transitions a scored assessment submission out of the
 // 'new' state so it no longer reads as perpetually pending (BUG-BL-010).
 func (s *Store) MarkSubmissionScored(ctx context.Context, submissionID pgtype.UUID) error {
-	if _, err := s.pool.Writer.Exec(ctx, `
-		UPDATE form_submissions SET status = 'scored' WHERE id = $1 AND status = 'new'
-	`, submissionID); err != nil {
+	if err := s.writeQueries.MarkAssessmentSubmissionScored(ctx, submissionID); err != nil {
 		return fmt.Errorf("assessment: mark submission scored: %w", err)
 	}
 
@@ -746,48 +664,22 @@ func (s *Store) ListStaleUnscoredSubmissions(ctx context.Context, staleMinutes, 
 		limit = 100
 	}
 
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT fs.id
-		FROM form_submissions fs
-		JOIN forms f ON f.id = fs.form_id
-		WHERE f.form_type = 'assessment'
-		  AND fs.status = 'new'
-		  AND fs.created_at < now() - ($1::int || ' minutes')::interval
-		  AND NOT EXISTS (SELECT 1 FROM assessment_results ar WHERE ar.submission_id = fs.id)
-		ORDER BY fs.created_at ASC
-		LIMIT $2
-	`, staleMinutes, limit)
+	ids, err := s.queries.ListStaleUnscoredAssessmentSubmissions(ctx, gen.ListStaleUnscoredAssessmentSubmissionsParams{
+		StaleMinutes: staleMinutes,
+		LimitRows:    limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("assessment: list stale unscored: %w", err)
 	}
-	defer rows.Close()
 
-	var ids []pgtype.UUID
-	for rows.Next() {
-		var id pgtype.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("assessment: list stale unscored: scan: %w", err)
-		}
-		ids = append(ids, id)
-	}
-
-	return ids, rows.Err()
+	return ids, nil
 }
 
 // SystemAuthorID resolves a system user to author stub content with:
 // the seeded super-admin (prod), the seeded admin (dev), or any bot user.
 func (s *Store) SystemAuthorID(ctx context.Context) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id FROM users
-		WHERE email IN ('jedafeglobal@gmail.com', 'admin@japa.to') OR is_bot
-		ORDER BY CASE
-			WHEN email = 'jedafeglobal@gmail.com' THEN 0
-			WHEN email = 'admin@japa.to' THEN 1
-			ELSE 2
-		END, created_at
-		LIMIT 1
-	`).Scan(&id); err != nil {
+	id, err := s.queries.GetAssessmentSystemAuthorID(ctx)
+	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("assessment: system author: %w", err)
 	}
 
@@ -828,14 +720,8 @@ func (s *Store) CreateStubContent(ctx context.Context, arg gen.CreateContentPara
 // to a form with form_type='assessment' — used to keep the result-polling
 // endpoint honest about non-assessment submission IDs.
 func (s *Store) IsAssessmentSubmission(ctx context.Context, submissionID pgtype.UUID) (bool, error) {
-	var ok bool
-	if err := s.pool.Reader.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM form_submissions fs
-			JOIN forms f ON f.id = fs.form_id
-			WHERE fs.id = $1 AND f.form_type = 'assessment'
-		)
-	`, submissionID).Scan(&ok); err != nil {
+	ok, err := s.queries.IsAssessmentSubmission(ctx, submissionID)
+	if err != nil {
 		return false, fmt.Errorf("assessment: is assessment submission: %w", err)
 	}
 
@@ -850,30 +736,12 @@ func (s *Store) StubSlugs(ctx context.Context, slugs []string) ([]string, error)
 		return nil, nil
 	}
 
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT slug FROM contents
-		WHERE slug = ANY($1::text[]) AND status = 'published' AND deleted_at IS NULL
-		  AND field_values->>'is_stub' = 'true'
-		  -- A stub edited after creation is treated as real content: admins
-		  -- don't need to clear the flag manually (field_values updates
-		  -- merge, so the key can persist through upgrades).
-		  AND updated_at <= created_at + interval '1 minute'
-	`, slugs)
+	out, err := s.queries.GetStubContentSlugs(ctx, slugs)
 	if err != nil {
 		return nil, fmt.Errorf("assessment: stub slugs: %w", err)
 	}
-	defer rows.Close()
 
-	var out []string
-	for rows.Next() {
-		var slug string
-		if err := rows.Scan(&slug); err != nil {
-			return nil, fmt.Errorf("assessment: stub slugs: scan: %w", err)
-		}
-		out = append(out, slug)
-	}
-
-	return out, rows.Err()
+	return out, nil
 }
 
 // PublishedSlugs returns the subset of the given slugs that exist as
@@ -884,25 +752,12 @@ func (s *Store) PublishedSlugs(ctx context.Context, slugs []string) ([]string, e
 		return nil, nil
 	}
 
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT slug FROM contents
-		WHERE slug = ANY($1::text[]) AND status = 'published' AND deleted_at IS NULL
-	`, slugs)
+	out, err := s.queries.GetPublishedContentSlugs(ctx, slugs)
 	if err != nil {
 		return nil, fmt.Errorf("assessment: published slugs: %w", err)
 	}
-	defer rows.Close()
 
-	var out []string
-	for rows.Next() {
-		var slug string
-		if err := rows.Scan(&slug); err != nil {
-			return nil, fmt.Errorf("assessment: published slugs: scan: %w", err)
-		}
-		out = append(out, slug)
-	}
-
-	return out, rows.Err()
+	return out, nil
 }
 
 // strFromPtr dereferences a *string for sync sources ("" when nil).
