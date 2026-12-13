@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Organisation types (§101).
@@ -154,39 +155,263 @@ type CreateOrgInput struct {
 // default to status='pending'; AI-generated drafts (ADR-088) pass
 // Status='ai_draft' so they are excluded from the public list endpoint and
 // only appear in the admin HITL queue. claim_status defaults to 'unclaimed'.
+func japabotIndexedOrFalse(v *bool) bool {
+	return v != nil && *v
+}
+
+// strPtr adapts a guaranteed-present (NOT NULL) text value to the domain's
+// pointer shape exactly as pgx scanning into *string did.
+func strPtr(v string) *string {
+	return &v
+}
+
+// floatPtrToNumeric is the write-side inverse of numericToFloatPtr —
+// nil becomes an invalid (NULL) numeric exactly as pgx encoded nil.
+func floatPtrToNumeric(f *float64) pgtype.Numeric {
+	if f == nil {
+		return pgtype.Numeric{}
+	}
+	var n pgtype.Numeric
+	if err := n.Scan(*f); err != nil {
+		return pgtype.Numeric{}
+	}
+	return n
+}
+
+// numericToFloatPtr adapts the nullable numeric coordinate columns to the
+// domain's *float64 shape — pgx performed the same conversion transparently
+// when scanning into *float64.
+func numericToFloatPtr(n pgtype.Numeric) *float64 {
+	if !n.Valid {
+		return nil
+	}
+	f, err := n.Float64Value()
+	if err != nil || !f.Valid {
+		return nil
+	}
+	return &f.Float64
+}
+
+func listOrgRowFromGen(row gen.ListCommunityOrgsRow) OrgRow {
+	return OrgRow{
+		ID:                   row.ID,
+		Name:                 row.Name,
+		Slug:                 row.Slug,
+		OrgType:              row.OrgType,
+		OriginCommunity:      row.OriginCommunity,
+		DestinationSpaceID:   row.DestinationSpaceID,
+		DestSpaceName:        row.DestSpaceName,
+		DestSpaceCode:        row.DestSpaceCode,
+		CitySpaceID:          row.CitySpaceID,
+		CitySpaceName:        row.CitySpaceName,
+		CitySpaceCode:        row.CitySpaceCode,
+		Address:              row.Address,
+		Latitude:             numericToFloatPtr(row.Latitude),
+		Longitude:            numericToFloatPtr(row.Longitude),
+		WebsiteURL:           row.WebsiteUrl,
+		MeetingFrequency:     row.MeetingFrequency,
+		ContactInfo:          row.ContactInfo,
+		JapaconnectSpaceID:   row.JapaconnectSpaceID,
+		JapaconnectOrgID:     row.JapaconnectOrgID,
+		JapaconnectSpaceSlug: row.JapaconnectSpaceSlug,
+		ClaimStatus:          row.ClaimStatus,
+		IsVerified:           row.IsVerified,
+		IsActive:             row.IsActive,
+		IsCommunitySubmitted: row.IsCommunitySubmitted,
+		Status:               row.Status,
+		SubmittedBy:          row.SubmittedBy,
+		SubmitterName:        row.SubmitterName,
+		ReviewedBy:           row.ReviewedBy,
+		ReviewedAt:           row.ReviewedAt,
+		AiGenerated:          row.AiGenerated,
+		AiModel:              row.AiModel,
+		AiPromptHash:         row.AiPromptHash,
+		HitlReviewedBy:       row.HitlReviewedBy,
+		HitlReviewedAt:       row.HitlReviewedAt,
+		HitlReviewNotes:      row.HitlReviewNotes,
+		IsJapabotIndexed:     japabotIndexedOrFalse(row.IsJapabotIndexed),
+		CreatedAt:            row.CreatedAt,
+		UpdatedAt:            row.UpdatedAt,
+		ClaimedByUserID:      row.ClaimedByUserID,
+		ClaimRejectedAt:      row.ClaimRejectedAt,
+		DeletedAt:            row.DeletedAt,
+		SyncSource:           strPtr(row.SyncSource),
+		PairingVerifiedAt:    row.PairingVerifiedAt,
+	}
+}
+
+func slugOrgRowFromGen(row gen.GetCommunityOrgBySlugRow) OrgRow {
+	return OrgRow{
+		ID:                   row.ID,
+		Name:                 row.Name,
+		Slug:                 row.Slug,
+		OrgType:              row.OrgType,
+		OriginCommunity:      row.OriginCommunity,
+		DestinationSpaceID:   row.DestinationSpaceID,
+		DestSpaceName:        row.DestSpaceName,
+		DestSpaceCode:        row.DestSpaceCode,
+		CitySpaceID:          row.CitySpaceID,
+		CitySpaceName:        row.CitySpaceName,
+		CitySpaceCode:        row.CitySpaceCode,
+		Address:              row.Address,
+		Latitude:             numericToFloatPtr(row.Latitude),
+		Longitude:            numericToFloatPtr(row.Longitude),
+		WebsiteURL:           row.WebsiteUrl,
+		MeetingFrequency:     row.MeetingFrequency,
+		ContactInfo:          row.ContactInfo,
+		JapaconnectSpaceID:   row.JapaconnectSpaceID,
+		JapaconnectOrgID:     row.JapaconnectOrgID,
+		JapaconnectSpaceSlug: row.JapaconnectSpaceSlug,
+		ClaimStatus:          row.ClaimStatus,
+		IsVerified:           row.IsVerified,
+		IsActive:             row.IsActive,
+		IsCommunitySubmitted: row.IsCommunitySubmitted,
+		Status:               row.Status,
+		SubmittedBy:          row.SubmittedBy,
+		SubmitterName:        row.SubmitterName,
+		ReviewedBy:           row.ReviewedBy,
+		ReviewedAt:           row.ReviewedAt,
+		AiGenerated:          row.AiGenerated,
+		AiModel:              row.AiModel,
+		AiPromptHash:         row.AiPromptHash,
+		HitlReviewedBy:       row.HitlReviewedBy,
+		HitlReviewedAt:       row.HitlReviewedAt,
+		HitlReviewNotes:      row.HitlReviewNotes,
+		IsJapabotIndexed:     japabotIndexedOrFalse(row.IsJapabotIndexed),
+		CreatedAt:            row.CreatedAt,
+		UpdatedAt:            row.UpdatedAt,
+		ClaimedByUserID:      row.ClaimedByUserID,
+		ClaimRejectedAt:      row.ClaimRejectedAt,
+		DeletedAt:            row.DeletedAt,
+		SyncSource:           strPtr(row.SyncSource),
+		PairingVerifiedAt:    row.PairingVerifiedAt,
+	}
+}
+
+func idOrgRowFromGen(row gen.GetCommunityOrgByIDRow) OrgRow {
+	return OrgRow{
+		ID:                   row.ID,
+		Name:                 row.Name,
+		Slug:                 row.Slug,
+		OrgType:              row.OrgType,
+		OriginCommunity:      row.OriginCommunity,
+		DestinationSpaceID:   row.DestinationSpaceID,
+		DestSpaceName:        row.DestSpaceName,
+		DestSpaceCode:        row.DestSpaceCode,
+		CitySpaceID:          row.CitySpaceID,
+		CitySpaceName:        row.CitySpaceName,
+		CitySpaceCode:        row.CitySpaceCode,
+		Address:              row.Address,
+		Latitude:             numericToFloatPtr(row.Latitude),
+		Longitude:            numericToFloatPtr(row.Longitude),
+		WebsiteURL:           row.WebsiteUrl,
+		MeetingFrequency:     row.MeetingFrequency,
+		ContactInfo:          row.ContactInfo,
+		JapaconnectSpaceID:   row.JapaconnectSpaceID,
+		JapaconnectOrgID:     row.JapaconnectOrgID,
+		JapaconnectSpaceSlug: row.JapaconnectSpaceSlug,
+		ClaimStatus:          row.ClaimStatus,
+		IsVerified:           row.IsVerified,
+		IsActive:             row.IsActive,
+		IsCommunitySubmitted: row.IsCommunitySubmitted,
+		Status:               row.Status,
+		SubmittedBy:          row.SubmittedBy,
+		SubmitterName:        row.SubmitterName,
+		ReviewedBy:           row.ReviewedBy,
+		ReviewedAt:           row.ReviewedAt,
+		AiGenerated:          row.AiGenerated,
+		AiModel:              row.AiModel,
+		AiPromptHash:         row.AiPromptHash,
+		HitlReviewedBy:       row.HitlReviewedBy,
+		HitlReviewedAt:       row.HitlReviewedAt,
+		HitlReviewNotes:      row.HitlReviewNotes,
+		IsJapabotIndexed:     japabotIndexedOrFalse(row.IsJapabotIndexed),
+		CreatedAt:            row.CreatedAt,
+		UpdatedAt:            row.UpdatedAt,
+		ClaimedByUserID:      row.ClaimedByUserID,
+		ClaimRejectedAt:      row.ClaimRejectedAt,
+		DeletedAt:            row.DeletedAt,
+		SyncSource:           strPtr(row.SyncSource),
+		PairingVerifiedAt:    row.PairingVerifiedAt,
+	}
+}
+
+func adminOrgRowFromGen(row gen.AdminListCommunityOrgsRow) OrgRow {
+	return OrgRow{
+		ID:                   row.ID,
+		Name:                 row.Name,
+		Slug:                 row.Slug,
+		OrgType:              row.OrgType,
+		OriginCommunity:      row.OriginCommunity,
+		DestinationSpaceID:   row.DestinationSpaceID,
+		DestSpaceName:        row.DestSpaceName,
+		DestSpaceCode:        row.DestSpaceCode,
+		CitySpaceID:          row.CitySpaceID,
+		CitySpaceName:        row.CitySpaceName,
+		CitySpaceCode:        row.CitySpaceCode,
+		Address:              row.Address,
+		Latitude:             numericToFloatPtr(row.Latitude),
+		Longitude:            numericToFloatPtr(row.Longitude),
+		WebsiteURL:           row.WebsiteUrl,
+		MeetingFrequency:     row.MeetingFrequency,
+		ContactInfo:          row.ContactInfo,
+		JapaconnectSpaceID:   row.JapaconnectSpaceID,
+		JapaconnectOrgID:     row.JapaconnectOrgID,
+		JapaconnectSpaceSlug: row.JapaconnectSpaceSlug,
+		ClaimStatus:          row.ClaimStatus,
+		IsVerified:           row.IsVerified,
+		IsActive:             row.IsActive,
+		IsCommunitySubmitted: row.IsCommunitySubmitted,
+		Status:               row.Status,
+		SubmittedBy:          row.SubmittedBy,
+		SubmitterName:        row.SubmitterName,
+		ReviewedBy:           row.ReviewedBy,
+		ReviewedAt:           row.ReviewedAt,
+		AiGenerated:          row.AiGenerated,
+		AiModel:              row.AiModel,
+		AiPromptHash:         row.AiPromptHash,
+		HitlReviewedBy:       row.HitlReviewedBy,
+		HitlReviewedAt:       row.HitlReviewedAt,
+		HitlReviewNotes:      row.HitlReviewNotes,
+		IsJapabotIndexed:     japabotIndexedOrFalse(row.IsJapabotIndexed),
+		CreatedAt:            row.CreatedAt,
+		UpdatedAt:            row.UpdatedAt,
+		ClaimedByUserID:      row.ClaimedByUserID,
+		ClaimRejectedAt:      row.ClaimRejectedAt,
+		DeletedAt:            row.DeletedAt,
+		SyncSource:           strPtr(row.SyncSource),
+		PairingVerifiedAt:    row.PairingVerifiedAt,
+	}
+}
+
 func (s *Store) CreateOrg(ctx context.Context, in CreateOrgInput) (pgtype.UUID, error) {
 	status := in.Status
 	if status == "" {
-		status = StatusPending
+		status = "pending"
 	}
 
-	const q = `
-INSERT INTO community_organisations (
-    name, slug, org_type, origin_community,
-    destination_space_id, city_space_id, address, latitude, longitude,
-    website_url, meeting_frequency, contact_info,
-    japaconnect_space_id, japaconnect_org_id,
-    is_community_submitted, submitted_by, status, claim_status,
-    ai_generated, ai_model, ai_prompt_hash
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-    $11, $12, $13, $14, $15, $16, $17, 'unclaimed',
-    $18, $19, $20
-)
-RETURNING id
-`
-
-	var id pgtype.UUID
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.Name, in.Slug, in.OrgType, in.OriginCommunity,
-		in.DestinationSpaceID, in.CitySpaceID, in.Address, in.Latitude, in.Longitude,
-		in.WebsiteURL, in.MeetingFrequency, in.ContactInfo,
-		in.JapaconnectSpaceID, in.JapaconnectOrgID,
-		in.IsCommunitySubmitted, in.SubmittedBy, status,
-		in.AiGenerated, in.AiModel, in.AiPromptHash,
-	).Scan(&id)
+	id, err := gen.New(s.pool.Writer).CreateCommunityOrg(ctx, gen.CreateCommunityOrgParams{
+		Name:                 in.Name,
+		Slug:                 in.Slug,
+		OrgType:              in.OrgType,
+		OriginCommunity:      strPtr(in.OriginCommunity),
+		DestinationSpaceID:   in.DestinationSpaceID,
+		CitySpaceID:          in.CitySpaceID,
+		Address:              in.Address,
+		Latitude:             floatPtrToNumeric(in.Latitude),
+		Longitude:            floatPtrToNumeric(in.Longitude),
+		WebsiteUrl:           in.WebsiteURL,
+		MeetingFrequency:     in.MeetingFrequency,
+		ContactInfo:          in.ContactInfo,
+		JapaconnectSpaceID:   in.JapaconnectSpaceID,
+		JapaconnectOrgID:     in.JapaconnectOrgID,
+		IsCommunitySubmitted: in.IsCommunitySubmitted,
+		SubmittedBy:          in.SubmittedBy,
+		Status:               status,
+		AiGenerated:          in.AiGenerated,
+		AiModel:              in.AiModel,
+		AiPromptHash:         in.AiPromptHash,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("communitylocator: create org: %w", err)
 	}
@@ -231,199 +456,112 @@ type UpdateOrgInput struct {
 // organisation. Only non-nil input fields are written; the updated row is
 // re-fetched and returned.
 func (s *Store) UpdateOrg(ctx context.Context, id pgtype.UUID, in UpdateOrgInput) (OrgRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.Name != nil {
-		sets = append(sets, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *in.Name)
-		argIdx++
-	}
-
-	if in.Slug != nil {
-		sets = append(sets, fmt.Sprintf("slug = $%d", argIdx))
-		args = append(args, *in.Slug)
-		argIdx++
-	}
-
-	if in.OrgType != nil {
-		sets = append(sets, fmt.Sprintf("org_type = $%d", argIdx))
-		args = append(args, *in.OrgType)
-		argIdx++
-	}
-
-	if in.OriginCommunity != nil {
-		sets = append(sets, fmt.Sprintf("origin_community = $%d", argIdx))
-		args = append(args, *in.OriginCommunity)
-		argIdx++
-	}
-
-	if in.DestinationSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, *in.DestinationSpaceID)
-		argIdx++
-	}
-
-	if in.CitySpaceID != nil {
-		sets = append(sets, fmt.Sprintf("city_space_id = $%d", argIdx))
-		args = append(args, *in.CitySpaceID)
-		argIdx++
-	}
-
-	if in.Address != nil {
-		sets = append(sets, fmt.Sprintf("address = $%d", argIdx))
-		args = append(args, *in.Address)
-		argIdx++
-	}
-
-	if in.Latitude != nil {
-		sets = append(sets, fmt.Sprintf("latitude = $%d", argIdx))
-		args = append(args, *in.Latitude)
-		argIdx++
-	}
-
-	if in.Longitude != nil {
-		sets = append(sets, fmt.Sprintf("longitude = $%d", argIdx))
-		args = append(args, *in.Longitude)
-		argIdx++
-	}
-
-	if in.WebsiteURL != nil {
-		sets = append(sets, fmt.Sprintf("website_url = $%d", argIdx))
-		args = append(args, *in.WebsiteURL)
-		argIdx++
-	}
-
-	if in.MeetingFrequency != nil {
-		sets = append(sets, fmt.Sprintf("meeting_frequency = $%d", argIdx))
-		args = append(args, *in.MeetingFrequency)
-		argIdx++
-	}
-
-	if in.ContactInfo != nil {
-		sets = append(sets, fmt.Sprintf("contact_info = $%d", argIdx))
-		args = append(args, *in.ContactInfo)
-		argIdx++
-	}
-
-	if in.JapaconnectSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("japaconnect_space_id = $%d", argIdx))
-		args = append(args, *in.JapaconnectSpaceID)
-		argIdx++
-	}
-
-	if in.JapaconnectOrgID != nil {
-		sets = append(sets, fmt.Sprintf("japaconnect_org_id = $%d", argIdx))
-		args = append(args, *in.JapaconnectOrgID)
-		argIdx++
-	}
-
-	if in.ClaimStatus != nil {
-		sets = append(sets, fmt.Sprintf("claim_status = $%d", argIdx))
-		args = append(args, *in.ClaimStatus)
-		argIdx++
-	}
-
-	if in.IsVerified != nil {
-		sets = append(sets, fmt.Sprintf("is_verified = $%d", argIdx))
-		args = append(args, *in.IsVerified)
-		argIdx++
-	}
-
-	if in.IsActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *in.IsActive)
-		argIdx++
-	}
-
-	if in.IsCommunitySubmitted != nil {
-		sets = append(sets, fmt.Sprintf("is_community_submitted = $%d", argIdx))
-		args = append(args, *in.IsCommunitySubmitted)
-		argIdx++
-	}
-
-	if in.Status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *in.Status)
-		argIdx++
-	}
-
-	if in.SubmittedBy != nil {
-		sets = append(sets, fmt.Sprintf("submitted_by = $%d", argIdx))
-		args = append(args, *in.SubmittedBy)
-		argIdx++
-	}
-
-	if in.ReviewedBy != nil {
-		sets = append(sets, fmt.Sprintf("reviewed_by = $%d", argIdx))
-		args = append(args, *in.ReviewedBy)
-		argIdx++
-	}
-
-	if in.ReviewedAt != nil {
-		sets = append(sets, fmt.Sprintf("reviewed_at = $%d", argIdx))
-		args = append(args, *in.ReviewedAt)
-		argIdx++
-	}
-
-	if in.AiGenerated != nil {
-		sets = append(sets, fmt.Sprintf("ai_generated = $%d", argIdx))
-		args = append(args, *in.AiGenerated)
-		argIdx++
-	}
-
-	if in.AiModel != nil {
-		sets = append(sets, fmt.Sprintf("ai_model = $%d", argIdx))
-		args = append(args, *in.AiModel)
-		argIdx++
-	}
-
-	if in.AiPromptHash != nil {
-		sets = append(sets, fmt.Sprintf("ai_prompt_hash = $%d", argIdx))
-		args = append(args, *in.AiPromptHash)
-		argIdx++
-	}
-
-	if in.HitlReviewedBy != nil {
-		sets = append(sets, fmt.Sprintf("hitl_reviewed_by = $%d", argIdx))
-		args = append(args, *in.HitlReviewedBy)
-		argIdx++
-	}
-
-	if in.HitlReviewedAt != nil {
-		sets = append(sets, fmt.Sprintf("hitl_reviewed_at = $%d", argIdx))
-		args = append(args, *in.HitlReviewedAt)
-		argIdx++
-	}
-
-	if in.HitlReviewedNotes != nil {
-		sets = append(sets, fmt.Sprintf("hitl_reviewed_notes = $%d", argIdx))
-		args = append(args, *in.HitlReviewedNotes)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if in.Name == nil && in.Slug == nil && in.OrgType == nil && in.OriginCommunity == nil &&
+		in.DestinationSpaceID == nil && in.CitySpaceID == nil && in.Address == nil &&
+		in.Latitude == nil && in.Longitude == nil && in.WebsiteURL == nil &&
+		in.MeetingFrequency == nil && in.ContactInfo == nil && in.JapaconnectSpaceID == nil &&
+		in.JapaconnectOrgID == nil && in.ClaimStatus == nil && in.IsVerified == nil &&
+		in.IsActive == nil && in.IsCommunitySubmitted == nil && in.Status == nil &&
+		in.SubmittedBy == nil && in.ReviewedBy == nil && in.ReviewedAt == nil &&
+		in.AiGenerated == nil && in.AiModel == nil && in.AiPromptHash == nil &&
+		in.HitlReviewedBy == nil && in.HitlReviewedAt == nil && in.HitlReviewedNotes == nil {
 		return s.GetByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
+	params := gen.UpdateCommunityOrgParams{ID: id}
+	if in.Name != nil {
+		params.Name = in.Name
+	}
+	if in.Slug != nil {
+		params.Slug = in.Slug
+	}
+	if in.OrgType != nil {
+		params.OrgType = in.OrgType
+	}
+	if in.OriginCommunity != nil {
+		params.OriginCommunity = in.OriginCommunity
+	}
+	if in.DestinationSpaceID != nil {
+		params.DestinationSpaceID = *in.DestinationSpaceID
+	}
+	if in.CitySpaceID != nil {
+		params.CitySpaceID = *in.CitySpaceID
+	}
+	if in.Address != nil {
+		params.Address = in.Address
+	}
+	if in.Latitude != nil {
+		n := floatPtrToNumeric(in.Latitude)
+		params.Latitude = n
+	}
+	if in.Longitude != nil {
+		n := floatPtrToNumeric(in.Longitude)
+		params.Longitude = n
+	}
+	if in.WebsiteURL != nil {
+		params.WebsiteUrl = in.WebsiteURL
+	}
+	if in.MeetingFrequency != nil {
+		params.MeetingFrequency = in.MeetingFrequency
+	}
+	if in.ContactInfo != nil {
+		params.ContactInfo = in.ContactInfo
+	}
+	if in.JapaconnectSpaceID != nil {
+		params.JapaconnectSpaceID = *in.JapaconnectSpaceID
+	}
+	if in.JapaconnectOrgID != nil {
+		params.JapaconnectOrgID = *in.JapaconnectOrgID
+	}
+	if in.ClaimStatus != nil {
+		params.ClaimStatus = in.ClaimStatus
+	}
+	if in.IsVerified != nil {
+		params.IsVerified = in.IsVerified
+	}
+	if in.IsActive != nil {
+		params.IsActive = in.IsActive
+	}
+	if in.IsCommunitySubmitted != nil {
+		params.IsCommunitySubmitted = in.IsCommunitySubmitted
+	}
+	if in.Status != nil {
+		params.Status = in.Status
+	}
+	if in.SubmittedBy != nil {
+		params.SubmittedBy = *in.SubmittedBy
+	}
+	if in.ReviewedBy != nil {
+		params.ReviewedBy = *in.ReviewedBy
+	}
+	if in.ReviewedAt != nil {
+		params.ReviewedAt = *in.ReviewedAt
+	}
+	if in.AiGenerated != nil {
+		params.AiGenerated = in.AiGenerated
+	}
+	if in.AiModel != nil {
+		params.AiModel = in.AiModel
+	}
+	if in.AiPromptHash != nil {
+		params.AiPromptHash = in.AiPromptHash
+	}
+	if in.HitlReviewedBy != nil {
+		params.HitlReviewedBy = *in.HitlReviewedBy
+	}
+	if in.HitlReviewedAt != nil {
+		params.HitlReviewedAt = *in.HitlReviewedAt
+	}
+	if in.HitlReviewedNotes != nil {
+		params.HitlReviewNotes = in.HitlReviewedNotes
+	}
 
-	q := fmt.Sprintf(`
-UPDATE community_organisations
-SET %s
-WHERE id = $%d AND deleted_at IS NULL
-`, strings.Join(sets, ", "), argIdx)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateCommunityOrg(ctx, params)
 	if err != nil {
 		return OrgRow{}, fmt.Errorf("communitylocator: update org: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return OrgRow{}, pgx.ErrNoRows
 	}
 
@@ -453,177 +591,65 @@ type ListOrgsFilter struct {
 // first. When no proximity filter is given, results are ordered by
 // created_at DESC as before.
 func (s *Store) ListOrgs(ctx context.Context, f ListOrgsFilter) ([]OrgRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("co.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else {
-		conditions = append(conditions, "co.status = 'published'")
-	}
-
-	conditions = append(conditions, "co.is_active = true")
-	conditions = append(conditions, "co.deleted_at IS NULL")
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("co.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.CitySpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("co.city_space_id = $%d", argIdx))
-		args = append(args, f.CitySpaceID)
-		argIdx++
-	}
-
-	if f.OriginCommunity != "" {
-		conditions = append(conditions, fmt.Sprintf("co.origin_community = $%d", argIdx))
-		args = append(args, f.OriginCommunity)
-		argIdx++
-	}
-
-	if f.OrgType != "" {
-		conditions = append(conditions, fmt.Sprintf("co.org_type = $%d", argIdx))
-		args = append(args, f.OrgType)
-		argIdx++
-	}
-
-	// BUG-007: proximity filter using the GiST <-> distance operator on
-	// point(longitude, latitude). The <-> operator returns Euclidean
-	// distance in degrees; radius_deg = radius_km / 111.0 converts to the
-	// same degree-based approximation the previous bounding-box code used.
-	// The GiST index (idx_community_orgs_gist_point) accelerates both the
-	// filter and the nearest-first ORDER BY.
-	hasProximity := f.Lat != nil && f.Lng != nil && f.RadiusKm != nil
-	if hasProximity {
-		radiusDeg := *f.RadiusKm / 111.0
-
-		conditions = append(conditions, "co.latitude IS NOT NULL AND co.longitude IS NOT NULL")
-		// point(lng, lat) <-> point($lng, $lat) <= radius_deg
-		conditions = append(conditions, fmt.Sprintf(
-			"point(co.longitude, co.latitude) <-> point($%d, $%d) <= $%d",
-			argIdx, argIdx+1, argIdx+2,
-		))
-
-		args = append(args, *f.Lng, *f.Lat, radiusDeg)
-		argIdx += 3
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// ORDER BY: nearest-first when proximity is active (using the same
-	// <-> expression so the GiST index can serve both filter and sort);
-	// otherwise by created_at DESC.
-	orderClause := "co.created_at DESC"
-	if hasProximity {
-		orderClause = fmt.Sprintf(
-			"point(co.longitude, co.latitude) <-> point($%d, $%d)",
-			argIdx, argIdx+1,
-		)
+	// BUG-007: proximity filter using the GiST <-> distance operator on
+	// point(longitude, latitude); radius_deg = radius_km / 111.0 converts
+	// to the degree-based approximation. NULL-armed here so the static
+	// query serves both the proximity and plain shapes.
+	hasProximity := f.Lat != nil && f.Lng != nil && f.RadiusKm != nil
 
-		args = append(args, *f.Lng, *f.Lat)
-		argIdx += 2
+	params := gen.ListCommunityOrgsParams{
+		Status:             f.Status,
+		DestinationSpaceID: f.DestinationSpaceID,
+		CitySpaceID:        f.CitySpaceID,
+		OriginCommunity:    f.OriginCommunity,
+		OrgType:            f.OrgType,
+		HasProximity:       hasProximity,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	}
+	if hasProximity {
+		lng := *f.Lng
+		lat := *f.Lat
+		radiusDeg := *f.RadiusKm / 111.0
+		params.Lng = &lng
+		params.Lat = &lat
+		params.RadiusDeg = &radiusDeg
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
-       co.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       co.city_space_id, cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       co.address, co.latitude, co.longitude, co.website_url, co.meeting_frequency,
-       co.contact_info, co.japaconnect_space_id, co.japaconnect_org_id,
-       js.slug AS japaconnect_space_slug,
-       co.claim_status, co.is_verified, co.is_active, co.is_community_submitted,
-       co.status, co.submitted_by, u.username AS submitter_name,
-       co.reviewed_by, co.reviewed_at,
-       co.ai_generated, co.ai_model, co.ai_prompt_hash,
-       co.hitl_reviewed_by, co.hitl_reviewed_at, co.hitl_review_notes,
-       co.is_japabot_indexed,
-       co.created_at, co.updated_at,
-       co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at,
-       co.sync_source, co.pairing_verified_at
-FROM community_organisations co
-LEFT JOIN spaces ds ON ds.id = co.destination_space_id
-LEFT JOIN spaces cs ON cs.id = co.city_space_id
-LEFT JOIN spaces js ON js.id = co.japaconnect_space_id
-LEFT JOIN users u ON u.id = co.submitted_by
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListCommunityOrgs(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("communitylocator: list orgs: %w", err)
 	}
-	defer rows.Close()
 
-	var out []OrgRow
-
-	for rows.Next() {
-		var r OrgRow
-		if err := rows.Scan(
-			&r.ID, &r.Name, &r.Slug, &r.OrgType, &r.OriginCommunity,
-			&r.DestinationSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.CitySpaceID, &r.CitySpaceName, &r.CitySpaceCode,
-			&r.Address, &r.Latitude, &r.Longitude, &r.WebsiteURL, &r.MeetingFrequency,
-			&r.ContactInfo, &r.JapaconnectSpaceID, &r.JapaconnectOrgID,
-			&r.JapaconnectSpaceSlug,
-			&r.ClaimStatus, &r.IsVerified, &r.IsActive, &r.IsCommunitySubmitted,
-			&r.Status, &r.SubmittedBy, &r.SubmitterName,
-			&r.ReviewedBy, &r.ReviewedAt,
-			&r.AiGenerated, &r.AiModel, &r.AiPromptHash,
-			&r.HitlReviewedBy, &r.HitlReviewedAt, &r.HitlReviewNotes,
-			&r.IsJapabotIndexed,
-			&r.CreatedAt, &r.UpdatedAt,
-			&r.ClaimedByUserID, &r.ClaimRejectedAt,
-			&r.DeletedAt,
-			&r.SyncSource, &r.PairingVerifiedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("communitylocator: scan org row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]OrgRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, listOrgRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("communitylocator: iterate org rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM community_organisations co
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountCommunityOrgs(ctx, gen.CountCommunityOrgsParams{
+		Status:             params.Status,
+		DestinationSpaceID: params.DestinationSpaceID,
+		CitySpaceID:        params.CitySpaceID,
+		OriginCommunity:    params.OriginCommunity,
+		OrgType:            params.OrgType,
+		HasProximity:       params.HasProximity,
+		Lng:                params.Lng,
+		Lat:                params.Lat,
+		RadiusDeg:          params.RadiusDeg,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("communitylocator: count orgs: %w", err)
 	}
 
@@ -637,124 +663,33 @@ WHERE %s
 // community_org appeals mount on the detail page, so an archived or
 // removed submission must stay reachable for its owner.
 func (s *Store) GetBySlug(ctx context.Context, slug string, viewerID pgtype.UUID) (OrgRow, error) {
-	const q = `
-SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
-       co.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       co.city_space_id, cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       co.address, co.latitude, co.longitude, co.website_url, co.meeting_frequency,
-       co.contact_info, co.japaconnect_space_id, co.japaconnect_org_id,
-       js.slug AS japaconnect_space_slug,
-       co.claim_status, co.is_verified, co.is_active, co.is_community_submitted,
-       co.status, co.submitted_by, u.username AS submitter_name,
-       co.reviewed_by, co.reviewed_at,
-       co.ai_generated, co.ai_model, co.ai_prompt_hash,
-       co.hitl_reviewed_by, co.hitl_reviewed_at, co.hitl_review_notes,
-       co.is_japabot_indexed,
-       co.created_at, co.updated_at,
-       co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at,
-       co.sync_source, co.pairing_verified_at
-FROM community_organisations co
-LEFT JOIN spaces ds ON ds.id = co.destination_space_id
-LEFT JOIN spaces cs ON cs.id = co.city_space_id
-LEFT JOIN spaces js ON js.id = co.japaconnect_space_id
-LEFT JOIN users u ON u.id = co.submitted_by
-WHERE co.slug = $1
-  AND (
-    co.submitted_by = $2
-    OR (co.deleted_at IS NULL AND co.status = 'published' AND co.is_active = true)
-  )
-LIMIT 1
-`
-
-	var r OrgRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, slug, viewerID).Scan(
-		&r.ID, &r.Name, &r.Slug, &r.OrgType, &r.OriginCommunity,
-		&r.DestinationSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-		&r.CitySpaceID, &r.CitySpaceName, &r.CitySpaceCode,
-		&r.Address, &r.Latitude, &r.Longitude, &r.WebsiteURL, &r.MeetingFrequency,
-		&r.ContactInfo, &r.JapaconnectSpaceID, &r.JapaconnectOrgID,
-		&r.JapaconnectSpaceSlug,
-		&r.ClaimStatus, &r.IsVerified, &r.IsActive, &r.IsCommunitySubmitted,
-		&r.Status, &r.SubmittedBy, &r.SubmitterName,
-		&r.ReviewedBy, &r.ReviewedAt,
-		&r.AiGenerated, &r.AiModel, &r.AiPromptHash,
-		&r.HitlReviewedBy, &r.HitlReviewedAt, &r.HitlReviewNotes,
-		&r.IsJapabotIndexed,
-		&r.CreatedAt, &r.UpdatedAt,
-		&r.ClaimedByUserID, &r.ClaimRejectedAt,
-		&r.DeletedAt,
-		&r.SyncSource, &r.PairingVerifiedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetCommunityOrgBySlug(ctx, gen.GetCommunityOrgBySlugParams{
+		Slug:     slug,
+		ViewerID: viewerID,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return OrgRow{}, pgx.ErrNoRows
 		}
 
-		return OrgRow{}, fmt.Errorf("communitylocator: get by slug: %w", err)
+		return OrgRow{}, fmt.Errorf("communitylocator: get org by slug: %w", err)
 	}
 
-	return r, nil
+	return slugOrgRowFromGen(row), nil
 }
 
 // GetByID returns a single community organisation by its id.
 func (s *Store) GetByID(ctx context.Context, id pgtype.UUID) (OrgRow, error) {
-	const q = `
-SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
-       co.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       co.city_space_id, cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       co.address, co.latitude, co.longitude, co.website_url, co.meeting_frequency,
-       co.contact_info, co.japaconnect_space_id, co.japaconnect_org_id,
-       js.slug AS japaconnect_space_slug,
-       co.claim_status, co.is_verified, co.is_active, co.is_community_submitted,
-       co.status, co.submitted_by, u.username AS submitter_name,
-       co.reviewed_by, co.reviewed_at,
-       co.ai_generated, co.ai_model, co.ai_prompt_hash,
-       co.hitl_reviewed_by, co.hitl_reviewed_at, co.hitl_review_notes,
-       co.is_japabot_indexed,
-       co.created_at, co.updated_at,
-       co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at,
-       co.sync_source, co.pairing_verified_at
-FROM community_organisations co
-LEFT JOIN spaces ds ON ds.id = co.destination_space_id
-LEFT JOIN spaces cs ON cs.id = co.city_space_id
-LEFT JOIN spaces js ON js.id = co.japaconnect_space_id
-LEFT JOIN users u ON u.id = co.submitted_by
-WHERE co.id = $1 AND co.deleted_at IS NULL
-LIMIT 1
-`
-
-	var r OrgRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.Name, &r.Slug, &r.OrgType, &r.OriginCommunity,
-		&r.DestinationSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-		&r.CitySpaceID, &r.CitySpaceName, &r.CitySpaceCode,
-		&r.Address, &r.Latitude, &r.Longitude, &r.WebsiteURL, &r.MeetingFrequency,
-		&r.ContactInfo, &r.JapaconnectSpaceID, &r.JapaconnectOrgID,
-		&r.JapaconnectSpaceSlug,
-		&r.ClaimStatus, &r.IsVerified, &r.IsActive, &r.IsCommunitySubmitted,
-		&r.Status, &r.SubmittedBy, &r.SubmitterName,
-		&r.ReviewedBy, &r.ReviewedAt,
-		&r.AiGenerated, &r.AiModel, &r.AiPromptHash,
-		&r.HitlReviewedBy, &r.HitlReviewedAt, &r.HitlReviewNotes,
-		&r.IsJapabotIndexed,
-		&r.CreatedAt, &r.UpdatedAt,
-		&r.ClaimedByUserID, &r.ClaimRejectedAt,
-		&r.DeletedAt,
-		&r.SyncSource, &r.PairingVerifiedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetCommunityOrgByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return OrgRow{}, pgx.ErrNoRows
 		}
 
-		return OrgRow{}, fmt.Errorf("communitylocator: get by id: %w", err)
+		return OrgRow{}, fmt.Errorf("communitylocator: get org by id: %w", err)
 	}
 
-	return r, nil
+	return idOrgRowFromGen(row), nil
 }
 
 // InitiateClaim sets claim_status to 'pending' on a community organisation,
@@ -763,20 +698,15 @@ LIMIT 1
 // appeals need a stable appellant); any prior claim_rejected_at marker is
 // cleared because the new pending claim supersedes the old rejection.
 func (s *Store) InitiateClaim(ctx context.Context, id, userID pgtype.UUID) error {
-	const q = `
-UPDATE community_organisations
-SET claim_status = 'pending', claimed_by_user_id = $2,
-    claim_rejected_at = NULL, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-  AND status = 'published' AND claim_status = 'unclaimed'
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, userID)
+	cmd, err := gen.New(s.pool.Writer).InitiateCommunityOrgClaim(ctx, gen.InitiateCommunityOrgClaimParams{
+		ClaimedByUserID: userID,
+		ID:              id,
+	})
 	if err != nil {
 		return fmt.Errorf("communitylocator: initiate claim: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -824,151 +754,60 @@ func adminSortDir(dir string) string {
 // AdminList returns all community organisations (any status) for the
 // moderation queue.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]OrgRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, "co.deleted_at IS NULL")
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("co.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("co.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.OriginCommunity != "" {
-		conditions = append(conditions, fmt.Sprintf("co.origin_community = $%d", argIdx))
-		args = append(args, f.OriginCommunity)
-		argIdx++
-	}
-
-	if f.OrgType != "" {
-		conditions = append(conditions, fmt.Sprintf("co.org_type = $%d", argIdx))
-		args = append(args, f.OrgType)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		// Search across the fields a moderator is most likely to query:
-		// organisation name, slug, and origin community.
-		conditions = append(conditions, fmt.Sprintf(
-			"(co.name ILIKE $%d OR co.slug ILIKE $%d OR co.origin_community ILIKE $%d)",
-			argIdx, argIdx+1, argIdx+2,
-		))
-
-		args = append(args, "%"+f.Q+"%", "%"+f.Q+"%", "%"+f.Q+"%")
-		argIdx += 3
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// Build ORDER BY from allow-listed sort column + direction.
-	orderExpr := "co.created_at DESC" // default
-	if col, ok := adminSortColumns[f.Sort]; ok {
-		orderExpr = col + " " + adminSortDir(f.Dir)
+	// Whitelist validation exactly as the original: unknown keys signal
+	// the fallback (empty key → created_at DESC regardless of direction).
+	sortKey := f.Sort
+	if _, ok := adminSortColumns[sortKey]; !ok {
+		sortKey = ""
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT co.id, co.name, co.slug, co.org_type, co.origin_community,
-       co.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       co.city_space_id, cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       co.address, co.latitude, co.longitude, co.website_url, co.meeting_frequency,
-       co.contact_info, co.japaconnect_space_id, co.japaconnect_org_id,
-       js.slug AS japaconnect_space_slug,
-       co.claim_status, co.is_verified, co.is_active, co.is_community_submitted,
-       co.status, co.submitted_by, u.username AS submitter_name,
-       co.reviewed_by, co.reviewed_at,
-       co.ai_generated, co.ai_model, co.ai_prompt_hash,
-       co.hitl_reviewed_by, co.hitl_reviewed_at, co.hitl_review_notes,
-       co.is_japabot_indexed,
-       co.created_at, co.updated_at,
-       co.claimed_by_user_id, co.claim_rejected_at,
-       co.deleted_at,
-       co.sync_source, co.pairing_verified_at
-FROM community_organisations co
-LEFT JOIN spaces ds ON ds.id = co.destination_space_id
-LEFT JOIN spaces cs ON cs.id = co.city_space_id
-LEFT JOIN spaces js ON js.id = co.japaconnect_space_id
-LEFT JOIN users u ON u.id = co.submitted_by
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderExpr, argIdx, argIdx+1)
+	sortDir := "desc"
+	if strings.EqualFold(f.Dir, "asc") {
+		sortDir = "asc"
+	}
 
-	args = append(args, limit, offset)
+	params := gen.AdminListCommunityOrgsParams{
+		Status:             f.Status,
+		DestinationSpaceID: f.DestinationSpaceID,
+		OriginCommunity:    f.OriginCommunity,
+		OrgType:            f.OrgType,
+		Q:                  f.Q,
+		SortKey:            sortKey,
+		SortDir:            sortDir,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListCommunityOrgs(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("communitylocator: admin list orgs: %w", err)
 	}
-	defer rows.Close()
 
-	var out []OrgRow
-
-	for rows.Next() {
-		var r OrgRow
-		if err := rows.Scan(
-			&r.ID, &r.Name, &r.Slug, &r.OrgType, &r.OriginCommunity,
-			&r.DestinationSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.CitySpaceID, &r.CitySpaceName, &r.CitySpaceCode,
-			&r.Address, &r.Latitude, &r.Longitude, &r.WebsiteURL, &r.MeetingFrequency,
-			&r.ContactInfo, &r.JapaconnectSpaceID, &r.JapaconnectOrgID,
-			&r.JapaconnectSpaceSlug,
-			&r.ClaimStatus, &r.IsVerified, &r.IsActive, &r.IsCommunitySubmitted,
-			&r.Status, &r.SubmittedBy, &r.SubmitterName,
-			&r.ReviewedBy, &r.ReviewedAt,
-			&r.AiGenerated, &r.AiModel, &r.AiPromptHash,
-			&r.HitlReviewedBy, &r.HitlReviewedAt, &r.HitlReviewNotes,
-			&r.IsJapabotIndexed,
-			&r.CreatedAt, &r.UpdatedAt,
-			&r.ClaimedByUserID, &r.ClaimRejectedAt,
-			&r.DeletedAt,
-			&r.SyncSource, &r.PairingVerifiedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("communitylocator: admin scan org row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]OrgRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, adminOrgRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("communitylocator: admin iterate org rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM community_organisations co
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminCountCommunityOrgs(ctx, gen.AdminCountCommunityOrgsParams{
+		Status:             params.Status,
+		DestinationSpaceID: params.DestinationSpaceID,
+		OriginCommunity:    params.OriginCommunity,
+		OrgType:            params.OrgType,
+		Q:                  params.Q,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("communitylocator: admin count orgs: %w", err)
 	}
 
@@ -983,23 +822,15 @@ WHERE %s
 // the HITL gate can publish AI-generated drafts. Archived or already-
 // published orgs are not re-approvable.
 func (s *Store) ApproveOrg(ctx context.Context, id, reviewedBy pgtype.UUID) error {
-	const q = `
-UPDATE community_organisations
-SET status = 'published',
-    reviewed_by = $2,
-    reviewed_at = now(),
-    hitl_reviewed_by = CASE WHEN ai_generated = true THEN $2 ELSE hitl_reviewed_by END,
-    hitl_reviewed_at = CASE WHEN ai_generated = true THEN now() ELSE hitl_reviewed_at END,
-    updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL AND status IN ('pending','ai_draft')
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewedBy)
+	cmd, err := gen.New(s.pool.Writer).ApproveCommunityOrg(ctx, gen.ApproveCommunityOrgParams{
+		ReviewedBy: reviewedBy,
+		ID:         id,
+	})
 	if err != nil {
 		return fmt.Errorf("communitylocator: approve org: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1010,18 +841,12 @@ WHERE id = $1 AND deleted_at IS NULL AND status IN ('pending','ai_draft')
 // status='archived', is_active=false. Only published orgs can be
 // archived.
 func (s *Store) ArchiveOrg(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE community_organisations
-SET status = 'archived', is_active = false, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL AND status = 'published'
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).ArchiveCommunityOrg(ctx, id)
 	if err != nil {
 		return fmt.Errorf("communitylocator: archive org: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1032,18 +857,12 @@ WHERE id = $1 AND deleted_at IS NULL AND status = 'published'
 // per Rule 11 (soft deletes only for user content). The org is excluded
 // from all list/get queries via the deleted_at IS NULL filter.
 func (s *Store) DeleteOrg(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE community_organisations
-SET deleted_at = now(), is_active = false, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).SoftDeleteCommunityOrg(ctx, id)
 	if err != nil {
 		return fmt.Errorf("communitylocator: delete org: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1053,18 +872,12 @@ WHERE id = $1 AND deleted_at IS NULL
 // VerifyOrg marks a community organisation as verified by an admin. Only
 // published orgs can be verified (prevents verifying pending/archived orgs).
 func (s *Store) VerifyOrg(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE community_organisations
-SET is_verified = true, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL AND status = 'published'
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).VerifyCommunityOrg(ctx, id)
 	if err != nil {
 		return fmt.Errorf("communitylocator: verify org: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1075,28 +888,23 @@ WHERE id = $1 AND deleted_at IS NULL AND status = 'published'
 // Approving sets claim_status to 'claimed'; rejecting resets it to
 // 'unclaimed'. Only orgs with claim_status='pending' can be resolved.
 func (s *Store) ResolveClaim(ctx context.Context, id pgtype.UUID, approve bool) error {
-	status := ClaimStatusUnclaimed
-	if approve {
-		status = ClaimStatusClaimed
-	}
-
 	// Rejection keeps claimed_by_user_id and stamps claim_rejected_at so the
 	// rejected claimant can appeal (§22 community_org_claim) even though
 	// claim_status resets to 'unclaimed' for the next claimant.
-	const q = `
-UPDATE community_organisations
-SET claim_status = $2,
-    claim_rejected_at = CASE WHEN $2 = 'unclaimed' THEN now() ELSE NULL END,
-    updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL AND claim_status = 'pending'
-`
+	claimStatus := ClaimStatusUnclaimed
+	if approve {
+		claimStatus = ClaimStatusClaimed
+	}
 
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, status)
+	cmd, err := gen.New(s.pool.Writer).ResolveCommunityOrgClaim(ctx, gen.ResolveCommunityOrgClaimParams{
+		ClaimStatus: claimStatus,
+		ID:          id,
+	})
 	if err != nil {
 		return fmt.Errorf("communitylocator: resolve claim: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
