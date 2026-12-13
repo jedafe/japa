@@ -31,9 +31,9 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/email"
 	errpkg "github.com/jedafe/japa/internal/errors"
-	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/features"
 	"github.com/jedafe/japa/internal/honcho"
+	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/publicapi"
 	"github.com/jedafe/japa/internal/rbac"
 	"github.com/jedafe/japa/internal/spam"
@@ -826,6 +826,12 @@ func (h *Handlers) DBHealthCheck(w http.ResponseWriter, r *http.Request) {
 	// Database size.
 	sizeBytes, _ := gen.New(h.DB.Reader).GetDatabaseSize(ctx)
 
+	// Raw-SQL exception class: the database-health probes below query
+	// PostgreSQL statistics views and system catalogs (pg_stat_activity,
+	// pg_stat_user_indexes, pg_stat_statements, information_schema) that
+	// sqlc's catalog does not include — they cannot be generated. This is
+	// observability metadata, not relational application data, and every
+	// probe tolerates individual failure by design.
 	// Table count and index count.
 	var tableCount, indexCount int
 	_ = h.DB.Reader.QueryRow(ctx, `
@@ -3973,7 +3979,7 @@ func (h *Handlers) validateAudienceRefs(ctx context.Context, cfg features.FlagCo
 
 	var missing []string
 
-	check := func(query, col string, set map[string]bool, prefix string) error {
+	check := func(fetch func(vals []string) ([]string, error), col string, set map[string]bool, prefix string) error {
 		if len(set) == 0 {
 			return nil
 		}
@@ -3983,25 +3989,15 @@ func (h *Handlers) validateAudienceRefs(ctx context.Context, cfg features.FlagCo
 			vals = append(vals, v)
 		}
 
-		rows, err := h.DB.Reader.Query(ctx, query, vals)
+		foundVals, err := fetch(vals)
 		if err != nil {
 			return fmt.Errorf("validating audience %s: %w", col, err)
 		}
 
 		found := map[string]bool{}
-		for rows.Next() {
-			var v string
-			if err := rows.Scan(&v); err != nil {
-				rows.Close()
-				return fmt.Errorf("validating audience %s: %w", col, err)
-			}
+		for _, v := range foundVals {
 			found[v] = true
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return fmt.Errorf("validating audience %s: %w", col, err)
-		}
-		rows.Close()
 
 		for v := range set {
 			if !found[v] {
@@ -4012,11 +4008,16 @@ func (h *Handlers) validateAudienceRefs(ctx context.Context, cfg features.FlagCo
 		return nil
 	}
 
-	if err := check(`SELECT slug FROM user_groups WHERE slug = ANY($1)`, "groups", groups, "group:"); err != nil {
+	q := gen.New(h.DB.Reader)
+	if err := check(func(vals []string) ([]string, error) {
+		return q.GetExistingUserGroupSlugs(ctx, vals)
+	}, "groups", groups, "group:"); err != nil {
 		return err
 	}
 
-	if err := check(`SELECT key FROM permissions WHERE key = ANY($1)`, "permissions", perms, "perm:"); err != nil {
+	if err := check(func(vals []string) ([]string, error) {
+		return q.GetExistingPermissionKeys(ctx, vals)
+	}, "permissions", perms, "perm:"); err != nil {
 		return err
 	}
 
@@ -4436,21 +4437,18 @@ func (h *Handlers) auditFlagWrite(ctx context.Context, actor pgtype.UUID, ip, ac
 		return
 	}
 
-	var actorArg any
-	if actor.Valid {
-		actorArg = actor
-	}
-
 	// Pass nil for empty ip so PostgreSQL doesn't reject ''::inet.
-	var ipArg any
+	var ipArg *string
 	if ip != "" {
-		ipArg = ip
+		ipArg = &ip
 	}
 
-	if _, err := h.DB.Writer.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, metadata, ip_address)
-		VALUES ($1, $2, 'feature_flag', $3::jsonb, $4::inet)
-	`, actorArg, action, metaJSON, ipArg); err != nil {
+	if err := gen.New(h.DB.Writer).InsertFeatureFlagAuditLog(ctx, gen.InsertFeatureFlagAuditLogParams{
+		ActorUserID: actor,
+		ActionType:  action,
+		Metadata:    metaJSON,
+		IpAddress:   ipArg,
+	}); err != nil {
 		slog.Error("control: audit log insert failed", "action", action, "key", key, "error", err)
 	}
 }
