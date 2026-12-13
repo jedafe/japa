@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Store provides database access for AI HITL review operations.
@@ -66,6 +66,31 @@ const (
 	HITLSourceStudio = "studio"
 )
 
+func hitlReviewFromFields(id, contentID pgtype.UUID, contentType string, aiOutput []byte, status, source, targetTable string, createdAt pgtype.Timestamptz) HITLReview {
+	return HITLReview{
+		ID:          id,
+		ContentID:   contentID,
+		ContentType: contentType,
+		AIOutput:    aiOutput,
+		Status:      status,
+		Source:      source,
+		TargetTable: targetTable,
+		CreatedAt:   createdAt.Time,
+	}
+}
+
+func hitlReviewFromCreateRow(r gen.CreateHITLReviewRow) HITLReview {
+	return hitlReviewFromFields(r.ID, r.ContentID, r.ContentType, r.AiOutput, r.Status, r.Source, r.TargetTable, r.CreatedAt)
+}
+
+func hitlReviewFromListRow(r gen.ListPendingHITLReviewsRow) HITLReview {
+	return hitlReviewFromFields(r.ID, r.ContentID, r.ContentType, r.AiOutput, r.Status, r.Source, r.TargetTable, r.CreatedAt)
+}
+
+func hitlReviewFromGetRow(r gen.GetHITLReviewRow) HITLReview {
+	return hitlReviewFromFields(r.ID, r.ContentID, r.ContentType, r.AiOutput, r.Status, r.Source, r.TargetTable, r.CreatedAt)
+}
+
 // CreateHITLReview inserts a new HITL review record and returns it.
 // The Source field defaults to 'manual' when empty (the column's NOT NULL
 // DEFAULT 'manual' handles this at the DB layer, but we set it explicitly
@@ -81,35 +106,33 @@ func (s *Store) CreateHITLReview(ctx context.Context, review HITLReview) (HITLRe
 		targetTable = "contents"
 	}
 
-	var result HITLReview
-
-	err := s.write.QueryRow(ctx, `
-		INSERT INTO ai_hitl_reviews
-			(content_id, content_type, ai_output, status, source, target_table)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, content_id, content_type, ai_output, status, source, target_table, created_at
-	`, review.ContentID, review.ContentType, review.AIOutput, review.Status, source, targetTable).Scan(&result.ID, &result.ContentID, &result.ContentType,
-		&result.AIOutput, &result.Status, &result.Source, &result.TargetTable, &result.CreatedAt)
+	row, err := gen.New(s.write).CreateHITLReview(ctx, gen.CreateHITLReviewParams{
+		ContentID:   review.ContentID,
+		ContentType: review.ContentType,
+		AiOutput:    review.AIOutput,
+		Status:      review.Status,
+		Source:      source,
+		TargetTable: targetTable,
+	})
 	if err != nil {
 		return HITLReview{}, fmt.Errorf("creating HITL review: %w", err)
 	}
 
-	return result, nil
+	return hitlReviewFromCreateRow(row), nil
 }
 
 // ApproveHITLReview sets the review status to 'approved' with the reviewer identity.
 // The filter prevents cross-platform approve/reject (Section 09 platform scoping).
 func (s *Store) ApproveHITLReview(ctx context.Context, reviewID, reviewerID pgtype.UUID) error {
-	tag, err := s.write.Exec(ctx, `
-		UPDATE ai_hitl_reviews
-		SET status = 'approved', reviewer_id = $2, reviewed_at = now()
-		WHERE id = $1 AND status = 'pending'
-	`, reviewID, reviewerID)
+	tag, err := gen.New(s.write).ApproveHITLReview(ctx, gen.ApproveHITLReviewParams{
+		ReviewerID: reviewerID,
+		ID:         reviewID,
+	})
 	if err != nil {
 		return fmt.Errorf("approving HITL review: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return errors.New("not_found: review not found or already processed")
 	}
 
@@ -119,16 +142,16 @@ func (s *Store) ApproveHITLReview(ctx context.Context, reviewID, reviewerID pgty
 // RejectHITLReview sets the review status to 'rejected' with a reason.
 // The filter prevents cross-platform approve/reject (Section 09 platform scoping).
 func (s *Store) RejectHITLReview(ctx context.Context, reviewID, reviewerID pgtype.UUID, reason string) error {
-	tag, err := s.write.Exec(ctx, `
-		UPDATE ai_hitl_reviews
-		SET status = 'rejected', reviewer_id = $2, reviewed_at = now(), reason = $3
-		WHERE id = $1 AND status = 'pending'
-	`, reviewID, reviewerID, reason)
+	tag, err := gen.New(s.write).RejectHITLReview(ctx, gen.RejectHITLReviewParams{
+		ReviewerID: reviewerID,
+		Reason:     &reason,
+		ID:         reviewID,
+	})
 	if err != nil {
 		return fmt.Errorf("rejecting HITL review: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return errors.New("not_found: review not found or already processed")
 	}
 
@@ -143,45 +166,18 @@ func (s *Store) ListPendingHITLReviews(ctx context.Context, sourceFilter string,
 		limit = 20
 	}
 
-	var (
-		rows pgx.Rows
-		err  error
-	)
-
-	if sourceFilter != "" {
-		rows, err = s.read.Query(ctx, `
-			SELECT id, content_id, content_type, ai_output, status, source, target_table, created_at
-			FROM ai_hitl_reviews
-			WHERE status = 'pending' AND source = $1
-			ORDER BY created_at DESC
-			LIMIT $2 OFFSET $3
-		`, sourceFilter, limit, offset)
-	} else {
-		rows, err = s.read.Query(ctx, `
-			SELECT id, content_id, content_type, ai_output, status, source, target_table, created_at
-			FROM ai_hitl_reviews
-			WHERE status = 'pending'
-			ORDER BY created_at DESC
-			LIMIT $1 OFFSET $2
-		`, limit, offset)
-	}
-
+	rows, err := gen.New(s.read).ListPendingHITLReviews(ctx, gen.ListPendingHITLReviewsParams{
+		SourceFilter: sourceFilter,
+		Lim:          limit,
+		Off:          offset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("listing pending HITL reviews: %w", err)
 	}
 
-	defer rows.Close()
-
 	var reviews []HITLReview
-
-	for rows.Next() {
-		var r HITLReview
-		if err := rows.Scan(&r.ID, &r.ContentID, &r.ContentType,
-			&r.AIOutput, &r.Status, &r.Source, &r.TargetTable, &r.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scanning HITL review: %w", err)
-		}
-
-		reviews = append(reviews, r)
+	for _, row := range rows {
+		reviews = append(reviews, hitlReviewFromListRow(row))
 	}
 
 	return reviews, nil
@@ -190,41 +186,21 @@ func (s *Store) ListPendingHITLReviews(ctx context.Context, sourceFilter string,
 // GetHITLReview returns a single HITL review by platform + review ID. Used by
 // the Studio review hook to discover target_table for tool-table drafts.
 func (s *Store) GetHITLReview(ctx context.Context, reviewID pgtype.UUID) (HITLReview, error) {
-	var r HITLReview
-
-	err := s.read.QueryRow(ctx, `
-		SELECT id, content_id, content_type, ai_output, status, source, target_table, created_at
-		FROM ai_hitl_reviews
-		WHERE id = $1`, reviewID).Scan(&r.ID, &r.ContentID, &r.ContentType,
-		&r.AIOutput, &r.Status, &r.Source, &r.TargetTable, &r.CreatedAt)
+	row, err := gen.New(s.read).GetHITLReview(ctx, reviewID)
 	if err != nil {
 		return HITLReview{}, fmt.Errorf("getting HITL review: %w", err)
 	}
 
-	return r, nil
+	return hitlReviewFromGetRow(row), nil
 }
 
 // CountPendingHITLReviews returns the total count of pending reviews for a
 // platform (used for pagination metadata in the admin HITL queue). When
 // sourceFilter is non-empty, only reviews with that source are counted.
 func (s *Store) CountPendingHITLReviews(ctx context.Context, sourceFilter string) (int64, error) {
-	var total int64
-	if sourceFilter != "" {
-		err := s.read.QueryRow(ctx, `
-			SELECT COUNT(*) FROM ai_hitl_reviews
-			WHERE status = 'pending' AND source = $1
-		`, sourceFilter).Scan(&total)
-		if err != nil {
-			return 0, fmt.Errorf("counting pending HITL reviews: %w", err)
-		}
-	} else {
-		err := s.read.QueryRow(ctx, `
-			SELECT COUNT(*) FROM ai_hitl_reviews
-			WHERE status = 'pending'
-		`).Scan(&total)
-		if err != nil {
-			return 0, fmt.Errorf("counting pending HITL reviews: %w", err)
-		}
+	total, err := gen.New(s.read).CountPendingHITLReviews(ctx, sourceFilter)
+	if err != nil {
+		return 0, fmt.Errorf("counting pending HITL reviews: %w", err)
 	}
 
 	return total, nil
@@ -270,99 +246,64 @@ func (s *Store) GetAIUsageSummary(ctx context.Context, periodDays int, provider 
 
 	since := time.Now().AddDate(0, 0, -periodDays)
 
-	// Totals (optionally filtered by provider).
+	q := gen.New(s.read)
 	var summary AIUsageSummary
 
-	totalsQuery := `
-		SELECT COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
-		FROM ai_usage_log
-		WHERE created_at >= $1
-	`
-	totalsArgs := []any{since}
-
-	if provider != "" {
-		totalsQuery += ` AND provider = $1`
-
-		totalsArgs = append(totalsArgs, provider)
-	}
-
-	if err := s.read.QueryRow(ctx, totalsQuery, totalsArgs...).Scan(
-		&summary.TokensUsed, &summary.TotalCostUSD, new(int64),
-	); err != nil {
+	totals, err := q.GetAIUsageTotals(ctx, gen.GetAIUsageTotalsParams{
+		Since:    pgtype.Timestamptz{Time: since, Valid: true},
+		Provider: provider,
+	})
+	if err != nil {
 		return AIUsageSummary{}, fmt.Errorf("querying ai usage totals: %w", err)
 	}
+	summary.TokensUsed = totals.TokensUsed
+	summary.TotalCostUSD = totals.TotalCostUsd
 
 	// Per-task-type breakdown (always across all providers for the period).
-	rows, err := s.read.Query(ctx, `
-		SELECT task_type,
-		       COALESCE(SUM(total_tokens), 0) AS tokens_used,
-		       COALESCE(SUM(cost_usd), 0)     AS total_cost_usd,
-		       COUNT(*)                       AS calls
-		FROM ai_usage_log
-		WHERE created_at >= $1
-		GROUP BY task_type
-		ORDER BY total_cost_usd DESC
-	`, since)
+	ttRows, err := q.GetAIUsageByTaskType(ctx, pgtype.Timestamptz{Time: since, Valid: true})
 	if err != nil {
 		return AIUsageSummary{}, fmt.Errorf("querying ai usage by task type: %w", err)
 	}
-
-	defer rows.Close()
-
-	for rows.Next() {
-		var b AIUsageByTaskType
-		if err := rows.Scan(&b.TaskType, &b.TokensUsed, &b.TotalCostUSD, &b.Calls); err != nil {
-			return AIUsageSummary{}, fmt.Errorf("scanning ai usage by task type: %w", err)
-		}
-
-		summary.ByTaskType = append(summary.ByTaskType, b)
+	for _, r := range ttRows {
+		summary.ByTaskType = append(summary.ByTaskType, AIUsageByTaskType{
+			TaskType:     r.TaskType,
+			TokensUsed:   r.TokensUsed,
+			TotalCostUSD: r.TotalCostUsd,
+			Calls:        r.Calls,
+		})
 	}
 
 	// Per-provider breakdown.
-	prows, err := s.read.Query(ctx, `
-		SELECT provider,
-		       COALESCE(SUM(total_tokens), 0) AS tokens_used,
-		       COALESCE(SUM(cost_usd), 0)     AS total_cost_usd,
-		       COUNT(*)                       AS calls
-		FROM ai_usage_log
-		WHERE created_at >= $1
-		GROUP BY provider
-		ORDER BY total_cost_usd DESC
-	`, since)
+	pRows, err := q.GetAIUsageByProvider(ctx, pgtype.Timestamptz{Time: since, Valid: true})
 	if err != nil {
 		return AIUsageSummary{}, fmt.Errorf("querying ai usage by provider: %w", err)
 	}
-
-	defer func() { prows.Close() }()
-
-	for prows.Next() {
-		var b AIUsageByProvider
-		if err := prows.Scan(&b.Provider, &b.TokensUsed, &b.TotalCostUSD, &b.Calls); err != nil {
-			return AIUsageSummary{}, fmt.Errorf("scanning ai usage by provider: %w", err)
-		}
-
-		summary.ByProvider = append(summary.ByProvider, b)
+	for _, r := range pRows {
+		summary.ByProvider = append(summary.ByProvider, AIUsageByProvider{
+			Provider:     r.Provider,
+			TokensUsed:   r.TokensUsed,
+			TotalCostUSD: r.TotalCostUsd,
+			Calls:        r.Calls,
+		})
 	}
 
-	return summary, rows.Err()
+	return summary, nil
 }
 
 // RecordAIUsage inserts a single ai_usage_log row. Called after every AI
 // gateway dispatch so admin usage monitoring stays current.
 func (s *Store) RecordAIUsage(ctx context.Context, userID pgtype.UUID, provider, model, taskType, requestRef string, promptTokens, completionTokens, totalTokens int32, costUSD float64) error {
-	var userIDArg any
-	if userID.Valid {
-		userIDArg = userID
-	} else {
-		userIDArg = nil
-	}
-
-	_, err := s.write.Exec(ctx, `
-		INSERT INTO ai_usage_log
-			(user_id, provider, model, task_type,
-			 prompt_tokens, completion_tokens, total_tokens, cost_usd, request_ref)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, userIDArg, provider, model, taskType, promptTokens, completionTokens, totalTokens, costUSD, requestRef)
+	err := gen.New(s.write).InsertAIUsageLog(ctx, gen.InsertAIUsageLogParams{
+		UserID:           userID,
+		Provider:         provider,
+		Model:            model,
+		TaskType:         taskType,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      totalTokens,
+		CostUsd:          costUSD,
+		RequestRef:       &requestRef,
+	})
 	if err != nil {
 		return fmt.Errorf("recording ai usage: %w", err)
 	}
@@ -375,16 +316,17 @@ func (s *Store) RecordAIUsage(ctx context.Context, userID pgtype.UUID, provider,
 // tokensUsed and costCents are 0 for internal tools that don't make LLM
 // calls — the row records that the tool was invoked.
 func (s *Store) RecordToolUsage(ctx context.Context, toolID pgtype.UUID, userID *pgtype.UUID, tokensUsed, costCents int32) error {
-	var userIDArg any
-	if userID != nil && userID.Valid {
-		userIDArg = *userID
-	} else {
-		userIDArg = nil
+	var uid pgtype.UUID
+	if userID != nil {
+		uid = *userID
 	}
 
-	_, err := s.write.Exec(ctx, `
-		INSERT INTO ai_tool_usage (tool_id, user_id, tokens_used, cost_cents) VALUES ($1, $2, $3, $4)
-	`, toolID, userIDArg, tokensUsed, costCents)
+	err := gen.New(s.write).InsertAIToolUsage(ctx, gen.InsertAIToolUsageParams{
+		ToolID:     toolID,
+		UserID:     uid,
+		TokensUsed: tokensUsed,
+		CostCents:  costCents,
+	})
 	if err != nil {
 		return fmt.Errorf("recording ai tool usage: %w", err)
 	}
@@ -400,11 +342,7 @@ func (s *Store) UserExists(ctx context.Context, userID string) (bool, error) {
 		return false, fmt.Errorf("invalid user id %q: %w", userID, err)
 	}
 
-	var exists bool
-
-	err := s.read.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)
-	`, uid).Scan(&exists)
+	exists, err := gen.New(s.read).UserExistsByID(ctx, uid)
 	if err != nil {
 		return false, fmt.Errorf("checking user existence: %w", err)
 	}

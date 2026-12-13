@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/jedafe/japa/internal/db/gen"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -39,6 +40,33 @@ type AIToolUsage struct { //nolint:revive // stuttering type name preserved for 
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+func aiToolFromFields(id pgtype.UUID, name, description, category string, config json.RawMessage, isEnabled bool, requiredPermission *string, createdAt, updatedAt pgtype.Timestamptz) AITool {
+	return AITool{
+		ID:                 id,
+		Name:               name,
+		Description:        description,
+		Category:           category,
+		Config:             config,
+		IsEnabled:          isEnabled,
+		RequiredPermission: requiredPermission,
+		CreatedAt:          createdAt,
+		UpdatedAt:          updatedAt,
+	}
+}
+
+// aiToolUserIDPtr adapts the generated pgtype nullability to the internal
+// pointer shape — invalid becomes nil exactly as the pre-conversion scan.
+func aiToolUserIDPtr(id pgtype.UUID) *pgtype.UUID {
+	if !id.Valid {
+		return nil
+	}
+	return &id
+}
+
+func aiToolFromModel(r gen.AiTool) AITool {
+	return aiToolFromFields(r.ID, r.Name, r.Description, r.Category, r.Config, r.IsEnabled, r.RequiredPermission, r.CreatedAt, r.UpdatedAt)
+}
+
 // ToolRegistry provides CRUD operations for AI tool management.
 type ToolRegistry struct {
 	db *db.DB
@@ -51,76 +79,37 @@ func NewToolRegistry(database *db.DB) *ToolRegistry {
 
 // ListTools returns all AI tools for the given platform.
 func (r *ToolRegistry) ListTools(ctx context.Context) ([]AITool, error) {
-	rows, err := r.db.Reader.Query(ctx, `
-		SELECT id, name, description, category, config, is_enabled,
-		       required_permission, created_at, updated_at
-		FROM ai_tools
-		
-		ORDER BY category, name
-	`)
+	rows, err := gen.New(r.db.Reader).ListAITools(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing ai tools: %w", err)
 	}
-	defer rows.Close()
 
-	var tools []AITool
-
-	for rows.Next() {
-		var t AITool
-		if err := rows.Scan(
-			&t.ID, &t.Name, &t.Description, &t.Category,
-			&t.Config, &t.IsEnabled, &t.RequiredPermission,
-			&t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scanning ai tool: %w", err)
-		}
-
-		tools = append(tools, t)
+	tools := make([]AITool, 0, len(rows))
+	for _, row := range rows {
+		tools = append(tools, aiToolFromModel(row))
 	}
 
-	return tools, rows.Err()
+	return tools, nil
 }
 
 // GetTool returns a single AI tool by ID.
 func (r *ToolRegistry) GetTool(ctx context.Context, id pgtype.UUID) (AITool, error) {
-	var t AITool
-
-	err := r.db.Reader.QueryRow(ctx, `
-		SELECT id, name, description, category, config, is_enabled,
-		       required_permission, created_at, updated_at
-		FROM ai_tools
-		WHERE id = $1
-	`, id).Scan(
-		&t.ID, &t.Name, &t.Description, &t.Category,
-		&t.Config, &t.IsEnabled, &t.RequiredPermission,
-		&t.CreatedAt, &t.UpdatedAt,
-	)
+	row, err := gen.New(r.db.Reader).GetAITool(ctx, id)
 	if err != nil {
 		return AITool{}, fmt.Errorf("fetching ai tool %s: %w", id, err)
 	}
 
-	return t, nil
+	return aiToolFromModel(row), nil
 }
 
 // GetToolByName returns a single AI tool by name.
 func (r *ToolRegistry) GetToolByName(ctx context.Context, name string) (AITool, error) {
-	var t AITool
-
-	err := r.db.Reader.QueryRow(ctx, `
-		SELECT id, name, description, category, config, is_enabled,
-		       required_permission, created_at, updated_at
-		FROM ai_tools
-		WHERE name = $1
-	`, name).Scan(
-		&t.ID, &t.Name, &t.Description, &t.Category,
-		&t.Config, &t.IsEnabled, &t.RequiredPermission,
-		&t.CreatedAt, &t.UpdatedAt,
-	)
+	row, err := gen.New(r.db.Reader).GetAIToolByName(ctx, name)
 	if err != nil {
 		return AITool{}, fmt.Errorf("fetching ai tool %s: %w", name, err)
 	}
 
-	return t, nil
+	return aiToolFromModel(row), nil
 }
 
 // UpdateTool updates an existing AI tool's configuration, enablement, or description.
@@ -151,37 +140,28 @@ func (r *ToolRegistry) UpdateTool(ctx context.Context, id pgtype.UUID, input Upd
 		requiredPermission = input.RequiredPermission
 	}
 
-	var updated AITool
-
-	err = r.db.Writer.QueryRow(ctx, `
-		UPDATE ai_tools
-		SET description = $2, config = $3, is_enabled = $4, required_permission = $5, updated_at = now()
-		WHERE id = $1
-		RETURNING id, name, description, category, config, is_enabled,
-		          required_permission, created_at, updated_at
-	`, id, description, config, isEnabled, requiredPermission).Scan(
-		&updated.ID, &updated.Name, &updated.Description,
-		&updated.Category, &updated.Config, &updated.IsEnabled,
-		&updated.RequiredPermission, &updated.CreatedAt, &updated.UpdatedAt,
-	)
+	row, err := gen.New(r.db.Writer).UpdateAITool(ctx, gen.UpdateAIToolParams{
+		Description:        description,
+		Config:             config,
+		IsEnabled:          isEnabled,
+		RequiredPermission: requiredPermission,
+		ID:                 id,
+	})
 	if err != nil {
 		return AITool{}, fmt.Errorf("updating ai tool %s: %w", id, err)
 	}
 
-	return updated, nil
+	return aiToolFromModel(row), nil
 }
 
 // DeleteTool removes an AI tool by ID.
 func (r *ToolRegistry) DeleteTool(ctx context.Context, id pgtype.UUID) error {
-	tag, err := r.db.Writer.Exec(ctx, `
-		DELETE FROM ai_tools
-		WHERE id = $1
-	`, id)
+	tag, err := gen.New(r.db.Writer).DeleteAITool(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting ai tool %s: %w", id, err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return fmt.Errorf("ai tool %s not found", id)
 	}
 
@@ -200,21 +180,18 @@ type UpdateToolInput struct {
 func (r *ToolRegistry) GetToolUsageStats(ctx context.Context, toolID pgtype.UUID, since time.Time) (ToolUsageStats, error) {
 	var stats ToolUsageStats
 
-	err := r.db.Reader.QueryRow(ctx, `
-		SELECT
-			COALESCE(SUM(tokens_used), 0) as total_tokens,
-			COALESCE(SUM(cost_cents), 0) as total_cost_cents,
-			COUNT(*) as total_calls,
-			COUNT(DISTINCT user_id) as unique_users
-		FROM ai_tool_usage
-		WHERE tool_id = $1 AND created_at >= $2
-	`, toolID, since).Scan(
-		&stats.TotalTokens, &stats.TotalCostCents,
-		&stats.TotalCalls, &stats.UniqueUsers,
-	)
+	row, err := gen.New(r.db.Reader).GetAIToolUsageStats(ctx, gen.GetAIToolUsageStatsParams{
+		ToolID: toolID,
+		Since:  pgtype.Timestamptz{Time: since, Valid: true},
+	})
 	if err != nil {
 		return ToolUsageStats{}, fmt.Errorf("fetching tool usage stats: %w", err)
 	}
+
+	stats.TotalTokens = row.TotalTokens
+	stats.TotalCostCents = row.TotalCostCents
+	stats.TotalCalls = row.TotalCalls
+	stats.UniqueUsers = row.UniqueUsers
 
 	return stats, nil
 }
@@ -229,33 +206,28 @@ type ToolUsageStats struct {
 
 // ListToolUsage returns recent usage records for a tool.
 func (r *ToolRegistry) ListToolUsage(ctx context.Context, toolID pgtype.UUID, limit, offset int32) ([]AIToolUsage, error) {
-	rows, err := r.db.Reader.Query(ctx, `
-		SELECT id, tool_id, user_id, tokens_used, cost_cents, created_at
-		FROM ai_tool_usage
-		WHERE tool_id = $1
-		ORDER BY created_at DESC
-		LIMIT $2 OFFSET $3
-	`, toolID, limit, offset)
+	rows, err := gen.New(r.db.Reader).ListAIToolUsage(ctx, gen.ListAIToolUsageParams{
+		ToolID: toolID,
+		Lim:    limit,
+		Off:    offset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("listing tool usage: %w", err)
 	}
-	defer rows.Close()
 
-	var usage []AIToolUsage
-
-	for rows.Next() {
-		var u AIToolUsage
-		if err := rows.Scan(
-			&u.ID, &u.ToolID, &u.UserID,
-			&u.TokensUsed, &u.CostCents, &u.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scanning tool usage: %w", err)
-		}
-
-		usage = append(usage, u)
+	usage := make([]AIToolUsage, 0, len(rows))
+	for _, row := range rows {
+		usage = append(usage, AIToolUsage{
+			ID:         row.ID,
+			ToolID:     row.ToolID,
+			UserID:     aiToolUserIDPtr(row.UserID),
+			TokensUsed: row.TokensUsed,
+			CostCents:  row.CostCents,
+			CreatedAt:  row.CreatedAt,
+		})
 	}
 
-	return usage, rows.Err()
+	return usage, nil
 }
 
 // AllToolUsageStats holds per-tool aggregated usage for the admin dashboard.
@@ -271,49 +243,38 @@ type AllToolUsageStats struct {
 // a platform within the given period. Used by the admin /ai usage tab when no
 // specific tool_id is selected.
 func (r *ToolRegistry) GetAllToolUsageStats(ctx context.Context, since time.Time) ([]AllToolUsageStats, error) {
-	rows, err := r.db.Reader.Query(ctx, `
-		SELECT
-			t.id::text,
-			t.name,
-			COUNT(u.*) AS invocations,
-			COALESCE(SUM(u.tokens_used), 0) AS tokens_used,
-			COALESCE(SUM(u.cost_cents), 0) AS total_cost_cents
-		FROM ai_tools t
-		LEFT JOIN ai_tool_usage u ON u.tool_id = t.id AND u.created_at >= $1
-		
-		GROUP BY t.id, t.name
-		ORDER BY invocations DESC
-	`, since)
+	rows, err := gen.New(r.db.Reader).GetAllAIToolUsageStats(ctx, pgtype.Timestamptz{Time: since, Valid: true})
 	if err != nil {
 		return nil, fmt.Errorf("fetching all tool usage stats: %w", err)
 	}
-	defer rows.Close()
 
-	var stats []AllToolUsageStats
-
-	for rows.Next() {
-		var s AllToolUsageStats
-
-		var totalCostCents int64
-		if err := rows.Scan(&s.ToolID, &s.ToolName, &s.Invocations, &s.TokensUsed, &totalCostCents); err != nil {
-			return nil, fmt.Errorf("scanning all tool usage stats: %w", err)
-		}
-
-		s.TotalCostUSD = totalCostCents / 100
-		stats = append(stats, s)
+	stats := make([]AllToolUsageStats, 0, len(rows))
+	for _, row := range rows {
+		stats = append(stats, AllToolUsageStats{
+			ToolID:       row.ToolID,
+			ToolName:     row.Name,
+			Invocations:  row.Invocations,
+			TokensUsed:   row.TokensUsed,
+			TotalCostUSD: row.TotalCostCents / 100,
+		})
 	}
 
-	return stats, rows.Err()
+	return stats, nil
 }
 
 // RecordUsage records a single usage event for an AI tool.
 func (r *ToolRegistry) RecordUsage(ctx context.Context, toolID pgtype.UUID, userID *pgtype.UUID, tokensUsed, costCents int32) (pgtype.UUID, error) {
-	var id pgtype.UUID
+	var uid pgtype.UUID
+	if userID != nil {
+		uid = *userID
+	}
 
-	err := r.db.Writer.QueryRow(ctx, `
-		INSERT INTO ai_tool_usage (tool_id, user_id, tokens_used, cost_cents) VALUES ($1, $2, $3, $4)
-		RETURNING id
-	`, toolID, userID, tokensUsed, costCents).Scan(&id)
+	id, err := gen.New(r.db.Writer).InsertAIToolUsageReturning(ctx, gen.InsertAIToolUsageReturningParams{
+		ToolID:     toolID,
+		UserID:     uid,
+		TokensUsed: tokensUsed,
+		CostCents:  costCents,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("recording tool usage: %w", err)
 	}
@@ -326,14 +287,14 @@ func (r *ToolRegistry) RecordUsage(ctx context.Context, toolID pgtype.UUID, user
 func (r *ToolRegistry) EnsureTool(ctx context.Context, tool ToolDefinition) (pgtype.UUID, error) {
 	var id pgtype.UUID
 
-	err := r.db.Writer.QueryRow(ctx, `
-		INSERT INTO ai_tools (name, description, category, config, is_enabled, required_permission) VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (name) DO UPDATE
-		SET description = EXCLUDED.description,
-		    category = EXCLUDED.category,
-		    updated_at = now()
-		RETURNING id
-	`, tool.Name, tool.Description, tool.Category, tool.Config, tool.IsEnabled, tool.RequiredPermission).Scan(&id)
+	id, err := gen.New(r.db.Writer).EnsureAITool(ctx, gen.EnsureAIToolParams{
+		Name:               tool.Name,
+		Description:        tool.Description,
+		Category:           tool.Category,
+		Config:             tool.Config,
+		IsEnabled:          tool.IsEnabled,
+		RequiredPermission: &tool.RequiredPermission,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("ensuring ai tool: %w", err)
 	}

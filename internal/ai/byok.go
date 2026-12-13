@@ -103,104 +103,122 @@ func NewByokProviderStore(read, write *pgxpool.Pool) *ByokProviderStore {
 	return &ByokProviderStore{read: read, write: write}
 }
 
-const byokProviderCols = `id, provider_type, display_name, signup_url, signup_label, models, enabled, referral_clicks, created_at, updated_at`
+// --- generated-row adapters -------------------------------------------------
+// pgtype.Timestamptz → time.Time conversion preserves validity: invalid
+// scans zero time, matching the pre-conversion pgx scan semantics.
 
-// scanByokProvider scans a row into a ByokProvider, decoding the models
-// jsonb catalog.
-func scanByokProvider(row interface {
-	Scan(dest ...any) error
-},
-) (ByokProvider, error) {
-	var bp ByokProvider
-
-	var modelsJSON []byte
-
-	if err := row.Scan(
-		&bp.ID, &bp.ProviderType, &bp.DisplayName, &bp.SignupURL, &bp.SignupLabel,
-		&modelsJSON, &bp.Enabled, &bp.ReferralClicks, &bp.CreatedAt, &bp.UpdatedAt,
-	); err != nil {
-		return ByokProvider{}, fmt.Errorf("scanning ai_byok_provider: %w", err)
+func byokProviderFromGen(id pgtype.UUID, providerType, displayName, signupURL, signupLabel string, models json.RawMessage, enabled bool, referralClicks int32, createdAt, updatedAt pgtype.Timestamptz) ByokProvider {
+	bp := ByokProvider{
+		ID:             id,
+		ProviderType:   providerType,
+		DisplayName:    displayName,
+		SignupURL:      signupURL,
+		SignupLabel:    signupLabel,
+		Enabled:        enabled,
+		ReferralClicks: int(referralClicks),
+		CreatedAt:      createdAt.Time,
+		UpdatedAt:      updatedAt.Time,
+		Models:         []ModelInfo{},
 	}
-
-	if len(modelsJSON) > 0 {
-		_ = json.Unmarshal(modelsJSON, &bp.Models)
+	if len(models) > 0 {
+		_ = json.Unmarshal(models, &bp.Models)
 	}
+	return bp
+}
 
-	if bp.Models == nil {
-		bp.Models = []ModelInfo{}
+func byokProviderFromListRow(r gen.ListAIByokProvidersRow) ByokProvider {
+	return byokProviderFromGen(r.ID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.CreatedAt, r.UpdatedAt)
+}
+
+func byokProviderFromEnabledRow(r gen.ListEnabledAIByokProvidersRow) ByokProvider {
+	return byokProviderFromGen(r.ID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.CreatedAt, r.UpdatedAt)
+}
+
+func byokProviderFromGetRow(r gen.GetAIByokProviderRow) ByokProvider {
+	return byokProviderFromGen(r.ID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.CreatedAt, r.UpdatedAt)
+}
+
+func byokProviderFromCreateRow(r gen.CreateAIByokProviderRow) ByokProvider {
+	return byokProviderFromGen(r.ID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.CreatedAt, r.UpdatedAt)
+}
+
+func byokProviderFromUpdateRow(r gen.UpdateAIByokProviderRow) ByokProvider {
+	return byokProviderFromGen(r.ID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.CreatedAt, r.UpdatedAt)
+}
+
+// userAIKeyFromGen rebuilds the joined key row including the decrypt-for-
+// masking step — the masked placeholder contract is unchanged.
+func userAIKeyFromGen(id, userID, byokProviderID pgtype.UUID, label, encryptedKey, status, lastError string, createdAt, updatedAt pgtype.Timestamptz, provider ByokProvider) UserAIKey {
+	k := UserAIKey{
+		ID:             id,
+		UserID:         userID,
+		ByokProviderID: byokProviderID,
+		Label:          label,
+		Status:         status,
+		LastError:      lastError,
+		CreatedAt:      createdAt.Time,
+		UpdatedAt:      updatedAt.Time,
+		Provider:       provider,
 	}
+	if encryptedKey != "" {
+		if plain, err := crypto.Decrypt(encryptedKey); err == nil {
+			k.APIKeyMasked = maskAPIKey(plain)
+		} else {
+			k.APIKeyMasked = "****"
+		}
+	}
+	return k
+}
 
-	return bp, nil
+func userAIKeyFromListRow(r gen.ListUserAIKeysRow) UserAIKey {
+	bp := byokProviderFromGen(r.ProviderID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.ProviderCreatedAt, r.ProviderUpdatedAt)
+	return userAIKeyFromGen(r.ID, r.UserID, r.ByokProviderID, r.Label, r.ApiKeyEncrypted, r.Status, r.LastError, r.CreatedAt, r.UpdatedAt, bp)
+}
+
+func userAIKeyFromGetRow(r gen.GetUserAIKeyRow) UserAIKey {
+	bp := byokProviderFromGen(r.ProviderID, r.ProviderType, r.DisplayName, r.SignupUrl, r.SignupLabel, r.Models, r.Enabled, r.ReferralClicks, r.ProviderCreatedAt, r.ProviderUpdatedAt)
+	return userAIKeyFromGen(r.ID, r.UserID, r.ByokProviderID, r.Label, r.ApiKeyEncrypted, r.Status, r.LastError, r.CreatedAt, r.UpdatedAt, bp)
 }
 
 // List returns all BYOK provider rows ordered by display_name.
 func (s *ByokProviderStore) List(ctx context.Context) ([]ByokProvider, error) {
-	rows, err := s.read.Query(ctx, `
-		SELECT `+byokProviderCols+`
-		FROM ai_byok_providers
-		ORDER BY display_name ASC
-	`)
+	rows, err := gen.New(s.read).ListAIByokProviders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing ai_byok_providers: %w", err)
 	}
-	defer rows.Close()
 
-	var out []ByokProvider
-
-	for rows.Next() {
-		bp, err := scanByokProvider(rows)
-		if err != nil {
-			return nil, err
-		}
-
-		out = append(out, bp)
+	out := make([]ByokProvider, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, byokProviderFromListRow(r))
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListEnabled returns enabled BYOK providers only — the user-facing
 // storefront list.
 func (s *ByokProviderStore) ListEnabled(ctx context.Context) ([]ByokProvider, error) {
-	rows, err := s.read.Query(ctx, `
-		SELECT `+byokProviderCols+`
-		FROM ai_byok_providers
-		WHERE enabled = true
-		ORDER BY display_name ASC
-	`)
+	rows, err := gen.New(s.read).ListEnabledAIByokProviders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing enabled ai_byok_providers: %w", err)
 	}
-	defer rows.Close()
 
-	var out []ByokProvider
-
-	for rows.Next() {
-		bp, err := scanByokProvider(rows)
-		if err != nil {
-			return nil, err
-		}
-
-		out = append(out, bp)
+	out := make([]ByokProvider, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, byokProviderFromEnabledRow(r))
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // Get returns a single BYOK provider by ID.
 func (s *ByokProviderStore) Get(ctx context.Context, id pgtype.UUID) (ByokProvider, error) {
-	row := s.read.QueryRow(ctx, `
-		SELECT `+byokProviderCols+`
-		FROM ai_byok_providers
-		WHERE id = $1
-	`, id)
-
-	bp, err := scanByokProvider(row)
+	row, err := gen.New(s.read).GetAIByokProvider(ctx, id)
 	if err != nil {
 		return ByokProvider{}, ErrByokProviderNotFound
 	}
 
-	return bp, nil
+	return byokProviderFromGetRow(row), nil
 }
 
 // CreateByokProviderInput is the payload for creating a BYOK provider row.
@@ -220,14 +238,19 @@ func (s *ByokProviderStore) Create(ctx context.Context, input CreateByokProvider
 		modelsJSON = []byte("[]")
 	}
 
-	row := s.write.QueryRow(ctx, `
-		INSERT INTO ai_byok_providers
-			(provider_type, display_name, models, signup_url, signup_label, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING `+byokProviderCols+`
-	`, input.ProviderType, input.DisplayName, modelsJSON, input.SignupURL, input.SignupLabel, input.Enabled)
+	row, err := gen.New(s.write).CreateAIByokProvider(ctx, gen.CreateAIByokProviderParams{
+		ProviderType: input.ProviderType,
+		DisplayName:  input.DisplayName,
+		Models:       modelsJSON,
+		SignupUrl:    input.SignupURL,
+		SignupLabel:  input.SignupLabel,
+		Enabled:      input.Enabled,
+	})
+	if err != nil {
+		return ByokProvider{}, err
+	}
 
-	return scanByokProvider(row)
+	return byokProviderFromCreateRow(row), nil
 }
 
 // UpdateByokProviderInput carries optional fields — nil means preserve.
@@ -243,57 +266,22 @@ type UpdateByokProviderInput struct {
 
 // Update updates a BYOK provider row and returns it.
 func (s *ByokProviderStore) Update(ctx context.Context, input UpdateByokProviderInput) (ByokProvider, error) {
-	setParts := []string{"updated_at = now()"}
-	args := []any{input.ID}
-	argIdx := 2
-
-	if input.ProviderType != nil {
-		setParts = append(setParts, fmt.Sprintf("provider_type = $%d", argIdx))
-		args = append(args, *input.ProviderType)
-		argIdx++
-	}
-
-	if input.DisplayName != nil {
-		setParts = append(setParts, fmt.Sprintf("display_name = $%d", argIdx))
-		args = append(args, *input.DisplayName)
-		argIdx++
-	}
-
+	// Each nil-able input rides a COALESCE arm — nil means preserve. models
+	// pre-marshals Go-side exactly as before; a nil slice means untouched.
+	var models json.RawMessage
 	if input.Models != nil {
-		modelsJSON, _ := json.Marshal(*input.Models)
-
-		setParts = append(setParts, fmt.Sprintf("models = $%d::jsonb", argIdx))
-		args = append(args, modelsJSON)
-		argIdx++
+		models, _ = json.Marshal(*input.Models)
 	}
 
-	if input.SignupURL != nil {
-		setParts = append(setParts, fmt.Sprintf("signup_url = $%d", argIdx))
-		args = append(args, *input.SignupURL)
-		argIdx++
-	}
-
-	if input.SignupLabel != nil {
-		setParts = append(setParts, fmt.Sprintf("signup_label = $%d", argIdx))
-		args = append(args, *input.SignupLabel)
-		argIdx++
-	}
-
-	if input.Enabled != nil {
-		setParts = append(setParts, fmt.Sprintf("enabled = $%d", argIdx))
-		args = append(args, *input.Enabled)
-		argIdx++
-	}
-
-	query := fmt.Sprintf(`
-		UPDATE ai_byok_providers SET %s
-		WHERE id = $1
-		RETURNING `+byokProviderCols+`
-	`, strings.Join(setParts, ", "))
-
-	row := s.write.QueryRow(ctx, query, args...)
-
-	bp, err := scanByokProvider(row)
+	row, err := gen.New(s.write).UpdateAIByokProvider(ctx, gen.UpdateAIByokProviderParams{
+		ProviderType: input.ProviderType,
+		DisplayName:  input.DisplayName,
+		Models:       models,
+		SignupUrl:    input.SignupURL,
+		SignupLabel:  input.SignupLabel,
+		Enabled:      input.Enabled,
+		ID:           input.ID,
+	})
 	if err != nil {
 		// Preserve constraint/scan errors so control-plane handlers can map
 		// duplicate provider_type to 409 instead of a misleading 404/500.
@@ -303,7 +291,7 @@ func (s *ByokProviderStore) Update(ctx context.Context, input UpdateByokProvider
 		return ByokProvider{}, fmt.Errorf("updating ai_byok_provider: %w", err)
 	}
 
-	return bp, nil
+	return byokProviderFromUpdateRow(row), nil
 }
 
 // Delete removes a BYOK provider row. user_ai_keys referencing it cascade.
@@ -322,11 +310,7 @@ func (s *ByokProviderStore) Delete(ctx context.Context, id pgtype.UUID) error {
 
 // IncrementReferralClicks bumps the affiliate click counter for a provider.
 func (s *ByokProviderStore) IncrementReferralClicks(ctx context.Context, id pgtype.UUID) error {
-	_, err := s.write.Exec(ctx, `
-		UPDATE ai_byok_providers SET referral_clicks = referral_clicks + 1 WHERE id = $1
-	`, id)
-
-	return err
+	return gen.New(s.write).IncrementByokReferralClicks(ctx, id)
 }
 
 // ---------------------------------------------------------------------------
@@ -361,100 +345,32 @@ func NewUserAIKeyStore(read, write *pgxpool.Pool) *UserAIKeyStore {
 	return &UserAIKeyStore{read: read, write: write}
 }
 
-const userAIKeyCols = `k.id, k.user_id, k.byok_provider_id, k.label, k.api_key_encrypted,
-	k.status, k.last_error, k.created_at, k.updated_at,
-	p.id, p.provider_type, p.display_name, p.signup_url, p.signup_label, p.models, p.enabled, p.referral_clicks, p.created_at, p.updated_at`
-
-const userAIKeyJoin = `FROM user_ai_keys k JOIN ai_byok_providers p ON p.id = k.byok_provider_id`
-
-// scanUserAIKey scans a joined user_ai_keys + ai_byok_providers row.
-func scanUserAIKey(row interface {
-	Scan(dest ...any) error
-},
-) (UserAIKey, error) {
-	var k UserAIKey
-
-	var encryptedKey string
-
-	var providerID pgtype.UUID
-
-	var modelsJSON []byte
-
-	var pCreatedAt, pUpdatedAt time.Time
-
-	if err := row.Scan(
-		&k.ID, &k.UserID, &k.ByokProviderID, &k.Label, &encryptedKey,
-		&k.Status, &k.LastError, &k.CreatedAt, &k.UpdatedAt,
-		&providerID, &k.Provider.ProviderType, &k.Provider.DisplayName,
-		&k.Provider.SignupURL, &k.Provider.SignupLabel, &modelsJSON, &k.Provider.Enabled,
-		&k.Provider.ReferralClicks, &pCreatedAt, &pUpdatedAt,
-	); err != nil {
-		return UserAIKey{}, fmt.Errorf("scanning user_ai_key: %w", err)
-	}
-
-	k.Provider.ID = providerID
-	k.Provider.CreatedAt = pCreatedAt
-	k.Provider.UpdatedAt = pUpdatedAt
-	k.Provider.Models = []ModelInfo{}
-
-	if len(modelsJSON) > 0 {
-		_ = json.Unmarshal(modelsJSON, &k.Provider.Models)
-	}
-
-	// Decrypt for masking (best-effort — a decrypt failure shows a
-	// placeholder rather than breaking the list).
-	if encryptedKey != "" {
-		if plain, err := crypto.Decrypt(encryptedKey); err == nil {
-			k.APIKeyMasked = maskAPIKey(plain)
-		} else {
-			k.APIKeyMasked = "****"
-		}
-	}
-
-	return k, nil
-}
-
 // ListForUser returns the caller's keys, newest first, each joined with its
 // BYOK provider row.
 func (s *UserAIKeyStore) ListForUser(ctx context.Context, userID pgtype.UUID) ([]UserAIKey, error) {
-	rows, err := s.read.Query(ctx, `
-		SELECT `+userAIKeyCols+`
-		`+userAIKeyJoin+`
-		WHERE k.user_id = $1
-		ORDER BY k.created_at DESC
-	`, userID)
+	rows, err := gen.New(s.read).ListUserAIKeys(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("listing user_ai_keys: %w", err)
 	}
-	defer rows.Close()
 
-	var out []UserAIKey
-
-	for rows.Next() {
-		k, err := scanUserAIKey(rows)
-		if err != nil {
-			return nil, err
-		}
-
-		out = append(out, k)
+	out := make([]UserAIKey, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, userAIKeyFromListRow(r))
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *UserAIKeyStore) getForUser(ctx context.Context, pool *pgxpool.Pool, userID, keyID pgtype.UUID) (UserAIKey, error) {
-	row := pool.QueryRow(ctx, `
-		SELECT `+userAIKeyCols+`
-		`+userAIKeyJoin+`
-		WHERE k.id = $1 AND k.user_id = $2
-	`, keyID, userID)
-
-	k, err := scanUserAIKey(row)
+	row, err := gen.New(pool).GetUserAIKey(ctx, gen.GetUserAIKeyParams{
+		ID:     keyID,
+		UserID: userID,
+	})
 	if err != nil {
 		return UserAIKey{}, ErrAIKeyNotFound
 	}
 
-	return k, nil
+	return userAIKeyFromGetRow(row), nil
 }
 
 // GetForUser returns one key scoped to the caller — a foreign id is a 404,
@@ -498,9 +414,7 @@ func (s *UserAIKeyStore) Create(ctx context.Context, userID, providerID pgtype.U
 
 	var owner pgtype.UUID
 
-	if err := s.read.QueryRow(ctx,
-		`SELECT user_id FROM user_ai_keys WHERE api_key_hash = $1 LIMIT 1`,
-		keyHash).Scan(&owner); err == nil {
+	if owner, err = gen.New(s.read).GetUserAIKeyOwnerByHash(ctx, keyHash); err == nil {
 		if owner == userID {
 			return UserAIKey{}, ErrByokKeyAlreadyAdded
 		}
@@ -510,12 +424,13 @@ func (s *UserAIKeyStore) Create(ctx context.Context, userID, providerID pgtype.U
 
 	var id pgtype.UUID
 
-	err = s.write.QueryRow(ctx, `
-		INSERT INTO user_ai_keys
-			(user_id, byok_provider_id, label, api_key_encrypted, api_key_hash)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id
-	`, userID, providerID, label, encryptedKey, keyHash).Scan(&id)
+	id, err = gen.New(s.write).InsertUserAIKey(ctx, gen.InsertUserAIKeyParams{
+		UserID:          userID,
+		ByokProviderID:  providerID,
+		Label:           label,
+		ApiKeyEncrypted: encryptedKey,
+		ApiKeyHash:      keyHash,
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "key_hash") {
@@ -534,24 +449,16 @@ func (s *UserAIKeyStore) Create(ctx context.Context, userID, providerID pgtype.U
 // Update renames the label and/or rotates the key. Rotating resets
 // status/last_error so a fixed key is no longer flagged invalid.
 func (s *UserAIKeyStore) Update(ctx context.Context, userID, keyID pgtype.UUID, label, apiKey *string) (UserAIKey, error) {
-	setParts := []string{"updated_at = now()"}
-	args := []any{keyID, userID}
-	argIdx := 3
+	rotating := apiKey != nil && *apiKey != ""
 
-	if label != nil {
-		setParts = append(setParts, fmt.Sprintf("label = $%d", argIdx))
-		args = append(args, *label)
-		argIdx++
-	}
+	var encrypted, keyHash *string
+	if rotating {
+		h := byokKeyHash(*apiKey)
 
-	if apiKey != nil && *apiKey != "" {
-		keyHash := byokKeyHash(*apiKey)
-
-		var ownerID pgtype.UUID
-
-		if err := s.read.QueryRow(ctx,
-			`SELECT user_id FROM user_ai_keys WHERE api_key_hash = $1 AND id <> $2 LIMIT 1`,
-			keyHash, keyID).Scan(&ownerID); err == nil {
+		if ownerID, err := gen.New(s.read).GetUserAIKeyOwnerByHashExcluding(ctx, gen.GetUserAIKeyOwnerByHashExcludingParams{
+			ApiKeyHash: h,
+			ID:         keyID,
+		}); err == nil {
 			if ownerID == userID {
 				return UserAIKey{}, ErrByokKeyAlreadyAdded
 			}
@@ -559,25 +466,20 @@ func (s *UserAIKeyStore) Update(ctx context.Context, userID, keyID pgtype.UUID, 
 			return UserAIKey{}, ErrByokKeyInUse
 		}
 
-		encrypted, err := crypto.Encrypt(*apiKey)
+		enc, err := crypto.Encrypt(*apiKey)
 		if err != nil {
 			return UserAIKey{}, fmt.Errorf("encrypting api key: %w", err)
 		}
-
-		setParts = append(setParts,
-			fmt.Sprintf("api_key_encrypted = $%d", argIdx),
-			fmt.Sprintf("api_key_hash = $%d", argIdx+1),
-			"status = 'active'", "last_error = ''")
-		args = append(args, encrypted, keyHash)
-		argIdx += 2
+		encrypted, keyHash = &enc, &h
 	}
 
-	query := fmt.Sprintf(`
-		UPDATE user_ai_keys SET %s
-		WHERE id = $1 AND user_id = $2
-	`, strings.Join(setParts, ", "))
-
-	tag, err := s.write.Exec(ctx, query, args...)
+	tag, err := gen.New(s.write).UpdateUserAIKey(ctx, gen.UpdateUserAIKeyParams{
+		Label:           label,
+		ApiKeyEncrypted: encrypted,
+		ApiKeyHash:      keyHash,
+		ID:              keyID,
+		UserID:          userID,
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "key_hash") {
@@ -587,29 +489,29 @@ func (s *UserAIKeyStore) Update(ctx context.Context, userID, keyID pgtype.UUID, 
 		return UserAIKey{}, fmt.Errorf("updating user_ai_key: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return UserAIKey{}, ErrAIKeyNotFound
 	}
 
 	// Rotating replaces credential material — audit it like create/delete
 	// so the trail covers every api_key_encrypted write.
-	rotated := apiKey != nil && *apiKey != ""
 	s.auditByok(ctx, "ai.byok.key_updated", userID, keyID,
-		fmt.Sprintf(`{"rotated":%t}`, rotated))
+		fmt.Sprintf(`{"rotated":%t}`, rotating))
 
 	return s.getForUserWrite(ctx, userID, keyID)
 }
 
 // Delete removes the caller's key.
 func (s *UserAIKeyStore) Delete(ctx context.Context, userID, keyID pgtype.UUID) error {
-	tag, err := s.write.Exec(ctx, `
-		DELETE FROM user_ai_keys WHERE id = $1 AND user_id = $2
-	`, keyID, userID)
+	tag, err := gen.New(s.write).DeleteUserAIKey(ctx, gen.DeleteUserAIKeyParams{
+		ID:     keyID,
+		UserID: userID,
+	})
 	if err != nil {
 		return fmt.Errorf("deleting user_ai_key: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return ErrAIKeyNotFound
 	}
 
@@ -629,21 +531,22 @@ func (s *UserAIKeyStore) MarkStatus(ctx context.Context, keyID pgtype.UUID, stat
 		lastError = lastError[:maxErrLen]
 	}
 
-	_, err := s.write.Exec(ctx, `
-		UPDATE user_ai_keys SET status = $2, last_error = $3, updated_at = now()
-		WHERE id = $1
-	`, keyID, status, lastError)
-
-	return err
+	return gen.New(s.write).MarkUserAIKeyStatus(ctx, gen.MarkUserAIKeyStatusParams{
+		Status:    status,
+		LastError: lastError,
+		ID:        keyID,
+	})
 }
 
 // auditByok writes an audit_logs row for BYOK credential lifecycle events.
 // Failures are logged and swallowed — audit must not break the operation.
 func (s *UserAIKeyStore) auditByok(ctx context.Context, action string, userID, keyID pgtype.UUID, meta string) {
-	if _, err := s.write.Exec(ctx, `
-		INSERT INTO audit_logs (action_type, actor_user_id, target_type, target_id, metadata)
-		VALUES ($1, $2, 'user_ai_key', $3, $4::jsonb)
-	`, action, userID, keyID, meta); err != nil {
+	if err := gen.New(s.write).InsertByokAuditLog(ctx, gen.InsertByokAuditLogParams{
+		ActionType:  action,
+		ActorUserID: userID,
+		TargetID:    keyID,
+		Metadata:    []byte(meta),
+	}); err != nil {
 		slog.Warn("ai: byok audit write failed", "action", action, "error", err)
 	}
 }
@@ -651,14 +554,11 @@ func (s *UserAIKeyStore) auditByok(ctx context.Context, action string, userID, k
 // decryptedKey returns the plaintext API key for internal provider
 // construction — never crosses the HTTP boundary.
 func (s *UserAIKeyStore) decryptedKey(ctx context.Context, keyID pgtype.UUID) (string, error) {
-	var encrypted, hash string
-
-	err := s.read.QueryRow(ctx, `
-		SELECT api_key_encrypted, api_key_hash FROM user_ai_keys WHERE id = $1
-	`, keyID).Scan(&encrypted, &hash)
+	cred, err := gen.New(s.read).GetUserAIKeyCredential(ctx, keyID)
 	if err != nil {
 		return "", fmt.Errorf("getting api key: %w", err)
 	}
+	encrypted, hash := cred.ApiKeyEncrypted, cred.ApiKeyHash
 
 	plaintext, err := crypto.Decrypt(encrypted)
 	if err != nil {
@@ -669,9 +569,10 @@ func (s *UserAIKeyStore) decryptedKey(ctx context.Context, keyID pgtype.UUID) (s
 	// the dedup index covers them without a migration-time decrypt (the
 	// encryption key lives in app env, not in SQL).
 	if hash == "" {
-		if _, uerr := s.write.Exec(ctx,
-			`UPDATE user_ai_keys SET api_key_hash = $1 WHERE id = $2 AND api_key_hash = ''`,
-			byokKeyHash(plaintext), keyID); uerr != nil {
+		if uerr := gen.New(s.write).BackfillUserAIKeyHash(ctx, gen.BackfillUserAIKeyHashParams{
+			ApiKeyHash: byokKeyHash(plaintext),
+			ID:         keyID,
+		}); uerr != nil {
 			slog.Warn("ai: byok key-hash backfill failed", "key_id", keyID, "error", uerr)
 		}
 	}

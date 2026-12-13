@@ -8,45 +8,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// fakeRow implements the row Scan seam used by the byok scan helpers so the
-// column-mapping logic is testable without a database.
-type fakeRow struct {
-	vals []any
-	err  error
-}
-
-func (r *fakeRow) Scan(dest ...any) error {
-	if r.err != nil {
-		return r.err
-	}
-	if len(dest) != len(r.vals) {
-		return fmt.Errorf("scan arity: got %d dest, want %d", len(dest), len(r.vals))
-	}
-	for i, v := range r.vals {
-		switch d := dest[i].(type) {
-		case *pgtype.UUID:
-			*d = v.(pgtype.UUID)
-		case *string:
-			*d = v.(string)
-		case *bool:
-			*d = v.(bool)
-		case *int:
-			*d = v.(int)
-		case *[]byte:
-			if v == nil {
-				*d = nil
-			} else {
-				*d = v.([]byte)
-			}
-		case *time.Time:
-			*d = v.(time.Time)
-		default:
-			return fmt.Errorf("unsupported dest type %T", d)
-		}
-	}
-	return nil
-}
-
 func TestByokProviderHasModel(t *testing.T) {
 	t.Parallel()
 
@@ -65,15 +26,12 @@ func TestByokProviderHasModel(t *testing.T) {
 func TestScanByokProvider(t *testing.T) {
 	t.Parallel()
 
-	row := &fakeRow{vals: []any{
+	now := time.Now()
+	bp := byokProviderFromGen(
 		mustUUID(t, "11111111-2222-3333-4444-555555555555"), "openai", "OpenAI", "https://ref.example/openai", "Get $5 free",
 		[]byte(`[{"id":"gpt-4o","label":"GPT-4o"}]`), true, 3,
-		time.Now(), time.Now(),
-	}}
-	bp, err := scanByokProvider(row)
-	if err != nil {
-		t.Fatal(err)
-	}
+		pgtype.Timestamptz{Time: now, Valid: true}, pgtype.Timestamptz{Time: now, Valid: true},
+	)
 	if bp.DisplayName != "OpenAI" || bp.ProviderType != "openai" {
 		t.Errorf("bad scan: %+v", bp)
 	}
@@ -88,14 +46,12 @@ func TestScanByokProvider(t *testing.T) {
 func TestScanByokProviderEmptyModels(t *testing.T) {
 	t.Parallel()
 
-	row := &fakeRow{vals: []any{
+	now := time.Now()
+	bp := byokProviderFromGen(
 		mustUUID(t, "11111111-2222-3333-4444-555555555555"), "groq", "Groq", "", "",
-		nil, false, 0, time.Now(), time.Now(),
-	}}
-	bp, err := scanByokProvider(row)
-	if err != nil {
-		t.Fatal(err)
-	}
+		nil, false, 0,
+		pgtype.Timestamptz{Time: now, Valid: true}, pgtype.Timestamptz{Time: now, Valid: true},
+	)
 	if bp.Models == nil {
 		t.Error("models must default to empty slice, not nil")
 	}
