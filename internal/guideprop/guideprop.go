@@ -25,6 +25,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Kind enumerates the scalar shapes propagation carries.
@@ -67,19 +68,19 @@ var protectedSources = map[string]bool{
 // custom_field_values_source_check constraint enforces (001255).
 var cfvSourceVocabulary = []string{"seed", "editorial", "admin", "community", "wiki"}
 
-// overwritableSourceSQL is the SQL literal list of provenance values
-// propagation may overwrite — the vocabulary complement of protectedSources,
-// derived here so the map stays the single definition of the contract. The
-// values are compile-time constants, not user input.
-var overwritableSourceSQL = func() string {
+// overwritableSources is the provenance vocabulary complement propagation
+// may overwrite — derived here so the map stays the single definition of
+// the contract. Passed as the ANY-array parameter of the protected mirror
+// upsert; the values are compile-time constants, not user input.
+func overwritableSources() []string {
 	var out []string
 	for _, v := range cfvSourceVocabulary {
 		if !protectedSources[v] {
-			out = append(out, "'"+v+"'")
+			out = append(out, v)
 		}
 	}
-	return strings.Join(out, ", ")
-}()
+	return out
+}
 
 // Propagate writes editorial scalar values into the bound tool entity inside
 // tx, per the protection rule. fieldValues is the guide's raw field_values
@@ -307,19 +308,15 @@ func writeTypedValue(ctx context.Context, tx pgx.Tx, spec Spec, entityID pgtype.
 // upsertMirror writes the schema-keyed cfv provenance mirror. Text scalars
 // land in value_text, arrays in value_json, clears null every slot.
 func upsertMirror(ctx context.Context, tx pgx.Tx, entityType string, entityID, fieldID pgtype.UUID, val scalarValue, source string) error {
-	q := `INSERT INTO custom_field_values (
-    field_id, entity_type, entity_id, value_text, value_bool, value_json, source, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
-ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
-SET value_text = EXCLUDED.value_text,
-    value_number = NULL,
-    value_bool = EXCLUDED.value_bool,
-    value_date = NULL,
-    value_json = EXCLUDED.value_json,
-    source = EXCLUDED.source,
-    updated_at = now()`
-
-	if _, err := tx.Exec(ctx, q, fieldID, entityType, entityID, val.text, val.boolean, val.jsonb, source); err != nil {
+	if err := gen.New(tx).UpsertGuidepropMirror(ctx, gen.UpsertGuidepropMirrorParams{
+		FieldID:    fieldID,
+		EntityType: entityType,
+		EntityID:   entityID,
+		ValueText:  val.text,
+		ValueBool:  val.boolean,
+		ValueJson:  json.RawMessage(val.jsonb),
+		Source:     &source,
+	}); err != nil {
 		return fmt.Errorf("guideprop: cfv mirror: %w", err)
 	}
 	return nil
@@ -332,14 +329,12 @@ SET value_text = EXCLUDED.value_text,
 // no tool-side writer can depend on a stale scalar mirror for the entity's
 // own value, while comparisons project the mirror per the convention.
 func healMirror(ctx context.Context, tx pgx.Tx, entityType string, entityID, fieldID pgtype.UUID, val scalarValue, source string) error {
-	var text *string
-	var boolean *bool
-	var jsonb []byte
-	err := tx.QueryRow(ctx,
-		`SELECT value_text, value_bool, value_json FROM custom_field_values
-         WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3`,
-		fieldID, entityType, entityID,
-	).Scan(&text, &boolean, &jsonb)
+	row, err := gen.New(tx).GetGuidepropMirrorValues(ctx, gen.GetGuidepropMirrorValuesParams{
+		FieldID:    fieldID,
+		EntityType: entityType,
+		EntityID:   entityID,
+	})
+	text, boolean, jsonb := row.ValueText, row.ValueBool, row.ValueJson
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			// Missing entirely — insert via the same protected upsert.
@@ -385,36 +380,31 @@ func mirrorAgrees(text *string, boolean *bool, jsonb []byte, val scalarValue) bo
 // against the newest committed row version before deciding, so a
 // protection flip committing first always wins.
 func upsertMirrorProtected(ctx context.Context, tx pgx.Tx, entityType string, entityID, fieldID pgtype.UUID, val scalarValue, source string) (bool, error) {
-	q := `INSERT INTO custom_field_values (
-    field_id, entity_type, entity_id, value_text, value_bool, value_json, source, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
-ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
-SET value_text = EXCLUDED.value_text,
-    value_number = NULL,
-    value_bool = EXCLUDED.value_bool,
-    value_date = NULL,
-    value_json = EXCLUDED.value_json,
-    source = EXCLUDED.source,
-    updated_at = now()
-WHERE custom_field_values.source IS NULL
-   OR custom_field_values.source IN (` + overwritableSourceSQL + `)`
-
-	tag, err := tx.Exec(ctx, q, fieldID, entityType, entityID, val.text, val.boolean, val.jsonb, source)
+	// The overwritable complement passes as a slice — ANY-array and IN-list
+	// are value-identical for text, and the slice derives from the same
+	// vocabulary/protection structures the SQL literal did.
+	affected, err := gen.New(tx).UpsertGuidepropMirrorProtected(ctx, gen.UpsertGuidepropMirrorProtectedParams{
+		FieldID:             fieldID,
+		EntityType:          entityType,
+		EntityID:            entityID,
+		ValueText:           val.text,
+		ValueBool:           val.boolean,
+		ValueJson:           json.RawMessage(val.jsonb),
+		Source:              &source,
+		OverwritableSources: overwritableSources(),
+	})
 	if err != nil {
 		return false, fmt.Errorf("guideprop: protected cfv mirror: %w", err)
 	}
-	return tag.RowsAffected() > 0, nil
+	return affected > 0, nil
 }
 
 // fieldIDForKey resolves the custom_fields row for (group slug, key).
 func fieldIDForKey(ctx context.Context, tx pgx.Tx, groupSlug, key string) (pgtype.UUID, bool, error) {
-	var id pgtype.UUID
-	err := tx.QueryRow(ctx,
-		`SELECT f.id FROM custom_fields f
-         JOIN custom_field_groups g ON g.id = f.group_id
-         WHERE g.slug = $1 AND f.key = $2`,
-		groupSlug, key,
-	).Scan(&id)
+	id, err := gen.New(tx).GetCustomFieldIDForKey(ctx, gen.GetCustomFieldIDForKeyParams{
+		GroupSlug: groupSlug,
+		FieldKey:  key,
+	})
 	if err == pgx.ErrNoRows {
 		return id, false, nil
 	}
