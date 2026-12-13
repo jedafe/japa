@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	gen "github.com/jedafe/japa/internal/db/gen"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -85,21 +86,237 @@ type ScamReportRow struct {
 	ReporterName    *string
 }
 
+func scamReportRowFromGetConfirmedScamReportRow(r gen.GetConfirmedScamReportRow) ScamReportRow {
+	return ScamReportRow{
+		ScamReport: ScamReport{
+			ID:                    r.ID,
+			ReporterID:            r.ReporterID,
+			ScamType:              r.ScamType,
+			DestinationSpaceID:    r.DestinationSpaceID,
+			OriginSpaceID:         r.OriginSpaceID,
+			OriginCommunity:       r.OriginCommunity,
+			PlatformUsed:          r.PlatformUsed,
+			ApproximateDate:       r.ApproximateDate,
+			AmountRange:           r.AmountRange,
+			Description:           r.Description,
+			ReportedToAuthorities: r.ReportedToAuthorities,
+			Status:                r.Status,
+			ModeratorNote:         r.ModeratorNote,
+			IsPinned:              r.IsPinned,
+			PinnedSpaceID:         r.PinnedSpaceID,
+			ReviewedBy:            r.ReviewedBy,
+			ReviewedAt:            r.ReviewedAt,
+			SubjectType:           r.SubjectType,
+			SubjectID:             r.SubjectID,
+			SubjectLabel:          r.SubjectLabel,
+			PlatformRef:           r.PlatformRef,
+			DuplicateOfReportID:   r.DuplicateOfReportID,
+			AiGenerated:           r.AiGenerated,
+			AiModel:               r.AiModel,
+			AiGeneratedAt:         r.AiGeneratedAt,
+			HitlReviewedBy:        r.HitlReviewedBy,
+			HitlReviewedAt:        r.HitlReviewedAt,
+			CreatedAt:             r.CreatedAt,
+			UpdatedAt:             r.UpdatedAt,
+			DeletedAt:             r.DeletedAt,
+		},
+		DestSpaceName:   r.DestSpaceName,
+		DestSpaceCode:   r.DestSpaceCode,
+		OriginSpaceName: r.OriginSpaceName,
+		OriginSpaceCode: r.OriginSpaceCode,
+		ReporterName:    r.ReporterName,
+	}
+}
+
+func scamReportRowFromGetScamReportAnyStatusRow(r gen.GetScamReportAnyStatusRow) ScamReportRow {
+	return ScamReportRow{
+		ScamReport: ScamReport{
+			ID:                    r.ID,
+			ReporterID:            r.ReporterID,
+			ScamType:              r.ScamType,
+			DestinationSpaceID:    r.DestinationSpaceID,
+			OriginSpaceID:         r.OriginSpaceID,
+			OriginCommunity:       r.OriginCommunity,
+			PlatformUsed:          r.PlatformUsed,
+			ApproximateDate:       r.ApproximateDate,
+			AmountRange:           r.AmountRange,
+			Description:           r.Description,
+			ReportedToAuthorities: r.ReportedToAuthorities,
+			Status:                r.Status,
+			ModeratorNote:         r.ModeratorNote,
+			IsPinned:              r.IsPinned,
+			PinnedSpaceID:         r.PinnedSpaceID,
+			ReviewedBy:            r.ReviewedBy,
+			ReviewedAt:            r.ReviewedAt,
+			SubjectType:           r.SubjectType,
+			SubjectID:             r.SubjectID,
+			SubjectLabel:          r.SubjectLabel,
+			PlatformRef:           r.PlatformRef,
+			DuplicateOfReportID:   r.DuplicateOfReportID,
+			AiGenerated:           r.AiGenerated,
+			AiModel:               r.AiModel,
+			AiGeneratedAt:         r.AiGeneratedAt,
+			HitlReviewedBy:        r.HitlReviewedBy,
+			HitlReviewedAt:        r.HitlReviewedAt,
+			CreatedAt:             r.CreatedAt,
+			UpdatedAt:             r.UpdatedAt,
+			DeletedAt:             r.DeletedAt,
+		},
+		DestSpaceName:   r.DestSpaceName,
+		DestSpaceCode:   r.DestSpaceCode,
+		OriginSpaceName: r.OriginSpaceName,
+		OriginSpaceCode: r.OriginSpaceCode,
+		ReporterName:    r.ReporterName,
+	}
+}
+
+func scamReportRowFromListConfirmedScamReportsRow(r gen.ListConfirmedScamReportsRow) ScamReportRow {
+	return ScamReportRow{
+		ScamReport: ScamReport{
+			ID:                    r.ID,
+			ReporterID:            r.ReporterID,
+			ScamType:              r.ScamType,
+			DestinationSpaceID:    r.DestinationSpaceID,
+			OriginSpaceID:         r.OriginSpaceID,
+			OriginCommunity:       r.OriginCommunity,
+			PlatformUsed:          r.PlatformUsed,
+			ApproximateDate:       r.ApproximateDate,
+			AmountRange:           r.AmountRange,
+			Description:           r.Description,
+			ReportedToAuthorities: r.ReportedToAuthorities,
+			Status:                r.Status,
+			ModeratorNote:         r.ModeratorNote,
+			IsPinned:              r.IsPinned,
+			PinnedSpaceID:         r.PinnedSpaceID,
+			ReviewedBy:            r.ReviewedBy,
+			ReviewedAt:            r.ReviewedAt,
+			SubjectType:           r.SubjectType,
+			SubjectID:             r.SubjectID,
+			SubjectLabel:          r.SubjectLabel,
+			PlatformRef:           r.PlatformRef,
+			DuplicateOfReportID:   r.DuplicateOfReportID,
+			AiGenerated:           r.AiGenerated,
+			AiModel:               r.AiModel,
+			AiGeneratedAt:         r.AiGeneratedAt,
+			HitlReviewedBy:        r.HitlReviewedBy,
+			HitlReviewedAt:        r.HitlReviewedAt,
+			CreatedAt:             r.CreatedAt,
+			UpdatedAt:             r.UpdatedAt,
+			DeletedAt:             r.DeletedAt,
+		},
+		DestSpaceName:   r.DestSpaceName,
+		DestSpaceCode:   r.DestSpaceCode,
+		OriginSpaceName: r.OriginSpaceName,
+		OriginSpaceCode: r.OriginSpaceCode,
+		ReporterName:    r.ReporterName,
+	}
+}
+
+func scamReportRowFromAdminListScamReportsRow(r gen.AdminListScamReportsRow) ScamReportRow {
+	return ScamReportRow{
+		ScamReport: ScamReport{
+			ID:                    r.ID,
+			ReporterID:            r.ReporterID,
+			ScamType:              r.ScamType,
+			DestinationSpaceID:    r.DestinationSpaceID,
+			OriginSpaceID:         r.OriginSpaceID,
+			OriginCommunity:       r.OriginCommunity,
+			PlatformUsed:          r.PlatformUsed,
+			ApproximateDate:       r.ApproximateDate,
+			AmountRange:           r.AmountRange,
+			Description:           r.Description,
+			ReportedToAuthorities: r.ReportedToAuthorities,
+			Status:                r.Status,
+			ModeratorNote:         r.ModeratorNote,
+			IsPinned:              r.IsPinned,
+			PinnedSpaceID:         r.PinnedSpaceID,
+			ReviewedBy:            r.ReviewedBy,
+			ReviewedAt:            r.ReviewedAt,
+			SubjectType:           r.SubjectType,
+			SubjectID:             r.SubjectID,
+			SubjectLabel:          r.SubjectLabel,
+			PlatformRef:           r.PlatformRef,
+			DuplicateOfReportID:   r.DuplicateOfReportID,
+			AiGenerated:           r.AiGenerated,
+			AiModel:               r.AiModel,
+			AiGeneratedAt:         r.AiGeneratedAt,
+			HitlReviewedBy:        r.HitlReviewedBy,
+			HitlReviewedAt:        r.HitlReviewedAt,
+			CreatedAt:             r.CreatedAt,
+			UpdatedAt:             r.UpdatedAt,
+			DeletedAt:             r.DeletedAt,
+		},
+		DestSpaceName:   r.DestSpaceName,
+		DestSpaceCode:   r.DestSpaceCode,
+		OriginSpaceName: r.OriginSpaceName,
+		OriginSpaceCode: r.OriginSpaceCode,
+		ReporterName:    r.ReporterName,
+	}
+}
+
+func scamReportRowFromListScamReportsByReporterRow(r gen.ListScamReportsByReporterRow) ScamReportRow {
+	return ScamReportRow{
+		ScamReport: ScamReport{
+			ID:                    r.ID,
+			ReporterID:            r.ReporterID,
+			ScamType:              r.ScamType,
+			DestinationSpaceID:    r.DestinationSpaceID,
+			OriginSpaceID:         r.OriginSpaceID,
+			OriginCommunity:       r.OriginCommunity,
+			PlatformUsed:          r.PlatformUsed,
+			ApproximateDate:       r.ApproximateDate,
+			AmountRange:           r.AmountRange,
+			Description:           r.Description,
+			ReportedToAuthorities: r.ReportedToAuthorities,
+			Status:                r.Status,
+			ModeratorNote:         r.ModeratorNote,
+			IsPinned:              r.IsPinned,
+			PinnedSpaceID:         r.PinnedSpaceID,
+			ReviewedBy:            r.ReviewedBy,
+			ReviewedAt:            r.ReviewedAt,
+			SubjectType:           r.SubjectType,
+			SubjectID:             r.SubjectID,
+			SubjectLabel:          r.SubjectLabel,
+			PlatformRef:           r.PlatformRef,
+			DuplicateOfReportID:   r.DuplicateOfReportID,
+			AiGenerated:           r.AiGenerated,
+			AiModel:               r.AiModel,
+			AiGeneratedAt:         r.AiGeneratedAt,
+			HitlReviewedBy:        r.HitlReviewedBy,
+			HitlReviewedAt:        r.HitlReviewedAt,
+			CreatedAt:             r.CreatedAt,
+			UpdatedAt:             r.UpdatedAt,
+			DeletedAt:             r.DeletedAt,
+		},
+		DestSpaceName:   r.DestSpaceName,
+		DestSpaceCode:   r.DestSpaceCode,
+		OriginSpaceName: r.OriginSpaceName,
+		OriginSpaceCode: r.OriginSpaceCode,
+		ReporterName:    r.ReporterName,
+	}
+}
+
 // CreateReport inserts a new scam report in 'pending' status.
 func (s *Store) CreateReport(ctx context.Context, report ScamReport) (pgtype.UUID, error) {
-	var id pgtype.UUID
-
-	err := s.pool.Writer.QueryRow(ctx, `
-INSERT INTO scam_reports (
-    reporter_id, scam_type, destination_space_id,
-    origin_space_id, origin_community, platform_used,
-    approximate_date, amount_range, description, reported_to_authorities,
-    subject_type, subject_id, subject_label, platform_ref,
-    ai_generated, ai_model, ai_generated_at,
-    status
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'under_review')
-RETURNING id
-`, report.ReporterID, report.ScamType, report.DestinationSpaceID, report.OriginSpaceID, report.OriginCommunity, report.PlatformUsed, report.ApproximateDate, report.AmountRange, report.Description, report.ReportedToAuthorities, report.SubjectType, report.SubjectID, report.SubjectLabel, report.PlatformRef, report.AiGenerated, report.AiModel, report.AiGeneratedAt).Scan(&id)
+	id, err := gen.New(s.pool.Writer).CreateScamReport(ctx, gen.CreateScamReportParams{
+		ReporterID:            report.ReporterID,
+		ScamType:              report.ScamType,
+		DestinationSpaceID:    report.DestinationSpaceID,
+		OriginSpaceID:         report.OriginSpaceID,
+		OriginCommunity:       report.OriginCommunity,
+		PlatformUsed:          report.PlatformUsed,
+		ApproximateDate:       report.ApproximateDate,
+		AmountRange:           report.AmountRange,
+		Description:           report.Description,
+		ReportedToAuthorities: report.ReportedToAuthorities,
+		SubjectType:           report.SubjectType,
+		SubjectID:             report.SubjectID,
+		SubjectLabel:          report.SubjectLabel,
+		PlatformRef:           report.PlatformRef,
+		AiGenerated:           report.AiGenerated,
+		AiModel:               report.AiModel,
+		AiGeneratedAt:         report.AiGeneratedAt,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("scamalert: create report: %w", err)
 	}
@@ -109,43 +326,7 @@ RETURNING id
 
 // GetReport returns a single confirmed report by id (public view).
 func (s *Store) GetReport(ctx context.Context, id pgtype.UUID) (ScamReportRow, error) {
-	const q = `
-SELECT sr.id, sr.reporter_id, sr.scam_type,
-       sr.destination_space_id, sr.origin_space_id, sr.origin_community,
-       sr.platform_used, sr.approximate_date, sr.amount_range, sr.description,
-       sr.reported_to_authorities, sr.status, sr.moderator_note,
-       sr.is_pinned, sr.pinned_space_id, sr.reviewed_by, sr.reviewed_at,
-       sr.subject_type, sr.subject_id, sr.subject_label, sr.platform_ref, sr.duplicate_of_report_id,
-       sr.ai_generated, sr.ai_model, sr.ai_generated_at,
-       sr.hitl_reviewed_by, sr.hitl_reviewed_at,
-       sr.created_at, sr.updated_at, sr.deleted_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       u.username AS reporter_name
-FROM scam_reports sr
-LEFT JOIN spaces ds ON ds.id = sr.destination_space_id
-LEFT JOIN spaces os ON os.id = sr.origin_space_id
-LEFT JOIN users u ON u.id = sr.reporter_id
-WHERE sr.id = $1
-  AND sr.status = 'confirmed' AND sr.deleted_at IS NULL
-LIMIT 1
-`
-
-	var r ScamReportRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.ReporterID, &r.ScamType,
-		&r.DestinationSpaceID, &r.OriginSpaceID, &r.OriginCommunity,
-		&r.PlatformUsed, &r.ApproximateDate, &r.AmountRange, &r.Description,
-		&r.ReportedToAuthorities, &r.Status, &r.ModeratorNote,
-		&r.IsPinned, &r.PinnedSpaceID, &r.ReviewedBy, &r.ReviewedAt, &r.SubjectType, &r.SubjectID, &r.SubjectLabel, &r.PlatformRef, &r.DuplicateOfReportID,
-		&r.AiGenerated, &r.AiModel, &r.AiGeneratedAt,
-		&r.HitlReviewedBy, &r.HitlReviewedAt,
-		&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-		&r.DestSpaceName, &r.DestSpaceCode,
-		&r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.ReporterName,
-	)
+	row, err := gen.New(s.pool.Reader).GetConfirmedScamReport(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ScamReportRow{}, pgx.ErrNoRows
@@ -154,48 +335,13 @@ LIMIT 1
 		return ScamReportRow{}, fmt.Errorf("scamalert: get report: %w", err)
 	}
 
-	return r, nil
+	return scamReportRowFromGetConfirmedScamReportRow(row), nil
 }
 
 // GetReportForUpdate returns a single non-deleted report by id, regardless of
 // status. Used by the public edit path before an ownership/permission check.
 func (s *Store) GetReportForUpdate(ctx context.Context, id pgtype.UUID) (ScamReportRow, error) {
-	const q = `
-SELECT sr.id, sr.reporter_id, sr.scam_type,
-       sr.destination_space_id, sr.origin_space_id, sr.origin_community,
-       sr.platform_used, sr.approximate_date, sr.amount_range, sr.description,
-       sr.reported_to_authorities, sr.status, sr.moderator_note,
-       sr.is_pinned, sr.pinned_space_id, sr.reviewed_by, sr.reviewed_at,
-       sr.subject_type, sr.subject_id, sr.subject_label, sr.platform_ref, sr.duplicate_of_report_id,
-       sr.ai_generated, sr.ai_model, sr.ai_generated_at,
-       sr.hitl_reviewed_by, sr.hitl_reviewed_at,
-       sr.created_at, sr.updated_at, sr.deleted_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       u.username AS reporter_name
-FROM scam_reports sr
-LEFT JOIN spaces ds ON ds.id = sr.destination_space_id
-LEFT JOIN spaces os ON os.id = sr.origin_space_id
-LEFT JOIN users u ON u.id = sr.reporter_id
-WHERE sr.id = $1 AND sr.deleted_at IS NULL
-LIMIT 1
-`
-
-	var r ScamReportRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.ReporterID, &r.ScamType,
-		&r.DestinationSpaceID, &r.OriginSpaceID, &r.OriginCommunity,
-		&r.PlatformUsed, &r.ApproximateDate, &r.AmountRange, &r.Description,
-		&r.ReportedToAuthorities, &r.Status, &r.ModeratorNote,
-		&r.IsPinned, &r.PinnedSpaceID, &r.ReviewedBy, &r.ReviewedAt, &r.SubjectType, &r.SubjectID, &r.SubjectLabel, &r.PlatformRef, &r.DuplicateOfReportID,
-		&r.AiGenerated, &r.AiModel, &r.AiGeneratedAt,
-		&r.HitlReviewedBy, &r.HitlReviewedAt,
-		&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-		&r.DestSpaceName, &r.DestSpaceCode,
-		&r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.ReporterName,
-	)
+	row, err := gen.New(s.pool.Reader).GetScamReportAnyStatus(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ScamReportRow{}, pgx.ErrNoRows
@@ -204,32 +350,30 @@ LIMIT 1
 		return ScamReportRow{}, fmt.Errorf("scamalert: get report for update: %w", err)
 	}
 
-	return r, nil
+	return scamReportRowFromGetScamReportAnyStatusRow(row), nil
 }
 
 // UpdateReport updates the editable content fields of a scam report and
 // returns the refreshed row. Status, moderation metadata and ownership fields
 // are not changed.
 func (s *Store) UpdateReport(ctx context.Context, id pgtype.UUID, report ScamReport) (ScamReportRow, error) {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE scam_reports
-SET scam_type = $2,
-    destination_space_id = $3,
-    origin_space_id = $4,
-    origin_community = $5,
-    platform_used = $6,
-    approximate_date = $7,
-    amount_range = $8,
-    description = $9,
-    reported_to_authorities = $10,
-    updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id, report.ScamType, report.DestinationSpaceID, report.OriginSpaceID, report.OriginCommunity, report.PlatformUsed, report.ApproximateDate, report.AmountRange, report.Description, report.ReportedToAuthorities)
+	rowsAffected, err := gen.New(s.pool.Writer).UpdateScamReport(ctx, gen.UpdateScamReportParams{
+		ScamType:              report.ScamType,
+		DestinationSpaceID:    report.DestinationSpaceID,
+		OriginSpaceID:         report.OriginSpaceID,
+		OriginCommunity:       report.OriginCommunity,
+		PlatformUsed:          report.PlatformUsed,
+		ApproximateDate:       report.ApproximateDate,
+		AmountRange:           report.AmountRange,
+		Description:           report.Description,
+		ReportedToAuthorities: report.ReportedToAuthorities,
+		ID:                    id,
+	})
 	if err != nil {
 		return ScamReportRow{}, fmt.Errorf("scamalert: update report: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ScamReportRow{}, pgx.ErrNoRows
 	}
 
@@ -248,111 +392,39 @@ type ListReportsFilter struct {
 // ListReports returns a paginated, filtered list of confirmed reports.
 // Only rows with status='confirmed' AND deleted_at IS NULL are returned.
 func (s *Store) ListReports(ctx context.Context, f ListReportsFilter) ([]ScamReportRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, "sr.status = 'confirmed'")
-	conditions = append(conditions, "sr.deleted_at IS NULL")
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("sr.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.ScamType != "" {
-		conditions = append(conditions, fmt.Sprintf("sr.scam_type = $%d", argIdx))
-		args = append(args, f.ScamType)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT sr.id, sr.reporter_id, sr.scam_type,
-       sr.destination_space_id, sr.origin_space_id, sr.origin_community,
-       sr.platform_used, sr.approximate_date, sr.amount_range, sr.description,
-       sr.reported_to_authorities, sr.status, sr.moderator_note,
-       sr.is_pinned, sr.pinned_space_id, sr.reviewed_by, sr.reviewed_at,
-       sr.subject_type, sr.subject_id, sr.subject_label, sr.platform_ref, sr.duplicate_of_report_id,
-       sr.ai_generated, sr.ai_model, sr.ai_generated_at,
-       sr.hitl_reviewed_by, sr.hitl_reviewed_at,
-       sr.created_at, sr.updated_at, sr.deleted_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       u.username AS reporter_name
-FROM scam_reports sr
-LEFT JOIN spaces ds ON ds.id = sr.destination_space_id
-LEFT JOIN spaces os ON os.id = sr.origin_space_id
-LEFT JOIN users u ON u.id = sr.reporter_id
-WHERE %s
-ORDER BY sr.is_pinned DESC, sr.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	q := gen.New(s.pool.Reader)
+	rows, err := q.ListConfirmedScamReports(ctx, gen.ListConfirmedScamReportsParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		ScamType:           f.ScamType,
+		Lim:                limit,
+		Off:                offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("scamalert: list reports: %w", err)
 	}
-	defer rows.Close()
 
 	var out []ScamReportRow
-
-	for rows.Next() {
-		var r ScamReportRow
-		if err := rows.Scan(
-			&r.ID, &r.ReporterID, &r.ScamType,
-			&r.DestinationSpaceID, &r.OriginSpaceID, &r.OriginCommunity,
-			&r.PlatformUsed, &r.ApproximateDate, &r.AmountRange, &r.Description,
-			&r.ReportedToAuthorities, &r.Status, &r.ModeratorNote,
-			&r.IsPinned, &r.PinnedSpaceID, &r.ReviewedBy, &r.ReviewedAt, &r.SubjectType, &r.SubjectID, &r.SubjectLabel, &r.PlatformRef, &r.DuplicateOfReportID,
-			&r.AiGenerated, &r.AiModel, &r.AiGeneratedAt,
-			&r.HitlReviewedBy, &r.HitlReviewedAt,
-			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-			&r.DestSpaceName, &r.DestSpaceCode,
-			&r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.ReporterName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scamalert: scan report row: %w", err)
-		}
-
-		out = append(out, r)
+	for _, row := range rows {
+		out = append(out, scamReportRowFromListConfirmedScamReportsRow(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("scamalert: iterate report rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM scam_reports sr WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := q.CountConfirmedScamReports(ctx, gen.CountConfirmedScamReportsParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		ScamType:           f.ScamType,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("scamalert: count reports: %w", err)
 	}
 
@@ -361,10 +433,10 @@ SELECT COUNT(*) FROM scam_reports sr WHERE %s
 
 // Subscribe inserts a scam-alert subscription for a user + destination space.
 func (s *Store) Subscribe(ctx context.Context, userID, destSpaceID pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-INSERT INTO scam_alert_subscriptions (user_id, destination_space_id) VALUES ($1, $2)
-ON CONFLICT (user_id, destination_space_id) DO NOTHING
-`, userID, destSpaceID)
+	err := gen.New(s.pool.Writer).SubscribeScamAlert(ctx, gen.SubscribeScamAlertParams{
+		UserID:             userID,
+		DestinationSpaceID: destSpaceID,
+	})
 	if err != nil {
 		return fmt.Errorf("scamalert: subscribe: %w", err)
 	}
@@ -377,14 +449,7 @@ ON CONFLICT (user_id, destination_space_id) DO NOTHING
 // country the primary data axis, so a space at any other level (state, city,
 // custom) is rejected as a report destination/origin.
 func (s *Store) CountrySpaceExists(ctx context.Context, spaceID pgtype.UUID) (bool, error) {
-	var exists bool
-
-	err := s.pool.Reader.QueryRow(ctx, `
-SELECT EXISTS (
-    SELECT 1 FROM spaces
-    WHERE id = $1 AND level = 'country' AND deleted_at IS NULL
-)
-`, spaceID).Scan(&exists)
+	exists, err := gen.New(s.pool.Reader).CountrySpaceExists(ctx, spaceID)
 	if err != nil {
 		return false, fmt.Errorf("scamalert: country space exists: %w", err)
 	}
@@ -395,14 +460,10 @@ SELECT EXISTS (
 // IsSubscribed returns true if the user is subscribed to scam alerts for the
 // given destination space.
 func (s *Store) IsSubscribed(ctx context.Context, userID, destSpaceID pgtype.UUID) (bool, error) {
-	var exists bool
-
-	err := s.pool.Reader.QueryRow(ctx, `
-SELECT EXISTS (
-    SELECT 1 FROM scam_alert_subscriptions
-    WHERE user_id = $1 AND destination_space_id = $2
-)
-`, userID, destSpaceID).Scan(&exists)
+	exists, err := gen.New(s.pool.Reader).IsScamAlertSubscribed(ctx, gen.IsScamAlertSubscribedParams{
+		UserID:             userID,
+		DestinationSpaceID: destSpaceID,
+	})
 	if err != nil {
 		return false, fmt.Errorf("scamalert: is subscribed: %w", err)
 	}
@@ -412,10 +473,10 @@ SELECT EXISTS (
 
 // Unsubscribe deletes a scam-alert subscription for a user + destination space.
 func (s *Store) Unsubscribe(ctx context.Context, userID, destSpaceID pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-DELETE FROM scam_alert_subscriptions
-WHERE user_id = $1 AND destination_space_id = $2
-`, userID, destSpaceID)
+	err := gen.New(s.pool.Writer).UnsubscribeScamAlert(ctx, gen.UnsubscribeScamAlertParams{
+		UserID:             userID,
+		DestinationSpaceID: destSpaceID,
+	})
 	if err != nil {
 		return fmt.Errorf("scamalert: unsubscribe: %w", err)
 	}
@@ -427,41 +488,24 @@ WHERE user_id = $1 AND destination_space_id = $2
 // alerts for the given destination space. Used by the
 // scam_alert:notify_subscribers task to fan out notifications on confirm.
 func (s *Store) ListSubscribersByDestination(ctx context.Context, destSpaceID pgtype.UUID) ([]pgtype.UUID, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-SELECT user_id FROM scam_alert_subscriptions
-WHERE destination_space_id = $1
-`, destSpaceID)
+	userIDs, err := gen.New(s.pool.Reader).ListScamAlertSubscribers(ctx, destSpaceID)
 	if err != nil {
 		return nil, fmt.Errorf("scamalert: list subscribers: %w", err)
 	}
-	defer rows.Close()
 
-	var userIDs []pgtype.UUID
-
-	for rows.Next() {
-		var uid pgtype.UUID
-		if err := rows.Scan(&uid); err != nil {
-			return nil, fmt.Errorf("scamalert: list subscribers: scan: %w", err)
-		}
-
-		userIDs = append(userIDs, uid)
-	}
-
-	return userIDs, rows.Err()
+	return userIDs, nil
 }
 
 // GetReportForNotification returns the report's destination_space_id and
 // reporter_id for the notify_subscribers task. Returns pgx.ErrNoRows if
 // the report does not exist or does not belong to the platform.
 func (s *Store) GetReportForNotification(ctx context.Context, id pgtype.UUID) (destSpaceID, reporterID pgtype.UUID, scamType, description, status string, err error) {
-	err = s.pool.Reader.QueryRow(ctx, `
-SELECT destination_space_id, reporter_id, scam_type, description, status
-FROM scam_reports
-WHERE id = $1 AND deleted_at IS NULL
-`, id).Scan(&destSpaceID, &reporterID, &scamType, &description, &status)
-	if err != nil {
+	row, qerr := gen.New(s.pool.Reader).GetScamReportForNotification(ctx, id)
+	if qerr != nil {
+		err = qerr
 		return pgtype.UUID{}, pgtype.UUID{}, "", "", "", err
 	}
+	destSpaceID, reporterID, scamType, description, status = row.DestinationSpaceID, row.ReporterID, row.ScamType, row.Description, row.Status
 
 	return destSpaceID, reporterID, scamType, description, status, nil
 }
@@ -480,149 +524,62 @@ type AdminListReportsFilter struct {
 
 // AdminListReports returns all reports (any status) for the moderation queue.
 func (s *Store) AdminListReports(ctx context.Context, f AdminListReportsFilter) ([]ScamReportRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, "sr.deleted_at IS NULL")
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("sr.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("sr.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.ScamType != "" {
-		conditions = append(conditions, fmt.Sprintf("sr.scam_type = $%d", argIdx))
-		args = append(args, f.ScamType)
-		argIdx++
-	}
-
-	// ?q= free-text search across report content columns. The destination
-	// space name is intentionally excluded: the count query has no joins.
-	if q := strings.TrimSpace(f.Query); q != "" {
-		conditions = append(conditions, fmt.Sprintf(
-			"(sr.description ILIKE $%d OR sr.origin_community ILIKE $%d OR sr.scam_type ILIKE $%d)",
-			argIdx, argIdx, argIdx))
-
-		args = append(args, "%"+q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// Allowlisted sort keys → column expressions. Anything unrecognised falls
-	// back to the default created_at ordering so user input can never inject
-	// into ORDER BY.
-	sortColumn := "sr.created_at"
-
+	// Canonicalize the allowlisted sort into a 'col:dir' key — every input
+	// produces exactly one of the ten valid keys, defaulting to
+	// created_at:desc, so exactly one CASE arm always fires. Direction
+	// respects f.Order even for unrecognized columns, as before.
+	column := "created_at"
 	switch f.Sort {
-	case "scam_type":
-		sortColumn = "sr.scam_type"
-	case "status":
-		sortColumn = "sr.status"
-	case "destination_space_name":
-		sortColumn = "ds.name"
-	case "updated_at":
-		sortColumn = "sr.updated_at"
+	case "scam_type", "status", "destination_space_name", "updated_at":
+		column = f.Sort
 	}
-
-	sortOrder := "DESC"
+	dir := "desc"
 	if f.Order == "asc" {
-		sortOrder = "ASC"
+		dir = "asc"
 	}
+	sortKey := column + ":" + dir
 
-	listQuery := fmt.Sprintf(`
-SELECT sr.id, sr.reporter_id, sr.scam_type,
-       sr.destination_space_id, sr.origin_space_id, sr.origin_community,
-       sr.platform_used, sr.approximate_date, sr.amount_range, sr.description,
-       sr.reported_to_authorities, sr.status, sr.moderator_note,
-       sr.is_pinned, sr.pinned_space_id, sr.reviewed_by, sr.reviewed_at,
-       sr.subject_type, sr.subject_id, sr.subject_label, sr.platform_ref, sr.duplicate_of_report_id,
-       sr.ai_generated, sr.ai_model, sr.ai_generated_at,
-       sr.hitl_reviewed_by, sr.hitl_reviewed_at,
-       sr.created_at, sr.updated_at, sr.deleted_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       u.username AS reporter_name
-FROM scam_reports sr
-LEFT JOIN spaces ds ON ds.id = sr.destination_space_id
-LEFT JOIN spaces os ON os.id = sr.origin_space_id
-LEFT JOIN users u ON u.id = sr.reporter_id
-WHERE %s
-ORDER BY %s %s, sr.id DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, sortColumn, sortOrder, argIdx, argIdx+1)
+	q := strings.TrimSpace(f.Query)
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	qry := gen.New(s.pool.Reader)
+	rows, err := qry.AdminListScamReports(ctx, gen.AdminListScamReportsParams{
+		Status:             f.Status,
+		DestinationSpaceID: f.DestinationSpaceID,
+		ScamType:           f.ScamType,
+		Q:                  q,
+		SortKey:            sortKey,
+		Lim:                limit,
+		Off:                offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("scamalert: admin list reports: %w", err)
 	}
-	defer rows.Close()
 
 	var out []ScamReportRow
-
-	for rows.Next() {
-		var r ScamReportRow
-		if err := rows.Scan(
-			&r.ID, &r.ReporterID, &r.ScamType,
-			&r.DestinationSpaceID, &r.OriginSpaceID, &r.OriginCommunity,
-			&r.PlatformUsed, &r.ApproximateDate, &r.AmountRange, &r.Description,
-			&r.ReportedToAuthorities, &r.Status, &r.ModeratorNote,
-			&r.IsPinned, &r.PinnedSpaceID, &r.ReviewedBy, &r.ReviewedAt, &r.SubjectType, &r.SubjectID, &r.SubjectLabel, &r.PlatformRef, &r.DuplicateOfReportID,
-			&r.AiGenerated, &r.AiModel, &r.AiGeneratedAt,
-			&r.HitlReviewedBy, &r.HitlReviewedAt,
-			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-			&r.DestSpaceName, &r.DestSpaceCode,
-			&r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.ReporterName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scamalert: admin scan report row: %w", err)
-		}
-
-		out = append(out, r)
+	for _, row := range rows {
+		out = append(out, scamReportRowFromAdminListScamReportsRow(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("scamalert: admin iterate report rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM scam_reports sr WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("scamalert: admin count reports: %w", err)
+	total, err := qry.AdminCountScamReports(ctx, gen.AdminCountScamReportsParams{
+		Status:             f.Status,
+		DestinationSpaceID: f.DestinationSpaceID,
+		ScamType:           f.ScamType,
+		Q:                  q,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("scamalert: count reports: %w", err)
 	}
 
 	return out, total, nil
@@ -639,26 +596,18 @@ func (s *Store) UpdateReportStatus(ctx context.Context, id pgtype.UUID, status, 
 		notePtr = &moderatorNote
 	}
 
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE scam_reports
-SET status = $2, moderator_note = $3, reviewed_by = $4, reviewed_at = now(),
-    duplicate_of_report_id = $5,
-    hitl_reviewed_by = CASE
-        WHEN ai_generated AND hitl_reviewed_by IS NULL THEN $4
-        ELSE hitl_reviewed_by
-    END,
-    hitl_reviewed_at = CASE
-        WHEN ai_generated AND hitl_reviewed_by IS NULL THEN now()
-        ELSE hitl_reviewed_at
-    END,
-    updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id, status, notePtr, reviewerID, duplicateOf)
+	rowsAffected, err := gen.New(s.pool.Writer).UpdateScamReportStatus(ctx, gen.UpdateScamReportStatusParams{
+		Status:              status,
+		ModeratorNote:       notePtr,
+		ReviewedBy:          reviewerID,
+		DuplicateOfReportID: duplicateOf,
+		ID:                  id,
+	})
 	if err != nil {
 		return fmt.Errorf("scamalert: update report status: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -667,16 +616,15 @@ WHERE id = $1 AND deleted_at IS NULL
 
 // PinReport pins a confirmed report to a space.
 func (s *Store) PinReport(ctx context.Context, id, pinnedSpaceID pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE scam_reports
-SET is_pinned = true, pinned_space_id = $2, updated_at = now()
-WHERE id = $1 AND status = 'confirmed' AND deleted_at IS NULL
-`, id, pinnedSpaceID)
+	rowsAffected, err := gen.New(s.pool.Writer).PinScamReport(ctx, gen.PinScamReportParams{
+		PinnedSpaceID: pinnedSpaceID,
+		ID:            id,
+	})
 	if err != nil {
 		return fmt.Errorf("scamalert: pin report: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -685,16 +633,12 @@ WHERE id = $1 AND status = 'confirmed' AND deleted_at IS NULL
 
 // UnpinReport removes the pin from a report.
 func (s *Store) UnpinReport(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE scam_reports
-SET is_pinned = false, pinned_space_id = NULL, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id)
+	rowsAffected, err := gen.New(s.pool.Writer).UnpinScamReport(ctx, id)
 	if err != nil {
 		return fmt.Errorf("scamalert: unpin report: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -704,10 +648,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // SpaceExists reports whether the given id resolves to a live space (any
 // level) — used to validate pin targets.
 func (s *Store) SpaceExists(ctx context.Context, spaceID pgtype.UUID) (bool, error) {
-	var exists bool
-	err := s.pool.Reader.QueryRow(ctx, `
-SELECT EXISTS (SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)
-`, spaceID).Scan(&exists)
+	exists, err := gen.New(s.pool.Reader).SpaceExistsLive(ctx, spaceID)
 	if err != nil {
 		return false, fmt.Errorf("scamalert: space exists: %w", err)
 	}
@@ -718,11 +659,7 @@ SELECT EXISTS (SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)
 // reviewer stamps — used when a reporter edits an already-decided report so
 // the changed content goes back through moderation (§81 status machine).
 func (s *Store) ResetReportReview(ctx context.Context, id pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-UPDATE scam_reports
-SET status = 'under_review', reviewed_by = NULL, reviewed_at = NULL, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id)
+	err := gen.New(s.pool.Writer).ResetScamReportReview(ctx, id)
 	if err != nil {
 		return fmt.Errorf("scamalert: reset report review: %w", err)
 	}
@@ -741,61 +678,22 @@ func (s *Store) ListReportsByReporter(ctx context.Context, reporterID pgtype.UUI
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := s.pool.Reader.Query(ctx, `
-SELECT sr.id, sr.reporter_id, sr.scam_type,
-       sr.destination_space_id, sr.origin_space_id, sr.origin_community,
-       sr.platform_used, sr.approximate_date, sr.amount_range, sr.description,
-       sr.reported_to_authorities, sr.status, sr.moderator_note,
-       sr.is_pinned, sr.pinned_space_id, sr.reviewed_by, sr.reviewed_at,
-       sr.subject_type, sr.subject_id, sr.subject_label, sr.platform_ref, sr.duplicate_of_report_id,
-       sr.ai_generated, sr.ai_model, sr.ai_generated_at,
-       sr.hitl_reviewed_by, sr.hitl_reviewed_at,
-       sr.created_at, sr.updated_at, sr.deleted_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       u.username AS reporter_name
-FROM scam_reports sr
-LEFT JOIN spaces ds ON ds.id = sr.destination_space_id
-LEFT JOIN spaces os ON os.id = sr.origin_space_id
-LEFT JOIN users u ON u.id = sr.reporter_id
-WHERE sr.reporter_id = $1 AND sr.deleted_at IS NULL
-ORDER BY sr.created_at DESC
-LIMIT $2 OFFSET $3
-`, reporterID, limit, offset)
+	rows, err := gen.New(s.pool.Reader).ListScamReportsByReporter(ctx, gen.ListScamReportsByReporterParams{
+		ReporterID: reporterID,
+		Lim:        limit,
+		Off:        offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("scamalert: list reports by reporter: %w", err)
 	}
-	defer rows.Close()
 
 	var out []ScamReportRow
-	for rows.Next() {
-		var r ScamReportRow
-		if err := rows.Scan(
-			&r.ID, &r.ReporterID, &r.ScamType,
-			&r.DestinationSpaceID, &r.OriginSpaceID, &r.OriginCommunity,
-			&r.PlatformUsed, &r.ApproximateDate, &r.AmountRange, &r.Description,
-			&r.ReportedToAuthorities, &r.Status, &r.ModeratorNote,
-			&r.IsPinned, &r.PinnedSpaceID, &r.ReviewedBy, &r.ReviewedAt,
-			&r.SubjectType, &r.SubjectID, &r.SubjectLabel, &r.PlatformRef, &r.DuplicateOfReportID,
-			&r.AiGenerated, &r.AiModel, &r.AiGeneratedAt,
-			&r.HitlReviewedBy, &r.HitlReviewedAt,
-			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-			&r.DestSpaceName, &r.DestSpaceCode,
-			&r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.ReporterName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scamalert: scan own report row: %w", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("scamalert: iterate own report rows: %w", err)
+	for _, row := range rows {
+		out = append(out, scamReportRowFromListScamReportsByReporterRow(row))
 	}
 
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx,
-		`SELECT COUNT(*) FROM scam_reports WHERE reporter_id = $1 AND deleted_at IS NULL`,
-		reporterID).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountScamReportsByReporter(ctx, reporterID)
+	if err != nil {
 		return nil, 0, fmt.Errorf("scamalert: count own reports: %w", err)
 	}
 	return out, total, nil
@@ -813,25 +711,19 @@ type SubscriptionRow struct {
 // ListSubscriptionsByUser returns every scam-alert subscription a user holds,
 // with destination space names for display.
 func (s *Store) ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUID) ([]SubscriptionRow, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-SELECT s.destination_space_id, ds.name, ds.geo_code, s.created_at
-FROM scam_alert_subscriptions s
-LEFT JOIN spaces ds ON ds.id = s.destination_space_id
-WHERE s.user_id = $1
-ORDER BY s.created_at DESC
-`, userID)
+	rows, err := gen.New(s.pool.Reader).ListScamAlertSubscriptionsByUser(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("scamalert: list subscriptions: %w", err)
 	}
-	defer rows.Close()
 
-	var out []SubscriptionRow
-	for rows.Next() {
-		var r SubscriptionRow
-		if err := rows.Scan(&r.DestinationSpaceID, &r.DestinationSpaceName, &r.DestinationSpaceCode, &r.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scamalert: scan subscription: %w", err)
-		}
-		out = append(out, r)
+	out := make([]SubscriptionRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, SubscriptionRow{
+			DestinationSpaceID:   r.DestinationSpaceID,
+			DestinationSpaceName: r.Name,
+			DestinationSpaceCode: r.GeoCode,
+			CreatedAt:            r.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
