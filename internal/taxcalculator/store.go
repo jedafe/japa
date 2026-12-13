@@ -17,12 +17,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Employment statuses (§100).
@@ -108,111 +108,100 @@ type ListGuidesFilter struct {
 
 // ListGuides returns a paginated, filtered list of tax obligation guides.
 // Public callers pass OnlyActive=true and rely on status='published'.
+func guideRowFromGen(id, originSpaceID pgtype.UUID, originSpaceName *string,
+	destinationSpaceID pgtype.UUID, destinationSpaceName *string,
+	employmentStatus string, residencyTrigger *string, worldwideIncomeTaxed *bool,
+	firstYearObligations *string, actionChecklist []byte,
+	status string, isActive, aiGenerated bool, aiModel, aiPromptHash *string,
+	hitlReviewedBy pgtype.UUID, hitlReviewedAt pgtype.Timestamptz, hitlReviewNotes *string,
+	createdAt, updatedAt pgtype.Timestamptz) GuideRow {
+	return GuideRow{
+		ID: id, OriginSpaceID: originSpaceID, OriginSpaceName: originSpaceName,
+		DestinationSpaceID: destinationSpaceID, DestinationSpaceName: destinationSpaceName,
+		EmploymentStatus: employmentStatus, ResidencyTrigger: residencyTrigger,
+		WorldwideIncomeTaxed: worldwideIncomeTaxed, FirstYearObligations: firstYearObligations,
+		ActionChecklist: actionChecklist, Status: status, IsActive: isActive,
+		AIGenerated: aiGenerated, AIModel: aiModel, AIPromptHash: aiPromptHash,
+		HITLReviewedBy: hitlReviewedBy, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
+func treatyRowFromGen(id, originSpaceID pgtype.UUID, originSpaceName *string,
+	destinationSpaceID pgtype.UUID, destinationSpaceName *string,
+	treatyExists bool, treatySummary, treatySourceURL *string,
+	createdAt, updatedAt pgtype.Timestamptz) TreatyRow {
+	return TreatyRow{
+		ID: id, OriginSpaceID: originSpaceID, OriginSpaceName: originSpaceName,
+		DestinationSpaceID: destinationSpaceID, DestinationSpaceName: destinationSpaceName,
+		TreatyExists: treatyExists, TreatySummary: treatySummary, TreatySourceURL: treatySourceURL,
+		CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
+func listTaxGuideRowFromGen(row gen.ListTaxGuidesRow) GuideRow {
+	return guideRowFromGen(row.ID, row.OriginSpaceID, row.OriginSpaceName, row.DestinationSpaceID,
+		row.DestinationSpaceName, row.EmploymentStatus, row.ResidencyTrigger, row.WorldwideIncomeTaxed,
+		row.FirstYearObligations, row.ActionChecklist, row.Status, row.IsActive, row.AiGenerated,
+		row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		row.CreatedAt, row.UpdatedAt)
+}
+
+func adminTaxGuideRowFromGen(row gen.AdminListTaxGuidesRow) GuideRow {
+	return guideRowFromGen(row.ID, row.OriginSpaceID, row.OriginSpaceName, row.DestinationSpaceID,
+		row.DestinationSpaceName, row.EmploymentStatus, row.ResidencyTrigger, row.WorldwideIncomeTaxed,
+		row.FirstYearObligations, row.ActionChecklist, row.Status, row.IsActive, row.AiGenerated,
+		row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		row.CreatedAt, row.UpdatedAt)
+}
+
+func getTaxGuideRowFromGen(row gen.GetTaxGuideByIDRow) GuideRow {
+	return guideRowFromGen(row.ID, row.OriginSpaceID, row.OriginSpaceName, row.DestinationSpaceID,
+		row.DestinationSpaceName, row.EmploymentStatus, row.ResidencyTrigger, row.WorldwideIncomeTaxed,
+		row.FirstYearObligations, row.ActionChecklist, row.Status, row.IsActive, row.AiGenerated,
+		row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		row.CreatedAt, row.UpdatedAt)
+}
+
 func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("g.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.OriginSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("g.origin_space_id = $%d", argIdx))
-		args = append(args, f.OriginSpaceID)
-		argIdx++
-	}
-
-	if f.EmploymentStatus != "" {
-		conditions = append(conditions, fmt.Sprintf("g.employment_status = $%d", argIdx))
-		args = append(args, f.EmploymentStatus)
-		argIdx++
-	}
-
-	if f.OnlyActive {
-		conditions = append(conditions, "g.is_active = true")
-		conditions = append(conditions, "g.status = 'published'")
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT g.id, g.origin_space_id, os.name AS origin_space_name,
-       g.destination_space_id, ds.name AS destination_space_name,
-       g.employment_status, g.residency_trigger, g.worldwide_income_taxed,
-       g.first_year_obligations, g.action_checklist,
-       g.status, g.is_active, g.ai_generated, g.ai_model, g.ai_prompt_hash,
-       g.hitl_reviewed_by, g.hitl_reviewed_at, g.hitl_review_notes,
-       g.created_at, g.updated_at
-FROM tax_obligation_guides g
-LEFT JOIN spaces os ON os.id = g.origin_space_id
-LEFT JOIN spaces ds ON ds.id = g.destination_space_id
-WHERE %s
-ORDER BY g.updated_at DESC, g.id
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	params := gen.ListTaxGuidesParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		OriginSpaceID:      f.OriginSpaceID,
+		EmploymentStatus:   f.EmploymentStatus,
+		OnlyActive:         f.OnlyActive,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListTaxGuides(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("taxcalculator: list guides: %w", err)
 	}
-	defer rows.Close()
 
-	var out []GuideRow
-
-	for rows.Next() {
-		var r GuideRow
-		if err := rows.Scan(
-			&r.ID, &r.OriginSpaceID, &r.OriginSpaceName,
-			&r.DestinationSpaceID, &r.DestinationSpaceName,
-			&r.EmploymentStatus, &r.ResidencyTrigger, &r.WorldwideIncomeTaxed,
-			&r.FirstYearObligations, &r.ActionChecklist,
-			&r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("taxcalculator: scan guide row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]GuideRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, listTaxGuideRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("taxcalculator: iterate guide rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM tax_obligation_guides g
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountTaxGuides(ctx, gen.CountTaxGuidesParams{
+		DestinationSpaceID: params.DestinationSpaceID,
+		OriginSpaceID:      params.OriginSpaceID,
+		EmploymentStatus:   params.EmploymentStatus,
+		OnlyActive:         params.OnlyActive,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("taxcalculator: count guides: %w", err)
 	}
 
@@ -221,32 +210,7 @@ WHERE %s
 
 // GetGuideByID returns a single tax obligation guide by its primary key.
 func (s *Store) GetGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	const q = `
-SELECT g.id, g.origin_space_id, os.name AS origin_space_name,
-       g.destination_space_id, ds.name AS destination_space_name,
-       g.employment_status, g.residency_trigger, g.worldwide_income_taxed,
-       g.first_year_obligations, g.action_checklist,
-       g.status, g.is_active, g.ai_generated, g.ai_model, g.ai_prompt_hash,
-       g.hitl_reviewed_by, g.hitl_reviewed_at, g.hitl_review_notes,
-       g.created_at, g.updated_at
-FROM tax_obligation_guides g
-LEFT JOIN spaces os ON os.id = g.origin_space_id
-LEFT JOIN spaces ds ON ds.id = g.destination_space_id
-WHERE g.id = $1
-LIMIT 1
-`
-
-	var r GuideRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.OriginSpaceID, &r.OriginSpaceName,
-		&r.DestinationSpaceID, &r.DestinationSpaceName,
-		&r.EmploymentStatus, &r.ResidencyTrigger, &r.WorldwideIncomeTaxed,
-		&r.FirstYearObligations, &r.ActionChecklist,
-		&r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetTaxGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
@@ -255,32 +219,16 @@ LIMIT 1
 		return GuideRow{}, fmt.Errorf("taxcalculator: get guide by id: %w", err)
 	}
 
-	return r, nil
+	return getTaxGuideRowFromGen(row), nil
 }
 
 // GetTreatyByPair returns the tax_treaty_pairs row for a given
 // origin/destination space pair within a platform.
 func (s *Store) GetTreatyByPair(ctx context.Context, originSpaceID, destSpaceID pgtype.UUID) (TreatyRow, error) {
-	const q = `
-SELECT t.id, t.origin_space_id, os.name AS origin_space_name,
-       t.destination_space_id, ds.name AS destination_space_name,
-       t.treaty_exists, t.treaty_summary, t.treaty_source_url,
-       t.created_at, t.updated_at
-FROM tax_treaty_pairs t
-LEFT JOIN spaces os ON os.id = t.origin_space_id
-LEFT JOIN spaces ds ON ds.id = t.destination_space_id
-WHERE t.origin_space_id = $1 AND t.destination_space_id = $2
-LIMIT 1
-`
-
-	var r TreatyRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, originSpaceID, destSpaceID).Scan(
-		&r.ID, &r.OriginSpaceID, &r.OriginSpaceName,
-		&r.DestinationSpaceID, &r.DestinationSpaceName,
-		&r.TreatyExists, &r.TreatySummary, &r.TreatySourceURL,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetTaxTreatyByPair(ctx, gen.GetTaxTreatyByPairParams{
+		OriginSpaceID:      originSpaceID,
+		DestinationSpaceID: destSpaceID,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return TreatyRow{}, pgx.ErrNoRows
@@ -289,7 +237,9 @@ LIMIT 1
 		return TreatyRow{}, fmt.Errorf("taxcalculator: get treaty by pair: %w", err)
 	}
 
-	return r, nil
+	return treatyRowFromGen(row.ID, row.OriginSpaceID, row.OriginSpaceName, row.DestinationSpaceID,
+		row.DestinationSpaceName, row.TreatyExists, row.TreatySummary, row.TreatySourceUrl,
+		row.CreatedAt, row.UpdatedAt), nil
 }
 
 // CreateGuideInput holds the fields needed to insert a new
@@ -324,22 +274,21 @@ func (s *Store) CreateGuide(ctx context.Context, in CreateGuideInput) (GuideRow,
 		status = GuideStatusDraft
 	}
 
-	const q = `
-INSERT INTO tax_obligation_guides (
-    origin_space_id, destination_space_id, employment_status,
-    residency_trigger, worldwide_income_taxed, first_year_obligations,
-    action_checklist, status, is_active, ai_generated, ai_model, ai_prompt_hash
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.OriginSpaceID, in.DestinationSpaceID, in.EmploymentStatus,
-		in.ResidencyTrigger, in.WorldwideIncomeTaxed, in.FirstYearObligations,
-		checklist, status, in.IsActive, in.AIGenerated, in.AIModel, in.AIPromptHash,
-	).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Writer).CreateTaxGuide(ctx, gen.CreateTaxGuideParams{
+		OriginSpaceID:        in.OriginSpaceID,
+		DestinationSpaceID:   in.DestinationSpaceID,
+		EmploymentStatus:     in.EmploymentStatus,
+		ResidencyTrigger:     in.ResidencyTrigger,
+		WorldwideIncomeTaxed: in.WorldwideIncomeTaxed,
+		FirstYearObligations: in.FirstYearObligations,
+		ActionChecklist:      checklist,
+		Status:               status,
+		IsActive:             in.IsActive,
+		AiGenerated:          in.AIGenerated,
+		AiModel:              in.AIModel,
+		AiPromptHash:         in.AIPromptHash,
+	})
+	if err != nil {
 		return GuideRow{}, fmt.Errorf("taxcalculator: create guide: %w", err)
 	}
 
@@ -364,77 +313,39 @@ type UpdateGuideInput struct {
 
 // UpdateGuide updates the mutable fields on a tax_obligation_guides row.
 func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideInput) error {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.ResidencyTrigger != nil {
-		sets = append(sets, fmt.Sprintf("residency_trigger = $%d", argIdx))
-		args = append(args, *in.ResidencyTrigger)
-		argIdx++
+	if in.ResidencyTrigger == nil && in.WorldwideIncomeTaxed == nil &&
+		in.FirstYearObligations == nil && in.ActionChecklist == nil &&
+		in.Status == nil && in.IsActive == nil {
+		return nil
 	}
 
-	if in.WorldwideIncomeTaxed != nil {
-		sets = append(sets, fmt.Sprintf("worldwide_income_taxed = $%d", argIdx))
-		args = append(args, *in.WorldwideIncomeTaxed)
-		argIdx++
-	}
-
-	if in.FirstYearObligations != nil {
-		sets = append(sets, fmt.Sprintf("first_year_obligations = $%d", argIdx))
-		args = append(args, *in.FirstYearObligations)
-		argIdx++
-	}
-
-	if in.ActionChecklist != nil {
-		sets = append(sets, fmt.Sprintf("action_checklist = $%d", argIdx))
-		args = append(args, in.ActionChecklist)
-		argIdx++
-	}
-
+	// BUG-004: Only ApproveGuide may set status='published'.
+	// UpdateGuide is for editing content fields, not for
+	// publishing. Silently downgrade any 'published' to 'pending'
+	// so the HITL gate is never bypassed via the update path.
+	var status *string
 	if in.Status != nil {
-		// BUG-004: Only ApproveGuide may set status='published'.
-		// UpdateGuide is for editing content fields, not for
-		// publishing. Silently downgrade any 'published' to 'pending'
-		// so the HITL gate is never bypassed via the update path.
 		st := *in.Status
 		if st == GuideStatusPublished {
 			st = GuideStatusPending
 		}
-
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, st)
-		argIdx++
+		status = &st
 	}
 
-	if in.IsActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *in.IsActive)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
-		return nil
-	}
-
-	sets = append(sets, "updated_at = now()")
-
-	q := fmt.Sprintf(`
-UPDATE tax_obligation_guides
-SET %s
-WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
-
-	args = append(args, id)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateTaxGuide(ctx, gen.UpdateTaxGuideParams{
+		ResidencyTrigger:     in.ResidencyTrigger,
+		WorldwideIncomeTaxed: in.WorldwideIncomeTaxed,
+		FirstYearObligations: in.FirstYearObligations,
+		ActionChecklist:      in.ActionChecklist,
+		Status:               status,
+		IsActive:             in.IsActive,
+		ID:                   id,
+	})
 	if err != nil {
 		return fmt.Errorf("taxcalculator: update guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -443,17 +354,12 @@ WHERE id = $%d
 
 // DeleteGuide deletes a tax_obligation_guides row by id and .
 func (s *Store) DeleteGuide(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-DELETE FROM tax_obligation_guides
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteTaxGuide(ctx, id)
 	if err != nil {
 		return fmt.Errorf("taxcalculator: delete guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -464,22 +370,16 @@ WHERE id = $1
 // hitl_reviewed_by, hitl_reviewed_at = now(), status = 'published', and
 // optional review notes.
 func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	const q = `
-UPDATE tax_obligation_guides
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'published',
-    updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).ApproveTaxGuide(ctx, gen.ApproveTaxGuideParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("taxcalculator: approve guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -500,26 +400,13 @@ type TreatyUpsertInput struct {
 // ( origin_space_id, destination_space_id). On conflict it
 // updates the mutable fields and returns the resulting row.
 func (s *Store) CreateOrUpdateTreaty(ctx context.Context, in TreatyUpsertInput) (TreatyRow, error) {
-	const q = `
-INSERT INTO tax_treaty_pairs (
-    origin_space_id, destination_space_id,
-    treaty_exists, treaty_summary, treaty_source_url
-) VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (origin_space_id, destination_space_id)
-DO UPDATE SET
-    treaty_exists     = EXCLUDED.treaty_exists,
-    treaty_summary    = EXCLUDED.treaty_summary,
-    treaty_source_url = EXCLUDED.treaty_source_url,
-    updated_at        = now()
-RETURNING id
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.OriginSpaceID, in.DestinationSpaceID,
-		in.TreatyExists, in.TreatySummary, in.TreatySourceURL,
-	).Scan(&id); err != nil {
+	if _, err := gen.New(s.pool.Writer).UpsertTaxTreaty(ctx, gen.UpsertTaxTreatyParams{
+		OriginSpaceID:      in.OriginSpaceID,
+		DestinationSpaceID: in.DestinationSpaceID,
+		TreatyExists:       in.TreatyExists,
+		TreatySummary:      in.TreatySummary,
+		TreatySourceUrl:    in.TreatySourceURL,
+	}); err != nil {
 		return TreatyRow{}, fmt.Errorf("taxcalculator: upsert treaty: %w", err)
 	}
 
@@ -542,26 +429,7 @@ type UpdateTreatyInput struct {
 // getTreatyByID returns a tax_treaty_pairs row by its primary key and
 // , joined with spaces for origin/destination names.
 func (s *Store) getTreatyByID(ctx context.Context, id pgtype.UUID) (TreatyRow, error) {
-	const q = `
-SELECT t.id, t.origin_space_id, os.name AS origin_space_name,
-       t.destination_space_id, ds.name AS destination_space_name,
-       t.treaty_exists, t.treaty_summary, t.treaty_source_url,
-       t.created_at, t.updated_at
-FROM tax_treaty_pairs t
-LEFT JOIN spaces os ON os.id = t.origin_space_id
-LEFT JOIN spaces ds ON ds.id = t.destination_space_id
-WHERE t.id = $1
-LIMIT 1
-`
-
-	var r TreatyRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.OriginSpaceID, &r.OriginSpaceName,
-		&r.DestinationSpaceID, &r.DestinationSpaceName,
-		&r.TreatyExists, &r.TreatySummary, &r.TreatySourceURL,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetTaxTreatyByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return TreatyRow{}, pgx.ErrNoRows
@@ -570,56 +438,29 @@ LIMIT 1
 		return TreatyRow{}, fmt.Errorf("taxcalculator: get treaty by id: %w", err)
 	}
 
-	return r, nil
+	return treatyRowFromGen(row.ID, row.OriginSpaceID, row.OriginSpaceName, row.DestinationSpaceID,
+		row.DestinationSpaceName, row.TreatyExists, row.TreatySummary, row.TreatySourceUrl,
+		row.CreatedAt, row.UpdatedAt), nil
 }
 
 // UpdateTreaty updates the mutable fields on a tax_treaty_pairs row
 // identified by id and , returning the updated row.
 func (s *Store) UpdateTreaty(ctx context.Context, id pgtype.UUID, in UpdateTreatyInput) (TreatyRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.TreatyExists != nil {
-		sets = append(sets, fmt.Sprintf("treaty_exists = $%d", argIdx))
-		args = append(args, *in.TreatyExists)
-		argIdx++
-	}
-
-	if in.TreatySummary != nil {
-		sets = append(sets, fmt.Sprintf("treaty_summary = $%d", argIdx))
-		args = append(args, *in.TreatySummary)
-		argIdx++
-	}
-
-	if in.TreatySourceURL != nil {
-		sets = append(sets, fmt.Sprintf("treaty_source_url = $%d", argIdx))
-		args = append(args, *in.TreatySourceURL)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if in.TreatyExists == nil && in.TreatySummary == nil && in.TreatySourceURL == nil {
 		return s.getTreatyByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
-
-	q := fmt.Sprintf(`
-UPDATE tax_treaty_pairs
-SET %s
-WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
-
-	args = append(args, id)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateTaxTreaty(ctx, gen.UpdateTaxTreatyParams{
+		TreatyExists:    in.TreatyExists,
+		TreatySummary:   in.TreatySummary,
+		TreatySourceUrl: in.TreatySourceURL,
+		ID:              id,
+	})
 	if err != nil {
 		return TreatyRow{}, fmt.Errorf("taxcalculator: update treaty: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return TreatyRow{}, pgx.ErrNoRows
 	}
 
@@ -628,17 +469,12 @@ WHERE id = $%d
 
 // DeleteTreaty deletes a tax_treaty_pairs row by id and .
 func (s *Store) DeleteTreaty(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-DELETE FROM tax_treaty_pairs
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteTaxTreaty(ctx, id)
 	if err != nil {
 		return fmt.Errorf("taxcalculator: delete treaty: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -658,159 +494,61 @@ type AdminListFilter struct {
 
 // AdminList returns all guides (any status) for the admin management view.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]GuideRow, []TreatyRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("g.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.EmploymentStatus != "" {
-		conditions = append(conditions, fmt.Sprintf("g.employment_status = $%d", argIdx))
-		args = append(args, f.EmploymentStatus)
-		argIdx++
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("g.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.OriginSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("g.origin_space_id = $%d", argIdx))
-		args = append(args, f.OriginSpaceID)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("(g.residency_trigger ILIKE $%d OR g.first_year_obligations ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT g.id, g.origin_space_id, os.name AS origin_space_name,
-       g.destination_space_id, ds.name AS destination_space_name,
-       g.employment_status, g.residency_trigger, g.worldwide_income_taxed,
-       g.first_year_obligations, g.action_checklist,
-       g.status, g.is_active, g.ai_generated, g.ai_model, g.ai_prompt_hash,
-       g.hitl_reviewed_by, g.hitl_reviewed_at, g.hitl_review_notes,
-       g.created_at, g.updated_at
-FROM tax_obligation_guides g
-LEFT JOIN spaces os ON os.id = g.origin_space_id
-LEFT JOIN spaces ds ON ds.id = g.destination_space_id
-WHERE %s
-ORDER BY g.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	params := gen.AdminListTaxGuidesParams{
+		Status:             f.Status,
+		EmploymentStatus:   f.EmploymentStatus,
+		DestinationSpaceID: f.DestinationSpaceID,
+		OriginSpaceID:      f.OriginSpaceID,
+		Q:                  f.Q,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListTaxGuides(ctx, params)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("taxcalculator: admin list guides: %w", err)
 	}
-	defer rows.Close()
 
-	var out []GuideRow
-
-	for rows.Next() {
-		var r GuideRow
-		if err := rows.Scan(
-			&r.ID, &r.OriginSpaceID, &r.OriginSpaceName,
-			&r.DestinationSpaceID, &r.DestinationSpaceName,
-			&r.EmploymentStatus, &r.ResidencyTrigger, &r.WorldwideIncomeTaxed,
-			&r.FirstYearObligations, &r.ActionChecklist,
-			&r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, nil, 0, fmt.Errorf("taxcalculator: admin scan guide row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]GuideRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, adminTaxGuideRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, nil, 0, fmt.Errorf("taxcalculator: admin iterate guide rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM tax_obligation_guides g
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminCountTaxGuides(ctx, gen.AdminCountTaxGuidesParams{
+		Status:             params.Status,
+		EmploymentStatus:   params.EmploymentStatus,
+		DestinationSpaceID: params.DestinationSpaceID,
+		OriginSpaceID:      params.OriginSpaceID,
+		Q:                  params.Q,
+	})
+	if err != nil {
 		return nil, nil, 0, fmt.Errorf("taxcalculator: admin count guides: %w", err)
 	}
 
 	// Fetch all treaty pairs for the platform so the admin view can show
 	// them alongside guides without a second paginated request.
-	treatyQuery := `
-SELECT t.id, t.origin_space_id, os.name AS origin_space_name,
-       t.destination_space_id, ds.name AS destination_space_name,
-       t.treaty_exists, t.treaty_summary, t.treaty_source_url,
-       t.created_at, t.updated_at
-FROM tax_treaty_pairs t
-LEFT JOIN spaces os ON os.id = t.origin_space_id
-LEFT JOIN spaces ds ON ds.id = t.destination_space_id
-
-ORDER BY t.updated_at DESC
-`
-
-	tRows, err := s.pool.Reader.Query(ctx, treatyQuery)
+	tRows, err := gen.New(s.pool.Reader).ListAllTaxTreaties(ctx)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("taxcalculator: admin list treaties: %w", err)
 	}
 
-	defer tRows.Close()
-
-	var treaties []TreatyRow
-
-	for tRows.Next() {
-		var r TreatyRow
-		if err := tRows.Scan(
-			&r.ID, &r.OriginSpaceID, &r.OriginSpaceName,
-			&r.DestinationSpaceID, &r.DestinationSpaceName,
-			&r.TreatyExists, &r.TreatySummary, &r.TreatySourceURL,
-			&r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, nil, 0, fmt.Errorf("taxcalculator: admin scan treaty row: %w", err)
-		}
-
-		treaties = append(treaties, r)
-	}
-
-	if err := tRows.Err(); err != nil {
-		return nil, nil, 0, fmt.Errorf("taxcalculator: admin iterate treaty rows: %w", err)
+	treaties := make([]TreatyRow, 0, len(tRows))
+	for _, row := range tRows {
+		treaties = append(treaties, treatyRowFromGen(row.ID, row.OriginSpaceID, row.OriginSpaceName,
+			row.DestinationSpaceID, row.DestinationSpaceName, row.TreatyExists, row.TreatySummary,
+			row.TreatySourceUrl, row.CreatedAt, row.UpdatedAt))
 	}
 
 	return out, treaties, total, nil
