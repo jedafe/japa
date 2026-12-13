@@ -209,7 +209,8 @@ func TestMentorshipReadModelShape(t *testing.T) {
 		}
 	}
 
-	meta, ok := models["ServiceListingMeta"]
+	// sqlc latinizes the singular — meta → metum.
+	meta, ok := models["ServiceListingMetum"]
 	if !ok {
 		t.Fatal("service_listing_meta model missing")
 	}
