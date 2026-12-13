@@ -409,22 +409,10 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 		slugs = append(slugs, in.Slug)
 	}
 
-	rows, err := s.store.DB().Reader.Query(ctx,
-		`SELECT username FROM users WHERE username = ANY($1)`, slugs)
+	taken, err := gen.New(s.store.DB().Reader).ListTakenUsernames(ctx, slugs)
 	if err != nil {
 		return nil, fmt.Errorf("personas: checking existing slugs: %w", err)
 	}
-
-	var taken []string
-	for rows.Next() {
-		var u string
-		if err := rows.Scan(&u); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("personas: scanning existing slugs: %w", err)
-		}
-		taken = append(taken, u)
-	}
-	rows.Close()
 
 	if len(taken) > 0 {
 		return nil, fmt.Errorf("personas: slug(s) already in use: %s: %w", strings.Join(taken, ", "), errpkg.ErrInvalid)

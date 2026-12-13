@@ -524,24 +524,20 @@ func (s *Service) publicProfileIndexable(ctx context.Context, userID pgtype.UUID
 		minPosts = bots.DefaultSitemapQualityConfig().UserMinPosts
 	}
 
-	q := `SELECT (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = $1)
-		    OR EXISTS (SELECT 1 FROM user_group_memberships ugm
-		               JOIN user_groups ug ON ug.id = ugm.group_id
-		               WHERE ugm.user_id = $1 AND ug.allow_search_indexing))`
-	args := []any{userID}
-	if minPosts > 0 {
-		q += ` AND (SELECT count(*) FROM contents c
-		        WHERE c.author_id = $1 AND c.status = 'published'
-		          AND c.visibility = 'public' AND c.deleted_at IS NULL) >= $2`
-		args = append(args, minPosts)
-	}
-
-	var ok bool
-	if err := s.db.Reader.QueryRow(ctx, q, args...).Scan(&ok); err != nil {
+	// minPosts <= 0 disarms the posts predicate in the generated query —
+	// row-identical to the concatenation it replaces.
+	ok, err := gen.New(s.db.Reader).IsPublicProfileIndexable(ctx, gen.IsPublicProfileIndexableParams{
+		UserID:   userID,
+		MinPosts: int32(minPosts),
+	})
+	if err != nil {
 		slog.Warn("users: profile indexable check failed", "user_id", userID.String(), "error", err)
 		return nil
 	}
-	return &ok
+	if ok == nil {
+		return nil
+	}
+	return ok
 }
 
 // ErrProfilePrivate is returned when a viewer without the required

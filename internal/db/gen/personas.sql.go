@@ -860,6 +860,30 @@ func (q *Queries) ListPersonaVoices(ctx context.Context, arg ListPersonaVoicesPa
 	return items, nil
 }
 
+const listTakenUsernames = `-- name: ListTakenUsernames :many
+SELECT username FROM users WHERE username = ANY($1::text[])
+`
+
+func (q *Queries) ListTakenUsernames(ctx context.Context, slugs []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listTakenUsernames, slugs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var username string
+		if err := rows.Scan(&username); err != nil {
+			return nil, err
+		}
+		items = append(items, username)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const removeUserGeoMembershipsExcept = `-- name: RemoveUserGeoMembershipsExcept :exec
 DELETE FROM space_members sm
 USING spaces s

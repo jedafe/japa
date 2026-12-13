@@ -265,6 +265,8 @@ func (s stubDBTX) CopyFrom(_ context.Context, _ pgx.Identifier, _ []string, _ pg
 	return 0, errors.New("stubDBTX: CopyFrom not implemented")
 }
 
+func (s stubDBTX) SendBatch(_ context.Context, _ *pgx.Batch) pgx.BatchResults { return nil }
+
 // Row builders — values must match the generated Scan() order.
 
 func tagRowVals(id pgtype.UUID) []any {

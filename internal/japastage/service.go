@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/honcho"
 	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/tiers"
@@ -840,12 +841,6 @@ func formatTs(t pgtype.Timestamptz) string {
 }
 
 // IsBlocked reports whether either user has blocked the other (§41).
-// japa_stage uses direct pgx (no sqlc queries yet) — same EXISTS shape.
 func (s *Service) IsBlocked(ctx context.Context, a, b pgtype.UUID) (bool, error) {
-	var blocked bool
-	err := s.store.pool.Reader.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM user_blocks
-		 WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1))`,
-		a, b).Scan(&blocked)
-	return blocked, err
+	return gen.New(s.store.pool.Reader).IsUserBlockedEitherWay(ctx, gen.IsUserBlockedEitherWayParams{A: a, B: b})
 }

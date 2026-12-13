@@ -103,6 +103,8 @@ func (f *matrixFakeDB) CopyFrom(context.Context, pgx.Identifier, []string, pgx.C
 	return 0, nil
 }
 
+func (f *matrixFakeDB) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+
 // stubResolver is a fake resolver.Resolver returning a fixed item.
 type stubResolver struct {
 	item resolver.ResolvedItem

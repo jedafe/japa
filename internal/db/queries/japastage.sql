@@ -176,3 +176,7 @@ WHERE up.japa_stage_is_public = true
 GROUP BY ds.id, ds.name, ds.geo_code
 ORDER BY members DESC, ds.name
 LIMIT @limit_rows;
+
+-- name: IsUserBlockedEitherWay :one
+SELECT EXISTS(SELECT 1 FROM user_blocks
+ WHERE (blocker_id = @a AND blocked_id = @b) OR (blocker_id = @b AND blocked_id = @a));

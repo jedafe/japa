@@ -2197,6 +2197,33 @@ func (q *Queries) InsertKYCSubmission(ctx context.Context, arg InsertKYCSubmissi
 	return i, err
 }
 
+const isPublicProfileIndexable = `-- name: IsPublicProfileIndexable :one
+SELECT (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = $1)
+    OR EXISTS (SELECT 1 FROM user_group_memberships ugm
+               JOIN user_groups ug ON ug.id = ugm.group_id
+               WHERE ugm.user_id = $1 AND ug.allow_search_indexing))
+  AND ($2::int <= 0 OR (SELECT count(*) FROM contents c
+       WHERE c.author_id = $1 AND c.status = 'published'
+         AND c.visibility = 'public' AND c.deleted_at IS NULL) >= $2)
+`
+
+type IsPublicProfileIndexableParams struct {
+	UserID   pgtype.UUID `json:"user_id"`
+	MinPosts int32       `json:"min_posts"`
+}
+
+// Mirrors the users sitemap quality gate (§26): indexable when the user
+// belongs to no group or at least one indexing-allowed group, and — when
+// seo.sitemap.user_min_posts > 0 — has that many published public contents.
+// min_posts <= 0 disarms the posts predicate exactly like the omitted
+// concatenated clause did.
+func (q *Queries) IsPublicProfileIndexable(ctx context.Context, arg IsPublicProfileIndexableParams) (*bool, error) {
+	row := q.db.QueryRow(ctx, isPublicProfileIndexable, arg.UserID, arg.MinPosts)
+	var column_1 *bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listActiveUsersForDigest = `-- name: ListActiveUsersForDigest :many
 SELECT u.id, u.email
 FROM users u

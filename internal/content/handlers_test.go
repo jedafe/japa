@@ -60,6 +60,8 @@ func (e errDBTX) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFro
 	return 0, e.err
 }
 
+func (e errDBTX) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+
 type errRow struct{ err error }
 
 func (r errRow) Scan(...any) error { return r.err }
@@ -110,6 +112,8 @@ func (d rowDBTX) QueryRow(_ context.Context, query string, args ...interface{}) 
 func (d rowDBTX) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
 	return 0, errors.New("unexpected CopyFrom in test")
 }
+
+func (d rowDBTX) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
 
 type structRow struct{ src any }
 
@@ -420,6 +424,8 @@ func (d *captureUpdateDBTX) CopyFrom(context.Context, pgx.Identifier, []string, 
 	return 0, errors.New("unexpected CopyFrom in test")
 }
 
+func (d *captureUpdateDBTX) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+
 // Arg positions mirror the UpdateContentParams field order in the generated
 // QueryRow call (internal/db/gen/contents.sql.go) — author_id is arg 0.
 const (
@@ -698,6 +704,8 @@ func (d authorAwareReadDBTX) QueryRow(_ context.Context, query string, args ...i
 func (d authorAwareReadDBTX) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
 	return 0, errors.New("unexpected CopyFrom in test")
 }
+
+func (d authorAwareReadDBTX) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
 
 // emptyRows is a zero-row pgx.Rows for stubbed :many queries.
 type emptyRows struct{}

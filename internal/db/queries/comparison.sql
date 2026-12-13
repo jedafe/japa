@@ -671,3 +671,15 @@ DELETE FROM comparison_type_field_groups WHERE type_id = @type_id;
 -- name: CreateComparisonTypeFieldGroup :exec
 INSERT INTO comparison_type_field_groups (type_id, group_id, category, label, position, is_default)
 VALUES (@type_id, @group_id, @category, @label, @position, @is_default);
+
+-- name: BatchUpsertComparisonValue :batchone
+INSERT INTO comparison_values (
+    dimension_id, item_id, value, value_rating, value_boolean, data_source_id, updated_at
+) VALUES (@dimension_id, @item_id, @value, @value_rating, @value_boolean, @data_source_id, now())
+ON CONFLICT (dimension_id, item_id) DO UPDATE
+SET value = EXCLUDED.value,
+    value_rating = EXCLUDED.value_rating,
+    value_boolean = EXCLUDED.value_boolean,
+    data_source_id = EXCLUDED.data_source_id,
+    updated_at = now()
+RETURNING dimension_id, item_id, value, value_rating, value_boolean, created_at, metadata, updated_at, data_source_id;

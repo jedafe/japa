@@ -589,3 +589,6 @@ WHERE c.status = 'published'
  AND c.auto_hidden = false
 ORDER BY c.published_at DESC NULLS LAST
 LIMIT @page_limit;
+
+-- name: LockContentForReviewCreate :exec
+SELECT pg_advisory_xact_lock(hashtextextended(@content_id::text, 2407));

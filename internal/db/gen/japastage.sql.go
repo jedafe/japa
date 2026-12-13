@@ -158,6 +158,23 @@ func (q *Queries) GetJapaStageUserProfile(ctx context.Context, userID pgtype.UUI
 	return i, err
 }
 
+const isUserBlockedEitherWay = `-- name: IsUserBlockedEitherWay :one
+SELECT EXISTS(SELECT 1 FROM user_blocks
+ WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1))
+`
+
+type IsUserBlockedEitherWayParams struct {
+	A pgtype.UUID `json:"a"`
+	B pgtype.UUID `json:"b"`
+}
+
+func (q *Queries) IsUserBlockedEitherWay(ctx context.Context, arg IsUserBlockedEitherWayParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isUserBlockedEitherWay, arg.A, arg.B)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const japaStageCounts = `-- name: JapaStageCounts :many
 SELECT up.japa_stage, COUNT(*)
 FROM user_profiles up

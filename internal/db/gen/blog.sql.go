@@ -1742,6 +1742,15 @@ func (q *Queries) ListPublishedPostsForRSS(ctx context.Context, pageLimit int32)
 	return items, nil
 }
 
+const lockContentForReviewCreate = `-- name: LockContentForReviewCreate :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 2407))
+`
+
+func (q *Queries) LockContentForReviewCreate(ctx context.Context, contentID string) error {
+	_, err := q.db.Exec(ctx, lockContentForReviewCreate, contentID)
+	return err
+}
+
 const removePostFromSeries = `-- name: RemovePostFromSeries :exec
 DELETE FROM blog_series_posts
 WHERE series_id = $1 AND content_id = $2

@@ -368,7 +368,9 @@ func (s *Store) createPendingEditorialReviewIfAbsent(ctx context.Context, p gen.
 
 	q := s.write.WithTx(tx)
 
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 2407))`, p.ContentID); err != nil {
+	// The raw exec passed the uuid for a server-side ::text cast — the
+	// canonical .String() form is byte-identical input to hashtextextended.
+	if err := gen.New(tx).LockContentForReviewCreate(ctx, p.ContentID.String()); err != nil {
 		return gen.ContentReview{}, false, fmt.Errorf("locking content for review create: %w", err)
 	}
 

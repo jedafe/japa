@@ -1566,18 +1566,7 @@ func (s *Service) BatchUpsertComparisonValues(ctx context.Context, dimensionID p
 		}
 	}
 
-	const upsertSQL = `INSERT INTO comparison_values (
-    dimension_id, item_id, value, value_rating, value_boolean, data_source_id, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, now())
-ON CONFLICT (dimension_id, item_id) DO UPDATE
-SET value = EXCLUDED.value,
-    value_rating = EXCLUDED.value_rating,
-    value_boolean = EXCLUDED.value_boolean,
-    data_source_id = EXCLUDED.data_source_id,
-    updated_at = now()
-RETURNING dimension_id, item_id, value, value_rating, value_boolean, created_at, metadata, updated_at, data_source_id`
-
-	batch := &pgx.Batch{}
+	params := make([]gen.BatchUpsertComparisonValueParams, 0, len(inputs))
 
 	for _, input := range inputs {
 		var value *string
@@ -1592,41 +1581,39 @@ RETURNING dimension_id, item_id, value, value_rating, value_boolean, created_at,
 			}
 		}
 
-		batch.Queue(upsertSQL, dimensionID, input.ItemID, value, valueRating, input.ValueBoolean, derefUUID(input.DataSourceID))
+		params = append(params, gen.BatchUpsertComparisonValueParams{
+			DimensionID:  dimensionID,
+			ItemID:       input.ItemID,
+			Value:        value,
+			ValueRating:  valueRating,
+			ValueBoolean: input.ValueBoolean,
+			DataSourceID: derefUUID(input.DataSourceID),
+		})
 	}
 
 	results := make([]gen.ComparisonValue, 0, len(inputs))
-	br := s.db.Writer.SendBatch(ctx, batch)
+	br := gen.New(s.db.Writer).BatchUpsertComparisonValue(ctx, params)
 
-	for range inputs {
-		rows, err := br.Query()
+	// The generated batch iterates every queued statement; the first scan or
+	// query failure aborts result collection exactly like the manual loop.
+	var batchErr error
+
+	br.QueryRow(func(_ int, v gen.ComparisonValue, err error) {
+		if batchErr != nil {
+			return
+		}
+
 		if err != nil {
-			_ = br.Close()
-			return nil, fmt.Errorf("batch upsert query: %w", err)
+			batchErr = fmt.Errorf("batch upsert query: %w", err)
+
+			return
 		}
-
-		if !rows.Next() {
-			rows.Close()
-			_ = br.Close()
-
-			return nil, errors.New("batch upsert returned no row")
-		}
-
-		var v gen.ComparisonValue
-		if err := rows.Scan(
-			&v.DimensionID, &v.ItemID, &v.Value,
-			&v.ValueRating, &v.ValueBoolean, &v.CreatedAt,
-			&v.Metadata, &v.UpdatedAt, &v.DataSourceID,
-		); err != nil {
-			rows.Close()
-			_ = br.Close()
-
-			return nil, fmt.Errorf("scanning batch upsert row: %w", err)
-		}
-
-		rows.Close()
 
 		results = append(results, v)
+	})
+
+	if batchErr != nil {
+		return nil, batchErr
 	}
 
 	if err := br.Close(); err != nil {

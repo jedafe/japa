@@ -1242,3 +1242,17 @@ LIMIT @page_limit OFFSET @page_offset;
 UPDATE user_kyc_submissions
 SET status = @status, decided_at = now(), decided_by = @decided_by
 WHERE id = @id AND status = 'pending';
+
+-- name: IsPublicProfileIndexable :one
+-- Mirrors the users sitemap quality gate (§26): indexable when the user
+-- belongs to no group or at least one indexing-allowed group, and — when
+-- seo.sitemap.user_min_posts > 0 — has that many published public contents.
+-- min_posts <= 0 disarms the posts predicate exactly like the omitted
+-- concatenated clause did.
+SELECT (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = @user_id)
+    OR EXISTS (SELECT 1 FROM user_group_memberships ugm
+               JOIN user_groups ug ON ug.id = ugm.group_id
+               WHERE ugm.user_id = @user_id AND ug.allow_search_indexing))
+  AND (@min_posts::int <= 0 OR (SELECT count(*) FROM contents c
+       WHERE c.author_id = @user_id AND c.status = 'published'
+         AND c.visibility = 'public' AND c.deleted_at IS NULL) >= @min_posts);

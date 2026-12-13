@@ -379,3 +379,6 @@ LEFT JOIN user_profiles up ON up.user_id = u.id
 LEFT JOIN spaces gs ON gs.id = u.current_geo_space_id AND gs.deleted_at IS NULL
 WHERE ap.status = 'active'
 ORDER BY COALESCE(up.display_name, u.username) ASC;
+
+-- name: ListTakenUsernames :many
+SELECT username FROM users WHERE username = ANY(@slugs::text[]);

@@ -381,6 +381,46 @@ func (q *Queries) CountSavedScholarships(ctx context.Context, arg CountSavedScho
 	return count, err
 }
 
+const countScholarshipReminderLog = `-- name: CountScholarshipReminderLog :one
+SELECT COUNT(*)
+FROM saved_scholarships
+WHERE last_reminded_at IS NOT NULL
+`
+
+func (q *Queries) CountScholarshipReminderLog(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countScholarshipReminderLog)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countUpcomingScholarshipDeadlines = `-- name: CountUpcomingScholarshipDeadlines :one
+SELECT COUNT(*)
+FROM saved_scholarships ss
+LEFT JOIN scholarships s ON s.id = ss.scholarship_id
+LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
+WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL
+   OR EXISTS (
+     SELECT 1
+     FROM custom_field_values cfv
+     JOIN custom_fields cf ON cf.id = cfv.field_id
+     WHERE cfv.entity_type = 'content'
+       AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
+       AND cf.key = 'application_deadline'
+       AND (
+         cfv.value_date IS NOT NULL
+         OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+       )
+   )
+`
+
+func (q *Queries) CountUpcomingScholarshipDeadlines(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countUpcomingScholarshipDeadlines)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteSavedScholarship = `-- name: DeleteSavedScholarship :exec
 
 DELETE FROM saved_scholarships

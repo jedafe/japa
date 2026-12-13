@@ -186,6 +186,8 @@ func (f *fakeDBTXForBulk) CopyFrom(context.Context, pgx.Identifier, []string, pg
 	return 0, nil
 }
 
+func (f *fakeDBTXForBulk) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+
 type fakeRowsForBulk struct{}
 
 func (f *fakeRowsForBulk) Close()                                       {}

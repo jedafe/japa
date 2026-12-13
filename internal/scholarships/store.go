@@ -164,26 +164,7 @@ func (s *Store) MapSourcesByRecordIDs(ctx context.Context, recordIDs []pgtype.UU
 // CountUpcomingDeadlines returns the COUNT(*) of saved scholarships whose
 // canonical projection target has a non-null structured deadline (admin aggregate).
 func (s *Store) CountUpcomingDeadlines(ctx context.Context) (int64, error) {
-	var n int64
-
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM saved_scholarships ss
-		LEFT JOIN scholarships s ON s.id = ss.scholarship_id
-		LEFT JOIN scholarships legacy_s ON ss.scholarship_id IS NULL AND legacy_s.guide_id = ss.guide_id
-		WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL
-		   OR EXISTS (
-		     SELECT 1
-		     FROM custom_field_values cfv
-		     JOIN custom_fields cf ON cf.id = cfv.field_id
-		     WHERE cfv.entity_type = 'content'
-		       AND cfv.entity_id = COALESCE(s.guide_id, legacy_s.guide_id, ss.guide_id)
-		       AND cf.key = 'application_deadline'
-		       AND (
-		         cfv.value_date IS NOT NULL
-		         OR cfv.value_text ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
-		       )
-		   )`).Scan(&n)
+	n, err := gen.New(s.pool.Reader).CountUpcomingScholarshipDeadlines(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("scholarships: count upcoming deadlines: %w", err)
 	}
@@ -194,12 +175,7 @@ func (s *Store) CountUpcomingDeadlines(ctx context.Context) (int64, error) {
 // CountReminderLog returns the COUNT(*) of saved scholarships that have had
 // a reminder sent (admin aggregate).
 func (s *Store) CountReminderLog(ctx context.Context) (int64, error) {
-	var n int64
-
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM saved_scholarships
-		WHERE last_reminded_at IS NOT NULL`).Scan(&n)
+	n, err := gen.New(s.pool.Reader).CountScholarshipReminderLog(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("scholarships: count reminder log: %w", err)
 	}
