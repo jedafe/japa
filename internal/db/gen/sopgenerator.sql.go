@@ -907,7 +907,7 @@ func (q *Queries) UpdateSOPDraft(ctx context.Context, arg UpdateSOPDraftParams) 
 
 const updateSOPField = `-- name: UpdateSOPField :execrows
 UPDATE sop_fields SET
-  name = COALESCE(NULLIF($1, ''), name),
+  name = COALESCE(NULLIF($1::text, ''), name),
   is_active = COALESCE($2, is_active),
   sort_order = COALESCE($3, sort_order),
   updated_at = now()
@@ -915,7 +915,7 @@ WHERE id = $4
 `
 
 type UpdateSOPFieldParams struct {
-	Name      interface{} `json:"name"`
+	Name      *string     `json:"name"`
 	IsActive  *bool       `json:"is_active"`
 	SortOrder *int32      `json:"sort_order"`
 	ID        pgtype.UUID `json:"id"`
@@ -937,9 +937,9 @@ func (q *Queries) UpdateSOPField(ctx context.Context, arg UpdateSOPFieldParams) 
 const updateSOPSample = `-- name: UpdateSOPSample :execrows
 UPDATE sop_samples SET
   destination_space_id = COALESCE($1, destination_space_id),
-  program_level = COALESCE(NULLIF($2, ''), program_level),
+  program_level = COALESCE(NULLIF($2::text, ''), program_level),
   field_of_study = COALESCE($3, field_of_study),
-  title = COALESCE(NULLIF($4, ''), title),
+  title = COALESCE(NULLIF($4::text, ''), title),
   body = COALESCE(NULLIF($5, ''), body),
   word_count = COALESCE($6, word_count),
   updated_at = now()
@@ -948,9 +948,9 @@ WHERE id = $7
 
 type UpdateSOPSampleParams struct {
 	DestinationSpaceID pgtype.UUID `json:"destination_space_id"`
-	ProgramLevel       interface{} `json:"program_level"`
+	ProgramLevel       *string     `json:"program_level"`
 	FieldOfStudy       *string     `json:"field_of_study"`
-	Title              interface{} `json:"title"`
+	Title              *string     `json:"title"`
 	Body               interface{} `json:"body"`
 	WordCount          *int32      `json:"word_count"`
 	ID                 pgtype.UUID `json:"id"`
@@ -975,8 +975,8 @@ func (q *Queries) UpdateSOPSample(ctx context.Context, arg UpdateSOPSampleParams
 const updateSOPTemplate = `-- name: UpdateSOPTemplate :execrows
 UPDATE sop_templates SET
   destination_space_id = COALESCE($1, destination_space_id),
-  purpose = COALESCE(NULLIF($2, ''), purpose),
-  title = COALESCE(NULLIF($3, ''), title),
+  purpose = COALESCE(NULLIF($2::text, ''), purpose),
+  title = COALESCE(NULLIF($3::text, ''), title),
   structure = COALESCE($4, structure),
   is_active = COALESCE($5, is_active),
   updated_at = now()
@@ -985,8 +985,8 @@ WHERE id = $6
 
 type UpdateSOPTemplateParams struct {
 	DestinationSpaceID pgtype.UUID     `json:"destination_space_id"`
-	Purpose            interface{}     `json:"purpose"`
-	Title              interface{}     `json:"title"`
+	Purpose            *string         `json:"purpose"`
+	Title              *string         `json:"title"`
 	Structure          json.RawMessage `json:"structure"`
 	IsActive           *bool           `json:"is_active"`
 	ID                 pgtype.UUID     `json:"id"`

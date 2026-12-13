@@ -128,8 +128,8 @@ WHERE id = @id;
 -- name: UpdateSOPTemplate :execrows
 UPDATE sop_templates SET
   destination_space_id = COALESCE(sqlc.narg(destination_space_id), destination_space_id),
-  purpose = COALESCE(NULLIF(sqlc.narg(purpose), ''), purpose),
-  title = COALESCE(NULLIF(sqlc.narg(title), ''), title),
+  purpose = COALESCE(NULLIF(sqlc.narg(purpose)::text, ''), purpose),
+  title = COALESCE(NULLIF(sqlc.narg(title)::text, ''), title),
   structure = COALESCE(sqlc.narg(structure), structure),
   is_active = COALESCE(sqlc.narg(is_active), is_active),
   updated_at = now()
@@ -166,9 +166,9 @@ RETURNING id;
 -- name: UpdateSOPSample :execrows
 UPDATE sop_samples SET
   destination_space_id = COALESCE(sqlc.narg(destination_space_id), destination_space_id),
-  program_level = COALESCE(NULLIF(sqlc.narg(program_level), ''), program_level),
+  program_level = COALESCE(NULLIF(sqlc.narg(program_level)::text, ''), program_level),
   field_of_study = COALESCE(sqlc.narg(field_of_study), field_of_study),
-  title = COALESCE(NULLIF(sqlc.narg(title), ''), title),
+  title = COALESCE(NULLIF(sqlc.narg(title)::text, ''), title),
   body = COALESCE(NULLIF(sqlc.narg(body), ''), body),
   word_count = COALESCE(sqlc.narg(word_count), word_count),
   updated_at = now()
@@ -203,7 +203,7 @@ RETURNING id;
 
 -- name: UpdateSOPField :execrows
 UPDATE sop_fields SET
-  name = COALESCE(NULLIF(sqlc.narg(name), ''), name),
+  name = COALESCE(NULLIF(sqlc.narg(name)::text, ''), name),
   is_active = COALESCE(sqlc.narg(is_active), is_active),
   sort_order = COALESCE(sqlc.narg(sort_order), sort_order),
   updated_at = now()
