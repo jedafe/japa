@@ -69,47 +69,41 @@ func maskAPIKey(key string) string {
 	return key[:4] + "****" + key[len(key)-4:]
 }
 
-// scanProviderConfig scans a row into a ProviderConfig, deriving the masked
-// API key from the encrypted value (decrypted first, then masked).
-func (s *ProviderStore) scanProviderConfig(row interface {
-	Scan(dest ...any) error
-},
-) (ProviderConfig, error) {
-	var pc ProviderConfig
-
-	var categoriesJSON []byte
-
-	var encryptedKey string
-
-	if err := row.Scan(
-		&pc.ID, &pc.Name, &pc.ProviderType,
-		&encryptedKey, &pc.BaseURL, &pc.Model, &categoriesJSON,
-		&pc.Priority, &pc.Enabled, &pc.CreatedAt, &pc.UpdatedAt,
-	); err != nil {
-		return ProviderConfig{}, fmt.Errorf("scanning ai_provider: %w", err)
+// providerConfigFromGen adapts a generated row to ProviderConfig, deriving
+// the masked key and normalized categories exactly as the cursor scanner did.
+func providerConfigFromGen(row gen.AiProvider) ProviderConfig {
+	pc := ProviderConfig{
+		ID:           row.ID,
+		Name:         row.Name,
+		ProviderType: row.ProviderType,
+		BaseURL:      row.BaseUrl,
+		Model:        row.Model,
+		Priority:     int(row.Priority),
+		Enabled:      row.Enabled,
+		CreatedAt:    row.CreatedAt.Time,
+		UpdatedAt:    row.UpdatedAt.Time,
 	}
 
-	pc.APIKeyEncrypted = encryptedKey
-
+	pc.APIKeyEncrypted = row.ApiKeyEncrypted
 	// Decrypt the API key for masking (best-effort — if decryption fails,
 	// show a placeholder so the UI still works).
-	if encryptedKey != "" {
-		if plain, err := crypto.Decrypt(encryptedKey); err == nil {
+	if row.ApiKeyEncrypted != "" {
+		if plain, err := crypto.Decrypt(row.ApiKeyEncrypted); err == nil {
 			pc.APIKeyMasked = maskAPIKey(plain)
 		} else {
 			pc.APIKeyMasked = "****"
 		}
 	}
 
-	if len(categoriesJSON) > 0 {
-		_ = json.Unmarshal(categoriesJSON, &pc.Categories)
+	if len(row.Categories) > 0 {
+		_ = json.Unmarshal(row.Categories, &pc.Categories)
 	}
 
 	if pc.Categories == nil {
 		pc.Categories = []string{}
 	}
 
-	return pc, nil
+	return pc
 }
 
 // ListProviders returns all AI provider configs for a platform, ordered by
@@ -126,30 +120,17 @@ func (s *ProviderStore) ListProvidersForUpdate(ctx context.Context) ([]ProviderC
 }
 
 func (s *ProviderStore) listProviders(ctx context.Context, pool *pgxpool.Pool) ([]ProviderConfig, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT id, name, provider_type, api_key_encrypted,
-		       base_url, model, categories, priority, enabled, created_at, updated_at
-		FROM ai_providers
-		
-		ORDER BY priority ASC, name ASC
-	`)
+	rows, err := gen.New(pool).ListAIProviders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing ai_providers: %w", err)
 	}
-	defer rows.Close()
 
-	var providers []ProviderConfig
-
-	for rows.Next() {
-		pc, err := s.scanProviderConfig(rows)
-		if err != nil {
-			return nil, err
-		}
-
-		providers = append(providers, pc)
+	out := make([]ProviderConfig, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, providerConfigFromGen(row))
 	}
 
-	return providers, rows.Err()
+	return out, nil
 }
 
 // GetProvider returns a single AI provider config by ID, scoped to the platform.
@@ -165,14 +146,12 @@ func (s *ProviderStore) GetProviderForUpdate(ctx context.Context, id pgtype.UUID
 }
 
 func (s *ProviderStore) getProvider(ctx context.Context, pool *pgxpool.Pool, id pgtype.UUID) (ProviderConfig, error) {
-	row := pool.QueryRow(ctx, `
-		SELECT id, name, provider_type, api_key_encrypted,
-		       base_url, model, categories, priority, enabled, created_at, updated_at
-		FROM ai_providers
-		WHERE id = $1
-	`, id)
+	row, err := gen.New(pool).GetAIProvider(ctx, id)
+	if err != nil {
+		return ProviderConfig{}, fmt.Errorf("scanning ai_provider: %w", err)
+	}
 
-	return s.scanProviderConfig(row)
+	return providerConfigFromGen(row), nil
 }
 
 // CreateProviderInput is the payload for creating a new provider config.
@@ -199,15 +178,21 @@ func (s *ProviderStore) CreateProvider(ctx context.Context, input CreateProvider
 		categoriesJSON = []byte("[]")
 	}
 
-	row := s.write.QueryRow(ctx, `
-		INSERT INTO ai_providers
-			(name, provider_type, api_key_encrypted, base_url, model, categories, priority, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, name, provider_type, api_key_encrypted,
-		          base_url, model, categories, priority, enabled, created_at, updated_at
-	`, input.Name, input.ProviderType, encryptedKey, input.BaseURL, input.Model, categoriesJSON, input.Priority, input.Enabled)
+	row, err := gen.New(s.write).CreateAIProvider(ctx, gen.CreateAIProviderParams{
+		Name:            input.Name,
+		ProviderType:    input.ProviderType,
+		ApiKeyEncrypted: encryptedKey,
+		BaseUrl:         input.BaseURL,
+		Model:           input.Model,
+		Categories:      categoriesJSON,
+		Priority:        int32(input.Priority),
+		Enabled:         input.Enabled,
+	})
+	if err != nil {
+		return ProviderConfig{}, fmt.Errorf("scanning ai_provider: %w", err)
+	}
 
-	return s.scanProviderConfig(row)
+	return providerConfigFromGen(row), nil
 }
 
 // UpdateProviderInput is the payload for updating a provider config.
@@ -224,12 +209,6 @@ type UpdateProviderInput struct {
 	Categories   *[]string
 	Priority     *int
 	Enabled      *bool
-}
-
-// rowQuerier is satisfied by *pgxpool.Pool and pgx.Tx so the update builder
-// can run inside or outside a transaction.
-type rowQuerier interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
 // UpdateProviderWithLock atomically reads the row FOR UPDATE, hands it and
@@ -250,13 +229,7 @@ func (s *ProviderStore) UpdateProviderWithLock(ctx context.Context, id pgtype.UU
 	// stranding the tx on the connection until the pool destroys it.
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	existing, err := s.scanProviderConfig(tx.QueryRow(ctx, `
-		SELECT id, name, provider_type, api_key_encrypted,
-		       base_url, model, categories, priority, enabled, created_at, updated_at
-		FROM ai_providers
-		WHERE id = $1
-		FOR UPDATE
-	`, id))
+	existingRow, err := gen.New(tx).GetAIProviderForUpdate(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ProviderConfig{}, errors.New("not_found: provider not found")
@@ -264,6 +237,8 @@ func (s *ProviderStore) UpdateProviderWithLock(ctx context.Context, id pgtype.UU
 
 		return ProviderConfig{}, err
 	}
+
+	existing := providerConfigFromGen(existingRow)
 
 	var storedKey string
 
@@ -297,22 +272,15 @@ func (s *ProviderStore) UpdateProviderWithLock(ctx context.Context, id pgtype.UU
 // UpdateProviderWithLock (inside its transaction). There is deliberately
 // no exported non-transactional variant: every update path must hold the
 // row lock for read-merge-write correctness.
-func (s *ProviderStore) updateProvider(ctx context.Context, q rowQuerier, input UpdateProviderInput) (ProviderConfig, error) {
-	// Build the SET clause dynamically based on which fields are provided.
-	setParts := []string{"updated_at = now()"}
-	args := []any{input.ID}
-	argIdx := 2 // $1=id, $2+
+func (s *ProviderStore) updateProvider(ctx context.Context, q gen.DBTX, input UpdateProviderInput) (ProviderConfig, error) {
+	params := gen.UpdateAIProviderMergedParams{ID: input.ID}
 
 	if input.Name != nil {
-		setParts = append(setParts, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *input.Name)
-		argIdx++
+		params.Name = input.Name
 	}
 
 	if input.ProviderType != nil {
-		setParts = append(setParts, fmt.Sprintf("provider_type = $%d", argIdx))
-		args = append(args, *input.ProviderType)
-		argIdx++
+		params.ProviderType = input.ProviderType
 	}
 
 	if input.APIKey != nil {
@@ -332,53 +300,37 @@ func (s *ProviderStore) updateProvider(ctx context.Context, q rowQuerier, input 
 			stored = encrypted
 		}
 
-		setParts = append(setParts, fmt.Sprintf("api_key_encrypted = $%d", argIdx))
-		args = append(args, stored)
-		argIdx++
+		params.ApiKeyEncrypted = &stored
 	}
 
 	if input.BaseURL != nil {
-		setParts = append(setParts, fmt.Sprintf("base_url = $%d", argIdx))
-		args = append(args, *input.BaseURL)
-		argIdx++
+		params.BaseUrl = input.BaseURL
 	}
 
 	if input.Model != nil {
-		setParts = append(setParts, fmt.Sprintf("model = $%d", argIdx))
-		args = append(args, *input.Model)
-		argIdx++
+		params.Model = input.Model
 	}
 
 	if input.Categories != nil {
 		categoriesJSON, _ := json.Marshal(*input.Categories)
-
-		setParts = append(setParts, fmt.Sprintf("categories = $%d::jsonb", argIdx))
-		args = append(args, categoriesJSON)
-		argIdx++
+		params.Categories = categoriesJSON
 	}
 
 	if input.Priority != nil {
-		setParts = append(setParts, fmt.Sprintf("priority = $%d", argIdx))
-		args = append(args, *input.Priority)
-		argIdx++
+		v := int32(*input.Priority)
+		params.Priority = &v
 	}
 
 	if input.Enabled != nil {
-		setParts = append(setParts, fmt.Sprintf("enabled = $%d", argIdx))
-		args = append(args, *input.Enabled)
-		argIdx++
+		params.Enabled = input.Enabled
 	}
 
-	query := fmt.Sprintf(`
-		UPDATE ai_providers SET %s
-		WHERE id = $1
-		RETURNING id, name, provider_type, api_key_encrypted,
-		          base_url, model, categories, priority, enabled, created_at, updated_at
-	`, strings.Join(setParts, ", "))
+	row, err := gen.New(q).UpdateAIProviderMerged(ctx, params)
+	if err != nil {
+		return ProviderConfig{}, fmt.Errorf("scanning ai_provider: %w", err)
+	}
 
-	row := q.QueryRow(ctx, query, args...)
-
-	return s.scanProviderConfig(row)
+	return providerConfigFromGen(row), nil
 }
 
 // DeleteProvider removes a provider config by ID, scoped to the platform.
@@ -409,11 +361,7 @@ func (s *ProviderStore) GetDecryptedAPIKeyForUpdate(ctx context.Context, id pgty
 }
 
 func (s *ProviderStore) getDecryptedAPIKey(ctx context.Context, pool *pgxpool.Pool, id pgtype.UUID) (string, error) {
-	var encrypted string
-
-	err := pool.QueryRow(ctx, `
-		SELECT api_key_encrypted FROM ai_providers WHERE id = $1
-	`, id).Scan(&encrypted)
+	encrypted, err := gen.New(pool).GetAIProviderAPIKeyEncrypted(ctx, id)
 	if err != nil {
 		return "", fmt.Errorf("getting api key: %w", err)
 	}
