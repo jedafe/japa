@@ -172,67 +172,22 @@ func (s *Store) ListPublishedTracks(ctx context.Context, limit, offset int32) ([
 
 // SearchPublishedTracks searches published tracks by title or slug, platform-scoped.
 func (s *Store) SearchPublishedTracks(ctx context.Context, query string, limit int32) ([]Track, error) {
-	const q = `
-SELECT id, title, slug, description, difficulty, cover_media_id,
-       is_published, sort_order, created_at, updated_at,
-       instructor_id, price_kobo, currency, is_published_to_academy,
-       category, language, total_enrolled, subscription_eligible
-FROM academy_tracks
-WHERE is_published = true
- AND (instructor_id IS NULL OR is_published_to_academy = true)
- AND (title ILIKE $1 OR slug ILIKE $1)
-ORDER BY sort_order ASC, created_at DESC
-LIMIT $2
-`
-
-	rows, err := s.db.Reader.Query(ctx, q, "%"+query+"%", limit)
+	rows, err := gen.New(s.db.Reader).SearchPublishedAcademyTracks(ctx, gen.SearchPublishedAcademyTracksParams{
+		Query:     query,
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("search published tracks: %w", err)
 	}
 
-	defer rows.Close()
-
 	var tracks []Track
 
-	for rows.Next() {
-		var r struct {
-			ID                   pgtype.UUID
-			Title                string
-			Slug                 string
-			Description          *string
-			Difficulty           string
-			CoverMediaID         pgtype.UUID
-			IsPublished          bool
-			SortOrder            int32
-			CreatedAt            pgtype.Timestamptz
-			UpdatedAt            pgtype.Timestamptz
-			InstructorID         pgtype.UUID
-			PriceKobo            *int64
-			Currency             string
-			IsPublishedToAcademy bool
-			Category             *string
-			Language             string
-			TotalEnrolled        int32
-			SubscriptionEligible bool
-		}
-
-		if err := rows.Scan(
-			&r.ID, &r.Title, &r.Slug, &r.Description, &r.Difficulty, &r.CoverMediaID,
-			&r.IsPublished, &r.SortOrder, &r.CreatedAt, &r.UpdatedAt, &r.InstructorID, &r.PriceKobo,
-			&r.Currency, &r.IsPublishedToAcademy, &r.Category, &r.Language, &r.TotalEnrolled, &r.SubscriptionEligible,
-		); err != nil {
-			return nil, fmt.Errorf("scan learning track: %w", err)
-		}
-
+	for _, r := range rows {
 		tracks = append(tracks, trackFromFields(
 			r.ID, r.Title, r.Slug, r.Description, r.Difficulty, r.CoverMediaID,
 			r.IsPublished, r.SortOrder, r.CreatedAt, r.UpdatedAt, r.InstructorID, r.PriceKobo,
 			r.Currency, r.IsPublishedToAcademy, r.Category, r.Language, r.TotalEnrolled, r.SubscriptionEligible,
 		))
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate learning tracks: %w", err)
 	}
 
 	return tracks, nil
@@ -316,14 +271,12 @@ func (s *Store) UpdateTrack(ctx context.Context, id pgtype.UUID, input UpdateTra
 
 // DeleteTrack soft-deletes a learning track.
 func (s *Store) DeleteTrack(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.db.Writer.Exec(ctx, `
-		DELETE FROM academy_tracks WHERE id = $1
-	`, id)
+	tag, err := gen.New(s.db.Writer).DeleteAcademyTrackRows(ctx, id)
 	if err != nil {
 		return fmt.Errorf("delete track: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -332,16 +285,15 @@ func (s *Store) DeleteTrack(ctx context.Context, id pgtype.UUID) error {
 
 // PublishTrack sets the published status of a learning track.
 func (s *Store) PublishTrack(ctx context.Context, id pgtype.UUID, isPublished bool) error {
-	tag, err := s.db.Writer.Exec(ctx, `
-		UPDATE academy_tracks
-		SET is_published = $1, updated_at = now()
-		WHERE id = $2
-	`, isPublished, id)
+	tag, err := gen.New(s.db.Writer).SetAcademyTrackPublished(ctx, gen.SetAcademyTrackPublishedParams{
+		IsPublished: isPublished,
+		ID:          id,
+	})
 	if err != nil {
 		return fmt.Errorf("publish track: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -764,14 +716,12 @@ func (s *Store) UpdateModule(ctx context.Context, id pgtype.UUID, input UpdateMo
 
 // DeleteModule soft-deletes a module.
 func (s *Store) DeleteModule(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.db.Writer.Exec(ctx, `
-		DELETE FROM academy_modules WHERE id = $1
-	`, id)
+	tag, err := gen.New(s.db.Writer).DeleteAcademyModuleRows(ctx, id)
 	if err != nil {
 		return fmt.Errorf("delete module: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1305,14 +1255,12 @@ func (s *Store) UpdateLesson(ctx context.Context, id pgtype.UUID, input UpdateLe
 
 // DeleteLesson soft-deletes a lesson.
 func (s *Store) DeleteLesson(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.db.Writer.Exec(ctx, `
-		DELETE FROM academy_lessons WHERE id = $1
-	`, id)
+	tag, err := gen.New(s.db.Writer).DeleteAcademyLessonRows(ctx, id)
 	if err != nil {
 		return fmt.Errorf("delete lesson: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -2159,11 +2107,7 @@ func (s *Store) CheckSubscriptionAccess(ctx context.Context, userID, trackID pgt
 	// 1. Get the user's active subscription plan text (e.g. "pro_monthly").
 	var planText string
 
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT plan FROM subscriptions
-		WHERE user_id = $1 AND status = 'active' AND current_period_end > now()
-		ORDER BY created_at DESC LIMIT 1
-	`, userID).Scan(&planText)
+	planText, err := gen.New(s.db.Reader).GetActiveSubscriptionPlan(ctx, userID)
 	if err != nil {
 		return false, ""
 	}
@@ -2177,10 +2121,7 @@ func (s *Store) CheckSubscriptionAccess(ctx context.Context, userID, trackID pgt
 	// 3. Look up the subscription_plan by slug to get its ID.
 	var planID pgtype.UUID
 
-	err = s.db.Reader.QueryRow(ctx, `
-		SELECT id FROM subscription_plans
-		WHERE slug = $1
-	`, slug).Scan(&planID)
+	planID, err = gen.New(s.db.Reader).GetSubscriptionPlanIDBySlug(ctx, slug)
 	if err != nil {
 		return false, ""
 	}
@@ -2188,10 +2129,7 @@ func (s *Store) CheckSubscriptionAccess(ctx context.Context, userID, trackID pgt
 	// 4. Count how many tracks are explicitly attached to this plan.
 	var count int64
 
-	err = s.db.Reader.QueryRow(ctx, `
-		SELECT count(*) FROM academy_subscription_plan_tracks
-		WHERE plan_id = $1
-	`, planID).Scan(&count)
+	count, err = gen.New(s.db.Reader).CountAcademyPlanTracks(ctx, planID)
 	if err != nil {
 		return false, ""
 	}
@@ -2202,14 +2140,11 @@ func (s *Store) CheckSubscriptionAccess(ctx context.Context, userID, trackID pgt
 	}
 
 	// 6. Otherwise, check if the specific track is in the plan.
-	var exists int32
-
-	err = s.db.Reader.QueryRow(ctx, `
-		SELECT 1 FROM academy_subscription_plan_tracks
-		WHERE plan_id = $1 AND track_id = $2
-		LIMIT 1
-	`, planID, trackID).Scan(&exists)
-	if err != nil {
+	// Row existence is the answer — the selected constant is never read.
+	if _, err = gen.New(s.db.Reader).IsTrackInSubscriptionPlan(ctx, gen.IsTrackInSubscriptionPlanParams{
+		PlanID:  planID,
+		TrackID: trackID,
+	}); err != nil {
 		return false, slug
 	}
 
