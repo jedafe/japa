@@ -21,7 +21,7 @@ would need generator-level surgery instead of a catalog entry.
 
 | File | Sites | What it is |
 |---|---|---|
-| `internal/server/agent_tools_registry.go` | 74 | `countSQL`/`readSQL` entries in the static tool catalog, executed generically by the agent-tools engine |
+| `internal/server/agent_tools_registry.go` | 74 | `countSQL`/`readSQL` entries in the static tool catalog, executed generically by the agent-tools engine. Drift is pinned by `agent_tools_registry_contract_test.go` — every entry's table and projection columns are verified against the generated schema models at test time (it caught the `calendar_entry` read still projecting pre-000378 `start_at`/`end_at` columns on its first run) |
 | `internal/wiki/entity_directory.go` | 4 | entity directory queries assembled from registration metadata |
 | `internal/comparison/resolver/db.go` | 3 | `SELECT … FROM` over resolver-registered comparison sources |
 | `internal/guideprop/guideprop.go` | 2 | typed writes interpolating each tool's registered `Spec` table/column binding (`guide-tool-binding.md`) — non-injectable compile-time constants per tool |
@@ -29,7 +29,14 @@ would need generator-level surgery instead of a catalog entry.
 ### PostgreSQL system catalogs (`pg-catalog`)
 
 Operational metadata, not relational data. These probe `pg_stat_*`,
-`pg_constraint`, `pg_index` and friends — outside the application schema
+`pg_constraint`, `pg_index` and friends — outside the application schema.
+The boundary was verified empirically with an sqlc probe during the
+control-panel sweep: sqlc's catalog is built from migrations only, so no
+spelling of `pg_stat_activity`, `pg_stat_user_indexes`, `pg_indexes`,
+`pg_tables`/`pg_class` or `pg_stat_replication` resolves — these cannot be
+converted at all. `information_schema` tables and bare system functions
+(`pg_is_in_recovery()`) do generate, but never appear in these queries
+without an unresolvable sibling
 contract that sqlc models.
 
 | File | Sites | What it is |
