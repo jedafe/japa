@@ -46,8 +46,9 @@ REGISTRY = {
     # PostgreSQL statistics and system-catalog probes for the control
     # panel's infrastructure dashboards (pg_stat_*, pg_indexes, vacuum/
     # replication state). Operational metadata, not relational data.
-    "internal/control/handlers.go": (21, "pg-catalog",
-        "pg_stats/system-catalog introspection for infrastructure dashboards"),
+    "internal/control/handlers.go": (8, "pg-catalog",
+        "pg_stats/system-catalog introspection — empirically unanalyzable: "
+        "sqlc's catalog is migrations-only, pg_stat_*/pg_indexes/pg_tables do not resolve"),
 
     # golang-migrate orchestration: schema_migrations bookkeeping and
     # database creation probes run against the maintenance database.

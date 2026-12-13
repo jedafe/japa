@@ -148,7 +148,10 @@ var toolCatalog = []toolCatalogDef{
 		label:    "Calendar Entries",
 		category: "community",
 		countSQL: "SELECT COUNT(*) FROM calendar_entries",
-		readSQL:  "SELECT id, title, category, destination_space_id, start_at, end_at, status, created_at FROM calendar_entries WHERE id = $1",
+		// ADR-094: the temporal columns are occurs_at/ends_at — the pre-rename
+		// start_at/end_at died in migration 000378 and the read errored at
+		// runtime until the catalog contract test caught it.
+		readSQL: "SELECT id, title, category, destination_space_id, occurs_at, ends_at, status, created_at FROM calendar_entries WHERE id = $1",
 	},
 	// V2 community features
 	{
