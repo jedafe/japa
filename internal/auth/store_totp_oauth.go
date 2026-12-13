@@ -23,38 +23,24 @@ func NewTOTPStore(database *db.DB) *TOTPStoreImpl {
 
 // GetTOTPSecret retrieves the TOTP credential for a user.
 func (s *TOTPStoreImpl) GetTOTPSecret(ctx context.Context, userID pgtype.UUID) (*TOTPRecord, error) {
-	query := `
-		SELECT secret_encrypted, (enabled_at IS NOT NULL) AS enabled
-		FROM totp_credentials
-		WHERE user_id = $1
-		LIMIT 1
-	`
-
-	var record TOTPRecord
-
-	err := s.db.Reader.QueryRow(ctx, query, userID).Scan(&record.SecretEncrypted, &record.Enabled)
+	row, err := gen.New(s.db.Reader).GetTOTPSecretEncrypted(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("querying TOTP secret: %w", err)
 	}
 
-	return &record, nil
+	return &TOTPRecord{
+		SecretEncrypted: row.SecretEncrypted,
+		Enabled:         row.Enabled,
+	}, nil
 }
 
 // UpsertTOTPSecret inserts or updates the TOTP secret for a user.
 // The secret is stored encrypted; enabled_at is left NULL until EnableTOTP.
 func (s *TOTPStoreImpl) UpsertTOTPSecret(ctx context.Context, userID pgtype.UUID, secretEncrypted string) error {
-	query := `
-		INSERT INTO totp_credentials (user_id, secret_encrypted)
-		SELECT $1, $2
-		FROM users
-		WHERE id = $1
-		ON CONFLICT (user_id) DO UPDATE
-		SET secret_encrypted = EXCLUDED.secret_encrypted,
-		    updated_at = now()
-	`
-
-	_, err := s.db.Writer.Exec(ctx, query, userID, secretEncrypted)
-	if err != nil {
+	if err := gen.New(s.db.Writer).UpsertTOTPSecret(ctx, gen.UpsertTOTPSecretParams{
+		UserID:          userID,
+		SecretEncrypted: secretEncrypted,
+	}); err != nil {
 		return fmt.Errorf("upserting TOTP secret: %w", err)
 	}
 
@@ -63,18 +49,12 @@ func (s *TOTPStoreImpl) UpsertTOTPSecret(ctx context.Context, userID pgtype.UUID
 
 // EnableTOTP marks 2FA as enabled for a user by setting enabled_at.
 func (s *TOTPStoreImpl) EnableTOTP(ctx context.Context, userID pgtype.UUID) error {
-	query := `
-		UPDATE totp_credentials
-		SET enabled_at = now(), updated_at = now()
-		WHERE user_id = $1 AND enabled_at IS NULL
-	`
-
-	tag, err := s.db.Writer.Exec(ctx, query, userID)
+	tag, err := gen.New(s.db.Writer).EnableTOTPConditional(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("enabling TOTP: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return errors.New("TOTP credential not found or already enabled")
 	}
 
@@ -83,18 +63,12 @@ func (s *TOTPStoreImpl) EnableTOTP(ctx context.Context, userID pgtype.UUID) erro
 
 // DisableTOTP marks 2FA as disabled for a user by clearing enabled_at.
 func (s *TOTPStoreImpl) DisableTOTP(ctx context.Context, userID pgtype.UUID) error {
-	query := `
-		UPDATE totp_credentials
-		SET enabled_at = NULL, updated_at = now()
-		WHERE user_id = $1 AND enabled_at IS NOT NULL
-	`
-
-	tag, err := s.db.Writer.Exec(ctx, query, userID)
+	tag, err := gen.New(s.db.Writer).DisableTOTP(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("disabling TOTP: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return errors.New("TOTP is not enabled for this user")
 	}
 
@@ -157,25 +131,31 @@ func NewOAuthStore(database *db.DB) *OAuthStoreImpl {
 	return &OAuthStoreImpl{db: database}
 }
 
+// pgtextFromPtr adapts sqlc's *string nullable-text shape to the domain's
+// pgtype.Text — same NULL semantics, different representation.
+func pgtextFromPtr(p *string) pgtype.Text {
+	if p == nil {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: *p, Valid: true}
+}
+
 // GetOAuthAccount retrieves a linked OAuth account by provider and provider user ID.
 func (s *OAuthStoreImpl) GetOAuthAccount(ctx context.Context, provider, providerUserID string) (*OAuthAccount, error) {
-	query := `
-		SELECT id, user_id, provider, provider_user_id
-		FROM oauth_accounts
-		WHERE provider = $1 AND provider_user_id = $2
-		LIMIT 1
-	`
-
-	var acct OAuthAccount
-
-	err := s.db.Reader.QueryRow(ctx, query, provider, providerUserID).Scan(
-		&acct.ID, &acct.UserID, &acct.Provider, &acct.ProviderUserID,
-	)
+	row, err := gen.New(s.db.Reader).GetOAuthAccount(ctx, gen.GetOAuthAccountParams{
+		Provider:       provider,
+		ProviderUserID: providerUserID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("querying OAuth account: %w", err)
 	}
 
-	return &acct, nil
+	return &OAuthAccount{
+		ID:             row.ID,
+		UserID:         row.UserID,
+		Provider:       row.Provider,
+		ProviderUserID: row.ProviderUserID,
+	}, nil
 }
 
 // LinkOAuthAccount creates a new OAuth account linkage. ON CONFLICT DO
@@ -183,14 +163,11 @@ func (s *OAuthStoreImpl) GetOAuthAccount(ctx context.Context, provider, provider
 // GetOAuthAccount afterwards so a (provider, provider_user_id) link pointing
 // at a different user surfaces as a conflict, not a silent session grant.
 func (s *OAuthStoreImpl) LinkOAuthAccount(ctx context.Context, userID pgtype.UUID, provider, providerUserID string) error {
-	query := `
-		INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
-		VALUES ($1, $2, $3)
-		ON CONFLICT DO NOTHING
-	`
-
-	_, err := s.db.Writer.Exec(ctx, query, userID, provider, providerUserID)
-	if err != nil {
+	if err := gen.New(s.db.Writer).LinkOAuthAccountIfFree(ctx, gen.LinkOAuthAccountIfFreeParams{
+		UserID:         userID,
+		Provider:       provider,
+		ProviderUserID: providerUserID,
+	}); err != nil {
 		return fmt.Errorf("linking OAuth account: %w", err)
 	}
 
@@ -200,44 +177,40 @@ func (s *OAuthStoreImpl) LinkOAuthAccount(ctx context.Context, userID pgtype.UUI
 // GetUserByEmail looks up a user by email within a platform.
 // Delegates to the auth DBStore query pattern.
 func (s *OAuthStoreImpl) GetUserByEmail(ctx context.Context, email string) (*User, error) {
-	query := `
-		SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
-		FROM users
-		WHERE email = $1
-		LIMIT 1
-	`
-
-	var u User
-
-	err := s.db.Reader.QueryRow(ctx, query, email).Scan(
-		&u.ID, &u.Email, &u.PasswordHash, &u.Username, &u.ProfileType, &u.Status, &u.EmailVerifiedAt, &u.IsBot,
-	)
+	row, err := gen.New(s.db.Reader).GetUserAuthRecordByEmail(ctx, email)
 	if err != nil {
 		return nil, fmt.Errorf("querying user by email: %w", err)
 	}
 
-	return &u, nil
+	return &User{
+		ID:              row.ID,
+		Email:           row.Email,
+		PasswordHash:    pgtextFromPtr(row.PasswordHash),
+		Username:        row.Username,
+		ProfileType:     row.ProfileType,
+		Status:          row.Status,
+		EmailVerifiedAt: row.EmailVerifiedAt,
+		IsBot:           row.IsBot,
+	}, nil
 }
 
 // GetUserByID looks up a user by primary key — the OAuth callback needs the
 // full status/bot/email-verification fields to enforce the same login gates
 // as the password path (§02, ADR-068).
 func (s *OAuthStoreImpl) GetUserByID(ctx context.Context, userID pgtype.UUID) (*User, error) {
-	query := `
-		SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
-		FROM users
-		WHERE id = $1
-		LIMIT 1
-	`
-
-	var u User
-
-	err := s.db.Reader.QueryRow(ctx, query, userID).Scan(
-		&u.ID, &u.Email, &u.PasswordHash, &u.Username, &u.ProfileType, &u.Status, &u.EmailVerifiedAt, &u.IsBot,
-	)
+	row, err := gen.New(s.db.Reader).GetUserAuthRecordByID(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("querying user by id: %w", err)
 	}
 
-	return &u, nil
+	return &User{
+		ID:              row.ID,
+		Email:           row.Email,
+		PasswordHash:    pgtextFromPtr(row.PasswordHash),
+		Username:        row.Username,
+		ProfileType:     row.ProfileType,
+		Status:          row.Status,
+		EmailVerifiedAt: row.EmailVerifiedAt,
+		IsBot:           row.IsBot,
+	}, nil
 }

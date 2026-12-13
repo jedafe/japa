@@ -244,6 +244,20 @@ func (q *Queries) DeleteTOTPCredentials(ctx context.Context, userID pgtype.UUID)
 	return err
 }
 
+const disableTOTP = `-- name: DisableTOTP :execrows
+UPDATE totp_credentials
+SET enabled_at = NULL, updated_at = now()
+WHERE user_id = $1 AND enabled_at IS NOT NULL
+`
+
+func (q *Queries) DisableTOTP(ctx context.Context, userID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, disableTOTP, userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const enableTOTP = `-- name: EnableTOTP :exec
 UPDATE totp_credentials
 SET enabled_at = now(), updated_at = now()
@@ -253,6 +267,20 @@ WHERE user_id = $1 AND enabled_at IS NULL
 func (q *Queries) EnableTOTP(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, enableTOTP, userID)
 	return err
+}
+
+const enableTOTPConditional = `-- name: EnableTOTPConditional :execrows
+UPDATE totp_credentials
+SET enabled_at = now(), updated_at = now()
+WHERE user_id = $1 AND enabled_at IS NULL
+`
+
+func (q *Queries) EnableTOTPConditional(ctx context.Context, userID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, enableTOTPConditional, userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getAPIKeyByHash = `-- name: GetAPIKeyByHash :one
@@ -336,6 +364,37 @@ func (q *Queries) GetEmailVerificationByHashGlobal(ctx context.Context, tokenHas
 	row := q.db.QueryRow(ctx, getEmailVerificationByHashGlobal, tokenHash)
 	var i GetEmailVerificationByHashGlobalRow
 	err := row.Scan(&i.UserID, &i.ExpiresAt, &i.VerifiedAt)
+	return i, err
+}
+
+const getOAuthAccount = `-- name: GetOAuthAccount :one
+SELECT id, user_id, provider, provider_user_id
+FROM oauth_accounts
+WHERE provider = $1 AND provider_user_id = $2
+LIMIT 1
+`
+
+type GetOAuthAccountParams struct {
+	Provider       string `json:"provider"`
+	ProviderUserID string `json:"provider_user_id"`
+}
+
+type GetOAuthAccountRow struct {
+	ID             pgtype.UUID `json:"id"`
+	UserID         pgtype.UUID `json:"user_id"`
+	Provider       string      `json:"provider"`
+	ProviderUserID string      `json:"provider_user_id"`
+}
+
+func (q *Queries) GetOAuthAccount(ctx context.Context, arg GetOAuthAccountParams) (GetOAuthAccountRow, error) {
+	row := q.db.QueryRow(ctx, getOAuthAccount, arg.Provider, arg.ProviderUserID)
+	var i GetOAuthAccountRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Provider,
+		&i.ProviderUserID,
+	)
 	return i, err
 }
 
@@ -572,6 +631,93 @@ func (q *Queries) GetTOTPEnrolled(ctx context.Context, userID pgtype.UUID) (bool
 	return enabled, err
 }
 
+const getTOTPSecretEncrypted = `-- name: GetTOTPSecretEncrypted :one
+SELECT secret_encrypted, CAST((enabled_at IS NOT NULL) AS boolean) AS enabled
+FROM totp_credentials
+WHERE user_id = $1
+LIMIT 1
+`
+
+type GetTOTPSecretEncryptedRow struct {
+	SecretEncrypted string `json:"secret_encrypted"`
+	Enabled         bool   `json:"enabled"`
+}
+
+func (q *Queries) GetTOTPSecretEncrypted(ctx context.Context, userID pgtype.UUID) (GetTOTPSecretEncryptedRow, error) {
+	row := q.db.QueryRow(ctx, getTOTPSecretEncrypted, userID)
+	var i GetTOTPSecretEncryptedRow
+	err := row.Scan(&i.SecretEncrypted, &i.Enabled)
+	return i, err
+}
+
+const getUserAuthRecordByEmail = `-- name: GetUserAuthRecordByEmail :one
+SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
+FROM users
+WHERE email = $1
+LIMIT 1
+`
+
+type GetUserAuthRecordByEmailRow struct {
+	ID              pgtype.UUID        `json:"id"`
+	Email           string             `json:"email"`
+	PasswordHash    *string            `json:"password_hash"`
+	Username        string             `json:"username"`
+	ProfileType     string             `json:"profile_type"`
+	Status          string             `json:"status"`
+	EmailVerifiedAt pgtype.Timestamptz `json:"email_verified_at"`
+	IsBot           bool               `json:"is_bot"`
+}
+
+func (q *Queries) GetUserAuthRecordByEmail(ctx context.Context, email string) (GetUserAuthRecordByEmailRow, error) {
+	row := q.db.QueryRow(ctx, getUserAuthRecordByEmail, email)
+	var i GetUserAuthRecordByEmailRow
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.PasswordHash,
+		&i.Username,
+		&i.ProfileType,
+		&i.Status,
+		&i.EmailVerifiedAt,
+		&i.IsBot,
+	)
+	return i, err
+}
+
+const getUserAuthRecordByID = `-- name: GetUserAuthRecordByID :one
+SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
+FROM users
+WHERE id = $1
+LIMIT 1
+`
+
+type GetUserAuthRecordByIDRow struct {
+	ID              pgtype.UUID        `json:"id"`
+	Email           string             `json:"email"`
+	PasswordHash    *string            `json:"password_hash"`
+	Username        string             `json:"username"`
+	ProfileType     string             `json:"profile_type"`
+	Status          string             `json:"status"`
+	EmailVerifiedAt pgtype.Timestamptz `json:"email_verified_at"`
+	IsBot           bool               `json:"is_bot"`
+}
+
+func (q *Queries) GetUserAuthRecordByID(ctx context.Context, userID pgtype.UUID) (GetUserAuthRecordByIDRow, error) {
+	row := q.db.QueryRow(ctx, getUserAuthRecordByID, userID)
+	var i GetUserAuthRecordByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.PasswordHash,
+		&i.Username,
+		&i.ProfileType,
+		&i.Status,
+		&i.EmailVerifiedAt,
+		&i.IsBot,
+	)
+	return i, err
+}
+
 const getUserByEmail = `-- name: GetUserByEmail :one
 SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
 FROM users
@@ -706,6 +852,23 @@ func (q *Queries) LinkOAuthAccount(ctx context.Context, arg LinkOAuthAccountPara
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const linkOAuthAccountIfFree = `-- name: LinkOAuthAccountIfFree :exec
+INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
+VALUES ($1, $2, $3)
+ON CONFLICT DO NOTHING
+`
+
+type LinkOAuthAccountIfFreeParams struct {
+	UserID         pgtype.UUID `json:"user_id"`
+	Provider       string      `json:"provider"`
+	ProviderUserID string      `json:"provider_user_id"`
+}
+
+func (q *Queries) LinkOAuthAccountIfFree(ctx context.Context, arg LinkOAuthAccountIfFreeParams) error {
+	_, err := q.db.Exec(ctx, linkOAuthAccountIfFree, arg.UserID, arg.Provider, arg.ProviderUserID)
+	return err
 }
 
 const listAPIKeysByUser = `-- name: ListAPIKeysByUser :many
@@ -880,6 +1043,26 @@ type UpdateUserPasswordByUserIDParams struct {
 // (Ref: sections/02-authentication-sessions.md).
 func (q *Queries) UpdateUserPasswordByUserID(ctx context.Context, arg UpdateUserPasswordByUserIDParams) error {
 	_, err := q.db.Exec(ctx, updateUserPasswordByUserID, arg.PasswordHash, arg.UserID)
+	return err
+}
+
+const upsertTOTPSecret = `-- name: UpsertTOTPSecret :exec
+INSERT INTO totp_credentials (user_id, secret_encrypted)
+SELECT $1, $2
+FROM users
+WHERE id = $1
+ON CONFLICT (user_id) DO UPDATE
+SET secret_encrypted = EXCLUDED.secret_encrypted,
+    updated_at = now()
+`
+
+type UpsertTOTPSecretParams struct {
+	UserID          pgtype.UUID `json:"user_id"`
+	SecretEncrypted string      `json:"secret_encrypted"`
+}
+
+func (q *Queries) UpsertTOTPSecret(ctx context.Context, arg UpsertTOTPSecretParams) error {
+	_, err := q.db.Exec(ctx, upsertTOTPSecret, arg.UserID, arg.SecretEncrypted)
 	return err
 }
 

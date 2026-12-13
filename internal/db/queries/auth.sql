@@ -259,3 +259,51 @@ WHERE user_id = @user_id;
 
 -- name: UpdateTOTPBackupCodes :exec
 UPDATE totp_credentials SET backup_codes = @backup_codes, updated_at = now() WHERE user_id = @user_id;
+
+-- name: GetTOTPSecretEncrypted :one
+SELECT secret_encrypted, CAST((enabled_at IS NOT NULL) AS boolean) AS enabled
+FROM totp_credentials
+WHERE user_id = @user_id
+LIMIT 1;
+
+-- name: UpsertTOTPSecret :exec
+INSERT INTO totp_credentials (user_id, secret_encrypted)
+SELECT @user_id, @secret_encrypted
+FROM users
+WHERE id = @user_id
+ON CONFLICT (user_id) DO UPDATE
+SET secret_encrypted = EXCLUDED.secret_encrypted,
+    updated_at = now();
+
+-- name: EnableTOTPConditional :execrows
+UPDATE totp_credentials
+SET enabled_at = now(), updated_at = now()
+WHERE user_id = @user_id AND enabled_at IS NULL;
+
+-- name: DisableTOTP :execrows
+UPDATE totp_credentials
+SET enabled_at = NULL, updated_at = now()
+WHERE user_id = @user_id AND enabled_at IS NOT NULL;
+
+-- name: GetOAuthAccount :one
+SELECT id, user_id, provider, provider_user_id
+FROM oauth_accounts
+WHERE provider = @provider AND provider_user_id = @provider_user_id
+LIMIT 1;
+
+-- name: LinkOAuthAccountIfFree :exec
+INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
+VALUES (@user_id, @provider, @provider_user_id)
+ON CONFLICT DO NOTHING;
+
+-- name: GetUserAuthRecordByEmail :one
+SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
+FROM users
+WHERE email = @email
+LIMIT 1;
+
+-- name: GetUserAuthRecordByID :one
+SELECT id, email, password_hash, username, profile_type, status, email_verified_at, is_bot
+FROM users
+WHERE id = @user_id
+LIMIT 1;
