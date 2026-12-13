@@ -478,18 +478,13 @@ func (s *Service) insertRow(ctx context.Context, importType, mode string, row ma
 		return s.insertLedgerRow(ctx, mode, row)
 	}
 
-	query, args, err := buildImportQuery(importType, mode, row)
+	handled, err := execImportInsert(ctx, gen.New(s.db.Writer), importType, mode, row)
 	if err != nil {
 		return err
 	}
 
-	if query == "" {
+	if !handled {
 		return fmt.Errorf("unsupported import type: %s", importType)
-	}
-
-	_, err = s.db.Writer.Exec(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("inserting row: %w", err)
 	}
 
 	return nil
@@ -531,25 +526,26 @@ func (s *Service) insertLedgerRow(ctx context.Context, mode string, row map[stri
 		source = "import"
 	}
 
-	var userID pgtype.UUID
-	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE username = $1`, username).Scan(&userID); err != nil {
+	qtx := gen.New(tx)
+
+	userID, err := qtx.ImportLookupUserID(ctx, username)
+	if err != nil {
 		return fmt.Errorf("transactions: resolving user %q: %w", username, err)
 	}
 
 	lockKey := "wallet::" + userID.String()
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err := qtx.AcquireWalletAdvisoryLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
 	// Tail read on the stream's own table, ordered by the monotonic seq.
-	tailQuery := `SELECT resulting_balance FROM wallet_ledger WHERE user_id = $1 AND ledger_type = 'points' ORDER BY seq DESC LIMIT 1`
-	if ledgerType == "credits" {
-		tailQuery = `SELECT resulting_balance FROM credits_ledger WHERE user_id = $1 ORDER BY seq DESC LIMIT 1`
-	}
-
 	var current int64
 
-	err = tx.QueryRow(ctx, tailQuery, userID).Scan(&current)
+	if ledgerType == "credits" {
+		current, err = qtx.ImportCreditsBalanceTail(ctx, userID)
+	} else {
+		current, err = qtx.ImportWalletBalanceTail(ctx, userID)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			current = 0
@@ -558,17 +554,17 @@ func (s *Service) insertLedgerRow(ctx context.Context, mode string, row map[stri
 		}
 	}
 
-	query, args, err := buildLedgerInsertQuery(row, userID, ledgerType, operation, source, current)
+	insert, err := buildLedgerInsert(row, userID, ledgerType, operation, source, current)
 	if err != nil {
 		return err
 	}
 
-	if query == "" {
+	if insert == nil {
 		// Points debit fully floored at zero — nothing to record.
 		return nil
 	}
 
-	if _, err := tx.Exec(ctx, query, args...); err != nil {
+	if err := insert(ctx, qtx); err != nil {
 		return fmt.Errorf("inserting ledger row: %w", err)
 	}
 
@@ -579,21 +575,23 @@ func (s *Service) insertLedgerRow(ctx context.Context, mode string, row map[stri
 	return nil
 }
 
-// buildLedgerInsertQuery validates one ledger row and returns the INSERT
-// with the server-recomputed resulting balance (current + amount) into
-// the stream's table (points -> wallet_ledger, credits -> credits_ledger).
-func buildLedgerInsertQuery(row map[string]string, userID pgtype.UUID, ledgerType, operation, source string, current int64) (string, []any, error) {
+// buildLedgerInsert validates one ledger row and returns the executor for
+// the INSERT with the server-recomputed resulting balance (current + amount)
+// into the stream's table (points -> wallet_ledger, credits ->
+// credits_ledger). A nil executor means the row floored to nothing — the
+// same sentinel the empty query carried.
+func buildLedgerInsert(row map[string]string, userID pgtype.UUID, ledgerType, operation, source string, current int64) (func(context.Context, *gen.Queries) error, error) {
 	amount, err := parseInt64(row["amount"])
 	if err != nil {
-		return "", nil, fmt.Errorf("transactions: %w", err)
+		return nil, fmt.Errorf("transactions: %w", err)
 	}
 
 	if !validLedgerTypes[ledgerType] {
-		return "", nil, fmt.Errorf("transactions: invalid ledger_type %q (must be one of: points, credits)", ledgerType)
+		return nil, fmt.Errorf("transactions: invalid ledger_type %q (must be one of: points, credits)", ledgerType)
 	}
 
 	if !validWalletOperations[operation] {
-		return "", nil, fmt.Errorf("transactions: invalid operation %q (must be one of: earn, spend, purchase, convert, refund, clawback, admin_adjust, withdraw)", operation)
+		return nil, fmt.Errorf("transactions: invalid operation %q (must be one of: earn, spend, purchase, convert, refund, clawback, admin_adjust, withdraw)", operation)
 	}
 
 	resultingBalance := current + amount
@@ -607,25 +605,34 @@ func buildLedgerInsertQuery(row map[string]string, userID pgtype.UUID, ledgerTyp
 			resultingBalance = 0
 		}
 		if amount == 0 {
-			return "", nil, nil
+			return nil, nil
 		}
 	}
 
+	reason := row["reason"]
 	if ledgerType == "credits" {
-		return `
-			INSERT INTO credits_ledger (user_id, operation, amount, resulting_balance, source, reason)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT DO NOTHING`,
-			[]any{userID, operation, amount, resultingBalance, source, row["reason"]},
-			nil
+		return func(ctx context.Context, qtx *gen.Queries) error {
+			return qtx.ImportCreditsLedgerRow(ctx, gen.ImportCreditsLedgerRowParams{
+				UserID:           userID,
+				Operation:        operation,
+				Amount:           amount,
+				ResultingBalance: resultingBalance,
+				Source:           &source,
+				Reason:           &reason,
+			})
+		}, nil
 	}
 
-	return `
-		INSERT INTO wallet_ledger (user_id, ledger_type, operation, amount, resulting_balance, source, reason)
-		VALUES ($1, 'points', $2, $3, $4, $5, $6)
-		ON CONFLICT DO NOTHING`,
-		[]any{userID, operation, amount, resultingBalance, source, row["reason"]},
-		nil
+	return func(ctx context.Context, qtx *gen.Queries) error {
+		return qtx.ImportWalletLedgerRow(ctx, gen.ImportWalletLedgerRowParams{
+			UserID:           userID,
+			Operation:        operation,
+			Amount:           amount,
+			ResultingBalance: resultingBalance,
+			Source:           &source,
+			Reason:           &reason,
+		})
+	}, nil
 }
 
 // computeContentHash implements the Rule 12 content_hash formula:
@@ -698,11 +705,14 @@ func parseUUIDString(s string) (string, error) {
 	return s, nil
 }
 
-// buildImportQuery constructs the SQL INSERT (or upsert) for the given import
-// type. In 'create' mode, rows that conflict on a natural key are skipped.
-// In 'upsert' mode, existing rows are updated. Returns an error if the row
-// fails validation (type mismatches, CHECK constraint violations, etc.).
-func buildImportQuery(importType, mode string, row map[string]string) (string, []any, error) {
+// execImportInsert validates one import row and executes its INSERT (or
+// upsert) through the generated queries. In 'create' mode, rows that
+// conflict on a natural key are skipped. In 'upsert' mode, existing rows
+// are updated. The validation order and error strings are unchanged from
+// the query-building predecessor; the create/upsert mode fork for users
+// unrolls into the two conflict-shape variants. Returns handled=false for
+// an unrecognized import type, mirroring the empty-query sentinel.
+func execImportInsert(ctx context.Context, q *gen.Queries, importType, mode string, row map[string]string) (bool, error) {
 	switch importType {
 	case TypeUsers:
 		// users table has no display_name/bio — those are in user_profiles.
@@ -712,23 +722,18 @@ func buildImportQuery(importType, mode string, row map[string]string) (string, [
 		// without credentials (they must set a password via reset flow).
 		username := strings.TrimSpace(row["username"])
 		if username == "" {
-			return "", nil, errors.New("username is required")
+			return false, errors.New("username is required")
 		}
 
 		email := strings.TrimSpace(row["email"])
 		if email == "" {
-			return "", nil, errors.New("email is required")
+			return false, errors.New("email is required")
 		}
 
 		// Validate profile_type against users_profile_type_check (empty →
 		// 'regular' default in SQL).
 		if pt := strings.TrimSpace(row["profile_type"]); pt != "" && !validProfileTypes[pt] {
-			return "", nil, fmt.Errorf("users: invalid profile_type %q (must be one of: regular, pro, business)", pt)
-		}
-
-		conflict := "ON CONFLICT DO NOTHING"
-		if mode == ModeUpsert {
-			conflict = "ON CONFLICT (username) DO UPDATE SET email = EXCLUDED.email, profile_type = EXCLUDED.profile_type, status = EXCLUDED.status, updated_at = now()"
+			return false, fmt.Errorf("users: invalid profile_type %q (must be one of: regular, pro, business)", pt)
 		}
 
 		// password_hash is NOT NULL in the schema: imported users get an
@@ -736,9 +741,26 @@ func buildImportQuery(importType, mode string, row map[string]string) (string, [
 		// password verifies) and must set a password via the reset flow.
 		const unusablePasswordHash = "!"
 
-		return "\n\t\t\tINSERT INTO users (username, email, profile_type, status, password_hash)\n\t\t\tVALUES ($1, $2, COALESCE(NULLIF($3, ''), 'regular'), COALESCE(NULLIF($4, ''), 'active'), $5)\n\t\t\t" + conflict,
-			[]any{username, email, row["profile_type"], row["status"], unusablePasswordHash},
-			nil
+		passwordHash := unusablePasswordHash
+
+		params := gen.ImportUserCreateParams{
+			Username:     username,
+			Email:        email,
+			ProfileType:  row["profile_type"],
+			Status:       row["status"],
+			PasswordHash: &passwordHash,
+		}
+		var err error
+		if mode == ModeUpsert {
+			err = q.ImportUserUpsert(ctx, gen.ImportUserUpsertParams(params))
+		} else {
+			err = q.ImportUserCreate(ctx, params)
+		}
+		if err != nil {
+			return false, fmt.Errorf("inserting row: %w", err)
+		}
+
+		return true, nil
 
 	case TypePosts:
 		// Posts: insert into contents table.
@@ -752,16 +774,25 @@ func buildImportQuery(importType, mode string, row map[string]string) (string, [
 			slug = slugpkg.Normalize(slug)
 		}
 		if slug == "" {
-			return "", nil, errors.New("posts: slug has no URL-safe characters")
+			return false, errors.New("posts: slug has no URL-safe characters")
 		}
 
-		return `
-			INSERT INTO contents (author_id, content_type, title, body, status, visibility, slug, canonical_url, content_hash)
-			SELECT u.id, COALESCE(NULLIF($2, ''), 'blog_post'), $3, $4, COALESCE(NULLIF($5, ''), 'draft'), COALESCE(NULLIF($6, ''), 'public'), $7, $8, $9
-			FROM users u WHERE u.username = $1
-			ON CONFLICT DO NOTHING`,
-			[]any{row["author"], row["content_type"], row["title"], body, row["status"], row["visibility"], slug, row["canonical_url"], contentHash},
-			nil
+		canonicalURL := row["canonical_url"]
+		if err := q.ImportPost(ctx, gen.ImportPostParams{
+			AuthorUsername: row["author"],
+			ContentType:    row["content_type"],
+			Title:          row["title"],
+			Body:           body,
+			Status:         row["status"],
+			Visibility:     row["visibility"],
+			Slug:           slug,
+			CanonicalUrl:   &canonicalURL,
+			ContentHash:    &contentHash,
+		}); err != nil {
+			return false, fmt.Errorf("inserting row: %w", err)
+		}
+
+		return true, nil
 
 	case TypeComments:
 		// Comments: insert into comments table, resolving content by title.
@@ -780,102 +811,122 @@ func buildImportQuery(importType, mode string, row map[string]string) (string, [
 			},
 		})
 		if err != nil {
-			return "", nil, fmt.Errorf("comments: marshal body doc: %w", err)
+			return false, fmt.Errorf("comments: marshal body doc: %w", err)
 		}
 
-		return `
-			INSERT INTO comments (content_id, author_user_id, body)
-			SELECT c.id, u.id, $3::jsonb
-			FROM contents c, users u
-			WHERE c.title = $1 AND u.username = $2
-			ON CONFLICT DO NOTHING`,
-			[]any{row["content_title"], row["author"], string(bodyDoc)},
-			nil
+		if err := q.ImportComment(ctx, gen.ImportCommentParams{
+			ContentTitle:   row["content_title"],
+			AuthorUsername: row["author"],
+			BodyDoc:        json.RawMessage(bodyDoc),
+		}); err != nil {
+			return false, fmt.Errorf("inserting row: %w", err)
+		}
+
+		return true, nil
 
 	case TypeOrders:
 		// The orders table is `payments` in JapaConnect.
 		// BUG-006: parse amount as int64 (bigint column).
 		amount, err := parseInt64(row["amount"])
 		if err != nil {
-			return "", nil, fmt.Errorf("orders: %w", err)
+			return false, fmt.Errorf("orders: %w", err)
 		}
 
-		return `
-			INSERT INTO payments (user_id, provider, purpose_type, amount, currency, status)
-			SELECT u.id, COALESCE(NULLIF($2, ''), 'manual_transfer'), COALESCE(NULLIF($3, ''), 'donation'), $4, COALESCE(NULLIF($5, ''), 'NGN'), COALESCE(NULLIF($6, ''), 'pending')
-			FROM users u WHERE u.username = $1
-			ON CONFLICT DO NOTHING`,
-			[]any{row["buyer"], row["provider"], row["purpose_type"], amount, row["currency"], row["status"]},
-			nil
+		if err := q.ImportOrder(ctx, gen.ImportOrderParams{
+			BuyerUsername: row["buyer"],
+			Provider:      row["provider"],
+			PurposeType:   row["purpose_type"],
+			Amount:        amount,
+			Currency:      row["currency"],
+			Status:        row["status"],
+		}); err != nil {
+			return false, fmt.Errorf("inserting row: %w", err)
+		}
+
+		return true, nil
 
 	case TypeTransactions:
 		// The wallet transactions table is `wallet_ledger`. Rows are
 		// inserted via insertLedgerRow (row-locked tx with server-side
 		// balance recompute); buildImportQuery rejects direct use so a
 		// caller cannot bypass the recompute by crafting the query here.
-		return "", nil, errors.New("transactions: use ledger import path (balance is recomputed server-side)")
+		return false, errors.New("transactions: use ledger import path (balance is recomputed server-side)")
 
 	case TypeAnalytics:
 		// The analytics events table is `platform_events`.
 		// BUG-007: validate entity_id as UUID if provided.
 		entityID := strings.TrimSpace(row["entity_id"])
 
-		var entityIDArg any
+		var entityIDArg pgtype.UUID
 
 		if entityID != "" {
 			valid, err := parseUUIDString(entityID)
 			if err != nil {
-				return "", nil, fmt.Errorf("analytics: %w", err)
+				return false, fmt.Errorf("analytics: %w", err)
 			}
 
-			entityIDArg = valid
-		} else {
-			entityIDArg = nil
+			if err := entityIDArg.Scan(valid); err != nil {
+				return false, fmt.Errorf("analytics: %w", err)
+			}
 		}
 
-		return `
-			INSERT INTO platform_events (event_type, entity_type, entity_id)
-			VALUES ($1, $2, $3)
-			ON CONFLICT DO NOTHING`,
-			[]any{row["event_type"], row["entity_type"], entityIDArg},
-			nil
+		entityType := row["entity_type"]
+		if err := q.ImportPlatformEvent(ctx, gen.ImportPlatformEventParams{
+			EventType:  row["event_type"],
+			EntityType: &entityType,
+			EntityID:   entityIDArg,
+		}); err != nil {
+			return false, fmt.Errorf("inserting row: %w", err)
+		}
+
+		return true, nil
 
 	case TypeModeration:
 		// The moderation reports table is `content_reports`.
 		// BUG-008: validate reason and entity_type against CHECK constraints.
 		reason := strings.TrimSpace(row["reason"])
 		if reason == "" {
-			return "", nil, errors.New("moderation: reason is required")
+			return false, errors.New("moderation: reason is required")
 		}
 
 		if !validModerationReasons[reason] {
-			return "", nil, fmt.Errorf("moderation: invalid reason %q (must be one of: spam, misinformation, harassment, hate_speech, illegal_content, self_harm, copyright, other)", reason)
+			return false, fmt.Errorf("moderation: invalid reason %q (must be one of: spam, misinformation, harassment, hate_speech, illegal_content, self_harm, copyright, other)", reason)
 		}
 
 		entityType := strings.TrimSpace(row["entity_type"])
 		if entityType == "" {
-			return "", nil, errors.New("moderation: entity_type is required")
+			return false, errors.New("moderation: entity_type is required")
 		}
 
 		if !validModerationEntityTypes[entityType] {
-			return "", nil, fmt.Errorf("moderation: invalid entity_type %q (must be one of: content, comment, user, space, message)", entityType)
+			return false, fmt.Errorf("moderation: invalid entity_type %q (must be one of: content, comment, user, space, message)", entityType)
 		}
 		// BUG-007: validate entity_id as UUID.
 		entityID, err := parseUUIDString(row["entity_id"])
 		if err != nil {
-			return "", nil, fmt.Errorf("moderation: %w", err)
+			return false, fmt.Errorf("moderation: %w", err)
 		}
 
-		return `
-			INSERT INTO content_reports (reporter_user_id, entity_type, entity_id, reason, status)
-			SELECT u.id, $2, $3, $4, COALESCE(NULLIF($5, ''), 'pending')
-			FROM users u WHERE u.username = $1
-			ON CONFLICT DO NOTHING`,
-			[]any{row["reporter"], entityType, entityID, reason, row["status"]},
-			nil
+		var entityUUID pgtype.UUID
+		if err := entityUUID.Scan(entityID); err != nil {
+			return false, fmt.Errorf("moderation: %w", err)
+		}
+
+		status := row["status"]
+		if err := q.ImportModerationReport(ctx, gen.ImportModerationReportParams{
+			ReporterUsername: row["reporter"],
+			EntityType:       entityType,
+			EntityID:         entityUUID,
+			Reason:           reason,
+			Status:           status,
+		}); err != nil {
+			return false, fmt.Errorf("inserting row: %w", err)
+		}
+
+		return true, nil
 	}
 
-	return "", nil, nil
+	return false, nil
 }
 
 // stripBlockedImportColumns removes columns that imports must never write
@@ -926,11 +977,14 @@ func auditActor(_ context.Context) pgtype.UUID { return pgtype.UUID{} }
 func (s *Service) auditImportEvent(ctx context.Context, actor pgtype.UUID, action string, importID pgtype.UUID, metadata map[string]any) {
 	metaJSON, _ := json.Marshal(metadata)
 
-	_, err := s.db.Writer.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, target_id, metadata)
-		VALUES ($1, $2, 'data_import', $3, $4)
-	`, actor, action, importID, string(metaJSON))
-	if err != nil {
+	targetType := "data_import"
+	if _, err := gen.New(s.db.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID:  actor,
+		ActionType:   action,
+		TargetType:   &targetType,
+		TargetID:     importID,
+		Metadata:     json.RawMessage(metaJSON),
+	}); err != nil {
 		slog.Warn("dataimport: audit write failed", "import_id", importID.String(), "action", action, "error", err)
 	}
 }
