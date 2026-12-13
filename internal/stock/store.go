@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // ErrProviderNotFound is returned when a provider update affects no rows.
@@ -25,41 +26,34 @@ func NewStore(database *db.DB) *Store {
 
 // ListProviders returns all configured stock providers.
 func (s *Store) ListProviders(ctx context.Context) ([]ProviderConfigRow, error) {
-	rows, err := s.read.Query(ctx,
-		`SELECT provider_name, enabled, COALESCE(api_key_encrypted, ''),
-		        created_at, updated_at
-		 FROM stock_providers
-		 ORDER BY provider_name`)
+	genRows, err := gen.New(s.read).ListStockProviders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing stock providers: %w", err)
 	}
-	defer rows.Close()
 
 	var providers []ProviderConfigRow
 
-	for rows.Next() {
-		var r ProviderConfigRow
-		if err := rows.Scan(&r.ProviderName, &r.Enabled, &r.APIKeyEncrypted,
-			&r.CreatedAt, &r.UpdatedAt); err != nil {
-			return nil, fmt.Errorf("scanning provider row: %w", err)
-		}
-
-		providers = append(providers, r)
+	for _, gr := range genRows {
+		providers = append(providers, ProviderConfigRow{
+			ProviderName:    gr.ProviderName,
+			Enabled:         gr.Enabled,
+			APIKeyEncrypted: gr.ApiKeyEncrypted,
+			CreatedAt:       gr.CreatedAt.Time,
+			UpdatedAt:       gr.UpdatedAt.Time,
+		})
 	}
 
-	return providers, rows.Err()
+	return providers, nil
 }
 
 // ToggleProvider enables or disables a provider.
 func (s *Store) ToggleProvider(ctx context.Context, name string, enabled bool) error {
-	tag, err := s.pool.Exec(ctx,
-		`UPDATE stock_providers SET enabled = $2, updated_at = now()
-		 WHERE provider_name = $1`, name, enabled)
+	affected, err := gen.New(s.pool).ToggleStockProvider(ctx, gen.ToggleStockProviderParams{Enabled: enabled, Name: name})
 	if err != nil {
 		return fmt.Errorf("toggling provider %s: %w", name, err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("provider %s: %w", name, ErrProviderNotFound)
 	}
 
@@ -68,14 +62,12 @@ func (s *Store) ToggleProvider(ctx context.Context, name string, enabled bool) e
 
 // SetAPIKey updates the encrypted API key for a provider.
 func (s *Store) SetAPIKey(ctx context.Context, name, encryptedKey string) error {
-	tag, err := s.pool.Exec(ctx,
-		`UPDATE stock_providers SET api_key_encrypted = $2, updated_at = now()
-		 WHERE provider_name = $1`, name, encryptedKey)
+	affected, err := gen.New(s.pool).SetStockProviderAPIKey(ctx, gen.SetStockProviderAPIKeyParams{Key: &encryptedKey, Name: name})
 	if err != nil {
 		return fmt.Errorf("setting API key for %s: %w", name, err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("provider %s: %w", name, ErrProviderNotFound)
 	}
 
@@ -85,10 +77,7 @@ func (s *Store) SetAPIKey(ctx context.Context, name, encryptedKey string) error 
 // SeedProvider inserts a provider row if it doesn't exist, and seeds the API key
 // from an environment variable if the row has no key yet.
 func (s *Store) SeedProvider(ctx context.Context, name, apiKey string) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO stock_providers (provider_name)
-		 VALUES ($1)
-		 ON CONFLICT (provider_name) DO NOTHING`, name)
+	err := gen.New(s.pool).SeedStockProvider(ctx, name)
 	if err != nil {
 		return fmt.Errorf("seeding provider %s: %w", name, err)
 	}
@@ -98,12 +87,7 @@ func (s *Store) SeedProvider(ctx context.Context, name, apiKey string) error {
 	}
 
 	// Only set the key if the row currently has no encrypted value.
-	_, err = s.pool.Exec(ctx,
-		`UPDATE stock_providers
-		 SET api_key_encrypted = $2, updated_at = now()
-		 WHERE provider_name = $1
-		   AND (api_key_encrypted IS NULL OR api_key_encrypted = '')`,
-		name, apiKey)
+	err = gen.New(s.pool).SeedStockProviderAPIKeyIfEmpty(ctx, gen.SeedStockProviderAPIKeyIfEmptyParams{Key: &apiKey, Name: name})
 	if err != nil {
 		return fmt.Errorf("seeding API key for %s: %w", name, err)
 	}
