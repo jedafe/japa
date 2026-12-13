@@ -1,8 +1,9 @@
 -- Community Calendar queries (§86, ADR-094).
--- Fixed-shape queries are sqlc-generated here. Dynamic-filter queries
--- (ListEntries, AdminListEntries, UpcomingEntriesForReminders) remain
--- hand-written in internal/calendar/store.go because sqlc cannot express
--- dynamic WHERE clauses or dynamic OR builders.
+-- The previously-dynamic shapes (list filters, reminder day-marks,
+-- whitelisted admin ordering) are expressed here as NULL-armed static
+-- queries and CASE-ordering arms — the tz-local date arithmetic is
+-- verbatim, with CAST-wrapped params because sqlc's rewrite phase
+-- cannot reposition a bare parameter inside AT TIME ZONE.
 -- Ref: japaconnect-engineering/sections/86-community-calendar.md
 
 -- name: CalendarCreateEntry :one
@@ -169,3 +170,130 @@ SELECT EXISTS (
 
 -- name: GetSpaceNamesByIDs :many
 SELECT id, name FROM spaces WHERE id = ANY(@ids::uuid[]);
+
+-- name: GetCalendarSpaceTimezoneParent :one
+SELECT parent_id, timezone FROM spaces WHERE id = @id;
+
+-- name: FlagStaleCalendarEntries :many
+UPDATE calendar_entries
+SET status = 'unverified', updated_at = now()
+WHERE staleness_check_due IS NOT NULL
+  AND staleness_check_due <= now()
+  AND status = 'published'
+  AND deleted_at IS NULL
+RETURNING id, title;
+
+-- name: UpcomingCalendarEntriesForReminders :many
+SELECT e.id, e.title, e.description, e.category,
+       e.destination_space_id, e.origin_space_id,
+       e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
+       e.source_url, e.status, e.submitted_by, e.reviewed_by, e.reviewed_at,
+       e.staleness_check_due,
+       e.ai_generated, e.ai_model, e.hitl_reviewed_by, e.ai_generated_at,
+       e.created_at, e.updated_at, e.deleted_at
+FROM calendar_entries e
+WHERE e.status = 'published'
+  AND e.deleted_at IS NULL
+  AND ((e.occurs_at AT TIME ZONE COALESCE(e.timezone, 'UTC'))::date - (now() AT TIME ZONE COALESCE(e.timezone, 'UTC'))::date) = ANY(CAST(@day_marks AS int[]))
+ORDER BY e.occurs_at ASC;
+
+-- name: GetCalendarEntryForUpdate :one
+SELECT id, title, description, category,
+       destination_space_id, origin_space_id,
+       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
+       source_url, status, submitted_by, reviewed_by, reviewed_at,
+       staleness_check_due,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       ai_prompt_hash, hitl_reviewed_at, hitl_review_notes,
+       created_at, updated_at, deleted_at
+FROM calendar_entries
+WHERE id = @id AND deleted_at IS NULL
+LIMIT 1;
+
+-- name: UpdateCalendarEntry :execrows
+UPDATE calendar_entries
+SET title = @title,
+    description = @description,
+    category = @category,
+    destination_space_id = @destination_space_id,
+    origin_space_id = @origin_space_id,
+    occurs_at = @occurs_at,
+    ends_at = @ends_at,
+    is_recurring = @is_recurring,
+    recurrence_pattern = @recurrence_pattern,
+    source_url = @source_url,
+    staleness_check_due = @staleness_check_due,
+    timezone = @timezone,
+    updated_at = now()
+WHERE id = @id AND deleted_at IS NULL;
+
+-- name: ResetCalendarEntryStatusToPending :execrows
+UPDATE calendar_entries
+SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL, updated_at = now()
+WHERE id = @id AND deleted_at IS NULL;
+
+-- name: ListCalendarEntries :many
+SELECT id, title, description, category,
+       destination_space_id, origin_space_id,
+       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
+       source_url, status, submitted_by, reviewed_by, reviewed_at,
+       staleness_check_due,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       created_at, updated_at, deleted_at,
+       COUNT(*) OVER() AS total_count
+FROM calendar_entries
+WHERE status IN ('published', 'unverified')
+  AND deleted_at IS NULL
+  AND (@destination_space_id::uuid IS NULL OR destination_space_id = @destination_space_id)
+  AND (@origin_space_id::uuid IS NULL OR origin_space_id = @origin_space_id)
+  AND (@category::text = '' OR category = @category)
+  AND (CAST(@from_ts AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (CAST(@from_ts AS timestamptz) AT TIME ZONE 'UTC')::date)
+  AND (CAST(@to_ts AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date <= (CAST(@to_ts AS timestamptz) AT TIME ZONE 'UTC')::date)
+ORDER BY occurs_at ASC
+LIMIT @limit_rows OFFSET @offset_rows;
+
+-- name: AdminListCalendarEntries :many
+SELECT id, title, description, category,
+       destination_space_id, origin_space_id,
+       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
+       source_url, status, submitted_by, reviewed_by, reviewed_at,
+       staleness_check_due,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       ai_prompt_hash, hitl_reviewed_at, hitl_review_notes,
+       created_at, updated_at, deleted_at,
+       COUNT(*) OVER() AS total_count
+FROM calendar_entries
+WHERE (@deleted::text = 'only' AND deleted_at IS NOT NULL
+       OR @deleted::text = 'all'
+       OR (@deleted::text <> 'only' AND @deleted::text <> 'all' AND deleted_at IS NULL))
+  AND (@destination_space_id::uuid IS NULL OR destination_space_id = @destination_space_id)
+  AND (@origin_space_id::uuid IS NULL OR origin_space_id = @origin_space_id)
+  AND (@category::text = '' OR category = @category)
+  AND (@status::text = '' OR status = @status)
+  AND (CAST(@from_ts AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (CAST(@from_ts AS timestamptz) AT TIME ZONE 'UTC')::date)
+  AND (CAST(@to_ts AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date <= (CAST(@to_ts AS timestamptz) AT TIME ZONE 'UTC')::date)
+  AND (@q::text = '' OR title ILIKE '%' || @q || '%')
+ORDER BY
+  CASE WHEN @sort_key::text = 'occurs_at' AND @sort_dir::text = 'asc' THEN occurs_at END ASC,
+  CASE WHEN @sort_key::text = 'occurs_at' AND @sort_dir::text <> 'asc' THEN occurs_at END DESC,
+  CASE WHEN @sort_key::text = 'ends_at' AND @sort_dir::text = 'asc' THEN ends_at END ASC,
+  CASE WHEN @sort_key::text = 'ends_at' AND @sort_dir::text <> 'asc' THEN ends_at END DESC,
+  CASE WHEN @sort_key::text = 'title' AND @sort_dir::text = 'asc' THEN title END ASC,
+  CASE WHEN @sort_key::text = 'title' AND @sort_dir::text <> 'asc' THEN title END DESC,
+  CASE WHEN @sort_key::text = 'status' AND @sort_dir::text = 'asc' THEN status END ASC,
+  CASE WHEN @sort_key::text = 'status' AND @sort_dir::text <> 'asc' THEN status END DESC,
+  CASE WHEN @sort_key::text = 'category' AND @sort_dir::text = 'asc' THEN category END ASC,
+  CASE WHEN @sort_key::text = 'category' AND @sort_dir::text <> 'asc' THEN category END DESC,
+  CASE WHEN @sort_key::text = 'updated_at' AND @sort_dir::text = 'asc' THEN updated_at END ASC,
+  CASE WHEN @sort_key::text = 'updated_at' AND @sort_dir::text <> 'asc' THEN updated_at END DESC,
+  CASE WHEN @sort_key::text = 'created_at' AND @sort_dir::text = 'asc' THEN created_at END ASC,
+  CASE WHEN (@sort_key::text = 'created_at' OR @sort_key::text = '') AND @sort_dir::text <> 'asc' THEN created_at END DESC
+LIMIT @limit_rows OFFSET @offset_rows;
+
+-- name: MarkCalendarEntryAIGenerated :exec
+UPDATE calendar_entries
+SET ai_generated = true,
+    ai_model = @ai_model,
+    ai_generated_at = NOW(),
+    ai_prompt_hash = @ai_prompt_hash
+WHERE id = @id;

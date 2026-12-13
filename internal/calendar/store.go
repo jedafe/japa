@@ -16,7 +16,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -49,31 +48,46 @@ func NewStore(database *db.DB) *Store {
 // state → country) and returns the first seeded IANA timezone — the country
 // ancestor's primary zone. Falls back to UTC when the chain resolves nothing
 // (uninhabited territories, custom spaces with no geographic parentage).
+func strPtr(v string) *string {
+	return &v
+}
+
+func calendarEntryFromParts(id pgtype.UUID, title string, description *string, category string,
+	destinationSpaceID, originSpaceID pgtype.UUID,
+	occursAt, endsAt pgtype.Timestamptz, timezone *string, isRecurring bool, recurrencePattern *string,
+	sourceURL string, status string, submittedBy, reviewedBy pgtype.UUID, reviewedAt pgtype.Timestamptz,
+	stalenessCheckDue pgtype.Timestamptz,
+	aiGenerated bool, aiModel *string, hitlReviewedBy pgtype.UUID, aiGeneratedAt pgtype.Timestamptz,
+	aiPromptHash *string, hitlReviewedAt pgtype.Timestamptz, hitlReviewNotes *string,
+	createdAt, updatedAt, deletedAt pgtype.Timestamptz) CalendarEntry {
+	return CalendarEntry{
+		ID: id, Title: title, Description: description, Category: category,
+		DestinationSpaceID: destinationSpaceID, OriginSpaceID: originSpaceID,
+		OccursAt: occursAt, EndsAt: endsAt, Timezone: tzOrUTC(timezone),
+		IsRecurring: isRecurring, RecurrencePattern: recurrencePattern,
+		SourceURL: sourceURL, Status: status, SubmittedBy: submittedBy, ReviewedBy: reviewedBy,
+		ReviewedAt: reviewedAt, StalenessCheckDue: stalenessCheckDue,
+		AiGenerated: aiGenerated, AiModel: aiModel, HitlReviewedBy: hitlReviewedBy, AiGeneratedAt: aiGeneratedAt,
+		AiPromptHash: aiPromptHash, HitlReviewedAt: hitlReviewedAt, HitlReviewNotes: hitlReviewNotes,
+		CreatedAt: createdAt, UpdatedAt: updatedAt, DeletedAt: deletedAt,
+	}
+}
+
 func (s *Store) ResolveSpaceTimezone(ctx context.Context, spaceID pgtype.UUID) string {
 	current := spaceID
-
 	for range 6 {
-		var (
-			parentID pgtype.UUID
-			tz       *string
-		)
-
-		err := s.pool.Reader.QueryRow(ctx,
-			`SELECT parent_id, timezone FROM spaces WHERE id = $1`, current,
-		).Scan(&parentID, &tz)
+		row, err := gen.New(s.pool.Reader).GetCalendarSpaceTimezoneParent(ctx, current)
 		if err != nil {
 			return "UTC"
 		}
 
-		if tz != nil && *tz != "" {
-			return *tz
+		if row.Timezone != nil && *row.Timezone != "" {
+			return *row.Timezone
 		}
-
-		if !parentID.Valid {
+		if !row.ParentID.Valid {
 			return "UTC"
 		}
-
-		current = parentID
+		current = row.ParentID
 	}
 
 	return "UTC"
@@ -196,15 +210,11 @@ func (s *Store) CreateEntry(ctx context.Context, entry CalendarEntry) (pgtype.UU
 // calendar entry. Called after CreateEntry for AI-generated drafts.
 // BUG-004: now stores ai_prompt_hash for audit reproducibility.
 func (s *Store) MarkAIGenerated(ctx context.Context, id pgtype.UUID, aiModel, aiPromptHash string) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-UPDATE calendar_entries
-SET ai_generated = true,
-    ai_model = $2,
-    ai_generated_at = NOW(),
-    ai_prompt_hash = $3
-WHERE id = $1
-`, id, aiModel, aiPromptHash)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).MarkCalendarEntryAIGenerated(ctx, gen.MarkCalendarEntryAIGeneratedParams{
+		AiModel:      strPtr(aiModel),
+		AiPromptHash: strPtr(aiPromptHash),
+		ID:           id,
+	}); err != nil {
 		return fmt.Errorf("calendar: mark ai generated: %w", err)
 	}
 
@@ -257,33 +267,14 @@ func (s *Store) FlagStaleEntries(ctx context.Context) ([]StaleEntry, error) {
 	// to know exactly which rows this sweep flipped — a follow-up SELECT could
 	// pick up rows flipped by a concurrent run or miss rows re-published in
 	// between.
-	rows, err := s.pool.Writer.Query(ctx, `
-UPDATE calendar_entries
-SET status = 'unverified', updated_at = now()
-WHERE staleness_check_due IS NOT NULL
-  AND staleness_check_due <= now()
-  AND status = 'published'
-  AND deleted_at IS NULL
-RETURNING id, title
-`)
+	rows, err := gen.New(s.pool.Writer).FlagStaleCalendarEntries(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("calendar: flag stale entries: %w", err)
 	}
-	defer rows.Close()
 
-	var out []StaleEntry
-
-	for rows.Next() {
-		var se StaleEntry
-		if err := rows.Scan(&se.ID, &se.Title); err != nil {
-			return nil, fmt.Errorf("calendar: scan stale entry: %w", err)
-		}
-
-		out = append(out, se)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("calendar: iterate stale entries: %w", err)
+	out := make([]StaleEntry, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, StaleEntry{ID: row.ID, Title: row.Title})
 	}
 
 	return out, nil
@@ -304,78 +295,34 @@ func (s *Store) UpcomingEntriesForReminders(ctx context.Context, dayMarks []int)
 	if len(dayMarks) == 0 {
 		return nil, nil
 	}
-	// Build a parameterised OR clause matching entries whose destination-
-	// local calendar date is exactly d days after the destination-local
-	// today. Args start at $1.
-	args := make([]any, 0, len(dayMarks))
-	clauses := make([]string, 0, len(dayMarks))
-	argIdx := 1
 
 	// §86/ADR-094 destination-tz modeling: the window is computed in each
 	// entry's OWN timezone — the entry matches mark N when its destination-
 	// local calendar date is exactly N days after the destination-local
-	// today. A UTC-anchored window misfires by up to a day for destinations
-	// far from Greenwich (e.g. a 9am Auckland deadline is already "tomorrow"
-	// in UTC terms for most of the prior day).
-	for _, d := range dayMarks {
-		clauses = append(clauses, fmt.Sprintf(
-			"((e.occurs_at AT TIME ZONE COALESCE(e.timezone, 'UTC'))::date - (now() AT TIME ZONE COALESCE(e.timezone, 'UTC'))::date) = $%d",
-			argIdx,
-		))
-
-		args = append(args, d)
-		argIdx++
+	// today. The ANY-array form is exactly the dynamic OR chain the
+	// hand-written builder produced.
+	marks := make([]int32, len(dayMarks))
+	for i, d := range dayMarks {
+		marks[i] = int32(d)
 	}
 
-	whereClause := strings.Join(clauses, " OR ")
-
-	query := fmt.Sprintf(`
-SELECT e.id, e.title, e.description, e.category,
-       e.destination_space_id, e.origin_space_id,
-       e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
-       e.source_url, e.status, e.submitted_by, e.reviewed_by, e.reviewed_at,
-       e.staleness_check_due,
-       e.ai_generated, e.ai_model, e.hitl_reviewed_by, e.ai_generated_at,
-       e.created_at, e.updated_at, e.deleted_at
-FROM calendar_entries e
-WHERE e.status = 'published'
-  AND e.deleted_at IS NULL
-  AND (%s)
-ORDER BY e.occurs_at ASC
-`, whereClause)
-
-	rows, err := s.pool.Reader.Query(ctx, query, args...)
+	rows, err := gen.New(s.pool.Reader).UpcomingCalendarEntriesForReminders(ctx, marks)
 	if err != nil {
 		return nil, fmt.Errorf("calendar: upcoming entries: %w", err)
 	}
-	defer rows.Close()
 
-	var out []CalendarEntry
-
-	for rows.Next() {
-		var e CalendarEntry
-
-		var scanTz *string
-
-		if err := rows.Scan(
-			&e.ID, &e.Title, &e.Description, &e.Category,
-			&e.DestinationSpaceID, &e.OriginSpaceID,
-			&e.OccursAt, &e.EndsAt, &scanTz, &e.IsRecurring, &e.RecurrencePattern,
-			&e.SourceURL, &e.Status, &e.SubmittedBy, &e.ReviewedBy, &e.ReviewedAt,
-			&e.StalenessCheckDue,
-			&e.AiGenerated, &e.AiModel, &e.HitlReviewedBy, &e.AiGeneratedAt,
-			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
-		); err != nil {
-			return nil, fmt.Errorf("calendar: scan upcoming entry: %w", err)
-		}
-
-		e.Timezone = tzOrUTC(scanTz)
-
-		out = append(out, e)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("calendar: iterate upcoming entries: %w", err)
+	out := make([]CalendarEntry, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, calendarEntryFromParts(
+			row.ID, row.Title, row.Description, row.Category,
+			row.DestinationSpaceID, row.OriginSpaceID,
+			row.OccursAt, row.EndsAt, row.Timezone, row.IsRecurring, row.RecurrencePattern,
+			row.SourceUrl, row.Status, row.SubmittedBy, row.ReviewedBy, row.ReviewedAt,
+			row.StalenessCheckDue,
+			row.AiGenerated, row.AiModel, row.HitlReviewedBy, row.AiGeneratedAt,
+			nil, pgtype.Timestamptz{}, nil,
+			row.CreatedAt, row.UpdatedAt, row.DeletedAt,
+		))
 	}
 
 	return out, nil
@@ -512,35 +459,7 @@ func (s *Store) SpaceNames(ctx context.Context, ids []pgtype.UUID) (map[string]s
 // GetEntryForUpdate returns a single non-deleted calendar entry by id,
 // regardless of status. Used by the public edit path.
 func (s *Store) GetEntryForUpdate(ctx context.Context, id pgtype.UUID) (CalendarEntry, error) {
-	const q = `
-SELECT id, title, description, category,
-       destination_space_id, origin_space_id,
-       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
-       source_url, status, submitted_by, reviewed_by, reviewed_at,
-       staleness_check_due,
-       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
-       ai_prompt_hash, hitl_reviewed_at, hitl_review_notes,
-       created_at, updated_at, deleted_at
-FROM calendar_entries
-WHERE id = $1 AND deleted_at IS NULL
-LIMIT 1
-`
-
-	var (
-		e      CalendarEntry
-		scanTz *string
-	)
-
-	err := s.pool.Writer.QueryRow(ctx, q, id).Scan(
-		&e.ID, &e.Title, &e.Description, &e.Category,
-		&e.DestinationSpaceID, &e.OriginSpaceID,
-		&e.OccursAt, &e.EndsAt, &scanTz, &e.IsRecurring, &e.RecurrencePattern,
-		&e.SourceURL, &e.Status, &e.SubmittedBy, &e.ReviewedBy, &e.ReviewedAt,
-		&e.StalenessCheckDue,
-		&e.AiGenerated, &e.AiModel, &e.HitlReviewedBy, &e.AiGeneratedAt,
-		&e.AiPromptHash, &e.HitlReviewedAt, &e.HitlReviewNotes,
-		&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Writer).GetCalendarEntryForUpdate(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return CalendarEntry{}, pgx.ErrNoRows
@@ -549,41 +468,45 @@ LIMIT 1
 		return CalendarEntry{}, fmt.Errorf("calendar: get entry for update: %w", err)
 	}
 
-	e.Timezone = tzOrUTC(scanTz)
-
-	return e, nil
+	return calendarEntryFromParts(
+		row.ID, row.Title, row.Description, row.Category,
+		row.DestinationSpaceID, row.OriginSpaceID,
+		row.OccursAt, row.EndsAt, row.Timezone, row.IsRecurring, row.RecurrencePattern,
+		row.SourceUrl, row.Status, row.SubmittedBy, row.ReviewedBy, row.ReviewedAt,
+		row.StalenessCheckDue,
+		row.AiGenerated, row.AiModel, row.HitlReviewedBy, row.AiGeneratedAt,
+		row.AiPromptHash, row.HitlReviewedAt, row.HitlReviewNotes,
+		row.CreatedAt, row.UpdatedAt, row.DeletedAt,
+	), nil
 }
 
 // UpdateEntry updates the editable content fields of a calendar entry and
 // returns the refreshed row. Status, moderation and ownership fields are
 // left unchanged.
 func (s *Store) UpdateEntry(ctx context.Context, id pgtype.UUID, entry CalendarEntry) (CalendarEntry, error) {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE calendar_entries
-SET title = $2,
-    description = $3,
-    category = $4,
-    destination_space_id = $5,
-    origin_space_id = $6,
-    occurs_at = $7,
-    ends_at = $8,
-    is_recurring = $9,
-    recurrence_pattern = $10,
-    source_url = $11,
-    staleness_check_due = $12,
-    timezone = $13,
-    updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id, entry.Title, entry.Description, entry.Category, entry.DestinationSpaceID, entry.OriginSpaceID, entry.OccursAt, entry.EndsAt, entry.IsRecurring, entry.RecurrencePattern, entry.SourceURL, entry.StalenessCheckDue, tzParam(entry.Timezone))
+	cmd, err := gen.New(s.pool.Writer).UpdateCalendarEntry(ctx, gen.UpdateCalendarEntryParams{
+		Title:              entry.Title,
+		Description:        entry.Description,
+		Category:           entry.Category,
+		DestinationSpaceID: entry.DestinationSpaceID,
+		OriginSpaceID:      entry.OriginSpaceID,
+		OccursAt:           entry.OccursAt,
+		EndsAt:             entry.EndsAt,
+		IsRecurring:        entry.IsRecurring,
+		RecurrencePattern:  entry.RecurrencePattern,
+		SourceUrl:          entry.SourceURL,
+		StalenessCheckDue:  entry.StalenessCheckDue,
+		Timezone:           tzParam(entry.Timezone),
+		ID:                 id,
+	})
 	if err != nil {
 		return CalendarEntry{}, fmt.Errorf("calendar: update entry: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return CalendarEntry{}, pgx.ErrNoRows
 	}
 
-	// Re-fetch from the writer connection to avoid read-replica lag.
 	return s.GetEntryForUpdate(ctx, id)
 }
 
@@ -592,16 +515,12 @@ WHERE id = $1 AND deleted_at IS NULL
 // re-moderation decision is fresh (ADR-094: publication is
 // moderator-verified — owner edits must not carry the prior verification).
 func (s *Store) ResetStatusToPending(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE calendar_entries
-SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id)
+	cmd, err := gen.New(s.pool.Writer).ResetCalendarEntryStatusToPending(ctx, id)
 	if err != nil {
 		return fmt.Errorf("calendar: reset status to pending: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -622,122 +541,46 @@ type ListEntriesFilter struct {
 // ListEntries returns published calendar entries matching the filter.
 // Uses COUNT(*) OVER() window function to return the total count in the
 // same query, avoiding a separate COUNT query (BUG-024).
-// // This query uses a dynamic WHERE clause and cannot be expressed in sqlc.
 func (s *Store) ListEntries(ctx context.Context, f ListEntriesFilter) ([]CalendarEntry, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	// ADR-094: unverified entries are listed publicly with a warning rather
-	// than being removed.
-	conditions = append(conditions, "status IN ('published', 'unverified')")
-	conditions = append(conditions, "deleted_at IS NULL")
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.OriginSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("origin_space_id = $%d", argIdx))
-		args = append(args, f.OriginSpaceID)
-		argIdx++
-	}
-
-	if f.Category != "" {
-		conditions = append(conditions, fmt.Sprintf("category = $%d", argIdx))
-		args = append(args, f.Category)
-		argIdx++
-	}
-
-	if f.From.Valid {
-		conditions = append(conditions, fmt.Sprintf("(occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= ($%d AT TIME ZONE 'UTC')::date", argIdx))
-		args = append(args, f.From)
-		argIdx++
-	}
-
-	if f.To.Valid {
-		conditions = append(conditions, fmt.Sprintf("(occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date <= ($%d AT TIME ZONE 'UTC')::date", argIdx))
-		args = append(args, f.To)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// BUG-024: use COUNT(*) OVER() to get total in the same query,
-	// eliminating the separate COUNT query that doubled query cost.
-	listQ := fmt.Sprintf(`
-SELECT id, title, description, category,
-       destination_space_id, origin_space_id,
-       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
-       source_url, status, submitted_by, reviewed_by, reviewed_at,
-       staleness_check_due,
-       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
-       created_at, updated_at, deleted_at,
-       COUNT(*) OVER() AS total_count
-FROM calendar_entries
-WHERE %s
-ORDER BY occurs_at ASC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := gen.New(s.pool.Reader).ListCalendarEntries(ctx, gen.ListCalendarEntriesParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		OriginSpaceID:      f.OriginSpaceID,
+		Category:           f.Category,
+		FromTs:             f.From,
+		ToTs:               f.To,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("calendar: list entries: %w", err)
 	}
-	defer rows.Close()
 
-	var out []CalendarEntry
-
+	out := make([]CalendarEntry, 0, len(rows))
 	var total int64
-
-	for rows.Next() {
-		var e CalendarEntry
-
-		var scanTz *string
-
-		if err := rows.Scan(
-			&e.ID, &e.Title, &e.Description, &e.Category,
-			&e.DestinationSpaceID, &e.OriginSpaceID,
-			&e.OccursAt, &e.EndsAt, &scanTz, &e.IsRecurring, &e.RecurrencePattern,
-			&e.SourceURL, &e.Status, &e.SubmittedBy, &e.ReviewedBy, &e.ReviewedAt,
-			&e.StalenessCheckDue,
-			&e.AiGenerated, &e.AiModel, &e.HitlReviewedBy, &e.AiGeneratedAt,
-			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
-			&total,
-		); err != nil {
-			return nil, 0, fmt.Errorf("calendar: scan entry: %w", err)
-		}
-
-		e.Timezone = tzOrUTC(scanTz)
-
-		out = append(out, e)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("calendar: iterate entries: %w", err)
+	for _, row := range rows {
+		out = append(out, calendarEntryFromParts(
+			row.ID, row.Title, row.Description, row.Category,
+			row.DestinationSpaceID, row.OriginSpaceID,
+			row.OccursAt, row.EndsAt, row.Timezone, row.IsRecurring, row.RecurrencePattern,
+			row.SourceUrl, row.Status, row.SubmittedBy, row.ReviewedBy, row.ReviewedAt,
+			row.StalenessCheckDue,
+			row.AiGenerated, row.AiModel, row.HitlReviewedBy, row.AiGeneratedAt,
+			nil, pgtype.Timestamptz{}, nil,
+			row.CreatedAt, row.UpdatedAt, row.DeletedAt,
+		))
+		total = row.TotalCount
 	}
 
 	return out, total, nil
@@ -871,153 +714,61 @@ type AdminListEntriesFilter struct {
 // // This query uses a dynamic WHERE clause + dynamic ORDER BY and cannot
 // be expressed in sqlc.
 func (s *Store) AdminListEntries(ctx context.Context, f AdminListEntriesFilter) ([]CalendarEntry, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	switch f.Deleted {
-	case "only":
-		conditions = append(conditions, "deleted_at IS NOT NULL")
-	case "all":
-	default:
-		conditions = append(conditions, "deleted_at IS NULL")
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.OriginSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("origin_space_id = $%d", argIdx))
-		args = append(args, f.OriginSpaceID)
-		argIdx++
-	}
-
-	if f.Category != "" {
-		conditions = append(conditions, fmt.Sprintf("category = $%d", argIdx))
-		args = append(args, f.Category)
-		argIdx++
-	}
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.From.Valid {
-		conditions = append(conditions, fmt.Sprintf("(occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= ($%d AT TIME ZONE 'UTC')::date", argIdx))
-		args = append(args, f.From)
-		argIdx++
-	}
-
-	if f.To.Valid {
-		conditions = append(conditions, fmt.Sprintf("(occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date <= ($%d AT TIME ZONE 'UTC')::date", argIdx))
-		args = append(args, f.To)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("title ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// Sort: allow created_at, occurs_at, ends_at, title, status, category.
-	// The admin review table marks ends_at/category as sortable columns —
-	// they must be in the allow-list or the sort silently falls back to
-	// created_at. Default created_at DESC.
-	sortCol := "created_at"
-
+	sortKey := "created_at"
 	switch f.Sort {
 	case "occurs_at", "ends_at", "title", "status", "category", "updated_at":
-		sortCol = f.Sort
+		sortKey = f.Sort
 	}
 
-	sortDir := "DESC"
+	sortDir := "desc"
 	if f.Order == "asc" {
-		sortDir = "ASC"
+		sortDir = "asc"
 	}
 
-	// BUG-024: use COUNT(*) OVER() to get total in the same query,
-	// eliminating the separate COUNT query that doubled query cost.
-	listQ := fmt.Sprintf(`
-SELECT id, title, description, category,
-       destination_space_id, origin_space_id,
-       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
-       source_url, status, submitted_by, reviewed_by, reviewed_at,
-       staleness_check_due,
-       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
-       ai_prompt_hash, hitl_reviewed_at, hitl_review_notes,
-       created_at, updated_at, deleted_at,
-       COUNT(*) OVER() AS total_count
-FROM calendar_entries
-WHERE %s
-ORDER BY %s %s
-LIMIT $%d OFFSET $%d
-`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListCalendarEntries(ctx, gen.AdminListCalendarEntriesParams{
+		Deleted:            f.Deleted,
+		DestinationSpaceID: f.DestinationSpaceID,
+		OriginSpaceID:      f.OriginSpaceID,
+		Category:           f.Category,
+		Status:             f.Status,
+		FromTs:             f.From,
+		ToTs:               f.To,
+		Q:                  f.Q,
+		SortKey:            sortKey,
+		SortDir:            sortDir,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("calendar: admin list entries: %w", err)
 	}
-	defer rows.Close()
 
-	var out []CalendarEntry
-
+	out := make([]CalendarEntry, 0, len(rows))
 	var total int64
-
-	for rows.Next() {
-		var e CalendarEntry
-
-		var scanTz *string
-
-		if err := rows.Scan(
-			&e.ID, &e.Title, &e.Description, &e.Category,
-			&e.DestinationSpaceID, &e.OriginSpaceID,
-			&e.OccursAt, &e.EndsAt, &scanTz, &e.IsRecurring, &e.RecurrencePattern,
-			&e.SourceURL, &e.Status, &e.SubmittedBy, &e.ReviewedBy, &e.ReviewedAt,
-			&e.StalenessCheckDue,
-			&e.AiGenerated, &e.AiModel, &e.HitlReviewedBy, &e.AiGeneratedAt,
-			&e.AiPromptHash, &e.HitlReviewedAt, &e.HitlReviewNotes,
-			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
-			&total,
-		); err != nil {
-			return nil, 0, fmt.Errorf("calendar: admin scan entry: %w", err)
-		}
-
-		e.Timezone = tzOrUTC(scanTz)
-
-		out = append(out, e)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("calendar: admin iterate entries: %w", err)
+	for _, row := range rows {
+		out = append(out, calendarEntryFromParts(
+			row.ID, row.Title, row.Description, row.Category,
+			row.DestinationSpaceID, row.OriginSpaceID,
+			row.OccursAt, row.EndsAt, row.Timezone, row.IsRecurring, row.RecurrencePattern,
+			row.SourceUrl, row.Status, row.SubmittedBy, row.ReviewedBy, row.ReviewedAt,
+			row.StalenessCheckDue,
+			row.AiGenerated, row.AiModel, row.HitlReviewedBy, row.AiGeneratedAt,
+			row.AiPromptHash, row.HitlReviewedAt, row.HitlReviewNotes,
+			row.CreatedAt, row.UpdatedAt, row.DeletedAt,
+		))
+		total = row.TotalCount
 	}
 
 	return out, total, nil

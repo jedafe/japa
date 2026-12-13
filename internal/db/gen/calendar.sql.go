@@ -11,6 +11,153 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const adminListCalendarEntries = `-- name: AdminListCalendarEntries :many
+SELECT id, title, description, category,
+       destination_space_id, origin_space_id,
+       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
+       source_url, status, submitted_by, reviewed_by, reviewed_at,
+       staleness_check_due,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       ai_prompt_hash, hitl_reviewed_at, hitl_review_notes,
+       created_at, updated_at, deleted_at,
+       COUNT(*) OVER() AS total_count
+FROM calendar_entries
+WHERE ($1::text = 'only' AND deleted_at IS NOT NULL
+       OR $1::text = 'all'
+       OR ($1::text <> 'only' AND $1::text <> 'all' AND deleted_at IS NULL))
+  AND ($2::uuid IS NULL OR destination_space_id = $2)
+  AND ($3::uuid IS NULL OR origin_space_id = $3)
+  AND ($4::text = '' OR category = $4)
+  AND ($5::text = '' OR status = $5)
+  AND (CAST($6 AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (CAST($6 AS timestamptz) AT TIME ZONE 'UTC')::date)
+  AND (CAST($7 AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date <= (CAST($7 AS timestamptz) AT TIME ZONE 'UTC')::date)
+  AND ($8::text = '' OR title ILIKE '%' || $8 || '%')
+ORDER BY
+  CASE WHEN $9::text = 'occurs_at' AND $10::text = 'asc' THEN occurs_at END ASC,
+  CASE WHEN $9::text = 'occurs_at' AND $10::text <> 'asc' THEN occurs_at END DESC,
+  CASE WHEN $9::text = 'ends_at' AND $10::text = 'asc' THEN ends_at END ASC,
+  CASE WHEN $9::text = 'ends_at' AND $10::text <> 'asc' THEN ends_at END DESC,
+  CASE WHEN $9::text = 'title' AND $10::text = 'asc' THEN title END ASC,
+  CASE WHEN $9::text = 'title' AND $10::text <> 'asc' THEN title END DESC,
+  CASE WHEN $9::text = 'status' AND $10::text = 'asc' THEN status END ASC,
+  CASE WHEN $9::text = 'status' AND $10::text <> 'asc' THEN status END DESC,
+  CASE WHEN $9::text = 'category' AND $10::text = 'asc' THEN category END ASC,
+  CASE WHEN $9::text = 'category' AND $10::text <> 'asc' THEN category END DESC,
+  CASE WHEN $9::text = 'updated_at' AND $10::text = 'asc' THEN updated_at END ASC,
+  CASE WHEN $9::text = 'updated_at' AND $10::text <> 'asc' THEN updated_at END DESC,
+  CASE WHEN $9::text = 'created_at' AND $10::text = 'asc' THEN created_at END ASC,
+  CASE WHEN ($9::text = 'created_at' OR $9::text = '') AND $10::text <> 'asc' THEN created_at END DESC
+LIMIT $12 OFFSET $11
+`
+
+type AdminListCalendarEntriesParams struct {
+	Deleted            string             `json:"deleted"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	Category           string             `json:"category"`
+	Status             string             `json:"status"`
+	FromTs             pgtype.Timestamptz `json:"from_ts"`
+	ToTs               pgtype.Timestamptz `json:"to_ts"`
+	Q                  string             `json:"q"`
+	SortKey            string             `json:"sort_key"`
+	SortDir            string             `json:"sort_dir"`
+	OffsetRows         int32              `json:"offset_rows"`
+	LimitRows          int32              `json:"limit_rows"`
+}
+
+type AdminListCalendarEntriesRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Description        *string            `json:"description"`
+	Category           string             `json:"category"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
+	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
+	IsRecurring        bool               `json:"is_recurring"`
+	RecurrencePattern  *string            `json:"recurrence_pattern"`
+	SourceUrl          string             `json:"source_url"`
+	Status             string             `json:"status"`
+	SubmittedBy        pgtype.UUID        `json:"submitted_by"`
+	ReviewedBy         pgtype.UUID        `json:"reviewed_by"`
+	ReviewedAt         pgtype.Timestamptz `json:"reviewed_at"`
+	StalenessCheckDue  pgtype.Timestamptz `json:"staleness_check_due"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	AiPromptHash       *string            `json:"ai_prompt_hash"`
+	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
+	HitlReviewNotes    *string            `json:"hitl_review_notes"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
+	TotalCount         int64              `json:"total_count"`
+}
+
+func (q *Queries) AdminListCalendarEntries(ctx context.Context, arg AdminListCalendarEntriesParams) ([]AdminListCalendarEntriesRow, error) {
+	rows, err := q.db.Query(ctx, adminListCalendarEntries,
+		arg.Deleted,
+		arg.DestinationSpaceID,
+		arg.OriginSpaceID,
+		arg.Category,
+		arg.Status,
+		arg.FromTs,
+		arg.ToTs,
+		arg.Q,
+		arg.SortKey,
+		arg.SortDir,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminListCalendarEntriesRow
+	for rows.Next() {
+		var i AdminListCalendarEntriesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Description,
+			&i.Category,
+			&i.DestinationSpaceID,
+			&i.OriginSpaceID,
+			&i.OccursAt,
+			&i.EndsAt,
+			&i.Timezone,
+			&i.IsRecurring,
+			&i.RecurrencePattern,
+			&i.SourceUrl,
+			&i.Status,
+			&i.SubmittedBy,
+			&i.ReviewedBy,
+			&i.ReviewedAt,
+			&i.StalenessCheckDue,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.HitlReviewedBy,
+			&i.AiGeneratedAt,
+			&i.AiPromptHash,
+			&i.HitlReviewedAt,
+			&i.HitlReviewNotes,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.TotalCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const calendarAdminHardDeleteEntry = `-- name: CalendarAdminHardDeleteEntry :execrows
 DELETE FROM calendar_entries WHERE id = $1 AND deleted_at IS NOT NULL
 `
@@ -648,6 +795,136 @@ func (q *Queries) CalendarUnsubscribe(ctx context.Context, arg CalendarUnsubscri
 	return err
 }
 
+const flagStaleCalendarEntries = `-- name: FlagStaleCalendarEntries :many
+UPDATE calendar_entries
+SET status = 'unverified', updated_at = now()
+WHERE staleness_check_due IS NOT NULL
+  AND staleness_check_due <= now()
+  AND status = 'published'
+  AND deleted_at IS NULL
+RETURNING id, title
+`
+
+type FlagStaleCalendarEntriesRow struct {
+	ID    pgtype.UUID `json:"id"`
+	Title string      `json:"title"`
+}
+
+func (q *Queries) FlagStaleCalendarEntries(ctx context.Context) ([]FlagStaleCalendarEntriesRow, error) {
+	rows, err := q.db.Query(ctx, flagStaleCalendarEntries)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FlagStaleCalendarEntriesRow
+	for rows.Next() {
+		var i FlagStaleCalendarEntriesRow
+		if err := rows.Scan(&i.ID, &i.Title); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getCalendarEntryForUpdate = `-- name: GetCalendarEntryForUpdate :one
+SELECT id, title, description, category,
+       destination_space_id, origin_space_id,
+       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
+       source_url, status, submitted_by, reviewed_by, reviewed_at,
+       staleness_check_due,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       ai_prompt_hash, hitl_reviewed_at, hitl_review_notes,
+       created_at, updated_at, deleted_at
+FROM calendar_entries
+WHERE id = $1 AND deleted_at IS NULL
+LIMIT 1
+`
+
+type GetCalendarEntryForUpdateRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Description        *string            `json:"description"`
+	Category           string             `json:"category"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
+	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
+	IsRecurring        bool               `json:"is_recurring"`
+	RecurrencePattern  *string            `json:"recurrence_pattern"`
+	SourceUrl          string             `json:"source_url"`
+	Status             string             `json:"status"`
+	SubmittedBy        pgtype.UUID        `json:"submitted_by"`
+	ReviewedBy         pgtype.UUID        `json:"reviewed_by"`
+	ReviewedAt         pgtype.Timestamptz `json:"reviewed_at"`
+	StalenessCheckDue  pgtype.Timestamptz `json:"staleness_check_due"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	AiPromptHash       *string            `json:"ai_prompt_hash"`
+	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
+	HitlReviewNotes    *string            `json:"hitl_review_notes"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) GetCalendarEntryForUpdate(ctx context.Context, id pgtype.UUID) (GetCalendarEntryForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getCalendarEntryForUpdate, id)
+	var i GetCalendarEntryForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.Title,
+		&i.Description,
+		&i.Category,
+		&i.DestinationSpaceID,
+		&i.OriginSpaceID,
+		&i.OccursAt,
+		&i.EndsAt,
+		&i.Timezone,
+		&i.IsRecurring,
+		&i.RecurrencePattern,
+		&i.SourceUrl,
+		&i.Status,
+		&i.SubmittedBy,
+		&i.ReviewedBy,
+		&i.ReviewedAt,
+		&i.StalenessCheckDue,
+		&i.AiGenerated,
+		&i.AiModel,
+		&i.HitlReviewedBy,
+		&i.AiGeneratedAt,
+		&i.AiPromptHash,
+		&i.HitlReviewedAt,
+		&i.HitlReviewNotes,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const getCalendarSpaceTimezoneParent = `-- name: GetCalendarSpaceTimezoneParent :one
+SELECT parent_id, timezone FROM spaces WHERE id = $1
+`
+
+type GetCalendarSpaceTimezoneParentRow struct {
+	ParentID pgtype.UUID `json:"parent_id"`
+	Timezone *string     `json:"timezone"`
+}
+
+func (q *Queries) GetCalendarSpaceTimezoneParent(ctx context.Context, id pgtype.UUID) (GetCalendarSpaceTimezoneParentRow, error) {
+	row := q.db.QueryRow(ctx, getCalendarSpaceTimezoneParent, id)
+	var i GetCalendarSpaceTimezoneParentRow
+	err := row.Scan(&i.ParentID, &i.Timezone)
+	return i, err
+}
+
 const getSpaceNamesByIDs = `-- name: GetSpaceNamesByIDs :many
 SELECT id, name FROM spaces WHERE id = ANY($1::uuid[])
 `
@@ -675,4 +952,294 @@ func (q *Queries) GetSpaceNamesByIDs(ctx context.Context, ids []pgtype.UUID) ([]
 		return nil, err
 	}
 	return items, nil
+}
+
+const listCalendarEntries = `-- name: ListCalendarEntries :many
+SELECT id, title, description, category,
+       destination_space_id, origin_space_id,
+       occurs_at, ends_at, timezone, is_recurring, recurrence_pattern,
+       source_url, status, submitted_by, reviewed_by, reviewed_at,
+       staleness_check_due,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       created_at, updated_at, deleted_at,
+       COUNT(*) OVER() AS total_count
+FROM calendar_entries
+WHERE status IN ('published', 'unverified')
+  AND deleted_at IS NULL
+  AND ($1::uuid IS NULL OR destination_space_id = $1)
+  AND ($2::uuid IS NULL OR origin_space_id = $2)
+  AND ($3::text = '' OR category = $3)
+  AND (CAST($4 AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date >= (CAST($4 AS timestamptz) AT TIME ZONE 'UTC')::date)
+  AND (CAST($5 AS timestamptz) IS NULL OR (occurs_at AT TIME ZONE COALESCE(timezone, 'UTC'))::date <= (CAST($5 AS timestamptz) AT TIME ZONE 'UTC')::date)
+ORDER BY occurs_at ASC
+LIMIT $7 OFFSET $6
+`
+
+type ListCalendarEntriesParams struct {
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	Category           string             `json:"category"`
+	FromTs             pgtype.Timestamptz `json:"from_ts"`
+	ToTs               pgtype.Timestamptz `json:"to_ts"`
+	OffsetRows         int32              `json:"offset_rows"`
+	LimitRows          int32              `json:"limit_rows"`
+}
+
+type ListCalendarEntriesRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Description        *string            `json:"description"`
+	Category           string             `json:"category"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
+	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
+	IsRecurring        bool               `json:"is_recurring"`
+	RecurrencePattern  *string            `json:"recurrence_pattern"`
+	SourceUrl          string             `json:"source_url"`
+	Status             string             `json:"status"`
+	SubmittedBy        pgtype.UUID        `json:"submitted_by"`
+	ReviewedBy         pgtype.UUID        `json:"reviewed_by"`
+	ReviewedAt         pgtype.Timestamptz `json:"reviewed_at"`
+	StalenessCheckDue  pgtype.Timestamptz `json:"staleness_check_due"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
+	TotalCount         int64              `json:"total_count"`
+}
+
+func (q *Queries) ListCalendarEntries(ctx context.Context, arg ListCalendarEntriesParams) ([]ListCalendarEntriesRow, error) {
+	rows, err := q.db.Query(ctx, listCalendarEntries,
+		arg.DestinationSpaceID,
+		arg.OriginSpaceID,
+		arg.Category,
+		arg.FromTs,
+		arg.ToTs,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCalendarEntriesRow
+	for rows.Next() {
+		var i ListCalendarEntriesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Description,
+			&i.Category,
+			&i.DestinationSpaceID,
+			&i.OriginSpaceID,
+			&i.OccursAt,
+			&i.EndsAt,
+			&i.Timezone,
+			&i.IsRecurring,
+			&i.RecurrencePattern,
+			&i.SourceUrl,
+			&i.Status,
+			&i.SubmittedBy,
+			&i.ReviewedBy,
+			&i.ReviewedAt,
+			&i.StalenessCheckDue,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.HitlReviewedBy,
+			&i.AiGeneratedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.TotalCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markCalendarEntryAIGenerated = `-- name: MarkCalendarEntryAIGenerated :exec
+UPDATE calendar_entries
+SET ai_generated = true,
+    ai_model = $1,
+    ai_generated_at = NOW(),
+    ai_prompt_hash = $2
+WHERE id = $3
+`
+
+type MarkCalendarEntryAIGeneratedParams struct {
+	AiModel      *string     `json:"ai_model"`
+	AiPromptHash *string     `json:"ai_prompt_hash"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) MarkCalendarEntryAIGenerated(ctx context.Context, arg MarkCalendarEntryAIGeneratedParams) error {
+	_, err := q.db.Exec(ctx, markCalendarEntryAIGenerated, arg.AiModel, arg.AiPromptHash, arg.ID)
+	return err
+}
+
+const resetCalendarEntryStatusToPending = `-- name: ResetCalendarEntryStatusToPending :execrows
+UPDATE calendar_entries
+SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL, updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL
+`
+
+func (q *Queries) ResetCalendarEntryStatusToPending(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, resetCalendarEntryStatusToPending, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const upcomingCalendarEntriesForReminders = `-- name: UpcomingCalendarEntriesForReminders :many
+SELECT e.id, e.title, e.description, e.category,
+       e.destination_space_id, e.origin_space_id,
+       e.occurs_at, e.ends_at, e.timezone, e.is_recurring, e.recurrence_pattern,
+       e.source_url, e.status, e.submitted_by, e.reviewed_by, e.reviewed_at,
+       e.staleness_check_due,
+       e.ai_generated, e.ai_model, e.hitl_reviewed_by, e.ai_generated_at,
+       e.created_at, e.updated_at, e.deleted_at
+FROM calendar_entries e
+WHERE e.status = 'published'
+  AND e.deleted_at IS NULL
+  AND ((e.occurs_at AT TIME ZONE COALESCE(e.timezone, 'UTC'))::date - (now() AT TIME ZONE COALESCE(e.timezone, 'UTC'))::date) = ANY(CAST($1 AS int[]))
+ORDER BY e.occurs_at ASC
+`
+
+type UpcomingCalendarEntriesForRemindersRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Description        *string            `json:"description"`
+	Category           string             `json:"category"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
+	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	Timezone           *string            `json:"timezone"`
+	IsRecurring        bool               `json:"is_recurring"`
+	RecurrencePattern  *string            `json:"recurrence_pattern"`
+	SourceUrl          string             `json:"source_url"`
+	Status             string             `json:"status"`
+	SubmittedBy        pgtype.UUID        `json:"submitted_by"`
+	ReviewedBy         pgtype.UUID        `json:"reviewed_by"`
+	ReviewedAt         pgtype.Timestamptz `json:"reviewed_at"`
+	StalenessCheckDue  pgtype.Timestamptz `json:"staleness_check_due"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) UpcomingCalendarEntriesForReminders(ctx context.Context, dayMarks []int32) ([]UpcomingCalendarEntriesForRemindersRow, error) {
+	rows, err := q.db.Query(ctx, upcomingCalendarEntriesForReminders, dayMarks)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UpcomingCalendarEntriesForRemindersRow
+	for rows.Next() {
+		var i UpcomingCalendarEntriesForRemindersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Description,
+			&i.Category,
+			&i.DestinationSpaceID,
+			&i.OriginSpaceID,
+			&i.OccursAt,
+			&i.EndsAt,
+			&i.Timezone,
+			&i.IsRecurring,
+			&i.RecurrencePattern,
+			&i.SourceUrl,
+			&i.Status,
+			&i.SubmittedBy,
+			&i.ReviewedBy,
+			&i.ReviewedAt,
+			&i.StalenessCheckDue,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.HitlReviewedBy,
+			&i.AiGeneratedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const updateCalendarEntry = `-- name: UpdateCalendarEntry :execrows
+UPDATE calendar_entries
+SET title = $1,
+    description = $2,
+    category = $3,
+    destination_space_id = $4,
+    origin_space_id = $5,
+    occurs_at = $6,
+    ends_at = $7,
+    is_recurring = $8,
+    recurrence_pattern = $9,
+    source_url = $10,
+    staleness_check_due = $11,
+    timezone = $12,
+    updated_at = now()
+WHERE id = $13 AND deleted_at IS NULL
+`
+
+type UpdateCalendarEntryParams struct {
+	Title              string             `json:"title"`
+	Description        *string            `json:"description"`
+	Category           string             `json:"category"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	OccursAt           pgtype.Timestamptz `json:"occurs_at"`
+	EndsAt             pgtype.Timestamptz `json:"ends_at"`
+	IsRecurring        bool               `json:"is_recurring"`
+	RecurrencePattern  *string            `json:"recurrence_pattern"`
+	SourceUrl          string             `json:"source_url"`
+	StalenessCheckDue  pgtype.Timestamptz `json:"staleness_check_due"`
+	Timezone           *string            `json:"timezone"`
+	ID                 pgtype.UUID        `json:"id"`
+}
+
+func (q *Queries) UpdateCalendarEntry(ctx context.Context, arg UpdateCalendarEntryParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateCalendarEntry,
+		arg.Title,
+		arg.Description,
+		arg.Category,
+		arg.DestinationSpaceID,
+		arg.OriginSpaceID,
+		arg.OccursAt,
+		arg.EndsAt,
+		arg.IsRecurring,
+		arg.RecurrencePattern,
+		arg.SourceUrl,
+		arg.StalenessCheckDue,
+		arg.Timezone,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
