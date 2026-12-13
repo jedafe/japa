@@ -115,52 +115,19 @@ type UpdateEditionInput struct {
 func (s *Store) CreateEdition(ctx context.Context, edition DigestEdition) (pgtype.UUID, error) {
 	var id pgtype.UUID
 
-	err := s.pool.Writer.QueryRow(ctx, `
-WITH period AS (
-	SELECT date_trunc(CASE WHEN $2 = 'monthly' THEN 'month' ELSE 'week' END, now()) AS ts
-),
-pending AS (
-	SELECT d.id FROM digest_editions d
-	WHERE d.space_id IS NOT DISTINCT FROM $1 AND d.cadence = $2
-	  AND d.status IN ('draft', 'review')
-	ORDER BY d.created_at DESC LIMIT 1
-),
-shipped AS (
-	SELECT 1 FROM digest_editions d, period p
-	WHERE d.space_id IS NOT DISTINCT FROM $1 AND d.cadence = $2
-	  AND d.status = 'published' AND d.created_at >= p.ts LIMIT 1
-),
-keep AS (
-	-- The pending row survives only when the period has not shipped —
-	-- otherwise every pending row is superseded below.
-	SELECT id FROM pending WHERE NOT EXISTS (SELECT 1 FROM shipped)
-),
-upd AS (
-	UPDATE digest_editions d
-	SET content = $5, scheduled_for = $4, generated_by = $6
-	WHERE d.id = (SELECT id FROM keep) AND d.status IN ('draft', 'review')
-	RETURNING d.id
-),
-superseded AS (
-	-- Collapse any other pending rows for the same scope (legacy dupes
-	-- predating this dedupe — and all pendings when the period shipped):
-	-- without this they would still auto-publish alongside or after the
-	-- shipped edition. IS DISTINCT FROM keeps the NULL-keep case working.
-	UPDATE digest_editions d
-	SET status = 'cancelled'
-	WHERE d.space_id IS NOT DISTINCT FROM $1 AND d.cadence = $2
-	  AND d.status IN ('draft', 'review')
-	  AND d.id IS DISTINCT FROM (SELECT id FROM keep)
-	RETURNING d.id
-),
-ins AS (
-	INSERT INTO digest_editions (space_id, cadence, status, scheduled_for, content, generated_by)
-	SELECT $1, $2, COALESCE($3, 'draft'), $4, $5, $6
-	WHERE NOT EXISTS (SELECT 1 FROM upd) AND NOT EXISTS (SELECT 1 FROM shipped)
-	RETURNING id
-)
-SELECT id FROM upd UNION ALL SELECT id FROM ins LIMIT 1
-`, edition.SpaceID, edition.Cadence, edition.Status, edition.ScheduledFor, edition.Content, edition.GeneratedBy).Scan(&id)
+	var status string
+	if edition.Status != "" {
+		status = edition.Status
+	}
+
+	id, err := gen.New(s.pool.Writer).CreateDigestEdition(ctx, gen.CreateDigestEditionParams{
+		SpaceID:      edition.SpaceID,
+		Cadence:      edition.Cadence,
+		Status:       status,
+		ScheduledFor: edition.ScheduledFor,
+		Content:      edition.Content,
+		GeneratedBy:  edition.GeneratedBy,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("digest: create edition: %w", err)
 	}
@@ -168,29 +135,25 @@ SELECT id FROM upd UNION ALL SELECT id FROM ins LIMIT 1
 	return id, nil
 }
 
+// digestEditionFromJoined copies one edition row plus its resolved display
+// names — sqlc emits distinct row types per query and the callers pass the
+// fields through.
+func digestEditionFromJoined(id, spaceID pgtype.UUID, cadence, status string,
+	scheduledFor, publishedAt pgtype.Timestamptz, content []byte, emailSent bool,
+	emailSentAt pgtype.Timestamptz, generatedBy string, reviewedBy pgtype.UUID,
+	createdAt pgtype.Timestamptz, spaceName, spaceSlug, reviewerName string) DigestEdition {
+	return DigestEdition{
+		ID: id, SpaceID: spaceID, Cadence: cadence, Status: status,
+		ScheduledFor: scheduledFor, PublishedAt: publishedAt, Content: content,
+		EmailSent: emailSent, EmailSentAt: emailSentAt, GeneratedBy: generatedBy,
+		ReviewedBy: reviewedBy, CreatedAt: createdAt,
+		SpaceName: spaceName, SpaceSlug: spaceSlug, ReviewerName: reviewerName,
+	}
+}
+
 // GetEdition returns a single digest edition by id within a platform.
 func (s *Store) GetEdition(ctx context.Context, id pgtype.UUID) (DigestEdition, error) {
-	const q = `
-SELECT de.id, de.space_id, de.cadence, de.status, de.scheduled_for, de.published_at,
-       de.content, de.email_sent, de.email_sent_at, de.generated_by, de.reviewed_by, de.created_at,
-       COALESCE(sp.name, ''), COALESCE(sp.slug, ''),
-       COALESCE(rup.display_name, ru.username, '')
-FROM digest_editions de
-LEFT JOIN spaces sp ON sp.id = de.space_id
-LEFT JOIN users ru ON ru.id = de.reviewed_by
-LEFT JOIN user_profiles rup ON rup.user_id = ru.id
-WHERE de.id = $1
-LIMIT 1
-`
-
-	var e DigestEdition
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&e.ID, &e.SpaceID, &e.Cadence, &e.Status,
-		&e.ScheduledFor, &e.PublishedAt, &e.Content, &e.EmailSent,
-		&e.EmailSentAt, &e.GeneratedBy, &e.ReviewedBy, &e.CreatedAt,
-		&e.SpaceName, &e.SpaceSlug, &e.ReviewerName,
-	)
+	row, err := gen.New(s.pool.Reader).GetDigestEdition(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return DigestEdition{}, pgx.ErrNoRows
@@ -198,6 +161,9 @@ LIMIT 1
 
 		return DigestEdition{}, fmt.Errorf("digest: get edition: %w", err)
 	}
+	e := digestEditionFromJoined(row.ID, row.SpaceID, row.Cadence, row.Status, row.ScheduledFor,
+		row.PublishedAt, row.Content, row.EmailSent, row.EmailSentAt, row.GeneratedBy,
+		row.ReviewedBy, row.CreatedAt, row.SpaceName, row.SpaceSlug, row.ReviewerName)
 
 	return e, nil
 }
@@ -206,45 +172,11 @@ LIMIT 1
 // (and optionally a space). If spaceID is not valid, the platform-wide digest
 // is returned.
 func (s *Store) GetLatestPublished(ctx context.Context, spaceID pgtype.UUID) (DigestEdition, error) {
-	var (
-		q    strings.Builder
-		args []any
-	)
-
-	q.WriteString(`
-SELECT id, space_id, cadence, status, scheduled_for, published_at,
-       content, email_sent, email_sent_at, generated_by, reviewed_by, created_at
-FROM digest_editions
-WHERE status = 'published'
-`)
-
-	argIdx := 1
-	if spaceID.Valid {
-		// §84: prefer the Space-scoped edition but fall back to the
-		// platform-wide digest so the space widget never shows a permanent
-		// empty state while a platform digest exists (audit DG-01).
-		q.WriteString(fmt.Sprintf(" AND (space_id = $%d OR space_id IS NULL)", argIdx))
-
-		args = append(args, spaceID)
-		argIdx++
-	} else {
-		q.WriteString(" AND space_id IS NULL")
-	}
-
-	// §84 "prefers the destination Space's edition, falls back to
-	// platform-wide": space_id IS NULL sorts false(0) before true(1), so a
-	// Space's own edition always wins over a newer platform-wide one
-	// (audit BUG-002 — recency used to dominate and shadow the space
-	// edition). Recency then decides within each scope.
-	q.WriteString(" ORDER BY space_id IS NULL, published_at DESC LIMIT 1")
-
-	var e DigestEdition
-
-	err := s.pool.Reader.QueryRow(ctx, q.String(), args...).Scan(
-		&e.ID, &e.SpaceID, &e.Cadence, &e.Status,
-		&e.ScheduledFor, &e.PublishedAt, &e.Content, &e.EmailSent,
-		&e.EmailSentAt, &e.GeneratedBy, &e.ReviewedBy, &e.CreatedAt,
-	)
+	// §84 scope preference is embedded in the static query: a Space-scoped
+	// lookup accepts that space or the platform-wide edition (space_id IS
+	// NULL sorts false before true, so the Space's own wins over a newer
+	// platform-wide one); an invalid space id reads platform-wide only.
+	row, err := gen.New(s.pool.Reader).GetLatestPublishedDigestEdition(ctx, spaceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return DigestEdition{}, pgx.ErrNoRows
@@ -252,6 +184,9 @@ WHERE status = 'published'
 
 		return DigestEdition{}, fmt.Errorf("digest: get latest published: %w", err)
 	}
+	e := digestEditionFromJoined(row.ID, row.SpaceID, row.Cadence, row.Status, row.ScheduledFor,
+		row.PublishedAt, row.Content, row.EmailSent, row.EmailSentAt, row.GeneratedBy,
+		row.ReviewedBy, row.CreatedAt, "", "", "")
 
 	return e, nil
 }
@@ -281,38 +216,6 @@ var allowedSortColumns = map[string]string{
 // ListEditions returns all digest editions for admin management (paginated,
 // filterable, sortable).
 func (s *Store) ListEditions(ctx context.Context, f ListEditionsFilter) ([]DigestEdition, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.SpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("de.space_id = $%d", argIdx))
-		args = append(args, f.SpaceID)
-		argIdx++
-	}
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("de.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if q := strings.TrimSpace(f.Query); q != "" {
-		conditions = append(conditions, fmt.Sprintf(
-			"(de.cadence ILIKE $%d OR de.status ILIKE $%d OR de.generated_by ILIKE $%d)",
-			argIdx, argIdx, argIdx))
-
-		args = append(args, "%"+q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
@@ -327,65 +230,46 @@ func (s *Store) ListEditions(ctx context.Context, f ListEditionsFilter) ([]Diges
 		offset = 0
 	}
 
-	// Build ORDER BY from whitelisted sort column + direction.
-	sortCol := allowedSortColumns[f.Sort]
-	if sortCol == "" {
-		sortCol = "created_at"
+	// Sort keys are whitelisted in Go before binding (SQLi guard) —
+	// unknown keys fall back to created_at.
+	sortKey := f.Sort
+	if allowedSortColumns[sortKey] == "" {
+		sortKey = "created_at"
 	}
 
-	orderDir := "DESC"
+	orderDir := "desc"
 	if strings.ToUpper(f.Order) == "ASC" {
-		orderDir = "ASC"
+		orderDir = "asc"
 	}
 
-	listQ := fmt.Sprintf(`
-SELECT de.id, de.space_id, de.cadence, de.status, de.scheduled_for, de.published_at,
-       de.content, de.email_sent, de.email_sent_at, de.generated_by, de.reviewed_by, de.created_at,
-       COALESCE(sp.name, ''), COALESCE(sp.slug, ''),
-       COALESCE(rup.display_name, ru.username, '')
-FROM digest_editions de
-LEFT JOIN spaces sp ON sp.id = de.space_id
-LEFT JOIN users ru ON ru.id = de.reviewed_by
-LEFT JOIN user_profiles rup ON rup.user_id = ru.id
-WHERE %s
-ORDER BY de.%s %s
-LIMIT $%d OFFSET $%d
-`, whereClause, sortCol, orderDir, argIdx, argIdx+1)
+	query := strings.TrimSpace(f.Query)
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := gen.New(s.pool.Reader).ListDigestEditions(ctx, gen.ListDigestEditionsParams{
+		SpaceID:    f.SpaceID,
+		Status:     f.Status,
+		Query:      query,
+		SortKey:    sortKey,
+		SortDir:    orderDir,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("digest: list editions: %w", err)
 	}
-	defer rows.Close()
 
-	var out []DigestEdition
-
-	for rows.Next() {
-		var e DigestEdition
-		if err := rows.Scan(
-			&e.ID, &e.SpaceID, &e.Cadence, &e.Status,
-			&e.ScheduledFor, &e.PublishedAt, &e.Content, &e.EmailSent,
-			&e.EmailSentAt, &e.GeneratedBy, &e.ReviewedBy, &e.CreatedAt,
-			&e.SpaceName, &e.SpaceSlug, &e.ReviewerName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("digest: scan edition: %w", err)
-		}
-
-		out = append(out, e)
+	out := make([]DigestEdition, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, digestEditionFromJoined(row.ID, row.SpaceID, row.Cadence, row.Status, row.ScheduledFor,
+			row.PublishedAt, row.Content, row.EmailSent, row.EmailSentAt, row.GeneratedBy,
+			row.ReviewedBy, row.CreatedAt, row.SpaceName, row.SpaceSlug, row.ReviewerName))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("digest: iterate editions: %w", err)
-	}
-
-	countQ := "SELECT COUNT(*) FROM digest_editions de WHERE " + whereClause
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQ, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountDigestEditions(ctx, gen.CountDigestEditionsParams{
+		SpaceID: f.SpaceID,
+		Status:  f.Status,
+		Query:   query,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("digest: count editions: %w", err)
 	}
 
@@ -397,102 +281,52 @@ LIMIT $%d OFFSET $%d
 // returned. It returns pgx.ErrNoRows when the row does not exist for the
 // platform.
 func (s *Store) UpdateEdition(ctx context.Context, id pgtype.UUID, in UpdateEditionInput) (EditionRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
+	// Nil-means-unchanged adapters: pointer inputs ride sqlc.narg arms —
+	// NULL falls through the COALESCE exactly like the omitted SET clause
+	// in the original builder.
+	var spaceID, reviewedBy pgtype.UUID
 	if in.SpaceID != nil {
-		sets = append(sets, fmt.Sprintf("space_id = $%d", argIdx))
-		args = append(args, *in.SpaceID)
-		argIdx++
+		spaceID = *in.SpaceID
 	}
-
-	if in.Cadence != nil {
-		sets = append(sets, fmt.Sprintf("cadence = $%d", argIdx))
-		args = append(args, *in.Cadence)
-		argIdx++
-	}
-
-	if in.Status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *in.Status)
-		argIdx++
-	}
-
-	if in.ScheduledFor != nil {
-		sets = append(sets, fmt.Sprintf("scheduled_for = $%d", argIdx))
-		args = append(args, *in.ScheduledFor)
-		argIdx++
-	}
-
-	if in.PublishedAt != nil {
-		sets = append(sets, fmt.Sprintf("published_at = $%d", argIdx))
-		args = append(args, *in.PublishedAt)
-		argIdx++
-	}
-
-	if in.Content != nil {
-		sets = append(sets, fmt.Sprintf("content = $%d", argIdx))
-		args = append(args, []byte(*in.Content))
-		argIdx++
-	}
-
-	if in.EmailSent != nil {
-		sets = append(sets, fmt.Sprintf("email_sent = $%d", argIdx))
-		args = append(args, *in.EmailSent)
-		argIdx++
-	}
-
-	if in.EmailSentAt != nil {
-		sets = append(sets, fmt.Sprintf("email_sent_at = $%d", argIdx))
-		args = append(args, *in.EmailSentAt)
-		argIdx++
-	}
-
-	if in.GeneratedBy != nil {
-		sets = append(sets, fmt.Sprintf("generated_by = $%d", argIdx))
-		args = append(args, *in.GeneratedBy)
-		argIdx++
-	}
-
 	if in.ReviewedBy != nil {
-		sets = append(sets, fmt.Sprintf("reviewed_by = $%d", argIdx))
-		args = append(args, *in.ReviewedBy)
-		argIdx++
+		reviewedBy = *in.ReviewedBy
 	}
 
-	if len(sets) == 0 {
-		return s.GetEditionRow(ctx, id)
+	var scheduledFor, publishedAt, emailSentAt pgtype.Timestamptz
+	if in.ScheduledFor != nil {
+		scheduledFor = *in.ScheduledFor
+	}
+	if in.PublishedAt != nil {
+		publishedAt = *in.PublishedAt
+	}
+	if in.EmailSentAt != nil {
+		emailSentAt = *in.EmailSentAt
 	}
 
-	args = append(args, id)
-	where := fmt.Sprintf("id = $%d", argIdx)
-	argIdx++
-
-	if len(in.ExpectedStatuses) > 0 {
-		where += fmt.Sprintf(" AND status = ANY($%d)", argIdx)
-		args = append(args, in.ExpectedStatuses)
+	var emailSent *bool
+	if in.EmailSent != nil {
+		emailSent = in.EmailSent
 	}
-
-	q := fmt.Sprintf(`
-UPDATE digest_editions
-SET %s
-WHERE %s
-RETURNING id, space_id, cadence, status, scheduled_for, published_at,
-       content, email_sent, email_sent_at, generated_by, reviewed_by, created_at
-`, strings.Join(sets, ", "), where)
-
-	var r EditionRow
 
 	var content []byte
+	if in.Content != nil {
+		content = []byte(*in.Content)
+	}
 
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&r.ID, &r.SpaceID, &r.Cadence, &r.Status,
-		&r.ScheduledFor, &r.PublishedAt, &content, &r.EmailSent,
-		&r.EmailSentAt, &r.GeneratedBy, &r.ReviewedBy, &r.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateDigestEdition(ctx, gen.UpdateDigestEditionParams{
+		SpaceID:          spaceID,
+		Cadence:          in.Cadence,
+		Status:           in.Status,
+		ScheduledFor:     scheduledFor,
+		PublishedAt:      publishedAt,
+		Content:          content,
+		EmailSent:        emailSent,
+		EmailSentAt:      emailSentAt,
+		GeneratedBy:      in.GeneratedBy,
+		ReviewedBy:       reviewedBy,
+		ExpectedStatuses: in.ExpectedStatuses,
+		ID:               id,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EditionRow{}, pgx.ErrNoRows
@@ -501,23 +335,33 @@ RETURNING id, space_id, cadence, status, scheduled_for, published_at,
 		return EditionRow{}, fmt.Errorf("digest: update edition: %w", err)
 	}
 
-	r.Content = json.RawMessage(content)
+	return editionRowFromGen(row.ID, row.SpaceID, row.Cadence, row.Status, row.ScheduledFor,
+		row.PublishedAt, row.Content, row.EmailSent, row.EmailSentAt, row.GeneratedBy,
+		row.ReviewedBy, row.CreatedAt), nil
+}
 
-	return r, nil
+// editionRowFromGen copies one edition table row.
+func editionRowFromGen(id, spaceID pgtype.UUID, cadence, status string,
+	scheduledFor, publishedAt pgtype.Timestamptz, content []byte, emailSent bool,
+	emailSentAt pgtype.Timestamptz, generatedBy string, reviewedBy pgtype.UUID,
+	createdAt pgtype.Timestamptz) EditionRow {
+	return EditionRow{
+		ID: id, SpaceID: spaceID, Cadence: cadence, Status: status,
+		ScheduledFor: scheduledFor, PublishedAt: publishedAt, Content: json.RawMessage(content),
+		EmailSent: emailSent, EmailSentAt: emailSentAt, GeneratedBy: generatedBy,
+		ReviewedBy: reviewedBy, CreatedAt: createdAt,
+	}
 }
 
 // DeleteEdition hard-deletes a single digest edition scoped to a platform.
 // It returns pgx.ErrNoRows if the row does not exist for the platform.
 func (s *Store) DeleteEdition(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-DELETE FROM digest_editions
-WHERE id = $1
-`, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteDigestEdition(ctx, id)
 	if err != nil {
 		return fmt.Errorf("digest: delete edition: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -526,23 +370,7 @@ WHERE id = $1
 
 // GetEditionRow returns a single digest edition row for tool read-backs.
 func (s *Store) GetEditionRow(ctx context.Context, id pgtype.UUID) (EditionRow, error) {
-	const q = `
-SELECT id, space_id, cadence, status, scheduled_for, published_at,
-       content, email_sent, email_sent_at, generated_by, reviewed_by, created_at
-FROM digest_editions
-WHERE id = $1
-LIMIT 1
-`
-
-	var r EditionRow
-
-	var content []byte
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.SpaceID, &r.Cadence, &r.Status,
-		&r.ScheduledFor, &r.PublishedAt, &content, &r.EmailSent,
-		&r.EmailSentAt, &r.GeneratedBy, &r.ReviewedBy, &r.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetDigestEditionRow(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EditionRow{}, pgx.ErrNoRows
@@ -551,24 +379,23 @@ LIMIT 1
 		return EditionRow{}, fmt.Errorf("digest: get edition row: %w", err)
 	}
 
-	r.Content = json.RawMessage(content)
-
-	return r, nil
+	return editionRowFromGen(row.ID, row.SpaceID, row.Cadence, row.Status, row.ScheduledFor,
+		row.PublishedAt, row.Content, row.EmailSent, row.EmailSentAt, row.GeneratedBy,
+		row.ReviewedBy, row.CreatedAt), nil
 }
 
 // PublishEdition marks an edition as published and stamps the reviewer.
 // Accepts editions in draft or review status (§84 lifecycle).
 func (s *Store) PublishEdition(ctx context.Context, id, reviewerID pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE digest_editions
-SET status = 'published', published_at = now(), reviewed_by = $2
-WHERE id = $1 AND status IN ('draft', 'review')
-`, id, reviewerID)
+	cmd, err := gen.New(s.pool.Writer).PublishDigestEdition(ctx, gen.PublishDigestEditionParams{
+		ReviewedBy: reviewerID,
+		ID:         id,
+	})
 	if err != nil {
 		return fmt.Errorf("digest: publish edition: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -593,44 +420,28 @@ type PublishedEdition struct {
 // status='published' the row no longer matches the WHERE clause, so a
 // duplicate cron run is a no-op.
 func (s *Store) AutoPublishDueEditions(ctx context.Context) ([]PublishedEdition, error) {
-	rows, err := s.pool.Writer.Query(ctx, `
-UPDATE digest_editions
-SET status = 'published', published_at = now()
-WHERE status IN ('draft', 'review') AND scheduled_for <= now()
-RETURNING id, space_id
-`)
+	rows, err := gen.New(s.pool.Writer).AutoPublishDueDigestEditions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("digest: auto-publish due editions: %w", err)
 	}
-	defer rows.Close()
 
-	var out []PublishedEdition
-
-	for rows.Next() {
-		var e PublishedEdition
-		if err := rows.Scan(&e.ID, &e.SpaceID); err != nil {
-			return nil, fmt.Errorf("digest: auto-publish due editions: scan: %w", err)
-		}
-
-		out = append(out, e)
+	out := make([]PublishedEdition, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, PublishedEdition{ID: row.ID, SpaceID: row.SpaceID})
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // MarkEmailSent stamps email_sent=true and email_sent_at=now() on a
 // published edition after the digest:send_email task completes.
 func (s *Store) MarkEmailSent(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE digest_editions
-SET email_sent = true, email_sent_at = now()
-WHERE id = $1 AND status = 'published'
-`, id)
+	cmd, err := gen.New(s.pool.Writer).MarkDigestEmailSent(ctx, id)
 	if err != nil {
 		return fmt.Errorf("digest: mark email sent: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -793,50 +604,19 @@ func (s *Store) AssembleDigestContent(ctx context.Context, spaceID pgtype.UUID, 
 	// 1. Top threads: top forum threads by (vote_score × 3 + reply_count × 5)
 	// in the recent window (§84). §42: skipped when the forum feature is off.
 	if !gated["forum_thread"] {
-		var (
-			threadsQ strings.Builder
-			tArgs    []any
-		)
-
-		threadsQ.WriteString(`
-SELECT ft.title, ft.slug, ft.vote_score, ft.reply_count
-FROM forum_threads ft
-LEFT JOIN spaces ft_sp ON ft_sp.id = ft.space_id
-WHERE ft.deleted_at IS NULL
-  AND (ft.space_id IS NULL OR ft_sp.deleted_at IS NULL)
-  AND ft.created_at >= now() - $1::interval
-`)
-		tArgs = append(tArgs, recent)
-
-		argIdx := 2
-		if spaceID.Valid {
-			threadsQ.WriteString(fmt.Sprintf(" AND ft.space_id = $%d", argIdx))
-
-			tArgs = append(tArgs, spaceID)
-			argIdx++
-		}
-
-		threadsQ.WriteString(fmt.Sprintf(" ORDER BY (ft.vote_score * 3 + ft.reply_count * 5) DESC LIMIT %d", cfg.ThreadsLimit))
-
-		trows, err := s.pool.Reader.Query(ctx, threadsQ.String(), tArgs...)
+		trows, err := gen.New(s.pool.Reader).DigestTopThreads(ctx, gen.DigestTopThreadsParams{
+			Recent:    recent,
+			SpaceID:   spaceID,
+			LimitRows: int32(cfg.ThreadsLimit),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("digest: assemble: top threads: %w", err)
 		}
 
-		for trows.Next() {
-			var t DigestThread
-			if err := trows.Scan(&t.Title, &t.Slug, &t.VoteScore, &t.ReplyCount); err != nil {
-				trows.Close()
-				return nil, fmt.Errorf("digest: assemble: scan thread: %w", err)
-			}
-
-			content.TopThreads = append(content.TopThreads, t)
-		}
-
-		trows.Close()
-
-		if err := trows.Err(); err != nil {
-			return nil, fmt.Errorf("digest: assemble: iterate threads: %w", err)
+		for _, row := range trows {
+			content.TopThreads = append(content.TopThreads, DigestThread{
+				Title: row.Title, Slug: row.Slug, VoteScore: int(row.VoteScore), ReplyCount: int(row.ReplyCount),
+			})
 		}
 	}
 
@@ -847,107 +627,43 @@ WHERE ft.deleted_at IS NULL
 	// digest (audit DG-02). Space editions scope the section to members
 	// anchored to that geo Space (audit BUG-003 — the unscoped query used
 	// to show platform-wide members inside a Space digest).
-	var membersQ strings.Builder
-	var mArgs []any
-
-	membersQ.WriteString(fmt.Sprintf(`
-SELECT u.username, COALESCE(up.display_name, ''), u.verified, COALESCE(u.verification_type, '')
-FROM users u
-JOIN onboarding_state os ON os.user_id = u.id
-LEFT JOIN user_profiles up ON up.user_id = u.id
-LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
-LEFT JOIN spaces u_sp ON u_sp.id = u.current_geo_space_id
-WHERE u.created_at >= now() - $1::interval
-  AND os.completed = true
-  AND u.status = 'active'
-  AND COALESCE(ups.profile_visibility, 'public') = 'public'
-  AND (u.current_geo_space_id IS NULL OR u_sp.deleted_at IS NULL)
-`))
-	mArgs = append(mArgs, recent)
-
-	if spaceID.Valid {
-		membersQ.WriteString(" AND u.current_geo_space_id = $2")
-		mArgs = append(mArgs, spaceID)
-	}
-
-	membersQ.WriteString(fmt.Sprintf(" ORDER BY u.created_at DESC LIMIT %d", cfg.MembersLimit))
-
-	mrows, err := s.pool.Reader.Query(ctx, membersQ.String(), mArgs...)
+	mrows, err := gen.New(s.pool.Reader).DigestNewMembers(ctx, gen.DigestNewMembersParams{
+		Recent:    recent,
+		SpaceID:   spaceID,
+		LimitRows: int32(cfg.MembersLimit),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("digest: assemble: new members: %w", err)
 	}
 
-	for mrows.Next() {
-		var m DigestMember
-		if err := mrows.Scan(&m.Username, &m.DisplayName, &m.Verified, &m.VerificationType); err != nil {
-			mrows.Close()
-			return nil, fmt.Errorf("digest: assemble: scan member: %w", err)
-		}
-
-		content.NewMembers = append(content.NewMembers, m)
-	}
-
-	mrows.Close()
-
-	if err := mrows.Err(); err != nil {
-		return nil, fmt.Errorf("digest: assemble: iterate members: %w", err)
+	for _, row := range mrows {
+		content.NewMembers = append(content.NewMembers, DigestMember{
+			Username: row.Username, DisplayName: row.DisplayName, Verified: row.Verified, VerificationType: row.VerificationType,
+		})
 	}
 
 	// 3. Upcoming events: next 5 published events (content_type='event'),
 	// geo-filtered to the digest's Space where applicable (§84).
 	// §42: skipped when the calendar feature is off.
 	if !gated["event"] {
-		var (
-			eventsQ strings.Builder
-			eArgs   []any
-		)
-
-		eventsQ.WriteString(`
-SELECT c.title, c.slug, c.publish_at
-FROM contents c
-LEFT JOIN spaces c_sp ON c_sp.id = c.space_id
-WHERE c.content_type = 'event'
-  AND c.status = 'published'
-  AND c.publish_at IS NOT NULL
-  AND c.publish_at >= now()
-  AND (c.space_id IS NULL OR c_sp.deleted_at IS NULL)
-`)
-
-		argIdx := 1
-		if spaceID.Valid {
-			eventsQ.WriteString(fmt.Sprintf(" AND c.space_id = $%d", argIdx))
-
-			eArgs = append(eArgs, spaceID)
-			argIdx++
-		}
-
-		eventsQ.WriteString(fmt.Sprintf(" ORDER BY c.publish_at ASC LIMIT %d", cfg.EventsLimit))
-
-		erows, err := s.pool.Reader.Query(ctx, eventsQ.String(), eArgs...)
+		erows, err := gen.New(s.pool.Reader).DigestUpcomingEvents(ctx, gen.DigestUpcomingEventsParams{
+			SpaceID:   spaceID,
+			LimitRows: int32(cfg.EventsLimit),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("digest: assemble: upcoming events: %w", err)
 		}
 
-		for erows.Next() {
+		for _, row := range erows {
 			var e DigestEvent
 
-			var startsAt pgtype.Timestamptz
-			if err := erows.Scan(&e.Title, &e.Slug, &startsAt); err != nil {
-				erows.Close()
-				return nil, fmt.Errorf("digest: assemble: scan event: %w", err)
+			if row.PublishAt.Valid {
+				e.StartsAt = row.PublishAt.Time.UTC().Format(time.RFC3339)
 			}
-
-			if startsAt.Valid {
-				e.StartsAt = startsAt.Time.UTC().Format(time.RFC3339)
-			}
+			e.Title = row.Title
+			e.Slug = row.Slug
 
 			content.UpcomingEvents = append(content.UpcomingEvents, e)
-		}
-
-		erows.Close()
-
-		if err := erows.Err(); err != nil {
-			return nil, fmt.Errorf("digest: assemble: iterate events: %w", err)
 		}
 	}
 
@@ -956,37 +672,12 @@ WHERE c.content_type = 'event'
 	// + reshare_count (content_scores not reliably maintained for all
 	// content types). §42: skipped when the stories feature is off.
 	if !gated["story"] {
-		var (
-			storyQ strings.Builder
-			sArgs  []any
-		)
-
-		storyQ.WriteString(`
-SELECT c.title, c.slug
-FROM contents c
-LEFT JOIN spaces c_sp ON c_sp.id = c.space_id
-WHERE c.content_type = 'story'
-  AND c.status = 'published'
-  AND (c.space_id IS NULL OR c_sp.deleted_at IS NULL)
-  AND c.created_at >= now() - $1::interval
-`)
-		sArgs = append(sArgs, fmt.Sprintf("%d days", cfg.StoryWindowDays))
-
-		argIdx := 2
-		if spaceID.Valid {
-			storyQ.WriteString(fmt.Sprintf(" AND c.space_id = $%d", argIdx))
-
-			sArgs = append(sArgs, spaceID)
-			argIdx++
-		}
-
-		storyQ.WriteString(" ORDER BY (c.comment_count + c.share_count + c.reshare_count) DESC LIMIT 1")
-
-		var story DigestStory
-
-		err = s.pool.Reader.QueryRow(ctx, storyQ.String(), sArgs...).Scan(&story.Title, &story.Slug)
+		row, err := gen.New(s.pool.Reader).DigestFeaturedStory(ctx, gen.DigestFeaturedStoryParams{
+			StoryWindow: fmt.Sprintf("%d days", cfg.StoryWindowDays),
+			SpaceID:     spaceID,
+		})
 		if err == nil {
-			content.FeaturedStory = &story
+			content.FeaturedStory = &DigestStory{Title: row.Title, Slug: row.Slug}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("digest: assemble: featured story: %w", err)
 		}
@@ -997,44 +688,12 @@ WHERE c.content_type = 'story'
 	// JSON to seed a different question). §42: skipped when the forum
 	// feature is off — polls live on forum threads.
 	if !gated["forum_thread"] {
-		var (
-			pollQ strings.Builder
-			pArgs []any
-		)
-
-		pollQ.WriteString(`
-SELECT p.question, ft.slug
-FROM forum_polls p
-JOIN forum_threads ft ON ft.id = p.thread_id
-LEFT JOIN forum_poll_votes v ON v.poll_id = p.id
-LEFT JOIN spaces ft_sp ON ft_sp.id = ft.space_id
-WHERE ft.deleted_at IS NULL
-  AND (ft.space_id IS NULL OR ft_sp.deleted_at IS NULL)
-  AND (p.close_at IS NULL OR p.close_at > now())
-  AND p.created_at >= now() - $1::interval
-`)
-		pArgs = append(pArgs, recent)
-
-		argIdx := 2
-		if spaceID.Valid {
-			pollQ.WriteString(fmt.Sprintf(" AND ft.space_id = $%d", argIdx))
-
-			pArgs = append(pArgs, spaceID)
-			argIdx++
-		}
-
-		pollQ.WriteString(` GROUP BY p.id, p.question, ft.slug
-ORDER BY COUNT(v.id) DESC, p.created_at DESC
-LIMIT 1`)
-
-		var (
-			question string
-			slug     string
-		)
-
-		err := s.pool.Reader.QueryRow(ctx, pollQ.String(), pArgs...).Scan(&question, &slug)
+		row, err := gen.New(s.pool.Reader).DigestTopPoll(ctx, gen.DigestTopPollParams{
+			Recent:  recent,
+			SpaceID: spaceID,
+		})
 		if err == nil {
-			content.Poll = &DigestPoll{Question: question, URL: "/thread/" + slug}
+			content.Poll = &DigestPoll{Question: row.Question, URL: "/thread/" + row.Slug}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("digest: assemble: poll: %w", err)
 		}
@@ -1117,10 +776,7 @@ func (s *Store) CreateUnsubscribeTokenForEmail(ctx context.Context, emailAddr st
 // space — used by admin generation to reject bogus space_id payloads
 // before they reach the Asynq queue (audit BUG-013).
 func (s *Store) SpaceExists(ctx context.Context, spaceID pgtype.UUID) (bool, error) {
-	var exists bool
-	err := s.pool.Reader.QueryRow(ctx, `
-SELECT EXISTS(SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)
-`, spaceID).Scan(&exists)
+	exists, err := gen.New(s.pool.Reader).DigestSpaceExists(ctx, spaceID)
 	if err != nil {
 		return false, fmt.Errorf("digest: space exists: %w", err)
 	}
