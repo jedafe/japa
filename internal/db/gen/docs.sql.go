@@ -529,6 +529,147 @@ func (q *Queries) InsertDocPageRevision(ctx context.Context, arg InsertDocPageRe
 	return i, err
 }
 
+const listAdminDocPages = `-- name: ListAdminDocPages :many
+SELECT p.id, p.title, p.slug, p.audience, p.ai_generated, p.ai_model,
+  p.ai_generated_at, p.hitl_reviewed_by, p.hitl_reviewed_at, p.review_status,
+  p.last_reviewed_by, p.last_reviewed_at, p.parent_id, p.position, p.category, p.subcategory,
+  p.feature_image_id,
+  m.storage_bucket AS feature_image_bucket, m.storage_path AS feature_image_path,
+  p.created_at, p.updated_at, p.deleted_at, count(*) OVER() AS total
+FROM doc_pages p
+LEFT JOIN media m ON m.id = p.feature_image_id
+WHERE ($1::boolean = (p.deleted_at IS NOT NULL))
+  AND p.audience = ANY($2::text[])
+  AND ($3::text = '' OR p.review_status = $3)
+  AND ($4::text = '' OR p.title ILIKE $4 OR p.slug ILIKE $4)
+ORDER BY
+  CASE WHEN $5::text = 'title ASC' THEN p.title END ASC,
+  CASE WHEN $5::text = 'title DESC' THEN p.title END DESC,
+  CASE WHEN $5::text = 'slug ASC' THEN p.slug END ASC,
+  CASE WHEN $5::text = 'slug DESC' THEN p.slug END DESC,
+  CASE WHEN $5::text = 'audience ASC' THEN p.audience END ASC,
+  CASE WHEN $5::text = 'audience DESC' THEN p.audience END DESC,
+  CASE WHEN $5::text = 'position ASC' THEN p.position END ASC,
+  CASE WHEN $5::text = 'position DESC' THEN p.position END DESC,
+  CASE WHEN $5::text = 'status ASC' THEN p.review_status END ASC,
+  CASE WHEN $5::text = 'status DESC' THEN p.review_status END DESC,
+  CASE WHEN $5::text = 'created_at ASC' THEN p.created_at END ASC,
+  CASE WHEN $5::text = 'created_at DESC' THEN p.created_at END DESC,
+  CASE WHEN $5::text = 'updated_at ASC' THEN p.updated_at END ASC,
+  CASE WHEN $5::text = 'updated_at DESC' THEN p.updated_at END DESC,
+  CASE WHEN $5::text NOT IN (
+    'title ASC', 'title DESC', 'slug ASC', 'slug DESC',
+    'audience ASC', 'audience DESC', 'position ASC', 'position DESC',
+    'status ASC', 'status DESC', 'created_at ASC', 'created_at DESC',
+    'updated_at ASC', 'updated_at DESC'
+  ) THEN p.audience END ASC,
+  CASE WHEN $5::text NOT IN (
+    'title ASC', 'title DESC', 'slug ASC', 'slug DESC',
+    'audience ASC', 'audience DESC', 'position ASC', 'position DESC',
+    'status ASC', 'status DESC', 'created_at ASC', 'created_at DESC',
+    'updated_at ASC', 'updated_at DESC'
+  ) THEN p.position END ASC,
+  p.title ASC
+LIMIT NULLIF($7::int, 0) OFFSET COALESCE($6::int, 0)
+`
+
+type ListAdminDocPagesParams struct {
+	ShowDeleted  bool     `json:"show_deleted"`
+	Audiences    []string `json:"audiences"`
+	StatusFilter string   `json:"status_filter"`
+	Search       string   `json:"search"`
+	SortKey      string   `json:"sort_key"`
+	ResultOffset int32    `json:"result_offset"`
+	ResultLimit  int32    `json:"result_limit"`
+}
+
+type ListAdminDocPagesRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	Title              string             `json:"title"`
+	Slug               string             `json:"slug"`
+	Audience           string             `json:"audience"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
+	ReviewStatus       string             `json:"review_status"`
+	LastReviewedBy     pgtype.UUID        `json:"last_reviewed_by"`
+	LastReviewedAt     pgtype.Timestamptz `json:"last_reviewed_at"`
+	ParentID           pgtype.UUID        `json:"parent_id"`
+	Position           int32              `json:"position"`
+	Category           *string            `json:"category"`
+	Subcategory        *string            `json:"subcategory"`
+	FeatureImageID     pgtype.UUID        `json:"feature_image_id"`
+	FeatureImageBucket *string            `json:"feature_image_bucket"`
+	FeatureImagePath   *string            `json:"feature_image_path"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt          pgtype.Timestamptz `json:"deleted_at"`
+	Total              int64              `json:"total"`
+}
+
+// The admin doc-page list assembled WHERE conditions and a whitelisted sort
+// fragment by concatenation. The optional filters encode as disarmable
+// predicates; the sort key carries the exact whitelisted fragment
+// ("<col> ASC|DESC") with per-position CASE arms reproducing its key
+// sequence — non-matching arms are constant NULL and never participate in
+// ordering. The empty key falls through to the audience/position/title
+// default exactly like the unconfigured fragment did. Search arrives
+// pre-escaped and %-wrapped from Go, byte-identical to the concatenated
+// parameter.
+func (q *Queries) ListAdminDocPages(ctx context.Context, arg ListAdminDocPagesParams) ([]ListAdminDocPagesRow, error) {
+	rows, err := q.db.Query(ctx, listAdminDocPages,
+		arg.ShowDeleted,
+		arg.Audiences,
+		arg.StatusFilter,
+		arg.Search,
+		arg.SortKey,
+		arg.ResultOffset,
+		arg.ResultLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAdminDocPagesRow
+	for rows.Next() {
+		var i ListAdminDocPagesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.Audience,
+			&i.AiGenerated,
+			&i.AiModel,
+			&i.AiGeneratedAt,
+			&i.HitlReviewedBy,
+			&i.HitlReviewedAt,
+			&i.ReviewStatus,
+			&i.LastReviewedBy,
+			&i.LastReviewedAt,
+			&i.ParentID,
+			&i.Position,
+			&i.Category,
+			&i.Subcategory,
+			&i.FeatureImageID,
+			&i.FeatureImageBucket,
+			&i.FeatureImagePath,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.Total,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAllDocPages = `-- name: ListAllDocPages :many
 SELECT p.id, p.title, p.slug, p.audience, p.ai_generated, p.ai_model, p.ai_generated_at, p.hitl_reviewed_by, p.hitl_reviewed_at, p.review_status, p.last_reviewed_by,
  p.last_reviewed_at, p.parent_id, p.position, p.category, p.subcategory,

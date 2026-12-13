@@ -346,3 +346,55 @@ WHERE dpr.doc_page_id = @doc_page_id
     ORDER BY r.version DESC
     LIMIT 5
   );
+
+-- name: ListAdminDocPages :many
+-- The admin doc-page list assembled WHERE conditions and a whitelisted sort
+-- fragment by concatenation. The optional filters encode as disarmable
+-- predicates; the sort key carries the exact whitelisted fragment
+-- ("<col> ASC|DESC") with per-position CASE arms reproducing its key
+-- sequence — non-matching arms are constant NULL and never participate in
+-- ordering. The empty key falls through to the audience/position/title
+-- default exactly like the unconfigured fragment did. Search arrives
+-- pre-escaped and %-wrapped from Go, byte-identical to the concatenated
+-- parameter.
+SELECT p.id, p.title, p.slug, p.audience, p.ai_generated, p.ai_model,
+  p.ai_generated_at, p.hitl_reviewed_by, p.hitl_reviewed_at, p.review_status,
+  p.last_reviewed_by, p.last_reviewed_at, p.parent_id, p.position, p.category, p.subcategory,
+  p.feature_image_id,
+  m.storage_bucket AS feature_image_bucket, m.storage_path AS feature_image_path,
+  p.created_at, p.updated_at, p.deleted_at, count(*) OVER() AS total
+FROM doc_pages p
+LEFT JOIN media m ON m.id = p.feature_image_id
+WHERE (@show_deleted::boolean = (p.deleted_at IS NOT NULL))
+  AND p.audience = ANY(@audiences::text[])
+  AND (@status_filter::text = '' OR p.review_status = @status_filter)
+  AND (@search::text = '' OR p.title ILIKE @search OR p.slug ILIKE @search)
+ORDER BY
+  CASE WHEN @sort_key::text = 'title ASC' THEN p.title END ASC,
+  CASE WHEN @sort_key::text = 'title DESC' THEN p.title END DESC,
+  CASE WHEN @sort_key::text = 'slug ASC' THEN p.slug END ASC,
+  CASE WHEN @sort_key::text = 'slug DESC' THEN p.slug END DESC,
+  CASE WHEN @sort_key::text = 'audience ASC' THEN p.audience END ASC,
+  CASE WHEN @sort_key::text = 'audience DESC' THEN p.audience END DESC,
+  CASE WHEN @sort_key::text = 'position ASC' THEN p.position END ASC,
+  CASE WHEN @sort_key::text = 'position DESC' THEN p.position END DESC,
+  CASE WHEN @sort_key::text = 'status ASC' THEN p.review_status END ASC,
+  CASE WHEN @sort_key::text = 'status DESC' THEN p.review_status END DESC,
+  CASE WHEN @sort_key::text = 'created_at ASC' THEN p.created_at END ASC,
+  CASE WHEN @sort_key::text = 'created_at DESC' THEN p.created_at END DESC,
+  CASE WHEN @sort_key::text = 'updated_at ASC' THEN p.updated_at END ASC,
+  CASE WHEN @sort_key::text = 'updated_at DESC' THEN p.updated_at END DESC,
+  CASE WHEN @sort_key::text NOT IN (
+    'title ASC', 'title DESC', 'slug ASC', 'slug DESC',
+    'audience ASC', 'audience DESC', 'position ASC', 'position DESC',
+    'status ASC', 'status DESC', 'created_at ASC', 'created_at DESC',
+    'updated_at ASC', 'updated_at DESC'
+  ) THEN p.audience END ASC,
+  CASE WHEN @sort_key::text NOT IN (
+    'title ASC', 'title DESC', 'slug ASC', 'slug DESC',
+    'audience ASC', 'audience DESC', 'position ASC', 'position DESC',
+    'status ASC', 'status DESC', 'created_at ASC', 'created_at DESC',
+    'updated_at ASC', 'updated_at DESC'
+  ) THEN p.position END ASC,
+  p.title ASC
+LIMIT NULLIF(@result_limit::int, 0) OFFSET COALESCE(@result_offset::int, 0);

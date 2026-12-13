@@ -235,73 +235,70 @@ var adminListSortColumns = map[string]string{
 // count under the same filters, so the admin table can render accurate
 // pagination metadata.
 func (s *Store) listAdminPaged(ctx context.Context, f adminListFilter) ([]docPageRow, int64, error) {
-	conds := []string{"($1::boolean = (p.deleted_at IS NOT NULL))"}
-	args := []any{f.ShowDeleted}
-
-	args = append(args, f.Audiences)
-	conds = append(conds, fmt.Sprintf("p.audience = ANY($%d::text[])", len(args)))
-
-	if f.Status != "" {
-		args = append(args, f.Status)
-		conds = append(conds, fmt.Sprintf("p.review_status = $%d", len(args)))
-	}
-	if f.Search != "" {
-		args = append(args, "%"+likeEscaper.Replace(f.Search)+"%")
-		conds = append(conds, fmt.Sprintf("(p.title ILIKE $%d OR p.slug ILIKE $%d)", len(args), len(args)))
-	}
-
-	orderBy := "p.audience ASC, p.position ASC, p.title ASC"
-	if col, ok := adminListSortColumns[f.Sort]; ok {
+	// The optional filters encode as disarmable predicates in the generated
+	// query — inert exactly when the concatenated clause would have been
+	// omitted. The sort key carries the whitelisted fragment verbatim
+	// ("<col> ASC|DESC"); unrecognized keys fall through to the
+	// audience/position/title default just like a missing whitelist entry
+	// did. Search keeps its escape-then-wrap construction, byte-identical
+	// on the wire.
+	sortKey := ""
+	if _, ok := adminListSortColumns[f.Sort]; ok {
 		dir := "ASC"
 		if f.Desc {
 			dir = "DESC"
 		}
-		orderBy = col + " " + dir + ", p.title ASC"
+		sortKey = f.Sort + " " + dir
 	}
 
-	args = append(args, f.Limit)
-	limIdx := len(args)
-	args = append(args, f.Offset)
-	offIdx := len(args)
+	search := ""
+	if f.Search != "" {
+		search = "%" + likeEscaper.Replace(f.Search) + "%"
+	}
 
-	query := fmt.Sprintf(`SELECT p.id, p.title, p.slug, p.audience, p.ai_generated, p.ai_model,
-  p.ai_generated_at, p.hitl_reviewed_by, p.hitl_reviewed_at, p.review_status,
-  p.last_reviewed_by, p.last_reviewed_at, p.parent_id, p.position, p.category, p.subcategory,
-  p.feature_image_id,
-  m.storage_bucket AS feature_image_bucket, m.storage_path AS feature_image_path,
-  p.created_at, p.updated_at, p.deleted_at, count(*) OVER() AS total
-FROM doc_pages p
-LEFT JOIN media m ON m.id = p.feature_image_id
-WHERE %s
-ORDER BY %s
-LIMIT NULLIF($%d::int, 0) OFFSET COALESCE($%d::int, 0)`,
-		strings.Join(conds, "\n  AND "), orderBy, limIdx, offIdx)
-
-	rows, err := s.pool.Reader.Query(ctx, query, args...)
+	rows, err := s.read.ListAdminDocPages(ctx, gen.ListAdminDocPagesParams{
+		ShowDeleted:  f.ShowDeleted,
+		Audiences:    f.Audiences,
+		StatusFilter: f.Status,
+		Search:       search,
+		SortKey:      sortKey,
+		ResultLimit:  f.Limit,
+		ResultOffset: f.Offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing admin doc pages: %w", err)
 	}
-	defer rows.Close()
 
 	out := make([]docPageRow, 0, f.Limit)
 	var total int64
-	for rows.Next() {
-		var r docPageRow
-		var n int64
-		if err := rows.Scan(
-			&r.ID, &r.Title, &r.Slug, &r.Audience, &r.AiGenerated, &r.AiModel,
-			&r.AiGeneratedAt, &r.HitlReviewedBy, &r.HitlReviewedAt, &r.ReviewStatus,
-			&r.LastReviewedBy, &r.LastReviewedAt, &r.ParentID, &r.Position, &r.Category, &r.Subcategory,
-			&r.FeatureImageID, &r.FeatureImageBucket, &r.FeatureImagePath,
-			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt, &n,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scanning admin doc page: %w", err)
-		}
-		total = n
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("iterating admin doc pages: %w", err)
+	for _, gr := range rows {
+		total = gr.Total
+		out = append(out, docPageRow{
+			DocPage: gen.DocPage{
+				ID:             gr.ID,
+				Title:          gr.Title,
+				Slug:           gr.Slug,
+				Audience:       gr.Audience,
+				AiGenerated:    gr.AiGenerated,
+				AiModel:        gr.AiModel,
+				AiGeneratedAt:  gr.AiGeneratedAt,
+				HitlReviewedBy: gr.HitlReviewedBy,
+				HitlReviewedAt: gr.HitlReviewedAt,
+				ReviewStatus:   gr.ReviewStatus,
+				LastReviewedBy: gr.LastReviewedBy,
+				LastReviewedAt: gr.LastReviewedAt,
+				ParentID:       gr.ParentID,
+				Position:       gr.Position,
+				Category:       gr.Category,
+				Subcategory:    gr.Subcategory,
+				FeatureImageID: gr.FeatureImageID,
+				CreatedAt:      gr.CreatedAt,
+				UpdatedAt:      gr.UpdatedAt,
+				DeletedAt:      gr.DeletedAt,
+			},
+			FeatureImageBucket: gr.FeatureImageBucket,
+			FeatureImagePath:   gr.FeatureImagePath,
+		})
 	}
 
 	return out, total, nil
