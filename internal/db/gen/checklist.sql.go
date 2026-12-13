@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -75,6 +76,33 @@ type AdminCountChecklistProgressParams struct {
 
 func (q *Queries) AdminCountChecklistProgress(ctx context.Context, arg AdminCountChecklistProgressParams) (int64, error) {
 	row := q.db.QueryRow(ctx, adminCountChecklistProgress, arg.GuideID, arg.UserID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const adminCountChecklistProgressFiltered = `-- name: AdminCountChecklistProgressFiltered :one
+SELECT COUNT(*)
+FROM checklist_progress cp
+JOIN users u ON u.id = cp.user_id
+LEFT JOIN contents c ON c.id = cp.guide_id
+WHERE cp.list_type = 'visa'
+ AND ($1::uuid IS NULL OR cp.guide_id = $1)
+ AND ($2::uuid IS NULL OR cp.user_id = $2)
+ AND ($3::text = '' OR u.username ILIKE '%' || $3 || '%'
+      OR u.email ILIKE '%' || $3 || '%'
+      OR cp.item_key ILIKE '%' || $3 || '%'
+      OR c.title ILIKE '%' || $3 || '%')
+`
+
+type AdminCountChecklistProgressFilteredParams struct {
+	GuideID pgtype.UUID `json:"guide_id"`
+	UserID  pgtype.UUID `json:"user_id"`
+	Q       string      `json:"q"`
+}
+
+func (q *Queries) AdminCountChecklistProgressFiltered(ctx context.Context, arg AdminCountChecklistProgressFilteredParams) (int64, error) {
+	row := q.db.QueryRow(ctx, adminCountChecklistProgressFiltered, arg.GuideID, arg.UserID, arg.Q)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -155,6 +183,258 @@ func (q *Queries) AdminListChecklistProgress(ctx context.Context, arg AdminListC
 	return items, nil
 }
 
+const adminListChecklistProgressFiltered = `-- name: AdminListChecklistProgressFiltered :many
+SELECT
+ cp.id, cp.user_id, cp.guide_id, cp.item_key, cp.completed, cp.completed_at,
+ cp.notes, cp.updated_at, u.username, COALESCE(c.title, '') AS guide_title
+FROM checklist_progress cp
+JOIN users u ON u.id = cp.user_id
+LEFT JOIN contents c ON c.id = cp.guide_id
+WHERE cp.list_type = 'visa'
+ AND ($1::uuid IS NULL OR cp.guide_id = $1)
+ AND ($2::uuid IS NULL OR cp.user_id = $2)
+ AND ($3::text = '' OR u.username ILIKE '%' || $3 || '%'
+      OR u.email ILIKE '%' || $3 || '%'
+      OR cp.item_key ILIKE '%' || $3 || '%'
+      OR c.title ILIKE '%' || $3 || '%')
+ORDER BY
+  CASE WHEN $4::text = 'created_at' AND $5::text <> 'asc' THEN cp.created_at END DESC,
+  CASE WHEN $4::text = 'created_at' AND $5::text = 'asc' THEN cp.created_at END ASC,
+  CASE WHEN $4::text = 'completed_at' AND $5::text <> 'asc' THEN cp.completed_at END DESC,
+  CASE WHEN $4::text = 'completed_at' AND $5::text = 'asc' THEN cp.completed_at END ASC,
+  CASE WHEN $4::text = 'username' AND $5::text <> 'asc' THEN u.username END DESC,
+  CASE WHEN $4::text = 'username' AND $5::text = 'asc' THEN u.username END ASC,
+  CASE WHEN $4::text = 'guide' AND $5::text <> 'asc' THEN COALESCE(c.title, '') END DESC,
+  CASE WHEN $4::text = 'guide' AND $5::text = 'asc' THEN COALESCE(c.title, '') END ASC,
+  CASE WHEN $4::text = 'item_key' AND $5::text <> 'asc' THEN cp.item_key END DESC,
+  CASE WHEN $4::text = 'item_key' AND $5::text = 'asc' THEN cp.item_key END ASC,
+  CASE WHEN $4::text = 'completed' AND $5::text <> 'asc' THEN cp.completed END DESC,
+  CASE WHEN $4::text = 'completed' AND $5::text = 'asc' THEN cp.completed END ASC,
+  CASE WHEN ($4::text = 'updated_at' OR $4::text = '') AND $5::text <> 'asc' THEN cp.updated_at END DESC,
+  CASE WHEN ($4::text = 'updated_at' OR $4::text = '') AND $5::text = 'asc' THEN cp.updated_at END ASC,
+  cp.id ASC
+LIMIT $7 OFFSET $6
+`
+
+type AdminListChecklistProgressFilteredParams struct {
+	GuideID    pgtype.UUID `json:"guide_id"`
+	UserID     pgtype.UUID `json:"user_id"`
+	Q          string      `json:"q"`
+	SortKey    string      `json:"sort_key"`
+	SortDir    string      `json:"sort_dir"`
+	OffsetRows int32       `json:"offset_rows"`
+	LimitRows  int32       `json:"limit_rows"`
+}
+
+type AdminListChecklistProgressFilteredRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	UserID      pgtype.UUID        `json:"user_id"`
+	GuideID     pgtype.UUID        `json:"guide_id"`
+	ItemKey     string             `json:"item_key"`
+	Completed   bool               `json:"completed"`
+	CompletedAt pgtype.Timestamptz `json:"completed_at"`
+	Notes       *string            `json:"notes"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+	Username    string             `json:"username"`
+	GuideTitle  string             `json:"guide_title"`
+}
+
+func (q *Queries) AdminListChecklistProgressFiltered(ctx context.Context, arg AdminListChecklistProgressFilteredParams) ([]AdminListChecklistProgressFilteredRow, error) {
+	rows, err := q.db.Query(ctx, adminListChecklistProgressFiltered,
+		arg.GuideID,
+		arg.UserID,
+		arg.Q,
+		arg.SortKey,
+		arg.SortDir,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminListChecklistProgressFilteredRow
+	for rows.Next() {
+		var i AdminListChecklistProgressFilteredRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.GuideID,
+			&i.ItemKey,
+			&i.Completed,
+			&i.CompletedAt,
+			&i.Notes,
+			&i.UpdatedAt,
+			&i.Username,
+			&i.GuideTitle,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const adminProgressGuideCount = `-- name: AdminProgressGuideCount :one
+SELECT COUNT(DISTINCT guide_id) FROM checklist_progress WHERE list_type = 'visa'
+`
+
+func (q *Queries) AdminProgressGuideCount(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, adminProgressGuideCount)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const adminProgressGuideIDsPage = `-- name: AdminProgressGuideIDsPage :many
+SELECT cp.guide_id
+FROM checklist_progress cp
+WHERE cp.list_type = 'visa'
+GROUP BY cp.guide_id
+ORDER BY COUNT(DISTINCT cp.user_id) DESC, cp.guide_id
+LIMIT $2 OFFSET $1
+`
+
+type AdminProgressGuideIDsPageParams struct {
+	OffsetRows int32 `json:"offset_rows"`
+	LimitRows  int32 `json:"limit_rows"`
+}
+
+func (q *Queries) AdminProgressGuideIDsPage(ctx context.Context, arg AdminProgressGuideIDsPageParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, adminProgressGuideIDsPage, arg.OffsetRows, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var guide_id pgtype.UUID
+		if err := rows.Scan(&guide_id); err != nil {
+			return nil, err
+		}
+		items = append(items, guide_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const adminProgressPairs = `-- name: AdminProgressPairs :many
+SELECT cp.guide_id, cp.user_id,
+       COALESCE(ARRAY_AGG(cp.item_key) FILTER (WHERE cp.completed), '{}')::text[] AS done_keys
+FROM checklist_progress cp
+WHERE cp.list_type = 'visa' AND cp.guide_id = ANY($1::uuid[])
+GROUP BY cp.guide_id, cp.user_id
+`
+
+type AdminProgressPairsRow struct {
+	GuideID  pgtype.UUID `json:"guide_id"`
+	UserID   pgtype.UUID `json:"user_id"`
+	DoneKeys []string    `json:"done_keys"`
+}
+
+func (q *Queries) AdminProgressPairs(ctx context.Context, guideIds []pgtype.UUID) ([]AdminProgressPairsRow, error) {
+	rows, err := q.db.Query(ctx, adminProgressPairs, guideIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminProgressPairsRow
+	for rows.Next() {
+		var i AdminProgressPairsRow
+		if err := rows.Scan(&i.GuideID, &i.UserID, &i.DoneKeys); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const checklistGuideTitles = `-- name: ChecklistGuideTitles :many
+SELECT c.id, c.title, CAST(c.deleted_at IS NOT NULL OR c.status <> 'published' AS boolean) AS deleted
+FROM contents c
+WHERE c.id = ANY($1::uuid[])
+`
+
+type ChecklistGuideTitlesRow struct {
+	ID      pgtype.UUID `json:"id"`
+	Title   string      `json:"title"`
+	Deleted bool        `json:"deleted"`
+}
+
+func (q *Queries) ChecklistGuideTitles(ctx context.Context, guideIds []pgtype.UUID) ([]ChecklistGuideTitlesRow, error) {
+	rows, err := q.db.Query(ctx, checklistGuideTitles, guideIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChecklistGuideTitlesRow
+	for rows.Next() {
+		var i ChecklistGuideTitlesRow
+		if err := rows.Scan(&i.ID, &i.Title, &i.Deleted); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const checklistSelectorVersion = `-- name: ChecklistSelectorVersion :one
+SELECT
+  (SELECT COUNT(*)::bigint FROM contents
+    WHERE content_type = 'guide' AND guide_category = 'visa'
+      AND status = 'published' AND deleted_at IS NULL) AS guide_count,
+  CAST(COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(updated_at) FROM contents
+    WHERE content_type = 'guide' AND guide_category = 'visa'
+      AND status = 'published' AND deleted_at IS NULL)) * 1000)::bigint, 0) AS bigint) AS guide_max_ms,
+  CAST(COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(cfv.updated_at)
+    FROM custom_field_values cfv
+    JOIN contents c ON c.id = cfv.entity_id AND cfv.entity_type = 'content'
+    WHERE c.content_type = 'guide' AND c.guide_category = 'visa'
+      AND c.status = 'published' AND c.deleted_at IS NULL)) * 1000)::bigint, 0) AS bigint) AS field_max_ms,
+  (SELECT COUNT(*)::bigint FROM custom_field_values cfv
+    JOIN contents c ON c.id = cfv.entity_id AND cfv.entity_type = 'content'
+    WHERE c.content_type = 'guide' AND c.guide_category = 'visa'
+      AND c.status = 'published' AND c.deleted_at IS NULL) AS field_count,
+  (SELECT COUNT(*)::bigint FROM spaces
+    WHERE level = 'country' AND deleted_at IS NULL) AS space_count,
+  CAST(COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(updated_at) FROM spaces
+    WHERE level = 'country' AND deleted_at IS NULL)) * 1000)::bigint, 0) AS bigint) AS space_max_ms
+`
+
+type ChecklistSelectorVersionRow struct {
+	GuideCount int64 `json:"guide_count"`
+	GuideMaxMs int64 `json:"guide_max_ms"`
+	FieldMaxMs int64 `json:"field_max_ms"`
+	FieldCount int64 `json:"field_count"`
+	SpaceCount int64 `json:"space_count"`
+	SpaceMaxMs int64 `json:"space_max_ms"`
+}
+
+func (q *Queries) ChecklistSelectorVersion(ctx context.Context) (ChecklistSelectorVersionRow, error) {
+	row := q.db.QueryRow(ctx, checklistSelectorVersion)
+	var i ChecklistSelectorVersionRow
+	err := row.Scan(
+		&i.GuideCount,
+		&i.GuideMaxMs,
+		&i.FieldMaxMs,
+		&i.FieldCount,
+		&i.SpaceCount,
+		&i.SpaceMaxMs,
+	)
+	return i, err
+}
+
 const countCompletedChecklistItems = `-- name: CountCompletedChecklistItems :one
 
 SELECT COUNT(*) AS count
@@ -198,6 +478,123 @@ func (q *Queries) DeleteChecklistProgressByUserGuide(ctx context.Context, arg De
 	return err
 }
 
+const deleteGuideVisaProgressExcept = `-- name: DeleteGuideVisaProgressExcept :exec
+DELETE FROM checklist_progress
+WHERE list_type = 'visa' AND guide_id = $1
+  AND NOT (item_key = ANY($2::text[]))
+`
+
+type DeleteGuideVisaProgressExceptParams struct {
+	GuideID  pgtype.UUID `json:"guide_id"`
+	KeepKeys []string    `json:"keep_keys"`
+}
+
+func (q *Queries) DeleteGuideVisaProgressExcept(ctx context.Context, arg DeleteGuideVisaProgressExceptParams) error {
+	_, err := q.db.Exec(ctx, deleteGuideVisaProgressExcept, arg.GuideID, arg.KeepKeys)
+	return err
+}
+
+const deleteVisaProgressExcept = `-- name: DeleteVisaProgressExcept :exec
+DELETE FROM checklist_progress
+WHERE list_type = 'visa' AND user_id = $1 AND guide_id = $2
+  AND NOT (item_key = ANY($3::text[]))
+`
+
+type DeleteVisaProgressExceptParams struct {
+	UserID   pgtype.UUID `json:"user_id"`
+	GuideID  pgtype.UUID `json:"guide_id"`
+	KeepKeys []string    `json:"keep_keys"`
+}
+
+func (q *Queries) DeleteVisaProgressExcept(ctx context.Context, arg DeleteVisaProgressExceptParams) error {
+	_, err := q.db.Exec(ctx, deleteVisaProgressExcept, arg.UserID, arg.GuideID, arg.KeepKeys)
+	return err
+}
+
+const getChecklistVisaGuideFields = `-- name: GetChecklistVisaGuideFields :many
+SELECT c.id, cf.key, cfv.value_text, cfv.value_json
+FROM contents c
+JOIN custom_field_values cfv
+  ON cfv.entity_type = 'content' AND cfv.entity_id = c.id
+JOIN custom_fields cf
+  ON cf.id = cfv.field_id
+WHERE c.id = $1
+  AND c.content_type = 'guide'
+  AND c.guide_category = 'visa'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND cf.key = ANY($2::text[])
+`
+
+type GetChecklistVisaGuideFieldsParams struct {
+	GuideID   pgtype.UUID `json:"guide_id"`
+	FieldKeys []string    `json:"field_keys"`
+}
+
+type GetChecklistVisaGuideFieldsRow struct {
+	ID        pgtype.UUID     `json:"id"`
+	Key       string          `json:"key"`
+	ValueText *string         `json:"value_text"`
+	ValueJson json.RawMessage `json:"value_json"`
+}
+
+func (q *Queries) GetChecklistVisaGuideFields(ctx context.Context, arg GetChecklistVisaGuideFieldsParams) ([]GetChecklistVisaGuideFieldsRow, error) {
+	rows, err := q.db.Query(ctx, getChecklistVisaGuideFields, arg.GuideID, arg.FieldKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetChecklistVisaGuideFieldsRow
+	for rows.Next() {
+		var i GetChecklistVisaGuideFieldsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.ValueText,
+			&i.ValueJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getChecklistVisaGuideMeta = `-- name: GetChecklistVisaGuideMeta :one
+SELECT c.title,
+       CAST(GREATEST(c.updated_at,
+                COALESCE((SELECT MAX(cfv.updated_at)
+                          FROM custom_field_values cfv
+                          WHERE cfv.entity_type = 'content'
+                            AND cfv.entity_id = c.id),
+                         c.updated_at)) AS timestamptz) AS effective_updated_at,
+       (SELECT COUNT(*) FROM custom_field_values cfv
+        WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id) AS cfv_count
+FROM contents c
+WHERE c.id = $1
+  AND c.content_type = 'guide'
+  AND c.guide_category = 'visa'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+LIMIT 1
+`
+
+type GetChecklistVisaGuideMetaRow struct {
+	Title              string             `json:"title"`
+	EffectiveUpdatedAt pgtype.Timestamptz `json:"effective_updated_at"`
+	CfvCount           int64              `json:"cfv_count"`
+}
+
+func (q *Queries) GetChecklistVisaGuideMeta(ctx context.Context, guideID pgtype.UUID) (GetChecklistVisaGuideMetaRow, error) {
+	row := q.db.QueryRow(ctx, getChecklistVisaGuideMeta, guideID)
+	var i GetChecklistVisaGuideMetaRow
+	err := row.Scan(&i.Title, &i.EffectiveUpdatedAt, &i.CfvCount)
+	return i, err
+}
+
 const getSingleChecklistProgress = `-- name: GetSingleChecklistProgress :one
 
 SELECT id, user_id, guide_id, item_key, completed, completed_at, notes, created_at, updated_at, list_type FROM checklist_progress
@@ -232,6 +629,45 @@ func (q *Queries) GetSingleChecklistProgress(ctx context.Context, arg GetSingleC
 		&i.ListType,
 	)
 	return i, err
+}
+
+const listChecklistCountrySpaces = `-- name: ListChecklistCountrySpaces :many
+SELECT id, name, slug, COALESCE(geo_code, '') AS geo_code
+FROM spaces
+WHERE level = 'country' AND deleted_at IS NULL
+ORDER BY name ASC
+`
+
+type ListChecklistCountrySpacesRow struct {
+	ID      pgtype.UUID `json:"id"`
+	Name    string      `json:"name"`
+	Slug    string      `json:"slug"`
+	GeoCode string      `json:"geo_code"`
+}
+
+func (q *Queries) ListChecklistCountrySpaces(ctx context.Context) ([]ListChecklistCountrySpacesRow, error) {
+	rows, err := q.db.Query(ctx, listChecklistCountrySpaces)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListChecklistCountrySpacesRow
+	for rows.Next() {
+		var i ListChecklistCountrySpacesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Slug,
+			&i.GeoCode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listChecklistProgressByUserGuide = `-- name: ListChecklistProgressByUserGuide :many
@@ -270,6 +706,77 @@ func (q *Queries) ListChecklistProgressByUserGuide(ctx context.Context, arg List
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ListType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProgressGuideIDs = `-- name: ListProgressGuideIDs :many
+SELECT DISTINCT guide_id FROM checklist_progress WHERE list_type = 'visa'
+`
+
+func (q *Queries) ListProgressGuideIDs(ctx context.Context) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listProgressGuideIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var guide_id pgtype.UUID
+		if err := rows.Scan(&guide_id); err != nil {
+			return nil, err
+		}
+		items = append(items, guide_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPublishedVisaGuideFields = `-- name: ListPublishedVisaGuideFields :many
+SELECT c.id, cf.key, cfv.value_text, cfv.value_json
+FROM contents c
+JOIN custom_field_values cfv
+  ON cfv.entity_type = 'content' AND cfv.entity_id = c.id
+JOIN custom_fields cf
+  ON cf.id = cfv.field_id
+WHERE c.content_type = 'guide'
+  AND c.guide_category = 'visa'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND cf.key = ANY($1::text[])
+ORDER BY c.id, cf.key
+`
+
+type ListPublishedVisaGuideFieldsRow struct {
+	ID        pgtype.UUID     `json:"id"`
+	Key       string          `json:"key"`
+	ValueText *string         `json:"value_text"`
+	ValueJson json.RawMessage `json:"value_json"`
+}
+
+func (q *Queries) ListPublishedVisaGuideFields(ctx context.Context, fieldKeys []string) ([]ListPublishedVisaGuideFieldsRow, error) {
+	rows, err := q.db.Query(ctx, listPublishedVisaGuideFields, fieldKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPublishedVisaGuideFieldsRow
+	for rows.Next() {
+		var i ListPublishedVisaGuideFieldsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.ValueText,
+			&i.ValueJson,
 		); err != nil {
 			return nil, err
 		}

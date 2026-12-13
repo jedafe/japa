@@ -57,46 +57,21 @@ func (s *Store) ListPublishedVisaGuideFields(ctx context.Context, fieldKeys []st
 		return nil, nil
 	}
 
-	const q = `
-SELECT c.id, cf.key, cfv.value_text, cfv.value_json
-FROM contents c
-JOIN custom_field_values cfv
-  ON cfv.entity_type = 'content' AND cfv.entity_id = c.id
-JOIN custom_fields cf
-  ON cf.id = cfv.field_id
-WHERE c.content_type = 'guide'
-  AND c.guide_category = 'visa'
-  AND c.status = 'published'
-  AND c.deleted_at IS NULL
-  AND cf.key = ANY($1)
-ORDER BY c.id, cf.key
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, fieldKeys)
+	rows, err := gen.New(s.pool.Reader).ListPublishedVisaGuideFields(ctx, fieldKeys)
 	if err != nil {
 		return nil, fmt.Errorf("checklist: list visa guide fields: %w", err)
 	}
-	defer rows.Close()
 
-	var out []VisaGuideField
-
-	for rows.Next() {
+	out := make([]VisaGuideField, 0, len(rows))
+	for _, row := range rows {
 		var f VisaGuideField
-
-		var valueText *string
-		if err := rows.Scan(&f.GuideID, &f.FieldKey, &valueText, &f.ValueJSON); err != nil {
-			return nil, fmt.Errorf("checklist: scan visa guide field: %w", err)
+		f.GuideID = row.ID
+		f.FieldKey = row.Key
+		if row.ValueText != nil {
+			f.ValueText = *row.ValueText
 		}
-
-		if valueText != nil {
-			f.ValueText = *valueText
-		}
-
+		f.ValueJSON = row.ValueJson
 		out = append(out, f)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("checklist: iterate visa guide fields: %w", err)
 	}
 
 	return out, nil
@@ -116,32 +91,14 @@ type CountrySpace struct {
 // ListCountrySpaces returns all country-level Geo Spaces for the platform,
 // ordered by name. Used to populate the origin selector (§70 step 1).
 func (s *Store) ListCountrySpaces(ctx context.Context) ([]CountrySpace, error) {
-	const q = `
-SELECT id, name, slug, COALESCE(geo_code, '')
-FROM spaces
-WHERE level = 'country' AND deleted_at IS NULL
-ORDER BY name ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q)
+	rows, err := gen.New(s.pool.Reader).ListChecklistCountrySpaces(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("checklist: list country spaces: %w", err)
 	}
-	defer rows.Close()
 
-	var out []CountrySpace
-
-	for rows.Next() {
-		var c CountrySpace
-		if err := rows.Scan(&c.ID, &c.Name, &c.Slug, &c.GeoCode); err != nil {
-			return nil, fmt.Errorf("checklist: scan country space: %w", err)
-		}
-
-		out = append(out, c)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("checklist: iterate country spaces: %w", err)
+	out := make([]CountrySpace, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, CountrySpace{ID: row.ID, Name: row.Name, Slug: row.Slug, GeoCode: row.GeoCode})
 	}
 
 	return out, nil
@@ -155,46 +112,24 @@ func (s *Store) GetVisaGuideFields(ctx context.Context, guideID pgtype.UUID, fie
 		return nil, nil
 	}
 
-	const q = `
-SELECT c.id, cf.key, cfv.value_text, cfv.value_json
-FROM contents c
-JOIN custom_field_values cfv
-  ON cfv.entity_type = 'content' AND cfv.entity_id = c.id
-JOIN custom_fields cf
-  ON cf.id = cfv.field_id
-WHERE c.id = $1
-  AND c.content_type = 'guide'
-  AND c.guide_category = 'visa'
-  AND c.status = 'published'
-  AND c.deleted_at IS NULL
-  AND cf.key = ANY($2)
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, guideID, fieldKeys)
+	rows, err := gen.New(s.pool.Reader).GetChecklistVisaGuideFields(ctx, gen.GetChecklistVisaGuideFieldsParams{
+		GuideID:   guideID,
+		FieldKeys: fieldKeys,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("checklist: get visa guide fields: %w", err)
 	}
-	defer rows.Close()
 
-	var out []VisaGuideField
-
-	for rows.Next() {
+	out := make([]VisaGuideField, 0, len(rows))
+	for _, row := range rows {
 		var f VisaGuideField
-
-		var valueText *string
-		if err := rows.Scan(&f.GuideID, &f.FieldKey, &valueText, &f.ValueJSON); err != nil {
-			return nil, fmt.Errorf("checklist: scan visa guide field: %w", err)
+		f.GuideID = row.ID
+		f.FieldKey = row.Key
+		if row.ValueText != nil {
+			f.ValueText = *row.ValueText
 		}
-
-		if valueText != nil {
-			f.ValueText = *valueText
-		}
-
+		f.ValueJSON = row.ValueJson
 		out = append(out, f)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("checklist: iterate visa guide fields: %w", err)
 	}
 
 	return out, nil
@@ -206,35 +141,12 @@ WHERE c.id = $1
 // step — used to hash the jc:render selector cache key so corpus changes
 // mint fresh keys.
 func (s *Store) SelectorVersion(ctx context.Context) (string, error) {
-	const q = `
-SELECT
-  (SELECT COUNT(*)::bigint FROM contents
-    WHERE content_type = 'guide' AND guide_category = 'visa'
-      AND status = 'published' AND deleted_at IS NULL),
-  COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(updated_at) FROM contents
-    WHERE content_type = 'guide' AND guide_category = 'visa'
-      AND status = 'published' AND deleted_at IS NULL)) * 1000)::bigint, 0),
-  COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(cfv.updated_at)
-    FROM custom_field_values cfv
-    JOIN contents c ON c.id = cfv.entity_id AND cfv.entity_type = 'content'
-    WHERE c.content_type = 'guide' AND c.guide_category = 'visa'
-      AND c.status = 'published' AND c.deleted_at IS NULL)) * 1000)::bigint, 0),
-  (SELECT COUNT(*)::bigint FROM custom_field_values cfv
-    JOIN contents c ON c.id = cfv.entity_id AND cfv.entity_type = 'content'
-    WHERE c.content_type = 'guide' AND c.guide_category = 'visa'
-      AND c.status = 'published' AND c.deleted_at IS NULL),
-  (SELECT COUNT(*)::bigint FROM spaces
-    WHERE level = 'country' AND deleted_at IS NULL),
-  COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(updated_at) FROM spaces
-    WHERE level = 'country' AND deleted_at IS NULL)) * 1000)::bigint, 0)
-`
-
-	var guideCount, guideMax, fieldMax, fieldCount, spaceCount, spaceMax int64
-	if err := s.pool.Reader.QueryRow(ctx, q).Scan(&guideCount, &guideMax, &fieldMax, &fieldCount, &spaceCount, &spaceMax); err != nil {
+	row, err := gen.New(s.pool.Reader).ChecklistSelectorVersion(ctx)
+	if err != nil {
 		return "", fmt.Errorf("checklist: selector version: %w", err)
 	}
 
-	return fmt.Sprintf("%d:%d:%d:%d:%d:%d", guideCount, guideMax, fieldMax, fieldCount, spaceCount, spaceMax), nil
+	return fmt.Sprintf("%d:%d:%d:%d:%d:%d", row.GuideCount, row.GuideMaxMs, row.FieldMaxMs, row.FieldCount, row.SpaceCount, row.SpaceMaxMs), nil
 }
 
 // GetVisaGuideMeta returns the title + effective version of a published visa
@@ -244,31 +156,8 @@ SELECT
 // hashed into the cache version to catch removals. Feeds the jc:render
 // cache key so any edit mints fresh keys.
 func (s *Store) GetVisaGuideMeta(ctx context.Context, guideID pgtype.UUID) (string, pgtype.Timestamptz, int64, error) {
-	const q = `
-SELECT c.title,
-       GREATEST(c.updated_at,
-                COALESCE((SELECT MAX(cfv.updated_at)
-                          FROM custom_field_values cfv
-                          WHERE cfv.entity_type = 'content'
-                            AND cfv.entity_id = c.id),
-                         c.updated_at)),
-       (SELECT COUNT(*) FROM custom_field_values cfv
-        WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id)
-FROM contents c
-WHERE c.id = $1
-  AND c.content_type = 'guide'
-  AND c.guide_category = 'visa'
-  AND c.status = 'published'
-  AND c.deleted_at IS NULL
-LIMIT 1
-`
-
-	var (
-		title     string
-		updatedAt pgtype.Timestamptz
-		cfvCount  int64
-	)
-	if err := s.pool.Reader.QueryRow(ctx, q, guideID).Scan(&title, &updatedAt, &cfvCount); err != nil {
+	row, err := gen.New(s.pool.Reader).GetChecklistVisaGuideMeta(ctx, guideID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", pgtype.Timestamptz{}, 0, pgx.ErrNoRows
 		}
@@ -276,7 +165,7 @@ LIMIT 1
 		return "", pgtype.Timestamptz{}, 0, fmt.Errorf("checklist: get visa guide meta: %w", err)
 	}
 
-	return title, updatedAt, cfvCount, nil
+	return row.Title, row.EffectiveUpdatedAt, row.CfvCount, nil
 }
 
 // ListChecklistProgress returns all progress rows for a user + guide.
@@ -333,26 +222,12 @@ func (s *Store) DeleteChecklistProgress(ctx context.Context, userID, guideID pgt
 // ListProgressGuideIDs returns the distinct guide_ids that carry visa-list
 // progress rows — the sweep set for orphaned-row pruning.
 func (s *Store) ListProgressGuideIDs(ctx context.Context) ([]pgtype.UUID, error) {
-	const q = `SELECT DISTINCT guide_id FROM checklist_progress WHERE list_type = 'visa'`
-
-	rows, err := s.pool.Reader.Query(ctx, q)
+	rows, err := gen.New(s.pool.Reader).ListProgressGuideIDs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("checklist: progress guide ids: %w", err)
 	}
-	defer rows.Close()
 
-	var ids []pgtype.UUID
-
-	for rows.Next() {
-		var id pgtype.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("checklist: scan progress guide id: %w", err)
-		}
-
-		ids = append(ids, id)
-	}
-
-	return ids, rows.Err()
+	return rows, nil
 }
 
 // DeleteProgressExcept removes progress rows for one user+guide whose
@@ -364,14 +239,11 @@ func (s *Store) DeleteProgressExcept(ctx context.Context, userID, guideID pgtype
 		keepKeys = []string{}
 	}
 
-	const q = `
-DELETE FROM checklist_progress
-WHERE list_type = 'visa' AND user_id = $1 AND guide_id = $2
-  AND NOT (item_key = ANY($3::text[]))
-`
-
-	_, err := s.pool.Writer.Exec(ctx, q, userID, guideID, keepKeys)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).DeleteVisaProgressExcept(ctx, gen.DeleteVisaProgressExceptParams{
+		UserID:   userID,
+		GuideID:  guideID,
+		KeepKeys: keepKeys,
+	}); err != nil {
 		return fmt.Errorf("checklist: prune progress: %w", err)
 	}
 
@@ -385,14 +257,10 @@ func (s *Store) DeleteGuideProgressExcept(ctx context.Context, guideID pgtype.UU
 		keepKeys = []string{}
 	}
 
-	const q = `
-DELETE FROM checklist_progress
-WHERE list_type = 'visa' AND guide_id = $1
-  AND NOT (item_key = ANY($2::text[]))
-`
-
-	_, err := s.pool.Writer.Exec(ctx, q, guideID, keepKeys)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).DeleteGuideVisaProgressExcept(ctx, gen.DeleteGuideVisaProgressExceptParams{
+		GuideID:  guideID,
+		KeepKeys: keepKeys,
+	}); err != nil {
 		return fmt.Errorf("checklist: prune guide progress: %w", err)
 	}
 
@@ -462,50 +330,38 @@ func adminProgressWhere(guideID, userID pgtype.UUID, q string) (string, []any) {
 // AdminListProgressFiltered lists progress rows with the full filter/sort
 // surface the admin UI sends (guide_id, user_id, q, sort, dir, page).
 func (s *Store) AdminListProgressFiltered(ctx context.Context, p AdminProgressParams) ([]AdminProgressFilteredRow, error) {
-	sortCol := adminProgressSorts[p.Sort]
-	if sortCol == "" {
-		sortCol = "cp.updated_at"
+	// Whitelist validation exactly as the original — unknown sorts fall
+	// back to updated_at; dir clamps to DESC unless exactly 'asc'.
+	sortKey := p.Sort
+	if _, ok := adminProgressSorts[sortKey]; !ok {
+		sortKey = "updated_at"
 	}
 
-	dir := "DESC"
+	dir := "desc"
 	if p.Dir == "asc" {
-		dir = "ASC"
+		dir = "asc"
 	}
 
-	clause, args := adminProgressWhere(p.GuideID, p.UserID, strings.TrimSpace(p.Q))
-	args = append(args, p.PageLimit, p.PageOffset)
-
-	q := fmt.Sprintf(`
-SELECT
- cp.id, cp.user_id, cp.guide_id, cp.item_key, cp.completed, cp.completed_at,
- cp.notes, cp.updated_at, u.username, COALESCE(c.title, '') AS guide_title
-FROM checklist_progress cp
-JOIN users u ON u.id = cp.user_id
-LEFT JOIN contents c ON c.id = cp.guide_id
-WHERE cp.list_type = 'visa'%s
-ORDER BY %s %s, cp.id ASC
-LIMIT $%d OFFSET $%d`, clause, sortCol, dir, len(args)-1, len(args))
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListChecklistProgressFiltered(ctx, gen.AdminListChecklistProgressFilteredParams{
+		GuideID:    p.GuideID,
+		UserID:     p.UserID,
+		Q:          strings.TrimSpace(p.Q),
+		SortKey:    sortKey,
+		SortDir:    dir,
+		LimitRows:  p.PageLimit,
+		OffsetRows: p.PageOffset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("checklist: admin list progress: %w", err)
 	}
-	defer rows.Close()
 
-	var out []AdminProgressFilteredRow
-
-	for rows.Next() {
-		var r AdminProgressFilteredRow
-		if err := rows.Scan(&r.ID, &r.UserID, &r.GuideID, &r.ItemKey, &r.Completed,
-			&r.CompletedAt, &r.Notes, &r.UpdatedAt, &r.Username, &r.GuideTitle); err != nil {
-			return nil, fmt.Errorf("checklist: scan admin progress: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("checklist: iterate admin progress: %w", err)
+	out := make([]AdminProgressFilteredRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AdminProgressFilteredRow{
+			ID: row.ID, UserID: row.UserID, GuideID: row.GuideID, GuideTitle: row.GuideTitle,
+			ItemKey: row.ItemKey, Completed: row.Completed, CompletedAt: row.CompletedAt,
+			Notes: row.Notes, UpdatedAt: row.UpdatedAt, Username: row.Username,
+		})
 	}
 
 	return out, nil
@@ -513,17 +369,12 @@ LIMIT $%d OFFSET $%d`, clause, sortCol, dir, len(args)-1, len(args))
 
 // AdminCountProgressFiltered counts rows under the same filters.
 func (s *Store) AdminCountProgressFiltered(ctx context.Context, guideID, userID pgtype.UUID, q string) (int64, error) {
-	clause, args := adminProgressWhere(guideID, userID, strings.TrimSpace(q))
-
-	sql := `
-SELECT COUNT(*)
-FROM checklist_progress cp
-JOIN users u ON u.id = cp.user_id
-LEFT JOIN contents c ON c.id = cp.guide_id
-WHERE cp.list_type = 'visa'` + clause
-
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx, sql, args...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminCountChecklistProgressFiltered(ctx, gen.AdminCountChecklistProgressFilteredParams{
+		GuideID: guideID,
+		UserID:  userID,
+		Q:       strings.TrimSpace(q),
+	})
+	if err != nil {
 		return 0, fmt.Errorf("checklist: admin count progress: %w", err)
 	}
 
@@ -534,44 +385,20 @@ WHERE cp.list_type = 'visa'` + clause
 // rows (most-active first) plus the total distinct-guide count for
 // pagination meta.
 func (s *Store) AdminProgressGuideIDs(ctx context.Context, offset, limit int32) ([]pgtype.UUID, int64, error) {
-	const pageQ = `
-SELECT cp.guide_id
-FROM checklist_progress cp
-WHERE cp.list_type = 'visa'
-GROUP BY cp.guide_id
-ORDER BY COUNT(DISTINCT cp.user_id) DESC, cp.guide_id
-LIMIT $1 OFFSET $2
-`
-
-	rows, err := s.pool.Reader.Query(ctx, pageQ, limit, offset)
+	rows, err := gen.New(s.pool.Reader).AdminProgressGuideIDsPage(ctx, gen.AdminProgressGuideIDsPageParams{
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("checklist: admin stats guide ids: %w", err)
 	}
-	defer rows.Close()
 
-	var ids []pgtype.UUID
-
-	for rows.Next() {
-		var id pgtype.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, 0, fmt.Errorf("checklist: scan stats guide id: %w", err)
-		}
-
-		ids = append(ids, id)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("checklist: iterate stats guide ids: %w", err)
-	}
-
-	const countQ = `SELECT COUNT(DISTINCT guide_id) FROM checklist_progress WHERE list_type = 'visa'`
-
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx, countQ).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminProgressGuideCount(ctx)
+	if err != nil {
 		return nil, 0, fmt.Errorf("checklist: admin stats guide count: %w", err)
 	}
 
-	return ids, total, nil
+	return rows, total, nil
 }
 
 // AdminPairRow is one user's completed item keys for a guide — the service
@@ -590,33 +417,14 @@ func (s *Store) AdminProgressPairs(ctx context.Context, guideIDs []pgtype.UUID) 
 		return nil, nil
 	}
 
-	const q = `
-SELECT cp.guide_id, cp.user_id,
-       COALESCE(ARRAY_AGG(cp.item_key) FILTER (WHERE cp.completed), '{}') AS done_keys
-FROM checklist_progress cp
-WHERE cp.list_type = 'visa' AND cp.guide_id = ANY($1)
-GROUP BY cp.guide_id, cp.user_id
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, guideIDs)
+	rows, err := gen.New(s.pool.Reader).AdminProgressPairs(ctx, guideIDs)
 	if err != nil {
 		return nil, fmt.Errorf("checklist: admin stats pairs: %w", err)
 	}
-	defer rows.Close()
 
-	var out []AdminPairRow
-
-	for rows.Next() {
-		var r AdminPairRow
-		if err := rows.Scan(&r.GuideID, &r.UserID, &r.DoneKeys); err != nil {
-			return nil, fmt.Errorf("checklist: scan stats pair: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("checklist: iterate stats pairs: %w", err)
+	out := make([]AdminPairRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AdminPairRow{GuideID: row.GuideID, UserID: row.UserID, DoneKeys: row.DoneKeys})
 	}
 
 	return out, nil
@@ -632,41 +440,20 @@ func (s *Store) GuideTitles(ctx context.Context, guideIDs []pgtype.UUID) (map[pg
 		Title   string
 		Deleted bool
 	}, len(guideIDs))
-
 	if len(guideIDs) == 0 {
 		return out, nil
 	}
 
-	const q = `
-SELECT c.id, c.title, c.deleted_at IS NOT NULL OR c.status <> 'published' AS deleted
-FROM contents c
-WHERE c.id = ANY($1)
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, guideIDs)
+	rows, err := gen.New(s.pool.Reader).ChecklistGuideTitles(ctx, guideIDs)
 	if err != nil {
 		return nil, fmt.Errorf("checklist: guide titles: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var (
-			id      pgtype.UUID
-			title   string
-			deleted bool
-		)
-		if err := rows.Scan(&id, &title, &deleted); err != nil {
-			return nil, fmt.Errorf("checklist: scan guide title: %w", err)
-		}
-
-		out[id] = struct {
+	for _, row := range rows {
+		out[row.ID] = struct {
 			Title   string
 			Deleted bool
-		}{Title: title, Deleted: deleted}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("checklist: iterate guide titles: %w", err)
+		}{Title: row.Title, Deleted: row.Deleted}
 	}
 
 	return out, nil

@@ -108,3 +108,158 @@ WHERE cp.list_type = 'visa'
 GROUP BY cp.guide_id
 ORDER BY total_users DESC
 LIMIT @page_limit OFFSET @page_offset;
+
+-- name: ListPublishedVisaGuideFields :many
+SELECT c.id, cf.key, cfv.value_text, cfv.value_json
+FROM contents c
+JOIN custom_field_values cfv
+  ON cfv.entity_type = 'content' AND cfv.entity_id = c.id
+JOIN custom_fields cf
+  ON cf.id = cfv.field_id
+WHERE c.content_type = 'guide'
+  AND c.guide_category = 'visa'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND cf.key = ANY(@field_keys::text[])
+ORDER BY c.id, cf.key;
+
+-- name: ListChecklistCountrySpaces :many
+SELECT id, name, slug, COALESCE(geo_code, '') AS geo_code
+FROM spaces
+WHERE level = 'country' AND deleted_at IS NULL
+ORDER BY name ASC;
+
+-- name: GetChecklistVisaGuideFields :many
+SELECT c.id, cf.key, cfv.value_text, cfv.value_json
+FROM contents c
+JOIN custom_field_values cfv
+  ON cfv.entity_type = 'content' AND cfv.entity_id = c.id
+JOIN custom_fields cf
+  ON cf.id = cfv.field_id
+WHERE c.id = @guide_id
+  AND c.content_type = 'guide'
+  AND c.guide_category = 'visa'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+  AND cf.key = ANY(@field_keys::text[]);
+
+-- name: ChecklistSelectorVersion :one
+SELECT
+  (SELECT COUNT(*)::bigint FROM contents
+    WHERE content_type = 'guide' AND guide_category = 'visa'
+      AND status = 'published' AND deleted_at IS NULL) AS guide_count,
+  CAST(COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(updated_at) FROM contents
+    WHERE content_type = 'guide' AND guide_category = 'visa'
+      AND status = 'published' AND deleted_at IS NULL)) * 1000)::bigint, 0) AS bigint) AS guide_max_ms,
+  CAST(COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(cfv.updated_at)
+    FROM custom_field_values cfv
+    JOIN contents c ON c.id = cfv.entity_id AND cfv.entity_type = 'content'
+    WHERE c.content_type = 'guide' AND c.guide_category = 'visa'
+      AND c.status = 'published' AND c.deleted_at IS NULL)) * 1000)::bigint, 0) AS bigint) AS field_max_ms,
+  (SELECT COUNT(*)::bigint FROM custom_field_values cfv
+    JOIN contents c ON c.id = cfv.entity_id AND cfv.entity_type = 'content'
+    WHERE c.content_type = 'guide' AND c.guide_category = 'visa'
+      AND c.status = 'published' AND c.deleted_at IS NULL) AS field_count,
+  (SELECT COUNT(*)::bigint FROM spaces
+    WHERE level = 'country' AND deleted_at IS NULL) AS space_count,
+  CAST(COALESCE((EXTRACT(EPOCH FROM (SELECT MAX(updated_at) FROM spaces
+    WHERE level = 'country' AND deleted_at IS NULL)) * 1000)::bigint, 0) AS bigint) AS space_max_ms;
+
+-- name: GetChecklistVisaGuideMeta :one
+SELECT c.title,
+       CAST(GREATEST(c.updated_at,
+                COALESCE((SELECT MAX(cfv.updated_at)
+                          FROM custom_field_values cfv
+                          WHERE cfv.entity_type = 'content'
+                            AND cfv.entity_id = c.id),
+                         c.updated_at)) AS timestamptz) AS effective_updated_at,
+       (SELECT COUNT(*) FROM custom_field_values cfv
+        WHERE cfv.entity_type = 'content' AND cfv.entity_id = c.id) AS cfv_count
+FROM contents c
+WHERE c.id = @guide_id
+  AND c.content_type = 'guide'
+  AND c.guide_category = 'visa'
+  AND c.status = 'published'
+  AND c.deleted_at IS NULL
+LIMIT 1;
+
+-- name: ListProgressGuideIDs :many
+SELECT DISTINCT guide_id FROM checklist_progress WHERE list_type = 'visa';
+
+-- name: DeleteVisaProgressExcept :exec
+DELETE FROM checklist_progress
+WHERE list_type = 'visa' AND user_id = @user_id AND guide_id = @guide_id
+  AND NOT (item_key = ANY(@keep_keys::text[]));
+
+-- name: DeleteGuideVisaProgressExcept :exec
+DELETE FROM checklist_progress
+WHERE list_type = 'visa' AND guide_id = @guide_id
+  AND NOT (item_key = ANY(@keep_keys::text[]));
+
+-- name: AdminListChecklistProgressFiltered :many
+SELECT
+ cp.id, cp.user_id, cp.guide_id, cp.item_key, cp.completed, cp.completed_at,
+ cp.notes, cp.updated_at, u.username, COALESCE(c.title, '') AS guide_title
+FROM checklist_progress cp
+JOIN users u ON u.id = cp.user_id
+LEFT JOIN contents c ON c.id = cp.guide_id
+WHERE cp.list_type = 'visa'
+ AND (@guide_id::uuid IS NULL OR cp.guide_id = @guide_id)
+ AND (@user_id::uuid IS NULL OR cp.user_id = @user_id)
+ AND (@q::text = '' OR u.username ILIKE '%' || @q || '%'
+      OR u.email ILIKE '%' || @q || '%'
+      OR cp.item_key ILIKE '%' || @q || '%'
+      OR c.title ILIKE '%' || @q || '%')
+ORDER BY
+  CASE WHEN @sort_key::text = 'created_at' AND @sort_dir::text <> 'asc' THEN cp.created_at END DESC,
+  CASE WHEN @sort_key::text = 'created_at' AND @sort_dir::text = 'asc' THEN cp.created_at END ASC,
+  CASE WHEN @sort_key::text = 'completed_at' AND @sort_dir::text <> 'asc' THEN cp.completed_at END DESC,
+  CASE WHEN @sort_key::text = 'completed_at' AND @sort_dir::text = 'asc' THEN cp.completed_at END ASC,
+  CASE WHEN @sort_key::text = 'username' AND @sort_dir::text <> 'asc' THEN u.username END DESC,
+  CASE WHEN @sort_key::text = 'username' AND @sort_dir::text = 'asc' THEN u.username END ASC,
+  CASE WHEN @sort_key::text = 'guide' AND @sort_dir::text <> 'asc' THEN COALESCE(c.title, '') END DESC,
+  CASE WHEN @sort_key::text = 'guide' AND @sort_dir::text = 'asc' THEN COALESCE(c.title, '') END ASC,
+  CASE WHEN @sort_key::text = 'item_key' AND @sort_dir::text <> 'asc' THEN cp.item_key END DESC,
+  CASE WHEN @sort_key::text = 'item_key' AND @sort_dir::text = 'asc' THEN cp.item_key END ASC,
+  CASE WHEN @sort_key::text = 'completed' AND @sort_dir::text <> 'asc' THEN cp.completed END DESC,
+  CASE WHEN @sort_key::text = 'completed' AND @sort_dir::text = 'asc' THEN cp.completed END ASC,
+  CASE WHEN (@sort_key::text = 'updated_at' OR @sort_key::text = '') AND @sort_dir::text <> 'asc' THEN cp.updated_at END DESC,
+  CASE WHEN (@sort_key::text = 'updated_at' OR @sort_key::text = '') AND @sort_dir::text = 'asc' THEN cp.updated_at END ASC,
+  cp.id ASC
+LIMIT @limit_rows OFFSET @offset_rows;
+
+-- name: AdminCountChecklistProgressFiltered :one
+SELECT COUNT(*)
+FROM checklist_progress cp
+JOIN users u ON u.id = cp.user_id
+LEFT JOIN contents c ON c.id = cp.guide_id
+WHERE cp.list_type = 'visa'
+ AND (@guide_id::uuid IS NULL OR cp.guide_id = @guide_id)
+ AND (@user_id::uuid IS NULL OR cp.user_id = @user_id)
+ AND (@q::text = '' OR u.username ILIKE '%' || @q || '%'
+      OR u.email ILIKE '%' || @q || '%'
+      OR cp.item_key ILIKE '%' || @q || '%'
+      OR c.title ILIKE '%' || @q || '%');
+
+-- name: AdminProgressGuideIDsPage :many
+SELECT cp.guide_id
+FROM checklist_progress cp
+WHERE cp.list_type = 'visa'
+GROUP BY cp.guide_id
+ORDER BY COUNT(DISTINCT cp.user_id) DESC, cp.guide_id
+LIMIT @limit_rows OFFSET @offset_rows;
+
+-- name: AdminProgressGuideCount :one
+SELECT COUNT(DISTINCT guide_id) FROM checklist_progress WHERE list_type = 'visa';
+
+-- name: AdminProgressPairs :many
+SELECT cp.guide_id, cp.user_id,
+       COALESCE(ARRAY_AGG(cp.item_key) FILTER (WHERE cp.completed), '{}')::text[] AS done_keys
+FROM checklist_progress cp
+WHERE cp.list_type = 'visa' AND cp.guide_id = ANY(@guide_ids::uuid[])
+GROUP BY cp.guide_id, cp.user_id;
+
+-- name: ChecklistGuideTitles :many
+SELECT c.id, c.title, CAST(c.deleted_at IS NOT NULL OR c.status <> 'published' AS boolean) AS deleted
+FROM contents c
+WHERE c.id = ANY(@guide_ids::uuid[]);
