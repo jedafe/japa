@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgtype"
 	"time"
 
 	"github.com/jedafe/japa/internal/db/gen"
@@ -44,14 +45,7 @@ func (s *Service) getSettingInt(ctx context.Context, key string, fallback int) i
 func (s *Service) scanFailedLoginSpike(ctx context.Context) error {
 	oneHourAgo := time.Now().Add(-1 * time.Hour)
 
-	var count int64
-
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM audit_logs
-		WHERE action_type = 'auth.login_failed'
-		  AND created_at >= $1
-	`, oneHourAgo).Scan(&count)
+	count, err := gen.New(s.db.Reader).CountRecentFailedLogins(ctx, pgtype.Timestamptz{Time: oneHourAgo, Valid: true})
 	if err != nil {
 		return fmt.Errorf("counting failed logins: %w", err)
 	}
@@ -84,15 +78,7 @@ func (s *Service) scanFailedLoginSpike(ctx context.Context) error {
 // previous security_scan_results findings (which was circular).
 // BUG-003 fix: threshold read from system_settings 'security.scan.sla_breach_threshold'.
 func (s *Service) scanSLABreachCount(ctx context.Context) error {
-	var count int64
-
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM tickets
-		WHERE sla_breach_at IS NOT NULL
-		  AND sla_breach_at < now()
-		  AND status NOT IN ('resolved', 'closed')
-	`).Scan(&count)
+	count, err := gen.New(s.db.Reader).CountSLABreaches(ctx)
 	if err != nil {
 		return fmt.Errorf("counting SLA breaches: %w", err)
 	}
@@ -121,14 +107,7 @@ func (s *Service) scanSLABreachCount(ctx context.Context) error {
 // scanStaleTokens checks for refresh tokens older than 30 days.
 // BUG-003 fix: threshold read from system_settings 'security.scan.stale_tokens_threshold'.
 func (s *Service) scanStaleTokens(ctx context.Context) error {
-	var count int64
-
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM refresh_tokens
-		WHERE created_at < now() - interval '30 days'
-		  AND revoked_at IS NULL
-	`).Scan(&count)
+	count, err := gen.New(s.db.Reader).CountStaleRefreshTokens(ctx)
 	if err != nil {
 		// Table may not exist or have different schema — treat as non-fatal.
 		return nil //nolint:nilerr // intentional: degradable security check
@@ -158,14 +137,7 @@ func (s *Service) scanStaleTokens(ctx context.Context) error {
 // scanUnverifiedUsers checks for users who haven't verified their email.
 // BUG-003 fix: threshold read from system_settings 'security.scan.unverified_users_threshold'.
 func (s *Service) scanUnverifiedUsers(ctx context.Context) error {
-	var count int64
-
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM users
-		WHERE email_verified_at IS NULL
-		  AND created_at < now() - interval '7 days'
-	`).Scan(&count)
+	count, err := gen.New(s.db.Reader).CountUnverifiedUsers(ctx)
 	if err != nil {
 		return nil //nolint:nilerr // table may not exist
 	}
@@ -195,20 +167,13 @@ func (s *Service) scanUnverifiedUsers(ctx context.Context) error {
 // BUG-003 fix: recommended min length read from system_settings
 // 'security.scan.min_password_length' (defaults to 8).
 func (s *Service) scanWeakPasswordSettings(ctx context.Context) error {
-	var minLength int
-
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT COALESCE(
-			(SELECT value::int FROM system_settings WHERE key = 'auth.password.min_length'),
-			8
-		)
-	`).Scan(&minLength)
+	minLength, err := gen.New(s.db.Reader).GetPasswordMinLengthSetting(ctx)
 	if err != nil {
 		return nil //nolint:nilerr // weak password check is best-effort
 	}
 
 	recommended := s.getSettingInt(ctx, "security.scan.min_password_length", defaultMinPasswordLength)
-	if minLength < recommended {
+	if int(minLength) < recommended {
 		meta, _ := json.Marshal(map[string]any{
 			"min_length":  minLength,
 			"recommended": recommended,
@@ -231,14 +196,7 @@ func (s *Service) scanWeakPasswordSettings(ctx context.Context) error {
 // scanExcessiveAPIKeys checks for API keys without expiration.
 // BUG-003 fix: threshold read from system_settings 'security.scan.excessive_api_keys_threshold'.
 func (s *Service) scanExcessiveAPIKeys(ctx context.Context) error {
-	var count int64
-
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM api_keys
-		WHERE status = 'active'
-		  AND expires_at IS NULL
-	`).Scan(&count)
+	count, err := gen.New(s.db.Reader).CountNeverExpiringAPIKeys(ctx)
 	if err != nil {
 		return nil //nolint:nilerr // api key scan is best-effort
 	}
