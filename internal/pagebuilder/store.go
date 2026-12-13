@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -25,6 +26,36 @@ func NewStore(database *db.DB) *Store {
 	}
 }
 
+// uuidPtr maps the generated nullable-uuid shape (Valid flag) onto the
+// domain pointer shape — NULL becomes nil exactly as the direct scan did.
+func uuidPtr(u pgtype.UUID) *pgtype.UUID {
+	if !u.Valid {
+		return nil
+	}
+
+	return &u
+}
+
+// uuidVal is the inverse of uuidPtr for write params: a nil pointer writes
+// SQL NULL through the invalid zero value.
+func uuidVal(u *pgtype.UUID) pgtype.UUID {
+	if u == nil {
+		return pgtype.UUID{}
+	}
+
+	return *u
+}
+
+// tstzPtr maps the generated nullable-timestamptz shape onto the domain
+// pointer shape.
+func tstzPtr(t pgtype.Timestamptz) *pgtype.Timestamptz {
+	if !t.Valid {
+		return nil
+	}
+
+	return &t
+}
+
 // ---------------------------------------------------------------------------
 // Blocks CRUD
 // ---------------------------------------------------------------------------
@@ -39,47 +70,22 @@ func (s *Store) ListBlocks(ctx context.Context, q, orderBy string, page, limit i
 		offset = 0
 	}
 
-	rows, err := s.reader.Query(ctx, `
-		SELECT id, name, slug, category, component,
-		       COALESCE(default_config, '{}'::jsonb),
-		       COALESCE(config_schema, '{}'::jsonb),
-		       preview_image, is_system, is_enabled, created_at, updated_at
-		FROM pagebuilder_blocks
-		WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR category ILIKE '%' || $1 || '%')
-		ORDER BY `+orderBy+`
-		LIMIT $2 OFFSET $3
-	`, q, limit, offset)
+	genRows, err := gen.New(s.reader).ListPagebuilderBlocks(ctx, gen.ListPagebuilderBlocksParams{
+		Q:          q,
+		SortKey:    orderBy,
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing blocks: %w", err)
 	}
-	defer rows.Close()
 
-	var blocks []Block
-	blocks = make([]Block, 0)
-
-	for rows.Next() {
-		var b Block
-		if err := rows.Scan(
-			&b.ID, &b.Name, &b.Slug, &b.Category, &b.Component,
-			&b.DefaultConfig, &b.ConfigSchema,
-			&b.PreviewImage, &b.IsSystem, &b.IsEnabled, &b.CreatedAt, &b.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scanning block: %w", err)
-		}
-
-		blocks = append(blocks, b)
+	blocks := make([]Block, 0, len(genRows))
+	for _, gr := range genRows {
+		blocks = append(blocks, blockRowFromGen(gr))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-
-	var total int64
-
-	err = s.reader.QueryRow(ctx, `
-		SELECT COUNT(*) FROM pagebuilder_blocks
-		WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR category ILIKE '%' || $1 || '%')
-	`, q).Scan(&total)
+	total, err := gen.New(s.reader).CountPagebuilderBlocks(ctx, q)
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting blocks: %w", err)
 	}
@@ -87,27 +93,36 @@ func (s *Store) ListBlocks(ctx context.Context, q, orderBy string, page, limit i
 	return blocks, total, nil
 }
 
+// blockRowFromGen collapses the row mapping shared by every block projection.
+// Field-for-field identity — the gen rows scan the same COALESCE-armed
+// column list the inline scan read.
+type blockGenRow = gen.PagebuilderBlock
+
+func blockRowFromGen(gr blockGenRow) Block {
+	return Block{
+		ID:            gr.ID,
+		Name:          gr.Name,
+		Slug:          gr.Slug,
+		Category:      gr.Category,
+		Component:     gr.Component,
+		DefaultConfig: gr.DefaultConfig,
+		ConfigSchema:  gr.ConfigSchema,
+		PreviewImage:  gr.PreviewImage,
+		IsSystem:      gr.IsSystem,
+		IsEnabled:     gr.IsEnabled,
+		CreatedAt:     gr.CreatedAt,
+		UpdatedAt:     gr.UpdatedAt,
+	}
+}
+
 // GetBlock returns a single block by ID, scoped to the platform.
 func (s *Store) GetBlock(ctx context.Context, id pgtype.UUID) (Block, error) {
-	var b Block
-
-	err := s.reader.QueryRow(ctx, `
-		SELECT id, name, slug, category, component,
-		       COALESCE(default_config, '{}'::jsonb),
-		       COALESCE(config_schema, '{}'::jsonb),
-		       preview_image, is_system, is_enabled, created_at, updated_at
-		FROM pagebuilder_blocks
-		WHERE id = $1
-	`, id).Scan(
-		&b.ID, &b.Name, &b.Slug, &b.Category, &b.Component,
-		&b.DefaultConfig, &b.ConfigSchema,
-		&b.PreviewImage, &b.IsSystem, &b.IsEnabled, &b.CreatedAt, &b.UpdatedAt,
-	)
+	gr, err := gen.New(s.reader).GetPagebuilderBlock(ctx, id)
 	if err != nil {
 		return Block{}, fmt.Errorf("getting block: %w", err)
 	}
 
-	return b, nil
+	return blockRowFromGen(blockGenRow(gr)), nil
 }
 
 // CreateBlock inserts a new block row.
@@ -122,24 +137,21 @@ func (s *Store) CreateBlock(ctx context.Context, input CreateBlockInput) (Block,
 		configSchema = json.RawMessage(`{}`)
 	}
 
-	var b Block
-
-	err := s.writer.QueryRow(ctx, `
-		INSERT INTO pagebuilder_blocks (name, slug, category, component, default_config, config_schema, preview_image, is_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, name, slug, category, component,
-		          COALESCE(default_config, '{}'::jsonb),
-		          COALESCE(config_schema, '{}'::jsonb),
-		          preview_image, is_system, is_enabled, created_at, updated_at
-	`, input.Name, input.Slug, input.Category, input.Component, defaultConfig, configSchema, input.PreviewImage, input.IsEnabled).Scan(
-		&b.ID, &b.Name, &b.Slug, &b.Category, &b.Component,
-		&b.DefaultConfig, &b.ConfigSchema,
-		&b.PreviewImage, &b.IsSystem, &b.IsEnabled, &b.CreatedAt, &b.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).InsertPagebuilderBlock(ctx, gen.InsertPagebuilderBlockParams{
+		Name:          input.Name,
+		Slug:          input.Slug,
+		Category:      input.Category,
+		Component:     input.Component,
+		DefaultConfig: defaultConfig,
+		ConfigSchema:  configSchema,
+		PreviewImage:  input.PreviewImage,
+		IsEnabled:     input.IsEnabled,
+	})
 	if err != nil {
 		return Block{}, fmt.Errorf("creating block: %w", err)
 	}
 
-	return b, nil
+	return blockRowFromGen(blockGenRow(gr)), nil
 }
 
 // UpdateBlock updates an existing block row.
@@ -154,41 +166,32 @@ func (s *Store) UpdateBlock(ctx context.Context, id pgtype.UUID, input UpdateBlo
 		configSchema = json.RawMessage(`{}`)
 	}
 
-	var b Block
-
-	err := s.writer.QueryRow(ctx, `
-		UPDATE pagebuilder_blocks
-		SET name = $2, slug = $3, category = $4, component = $5,
-		    default_config = $6, config_schema = $7, preview_image = $8,
-		    is_enabled = $9, updated_at = now()
-		WHERE id = $1
-		RETURNING id, name, slug, category, component,
-		          COALESCE(default_config, '{}'::jsonb),
-		          COALESCE(config_schema, '{}'::jsonb),
-		          preview_image, is_system, is_enabled, created_at, updated_at
-	`, id, input.Name, input.Slug, input.Category, input.Component, defaultConfig, configSchema, input.PreviewImage, input.IsEnabled).Scan(
-		&b.ID, &b.Name, &b.Slug, &b.Category, &b.Component,
-		&b.DefaultConfig, &b.ConfigSchema,
-		&b.PreviewImage, &b.IsSystem, &b.IsEnabled, &b.CreatedAt, &b.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).UpdatePagebuilderBlock(ctx, gen.UpdatePagebuilderBlockParams{
+		Name:          input.Name,
+		Slug:          input.Slug,
+		Category:      input.Category,
+		Component:     input.Component,
+		DefaultConfig: defaultConfig,
+		ConfigSchema:  configSchema,
+		PreviewImage:  input.PreviewImage,
+		IsEnabled:     input.IsEnabled,
+		ID:            id,
+	})
 	if err != nil {
 		return Block{}, fmt.Errorf("updating block: %w", err)
 	}
 
-	return b, nil
+	return blockRowFromGen(blockGenRow(gr)), nil
 }
 
 // DeleteBlock removes a block row. System blocks cannot be deleted.
 func (s *Store) DeleteBlock(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.writer.Exec(ctx, `
-		DELETE FROM pagebuilder_blocks
-		WHERE id = $1 AND is_system = false
-	`, id)
+	affected, err := gen.New(s.writer).DeletePagebuilderBlock(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting block: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("%w: block not found or is a system block", errpkg.ErrForbidden)
 	}
 
@@ -198,6 +201,26 @@ func (s *Store) DeleteBlock(ctx context.Context, id pgtype.UUID) error {
 // ---------------------------------------------------------------------------
 // Templates CRUD
 // ---------------------------------------------------------------------------
+
+// templateRowFromGen collapses the shared template row mapping — nullable
+// uuids convert to the domain pointer shape.
+func templateRowFromGen(gr gen.ListPagebuilderTemplatesRow) Template {
+	return Template{
+		ID:               gr.ID,
+		Name:             gr.Name,
+		Slug:             gr.Slug,
+		Description:      gr.Description,
+		PageType:         gr.PageType,
+		Blocks:           gr.Blocks,
+		IsActive:         gr.IsActive,
+		ThumbnailMediaID: uuidPtr(gr.ThumbnailMediaID),
+		SchemaVersion:    gr.SchemaVersion,
+		IsSystem:         gr.IsSystem,
+		CreatedBy:        uuidPtr(gr.CreatedBy),
+		CreatedAt:        gr.CreatedAt,
+		UpdatedAt:        gr.UpdatedAt,
+	}
+}
 
 // ListTemplates returns a paginated list of templates for a platform,
 // optionally filtered by q, category (page_type), and isSystem
@@ -209,49 +232,28 @@ func (s *Store) ListTemplates(ctx context.Context, q, category string, isSystem 
 		offset = 0
 	}
 
-	rows, err := s.reader.Query(ctx, `
-		SELECT id, name, slug, description, page_type,
-		       COALESCE(blocks, '[]'::jsonb),
-		       is_active, thumbnail_media_id, schema_version, is_system, created_by, created_at, updated_at
-		FROM pagebuilder_templates
-		WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%')
-		  AND ($2 = '' OR page_type = $2)
-		  AND ($3::boolean IS NULL OR is_system = $3)
-		ORDER BY `+orderBy+`
-		LIMIT $4 OFFSET $5
-	`, q, category, isSystem, limit, offset)
+	genRows, err := gen.New(s.reader).ListPagebuilderTemplates(ctx, gen.ListPagebuilderTemplatesParams{
+		Q:          q,
+		Category:   category,
+		IsSystem:   isSystem,
+		SortKey:    orderBy,
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing templates: %w", err)
 	}
-	defer rows.Close()
 
-	var templates []Template
-	templates = make([]Template, 0)
-
-	for rows.Next() {
-		var t Template
-		if err := rows.Scan(
-			&t.ID, &t.Name, &t.Slug, &t.Description, &t.PageType,
-			&t.Blocks, &t.IsActive, &t.ThumbnailMediaID, &t.SchemaVersion, &t.IsSystem, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scanning template: %w", err)
-		}
-
-		templates = append(templates, t)
+	templates := make([]Template, 0, len(genRows))
+	for _, gr := range genRows {
+		templates = append(templates, templateRowFromGen(gr))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-
-	var total int64
-
-	err = s.reader.QueryRow(ctx, `
-		SELECT COUNT(*) FROM pagebuilder_templates
-		WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%')
-		  AND ($2 = '' OR page_type = $2)
-		  AND ($3::boolean IS NULL OR is_system = $3)
-	`, q, category, isSystem).Scan(&total)
+	total, err := gen.New(s.reader).CountPagebuilderTemplates(ctx, gen.CountPagebuilderTemplatesParams{
+		Q:        q,
+		Category: category,
+		IsSystem: isSystem,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting templates: %w", err)
 	}
@@ -261,23 +263,12 @@ func (s *Store) ListTemplates(ctx context.Context, q, category string, isSystem 
 
 // GetTemplate returns a single template by ID, scoped to the platform.
 func (s *Store) GetTemplate(ctx context.Context, id pgtype.UUID) (Template, error) {
-	var t Template
-
-	err := s.reader.QueryRow(ctx, `
-		SELECT id, name, slug, description, page_type,
-		       COALESCE(blocks, '[]'::jsonb),
-		       is_active, thumbnail_media_id, schema_version, is_system, created_by, created_at, updated_at
-		FROM pagebuilder_templates
-		WHERE id = $1
-	`, id).Scan(
-		&t.ID, &t.Name, &t.Slug, &t.Description, &t.PageType,
-		&t.Blocks, &t.IsActive, &t.ThumbnailMediaID, &t.SchemaVersion, &t.IsSystem, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
-	)
+	gr, err := gen.New(s.reader).GetPagebuilderTemplate(ctx, id)
 	if err != nil {
 		return Template{}, fmt.Errorf("getting template: %w", err)
 	}
 
-	return t, nil
+	return templateRowFromGen(gen.ListPagebuilderTemplatesRow(gr)), nil
 }
 
 // CreateTemplate inserts a new template row.
@@ -287,22 +278,21 @@ func (s *Store) CreateTemplate(ctx context.Context, input CreateTemplateInput) (
 		blocks = json.RawMessage(`[]`)
 	}
 
-	var t Template
-
-	err := s.writer.QueryRow(ctx, `
-		INSERT INTO pagebuilder_templates (name, slug, description, page_type, blocks, is_active, thumbnail_media_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, name, slug, description, page_type,
-		          COALESCE(blocks, '[]'::jsonb),
-		          is_active, thumbnail_media_id, schema_version, is_system, created_by, created_at, updated_at
-	`, input.Name, input.Slug, input.Description, input.PageType, blocks, input.IsActive, input.ThumbnailMediaID, input.CreatedBy).Scan(
-		&t.ID, &t.Name, &t.Slug, &t.Description, &t.PageType,
-		&t.Blocks, &t.IsActive, &t.ThumbnailMediaID, &t.SchemaVersion, &t.IsSystem, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).InsertPagebuilderTemplate(ctx, gen.InsertPagebuilderTemplateParams{
+		Name:             input.Name,
+		Slug:             input.Slug,
+		Description:      input.Description,
+		PageType:         input.PageType,
+		Blocks:           blocks,
+		IsActive:         input.IsActive,
+		ThumbnailMediaID: uuidVal(input.ThumbnailMediaID),
+		CreatedBy:        uuidVal(input.CreatedBy),
+	})
 	if err != nil {
 		return Template{}, fmt.Errorf("creating template: %w", err)
 	}
 
-	return t, nil
+	return templateRowFromGen(gen.ListPagebuilderTemplatesRow(gr)), nil
 }
 
 // UpdateTemplate updates an existing template row.
@@ -312,41 +302,31 @@ func (s *Store) UpdateTemplate(ctx context.Context, id pgtype.UUID, input Update
 		blocks = json.RawMessage(`[]`)
 	}
 
-	var t Template
-
-	err := s.writer.QueryRow(ctx, `
-		UPDATE pagebuilder_templates
-		SET name = $2, slug = $3, description = $4, page_type = $5,
-		    blocks = $6,
-		    is_active = COALESCE($7, is_active),
-		    thumbnail_media_id = COALESCE($8, thumbnail_media_id),
-		    updated_at = now()
-		WHERE id = $1
-		RETURNING id, name, slug, description, page_type,
-		          COALESCE(blocks, '[]'::jsonb),
-		          is_active, thumbnail_media_id, schema_version, is_system, created_by, created_at, updated_at
-	`, id, input.Name, input.Slug, input.Description, input.PageType, blocks, input.IsActive, input.ThumbnailMediaID).Scan(
-		&t.ID, &t.Name, &t.Slug, &t.Description, &t.PageType,
-		&t.Blocks, &t.IsActive, &t.ThumbnailMediaID, &t.SchemaVersion, &t.IsSystem, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).UpdatePagebuilderTemplate(ctx, gen.UpdatePagebuilderTemplateParams{
+		Name:             input.Name,
+		Slug:             input.Slug,
+		Description:      input.Description,
+		PageType:         input.PageType,
+		Blocks:           blocks,
+		IsActive:         input.IsActive,
+		ThumbnailMediaID: uuidVal(input.ThumbnailMediaID),
+		ID:               id,
+	})
 	if err != nil {
 		return Template{}, fmt.Errorf("updating template: %w", err)
 	}
 
-	return t, nil
+	return templateRowFromGen(gen.ListPagebuilderTemplatesRow(gr)), nil
 }
 
 // DeleteTemplate removes a template row. System templates cannot be deleted.
 func (s *Store) DeleteTemplate(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.writer.Exec(ctx, `
-		DELETE FROM pagebuilder_templates
-		WHERE id = $1 AND is_system = false
-	`, id)
+	affected, err := gen.New(s.writer).DeletePagebuilderTemplate(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting template: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("%w: template not found or is a system template", errpkg.ErrForbidden)
 	}
 
@@ -357,6 +337,21 @@ func (s *Store) DeleteTemplate(ctx context.Context, id pgtype.UUID) error {
 // Themes CRUD
 // ---------------------------------------------------------------------------
 
+func themeRowFromGen(gr gen.PagebuilderTheme) Theme {
+	return Theme{
+		ID:          gr.ID,
+		Name:        gr.Name,
+		Slug:        gr.Slug,
+		Description: gr.Description,
+		Colors:      gr.Colors,
+		Typography:  gr.Typography,
+		Spacing:     gr.Spacing,
+		IsDefault:   gr.IsDefault,
+		CreatedAt:   gr.CreatedAt,
+		UpdatedAt:   gr.UpdatedAt,
+	}
+}
+
 // ListThemes returns a paginated list of themes for a platform, ordered by
 // the whitelisted orderBy fragment ("col ASC|DESC").
 func (s *Store) ListThemes(ctx context.Context, q, orderBy string, page, limit int32) ([]Theme, int64, error) {
@@ -365,48 +360,22 @@ func (s *Store) ListThemes(ctx context.Context, q, orderBy string, page, limit i
 		offset = 0
 	}
 
-	rows, err := s.reader.Query(ctx, `
-		SELECT id, name, slug, description,
-		       COALESCE(colors, '{}'::jsonb),
-		       COALESCE(typography, '{}'::jsonb),
-		       COALESCE(spacing, '{}'::jsonb),
-		       is_default, created_at, updated_at
-		FROM pagebuilder_themes
-		WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%')
-		ORDER BY `+orderBy+`
-		LIMIT $2 OFFSET $3
-	`, q, limit, offset)
+	genRows, err := gen.New(s.reader).ListPagebuilderThemes(ctx, gen.ListPagebuilderThemesParams{
+		Q:          q,
+		SortKey:    orderBy,
+		OffsetRows: offset,
+		LimitRows:  limit,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing themes: %w", err)
 	}
-	defer rows.Close()
 
-	var themes []Theme
-	themes = make([]Theme, 0)
-
-	for rows.Next() {
-		var t Theme
-		if err := rows.Scan(
-			&t.ID, &t.Name, &t.Slug, &t.Description,
-			&t.Colors, &t.Typography, &t.Spacing,
-			&t.IsDefault, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scanning theme: %w", err)
-		}
-
-		themes = append(themes, t)
+	themes := make([]Theme, 0, len(genRows))
+	for _, gr := range genRows {
+		themes = append(themes, themeRowFromGen(gr))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-
-	var total int64
-
-	err = s.reader.QueryRow(ctx, `
-		SELECT COUNT(*) FROM pagebuilder_themes
-		WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%')
-	`, q).Scan(&total)
+	total, err := gen.New(s.reader).CountPagebuilderThemes(ctx, q)
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting themes: %w", err)
 	}
@@ -416,26 +385,12 @@ func (s *Store) ListThemes(ctx context.Context, q, orderBy string, page, limit i
 
 // GetTheme returns a single theme by ID, scoped to the platform.
 func (s *Store) GetTheme(ctx context.Context, id pgtype.UUID) (Theme, error) {
-	var t Theme
-
-	err := s.reader.QueryRow(ctx, `
-		SELECT id, name, slug, description,
-		       COALESCE(colors, '{}'::jsonb),
-		       COALESCE(typography, '{}'::jsonb),
-		       COALESCE(spacing, '{}'::jsonb),
-		       is_default, created_at, updated_at
-		FROM pagebuilder_themes
-		WHERE id = $1
-	`, id).Scan(
-		&t.ID, &t.Name, &t.Slug, &t.Description,
-		&t.Colors, &t.Typography, &t.Spacing,
-		&t.IsDefault, &t.CreatedAt, &t.UpdatedAt,
-	)
+	gr, err := gen.New(s.reader).GetPagebuilderTheme(ctx, id)
 	if err != nil {
 		return Theme{}, fmt.Errorf("getting theme: %w", err)
 	}
 
-	return t, nil
+	return themeRowFromGen(gr), nil
 }
 
 // CreateTheme inserts a new theme row.
@@ -455,25 +410,20 @@ func (s *Store) CreateTheme(ctx context.Context, input CreateThemeInput) (Theme,
 		spacing = json.RawMessage(`{}`)
 	}
 
-	var t Theme
-
-	err := s.writer.QueryRow(ctx, `
-		INSERT INTO pagebuilder_themes (name, slug, description, colors, typography, spacing, is_default) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id, name, slug, description,
-		          COALESCE(colors, '{}'::jsonb),
-		          COALESCE(typography, '{}'::jsonb),
-		          COALESCE(spacing, '{}'::jsonb),
-		          is_default, created_at, updated_at
-	`, input.Name, input.Slug, input.Description, colors, typography, spacing, input.IsDefault).Scan(
-		&t.ID, &t.Name, &t.Slug, &t.Description,
-		&t.Colors, &t.Typography, &t.Spacing,
-		&t.IsDefault, &t.CreatedAt, &t.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).InsertPagebuilderTheme(ctx, gen.InsertPagebuilderThemeParams{
+		Name:        input.Name,
+		Slug:        input.Slug,
+		Description: input.Description,
+		Colors:      colors,
+		Typography:  typography,
+		Spacing:     spacing,
+		IsDefault:   input.IsDefault,
+	})
 	if err != nil {
 		return Theme{}, fmt.Errorf("creating theme: %w", err)
 	}
 
-	return t, nil
+	return themeRowFromGen(gr), nil
 }
 
 // UpdateTheme updates an existing theme row.
@@ -493,41 +443,31 @@ func (s *Store) UpdateTheme(ctx context.Context, id pgtype.UUID, input UpdateThe
 		spacing = json.RawMessage(`{}`)
 	}
 
-	var t Theme
-
-	err := s.writer.QueryRow(ctx, `
-		UPDATE pagebuilder_themes
-		SET name = $2, slug = $3, description = $4, colors = $5,
-		    typography = $6, spacing = $7, is_default = $8, updated_at = now()
-		WHERE id = $1
-		RETURNING id, name, slug, description,
-		          COALESCE(colors, '{}'::jsonb),
-		          COALESCE(typography, '{}'::jsonb),
-		          COALESCE(spacing, '{}'::jsonb),
-		          is_default, created_at, updated_at
-	`, id, input.Name, input.Slug, input.Description, colors, typography, spacing, input.IsDefault).Scan(
-		&t.ID, &t.Name, &t.Slug, &t.Description,
-		&t.Colors, &t.Typography, &t.Spacing,
-		&t.IsDefault, &t.CreatedAt, &t.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).UpdatePagebuilderTheme(ctx, gen.UpdatePagebuilderThemeParams{
+		Name:        input.Name,
+		Slug:        input.Slug,
+		Description: input.Description,
+		Colors:      colors,
+		Typography:  typography,
+		Spacing:     spacing,
+		IsDefault:   input.IsDefault,
+		ID:          id,
+	})
 	if err != nil {
 		return Theme{}, fmt.Errorf("updating theme: %w", err)
 	}
 
-	return t, nil
+	return themeRowFromGen(gr), nil
 }
 
 // DeleteTheme removes a theme row.
 func (s *Store) DeleteTheme(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.writer.Exec(ctx, `
-		DELETE FROM pagebuilder_themes
-		WHERE id = $1
-	`, id)
+	affected, err := gen.New(s.writer).DeletePagebuilderTheme(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting theme: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("%w: theme not found", errpkg.ErrNotFound)
 	}
 
@@ -544,21 +484,18 @@ func (s *Store) SetDefaultTheme(ctx context.Context, id pgtype.UUID) error {
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE pagebuilder_themes SET is_default = false 
-	`); err != nil {
+	q := gen.New(tx)
+
+	if err := q.ClearPagebuilderDefaultThemes(ctx); err != nil {
 		return fmt.Errorf("clearing default themes: %w", err)
 	}
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE pagebuilder_themes SET is_default = true, updated_at = now()
-		WHERE id = $1
-	`, id)
+	affected, err := q.SetPagebuilderDefaultTheme(ctx, id)
 	if err != nil {
 		return fmt.Errorf("setting default theme: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("%w: theme not found", errpkg.ErrNotFound)
 	}
 
@@ -568,6 +505,25 @@ func (s *Store) SetDefaultTheme(ctx context.Context, id pgtype.UUID) error {
 // ---------------------------------------------------------------------------
 // Pages CRUD
 // ---------------------------------------------------------------------------
+
+func pageRowFromGen(gr gen.ListPagesRow) Page {
+	return Page{
+		ID:          gr.ID,
+		Title:       gr.Title,
+		Slug:        gr.Slug,
+		Description: gr.Description,
+		TemplateID:  uuidPtr(gr.TemplateID),
+		ThemeID:     uuidPtr(gr.ThemeID),
+		Blocks:      gr.Blocks,
+		Meta:        gr.Meta,
+		Status:      gr.Status,
+		PageType:    gr.PageType,
+		PublishedAt: tstzPtr(gr.PublishedAt),
+		CreatedBy:   uuidPtr(gr.CreatedBy),
+		CreatedAt:   gr.CreatedAt,
+		UpdatedAt:   gr.UpdatedAt,
+	}
+}
 
 // PageListFilter narrows a ListPages query. Empty fields are ignored.
 type PageListFilter struct {
@@ -586,53 +542,30 @@ func (s *Store) ListPages(ctx context.Context, f PageListFilter, orderBy string,
 		offset = 0
 	}
 
-	rows, err := s.reader.Query(ctx, `
-		SELECT id, title, slug, description, template_id, theme_id,
-		       COALESCE(blocks, '[]'::jsonb),
-		       COALESCE(meta, '{}'::jsonb),
-		       status, page_type, published_at, created_by, created_at, updated_at
-		FROM pages
-		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%')
-		  AND ($2 = '' OR page_type = $2)
-		  AND ($3 = '' OR slug = $3)
-		  AND ($4 = '' OR status = $4)
-		ORDER BY `+orderBy+`
-		LIMIT $5 OFFSET $6
-	`, f.Q, f.PageType, f.Slug, f.Status, limit, offset)
+	genRows, err := gen.New(s.reader).ListPages(ctx, gen.ListPagesParams{
+		Q:              f.Q,
+		PageTypeFilter: f.PageType,
+		SlugFilter:     f.Slug,
+		StatusFilter:   f.Status,
+		SortKey:        orderBy,
+		OffsetRows:     offset,
+		LimitRows:      limit,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing pages: %w", err)
 	}
-	defer rows.Close()
 
-	var pages []Page
-	pages = make([]Page, 0)
-
-	for rows.Next() {
-		var p Page
-		if err := rows.Scan(
-			&p.ID, &p.Title, &p.Slug, &p.Description,
-			&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-			&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scanning page: %w", err)
-		}
-
-		pages = append(pages, p)
+	pages := make([]Page, 0, len(genRows))
+	for _, gr := range genRows {
+		pages = append(pages, pageRowFromGen(gr))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-
-	var total int64
-
-	err = s.reader.QueryRow(ctx, `
-		SELECT COUNT(*) FROM pages
-		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR slug ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%')
-		  AND ($2 = '' OR page_type = $2)
-		  AND ($3 = '' OR slug = $3)
-		  AND ($4 = '' OR status = $4)
-	`, f.Q, f.PageType, f.Slug, f.Status).Scan(&total)
+	total, err := gen.New(s.reader).CountPages(ctx, gen.CountPagesParams{
+		Q:              f.Q,
+		PageTypeFilter: f.PageType,
+		SlugFilter:     f.Slug,
+		StatusFilter:   f.Status,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting pages: %w", err)
 	}
@@ -642,93 +575,43 @@ func (s *Store) ListPages(ctx context.Context, f PageListFilter, orderBy string,
 
 // ListPublishedPages returns published pages for public consumption.
 func (s *Store) ListPublishedPages(ctx context.Context) ([]Page, error) {
-	rows, err := s.reader.Query(ctx, `
-		SELECT id, title, slug, description, template_id, theme_id,
-		       COALESCE(blocks, '[]'::jsonb),
-		       COALESCE(meta, '{}'::jsonb),
-		       status, page_type, published_at, created_by, created_at, updated_at
-		FROM pages
-		WHERE status = 'published' AND page_type IN ('page', 'landing', 'about', 'service', 'event', 'custom')
-		ORDER BY created_at DESC
-	`)
+	genRows, err := gen.New(s.reader).ListPublishedPages(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing published pages: %w", err)
 	}
-	defer rows.Close()
 
-	var pages []Page
-	pages = make([]Page, 0)
-
-	for rows.Next() {
-		var p Page
-		if err := rows.Scan(
-			&p.ID, &p.Title, &p.Slug, &p.Description,
-			&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-			&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scanning page: %w", err)
-		}
-
-		pages = append(pages, p)
+	pages := make([]Page, 0, len(genRows))
+	for _, gr := range genRows {
+		pages = append(pages, pageRowFromGen(gen.ListPagesRow(gr)))
 	}
 
-	return pages, rows.Err()
+	return pages, nil
 }
 
 // GetPage returns a single page by ID, scoped to the platform.
 func (s *Store) GetPage(ctx context.Context, id pgtype.UUID) (Page, error) {
-	var p Page
-
-	err := s.reader.QueryRow(ctx, `
-		SELECT id, title, slug, description, template_id, theme_id,
-		       COALESCE(blocks, '[]'::jsonb),
-		       COALESCE(meta, '{}'::jsonb),
-		       status, page_type, published_at, created_by, created_at, updated_at
-		FROM pages
-		WHERE id = $1
-	`, id).Scan(
-		&p.ID, &p.Title, &p.Slug, &p.Description,
-		&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-		&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-	)
+	gr, err := gen.New(s.reader).GetPage(ctx, id)
 	if err != nil {
 		return Page{}, fmt.Errorf("getting page: %w", err)
 	}
 
-	return p, nil
+	return pageRowFromGen(gen.ListPagesRow(gr)), nil
 }
 
 // GetPageBySlug returns a published page by slug for public consumption.
 func (s *Store) GetPageBySlug(ctx context.Context, slug string) (Page, error) {
-	var p Page
-
-	err := s.reader.QueryRow(ctx, `
-		SELECT id, title, slug, description, template_id, theme_id,
-		       COALESCE(blocks, '[]'::jsonb),
-		       COALESCE(meta, '{}'::jsonb),
-		       status, page_type, published_at, created_by, created_at, updated_at
-		FROM pages
-		WHERE slug = $1 AND status = 'published' AND page_type IN ('page', 'landing', 'about', 'service', 'event', 'custom')
-	`, slug).Scan(
-		&p.ID, &p.Title, &p.Slug, &p.Description,
-		&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-		&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-	)
+	gr, err := gen.New(s.reader).GetPublishedPageBySlug(ctx, slug)
 	if err != nil {
 		return Page{}, fmt.Errorf("getting page by slug: %w", err)
 	}
 
-	return p, nil
+	return pageRowFromGen(gen.ListPagesRow(gr)), nil
 }
 
 // SlugExists reports whether any page (any status) already uses slug for this
 // platform. Used by DuplicatePage to derive a unique slug for the copy.
 func (s *Store) SlugExists(ctx context.Context, slug string) (bool, error) {
-	var exists bool
-
-	err := s.reader.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM pages WHERE slug = $1)
-	`, slug).Scan(&exists)
+	exists, err := gen.New(s.reader).PageSlugExists(ctx, slug)
 	if err != nil {
 		return false, fmt.Errorf("checking slug existence: %w", err)
 	}
@@ -758,24 +641,23 @@ func (s *Store) CreatePage(ctx context.Context, createdBy pgtype.UUID, input Cre
 		pageType = "page"
 	}
 
-	var p Page
-
-	err := s.writer.QueryRow(ctx, `
-		INSERT INTO pages (title, slug, description, template_id, theme_id, blocks, meta, status, page_type, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING id, title, slug, description, template_id, theme_id,
-		          COALESCE(blocks, '[]'::jsonb),
-		          COALESCE(meta, '{}'::jsonb),
-		          status, page_type, published_at, created_by, created_at, updated_at
-	`, input.Title, input.Slug, input.Description, input.TemplateID, input.ThemeID, blocks, meta, status, pageType, createdBy).Scan(
-		&p.ID, &p.Title, &p.Slug, &p.Description,
-		&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-		&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).InsertPage(ctx, gen.InsertPageParams{
+		Title:       input.Title,
+		Slug:        input.Slug,
+		Description: input.Description,
+		TemplateID:  uuidVal(input.TemplateID),
+		ThemeID:     uuidVal(input.ThemeID),
+		Blocks:      blocks,
+		Meta:        meta,
+		Status:      status,
+		PageType:    pageType,
+		CreatedBy:   createdBy,
+	})
 	if err != nil {
 		return Page{}, fmt.Errorf("creating page: %w", err)
 	}
 
-	return p, nil
+	return pageRowFromGen(gen.ListPagesRow(gr)), nil
 }
 
 // UpdatePage updates an existing page row.
@@ -785,57 +667,33 @@ func (s *Store) CreatePage(ctx context.Context, createdBy pgtype.UUID, input Cre
 // falls back to the existing column value; a non-nil RawMessage (including `[]`
 // or `{}`) overwrites. Ref: §16; §1.3 data-loss fix.
 func (s *Store) UpdatePage(ctx context.Context, id pgtype.UUID, input UpdatePageInput) (Page, error) {
-	var blocks any
-	if input.Blocks != nil {
-		blocks = input.Blocks
-	}
-
-	var meta any
-	if input.Meta != nil {
-		meta = input.Meta
-	}
-
-	var p Page
-
-	err := s.writer.QueryRow(ctx, `
-		UPDATE pages
-		SET title = COALESCE(NULLIF($2, ''), title),
-		    slug = COALESCE(NULLIF($3, ''), slug),
-		    description = COALESCE($4, description),
-		    template_id = COALESCE($5, template_id),
-		    theme_id = COALESCE($6, theme_id),
-		    blocks = COALESCE($7::jsonb, blocks),
-		    meta = COALESCE($8::jsonb, meta),
-		    status = COALESCE(NULLIF($9, ''), status),
-		    page_type = COALESCE(NULLIF($10, ''), page_type),
-		    updated_at = now()
-		WHERE id = $1
-		RETURNING id, title, slug, description, template_id, theme_id,
-		          COALESCE(blocks, '[]'::jsonb),
-		          COALESCE(meta, '{}'::jsonb),
-		          status, page_type, published_at, created_by, created_at, updated_at
-	`, id, input.Title, input.Slug, input.Description, input.TemplateID, input.ThemeID, blocks, meta, input.Status, input.PageType).Scan(
-		&p.ID, &p.Title, &p.Slug, &p.Description,
-		&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-		&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).UpdatePage(ctx, gen.UpdatePageParams{
+		Title:       input.Title,
+		Slug:        input.Slug,
+		Description: input.Description,
+		TemplateID:  uuidVal(input.TemplateID),
+		ThemeID:     uuidVal(input.ThemeID),
+		Blocks:      input.Blocks,
+		Meta:        input.Meta,
+		Status:      input.Status,
+		PageType:    input.PageType,
+		ID:          id,
+	})
 	if err != nil {
 		return Page{}, fmt.Errorf("updating page: %w", err)
 	}
 
-	return p, nil
+	return pageRowFromGen(gen.ListPagesRow(gr)), nil
 }
 
 // DeletePage removes a page row.
 func (s *Store) DeletePage(ctx context.Context, id pgtype.UUID) error {
-	tag, err := s.writer.Exec(ctx, `
-		DELETE FROM pages WHERE id = $1
-	`, id)
+	affected, err := gen.New(s.writer).DeletePage(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting page: %w", err)
 	}
 
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return fmt.Errorf("%w: page not found", errpkg.ErrNotFound)
 	}
 
@@ -844,48 +702,20 @@ func (s *Store) DeletePage(ctx context.Context, id pgtype.UUID) error {
 
 // PublishPage sets the page status to 'published' and stamps published_at.
 func (s *Store) PublishPage(ctx context.Context, id pgtype.UUID) (Page, error) {
-	var p Page
-
-	err := s.writer.QueryRow(ctx, `
-		UPDATE pages
-		SET status = 'published', published_at = now(), updated_at = now()
-		WHERE id = $1
-		RETURNING id, title, slug, description, template_id, theme_id,
-		          COALESCE(blocks, '[]'::jsonb),
-		          COALESCE(meta, '{}'::jsonb),
-		          status, page_type, published_at, created_by, created_at, updated_at
-	`, id).Scan(
-		&p.ID, &p.Title, &p.Slug, &p.Description,
-		&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-		&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).PublishPage(ctx, id)
 	if err != nil {
 		return Page{}, fmt.Errorf("publishing page: %w", err)
 	}
 
-	return p, nil
+	return pageRowFromGen(gen.ListPagesRow(gr)), nil
 }
 
 // ArchivePage sets the page status to 'archived'.
 func (s *Store) ArchivePage(ctx context.Context, id pgtype.UUID) (Page, error) {
-	var p Page
-
-	err := s.writer.QueryRow(ctx, `
-		UPDATE pages
-		SET status = 'archived', published_at = NULL, updated_at = now()
-		WHERE id = $1
-		RETURNING id, title, slug, description, template_id, theme_id,
-		          COALESCE(blocks, '[]'::jsonb),
-		          COALESCE(meta, '{}'::jsonb),
-		          status, page_type, published_at, created_by, created_at, updated_at
-	`, id).Scan(
-		&p.ID, &p.Title, &p.Slug, &p.Description,
-		&p.TemplateID, &p.ThemeID, &p.Blocks, &p.Meta,
-		&p.Status, &p.PageType, &p.PublishedAt, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
-	)
+	gr, err := gen.New(s.writer).ArchivePage(ctx, id)
 	if err != nil {
 		return Page{}, fmt.Errorf("archiving page: %w", err)
 	}
 
-	return p, nil
+	return pageRowFromGen(gen.ListPagesRow(gr)), nil
 }
