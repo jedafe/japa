@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
@@ -247,10 +248,11 @@ func (c *Checker) queryFlagRow(ctx context.Context, key string) (bool, []byte, e
 
 	var configBytes []byte
 
-	err := c.db.Reader.QueryRow(ctx, `
-		SELECT enabled, config FROM feature_flags
-		WHERE key = $1
-	`, key).Scan(&enabled, &configBytes)
+	row, err := gen.New(c.db.Reader).GetFeatureFlag(ctx, key)
+	if err == nil {
+		enabled = row.Enabled
+		configBytes = row.Config
+	}
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("features: query failed, using registry default", "key", key, "error", err)
@@ -372,6 +374,10 @@ func (c *Checker) rolloutID(ctx context.Context) string {
 			return
 		}
 
+		// Raw-SQL exception: sqlc's catalog cannot resolve the output columns of
+		// pg_control_system() (a system-information function returning a named
+		// composite), so this probe cannot be generated. It is operational
+		// metadata, not relational data, and the caller tolerates failure.
 		if err := c.db.Reader.QueryRow(ctx,
 			`SELECT system_identifier FROM pg_control_system()`).Scan(&c.platformID); err != nil {
 			slog.Warn("features: platform id unavailable, rollout bucketing unsalted", "error", err)
@@ -654,13 +660,11 @@ func (c *Checker) SetEnabled(ctx context.Context, key string, enabled bool, upda
 
 	var configBytes []byte
 
-	err := c.db.Writer.QueryRow(ctx, `
-		INSERT INTO feature_flags (key, enabled, updated_by)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (key)
-		DO UPDATE SET enabled = $2, updated_by = $3, updated_at = now()
-		RETURNING config
-	`, key, enabled, updatedBy).Scan(&configBytes)
+	configBytes, err := gen.New(c.db.Writer).UpsertFeatureFlagEnabled(ctx, gen.UpsertFeatureFlagEnabledParams{
+		Key:       key,
+		Enabled:   enabled,
+		UpdatedBy: updatedBy,
+	})
 	if err != nil {
 		return fmt.Errorf("updating feature flag %s: %w", key, err)
 	}
@@ -901,19 +905,18 @@ func (c *Checker) PatchFlag(ctx context.Context, key string, enabled *bool, patc
 
 	var configBytes []byte
 
-	err := c.db.Writer.QueryRow(ctx, `
-		INSERT INTO feature_flags (key, enabled, config, updated_by)
-		VALUES ($1, COALESCE($2, $5), $3::jsonb, $4)
-		ON CONFLICT (key) DO UPDATE SET
-			enabled    = COALESCE($2, feature_flags.enabled),
-			config     = COALESCE(feature_flags.config, '{}'::jsonb) || $3::jsonb,
-			updated_by = $4,
-			updated_at = now()
-		RETURNING enabled, config
-	`, key, enabledParam, string(patch), updatedBy, DefaultFor(key)).Scan(&rowEnabled, &configBytes)
+	prow, err := gen.New(c.db.Writer).PatchFeatureFlag(ctx, gen.PatchFeatureFlagParams{
+		Key:            key,
+		Enabled:        enabledParam,
+		DefaultEnabled: DefaultFor(key),
+		Config:         patch,
+		UpdatedBy:      updatedBy,
+	})
 	if err != nil {
 		return false, FlagConfig{}, fmt.Errorf("patching feature flag %s: %w", key, err)
 	}
+	rowEnabled = prow.Enabled
+	configBytes = prow.Config
 
 	var cfg FlagConfig
 	if len(configBytes) > 0 {
@@ -936,10 +939,7 @@ func (c *Checker) DeleteFlag(ctx context.Context, key string) error {
 		return errors.New("features: DeleteFlag called with no database")
 	}
 
-	_, err := c.db.Writer.Exec(ctx, `
-		DELETE FROM feature_flags
-		WHERE key = $1
-	`, key)
+	err := gen.New(c.db.Writer).DeleteFeatureFlag(ctx, key)
 	if err != nil {
 		return fmt.Errorf("deleting feature flag %s: %w", key, err)
 	}
@@ -957,27 +957,22 @@ func (c *Checker) DeleteFlag(ctx context.Context, key string) error {
 // ListFeatureFlags so admin-created keys (not in the static Registry) still
 // appear in the admin UI.
 func (c *Checker) ListFlagRows(ctx context.Context) ([]FlagRow, error) {
-	rows, err := c.db.Reader.Query(ctx, `
-		SELECT key, enabled, config, updated_at
-		FROM feature_flags
-	`)
+	rows, err := gen.New(c.db.Reader).ListFeatureFlagRows(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing feature flags: %w", err)
 	}
-	defer rows.Close()
 
-	out := make([]FlagRow, 0)
-
-	for rows.Next() {
-		var r FlagRow
-		if err := rows.Scan(&r.Key, &r.Enabled, &r.Config, &r.UpdatedAt); err != nil {
-			return nil, fmt.Errorf("scanning feature flag row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]FlagRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, FlagRow{
+			Key:       row.Key,
+			Enabled:   row.Enabled,
+			Config:    row.Config,
+			UpdatedAt: row.UpdatedAt.Time,
+		})
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // FlagRow is a raw feature_flags table row for a platform. JSON tags are the
@@ -999,10 +994,7 @@ func (c *Checker) GetFlagConfig(ctx context.Context, key string) (FlagConfig, er
 
 	var configBytes []byte
 
-	err := c.db.Reader.QueryRow(ctx, `
-		SELECT config FROM feature_flags
-		WHERE key = $1
-	`, key).Scan(&configBytes)
+	configBytes, err := gen.New(c.db.Reader).GetFeatureFlagConfig(ctx, key)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return FlagConfig{}, nil

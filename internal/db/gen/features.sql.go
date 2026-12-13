@@ -24,46 +24,61 @@ func (q *Queries) DeleteFeatureFlag(ctx context.Context, key string) error {
 
 const getFeatureFlag = `-- name: GetFeatureFlag :one
 
-SELECT key, enabled, config, updated_at, updated_by
-FROM feature_flags
+SELECT enabled, config FROM feature_flags
 WHERE key = $1
 `
 
-// features.sql — Feature Flags queries (global scope).
-func (q *Queries) GetFeatureFlag(ctx context.Context, key string) (FeatureFlag, error) {
+type GetFeatureFlagRow struct {
+	Enabled bool            `json:"enabled"`
+	Config  json.RawMessage `json:"config"`
+}
+
+// Feature flag storage (§42, BL-013 gradual rollout)
+func (q *Queries) GetFeatureFlag(ctx context.Context, key string) (GetFeatureFlagRow, error) {
 	row := q.db.QueryRow(ctx, getFeatureFlag, key)
-	var i FeatureFlag
-	err := row.Scan(
-		&i.Key,
-		&i.Enabled,
-		&i.Config,
-		&i.UpdatedAt,
-		&i.UpdatedBy,
-	)
+	var i GetFeatureFlagRow
+	err := row.Scan(&i.Enabled, &i.Config)
 	return i, err
 }
 
-const listFeatureFlags = `-- name: ListFeatureFlags :many
-SELECT key, enabled, config, updated_at, updated_by
-FROM feature_flags
-ORDER BY key
+const getFeatureFlagConfig = `-- name: GetFeatureFlagConfig :one
+SELECT config FROM feature_flags
+WHERE key = $1
 `
 
-func (q *Queries) ListFeatureFlags(ctx context.Context) ([]FeatureFlag, error) {
-	rows, err := q.db.Query(ctx, listFeatureFlags)
+func (q *Queries) GetFeatureFlagConfig(ctx context.Context, key string) (json.RawMessage, error) {
+	row := q.db.QueryRow(ctx, getFeatureFlagConfig, key)
+	var config json.RawMessage
+	err := row.Scan(&config)
+	return config, err
+}
+
+const listFeatureFlagRows = `-- name: ListFeatureFlagRows :many
+SELECT key, enabled, config, updated_at
+FROM feature_flags
+`
+
+type ListFeatureFlagRowsRow struct {
+	Key       string             `json:"key"`
+	Enabled   bool               `json:"enabled"`
+	Config    json.RawMessage    `json:"config"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListFeatureFlagRows(ctx context.Context) ([]ListFeatureFlagRowsRow, error) {
+	rows, err := q.db.Query(ctx, listFeatureFlagRows)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []FeatureFlag
+	var items []ListFeatureFlagRowsRow
 	for rows.Next() {
-		var i FeatureFlag
+		var i ListFeatureFlagRowsRow
 		if err := rows.Scan(
 			&i.Key,
 			&i.Enabled,
 			&i.Config,
 			&i.UpdatedAt,
-			&i.UpdatedBy,
 		); err != nil {
 			return nil, err
 		}
@@ -75,11 +90,52 @@ func (q *Queries) ListFeatureFlags(ctx context.Context) ([]FeatureFlag, error) {
 	return items, nil
 }
 
-const upsertFeatureFlagEnabled = `-- name: UpsertFeatureFlagEnabled :exec
-INSERT INTO feature_flags (key, enabled, updated_by) VALUES ($1, $2, $3)
+const patchFeatureFlag = `-- name: PatchFeatureFlag :one
+INSERT INTO feature_flags (key, enabled, config, updated_by)
+VALUES ($1, COALESCE($2, $3), $4::jsonb, $5)
+ON CONFLICT (key) DO UPDATE SET
+    enabled    = COALESCE($2, feature_flags.enabled),
+    config     = COALESCE(feature_flags.config, '{}'::jsonb) || $4::jsonb,
+    updated_by = $5,
+    updated_at = now()
+RETURNING enabled, config
+`
 
+type PatchFeatureFlagParams struct {
+	Key            string          `json:"key"`
+	Enabled        interface{}     `json:"enabled"`
+	DefaultEnabled interface{}     `json:"default_enabled"`
+	Config         json.RawMessage `json:"config"`
+	UpdatedBy      pgtype.UUID     `json:"updated_by"`
+}
+
+type PatchFeatureFlagRow struct {
+	Enabled bool            `json:"enabled"`
+	Config  json.RawMessage `json:"config"`
+}
+
+// The insert arm seeds either the patched value or the registry default;
+// the update arm preserves the stored enabled state when the patch does
+// not carry one and deep-merges the config blob.
+func (q *Queries) PatchFeatureFlag(ctx context.Context, arg PatchFeatureFlagParams) (PatchFeatureFlagRow, error) {
+	row := q.db.QueryRow(ctx, patchFeatureFlag,
+		arg.Key,
+		arg.Enabled,
+		arg.DefaultEnabled,
+		arg.Config,
+		arg.UpdatedBy,
+	)
+	var i PatchFeatureFlagRow
+	err := row.Scan(&i.Enabled, &i.Config)
+	return i, err
+}
+
+const upsertFeatureFlagEnabled = `-- name: UpsertFeatureFlagEnabled :one
+INSERT INTO feature_flags (key, enabled, updated_by)
+VALUES ($1, $2, $3)
 ON CONFLICT (key)
 DO UPDATE SET enabled = $2, updated_by = $3, updated_at = now()
+RETURNING config
 `
 
 type UpsertFeatureFlagEnabledParams struct {
@@ -88,31 +144,9 @@ type UpsertFeatureFlagEnabledParams struct {
 	UpdatedBy pgtype.UUID `json:"updated_by"`
 }
 
-func (q *Queries) UpsertFeatureFlagEnabled(ctx context.Context, arg UpsertFeatureFlagEnabledParams) error {
-	_, err := q.db.Exec(ctx, upsertFeatureFlagEnabled, arg.Key, arg.Enabled, arg.UpdatedBy)
-	return err
-}
-
-const upsertFeatureFlagWithConfig = `-- name: UpsertFeatureFlagWithConfig :exec
-INSERT INTO feature_flags (key, enabled, config, updated_by) VALUES ($1, $2, $3, $4)
-
-ON CONFLICT (key)
-DO UPDATE SET enabled = $2, config = $3, updated_by = $4, updated_at = now()
-`
-
-type UpsertFeatureFlagWithConfigParams struct {
-	Key       string          `json:"key"`
-	Enabled   bool            `json:"enabled"`
-	Config    json.RawMessage `json:"config"`
-	UpdatedBy pgtype.UUID     `json:"updated_by"`
-}
-
-func (q *Queries) UpsertFeatureFlagWithConfig(ctx context.Context, arg UpsertFeatureFlagWithConfigParams) error {
-	_, err := q.db.Exec(ctx, upsertFeatureFlagWithConfig,
-		arg.Key,
-		arg.Enabled,
-		arg.Config,
-		arg.UpdatedBy,
-	)
-	return err
+func (q *Queries) UpsertFeatureFlagEnabled(ctx context.Context, arg UpsertFeatureFlagEnabledParams) (json.RawMessage, error) {
+	row := q.db.QueryRow(ctx, upsertFeatureFlagEnabled, arg.Key, arg.Enabled, arg.UpdatedBy)
+	var config json.RawMessage
+	err := row.Scan(&config)
+	return config, err
 }
