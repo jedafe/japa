@@ -22,10 +22,10 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/repeater"
 )
 
@@ -83,20 +83,108 @@ func NewStore(database *db.DB) *Store {
 // the service to build human-readable, jurisdiction-specific web research
 // queries. If the space is missing, not valid, or soft-deleted, it returns an
 // empty string with no error.
+// pathwayFromGen copies one attestation_pathways row. sqlc emits distinct
+// row types per query; the Pathway shape is shared.
+func pathwayFromGen(id pgtype.UUID, documentType string, issuingSpaceID, destinationSpaceID pgtype.UUID,
+	apostilleRequired bool, pathwaySteps []byte, communityLastVerified pgtype.Date, status string,
+	isActive, aiGenerated bool, aiModel, aiPromptHash *string,
+	hitlReviewedBy pgtype.UUID, hitlReviewedAt pgtype.Timestamptz, hitlReviewNotes *string,
+	isJapabotIndexed bool, createdAt, updatedAt pgtype.Timestamptz) Pathway {
+	return Pathway{
+		ID: id, DocumentType: documentType, IssuingSpaceID: issuingSpaceID, DestinationSpaceID: destinationSpaceID,
+		ApostilleRequired: apostilleRequired, PathwaySteps: pathwaySteps, CommunityLastVerified: communityLastVerified,
+		Status: status, IsActive: isActive, AIGenerated: aiGenerated, AIModel: aiModel, AIPromptHash: aiPromptHash,
+		HITLReviewedBy: hitlReviewedBy, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		IsJapabotIndexed: isJapabotIndexed, CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
+func pathwayRowFromFields(pw Pathway, issName, issCode, destName, destCode *string) PathwayRow {
+	return PathwayRow{
+		Pathway:          pw,
+		IssuingSpaceName: issName,
+		IssuingSpaceCode: issCode,
+		DestSpaceName:    destName,
+		DestSpaceCode:    destCode,
+	}
+}
+
+func pathwayRowFromGen(r gen.ListAttestationPathwaysRow) PathwayRow {
+	return pathwayRowFromFields(pathwayFromGen(
+		r.ID, r.DocumentType, r.IssuingSpaceID, r.DestinationSpaceID,
+		r.ApostilleRequired, r.PathwaySteps, r.CommunityLastVerified, r.Status,
+		r.IsActive, r.AiGenerated, r.AiModel, r.AiPromptHash,
+		r.HitlReviewedBy, r.HitlReviewedAt, r.HitlReviewNotes,
+		isJapabotIndexed(r.IsJapabotIndexed), r.CreatedAt, r.UpdatedAt,
+	), r.IssuingSpaceName, r.IssuingSpaceCode, r.DestSpaceName, r.DestSpaceCode)
+}
+
+func pathwayRowFromGetGen(r gen.GetAttestationPathwayByIDRow) PathwayRow {
+	return pathwayRowFromFields(pathwayFromGen(
+		r.ID, r.DocumentType, r.IssuingSpaceID, r.DestinationSpaceID,
+		r.ApostilleRequired, r.PathwaySteps, r.CommunityLastVerified, r.Status,
+		r.IsActive, r.AiGenerated, r.AiModel, r.AiPromptHash,
+		r.HitlReviewedBy, r.HitlReviewedAt, r.HitlReviewNotes,
+		isJapabotIndexed(r.IsJapabotIndexed), r.CreatedAt, r.UpdatedAt,
+	), r.IssuingSpaceName, r.IssuingSpaceCode, r.DestSpaceName, r.DestSpaceCode)
+}
+
+func pathwayRowFromPublishedGen(r gen.GetPublishedAttestationPathwayByIDRow) PathwayRow {
+	return pathwayRowFromFields(pathwayFromGen(
+		r.ID, r.DocumentType, r.IssuingSpaceID, r.DestinationSpaceID,
+		r.ApostilleRequired, r.PathwaySteps, r.CommunityLastVerified, r.Status,
+		r.IsActive, r.AiGenerated, r.AiModel, r.AiPromptHash,
+		r.HitlReviewedBy, r.HitlReviewedAt, r.HitlReviewNotes,
+		isJapabotIndexed(r.IsJapabotIndexed), r.CreatedAt, r.UpdatedAt,
+	), r.IssuingSpaceName, r.IssuingSpaceCode, r.DestSpaceName, r.DestSpaceCode)
+}
+
+func pathwayRowFromAdminGen(r gen.AdminListAttestationPathwaysRow) PathwayRow {
+	return pathwayRowFromFields(pathwayFromGen(
+		r.ID, r.DocumentType, r.IssuingSpaceID, r.DestinationSpaceID,
+		r.ApostilleRequired, r.PathwaySteps, r.CommunityLastVerified, r.Status,
+		r.IsActive, r.AiGenerated, r.AiModel, r.AiPromptHash,
+		r.HitlReviewedBy, r.HitlReviewedAt, r.HitlReviewNotes,
+		isJapabotIndexed(r.IsJapabotIndexed), r.CreatedAt, r.UpdatedAt,
+	), r.IssuingSpaceName, r.IssuingSpaceCode, r.DestSpaceName, r.DestSpaceCode)
+}
+
+// isJapabotIndexed reads the schema-nullable flag — the original direct
+// scan would error on NULL, the nil-safe read is the benign superset.
+func isJapabotIndexed(v *bool) bool {
+	return v != nil && *v
+}
+
+func strAddr(v string) *string {
+	return &v
+}
+
+func communityUpdateFromJoined(r gen.GetAttestationCommunityUpdateByIDRow) CommunityUpdate {
+	return CommunityUpdate{
+		ID: r.ID, PathwayID: r.PathwayID, UserID: r.UserID, StepIndex: r.StepIndex,
+		StepID: r.StepID, FeeEstimate: r.FeeEstimate, TurnaroundDays: r.TurnaroundDays,
+		Note: r.Note, Status: r.Status, ReviewedBy: r.ReviewedBy, CreatedAt: r.CreatedAt,
+		PathwayDocumentType: r.DocumentType, IssuingSpaceName: r.IssuingSpaceName,
+		DestinationSpaceName: r.DestinationSpaceName, SubmitterName: strAddr(r.SubmitterName), ReviewerName: strAddr(r.ReviewerName),
+	}
+}
+
+func communityUpdateFromListGen(r gen.ListAttestationCommunityUpdatesRow) CommunityUpdate {
+	return CommunityUpdate{
+		ID: r.ID, PathwayID: r.PathwayID, UserID: r.UserID, StepIndex: r.StepIndex,
+		StepID: r.StepID, FeeEstimate: r.FeeEstimate, TurnaroundDays: r.TurnaroundDays,
+		Note: r.Note, Status: r.Status, ReviewedBy: r.ReviewedBy, CreatedAt: r.CreatedAt,
+		PathwayDocumentType: r.DocumentType, IssuingSpaceName: r.IssuingSpaceName,
+		DestinationSpaceName: r.DestinationSpaceName, SubmitterName: strAddr(r.SubmitterName), ReviewerName: strAddr(r.ReviewerName),
+	}
+}
+
 func (s *Store) GetSpaceName(ctx context.Context, spaceID pgtype.UUID) (string, error) {
 	if !spaceID.Valid {
 		return "", nil
 	}
 
-	const q = `
-SELECT name FROM spaces
-WHERE id = $1 AND deleted_at IS NULL
-LIMIT 1
-`
-
-	var name string
-
-	err := s.pool.Reader.QueryRow(ctx, q, spaceID).Scan(&name)
+	name, err := gen.New(s.pool.Reader).AttestationSpaceName(ctx, spaceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
@@ -125,30 +213,16 @@ func (s *Store) GetSpaceNames(ctx context.Context, ids []pgtype.UUID) (map[pgtyp
 		return out, nil
 	}
 
-	const q = `
-SELECT id, name FROM spaces
-WHERE id = ANY($1) AND deleted_at IS NULL
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, uuids)
+	rows, err := gen.New(s.pool.Reader).AttestationSpaceNamesByIDs(ctx, uuids)
 	if err != nil {
 		return nil, fmt.Errorf("attestationguide: get space names: %w", err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var (
-			id   pgtype.UUID
-			name string
-		)
-		if err := rows.Scan(&id, &name); err != nil {
-			return nil, fmt.Errorf("attestationguide: scan space name: %w", err)
-		}
-
-		out[id] = name
+	for _, row := range rows {
+		out[row.ID] = row.Name
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // GuideSlugForPathway returns the slug of the published editorial guide
@@ -167,20 +241,7 @@ func (s *Store) GuideSlugForPathway(ctx context.Context, p PathwayRow) (string, 
 
 	// Canonical editorial link first (§97 CFV/four-surface integration).
 	// Legacy mirror/natural-key matching below is fallback resolution only.
-	const canonicalQ = `
-SELECT c.slug
-FROM attestation_pathways p
-JOIN contents c ON c.id = p.guide_content_id
-WHERE p.id = $1
-  AND c.content_type = 'guide'
-  AND c.guide_category = 'attestation'
-  AND c.status = 'published'
-  AND c.deleted_at IS NULL
-LIMIT 1
-`
-
-	var canonicalSlug string
-	err := s.pool.Reader.QueryRow(ctx, canonicalQ, p.ID).Scan(&canonicalSlug)
+	canonicalSlug, err := gen.New(s.pool.Reader).AttestationCanonicalGuideSlug(ctx, p.ID)
 	if err == nil {
 		return canonicalSlug, nil
 	}
@@ -196,30 +257,12 @@ LIMIT 1
 		destGeo = p.DestSpaceCode
 	}
 
-	const q = `
-SELECT slug FROM contents
-WHERE content_type = 'guide'
-  AND guide_category = 'attestation'
-  AND status = 'published'
-  AND deleted_at IS NULL
-  AND (
-      field_values->>'pathway_id' = $1
-      OR (
-          -- Combination matching only claims guides without an explicit
-          -- pathway_id — a guide that names a different pathway must not
-          -- also surface on this one's detail page.
-          COALESCE(BTRIM(field_values->>'pathway_id'), '') = ''
-          AND LOWER(field_values->>'document_type') = LOWER($2::text)
-          AND UPPER(field_values->>'issuing_country') = UPPER($3::text)
-          AND UPPER(field_values->>'destination_country') = UPPER($4::text)
-      )
-  )
-ORDER BY (field_values->>'pathway_id' = $1) DESC, created_at, id
-LIMIT 1
-`
-
-	var slug string
-	err = s.pool.Reader.QueryRow(ctx, q, p.ID.String(), p.DocumentType, issGeo, destGeo).Scan(&slug)
+	slug, err := gen.New(s.pool.Reader).AttestationFallbackGuideSlug(ctx, gen.AttestationFallbackGuideSlugParams{
+		PathwayText:  p.ID.String(),
+		DocumentType: p.DocumentType,
+		IssuingGeo:   issGeo,
+		DestGeo:      destGeo,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
@@ -236,17 +279,8 @@ LIMIT 1
 // this content row (conventions/guide-tool-binding.md precedence step 1).
 // Returns pgx.ErrNoRows when nothing is canonically bound.
 func (s *Store) PublishedPathwayIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM attestation_pathways
-WHERE guide_content_id = $1
-  AND status = 'published'
-  AND is_active = true
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).AttestationPublishedPathwayIDForContent(ctx, contentID)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -258,17 +292,8 @@ LIMIT 1
 // the editorial guide fields are sourced from. Returns pgx.ErrNoRows
 // when the code is unknown.
 func (s *Store) SpaceIDByCountryGeoCode(ctx context.Context, geoCode string) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM spaces
-WHERE level = 'country'
-  AND UPPER(geo_code) = UPPER($1)
-  AND deleted_at IS NULL
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, geoCode).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).AttestationSpaceIDByCountryGeoCode(ctx, geoCode)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -282,17 +307,12 @@ LIMIT 1
 // vs. create), where replica lag would duplicate a just-committed row.
 // Returns pgx.ErrNoRows when no pathway matches.
 func (s *Store) PathwayIDForCombination(ctx context.Context, documentType string, issuingSpaceID, destinationSpaceID pgtype.UUID) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM attestation_pathways
-WHERE document_type = $1
-  AND issuing_space_id = $2
-  AND destination_space_id = $3
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Writer.QueryRow(ctx, q, documentType, issuingSpaceID, destinationSpaceID).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Writer).AttestationPathwayIDForCombination(ctx, gen.AttestationPathwayIDForCombinationParams{
+		DocumentType:       documentType,
+		IssuingSpaceID:     issuingSpaceID,
+		DestinationSpaceID: destinationSpaceID,
+	})
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -310,35 +330,24 @@ func (s *Store) BackfillGuidePathwayID(ctx context.Context, contentID, pathwayID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	const mirrorQ = `
-UPDATE contents
-SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('pathway_id', $2::text),
-    updated_at = now()
-WHERE id = $1
-  AND content_type = 'guide'
-  AND guide_category = 'attestation'
-  AND deleted_at IS NULL
-`
-
-	if _, err := tx.Exec(ctx, mirrorQ, contentID, pathwayID.String()); err != nil {
+	if err := gen.New(tx).BackfillAttestationGuidePathwayID(ctx, gen.BackfillAttestationGuidePathwayIDParams{
+		PathwayText: pathwayID.String(),
+		ContentID:   contentID,
+	}); err != nil {
 		return fmt.Errorf("attestationguide: backfill guide pathway_id mirror: %w", err)
 	}
 
 	// Do not steal a pathway already canonically linked to another guide.
 	// COALESCE makes repeated publication idempotent while preserving the
 	// oldest claimed editorial relationship.
-	const linkQ = `
-UPDATE attestation_pathways
-SET guide_content_id = COALESCE(guide_content_id, $2),
-    updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := tx.Exec(ctx, linkQ, pathwayID, contentID)
+	cmd, err := gen.New(tx).LinkAttestationPathwayGuideID(ctx, gen.LinkAttestationPathwayGuideIDParams{
+		ContentID: contentID,
+		PathwayID: pathwayID,
+	})
 	if err != nil {
 		return fmt.Errorf("attestationguide: backfill canonical guide link: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -424,54 +433,6 @@ type ListPathwaysFilter struct {
 // pathways. The query joins attestation_pathways with spaces for the
 // issuing and destination jurisdictions.
 func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]PathwayRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("p.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else {
-		conditions = append(conditions, "p.status = 'published'")
-	}
-
-	if f.IsActive != nil {
-		conditions = append(conditions, fmt.Sprintf("p.is_active = $%d", argIdx))
-		args = append(args, *f.IsActive)
-		argIdx++
-	} else {
-		conditions = append(conditions, "p.is_active = true")
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("p.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.DocumentType != "" {
-		// Match document_type case-insensitively, treating '_' and ' ' as
-		// equivalent — the public UI accepts free text like "birth certificate"
-		// while stored values use the canonical "birth_certificate" form (§97).
-		conditions = append(conditions, fmt.Sprintf("lower(replace(p.document_type, '_', ' ')) = lower(replace($%d, '_', ' '))", argIdx))
-		args = append(args, strings.TrimSpace(f.DocumentType))
-		argIdx++
-	}
-
-	if f.IssuingSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("p.issuing_space_id = $%d", argIdx))
-		args = append(args, f.IssuingSpaceID)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
@@ -486,62 +447,36 @@ func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]Pathw
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT p.id, p.document_type, p.issuing_space_id, p.destination_space_id,
-       p.apostille_required, p.pathway_steps, p.community_last_verified, p.status,
-       p.is_active, p.ai_generated, p.ai_model, p.ai_prompt_hash,
-       p.hitl_reviewed_by, p.hitl_reviewed_at, p.hitl_review_notes,
-       p.is_japabot_indexed, p.created_at, p.updated_at,
-       iss.name AS issuing_space_name, iss.geo_code AS issuing_space_code,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code
-FROM attestation_pathways p
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces ds ON ds.id = p.destination_space_id
-WHERE %s
-ORDER BY p.updated_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	params := gen.ListAttestationPathwaysParams{
+		Status:       f.Status,
+		IsActive:     f.IsActive,
+		DestSpace:    f.DestinationSpaceID,
+		HasDoctype:   f.DocumentType != "",
+		DocumentType: strings.TrimSpace(f.DocumentType),
+		IssuingSpace: f.IssuingSpaceID,
+		LimitRows:    limit,
+		OffsetRows:   offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListAttestationPathways(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("attestationguide: list pathways: %w", err)
 	}
-	defer rows.Close()
 
-	var out []PathwayRow
-
-	for rows.Next() {
-		var r PathwayRow
-		if err := rows.Scan(
-			&r.ID, &r.DocumentType, &r.IssuingSpaceID, &r.DestinationSpaceID,
-			&r.ApostilleRequired, &r.PathwaySteps, &r.CommunityLastVerified, &r.Status,
-			&r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-			&r.IssuingSpaceName, &r.IssuingSpaceCode,
-			&r.DestSpaceName, &r.DestSpaceCode,
-		); err != nil {
-			return nil, 0, fmt.Errorf("attestationguide: scan pathway row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]PathwayRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, pathwayRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("attestationguide: iterate pathway rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM attestation_pathways p
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAttestationPathways(ctx, gen.CountAttestationPathwaysParams{
+		Status:       params.Status,
+		IsActive:     params.IsActive,
+		DestSpace:    params.DestSpace,
+		HasDoctype:   params.HasDoctype,
+		DocumentType: params.DocumentType,
+		IssuingSpace: params.IssuingSpace,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("attestationguide: count pathways: %w", err)
 	}
 
@@ -553,32 +488,7 @@ WHERE %s
 // (used by admin handlers). Public handlers must use GetPublishedPathwayByID
 // to avoid leaking draft/ai_draft/pending/rejected pathways (BUG-001).
 func (s *Store) GetPathwayByID(ctx context.Context, id pgtype.UUID) (PathwayRow, error) {
-	const q = `
-SELECT p.id, p.document_type, p.issuing_space_id, p.destination_space_id,
-       p.apostille_required, p.pathway_steps, p.community_last_verified, p.status,
-       p.is_active, p.ai_generated, p.ai_model, p.ai_prompt_hash,
-       p.hitl_reviewed_by, p.hitl_reviewed_at, p.hitl_review_notes,
-       p.is_japabot_indexed, p.created_at, p.updated_at,
-       iss.name AS issuing_space_name, iss.geo_code AS issuing_space_code,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code
-FROM attestation_pathways p
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces ds ON ds.id = p.destination_space_id
-WHERE p.id = $1
-LIMIT 1
-`
-
-	var r PathwayRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DocumentType, &r.IssuingSpaceID, &r.DestinationSpaceID,
-		&r.ApostilleRequired, &r.PathwaySteps, &r.CommunityLastVerified, &r.Status,
-		&r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-		&r.IssuingSpaceName, &r.IssuingSpaceCode,
-		&r.DestSpaceName, &r.DestSpaceCode,
-	)
+	row, err := gen.New(s.pool.Reader).GetAttestationPathwayByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PathwayRow{}, pgx.ErrNoRows
@@ -587,7 +497,7 @@ LIMIT 1
 		return PathwayRow{}, fmt.Errorf("attestationguide: get pathway by id: %w", err)
 	}
 
-	return r, nil
+	return pathwayRowFromGetGen(row), nil
 }
 
 // GetPublishedPathwayByID returns a single PUBLISHED, ACTIVE attestation
@@ -595,32 +505,7 @@ LIMIT 1
 // SubmitCommunityUpdate) to prevent leaking draft/ai_draft/pending/rejected
 // pathways to anonymous users (BUG-001).
 func (s *Store) GetPublishedPathwayByID(ctx context.Context, id pgtype.UUID) (PathwayRow, error) {
-	const q = `
-SELECT p.id, p.document_type, p.issuing_space_id, p.destination_space_id,
-       p.apostille_required, p.pathway_steps, p.community_last_verified, p.status,
-       p.is_active, p.ai_generated, p.ai_model, p.ai_prompt_hash,
-       p.hitl_reviewed_by, p.hitl_reviewed_at, p.hitl_review_notes,
-       p.is_japabot_indexed, p.created_at, p.updated_at,
-       iss.name AS issuing_space_name, iss.geo_code AS issuing_space_code,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code
-FROM attestation_pathways p
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces ds ON ds.id = p.destination_space_id
-WHERE p.id = $1 AND p.status = 'published' AND p.is_active = true
-LIMIT 1
-`
-
-	var r PathwayRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DocumentType, &r.IssuingSpaceID, &r.DestinationSpaceID,
-		&r.ApostilleRequired, &r.PathwaySteps, &r.CommunityLastVerified, &r.Status,
-		&r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-		&r.IssuingSpaceName, &r.IssuingSpaceCode,
-		&r.DestSpaceName, &r.DestSpaceCode,
-	)
+	row, err := gen.New(s.pool.Reader).GetPublishedAttestationPathwayByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PathwayRow{}, pgx.ErrNoRows
@@ -629,26 +514,12 @@ LIMIT 1
 		return PathwayRow{}, fmt.Errorf("attestationguide: get published pathway by id: %w", err)
 	}
 
-	return r, nil
+	return pathwayRowFromPublishedGen(row), nil
 }
 
 // CreatePathway inserts a new attestation_pathways row.
 // is_japabot_indexed is a GENERATED column and is NOT inserted.
 func (s *Store) CreatePathway(ctx context.Context, p Pathway) (Pathway, error) {
-	const q = `
-INSERT INTO attestation_pathways (
-    document_type, issuing_space_id, destination_space_id,
-    apostille_required, pathway_steps, community_last_verified, status,
-    is_active, ai_generated, ai_model, ai_prompt_hash,
-    hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-RETURNING id, document_type, issuing_space_id, destination_space_id,
-          apostille_required, pathway_steps, community_last_verified, status,
-          is_active, ai_generated, ai_model, ai_prompt_hash,
-          hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes,
-          is_japabot_indexed, created_at, updated_at
-`
-
 	steps := p.PathwaySteps
 	if steps == nil {
 		steps = []byte("[]")
@@ -668,24 +539,32 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var out Pathway
-
-	err = tx.QueryRow(
-		ctx, q,
-		p.DocumentType, p.IssuingSpaceID, p.DestinationSpaceID,
-		p.ApostilleRequired, steps, p.CommunityLastVerified, status,
-		p.IsActive, p.AIGenerated, p.AIModel, p.AIPromptHash,
-		p.HITLReviewedBy, p.HITLReviewedAt, p.HITLReviewNotes,
-	).Scan(
-		&out.ID, &out.DocumentType, &out.IssuingSpaceID, &out.DestinationSpaceID,
-		&out.ApostilleRequired, &out.PathwaySteps, &out.CommunityLastVerified, &out.Status,
-		&out.IsActive, &out.AIGenerated, &out.AIModel, &out.AIPromptHash,
-		&out.HITLReviewedBy, &out.HITLReviewedAt, &out.HITLReviewNotes,
-		&out.IsJapabotIndexed, &out.CreatedAt, &out.UpdatedAt,
-	)
+	row, err := gen.New(tx).CreateAttestationPathway(ctx, gen.CreateAttestationPathwayParams{
+		DocumentType:          p.DocumentType,
+		IssuingSpaceID:        p.IssuingSpaceID,
+		DestinationSpaceID:    p.DestinationSpaceID,
+		ApostilleRequired:     p.ApostilleRequired,
+		PathwaySteps:          steps,
+		CommunityLastVerified: p.CommunityLastVerified,
+		Status:                status,
+		IsActive:              p.IsActive,
+		AiGenerated:           p.AIGenerated,
+		AiModel:               p.AIModel,
+		AiPromptHash:          p.AIPromptHash,
+		HitlReviewedBy:        p.HITLReviewedBy,
+		HitlReviewedAt:        p.HITLReviewedAt,
+		HitlReviewNotes:       p.HITLReviewNotes,
+	})
 	if err != nil {
 		return Pathway{}, fmt.Errorf("attestationguide: create pathway: %w", err)
 	}
+	out := pathwayFromGen(
+		row.ID, row.DocumentType, row.IssuingSpaceID, row.DestinationSpaceID,
+		row.ApostilleRequired, row.PathwaySteps, row.CommunityLastVerified, row.Status,
+		row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		isJapabotIndexed(row.IsJapabotIndexed), row.CreatedAt, row.UpdatedAt,
+	)
 
 	// New tool rows seed the CFV copy in the same transaction. Thereafter CFV
 	// can win on public reads without risking a stale backfill shadowing later
@@ -706,37 +585,18 @@ RETURNING id, document_type, issuing_space_id, destination_space_id,
 // lock, two concurrent PATCHes each overwrite the other's changes (the
 // update writes the full row).
 func (s *Store) GetPathwayForUpdate(ctx context.Context, tx pgx.Tx, id pgtype.UUID) (Pathway, error) {
-	const q = `
-SELECT id, document_type, issuing_space_id, destination_space_id,
-       apostille_required, pathway_steps, community_last_verified, status,
-       is_active, ai_generated, ai_model, ai_prompt_hash,
-       hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes,
-       is_japabot_indexed, created_at, updated_at
-FROM attestation_pathways
-WHERE id = $1
-FOR UPDATE
-`
-
-	var p Pathway
-
-	err := tx.QueryRow(ctx, q, id).Scan(
-		&p.ID, &p.DocumentType, &p.IssuingSpaceID, &p.DestinationSpaceID,
-		&p.ApostilleRequired, &p.PathwaySteps, &p.CommunityLastVerified, &p.Status,
-		&p.IsActive, &p.AIGenerated, &p.AIModel, &p.AIPromptHash,
-		&p.HITLReviewedBy, &p.HITLReviewedAt, &p.HITLReviewNotes,
-		&p.IsJapabotIndexed, &p.CreatedAt, &p.UpdatedAt,
-	)
+	row, err := gen.New(tx).GetAttestationPathwayForUpdate(ctx, id)
 	if err != nil {
 		return Pathway{}, err
 	}
 
-	return p, nil
-}
-
-// pgxExec is satisfied by the writer pool and by pgx.Tx — lets
-// updatePathwayExec serve both direct and transactional calls.
-type pgxExec interface {
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	return pathwayFromGen(
+		row.ID, row.DocumentType, row.IssuingSpaceID, row.DestinationSpaceID,
+		row.ApostilleRequired, row.PathwaySteps, row.CommunityLastVerified, row.Status,
+		row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		isJapabotIndexed(row.IsJapabotIndexed), row.CreatedAt, row.UpdatedAt,
+	), nil
 }
 
 // UpdatePathwayInTx is the only writer of mutable pathway fields — always
@@ -749,7 +609,7 @@ func (s *Store) UpdatePathwayInTx(ctx context.Context, tx pgx.Tx, id pgtype.UUID
 	return updatePathwayExec(ctx, tx, id, p)
 }
 
-func updatePathwayExec(ctx context.Context, ex pgxExec, id pgtype.UUID, p Pathway) error {
+func updatePathwayExec(ctx context.Context, ex gen.DBTX, id pgtype.UUID, p Pathway) error {
 	steps := p.PathwaySteps
 	if steps == nil {
 		steps = []byte("[]")
@@ -758,37 +618,26 @@ func updatePathwayExec(ctx context.Context, ex pgxExec, id pgtype.UUID, p Pathwa
 	// gain ids here; existing ids are never rewritten.
 	steps, _ = repeater.EnsureIDs(steps)
 
-	const q = `
-UPDATE attestation_pathways
-SET document_type        = $2,
-    issuing_space_id     = $3,
-    destination_space_id = $4,
-    apostille_required   = $5,
-    pathway_steps        = $6,
-    community_last_verified = $7,
-    status               = $8,
-    is_active            = $9,
-    ai_generated         = $10,
-    ai_model             = $11,
-    ai_prompt_hash       = $12,
-    hitl_review_notes    = $13,
-    updated_at           = now()
-WHERE id = $1
-`
-
-	cmd, err := ex.Exec(
-		ctx, q,
-		id,
-		p.DocumentType, p.IssuingSpaceID, p.DestinationSpaceID,
-		p.ApostilleRequired, steps, p.CommunityLastVerified, p.Status,
-		p.IsActive, p.AIGenerated, p.AIModel, p.AIPromptHash,
-		p.HITLReviewNotes,
-	)
+	cmd, err := gen.New(ex).UpdateAttestationPathway(ctx, gen.UpdateAttestationPathwayParams{
+		DocumentType:          p.DocumentType,
+		IssuingSpaceID:        p.IssuingSpaceID,
+		DestinationSpaceID:    p.DestinationSpaceID,
+		ApostilleRequired:     p.ApostilleRequired,
+		PathwaySteps:          steps,
+		CommunityLastVerified: p.CommunityLastVerified,
+		Status:                p.Status,
+		IsActive:              p.IsActive,
+		AiGenerated:           p.AIGenerated,
+		AiModel:               p.AIModel,
+		AiPromptHash:          p.AIPromptHash,
+		HitlReviewNotes:       p.HITLReviewNotes,
+		ID:                    id,
+	})
 	if err != nil {
 		return fmt.Errorf("attestationguide: update pathway: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -852,25 +701,17 @@ func (s *Store) ApprovePathway(ctx context.Context, id, reviewerID pgtype.UUID, 
 	// status != 'published' in the WHERE closes the TOCTOU window: two
 	// concurrent approvals can both pass the service-level check, but only
 	// the first write lands — the second affects 0 rows.
-	const q = `
-UPDATE attestation_pathways
-SET hitl_reviewed_by        = $2,
-    hitl_reviewed_at        = now(),
-    hitl_review_notes      = $3,
-    status                 = 'published',
-    is_active              = true,
-    apostille_required     = $4,
-    community_last_verified = COALESCE(community_last_verified, now()::date),
-    updated_at             = now()
-WHERE id = $1 AND status != 'published'
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes, apostilleRequired)
+	cmd, err := gen.New(s.pool.Writer).ApproveAttestationPathway(ctx, gen.ApproveAttestationPathwayParams{
+		Reviewer:          reviewerID,
+		Notes:             notes,
+		ApostilleRequired: apostilleRequired,
+		ID:                id,
+	})
 	if err != nil {
 		return fmt.Errorf("attestationguide: approve pathway: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -880,28 +721,25 @@ WHERE id = $1 AND status != 'published'
 // CreateCommunityUpdate inserts a new attestation_community_updates row
 // in 'pending' status.
 func (s *Store) CreateCommunityUpdate(ctx context.Context, u CommunityUpdate) (CommunityUpdate, error) {
-	const q = `
-INSERT INTO attestation_community_updates (
-    pathway_id, user_id, step_index, step_id, fee_estimate, turnaround_days, note, status
-) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, 'pending'))
-RETURNING id, pathway_id, user_id, step_index, step_id, fee_estimate, turnaround_days,
-          note, status, reviewed_by, created_at
-`
-
-	var out CommunityUpdate
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		u.PathwayID, u.UserID, u.StepIndex, u.StepID, u.FeeEstimate, u.TurnaroundDays, u.Note, u.Status,
-	).Scan(
-		&out.ID, &out.PathwayID, &out.UserID, &out.StepIndex, &out.StepID, &out.FeeEstimate,
-		&out.TurnaroundDays, &out.Note, &out.Status, &out.ReviewedBy, &out.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateAttestationCommunityUpdate(ctx, gen.CreateAttestationCommunityUpdateParams{
+		PathwayID:      u.PathwayID,
+		UserID:         u.UserID,
+		StepIndex:      u.StepIndex,
+		StepID:         u.StepID,
+		FeeEstimate:    u.FeeEstimate,
+		TurnaroundDays: u.TurnaroundDays,
+		Note:           u.Note,
+		Status:         u.Status,
+	})
 	if err != nil {
 		return CommunityUpdate{}, fmt.Errorf("attestationguide: create community update: %w", err)
 	}
 
-	return out, nil
+	return CommunityUpdate{
+		ID: row.ID, PathwayID: row.PathwayID, UserID: row.UserID, StepIndex: row.StepIndex,
+		StepID: row.StepID, FeeEstimate: row.FeeEstimate, TurnaroundDays: row.TurnaroundDays,
+		Note: row.Note, Status: row.Status, ReviewedBy: row.ReviewedBy, CreatedAt: row.CreatedAt,
+	}, nil
 }
 
 // ReviewCommunityUpdate sets the status of a community update to
@@ -911,23 +749,16 @@ func (s *Store) ReviewCommunityUpdate(ctx context.Context, id, reviewerID pgtype
 	// status='pending' in the WHERE closes the TOCTOU window: two
 	// concurrent reviews can both pass the service-level pending check,
 	// but only the first write lands — the second affects 0 rows.
-	const q = `
-UPDATE attestation_community_updates u
-SET status      = $2,
-    reviewed_by = $3
-FROM attestation_pathways p
-WHERE u.id = $1
-  AND u.pathway_id = p.id
-  AND u.deleted_at IS NULL
-  AND u.status = 'pending'
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, status, reviewerID)
+	cmd, err := gen.New(s.pool.Writer).ReviewAttestationCommunityUpdate(ctx, gen.ReviewAttestationCommunityUpdateParams{
+		Status:   status,
+		Reviewer: reviewerID,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("attestationguide: review community update: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -937,17 +768,9 @@ WHERE u.id = $1
 // pathwayStepsFieldID resolves the shared guide_attestation_fields schema
 // field used for the tool entity's pathway_steps CFV row.
 func pathwayStepsFieldID(ctx context.Context, tx pgx.Tx) (pgtype.UUID, error) {
-	const q = `
-SELECT f.id
-FROM custom_fields f
-JOIN custom_field_groups g ON g.id = f.group_id
-WHERE g.slug = 'guide_attestation_fields'
-  AND f.key = 'pathway_steps'
-LIMIT 1
-`
 
-	var id pgtype.UUID
-	if err := tx.QueryRow(ctx, q).Scan(&id); err != nil {
+	id, err := gen.New(tx).GetAttestationPathwayStepsFieldID(ctx)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -975,21 +798,13 @@ func syncPathwayStepsCFV(ctx context.Context, tx pgx.Tx, pathwayID pgtype.UUID, 
 // leaves the typed value columns NULL; conflict updates clear them so a
 // repeater value can never split across storage slots.
 func upsertPathwayStepsCFV(ctx context.Context, tx pgx.Tx, fieldID, pathwayID pgtype.UUID, steps []byte, source string) error {
-	const q = `
-INSERT INTO custom_field_values (
-    field_id, entity_type, entity_id, value_json, source, created_at, updated_at
-) VALUES ($1, 'attestation_guide', $2, $3, NULLIF($4, ''), now(), now())
-ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
-SET value_text = NULL,
-    value_number = NULL,
-    value_bool = NULL,
-    value_date = NULL,
-    value_json = EXCLUDED.value_json,
-    source = EXCLUDED.source,
-    updated_at = now()
-`
 
-	if _, err := tx.Exec(ctx, q, fieldID, pathwayID, steps, source); err != nil {
+	if err := gen.New(tx).UpsertAttestationStepsCFV(ctx, gen.UpsertAttestationStepsCFVParams{
+		FieldID:   fieldID,
+		EntityID:  pathwayID,
+		ValueJson: steps,
+		Source:    source,
+	}); err != nil {
 		return fmt.Errorf("attestationguide: upsert pathway_steps cfv: %w", err)
 	}
 
@@ -1021,10 +836,8 @@ func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgty
 
 	// Load current pathway_steps so we can patch in Go (cleaner than nested
 	// jsonb_set SQL for conditional fields).
-	const loadQ = `SELECT pathway_steps FROM attestation_pathways WHERE id = $1 FOR UPDATE`
-
-	var steps []byte
-	if err := tx.QueryRow(ctx, loadQ, pathwayID).Scan(&steps); err != nil {
+	steps, err := gen.New(tx).LoadAttestationPathwayStepsForUpdate(ctx, pathwayID)
+	if err != nil {
 		return fmt.Errorf("attestationguide: apply update: load steps: %w", err)
 	}
 
@@ -1037,13 +850,11 @@ func (s *Store) ApplyApprovedUpdateToPathway(ctx context.Context, pathwayID pgty
 	// patch base when present so a wiki/field-ops change is not overwritten by
 	// a stale compatibility projection.
 	var cfvSteps []byte
-	const cfvLoadQ = `
-SELECT value_json
-FROM custom_field_values
-WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2
-`
 	if fieldID.Valid {
-		if err := tx.QueryRow(ctx, cfvLoadQ, fieldID, pathwayID).Scan(&cfvSteps); err == nil {
+		if cfvSteps, err = gen.New(tx).LoadAttestationStepsCFV(ctx, gen.LoadAttestationStepsCFVParams{
+			FieldID:  fieldID,
+			EntityID: pathwayID,
+		}); err == nil {
 			if isJSONArray(cfvSteps) {
 				steps = cfvSteps
 			}
@@ -1100,19 +911,15 @@ WHERE field_id = $1 AND entity_type = 'attestation_guide' AND entity_id = $2
 		steps = patched
 	}
 
-	const q = `
-UPDATE attestation_pathways
-SET pathway_steps            = $2,
-    community_last_verified = now()::date,
-    updated_at              = now()
-WHERE id = $1`
-
-	cmd, err := tx.Exec(ctx, q, pathwayID, steps)
+	cmd, err := gen.New(tx).WriteAttestationPatchedSteps(ctx, gen.WriteAttestationPatchedStepsParams{
+		Steps: steps,
+		ID:    pathwayID,
+	})
 	if err != nil {
 		return fmt.Errorf("attestationguide: apply update: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -1132,32 +939,7 @@ WHERE id = $1`
 // GetCommunityUpdateByID returns a single attestation_community_updates
 // row by its id, scoped through the parent pathway's platform.
 func (s *Store) GetCommunityUpdateByID(ctx context.Context, id pgtype.UUID) (CommunityUpdate, error) {
-	const q = `
-SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.step_id, u.fee_estimate,
-       u.turnaround_days, u.note, u.status, u.reviewed_by, u.created_at,
-       p.document_type, iss.name, ds.name,
-       COALESCE(up.display_name, usr.username) AS submitter_name,
-       COALESCE(rp.display_name, rusr.username) AS reviewer_name
-FROM attestation_community_updates u
-JOIN attestation_pathways p ON p.id = u.pathway_id
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces ds ON ds.id = p.destination_space_id
-LEFT JOIN users usr ON usr.id = u.user_id
-LEFT JOIN user_profiles up ON up.user_id = usr.id
-LEFT JOIN users rusr ON rusr.id = u.reviewed_by
-LEFT JOIN user_profiles rp ON rp.user_id = rusr.id
-WHERE u.id = $1 AND u.deleted_at IS NULL
-LIMIT 1
-`
-
-	var u CommunityUpdate
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.StepID, &u.FeeEstimate,
-		&u.TurnaroundDays, &u.Note, &u.Status, &u.ReviewedBy, &u.CreatedAt,
-		&u.PathwayDocumentType, &u.IssuingSpaceName, &u.DestinationSpaceName,
-		&u.SubmitterName, &u.ReviewerName,
-	)
+	row, err := gen.New(s.pool.Reader).GetAttestationCommunityUpdateByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return CommunityUpdate{}, pgx.ErrNoRows
@@ -1166,7 +948,7 @@ LIMIT 1
 		return CommunityUpdate{}, fmt.Errorf("attestationguide: get community update by id: %w", err)
 	}
 
-	return u, nil
+	return communityUpdateFromJoined(row), nil
 }
 
 // ListCommunityUpdatesFilter holds filter parameters for listing community
@@ -1181,30 +963,13 @@ type ListCommunityUpdatesFilter struct {
 // scoped to the platform via the parent pathway. Used by the admin moderation
 // queue (GET /admin/attestation/updates — BUG-005).
 func (s *Store) ListCommunityUpdates(ctx context.Context, f ListCommunityUpdatesFilter) ([]CommunityUpdate, int64, error) {
-	var (
-		conditions = []string{"u.deleted_at IS NULL"}
-		args       = []any{}
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("u.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
 
-	if limit > 100 {
-		limit = 100
+	if limit > 200 {
+		limit = 200
 	}
 
 	offset := f.Offset
@@ -1212,63 +977,22 @@ func (s *Store) ListCommunityUpdates(ctx context.Context, f ListCommunityUpdates
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT u.id, u.pathway_id, u.user_id, u.step_index, u.step_id, u.fee_estimate,
-       u.turnaround_days, u.note, u.status, u.reviewed_by, u.created_at,
-       p.document_type, iss.name, ds.name,
-       COALESCE(up.display_name, usr.username) AS submitter_name,
-       COALESCE(rp.display_name, rusr.username) AS reviewer_name
-FROM attestation_community_updates u
-JOIN attestation_pathways p ON p.id = u.pathway_id
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces ds ON ds.id = p.destination_space_id
-LEFT JOIN users usr ON usr.id = u.user_id
-LEFT JOIN user_profiles up ON up.user_id = usr.id
-LEFT JOIN users rusr ON rusr.id = u.reviewed_by
-LEFT JOIN user_profiles rp ON rp.user_id = rusr.id
-WHERE %s
-ORDER BY u.created_at ASC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListAttestationCommunityUpdates(ctx, gen.ListAttestationCommunityUpdatesParams{
+		Status:     f.Status,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("attestationguide: list community updates: %w", err)
 	}
-	defer rows.Close()
 
-	var out []CommunityUpdate
-
-	for rows.Next() {
-		var u CommunityUpdate
-		if err := rows.Scan(
-			&u.ID, &u.PathwayID, &u.UserID, &u.StepIndex, &u.StepID, &u.FeeEstimate,
-			&u.TurnaroundDays, &u.Note, &u.Status, &u.ReviewedBy, &u.CreatedAt,
-			&u.PathwayDocumentType, &u.IssuingSpaceName, &u.DestinationSpaceName,
-			&u.SubmitterName, &u.ReviewerName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("attestationguide: scan community update row: %w", err)
-		}
-
-		out = append(out, u)
+	out := make([]CommunityUpdate, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, communityUpdateFromListGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("attestationguide: iterate community update rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM attestation_community_updates u
-JOIN attestation_pathways p ON p.id = u.pathway_id
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAttestationCommunityUpdates(ctx, f.Status)
+	if err != nil {
 		return nil, 0, fmt.Errorf("attestationguide: count community updates: %w", err)
 	}
 
@@ -1302,62 +1026,19 @@ var adminSortColumns = map[string]string{
 // AdminList returns all attestation pathways (any status) for the
 // moderation queue.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]PathwayRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
+	// BUG-004: search wildcards are escaped here so the static ILIKE sees
+	// literal-only input; sort keys are whitelist-validated before binding.
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Search)
 
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("p.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
+	sortKey := ""
+	if _, ok := adminSortColumns[f.SortBy]; ok {
+		sortKey = f.SortBy
 	}
 
-	if f.DocumentType != "" {
-		conditions = append(conditions, fmt.Sprintf("lower(replace(p.document_type, '_', ' ')) = lower(replace($%d, '_', ' '))", argIdx))
-		args = append(args, strings.TrimSpace(f.DocumentType))
-		argIdx++
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("p.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.IsActive != nil {
-		conditions = append(conditions, fmt.Sprintf("p.is_active = $%d", argIdx))
-		args = append(args, *f.IsActive)
-		argIdx++
-	}
-	// BUG-004: search (q) — case-insensitive ILIKE on document_type.
-	// % and _ are ILIKE wildcards — escape them so a literal search for
-	// e.g. "police_clearance" does not match unintended rows.
-	if f.Search != "" {
-		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Search)
-		conditions = append(conditions, fmt.Sprintf(`p.document_type ILIKE $%d ESCAPE '\'`, argIdx))
-		args = append(args, "%"+escaped+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// BUG-004: sort — whitelist column + direction to prevent SQL injection.
-	orderCol := "p.created_at"
-	if col, ok := adminSortColumns[f.SortBy]; ok {
-		orderCol = col
-	}
-
-	orderDir := "DESC"
+	orderDir := "desc"
 	if strings.ToLower(f.SortDir) == "asc" {
-		orderDir = "ASC"
+		orderDir = "asc"
 	}
-
-	orderByClause := fmt.Sprintf("ORDER BY %s %s", orderCol, orderDir)
 
 	limit := f.Limit
 	if limit <= 0 {
@@ -1373,63 +1054,39 @@ func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]PathwayRow,
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT p.id, p.document_type, p.issuing_space_id, p.destination_space_id,
-       p.apostille_required, p.pathway_steps, p.community_last_verified, p.status,
-       p.is_active, p.ai_generated, p.ai_model, p.ai_prompt_hash,
-       p.hitl_reviewed_by, p.hitl_reviewed_at, p.hitl_review_notes,
-       p.is_japabot_indexed, p.created_at, p.updated_at,
-       iss.name AS issuing_space_name, iss.geo_code AS issuing_space_code,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code
-FROM attestation_pathways p
-LEFT JOIN spaces iss ON iss.id = p.issuing_space_id
-LEFT JOIN spaces ds ON ds.id = p.destination_space_id
-WHERE %s
-%s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderByClause, argIdx, argIdx+1)
+	params := gen.AdminListAttestationPathwaysParams{
+		Status:       f.Status,
+		HasDoctype:   f.DocumentType != "",
+		DocumentType: strings.TrimSpace(f.DocumentType),
+		DestSpace:    f.DestinationSpaceID,
+		IsActive:     f.IsActive,
+		Search:       escaped,
+		SortKey:      sortKey,
+		SortDir:      orderDir,
+		LimitRows:    limit,
+		OffsetRows:   offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListAttestationPathways(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("attestationguide: admin list pathways: %w", err)
 	}
-	defer rows.Close()
 
-	var out []PathwayRow
-
-	for rows.Next() {
-		var r PathwayRow
-		if err := rows.Scan(
-			&r.ID, &r.DocumentType, &r.IssuingSpaceID, &r.DestinationSpaceID,
-			&r.ApostilleRequired, &r.PathwaySteps, &r.CommunityLastVerified, &r.Status,
-			&r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-			&r.IssuingSpaceName, &r.IssuingSpaceCode,
-			&r.DestSpaceName, &r.DestSpaceCode,
-		); err != nil {
-			return nil, 0, fmt.Errorf("attestationguide: admin scan pathway row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]PathwayRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, pathwayRowFromAdminGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("attestationguide: admin iterate pathway rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM attestation_pathways p
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("attestationguide: admin count pathways: %w", err)
+	total, err := gen.New(s.pool.Reader).CountAdminAttestationPathways(ctx, gen.CountAdminAttestationPathwaysParams{
+		Status:       params.Status,
+		HasDoctype:   params.HasDoctype,
+		DocumentType: params.DocumentType,
+		DestSpace:    params.DestSpace,
+		IsActive:     params.IsActive,
+		Search:       params.Search,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("attestationguide: count admin pathways: %w", err)
 	}
 
 	return out, total, nil
