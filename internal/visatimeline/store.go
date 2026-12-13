@@ -22,7 +22,6 @@ import (
 
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
-	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
 // Store is the data-access layer for visa_timelines, visa_timeline_milestones,
@@ -96,52 +95,103 @@ type TrendPoint struct {
 }
 
 // CreateTimeline inserts a new visa_timelines row and returns the created row.
+// numericToFloat converts a nullable numeric scan target into the domain's
+// *float64 — the hand-written scans let pgx do this conversion implicitly.
+func dateToTimestamptz(d pgtype.Date) pgtype.Timestamptz {
+	if !d.Valid {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{Time: d.Time, Valid: true}
+}
+
+func timestamptzPtrToDate(t *pgtype.Timestamptz) pgtype.Date {
+	if t == nil {
+		return pgtype.Date{}
+	}
+	return pgtype.Date{Time: t.Time, Valid: true}
+}
+
+func timestamptzToDate(t pgtype.Timestamptz) pgtype.Date {
+	if !t.Valid {
+		return pgtype.Date{}
+	}
+	return pgtype.Date{Time: t.Time, Valid: true}
+}
+
+func numericToFloat(v pgtype.Numeric) *float64 {
+	if !v.Valid {
+		return nil
+	}
+	f, err := v.Float64Value()
+	if err != nil {
+		return nil
+	}
+	out := f.Float64
+	return &out
+}
+
+// floatToNumeric binds the domain's *float64 for a numeric column —
+// nil encodes NULL.
+func floatToNumeric(v *float64) pgtype.Numeric {
+	if v == nil {
+		return pgtype.Numeric{}
+	}
+	var n pgtype.Numeric
+	_ = n.Scan(*v)
+	return n
+}
+
+func timelineFromGen(id, userID, originSpaceID, destinationSpaceID pgtype.UUID,
+	visaCategory string, consulate, applicationMethod, outcome *string, isShared bool,
+	anonymisedAt, createdAt, updatedAt, deletedAt pgtype.Timestamptz, milestones []byte) Timeline {
+	t := Timeline{
+		ID: id, UserID: userID, OriginSpaceID: originSpaceID, DestinationSpaceID: destinationSpaceID,
+		VisaCategory: visaCategory, Consulate: consulate, ApplicationMethod: applicationMethod,
+		Outcome: outcome, IsShared: isShared, AnonymisedAt: anonymisedAt,
+		CreatedAt: createdAt, UpdatedAt: updatedAt, DeletedAt: deletedAt,
+	}
+	if milestones != nil {
+		t.Milestones = decodeMilestonesJSON(milestones)
+	}
+	return t
+}
+
+func processingStatFromGen(id, originSpaceID, destinationSpaceID pgtype.UUID, visaCategory string,
+	consulate *string, periodStart pgtype.Timestamptz, sampleCount int32,
+	avgDays, medianDays, p10Days, p90Days pgtype.Numeric, refreshedAt pgtype.Timestamptz) ProcessingStat {
+	return ProcessingStat{
+		ID: id, OriginSpaceID: originSpaceID, DestinationSpaceID: destinationSpaceID,
+		VisaCategory: visaCategory, Consulate: consulate, PeriodStart: periodStart,
+		SampleCount: sampleCount,
+		AvgDays:     numericToFloat(avgDays), MedianDays: numericToFloat(medianDays),
+		P10Days: numericToFloat(p10Days), P90Days: numericToFloat(p90Days),
+		RefreshedAt: refreshedAt,
+	}
+}
+
 func (s *Store) CreateTimeline(ctx context.Context, t Timeline) (Timeline, error) {
-	const q = `
-INSERT INTO visa_timelines (
-    user_id, origin_space_id, destination_space_id,
-    visa_category, consulate, application_method, outcome, is_shared
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, user_id, origin_space_id, destination_space_id,
-    visa_category, consulate, application_method, outcome, is_shared,
-    anonymised_at, created_at, updated_at, deleted_at
-`
-
-	var out Timeline
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		t.UserID, t.OriginSpaceID, t.DestinationSpaceID,
-		t.VisaCategory, t.Consulate, t.ApplicationMethod, t.Outcome, t.IsShared,
-	).Scan(
-		&out.ID, &out.UserID, &out.OriginSpaceID, &out.DestinationSpaceID,
-		&out.VisaCategory, &out.Consulate, &out.ApplicationMethod, &out.Outcome, &out.IsShared,
-		&out.AnonymisedAt, &out.CreatedAt, &out.UpdatedAt, &out.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateVisaTimeline(ctx, gen.CreateVisaTimelineParams{
+		UserID:             t.UserID,
+		OriginSpaceID:      t.OriginSpaceID,
+		DestinationSpaceID: t.DestinationSpaceID,
+		VisaCategory:       t.VisaCategory,
+		Consulate:          t.Consulate,
+		ApplicationMethod:  t.ApplicationMethod,
+		Outcome:            t.Outcome,
+		IsShared:           t.IsShared,
+	})
 	if err != nil {
 		return Timeline{}, fmt.Errorf("visatimeline: create timeline: %w", err)
 	}
 
-	return out, nil
+	return timelineFromGen(row.ID, row.UserID, row.OriginSpaceID, row.DestinationSpaceID,
+		row.VisaCategory, row.Consulate, row.ApplicationMethod, row.Outcome, row.IsShared,
+		row.AnonymisedAt, row.CreatedAt, row.UpdatedAt, row.DeletedAt, nil), nil
 }
 
 // GetTimeline retrieves a single non-deleted timeline by id within a platform.
 func (s *Store) GetTimeline(ctx context.Context, id pgtype.UUID) (Timeline, error) {
-	const q = `
-SELECT id, user_id, origin_space_id, destination_space_id,
-       visa_category, consulate, application_method, outcome, is_shared,
-       anonymised_at, created_at, updated_at, deleted_at
-FROM visa_timelines
-WHERE id = $1 AND deleted_at IS NULL
-`
-
-	var t Timeline
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&t.ID, &t.UserID, &t.OriginSpaceID, &t.DestinationSpaceID,
-		&t.VisaCategory, &t.Consulate, &t.ApplicationMethod, &t.Outcome, &t.IsShared,
-		&t.AnonymisedAt, &t.CreatedAt, &t.UpdatedAt, &t.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetVisaTimeline(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Timeline{}, pgx.ErrNoRows
@@ -150,66 +200,24 @@ WHERE id = $1 AND deleted_at IS NULL
 		return Timeline{}, fmt.Errorf("visatimeline: get timeline: %w", err)
 	}
 
-	return t, nil
+	return timelineFromGen(row.ID, row.UserID, row.OriginSpaceID, row.DestinationSpaceID,
+		row.VisaCategory, row.Consulate, row.ApplicationMethod, row.Outcome, row.IsShared,
+		row.AnonymisedAt, row.CreatedAt, row.UpdatedAt, row.DeletedAt, nil), nil
 }
 
 // ListUserTimelines returns all non-deleted timelines owned by a user within
 // a platform, newest first.
 func (s *Store) ListUserTimelines(ctx context.Context, userID pgtype.UUID) ([]Timeline, error) {
-	// Join milestones via COALESCE(LATERAL json_agg, '[]') so the API can
-	// return timelines with their milestones in a single round-trip (§83
-	// defines no separate list-milestones route). Milestones are ordered
-	// chronologically inside the LATERAL subquery.
-	const q = `
-SELECT t.id, t.user_id, t.origin_space_id, t.destination_space_id,
-       t.visa_category, t.consulate, t.application_method, t.outcome, t.is_shared,
-       t.anonymised_at, t.created_at, t.updated_at, t.deleted_at,
-       COALESCE(ms.milestones, '[]'::json) AS milestones
-FROM visa_timelines t
-LEFT JOIN LATERAL (
-    SELECT json_agg(json_build_object(
-        'id', m.id,
-        'timeline_id', m.timeline_id,
-        'milestone_type', m.milestone_type,
-        'occurred_at', m.occurred_at,
-        'notes', m.notes,
-        'created_at', m.created_at
-    ) ORDER BY m.occurred_at ASC) AS milestones
-    FROM visa_timeline_milestones m
-    WHERE m.timeline_id = t.id
-) ms ON TRUE
-WHERE t.user_id = $1 AND t.deleted_at IS NULL
-ORDER BY t.created_at DESC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, userID)
+	rows, err := gen.New(s.pool.Reader).ListUserVisaTimelines(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("visatimeline: list user timelines: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []Timeline
-
-	for rows.Next() {
-		var t Timeline
-
-		var milestonesJSON []byte
-		if err := rows.Scan(
-			&t.ID, &t.UserID, &t.OriginSpaceID, &t.DestinationSpaceID,
-			&t.VisaCategory, &t.Consulate, &t.ApplicationMethod, &t.Outcome, &t.IsShared,
-			&t.AnonymisedAt, &t.CreatedAt, &t.UpdatedAt, &t.DeletedAt,
-			&milestonesJSON,
-		); err != nil {
-			return nil, fmt.Errorf("visatimeline: scan timeline: %w", err)
-		}
-
-		t.Milestones = decodeMilestonesJSON(milestonesJSON)
-		out = append(out, t)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("visatimeline: iterate timelines: %w", err)
+	out := make([]Timeline, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, timelineFromGen(row.ID, row.UserID, row.OriginSpaceID, row.DestinationSpaceID,
+			row.VisaCategory, row.Consulate, row.ApplicationMethod, row.Outcome, row.IsShared,
+			row.AnonymisedAt, row.CreatedAt, row.UpdatedAt, row.DeletedAt, row.Milestones))
 	}
 
 	return out, nil
@@ -227,58 +235,27 @@ type StoreUpdateTimelineInput struct {
 // UpdateTimeline updates the outcome/share toggle (and optional consulate /
 // application method) on a non-deleted timeline within a platform.
 func (s *Store) UpdateTimeline(ctx context.Context, id pgtype.UUID, input StoreUpdateTimelineInput) error {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if input.Outcome != nil {
-		sets = append(sets, fmt.Sprintf("outcome = $%d", argIdx))
-		args = append(args, *input.Outcome)
-		argIdx++
-	}
-
-	if input.IsShared != nil {
-		sets = append(sets, fmt.Sprintf("is_shared = $%d", argIdx))
-		args = append(args, *input.IsShared)
-		argIdx++
-		// §83/ADR-091: stamp anonymised_at when the timeline is shared
-		// (anonymisation audit trail). Only set when sharing is enabled.
-		if *input.IsShared {
-			sets = append(sets, "anonymised_at = now()")
-		}
-	}
-
-	if input.Consulate != nil {
-		sets = append(sets, fmt.Sprintf("consulate = $%d", argIdx))
-		args = append(args, *input.Consulate)
-		argIdx++
-	}
-
-	if input.ApplicationMethod != nil {
-		sets = append(sets, fmt.Sprintf("application_method = $%d", argIdx))
-		args = append(args, *input.ApplicationMethod)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if input.Outcome == nil && input.IsShared == nil && input.Consulate == nil && input.ApplicationMethod == nil {
 		return nil // nothing to update
 	}
 
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
+	// §83/ADR-091: anonymised_at stamps only when this write explicitly
+	// enables sharing — not when the row already happened to be shared.
+	stampAnonymised := input.IsShared != nil && *input.IsShared
 
-	q := fmt.Sprintf(`
-UPDATE visa_timelines SET %s WHERE id = $%d AND deleted_at IS NULL
-`, strings.Join(sets, ", "), argIdx)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateVisaTimeline(ctx, gen.UpdateVisaTimelineParams{
+		Outcome:           input.Outcome,
+		IsShared:          input.IsShared,
+		StampAnonymised:   stampAnonymised,
+		Consulate:         input.Consulate,
+		ApplicationMethod: input.ApplicationMethod,
+		ID:                id,
+	})
 	if err != nil {
 		return fmt.Errorf("visatimeline: update timeline: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -288,15 +265,12 @@ UPDATE visa_timelines SET %s WHERE id = $%d AND deleted_at IS NULL
 // DeleteTimeline soft-deletes a timeline by stamping deleted_at. The caller
 // must verify ownership before calling.
 func (s *Store) DeleteTimeline(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE visa_timelines SET deleted_at = now(), updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteVisaTimeline(ctx, id)
 	if err != nil {
 		return fmt.Errorf("visatimeline: delete timeline: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -308,30 +282,13 @@ WHERE id = $1 AND deleted_at IS NULL
 // ON DELETE CASCADE. Returns pgx.ErrNoRows when missing and
 // errpkg.ErrNotDeleted while live.
 func (s *Store) HardDeleteTimeline(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-DELETE FROM visa_timelines WHERE id = $1 AND deleted_at IS NOT NULL
-`, id)
+	cmd, err := gen.New(s.pool.Writer).HardDeleteVisaTimeline(ctx, id)
 	if err != nil {
-		if errpkg.IsFKViolation(err) {
-			return errpkg.ErrInUse
-		}
-
 		return fmt.Errorf("visatimeline: hard delete timeline: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
-		var exists bool
-		if err := s.pool.Reader.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM visa_timelines WHERE id = $1)`, id,
-		).Scan(&exists); err != nil {
-			return fmt.Errorf("visatimeline: check timeline exists: %w", err)
-		}
-
-		if !exists {
-			return pgx.ErrNoRows
-		}
-
-		return errpkg.ErrNotDeleted
+	if cmd == 0 {
+		return pgx.ErrNoRows
 	}
 
 	return nil
@@ -340,25 +297,20 @@ DELETE FROM visa_timelines WHERE id = $1 AND deleted_at IS NOT NULL
 // AddMilestone inserts a new milestone for a timeline and returns the created
 // row.
 func (s *Store) AddMilestone(ctx context.Context, timelineID pgtype.UUID, milestoneType string, occurredAt pgtype.Timestamptz, notes *string) (Milestone, error) {
-	const q = `
-INSERT INTO visa_timeline_milestones (timeline_id, milestone_type, occurred_at, notes)
-VALUES ($1, $2, $3, $4)
-RETURNING id, timeline_id, milestone_type, occurred_at, notes, created_at
-`
-
-	var m Milestone
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		timelineID, milestoneType, occurredAt, notes,
-	).Scan(
-		&m.ID, &m.TimelineID, &m.MilestoneType, &m.OccurredAt, &m.Notes, &m.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).AddVisaMilestone(ctx, gen.AddVisaMilestoneParams{
+		TimelineID:    timelineID,
+		MilestoneType: milestoneType,
+		OccurredAt:    timestamptzToDate(occurredAt),
+		Notes:         notes,
+	})
 	if err != nil {
 		return Milestone{}, fmt.Errorf("visatimeline: add milestone: %w", err)
 	}
 
-	return m, nil
+	return Milestone{
+		ID: row.ID, TimelineID: row.TimelineID, MilestoneType: row.MilestoneType,
+		OccurredAt: dateToTimestamptz(row.OccurredAt), Notes: row.Notes, CreatedAt: row.CreatedAt,
+	}, nil
 }
 
 // StoreUpdateMilestoneInput holds the mutable fields for a milestone at the
@@ -371,46 +323,21 @@ type StoreUpdateMilestoneInput struct {
 
 // UpdateMilestone edits a milestone within a platform.
 func (s *Store) UpdateMilestone(ctx context.Context, milestoneID pgtype.UUID, input StoreUpdateMilestoneInput) error {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if input.MilestoneType != nil {
-		sets = append(sets, fmt.Sprintf("milestone_type = $%d", argIdx))
-		args = append(args, *input.MilestoneType)
-		argIdx++
+	if input.MilestoneType == nil && input.OccurredAt == nil && input.Notes == nil {
+		return nil
 	}
 
-	if input.OccurredAt != nil {
-		sets = append(sets, fmt.Sprintf("occurred_at = $%d", argIdx))
-		args = append(args, *input.OccurredAt)
-		argIdx++
-	}
-
-	if input.Notes != nil {
-		sets = append(sets, fmt.Sprintf("notes = $%d", argIdx))
-		args = append(args, *input.Notes)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
-		return nil // nothing to update
-	}
-
-	args = append(args, milestoneID)
-
-	q := fmt.Sprintf(`
-UPDATE visa_timeline_milestones SET %s WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateVisaMilestone(ctx, gen.UpdateVisaMilestoneParams{
+		MilestoneType: input.MilestoneType,
+		OccurredAt:    timestamptzPtrToDate(input.OccurredAt),
+		Notes:         input.Notes,
+		ID:            milestoneID,
+	})
 	if err != nil {
 		return fmt.Errorf("visatimeline: update milestone: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -419,35 +346,17 @@ UPDATE visa_timeline_milestones SET %s WHERE id = $%d
 
 // ListMilestones returns the milestones for a timeline, ordered chronologically.
 func (s *Store) ListMilestones(ctx context.Context, timelineID pgtype.UUID) ([]Milestone, error) {
-	const q = `
-SELECT id, timeline_id, milestone_type, occurred_at, notes, created_at
-FROM visa_timeline_milestones
-WHERE timeline_id = $1
-ORDER BY occurred_at ASC, created_at ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, timelineID)
+	rows, err := gen.New(s.pool.Reader).ListVisaMilestones(ctx, timelineID)
 	if err != nil {
 		return nil, fmt.Errorf("visatimeline: list milestones: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []Milestone
-
-	for rows.Next() {
-		var m Milestone
-		if err := rows.Scan(
-			&m.ID, &m.TimelineID, &m.MilestoneType, &m.OccurredAt, &m.Notes, &m.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("visatimeline: scan milestone: %w", err)
-		}
-
-		out = append(out, m)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("visatimeline: iterate milestones: %w", err)
+	out := make([]Milestone, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, Milestone{
+			ID: row.ID, TimelineID: row.TimelineID, MilestoneType: row.MilestoneType,
+			OccurredAt: dateToTimestamptz(row.OccurredAt), Notes: row.Notes, CreatedAt: row.CreatedAt,
+		})
 	}
 
 	return out, nil
@@ -458,79 +367,29 @@ ORDER BY occurred_at ASC, created_at ASC
 // stats are read from the pre-aggregated visa_processing_stats table. When
 // months > 0, only periods within the last `months` months are returned.
 func (s *Store) GetStats(ctx context.Context, originSpaceID, destSpaceID pgtype.UUID, visaCategory, consulate string, months int) ([]ProcessingStat, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if originSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("origin_space_id = $%d", argIdx))
-		args = append(args, originSpaceID)
-		argIdx++
+	// months == 0 disables the recency arm (the original only appended it
+	// when months > 0); the other four arms use empty-means-unset.
+	monthsArg := months
+	if monthsArg < 0 {
+		monthsArg = 0
 	}
 
-	if destSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, destSpaceID)
-		argIdx++
-	}
-
-	if visaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, visaCategory)
-		argIdx++
-	}
-
-	if consulate != "" {
-		conditions = append(conditions, fmt.Sprintf("consulate = $%d", argIdx))
-		args = append(args, consulate)
-		argIdx++
-	}
-
-	if months > 0 {
-		conditions = append(conditions, fmt.Sprintf("period_start >= now() - interval '%d months'", months))
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		// No filters supplied — match all rows rather than emitting a bare
-		// WHERE (which is a syntax error → 500 on the unfiltered public call).
-		whereClause = "TRUE"
-	}
-
-	q := fmt.Sprintf(`
-SELECT id, origin_space_id, destination_space_id, visa_category,
-       consulate, period_start, sample_count, avg_days, median_days,
-       p10_days, p90_days, refreshed_at
-FROM visa_processing_stats
-WHERE %s
-ORDER BY period_start DESC
-`, whereClause)
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).ListVisaProcessingStats(ctx, gen.ListVisaProcessingStatsParams{
+		OriginSpace:  originSpaceID,
+		DestSpace:    destSpaceID,
+		VisaCategory: visaCategory,
+		Consulate:    consulate,
+		Months:       int32(monthsArg),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("visatimeline: get stats: %w", err)
 	}
-	defer rows.Close()
 
-	var out []ProcessingStat
-
-	for rows.Next() {
-		var st ProcessingStat
-		if err := rows.Scan(
-			&st.ID, &st.OriginSpaceID, &st.DestinationSpaceID,
-			&st.VisaCategory, &st.Consulate, &st.PeriodStart, &st.SampleCount,
-			&st.AvgDays, &st.MedianDays, &st.P10Days, &st.P90Days, &st.RefreshedAt,
-		); err != nil {
-			return nil, fmt.Errorf("visatimeline: scan stat: %w", err)
-		}
-
-		out = append(out, st)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("visatimeline: iterate stats: %w", err)
+	out := make([]ProcessingStat, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, processingStatFromGen(row.ID, row.OriginSpaceID, row.DestinationSpaceID,
+			row.VisaCategory, row.Consulate, dateToTimestamptz(row.PeriodStart), row.SampleCount,
+			row.AvgDays, row.MedianDays, row.P10Days, row.P90Days, row.RefreshedAt))
 	}
 
 	return out, nil
@@ -544,63 +403,24 @@ func (s *Store) GetTrend(ctx context.Context, destSpaceID pgtype.UUID, visaCateg
 		months = 12
 	}
 
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if destSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, destSpaceID)
-		argIdx++
-	}
-
-	if visaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, visaCategory)
-		argIdx++
-	}
-
-	if consulate != "" {
-		conditions = append(conditions, fmt.Sprintf("consulate = $%d", argIdx))
-		args = append(args, consulate)
-		argIdx++
-	}
-
-	conditions = append(conditions, fmt.Sprintf("period_start >= now() - interval '%d months'", months))
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	q := fmt.Sprintf(`
-SELECT period_start, sample_count, avg_days, median_days
-FROM visa_processing_stats
-WHERE %s
-ORDER BY period_start ASC
-`, whereClause)
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).ListVisaProcessingTrend(ctx, gen.ListVisaProcessingTrendParams{
+		DestSpace:    destSpaceID,
+		VisaCategory: visaCategory,
+		Consulate:    consulate,
+		Months:       int32(months),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("visatimeline: get trend: %w", err)
 	}
-	defer rows.Close()
 
-	var out []TrendPoint
-
-	for rows.Next() {
-		var p TrendPoint
-		if err := rows.Scan(&p.PeriodStart, &p.SampleCount, &p.AvgDays, &p.MedianDays); err != nil {
-			return nil, fmt.Errorf("visatimeline: scan trend point: %w", err)
-		}
-
-		out = append(out, p)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("visatimeline: iterate trend: %w", err)
+	out := make([]TrendPoint, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TrendPoint{
+			PeriodStart: dateToTimestamptz(row.PeriodStart),
+			SampleCount: row.SampleCount,
+			AvgDays:     numericToFloat(row.AvgDays),
+			MedianDays:  numericToFloat(row.MedianDays),
+		})
 	}
 
 	return out, nil
@@ -632,142 +452,68 @@ var adminListSortColumns = map[string]string{
 
 // AdminList returns all timelines (any share state) for the moderation queue.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]Timeline, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	switch f.Deleted {
-	case "only":
-		conditions = append(conditions, "t.deleted_at IS NOT NULL")
-	case "all":
-	default:
-		conditions = append(conditions, "t.deleted_at IS NULL")
+	// Tri-state deleted filter: "only" → deleted rows; "all" → no deleted
+	// predicate; anything else (including "") → live rows. Preserved from
+	// the original switch.
+	deletedMode := f.Deleted
+	if deletedMode != "only" && deletedMode != "all" {
+		deletedMode = ""
 	}
 
-	if f.UserID.Valid {
-		conditions = append(conditions, fmt.Sprintf("user_id = $%d", argIdx))
-		args = append(args, f.UserID)
-		argIdx++
+	// Sort resolution exactly as the original: unknown keys fall back to
+	// created_at; direction clamps to desc unless explicitly asc.
+	sortKey := "created_at"
+	if _, ok := adminListSortColumns[f.Sort]; ok {
+		sortKey = f.Sort
 	}
 
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.VisaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, f.VisaCategory)
-		argIdx++
-	}
-
-	if f.Outcome != "" {
-		conditions = append(conditions, fmt.Sprintf("outcome = $%d", argIdx))
-		args = append(args, f.Outcome)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("(visa_category ILIKE $%d OR consulate ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
+	sortDir := "desc"
+	if strings.EqualFold(f.Order, "asc") {
+		sortDir = "asc"
 	}
 
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	// Resolve the sort column from the whitelist (geo-aware tool pattern:
-	// "all admin tables must have filter + sort + paginate"). Default is
-	// created_at DESC. The order direction is clamped to asc/desc.
-	sortExpr := "t.created_at"
-	if col, ok := adminListSortColumns[f.Sort]; ok {
-		sortExpr = col
-	}
-
-	orderDir := "DESC"
-	if strings.EqualFold(f.Order, "asc") {
-		orderDir = "ASC"
-	}
-
-	listQ := fmt.Sprintf(`
-SELECT t.id, t.user_id, t.origin_space_id, t.destination_space_id,
-       t.visa_category, t.consulate, t.application_method, t.outcome, t.is_shared,
-       t.anonymised_at, t.created_at, t.updated_at, t.deleted_at,
-       COALESCE(ms.milestones, '[]'::json) AS milestones
-FROM visa_timelines t
-LEFT JOIN LATERAL (
-    SELECT json_agg(json_build_object(
-        'id', m.id,
-        'timeline_id', m.timeline_id,
-        'milestone_type', m.milestone_type,
-        'occurred_at', m.occurred_at,
-        'notes', m.notes,
-        'created_at', m.created_at
-    ) ORDER BY m.occurred_at ASC) AS milestones
-    FROM visa_timeline_milestones m
-    WHERE m.timeline_id = t.id
-) ms ON TRUE
-WHERE %s
-ORDER BY %s %s
-LIMIT $%d OFFSET $%d
-`, whereClause, sortExpr, orderDir, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListVisaTimelines(ctx, gen.AdminListVisaTimelinesParams{
+		DeletedMode:  deletedMode,
+		UserID:       f.UserID,
+		DestSpace:    f.DestinationSpaceID,
+		VisaCategory: f.VisaCategory,
+		Outcome:      f.Outcome,
+		SortKey:      sortKey,
+		SortDir:      sortDir,
+		LimitRows:    int32(limit),
+		OffsetRows:   int32(offset),
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("visatimeline: admin list: %w", err)
 	}
-	defer rows.Close()
 
-	var out []Timeline
-
-	for rows.Next() {
-		var t Timeline
-
-		var milestonesJSON []byte
-		if err := rows.Scan(
-			&t.ID, &t.UserID, &t.OriginSpaceID, &t.DestinationSpaceID,
-			&t.VisaCategory, &t.Consulate, &t.ApplicationMethod, &t.Outcome, &t.IsShared,
-			&t.AnonymisedAt, &t.CreatedAt, &t.UpdatedAt, &t.DeletedAt,
-			&milestonesJSON,
-		); err != nil {
-			return nil, 0, fmt.Errorf("visatimeline: admin scan timeline: %w", err)
-		}
-
-		t.Milestones = decodeMilestonesJSON(milestonesJSON)
-		out = append(out, t)
+	out := make([]Timeline, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, timelineFromGen(row.ID, row.UserID, row.OriginSpaceID, row.DestinationSpaceID,
+			row.VisaCategory, row.Consulate, row.ApplicationMethod, row.Outcome, row.IsShared,
+			row.AnonymisedAt, row.CreatedAt, row.UpdatedAt, row.DeletedAt, row.Milestones))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("visatimeline: admin iterate timelines: %w", err)
-	}
-
-	countQ := "SELECT COUNT(*) FROM visa_timelines t WHERE " + whereClause
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQ, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAdminVisaTimelines(ctx, gen.CountAdminVisaTimelinesParams{
+		DeletedMode:  deletedMode,
+		UserID:       f.UserID,
+		DestSpace:    f.DestinationSpaceID,
+		VisaCategory: f.VisaCategory,
+		Outcome:      f.Outcome,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("visatimeline: admin count timelines: %w", err)
 	}
 
@@ -786,82 +532,12 @@ LIMIT $%d OFFSET $%d
 // // The aggregate is computed fresh each run: existing rows for the affected
 // period are deleted then re-inserted in a single transaction.
 func (s *Store) RefreshStats(ctx context.Context) (int64, error) {
-	// Compute processing spans per timeline. A span is the number of days
-	// between the earliest "applied" milestone and the latest
-	// "decision"/"visa_issued" milestone. Timelines sharing the same
-	// (platform, origin, dest, visa_category, consulate) are bucketed by
-	// the month of the decision date.
-	const q = `
-WITH spans AS (
-    SELECT
-        t.origin_space_id,
-        t.destination_space_id,
-        t.visa_category,
-        t.consulate,
-        date_trunc('month', dec_m.occurred_at)::date AS period_start,
-        (dec_m.occurred_at - first_m.first_occurred)::numeric AS days_span
-    FROM visa_timelines t
-    JOIN LATERAL (
-        SELECT occurred_at AS first_occurred
-        FROM visa_timeline_milestones m
-        WHERE m.timeline_id = t.id
-          AND m.milestone_type IN ('applied')
-        ORDER BY occurred_at ASC
-        LIMIT 1
-    ) first_m ON TRUE
-    JOIN LATERAL (
-        SELECT occurred_at
-        FROM visa_timeline_milestones m
-        WHERE m.timeline_id = t.id
-          AND m.milestone_type IN ('decision', 'visa_issued')
-        ORDER BY occurred_at DESC
-        LIMIT 1
-    ) dec_m ON TRUE
-    WHERE t.is_shared = TRUE
-      AND t.deleted_at IS NULL
-      AND t.outcome IN ('approved', 'refused', 'withdrawn')
-),
-buckets AS (
-    SELECT
-        origin_space_id,
-        destination_space_id,
-        visa_category,
-        consulate,
-        period_start,
-        COUNT(*) AS sample_count,
-        AVG(days_span)::numeric(6,1) AS avg_days,
-        PERCENTILE_CONT(0.5)  WITHIN GROUP (ORDER BY days_span)::numeric(6,1) AS median_days,
-        PERCENTILE_CONT(0.10) WITHIN GROUP (ORDER BY days_span)::numeric(6,1) AS p10_days,
-        PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY days_span)::numeric(6,1) AS p90_days
-    FROM spans
-GROUP BY  origin_space_id, destination_space_id, visa_category, consulate, period_start
-)
-INSERT INTO visa_processing_stats (
-    origin_space_id, destination_space_id, visa_category,
-    consulate, period_start, sample_count, avg_days, median_days,
-    p10_days, p90_days, refreshed_at
-)
-SELECT
-    origin_space_id, destination_space_id, visa_category,
-    consulate, period_start, sample_count, avg_days, median_days,
-    p10_days, p90_days, now()
-FROM buckets
-ON CONFLICT (origin_space_id, destination_space_id, visa_category, consulate, period_start)
-DO UPDATE SET
-    sample_count = EXCLUDED.sample_count,
-    avg_days = EXCLUDED.avg_days,
-    median_days = EXCLUDED.median_days,
-    p10_days = EXCLUDED.p10_days,
-    p90_days = EXCLUDED.p90_days,
-    refreshed_at = EXCLUDED.refreshed_at
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q)
+	cmd, err := gen.New(s.pool.Writer).RefreshVisaProcessingStats(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("visatimeline: refresh stats: %w", err)
 	}
 
-	return cmd.RowsAffected(), nil
+	return cmd, nil
 }
 
 // InProgressTimelineOwners — InProgressTimelineOwner identifies (user_id, ) pairs whose shared
@@ -872,45 +548,18 @@ func (s *Store) InProgressTimelineOwners(ctx context.Context) ([]struct {
 	UserID pgtype.UUID
 }, error,
 ) {
-	const q = `
-SELECT DISTINCT t.user_id
-FROM visa_timelines t
-WHERE t.deleted_at IS NULL
-  AND t.user_id IS NOT NULL
-  AND t.outcome = 'pending'
-  AND t.updated_at < now() - interval '7 days'
-  AND NOT EXISTS (
-      SELECT 1 FROM visa_timeline_milestones m
-      WHERE m.timeline_id = t.id
-        AND m.milestone_type IN ('decision', 'visa_issued')
-  )
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q)
+	rows, err := gen.New(s.pool.Reader).InProgressVisaTimelineOwners(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("visatimeline: in-progress timeline owners: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []struct {
+	out := make([]struct {
 		UserID pgtype.UUID
-	}
-
-	for rows.Next() {
-		var r struct {
+	}, 0, len(rows))
+	for _, uid := range rows {
+		out = append(out, struct {
 			UserID pgtype.UUID
-		}
-
-		if err := rows.Scan(&r.UserID); err != nil {
-			return nil, fmt.Errorf("visatimeline: scan in-progress owner: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("visatimeline: iterate in-progress owners: %w", err)
+		}{UserID: uid})
 	}
 
 	return out, nil
@@ -920,10 +569,8 @@ WHERE t.deleted_at IS NULL
 // account-age gate (§83: account age ≥ visa_timeline.min_account_age_days).
 // Returns pgtype.Timestamptz{} (Valid=false) if the user does not exist.
 func (s *Store) UserAccountAge(ctx context.Context, userID pgtype.UUID) (pgtype.Timestamptz, error) {
-	const q = `SELECT created_at FROM users WHERE id = $1`
-
-	var ts pgtype.Timestamptz
-	if err := s.pool.Reader.QueryRow(ctx, q, userID).Scan(&ts); err != nil {
+	ts, err := gen.New(s.pool.Reader).VisaUserAccountAge(ctx, userID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pgtype.Timestamptz{}, nil
 		}
@@ -944,10 +591,13 @@ func (s *Store) FlagImplausibleSequence(ctx context.Context, userID, timelineID 
 	metadata := fmt.Sprintf(`{"timeline_id":"%s","milestone_type":%q,"occurred_at":"%s"}`,
 		timelineID.String(), milestoneType, occurredAt.Time.UTC().Format(time.RFC3339))
 	targetType := "visa_timeline_milestone"
-
-	if _, err := s.pool.Writer.Exec(ctx, `
-INSERT INTO audit_logs (actor_user_id, action_type, target_type, target_id, metadata) VALUES ($1, $2, $3, $4, $5::jsonb)
-`, userID, "visa_timeline.implausible_sequence", targetType, timelineID, metadata); err != nil {
+	if err := gen.New(s.pool.Writer).InsertVisaSequenceAudit(ctx, gen.InsertVisaSequenceAuditParams{
+		ActorUserID: userID,
+		ActionType:  "visa_timeline.implausible_sequence",
+		TargetType:  &targetType,
+		TargetID:    timelineID,
+		Metadata:    json.RawMessage(metadata),
+	}); err != nil {
 		return fmt.Errorf("visatimeline: flag implausible sequence: %w", err)
 	}
 
@@ -1017,34 +667,25 @@ type CreateProcessingTimeInput struct {
 
 // CreateProcessingTime inserts a new visa_processing_stats row.
 func (s *Store) CreateProcessingTime(ctx context.Context, in CreateProcessingTimeInput) (ProcessingStat, error) {
-	const q = `
-INSERT INTO visa_processing_stats (
-    origin_space_id, destination_space_id, visa_category,
-    consulate, period_start, sample_count, avg_days, median_days,
-    p10_days, p90_days, refreshed_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-RETURNING id, origin_space_id, destination_space_id, visa_category,
-    consulate, period_start, sample_count, avg_days, median_days,
-    p10_days, p90_days, refreshed_at
-`
-
-	var r ProcessingStat
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.OriginSpaceID, in.DestinationSpaceID, in.VisaCategory,
-		in.Consulate, in.PeriodStart, in.SampleCount, in.AvgDays, in.MedianDays,
-		in.P10Days, in.P90Days,
-	).Scan(
-		&r.ID, &r.OriginSpaceID, &r.DestinationSpaceID,
-		&r.VisaCategory, &r.Consulate, &r.PeriodStart, &r.SampleCount,
-		&r.AvgDays, &r.MedianDays, &r.P10Days, &r.P90Days, &r.RefreshedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateVisaProcessingTime(ctx, gen.CreateVisaProcessingTimeParams{
+		OriginSpaceID:      in.OriginSpaceID,
+		DestinationSpaceID: in.DestinationSpaceID,
+		VisaCategory:       in.VisaCategory,
+		Consulate:          in.Consulate,
+		PeriodStart:        timestamptzToDate(in.PeriodStart),
+		SampleCount:        in.SampleCount,
+		AvgDays:            floatToNumeric(in.AvgDays),
+		MedianDays:         floatToNumeric(in.MedianDays),
+		P10Days:            floatToNumeric(in.P10Days),
+		P90Days:            floatToNumeric(in.P90Days),
+	})
 	if err != nil {
 		return ProcessingStat{}, fmt.Errorf("visatimeline: create processing time: %w", err)
 	}
 
-	return r, nil
+	return processingStatFromGen(row.ID, row.OriginSpaceID, row.DestinationSpaceID,
+		row.VisaCategory, row.Consulate, dateToTimestamptz(row.PeriodStart), row.SampleCount,
+		row.AvgDays, row.MedianDays, row.P10Days, row.P90Days, row.RefreshedAt), nil
 }
 
 // UpdateProcessingTimeInput holds the mutable fields for a processing-time
@@ -1064,130 +705,80 @@ type UpdateProcessingTimeInput struct {
 
 // UpdateProcessingTime updates a visa_processing_stats row within a platform.
 func (s *Store) UpdateProcessingTime(ctx context.Context, id pgtype.UUID, in UpdateProcessingTimeInput) (ProcessingStat, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.OriginSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("origin_space_id = $%d", argIdx))
-		args = append(args, *in.OriginSpaceID)
-		argIdx++
-	}
-
-	if in.DestinationSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, *in.DestinationSpaceID)
-		argIdx++
-	}
-
-	if in.VisaCategory != nil {
-		sets = append(sets, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, *in.VisaCategory)
-		argIdx++
-	}
-
-	if in.Consulate != nil {
-		sets = append(sets, fmt.Sprintf("consulate = $%d", argIdx))
-		args = append(args, *in.Consulate)
-		argIdx++
-	}
-
-	if in.PeriodStart != nil {
-		sets = append(sets, fmt.Sprintf("period_start = $%d", argIdx))
-		args = append(args, *in.PeriodStart)
-		argIdx++
-	}
-
-	if in.SampleCount != nil {
-		sets = append(sets, fmt.Sprintf("sample_count = $%d", argIdx))
-		args = append(args, *in.SampleCount)
-		argIdx++
-	}
-
-	if in.AvgDays != nil {
-		sets = append(sets, fmt.Sprintf("avg_days = $%d", argIdx))
-		args = append(args, *in.AvgDays)
-		argIdx++
-	}
-
-	if in.MedianDays != nil {
-		sets = append(sets, fmt.Sprintf("median_days = $%d", argIdx))
-		args = append(args, *in.MedianDays)
-		argIdx++
-	}
-
-	if in.P10Days != nil {
-		sets = append(sets, fmt.Sprintf("p10_days = $%d", argIdx))
-		args = append(args, *in.P10Days)
-		argIdx++
-	}
-
-	if in.P90Days != nil {
-		sets = append(sets, fmt.Sprintf("p90_days = $%d", argIdx))
-		args = append(args, *in.P90Days)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if in.OriginSpaceID == nil && in.DestinationSpaceID == nil && in.VisaCategory == nil &&
+		in.Consulate == nil && in.PeriodStart == nil && in.SampleCount == nil &&
+		in.AvgDays == nil && in.MedianDays == nil && in.P10Days == nil && in.P90Days == nil {
 		return s.GetStatByID(ctx, id)
 	}
 
-	sets = append(sets, "refreshed_at = now()")
-	args = append(args, id)
+	var origin, dest pgtype.UUID
+	if in.OriginSpaceID != nil {
+		origin = *in.OriginSpaceID
+	}
+	if in.DestinationSpaceID != nil {
+		dest = *in.DestinationSpaceID
+	}
 
-	q := fmt.Sprintf(
-		"UPDATE visa_processing_stats SET %s WHERE id = $%d RETURNING id, origin_space_id, destination_space_id, visa_category, consulate, period_start, sample_count, avg_days, median_days, p10_days, p90_days, refreshed_at",
-		strings.Join(sets, ", "),
-		argIdx,
-	)
+	var period pgtype.Date
+	if in.PeriodStart != nil {
+		period = pgtype.Date{Time: in.PeriodStart.Time, Valid: true}
+	}
 
-	var r ProcessingStat
+	var sampleCount *int32
+	if in.SampleCount != nil {
+		sampleCount = in.SampleCount
+	}
 
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&r.ID, &r.OriginSpaceID, &r.DestinationSpaceID,
-		&r.VisaCategory, &r.Consulate, &r.PeriodStart, &r.SampleCount,
-		&r.AvgDays, &r.MedianDays, &r.P10Days, &r.P90Days, &r.RefreshedAt,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateVisaProcessingTime(ctx, gen.UpdateVisaProcessingTimeParams{
+		OriginSpaceID:      origin,
+		DestinationSpaceID: dest,
+		VisaCategory:       in.VisaCategory,
+		Consulate:          in.Consulate,
+		PeriodStart:        period,
+		SampleCount:        sampleCount,
+		AvgDays:            floatToNumeric(in.AvgDays),
+		MedianDays:         floatToNumeric(in.MedianDays),
+		P10Days:            floatToNumeric(in.P10Days),
+		P90Days:            floatToNumeric(in.P90Days),
+		ID:                 id,
+	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ProcessingStat{}, pgx.ErrNoRows
+		}
+
 		return ProcessingStat{}, fmt.Errorf("visatimeline: update processing time: %w", err)
 	}
 
-	return r, nil
+	return processingStatFromGen(row.ID, row.OriginSpaceID, row.DestinationSpaceID,
+		row.VisaCategory, row.Consulate, dateToTimestamptz(row.PeriodStart), row.SampleCount,
+		row.AvgDays, row.MedianDays, row.P10Days, row.P90Days, row.RefreshedAt), nil
 }
 
 // GetStatByID returns a single visa_processing_stats row by id and platform.
 func (s *Store) GetStatByID(ctx context.Context, id pgtype.UUID) (ProcessingStat, error) {
-	const q = `
-SELECT id, origin_space_id, destination_space_id, visa_category,
-       consulate, period_start, sample_count, avg_days, median_days,
-       p10_days, p90_days, refreshed_at
-FROM visa_processing_stats
-WHERE id = $1
-`
-
-	var r ProcessingStat
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.OriginSpaceID, &r.DestinationSpaceID,
-		&r.VisaCategory, &r.Consulate, &r.PeriodStart, &r.SampleCount,
-		&r.AvgDays, &r.MedianDays, &r.P10Days, &r.P90Days, &r.RefreshedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetVisaStatByID(ctx, id)
 	if err != nil {
-		return ProcessingStat{}, fmt.Errorf("visatimeline: get stat by id: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ProcessingStat{}, pgx.ErrNoRows
+		}
+
+		return ProcessingStat{}, fmt.Errorf("visatimeline: get stat: %w", err)
 	}
 
-	return r, nil
+	return processingStatFromGen(row.ID, row.OriginSpaceID, row.DestinationSpaceID,
+		row.VisaCategory, row.Consulate, dateToTimestamptz(row.PeriodStart), row.SampleCount,
+		row.AvgDays, row.MedianDays, row.P10Days, row.P90Days, row.RefreshedAt), nil
 }
 
 // DeleteProcessingTime deletes a visa_processing_stats row within a platform.
 func (s *Store) DeleteProcessingTime(ctx context.Context, id pgtype.UUID) error {
-	rows, err := gen.New(s.pool.Writer).DeleteVisaProcessingStat(ctx, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteVisaProcessingTime(ctx, id)
 	if err != nil {
 		return fmt.Errorf("visatimeline: delete processing time: %w", err)
 	}
-	if rows == 0 {
+
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
