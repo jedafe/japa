@@ -55,6 +55,17 @@ type TaskEnqueuer interface {
 }
 
 // Program represents the referral program settings for a platform.
+// programFromGen copies the singleton program row — the three query row
+// types are shape-identical, and the callers convert through the fields.
+func programFromFields(id pgtype.UUID, referrerCents, refereeCents, maxReferrals, cookieDays int32,
+	isActive bool, description string, createdAt, updatedAt pgtype.Timestamptz) Program {
+	return Program{
+		ID: id, ReferrerRewardCents: referrerCents, RefereeRewardCents: refereeCents,
+		MaxReferrals: maxReferrals, CookieDays: cookieDays, IsActive: isActive,
+		Description: description, CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
 type Program struct {
 	ID pgtype.UUID `json:"id"`
 
@@ -167,17 +178,10 @@ func (s *Service) emitActivity(ctx context.Context, userID pgtype.UUID, key, ref
 func (s *Service) GetProgram(ctx context.Context) (Program, error) {
 	var p Program
 
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT id, referrer_reward_cents, referee_reward_cents,
-		       max_referrals, cookie_days, is_active, description, created_at, updated_at
-		FROM referral_programs
-		
-	`).Scan(
-		&p.ID, &p.ReferrerRewardCents, &p.RefereeRewardCents,
-		&p.MaxReferrals, &p.CookieDays, &p.IsActive, &p.Description,
-		&p.CreatedAt, &p.UpdatedAt,
-	)
+	row, err := gen.New(s.db.Reader).GetReferralProgram(ctx)
 	if err == nil {
+		p = programFromFields(row.ID, row.ReferrerRewardCents, row.RefereeRewardCents,
+			row.MaxReferrals, row.CookieDays, row.IsActive, row.Description, row.CreatedAt, row.UpdatedAt)
 		return p, nil
 	}
 
@@ -193,17 +197,10 @@ func (s *Service) GetProgram(ctx context.Context) (Program, error) {
 func (s *Service) seedDefaultProgram(ctx context.Context) (Program, error) {
 	var p Program
 
-	err := s.db.Writer.QueryRow(ctx, `
-		INSERT INTO referral_programs DEFAULT VALUES
-		ON CONFLICT DO NOTHING
-		RETURNING id, referrer_reward_cents, referee_reward_cents,
-		          max_referrals, cookie_days, is_active, description, created_at, updated_at
-	`).Scan(
-		&p.ID, &p.ReferrerRewardCents, &p.RefereeRewardCents,
-		&p.MaxReferrals, &p.CookieDays, &p.IsActive, &p.Description,
-		&p.CreatedAt, &p.UpdatedAt,
-	)
+	row, err := gen.New(s.db.Writer).SeedReferralProgram(ctx)
 	if err == nil {
+		p = programFromFields(row.ID, row.ReferrerRewardCents, row.RefereeRewardCents,
+			row.MaxReferrals, row.CookieDays, row.IsActive, row.Description, row.CreatedAt, row.UpdatedAt)
 		return p, nil
 	}
 
@@ -211,19 +208,12 @@ func (s *Service) seedDefaultProgram(ctx context.Context) (Program, error) {
 		return Program{}, fmt.Errorf("seeding referral program: %w", err)
 	}
 
-	err = s.db.Reader.QueryRow(ctx, `
-		SELECT id, referrer_reward_cents, referee_reward_cents,
-		       max_referrals, cookie_days, is_active, description, created_at, updated_at
-		FROM referral_programs
-		
-	`).Scan(
-		&p.ID, &p.ReferrerRewardCents, &p.RefereeRewardCents,
-		&p.MaxReferrals, &p.CookieDays, &p.IsActive, &p.Description,
-		&p.CreatedAt, &p.UpdatedAt,
-	)
+	row2, err := gen.New(s.db.Reader).GetReferralProgram(ctx)
 	if err != nil {
 		return Program{}, fmt.Errorf("re-reading seeded referral program: %w", err)
 	}
+	p = programFromFields(row2.ID, row2.ReferrerRewardCents, row2.RefereeRewardCents,
+		row2.MaxReferrals, row2.CookieDays, row2.IsActive, row2.Description, row2.CreatedAt, row2.UpdatedAt)
 
 	return p, nil
 }
@@ -267,22 +257,19 @@ func (s *Service) UpdateProgram(ctx context.Context, referrerRewardCents, refere
 
 	var updated Program
 
-	err = s.db.Writer.QueryRow(ctx, `
-		UPDATE referral_programs
-		SET referrer_reward_cents = $1, referee_reward_cents = $2,
-		    max_referrals = $3, cookie_days = $4, is_active = $5,
-		    description = $6, updated_at = now()
-		
-		RETURNING id, referrer_reward_cents, referee_reward_cents,
-		          max_referrals, cookie_days, is_active, description, created_at, updated_at
-	`, rr, rf, mr, cd, ia, desc).Scan(
-		&updated.ID, &updated.ReferrerRewardCents, &updated.RefereeRewardCents,
-		&updated.MaxReferrals, &updated.CookieDays, &updated.IsActive, &updated.Description,
-		&updated.CreatedAt, &updated.UpdatedAt,
-	)
+	urow, err := gen.New(s.db.Writer).UpdateReferralProgram(ctx, gen.UpdateReferralProgramParams{
+		ReferrerRewardCents: rr,
+		RefereeRewardCents:  rf,
+		MaxReferrals:        mr,
+		CookieDays:          cd,
+		IsActive:            ia,
+		Description:         desc,
+	})
 	if err != nil {
 		return Program{}, fmt.Errorf("updating referral program: %w", err)
 	}
+	updated = programFromFields(urow.ID, urow.ReferrerRewardCents, urow.RefereeRewardCents,
+		urow.MaxReferrals, urow.CookieDays, urow.IsActive, urow.Description, urow.CreatedAt, urow.UpdatedAt)
 
 	return updated, nil
 }
@@ -742,6 +729,46 @@ func (s *Service) AdminListFlagged(ctx context.Context, page, limit int) ([]gen.
 // ---------------------------------------------------------------------------
 
 // Referral represents a single referral record (legacy struct for old routes).
+// referralFromJoin/referralFromRow convert the generated rows — nullable
+// referee and reward timestamps ride pointers in the domain type.
+func referralNullableIDs(refereeID pgtype.UUID, paidAt pgtype.Timestamptz) (*pgtype.UUID, *pgtype.Timestamptz) {
+	var referee *pgtype.UUID
+	if refereeID.Valid {
+		r := refereeID
+		referee = &r
+	}
+
+	var paid *pgtype.Timestamptz
+	if paidAt.Valid {
+		t := paidAt
+		paid = &t
+	}
+
+	return referee, paid
+}
+
+func referralFromJoin(row gen.ListReferralsWithUsersRow) Referral {
+	referee, paid := referralNullableIDs(row.RefereeID, row.RewardPaidAt)
+
+	return Referral{
+		ID: row.ID, ReferrerID: row.ReferrerID, RefereeID: referee,
+		ReferralCode: row.ReferralCode, Status: row.Status, RewardPaidAt: paid,
+		CreatedAt: row.CreatedAt, ReferrerUsername: row.ReferrerUsername,
+		ReferrerDisplayName: row.ReferrerDisplayName, RefereeUsername: row.RefereeUsername,
+		RefereeDisplayName: row.RefereeDisplayName,
+	}
+}
+
+func referralFromRow(row gen.GetReferralRowByIDRow) Referral {
+	referee, paid := referralNullableIDs(row.RefereeID, row.RewardPaidAt)
+
+	return Referral{
+		ID: row.ID, ReferrerID: row.ReferrerID, RefereeID: referee,
+		ReferralCode: row.ReferralCode, Status: row.Status, RewardPaidAt: paid,
+		CreatedAt: row.CreatedAt,
+	}
+}
+
 type Referral struct {
 	ID pgtype.UUID `json:"id"`
 
@@ -759,50 +786,32 @@ type Referral struct {
 
 // ListReferrals returns all referrals for the platform (legacy direct pgx).
 func (s *Service) ListReferrals(ctx context.Context, limit, offset int32) ([]Referral, error) {
-	rows, err := s.db.Reader.Query(ctx, `
-		SELECT r.id, r.referrer_id, r.referee_id, r.referral_code, r.status, r.reward_paid_at, r.created_at,
-		       ru.username, rp.display_name,
-		       reu.username, rep.display_name
-		FROM referrals r
-		LEFT JOIN users ru ON ru.id = r.referrer_id
-		LEFT JOIN user_profiles rp ON rp.user_id = r.referrer_id
-		LEFT JOIN users reu ON reu.id = r.referee_id
-		LEFT JOIN user_profiles rep ON rep.user_id = r.referee_id
-		
-		ORDER BY r.created_at DESC
-		LIMIT $1 OFFSET $2
-	`, limit, offset)
+	rows, err := gen.New(s.db.Reader).ListReferralsWithUsers(ctx, gen.ListReferralsWithUsersParams{
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("listing referrals: %w", err)
 	}
-	defer rows.Close()
 
 	var referrals []Referral
 
-	for rows.Next() {
-		var ref Referral
-		if err := rows.Scan(&ref.ID, &ref.ReferrerID, &ref.RefereeID, &ref.ReferralCode, &ref.Status, &ref.RewardPaidAt, &ref.CreatedAt, &ref.ReferrerUsername, &ref.ReferrerDisplayName, &ref.RefereeUsername, &ref.RefereeDisplayName); err != nil {
-			return nil, fmt.Errorf("scanning referral: %w", err)
-		}
-
-		referrals = append(referrals, ref)
+	for _, row := range rows {
+		referrals = append(referrals, referralFromJoin(row))
 	}
 
-	return referrals, rows.Err()
+	return referrals, nil
 }
 
 // GetReferral returns a single referral by ID (legacy direct pgx).
 func (s *Service) GetReferral(ctx context.Context, id pgtype.UUID) (Referral, error) {
 	var ref Referral
 
-	err := s.db.Reader.QueryRow(ctx, `
-		SELECT id, referrer_id, referee_id, referral_code, status, reward_paid_at, created_at
-		FROM referrals
-		WHERE id = $1
-	`, id).Scan(&ref.ID, &ref.ReferrerID, &ref.RefereeID, &ref.ReferralCode, &ref.Status, &ref.RewardPaidAt, &ref.CreatedAt)
+	row, err := gen.New(s.db.Reader).GetReferralRowByID(ctx, id)
 	if err != nil {
 		return Referral{}, fmt.Errorf("fetching referral %s: %w", id, err)
 	}
+	ref = referralFromRow(row)
 
 	return ref, nil
 }
@@ -810,16 +819,12 @@ func (s *Service) GetReferral(ctx context.Context, id pgtype.UUID) (Referral, er
 // DeleteReferral soft-deletes a referral by setting status to 'rejected'
 // (the old 'expired' status is not in the V2 CHECK constraint).
 func (s *Service) DeleteReferral(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.db.Writer.Exec(ctx, `
-		UPDATE referrals
-		SET status = 'rejected'
-		WHERE id = $1
-	`, id)
+	cmd, err := gen.New(s.db.Writer).RejectReferralByID(ctx, id)
 	if err != nil {
 		return fmt.Errorf("deleting referral %s: %w", id, err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
