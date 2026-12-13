@@ -1,7 +1,6 @@
 // Package ai — embedder.go implements the worker.ContentEmbedder interface.
 // It calls the AI dispatcher to generate embeddings and stores the result in
-// content_scores.relevance_embedding using a direct SQL UPDATE (the column
-// is not covered by sqlc-generated queries).
+// content_scores.relevance_embedding.
 package ai
 
 import (
@@ -12,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/pgvector/pgvector-go"
 )
 
@@ -66,13 +66,10 @@ func (ce *ContentEmbedder) EmbedContent(ctx context.Context, contentID [16]byte,
 
 	// UPSERT into content_scores so a row always exists for embedding writes.
 	// The ON CONFLICT clause preserves existing score values.
-	_, err = ce.writer.Exec(ctx, `
-		INSERT INTO content_scores (content_id, relevance_embedding, last_scored_at)
-		VALUES ($1, $2, now())
-		ON CONFLICT (content_id) DO UPDATE
-		SET relevance_embedding = EXCLUDED.relevance_embedding,
-		    last_scored_at = now()
-	`, id, vec)
+	err = gen.New(ce.writer).UpsertContentScoreEmbedding(ctx, gen.UpsertContentScoreEmbeddingParams{
+		ContentID: id,
+		Embedding: &vec,
+	})
 	if err != nil {
 		return fmt.Errorf("ai:embedder: storing embedding: %w", err)
 	}

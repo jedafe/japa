@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -32,6 +33,65 @@ func (q *Queries) ExpirePendingPaymentFormSubmissions(ctx context.Context, hours
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getContentImportSource = `-- name: GetContentImportSource :one
+SELECT source_type, source_url FROM content_imports WHERE id = $1
+`
+
+type GetContentImportSourceRow struct {
+	SourceType string  `json:"source_type"`
+	SourceUrl  *string `json:"source_url"`
+}
+
+func (q *Queries) GetContentImportSource(ctx context.Context, id pgtype.UUID) (GetContentImportSourceRow, error) {
+	row := q.db.QueryRow(ctx, getContentImportSource, id)
+	var i GetContentImportSourceRow
+	err := row.Scan(&i.SourceType, &i.SourceUrl)
+	return i, err
+}
+
+const getDeviceTokenUser = `-- name: GetDeviceTokenUser :one
+SELECT user_id FROM device_tokens WHERE id = $1
+`
+
+func (q *Queries) GetDeviceTokenUser(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getDeviceTokenUser, id)
+	var user_id pgtype.UUID
+	err := row.Scan(&user_id)
+	return user_id, err
+}
+
+const getFormSubmissionForWorker = `-- name: GetFormSubmissionForWorker :one
+SELECT user_id, field_values FROM form_submissions WHERE id = $1
+`
+
+type GetFormSubmissionForWorkerRow struct {
+	UserID      pgtype.UUID     `json:"user_id"`
+	FieldValues json.RawMessage `json:"field_values"`
+}
+
+func (q *Queries) GetFormSubmissionForWorker(ctx context.Context, id pgtype.UUID) (GetFormSubmissionForWorkerRow, error) {
+	row := q.db.QueryRow(ctx, getFormSubmissionForWorker, id)
+	var i GetFormSubmissionForWorkerRow
+	err := row.Scan(&i.UserID, &i.FieldValues)
+	return i, err
+}
+
+const getNotificationTitleBody = `-- name: GetNotificationTitleBody :one
+SELECT title, body FROM notifications WHERE id = $1
+`
+
+type GetNotificationTitleBodyRow struct {
+	Title string  `json:"title"`
+	Body  *string `json:"body"`
+}
+
+func (q *Queries) GetNotificationTitleBody(ctx context.Context, id pgtype.UUID) (GetNotificationTitleBodyRow, error) {
+	row := q.db.QueryRow(ctx, getNotificationTitleBody, id)
+	var i GetNotificationTitleBodyRow
+	err := row.Scan(&i.Title, &i.Body)
+	return i, err
 }
 
 const listActiveUserIDsAfter = `-- name: ListActiveUserIDsAfter :many

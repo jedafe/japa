@@ -415,3 +415,6 @@ SELECT EXISTS(
 	WHERE m.id = @message_id AND m.conversation_id = @conversation_id
 	  AND (c.participant_1_id = @user_id OR c.participant_2_id = @user_id)
 );
+
+-- name: GetPendingContentReport :one
+SELECT id FROM content_reports WHERE entity_type = @entity_type AND entity_id = @entity_id AND status = 'pending' LIMIT 1;

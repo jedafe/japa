@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/content"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // AgentWriter wraps *Store with agent-safe write methods (BUG-004/BUG-029):
@@ -99,9 +100,12 @@ func (w *AgentWriter) UpdateReport(ctx context.Context, id pgtype.UUID, report S
 	}
 	// Persist the provenance stamp — UpdateReport only writes content
 	// fields.
-	_, uerr := w.pool.Writer.Exec(ctx,
-		`UPDATE scam_reports SET ai_generated = true, ai_model = $2, ai_generated_at = now() WHERE id = $1`,
-		id, "agent-tool")
+	model := "agent-tool"
+
+	uerr := gen.New(w.pool.Writer).MarkScamReportAIGenerated(ctx, gen.MarkScamReportAIGeneratedParams{
+		ID:      id,
+		AiModel: &model,
+	})
 	if uerr != nil {
 		return row, uerr
 	}

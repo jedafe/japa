@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -496,16 +497,48 @@ func (h *Handlers) audit(r *http.Request, actionType, slug string, id pgtype.UUI
 	}
 	meta, _ := json.Marshal(map[string]any{"slug": slug})
 	ip := clientip.FromRequest(r)
-	var ipArg any
+
+	var ipPrefix *netip.Prefix
+
 	if ip != "" {
-		ipArg = ip
+		// An unparseable ip errors exactly as the server-side inet cast did.
+		p, err := parseAuditIP(ip)
+		if err != nil {
+			slog.Warn("nextactions: failed to write rule audit log", "action", actionType, "error", err)
+
+			return
+		}
+
+		ipPrefix = &p
 	}
-	if _, err := h.auditDB.Exec(r.Context(), `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, target_id, metadata, ip_address)
-		VALUES ($1, $2, 'next_action_rule', $3, $4::jsonb, $5::inet)
-	`, actorID, actionType, id, meta, ipArg); err != nil {
+
+	targetType := "next_action_rule"
+
+	if _, err := gen.New(h.auditDB).CreateAuditLog(r.Context(), gen.CreateAuditLogParams{
+		ActorUserID: actorID,
+		ActionType:  actionType,
+		TargetType:  &targetType,
+		TargetID:    id,
+		Metadata:    meta,
+		IpAddress:   ipPrefix,
+	}); err != nil {
 		slog.Warn("nextactions: failed to write rule audit log", "action", actionType, "error", err)
 	}
+}
+
+// parseAuditIP converts a client-ip string into the inet form audit_logs
+// stores — a full-length prefix for a bare address, or the prefix verbatim.
+func parseAuditIP(ip string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(ip); err == nil {
+		return p, nil
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 // origins decodes the nextactions.allowed_cta_origins setting for validation.

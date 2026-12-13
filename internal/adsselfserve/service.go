@@ -595,7 +595,7 @@ func (s *Service) ReopenCampaignOnAppeal(ctx context.Context, campaignID pgtype.
 		switch {
 		case err == nil && refundAmount > 0:
 			// A refund was paid out — re-escrow it before reopening.
-			if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "wallet::"+ownerID.String()); err != nil {
+			if err = gen.New(tx).AcquireWalletAdvisoryLock(ctx, "wallet::"+ownerID.String()); err != nil {
 				return fmt.Errorf("adsselfserve: acquiring wallet lock: %w", err)
 			}
 

@@ -443,6 +443,22 @@ func (q *Queries) GetModerationQueueItem(ctx context.Context, arg GetModerationQ
 	return i, err
 }
 
+const getPendingContentReport = `-- name: GetPendingContentReport :one
+SELECT id FROM content_reports WHERE entity_type = $1 AND entity_id = $2 AND status = 'pending' LIMIT 1
+`
+
+type GetPendingContentReportParams struct {
+	EntityType string      `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+func (q *Queries) GetPendingContentReport(ctx context.Context, arg GetPendingContentReportParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getPendingContentReport, arg.EntityType, arg.EntityID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getReport = `-- name: GetReport :one
 SELECT id, reporter_user_id, entity_type, entity_id, reason, notes, evidence_urls,
  status, reviewed_by, resolution_note, resolved_at, created_at, updated_at,

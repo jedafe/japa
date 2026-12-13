@@ -462,6 +462,22 @@ func (q *Queries) GetContentByIDForEditor(ctx context.Context, id pgtype.UUID) (
 	return i, err
 }
 
+const getForumThreadStats = `-- name: GetForumThreadStats :one
+SELECT reply_count, solved FROM forum_threads WHERE content_id = $1 AND deleted_at IS NULL
+`
+
+type GetForumThreadStatsRow struct {
+	ReplyCount int32 `json:"reply_count"`
+	Solved     bool  `json:"solved"`
+}
+
+func (q *Queries) GetForumThreadStats(ctx context.Context, contentID pgtype.UUID) (GetForumThreadStatsRow, error) {
+	row := q.db.QueryRow(ctx, getForumThreadStats, contentID)
+	var i GetForumThreadStatsRow
+	err := row.Scan(&i.ReplyCount, &i.Solved)
+	return i, err
+}
+
 const getProfileVisibilityByUserID = `-- name: GetProfileVisibilityByUserID :one
 SELECT COALESCE(ups.profile_visibility, 'public') AS profile_visibility
 FROM users u

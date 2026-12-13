@@ -1256,3 +1256,6 @@ SELECT (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id =
   AND (@min_posts::int <= 0 OR (SELECT count(*) FROM contents c
        WHERE c.author_id = @user_id AND c.status = 'published'
          AND c.visibility = 'public' AND c.deleted_at IS NULL) >= @min_posts);
+
+-- name: GetForumThreadStats :one
+SELECT reply_count, solved FROM forum_threads WHERE content_id = @content_id AND deleted_at IS NULL;

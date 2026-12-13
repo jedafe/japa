@@ -123,11 +123,10 @@ func (a *WorkerAdapter) queueReport(ctx context.Context, entityType, entityID st
 	if err := eid.Scan(entityID); err != nil {
 		return
 	}
-	var existing pgtype.UUID
-	if err := a.pipeline.db.Writer.QueryRow(ctx,
-		`SELECT id FROM content_reports
-		  WHERE entity_type = $1 AND entity_id = $2 AND status = 'pending' LIMIT 1`,
-		entityType, eid).Scan(&existing); err == nil {
+	if _, err := gen.New(a.pipeline.db.Writer).GetPendingContentReport(ctx, gen.GetPendingContentReportParams{
+		EntityType: entityType,
+		EntityID:   eid,
+	}); err == nil {
 		return // already queued
 	}
 	notes := "auto-flag score: " + strings.Join(reasons, "; ")

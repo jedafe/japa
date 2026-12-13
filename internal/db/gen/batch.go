@@ -17,6 +17,57 @@ var (
 	ErrBatchAlreadyClosed = errors.New("batch already closed")
 )
 
+const batchUpdateComparisonItemPosition = `-- name: BatchUpdateComparisonItemPosition :batchexec
+UPDATE comparison_items SET position = $1 WHERE id = $2 AND content_id = $3 AND deleted_at IS NULL
+`
+
+type BatchUpdateComparisonItemPositionBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type BatchUpdateComparisonItemPositionParams struct {
+	Position  int32       `json:"position"`
+	ID        pgtype.UUID `json:"id"`
+	ContentID pgtype.UUID `json:"content_id"`
+}
+
+func (q *Queries) BatchUpdateComparisonItemPosition(ctx context.Context, arg []BatchUpdateComparisonItemPositionParams) *BatchUpdateComparisonItemPositionBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.Position,
+			a.ID,
+			a.ContentID,
+		}
+		batch.Queue(batchUpdateComparisonItemPosition, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &BatchUpdateComparisonItemPositionBatchResults{br, len(arg), false}
+}
+
+func (b *BatchUpdateComparisonItemPositionBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *BatchUpdateComparisonItemPositionBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
 const batchUpsertComparisonValue = `-- name: BatchUpsertComparisonValue :batchone
 INSERT INTO comparison_values (
     dimension_id, item_id, value, value_rating, value_boolean, data_source_id, updated_at

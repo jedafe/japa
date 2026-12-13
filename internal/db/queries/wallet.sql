@@ -455,3 +455,9 @@ SELECT CAST(COALESCE(SUM(amount), 0) AS bigint) AS earned FROM wallet_ledger
 WHERE user_id = @user_id AND ledger_type = 'points' AND amount > 0
   AND operation = 'earn' AND created_at >= CURRENT_DATE
   AND idempotency_key LIKE 'activity::%';
+
+-- name: AcquireWalletAdvisoryLock :exec
+-- Shared transaction-scoped advisory lock — the key string passes verbatim
+-- into hashtextextended exactly as the raw execs did. Used across wallet,
+-- tips, stablecoin, and adsselfserve for the wallet-locking convention.
+SELECT pg_advisory_xact_lock(hashtextextended(@key, 0));

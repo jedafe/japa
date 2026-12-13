@@ -46,7 +46,7 @@ func lockWalletUsers(ctx context.Context, tx pgx.Tx, ids ...pgtype.UUID) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", k); err != nil {
+		if err := gen.New(tx).AcquireWalletAdvisoryLock(ctx, k); err != nil {
 			return fmt.Errorf("acquiring wallet lock: %w", err)
 		}
 	}

@@ -968,53 +968,17 @@ func (s *Service) ScheduleStaleRefresh(ctx context.Context, userID pgtype.UUID) 
 		sweepLimit = s.settings.GetIntOr(ctx, "jce.stale_refresh_sweep_limit", sweepLimit)
 	}
 
-	const staleSweepSQL = `
-SELECT ccm.content_id
-FROM comparison_content_metadata ccm
-JOIN contents c ON c.id = ccm.content_id
-WHERE c.deleted_at IS NULL
-  AND EXISTS (
-      SELECT 1 FROM comparison_items i
-      WHERE i.content_id = ccm.content_id
-        AND i.deleted_at IS NULL
-        AND i.item_ref->>'type' IS NOT NULL
-  )
-  AND c.status = 'published'
-  AND c.visibility = 'public'
-  AND NOT EXISTS (
-      SELECT 1 FROM comparison_data_ingestion_jobs j
-      WHERE j.content_id = ccm.content_id
-        AND j.status IN ('pending','running')
-  )
-  AND (
-      NOT EXISTS (
-          SELECT 1 FROM comparison_data_ingestion_jobs j
-          WHERE j.content_id = ccm.content_id
-            AND j.status = 'completed'
-      )
-      OR (
-          SELECT MAX(j.completed_at) FROM comparison_data_ingestion_jobs j
-          WHERE j.content_id = ccm.content_id
-            AND j.status = 'completed'
-      ) < now() - make_interval(hours => $1)
-  )
-LIMIT $2
-`
-
-	rows, err := s.db.Reader.Query(ctx, staleSweepSQL, sweepHours, sweepLimit)
+	rows, err := gen.New(s.db.Reader).ListStaleComparisonContentIDs(ctx, gen.ListStaleComparisonContentIDsParams{
+		Hours:     int32(sweepHours),
+		LimitRows: int32(sweepLimit),
+	})
 	if err != nil {
 		return 0, fmt.Errorf("querying stale comparisons: %w", err)
 	}
-	defer rows.Close()
 
 	var enqueued int
 
-	for rows.Next() {
-		var contentID pgtype.UUID
-		if err := rows.Scan(&contentID); err != nil {
-			return enqueued, fmt.Errorf("scanning stale comparison: %w", err)
-		}
-
+	for _, contentID := range rows {
 		if !s.featureEnabled(ctx, refreshFeatureFlag) {
 			continue
 		}
@@ -1026,10 +990,6 @@ LIMIT $2
 		}
 
 		enqueued++
-	}
-
-	if err := rows.Err(); err != nil {
-		return enqueued, fmt.Errorf("stale sweep rows: %w", err)
 	}
 
 	return enqueued, nil

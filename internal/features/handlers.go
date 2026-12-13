@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/clientip"
+	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -85,23 +87,47 @@ func (h *Handlers) auditFlagWrite(ctx context.Context, actor pgtype.UUID, ip, ac
 		return
 	}
 
-	var actorArg any
-	if actor.Valid {
-		actorArg = actor
-	}
+	// Pass NULL for empty ip so the inet column doesn't reject it; an
+	// unparseable non-empty ip errors exactly as the server-side cast did.
+	var ipPrefix *netip.Prefix
 
-	// Pass nil for empty ip so PostgreSQL doesn't reject ''::inet.
-	var ipArg any
 	if ip != "" {
-		ipArg = ip
+		p, err := parseAuditIP(ip)
+		if err != nil {
+			slog.Error("features: audit log insert failed", "action", action, "key", key, "error", err)
+
+			return
+		}
+
+		ipPrefix = &p
 	}
 
-	if _, err := h.checker.db.Writer.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, metadata, ip_address)
-		VALUES ($1, $2, 'feature_flag', $3::jsonb, $4::inet)
-	`, actorArg, action, metaJSON, ipArg); err != nil {
+	targetType := "feature_flag"
+
+	if _, err := gen.New(h.checker.db.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID: actor,
+		ActionType:  action,
+		TargetType:  &targetType,
+		Metadata:    metaJSON,
+		IpAddress:   ipPrefix,
+	}); err != nil {
 		slog.Error("features: audit log insert failed", "action", action, "key", key, "error", err)
 	}
+}
+
+// parseAuditIP converts a client-ip string into the inet form audit_logs
+// stores — a full-length prefix for a bare address, or the prefix verbatim.
+func parseAuditIP(ip string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(ip); err == nil {
+		return p, nil
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 // fireOnEnabled runs the activation hook when a write transitioned a flag

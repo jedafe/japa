@@ -12,6 +12,18 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acquireWalletAdvisoryLock = `-- name: AcquireWalletAdvisoryLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
+`
+
+// Shared transaction-scoped advisory lock — the key string passes verbatim
+// into hashtextextended exactly as the raw execs did. Used across wallet,
+// tips, stablecoin, and adsselfserve for the wallet-locking convention.
+func (q *Queries) AcquireWalletAdvisoryLock(ctx context.Context, key string) error {
+	_, err := q.db.Exec(ctx, acquireWalletAdvisoryLock, key)
+	return err
+}
+
 const checkAnyLedgerIdempotencyKey = `-- name: CheckAnyLedgerIdempotencyKey :one
 SELECT EXISTS(
  SELECT 1 FROM wallet_ledger w WHERE w.idempotency_key = $1

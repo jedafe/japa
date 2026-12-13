@@ -145,13 +145,19 @@ type importRow struct {
 func (a *ImportAdapter) lookupImport(ctx context.Context, id pgtype.UUID) (importRow, error) {
 	var r importRow
 
-	err := a.db.Reader.QueryRow(
-		ctx,
-		"SELECT source_type, source_url FROM content_imports WHERE id = $1", id,
-	).Scan(&r.SourceType, &r.SourceURL)
+	gr, err := gen.New(a.db.Reader).GetContentImportSource(ctx, id)
 	if err != nil {
 		return importRow{}, fmt.Errorf("looking up content_import: %w", err)
 	}
+
+	// The raw scan errored on a NULL source_url — reproduce the failure
+	// rather than silently widening it to empty.
+	if gr.SourceUrl == nil {
+		return importRow{}, fmt.Errorf("looking up content_import: cannot scan NULL into source_url")
+	}
+
+	r.SourceType = gr.SourceType
+	r.SourceURL = *gr.SourceUrl
 
 	return r, nil
 }
@@ -198,18 +204,13 @@ func NewAssessmentAdapter(svc *assessment.Service, database *db.DB, notifSvc *no
 // scoring creates it (§71). After scoring, an assessment_complete
 // notification is dispatched to the authenticated user (ADR-071 §2 step 7).
 func (a *AssessmentAdapter) ScoreSubmission(ctx context.Context, submissionID pgtype.UUID) error {
-	var userID pgtype.UUID
-
-	var fieldValues []byte
-
-	err := a.db.Reader.QueryRow(
-		ctx,
-		"SELECT user_id, field_values FROM form_submissions WHERE id = $1",
-		submissionID,
-	).Scan(&userID, &fieldValues)
+	gr, err := gen.New(a.db.Reader).GetFormSubmissionForWorker(ctx, submissionID)
 	if err != nil {
 		return fmt.Errorf("looking up form_submission: %w", err)
 	}
+
+	userID := gr.UserID
+	fieldValues := []byte(gr.FieldValues)
 
 	resultID, created, err := a.svc.ScoreSubmission(ctx, assessment.ScoreSubmissionInput{
 		SubmissionID: submissionID,
@@ -571,12 +572,7 @@ func NewPushAdapter(svc *devices.Service, database *db.DB) *PushAdapter {
 // (e.g. GDPR erasure raced the enqueue) — SkipRetry avoids dead-letter
 // churn on rows that can never reappear.
 func (a *PushAdapter) SendPush(ctx context.Context, notificationID, deviceTokenID pgtype.UUID, title, body, actionURL string) error {
-	var userID pgtype.UUID
-
-	err := a.db.Reader.QueryRow(
-		ctx,
-		"SELECT user_id FROM device_tokens WHERE id = $1", deviceTokenID,
-	).Scan(&userID)
+	userID, err := gen.New(a.db.Reader).GetDeviceTokenUser(ctx, deviceTokenID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("device token gone: %w: %w", err, asynq.SkipRetry)
@@ -588,17 +584,24 @@ func (a *PushAdapter) SendPush(ctx context.Context, notificationID, deviceTokenI
 
 	if notificationID.Valid {
 		// Canonical path — the notification row is the source of truth.
-		err = a.db.Reader.QueryRow(
-			ctx,
-			"SELECT title, body FROM notifications WHERE id = $1",
-			notificationID,
-		).Scan(&title, &body)
+		var nrow gen.GetNotificationTitleBodyRow
+
+		nrow, err = gen.New(a.db.Reader).GetNotificationTitleBody(ctx, notificationID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("notification gone: %w: %w", err, asynq.SkipRetry)
 			}
 			return fmt.Errorf("looking up notification: %w", err)
 		}
+
+		title = nrow.Title
+		if nrow.Body == nil {
+			// The raw scan errored on a NULL body — same failure, no silent widening.
+			return fmt.Errorf("looking up notification: cannot scan NULL into body")
+		}
+
+		body = *nrow.Body
+
 		data["notification_id"] = notificationID.String()
 	}
 

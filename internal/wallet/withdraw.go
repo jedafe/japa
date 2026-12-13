@@ -285,7 +285,7 @@ func (s *Service) CreateWithdrawal(ctx context.Context, userID pgtype.UUID, inpu
 
 	// Serialize concurrent balance mutations for this user.
 	lockKey := "wallet:" + "" + ":" + userID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).AcquireWalletAdvisoryLock(ctx, lockKey); err != nil {
 		return WithdrawalResult{}, fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -902,7 +902,7 @@ func (s *Service) refundWithdrawalCredits(ctx context.Context, userID pgtype.UUI
 	qtx := ledger.New(s.store.write.WithTx(tx))
 
 	lockKey := "wallet::" + userID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).AcquireWalletAdvisoryLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -984,7 +984,7 @@ func (s *Service) ReopenWithdrawalOnAppeal(ctx context.Context, withdrawalID pgt
 	// Serialize concurrent balance mutations for this user (same lock key
 	// scheme as CreateWithdrawal).
 	lockKey := "wallet:" + "" + ":" + withdrawal.UserID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).AcquireWalletAdvisoryLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 

@@ -1287,21 +1287,28 @@ func (s *Service) BatchReorderComparisonItems(ctx context.Context, contentID pgt
 		return nil
 	}
 
-	const reorderSQL = `UPDATE comparison_items SET position = $1
-WHERE id = $2 AND content_id = $3 AND deleted_at IS NULL`
-
-	batch := &pgx.Batch{}
+	params := make([]gen.BatchUpdateComparisonItemPositionParams, 0, len(ids))
 	for i, id := range ids {
-		batch.Queue(reorderSQL, positions[i], id, contentID)
+		params = append(params, gen.BatchUpdateComparisonItemPositionParams{
+			Position:  positions[i],
+			ID:        id,
+			ContentID: contentID,
+		})
 	}
 
-	br := s.db.Writer.SendBatch(ctx, batch)
+	br := gen.New(s.db.Writer).BatchUpdateComparisonItemPosition(ctx, params)
 
-	for range ids {
-		if _, err := br.Exec(); err != nil {
-			_ = br.Close()
-			return fmt.Errorf("batch reorder item: %w", err)
+	var batchErr error
+
+	br.Exec(func(_ int, err error) {
+		if batchErr == nil && err != nil {
+			batchErr = fmt.Errorf("batch reorder item: %w", err)
 		}
+	})
+
+	if batchErr != nil {
+		_ = br.Close()
+		return batchErr
 	}
 
 	if err := br.Close(); err != nil {

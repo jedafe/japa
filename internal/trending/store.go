@@ -239,28 +239,16 @@ func (s *Store) GetSpaceLevels(
 		return map[[16]byte]string{}, nil
 	}
 
-	rows, err := s.db.Reader.Query(ctx, `
-		SELECT id, level FROM spaces
-		WHERE id = ANY($1) AND deleted_at IS NULL
-	`, spaceIDs)
+	rows, err := gen.New(s.db.Reader).ListSpaceLevelsByIDs(ctx, spaceIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	defer rows.Close()
-
 	levels := make(map[[16]byte]string, len(spaceIDs))
 
-	for rows.Next() {
-		var id [16]byte
-
-		var level string
-		if err := rows.Scan(&id, &level); err != nil {
-			return nil, err
-		}
-
-		levels[id] = level
+	for _, gr := range rows {
+		levels[gr.ID.Bytes] = gr.Level
 	}
 
-	return levels, rows.Err()
+	return levels, nil
 }

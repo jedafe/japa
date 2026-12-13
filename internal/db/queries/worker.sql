@@ -83,3 +83,15 @@ SELECT DISTINCT active_spaces.space_id FROM (
 ) active_spaces
 JOIN spaces sp ON sp.id = active_spaces.space_id AND sp.deleted_at IS NULL
 LIMIT 100;
+
+-- name: GetContentImportSource :one
+SELECT source_type, source_url FROM content_imports WHERE id = @id;
+
+-- name: GetFormSubmissionForWorker :one
+SELECT user_id, field_values FROM form_submissions WHERE id = @id;
+
+-- name: GetDeviceTokenUser :one
+SELECT user_id FROM device_tokens WHERE id = @id;
+
+-- name: GetNotificationTitleBody :one
+SELECT title, body FROM notifications WHERE id = @id;

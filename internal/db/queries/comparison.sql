@@ -683,3 +683,6 @@ SET value = EXCLUDED.value,
     data_source_id = EXCLUDED.data_source_id,
     updated_at = now()
 RETURNING dimension_id, item_id, value, value_rating, value_boolean, created_at, metadata, updated_at, data_source_id;
+
+-- name: BatchUpdateComparisonItemPosition :batchexec
+UPDATE comparison_items SET position = @position WHERE id = @id AND content_id = @content_id AND deleted_at IS NULL;

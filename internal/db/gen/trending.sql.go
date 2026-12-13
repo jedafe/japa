@@ -1089,6 +1089,35 @@ func (q *Queries) GetZeroResultTrendingQueries(ctx context.Context, limit int32)
 	return items, nil
 }
 
+const listSpaceLevelsByIDs = `-- name: ListSpaceLevelsByIDs :many
+SELECT id, level FROM spaces WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL
+`
+
+type ListSpaceLevelsByIDsRow struct {
+	ID    pgtype.UUID `json:"id"`
+	Level string      `json:"level"`
+}
+
+func (q *Queries) ListSpaceLevelsByIDs(ctx context.Context, ids []pgtype.UUID) ([]ListSpaceLevelsByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listSpaceLevelsByIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSpaceLevelsByIDsRow
+	for rows.Next() {
+		var i ListSpaceLevelsByIDsRow
+		if err := rows.Scan(&i.ID, &i.Level); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTrendingGeoScopes = `-- name: ListTrendingGeoScopes :many
 
 SELECT DISTINCT CAST(geo AS text) AS geo FROM (

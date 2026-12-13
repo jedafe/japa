@@ -102,3 +102,35 @@ SELECT * FROM comparison_data_ingestion_jobs
 WHERE content_id = @content_id AND status = 'completed'
 ORDER BY completed_at DESC
 LIMIT 1;
+
+-- name: ListStaleComparisonContentIDs :many
+SELECT ccm.content_id
+FROM comparison_content_metadata ccm
+JOIN contents c ON c.id = ccm.content_id
+WHERE c.deleted_at IS NULL
+  AND EXISTS (
+      SELECT 1 FROM comparison_items i
+      WHERE i.content_id = ccm.content_id
+        AND i.deleted_at IS NULL
+        AND i.item_ref->>'type' IS NOT NULL
+  )
+  AND c.status = 'published'
+  AND c.visibility = 'public'
+  AND NOT EXISTS (
+      SELECT 1 FROM comparison_data_ingestion_jobs j
+      WHERE j.content_id = ccm.content_id
+        AND j.status IN ('pending','running')
+  )
+  AND (
+      NOT EXISTS (
+          SELECT 1 FROM comparison_data_ingestion_jobs j
+          WHERE j.content_id = ccm.content_id
+            AND j.status = 'completed'
+      )
+      OR (
+          SELECT MAX(j.completed_at) FROM comparison_data_ingestion_jobs j
+          WHERE j.content_id = ccm.content_id
+            AND j.status = 'completed'
+      ) < now() - make_interval(hours => @hours::int)
+  )
+LIMIT @limit_rows::int;

@@ -829,12 +829,8 @@ func (s *Service) DeleteGuideCategory(ctx context.Context, slug string) error {
 	// would leave dangling contents.guide_category values — the category
 	// disappears from /content-types and the required-field gate for that
 	// category starts passing vacuously (§14).
-	var inUse int64
-	if err := s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM contents
-		 WHERE guide_category = $1 AND deleted_at IS NULL`,
-		slug,
-	).Scan(&inUse); err != nil {
+	inUse, err := gen.New(s.pool).CountContentsByGuideCategory(ctx, &slug)
+	if err != nil {
 		return fmt.Errorf("counting guides in category: %w", err)
 	}
 

@@ -302,6 +302,64 @@ func (q *Queries) ListIngestionJobsByContent(ctx context.Context, arg ListIngest
 	return items, nil
 }
 
+const listStaleComparisonContentIDs = `-- name: ListStaleComparisonContentIDs :many
+SELECT ccm.content_id
+FROM comparison_content_metadata ccm
+JOIN contents c ON c.id = ccm.content_id
+WHERE c.deleted_at IS NULL
+  AND EXISTS (
+      SELECT 1 FROM comparison_items i
+      WHERE i.content_id = ccm.content_id
+        AND i.deleted_at IS NULL
+        AND i.item_ref->>'type' IS NOT NULL
+  )
+  AND c.status = 'published'
+  AND c.visibility = 'public'
+  AND NOT EXISTS (
+      SELECT 1 FROM comparison_data_ingestion_jobs j
+      WHERE j.content_id = ccm.content_id
+        AND j.status IN ('pending','running')
+  )
+  AND (
+      NOT EXISTS (
+          SELECT 1 FROM comparison_data_ingestion_jobs j
+          WHERE j.content_id = ccm.content_id
+            AND j.status = 'completed'
+      )
+      OR (
+          SELECT MAX(j.completed_at) FROM comparison_data_ingestion_jobs j
+          WHERE j.content_id = ccm.content_id
+            AND j.status = 'completed'
+      ) < now() - make_interval(hours => $1::int)
+  )
+LIMIT $2::int
+`
+
+type ListStaleComparisonContentIDsParams struct {
+	Hours     int32 `json:"hours"`
+	LimitRows int32 `json:"limit_rows"`
+}
+
+func (q *Queries) ListStaleComparisonContentIDs(ctx context.Context, arg ListStaleComparisonContentIDsParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listStaleComparisonContentIDs, arg.Hours, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var content_id pgtype.UUID
+		if err := rows.Scan(&content_id); err != nil {
+			return nil, err
+		}
+		items = append(items, content_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const matchDataSource = `-- name: MatchDataSource :one
 SELECT id, entity_type, entity_id, dimension_slug, source_name, source_url, source_kind, trust_level, freshness_score, last_verified_at, config, created_at, updated_at, created_by_user_id, source_id FROM comparison_data_sources
 WHERE (source_name = $1 OR $1 = '')

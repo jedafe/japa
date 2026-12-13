@@ -110,18 +110,6 @@ type UpdateRow struct {
 	CreatedAt            pgtype.Timestamptz
 }
 
-const guideSelect = `
-	SELECT g.id, g.destination_space_id, s.name,
-	       g.provider_id, p.slug, p.name,
-	       g.purpose, g.pathway_steps, g.fee_estimate, g.currency,
-	       g.timeline_estimate, g.documents_required, g.accepted_for,
-	       g.official_url, g.source_url_last_checked, g.status, g.is_active,
-	       g.ai_generated, g.hitl_reviewed_at, g.is_japabot_indexed,
-	       g.created_at, g.updated_at, g.ai_model, g.ai_prompt_hash
-	FROM eca_guides g
-	LEFT JOIN spaces s ON s.id = g.destination_space_id
-	LEFT JOIN eca_providers p ON p.id = g.provider_id`
-
 // strPtr keeps a non-nil pointer so empty-disable filter arms in the
 // generated queries see ” rather than NULL — the pre-conversion truth
 // table keyed on empty strings.

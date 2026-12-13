@@ -452,3 +452,6 @@ WITH cgeo AS (
 			score = EXCLUDED.score,
 			computed_at = now(),
 			expires_at = EXCLUDED.expires_at;
+
+-- name: ListSpaceLevelsByIDs :many
+SELECT id, level FROM spaces WHERE id = ANY(@ids::uuid[]) AND deleted_at IS NULL;

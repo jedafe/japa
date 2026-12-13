@@ -73,7 +73,7 @@ func (st *Store) PrepareTipSettlement(ctx context.Context, in PrepareTipSettleme
 	qtx := st.q.WithTx(tx)
 
 	lockKey := "stablecoin:recovery:" + in.RecipientUserID.String()
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err := gen.New(tx).AcquireWalletAdvisoryLock(ctx, lockKey); err != nil {
 		return nil, fmt.Errorf("stablecoin: recovery lock: %w", err)
 	}
 	if existing, err := qtx.GetStablecoinTipSettlement(ctx, in.TipID); err == nil {
