@@ -972,48 +972,29 @@ func (s *Service) recommendSpacesByTags(ctx context.Context, _ pgtype.UUID, tags
 
 	// Build an ILIKE pattern for each tag so the SQL can pre-filter spaces
 	// whose name or description mentions at least one of the user's interests.
-	// Build parameterized ILIKE clauses — each tag becomes its own $N placeholder.
-	// fmt.Sprintf is used only for the parenthetical OR grouping, not for values.
+	// The patterns pass as one array — the generated query's unnest-EXISTS is
+	// the same disjunction the parenthesized OR chain assembled.
 	likePatterns := make([]string, 0, len(tags))
-	args := []any{}
-
-	for i, tag := range tags {
-		args = append(args, "%"+strings.ToLower(tag)+"%")
-		likePatterns = append(likePatterns, fmt.Sprintf("(LOWER(s.name) LIKE $%d OR LOWER(s.description) LIKE $%d)", i+1, i+1))
+	for _, tag := range tags {
+		likePatterns = append(likePatterns, "%"+strings.ToLower(tag)+"%")
 	}
 
-	query := fmt.Sprintf(`
-		SELECT s.id, s.name, s.slug, s.description
-		FROM spaces s
-		WHERE s.status = 'active'
-		  AND (%s)
-		ORDER BY s.follower_count DESC
-		LIMIT 10
-	`, strings.Join(likePatterns, " OR "))
-
-	rows, err := s.db.Reader.Query(ctx, query, args...)
+	rows, err := gen.New(s.db.Reader).RecommendSpacesByTags(ctx, likePatterns)
 	if err != nil {
 		return nil, fmt.Errorf("querying spaces for recommendations: %w", err)
 	}
-	defer rows.Close()
 
 	var recs []OnboardingRecommendation
 
-	for rows.Next() {
-		var id, name, slug pgtype.Text
-
-		var description pgtype.Text
-		if err := rows.Scan(&id, &name, &slug, &description); err != nil {
-			continue
-		}
+	for _, gr := range rows {
 		// Simple tag overlap scoring based on description matching.
-		score := tagOverlapScore(description.String, tags)
+		score := tagOverlapScore(derefStr(gr.Description), tags)
 		if score > 0 {
 			recs = append(recs, OnboardingRecommendation{
 				Type:   "space",
-				ID:     id.String,
-				Name:   name.String,
-				Slug:   slug.String,
+				ID:     gr.ID.String(),
+				Name:   gr.Name,
+				Slug:   gr.Slug,
 				Reason: "tag_overlap",
 				Score:  score,
 			})
@@ -1097,31 +1078,19 @@ func (s *Service) recommendByGeo(ctx context.Context, _ pgtype.UUID, fields step
 
 // getPopularItems returns popular spaces/users as a fallback.
 func (s *Service) getPopularItems(ctx context.Context, userID pgtype.UUID) ([]OnboardingRecommendation, error) {
-	rows, err := s.db.Reader.Query(ctx, `
-		SELECT s.id, s.name, s.slug
-		FROM spaces s
-		WHERE s.status = 'active'
-		ORDER BY s.follower_count DESC
-		LIMIT 6
-	`)
+	rows, err := gen.New(s.db.Reader).ListPopularSpacesForOnboarding(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("querying popular spaces: %w", err)
 	}
-	defer rows.Close()
 
 	var recs []OnboardingRecommendation
 
-	for rows.Next() {
-		var id, name, slug pgtype.Text
-		if err := rows.Scan(&id, &name, &slug); err != nil {
-			continue
-		}
-
+	for _, gr := range rows {
 		recs = append(recs, OnboardingRecommendation{
 			Type:   "space",
-			ID:     id.String,
-			Name:   name.String,
-			Slug:   slug.String,
+			ID:     gr.ID.String(),
+			Name:   gr.Name,
+			Slug:   gr.Slug,
 			Reason: "reputation",
 			Score:  0.5,
 		})
@@ -1144,50 +1113,44 @@ func (s *Service) getPopularItems(ctx context.Context, userID pgtype.UUID) ([]On
 // requesting user is excluded so they can never be offered to follow
 // themselves.
 func (s *Service) recommendPopularUsers(ctx context.Context, userID pgtype.UUID) ([]OnboardingRecommendation, error) {
-	rows, err := s.db.Reader.Query(ctx, `
-		SELECT u.id, u.username, up.display_name, up.avatar_url
-		FROM users u
-		LEFT JOIN user_profiles up ON up.user_id = u.id
-		LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
-		WHERE u.status = 'active'
-		  AND u.is_synthetic = false
-		  AND u.id <> $1
-		  AND COALESCE(ups.search_indexable, true) = true
-		ORDER BY u.follower_count DESC NULLS LAST, u.created_at DESC
-		LIMIT 8
-	`, userID)
+	rows, err := gen.New(s.db.Reader).RecommendPopularUsers(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("querying popular users: %w", err)
 	}
-	defer rows.Close()
-
 	var recs []OnboardingRecommendation
 
-	for rows.Next() {
-		var id pgtype.UUID
+	for _, gr := range rows {
+		username := gr.Username
 
-		var username, displayName, avatarURL pgtype.Text
-		if err := rows.Scan(&id, &username, &displayName, &avatarURL); err != nil {
-			continue
-		}
+		displayName, avatarURL := derefStr(gr.DisplayName), derefStr(gr.AvatarUrl)
 
-		name := displayName.String
+		name := displayName
 		if name == "" {
-			name = username.String
+			name = username
 		}
 
 		recs = append(recs, OnboardingRecommendation{
 			Type:      "user",
-			ID:        id.String(),
+			ID:        gr.ID.String(),
 			Name:      name,
-			Slug:      username.String,
-			AvatarURL: avatarURL.String,
+			Slug:      username,
+			AvatarURL: avatarURL,
 			Reason:    "reputation",
 			Score:     0.45,
 		})
 	}
 
 	return recs, nil
+}
+
+// derefStr reads a nullable text column the way the pgtype.Text scan target
+// did — empty string when null.
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+
+	return *s
 }
 
 // tagOverlapScore computes a simple 0-1 score based on keyword overlap.

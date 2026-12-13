@@ -261,6 +261,40 @@ func (q *Queries) ListOnboardingTemplates(ctx context.Context) ([]OnboardingTemp
 	return items, nil
 }
 
+const listPopularSpacesForOnboarding = `-- name: ListPopularSpacesForOnboarding :many
+SELECT s.id, s.name, s.slug
+FROM spaces s
+WHERE s.status = 'active'
+ORDER BY s.follower_count DESC
+LIMIT 6
+`
+
+type ListPopularSpacesForOnboardingRow struct {
+	ID   pgtype.UUID `json:"id"`
+	Name string      `json:"name"`
+	Slug string      `json:"slug"`
+}
+
+func (q *Queries) ListPopularSpacesForOnboarding(ctx context.Context) ([]ListPopularSpacesForOnboardingRow, error) {
+	rows, err := q.db.Query(ctx, listPopularSpacesForOnboarding)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPopularSpacesForOnboardingRow
+	for rows.Next() {
+		var i ListPopularSpacesForOnboardingRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.Slug); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSpaceTypeSlugsByIDs = `-- name: ListSpaceTypeSlugsByIDs :many
 SELECT s.id, COALESCE(st.slug, '')::text AS space_type_slug
 FROM spaces s
@@ -324,6 +358,99 @@ func (q *Queries) MarkOnboardingReminded(ctx context.Context, arg MarkOnboarding
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const recommendPopularUsers = `-- name: RecommendPopularUsers :many
+SELECT u.id, u.username, up.display_name, up.avatar_url
+FROM users u
+LEFT JOIN user_profiles up ON up.user_id = u.id
+LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
+WHERE u.status = 'active'
+  AND u.is_synthetic = false
+  AND u.id <> $1
+  AND COALESCE(ups.search_indexable, true) = true
+ORDER BY u.follower_count DESC NULLS LAST, u.created_at DESC
+LIMIT 8
+`
+
+type RecommendPopularUsersRow struct {
+	ID          pgtype.UUID `json:"id"`
+	Username    string      `json:"username"`
+	DisplayName *string     `json:"display_name"`
+	AvatarUrl   *string     `json:"avatar_url"`
+}
+
+func (q *Queries) RecommendPopularUsers(ctx context.Context, userID pgtype.UUID) ([]RecommendPopularUsersRow, error) {
+	rows, err := q.db.Query(ctx, recommendPopularUsers, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecommendPopularUsersRow
+	for rows.Next() {
+		var i RecommendPopularUsersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Username,
+			&i.DisplayName,
+			&i.AvatarUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const recommendSpacesByTags = `-- name: RecommendSpacesByTags :many
+SELECT s.id, s.name, s.slug, s.description
+FROM spaces s
+WHERE s.status = 'active'
+  AND EXISTS (
+      SELECT 1 FROM unnest($1::text[]) AS p
+      WHERE LOWER(s.name) LIKE p OR LOWER(s.description) LIKE p
+  )
+ORDER BY s.follower_count DESC
+LIMIT 10
+`
+
+type RecommendSpacesByTagsRow struct {
+	ID          pgtype.UUID `json:"id"`
+	Name        string      `json:"name"`
+	Slug        string      `json:"slug"`
+	Description *string     `json:"description"`
+}
+
+// Each tag becomes a LIKE pattern matched against name or description —
+// logically identical to the per-tag parenthesized OR chain the dynamic
+// assembly emitted (unnest-EXISTS is the same disjunction). The empty-tags
+// case never reaches the query; the caller guards it.
+func (q *Queries) RecommendSpacesByTags(ctx context.Context, patterns []string) ([]RecommendSpacesByTagsRow, error) {
+	rows, err := q.db.Query(ctx, recommendSpacesByTags, patterns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecommendSpacesByTagsRow
+	for rows.Next() {
+		var i RecommendSpacesByTagsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Slug,
+			&i.Description,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const updateOnboardingTemplate = `-- name: UpdateOnboardingTemplate :exec

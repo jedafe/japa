@@ -116,3 +116,37 @@ SELECT s.id, COALESCE(st.slug, '')::text AS space_type_slug
 FROM spaces s
 LEFT JOIN space_types st ON st.id = s.space_type_id
 WHERE s.id = ANY(@ids::uuid[]);
+
+-- name: RecommendSpacesByTags :many
+-- Each tag becomes a LIKE pattern matched against name or description —
+-- logically identical to the per-tag parenthesized OR chain the dynamic
+-- assembly emitted (unnest-EXISTS is the same disjunction). The empty-tags
+-- case never reaches the query; the caller guards it.
+SELECT s.id, s.name, s.slug, s.description
+FROM spaces s
+WHERE s.status = 'active'
+  AND EXISTS (
+      SELECT 1 FROM unnest(@patterns::text[]) AS p
+      WHERE LOWER(s.name) LIKE p OR LOWER(s.description) LIKE p
+  )
+ORDER BY s.follower_count DESC
+LIMIT 10;
+
+-- name: ListPopularSpacesForOnboarding :many
+SELECT s.id, s.name, s.slug
+FROM spaces s
+WHERE s.status = 'active'
+ORDER BY s.follower_count DESC
+LIMIT 6;
+
+-- name: RecommendPopularUsers :many
+SELECT u.id, u.username, up.display_name, up.avatar_url
+FROM users u
+LEFT JOIN user_profiles up ON up.user_id = u.id
+LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
+WHERE u.status = 'active'
+  AND u.is_synthetic = false
+  AND u.id <> @user_id
+  AND COALESCE(ups.search_indexable, true) = true
+ORDER BY u.follower_count DESC NULLS LAST, u.created_at DESC
+LIMIT 8;
