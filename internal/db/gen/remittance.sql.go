@@ -25,6 +25,18 @@ func (q *Queries) CountRemittanceProviders(ctx context.Context, activeOnly bool)
 	return count, err
 }
 
+const countRemittanceRatesByProvider = `-- name: CountRemittanceRatesByProvider :one
+SELECT COUNT(*) FROM remittance_rates
+WHERE provider_id = $1
+`
+
+func (q *Queries) CountRemittanceRatesByProvider(ctx context.Context, providerID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countRemittanceRatesByProvider, providerID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createRateAlert = `-- name: CreateRateAlert :one
 
 INSERT INTO remittance_rate_alerts (user_id, send_currency, receive_currency, target_rate, direction) VALUES ($1, $2, $3, $4, $5)
@@ -139,6 +151,19 @@ type DeleteRateAlertParams struct {
 func (q *Queries) DeleteRateAlert(ctx context.Context, arg DeleteRateAlertParams) error {
 	_, err := q.db.Exec(ctx, deleteRateAlert, arg.ID, arg.UserID)
 	return err
+}
+
+const deleteRemittanceProvider = `-- name: DeleteRemittanceProvider :execrows
+DELETE FROM remittance_providers
+WHERE id = $1
+`
+
+func (q *Queries) DeleteRemittanceProvider(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteRemittanceProvider, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteRemittanceRate = `-- name: DeleteRemittanceRate :execrows
@@ -372,6 +397,39 @@ func (q *Queries) GetRemittanceProviderByID(ctx context.Context, id pgtype.UUID)
 		&i.DisplayOrder,
 		&i.CreatedAt,
 		&i.IsBenchmark,
+	)
+	return i, err
+}
+
+const getRemittanceRateByID = `-- name: GetRemittanceRateByID :one
+SELECT id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct,
+       transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall,
+       verification_status, freshness_score, override_source, editorial_overrides
+FROM remittance_rates
+WHERE id = $1
+`
+
+func (q *Queries) GetRemittanceRateByID(ctx context.Context, id pgtype.UUID) (RemittanceRate, error) {
+	row := q.db.QueryRow(ctx, getRemittanceRateByID, id)
+	var i RemittanceRate
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderID,
+		&i.SendCurrency,
+		&i.ReceiveCurrency,
+		&i.Rate,
+		&i.FeeFlat,
+		&i.FeePct,
+		&i.TransferTime,
+		&i.FetchedAt,
+		&i.IsManual,
+		&i.SourceUrl,
+		&i.IntelRecordID,
+		&i.ConfidenceOverall,
+		&i.VerificationStatus,
+		&i.FreshnessScore,
+		&i.OverrideSource,
+		&i.EditorialOverrides,
 	)
 	return i, err
 }
@@ -758,6 +816,73 @@ func (q *Queries) UpdateRemittanceProvider(ctx context.Context, arg UpdateRemitt
 		&i.DisplayOrder,
 		&i.CreatedAt,
 		&i.IsBenchmark,
+	)
+	return i, err
+}
+
+const updateRemittanceRate = `-- name: UpdateRemittanceRate :one
+UPDATE remittance_rates SET
+       provider_id = $1,
+       send_currency = $2,
+       receive_currency = $3,
+       rate = COALESCE($4::numeric, rate),
+       fee_flat = COALESCE($5::numeric, fee_flat),
+       fee_pct = COALESCE($6::numeric, fee_pct),
+       transfer_time = $7,
+       source_url = $8,
+       fetched_at = now()
+WHERE id = $9
+RETURNING id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct,
+          transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall,
+          verification_status, freshness_score, override_source, editorial_overrides
+`
+
+type UpdateRemittanceRateParams struct {
+	ProviderID      pgtype.UUID    `json:"provider_id"`
+	SendCurrency    string         `json:"send_currency"`
+	ReceiveCurrency string         `json:"receive_currency"`
+	Rate            pgtype.Numeric `json:"rate"`
+	FeeFlat         pgtype.Numeric `json:"fee_flat"`
+	FeePct          pgtype.Numeric `json:"fee_pct"`
+	TransferTime    *string        `json:"transfer_time"`
+	SourceUrl       *string        `json:"source_url"`
+	ID              pgtype.UUID    `json:"id"`
+}
+
+// Mixed patch semantics: the always-set columns arrive pre-resolved Go-side
+// (existing-or-input), while the optional numerics ride COALESCE arms so a
+// nil patch leaves the SQL-level value untouched even under a concurrent write.
+func (q *Queries) UpdateRemittanceRate(ctx context.Context, arg UpdateRemittanceRateParams) (RemittanceRate, error) {
+	row := q.db.QueryRow(ctx, updateRemittanceRate,
+		arg.ProviderID,
+		arg.SendCurrency,
+		arg.ReceiveCurrency,
+		arg.Rate,
+		arg.FeeFlat,
+		arg.FeePct,
+		arg.TransferTime,
+		arg.SourceUrl,
+		arg.ID,
+	)
+	var i RemittanceRate
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderID,
+		&i.SendCurrency,
+		&i.ReceiveCurrency,
+		&i.Rate,
+		&i.FeeFlat,
+		&i.FeePct,
+		&i.TransferTime,
+		&i.FetchedAt,
+		&i.IsManual,
+		&i.SourceUrl,
+		&i.IntelRecordID,
+		&i.ConfidenceOverall,
+		&i.VerificationStatus,
+		&i.FreshnessScore,
+		&i.OverrideSource,
+		&i.EditorialOverrides,
 	)
 	return i, err
 }

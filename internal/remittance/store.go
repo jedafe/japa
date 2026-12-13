@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -90,12 +89,7 @@ func (s *Store) DeleteProvider(ctx context.Context, id pgtype.UUID) error {
 	}
 	defer tx.Rollback(ctx)
 
-	var rateCount int64
-
-	err = tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM remittance_rates
-		WHERE provider_id = $1
-	`, id).Scan(&rateCount)
+	rateCount, err := gen.New(tx).CountRemittanceRatesByProvider(ctx, id)
 	if err != nil {
 		return fmt.Errorf("count dependent rates: %w", err)
 	}
@@ -104,15 +98,12 @@ func (s *Store) DeleteProvider(ctx context.Context, id pgtype.UUID) error {
 		return fmt.Errorf("provider has %d dependent rate(s)", rateCount)
 	}
 
-	cmd, err := tx.Exec(ctx, `
-		DELETE FROM remittance_providers
-		WHERE id = $1
-	`, id)
+	affected, err := gen.New(tx).DeleteRemittanceProvider(ctx, id)
 	if err != nil {
 		return fmt.Errorf("exec: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if affected == 0 {
 		return errors.New("not found")
 	}
 
@@ -265,21 +256,7 @@ type UpdateRateStoreInput struct {
 
 // GetRateByID returns a single remittance rate by id and platform.
 func (s *Store) GetRateByID(ctx context.Context, id pgtype.UUID) (gen.RemittanceRate, error) {
-	const q = `
-SELECT id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct,
-       transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall,
-       verification_status, freshness_score, override_source, editorial_overrides
-FROM remittance_rates
-WHERE id = $1
-`
-
-	var r gen.RemittanceRate
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.ProviderID, &r.SendCurrency, &r.ReceiveCurrency, &r.Rate, &r.FeeFlat, &r.FeePct,
-		&r.TransferTime, &r.FetchedAt, &r.IsManual, &r.SourceUrl, &r.IntelRecordID, &r.ConfidenceOverall,
-		&r.VerificationStatus, &r.FreshnessScore, &r.OverrideSource, &r.EditorialOverrides,
-	)
+	r, err := gen.New(s.pool.Reader).GetRemittanceRateByID(ctx, id)
 	if err != nil {
 		return gen.RemittanceRate{}, fmt.Errorf("remittance: get rate by id: %w", err)
 	}
@@ -294,55 +271,19 @@ func (s *Store) UpdateRate(ctx context.Context, id pgtype.UUID, in UpdateRateSto
 		return gen.RemittanceRate{}, fmt.Errorf("remittance: update rate: %w", err)
 	}
 
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
 	providerID := existing.ProviderID
 	if in.ProviderID.Valid {
 		providerID = in.ProviderID
 	}
-
-	sets = append(sets, fmt.Sprintf("provider_id = $%d", argIdx))
-	args = append(args, providerID)
-	argIdx++
 
 	sendCurrency := existing.SendCurrency
 	if in.SendCurrency != nil {
 		sendCurrency = *in.SendCurrency
 	}
 
-	sets = append(sets, fmt.Sprintf("send_currency = $%d", argIdx))
-	args = append(args, sendCurrency)
-	argIdx++
-
 	receiveCurrency := existing.ReceiveCurrency
 	if in.ReceiveCurrency != nil {
 		receiveCurrency = *in.ReceiveCurrency
-	}
-
-	sets = append(sets, fmt.Sprintf("receive_currency = $%d", argIdx))
-	args = append(args, receiveCurrency)
-	argIdx++
-
-	if in.Rate != nil {
-		sets = append(sets, fmt.Sprintf("rate = $%d", argIdx))
-		args = append(args, numericFromFloat(*in.Rate))
-		argIdx++
-	}
-
-	if in.FeeFlat != nil {
-		sets = append(sets, fmt.Sprintf("fee_flat = $%d", argIdx))
-		args = append(args, numericFromFloat(*in.FeeFlat))
-		argIdx++
-	}
-
-	if in.FeePct != nil {
-		sets = append(sets, fmt.Sprintf("fee_pct = $%d", argIdx))
-		args = append(args, numericFromFloat(*in.FeePct))
-		argIdx++
 	}
 
 	transferTime := existing.TransferTime
@@ -350,36 +291,33 @@ func (s *Store) UpdateRate(ctx context.Context, id pgtype.UUID, in UpdateRateSto
 		transferTime = in.TransferTime
 	}
 
-	sets = append(sets, fmt.Sprintf("transfer_time = $%d", argIdx))
-	args = append(args, transferTime)
-	argIdx++
-
 	sourceURL := existing.SourceUrl
 	if in.SourceURL != nil {
 		sourceURL = in.SourceURL
 	}
 
-	sets = append(sets, fmt.Sprintf("source_url = $%d", argIdx))
-	args = append(args, sourceURL)
-	argIdx++
+	var rateNum, feeFlatNum, feePctNum pgtype.Numeric
+	if in.Rate != nil {
+		rateNum = numericFromFloat(*in.Rate)
+	}
+	if in.FeeFlat != nil {
+		feeFlatNum = numericFromFloat(*in.FeeFlat)
+	}
+	if in.FeePct != nil {
+		feePctNum = numericFromFloat(*in.FeePct)
+	}
 
-	sets = append(sets, "fetched_at = now()")
-
-	q := fmt.Sprintf(
-		"UPDATE remittance_rates SET %s WHERE id = $%d RETURNING id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct, transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides",
-		strings.Join(sets, ", "),
-		argIdx,
-	)
-
-	args = append(args, id)
-
-	var r gen.RemittanceRate
-
-	err = s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&r.ID, &r.ProviderID, &r.SendCurrency, &r.ReceiveCurrency, &r.Rate, &r.FeeFlat, &r.FeePct,
-		&r.TransferTime, &r.FetchedAt, &r.IsManual, &r.SourceUrl, &r.IntelRecordID, &r.ConfidenceOverall,
-		&r.VerificationStatus, &r.FreshnessScore, &r.OverrideSource, &r.EditorialOverrides,
-	)
+	r, err := gen.New(s.pool.Writer).UpdateRemittanceRate(ctx, gen.UpdateRemittanceRateParams{
+		ProviderID:      providerID,
+		SendCurrency:    sendCurrency,
+		ReceiveCurrency: receiveCurrency,
+		Rate:            rateNum,
+		FeeFlat:         feeFlatNum,
+		FeePct:          feePctNum,
+		TransferTime:    transferTime,
+		SourceUrl:       sourceURL,
+		ID:              id,
+	})
 	if err != nil {
 		return gen.RemittanceRate{}, fmt.Errorf("remittance: update rate: %w", err)
 	}

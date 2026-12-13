@@ -156,3 +156,37 @@ WHERE id = @id;
 
 -- name: DeleteRemittanceRate :execrows
 DELETE FROM remittance_rates WHERE id = @id;
+
+-- name: CountRemittanceRatesByProvider :one
+SELECT COUNT(*) FROM remittance_rates
+WHERE provider_id = @provider_id;
+
+-- name: DeleteRemittanceProvider :execrows
+DELETE FROM remittance_providers
+WHERE id = @id;
+
+-- name: GetRemittanceRateByID :one
+SELECT id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct,
+       transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall,
+       verification_status, freshness_score, override_source, editorial_overrides
+FROM remittance_rates
+WHERE id = @id;
+
+-- name: UpdateRemittanceRate :one
+-- Mixed patch semantics: the always-set columns arrive pre-resolved Go-side
+-- (existing-or-input), while the optional numerics ride COALESCE arms so a
+-- nil patch leaves the SQL-level value untouched even under a concurrent write.
+UPDATE remittance_rates SET
+       provider_id = @provider_id,
+       send_currency = @send_currency,
+       receive_currency = @receive_currency,
+       rate = COALESCE(@rate::numeric, rate),
+       fee_flat = COALESCE(@fee_flat::numeric, fee_flat),
+       fee_pct = COALESCE(@fee_pct::numeric, fee_pct),
+       transfer_time = @transfer_time,
+       source_url = @source_url,
+       fetched_at = now()
+WHERE id = @id
+RETURNING id, provider_id, send_currency, receive_currency, rate, fee_flat, fee_pct,
+          transfer_time, fetched_at, is_manual, source_url, intel_record_id, confidence_overall,
+          verification_status, freshness_score, override_source, editorial_overrides;
