@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Alert statuses (§91).
@@ -99,116 +100,80 @@ type ListEmbassiesFilter struct {
 // ListEmbassies returns a paginated list of monitored embassies for a
 // platform, optionally filtered by destination space. When ActiveOnly is
 // true only rows with is_active = true are returned.
+// datePtrToDate bridges the nil-means-unchanged pointer input to sqlc's
+// Valid-aware narg — a nil pointer rides as an invalid (NULL) date through
+// the COALESCE arm exactly like an omitted SET clause.
+func datePtrToDate(d *pgtype.Date) pgtype.Date {
+	if d == nil {
+		return pgtype.Date{}
+	}
+	return *d
+}
+
 func (s *Store) ListEmbassies(ctx context.Context, f ListEmbassiesFilter) ([]EmbassyRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("e.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.ActiveOnly {
-		conditions = append(conditions, "e.is_active = true")
-	}
-
-	// Optional ILIKE search on name or slug (§17, geo-aware tool pattern).
-	if f.Search != "" {
-		conditions = append(conditions, fmt.Sprintf("(e.name ILIKE $%d OR e.slug ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+f.Search+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// Sort column whitelist (prevent SQL injection — never interpolate
-	// user input directly into ORDER BY).
-	sortCol := "e.name"
-
+	// Sort whitelist resolution exactly as the original switch — unknown
+	// keys ride the name default with ASC.
+	sortKey := "name"
 	switch f.SortBy {
 	case "name":
-		sortCol = "e.name"
+		sortKey = "name"
 	case "slug":
-		sortCol = "e.slug"
+		sortKey = "slug"
 	case "last_polled_at":
-		sortCol = "e.last_polled_at"
+		sortKey = "last_polled_at"
 	case "created_at":
-		sortCol = "e.created_at"
+		sortKey = "created_at"
 	}
-
-	sortDir := "ASC"
+	sortDir := "asc"
 	if strings.EqualFold(f.SortOrder, "desc") {
-		sortDir = "DESC"
+		sortDir = "desc"
 	}
 
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT e.id, e.destination_space_id, sp.name AS dest_space_name,
-       e.slug, e.name, e.booking_url, e.poll_interval_seconds, e.is_active,
-       e.last_polled_at, e.created_at, e.updated_at
-FROM monitored_embassies e
-LEFT JOIN spaces sp ON sp.id = e.destination_space_id
-WHERE %s
-ORDER BY %s %s
-LIMIT $%d OFFSET $%d
-`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
+	search := ""
+	if f.Search != "" {
+		search = "%" + f.Search + "%"
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListMonitoredEmbassies(ctx, gen.ListMonitoredEmbassiesParams{
+		DestSpace:  f.DestinationSpaceID,
+		ActiveOnly: f.ActiveOnly,
+		Search:     search,
+		SortKey:    sortKey,
+		SortDir:    sortDir,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("appointmentalert: list embassies: %w", err)
 	}
-	defer rows.Close()
 
-	var out []EmbassyRow
-
-	for rows.Next() {
-		var r EmbassyRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.Slug, &r.Name, &r.BookingURL, &r.PollIntervalSeconds, &r.IsActive,
-			&r.LastPolledAt, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("appointmentalert: scan embassy row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]EmbassyRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, EmbassyRow{
+			ID: row.ID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+			Slug: row.Slug, Name: row.Name, BookingURL: row.BookingUrl, PollIntervalSeconds: row.PollIntervalSeconds,
+			IsActive: row.IsActive, LastPolledAt: row.LastPolledAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		})
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("appointmentalert: iterate embassy rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM monitored_embassies e
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountMonitoredEmbassies(ctx, gen.CountMonitoredEmbassiesParams{
+		DestSpace:  f.DestinationSpaceID,
+		ActiveOnly: f.ActiveOnly,
+		Search:     search,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("appointmentalert: count embassies: %w", err)
 	}
 
@@ -218,23 +183,7 @@ WHERE %s
 // GetEmbassyBySlug returns a single monitored embassy by its slug within
 // the platform.
 func (s *Store) GetEmbassyBySlug(ctx context.Context, slug string) (EmbassyRow, error) {
-	const q = `
-SELECT e.id, e.destination_space_id, sp.name AS dest_space_name,
-       e.slug, e.name, e.booking_url, e.poll_interval_seconds, e.is_active,
-       e.last_polled_at, e.created_at, e.updated_at
-FROM monitored_embassies e
-LEFT JOIN spaces sp ON sp.id = e.destination_space_id
-WHERE e.slug = $1
-LIMIT 1
-`
-
-	var r EmbassyRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, slug).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-		&r.Slug, &r.Name, &r.BookingURL, &r.PollIntervalSeconds, &r.IsActive,
-		&r.LastPolledAt, &r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetEmbassyBySlug(ctx, slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EmbassyRow{}, pgx.ErrNoRows
@@ -243,96 +192,48 @@ LIMIT 1
 		return EmbassyRow{}, fmt.Errorf("appointmentalert: get embassy by slug: %w", err)
 	}
 
-	return r, nil
+	return EmbassyRow{
+		ID: row.ID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+		Slug: row.Slug, Name: row.Name, BookingURL: row.BookingUrl, PollIntervalSeconds: row.PollIntervalSeconds,
+		IsActive: row.IsActive, LastPolledAt: row.LastPolledAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
 
 // CreateEmbassy inserts a new monitored_embassies row.
 func (s *Store) CreateEmbassy(ctx context.Context, r EmbassyRow) (EmbassyRow, error) {
-	const q = `
-INSERT INTO monitored_embassies (
-    destination_space_id, slug, name, booking_url,
-    poll_interval_seconds, is_active
-) VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, destination_space_id, slug, name, booking_url,
-          poll_interval_seconds, is_active, last_polled_at, created_at, updated_at
-`
-
-	var out EmbassyRow
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		r.DestinationSpaceID, r.Slug, r.Name, r.BookingURL,
-		r.PollIntervalSeconds, r.IsActive,
-	).Scan(
-		&out.ID, &out.DestinationSpaceID, &out.Slug, &out.Name,
-		&out.BookingURL, &out.PollIntervalSeconds, &out.IsActive,
-		&out.LastPolledAt, &out.CreatedAt, &out.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateMonitoredEmbassy(ctx, gen.CreateMonitoredEmbassyParams{
+		DestinationSpaceID:  r.DestinationSpaceID,
+		Slug:                r.Slug,
+		Name:                r.Name,
+		BookingUrl:          r.BookingURL,
+		PollIntervalSeconds: r.PollIntervalSeconds,
+		IsActive:            r.IsActive,
+	})
 	if err != nil {
 		return EmbassyRow{}, fmt.Errorf("appointmentalert: create embassy: %w", err)
 	}
 
-	return out, nil
+	return EmbassyRow{
+		ID: row.ID, DestinationSpaceID: row.DestinationSpaceID,
+		Slug: row.Slug, Name: row.Name, BookingURL: row.BookingUrl, PollIntervalSeconds: row.PollIntervalSeconds,
+		IsActive: row.IsActive, LastPolledAt: row.LastPolledAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
 
 // UpdateEmbassy updates the mutable config fields on a monitored_embassies
 // row. Only non-nil/non-zero fields in the input are applied.
 func (s *Store) UpdateEmbassy(ctx context.Context, id pgtype.UUID, name, bookingURL *string, pollInterval *int32, isActive *bool) (EmbassyRow, error) {
-	var (
-		sets []string
-		args []any
-		idx  = 1
-	)
-
-	args = append(args, id)
-	idx = 2
-
-	if name != nil {
-		sets = append(sets, fmt.Sprintf("name = $%d", idx))
-		args = append(args, *name)
-		idx++
+	if name == nil && bookingURL == nil && pollInterval == nil && isActive == nil {
+		return s.GetEmbassyByID(ctx, id)
 	}
 
-	if bookingURL != nil {
-		sets = append(sets, fmt.Sprintf("booking_url = $%d", idx))
-		args = append(args, *bookingURL)
-		idx++
-	}
-
-	if pollInterval != nil {
-		sets = append(sets, fmt.Sprintf("poll_interval_seconds = $%d", idx))
-		args = append(args, *pollInterval)
-		idx++
-	}
-
-	if isActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", idx))
-		args = append(args, *isActive)
-		idx++
-	}
-
-	if len(sets) == 0 {
-		// Nothing to update; just return the current row.
-		return s.getEmbassyByID(ctx, id)
-	}
-
-	sets = append(sets, "updated_at = now()")
-
-	q := fmt.Sprintf(`
-UPDATE monitored_embassies
-SET %s
-WHERE id = $1
-RETURNING id, destination_space_id, slug, name, booking_url,
-          poll_interval_seconds, is_active, last_polled_at, created_at, updated_at
-`, strings.Join(sets, ", "))
-
-	var out EmbassyRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&out.ID, &out.DestinationSpaceID, &out.Slug, &out.Name,
-		&out.BookingURL, &out.PollIntervalSeconds, &out.IsActive,
-		&out.LastPolledAt, &out.CreatedAt, &out.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateMonitoredEmbassy(ctx, gen.UpdateMonitoredEmbassyParams{
+		Name:                name,
+		BookingUrl:          bookingURL,
+		PollIntervalSeconds: pollInterval,
+		IsActive:            isActive,
+		ID:                  id,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EmbassyRow{}, pgx.ErrNoRows
@@ -341,55 +242,23 @@ RETURNING id, destination_space_id, slug, name, booking_url,
 		return EmbassyRow{}, fmt.Errorf("appointmentalert: update embassy: %w", err)
 	}
 
-	return out, nil
-}
-
-// getEmbassyByID fetches a single monitored embassy by its PK.
-func (s *Store) getEmbassyByID(ctx context.Context, id pgtype.UUID) (EmbassyRow, error) {
-	const q = `
-SELECT e.id, e.destination_space_id, sp.name AS dest_space_name,
-       e.slug, e.name, e.booking_url, e.poll_interval_seconds, e.is_active,
-       e.last_polled_at, e.created_at, e.updated_at
-FROM monitored_embassies e
-LEFT JOIN spaces sp ON sp.id = e.destination_space_id
-WHERE e.id = $1
-LIMIT 1
-`
-
-	var r EmbassyRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-		&r.Slug, &r.Name, &r.BookingURL, &r.PollIntervalSeconds, &r.IsActive,
-		&r.LastPolledAt, &r.CreatedAt, &r.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return EmbassyRow{}, pgx.ErrNoRows
-		}
-
-		return EmbassyRow{}, fmt.Errorf("appointmentalert: get embassy by id: %w", err)
-	}
-
-	return r, nil
+	return EmbassyRow{
+		ID: row.ID, DestinationSpaceID: row.DestinationSpaceID,
+		Slug: row.Slug, Name: row.Name, BookingURL: row.BookingUrl, PollIntervalSeconds: row.PollIntervalSeconds,
+		IsActive: row.IsActive, LastPolledAt: row.LastPolledAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
 
 // MarkEmbassyPolled sets last_polled_at = now() for the given embassy.
 // The actual scraping is performed by the Asynq worker; this just records
 // that a poll cycle has been triggered.
 func (s *Store) MarkEmbassyPolled(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE monitored_embassies
-SET last_polled_at = now(), updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).MarkEmbassyPolled(ctx, id)
 	if err != nil {
 		return fmt.Errorf("appointmentalert: mark embassy polled: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -406,93 +275,43 @@ type ListUserAlertsFilter struct {
 
 // ListUserAlerts returns a paginated list of a user's appointment alerts.
 func (s *Store) ListUserAlerts(ctx context.Context, f ListUserAlertsFilter) ([]AlertRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, fmt.Sprintf("a.user_id = $%d", argIdx))
-	args = append(args, f.UserID)
-	argIdx++
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("a.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	// Rule 11: never return soft-deleted rows.
-	conditions = append(conditions, "a.deleted_at IS NULL")
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT a.id, a.user_id, a.destination_space_id, sp.name AS dest_space_name,
-       a.embassy_slug, a.visa_category, a.date_range_start, a.date_range_end,
-       a.status, a.last_checked_at, a.fired_at, a.expires_at,
-       a.notification_channels, a.created_at, a.updated_at, a.deleted_at
-FROM appointment_alerts a
-LEFT JOIN spaces sp ON sp.id = a.destination_space_id
-WHERE %s
-ORDER BY a.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListUserAppointmentAlerts(ctx, gen.ListUserAppointmentAlertsParams{
+		UserID:     f.UserID,
+		Status:     f.Status,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("appointmentalert: list user alerts: %w", err)
 	}
-	defer rows.Close()
 
-	var out []AlertRow
-
-	for rows.Next() {
-		var r AlertRow
-		if err := rows.Scan(
-			&r.ID, &r.UserID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.EmbassySlug, &r.VisaCategory, &r.DateRangeStart, &r.DateRangeEnd,
-			&r.Status, &r.LastCheckedAt, &r.FiredAt, &r.ExpiresAt,
-			&r.NotificationChannels, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("appointmentalert: scan alert row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]AlertRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AlertRow{
+			ID: row.ID, UserID: row.UserID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+			EmbassySlug: row.EmbassySlug, VisaCategory: row.VisaCategory, DateRangeStart: row.DateRangeStart, DateRangeEnd: row.DateRangeEnd,
+			Status: row.Status, LastCheckedAt: row.LastCheckedAt, FiredAt: row.FiredAt, ExpiresAt: row.ExpiresAt,
+			NotificationChannels: row.NotificationChannels, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt,
+		})
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("appointmentalert: iterate alert rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM appointment_alerts a
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountUserAppointmentAlerts(ctx, gen.CountUserAppointmentAlertsParams{
+		UserID: f.UserID,
+		Status: f.Status,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("appointmentalert: count user alerts: %w", err)
 	}
 
@@ -501,25 +320,7 @@ WHERE %s
 
 // GetAlertByID returns a single appointment alert by its PK.
 func (s *Store) GetAlertByID(ctx context.Context, id pgtype.UUID) (AlertRow, error) {
-	const q = `
-SELECT a.id, a.user_id, a.destination_space_id, sp.name AS dest_space_name,
-       a.embassy_slug, a.visa_category, a.date_range_start, a.date_range_end,
-       a.status, a.last_checked_at, a.fired_at, a.expires_at,
-       a.notification_channels, a.created_at, a.updated_at, a.deleted_at
-FROM appointment_alerts a
-LEFT JOIN spaces sp ON sp.id = a.destination_space_id
-WHERE a.id = $1 AND a.deleted_at IS NULL
-LIMIT 1
-`
-
-	var r AlertRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.UserID, &r.DestinationSpaceID, &r.DestSpaceName,
-		&r.EmbassySlug, &r.VisaCategory, &r.DateRangeStart, &r.DateRangeEnd,
-		&r.Status, &r.LastCheckedAt, &r.FiredAt, &r.ExpiresAt,
-		&r.NotificationChannels, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetAppointmentAlertByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AlertRow{}, pgx.ErrNoRows
@@ -528,7 +329,12 @@ LIMIT 1
 		return AlertRow{}, fmt.Errorf("appointmentalert: get alert by id: %w", err)
 	}
 
-	return r, nil
+	return AlertRow{
+		ID: row.ID, UserID: row.UserID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+		EmbassySlug: row.EmbassySlug, VisaCategory: row.VisaCategory, DateRangeStart: row.DateRangeStart, DateRangeEnd: row.DateRangeEnd,
+		Status: row.Status, LastCheckedAt: row.LastCheckedAt, FiredAt: row.FiredAt, ExpiresAt: row.ExpiresAt,
+		NotificationChannels: row.NotificationChannels, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt,
+	}, nil
 }
 
 // CreateAlert inserts a new appointment_alerts row and returns the full row.
@@ -537,112 +343,50 @@ func (s *Store) CreateAlert(ctx context.Context, r AlertRow) (AlertRow, error) {
 	if len(channels) == 0 {
 		channels = defaultNotificationChannels
 	}
-
 	status := r.Status
 	if status == "" {
 		status = StatusActive
 	}
 
-	const q = `
-INSERT INTO appointment_alerts (
-    user_id, destination_space_id, embassy_slug, visa_category,
-    date_range_start, date_range_end, status, expires_at, notification_channels
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, user_id, destination_space_id, embassy_slug, visa_category,
-          date_range_start, date_range_end, status, last_checked_at, fired_at,
-          expires_at, notification_channels, created_at, updated_at, deleted_at
-`
-
-	var out AlertRow
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		r.UserID, r.DestinationSpaceID, r.EmbassySlug, r.VisaCategory,
-		r.DateRangeStart, r.DateRangeEnd, status, r.ExpiresAt, channels,
-	).Scan(
-		&out.ID, &out.UserID, &out.DestinationSpaceID,
-		&out.EmbassySlug, &out.VisaCategory, &out.DateRangeStart, &out.DateRangeEnd,
-		&out.Status, &out.LastCheckedAt, &out.FiredAt, &out.ExpiresAt,
-		&out.NotificationChannels, &out.CreatedAt, &out.UpdatedAt, &out.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateAppointmentAlert(ctx, gen.CreateAppointmentAlertParams{
+		UserID:               r.UserID,
+		DestinationSpaceID:   r.DestinationSpaceID,
+		EmbassySlug:          r.EmbassySlug,
+		VisaCategory:         r.VisaCategory,
+		DateRangeStart:       r.DateRangeStart,
+		DateRangeEnd:         r.DateRangeEnd,
+		Status:               status,
+		ExpiresAt:            r.ExpiresAt,
+		NotificationChannels: channels,
+	})
 	if err != nil {
 		return AlertRow{}, fmt.Errorf("appointmentalert: create alert: %w", err)
 	}
 
-	return out, nil
+	return AlertRow{
+		ID: row.ID, UserID: row.UserID, DestinationSpaceID: row.DestinationSpaceID,
+		EmbassySlug: row.EmbassySlug, VisaCategory: row.VisaCategory, DateRangeStart: row.DateRangeStart, DateRangeEnd: row.DateRangeEnd,
+		Status: row.Status, LastCheckedAt: row.LastCheckedAt, FiredAt: row.FiredAt, ExpiresAt: row.ExpiresAt,
+		NotificationChannels: row.NotificationChannels, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt,
+	}, nil
 }
 
 // UpdateAlert updates the mutable fields on an appointment_alerts row.
 // Only non-nil fields in the input are applied. Returns the updated row.
 func (s *Store) UpdateAlert(ctx context.Context, id pgtype.UUID, status, visaCategory *string, dateRangeStart, dateRangeEnd, expiresAt *pgtype.Date, channels []string) (AlertRow, error) {
-	var (
-		sets []string
-		args []any
-		idx  = 1
-	)
-
-	args = append(args, id)
-	idx = 2
-
-	if status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", idx))
-		args = append(args, *status)
-		idx++
-	}
-
-	if visaCategory != nil {
-		sets = append(sets, fmt.Sprintf("visa_category = $%d", idx))
-		args = append(args, *visaCategory)
-		idx++
-	}
-
-	if dateRangeStart != nil {
-		sets = append(sets, fmt.Sprintf("date_range_start = $%d", idx))
-		args = append(args, *dateRangeStart)
-		idx++
-	}
-
-	if dateRangeEnd != nil {
-		sets = append(sets, fmt.Sprintf("date_range_end = $%d", idx))
-		args = append(args, *dateRangeEnd)
-		idx++
-	}
-
-	if expiresAt != nil {
-		sets = append(sets, fmt.Sprintf("expires_at = $%d", idx))
-		args = append(args, *expiresAt)
-		idx++
-	}
-
-	if channels != nil {
-		sets = append(sets, fmt.Sprintf("notification_channels = $%d", idx))
-		args = append(args, channels)
-		idx++
-	}
-
-	if len(sets) == 0 {
+	if status == nil && visaCategory == nil && dateRangeStart == nil && dateRangeEnd == nil && expiresAt == nil && channels == nil {
 		return s.GetAlertByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
-
-	q := fmt.Sprintf(`
-UPDATE appointment_alerts
-SET %s
-WHERE id = $1 AND deleted_at IS NULL
-RETURNING id, user_id, destination_space_id, embassy_slug, visa_category,
-          date_range_start, date_range_end, status, last_checked_at, fired_at,
-          expires_at, notification_channels, created_at, updated_at, deleted_at
-`, strings.Join(sets, ", "))
-
-	var out AlertRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&out.ID, &out.UserID, &out.DestinationSpaceID,
-		&out.EmbassySlug, &out.VisaCategory, &out.DateRangeStart, &out.DateRangeEnd,
-		&out.Status, &out.LastCheckedAt, &out.FiredAt, &out.ExpiresAt,
-		&out.NotificationChannels, &out.CreatedAt, &out.UpdatedAt, &out.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateAppointmentAlert(ctx, gen.UpdateAppointmentAlertParams{
+		Status:               status,
+		VisaCategory:         visaCategory,
+		DateRangeStart:       datePtrToDate(dateRangeStart),
+		DateRangeEnd:         datePtrToDate(dateRangeEnd),
+		ExpiresAt:            datePtrToDate(expiresAt),
+		NotificationChannels: channels,
+		ID:                   id,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AlertRow{}, pgx.ErrNoRows
@@ -651,7 +395,12 @@ RETURNING id, user_id, destination_space_id, embassy_slug, visa_category,
 		return AlertRow{}, fmt.Errorf("appointmentalert: update alert: %w", err)
 	}
 
-	return out, nil
+	return AlertRow{
+		ID: row.ID, UserID: row.UserID, DestinationSpaceID: row.DestinationSpaceID,
+		EmbassySlug: row.EmbassySlug, VisaCategory: row.VisaCategory, DateRangeStart: row.DateRangeStart, DateRangeEnd: row.DateRangeEnd,
+		Status: row.Status, LastCheckedAt: row.LastCheckedAt, FiredAt: row.FiredAt, ExpiresAt: row.ExpiresAt,
+		NotificationChannels: row.NotificationChannels, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt,
+	}, nil
 }
 
 // DeleteAlert soft-deletes an appointment_alerts row (Rule 11 — no hard
@@ -659,18 +408,12 @@ RETURNING id, user_id, destination_space_id, embassy_slug, visa_category,
 // hard-delete). Returns pgx.ErrNoRows if the row does not exist, is already
 // soft-deleted, or belongs to a different platform.
 func (s *Store) DeleteAlert(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE appointment_alerts
-SET deleted_at = now(), updated_at = now(), status = 'expired'
-WHERE id = $1 AND deleted_at IS NULL
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteAppointmentAlert(ctx, id)
 	if err != nil {
 		return fmt.Errorf("appointmentalert: delete alert: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -682,24 +425,12 @@ WHERE id = $1 AND deleted_at IS NULL
 // NULL) from 'active' to 'expired'. Returns the number of rows transitioned.
 // Called by the embassy:expire_checks Asynq nightly sweep (§91, ADR-099).
 func (s *Store) ExpireAlerts(ctx context.Context) (int64, error) {
-	const q = `
-UPDATE appointment_alerts
-SET status = 'expired', updated_at = now()
-WHERE deleted_at IS NULL
-  AND status = 'active'
-  AND (
-      (expires_at IS NOT NULL AND expires_at < CURRENT_DATE)
-      OR
-      (expires_at IS NULL AND date_range_end IS NOT NULL AND date_range_end < CURRENT_DATE)
-  )
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q)
+	cmd, err := gen.New(s.pool.Writer).ExpireAppointmentAlerts(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("appointmentalert: expire alerts: %w", err)
 	}
 
-	return cmd.RowsAffected(), nil
+	return cmd, nil
 }
 
 // ListActiveAlertsByEmbassySlug returns all active (non-deleted, status =
@@ -708,46 +439,19 @@ WHERE deleted_at IS NULL
 // (§91, ADR-099). Only alerts whose date range covers the current date
 // are returned.
 func (s *Store) ListActiveAlertsByEmbassySlug(ctx context.Context, embassySlug string) ([]AlertRow, error) {
-	const q = `
-SELECT a.id, a.user_id, a.destination_space_id, sp.name AS dest_space_name,
-       a.embassy_slug, a.visa_category, a.date_range_start, a.date_range_end,
-       a.status, a.last_checked_at, a.fired_at, a.expires_at,
-       a.notification_channels, a.created_at, a.updated_at, a.deleted_at
-FROM appointment_alerts a
-LEFT JOIN spaces sp ON sp.id = a.destination_space_id
-WHERE a.embassy_slug = $1
-  AND a.status = 'active'
-  AND a.deleted_at IS NULL
-  AND CURRENT_DATE >= a.date_range_start
-  AND CURRENT_DATE <= a.date_range_end
-ORDER BY a.created_at ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, embassySlug)
+	rows, err := gen.New(s.pool.Reader).ListActiveAlertsByEmbassySlug(ctx, embassySlug)
 	if err != nil {
 		return nil, fmt.Errorf("appointmentalert: list active alerts by embassy slug: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []AlertRow
-
-	for rows.Next() {
-		var r AlertRow
-		if err := rows.Scan(
-			&r.ID, &r.UserID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.EmbassySlug, &r.VisaCategory, &r.DateRangeStart, &r.DateRangeEnd,
-			&r.Status, &r.LastCheckedAt, &r.FiredAt, &r.ExpiresAt,
-			&r.NotificationChannels, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-		); err != nil {
-			return nil, fmt.Errorf("appointmentalert: scan alert row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("appointmentalert: iterate alert rows: %w", err)
+	out := make([]AlertRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AlertRow{
+			ID: row.ID, UserID: row.UserID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+			EmbassySlug: row.EmbassySlug, VisaCategory: row.VisaCategory, DateRangeStart: row.DateRangeStart, DateRangeEnd: row.DateRangeEnd,
+			Status: row.Status, LastCheckedAt: row.LastCheckedAt, FiredAt: row.FiredAt, ExpiresAt: row.ExpiresAt,
+			NotificationChannels: row.NotificationChannels, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt,
+		})
 	}
 
 	return out, nil
@@ -758,18 +462,12 @@ ORDER BY a.created_at ASC
 // the caller: DispatchAlerts only re-fires an alert if fired_at is NULL or
 // older than 24 hours. Returns pgx.ErrNoRows if the alert is not active.
 func (s *Store) MarkAlertFired(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-UPDATE appointment_alerts
-SET fired_at = now(), status = 'fired', last_checked_at = now(), updated_at = now()
-WHERE id = $1 AND status = 'active' AND deleted_at IS NULL
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).MarkAppointmentAlertFired(ctx, id)
 	if err != nil {
 		return fmt.Errorf("appointmentalert: mark alert fired: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -787,68 +485,18 @@ WHERE id = $1 AND status = 'active' AND deleted_at IS NULL
 // e.poll_interval_seconds. This gives premium users faster polling without
 // per-user poll tasks (§91, ADR-099).
 func (s *Store) ListEmbassiesDueForPoll(ctx context.Context, premiumIntervalSeconds int32) ([]EmbassyRow, error) {
-	q := `
-WITH premium_embassies AS (
-    -- Embassies that have at least one active alert from a premium-tier user.
-    -- The RBAC chain: appointment_alerts → user_group_memberships →
-    -- user_groups → group_roles → role_permissions → permissions.
-    SELECT DISTINCT a.embassy_slug
-    FROM appointment_alerts a
-    JOIN user_group_memberships m ON m.user_id = a.user_id
-    JOIN user_groups ug ON ug.id = m.group_id
-    JOIN group_roles gr ON gr.group_id = ug.id
-    JOIN role_permissions rp ON rp.role_id = gr.role_id
-    JOIN permissions p ON p.id = rp.permission_id
-    WHERE a.status = 'active'
-      AND a.deleted_at IS NULL
-      AND p.key = 'appointment_alert.premium'
-)
-SELECT e.id, e.destination_space_id, sp.name AS dest_space_name,
-       e.slug, e.name, e.booking_url, e.poll_interval_seconds, e.is_active,
-       e.last_polled_at, e.created_at, e.updated_at
-FROM monitored_embassies e
-LEFT JOIN spaces sp ON sp.id = e.destination_space_id
-WHERE e.is_active = true
-  AND (
-      e.last_polled_at IS NULL
-      OR e.last_polled_at + (
-          (CASE
-              WHEN EXISTS (
-                  SELECT 1 FROM premium_embassies pe
-                  WHERE pe.embassy_slug = e.slug
-              )
-              THEN LEAST(e.poll_interval_seconds, $1)
-              ELSE e.poll_interval_seconds
-          END) || ' seconds'
-          )::interval <= now()
-  )
-ORDER BY e.last_polled_at ASC NULLS FIRST
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, premiumIntervalSeconds)
+	rows, err := gen.New(s.pool.Reader).ListEmbassiesDueForPoll(ctx, premiumIntervalSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("appointmentalert: list embassies due for poll: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []EmbassyRow
-
-	for rows.Next() {
-		var r EmbassyRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.Slug, &r.Name, &r.BookingURL, &r.PollIntervalSeconds, &r.IsActive,
-			&r.LastPolledAt, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("appointmentalert: scan embassy row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("appointmentalert: iterate embassy rows: %w", err)
+	out := make([]EmbassyRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, EmbassyRow{
+			ID: row.ID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+			Slug: row.Slug, Name: row.Name, BookingURL: row.BookingUrl, PollIntervalSeconds: row.PollIntervalSeconds,
+			IsActive: row.IsActive, LastPolledAt: row.LastPolledAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		})
 	}
 
 	return out, nil
@@ -857,5 +505,18 @@ ORDER BY e.last_polled_at ASC NULLS FIRST
 // GetEmbassyByID returns a single monitored embassy by its PK within the
 // platform. Used by PollEmbassy to load the booking_url and slug.
 func (s *Store) GetEmbassyByID(ctx context.Context, id pgtype.UUID) (EmbassyRow, error) {
-	return s.getEmbassyByID(ctx, id)
+	row, err := gen.New(s.pool.Reader).GetEmbassyByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return EmbassyRow{}, pgx.ErrNoRows
+		}
+
+		return EmbassyRow{}, fmt.Errorf("appointmentalert: get embassy by id: %w", err)
+	}
+
+	return EmbassyRow{
+		ID: row.ID, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+		Slug: row.Slug, Name: row.Name, BookingURL: row.BookingUrl, PollIntervalSeconds: row.PollIntervalSeconds,
+		IsActive: row.IsActive, LastPolledAt: row.LastPolledAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
