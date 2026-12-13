@@ -1541,3 +1541,8 @@ UPDATE organizations SET field_values = field_values || jsonb_build_object(cast(
 
 -- name: MergeFieldValuesBanks :exec
 UPDATE banks SET field_values = field_values || jsonb_build_object(cast(@field_key AS text), cast(@value_json AS jsonb)) WHERE id = @id;
+
+-- name: GetLatestPendingRevisionForPage :one
+SELECT id FROM wiki_revisions
+WHERE wiki_page_id = @page_id AND status = 'pending'
+ORDER BY created_at DESC LIMIT 1;

@@ -19,6 +19,7 @@ package server
 
 import (
 	"context"
+	"net/netip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3146,20 +3147,48 @@ func (a *desktopExchangeAuditor) LogExchangeIssuance(ctx context.Context, userID
 		"device_name": deviceName,
 	})
 
-	var ipArg any
+	var ipPrefix *netip.Prefix
+
 	if clientIP != "" {
-		ipArg = clientIP
+		// An unparseable ip errors exactly as the server-side inet cast did.
+		p, err := parseAuditIP(clientIP)
+		if err != nil {
+			return fmt.Errorf("desktop exchange audit log: %w", err)
+		}
+
+		ipPrefix = &p
 	}
 
-	_, err := a.db.Writer.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, target_id, metadata, ip_address)
-		VALUES ($1, 'desktop.exchange_issuance', 'api_key', $2, $3::jsonb, $4::inet)
-	`, userID, keyID, meta, ipArg)
+	targetType := "api_key"
+
+	_, err := gen.New(a.db.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID: userID,
+		ActionType:  "desktop.exchange_issuance",
+		TargetType:  &targetType,
+		TargetID:    keyID,
+		Metadata:    meta,
+		IpAddress:   ipPrefix,
+	})
 	if err != nil {
 		return fmt.Errorf("desktop exchange audit log: %w", err)
 	}
 
 	return nil
+}
+
+// parseAuditIP converts a client-ip string into the inet form audit_logs
+// stores — a full-length prefix for a bare address, or the prefix verbatim.
+func parseAuditIP(ip string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(ip); err == nil {
+		return p, nil
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 // agentDataAdapter adapts *publicapi.Service to ai.AgentDataReader. The ai

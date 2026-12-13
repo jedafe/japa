@@ -2317,3 +2317,8 @@ FROM (SELECT * FROM ai_projects WHERE user_id = @user_id) t;
 SELECT coalesce(json_agg(t), '[]'::json) AS data
 FROM (SELECT client_id, scope, token_type, expires_at, revoked_at, created_at
       FROM oauth_tokens WHERE user_id = @user_id) t;
+
+-- name: GetImpersonationTargetProfile :one
+-- The id casts to text in SQL so the string scan target receives the same
+-- canonical bytes the raw query's ::text cast produced.
+SELECT id::text, username, email FROM users WHERE id = @user_id;

@@ -187,12 +187,7 @@ func (p *toolTablePublisher) Publish(ctx context.Context, reviewerID pgtype.UUID
 // it. This is necessary because wiki HITL targets the page, but the approval
 // API works on revisions (ADR-088, §80).
 func (p *toolTablePublisher) publishWikiPage(ctx context.Context, reviewerID, pageID pgtype.UUID, notes string) error {
-	var revID pgtype.UUID
-
-	err := p.db.Reader.QueryRow(ctx, `
-		SELECT id FROM wiki_revisions
-		WHERE wiki_page_id = $1 AND status = 'pending'
-		ORDER BY created_at DESC LIMIT 1`, pageID).Scan(&revID)
+	revID, err := gen.New(p.db.Reader).GetLatestPendingRevisionForPage(ctx, pageID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("wiki: no pending revision for page %s", pageID)

@@ -6,9 +6,12 @@ package admin
 import (
 	"context"
 	"encoding/json"
-	"github.com/jedafe/japa/internal/brand"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
+
+	"github.com/jedafe/japa/internal/brand"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -1110,16 +1113,7 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		meta, _ := json.Marshal(map[string]any{"category": category, "keys": keys})
 		ip := clientip.FromRequest(r)
 
-		var ipArg any
-
-		if ip != "" {
-			ipArg = ip
-		}
-
-		if _, err := h.DB.Writer.Exec(ctx, `
-			INSERT INTO audit_logs (actor_user_id, action_type, target_type, metadata, ip_address)
-			VALUES ($1, 'admin.settings.update', 'system_setting', $2::jsonb, $3::inet)
-		`, actor.UserID, meta, ipArg); err != nil {
+		if err := writeSettingsAuditLog(ctx, h, actor.UserID, "admin.settings.update", meta, ip); err != nil {
 			slog.Warn("admin: failed to write settings audit log", "category", category, "error", err)
 		}
 	}
@@ -1193,16 +1187,7 @@ func (h *Handlers) ResetSettings(w http.ResponseWriter, r *http.Request) {
 		meta, _ := json.Marshal(map[string]any{"category": category, "keys": keys})
 		ip := clientip.FromRequest(r)
 
-		var ipArg any
-
-		if ip != "" {
-			ipArg = ip
-		}
-
-		if _, err := h.DB.Writer.Exec(ctx, `
-			INSERT INTO audit_logs (actor_user_id, action_type, target_type, metadata, ip_address)
-			VALUES ($1, 'admin.settings.reset', 'system_setting', $2::jsonb, $3::inet)
-		`, actor.UserID, meta, ipArg); err != nil {
+		if err := writeSettingsAuditLog(ctx, h, actor.UserID, "admin.settings.reset", meta, ip); err != nil {
 			slog.Warn("admin: failed to write settings reset audit log", "category", category, "error", err)
 		}
 	}
@@ -1296,16 +1281,7 @@ func (h *Handlers) ResetSetting(w http.ResponseWriter, r *http.Request) {
 		meta, _ := json.Marshal(map[string]any{"category": category, "keys": []string{fullKey}})
 		ip := clientip.FromRequest(r)
 
-		var ipArg any
-
-		if ip != "" {
-			ipArg = ip
-		}
-
-		if _, err := h.DB.Writer.Exec(ctx, `
-			INSERT INTO audit_logs (actor_user_id, action_type, target_type, metadata, ip_address)
-			VALUES ($1, 'admin.settings.reset', 'system_setting', $2::jsonb, $3::inet)
-		`, actor.UserID, meta, ipArg); err != nil {
+		if err := writeSettingsAuditLog(ctx, h, actor.UserID, "admin.settings.reset", meta, ip); err != nil {
 			slog.Warn("admin: failed to write setting reset audit log", "category", category, "key", key, "error", err)
 		}
 	}
@@ -1318,4 +1294,49 @@ func (h *Handlers) ResetSetting(w http.ResponseWriter, r *http.Request) {
 			"value":    defValue,
 		},
 	})
+}
+
+// writeSettingsAuditLog records a settings mutation in audit_logs. The empty
+// ip passes as null exactly like the nil ipArg did; an unparseable ip errors
+// the same way the server-side inet cast did, so the caller's warn path is
+// unchanged.
+func writeSettingsAuditLog(ctx context.Context, h *Handlers, actorID pgtype.UUID, action string, meta json.RawMessage, ip string) error {
+	var ipPrefix *netip.Prefix
+
+	if ip != "" {
+		p, ok := parseAuditIPPrefix(ip)
+		if !ok {
+			return fmt.Errorf("unparseable client ip %q", ip)
+		}
+
+		ipPrefix = &p
+	}
+
+	targetType := "system_setting"
+
+	_, err := gen.New(h.DB.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID: actorID,
+		ActionType:  action,
+		TargetType:  &targetType,
+		Metadata:    meta,
+		IpAddress:   ipPrefix,
+	})
+
+	return err
+}
+
+// parseAuditIPPrefix converts a client-ip string into the inet form
+// audit_logs stores — a full-length prefix for a bare address, or the prefix
+// verbatim when the string already carries one.
+func parseAuditIPPrefix(ip string) (netip.Prefix, bool) {
+	if p, err := netip.ParsePrefix(ip); err == nil {
+		return p, true
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Prefix{}, false
+	}
+
+	return netip.PrefixFrom(addr, addr.BitLen()), true
 }

@@ -1567,6 +1567,19 @@ func (q *Queries) GetLatestApprovedRevisionContents(ctx context.Context, pageIds
 	return items, nil
 }
 
+const getLatestPendingRevisionForPage = `-- name: GetLatestPendingRevisionForPage :one
+SELECT id FROM wiki_revisions
+WHERE wiki_page_id = $1 AND status = 'pending'
+ORDER BY created_at DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestPendingRevisionForPage(ctx context.Context, pageID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getLatestPendingRevisionForPage, pageID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getOrganizationForWiki = `-- name: GetOrganizationForWiki :one
 SELECT id, slug, name, geo_space_id, org_type
 FROM organizations

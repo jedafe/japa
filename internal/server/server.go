@@ -2350,10 +2350,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	worker.SetOGA9Syncer(oga9SyncAdapter{sync: communityLocatorSync})
 	communityLocatorIntake := communitylocator.NewIntakeHandlers(communityLocatorSync)
 	communityLocatorIntake.SetOAuthLookup(func(ctx context.Context, userID pgtype.UUID, provider string) (string, error) {
-		var sub string
-		err := database.Reader.QueryRow(ctx,
-			`SELECT provider_user_id FROM oauth_accounts WHERE user_id = $1 AND provider = $2`,
-			userID, provider).Scan(&sub)
+		sub, err := gen.New(database.Reader).GetOAuthProviderUserID(ctx, gen.GetOAuthProviderUserIDParams{
+			UserID:   userID,
+			Provider: provider,
+		})
 		if err != nil {
 			return "", err
 		}
@@ -11761,13 +11761,7 @@ func StartWorker(cfg *worker.Config) (shutdown func(), err error) {
 // 000124 by email jedafeglobal@gmail.com) for media attribution when
 // auto-populating university logos. Returns the user's UUID.
 func lookupSystemUserID(ctx context.Context, database *db.DB) (pgtype.UUID, error) {
-	var id pgtype.UUID
-
-	err := database.Reader.QueryRow(ctx, `
-		SELECT id FROM users
-		WHERE email = 'jedafeglobal@gmail.com'
-		LIMIT 1
-	`).Scan(&id)
+	id, err := gen.New(database.Reader).GetSystemUserIDByEmail(ctx, "jedafeglobal@gmail.com")
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("looking up super admin user: %w", err)
 	}

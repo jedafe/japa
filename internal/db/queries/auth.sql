@@ -323,3 +323,11 @@ ON CONFLICT (kid) DO NOTHING;
 UPDATE jwt_signing_keys
 SET active = false, retired_at = now()
 WHERE kid = @kid AND active = true;
+
+-- name: GetOAuthProviderUserID :one
+SELECT provider_user_id FROM oauth_accounts WHERE user_id = @user_id AND provider = @provider;
+
+-- name: GetSystemUserIDByEmail :one
+SELECT id FROM users
+WHERE email = @email
+LIMIT 1;

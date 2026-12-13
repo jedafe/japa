@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strconv"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // ErrTargetIsAdmin is returned by StartImpersonation when the target user
@@ -250,25 +252,63 @@ func (s *Service) auditLog(ctx context.Context, adminID pgtype.UUID, impersonate
 		metaJSON = encoded
 	}
 
-	var impersonatedArg any
+	var impersonatedUUID pgtype.UUID
+
 	if impersonatedUserID != nil {
-		impersonatedArg = *impersonatedUserID
+		// The raw insert coerced the string server-side — an unparseable uuid
+		// errored the insert; the Scan failure here errors the same way
+		// before the write.
+		if err := impersonatedUUID.Scan(*impersonatedUserID); err != nil {
+			return fmt.Errorf("audit log insert: %w", err)
+		}
 	}
 
-	// Pass nil for empty ipAddress so PostgreSQL doesn't reject ''::inet.
-	var ipArg any
+	// Pass NULL for empty ipAddress so the inet column doesn't reject it;
+	// an unparseable non-empty value errors exactly as the server-side
+	// inet cast did (Section 46).
+	var ipPrefix *netip.Prefix
+
 	if ipAddress != "" {
-		ipArg = ipAddress
+		p, err := parseAuditIP(ipAddress)
+		if err != nil {
+			return fmt.Errorf("audit log insert: %w", err)
+		}
+
+		ipPrefix = &p
 	}
 
-	_, err := s.dbPool.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, impersonated_user_id, action_type, target_type, target_id, metadata, ip_address) VALUES ($1, $2, $3, 'user', $2, $4::jsonb, $5::inet)
-	`, adminID, impersonatedArg, actionType, metaJSON, ipArg)
+	targetType := "user"
+
+	_, err := gen.New(s.dbPool).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID:        adminID,
+		ImpersonatedUserID: impersonatedUUID,
+		ActionType:         actionType,
+		TargetType:         &targetType,
+		TargetID:           impersonatedUUID,
+		Metadata:           metaJSON,
+		IpAddress:          ipPrefix,
+	})
 	if err != nil {
 		return fmt.Errorf("audit log insert: %w", err)
 	}
 
 	return nil
+}
+
+// parseAuditIP converts a client-ip string into the inet form audit_logs
+// stores — a full-length prefix for a bare address, or the prefix verbatim
+// when the string already carries one.
+func parseAuditIP(ip string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(ip); err == nil {
+		return p, nil
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 // TargetProfile is the minimal public profile returned by
@@ -282,14 +322,10 @@ type TargetProfile struct {
 // GetTargetProfile fetches the id, username, and email of the target user
 // for the StartImpersonation response (Section 46: target: {id, username, email}).
 func (s *Service) GetTargetProfile(ctx context.Context, targetUserID pgtype.UUID) (*TargetProfile, error) {
-	var tp TargetProfile
-
-	err := s.dbPool.QueryRow(ctx, `
-		SELECT id::text, username, email FROM users WHERE id = $1
-	`, targetUserID).Scan(&tp.ID, &tp.Username, &tp.Email)
+	row, err := gen.New(s.dbPool).GetImpersonationTargetProfile(ctx, targetUserID)
 	if err != nil {
 		return nil, fmt.Errorf("get target profile: %w", err)
 	}
 
-	return &tp, nil
+	return &TargetProfile{ID: row.ID, Username: row.Username, Email: row.Email}, nil
 }

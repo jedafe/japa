@@ -491,6 +491,22 @@ func (q *Queries) GetOAuthAccountsByUser(ctx context.Context, userID pgtype.UUID
 	return items, nil
 }
 
+const getOAuthProviderUserID = `-- name: GetOAuthProviderUserID :one
+SELECT provider_user_id FROM oauth_accounts WHERE user_id = $1 AND provider = $2
+`
+
+type GetOAuthProviderUserIDParams struct {
+	UserID   pgtype.UUID `json:"user_id"`
+	Provider string      `json:"provider"`
+}
+
+func (q *Queries) GetOAuthProviderUserID(ctx context.Context, arg GetOAuthProviderUserIDParams) (string, error) {
+	row := q.db.QueryRow(ctx, getOAuthProviderUserID, arg.UserID, arg.Provider)
+	var provider_user_id string
+	err := row.Scan(&provider_user_id)
+	return provider_user_id, err
+}
+
 const getPasswordResetTokenByHash = `-- name: GetPasswordResetTokenByHash :one
 SELECT id, user_id, token_hash, expires_at, used_at, created_at
 FROM password_reset_tokens
@@ -625,6 +641,19 @@ func (q *Queries) GetRefreshTokenByHashGlobal(ctx context.Context, tokenHash str
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getSystemUserIDByEmail = `-- name: GetSystemUserIDByEmail :one
+SELECT id FROM users
+WHERE email = $1
+LIMIT 1
+`
+
+func (q *Queries) GetSystemUserIDByEmail(ctx context.Context, email string) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getSystemUserIDByEmail, email)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getTOTPCredentials = `-- name: GetTOTPCredentials :one

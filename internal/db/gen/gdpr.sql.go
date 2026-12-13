@@ -4135,6 +4135,25 @@ func (q *Queries) GetDataExportRequest(ctx context.Context, id pgtype.UUID) (Dat
 	return i, err
 }
 
+const getImpersonationTargetProfile = `-- name: GetImpersonationTargetProfile :one
+SELECT id::text, username, email FROM users WHERE id = $1
+`
+
+type GetImpersonationTargetProfileRow struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Email    string `json:"email"`
+}
+
+// The id casts to text in SQL so the string scan target receives the same
+// canonical bytes the raw query's ::text cast produced.
+func (q *Queries) GetImpersonationTargetProfile(ctx context.Context, userID pgtype.UUID) (GetImpersonationTargetProfileRow, error) {
+	row := q.db.QueryRow(ctx, getImpersonationTargetProfile, userID)
+	var i GetImpersonationTargetProfileRow
+	err := row.Scan(&i.ID, &i.Username, &i.Email)
+	return i, err
+}
+
 const getLatestDataExportRequestByUser = `-- name: GetLatestDataExportRequestByUser :one
 SELECT id, user_id, status, download_url, expires_at,
  completed_at, created_at

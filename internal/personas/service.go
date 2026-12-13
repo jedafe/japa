@@ -1779,17 +1779,29 @@ func (s *Service) writeAudit(ctx context.Context, actor pgtype.UUID, action, tar
 		return
 	}
 	payload, _ := json.Marshal(meta)
-	var actorArg, targetArg any
-	if actor.Valid {
-		actorArg = actor
-	}
+
+	var targetUUID pgtype.UUID
+
 	if targetID != "" {
-		targetArg = targetID
+		// The raw insert cast the string server-side — an unparseable uuid
+		// errored the insert and landed on the warn path; the Scan failure
+		// here reaches the same warn with the row unwritten.
+		if err := targetUUID.Scan(targetID); err != nil {
+			slog.Warn("personas: audit write failed", "action", action, "error", err)
+
+			return
+		}
 	}
-	if _, err := s.store.DB().Writer.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, target_id, metadata)
-		VALUES ($1, $2, 'persona', $3::uuid, $4::jsonb)
-	`, actorArg, action, targetArg, string(payload)); err != nil {
+
+	targetType := "persona"
+
+	if _, err := gen.New(s.store.DB().Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID: actor,
+		ActionType:  action,
+		TargetType:  &targetType,
+		TargetID:    targetUUID,
+		Metadata:    payload,
+	}); err != nil {
 		slog.Warn("personas: audit write failed", "action", action, "error", err)
 	}
 }

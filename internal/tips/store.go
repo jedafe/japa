@@ -2,6 +2,7 @@ package tips
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -275,12 +276,24 @@ func (s *Store) failTip(ctx context.Context, id pgtype.UUID) error {
 }
 
 // insertAuditLog records the admin refund in audit_logs (same shape as the
-// other moderation writes — actor, action, target, jsonb metadata).
+// other moderation writes — actor, action, target, jsonb metadata). The
+// string target scans into its uuid form client-side exactly as the
+// server-side cast did — an unparseable value errors before the write.
 func (s *Store) insertAuditLog(ctx context.Context, actorID pgtype.UUID, action, targetType, targetID, metadata string) error {
-	_, err := s.db.Writer.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, target_id, metadata)
-		VALUES ($1, $2, $3, $4::uuid, $5::jsonb)`,
-		actorID, action, targetType, targetID, metadata)
+	var targetUUID pgtype.UUID
+
+	if err := targetUUID.Scan(targetID); err != nil {
+		return err
+	}
+
+	_, err := gen.New(s.db.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
+		ActorUserID: actorID,
+		ActionType:  action,
+		TargetType:  &targetType,
+		TargetID:    targetUUID,
+		Metadata:    json.RawMessage(metadata),
+	})
+
 	return err
 }
 
