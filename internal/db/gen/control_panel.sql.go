@@ -8,9 +8,146 @@ package gen
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const clearAuditLogs = `-- name: ClearAuditLogs :execrows
+DELETE FROM audit_logs
+WHERE ($1::timestamptz IS NULL OR created_at < $1)
+  AND ($2::text = '' OR action_type = $2)
+`
+
+type ClearAuditLogsParams struct {
+	Before     pgtype.Timestamptz `json:"before"`
+	ActionType string             `json:"action_type"`
+}
+
+// The scoped purge concatenated WHERE fragments per input combination.
+// Disarmable predicates cover the full matrix: before-only, action-only,
+// both, retention-cutoff (passed as before), and the confirm-gated full
+// clear — NULL before plus empty action type degenerates to unconditional,
+// exactly the missing WHERE clause.
+func (q *Queries) ClearAuditLogs(ctx context.Context, arg ClearAuditLogsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearAuditLogs, arg.Before, arg.ActionType)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const countControlAuditLogs = `-- name: CountControlAuditLogs :one
+
+SELECT count(*) FROM audit_logs al
+LEFT JOIN users u ON u.id = al.actor_user_id
+WHERE ($1::text = '' OR al.actor_user_id::text = $1 OR u.username ILIKE '%' || $1 || '%')
+  AND ($2::text = '' OR al.action_type = $2)
+  AND ($3::text = '' OR al.target_type = $3)
+  AND ($4::text = '' OR al.created_at >= NULLIF($4, '')::timestamptz)
+  AND ($5::text = '' OR al.created_at <= NULLIF($5, '')::timestamptz)
+  AND (NOT $6::bool OR al.impersonated_user_id IS NOT NULL)
+`
+
+type CountControlAuditLogsParams struct {
+	Actor             string `json:"actor"`
+	ActionType        string `json:"action_type"`
+	EntityType        string `json:"entity_type"`
+	FromTs            string `json:"from_ts"`
+	ToTs              string `json:"to_ts"`
+	ImpersonationOnly bool   `json:"impersonation_only"`
+}
+
+// Security scan list/count reuse the analytics.sql superset queries
+// (ListSecurityScanResults / CountSecurityScanResults) — their extra
+// resolved/date/sort params disarm to exactly the control panel's fixed
+// newest-first severity-filtered shapes.
+// The audit filter set as disarmable predicates — inert exactly when the
+// concatenated clause would have been omitted. from/to arrive as raw query
+// strings exactly as before; NULLIF keeps the timestamptz cast from ever
+// seeing the disarming empty string.
+func (q *Queries) CountControlAuditLogs(ctx context.Context, arg CountControlAuditLogsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countControlAuditLogs,
+		arg.Actor,
+		arg.ActionType,
+		arg.EntityType,
+		arg.FromTs,
+		arg.ToTs,
+		arg.ImpersonationOnly,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const deleteAuditLogByID = `-- name: DeleteAuditLogByID :exec
+DELETE FROM audit_logs WHERE id = $1
+`
+
+func (q *Queries) DeleteAuditLogByID(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteAuditLogByID, id)
+	return err
+}
+
+const deleteSystemSettingByKey = `-- name: DeleteSystemSettingByKey :execrows
+DELETE FROM system_settings WHERE key = $1
+`
+
+func (q *Queries) DeleteSystemSettingByKey(ctx context.Context, key string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteSystemSettingByKey, key)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const distinctAuditActionTypes = `-- name: DistinctAuditActionTypes :many
+SELECT DISTINCT action_type FROM audit_logs ORDER BY action_type
+`
+
+func (q *Queries) DistinctAuditActionTypes(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, distinctAuditActionTypes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var action_type string
+		if err := rows.Scan(&action_type); err != nil {
+			return nil, err
+		}
+		items = append(items, action_type)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const distinctAuditTargetTypes = `-- name: DistinctAuditTargetTypes :many
+SELECT DISTINCT target_type FROM audit_logs WHERE target_type IS NOT NULL ORDER BY target_type
+`
+
+func (q *Queries) DistinctAuditTargetTypes(ctx context.Context) ([]*string, error) {
+	rows, err := q.db.Query(ctx, distinctAuditTargetTypes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*string
+	for rows.Next() {
+		var target_type *string
+		if err := rows.Scan(&target_type); err != nil {
+			return nil, err
+		}
+		items = append(items, target_type)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const getExistingPermissionKeys = `-- name: GetExistingPermissionKeys :many
 SELECT key FROM permissions WHERE key = ANY($1::text[])
@@ -81,5 +218,192 @@ func (q *Queries) InsertFeatureFlagAuditLog(ctx context.Context, arg InsertFeatu
 		arg.Metadata,
 		arg.IpAddress,
 	)
+	return err
+}
+
+const listControlAuditLogs = `-- name: ListControlAuditLogs :many
+SELECT al.id, al.created_at, al.actor_user_id, u.username,
+	al.action_type, al.target_type, al.target_id, al.ip_address, al.impersonated_user_id, al.metadata
+FROM audit_logs al
+LEFT JOIN users u ON u.id = al.actor_user_id
+WHERE ($1::text = '' OR al.actor_user_id::text = $1 OR u.username ILIKE '%' || $1 || '%')
+  AND ($2::text = '' OR al.action_type = $2)
+  AND ($3::text = '' OR al.target_type = $3)
+  AND ($4::text = '' OR al.created_at >= NULLIF($4, '')::timestamptz)
+  AND ($5::text = '' OR al.created_at <= NULLIF($5, '')::timestamptz)
+  AND (NOT $6::bool OR al.impersonated_user_id IS NOT NULL)
+ORDER BY
+  CASE WHEN $7::text = 'created_at ASC' THEN al.created_at END ASC,
+  CASE WHEN $7::text = 'action_type ASC' THEN al.action_type END ASC,
+  CASE WHEN $7::text = 'action_type DESC' THEN al.action_type END DESC,
+  CASE WHEN $7::text <> 'created_at ASC' AND $7::text <> 'action_type ASC' AND $7::text <> 'action_type DESC' THEN al.created_at END DESC,
+  al.created_at DESC
+LIMIT $9 OFFSET $8
+`
+
+type ListControlAuditLogsParams struct {
+	Actor             string `json:"actor"`
+	ActionType        string `json:"action_type"`
+	EntityType        string `json:"entity_type"`
+	FromTs            string `json:"from_ts"`
+	ToTs              string `json:"to_ts"`
+	ImpersonationOnly bool   `json:"impersonation_only"`
+	SortKey           string `json:"sort_key"`
+	ResultOffset      int32  `json:"result_offset"`
+	ResultLimit       int32  `json:"result_limit"`
+}
+
+type ListControlAuditLogsRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	ActorUserID        pgtype.UUID        `json:"actor_user_id"`
+	Username           *string            `json:"username"`
+	ActionType         string             `json:"action_type"`
+	TargetType         *string            `json:"target_type"`
+	TargetID           pgtype.UUID        `json:"target_id"`
+	IpAddress          *netip.Prefix      `json:"ip_address"`
+	ImpersonatedUserID pgtype.UUID        `json:"impersonated_user_id"`
+	Metadata           json.RawMessage    `json:"metadata"`
+}
+
+// Sort key carries one of four whitelisted fragments — per-position CASE
+// arms reproduce it, everything else falls through to created_at DESC.
+// The raw query cast target_id/ip_address/impersonated_user_id to text in
+// SQL because the scan layer needed text forms; sqlc cannot express a
+// nullable cast, so the columns select raw and the Go layer reproduces
+// byte-identical text — canonical lowercase uuids, bare-host inet for
+// full-width masks — exactly as the server output them.
+func (q *Queries) ListControlAuditLogs(ctx context.Context, arg ListControlAuditLogsParams) ([]ListControlAuditLogsRow, error) {
+	rows, err := q.db.Query(ctx, listControlAuditLogs,
+		arg.Actor,
+		arg.ActionType,
+		arg.EntityType,
+		arg.FromTs,
+		arg.ToTs,
+		arg.ImpersonationOnly,
+		arg.SortKey,
+		arg.ResultOffset,
+		arg.ResultLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListControlAuditLogsRow
+	for rows.Next() {
+		var i ListControlAuditLogsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CreatedAt,
+			&i.ActorUserID,
+			&i.Username,
+			&i.ActionType,
+			&i.TargetType,
+			&i.TargetID,
+			&i.IpAddress,
+			&i.ImpersonatedUserID,
+			&i.Metadata,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSystemSettingsAll = `-- name: ListSystemSettingsAll :many
+
+SELECT id, key, value, is_public, created_at, updated_at FROM system_settings ORDER BY key
+`
+
+type ListSystemSettingsAllRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	Key       string             `json:"key"`
+	Value     json.RawMessage    `json:"value"`
+	IsPublic  bool               `json:"is_public"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Control panel application-table queries. These are ordinary relational
+// reads and writes that shared a file with the pg-catalog probes — the
+// probes stay raw (sqlc's catalog is migrations-only and cannot resolve
+// pg_stat_*/pg_indexes/pg_tables), but nothing about them blocks the
+// relational half.
+func (q *Queries) ListSystemSettingsAll(ctx context.Context) ([]ListSystemSettingsAllRow, error) {
+	rows, err := q.db.Query(ctx, listSystemSettingsAll)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSystemSettingsAllRow
+	for rows.Next() {
+		var i ListSystemSettingsAllRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.Value,
+			&i.IsPublic,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const upsertSystemSettingFull = `-- name: UpsertSystemSettingFull :exec
+INSERT INTO system_settings (key, value, is_public, updated_at) VALUES ($1, $2, $3, NOW())
+ON CONFLICT (key) DO UPDATE SET value = $2, is_public = $3, updated_at = NOW()
+`
+
+type UpsertSystemSettingFullParams struct {
+	Key      string          `json:"key"`
+	Value    json.RawMessage `json:"value"`
+	IsPublic bool            `json:"is_public"`
+}
+
+func (q *Queries) UpsertSystemSettingFull(ctx context.Context, arg UpsertSystemSettingFullParams) error {
+	_, err := q.db.Exec(ctx, upsertSystemSettingFull, arg.Key, arg.Value, arg.IsPublic)
+	return err
+}
+
+const upsertSystemSettingPlain = `-- name: UpsertSystemSettingPlain :exec
+INSERT INTO system_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()
+`
+
+type UpsertSystemSettingPlainParams struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
+}
+
+func (q *Queries) UpsertSystemSettingPlain(ctx context.Context, arg UpsertSystemSettingPlainParams) error {
+	_, err := q.db.Exec(ctx, upsertSystemSettingPlain, arg.Key, arg.Value)
+	return err
+}
+
+const upsertSystemSettingValue = `-- name: UpsertSystemSettingValue :exec
+INSERT INTO system_settings (key, value, is_public, updated_at) VALUES ($1, $2, $3, NOW())
+ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()
+`
+
+type UpsertSystemSettingValueParams struct {
+	Key      string          `json:"key"`
+	Value    json.RawMessage `json:"value"`
+	IsPublic bool            `json:"is_public"`
+}
+
+// Bulk catalog sync — is_public derives from the catalog, never the input.
+func (q *Queries) UpsertSystemSettingValue(ctx context.Context, arg UpsertSystemSettingValueParams) error {
+	_, err := q.db.Exec(ctx, upsertSystemSettingValue, arg.Key, arg.Value, arg.IsPublic)
 	return err
 }

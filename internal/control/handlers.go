@@ -3,7 +3,6 @@ package control
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,15 +270,13 @@ func (h *Handlers) SetDeploymentVersion(version string) {
 
 // ListSystemSettings is an exported method.
 func (h *Handlers) ListSystemSettings(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.DB.Reader.Query(r.Context(), `SELECT id, key, value, is_public, created_at, updated_at FROM system_settings  ORDER BY key`)
+	rows, err := gen.New(h.DB.Reader).ListSystemSettingsAll(r.Context())
 	if err != nil {
 		slog.Error("control: list system settings", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list settings")
 
 		return
 	}
-
-	defer rows.Close()
 
 	type enrichedSetting struct {
 		ID           pgtype.UUID `json:"id"`
@@ -305,11 +303,16 @@ func (h *Handlers) ListSystemSettings(w http.ResponseWriter, r *http.Request) {
 	// list predates operator-managed currencies (§58, Rule 16).
 	currencyOpts := h.currencySettingOptions(r.Context())
 
-	for rows.Next() {
-		var s enrichedSetting
-		if err := rows.Scan(&s.ID, &s.Key, &s.Value, &s.IsPublic, &s.CreatedAt, &s.UpdatedAt); err != nil {
-			slog.Error("control: scan setting", "error", err)
-			continue
+	for _, gr := range rows {
+		// The raw scan decoded timestamps into time.Time and the jsonb value
+		// into string — both reproduce here byte-identically.
+		s := enrichedSetting{
+			ID:        gr.ID,
+			Key:       gr.Key,
+			Value:     string(gr.Value),
+			IsPublic:  gr.IsPublic,
+			CreatedAt: gr.CreatedAt.Time,
+			UpdatedAt: gr.UpdatedAt.Time,
 		}
 		// Enrich with authoritative metadata from the settings catalog.
 		meta := getSettingMeta(s.Key, s.Value)
@@ -473,7 +476,11 @@ func (h *Handlers) UpdateSystemSettings(w http.ResponseWriter, r *http.Request) 
 			isPublic = meta.Public
 		}
 
-		_, err := h.DB.Writer.Exec(r.Context(), `INSERT INTO system_settings (key, value, is_public, updated_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, key, string(data), isPublic)
+		err := gen.New(h.DB.Writer).UpsertSystemSettingValue(r.Context(), gen.UpsertSystemSettingValueParams{
+			Key:      key,
+			Value:    json.RawMessage(data),
+			IsPublic: isPublic,
+		})
 		if err != nil {
 			slog.Error("control: update system setting", "key", key, "error", err)
 			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to update setting: "+key)
@@ -534,7 +541,11 @@ func (h *Handlers) UpdateSystemSetting(w http.ResponseWriter, r *http.Request) {
 		isPublic = meta.Public
 	}
 
-	_, err := h.DB.Writer.Exec(r.Context(), `INSERT INTO system_settings (key, value, is_public, updated_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (key) DO UPDATE SET value = $2, is_public = $3, updated_at = NOW()`, key, string(data), isPublic)
+	err := gen.New(h.DB.Writer).UpsertSystemSettingFull(r.Context(), gen.UpsertSystemSettingFullParams{
+		Key:      key,
+		Value:    json.RawMessage(data),
+		IsPublic: isPublic,
+	})
 	if err != nil {
 		slog.Error("control: update system setting", "key", key, "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to update setting")
@@ -557,7 +568,7 @@ func (h *Handlers) ResetSystemSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tag, err := h.DB.Writer.Exec(r.Context(), `DELETE FROM system_settings WHERE key = $1`, key)
+	tag, err := gen.New(h.DB.Writer).DeleteSystemSettingByKey(r.Context(), key)
 	if err != nil {
 		slog.Error("control: reset system setting", "key", key, "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to reset setting")
@@ -575,7 +586,7 @@ func (h *Handlers) ResetSystemSetting(w http.ResponseWriter, r *http.Request) {
 		defaultValue = meta.DefaultValue
 	}
 
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		// Setting didn't exist in DB (already at default). Return the default value.
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"key": key, "value": defaultValue, "default_value": defaultValue}})
 		return
@@ -2126,48 +2137,39 @@ func (h *Handlers) ListSecurityScanResults(w http.ResponseWriter, r *http.Reques
 
 	var total int64
 
-	countErr := h.DB.Reader.QueryRow(r.Context(), `SELECT count(*) FROM security_scan_results WHERE ($1::text = '' OR severity = $1)`, severity).Scan(&total)
+	// The analytics superset query reduces exactly: no resolved-only filter,
+	// no date bounds — the extra params disarm.
+	countTotal, countErr := gen.New(h.DB.Reader).CountSecurityScanResults(r.Context(), gen.CountSecurityScanResultsParams{
+		Column1: severity,
+	})
 	if countErr != nil {
 		slog.Warn("control: count security scan results", "error", countErr)
+	} else {
+		total = countTotal
 	}
 
-	rows, err := h.DB.Reader.Query(r.Context(), `SELECT id, scan_type, severity, finding, meta, resolved_at, created_at
-		 FROM security_scan_results
-		 WHERE ($1::text = '' OR severity = $1)
-		 ORDER BY created_at DESC, id DESC
-		 LIMIT $2 OFFSET $3`, severity, int32(limit), offset)
+	secRows, err := gen.New(h.DB.Reader).ListSecurityScanResults(r.Context(), gen.ListSecurityScanResultsParams{
+		Column1: severity,
+		Limit:   int32(limit),
+		Offset:  offset,
+	})
 	if err != nil {
 		slog.Error("control: list security scan results", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list security scan results")
 
 		return
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var id pgtype.UUID
-
-		var scanType, sev, finding string
-
-		var meta []byte
-
-		var resolvedAt pgtype.Timestamptz
-
-		var createdAt pgtype.Timestamptz
-		if err := rows.Scan(&id, &scanType, &sev, &finding, &meta, &resolvedAt, &createdAt); err != nil {
-			slog.Error("control: scan result row", "error", err)
-			continue
-		}
-
+	for _, gr := range secRows {
 		results = append(results, map[string]any{
-			"id":          id.String(),
-			"severity":    sev,
-			"title":       finding,
-			"description": finding,
-			"scan_type":   scanType,
-			"meta":        string(meta),
-			"resolved":    resolvedAt.Valid,
-			"created_at":  createdAt.Time.Format(time.RFC3339),
+			"id":          gr.ID.String(),
+			"severity":    gr.Severity,
+			"title":       gr.Finding,
+			"description": gr.Finding,
+			"scan_type":   gr.ScanType,
+			"meta":        string(gr.Meta),
+			"resolved":    gr.ResolvedAt.Valid,
+			"created_at":  gr.CreatedAt.Time.Format(time.RFC3339),
 		})
 	}
 
@@ -2425,7 +2427,10 @@ func (h *Handlers) UpdateAIBudget(w http.ResponseWriter, r *http.Request) {
 	if stored, encErr := config.EncryptSettingValue(aiBudgetThresholdKey, data); encErr == nil {
 		data = stored
 	}
-	if _, err := h.DB.Writer.Exec(r.Context(), `INSERT INTO system_settings (key, value, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, aiBudgetThresholdKey, string(data)); err != nil {
+	if err := gen.New(h.DB.Writer).UpsertSystemSettingPlain(r.Context(), gen.UpsertSystemSettingPlainParams{
+		Key:   aiBudgetThresholdKey,
+		Value: json.RawMessage(data),
+	}); err != nil {
 		slog.Error("control: update ai budget", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to update AI budget threshold")
 
@@ -2485,6 +2490,36 @@ func (h *Handlers) UpdateAIBudget(w http.ResponseWriter, r *http.Request) {
 // Audit Log Handlers
 // ---------------------------------------------------------------------------
 
+// uuidTextPtr reproduces the uuid::text output the raw audit projection
+// cast server-side — canonical lowercase text, nil for NULL.
+func uuidTextPtr(u pgtype.UUID) *string {
+	if !u.Valid {
+		return nil
+	}
+
+	s := u.String()
+
+	return &s
+}
+
+// inetTextPtr reproduces inet::text output — the bare host address when the
+// mask is full-width, the CIDR form otherwise — since sqlc cannot express a
+// nullable cast in the projection itself.
+func inetTextPtr(p *netip.Prefix) *string {
+	if p == nil {
+		return nil
+	}
+
+	var s string
+	if p.Bits() == p.Addr().BitLen() {
+		s = p.Addr().String()
+	} else {
+		s = p.String()
+	}
+
+	return &s
+}
+
 func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	type auditLogActor struct {
 		ID       string `json:"id"`
@@ -2532,100 +2567,84 @@ func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build WHERE clause from query filters.
-	var where string
-
-	var args []any
-
-	argIdx := 1
-	if actor := r.URL.Query().Get("actor"); actor != "" {
-		where += fmt.Sprintf(" AND (al.actor_user_id::text = $%d OR u.username ILIKE '%%' || $%d || '%%')", argIdx, argIdx)
-
-		args = append(args, actor)
-		argIdx++
+	// The concatenated WHERE fragments encode as disarmable predicates in
+	// the generated queries — identical filter semantics shared by the count
+	// and the page select. The whitelisted sort column/direction pair
+	// carries as a single fragment key; anything outside the whitelist
+	// falls through to created_at DESC exactly like the default branch.
+	sortKey := ""
+	if sortBy == "al.created_at" {
+		if sortDir == "ASC" {
+			sortKey = "created_at ASC"
+		}
+	} else if sortBy == "al.action_type" {
+		if sortDir == "ASC" {
+			sortKey = "action_type ASC"
+		} else {
+			sortKey = "action_type DESC"
+		}
 	}
 
-	if actionType := r.URL.Query().Get("action_type"); actionType != "" {
-		where += fmt.Sprintf(" AND al.action_type = $%d", argIdx)
+	impOnly := r.URL.Query().Get("impersonation_only") == "true" || r.URL.Query().Get("impersonation_only") == "1"
 
-		args = append(args, actionType)
-		argIdx++
+	filterParams := gen.CountControlAuditLogsParams{
+		Actor:             r.URL.Query().Get("actor"),
+		ActionType:        r.URL.Query().Get("action_type"),
+		EntityType:        r.URL.Query().Get("entity_type"),
+		FromTs:            r.URL.Query().Get("from"),
+		ToTs:              r.URL.Query().Get("to"),
+		ImpersonationOnly: impOnly,
 	}
 
-	if entityType := r.URL.Query().Get("entity_type"); entityType != "" {
-		where += fmt.Sprintf(" AND al.target_type = $%d", argIdx)
-
-		args = append(args, entityType)
-		argIdx++
-	}
-
-	if from := r.URL.Query().Get("from"); from != "" {
-		where += fmt.Sprintf(" AND al.created_at >= $%d", argIdx)
-
-		args = append(args, from)
-		argIdx++
-	}
-
-	if to := r.URL.Query().Get("to"); to != "" {
-		where += fmt.Sprintf(" AND al.created_at <= $%d", argIdx)
-
-		args = append(args, to)
-		argIdx++
-	}
-	// Impersonation-only filter (ADR-047: required at launch so the audit
-	// trail is operationally useful, not write-only). When ?impersonation_only=true,
-	// only rows where impersonated_user_id IS NOT NULL are returned.
-	if impOnly := r.URL.Query().Get("impersonation_only"); impOnly == "true" || impOnly == "1" {
-		where += " AND al.impersonated_user_id IS NOT NULL"
-	}
-
-	// Count the total matching rows (same WHERE, no LIMIT/OFFSET) so the
-	// control panel can render correct pagination. The count uses the filter
-	// args built above; the pagination args are appended only for the SELECT.
-	countQuery := "SELECT count(*) FROM audit_logs al\n\t\tLEFT JOIN users u ON u.id = al.actor_user_id\n\t\tWHERE 1=1" + where
-
-	var total int64
-
-	if err := h.DB.Reader.QueryRow(r.Context(), countQuery, args...).Scan(&total); err != nil {
+	total, err := gen.New(h.DB.Reader).CountControlAuditLogs(r.Context(), filterParams)
+	if err != nil {
 		slog.Error("control: count audit logs", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to count audit logs")
 
 		return
 	}
 
-	query := fmt.Sprintf(`SELECT al.id, al.created_at, al.actor_user_id, u.username,
-		al.action_type, al.target_type, al.target_id::text, al.ip_address::text, al.impersonated_user_id::text, al.metadata
-		FROM audit_logs al
-		LEFT JOIN users u ON u.id = al.actor_user_id
-		WHERE 1=1%s
-		ORDER BY %s %s
-		LIMIT $%d OFFSET $%d`, where, sortBy, sortDir, argIdx, argIdx+1)
-
-	args = append(args, perPage, offset)
-
-	rows, err := h.DB.Reader.Query(r.Context(), query, args...)
+	logRows, err := gen.New(h.DB.Reader).ListControlAuditLogs(r.Context(), gen.ListControlAuditLogsParams{
+		Actor:             filterParams.Actor,
+		ActionType:        filterParams.ActionType,
+		EntityType:        filterParams.EntityType,
+		FromTs:            filterParams.FromTs,
+		ToTs:              filterParams.ToTs,
+		ImpersonationOnly: filterParams.ImpersonationOnly,
+		SortKey:           sortKey,
+		ResultLimit:       int32(perPage),
+		ResultOffset:      int32(offset),
+	})
 	if err != nil {
 		slog.Error("control: list audit logs", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list audit logs")
 
 		return
 	}
-	defer rows.Close()
 
 	var logs []auditLog
 
-	for rows.Next() {
-		var l auditLog
-
-		var actorID, username sql.NullString
-		if err := rows.Scan(&l.ID, &l.Timestamp, &actorID, &username,
-			&l.ActionType, &l.EntityType, &l.EntityID, &l.IPAddress, &l.ImpersonatedUserID, &l.Metadata); err != nil {
-			slog.Error("control: scan audit log", "error", err)
-			continue
+	for _, gr := range logRows {
+		l := auditLog{
+			ID:                 gr.ID,
+			Timestamp:          gr.CreatedAt.Time,
+			ActionType:         gr.ActionType,
+			EntityType:         gr.TargetType,
+			EntityID:           uuidTextPtr(gr.TargetID),
+			IPAddress:          inetTextPtr(gr.IpAddress),
+			ImpersonatedUserID: uuidTextPtr(gr.ImpersonatedUserID),
+			Metadata:           gr.Metadata,
 		}
 
-		if actorID.Valid {
-			l.Actor = &auditLogActor{ID: actorID.String, Username: username.String}
+		if gr.ActorUserID.Valid {
+			// The raw scan decoded uuid into sql.NullString — canonical text
+			// either way; a missing join row leaves Username empty exactly
+			// like the invalid NullString did.
+			actor := &auditLogActor{ID: gr.ActorUserID.String()}
+			if gr.Username != nil {
+				actor.Username = *gr.Username
+			}
+			l.Actor = actor
 		}
 
 		logs = append(logs, l)
@@ -2656,7 +2675,7 @@ func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetAuditLogFilters(w http.ResponseWriter, r *http.Request) {
 	actionTypes := []string{}
 
-	rows, err := h.DB.Reader.Query(r.Context(), `SELECT DISTINCT action_type FROM audit_logs ORDER BY action_type`)
+	rows, err := gen.New(h.DB.Reader).DistinctAuditActionTypes(r.Context())
 	if err != nil {
 		slog.Error("control: list audit log action types", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list audit log filters")
@@ -2664,21 +2683,13 @@ func (h *Handlers) GetAuditLogFilters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	defer rows.Close()
-
-	for rows.Next() {
-		var action string
-		if err := rows.Scan(&action); err != nil {
-			slog.Error("control: scan audit log action type", "error", err)
-			continue
-		}
-
+	for _, action := range rows {
 		actionTypes = append(actionTypes, action)
 	}
 
 	targetTypes := []string{}
 
-	rows2, err := h.DB.Reader.Query(r.Context(), `SELECT DISTINCT target_type FROM audit_logs WHERE target_type IS NOT NULL ORDER BY target_type`)
+	rows2, err := gen.New(h.DB.Reader).DistinctAuditTargetTypes(r.Context())
 	if err != nil {
 		slog.Error("control: list audit log target types", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to list audit log filters")
@@ -2686,17 +2697,9 @@ func (h *Handlers) GetAuditLogFilters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	defer rows2.Close()
-
-	for rows2.Next() {
-		var target sql.NullString
-		if err := rows2.Scan(&target); err != nil {
-			slog.Error("control: scan audit log target type", "error", err)
-			continue
-		}
-
-		if target.Valid {
-			targetTypes = append(targetTypes, target.String)
+	for _, target := range rows2 {
+		if target != nil {
+			targetTypes = append(targetTypes, *target)
 		}
 	}
 
@@ -2719,7 +2722,7 @@ func (h *Handlers) DeleteAuditLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := h.DB.Writer.Exec(r.Context(), `DELETE FROM audit_logs WHERE id = $1`, id); err != nil {
+	if err := gen.New(h.DB.Writer).DeleteAuditLogByID(r.Context(), id); err != nil {
 		slog.Error("control: delete audit log", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to delete audit log")
 
@@ -2756,9 +2759,13 @@ func (h *Handlers) ClearAuditLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var where string
+	// The scoped-purge fragment matrix encodes as disarmable predicates in
+	// the generated delete — a NULL before disarms the timestamp arm, an
+	// empty action type disarms its arm, and both together degenerate to
+	// the confirm-gated unconditional clear exactly like the missing WHERE.
+	var before pgtype.Timestamptz
 
-	var args []any
+	actionType := ""
 
 	switch {
 	case input.Before != nil && *input.Before != "":
@@ -2768,35 +2775,26 @@ func (h *Handlers) ClearAuditLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		where = "created_at < $1"
-		args = []any{ts}
+		before = pgtype.Timestamptz{Time: ts, Valid: true}
 
 		if input.ActionType != nil && *input.ActionType != "" {
-			where += " AND action_type = $2"
-
-			args = append(args, *input.ActionType)
+			actionType = *input.ActionType
 		}
 	case input.ActionType != nil && *input.ActionType != "":
-		where = "action_type = $1"
-		args = []any{*input.ActionType}
+		actionType = *input.ActionType
 	default:
 		// No scope: retention-based purge by default; full clear only with confirm.
-		if input.Confirm {
-			where = "" // clear everything
-		} else {
+		if !input.Confirm {
 			retentionDays := h.Settings.GetIntOr(r.Context(), "audit.log_retention_days", 365)
 			cutoff := time.Now().AddDate(0, 0, -retentionDays)
-			where = "created_at < $1"
-			args = []any{cutoff}
+			before = pgtype.Timestamptz{Time: cutoff, Valid: true}
 		}
 	}
 
-	query := "DELETE FROM audit_logs"
-	if where != "" {
-		query += " WHERE " + where
-	}
-
-	tag, err := h.DB.Writer.Exec(r.Context(), query, args...)
+	cleared, err := gen.New(h.DB.Writer).ClearAuditLogs(r.Context(), gen.ClearAuditLogsParams{
+		Before:     before,
+		ActionType: actionType,
+	})
 	if err != nil {
 		slog.Error("control: clear audit logs", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to clear audit logs")
@@ -2805,7 +2803,7 @@ func (h *Handlers) ClearAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{"cleared": tag.RowsAffected()},
+		"data": map[string]any{"cleared": cleared},
 	})
 }
 
