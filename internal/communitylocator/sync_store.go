@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // syncedOrgWrite is one upsert unit for a directory-synced org.
@@ -40,11 +42,7 @@ type syncedOrgRow struct {
 // spaceIDByGeoCode resolves a destination country space by ISO geo code.
 func (s *Store) spaceIDByGeoCode(ctx context.Context, geoCode string) (pgtype.UUID, error) {
 	var id pgtype.UUID
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT s.id FROM spaces s
-		JOIN space_types st ON st.id = s.space_type_id AND st.slug = 'country'
-		WHERE upper(s.geo_code) = $1 AND s.deleted_at IS NULL
-		LIMIT 1`, geoCode).Scan(&id)
+	id, err := gen.New(s.pool.Reader).CountrySpaceIDByGeoCode(ctx, &geoCode)
 	if err != nil {
 		if err.Error() == "no rows in result set" {
 			return pgtype.UUID{}, nil
@@ -65,12 +63,10 @@ func (s *Store) spaceIDByGeoCode(ctx context.Context, geoCode string) (pgtype.UU
 // reaches cities at any depth under the country.
 func (s *Store) citySpaceByName(ctx context.Context, destID pgtype.UUID, cityName string) (pgtype.UUID, error) {
 	var id pgtype.UUID
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT s.id FROM spaces s
-		JOIN space_types st ON st.id = s.space_type_id AND st.slug = 'city'
-		JOIN space_parent_spaces spp ON spp.space_id = s.id AND spp.parent_space_id = $1
-		WHERE lower(s.name) = lower($2) AND s.deleted_at IS NULL
-		LIMIT 1`, destID, cityName).Scan(&id)
+	id, err := gen.New(s.pool.Reader).CitySpaceIDByName(ctx, gen.CitySpaceIDByNameParams{
+		ParentSpaceID: destID,
+		Name:          cityName,
+	})
 	if err != nil {
 		return pgtype.UUID{}, nil // best-effort — absence is not an error
 	}
@@ -88,52 +84,28 @@ func (s *Store) citySpaceByName(ctx context.Context, destID pgtype.UUID, cityNam
 // contract). Claim/verification state is never touched — a claimed org keeps
 // its claim across refreshes.
 func (s *Store) upsertSyncedOrg(ctx context.Context, w syncedOrgWrite) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-		INSERT INTO community_organisations (
-			name, slug, org_type, origin_community, destination_space_id, city_space_id,
-			claim_status, is_verified, is_active, is_community_submitted, status,
-			sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count
-		) VALUES (
-			$2, $3, $4, NULL, $5, $6,
-			'unclaimed', false, true, false, 'published',
-			'oga9', $1, $7, $8, now(), 0
-		)
-		ON CONFLICT (oga9_org_id) WHERE oga9_org_id IS NOT NULL DO UPDATE SET
-			name              = EXCLUDED.name,
-			slug              = EXCLUDED.slug,
-			org_type          = EXCLUDED.org_type,
-			destination_space_id = EXCLUDED.destination_space_id,
-			city_space_id     = EXCLUDED.city_space_id,
-			oga9_slug         = EXCLUDED.oga9_slug,
-			sync_meta         = EXCLUDED.sync_meta,
-			last_synced_at    = now(),
-			sync_missing_count = 0,
-			updated_at        = now()`,
-		w.Oga9OrgID, w.Name, w.Slug, w.OrgType, w.DestID, w.CityID, w.Oga9Slug, w.SyncMeta)
+	err := gen.New(s.pool.Writer).UpsertSyncedOga9Org(ctx, gen.UpsertSyncedOga9OrgParams{
+		Name:               w.Name,
+		Slug:               w.Slug,
+		OrgType:            w.OrgType,
+		DestinationSpaceID: w.DestID,
+		CitySpaceID:        w.CityID,
+		Oga9OrgID:          w.Oga9OrgID,
+		Oga9Slug:           &w.Oga9Slug,
+		SyncMeta:           w.SyncMeta,
+	})
 	if err != nil && isSlugUniqueViolation(err) {
 		w.Slug = slugWithIDSuffix(w.Slug, w.Oga9OrgID)
-		_, err = s.pool.Writer.Exec(ctx, `
-		INSERT INTO community_organisations (
-			name, slug, org_type, origin_community, destination_space_id, city_space_id,
-			claim_status, is_verified, is_active, is_community_submitted, status,
-			sync_source, oga9_org_id, oga9_slug, sync_meta, last_synced_at, sync_missing_count
-		) VALUES (
-			$2, $3, $4, NULL, $5, $6,
-			'unclaimed', false, true, false, 'published',
-			'oga9', $1, $7, $8, now(), 0
-		)
-		ON CONFLICT (oga9_org_id) WHERE oga9_org_id IS NOT NULL DO UPDATE SET
-			name              = EXCLUDED.name,
-			slug              = EXCLUDED.slug,
-			org_type          = EXCLUDED.org_type,
-			destination_space_id = EXCLUDED.destination_space_id,
-			city_space_id     = EXCLUDED.city_space_id,
-			oga9_slug         = EXCLUDED.oga9_slug,
-			sync_meta         = EXCLUDED.sync_meta,
-			last_synced_at    = now(),
-			sync_missing_count = 0,
-			updated_at        = now()`,
-			w.Oga9OrgID, w.Name, w.Slug, w.OrgType, w.DestID, w.CityID, w.Oga9Slug, w.SyncMeta)
+		err = gen.New(s.pool.Writer).UpsertSyncedOga9Org(ctx, gen.UpsertSyncedOga9OrgParams{
+			Name:               w.Name,
+			Slug:               w.Slug,
+			OrgType:            w.OrgType,
+			DestinationSpaceID: w.DestID,
+			CitySpaceID:        w.CityID,
+			Oga9OrgID:          w.Oga9OrgID,
+			Oga9Slug:           &w.Oga9Slug,
+			SyncMeta:           w.SyncMeta,
+		})
 	}
 	return err
 }
@@ -154,63 +126,51 @@ func slugWithIDSuffix(slug string, id pgtype.UUID) string {
 
 // listSyncedOrgs returns every live synced row for the reconcile sweep.
 func (s *Store) listSyncedOrgs(ctx context.Context) ([]syncedOrgRow, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT id, oga9_org_id, status, sync_missing_count
-		FROM community_organisations
-		WHERE sync_source = 'oga9' AND deleted_at IS NULL`)
+	rows, err := gen.New(s.pool.Reader).ListSyncedOga9Orgs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []syncedOrgRow
-	for rows.Next() {
-		var r syncedOrgRow
-		if err := rows.Scan(&r.ID, &r.Oga9OrgID, &r.Status, &r.SyncMissingCount); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
+	out := make([]syncedOrgRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, syncedOrgRow{
+			ID:               row.ID,
+			Oga9OrgID:        row.Oga9OrgID,
+			Status:           row.Status,
+			SyncMissingCount: int(row.SyncMissingCount),
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // incrementMissingCount bumps the sweep-miss counter, returning the new value.
 func (s *Store) incrementMissingCount(ctx context.Context, id pgtype.UUID) (int, error) {
-	var n int
-	err := s.pool.Writer.QueryRow(ctx, `
-		UPDATE community_organisations
-		SET sync_missing_count = sync_missing_count + 1, updated_at = now()
-		WHERE id = $1
-		RETURNING sync_missing_count`, id).Scan(&n)
-	return n, err
+	n, err := gen.New(s.pool.Writer).IncrementOga9OrgMissingCount(ctx, id)
+	return int(n), err
 }
 
 // resetMissingCount clears the counter when an org reappears in the directory.
 func (s *Store) resetMissingCount(ctx context.Context, id pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-		UPDATE community_organisations
-		SET sync_missing_count = 0, updated_at = now()
-		WHERE id = $1`, id)
-	return err
+	return gen.New(s.pool.Writer).ResetOga9OrgMissingCount(ctx, id)
 }
 
 // archiveSyncedOrg retires a vanished org — never delete (§101 contract).
 func (s *Store) archiveSyncedOrg(ctx context.Context, id pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-		UPDATE community_organisations
-		SET status = 'archived', updated_at = now()
-		WHERE id = $1`, id)
-	return err
+	return gen.New(s.pool.Writer).ArchiveSyncedOga9Org(ctx, id)
 }
 
 // syncedOrgByOga9ID reads the intake lookup row — the ping payload carries
 // the OGA9 org id, never the locator row id.
 func (s *Store) syncedOrgByOga9ID(ctx context.Context, oga9OrgID pgtype.UUID) (syncedOrgRow, error) {
 	var r syncedOrgRow
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, oga9_org_id, COALESCE(oga9_slug, ''), status, sync_missing_count, COALESCE(pairing_credential_ref, '')
-		FROM community_organisations
-		WHERE oga9_org_id = $1 AND deleted_at IS NULL`, oga9OrgID).
-		Scan(&r.ID, &r.Oga9OrgID, &r.Oga9Slug, &r.Status, &r.SyncMissingCount, &r.PairingCredentialRef)
+	row, err := gen.New(s.pool.Reader).GetSyncedOrgByOga9ID(ctx, oga9OrgID)
+	r = syncedOrgRow{
+		ID:                   row.ID,
+		Oga9OrgID:            row.Oga9OrgID,
+		Oga9Slug:             row.Oga9Slug,
+		Status:               row.Status,
+		SyncMissingCount:     int(row.SyncMissingCount),
+		PairingCredentialRef: row.PairingCredentialRef,
+	}
 	return r, err
 }
 
@@ -218,39 +178,40 @@ func (s *Store) syncedOrgByOga9ID(ctx context.Context, oga9OrgID pgtype.UUID) (s
 // join-link endpoint's lookup path (ADR-141 §4).
 func (s *Store) syncedOrgByID(ctx context.Context, id pgtype.UUID) (syncedOrgRow, error) {
 	var r syncedOrgRow
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, oga9_org_id, COALESCE(oga9_slug, ''), status, sync_missing_count, COALESCE(pairing_credential_ref, '')
-		FROM community_organisations
-		WHERE id = $1 AND sync_source = 'oga9' AND deleted_at IS NULL`, id).
-		Scan(&r.ID, &r.Oga9OrgID, &r.Oga9Slug, &r.Status, &r.SyncMissingCount, &r.PairingCredentialRef)
+	row, err := gen.New(s.pool.Reader).GetSyncedOrgByID(ctx, id)
+	r = syncedOrgRow{
+		ID:                   row.ID,
+		Oga9OrgID:            row.Oga9OrgID,
+		Oga9Slug:             row.Oga9Slug,
+		Status:               row.Status,
+		SyncMissingCount:     int(row.SyncMissingCount),
+		PairingCredentialRef: row.PairingCredentialRef,
+	}
 	return r, err
 }
 
 // insertReceipt persists one push receipt — verification outcome included,
 // even for rejections (probing is visible, never silent).
 func (s *Store) insertReceipt(ctx context.Context, claimed, paired pgtype.UUID, raw []byte, bearerOK bool) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-		INSERT INTO oga9_sync_receipts (oga9_org_id, paired_org_id, raw, bearer_ok)
-		VALUES ($1, $2, $3, $4)`, claimed, paired, raw, bearerOK)
-	return err
+	return gen.New(s.pool.Writer).InsertOga9SyncReceipt(ctx, gen.InsertOga9SyncReceiptParams{
+		Oga9OrgID:   claimed,
+		PairedOrgID: paired,
+		Raw:         raw,
+		BearerOk:    bearerOK,
+	})
 }
 
 // setPairingCredential stores the encrypted credential and resets the
 // round-trip verification — a fresh credential must re-prove itself.
 func (s *Store) setPairingCredential(ctx context.Context, orgID pgtype.UUID, ciphertextRef string) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-		UPDATE community_organisations
-		SET pairing_credential_ref = $2, pairing_verified_at = NULL, updated_at = now()
-		WHERE id = $1`, orgID, ciphertextRef)
-	return err
+	return gen.New(s.pool.Writer).SetOga9PairingCredential(ctx, gen.SetOga9PairingCredentialParams{
+		PairingCredentialRef: &ciphertextRef,
+		ID:                   orgID,
+	})
 }
 
 // stampPairingVerified records the first successful round-trip — the admin
 // completed the OGA9-side connector configuration.
 func (s *Store) stampPairingVerified(ctx context.Context, orgID pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-		UPDATE community_organisations
-		SET pairing_verified_at = now()
-		WHERE id = $1 AND pairing_verified_at IS NULL`, orgID)
-	return err
+	return gen.New(s.pool.Writer).StampOga9PairingVerified(ctx, orgID)
 }
