@@ -7,6 +7,9 @@ package gen
 
 import (
 	"context"
+	"encoding/json"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const countContentsByGuideCategory = `-- name: CountContentsByGuideCategory :one
@@ -18,4 +21,129 @@ func (q *Queries) CountContentsByGuideCategory(ctx context.Context, guideCategor
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const getCustomFieldIDForKey = `-- name: GetCustomFieldIDForKey :one
+SELECT f.id FROM custom_fields f JOIN custom_field_groups g ON g.id = f.group_id WHERE g.slug = $1 AND f.key = $2
+`
+
+type GetCustomFieldIDForKeyParams struct {
+	GroupSlug string `json:"group_slug"`
+	FieldKey  string `json:"field_key"`
+}
+
+func (q *Queries) GetCustomFieldIDForKey(ctx context.Context, arg GetCustomFieldIDForKeyParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getCustomFieldIDForKey, arg.GroupSlug, arg.FieldKey)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getGuidepropMirrorValues = `-- name: GetGuidepropMirrorValues :one
+SELECT value_text, value_bool, value_json FROM custom_field_values WHERE field_id = $1 AND entity_type = $2 AND entity_id = $3
+`
+
+type GetGuidepropMirrorValuesParams struct {
+	FieldID    pgtype.UUID `json:"field_id"`
+	EntityType string      `json:"entity_type"`
+	EntityID   pgtype.UUID `json:"entity_id"`
+}
+
+type GetGuidepropMirrorValuesRow struct {
+	ValueText *string         `json:"value_text"`
+	ValueBool *bool           `json:"value_bool"`
+	ValueJson json.RawMessage `json:"value_json"`
+}
+
+func (q *Queries) GetGuidepropMirrorValues(ctx context.Context, arg GetGuidepropMirrorValuesParams) (GetGuidepropMirrorValuesRow, error) {
+	row := q.db.QueryRow(ctx, getGuidepropMirrorValues, arg.FieldID, arg.EntityType, arg.EntityID)
+	var i GetGuidepropMirrorValuesRow
+	err := row.Scan(&i.ValueText, &i.ValueBool, &i.ValueJson)
+	return i, err
+}
+
+const upsertGuidepropMirror = `-- name: UpsertGuidepropMirror :exec
+INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_text, value_bool, value_json, source, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = EXCLUDED.value_text,
+    value_number = NULL,
+    value_bool = EXCLUDED.value_bool,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
+    updated_at = now()
+`
+
+type UpsertGuidepropMirrorParams struct {
+	FieldID    pgtype.UUID     `json:"field_id"`
+	EntityType string          `json:"entity_type"`
+	EntityID   pgtype.UUID     `json:"entity_id"`
+	ValueText  *string         `json:"value_text"`
+	ValueBool  *bool           `json:"value_bool"`
+	ValueJson  json.RawMessage `json:"value_json"`
+	Source     *string         `json:"source"`
+}
+
+// The cfv provenance mirror upsert — text scalars land in value_text,
+// arrays in value_json, clears null every slot.
+func (q *Queries) UpsertGuidepropMirror(ctx context.Context, arg UpsertGuidepropMirrorParams) error {
+	_, err := q.db.Exec(ctx, upsertGuidepropMirror,
+		arg.FieldID,
+		arg.EntityType,
+		arg.EntityID,
+		arg.ValueText,
+		arg.ValueBool,
+		arg.ValueJson,
+		arg.Source,
+	)
+	return err
+}
+
+const upsertGuidepropMirrorProtected = `-- name: UpsertGuidepropMirrorProtected :execrows
+INSERT INTO custom_field_values (
+    field_id, entity_type, entity_id, value_text, value_bool, value_json, source, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
+ON CONFLICT (field_id, entity_type, entity_id) DO UPDATE
+SET value_text = EXCLUDED.value_text,
+    value_number = NULL,
+    value_bool = EXCLUDED.value_bool,
+    value_date = NULL,
+    value_json = EXCLUDED.value_json,
+    source = EXCLUDED.source,
+    updated_at = now()
+WHERE custom_field_values.source IS NULL
+   OR custom_field_values.source = ANY($8::text[])
+`
+
+type UpsertGuidepropMirrorProtectedParams struct {
+	FieldID             pgtype.UUID     `json:"field_id"`
+	EntityType          string          `json:"entity_type"`
+	EntityID            pgtype.UUID     `json:"entity_id"`
+	ValueText           *string         `json:"value_text"`
+	ValueBool           *bool           `json:"value_bool"`
+	ValueJson           json.RawMessage `json:"value_json"`
+	Source              *string         `json:"source"`
+	OverwritableSources []string        `json:"overwritable_sources"`
+}
+
+// Protection enforced atomically: the conflict update only lands when the
+// existing row's provenance is overwritable. The vocabulary complement
+// arrives as a slice — IN-list and ANY-array are value-identical for text.
+func (q *Queries) UpsertGuidepropMirrorProtected(ctx context.Context, arg UpsertGuidepropMirrorProtectedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertGuidepropMirrorProtected,
+		arg.FieldID,
+		arg.EntityType,
+		arg.EntityID,
+		arg.ValueText,
+		arg.ValueBool,
+		arg.ValueJson,
+		arg.Source,
+		arg.OverwritableSources,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

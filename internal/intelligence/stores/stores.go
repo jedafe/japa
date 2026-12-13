@@ -70,11 +70,8 @@ func (s *Store) WithTx(ctx context.Context, fn func(*Store) error) error {
 // Draft and unpublished guides have no public canonical route; Radar must keep
 // the projection detail instead of redirecting users to an inaccessible page.
 func (s *Store) GetGuideSlug(ctx context.Context, id pgtype.UUID) (string, string, error) {
-	var slug, contentType string
-	err := s.pool.Reader.QueryRow(ctx,
-		`SELECT c.slug, c.content_type FROM contents c WHERE c.id = $1 AND c.status = 'published' AND c.deleted_at IS NULL`,
-		id).Scan(&slug, &contentType)
-	return slug, contentType, err
+	row, err := gen.New(s.pool.Reader).GetPublishedContentSlugType(ctx, id)
+	return row.Slug, row.ContentType, err
 }
 
 // ---------------------------------------------------------------------------

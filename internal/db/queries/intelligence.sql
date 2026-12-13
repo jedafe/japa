@@ -638,3 +638,8 @@ WHERE (sqlc.narg(source_id)::uuid IS NULL OR source_id = sqlc.narg(source_id)::u
   AND (sqlc.narg(entity_type)::text IS NULL OR entity_type = sqlc.narg(entity_type)::text)
 ORDER BY extracted_at DESC
 LIMIT sqlc.arg(row_limit) OFFSET sqlc.arg(row_offset);
+
+-- name: GetPublishedContentSlugType :one
+-- Radar guide-slug resolution — draft and unpublished rows have no public
+-- canonical route, so the projection detail stays instead of redirecting.
+SELECT c.slug, c.content_type FROM contents c WHERE c.id = @id AND c.status = 'published' AND c.deleted_at IS NULL;

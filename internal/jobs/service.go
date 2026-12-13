@@ -1182,13 +1182,6 @@ func normalizeJobSlugInput(slug string) (string, error) {
 	return normalized, nil
 }
 
-// jobListingFieldScope scopes every custom_field_values read/write to the
-// job_listing_fields group. custom_fields.key is NOT globally unique — the
-// same key (e.g. application_deadline, country) exists in scholarship/grant/
-// wiki field groups — so a bare cf.key match would write one cfv row per
-// same-keyed field across all groups and read them all back.
-const jobListingFieldScope = `AND cf.group_id = (SELECT g.id FROM custom_field_groups g WHERE g.slug = 'job_listing_fields')`
-
 // htmlTagRe strips markup from bodies before summarizing — bodies may carry
 // HTML (imported listings), and raw tags must never leak into card/meta text.
 var htmlTagRe = regexp.MustCompile(`<[^>]*>`)

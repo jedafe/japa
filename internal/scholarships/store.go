@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -445,186 +444,97 @@ func rawJSONB(r json.RawMessage) []byte {
 // UpdateScholarship applies a platform-scoped partial update to a scholarship
 // projection row. Only non-nil/non-zero fields in the input are written. The
 // updated row is returned.
-// strField returns the dereferenced value when p is non-nil.
-func strField(p *string) (any, bool) {
-	if p == nil {
-		return nil, false
-	}
-
-	return *p, true
-}
-
-// strFieldNonEmpty returns the dereferenced value when p is non-nil and non-empty.
-func strFieldNonEmpty(p *string) (any, bool) {
+// strPtrNonEmpty returns nil when p is nil or empty — the presence encoding
+// strFieldNonEmpty carried into the nullable-parameter form.
+func strPtrNonEmpty(p *string) *string {
 	if p == nil || *p == "" {
-		return nil, false
+		return nil
 	}
 
-	return *p, true
-}
-
-// int16Field returns the dereferenced value when p is non-nil.
-func int16Field(p *int16) (any, bool) {
-	if p == nil {
-		return nil, false
-	}
-
-	return *p, true
-}
-
-// int32Field returns the dereferenced value when p is non-nil.
-func int32Field(p *int32) (any, bool) {
-	if p == nil {
-		return nil, false
-	}
-
-	return *p, true
-}
-
-// float32Field returns the dereferenced value when p is non-nil.
-func float32Field(p *float32) (any, bool) {
-	if p == nil {
-		return nil, false
-	}
-
-	return *p, true
-}
-
-// float64Field returns the dereferenced value converted to pgtype.Numeric.
-func float64Field(p *float64) (any, bool) {
-	if p == nil {
-		return nil, false
-	}
-
-	return float64ToNumeric(*p), true
-}
-
-// rawField returns the json.RawMessage normalised for a NOT NULL jsonb column.
-func rawField(r json.RawMessage) (any, bool) {
-	if r == nil {
-		return nil, false
-	}
-
-	return rawJSONB(r), true
-}
-
-// uuidField returns the UUID when Valid.
-func uuidField(u pgtype.UUID) (any, bool) {
-	if !u.Valid {
-		return nil, false
-	}
-
-	return u, true
-}
-
-// dateField returns the date when Valid.
-func dateField(d pgtype.Date) (any, bool) {
-	if !d.Valid {
-		return nil, false
-	}
-
-	return d, true
-}
-
-// sliceField returns the slice when non-nil.
-func sliceField[T any](s []T) (any, bool) {
-	if s == nil {
-		return nil, false
-	}
-
-	return s, true
+	return p
 }
 
 // UpdateScholarship applies a platform-scoped partial update to a scholarship
 // projection row. Only non-nil/non-zero fields in the input are written. The
 // updated row is returned.
 func (s *Store) UpdateScholarship(ctx context.Context, id pgtype.UUID, in UpdateScholarshipInput) (gen.Scholarship, error) {
-	getters := []struct {
-		column string
-		get    func() (any, bool)
-	}{
-		{"source_url", func() (any, bool) { return strFieldNonEmpty(in.SourceURL) }},
-		{"source_type", func() (any, bool) { return strFieldNonEmpty(in.SourceType) }},
-		{"trust_level", func() (any, bool) { return int16Field(in.TrustLevel) }},
-		{"title", func() (any, bool) { return strField(in.Title) }},
-		{"description", func() (any, bool) { return strField(in.Description) }},
-		{"country", func() (any, bool) { return strField(in.Country) }},
-		{"country_space_id", func() (any, bool) { return uuidField(in.CountrySpaceID) }},
-		{"university", func() (any, bool) { return strField(in.University) }},
-		{"degree_level", func() (any, bool) { return strField(in.DegreeLevel) }},
-		{"fields_of_study", func() (any, bool) { return sliceField(in.FieldsOfStudy) }},
-		{"eligible_countries", func() (any, bool) { return sliceField(in.EligibleCountries) }},
-		{"funding", func() (any, bool) { return rawField(in.Funding) }},
-		{"deadline", func() (any, bool) { return dateField(in.Deadline) }},
-		{"application_url", func() (any, bool) { return strField(in.ApplicationURL) }},
-		{"required_documents", func() (any, bool) { return sliceField(in.RequiredDocuments) }},
-		{"minimum_gpa", func() (any, bool) { return float64Field(in.MinimumGpa) }},
-		{"language_requirements", func() (any, bool) { return rawField(in.LanguageRequirements) }},
-		{"confidence_overall", func() (any, bool) { return float32Field(in.ConfidenceOverall) }},
-		{"verification_status", func() (any, bool) { return strField(in.VerificationStatus) }},
-		{"freshness_score", func() (any, bool) { return int32Field(in.FreshnessScore) }},
-		{"override_source", func() (any, bool) { return strField(in.OverrideSource) }},
-		{"editorial_overrides", func() (any, bool) { return rawField(in.EditorialOverrides) }},
-		{"intel_record_id", func() (any, bool) { return uuidField(in.IntelRecordID) }},
-		{"guide_id", func() (any, bool) { return uuidField(in.GuideID) }},
+	// Field presence encodes as nullable parameters with COALESCE disarms
+	// in the generated query — a NULL parameter leaves the column untouched,
+	// exactly like the omitted SET clause. Non-empty-string fields null out
+	// when empty; jsonb inputs pre-normalise through rawJSONB; minimum_gpa
+	// carries the same numeric conversion the concatenated args did.
+	params := gen.UpdateScholarshipFieldsParams{
+		ID:                 id,
+		SourceUrl:          strPtrNonEmpty(in.SourceURL),
+		SourceType:         strPtrNonEmpty(in.SourceType),
+		TrustLevel:         in.TrustLevel,
+		Title:              in.Title,
+		Description:        in.Description,
+		Country:            in.Country,
+		CountrySpaceID:     in.CountrySpaceID,
+		University:         in.University,
+		DegreeLevel:        in.DegreeLevel,
+		FieldsOfStudy:      in.FieldsOfStudy,
+		EligibleCountries:  in.EligibleCountries,
+		Deadline:           in.Deadline,
+		ApplicationUrl:     in.ApplicationURL,
+		RequiredDocuments:  in.RequiredDocuments,
+		ConfidenceOverall:  in.ConfidenceOverall,
+		VerificationStatus: in.VerificationStatus,
+		FreshnessScore:     in.FreshnessScore,
+		OverrideSource:     in.OverrideSource,
+		IntelRecordID:      in.IntelRecordID,
+		GuideID:            in.GuideID,
+	}
+	if in.Funding != nil {
+		params.Funding = json.RawMessage(rawJSONB(in.Funding))
+	}
+	if in.LanguageRequirements != nil {
+		params.LanguageRequirements = json.RawMessage(rawJSONB(in.LanguageRequirements))
+	}
+	if in.EditorialOverrides != nil {
+		params.EditorialOverrides = json.RawMessage(rawJSONB(in.EditorialOverrides))
+	}
+	if in.MinimumGpa != nil {
+		params.MinimumGpa = float64ToNumeric(*in.MinimumGpa)
 	}
 
-	sets := make([]string, 0, len(getters)+2)
-	args := make([]any, 0, len(getters)+2)
-
-	for _, g := range getters {
-		if v, ok := g.get(); ok {
-			sets = append(sets, fmt.Sprintf("%s = $%d", g.column, len(args)+1))
-			args = append(args, v)
-		}
-	}
-
-	// Always stamp update/verification timestamps when any field is changed.
-	sets = append(sets, "updated_at = now()", "last_verified_at = now()")
-
-	q := fmt.Sprintf(`
-		UPDATE scholarships
-		SET %s
-		WHERE id = $%d
-		RETURNING id, intel_record_id, guide_id, source_url, source_type, trust_level, title, description, country, country_space_id, university, degree_level, fields_of_study, eligible_countries, funding, deadline, application_url, required_documents, minimum_gpa, language_requirements, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, last_verified_at, created_at, updated_at
-	`, strings.Join(sets, ", "), len(args)+1)
-
-	args = append(args, id)
-
-	var row gen.Scholarship
-
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&row.ID,
-		&row.IntelRecordID,
-		&row.GuideID,
-		&row.SourceUrl,
-		&row.SourceType,
-		&row.TrustLevel,
-		&row.Title,
-		&row.Description,
-		&row.Country,
-		&row.CountrySpaceID,
-		&row.University,
-		&row.DegreeLevel,
-		&row.FieldsOfStudy,
-		&row.EligibleCountries,
-		&row.Funding,
-		&row.Deadline,
-		&row.ApplicationUrl,
-		&row.RequiredDocuments,
-		&row.MinimumGpa,
-		&row.LanguageRequirements,
-		&row.ConfidenceOverall,
-		&row.VerificationStatus,
-		&row.FreshnessScore,
-		&row.OverrideSource,
-		&row.EditorialOverrides,
-		&row.LastVerifiedAt,
-		&row.CreatedAt,
-		&row.UpdatedAt,
-	)
+	gr, err := s.queries.UpdateScholarshipFields(ctx, params)
 	if err != nil {
 		return gen.Scholarship{}, fmt.Errorf("scholarships: update: %w", err)
+	}
+
+	// The RETURNING projection matches the columns the raw scan filled —
+	// unprojected model fields (slug et al) stay zero exactly as before.
+	row := gen.Scholarship{
+		ID:                   gr.ID,
+		IntelRecordID:        gr.IntelRecordID,
+		GuideID:              gr.GuideID,
+		SourceUrl:            gr.SourceUrl,
+		SourceType:           gr.SourceType,
+		TrustLevel:           gr.TrustLevel,
+		Title:                gr.Title,
+		Description:          gr.Description,
+		Country:              gr.Country,
+		CountrySpaceID:       gr.CountrySpaceID,
+		University:           gr.University,
+		DegreeLevel:          gr.DegreeLevel,
+		FieldsOfStudy:        gr.FieldsOfStudy,
+		EligibleCountries:    gr.EligibleCountries,
+		Funding:              gr.Funding,
+		Deadline:             gr.Deadline,
+		ApplicationUrl:       gr.ApplicationUrl,
+		RequiredDocuments:    gr.RequiredDocuments,
+		MinimumGpa:           gr.MinimumGpa,
+		LanguageRequirements: gr.LanguageRequirements,
+		ConfidenceOverall:    gr.ConfidenceOverall,
+		VerificationStatus:   gr.VerificationStatus,
+		FreshnessScore:       gr.FreshnessScore,
+		OverrideSource:       gr.OverrideSource,
+		EditorialOverrides:   gr.EditorialOverrides,
+		LastVerifiedAt:       gr.LastVerifiedAt,
+		CreatedAt:            gr.CreatedAt,
+		UpdatedAt:            gr.UpdatedAt,
 	}
 
 	worker.EnqueueSearchIndexSync(ctx, "scholarship", row.ID)

@@ -464,3 +464,41 @@ WHERE COALESCE(s.deadline, legacy_s.deadline) IS NOT NULL
 SELECT COUNT(*)
 FROM saved_scholarships
 WHERE last_reminded_at IS NOT NULL;
+
+-- name: UpdateScholarshipFields :one
+-- The platform-scoped partial update concatenated SET clauses per present
+-- field. Presence now encodes as nullable parameters with COALESCE disarms —
+-- a NULL parameter leaves the column untouched, exactly like the omitted
+-- assignment. Non-empty-string fields arrive NULL when empty, jsonb fields
+-- pre-normalised, minimum_gpa as numeric — the same values the concatenated
+-- parameters carried. updated_at/last_verified_at stamp unconditionally
+-- precisely as the always-appended fragments did.
+UPDATE scholarships
+SET source_url = COALESCE(sqlc.narg('source_url')::text, source_url),
+    source_type = COALESCE(sqlc.narg('source_type')::text, source_type),
+    trust_level = COALESCE(sqlc.narg('trust_level')::int2, trust_level),
+    title = COALESCE(sqlc.narg('title')::text, title),
+    description = COALESCE(sqlc.narg('description')::text, description),
+    country = COALESCE(sqlc.narg('country')::text, country),
+    country_space_id = COALESCE(sqlc.narg('country_space_id')::uuid, country_space_id),
+    university = COALESCE(sqlc.narg('university')::text, university),
+    degree_level = COALESCE(sqlc.narg('degree_level')::text, degree_level),
+    fields_of_study = COALESCE(sqlc.narg('fields_of_study')::text[], fields_of_study),
+    eligible_countries = COALESCE(sqlc.narg('eligible_countries')::text[], eligible_countries),
+    funding = COALESCE(sqlc.narg('funding')::jsonb, funding),
+    deadline = COALESCE(sqlc.narg('deadline')::date, deadline),
+    application_url = COALESCE(sqlc.narg('application_url')::text, application_url),
+    required_documents = COALESCE(sqlc.narg('required_documents')::text[], required_documents),
+    minimum_gpa = COALESCE(sqlc.narg('minimum_gpa')::numeric, minimum_gpa),
+    language_requirements = COALESCE(sqlc.narg('language_requirements')::jsonb, language_requirements),
+    confidence_overall = COALESCE(sqlc.narg('confidence_overall')::float4, confidence_overall),
+    verification_status = COALESCE(sqlc.narg('verification_status')::text, verification_status),
+    freshness_score = COALESCE(sqlc.narg('freshness_score')::int4, freshness_score),
+    override_source = COALESCE(sqlc.narg('override_source')::text, override_source),
+    editorial_overrides = COALESCE(sqlc.narg('editorial_overrides')::jsonb, editorial_overrides),
+    intel_record_id = COALESCE(sqlc.narg('intel_record_id')::uuid, intel_record_id),
+    guide_id = COALESCE(sqlc.narg('guide_id')::uuid, guide_id),
+    updated_at = now(),
+    last_verified_at = now()
+WHERE id = @id
+RETURNING id, intel_record_id, guide_id, source_url, source_type, trust_level, title, description, country, country_space_id, university, degree_level, fields_of_study, eligible_countries, funding, deadline, application_url, required_documents, minimum_gpa, language_requirements, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, last_verified_at, created_at, updated_at;

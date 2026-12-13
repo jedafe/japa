@@ -1320,3 +1320,163 @@ func (q *Queries) UpdateSavedScholarship(ctx context.Context, arg UpdateSavedSch
 	)
 	return i, err
 }
+
+const updateScholarshipFields = `-- name: UpdateScholarshipFields :one
+UPDATE scholarships
+SET source_url = COALESCE($1::text, source_url),
+    source_type = COALESCE($2::text, source_type),
+    trust_level = COALESCE($3::int2, trust_level),
+    title = COALESCE($4::text, title),
+    description = COALESCE($5::text, description),
+    country = COALESCE($6::text, country),
+    country_space_id = COALESCE($7::uuid, country_space_id),
+    university = COALESCE($8::text, university),
+    degree_level = COALESCE($9::text, degree_level),
+    fields_of_study = COALESCE($10::text[], fields_of_study),
+    eligible_countries = COALESCE($11::text[], eligible_countries),
+    funding = COALESCE($12::jsonb, funding),
+    deadline = COALESCE($13::date, deadline),
+    application_url = COALESCE($14::text, application_url),
+    required_documents = COALESCE($15::text[], required_documents),
+    minimum_gpa = COALESCE($16::numeric, minimum_gpa),
+    language_requirements = COALESCE($17::jsonb, language_requirements),
+    confidence_overall = COALESCE($18::float4, confidence_overall),
+    verification_status = COALESCE($19::text, verification_status),
+    freshness_score = COALESCE($20::int4, freshness_score),
+    override_source = COALESCE($21::text, override_source),
+    editorial_overrides = COALESCE($22::jsonb, editorial_overrides),
+    intel_record_id = COALESCE($23::uuid, intel_record_id),
+    guide_id = COALESCE($24::uuid, guide_id),
+    updated_at = now(),
+    last_verified_at = now()
+WHERE id = $25
+RETURNING id, intel_record_id, guide_id, source_url, source_type, trust_level, title, description, country, country_space_id, university, degree_level, fields_of_study, eligible_countries, funding, deadline, application_url, required_documents, minimum_gpa, language_requirements, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, last_verified_at, created_at, updated_at
+`
+
+type UpdateScholarshipFieldsParams struct {
+	SourceUrl            *string         `json:"source_url"`
+	SourceType           *string         `json:"source_type"`
+	TrustLevel           *int16          `json:"trust_level"`
+	Title                *string         `json:"title"`
+	Description          *string         `json:"description"`
+	Country              *string         `json:"country"`
+	CountrySpaceID       pgtype.UUID     `json:"country_space_id"`
+	University           *string         `json:"university"`
+	DegreeLevel          *string         `json:"degree_level"`
+	FieldsOfStudy        []string        `json:"fields_of_study"`
+	EligibleCountries    []string        `json:"eligible_countries"`
+	Funding              json.RawMessage `json:"funding"`
+	Deadline             pgtype.Date     `json:"deadline"`
+	ApplicationUrl       *string         `json:"application_url"`
+	RequiredDocuments    []string        `json:"required_documents"`
+	MinimumGpa           pgtype.Numeric  `json:"minimum_gpa"`
+	LanguageRequirements json.RawMessage `json:"language_requirements"`
+	ConfidenceOverall    *float32        `json:"confidence_overall"`
+	VerificationStatus   *string         `json:"verification_status"`
+	FreshnessScore       *int32          `json:"freshness_score"`
+	OverrideSource       *string         `json:"override_source"`
+	EditorialOverrides   json.RawMessage `json:"editorial_overrides"`
+	IntelRecordID        pgtype.UUID     `json:"intel_record_id"`
+	GuideID              pgtype.UUID     `json:"guide_id"`
+	ID                   pgtype.UUID     `json:"id"`
+}
+
+type UpdateScholarshipFieldsRow struct {
+	ID                   pgtype.UUID        `json:"id"`
+	IntelRecordID        pgtype.UUID        `json:"intel_record_id"`
+	GuideID              pgtype.UUID        `json:"guide_id"`
+	SourceUrl            string             `json:"source_url"`
+	SourceType           string             `json:"source_type"`
+	TrustLevel           int16              `json:"trust_level"`
+	Title                string             `json:"title"`
+	Description          *string            `json:"description"`
+	Country              string             `json:"country"`
+	CountrySpaceID       pgtype.UUID        `json:"country_space_id"`
+	University           *string            `json:"university"`
+	DegreeLevel          *string            `json:"degree_level"`
+	FieldsOfStudy        []string           `json:"fields_of_study"`
+	EligibleCountries    []string           `json:"eligible_countries"`
+	Funding              json.RawMessage    `json:"funding"`
+	Deadline             pgtype.Date        `json:"deadline"`
+	ApplicationUrl       *string            `json:"application_url"`
+	RequiredDocuments    []string           `json:"required_documents"`
+	MinimumGpa           pgtype.Numeric     `json:"minimum_gpa"`
+	LanguageRequirements json.RawMessage    `json:"language_requirements"`
+	ConfidenceOverall    float32            `json:"confidence_overall"`
+	VerificationStatus   string             `json:"verification_status"`
+	FreshnessScore       int32              `json:"freshness_score"`
+	OverrideSource       string             `json:"override_source"`
+	EditorialOverrides   json.RawMessage    `json:"editorial_overrides"`
+	LastVerifiedAt       pgtype.Timestamptz `json:"last_verified_at"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+// The platform-scoped partial update concatenated SET clauses per present
+// field. Presence now encodes as nullable parameters with COALESCE disarms —
+// a NULL parameter leaves the column untouched, exactly like the omitted
+// assignment. Non-empty-string fields arrive NULL when empty, jsonb fields
+// pre-normalised, minimum_gpa as numeric — the same values the concatenated
+// parameters carried. updated_at/last_verified_at stamp unconditionally
+// precisely as the always-appended fragments did.
+func (q *Queries) UpdateScholarshipFields(ctx context.Context, arg UpdateScholarshipFieldsParams) (UpdateScholarshipFieldsRow, error) {
+	row := q.db.QueryRow(ctx, updateScholarshipFields,
+		arg.SourceUrl,
+		arg.SourceType,
+		arg.TrustLevel,
+		arg.Title,
+		arg.Description,
+		arg.Country,
+		arg.CountrySpaceID,
+		arg.University,
+		arg.DegreeLevel,
+		arg.FieldsOfStudy,
+		arg.EligibleCountries,
+		arg.Funding,
+		arg.Deadline,
+		arg.ApplicationUrl,
+		arg.RequiredDocuments,
+		arg.MinimumGpa,
+		arg.LanguageRequirements,
+		arg.ConfidenceOverall,
+		arg.VerificationStatus,
+		arg.FreshnessScore,
+		arg.OverrideSource,
+		arg.EditorialOverrides,
+		arg.IntelRecordID,
+		arg.GuideID,
+		arg.ID,
+	)
+	var i UpdateScholarshipFieldsRow
+	err := row.Scan(
+		&i.ID,
+		&i.IntelRecordID,
+		&i.GuideID,
+		&i.SourceUrl,
+		&i.SourceType,
+		&i.TrustLevel,
+		&i.Title,
+		&i.Description,
+		&i.Country,
+		&i.CountrySpaceID,
+		&i.University,
+		&i.DegreeLevel,
+		&i.FieldsOfStudy,
+		&i.EligibleCountries,
+		&i.Funding,
+		&i.Deadline,
+		&i.ApplicationUrl,
+		&i.RequiredDocuments,
+		&i.MinimumGpa,
+		&i.LanguageRequirements,
+		&i.ConfidenceOverall,
+		&i.VerificationStatus,
+		&i.FreshnessScore,
+		&i.OverrideSource,
+		&i.EditorialOverrides,
+		&i.LastVerifiedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}

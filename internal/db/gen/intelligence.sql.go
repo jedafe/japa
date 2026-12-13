@@ -1100,6 +1100,24 @@ func (q *Queries) GetPrevIntelRawDocForChannelURL(ctx context.Context, arg GetPr
 	return i, err
 }
 
+const getPublishedContentSlugType = `-- name: GetPublishedContentSlugType :one
+SELECT c.slug, c.content_type FROM contents c WHERE c.id = $1 AND c.status = 'published' AND c.deleted_at IS NULL
+`
+
+type GetPublishedContentSlugTypeRow struct {
+	Slug        string `json:"slug"`
+	ContentType string `json:"content_type"`
+}
+
+// Radar guide-slug resolution — draft and unpublished rows have no public
+// canonical route, so the projection detail stays instead of redirecting.
+func (q *Queries) GetPublishedContentSlugType(ctx context.Context, id pgtype.UUID) (GetPublishedContentSlugTypeRow, error) {
+	row := q.db.QueryRow(ctx, getPublishedContentSlugType, id)
+	var i GetPublishedContentSlugTypeRow
+	err := row.Scan(&i.Slug, &i.ContentType)
+	return i, err
+}
+
 const incrementSourcePostCount = `-- name: IncrementSourcePostCount :exec
 UPDATE intel_sources
 SET post_count = post_count + 1
