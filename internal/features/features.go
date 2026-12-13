@@ -660,7 +660,7 @@ func (c *Checker) SetEnabled(ctx context.Context, key string, enabled bool, upda
 
 	var configBytes []byte
 
-	configBytes, err := gen.New(c.db.Writer).UpsertFeatureFlagEnabled(ctx, gen.UpsertFeatureFlagEnabledParams{
+	configBytes, err := gen.New(c.db.Writer).UpsertFeatureFlagEnabledReturning(ctx, gen.UpsertFeatureFlagEnabledReturningParams{
 		Key:       key,
 		Enabled:   enabled,
 		UpdatedBy: updatedBy,
@@ -957,7 +957,7 @@ func (c *Checker) DeleteFlag(ctx context.Context, key string) error {
 // ListFeatureFlags so admin-created keys (not in the static Registry) still
 // appear in the admin UI.
 func (c *Checker) ListFlagRows(ctx context.Context) ([]FlagRow, error) {
-	rows, err := gen.New(c.db.Reader).ListFeatureFlagRows(ctx)
+	rows, err := gen.New(c.db.Reader).ListFeatureFlags(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing feature flags: %w", err)
 	}
