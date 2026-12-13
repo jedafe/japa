@@ -125,7 +125,7 @@ func (s *Service) reverseCreditsFromPurchaseWithResolution(ctx context.Context, 
 
 	qtx := ledger.New(s.store.write.WithTx(tx))
 	lockKey := "wallet::" + userID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -238,7 +238,7 @@ func (s *Service) grantCreditsFromPurchase(ctx context.Context, userID pgtype.UU
 
 	// Serialize concurrent balance mutations for this user.
 	lockKey := "wallet::" + userID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("acquiring wallet lock: %w", err)
 	}
 
@@ -664,18 +664,13 @@ func (s *Service) earnAllowed(ctx context.Context, tx pgx.Tx, userID pgtype.UUID
 		return true, nil
 	}
 
-	var earnedToday int64
 	// idempotency_key LIKE 'activity::%' scopes the sum to activity-event
 	// earns only (Section 28) — reward earns routed through
 	// wallet:award_points ('award::'/'one_time::' keys: badge points_reward,
 	// challenge reward_points, checklist/referral/scholarship grants) are
 	// real achievements and never consume the daily cap.
-	row := tx.QueryRow(ctx, `
-		SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger
-		WHERE user_id = $1 AND ledger_type = 'points' AND amount > 0
-		  AND operation = 'earn' AND created_at >= CURRENT_DATE
-		  AND idempotency_key LIKE 'activity::%'`, userID)
-	if err := row.Scan(&earnedToday); err != nil {
+	earnedToday, err := gen.New(tx).SumActivityEarnsToday(ctx, userID)
+	if err != nil {
 		return false, fmt.Errorf("checking daily earning cap: %w", err)
 	}
 
@@ -698,7 +693,7 @@ func (s *Service) creditWallet(ctx context.Context, userID pgtype.UUID, ledgerTy
 
 	// Serialize concurrent balance mutations for this user.
 	lockKey := "wallet::" + userID.String()
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lockKey); err != nil {
+	if err = gen.New(tx).WalletAdvisoryXactLock(ctx, lockKey); err != nil {
 		return fmt.Errorf("wallet: acquiring lock: %w", err)
 	}
 
