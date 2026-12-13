@@ -10,8 +10,11 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // trendingWindows defines the time windows for trending computation.
@@ -169,11 +172,7 @@ func (p *Processor) computeForPlatform(ctx context.Context) (int64, error) {
 	sc := p.loadScoringConfig(ctx)
 
 	// Delete expired snapshots for this platform.
-	_, err := p.db.Writer.Exec(ctx, `
-		DELETE FROM trending_snapshots
-		WHERE expires_at < now()
-	`)
-	if err != nil {
+	if err := gen.New(p.db.Writer).DeleteExpiredTrendingSnapshots(ctx); err != nil {
 		return 0, fmt.Errorf("deleting expired snapshots: %w", err)
 	}
 
@@ -182,36 +181,14 @@ func (p *Processor) computeForPlatform(ctx context.Context) (int64, error) {
 	// same rollup as the feed's geo proximity). Using every spaces.geo_code
 	// fans out to ~2000 seeded world geos and writes N duplicate snapshot rows
 	// per entity per geo — on a populated DB that is millions of rows per run.
-	geoRows, err := p.db.Writer.Query(ctx, `
-		SELECT DISTINCT geo FROM (
-			SELECT COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo
-			FROM contents c
-			JOIN content_spaces csp ON csp.content_id = c.id
-			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
-			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
-			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
-			WHERE c.status = 'published' AND c.deleted_at IS NULL
-		) t WHERE geo IS NOT NULL AND geo <> ''
-	`)
+	geoRows, err := gen.New(p.db.Writer).ListTrendingGeoScopes(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("listing geo scopes: %w", err)
 	}
 
-	var geoCodes []string
-
-	for geoRows.Next() {
-		var gc string
-		if err := geoRows.Scan(&gc); err != nil {
-			return 0, fmt.Errorf("scanning geo code: %w", err)
-		}
-
+	geoCodes := make([]string, 0, len(geoRows))
+	for _, gc := range geoRows {
 		geoCodes = append(geoCodes, gc)
-	}
-
-	geoRows.Close()
-
-	if err := geoRows.Err(); err != nil {
-		return 0, fmt.Errorf("iterating geo codes: %w", err)
 	}
 
 	// Compute snapshots for global (NULL geo_code) + each geo scope.
@@ -273,63 +250,43 @@ func (p *Processor) computeForPlatform(ctx context.Context) (int64, error) {
 // // where gravity comes from system_settings (default 1.8, ADR-032).
 // BUG-001: geoScope is nil for global or a country code string for geo-scoped.
 // BUG-016: weights are configurable via system_settings.
+// trendingGeoParam adapts the geoScope any — nil maps to NULL (the global
+// list), a string to the country code — exactly the pgx passthrough
+// semantics the positional contract documented.
+func trendingGeoParam(geoScope any) *string {
+	if geoScope == nil {
+		return nil
+	}
+	if gs, ok := geoScope.(string); ok {
+		return &gs
+	}
+	return nil
+}
+
+func trendingTs(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: true}
+}
+
 func (p *Processor) computeContentTrending(ctx context.Context, window string, expiresAt time.Time, geoScope any, sc scoringConfig) (int64, error) {
 	interval := windowInterval(window)
 
-	// The cgeo CTE resolves each content's country geo via the content_spaces →
-	// spaces parent-chain rollup (same rule as the feed's geo proximity). In
-	// global mode ($11 IS NULL) every published content is included once; in
-	// scoped mode only contents whose resolved geo matches are written, so a
-	// per-geo snapshot contains that geo's entities — not a relabelled copy of
-	// the global list.
-	result, err := p.db.Writer.Exec(ctx, `
-		WITH cgeo AS (
-			SELECT DISTINCT csp.content_id,
-				COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo_code
-			FROM content_spaces csp
-			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
-			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
-			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
-		)
-		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
-		SELECT
-			'content',
-			c.id,
-			CASE
-				WHEN EXTRACT(EPOCH FROM (now() - c.published_at)) > 0
-				THEN GREATEST(0,
-					(COALESCE(cs.view_count, 0) * $4 +
-					 COALESCE(cs.comment_count, 0) * $5 +
-					 COALESCE(cs.vote_score, 0) * $6 +
-					 COALESCE(cs.bookmark_count, 0) * $7 +
-					 (COALESCE(c.share_count, 0) + COALESCE(c.reshare_count, 0)) * $8) /
-					POWER(EXTRACT(EPOCH FROM (now() - c.published_at)) / 3600.0 + 2, $9)
-				)
-				ELSE 0
-			END AS score,
-			$1,
-			$10,
-			$2
-		FROM contents c
-		LEFT JOIN content_scores cs ON cs.content_id = c.id
-		LEFT JOIN cgeo g ON g.content_id = c.id AND g.geo_code = $10
-		WHERE c.status = 'published'
-		  AND c.visibility = 'public'
-		  AND c.deleted_at IS NULL
-		  AND c.published_at IS NOT NULL
-		  AND c.published_at >= now() - $3::interval
-		  AND ($10::text IS NULL OR g.content_id IS NOT NULL)
-		ON CONFLICT (entity_type, entity_id, "window", geo_code)
-		DO UPDATE SET
-			score = EXCLUDED.score,
-			computed_at = now(),
-			expires_at = EXCLUDED.expires_at
-	`, window, expiresAt, interval, sc.ViewsWeight, sc.CommentsWeight, sc.VotesWeight, sc.BookmarksWeight, sc.SharesWeight, sc.Gravity, geoScope)
+	result, err := gen.New(p.db.Writer).ComputeContentTrending(ctx, gen.ComputeContentTrendingParams{
+		Window:    window,
+		ExpiresAt: trendingTs(expiresAt),
+		Column3:   interval,
+		Column4:   sc.ViewsWeight,
+		Column5:   sc.CommentsWeight,
+		Column6:   sc.VotesWeight,
+		Column7:   sc.BookmarksWeight,
+		Column8:   sc.SharesWeight,
+		Column9:   sc.Gravity,
+		GeoCode:   trendingGeoParam(geoScope),
+	})
 	if err != nil {
 		return 0, fmt.Errorf("upserting content trending: %w", err)
 	}
 
-	return result.RowsAffected(), nil
+	return result, nil
 }
 
 // computeTagTrending computes trending tags by follower count and recent usage.
@@ -338,56 +295,19 @@ func (p *Processor) computeContentTrending(ctx context.Context, window string, e
 func (p *Processor) computeTagTrending(ctx context.Context, window string, expiresAt time.Time, geoScope any, sc scoringConfig) (int64, error) {
 	interval := windowInterval(window)
 
-	// Scoped mode ($7) only includes tags used by in-window published content
-	// resolved to that geo; the count likewise only counts geo-matched
-	// contents. Global mode is unchanged.
-	result, err := p.db.Writer.Exec(ctx, `
-		WITH cgeo AS (
-			SELECT DISTINCT csp.content_id,
-				COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo_code
-			FROM content_spaces csp
-			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
-			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
-			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
-		)
-		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
-		SELECT
-			'tag',
-			t.id,
-			-- follower_count is a global signal; in geo-scoped snapshots it is
-			-- excluded so a globally popular tag can't top a local list off a
-			-- single local post (ALG-010).
-			(CASE WHEN $6::text IS NULL THEN COALESCE(t.follower_count, 0)::float * $4 ELSE 0 END) +
-				COUNT(DISTINCT CASE WHEN $6::text IS NULL OR g.content_id IS NOT NULL THEN c.id END)::float * $5 AS score,
-			$1,
-			$6,
-			$2
-		FROM tags t
-		LEFT JOIN content_tags ct ON ct.tag_id = t.id
-		LEFT JOIN contents c ON c.id = ct.content_id
-			AND c.status = 'published'
-			AND c.deleted_at IS NULL
-			AND c.published_at >= now() - $3::interval
-		LEFT JOIN cgeo g ON g.content_id = c.id AND g.geo_code = $6
-		WHERE ($6::text IS NULL OR EXISTS (
-			SELECT 1 FROM content_tags cx
-			JOIN contents cc ON cc.id = cx.content_id
-				AND cc.status = 'published' AND cc.deleted_at IS NULL
-				AND cc.published_at >= now() - $3::interval
-			JOIN cgeo gg ON gg.content_id = cc.id AND gg.geo_code = $6
-			WHERE cx.tag_id = t.id))
-		GROUP BY t.id, t.follower_count
-		ON CONFLICT (entity_type, entity_id, "window", geo_code)
-		DO UPDATE SET
-			score = EXCLUDED.score,
-			computed_at = now(),
-			expires_at = EXCLUDED.expires_at
-	`, window, expiresAt, interval, sc.TagFollowerWeight, sc.TagContentWeight, geoScope)
+	result, err := gen.New(p.db.Writer).ComputeTagTrending(ctx, gen.ComputeTagTrendingParams{
+		Window:    window,
+		ExpiresAt: trendingTs(expiresAt),
+		Column3:   interval,
+		Column4:   sc.TagFollowerWeight,
+		Column5:   sc.TagContentWeight,
+		GeoCode:   trendingGeoParam(geoScope),
+	})
 	if err != nil {
 		return 0, fmt.Errorf("upserting tag trending: %w", err)
 	}
 
-	return result.RowsAffected(), nil
+	return result, nil
 }
 
 // computeSpaceTrending computes trending spaces by member count and recent post activity.
@@ -396,45 +316,20 @@ func (p *Processor) computeTagTrending(ctx context.Context, window string, expir
 func (p *Processor) computeSpaceTrending(ctx context.Context, window string, expiresAt time.Time, geoScope any, sc scoringConfig) (int64, error) {
 	interval := windowInterval(window)
 
-	result, err := p.db.Writer.Exec(ctx, `
-		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
-		SELECT
-			'space',
-			s.id,
-			COALESCE(s.member_count, 0)::float * $4 +
-				COALESCE(s.post_count, 0)::float * $5 +
-				recent.count::float * $6 AS score,
-			$1,
-			$7,
-			$2
-		FROM spaces s
-		LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
-		LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
-		LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS count
-			FROM contents c
-			WHERE c.space_id = s.id
-	
-			  AND c.status = 'published'
-			  AND c.published_at >= now() - $3::interval
-		) recent ON true
-		WHERE s.deleted_at IS NULL
-		  -- Scoped mode: only spaces whose resolved country geo (child →
-		  -- parent rollup) matches the scope, so per-geo snapshots hold the
-		  -- geo's own spaces rather than the full list relabelled.
-		  AND ($7::text IS NULL OR
-			COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) = $7)
-		ON CONFLICT (entity_type, entity_id, "window", geo_code)
-		DO UPDATE SET
-			score = EXCLUDED.score,
-			computed_at = now(),
-			expires_at = EXCLUDED.expires_at
-	`, window, expiresAt, interval, sc.SpaceMemberWeight, sc.SpacePostWeight, sc.SpaceRecentWeight, geoScope)
+	result, err := gen.New(p.db.Writer).ComputeSpaceTrending(ctx, gen.ComputeSpaceTrendingParams{
+		Window:    window,
+		ExpiresAt: trendingTs(expiresAt),
+		Column3:   interval,
+		Column4:   sc.SpaceMemberWeight,
+		Column5:   sc.SpacePostWeight,
+		Column6:   sc.SpaceRecentWeight,
+		GeoCode:   trendingGeoParam(geoScope),
+	})
 	if err != nil {
 		return 0, fmt.Errorf("upserting space trending: %w", err)
 	}
 
-	return result.RowsAffected(), nil
+	return result, nil
 }
 
 // computeUserTrending computes trending users by content engagement in the window.
@@ -444,53 +339,23 @@ func (p *Processor) computeSpaceTrending(ctx context.Context, window string, exp
 func (p *Processor) computeUserTrending(ctx context.Context, window string, expiresAt time.Time, geoScope any, sc scoringConfig) (int64, error) {
 	interval := windowInterval(window)
 
-	result, err := p.db.Writer.Exec(ctx, `
-		WITH cgeo AS (
-			SELECT DISTINCT csp.content_id,
-				COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo_code
-			FROM content_spaces csp
-			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
-			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
-			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
-		)
-		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
-		SELECT
-			'user',
-			c.author_id,
-			GREATEST(0,
-				SUM(
-					(COALESCE(cs.view_count, 0) * $4 +
-					 COALESCE(cs.comment_count, 0) * $5 +
-					 COALESCE(cs.vote_score, 0) * $6 +
-					 COALESCE(cs.bookmark_count, 0) * $7 +
-					 (COALESCE(c.share_count, 0) + COALESCE(c.reshare_count, 0)) * $8)
-					/ POWER(EXTRACT(EPOCH FROM (now() - c.published_at)) / 3600.0 + 2, $9)
-				)
-			) AS score,
-			$1,
-			$10,
-			$2
-		FROM contents c
-		LEFT JOIN content_scores cs ON cs.content_id = c.id
-		LEFT JOIN cgeo g ON g.content_id = c.id AND g.geo_code = $10
-		WHERE c.status = 'published'
-		  AND c.deleted_at IS NULL
-		  AND c.author_id IS NOT NULL
-		  AND c.published_at >= now() - $3::interval
-		  AND ($10::text IS NULL OR g.content_id IS NOT NULL)
-		  AND EXISTS (SELECT 1 FROM users au WHERE au.id = c.author_id AND au.status = 'active')
-		GROUP BY c.author_id
-		ON CONFLICT (entity_type, entity_id, "window", geo_code)
-		DO UPDATE SET
-			score = EXCLUDED.score,
-			computed_at = now(),
-			expires_at = EXCLUDED.expires_at
-	`, window, expiresAt, interval, sc.ViewsWeight, sc.CommentsWeight, sc.VotesWeight, sc.BookmarksWeight, sc.SharesWeight, sc.Gravity, geoScope)
+	result, err := gen.New(p.db.Writer).ComputeUserTrending(ctx, gen.ComputeUserTrendingParams{
+		Window:    window,
+		ExpiresAt: trendingTs(expiresAt),
+		Column3:   interval,
+		Column4:   sc.ViewsWeight,
+		Column5:   sc.CommentsWeight,
+		Column6:   sc.VotesWeight,
+		Column7:   sc.BookmarksWeight,
+		Column8:   sc.SharesWeight,
+		Column9:   sc.Gravity,
+		GeoCode:   trendingGeoParam(geoScope),
+	})
 	if err != nil {
 		return 0, fmt.Errorf("upserting user trending: %w", err)
 	}
 
-	return result.RowsAffected(), nil
+	return result, nil
 }
 
 // windowInterval maps a window name to a PostgreSQL interval string.

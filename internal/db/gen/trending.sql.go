@@ -11,6 +11,285 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const computeContentTrending = `-- name: ComputeContentTrending :execrows
+WITH cgeo AS (
+			SELECT DISTINCT csp.content_id,
+				COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo_code
+			FROM content_spaces csp
+			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
+			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
+			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
+		)
+		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
+		SELECT
+			'content',
+			c.id,
+			CASE
+				WHEN EXTRACT(EPOCH FROM (now() - c.published_at)) > 0
+				THEN GREATEST(0,
+					(COALESCE(cs.view_count, 0) * $4::float +
+					 COALESCE(cs.comment_count, 0) * $5::float +
+					 COALESCE(cs.vote_score, 0) * $6::float +
+					 COALESCE(cs.bookmark_count, 0) * $7::float +
+					 (COALESCE(c.share_count, 0) + COALESCE(c.reshare_count, 0)) * $8::float) /
+					POWER(EXTRACT(EPOCH FROM (now() - c.published_at)) / 3600.0 + 2, $9::float)
+				)
+				ELSE 0
+			END AS score,
+			$1,
+			$10,
+			$2
+		FROM contents c
+		LEFT JOIN content_scores cs ON cs.content_id = c.id
+		LEFT JOIN cgeo g ON g.content_id = c.id AND g.geo_code = $10
+		WHERE c.status = 'published'
+		  AND c.visibility = 'public'
+		  AND c.deleted_at IS NULL
+		  AND c.published_at IS NOT NULL
+		  AND c.published_at >= now() - CAST($3 AS text)::interval
+		  AND ($10::text IS NULL OR g.content_id IS NOT NULL)
+		ON CONFLICT (entity_type, entity_id, "window", geo_code)
+		DO UPDATE SET
+			score = EXCLUDED.score,
+			computed_at = now(),
+			expires_at = EXCLUDED.expires_at
+`
+
+type ComputeContentTrendingParams struct {
+	Window    string             `json:"window"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+	Column3   string             `json:"column_3"`
+	Column4   float64            `json:"column_4"`
+	Column5   float64            `json:"column_5"`
+	Column6   float64            `json:"column_6"`
+	Column7   float64            `json:"column_7"`
+	Column8   float64            `json:"column_8"`
+	Column9   float64            `json:"column_9"`
+	GeoCode   *string            `json:"geo_code"`
+}
+
+func (q *Queries) ComputeContentTrending(ctx context.Context, arg ComputeContentTrendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, computeContentTrending,
+		arg.Window,
+		arg.ExpiresAt,
+		arg.Column3,
+		arg.Column4,
+		arg.Column5,
+		arg.Column6,
+		arg.Column7,
+		arg.Column8,
+		arg.Column9,
+		arg.GeoCode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const computeSpaceTrending = `-- name: ComputeSpaceTrending :execrows
+INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
+		SELECT
+			'space',
+			s.id,
+			COALESCE(s.member_count, 0)::float * $4::float +
+				COALESCE(s.post_count, 0)::float * $5::float +
+				recent.count::float * $6::float AS score,
+			$1,
+			$7,
+			$2
+		FROM spaces s
+		LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
+		LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
+		LEFT JOIN LATERAL (
+			SELECT COUNT(*) AS count
+			FROM contents c
+			WHERE c.space_id = s.id
+	
+			  AND c.status = 'published'
+			  AND c.published_at >= now() - CAST($3 AS text)::interval
+		) recent ON true
+		WHERE s.deleted_at IS NULL
+		  -- Scoped mode: only spaces whose resolved country geo (child →
+		  -- parent rollup) matches the scope, so per-geo snapshots hold the
+		  -- geo's own spaces rather than the full list relabelled.
+		  AND ($7::text IS NULL OR
+			COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) = $7)
+		ON CONFLICT (entity_type, entity_id, "window", geo_code)
+		DO UPDATE SET
+			score = EXCLUDED.score,
+			computed_at = now(),
+			expires_at = EXCLUDED.expires_at
+`
+
+type ComputeSpaceTrendingParams struct {
+	Window    string             `json:"window"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+	Column3   string             `json:"column_3"`
+	Column4   float64            `json:"column_4"`
+	Column5   float64            `json:"column_5"`
+	Column6   float64            `json:"column_6"`
+	GeoCode   *string            `json:"geo_code"`
+}
+
+func (q *Queries) ComputeSpaceTrending(ctx context.Context, arg ComputeSpaceTrendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, computeSpaceTrending,
+		arg.Window,
+		arg.ExpiresAt,
+		arg.Column3,
+		arg.Column4,
+		arg.Column5,
+		arg.Column6,
+		arg.GeoCode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const computeTagTrending = `-- name: ComputeTagTrending :execrows
+WITH cgeo AS (
+			SELECT DISTINCT csp.content_id,
+				COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo_code
+			FROM content_spaces csp
+			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
+			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
+			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
+		)
+		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
+		SELECT
+			'tag',
+			t.id,
+			-- follower_count is a global signal; in geo-scoped snapshots it is
+			-- excluded so a globally popular tag can't top a local list off a
+			-- single local post (ALG-010).
+			(CASE WHEN $6::text IS NULL THEN COALESCE(t.follower_count, 0)::float * $4::float ELSE 0 END) +
+				COUNT(DISTINCT CASE WHEN $6::text IS NULL OR g.content_id IS NOT NULL THEN c.id END)::float * $5::float AS score,
+			$1,
+			$6,
+			$2
+		FROM tags t
+		LEFT JOIN content_tags ct ON ct.tag_id = t.id
+		LEFT JOIN contents c ON c.id = ct.content_id
+			AND c.status = 'published'
+			AND c.deleted_at IS NULL
+			AND c.published_at >= now() - CAST($3 AS text)::interval
+		LEFT JOIN cgeo g ON g.content_id = c.id AND g.geo_code = $6
+		WHERE ($6::text IS NULL OR EXISTS (
+			SELECT 1 FROM content_tags cx
+			JOIN contents cc ON cc.id = cx.content_id
+				AND cc.status = 'published' AND cc.deleted_at IS NULL
+				AND cc.published_at >= now() - CAST($3 AS text)::interval
+			JOIN cgeo gg ON gg.content_id = cc.id AND gg.geo_code = $6
+			WHERE cx.tag_id = t.id))
+		GROUP BY t.id, t.follower_count
+		ON CONFLICT (entity_type, entity_id, "window", geo_code)
+		DO UPDATE SET
+			score = EXCLUDED.score,
+			computed_at = now(),
+			expires_at = EXCLUDED.expires_at
+`
+
+type ComputeTagTrendingParams struct {
+	Window    string             `json:"window"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+	Column3   string             `json:"column_3"`
+	Column4   float64            `json:"column_4"`
+	Column5   float64            `json:"column_5"`
+	GeoCode   *string            `json:"geo_code"`
+}
+
+func (q *Queries) ComputeTagTrending(ctx context.Context, arg ComputeTagTrendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, computeTagTrending,
+		arg.Window,
+		arg.ExpiresAt,
+		arg.Column3,
+		arg.Column4,
+		arg.Column5,
+		arg.GeoCode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const computeUserTrending = `-- name: ComputeUserTrending :execrows
+WITH cgeo AS (
+			SELECT DISTINCT csp.content_id,
+				COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo_code
+			FROM content_spaces csp
+			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
+			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
+			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
+		)
+		INSERT INTO trending_snapshots (entity_type, entity_id, score, "window", geo_code, expires_at)
+		SELECT
+			'user',
+			c.author_id,
+			GREATEST(0,
+				SUM(
+					(COALESCE(cs.view_count, 0) * $4::float +
+					 COALESCE(cs.comment_count, 0) * $5::float +
+					 COALESCE(cs.vote_score, 0) * $6::float +
+					 COALESCE(cs.bookmark_count, 0) * $7::float +
+					 (COALESCE(c.share_count, 0) + COALESCE(c.reshare_count, 0)) * $8::float)
+					/ POWER(EXTRACT(EPOCH FROM (now() - c.published_at)) / 3600.0 + 2, $9::float)
+				)
+			) AS score,
+			$1,
+			$10,
+			$2
+		FROM contents c
+		LEFT JOIN content_scores cs ON cs.content_id = c.id
+		LEFT JOIN cgeo g ON g.content_id = c.id AND g.geo_code = $10
+		WHERE c.status = 'published'
+		  AND c.deleted_at IS NULL
+		  AND c.author_id IS NOT NULL
+		  AND c.published_at >= now() - CAST($3 AS text)::interval
+		  AND ($10::text IS NULL OR g.content_id IS NOT NULL)
+		  AND EXISTS (SELECT 1 FROM users au WHERE au.id = c.author_id AND au.status = 'active')
+		GROUP BY c.author_id
+		ON CONFLICT (entity_type, entity_id, "window", geo_code)
+		DO UPDATE SET
+			score = EXCLUDED.score,
+			computed_at = now(),
+			expires_at = EXCLUDED.expires_at
+`
+
+type ComputeUserTrendingParams struct {
+	Window    string             `json:"window"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+	Column3   string             `json:"column_3"`
+	Column4   float64            `json:"column_4"`
+	Column5   float64            `json:"column_5"`
+	Column6   float64            `json:"column_6"`
+	Column7   float64            `json:"column_7"`
+	Column8   float64            `json:"column_8"`
+	Column9   float64            `json:"column_9"`
+	GeoCode   *string            `json:"geo_code"`
+}
+
+func (q *Queries) ComputeUserTrending(ctx context.Context, arg ComputeUserTrendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, computeUserTrending,
+		arg.Window,
+		arg.ExpiresAt,
+		arg.Column3,
+		arg.Column4,
+		arg.Column5,
+		arg.Column6,
+		arg.Column7,
+		arg.Column8,
+		arg.Column9,
+		arg.GeoCode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteExpiredTrendingSnapshots = `-- name: DeleteExpiredTrendingSnapshots :exec
 DELETE FROM trending_snapshots
 WHERE expires_at < now()
@@ -803,6 +1082,51 @@ func (q *Queries) GetZeroResultTrendingQueries(ctx context.Context, limit int32)
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTrendingGeoScopes = `-- name: ListTrendingGeoScopes :many
+
+SELECT DISTINCT CAST(geo AS text) AS geo FROM (
+			SELECT COALESCE(NULLIF(cp.geo_code, ''), NULLIF(sp.geo_code, ''), NULLIF(s.geo_code, '')) AS geo
+			FROM contents c
+			JOIN content_spaces csp ON csp.content_id = c.id
+			JOIN spaces s ON s.id = csp.space_id AND s.deleted_at IS NULL
+			LEFT JOIN spaces sp ON sp.id = s.parent_id AND sp.deleted_at IS NULL
+			LEFT JOIN spaces cp ON cp.id = sp.parent_id AND cp.deleted_at IS NULL
+			WHERE c.status = 'published' AND c.deleted_at IS NULL
+		) t WHERE geo IS NOT NULL AND geo <> ''
+`
+
+// Trending snapshot computation — velocity-scored INSERT...SELECT upserts
+// with HN-style gravity decay. These keep native positional parameters:
+// sqlc's named-parameter rewrite phase corrupts queries of this shape
+// (the weight multiplications misalign the rewrite offsets — verified by
+// bisection), while positional params pass through unrewritten and still
+// receive usage-inferred types. The ::float casts force float8 inference
+// so fractional scoring weights survive; the window interval passes as
+// text and casts in SQL exactly as before.
+// Positional contract (content/user): $1 window, $2 expires_at,
+// $3 window_interval, $4-$8 view/comment/vote/bookmark/share weights,
+// $9 gravity, $10 geo_scope. Tag: $4/$5 follower/content weights, $6 geo.
+// Space: $4/$5/$6 member/post/recent weights, $7 geo.
+func (q *Queries) ListTrendingGeoScopes(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listTrendingGeoScopes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var geo string
+		if err := rows.Scan(&geo); err != nil {
+			return nil, err
+		}
+		items = append(items, geo)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
