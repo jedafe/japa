@@ -421,11 +421,11 @@ func (s *Service) UpdateAPIKeyFields(ctx context.Context, keyID pgtype.UUID, fie
 	// a non-nil pointer replaces the list even when empty, matching the
 	// out-of-loop concatenation.
 	params := gen.UpdateAPIKeyFieldsParams{
-		ID:           keyID,
-		Name:         strPtrIfNonEmpty(fields.Name),
-		Status:       strPtrIfNonEmpty(fields.Status),
+		ID:            keyID,
+		Name:          strPtrIfNonEmpty(fields.Name),
+		Status:        strPtrIfNonEmpty(fields.Status),
 		RateLimitTier: strPtrIfNonEmpty(fields.RateLimitTier),
-		Notes:        strPtrIfNonEmpty(fields.Notes),
+		Notes:         strPtrIfNonEmpty(fields.Notes),
 	}
 	if fields.Scopes != nil {
 		params.Scopes = *fields.Scopes

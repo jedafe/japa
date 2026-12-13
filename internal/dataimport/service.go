@@ -979,11 +979,11 @@ func (s *Service) auditImportEvent(ctx context.Context, actor pgtype.UUID, actio
 
 	targetType := "data_import"
 	if _, err := gen.New(s.db.Writer).CreateAuditLog(ctx, gen.CreateAuditLogParams{
-		ActorUserID:  actor,
-		ActionType:   action,
-		TargetType:   &targetType,
-		TargetID:     importID,
-		Metadata:     json.RawMessage(metaJSON),
+		ActorUserID: actor,
+		ActionType:  action,
+		TargetType:  &targetType,
+		TargetID:    importID,
+		Metadata:    json.RawMessage(metaJSON),
 	}); err != nil {
 		slog.Warn("dataimport: audit write failed", "import_id", importID.String(), "action", action, "error", err)
 	}
