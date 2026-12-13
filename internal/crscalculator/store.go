@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Factor groups (§107).
@@ -108,82 +109,46 @@ type ScoreHistoryRow struct {
 
 // GetActiveRuleset returns the most recent active ruleset.
 func (s *Store) GetActiveRuleset(ctx context.Context) (RulesetRow, error) {
-	var r RulesetRow
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, version_label, effective_date, status, source_url
-		FROM crs_rulesets
-		WHERE status = 'active'
-		ORDER BY effective_date DESC
-		LIMIT 1`).Scan(&r.ID, &r.VersionLabel, &r.EffectiveDate, &r.Status, &r.SourceURL)
-
-	return r, err
+	row, err := gen.New(s.pool.Reader).GetActiveCRSRuleset(ctx)
+	return rulesetFromFields(row.ID, row.VersionLabel, row.EffectiveDate, row.Status, row.SourceUrl), err
 }
 
 // GetRulesetByVersion returns a ruleset by its version label. Public
 // callers may score against active or superseded (historical) rulesets —
 // draft/rejected rulesets are admin-only and resolve to ErrNoRows here.
 func (s *Store) GetRulesetByVersion(ctx context.Context, version string) (RulesetRow, error) {
-	var r RulesetRow
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, version_label, effective_date, status, source_url
-		FROM crs_rulesets
-		WHERE version_label = $1 AND status IN ('active','superseded')`, version).
-		Scan(&r.ID, &r.VersionLabel, &r.EffectiveDate, &r.Status, &r.SourceURL)
-
-	return r, err
+	row, err := gen.New(s.pool.Reader).GetCRSRulesetByVersion(ctx, version)
+	return rulesetFromFields(row.ID, row.VersionLabel, row.EffectiveDate, row.Status, row.SourceUrl), err
 }
 
 // ListRulesets returns all rulesets (admin).
 func (s *Store) ListRulesets(ctx context.Context) ([]RulesetRow, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT id, version_label, effective_date, status, source_url
-		FROM crs_rulesets
-		ORDER BY effective_date DESC, created_at DESC`)
+	rows, err := gen.New(s.pool.Reader).ListCRSRulesets(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var out []RulesetRow
-
-	for rows.Next() {
-		var r RulesetRow
-		if err := rows.Scan(&r.ID, &r.VersionLabel, &r.EffectiveDate, &r.Status, &r.SourceURL); err != nil {
-			return nil, err
-		}
-
-		out = append(out, r)
+	out := make([]RulesetRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rulesetFromFields(row.ID, row.VersionLabel, row.EffectiveDate, row.Status, row.SourceUrl))
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListFactorPoints returns all factor rows for a ruleset, ordered.
 func (s *Store) ListFactorPoints(ctx context.Context, rulesetID pgtype.UUID) ([]FactorRow, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT id, ruleset_id, factor_group, factor_key, input_descriptor,
-		       label, points_single, points_with_spouse, sort_order
-		FROM crs_factor_points
-		WHERE ruleset_id = $1
-		ORDER BY factor_group, factor_key, sort_order`, rulesetID)
+	rows, err := gen.New(s.pool.Reader).ListCRSFactorPoints(ctx, rulesetID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var out []FactorRow
-
-	for rows.Next() {
-		var f FactorRow
-		if err := rows.Scan(&f.ID, &f.RulesetID, &f.FactorGroup, &f.FactorKey,
-			&f.InputDescriptor, &f.Label, &f.PointsSingle, &f.PointsWithSpouse, &f.SortOrder); err != nil {
-			return nil, err
-		}
-
-		out = append(out, f)
+	out := make([]FactorRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, factorFromGen(row))
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListDraws returns published draws, optionally filtered by category,
@@ -193,28 +158,21 @@ func (s *Store) ListDraws(ctx context.Context, category string, limit int32) ([]
 		limit = 50
 	}
 
-	q := `
-		SELECT id, draw_number, draw_date, category, crs_cutoff,
-		       invitations_issued, tie_break_rule, source_url, status
-		FROM crs_draws
-		WHERE status = 'published'`
-	args := []any{limit}
-
-	if category != "" {
-		q += ` AND category = $2`
-
-		args = append(args, category)
-	}
-
-	q += ` ORDER BY draw_date DESC LIMIT $1`
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).ListPublishedCRSDraws(ctx, gen.ListPublishedCRSDrawsParams{
+		Category:  category,
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	return scanDraws(rows)
+	out := make([]DrawRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, drawFromFields(row.ID, row.DrawNumber, row.DrawDate, row.Category,
+			row.CrsCutoff, row.InvitationsIssued, row.TieBreakRule, row.SourceUrl, row.Status))
+	}
+
+	return out, nil
 }
 
 // AdminListDraws returns draws in any status (admin surface).
@@ -223,96 +181,121 @@ func (s *Store) AdminListDraws(ctx context.Context, limit int32) ([]DrawRow, err
 		limit = 500
 	}
 
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT id, draw_number, draw_date, category, crs_cutoff,
-		       invitations_issued, tie_break_rule, source_url, status
-		FROM crs_draws
-		ORDER BY draw_date DESC LIMIT $1`, limit)
+	rows, err := gen.New(s.pool.Reader).AdminListCRSDraws(ctx, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	defer rows.Close()
+	out := make([]DrawRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, drawFromFields(row.ID, row.DrawNumber, row.DrawDate, row.Category,
+			row.CrsCutoff, row.InvitationsIssued, row.TieBreakRule, row.SourceUrl, row.Status))
+	}
 
-	return scanDraws(rows)
+	return out, nil
 }
 
 // LatestDraws returns the most recent published draw per category.
 func (s *Store) LatestDraws(ctx context.Context) ([]DrawRow, error) {
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT DISTINCT ON (category)
-		       id, draw_number, draw_date, category, crs_cutoff,
-		       invitations_issued, tie_break_rule, source_url, status
-		FROM crs_draws
-		WHERE status = 'published'
-		ORDER BY category, draw_date DESC`)
+	rows, err := gen.New(s.pool.Reader).LatestCRSDrawsPerCategory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	return scanDraws(rows)
-}
-
-func scanDraws(rows pgx.Rows) ([]DrawRow, error) {
-	var out []DrawRow
-
-	for rows.Next() {
-		var d DrawRow
-		if err := rows.Scan(&d.ID, &d.DrawNumber, &d.DrawDate, &d.Category,
-			&d.CRSCutoff, &d.InvitationsIssued, &d.TieBreakRule, &d.SourceURL, &d.Status); err != nil {
-			return nil, err
-		}
-
-		out = append(out, d)
+	out := make([]DrawRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, drawFromFields(row.ID, row.DrawNumber, row.DrawDate, row.Category,
+			row.CrsCutoff, row.InvitationsIssued, row.TieBreakRule, row.SourceUrl, row.Status))
 	}
 
-	return out, rows.Err()
+	return out, nil
+}
+
+// The ruleset/draw row types are shape-identical across queries but sqlc
+// emits a distinct struct per query — the field-copy mappers below are
+// deliberately trivial.
+func rulesetFromFields(id pgtype.UUID, versionLabel string, effectiveDate pgtype.Date, status string, sourceURL *string) RulesetRow {
+	return RulesetRow{ID: id, VersionLabel: versionLabel, EffectiveDate: effectiveDate, Status: status, SourceURL: sourceURL}
+}
+
+func drawFromFields(id pgtype.UUID, drawNumber *int32, drawDate pgtype.Date, category string, cutoff, invitations int32, tieBreak, sourceURL *string, status string) DrawRow {
+	var num pgtype.Int4
+	if drawNumber != nil {
+		num = pgtype.Int4{Int32: *drawNumber, Valid: true}
+	}
+
+	return DrawRow{
+		ID: id, DrawNumber: num, DrawDate: drawDate, Category: category,
+		CRSCutoff: cutoff, InvitationsIssued: invitations, TieBreakRule: tieBreak,
+		SourceURL: sourceURL, Status: status,
+	}
+}
+
+func factorFromGen(row gen.CrsFactorPoint) FactorRow {
+	var withSpouse pgtype.Int4
+	if row.PointsWithSpouse != nil {
+		withSpouse = pgtype.Int4{Int32: *row.PointsWithSpouse, Valid: true}
+	}
+
+	var sortOrder int32
+	if row.SortOrder != nil {
+		sortOrder = *row.SortOrder
+	}
+
+	return FactorRow{
+		ID:               row.ID,
+		RulesetID:        row.RulesetID,
+		FactorGroup:      row.FactorGroup,
+		FactorKey:        row.FactorKey,
+		InputDescriptor:  row.InputDescriptor,
+		Label:            row.Label,
+		PointsSingle:     row.PointsSingle,
+		PointsWithSpouse: withSpouse,
+		SortOrder:        sortOrder,
+	}
 }
 
 // SaveScoreHistory inserts a score-history row for an authenticated user.
 func (s *Store) SaveScoreHistory(ctx context.Context, userID, rulesetID pgtype.UUID, inputs, breakdown []byte, score int32) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	err := s.pool.Writer.QueryRow(ctx, `
-		INSERT INTO crs_score_history (user_id, ruleset_id, inputs, score, breakdown)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id`, userID, rulesetID, inputs, score, breakdown).Scan(&id)
-
-	return id, err
+	return gen.New(s.pool.Writer).InsertCRSScoreHistory(ctx, gen.InsertCRSScoreHistoryParams{
+		UserID:    userID,
+		RulesetID: rulesetID,
+		Inputs:    inputs,
+		Score:     score,
+		Breakdown: breakdown,
+	})
 }
 
 // ListScoreHistory returns a user's score history, newest first.
 func (s *Store) ListScoreHistory(ctx context.Context, userID pgtype.UUID, page, limit int32) ([]ScoreHistoryRow, int64, error) {
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx, `
-		SELECT count(*) FROM crs_score_history
-		WHERE user_id = $1 AND deleted_at IS NULL`, userID).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-
-	rows, err := s.pool.Reader.Query(ctx, `
-		SELECT id, user_id, ruleset_id, inputs, score, breakdown, created_at
-		FROM crs_score_history
-		WHERE user_id = $1 AND deleted_at IS NULL
-		ORDER BY created_at DESC
-		LIMIT $2 OFFSET $3`, userID, limit, (page-1)*limit)
+	total, err := gen.New(s.pool.Reader).CountCRSScoreHistory(ctx, userID)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
 
-	var out []ScoreHistoryRow
-
-	for rows.Next() {
-		var h ScoreHistoryRow
-		if err := rows.Scan(&h.ID, &h.UserID, &h.RulesetID, &h.Inputs, &h.Score, &h.Breakdown, &h.CreatedAt); err != nil {
-			return nil, 0, err
-		}
-
-		out = append(out, h)
+	rows, err := gen.New(s.pool.Reader).ListCRSScoreHistory(ctx, gen.ListCRSScoreHistoryParams{
+		UserID:     userID,
+		LimitRows:  limit,
+		OffsetRows: (page - 1) * limit,
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 
-	return out, total, rows.Err()
+	out := make([]ScoreHistoryRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ScoreHistoryRow{
+			ID:        row.ID,
+			UserID:    row.UserID,
+			RulesetID: row.RulesetID,
+			Inputs:    row.Inputs,
+			Score:     row.Score,
+			Breakdown: row.Breakdown,
+			CreatedAt: row.CreatedAt,
+		})
+	}
+
+	return out, total, nil
 }
 
 // CreateRuleset inserts a new ruleset in the given status ('draft' for
@@ -323,26 +306,35 @@ func (s *Store) CreateRuleset(ctx context.Context, tx pgx.Tx, versionLabel strin
 		status = "ai_draft"
 	}
 
-	var id pgtype.UUID
-	err := tx.QueryRow(ctx, `
-		INSERT INTO crs_rulesets (version_label, effective_date, status, source_url, ai_generated)
-		VALUES ($1, $2, $4, NULLIF($3, ''), $5)
-		RETURNING id`, versionLabel, effectiveDate, sourceURL, status, aiGenerated).Scan(&id)
-
-	return id, err
+	return gen.New(tx).InsertCRSRuleset(ctx, gen.InsertCRSRulesetParams{
+		VersionLabel:  versionLabel,
+		EffectiveDate: effectiveDate,
+		SourceUrl:     sourceURL,
+		Status:        status,
+		AiGenerated:   aiGenerated,
+	})
 }
 
 // CreateFactorPoint inserts a factor row under a ruleset.
 func (s *Store) CreateFactorPoint(ctx context.Context, tx pgx.Tx, f FactorRow) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO crs_factor_points
-		  (ruleset_id, factor_group, factor_key, input_descriptor, label,
-		   points_single, points_with_spouse, sort_order)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		f.RulesetID, f.FactorGroup, f.FactorKey, f.InputDescriptor, f.Label,
-		f.PointsSingle, f.PointsWithSpouse, f.SortOrder)
+	var withSpouse *int32
+	if f.PointsWithSpouse.Valid {
+		v := f.PointsWithSpouse.Int32
+		withSpouse = &v
+	}
 
-	return err
+	sortOrder := f.SortOrder
+
+	return gen.New(tx).InsertCRSFactorPoint(ctx, gen.InsertCRSFactorPointParams{
+		RulesetID:        f.RulesetID,
+		FactorGroup:      f.FactorGroup,
+		FactorKey:        f.FactorKey,
+		InputDescriptor:  f.InputDescriptor,
+		Label:            f.Label,
+		PointsSingle:     f.PointsSingle,
+		PointsWithSpouse: withSpouse,
+		SortOrder:        &sortOrder,
+	})
 }
 
 // ApproveRuleset marks a ruleset active and supersedes the prior active
@@ -355,21 +347,19 @@ func (s *Store) ApproveRuleset(ctx context.Context, id, reviewerID pgtype.UUID) 
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE crs_rulesets SET status = 'superseded', updated_at = now()
-		WHERE status = 'active'`); err != nil {
+	if err := gen.New(tx).SupersedeActiveCRSRulesets(ctx); err != nil {
 		return err
 	}
 
-	res, err := tx.Exec(ctx, `
-		UPDATE crs_rulesets
-		SET status = 'active', hitl_reviewed_by = $2, hitl_reviewed_at = now(), updated_at = now()
-		WHERE id = $1`, id, reviewerID)
+	res, err := gen.New(tx).ActivateCRSRuleset(ctx, gen.ActivateCRSRulesetParams{
+		HitlReviewedBy: reviewerID,
+		ID:             id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -378,37 +368,46 @@ func (s *Store) ApproveRuleset(ctx context.Context, id, reviewerID pgtype.UUID) 
 
 // CreateDraw inserts a draw entry.
 func (s *Store) CreateDraw(ctx context.Context, d DrawRow) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	err := s.pool.Writer.QueryRow(ctx, `
-		INSERT INTO crs_draws
-		  (draw_number, draw_date, category, crs_cutoff, invitations_issued,
-		   tie_break_rule, source_url)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id`, d.DrawNumber, d.DrawDate, d.Category, d.CRSCutoff,
-		d.InvitationsIssued, d.TieBreakRule, d.SourceURL).Scan(&id)
+	var insertDrawNumber *int32
+	if d.DrawNumber.Valid {
+		v := d.DrawNumber.Int32
+		insertDrawNumber = &v
+	}
 
-	return id, err
+	return gen.New(s.pool.Writer).InsertCRSDraw(ctx, gen.InsertCRSDrawParams{
+		DrawNumber:        insertDrawNumber,
+		DrawDate:          d.DrawDate,
+		Category:          d.Category,
+		CrsCutoff:         d.CRSCutoff,
+		InvitationsIssued: d.InvitationsIssued,
+		TieBreakRule:      d.TieBreakRule,
+		SourceUrl:         d.SourceURL,
+	})
 }
 
 // UpdateDraw updates mutable fields of a draw entry.
 func (s *Store) UpdateDraw(ctx context.Context, id pgtype.UUID, d DrawRow) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		UPDATE crs_draws
-		SET draw_number = COALESCE($2, draw_number),
-		    draw_date = COALESCE($3, draw_date),
-		    category = COALESCE($4, category),
-		    crs_cutoff = COALESCE($5, crs_cutoff),
-		    invitations_issued = COALESCE($6, invitations_issued),
-		    tie_break_rule = COALESCE($7, tie_break_rule),
-		    source_url = COALESCE($8, source_url),
-		    updated_at = now()
-		WHERE id = $1`, id, d.DrawNumber, d.DrawDate, d.Category, d.CRSCutoff,
-		d.InvitationsIssued, d.TieBreakRule, d.SourceURL)
+	var drawNumber *int32
+	if d.DrawNumber.Valid {
+		v := d.DrawNumber.Int32
+		drawNumber = &v
+	}
+
+	res, err := gen.New(s.pool.Writer).UpdateCRSDraw(ctx, gen.UpdateCRSDrawParams{
+		DrawNumber:        drawNumber,
+		DrawDate:          d.DrawDate,
+		Category:          d.Category,
+		CrsCutoff:         d.CRSCutoff,
+		InvitationsIssued: d.InvitationsIssued,
+		TieBreakRule:      d.TieBreakRule,
+		SourceUrl:         d.SourceURL,
+		ID:                id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -422,16 +421,16 @@ func (s *Store) BeginTx(ctx context.Context) (pgx.Tx, error) {
 
 // RejectRuleset marks a draft ruleset rejected (HITL reject path).
 func (s *Store) RejectRuleset(ctx context.Context, id, reviewerID pgtype.UUID, notes string) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		UPDATE crs_rulesets
-		SET status = 'rejected', hitl_reviewed_by = $2, hitl_reviewed_at = now(),
-		    hitl_review_notes = NULLIF($3,''), updated_at = now()
-		WHERE id = $1`, id, reviewerID, notes)
+	res, err := gen.New(s.pool.Writer).RejectCRSRuleset(ctx, gen.RejectCRSRulesetParams{
+		HitlReviewedBy:  reviewerID,
+		HitlReviewNotes: notes,
+		ID:              id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -440,13 +439,8 @@ func (s *Store) RejectRuleset(ctx context.Context, id, reviewerID pgtype.UUID, n
 
 // GetRuleset returns a ruleset by ID regardless of status (admin detail).
 func (s *Store) GetRuleset(ctx context.Context, id pgtype.UUID) (RulesetRow, error) {
-	var r RulesetRow
-	err := s.pool.Reader.QueryRow(ctx, `
-		SELECT id, version_label, effective_date, status, source_url
-		FROM crs_rulesets WHERE id = $1`, id).Scan(
-		&r.ID, &r.VersionLabel, &r.EffectiveDate, &r.Status, &r.SourceURL)
-
-	return r, err
+	row, err := gen.New(s.pool.Reader).GetCRSRulesetByID(ctx, id)
+	return rulesetFromFields(row.ID, row.VersionLabel, row.EffectiveDate, row.Status, row.SourceUrl), err
 }
 
 // UpdateRuleset updates a non-active ruleset's metadata. Active/superseded
@@ -460,25 +454,22 @@ func (s *Store) UpdateRuleset(ctx context.Context, id pgtype.UUID, versionLabel 
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	res, err := tx.Exec(ctx, `
-		UPDATE crs_rulesets
-		SET version_label = COALESCE(NULLIF($2,''), version_label),
-		    effective_date = COALESCE($3, effective_date),
-		    source_url = COALESCE(NULLIF($4,''), source_url),
-		    updated_at = now()
-		WHERE id = $1 AND status NOT IN ('active','superseded')`,
-		id, versionLabel, effectiveDate, sourceURL)
+	res, err := gen.New(tx).UpdateCRSRulesetMetadata(ctx, gen.UpdateCRSRulesetMetadataParams{
+		VersionLabel:  versionLabel,
+		EffectiveDate: effectiveDate,
+		SourceUrl:     sourceURL,
+		ID:            id,
+	})
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
 	if factors != nil {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM crs_factor_points WHERE ruleset_id = $1`, id); err != nil {
+		if err := gen.New(tx).DeleteCRSFactorPointsForRuleset(ctx, id); err != nil {
 			return err
 		}
 
@@ -495,14 +486,12 @@ func (s *Store) UpdateRuleset(ctx context.Context, id pgtype.UUID, versionLabel 
 // DeleteRuleset removes a draft/rejected ruleset. Active and superseded
 // rulesets are protected — they may be referenced by crs_score_history.
 func (s *Store) DeleteRuleset(ctx context.Context, id pgtype.UUID) error {
-	res, err := s.pool.Writer.Exec(ctx, `
-		DELETE FROM crs_rulesets
-		WHERE id = $1 AND status IN ('draft','ai_draft','rejected')`, id)
+	res, err := gen.New(s.pool.Writer).DeleteCRSRuleset(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -511,13 +500,12 @@ func (s *Store) DeleteRuleset(ctx context.Context, id pgtype.UUID) error {
 
 // DeleteDraw removes a draw entry.
 func (s *Store) DeleteDraw(ctx context.Context, id pgtype.UUID) error {
-	res, err := s.pool.Writer.Exec(ctx,
-		`DELETE FROM crs_draws WHERE id = $1`, id)
+	res, err := gen.New(s.pool.Writer).DeleteCRSDraw(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if res.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
