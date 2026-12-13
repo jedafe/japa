@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -62,20 +61,42 @@ func NewStore(database *db.DB) *Store {
 // the service to build human-readable, location-specific web research queries.
 // If the space is missing, not valid, or soft-deleted, it returns an empty
 // string with no error.
+// guideRowFromFields copies one joined housing-guide row — sqlc emits
+// distinct row types per query; list/detail/admin share this shape.
+func isJapabotIndexed(v *bool) bool {
+	return v != nil && *v
+}
+
+func guideRowFromFields(
+	id, destinationSpaceID, citySpaceID pgtype.UUID,
+	accommodationType *string, searchPlatforms []byte, landlordRequirements *string,
+	rentRanges []byte, scamCategories []string, tips *string, status string, isActive bool,
+	aiGenerated bool, aiModel, aiPromptHash *string,
+	hitlReviewedBy pgtype.UUID, hitlReviewedAt pgtype.Timestamptz, hitlReviewNotes *string,
+	lastVerifiedAt pgtype.Date, isJapabotIndexed bool,
+	createdAt, updatedAt pgtype.Timestamptz,
+	destSpaceName, destSpaceCode, citySpaceName, citySpaceCode, reviewerName *string,
+) GuideRow {
+	return GuideRow{
+		ID: id, DestinationSpaceID: destinationSpaceID, CitySpaceID: citySpaceID,
+		AccommodationType: accommodationType, SearchPlatforms: searchPlatforms, LandlordRequirements: landlordRequirements,
+		RentRanges: rentRanges, ScamCategories: scamCategories, Tips: tips, Status: status, IsActive: isActive,
+		AIGenerated: aiGenerated, AIModel: aiModel, AIPromptHash: aiPromptHash,
+		HITLReviewedBy: hitlReviewedBy, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		LastVerifiedAt: lastVerifiedAt, IsJapabotIndexed: isJapabotIndexed,
+		CreatedAt: createdAt, UpdatedAt: updatedAt,
+		DestSpaceName: destSpaceName, DestSpaceCode: destSpaceCode,
+		CitySpaceName: citySpaceName, CitySpaceCode: citySpaceCode,
+		ReviewerName: reviewerName,
+	}
+}
+
 func (s *Store) GetSpaceName(ctx context.Context, spaceID pgtype.UUID) (string, error) {
 	if !spaceID.Valid {
 		return "", nil
 	}
 
-	const q = `
-SELECT name FROM spaces
-WHERE id = $1 AND deleted_at IS NULL
-LIMIT 1
-`
-
-	var name string
-
-	err := s.pool.Reader.QueryRow(ctx, q, spaceID).Scan(&name)
+	name, err := gen.New(s.pool.Reader).HousingSpaceName(ctx, spaceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
@@ -189,50 +210,11 @@ type ListGuidesFilter struct {
 // query joins housing_guides with spaces (destination + city) and users
 // (HITL reviewer name).
 func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("hg.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else {
-		conditions = append(conditions, "hg.status = 'published'")
-	}
-
+	// active defaults true; an explicit IsActive substitutes the value —
+	// the filter always applies, so it binds as a plain parameter.
 	active := true
 	if f.IsActive != nil {
 		active = *f.IsActive
-	}
-
-	conditions = append(conditions, fmt.Sprintf("hg.is_active = $%d", argIdx))
-	args = append(args, active)
-	argIdx++
-
-	if f.DestSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("hg.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestSpaceID)
-		argIdx++
-	}
-
-	if f.CitySpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("hg.city_space_id = $%d", argIdx))
-		args = append(args, f.CitySpaceID)
-		argIdx++
-	}
-
-	if f.AccommodationType != "" {
-		conditions = append(conditions, fmt.Sprintf("hg.accommodation_type = $%d", argIdx))
-		args = append(args, f.AccommodationType)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
 	}
 
 	limit := f.Limit
@@ -249,69 +231,43 @@ func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow,
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT hg.id, hg.destination_space_id, hg.city_space_id,
-       hg.accommodation_type, hg.search_platforms, hg.landlord_requirements,
-       hg.rent_ranges, hg.scam_categories, hg.tips, hg.status, hg.is_active,
-       hg.ai_generated, hg.ai_model, hg.ai_prompt_hash,
-       hg.hitl_reviewed_by, hg.hitl_reviewed_at, hg.hitl_review_notes,
-       hg.last_verified_at, hg.is_japabot_indexed,
-       hg.created_at, hg.updated_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       u.username AS reviewer_name
-FROM housing_guides hg
-LEFT JOIN spaces ds ON ds.id = hg.destination_space_id
-LEFT JOIN spaces cs ON cs.id = hg.city_space_id
-LEFT JOIN users u ON u.id = hg.hitl_reviewed_by
-WHERE %s
-ORDER BY hg.updated_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	params := gen.ListHousingGuidesParams{
+		Status:            f.Status,
+		Active:            active,
+		DestSpace:         f.DestSpaceID,
+		CitySpace:         f.CitySpaceID,
+		AccommodationType: f.AccommodationType,
+		LimitRows:         limit,
+		OffsetRows:        offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).ListHousingGuides(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("housingguide: list guides: %w", err)
 	}
-	defer rows.Close()
 
-	var out []GuideRow
-
-	for rows.Next() {
-		var r GuideRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.CitySpaceID,
-			&r.AccommodationType, &r.SearchPlatforms, &r.LandlordRequirements,
-			&r.RentRanges, &r.ScamCategories, &r.Tips, &r.Status, &r.IsActive,
-			&r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.LastVerifiedAt, &r.IsJapabotIndexed,
-			&r.CreatedAt, &r.UpdatedAt,
-			&r.DestSpaceName, &r.DestSpaceCode,
-			&r.CitySpaceName, &r.CitySpaceCode,
-			&r.ReviewerName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("housingguide: scan guide row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]GuideRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, guideRowFromFields(
+			row.ID, row.DestinationSpaceID, row.CitySpaceID,
+			row.AccommodationType, row.SearchPlatforms, row.LandlordRequirements,
+			row.RentRanges, row.ScamCategories, row.Tips, row.Status, row.IsActive,
+			row.AiGenerated, row.AiModel, row.AiPromptHash,
+			row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+			row.LastVerifiedAt, isJapabotIndexed(row.IsJapabotIndexed),
+			row.CreatedAt, row.UpdatedAt,
+			row.DestSpaceName, row.DestSpaceCode, row.CitySpaceName, row.CitySpaceCode, row.ReviewerName,
+		))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("housingguide: iterate guide rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM housing_guides hg
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountHousingGuides(ctx, gen.CountHousingGuidesParams{
+		Status:            params.Status,
+		Active:            params.Active,
+		DestSpace:         params.DestSpace,
+		CitySpace:         params.CitySpace,
+		AccommodationType: params.AccommodationType,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("housingguide: count guides: %w", err)
 	}
 
@@ -323,80 +279,50 @@ WHERE %s
 // must use GetPublishedGuideByID so drafts/ai_drafts stay invisible
 // (§97 precedent, geo-aware pattern "AI drafts must not be visible").
 func (s *Store) GetGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	const q = `
-SELECT hg.id, hg.destination_space_id, hg.city_space_id,
-       hg.accommodation_type, hg.search_platforms, hg.landlord_requirements,
-       hg.rent_ranges, hg.scam_categories, hg.tips, hg.status, hg.is_active,
-       hg.ai_generated, hg.ai_model, hg.ai_prompt_hash,
-       hg.hitl_reviewed_by, hg.hitl_reviewed_at, hg.hitl_review_notes,
-       hg.last_verified_at, hg.is_japabot_indexed,
-       hg.created_at, hg.updated_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       u.username AS reviewer_name
-FROM housing_guides hg
-LEFT JOIN spaces ds ON ds.id = hg.destination_space_id
-LEFT JOIN spaces cs ON cs.id = hg.city_space_id
-LEFT JOIN users u ON u.id = hg.hitl_reviewed_by
-WHERE hg.id = $1
-LIMIT 1
-`
+	row, err := gen.New(s.pool.Reader).GetHousingGuideByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return GuideRow{}, pgx.ErrNoRows
+		}
 
-	return s.scanGuideRow(ctx, q, id)
+		return GuideRow{}, fmt.Errorf("housingguide: scan guide row: %w", err)
+	}
+
+	return guideRowFromFields(
+		row.ID, row.DestinationSpaceID, row.CitySpaceID,
+		row.AccommodationType, row.SearchPlatforms, row.LandlordRequirements,
+		row.RentRanges, row.ScamCategories, row.Tips, row.Status, row.IsActive,
+		row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		row.LastVerifiedAt, isJapabotIndexed(row.IsJapabotIndexed),
+		row.CreatedAt, row.UpdatedAt,
+		row.DestSpaceName, row.DestSpaceCode, row.CitySpaceName, row.CitySpaceCode, row.ReviewerName,
+	), nil
 }
 
 // GetPublishedGuideByID returns a single PUBLISHED, ACTIVE housing guide
 // by id — the only read the public GET /housing-guide/:id handler may
 // use. Non-published rows resolve as pgx.ErrNoRows → 404.
 func (s *Store) GetPublishedGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	const q = `
-SELECT hg.id, hg.destination_space_id, hg.city_space_id,
-       hg.accommodation_type, hg.search_platforms, hg.landlord_requirements,
-       hg.rent_ranges, hg.scam_categories, hg.tips, hg.status, hg.is_active,
-       hg.ai_generated, hg.ai_model, hg.ai_prompt_hash,
-       hg.hitl_reviewed_by, hg.hitl_reviewed_at, hg.hitl_review_notes,
-       hg.last_verified_at, hg.is_japabot_indexed,
-       hg.created_at, hg.updated_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       u.username AS reviewer_name
-FROM housing_guides hg
-LEFT JOIN spaces ds ON ds.id = hg.destination_space_id
-LEFT JOIN spaces cs ON cs.id = hg.city_space_id
-LEFT JOIN users u ON u.id = hg.hitl_reviewed_by
-WHERE hg.id = $1
-  AND hg.status = 'published'
-  AND hg.is_active = true
-LIMIT 1
-`
-
-	return s.scanGuideRow(ctx, q, id)
-}
-
-func (s *Store) scanGuideRow(ctx context.Context, q string, id pgtype.UUID) (GuideRow, error) {
-	var r GuideRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.CitySpaceID,
-		&r.AccommodationType, &r.SearchPlatforms, &r.LandlordRequirements,
-		&r.RentRanges, &r.ScamCategories, &r.Tips, &r.Status, &r.IsActive,
-		&r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.LastVerifiedAt, &r.IsJapabotIndexed,
-		&r.CreatedAt, &r.UpdatedAt,
-		&r.DestSpaceName, &r.DestSpaceCode,
-		&r.CitySpaceName, &r.CitySpaceCode,
-		&r.ReviewerName,
-	)
+	row, err := gen.New(s.pool.Reader).GetPublishedHousingGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
 		}
 
-		return GuideRow{}, fmt.Errorf("housingguide: get guide by id: %w", err)
+		return GuideRow{}, fmt.Errorf("housingguide: scan guide row: %w", err)
 	}
 
-	return r, nil
+	return guideRowFromFields(
+		row.ID, row.DestinationSpaceID, row.CitySpaceID,
+		row.AccommodationType, row.SearchPlatforms, row.LandlordRequirements,
+		row.RentRanges, row.ScamCategories, row.Tips, row.Status, row.IsActive,
+		row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+		row.LastVerifiedAt, isJapabotIndexed(row.IsJapabotIndexed),
+		row.CreatedAt, row.UpdatedAt,
+		row.DestSpaceName, row.DestSpaceCode, row.CitySpaceName, row.CitySpaceCode, row.ReviewerName,
+	), nil
 }
 
 // CreateGuide inserts a new housing_guides row and returns the id of the
@@ -423,27 +349,24 @@ func (s *Store) CreateGuide(ctx context.Context, input CreateGuideInput) (pgtype
 	// destination × city × accommodation_type combination yields zero
 	// RETURNING rows, surfacing as pgx.ErrNoRows so callers can either
 	// claim the winner (editorial hook) or report a duplicate (admin).
-	const q = `
-INSERT INTO housing_guides (
-    destination_space_id, city_space_id, accommodation_type,
-    search_platforms, landlord_requirements, rent_ranges, scam_categories,
-    tips, status, is_active, ai_generated, ai_model, ai_prompt_hash,
-    last_verified_at, guide_id, hitl_review_notes
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULLIF($15,'')::uuid, $16)
-ON CONFLICT (destination_space_id, city_space_id, accommodation_type) DO NOTHING
-RETURNING id
-`
-
-	var id pgtype.UUID
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		input.DestinationSpaceID, input.CitySpaceID,
-		input.AccommodationType, searchPlatforms, input.LandlordRequirements,
-		rentRanges, input.ScamCategories, input.Tips, status,
-		input.IsActive, input.AIGenerated, input.AIModel, input.AIPromptHash,
-		input.LastVerifiedAt, uuidOrEmpty(input.GuideID), input.HITLReviewNotes,
-	).Scan(&id)
+	id, err := gen.New(s.pool.Writer).CreateHousingGuide(ctx, gen.CreateHousingGuideParams{
+		DestinationSpaceID:   input.DestinationSpaceID,
+		CitySpaceID:          input.CitySpaceID,
+		AccommodationType:    input.AccommodationType,
+		SearchPlatforms:      searchPlatforms,
+		LandlordRequirements: input.LandlordRequirements,
+		RentRanges:           rentRanges,
+		ScamCategories:       input.ScamCategories,
+		Tips:                 input.Tips,
+		Status:               status,
+		IsActive:             input.IsActive,
+		AiGenerated:          input.AIGenerated,
+		AiModel:              input.AIModel,
+		AiPromptHash:         input.AIPromptHash,
+		LastVerifiedAt:       input.LastVerifiedAt,
+		GuideText:            uuidOrEmpty(input.GuideID),
+		HitlReviewNotes:      input.HITLReviewNotes,
+	})
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("housingguide: create guide: %w", err)
 	}
@@ -454,113 +377,50 @@ RETURNING id
 // UpdateGuide updates the mutable fields on a housing_guides row. Only
 // the fields set on UpdateGuideInput are applied.
 func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, input UpdateGuideInput) error {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if input.DestinationSpaceID.Valid {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, input.DestinationSpaceID)
-		argIdx++
-	}
-
-	if input.ClearCitySpaceID {
-		sets = append(sets, "city_space_id = NULL")
-	} else if input.CitySpaceID.Valid {
-		sets = append(sets, fmt.Sprintf("city_space_id = $%d", argIdx))
-		args = append(args, input.CitySpaceID)
-		argIdx++
-	}
-
-	if input.AccommodationType != nil {
-		sets = append(sets, fmt.Sprintf("accommodation_type = $%d", argIdx))
-		args = append(args, *input.AccommodationType)
-		argIdx++
-	}
-
-	if input.SearchPlatforms != nil {
-		sets = append(sets, fmt.Sprintf("search_platforms = $%d", argIdx))
-		args = append(args, input.SearchPlatforms)
-		argIdx++
-	}
-
-	if input.LandlordRequirements != nil {
-		sets = append(sets, fmt.Sprintf("landlord_requirements = $%d", argIdx))
-		args = append(args, *input.LandlordRequirements)
-		argIdx++
-	}
-
-	if input.RentRanges != nil {
-		sets = append(sets, fmt.Sprintf("rent_ranges = $%d", argIdx))
-		args = append(args, input.RentRanges)
-		argIdx++
-	}
-
-	if input.ScamCategories != nil {
-		sets = append(sets, fmt.Sprintf("scam_categories = $%d", argIdx))
-		args = append(args, input.ScamCategories)
-		argIdx++
-	}
-
-	if input.Tips != nil {
-		sets = append(sets, fmt.Sprintf("tips = $%d", argIdx))
-		args = append(args, *input.Tips)
-		argIdx++
-	}
-
-	if input.Status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *input.Status)
-		argIdx++
-	}
-
-	if input.IsActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *input.IsActive)
-		argIdx++
-	}
-
-	if input.AIModel != nil {
-		sets = append(sets, fmt.Sprintf("ai_model = $%d", argIdx))
-		args = append(args, *input.AIModel)
-		argIdx++
-	}
-
-	if input.AIPromptHash != nil {
-		sets = append(sets, fmt.Sprintf("ai_prompt_hash = $%d", argIdx))
-		args = append(args, *input.AIPromptHash)
-		argIdx++
-	}
-
-	if input.LastVerifiedAt.Valid {
-		sets = append(sets, fmt.Sprintf("last_verified_at = $%d", argIdx))
-		args = append(args, input.LastVerifiedAt)
-		argIdx++
-	} else if input.ClearLastVerified {
-		sets = append(sets, "last_verified_at = NULL")
-	}
-
-	if len(sets) == 0 {
+	// The original builder returned without writing when nothing was set —
+	// the no-op shortcut is preserved so an empty patch neither bumps
+	// updated_at nor errors.
+	if !input.DestinationSpaceID.Valid && !input.ClearCitySpaceID && !input.CitySpaceID.Valid &&
+		input.AccommodationType == nil && input.SearchPlatforms == nil && input.LandlordRequirements == nil &&
+		input.RentRanges == nil && input.ScamCategories == nil && input.Tips == nil &&
+		input.Status == nil && input.IsActive == nil && input.AIModel == nil && input.AIPromptHash == nil &&
+		!input.LastVerifiedAt.Valid && !input.ClearLastVerified {
 		return nil
 	}
 
-	sets = append(sets, "updated_at = now()")
+	// Validity-as-set adapters: an invalid pgtype encodes NULL and rides
+	// the COALESCE arm exactly like an omitted SET clause; the valid value
+	// binds through. The tri-states are asymmetric by design — city clear
+	// wins over set, last_verified set wins over clear (the original
+	// if/else-if ordering, now embedded in the static CASE arms).
+	var lastVerified pgtype.Date
+	if input.LastVerifiedAt.Valid {
+		lastVerified = input.LastVerifiedAt
+	}
 
-	args = append(args, id)
-	q := fmt.Sprintf(`
-UPDATE housing_guides
-SET %s
-WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateHousingGuide(ctx, gen.UpdateHousingGuideParams{
+		DestinationSpaceID:   input.DestinationSpaceID,
+		ClearCity:            input.ClearCitySpaceID,
+		CitySpaceID:          input.CitySpaceID,
+		AccommodationType:    input.AccommodationType,
+		SearchPlatforms:      input.SearchPlatforms,
+		LandlordRequirements: input.LandlordRequirements,
+		RentRanges:           input.RentRanges,
+		ScamCategories:       input.ScamCategories,
+		Tips:                 input.Tips,
+		Status:               input.Status,
+		IsActive:             input.IsActive,
+		AiModel:              input.AIModel,
+		AiPromptHash:         input.AIPromptHash,
+		LastVerifiedAt:       lastVerified,
+		ClearVerified:        input.ClearLastVerified,
+		ID:                   id,
+	})
 	if err != nil {
 		return fmt.Errorf("housingguide: update guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -578,25 +438,16 @@ func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, no
 	// is_active=false) — approval must make the row publicly visible, and
 	// last_verified_at is stamped by the same act: HITL approval IS the
 	// content verification that ADR-104's freshness display reports.
-	const q = `
-UPDATE housing_guides
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'published',
-    is_active = true,
-    last_verified_at = CURRENT_DATE,
-    updated_at = now()
-WHERE id = $1
-  AND status != 'published'
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).ApproveHousingGuide(ctx, gen.ApproveHousingGuideParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("housingguide: approve guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -608,23 +459,16 @@ WHERE id = $1
 // from any non-published, non-rejected status (draft, ai_draft, pending)
 // per the ADR-088 lifecycle.
 func (s *Store) RejectGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	const q = `
-UPDATE housing_guides
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'rejected',
-    updated_at = now()
-WHERE id = $1
-  AND status IN ('draft', 'ai_draft', 'pending')
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).RejectHousingGuide(ctx, gen.RejectHousingGuideParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("housingguide: reject guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -646,53 +490,6 @@ type AdminListFilter struct {
 // AdminList returns all housing guides (any status) for the admin
 // management queue.
 func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]GuideRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("hg.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.AccommodationType != "" {
-		conditions = append(conditions, fmt.Sprintf("hg.accommodation_type = $%d", argIdx))
-		args = append(args, f.AccommodationType)
-		argIdx++
-	}
-
-	if f.DestSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("hg.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestSpaceID)
-		argIdx++
-	}
-
-	if f.CitySpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("hg.city_space_id = $%d", argIdx))
-		args = append(args, f.CitySpaceID)
-		argIdx++
-	}
-
-	if f.IsActive != nil {
-		conditions = append(conditions, fmt.Sprintf("hg.is_active = $%d", argIdx))
-		args = append(args, *f.IsActive)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("(hg.tips ILIKE $%d OR hg.landlord_requirements ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
@@ -707,69 +504,45 @@ func (s *Store) AdminList(ctx context.Context, f AdminListFilter) ([]GuideRow, i
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT hg.id, hg.destination_space_id, hg.city_space_id,
-       hg.accommodation_type, hg.search_platforms, hg.landlord_requirements,
-       hg.rent_ranges, hg.scam_categories, hg.tips, hg.status, hg.is_active,
-       hg.ai_generated, hg.ai_model, hg.ai_prompt_hash,
-       hg.hitl_reviewed_by, hg.hitl_reviewed_at, hg.hitl_review_notes,
-       hg.last_verified_at, hg.is_japabot_indexed,
-       hg.created_at, hg.updated_at,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       cs.name AS city_space_name, cs.geo_code AS city_space_code,
-       u.username AS reviewer_name
-FROM housing_guides hg
-LEFT JOIN spaces ds ON ds.id = hg.destination_space_id
-LEFT JOIN spaces cs ON cs.id = hg.city_space_id
-LEFT JOIN users u ON u.id = hg.hitl_reviewed_by
-WHERE %s
-ORDER BY hg.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
+	params := gen.AdminListHousingGuidesParams{
+		Status:            f.Status,
+		AccommodationType: f.AccommodationType,
+		DestSpace:         f.DestSpaceID,
+		CitySpace:         f.CitySpaceID,
+		IsActive:          f.IsActive,
+		Q:                 f.Q,
+		LimitRows:         limit,
+		OffsetRows:        offset,
+	}
 
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListHousingGuides(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("housingguide: admin list guides: %w", err)
 	}
-	defer rows.Close()
 
-	var out []GuideRow
-
-	for rows.Next() {
-		var r GuideRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.CitySpaceID,
-			&r.AccommodationType, &r.SearchPlatforms, &r.LandlordRequirements,
-			&r.RentRanges, &r.ScamCategories, &r.Tips, &r.Status, &r.IsActive,
-			&r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-			&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-			&r.LastVerifiedAt, &r.IsJapabotIndexed,
-			&r.CreatedAt, &r.UpdatedAt,
-			&r.DestSpaceName, &r.DestSpaceCode,
-			&r.CitySpaceName, &r.CitySpaceCode,
-			&r.ReviewerName,
-		); err != nil {
-			return nil, 0, fmt.Errorf("housingguide: admin scan guide row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]GuideRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, guideRowFromFields(
+			row.ID, row.DestinationSpaceID, row.CitySpaceID,
+			row.AccommodationType, row.SearchPlatforms, row.LandlordRequirements,
+			row.RentRanges, row.ScamCategories, row.Tips, row.Status, row.IsActive,
+			row.AiGenerated, row.AiModel, row.AiPromptHash,
+			row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes,
+			row.LastVerifiedAt, isJapabotIndexed(row.IsJapabotIndexed),
+			row.CreatedAt, row.UpdatedAt,
+			row.DestSpaceName, row.DestSpaceCode, row.CitySpaceName, row.CitySpaceCode, row.ReviewerName,
+		))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("housingguide: admin iterate guide rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM housing_guides hg
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAdminHousingGuides(ctx, gen.CountAdminHousingGuidesParams{
+		Status:            params.Status,
+		AccommodationType: params.AccommodationType,
+		DestSpace:         params.DestSpace,
+		CitySpace:         params.CitySpace,
+		IsActive:          params.IsActive,
+		Q:                 params.Q,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("housingguide: admin count guides: %w", err)
 	}
 
@@ -788,17 +561,8 @@ WHERE %s
 // content row (conventions/guide-tool-binding.md precedence step 1).
 // Returns pgx.ErrNoRows when nothing is canonically bound.
 func (s *Store) PublishedGuideIDForContent(ctx context.Context, contentID pgtype.UUID) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM housing_guides
-WHERE guide_id = $1
-  AND status = 'published'
-  AND is_active = true
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).HousingPublishedGuideIDForContent(ctx, contentID)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -809,17 +573,8 @@ LIMIT 1
 // geo_code (case-insensitive) — the reverse of the /geo/countries list
 // the editorial guide fields are sourced from.
 func (s *Store) SpaceIDByCountryGeoCode(ctx context.Context, geoCode string) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM spaces
-WHERE level = 'country'
-  AND UPPER(geo_code) = UPPER($1)
-  AND deleted_at IS NULL
-ORDER BY created_at, id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, geoCode).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).HousingSpaceIDByCountryGeoCode(ctx, geoCode)
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -832,19 +587,11 @@ LIMIT 1
 // parent's parent is. Returns pgx.ErrNoRows when no city matches — the
 // caller treats that as a country-level guide (NULL city_space_id).
 func (s *Store) CitySpaceIDByName(ctx context.Context, destSpaceID pgtype.UUID, name string) (pgtype.UUID, error) {
-	const q = `
-SELECT c.id FROM spaces c
-LEFT JOIN spaces p ON p.id = c.parent_id
-WHERE c.level = 'city'
-  AND LOWER(BTRIM(c.name)) = LOWER(BTRIM($2))
-  AND c.deleted_at IS NULL
-  AND (c.parent_id = $1 OR p.parent_id = $1)
-ORDER BY c.created_at, c.id
-LIMIT 1
-`
-
-	var id pgtype.UUID
-	if err := s.pool.Reader.QueryRow(ctx, q, destSpaceID, name).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Reader).HousingCitySpaceIDByName(ctx, gen.HousingCitySpaceIDByNameParams{
+		Name:      name,
+		DestSpace: destSpaceID,
+	})
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -858,22 +605,17 @@ LIMIT 1
 // city is part of the key (country-level guide). Read off Writer: this
 // feeds a write decision. Returns pgx.ErrNoRows when no guide matches.
 func (s *Store) GuideIDForCombination(ctx context.Context, destSpaceID, citySpaceID pgtype.UUID, accommodationType string) (pgtype.UUID, error) {
-	const q = `
-SELECT id FROM housing_guides
-WHERE destination_space_id = $1
-  AND city_space_id IS NOT DISTINCT FROM $2
-  AND COALESCE(accommodation_type, '') = COALESCE($3, '')
-ORDER BY created_at, id
-LIMIT 1
-`
-
 	var typeArg *string
 	if accommodationType != "" {
 		typeArg = &accommodationType
 	}
 
-	var id pgtype.UUID
-	if err := s.pool.Writer.QueryRow(ctx, q, destSpaceID, citySpaceID, typeArg).Scan(&id); err != nil {
+	id, err := gen.New(s.pool.Writer).HousingGuideIDForCombination(ctx, gen.HousingGuideIDForCombinationParams{
+		DestSpace:         destSpaceID,
+		CitySpace:         citySpaceID,
+		AccommodationType: typeArg,
+	})
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -902,25 +644,21 @@ func (s *Store) LinkGuideToContent(ctx context.Context, guideID, contentID pgtyp
 	// attestation, ECA, and credential (conventions/guide-tool-binding.md);
 	// the new content still carries its explicit mirror for fallback
 	// resolution, so neither claimant loses its deep link.
-	cmd, err := tx.Exec(ctx, `
-		UPDATE housing_guides
-		SET guide_id = COALESCE(guide_id, $2), updated_at = now()
-		WHERE id = $1`, guideID, contentID)
+	cmd, err := gen.New(tx).LinkHousingGuideContentID(ctx, gen.LinkHousingGuideContentIDParams{
+		ContentID: contentID,
+		GuideID:   guideID,
+	})
 	if err != nil {
 		return fmt.Errorf("housingguide: link guide to content: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE contents
-		SET field_values = COALESCE(field_values, '{}'::jsonb) || jsonb_build_object('guide_id', $2::text),
-		    updated_at = now()
-		WHERE id = $1
-		  AND content_type = 'guide'
-		  AND guide_category = 'accommodation'
-		  AND deleted_at IS NULL`, contentID, guideID.String()); err != nil {
+	if err := gen.New(tx).BackfillHousingGuideContentMirror(ctx, gen.BackfillHousingGuideContentMirrorParams{
+		GuideText: guideID.String(),
+		ContentID: contentID,
+	}); err != nil {
 		return fmt.Errorf("housingguide: backfill guide guide_id: %w", err)
 	}
 
@@ -944,13 +682,15 @@ func (s *Store) GuideSlugForGuide(ctx context.Context, g GuideRow) (string, erro
 	}
 
 	var destGeo, cityName *string
-	if err := s.pool.Reader.QueryRow(ctx, `
-		SELECT geo_code FROM spaces WHERE id = $1`, g.DestinationSpaceID).Scan(&destGeo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if geo, err := gen.New(s.pool.Reader).HousingSpaceGeoCode(ctx, g.DestinationSpaceID); err == nil {
+		destGeo = geo
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return "", fmt.Errorf("housingguide: dest geo lookup: %w", err)
 	}
 	if g.CitySpaceID.Valid {
-		if err := s.pool.Reader.QueryRow(ctx, `
-			SELECT name FROM spaces WHERE id = $1`, g.CitySpaceID).Scan(&cityName); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if nm, err := gen.New(s.pool.Reader).HousingSpaceCityName(ctx, g.CitySpaceID); err == nil {
+			cityName = &nm
+		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return "", fmt.Errorf("housingguide: city name lookup: %w", err)
 		}
 	}
@@ -961,30 +701,12 @@ func (s *Store) GuideSlugForGuide(ctx context.Context, g GuideRow) (string, erro
 	// accommodation_type on either side means "not type-scoped" and only
 	// matches the same emptiness — an editorial guide typed 'flatshare'
 	// must not claim the generic country guide.
-	const q = `
-SELECT c.slug FROM contents c
-WHERE c.content_type = 'guide'
-  AND c.guide_category = 'accommodation'
-  AND c.status = 'published'
-  AND c.deleted_at IS NULL
-  AND (
-      c.field_values->>'guide_id' = $1
-      OR c.id = (SELECT guide_id FROM housing_guides WHERE id = $1::uuid)
-      OR (
-          COALESCE(BTRIM(c.field_values->>'guide_id'), '') = ''
-          AND UPPER(c.field_values->>'destination_country') = UPPER($2::text)
-          AND LOWER(COALESCE(BTRIM(c.field_values->>'city'), '')) = LOWER(COALESCE($3::text, ''))
-          AND LOWER(COALESCE(BTRIM(c.field_values->>'accommodation_type'), '')) = LOWER(COALESCE($4::text, ''))
-      )
-  )
-ORDER BY (c.id = (SELECT guide_id FROM housing_guides WHERE id = $1::uuid)) DESC,
-         (c.field_values->>'guide_id' = $1) DESC,
-         c.created_at, c.id
-LIMIT 1
-`
-
-	var slug string
-	err := s.pool.Reader.QueryRow(ctx, q, g.ID.String(), destGeo, cityName, g.AccommodationType).Scan(&slug)
+	slug, err := gen.New(s.pool.Reader).HousingGuideSlugForGuide(ctx, gen.HousingGuideSlugForGuideParams{
+		GuideText:         g.ID.String(),
+		DestGeo:           destGeo,
+		CityName:          cityName,
+		AccommodationType: g.AccommodationType,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
