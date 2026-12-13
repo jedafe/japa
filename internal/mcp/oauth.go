@@ -185,12 +185,14 @@ func NewOAuthStore(db *pgxpool.Pool) OAuthStore {
 }
 
 func (s *oauthPGXStore) CreateClient(ctx context.Context, c OAuthClient) error {
-	_, err := s.db.Exec(ctx, `
-		INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, scopes, token_endpoint_auth_method)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, c.ClientID, c.ClientName, c.RedirectURIs, c.GrantTypes, c.Scopes, c.TokenEndpointAuthMethod)
-
-	return err
+	return gen.New(s.db).InsertOAuthClient(ctx, gen.InsertOAuthClientParams{
+		ClientID:                c.ClientID,
+		ClientName:              c.ClientName,
+		RedirectUris:            c.RedirectURIs,
+		GrantTypes:              c.GrantTypes,
+		Scopes:                  c.Scopes,
+		TokenEndpointAuthMethod: c.TokenEndpointAuthMethod,
+	})
 }
 
 func (s *oauthPGXStore) CountClients(ctx context.Context) (int64, error) {
@@ -200,38 +202,56 @@ func (s *oauthPGXStore) CountClients(ctx context.Context) (int64, error) {
 func (s *oauthPGXStore) GetClientByClientID(ctx context.Context, clientID string) (*OAuthClient, error) {
 	var c OAuthClient
 
-	err := s.db.QueryRow(ctx, `
-		SELECT id, client_id, client_name, redirect_uris, grant_types, scopes, token_endpoint_auth_method, created_at
-		FROM oauth_clients WHERE client_id = $1
-	`, clientID).Scan(&c.ID, &c.ClientID, &c.ClientName, &c.RedirectURIs, &c.GrantTypes, &c.Scopes, &c.TokenEndpointAuthMethod, &c.CreatedAt)
+	row, err := gen.New(s.db).GetOAuthClientByClientID(ctx, clientID)
 	if err != nil {
 		return nil, err
+	}
+	c = OAuthClient{
+		ID:                      row.ID,
+		ClientID:                row.ClientID,
+		ClientName:              row.ClientName,
+		RedirectURIs:            row.RedirectUris,
+		GrantTypes:              row.GrantTypes,
+		Scopes:                  row.Scopes,
+		TokenEndpointAuthMethod: row.TokenEndpointAuthMethod,
+		CreatedAt:               row.CreatedAt,
 	}
 
 	return &c, nil
 }
 
 func (s *oauthPGXStore) CreateAuthorizationCode(ctx context.Context, codeHash string, c OAuthAuthorizationCode) error {
-	_, err := s.db.Exec(ctx, `
-		INSERT INTO oauth_authorization_codes
-		    (code_hash, client_id, user_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, codeHash, c.ClientID, c.UserID, c.RedirectURI, c.Scope, c.CodeChallenge, c.CodeChallengeMethod, c.ExpiresAt)
-
-	return err
+	return gen.New(s.db).InsertOAuthAuthorizationCode(ctx, gen.InsertOAuthAuthorizationCodeParams{
+		CodeHash:            codeHash,
+		ClientID:            c.ClientID,
+		UserID:              c.UserID,
+		RedirectUri:         c.RedirectURI,
+		Scope:               c.Scope,
+		CodeChallenge:       c.CodeChallenge,
+		CodeChallengeMethod: c.CodeChallengeMethod,
+		ExpiresAt:           c.ExpiresAt,
+	})
 }
 
 func (s *oauthPGXStore) ConsumeAuthorizationCode(ctx context.Context, codeHash, clientID string) (*OAuthAuthorizationCode, error) {
 	var c OAuthAuthorizationCode
 
-	err := s.db.QueryRow(ctx, `
-		UPDATE oauth_authorization_codes
-		SET used_at = now()
-		WHERE code_hash = $1 AND client_id = $2 AND used_at IS NULL AND expires_at > now()
-		RETURNING id, client_id, user_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at
-	`, codeHash, clientID).Scan(&c.ID, &c.ClientID, &c.UserID, &c.RedirectURI, &c.Scope, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt)
+	row, err := gen.New(s.db).ConsumeOAuthAuthorizationCode(ctx, gen.ConsumeOAuthAuthorizationCodeParams{
+		CodeHash: codeHash,
+		ClientID: clientID,
+	})
 	if err != nil {
 		return nil, err
+	}
+	c = OAuthAuthorizationCode{
+		ID:                  row.ID,
+		ClientID:            row.ClientID,
+		UserID:              row.UserID,
+		RedirectURI:         row.RedirectUri,
+		Scope:               row.Scope,
+		CodeChallenge:       row.CodeChallenge,
+		CodeChallengeMethod: row.CodeChallengeMethod,
+		ExpiresAt:           row.ExpiresAt,
 	}
 
 	return &c, nil
@@ -244,19 +264,26 @@ func (s *oauthPGXStore) CreateTokenPair(ctx context.Context, accessHash string, 
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO oauth_tokens (token_hash, client_id, user_id, scope, token_type, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, accessHash, access.ClientID, access.UserID, access.Scope, "access", access.ExpiresAt); err != nil {
+	if err := gen.New(tx).InsertOAuthToken(ctx, gen.InsertOAuthTokenParams{
+		TokenHash: accessHash,
+		ClientID:  access.ClientID,
+		UserID:    access.UserID,
+		Scope:     access.Scope,
+		TokenType: "access",
+		ExpiresAt: access.ExpiresAt,
+	}); err != nil {
 		return pgtype.UUID{}, err
 	}
 
-	var refreshID pgtype.UUID
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO oauth_tokens (token_hash, client_id, user_id, scope, token_type, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id
-	`, refreshHash, refresh.ClientID, refresh.UserID, refresh.Scope, "refresh", refresh.ExpiresAt).Scan(&refreshID); err != nil {
+	refreshID, err := gen.New(tx).InsertOAuthTokenReturningID(ctx, gen.InsertOAuthTokenReturningIDParams{
+		TokenHash: refreshHash,
+		ClientID:  refresh.ClientID,
+		UserID:    refresh.UserID,
+		Scope:     refresh.Scope,
+		TokenType: "refresh",
+		ExpiresAt: refresh.ExpiresAt,
+	})
+	if err != nil {
 		return pgtype.UUID{}, err
 	}
 
@@ -272,13 +299,21 @@ func (s *oauthPGXStore) GetTokenByHash(ctx context.Context, tokenType, tokenHash
 
 	var revoked pgtype.Timestamptz
 
-	err := s.db.QueryRow(ctx, `
-		SELECT id, client_id, user_id, scope, token_type, expires_at, revoked_at
-		FROM oauth_tokens
-		WHERE token_hash = $1 AND token_type = $2
-	`, tokenHash, tokenType).Scan(&t.ID, &t.ClientID, &t.UserID, &t.Scope, &t.TokenType, &t.ExpiresAt, &revoked)
+	row, err := gen.New(s.db).GetOAuthTokenByHash(ctx, gen.GetOAuthTokenByHashParams{
+		TokenHash: tokenHash,
+		TokenType: tokenType,
+	})
 	if err != nil {
 		return nil, err
+	}
+	revoked = row.RevokedAt
+	t = OAuthToken{
+		ID:        row.ID,
+		ClientID:  row.ClientID,
+		UserID:    row.UserID,
+		Scope:     row.Scope,
+		TokenType: row.TokenType,
+		ExpiresAt: row.ExpiresAt,
 	}
 
 	if revoked.Valid {
@@ -293,14 +328,18 @@ func (s *oauthPGXStore) ConsumeRefreshToken(ctx context.Context, tokenHash strin
 
 	var revoked pgtype.Timestamptz
 
-	err := s.db.QueryRow(ctx, `
-		UPDATE oauth_tokens
-		SET revoked_at = now()
-		WHERE token_hash = $1 AND token_type = 'refresh' AND revoked_at IS NULL
-		RETURNING id, client_id, user_id, scope, token_type, expires_at, revoked_at
-	`, tokenHash).Scan(&t.ID, &t.ClientID, &t.UserID, &t.Scope, &t.TokenType, &t.ExpiresAt, &revoked)
+	row, err := gen.New(s.db).ConsumeOAuthRefreshToken(ctx, tokenHash)
 	if err != nil {
 		return nil, err
+	}
+	revoked = row.RevokedAt
+	t = OAuthToken{
+		ID:        row.ID,
+		ClientID:  row.ClientID,
+		UserID:    row.UserID,
+		Scope:     row.Scope,
+		TokenType: row.TokenType,
+		ExpiresAt: row.ExpiresAt,
 	}
 
 	if revoked.Valid {
@@ -311,48 +350,32 @@ func (s *oauthPGXStore) ConsumeRefreshToken(ctx context.Context, tokenHash strin
 }
 
 func (s *oauthPGXStore) RevokeTokenByHash(ctx context.Context, tokenHash string) error {
-	_, err := s.db.Exec(ctx, `
-		UPDATE oauth_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL
-	`, tokenHash)
-
-	return err
+	return gen.New(s.db).RevokeOAuthTokenByHash(ctx, tokenHash)
 }
 
 func (s *oauthPGXStore) RevokeTokenFamily(ctx context.Context, clientID string, userID pgtype.UUID) error {
-	_, err := s.db.Exec(ctx, `
-		UPDATE oauth_tokens SET revoked_at = now()
-		WHERE client_id = $1 AND user_id = $2 AND revoked_at IS NULL
-	`, clientID, userID)
-
-	return err
+	return gen.New(s.db).RevokeOAuthTokenFamily(ctx, gen.RevokeOAuthTokenFamilyParams{
+		ClientID: clientID,
+		UserID:   userID,
+	})
 }
 
 func (s *oauthPGXStore) ListUserGrants(ctx context.Context, userID pgtype.UUID) ([]OAuthGrant, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT t.client_id, c.client_name,
-		       array_agg(t.scope) AS scope_rows,
-		       min(t.created_at) AS first_granted_at,
-		       max(t.created_at) AS last_granted_at
-		FROM oauth_tokens t
-		JOIN oauth_clients c ON c.client_id = t.client_id
-		WHERE t.user_id = $1 AND t.revoked_at IS NULL AND t.expires_at > now()
-		GROUP BY t.client_id, c.client_name
-		ORDER BY last_granted_at DESC
-	`, userID)
+	rows, err := gen.New(s.db).ListOAuthUserGrants(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var out []OAuthGrant
 
-	for rows.Next() {
+	for _, row := range rows {
 		var g OAuthGrant
 
-		var scopeRows []string
-		if err := rows.Scan(&g.ClientID, &g.ClientName, &scopeRows, &g.FirstGrantedAt, &g.LastGrantedAt); err != nil {
-			return nil, err
-		}
+		scopeRows := row.ScopeRows
+		g.ClientID = row.ClientID
+		g.ClientName = row.ClientName
+		g.FirstGrantedAt = row.FirstGrantedAt
+		g.LastGrantedAt = row.LastGrantedAt
 		// Each token row carries a space-separated scope string; the grant's
 		// scope set is the deduped union across the family's rows.
 		set := map[string]struct{}{}
@@ -371,15 +394,14 @@ func (s *oauthPGXStore) ListUserGrants(ctx context.Context, userID pgtype.UUID) 
 		out = append(out, g)
 	}
 
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *oauthPGXStore) MarkTokenReplaced(ctx context.Context, oldID, newID pgtype.UUID) error {
-	_, err := s.db.Exec(ctx, `
-		UPDATE oauth_tokens SET replaced_by = $2 WHERE id = $1
-	`, oldID, newID)
-
-	return err
+	return gen.New(s.db).MarkOAuthTokenReplaced(ctx, gen.MarkOAuthTokenReplacedParams{
+		ReplacedBy: newID,
+		ID:         oldID,
+	})
 }
 
 func (s *oauthPGXStore) AuditOAuthEvent(ctx context.Context, action string, actorUserID pgtype.UUID, metadata map[string]any, ip string) error {
@@ -388,22 +410,17 @@ func (s *oauthPGXStore) AuditOAuthEvent(ctx context.Context, action string, acto
 		payload = []byte("{}")
 	}
 
-	var actor any
-	if actorUserID.Valid {
-		actor = actorUserID
-	}
-
-	var ipArg any
+	var ipArg *string
 	if ip != "" {
-		ipArg = ip
+		ipArg = &ip
 	}
 
-	_, err = s.db.Exec(ctx, `
-		INSERT INTO audit_logs (actor_user_id, action_type, target_type, metadata, ip_address)
-		VALUES ($1, $2, 'oauth', $3::jsonb, $4::inet)
-	`, actor, action, string(payload), ipArg)
-
-	return err
+	return gen.New(s.db).InsertOAuthAuditLog(ctx, gen.InsertOAuthAuditLogParams{
+		ActorUserID: actorUserID,
+		ActionType:  action,
+		Metadata:    payload,
+		IpAddress:   ipArg,
+	})
 }
 
 func (s *oauthPGXStore) GetUserIdentity(ctx context.Context, userID pgtype.UUID) (*OAuthUserIdentity, error) {
@@ -411,15 +428,16 @@ func (s *oauthPGXStore) GetUserIdentity(ctx context.Context, userID pgtype.UUID)
 
 	var emailVerifiedAt pgtype.Timestamptz
 
-	err := s.db.QueryRow(ctx, `
-		SELECT u.id, u.email, u.username, u.email_verified_at, up.display_name, up.avatar_url
-		FROM users u
-		LEFT JOIN user_profiles up ON up.user_id = u.id
-		WHERE u.id = $1
-	`, userID).Scan(&id.UserID, &id.Email, &id.Username, &emailVerifiedAt, &id.DisplayName, &id.AvatarURL)
+	row, err := gen.New(s.db).GetOAuthUserIdentity(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
+	id.UserID = row.ID
+	id.Email = row.Email
+	id.Username = row.Username
+	emailVerifiedAt = row.EmailVerifiedAt
+	id.DisplayName = row.DisplayName
+	id.AvatarURL = row.AvatarUrl
 
 	id.EmailVerified = emailVerifiedAt.Valid
 
