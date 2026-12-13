@@ -768,28 +768,26 @@ func (s *Service) updateFollowerCount(ctx context.Context, entityType string, en
 // for a non-existent entity. Returns ErrEntityNotFound when the entity does
 // not exist.
 func (s *Service) validateEntityExists(ctx context.Context, entityType string, entityID pgtype.UUID) error {
-	var existsQuery string
+	var exists bool
+	var err error
 
 	switch entityType {
 	case EntityTypeUser:
 		// Only active users are followable — following a deactivated/banned
 		// account would create a ghost edge invisible in lists but counted.
-		existsQuery = "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND status = 'active')"
+		exists, err = gen.New(s.db.Reader).FollowableUserExists(ctx, entityID)
 	case EntityTypeSpace:
-		existsQuery = "SELECT EXISTS(SELECT 1 FROM spaces WHERE id = $1 AND deleted_at IS NULL)"
+		exists, err = gen.New(s.db.Reader).FollowableSpaceExists(ctx, entityID)
 	case EntityTypeTag:
-		existsQuery = "SELECT EXISTS(SELECT 1 FROM tags WHERE id = $1)"
+		exists, err = gen.New(s.db.Reader).FollowableTagExists(ctx, entityID)
 	case EntityTypeOrganization:
-		existsQuery = "SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1 AND deleted_at IS NULL)"
+		exists, err = gen.New(s.db.Reader).FollowableOrganizationExists(ctx, entityID)
 	case EntityTypeSource:
-		existsQuery = "SELECT EXISTS(SELECT 1 FROM intel_sources WHERE id = $1)"
+		exists, err = gen.New(s.db.Reader).FollowableSourceExists(ctx, entityID)
 	default:
 		return fmt.Errorf("invalid entity type: %s", entityType)
 	}
 
-	var exists bool
-
-	err := s.db.Reader.QueryRow(ctx, existsQuery, entityID).Scan(&exists)
 	if err != nil {
 		return fmt.Errorf("checking entity existence: %w", err)
 	}
@@ -805,40 +803,27 @@ func (s *Service) validateEntityExists(ctx context.Context, entityType string, e
 // UPDATE via the provided DBTX (a pgx.Tx or pgxpool.Pool). This ensures the
 // count update is atomic with the follow row toggle (H1).
 func (s *Service) updateFollowerCountTx(ctx context.Context, db gen.DBTX, entityType string, entityID pgtype.UUID, delta int32) error {
+	params := gen.BumpUserFollowerCountParams{Delta: delta, ID: entityID}
+
 	switch entityType {
 	case EntityTypeUser:
-		_, err := db.Exec(ctx,
-			"UPDATE users SET follower_count = GREATEST(0, follower_count + $1) WHERE id = $2",
-			delta, entityID)
-		if err != nil {
+		if err := gen.New(db).BumpUserFollowerCount(ctx, params); err != nil {
 			return fmt.Errorf("updating follower count on users: %w", err)
 		}
 	case EntityTypeSpace:
-		_, err := db.Exec(ctx,
-			"UPDATE spaces SET follower_count = GREATEST(0, follower_count + $1) WHERE id = $2",
-			delta, entityID)
-		if err != nil {
+		if err := gen.New(db).BumpSpaceFollowerCount(ctx, gen.BumpSpaceFollowerCountParams(params)); err != nil {
 			return fmt.Errorf("updating follower count on spaces: %w", err)
 		}
 	case EntityTypeTag:
-		_, err := db.Exec(ctx,
-			"UPDATE tags SET follower_count = GREATEST(0, follower_count + $1) WHERE id = $2",
-			delta, entityID)
-		if err != nil {
+		if err := gen.New(db).BumpTagFollowerCount(ctx, gen.BumpTagFollowerCountParams(params)); err != nil {
 			return fmt.Errorf("updating follower count on tags: %w", err)
 		}
 	case EntityTypeOrganization:
-		_, err := db.Exec(ctx,
-			"UPDATE organizations SET follower_count = GREATEST(0, follower_count + $1) WHERE id = $2",
-			delta, entityID)
-		if err != nil {
+		if err := gen.New(db).BumpOrganizationFollowerCount(ctx, gen.BumpOrganizationFollowerCountParams(params)); err != nil {
 			return fmt.Errorf("updating follower count on organizations: %w", err)
 		}
 	case EntityTypeSource:
-		_, err := db.Exec(ctx,
-			"UPDATE intel_sources SET follower_count = GREATEST(0, follower_count + $1) WHERE id = $2",
-			delta, entityID)
-		if err != nil {
+		if err := gen.New(db).BumpSourceFollowerCount(ctx, gen.BumpSourceFollowerCountParams(params)); err != nil {
 			return fmt.Errorf("updating follower count on intel_sources: %w", err)
 		}
 	default:
