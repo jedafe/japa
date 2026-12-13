@@ -11,6 +11,244 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const adminCountStories = `-- name: AdminCountStories :one
+SELECT COUNT(*) FROM contents c
+JOIN story_meta sm ON sm.content_id = c.id
+WHERE c.content_type = 'story'
+  AND ($1::text = 'only' AND c.deleted_at IS NOT NULL
+       OR $1::text = 'all'
+       OR ($1::text <> 'only' AND $1::text <> 'all' AND c.deleted_at IS NULL))
+  AND ($2::text = '' OR c.status = $2)
+  AND ($3::boolean IS NULL OR sm.verified = $3)
+  AND ($4::text = '' OR c.title ILIKE '%' || $4 || '%')
+  AND ($5::uuid IS NULL OR sm.destination_space_id = $5)
+`
+
+type AdminCountStoriesParams struct {
+	Deleted     string      `json:"deleted"`
+	Status      string      `json:"status"`
+	Verified    *bool       `json:"verified"`
+	Q           string      `json:"q"`
+	DestSpaceID pgtype.UUID `json:"dest_space_id"`
+}
+
+func (q *Queries) AdminCountStories(ctx context.Context, arg AdminCountStoriesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, adminCountStories,
+		arg.Deleted,
+		arg.Status,
+		arg.Verified,
+		arg.Q,
+		arg.DestSpaceID,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const adminListStories = `-- name: AdminListStories :many
+SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
+       c.status, c.visibility, c.view_count, c.comment_count,
+       c.published_at, c.created_at, c.updated_at,
+       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
+       sm.relocation_year, sm.visa_category, sm.profession,
+       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type
+FROM contents c
+JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN spaces os ON os.id = sm.origin_space_id
+JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+WHERE c.content_type = 'story'
+  AND ($1::text = 'only' AND c.deleted_at IS NOT NULL
+       OR $1::text = 'all'
+       OR ($1::text <> 'only' AND $1::text <> 'all' AND c.deleted_at IS NULL))
+  AND ($2::text = '' OR c.status = $2)
+  AND ($3::boolean IS NULL OR sm.verified = $3)
+  AND ($4::text = '' OR c.title ILIKE '%' || $4 || '%')
+  AND ($5::uuid IS NULL OR sm.destination_space_id = $5)
+ORDER BY
+  CASE WHEN $6::text = 'oldest' THEN c.created_at END ASC,
+  CASE WHEN $6::text = 'title' THEN c.title END ASC,
+  CASE WHEN $6::text <> 'oldest' AND $6::text <> 'title' THEN c.created_at END DESC
+LIMIT $8 OFFSET $7
+`
+
+type AdminListStoriesParams struct {
+	Deleted     string      `json:"deleted"`
+	Status      string      `json:"status"`
+	Verified    *bool       `json:"verified"`
+	Q           string      `json:"q"`
+	DestSpaceID pgtype.UUID `json:"dest_space_id"`
+	SortKey     string      `json:"sort_key"`
+	OffsetRows  int32       `json:"offset_rows"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+type AdminListStoriesRow struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AuthorID               pgtype.UUID        `json:"author_id"`
+	Title                  string             `json:"title"`
+	Slug                   string             `json:"slug"`
+	Body                   string             `json:"body"`
+	BodyHtml               string             `json:"body_html"`
+	Status                 string             `json:"status"`
+	Visibility             string             `json:"visibility"`
+	ViewCount              int32              `json:"view_count"`
+	CommentCount           int32              `json:"comment_count"`
+	PublishedAt            pgtype.Timestamptz `json:"published_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	OriginSpaceID          pgtype.UUID        `json:"origin_space_id"`
+	OriginSpaceName        *string            `json:"origin_space_name"`
+	OriginSpaceCode        *string            `json:"origin_space_code"`
+	DestinationSpaceID     pgtype.UUID        `json:"destination_space_id"`
+	DestSpaceName          string             `json:"dest_space_name"`
+	DestSpaceCode          *string            `json:"dest_space_code"`
+	DestSpaceSlug          string             `json:"dest_space_slug"`
+	RelocationYear         *int16             `json:"relocation_year"`
+	VisaCategory           *string            `json:"visa_category"`
+	Profession             *string            `json:"profession"`
+	BiggestChallenge       *string            `json:"biggest_challenge"`
+	MostUsefulResource     *string            `json:"most_useful_resource"`
+	BestAdvice             *string            `json:"best_advice"`
+	Verified               bool               `json:"verified"`
+	AuthorName             string             `json:"author_name"`
+	AuthorUsername         *string            `json:"author_username"`
+	AuthorDisplayName      *string            `json:"author_display_name"`
+	AuthorAvatar           *string            `json:"author_avatar"`
+	ReactionCount          int32              `json:"reaction_count"`
+	BookmarkCount          int32              `json:"bookmark_count"`
+	AuthorVerified         bool               `json:"author_verified"`
+	AuthorVerificationType *string            `json:"author_verification_type"`
+}
+
+func (q *Queries) AdminListStories(ctx context.Context, arg AdminListStoriesParams) ([]AdminListStoriesRow, error) {
+	rows, err := q.db.Query(ctx, adminListStories,
+		arg.Deleted,
+		arg.Status,
+		arg.Verified,
+		arg.Q,
+		arg.DestSpaceID,
+		arg.SortKey,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminListStoriesRow
+	for rows.Next() {
+		var i AdminListStoriesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AuthorID,
+			&i.Title,
+			&i.Slug,
+			&i.Body,
+			&i.BodyHtml,
+			&i.Status,
+			&i.Visibility,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.PublishedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.OriginSpaceID,
+			&i.OriginSpaceName,
+			&i.OriginSpaceCode,
+			&i.DestinationSpaceID,
+			&i.DestSpaceName,
+			&i.DestSpaceCode,
+			&i.DestSpaceSlug,
+			&i.RelocationYear,
+			&i.VisaCategory,
+			&i.Profession,
+			&i.BiggestChallenge,
+			&i.MostUsefulResource,
+			&i.BestAdvice,
+			&i.Verified,
+			&i.AuthorName,
+			&i.AuthorUsername,
+			&i.AuthorDisplayName,
+			&i.AuthorAvatar,
+			&i.ReactionCount,
+			&i.BookmarkCount,
+			&i.AuthorVerified,
+			&i.AuthorVerificationType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countStories = `-- name: CountStories :one
+SELECT COUNT(*) FROM contents c
+JOIN story_meta sm ON sm.content_id = c.id
+WHERE c.content_type = 'story'
+  AND c.status = CASE WHEN $1::text = '' THEN 'published' ELSE $1 END
+  AND c.deleted_at IS NULL
+  AND ($2::uuid IS NULL OR sm.origin_space_id = $2)
+  AND ($3::uuid IS NULL OR sm.destination_space_id = $3)
+  AND ($4::text = '' OR sm.visa_category = $4)
+  AND ($5::text = '' OR sm.profession ILIKE $5 ESCAPE '\')
+  AND (
+    c.visibility = 'public'
+    OR (c.author_id = $6 AND c.author_id IS NOT NULL)
+    OR (c.visibility = 'members' AND $7::boolean)
+    OR (c.visibility = 'private' AND $8::boolean)
+  )
+`
+
+type CountStoriesParams struct {
+	Status        string      `json:"status"`
+	OriginSpaceID pgtype.UUID `json:"origin_space_id"`
+	DestSpaceID   pgtype.UUID `json:"dest_space_id"`
+	VisaCategory  string      `json:"visa_category"`
+	Profession    string      `json:"profession"`
+	RequesterID   pgtype.UUID `json:"requester_id"`
+	CanSeeMembers bool        `json:"can_see_members"`
+	CanSeePrivate bool        `json:"can_see_private"`
+}
+
+func (q *Queries) CountStories(ctx context.Context, arg CountStoriesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countStories,
+		arg.Status,
+		arg.OriginSpaceID,
+		arg.DestSpaceID,
+		arg.VisaCategory,
+		arg.Profession,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+		arg.CanSeePrivate,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const getCountrySpaceGeoCode = `-- name: GetCountrySpaceGeoCode :one
+SELECT geo_code FROM spaces WHERE id = $1 AND level = 'country' AND deleted_at IS NULL
+`
+
+func (q *Queries) GetCountrySpaceGeoCode(ctx context.Context, id pgtype.UUID) (*string, error) {
+	row := q.db.QueryRow(ctx, getCountrySpaceGeoCode, id)
+	var geo_code *string
+	err := row.Scan(&geo_code)
+	return geo_code, err
+}
+
 const getCountrySpaceIDByGeoCode = `-- name: GetCountrySpaceIDByGeoCode :one
 
 SELECT id
@@ -31,6 +269,343 @@ func (q *Queries) GetCountrySpaceIDByGeoCode(ctx context.Context, geoCode *strin
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const getStoryByID = `-- name: GetStoryByID :one
+SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
+       c.status, c.visibility, c.view_count, c.comment_count,
+       c.published_at, c.created_at, c.updated_at,
+       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
+       sm.relocation_year, sm.visa_category, sm.profession,
+       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type,
+       bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
+       bsp.position AS series_part,
+       (SELECT COUNT(*) FROM blog_series_posts WHERE series_id = bs.id) AS series_total,
+       c.featured_image_id, fm.storage_bucket AS featured_storage_bucket, fm.storage_path AS featured_storage_path,
+       c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
+       c.seo_indexable
+FROM contents c
+LEFT JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN spaces os ON os.id = sm.origin_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
+LEFT JOIN blog_series bs ON bs.id = bsp.series_id AND bs.deleted_at IS NULL
+LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
+LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
+WHERE c.id = $1 AND c.content_type = 'story'
+  AND c.deleted_at IS NULL
+LIMIT 1
+`
+
+type GetStoryByIDRow struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AuthorID               pgtype.UUID        `json:"author_id"`
+	Title                  string             `json:"title"`
+	Slug                   string             `json:"slug"`
+	Body                   string             `json:"body"`
+	BodyHtml               string             `json:"body_html"`
+	Status                 string             `json:"status"`
+	Visibility             string             `json:"visibility"`
+	ViewCount              int32              `json:"view_count"`
+	CommentCount           int32              `json:"comment_count"`
+	PublishedAt            pgtype.Timestamptz `json:"published_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	OriginSpaceID          pgtype.UUID        `json:"origin_space_id"`
+	OriginSpaceName        *string            `json:"origin_space_name"`
+	OriginSpaceCode        *string            `json:"origin_space_code"`
+	DestinationSpaceID     pgtype.UUID        `json:"destination_space_id"`
+	DestSpaceName          *string            `json:"dest_space_name"`
+	DestSpaceCode          *string            `json:"dest_space_code"`
+	DestSpaceSlug          *string            `json:"dest_space_slug"`
+	RelocationYear         *int16             `json:"relocation_year"`
+	VisaCategory           *string            `json:"visa_category"`
+	Profession             *string            `json:"profession"`
+	BiggestChallenge       *string            `json:"biggest_challenge"`
+	MostUsefulResource     *string            `json:"most_useful_resource"`
+	BestAdvice             *string            `json:"best_advice"`
+	Verified               bool               `json:"verified"`
+	AuthorName             string             `json:"author_name"`
+	AuthorUsername         *string            `json:"author_username"`
+	AuthorDisplayName      *string            `json:"author_display_name"`
+	AuthorAvatar           *string            `json:"author_avatar"`
+	ReactionCount          int32              `json:"reaction_count"`
+	BookmarkCount          int32              `json:"bookmark_count"`
+	AuthorVerified         bool               `json:"author_verified"`
+	AuthorVerificationType *string            `json:"author_verification_type"`
+	SeriesID               pgtype.UUID        `json:"series_id"`
+	SeriesTitle            *string            `json:"series_title"`
+	SeriesSlug             *string            `json:"series_slug"`
+	SeriesPart             *int32             `json:"series_part"`
+	SeriesTotal            int64              `json:"series_total"`
+	FeaturedImageID        pgtype.UUID        `json:"featured_image_id"`
+	FeaturedStorageBucket  *string            `json:"featured_storage_bucket"`
+	FeaturedStoragePath    *string            `json:"featured_storage_path"`
+	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
+	HeaderStorageBucket    *string            `json:"header_storage_bucket"`
+	HeaderStoragePath      *string            `json:"header_storage_path"`
+	SeoIndexable           bool               `json:"seo_indexable"`
+}
+
+func (q *Queries) GetStoryByID(ctx context.Context, id pgtype.UUID) (GetStoryByIDRow, error) {
+	row := q.db.QueryRow(ctx, getStoryByID, id)
+	var i GetStoryByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.AuthorID,
+		&i.Title,
+		&i.Slug,
+		&i.Body,
+		&i.BodyHtml,
+		&i.Status,
+		&i.Visibility,
+		&i.ViewCount,
+		&i.CommentCount,
+		&i.PublishedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OriginSpaceID,
+		&i.OriginSpaceName,
+		&i.OriginSpaceCode,
+		&i.DestinationSpaceID,
+		&i.DestSpaceName,
+		&i.DestSpaceCode,
+		&i.DestSpaceSlug,
+		&i.RelocationYear,
+		&i.VisaCategory,
+		&i.Profession,
+		&i.BiggestChallenge,
+		&i.MostUsefulResource,
+		&i.BestAdvice,
+		&i.Verified,
+		&i.AuthorName,
+		&i.AuthorUsername,
+		&i.AuthorDisplayName,
+		&i.AuthorAvatar,
+		&i.ReactionCount,
+		&i.BookmarkCount,
+		&i.AuthorVerified,
+		&i.AuthorVerificationType,
+		&i.SeriesID,
+		&i.SeriesTitle,
+		&i.SeriesSlug,
+		&i.SeriesPart,
+		&i.SeriesTotal,
+		&i.FeaturedImageID,
+		&i.FeaturedStorageBucket,
+		&i.FeaturedStoragePath,
+		&i.HeaderImageID,
+		&i.HeaderStorageBucket,
+		&i.HeaderStoragePath,
+		&i.SeoIndexable,
+	)
+	return i, err
+}
+
+const getStoryBySlug = `-- name: GetStoryBySlug :one
+SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
+       c.status, c.visibility, c.view_count, c.comment_count,
+       c.published_at, c.created_at, c.updated_at,
+       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
+       sm.relocation_year, sm.visa_category, sm.profession,
+       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type,
+       bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
+       bsp.position AS series_part,
+       (SELECT COUNT(*) FROM blog_series_posts WHERE series_id = bs.id) AS series_total,
+       c.featured_image_id, fm.storage_bucket AS featured_storage_bucket, fm.storage_path AS featured_storage_path,
+       c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
+       c.seo_indexable
+FROM contents c
+LEFT JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN spaces os ON os.id = sm.origin_space_id
+LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
+LEFT JOIN blog_series bs ON bs.id = bsp.series_id AND bs.deleted_at IS NULL
+LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
+LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
+WHERE c.slug = $1 AND c.content_type = 'story'
+  AND c.deleted_at IS NULL
+LIMIT 1
+`
+
+type GetStoryBySlugRow struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AuthorID               pgtype.UUID        `json:"author_id"`
+	Title                  string             `json:"title"`
+	Slug                   string             `json:"slug"`
+	Body                   string             `json:"body"`
+	BodyHtml               string             `json:"body_html"`
+	Status                 string             `json:"status"`
+	Visibility             string             `json:"visibility"`
+	ViewCount              int32              `json:"view_count"`
+	CommentCount           int32              `json:"comment_count"`
+	PublishedAt            pgtype.Timestamptz `json:"published_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	OriginSpaceID          pgtype.UUID        `json:"origin_space_id"`
+	OriginSpaceName        *string            `json:"origin_space_name"`
+	OriginSpaceCode        *string            `json:"origin_space_code"`
+	DestinationSpaceID     pgtype.UUID        `json:"destination_space_id"`
+	DestSpaceName          *string            `json:"dest_space_name"`
+	DestSpaceCode          *string            `json:"dest_space_code"`
+	DestSpaceSlug          *string            `json:"dest_space_slug"`
+	RelocationYear         *int16             `json:"relocation_year"`
+	VisaCategory           *string            `json:"visa_category"`
+	Profession             *string            `json:"profession"`
+	BiggestChallenge       *string            `json:"biggest_challenge"`
+	MostUsefulResource     *string            `json:"most_useful_resource"`
+	BestAdvice             *string            `json:"best_advice"`
+	Verified               bool               `json:"verified"`
+	AuthorName             string             `json:"author_name"`
+	AuthorUsername         *string            `json:"author_username"`
+	AuthorDisplayName      *string            `json:"author_display_name"`
+	AuthorAvatar           *string            `json:"author_avatar"`
+	ReactionCount          int32              `json:"reaction_count"`
+	BookmarkCount          int32              `json:"bookmark_count"`
+	AuthorVerified         bool               `json:"author_verified"`
+	AuthorVerificationType *string            `json:"author_verification_type"`
+	SeriesID               pgtype.UUID        `json:"series_id"`
+	SeriesTitle            *string            `json:"series_title"`
+	SeriesSlug             *string            `json:"series_slug"`
+	SeriesPart             *int32             `json:"series_part"`
+	SeriesTotal            int64              `json:"series_total"`
+	FeaturedImageID        pgtype.UUID        `json:"featured_image_id"`
+	FeaturedStorageBucket  *string            `json:"featured_storage_bucket"`
+	FeaturedStoragePath    *string            `json:"featured_storage_path"`
+	HeaderImageID          pgtype.UUID        `json:"header_image_id"`
+	HeaderStorageBucket    *string            `json:"header_storage_bucket"`
+	HeaderStoragePath      *string            `json:"header_storage_path"`
+	SeoIndexable           bool               `json:"seo_indexable"`
+}
+
+func (q *Queries) GetStoryBySlug(ctx context.Context, slug string) (GetStoryBySlugRow, error) {
+	row := q.db.QueryRow(ctx, getStoryBySlug, slug)
+	var i GetStoryBySlugRow
+	err := row.Scan(
+		&i.ID,
+		&i.AuthorID,
+		&i.Title,
+		&i.Slug,
+		&i.Body,
+		&i.BodyHtml,
+		&i.Status,
+		&i.Visibility,
+		&i.ViewCount,
+		&i.CommentCount,
+		&i.PublishedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OriginSpaceID,
+		&i.OriginSpaceName,
+		&i.OriginSpaceCode,
+		&i.DestinationSpaceID,
+		&i.DestSpaceName,
+		&i.DestSpaceCode,
+		&i.DestSpaceSlug,
+		&i.RelocationYear,
+		&i.VisaCategory,
+		&i.Profession,
+		&i.BiggestChallenge,
+		&i.MostUsefulResource,
+		&i.BestAdvice,
+		&i.Verified,
+		&i.AuthorName,
+		&i.AuthorUsername,
+		&i.AuthorDisplayName,
+		&i.AuthorAvatar,
+		&i.ReactionCount,
+		&i.BookmarkCount,
+		&i.AuthorVerified,
+		&i.AuthorVerificationType,
+		&i.SeriesID,
+		&i.SeriesTitle,
+		&i.SeriesSlug,
+		&i.SeriesPart,
+		&i.SeriesTotal,
+		&i.FeaturedImageID,
+		&i.FeaturedStorageBucket,
+		&i.FeaturedStoragePath,
+		&i.HeaderImageID,
+		&i.HeaderStorageBucket,
+		&i.HeaderStoragePath,
+		&i.SeoIndexable,
+	)
+	return i, err
+}
+
+const getStoryMeta = `-- name: GetStoryMeta :one
+SELECT id, content_id, origin_space_id, destination_space_id,
+       relocation_year, visa_category, profession, biggest_challenge,
+       most_useful_resource, best_advice, verified,
+       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+       hitl_reviewed_at, is_japabot_indexed, created_at, updated_at
+FROM story_meta
+WHERE content_id = $1
+`
+
+type GetStoryMetaRow struct {
+	ID                 pgtype.UUID        `json:"id"`
+	ContentID          pgtype.UUID        `json:"content_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	RelocationYear     *int16             `json:"relocation_year"`
+	VisaCategory       *string            `json:"visa_category"`
+	Profession         *string            `json:"profession"`
+	BiggestChallenge   *string            `json:"biggest_challenge"`
+	MostUsefulResource *string            `json:"most_useful_resource"`
+	BestAdvice         *string            `json:"best_advice"`
+	Verified           bool               `json:"verified"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
+	IsJapabotIndexed   bool               `json:"is_japabot_indexed"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetStoryMeta(ctx context.Context, contentID pgtype.UUID) (GetStoryMetaRow, error) {
+	row := q.db.QueryRow(ctx, getStoryMeta, contentID)
+	var i GetStoryMetaRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContentID,
+		&i.OriginSpaceID,
+		&i.DestinationSpaceID,
+		&i.RelocationYear,
+		&i.VisaCategory,
+		&i.Profession,
+		&i.BiggestChallenge,
+		&i.MostUsefulResource,
+		&i.BestAdvice,
+		&i.Verified,
+		&i.AiGenerated,
+		&i.AiModel,
+		&i.HitlReviewedBy,
+		&i.AiGeneratedAt,
+		&i.HitlReviewedAt,
+		&i.IsJapabotIndexed,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const getStoryMetaByContent = `-- name: GetStoryMetaByContent :one
@@ -140,6 +715,244 @@ func (q *Queries) InsertStoryMeta(ctx context.Context, arg InsertStoryMetaParams
 	return err
 }
 
+const listStories = `-- name: ListStories :many
+SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
+       c.status, c.visibility, c.view_count, c.comment_count,
+       c.published_at, c.created_at, c.updated_at,
+       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
+       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
+       sm.relocation_year, sm.visa_category, sm.profession,
+       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
+       COALESCE(sm.verified, false) AS verified,
+       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
+       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
+       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
+       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type
+FROM contents c
+JOIN story_meta sm ON sm.content_id = c.id
+LEFT JOIN spaces os ON os.id = sm.origin_space_id
+JOIN spaces ds ON ds.id = sm.destination_space_id
+LEFT JOIN users u ON u.id = c.author_id
+LEFT JOIN user_profiles up ON up.user_id = c.author_id
+WHERE c.content_type = 'story'
+  AND c.status = CASE WHEN $1::text = '' THEN 'published' ELSE $1 END
+  AND c.deleted_at IS NULL
+  AND ($2::uuid IS NULL OR sm.origin_space_id = $2)
+  AND ($3::uuid IS NULL OR sm.destination_space_id = $3)
+  AND ($4::text = '' OR sm.visa_category = $4)
+  AND ($5::text = '' OR sm.profession ILIKE $5 ESCAPE '\')
+  AND (
+    c.visibility = 'public'
+    OR (c.author_id = $6 AND c.author_id IS NOT NULL)
+    OR (c.visibility = 'members' AND $7::boolean)
+    OR (c.visibility = 'private' AND $8::boolean)
+  )
+ORDER BY
+  CASE WHEN $9::text = 'top' THEN c.view_count END DESC,
+  CASE WHEN $9::text = 'top' THEN c.comment_count END DESC,
+  CASE WHEN $9::text = 'top' THEN c.published_at END DESC,
+  CASE WHEN $9::text <> 'top' THEN c.published_at END DESC NULLS LAST,
+  CASE WHEN $9::text <> 'top' THEN c.created_at END DESC
+LIMIT $11 OFFSET $10
+`
+
+type ListStoriesParams struct {
+	Status        string      `json:"status"`
+	OriginSpaceID pgtype.UUID `json:"origin_space_id"`
+	DestSpaceID   pgtype.UUID `json:"dest_space_id"`
+	VisaCategory  string      `json:"visa_category"`
+	Profession    string      `json:"profession"`
+	RequesterID   pgtype.UUID `json:"requester_id"`
+	CanSeeMembers bool        `json:"can_see_members"`
+	CanSeePrivate bool        `json:"can_see_private"`
+	SortKey       string      `json:"sort_key"`
+	OffsetRows    int32       `json:"offset_rows"`
+	LimitRows     int32       `json:"limit_rows"`
+}
+
+type ListStoriesRow struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AuthorID               pgtype.UUID        `json:"author_id"`
+	Title                  string             `json:"title"`
+	Slug                   string             `json:"slug"`
+	Body                   string             `json:"body"`
+	BodyHtml               string             `json:"body_html"`
+	Status                 string             `json:"status"`
+	Visibility             string             `json:"visibility"`
+	ViewCount              int32              `json:"view_count"`
+	CommentCount           int32              `json:"comment_count"`
+	PublishedAt            pgtype.Timestamptz `json:"published_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	OriginSpaceID          pgtype.UUID        `json:"origin_space_id"`
+	OriginSpaceName        *string            `json:"origin_space_name"`
+	OriginSpaceCode        *string            `json:"origin_space_code"`
+	DestinationSpaceID     pgtype.UUID        `json:"destination_space_id"`
+	DestSpaceName          string             `json:"dest_space_name"`
+	DestSpaceCode          *string            `json:"dest_space_code"`
+	DestSpaceSlug          string             `json:"dest_space_slug"`
+	RelocationYear         *int16             `json:"relocation_year"`
+	VisaCategory           *string            `json:"visa_category"`
+	Profession             *string            `json:"profession"`
+	BiggestChallenge       *string            `json:"biggest_challenge"`
+	MostUsefulResource     *string            `json:"most_useful_resource"`
+	BestAdvice             *string            `json:"best_advice"`
+	Verified               bool               `json:"verified"`
+	AuthorName             string             `json:"author_name"`
+	AuthorUsername         *string            `json:"author_username"`
+	AuthorDisplayName      *string            `json:"author_display_name"`
+	AuthorAvatar           *string            `json:"author_avatar"`
+	ReactionCount          int32              `json:"reaction_count"`
+	BookmarkCount          int32              `json:"bookmark_count"`
+	AuthorVerified         bool               `json:"author_verified"`
+	AuthorVerificationType *string            `json:"author_verification_type"`
+}
+
+func (q *Queries) ListStories(ctx context.Context, arg ListStoriesParams) ([]ListStoriesRow, error) {
+	rows, err := q.db.Query(ctx, listStories,
+		arg.Status,
+		arg.OriginSpaceID,
+		arg.DestSpaceID,
+		arg.VisaCategory,
+		arg.Profession,
+		arg.RequesterID,
+		arg.CanSeeMembers,
+		arg.CanSeePrivate,
+		arg.SortKey,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStoriesRow
+	for rows.Next() {
+		var i ListStoriesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AuthorID,
+			&i.Title,
+			&i.Slug,
+			&i.Body,
+			&i.BodyHtml,
+			&i.Status,
+			&i.Visibility,
+			&i.ViewCount,
+			&i.CommentCount,
+			&i.PublishedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.OriginSpaceID,
+			&i.OriginSpaceName,
+			&i.OriginSpaceCode,
+			&i.DestinationSpaceID,
+			&i.DestSpaceName,
+			&i.DestSpaceCode,
+			&i.DestSpaceSlug,
+			&i.RelocationYear,
+			&i.VisaCategory,
+			&i.Profession,
+			&i.BiggestChallenge,
+			&i.MostUsefulResource,
+			&i.BestAdvice,
+			&i.Verified,
+			&i.AuthorName,
+			&i.AuthorUsername,
+			&i.AuthorDisplayName,
+			&i.AuthorAvatar,
+			&i.ReactionCount,
+			&i.BookmarkCount,
+			&i.AuthorVerified,
+			&i.AuthorVerificationType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const pruneStoryContentSpacesExcept = `-- name: PruneStoryContentSpacesExcept :exec
+DELETE FROM content_spaces
+WHERE content_spaces.content_id = $1 AND content_spaces.space_id <> $2
+  AND content_spaces.content_id IN (SELECT id FROM contents WHERE id = $1)
+`
+
+type PruneStoryContentSpacesExceptParams struct {
+	ContentID   pgtype.UUID `json:"content_id"`
+	KeepSpaceID pgtype.UUID `json:"keep_space_id"`
+}
+
+func (q *Queries) PruneStoryContentSpacesExcept(ctx context.Context, arg PruneStoryContentSpacesExceptParams) error {
+	_, err := q.db.Exec(ctx, pruneStoryContentSpacesExcept, arg.ContentID, arg.KeepSpaceID)
+	return err
+}
+
+const unverifyStoryMeta = `-- name: UnverifyStoryMeta :execrows
+UPDATE story_meta
+SET verified = false,
+    hitl_reviewed_by = null,
+    hitl_reviewed_at = null,
+    updated_at = now()
+WHERE content_id = $1
+`
+
+func (q *Queries) UnverifyStoryMeta(ctx context.Context, contentID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, unverifyStoryMeta, contentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateStoryMeta = `-- name: UpdateStoryMeta :exec
+UPDATE story_meta
+SET origin_space_id = $1,
+    destination_space_id = $2,
+    relocation_year = $3,
+    visa_category = $4,
+    profession = $5,
+    biggest_challenge = $6,
+    most_useful_resource = $7,
+    best_advice = $8,
+    verified = false,
+    hitl_reviewed_by = NULL,
+    hitl_reviewed_at = NULL,
+    updated_at = now()
+WHERE content_id = $9
+`
+
+type UpdateStoryMetaParams struct {
+	OriginSpaceID      pgtype.UUID `json:"origin_space_id"`
+	DestinationSpaceID pgtype.UUID `json:"destination_space_id"`
+	RelocationYear     *int16      `json:"relocation_year"`
+	VisaCategory       *string     `json:"visa_category"`
+	Profession         *string     `json:"profession"`
+	BiggestChallenge   *string     `json:"biggest_challenge"`
+	MostUsefulResource *string     `json:"most_useful_resource"`
+	BestAdvice         *string     `json:"best_advice"`
+	ContentID          pgtype.UUID `json:"content_id"`
+}
+
+func (q *Queries) UpdateStoryMeta(ctx context.Context, arg UpdateStoryMetaParams) error {
+	_, err := q.db.Exec(ctx, updateStoryMeta,
+		arg.OriginSpaceID,
+		arg.DestinationSpaceID,
+		arg.RelocationYear,
+		arg.VisaCategory,
+		arg.Profession,
+		arg.BiggestChallenge,
+		arg.MostUsefulResource,
+		arg.BestAdvice,
+		arg.ContentID,
+	)
+	return err
+}
+
 const updateStoryMetaByContent = `-- name: UpdateStoryMetaByContent :exec
 UPDATE story_meta
 SET origin_space_id = $1,
@@ -179,4 +992,98 @@ func (q *Queries) UpdateStoryMetaByContent(ctx context.Context, arg UpdateStoryM
 		arg.ContentID,
 	)
 	return err
+}
+
+const upsertStoryMeta = `-- name: UpsertStoryMeta :exec
+INSERT INTO story_meta (
+    content_id, origin_space_id, destination_space_id,
+    relocation_year, visa_category, profession, biggest_challenge,
+    most_useful_resource, best_advice, verified,
+    ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
+    hitl_reviewed_at, is_japabot_indexed
+) VALUES ($1, $2, $3,
+          $4, $5, $6, $7,
+          $8, $9, $10,
+          $11, $12, $13, $14,
+          $15, $16)
+ON CONFLICT (content_id) DO UPDATE SET
+    origin_space_id = EXCLUDED.origin_space_id,
+    destination_space_id = EXCLUDED.destination_space_id,
+    relocation_year = EXCLUDED.relocation_year,
+    visa_category = EXCLUDED.visa_category,
+    profession = EXCLUDED.profession,
+    biggest_challenge = EXCLUDED.biggest_challenge,
+    most_useful_resource = EXCLUDED.most_useful_resource,
+    best_advice = EXCLUDED.best_advice,
+    verified = EXCLUDED.verified,
+    ai_generated = EXCLUDED.ai_generated,
+    ai_model = EXCLUDED.ai_model,
+    hitl_reviewed_by = EXCLUDED.hitl_reviewed_by,
+    ai_generated_at = EXCLUDED.ai_generated_at,
+    hitl_reviewed_at = EXCLUDED.hitl_reviewed_at,
+    is_japabot_indexed = EXCLUDED.is_japabot_indexed,
+    updated_at = now()
+`
+
+type UpsertStoryMetaParams struct {
+	ContentID          pgtype.UUID        `json:"content_id"`
+	OriginSpaceID      pgtype.UUID        `json:"origin_space_id"`
+	DestinationSpaceID pgtype.UUID        `json:"destination_space_id"`
+	RelocationYear     *int16             `json:"relocation_year"`
+	VisaCategory       *string            `json:"visa_category"`
+	Profession         *string            `json:"profession"`
+	BiggestChallenge   *string            `json:"biggest_challenge"`
+	MostUsefulResource *string            `json:"most_useful_resource"`
+	BestAdvice         *string            `json:"best_advice"`
+	Verified           bool               `json:"verified"`
+	AiGenerated        bool               `json:"ai_generated"`
+	AiModel            *string            `json:"ai_model"`
+	HitlReviewedBy     pgtype.UUID        `json:"hitl_reviewed_by"`
+	AiGeneratedAt      pgtype.Timestamptz `json:"ai_generated_at"`
+	HitlReviewedAt     pgtype.Timestamptz `json:"hitl_reviewed_at"`
+	IsJapabotIndexed   bool               `json:"is_japabot_indexed"`
+}
+
+func (q *Queries) UpsertStoryMeta(ctx context.Context, arg UpsertStoryMetaParams) error {
+	_, err := q.db.Exec(ctx, upsertStoryMeta,
+		arg.ContentID,
+		arg.OriginSpaceID,
+		arg.DestinationSpaceID,
+		arg.RelocationYear,
+		arg.VisaCategory,
+		arg.Profession,
+		arg.BiggestChallenge,
+		arg.MostUsefulResource,
+		arg.BestAdvice,
+		arg.Verified,
+		arg.AiGenerated,
+		arg.AiModel,
+		arg.HitlReviewedBy,
+		arg.AiGeneratedAt,
+		arg.HitlReviewedAt,
+		arg.IsJapabotIndexed,
+	)
+	return err
+}
+
+const verifyStoryMeta = `-- name: VerifyStoryMeta :execrows
+UPDATE story_meta
+SET verified = true,
+    hitl_reviewed_by = $1,
+    hitl_reviewed_at = now(),
+    updated_at = now()
+WHERE content_id = $2
+`
+
+type VerifyStoryMetaParams struct {
+	HitlReviewedBy pgtype.UUID `json:"hitl_reviewed_by"`
+	ContentID      pgtype.UUID `json:"content_id"`
+}
+
+func (q *Queries) VerifyStoryMeta(ctx context.Context, arg VerifyStoryMetaParams) (int64, error) {
+	result, err := q.db.Exec(ctx, verifyStoryMeta, arg.HitlReviewedBy, arg.ContentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

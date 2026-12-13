@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Store is the data-access layer for story_meta and story listing queries.
@@ -122,43 +123,239 @@ type StoryRow struct {
 // Upserts on the (content_id, ) unique key — the generic contents
 // pipeline's syncStoryMeta may already have created the row (e.g. a story
 // created through /create before POST /stories completes its own insert).
-func (s *Store) CreateStoryMeta(ctx context.Context, meta StoryMeta) error {
-	const q = `
-INSERT INTO story_meta (
-    content_id, origin_space_id, destination_space_id,
-    relocation_year, visa_category, profession, biggest_challenge,
-    most_useful_resource, best_advice, verified,
-    ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
-    hitl_reviewed_at, is_japabot_indexed
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-ON CONFLICT (content_id) DO UPDATE SET
-    origin_space_id = EXCLUDED.origin_space_id,
-    destination_space_id = EXCLUDED.destination_space_id,
-    relocation_year = EXCLUDED.relocation_year,
-    visa_category = EXCLUDED.visa_category,
-    profession = EXCLUDED.profession,
-    biggest_challenge = EXCLUDED.biggest_challenge,
-    most_useful_resource = EXCLUDED.most_useful_resource,
-    best_advice = EXCLUDED.best_advice,
-    verified = EXCLUDED.verified,
-    ai_generated = EXCLUDED.ai_generated,
-    ai_model = EXCLUDED.ai_model,
-    hitl_reviewed_by = EXCLUDED.hitl_reviewed_by,
-    ai_generated_at = EXCLUDED.ai_generated_at,
-    hitl_reviewed_at = EXCLUDED.hitl_reviewed_at,
-    is_japabot_indexed = EXCLUDED.is_japabot_indexed,
-    updated_at = now()
-`
+// int2ToPtr adapts the nullable smallint relocation year to sqlc's *int16.
+func int2Ptr(v pgtype.Int2) *int16 {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Int16
+}
 
-	_, err := s.pool.Writer.Exec(
-		ctx, q,
-		meta.ContentID, meta.OriginSpaceID, meta.DestinationSpaceID,
-		meta.RelocationYear, meta.VisaCategory, meta.Profession, meta.BiggestChallenge,
-		meta.MostUsefulResource, meta.BestAdvice, meta.Verified,
-		meta.AiGenerated, meta.AiModel, meta.HitlReviewedBy, meta.AiGeneratedAt,
-		meta.HitlReviewedAt, meta.IsJapabotIndexed,
-	)
-	if err != nil {
+// ptrToInt2 is the read-side inverse — NULL rides as an invalid Int2 exactly
+// as pgx scanned it.
+func ptrToInt2(v *int16) pgtype.Int2 {
+	if v == nil {
+		return pgtype.Int2{}
+	}
+	return pgtype.Int2{Int16: *v, Valid: true}
+}
+
+func strPtr(v string) *string {
+	return &v
+}
+
+// ptrToInt4 adapts the nullable series-position integer to the domain's
+// pgtype.Int4 exactly as pgx scanned NULL.
+func ptrToInt4(v *int32) pgtype.Int4 {
+	if v == nil {
+		return pgtype.Int4{}
+	}
+	return pgtype.Int4{Int32: *v, Valid: true}
+}
+
+func listStoryRowFromGen(row gen.ListStoriesRow) StoryRow {
+	return StoryRow{
+		ID:                     row.ID,
+		AuthorID:               row.AuthorID,
+		Title:                  row.Title,
+		Slug:                   row.Slug,
+		Body:                   row.Body,
+		BodyHTML:               row.BodyHtml,
+		Status:                 row.Status,
+		Visibility:             row.Visibility,
+		ViewCount:              row.ViewCount,
+		CommentCount:           row.CommentCount,
+		PublishedAt:            row.PublishedAt,
+		CreatedAt:              row.CreatedAt,
+		UpdatedAt:              row.UpdatedAt,
+		OriginSpaceID:          row.OriginSpaceID,
+		OriginSpaceName:        row.OriginSpaceName,
+		OriginSpaceCode:        row.OriginSpaceCode,
+		DestSpaceID:            row.DestinationSpaceID,
+		DestSpaceName:          strPtr(row.DestSpaceName),
+		DestSpaceCode:          row.DestSpaceCode,
+		DestSpaceSlug:          strPtr(row.DestSpaceSlug),
+		RelocationYear:         ptrToInt2(row.RelocationYear),
+		VisaCategory:           row.VisaCategory,
+		Profession:             row.Profession,
+		BiggestChallenge:       row.BiggestChallenge,
+		MostUsefulResource:     row.MostUsefulResource,
+		BestAdvice:             row.BestAdvice,
+		Verified:               row.Verified,
+		AuthorName:             strPtr(row.AuthorName),
+		AuthorUsername:         row.AuthorUsername,
+		AuthorDisplayName:      row.AuthorDisplayName,
+		AuthorAvatar:           row.AuthorAvatar,
+		ReactionCount:          row.ReactionCount,
+		BookmarkCount:          row.BookmarkCount,
+		AuthorVerified:         row.AuthorVerified,
+		AuthorVerificationType: row.AuthorVerificationType,
+	}
+}
+
+func adminStoryRowFromGen(row gen.AdminListStoriesRow) StoryRow {
+	return StoryRow{
+		ID:                     row.ID,
+		AuthorID:               row.AuthorID,
+		Title:                  row.Title,
+		Slug:                   row.Slug,
+		Body:                   row.Body,
+		BodyHTML:               row.BodyHtml,
+		Status:                 row.Status,
+		Visibility:             row.Visibility,
+		ViewCount:              row.ViewCount,
+		CommentCount:           row.CommentCount,
+		PublishedAt:            row.PublishedAt,
+		CreatedAt:              row.CreatedAt,
+		UpdatedAt:              row.UpdatedAt,
+		OriginSpaceID:          row.OriginSpaceID,
+		OriginSpaceName:        row.OriginSpaceName,
+		OriginSpaceCode:        row.OriginSpaceCode,
+		DestSpaceID:            row.DestinationSpaceID,
+		DestSpaceName:          strPtr(row.DestSpaceName),
+		DestSpaceCode:          row.DestSpaceCode,
+		DestSpaceSlug:          strPtr(row.DestSpaceSlug),
+		RelocationYear:         ptrToInt2(row.RelocationYear),
+		VisaCategory:           row.VisaCategory,
+		Profession:             row.Profession,
+		BiggestChallenge:       row.BiggestChallenge,
+		MostUsefulResource:     row.MostUsefulResource,
+		BestAdvice:             row.BestAdvice,
+		Verified:               row.Verified,
+		AuthorName:             strPtr(row.AuthorName),
+		AuthorUsername:         row.AuthorUsername,
+		AuthorDisplayName:      row.AuthorDisplayName,
+		AuthorAvatar:           row.AuthorAvatar,
+		ReactionCount:          row.ReactionCount,
+		BookmarkCount:          row.BookmarkCount,
+		AuthorVerified:         row.AuthorVerified,
+		AuthorVerificationType: row.AuthorVerificationType,
+	}
+}
+
+func slugStoryRowFromGen(row gen.GetStoryBySlugRow) StoryRow {
+	return StoryRow{
+		ID:                     row.ID,
+		AuthorID:               row.AuthorID,
+		Title:                  row.Title,
+		Slug:                   row.Slug,
+		Body:                   row.Body,
+		BodyHTML:               row.BodyHtml,
+		Status:                 row.Status,
+		Visibility:             row.Visibility,
+		ViewCount:              row.ViewCount,
+		CommentCount:           row.CommentCount,
+		PublishedAt:            row.PublishedAt,
+		CreatedAt:              row.CreatedAt,
+		UpdatedAt:              row.UpdatedAt,
+		OriginSpaceID:          row.OriginSpaceID,
+		OriginSpaceName:        row.OriginSpaceName,
+		OriginSpaceCode:        row.OriginSpaceCode,
+		DestSpaceID:            row.DestinationSpaceID,
+		DestSpaceName:          row.DestSpaceName,
+		DestSpaceCode:          row.DestSpaceCode,
+		DestSpaceSlug:          row.DestSpaceSlug,
+		RelocationYear:         ptrToInt2(row.RelocationYear),
+		VisaCategory:           row.VisaCategory,
+		Profession:             row.Profession,
+		BiggestChallenge:       row.BiggestChallenge,
+		MostUsefulResource:     row.MostUsefulResource,
+		BestAdvice:             row.BestAdvice,
+		Verified:               row.Verified,
+		AuthorName:             strPtr(row.AuthorName),
+		AuthorUsername:         row.AuthorUsername,
+		AuthorDisplayName:      row.AuthorDisplayName,
+		AuthorAvatar:           row.AuthorAvatar,
+		ReactionCount:          row.ReactionCount,
+		BookmarkCount:          row.BookmarkCount,
+		AuthorVerified:         row.AuthorVerified,
+		AuthorVerificationType: row.AuthorVerificationType,
+		SeriesID:               row.SeriesID,
+		SeriesTitle:            row.SeriesTitle,
+		SeriesSlug:             row.SeriesSlug,
+		SeriesPart:             ptrToInt4(row.SeriesPart),
+		SeriesTotal:            row.SeriesTotal,
+		FeaturedImageID:        row.FeaturedImageID,
+		FeaturedStorageBucket:  row.FeaturedStorageBucket,
+		FeaturedStoragePath:    row.FeaturedStoragePath,
+		HeaderImageID:          row.HeaderImageID,
+		HeaderStorageBucket:    row.HeaderStorageBucket,
+		HeaderStoragePath:      row.HeaderStoragePath,
+		SeoIndexable:           row.SeoIndexable,
+	}
+}
+
+func idStoryRowFromGen(row gen.GetStoryByIDRow) StoryRow {
+	return StoryRow{
+		ID:                     row.ID,
+		AuthorID:               row.AuthorID,
+		Title:                  row.Title,
+		Slug:                   row.Slug,
+		Body:                   row.Body,
+		BodyHTML:               row.BodyHtml,
+		Status:                 row.Status,
+		Visibility:             row.Visibility,
+		ViewCount:              row.ViewCount,
+		CommentCount:           row.CommentCount,
+		PublishedAt:            row.PublishedAt,
+		CreatedAt:              row.CreatedAt,
+		UpdatedAt:              row.UpdatedAt,
+		OriginSpaceID:          row.OriginSpaceID,
+		OriginSpaceName:        row.OriginSpaceName,
+		OriginSpaceCode:        row.OriginSpaceCode,
+		DestSpaceID:            row.DestinationSpaceID,
+		DestSpaceName:          row.DestSpaceName,
+		DestSpaceCode:          row.DestSpaceCode,
+		DestSpaceSlug:          row.DestSpaceSlug,
+		RelocationYear:         ptrToInt2(row.RelocationYear),
+		VisaCategory:           row.VisaCategory,
+		Profession:             row.Profession,
+		BiggestChallenge:       row.BiggestChallenge,
+		MostUsefulResource:     row.MostUsefulResource,
+		BestAdvice:             row.BestAdvice,
+		Verified:               row.Verified,
+		AuthorName:             strPtr(row.AuthorName),
+		AuthorUsername:         row.AuthorUsername,
+		AuthorDisplayName:      row.AuthorDisplayName,
+		AuthorAvatar:           row.AuthorAvatar,
+		ReactionCount:          row.ReactionCount,
+		BookmarkCount:          row.BookmarkCount,
+		AuthorVerified:         row.AuthorVerified,
+		AuthorVerificationType: row.AuthorVerificationType,
+		SeriesID:               row.SeriesID,
+		SeriesTitle:            row.SeriesTitle,
+		SeriesSlug:             row.SeriesSlug,
+		SeriesPart:             ptrToInt4(row.SeriesPart),
+		SeriesTotal:            row.SeriesTotal,
+		FeaturedImageID:        row.FeaturedImageID,
+		FeaturedStorageBucket:  row.FeaturedStorageBucket,
+		FeaturedStoragePath:    row.FeaturedStoragePath,
+		HeaderImageID:          row.HeaderImageID,
+		HeaderStorageBucket:    row.HeaderStorageBucket,
+		HeaderStoragePath:      row.HeaderStoragePath,
+		SeoIndexable:           row.SeoIndexable,
+	}
+}
+
+func (s *Store) CreateStoryMeta(ctx context.Context, meta StoryMeta) error {
+	if err := gen.New(s.pool.Writer).UpsertStoryMeta(ctx, gen.UpsertStoryMetaParams{
+		ContentID:          meta.ContentID,
+		OriginSpaceID:      meta.OriginSpaceID,
+		DestinationSpaceID: meta.DestinationSpaceID,
+		RelocationYear:     int2Ptr(meta.RelocationYear),
+		VisaCategory:       meta.VisaCategory,
+		Profession:         meta.Profession,
+		BiggestChallenge:   meta.BiggestChallenge,
+		MostUsefulResource: meta.MostUsefulResource,
+		BestAdvice:         meta.BestAdvice,
+		Verified:           meta.Verified,
+		AiGenerated:        meta.AiGenerated,
+		AiModel:            meta.AiModel,
+		HitlReviewedBy:     meta.HitlReviewedBy,
+		AiGeneratedAt:      meta.AiGeneratedAt,
+		HitlReviewedAt:     meta.HitlReviewedAt,
+		IsJapabotIndexed:   meta.IsJapabotIndexed,
+	}); err != nil {
 		return fmt.Errorf("story: create story_meta: %w", err)
 	}
 
@@ -169,31 +366,17 @@ ON CONFLICT (content_id) DO UPDATE SET
 // Called when a story is edited. Edits strip verification (verified=false and
 // the ADR-088 HITL review trail is cleared) until an admin re-verifies — §79.
 func (s *Store) UpdateStoryMeta(ctx context.Context, contentID pgtype.UUID, meta StoryMeta) error {
-	const q = `
-UPDATE story_meta
-SET origin_space_id = $2,
-    destination_space_id = $3,
-    relocation_year = $4,
-    visa_category = $5,
-    profession = $6,
-    biggest_challenge = $7,
-    most_useful_resource = $8,
-    best_advice = $9,
-    verified = false,
-    hitl_reviewed_by = NULL,
-    hitl_reviewed_at = NULL,
-    updated_at = now()
-WHERE content_id = $1
-`
-
-	_, err := s.pool.Writer.Exec(
-		ctx, q,
-		contentID,
-		meta.OriginSpaceID, meta.DestinationSpaceID,
-		meta.RelocationYear, meta.VisaCategory, meta.Profession,
-		meta.BiggestChallenge, meta.MostUsefulResource, meta.BestAdvice,
-	)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).UpdateStoryMeta(ctx, gen.UpdateStoryMetaParams{
+		OriginSpaceID:      meta.OriginSpaceID,
+		DestinationSpaceID: meta.DestinationSpaceID,
+		RelocationYear:     int2Ptr(meta.RelocationYear),
+		VisaCategory:       meta.VisaCategory,
+		Profession:         meta.Profession,
+		BiggestChallenge:   meta.BiggestChallenge,
+		MostUsefulResource: meta.MostUsefulResource,
+		BestAdvice:         meta.BestAdvice,
+		ContentID:          contentID,
+	}); err != nil {
 		return fmt.Errorf("story: update story_meta: %w", err)
 	}
 
@@ -206,11 +389,7 @@ WHERE content_id = $1
 // the content row's source_country/target_country in sync when a story's
 // origin or destination changes through POST/PATCH /stories.
 func (s *Store) GetCountrySpaceGeoCode(ctx context.Context, spaceID pgtype.UUID) (string, error) {
-	const q = `SELECT geo_code FROM spaces WHERE id = $1 AND level = 'country' AND deleted_at IS NULL`
-
-	var code *string
-
-	err := s.pool.Reader.QueryRow(ctx, q, spaceID).Scan(&code)
+	code, err := gen.New(s.pool.Reader).GetCountrySpaceGeoCode(ctx, spaceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", pgx.ErrNoRows
@@ -234,11 +413,10 @@ func (s *Store) GetCountrySpaceGeoCode(ctx context.Context, spaceID pgtype.UUID)
 func (s *Store) PruneContentSpacesExcept(ctx context.Context, contentID, keepSpaceID pgtype.UUID) error {
 	// content_spaces has no column — the platform scope is enforced
 	// by joining through contents.
-	const q = `DELETE FROM content_spaces
-WHERE content_id = $1 AND space_id <> $2
-  AND content_id IN (SELECT id FROM contents WHERE id = $1)`
-
-	if _, err := s.pool.Writer.Exec(ctx, q, contentID, keepSpaceID); err != nil {
+	if err := gen.New(s.pool.Writer).PruneStoryContentSpacesExcept(ctx, gen.PruneStoryContentSpacesExceptParams{
+		ContentID:   contentID,
+		KeepSpaceID: keepSpaceID,
+	}); err != nil {
 		return fmt.Errorf("story: prune content_spaces: %w", err)
 	}
 
@@ -247,25 +425,7 @@ WHERE content_id = $1 AND space_id <> $2
 
 // GetStoryMeta retrieves the story_meta row for a given content_id.
 func (s *Store) GetStoryMeta(ctx context.Context, contentID pgtype.UUID) (StoryMeta, error) {
-	const q = `
-SELECT id, content_id, origin_space_id, destination_space_id,
-       relocation_year, visa_category, profession, biggest_challenge,
-       most_useful_resource, best_advice, verified,
-       ai_generated, ai_model, hitl_reviewed_by, ai_generated_at,
-       hitl_reviewed_at, is_japabot_indexed, created_at, updated_at
-FROM story_meta
-WHERE content_id = $1
-`
-
-	var m StoryMeta
-
-	err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(
-		&m.ID, &m.ContentID, &m.OriginSpaceID, &m.DestinationSpaceID,
-		&m.RelocationYear, &m.VisaCategory, &m.Profession, &m.BiggestChallenge,
-		&m.MostUsefulResource, &m.BestAdvice, &m.Verified,
-		&m.AiGenerated, &m.AiModel, &m.HitlReviewedBy, &m.AiGeneratedAt,
-		&m.HitlReviewedAt, &m.IsJapabotIndexed, &m.CreatedAt, &m.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetStoryMeta(ctx, contentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoryMeta{}, pgx.ErrNoRows
@@ -274,27 +434,31 @@ WHERE content_id = $1
 		return StoryMeta{}, fmt.Errorf("story: get story_meta: %w", err)
 	}
 
-	return m, nil
+	return StoryMeta{
+		ID: row.ID, ContentID: row.ContentID, OriginSpaceID: row.OriginSpaceID,
+		DestinationSpaceID: row.DestinationSpaceID, RelocationYear: ptrToInt2(row.RelocationYear),
+		VisaCategory: row.VisaCategory, Profession: row.Profession,
+		BiggestChallenge: row.BiggestChallenge, MostUsefulResource: row.MostUsefulResource,
+		BestAdvice: row.BestAdvice, Verified: row.Verified,
+		AiGenerated: row.AiGenerated, AiModel: row.AiModel,
+		HitlReviewedBy: row.HitlReviewedBy, AiGeneratedAt: row.AiGeneratedAt,
+		HitlReviewedAt: row.HitlReviewedAt, IsJapabotIndexed: row.IsJapabotIndexed,
+		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
 
 // VerifyStory marks a story as verified by an admin. Sets hitl_reviewed_by
 // and hitl_reviewed_at per ADR-088 HITL review audit trail.
 func (s *Store) VerifyStory(ctx context.Context, contentID, adminUserID pgtype.UUID) error {
-	const q = `
-UPDATE story_meta
-SET verified = true,
-    hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    updated_at = now()
-WHERE content_id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, contentID, adminUserID)
+	cmd, err := gen.New(s.pool.Writer).VerifyStoryMeta(ctx, gen.VerifyStoryMetaParams{
+		HitlReviewedBy: adminUserID,
+		ContentID:      contentID,
+	})
 	if err != nil {
 		return fmt.Errorf("story: verify story: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -304,21 +468,12 @@ WHERE content_id = $1
 // UnverifyStory marks a story as unverified by an admin (story.verify
 // permission). Clears the verified flag and the HITL review audit trail.
 func (s *Store) UnverifyStory(ctx context.Context, contentID pgtype.UUID) error {
-	const q = `
-UPDATE story_meta
-SET verified = false,
-    hitl_reviewed_by = null,
-    hitl_reviewed_at = null,
-    updated_at = now()
-WHERE content_id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, contentID)
+	cmd, err := gen.New(s.pool.Writer).UnverifyStoryMeta(ctx, contentID)
 	if err != nil {
 		return fmt.Errorf("story: unverify story: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -348,160 +503,67 @@ type ListStoriesFilter struct {
 // users (author name/avatar). Sort "top" orders by view_count + comment_count;
 // "latest" orders by published_at DESC.
 func (s *Store) ListStories(ctx context.Context, f ListStoriesFilter) ([]StoryRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, fmt.Sprintf("c.content_type = $%d", argIdx))
-	args = append(args, "story")
-	argIdx++
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("c.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else {
-		conditions = append(conditions, "c.status = 'published'")
-	}
-
-	conditions = append(conditions, "c.deleted_at IS NULL")
-
-	if f.OriginSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("sm.origin_space_id = $%d", argIdx))
-		args = append(args, f.OriginSpaceID)
-		argIdx++
-	}
-
-	if f.DestSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("sm.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestSpaceID)
-		argIdx++
-	}
-
-	if f.VisaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("sm.visa_category = $%d", argIdx))
-		args = append(args, f.VisaCategory)
-		argIdx++
-	}
-
-	if f.Profession != "" {
-		// Escape LIKE metacharacters — user input must match literally,
-		// not act as a wildcard pattern.
-		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Profession)
-		conditions = append(conditions, fmt.Sprintf("sm.profession ILIKE $%d ESCAPE '\\'", argIdx))
-		args = append(args, "%"+escaped+"%")
-		argIdx++
-	}
-
-	// Visibility gating (§14) — same clause shape as internal/db/queries/
-	// contents.sql: public for everyone, members for authenticated callers,
-	// private for the author or a moderator, plus the author always sees
-	// their own row.
-	conditions = append(conditions, fmt.Sprintf(`(
-		c.visibility = 'public'
-		OR (c.author_id = $%d AND c.author_id IS NOT NULL)
-		OR (c.visibility = 'members' AND $%d)
-		OR (c.visibility = 'private' AND $%d)
-	)`, argIdx, argIdx+1, argIdx+2))
-
-	args = append(args, f.RequesterID, f.CanSeeMembers, f.CanSeePrivate)
-	argIdx += 3
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	orderClause := "c.published_at DESC NULLS LAST, c.created_at DESC"
-	if f.Sort == "top" {
-		orderClause = "c.view_count DESC, c.comment_count DESC, c.published_at DESC"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       c.published_at, c.created_at, c.updated_at,
-       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
-       sm.relocation_year, sm.visa_category, sm.profession,
-       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       COALESCE(sm.verified, false) AS verified,
-       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
-       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
-       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
-       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type
-FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
-LEFT JOIN spaces os ON os.id = sm.origin_space_id
-JOIN spaces ds ON ds.id = sm.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderClause, argIdx, argIdx+1)
+	// Escape LIKE metacharacters — user input must match literally,
+	// not act as a wildcard pattern. Wildcards wrap here exactly as the
+	// dynamic builder wrapped them.
+	profession := ""
+	if f.Profession != "" {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Profession)
+		profession = "%" + escaped + "%"
+	}
 
-	args = append(args, limit, offset)
+	sortKey := f.Sort
+	if sortKey != "top" {
+		sortKey = ""
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	params := gen.ListStoriesParams{
+		Status:        f.Status,
+		OriginSpaceID: f.OriginSpaceID,
+		DestSpaceID:   f.DestSpaceID,
+		VisaCategory:  f.VisaCategory,
+		Profession:    profession,
+		RequesterID:   f.RequesterID,
+		CanSeeMembers: f.CanSeeMembers,
+		CanSeePrivate: f.CanSeePrivate,
+		SortKey:       sortKey,
+		LimitRows:     limit,
+		OffsetRows:    offset,
+	}
+
+	rows, err := gen.New(s.pool.Reader).ListStories(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("story: list stories: %w", err)
 	}
-	defer rows.Close()
 
-	var out []StoryRow
-
-	for rows.Next() {
-		var r StoryRow
-		if err := rows.Scan(
-			&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
-			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
-			&r.RelocationYear, &r.VisaCategory, &r.Profession,
-			&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
-			&r.Verified,
-			&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
-			&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
-		); err != nil {
-			return nil, 0, fmt.Errorf("story: scan story row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]StoryRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, listStoryRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("story: iterate story rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
-WHERE %s
-`, whereClause)
-	// Rebuild count args without limit/offset (same conditions, fewer params).
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountStories(ctx, gen.CountStoriesParams{
+		Status:        params.Status,
+		OriginSpaceID: params.OriginSpaceID,
+		DestSpaceID:   params.DestSpaceID,
+		VisaCategory:  params.VisaCategory,
+		Profession:    params.Profession,
+		RequesterID:   params.RequesterID,
+		CanSeeMembers: params.CanSeeMembers,
+		CanSeePrivate: params.CanSeePrivate,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("story: count stories: %w", err)
 	}
 
@@ -513,58 +575,7 @@ WHERE %s
 // enforced by the caller (HandleGetBySlug): published stories are gated by
 // §14 visibility; non-published stories are author- or moderator-only (§79).
 func (s *Store) GetStoryBySlug(ctx context.Context, slug string) (StoryRow, error) {
-	const q = `
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       c.published_at, c.created_at, c.updated_at,
-       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
-       sm.relocation_year, sm.visa_category, sm.profession,
-       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       COALESCE(sm.verified, false) AS verified,
-       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
-       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
-       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
-       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type,
-       bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
-       bsp.position AS series_part,
-       (SELECT COUNT(*) FROM blog_series_posts WHERE series_id = bs.id) AS series_total,
-       c.featured_image_id, fm.storage_bucket AS featured_storage_bucket, fm.storage_path AS featured_storage_path,
-       c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
-       c.seo_indexable
-FROM contents c
-LEFT JOIN story_meta sm ON sm.content_id = c.id
-LEFT JOIN spaces os ON os.id = sm.origin_space_id
-LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
-LEFT JOIN blog_series bs ON bs.id = bsp.series_id AND bs.deleted_at IS NULL
-LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
-LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
-WHERE c.slug = $1 AND c.content_type = 'story'
-  AND c.deleted_at IS NULL
-LIMIT 1
-`
-
-	var r StoryRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, slug).Scan(
-		&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-		&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
-		&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-		&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
-		&r.RelocationYear, &r.VisaCategory, &r.Profession,
-		&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
-		&r.Verified,
-		&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
-		&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
-		&r.SeriesID, &r.SeriesTitle, &r.SeriesSlug, &r.SeriesPart, &r.SeriesTotal,
-		&r.FeaturedImageID, &r.FeaturedStorageBucket, &r.FeaturedStoragePath,
-		&r.HeaderImageID, &r.HeaderStorageBucket, &r.HeaderStoragePath,
-		&r.SeoIndexable,
-	)
+	row, err := gen.New(s.pool.Reader).GetStoryBySlug(ctx, slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoryRow{}, pgx.ErrNoRows
@@ -573,65 +584,14 @@ LIMIT 1
 		return StoryRow{}, fmt.Errorf("story: get by slug: %w", err)
 	}
 
-	return r, nil
+	return slugStoryRowFromGen(row), nil
 }
 
 // GetStoryByID returns a single story by its content_id (any status), joining
 // contents + story_meta + spaces + users. Used by Submit/EditOwn to return a
 // fully-populated DTO with origin/destination space names and author info.
 func (s *Store) GetStoryByID(ctx context.Context, contentID pgtype.UUID) (StoryRow, error) {
-	const q = `
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       c.published_at, c.created_at, c.updated_at,
-       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
-       sm.relocation_year, sm.visa_category, sm.profession,
-       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       COALESCE(sm.verified, false) AS verified,
-       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
-       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
-       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
-       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type,
-       bs.id AS series_id, bs.title AS series_title, bs.slug AS series_slug,
-       bsp.position AS series_part,
-       (SELECT COUNT(*) FROM blog_series_posts WHERE series_id = bs.id) AS series_total,
-       c.featured_image_id, fm.storage_bucket AS featured_storage_bucket, fm.storage_path AS featured_storage_path,
-       c.header_image_id, hm.storage_bucket AS header_storage_bucket, hm.storage_path AS header_storage_path,
-       c.seo_indexable
-FROM contents c
-LEFT JOIN story_meta sm ON sm.content_id = c.id
-LEFT JOIN spaces os ON os.id = sm.origin_space_id
-LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-LEFT JOIN blog_series_posts bsp ON bsp.content_id = c.id
-LEFT JOIN blog_series bs ON bs.id = bsp.series_id AND bs.deleted_at IS NULL
-LEFT JOIN media fm ON fm.id = c.featured_image_id AND fm.deleted_at IS NULL
-LEFT JOIN media hm ON hm.id = c.header_image_id AND hm.deleted_at IS NULL
-WHERE c.id = $1 AND c.content_type = 'story'
-  AND c.deleted_at IS NULL
-LIMIT 1
-`
-
-	var r StoryRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, contentID).Scan(
-		&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-		&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
-		&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-		&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-		&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
-		&r.RelocationYear, &r.VisaCategory, &r.Profession,
-		&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
-		&r.Verified,
-		&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
-		&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
-		&r.SeriesID, &r.SeriesTitle, &r.SeriesSlug, &r.SeriesPart, &r.SeriesTotal,
-		&r.FeaturedImageID, &r.FeaturedStorageBucket, &r.FeaturedStoragePath,
-		&r.HeaderImageID, &r.HeaderStorageBucket, &r.HeaderStoragePath,
-		&r.SeoIndexable,
-	)
+	row, err := gen.New(s.pool.Reader).GetStoryByID(ctx, contentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoryRow{}, pgx.ErrNoRows
@@ -640,7 +600,7 @@ LIMIT 1
 		return StoryRow{}, fmt.Errorf("story: get by id: %w", err)
 	}
 
-	return r, nil
+	return idStoryRowFromGen(row), nil
 }
 
 // AdminListStoriesFilter holds filter parameters for the admin moderation list.
@@ -657,148 +617,52 @@ type AdminListStoriesFilter struct {
 
 // AdminListStories returns all stories (any status) for the moderation queue.
 func (s *Store) AdminListStories(ctx context.Context, f AdminListStoriesFilter) ([]StoryRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, fmt.Sprintf("c.content_type = $%d", argIdx))
-	args = append(args, "story")
-	argIdx++
-
-	switch f.Deleted {
-	case "only":
-		conditions = append(conditions, "c.deleted_at IS NOT NULL")
-	case "all":
-	default:
-		conditions = append(conditions, "c.deleted_at IS NULL")
-	}
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("c.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.Verified != nil {
-		conditions = append(conditions, fmt.Sprintf("sm.verified = $%d", argIdx))
-		args = append(args, *f.Verified)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("c.title ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	if f.DestSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("sm.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestSpaceID)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// Sort clause — admin list must support sort per the geo-aware tool pattern.
-	// "oldest" → created_at ASC; "title" → title ASC; default "latest" → created_at DESC.
-	orderClause := "c.created_at DESC"
-
-	switch f.Sort {
-	case "oldest":
-		orderClause = "c.created_at ASC"
-	case "title":
-		orderClause = "c.title ASC"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT c.id, c.author_id, c.title, c.slug, c.body, c.body_html,
-       c.status, c.visibility, c.view_count, c.comment_count,
-       c.published_at, c.created_at, c.updated_at,
-       sm.origin_space_id, os.name AS origin_space_name, os.geo_code AS origin_space_code,
-       sm.destination_space_id, ds.name AS dest_space_name, ds.geo_code AS dest_space_code, ds.slug AS dest_space_slug,
-       sm.relocation_year, sm.visa_category, sm.profession,
-       sm.biggest_challenge, sm.most_useful_resource, sm.best_advice,
-       COALESCE(sm.verified, false) AS verified,
-       c.deleted_at,
-       COALESCE(up.display_name, u.public_username, u.username) AS author_name, u.username AS author_username, up.display_name AS author_display_name, up.avatar_url AS author_avatar,
-       (SELECT COUNT(*)::int FROM reactions WHERE entity_type = 'content' AND entity_id = c.id) AS reaction_count,
-       (SELECT COUNT(*)::int FROM bookmarks WHERE entity_type = 'content' AND entity_id = c.id) AS bookmark_count,
-       COALESCE(u.verified, false) AS author_verified, u.verification_type AS author_verification_type
-FROM contents c
-LEFT JOIN story_meta sm ON sm.content_id = c.id
-LEFT JOIN spaces os ON os.id = sm.origin_space_id
-LEFT JOIN spaces ds ON ds.id = sm.destination_space_id
-LEFT JOIN users u ON u.id = c.author_id
-LEFT JOIN user_profiles up ON up.user_id = c.author_id
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, whereClause, orderClause, argIdx, argIdx+1)
+	sortKey := f.Sort
+	if sortKey != "oldest" && sortKey != "title" {
+		sortKey = ""
+	}
 
-	args = append(args, limit, offset)
+	params := gen.AdminListStoriesParams{
+		Deleted:     f.Deleted,
+		Status:      f.Status,
+		Verified:    f.Verified,
+		Q:           f.Q,
+		DestSpaceID: f.DestSpaceID,
+		SortKey:     sortKey,
+		LimitRows:   limit,
+		OffsetRows:  offset,
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListStories(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("story: admin list stories: %w", err)
 	}
-	defer rows.Close()
 
-	var out []StoryRow
-
-	for rows.Next() {
-		var r StoryRow
-		if err := rows.Scan(
-			&r.ID, &r.AuthorID, &r.Title, &r.Slug, &r.Body, &r.BodyHTML,
-			&r.Status, &r.Visibility, &r.ViewCount, &r.CommentCount,
-			&r.PublishedAt, &r.CreatedAt, &r.UpdatedAt,
-			&r.OriginSpaceID, &r.OriginSpaceName, &r.OriginSpaceCode,
-			&r.DestSpaceID, &r.DestSpaceName, &r.DestSpaceCode, &r.DestSpaceSlug,
-			&r.RelocationYear, &r.VisaCategory, &r.Profession,
-			&r.BiggestChallenge, &r.MostUsefulResource, &r.BestAdvice,
-			&r.Verified,
-			&r.DeletedAt,
-			&r.AuthorName, &r.AuthorUsername, &r.AuthorDisplayName, &r.AuthorAvatar,
-			&r.ReactionCount, &r.BookmarkCount, &r.AuthorVerified, &r.AuthorVerificationType,
-		); err != nil {
-			return nil, 0, fmt.Errorf("story: admin scan story row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]StoryRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, adminStoryRowFromGen(row))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("story: admin iterate story rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM contents c
-JOIN story_meta sm ON sm.content_id = c.id
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminCountStories(ctx, gen.AdminCountStoriesParams{
+		Deleted:     params.Deleted,
+		Status:      params.Status,
+		Verified:    params.Verified,
+		Q:           params.Q,
+		DestSpaceID: params.DestSpaceID,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("story: admin count stories: %w", err)
 	}
 
