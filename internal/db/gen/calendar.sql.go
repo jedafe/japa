@@ -253,10 +253,11 @@ type CalendarCreateEntryParams struct {
 }
 
 // Community Calendar queries (§86, ADR-094).
-// Fixed-shape queries are sqlc-generated here. Dynamic-filter queries
-// (ListEntries, AdminListEntries, UpcomingEntriesForReminders) remain
-// hand-written in internal/calendar/store.go because sqlc cannot express
-// dynamic WHERE clauses or dynamic OR builders.
+// The previously-dynamic shapes (list filters, reminder day-marks,
+// whitelisted admin ordering) are expressed here as NULL-armed static
+// queries and CASE-ordering arms — the tz-local date arithmetic is
+// verbatim, with CAST-wrapped params because sqlc's rewrite phase
+// cannot reposition a bare parameter inside AT TIME ZONE.
 // Ref: japaconnect-engineering/sections/86-community-calendar.md
 func (q *Queries) CalendarCreateEntry(ctx context.Context, arg CalendarCreateEntryParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, calendarCreateEntry,

@@ -125,19 +125,13 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 		if cfg.MinQuestions <= 0 {
 			cfg.MinQuestions = def.MinQuestions
 		}
-		var name string
-		err := h.reader.QueryRow(ctx,
-			`SELECT s.name FROM spaces s
-			 WHERE s.slug = $1 AND s.status = 'active' AND s.deleted_at IS NULL
-			   AND s.visibility = 'public'
-			   AND s.member_count >= $2 AND s.post_count >= $3
-			   AND (SELECT count(*) FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
-			        WHERE c.space_id = s.id AND c.status = 'published' AND c.deleted_at IS NULL
-			          AND c.visibility = 'public') >= $4
-			   AND (SELECT count(*) FROM contents c JOIN forum_threads ft ON ft.content_id = c.id
-			        WHERE c.space_id = s.id AND c.status = 'published' AND c.deleted_at IS NULL
-			          AND c.visibility = 'public' AND ft.solved = true) >= $5`,
-			slug, cfg.MinMembers, cfg.MinPosts, cfg.MinForums, cfg.MinQuestions).Scan(&name)
+		name, err := gen.New(h.reader).GetOGForumSpaceName(ctx, gen.GetOGForumSpaceNameParams{
+			Slug:         slug,
+			MinMembers:   int64(cfg.MinMembers),
+			MinPosts:     int64(cfg.MinPosts),
+			MinForums:    int64(cfg.MinForums),
+			MinQuestions: int64(cfg.MinQuestions),
+		})
 		if err != nil || name == "" {
 			return nil
 		}
@@ -152,21 +146,10 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 		if minPosts < 0 {
 			minPosts = bots.DefaultSitemapQualityConfig().MinPosts
 		}
-		floor := ``
-		args := []any{slug}
-		if minPosts > 0 {
-			floor = ` AND (s.post_count + (SELECT count(*) FROM contents c
-			        JOIN forum_threads ft ON ft.content_id = c.id
-			        WHERE c.space_id = s.id AND c.status = 'published'
-			          AND c.deleted_at IS NULL AND c.visibility = 'public')) >= $2`
-			args = append(args, minPosts)
-		}
-		var name string
-		err := h.reader.QueryRow(ctx,
-			`SELECT s.name FROM spaces s
-			 WHERE s.slug = $1 AND s.status = 'active' AND s.deleted_at IS NULL
-			   AND s.visibility = 'public' AND s.level = 'university'`+floor,
-			args...).Scan(&name)
+		name, err := gen.New(h.reader).GetOGUniversitySpaceName(ctx, gen.GetOGUniversitySpaceNameParams{
+			Slug:     slug,
+			MinPosts: int64(minPosts),
+		})
 		if err != nil || name == "" {
 			return nil
 		}
@@ -180,18 +163,10 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 		if h.settings != nil {
 			minWords = h.settings.GetIntOr(ctx, "seo.sitemap.wiki_min_words", minWords)
 		}
-		var name string
-		err := h.reader.QueryRow(ctx,
-			`SELECT s.name FROM spaces s
-			 WHERE s.slug = $1 AND s.status = 'active' AND s.deleted_at IS NULL
-			   AND s.visibility = 'public'
-			   AND EXISTS (SELECT 1 FROM wiki_pages wp
-			               JOIN wiki_revisions wr ON wr.wiki_page_id = wp.id
-			                AND wr.status = 'approved' AND wr.kind <> 'fields'
-			                AND wr.deleted_at IS NULL
-			               WHERE wp.space_id = s.id AND wp.is_active AND wp.deleted_at IS NULL
-			                 AND wiki_revision_word_count(wr.content) >= $2))`,
-			slug, minWords).Scan(&name)
+		name, err := gen.New(h.reader).GetOGWikiSpaceName(ctx, gen.GetOGWikiSpaceNameParams{
+			Slug:     slug,
+			MinWords: int64(minWords),
+		})
 		if err != nil || name == "" {
 			return nil
 		}
@@ -208,35 +183,11 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 		if minPosts < 0 {
 			minPosts = bots.DefaultSitemapQualityConfig().UserMinPosts
 		}
-		postsGate := ``
-		args := []any{slug}
-		if minPosts > 0 {
-			postsGate = ` AND (SELECT count(*) FROM contents c
-			        WHERE c.author_id = u.id AND c.status = 'published'
-			          AND c.visibility = 'public' AND c.deleted_at IS NULL) >= $2`
-			args = append(args, minPosts)
-		}
-		var username, displayName string
-		err := h.reader.QueryRow(ctx,
-			`SELECT u.username, COALESCE(up.display_name, '')
-			 FROM users u
-			 LEFT JOIN user_profiles up ON up.user_id = u.id
-			 LEFT JOIN user_privacy_settings ups ON ups.user_id = u.id
-			 WHERE u.username = COALESCE(
-			   -- §50 former-username amendment: a live username always wins;
-			   -- only on a miss does the redirect map to the current handle.
-			   (SELECT $1::text WHERE EXISTS (SELECT 1 FROM users ux WHERE ux.username = $1)),
-			   (SELECT u2.username FROM username_redirects ur
-			    JOIN users u2 ON u2.id = ur.user_id AND u2.status != 'deleted'
-			    WHERE ur.username = $1)
-			 )
-			   AND u.status = 'active'
-			   AND COALESCE(ups.profile_visibility, 'public') = 'public'
-			   AND (NOT EXISTS (SELECT 1 FROM user_group_memberships ugm WHERE ugm.user_id = u.id)
-			     OR EXISTS (SELECT 1 FROM user_group_memberships ugm
-			                JOIN user_groups ug ON ug.id = ugm.group_id
-			                WHERE ugm.user_id = u.id AND ug.allow_search_indexing))`+
-				postsGate, args...).Scan(&username, &displayName)
+		row, err := gen.New(h.reader).GetOGProfileNames(ctx, gen.GetOGProfileNamesParams{
+			RawUsername: slug,
+			MinPosts:    int64(minPosts),
+		})
+		username, displayName := row.Username, row.DisplayName
 		if err != nil {
 			return nil
 		}
@@ -246,9 +197,7 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 		return &contentMeta{Title: displayName, ContentType: "profile"}
 	}
 	if slug, ok := strings.CutPrefix(idStr, "scam-alert:"); ok {
-		var scamType string
-		err := h.reader.QueryRow(ctx,
-			`SELECT scam_type FROM scam_reports WHERE id::text = $1 AND status = 'confirmed' AND deleted_at IS NULL`, slug).Scan(&scamType)
+		scamType, err := gen.New(h.reader).GetOGScamAlertType(ctx, slug)
 		if err != nil || scamType == "" {
 			return nil
 		}
@@ -256,43 +205,45 @@ func (h *OGImageHandler) lookup(ctx context.Context, idStr string) *contentMeta 
 	}
 	// Shared slug→title resolvers — each gates on its public page's
 	// predicate. {prefix}:{param} → single title column.
+	q := gen.New(h.reader)
 	simple := []struct {
 		prefix string
-		query  string
+		lookup func(ctx context.Context, param string) (string, error)
 		ctype  string
 	}{
-		{"product:", `SELECT name FROM products WHERE slug = $1 AND deleted_at IS NULL`, "product"},
-		{"tag:", `SELECT name FROM tags WHERE slug = $1`, "tag"},
-		{"source:", `SELECT name FROM intel_sources WHERE slug = $1 AND status = 'active'`, "source"},
+		{"product:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGProductName(ctx, param)
+		}, "product"},
+		{"tag:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGTagName(ctx, param)
+		}, "tag"},
+		{"source:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGSourceName(ctx, &param)
+		}, "source"},
 		// The org page noindexes when it has no published public content —
 		// the EXISTS mirrors ListPublishedContentByOrganization's gate.
-		{"org:", `SELECT o.name FROM organizations o
-			 WHERE o.slug = $1 AND o.status = 'active' AND o.deleted_at IS NULL
-			   AND EXISTS (SELECT 1 FROM contents c WHERE c.organization_id = o.id
-			               AND c.status = 'published' AND c.visibility = 'public'
-			               AND c.deleted_at IS NULL)`, "organization"},
+		{"org:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGOrganizationName(ctx, param)
+		}, "organization"},
 		// /scholarships/{guide_id} is keyed by the guide contents row; the API
 		// returns c.slug, so match either slug column or the guide UUID, and
 		// gate on the content's indexability like the sitemap does.
-		{"scholarship:", `SELECT s.title FROM scholarships s
-			 JOIN contents c ON c.id = s.guide_id
-			 WHERE (s.slug = $1 OR c.slug = $1 OR s.guide_id::text = $1)
-			   AND c.status = 'published' AND c.deleted_at IS NULL
-			   AND c.visibility = 'public' AND c.seo_indexable = true
-			   AND c.guide_category = 'scholarship'`, "scholarship"},
-		{"event:", `SELECT title FROM calendar_entries WHERE id::text = $1 AND status = 'published' AND deleted_at IS NULL`, "event"},
+		{"scholarship:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGScholarshipTitle(ctx, param)
+		}, "scholarship"},
+		{"event:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGEventTitle(ctx, param)
+		}, "event"},
 		// /ama/{id} keys on forum_threads.id; the thread's contents row carries
 		// the indexability gates, same as thread pages' bare-UUID cards.
-		{"ama:", `SELECT ft.title FROM forum_threads ft
-			 JOIN contents c ON c.id = ft.content_id
-			 WHERE ft.id::text = $1 AND ft.deleted_at IS NULL AND ft.ama_config IS NOT NULL
-			   AND c.status = 'published' AND c.deleted_at IS NULL
-			   AND c.visibility = 'public' AND c.seo_indexable = true`, "ama"},
+		{"ama:", func(ctx context.Context, param string) (string, error) {
+			return q.GetOGAMATitle(ctx, param)
+		}, "ama"},
 	}
 	for _, r := range simple {
 		if param, ok := strings.CutPrefix(idStr, r.prefix); ok {
-			var title string
-			if err := h.reader.QueryRow(ctx, r.query, param).Scan(&title); err != nil || title == "" {
+			title, err := r.lookup(ctx, param)
+			if err != nil || title == "" {
 				return nil
 			}
 			return &contentMeta{Title: title, ContentType: r.ctype}
@@ -363,18 +314,10 @@ func (h *OGImageHandler) lookupWikiPage(ctx context.Context, idStr string) *cont
 	}
 
 	var meta contentMeta
-	err = h.reader.QueryRow(ctx,
-		// Public readability, not the RAG generated flag: locked pages are
-		// still readable (locking only blocks community edits), while thin
-		// stubs without approved prose should not surface title cards.
-		`SELECT title FROM wiki_pages wp
-			 WHERE wp.id = $1 AND wp.is_active = true AND wp.deleted_at IS NULL
-			   AND EXISTS (
-			       SELECT 1 FROM wiki_revisions wr
-			       WHERE wr.wiki_page_id = wp.id AND wr.status = 'approved'
-			         AND wr.kind <> 'fields' AND wr.deleted_at IS NULL
-			   )`,
-		pgID).Scan(&meta.Title)
+	// Public readability, not the RAG generated flag: locked pages are
+	// still readable (locking only blocks community edits), while thin
+	// stubs without approved prose should not surface title cards.
+	meta.Title, err = gen.New(h.reader).GetOGWikiPageTitle(ctx, pgID)
 	if err != nil {
 		return nil
 	}
