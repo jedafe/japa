@@ -22,11 +22,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 
 	"github.com/jedafe/japa/internal/db"
 )
@@ -98,47 +99,52 @@ type PlanningGroupCheckin struct {
 	VerificationType *string
 }
 
+// planningGroupFromFields copies the shared 14-column group shape. sqlc
+// emits distinct row types per query; the non-member-count prefix is
+// identical across them, so callers set MemberCount separately.
+func planningGroupFromFields(row gen.PlanningGroup) PlanningGroup {
+	// target_departure_at is a DATE column; the original direct scan decoded
+	// it into a timestamptz target at midnight — preserve that shape.
+	departureAt := pgtype.Timestamptz{}
+	if row.TargetDepartureAt.Valid {
+		departureAt = pgtype.Timestamptz{Time: row.TargetDepartureAt.Time, Valid: true}
+	}
+
+	return PlanningGroup{
+		ID: row.ID, Name: row.Name, Description: row.Description,
+		DestinationSpaceID: row.DestinationSpaceID, VisaCategory: row.VisaCategory,
+		TargetDepartureWindow: row.TargetDepartureWindow, TargetDepartureAt: departureAt,
+		MaxMembers: pgtype.Int4{Int32: row.MaxMembers, Valid: true}, IsOpenJoin: row.IsOpenJoin, OwnerID: row.OwnerID,
+		ExpiresAt: row.ExpiresAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		DeletedAt: row.DeletedAt,
+	}
+}
+
 // CreateGroup inserts a new planning group and returns the created row.
 func (s *Store) CreateGroup(ctx context.Context, group PlanningGroup) (PlanningGroup, error) {
-	const q = `
-INSERT INTO planning_groups (
-    name, description, destination_space_id, visa_category,
-    target_departure_window, target_departure_at, max_members, is_open_join,
-    owner_id, expires_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-RETURNING id, name, description, destination_space_id, visa_category,
-          target_departure_window, target_departure_at, max_members, is_open_join,
-          owner_id, expires_at, created_at, updated_at, deleted_at
-`
-
-	var g PlanningGroup
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		group.Name, group.Description, group.DestinationSpaceID,
-		group.VisaCategory, group.TargetDepartureWindow, group.TargetDepartureAt,
-		group.MaxMembers, group.IsOpenJoin, group.OwnerID, group.ExpiresAt,
-	).Scan(
-		&g.ID, &g.Name, &g.Description, &g.DestinationSpaceID,
-		&g.VisaCategory, &g.TargetDepartureWindow, &g.TargetDepartureAt,
-		&g.MaxMembers, &g.IsOpenJoin, &g.OwnerID, &g.ExpiresAt,
-		&g.CreatedAt, &g.UpdatedAt, &g.DeletedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreatePlanningGroup(ctx, gen.CreatePlanningGroupParams{
+		Name:                  group.Name,
+		Description:           group.Description,
+		DestinationSpaceID:    group.DestinationSpaceID,
+		VisaCategory:          group.VisaCategory,
+		TargetDepartureWindow: group.TargetDepartureWindow,
+		TargetDepartureAt:     pgtype.Date{Time: group.TargetDepartureAt.Time, Valid: group.TargetDepartureAt.Valid},
+		MaxMembers:            group.MaxMembers.Int32,
+		IsOpenJoin:            group.IsOpenJoin,
+		OwnerID:               group.OwnerID,
+		ExpiresAt:             group.ExpiresAt,
+	})
 	if err != nil {
 		return PlanningGroup{}, fmt.Errorf("planninggroups: create group: %w", err)
 	}
+	g := planningGroupFromFields(row)
 
 	return g, nil
 }
 
 // GetMemberCount returns the number of members in a group.
 func (s *Store) GetMemberCount(ctx context.Context, groupID pgtype.UUID) (int64, error) {
-	var count int64
-
-	err := s.pool.Reader.QueryRow(ctx, `
-SELECT COUNT(*) FROM planning_group_members
-WHERE group_id = $1
-`, groupID).Scan(&count)
+	count, err := gen.New(s.pool.Reader).CountPlanningGroupMembers(ctx, groupID)
 	if err != nil {
 		return 0, fmt.Errorf("planninggroups: get member count: %w", err)
 	}
@@ -148,12 +154,10 @@ WHERE group_id = $1
 
 // IsMember returns true if the user is a member of the planning group.
 func (s *Store) IsMember(ctx context.Context, groupID, userID pgtype.UUID) (bool, error) {
-	var exists bool
-
-	err := s.pool.Reader.QueryRow(ctx, `
-SELECT EXISTS(SELECT 1 FROM planning_group_members
-WHERE group_id = $1 AND user_id = $2)
-`, groupID, userID).Scan(&exists)
+	exists, err := gen.New(s.pool.Reader).IsPlanningGroupMember(ctx, gen.IsPlanningGroupMemberParams{
+		GroupID: groupID,
+		UserID:  userID,
+	})
 	if err != nil {
 		return false, fmt.Errorf("planninggroups: is member: %w", err)
 	}
@@ -164,25 +168,7 @@ WHERE group_id = $1 AND user_id = $2)
 // GetGroup returns a single planning group by id (must not be soft-deleted).
 // Includes a member_count subquery.
 func (s *Store) GetGroup(ctx context.Context, id pgtype.UUID) (PlanningGroup, error) {
-	const q = `
-SELECT g.id, g.name, g.description, g.destination_space_id, g.visa_category,
-       g.target_departure_window, g.target_departure_at, g.max_members, g.is_open_join,
-       g.owner_id, g.expires_at, g.created_at, g.updated_at, g.deleted_at,
-       COALESCE(m.cnt, 0) AS member_count
-FROM planning_groups g
-LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM planning_group_members GROUP BY group_id) m
-  ON m.group_id = g.id
-WHERE g.id = $1 AND g.deleted_at IS NULL
-`
-
-	var g PlanningGroup
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&g.ID, &g.Name, &g.Description, &g.DestinationSpaceID,
-		&g.VisaCategory, &g.TargetDepartureWindow, &g.TargetDepartureAt,
-		&g.MaxMembers, &g.IsOpenJoin, &g.OwnerID, &g.ExpiresAt,
-		&g.CreatedAt, &g.UpdatedAt, &g.DeletedAt, &g.MemberCount,
-	)
+	row, err := gen.New(s.pool.Reader).GetPlanningGroup(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PlanningGroup{}, pgx.ErrNoRows
@@ -190,6 +176,15 @@ WHERE g.id = $1 AND g.deleted_at IS NULL
 
 		return PlanningGroup{}, fmt.Errorf("planninggroups: get group: %w", err)
 	}
+	g := planningGroupFromFields(gen.PlanningGroup{
+		ID: row.ID, Name: row.Name, Description: row.Description,
+		DestinationSpaceID: row.DestinationSpaceID, VisaCategory: row.VisaCategory,
+		TargetDepartureWindow: row.TargetDepartureWindow, TargetDepartureAt: row.TargetDepartureAt,
+		MaxMembers: row.MaxMembers, IsOpenJoin: row.IsOpenJoin, OwnerID: row.OwnerID,
+		ExpiresAt: row.ExpiresAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		DeletedAt: row.DeletedAt,
+	})
+	g.MemberCount = row.MemberCount
 
 	return g, nil
 }
@@ -205,31 +200,6 @@ type ListGroupsFilter struct {
 // ListGroups returns a paginated list of non-deleted planning groups,
 // optionally filtered by destination space and visa category.
 func (s *Store) ListGroups(ctx context.Context, f ListGroupsFilter) ([]PlanningGroup, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, "deleted_at IS NULL")
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.VisaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, f.VisaCategory)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
@@ -244,53 +214,36 @@ func (s *Store) ListGroups(ctx context.Context, f ListGroupsFilter) ([]PlanningG
 		offset = 0
 	}
 
-	listQ := fmt.Sprintf(`
-SELECT g.id, g.name, g.description, g.destination_space_id, g.visa_category,
-       g.target_departure_window, g.target_departure_at, g.max_members, g.is_open_join,
-       g.owner_id, g.expires_at, g.created_at, g.updated_at, g.deleted_at,
-       COALESCE(m.cnt, 0) AS member_count
-FROM planning_groups g
-LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM planning_group_members GROUP BY group_id) m
-  ON m.group_id = g.id
-WHERE %s
-ORDER BY g.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := gen.New(s.pool.Reader).ListPlanningGroups(ctx, gen.ListPlanningGroupsParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		VisaCategory:       f.VisaCategory,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("planninggroups: list groups: %w", err)
 	}
-	defer rows.Close()
 
-	var out []PlanningGroup
-
-	for rows.Next() {
-		var g PlanningGroup
-		if err := rows.Scan(
-			&g.ID, &g.Name, &g.Description, &g.DestinationSpaceID,
-			&g.VisaCategory, &g.TargetDepartureWindow, &g.TargetDepartureAt,
-			&g.MaxMembers, &g.IsOpenJoin, &g.OwnerID, &g.ExpiresAt,
-			&g.CreatedAt, &g.UpdatedAt, &g.DeletedAt, &g.MemberCount,
-		); err != nil {
-			return nil, 0, fmt.Errorf("planninggroups: scan group: %w", err)
-		}
+	out := make([]PlanningGroup, 0, len(rows))
+	for _, row := range rows {
+		g := planningGroupFromFields(gen.PlanningGroup{
+			ID: row.ID, Name: row.Name, Description: row.Description,
+			DestinationSpaceID: row.DestinationSpaceID, VisaCategory: row.VisaCategory,
+			TargetDepartureWindow: row.TargetDepartureWindow, TargetDepartureAt: row.TargetDepartureAt,
+			MaxMembers: row.MaxMembers, IsOpenJoin: row.IsOpenJoin, OwnerID: row.OwnerID,
+			ExpiresAt: row.ExpiresAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+			DeletedAt: row.DeletedAt,
+		})
+		g.MemberCount = row.MemberCount
 
 		out = append(out, g)
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("planninggroups: iterate groups: %w", err)
-	}
-
-	countQ := "SELECT COUNT(*) FROM planning_groups WHERE " + whereClause
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQ, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountPlanningGroups(ctx, gen.CountPlanningGroupsParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		VisaCategory:       f.VisaCategory,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("planninggroups: count groups: %w", err)
 	}
 
@@ -315,83 +268,38 @@ type StoreUpdateInput struct {
 // UpdateGroup updates the mutable fields on a planning group. Only the
 // provided (non-nil) fields are written.
 func (s *Store) UpdateGroup(ctx context.Context, id pgtype.UUID, input StoreUpdateInput) error {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if input.Name != nil {
-		sets = append(sets, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *input.Name)
-		argIdx++
-	}
-
-	if input.Description != nil {
-		sets = append(sets, fmt.Sprintf("description = $%d", argIdx))
-		args = append(args, *input.Description)
-		argIdx++
-	}
-
+	var destSpaceID pgtype.UUID
 	if input.DestinationSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, *input.DestinationSpaceID)
-		argIdx++
+		destSpaceID = *input.DestinationSpaceID
 	}
 
-	if input.VisaCategory != nil {
-		sets = append(sets, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, *input.VisaCategory)
-		argIdx++
-	}
-
-	if input.TargetDepartureWindow != nil {
-		sets = append(sets, fmt.Sprintf("target_departure_window = $%d", argIdx))
-		args = append(args, *input.TargetDepartureWindow)
-		argIdx++
-	}
-
+	var departureAt pgtype.Date
 	if input.TargetDepartureAt != nil {
-		sets = append(sets, fmt.Sprintf("target_departure_at = $%d", argIdx))
-		args = append(args, *input.TargetDepartureAt)
-		argIdx++
+		departureAt = pgtype.Date{Time: input.TargetDepartureAt.Time, Valid: true}
 	}
 
-	if input.MaxMembers != nil {
-		sets = append(sets, fmt.Sprintf("max_members = $%d", argIdx))
-		args = append(args, *input.MaxMembers)
-		argIdx++
-	}
-
-	if input.IsOpenJoin != nil {
-		sets = append(sets, fmt.Sprintf("is_open_join = $%d", argIdx))
-		args = append(args, *input.IsOpenJoin)
-		argIdx++
-	}
-
+	var expiresAt pgtype.Timestamptz
 	if input.ExpiresAt != nil {
-		sets = append(sets, fmt.Sprintf("expires_at = $%d", argIdx))
-		args = append(args, *input.ExpiresAt)
-		argIdx++
+		expiresAt = *input.ExpiresAt
 	}
 
-	if len(sets) == 0 {
-		return nil // nothing to update
-	}
-
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
-
-	q := fmt.Sprintf(`
-UPDATE planning_groups SET %s WHERE id = $%d AND deleted_at IS NULL
-`, strings.Join(sets, ", "), argIdx)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	res, err := gen.New(s.pool.Writer).UpdatePlanningGroup(ctx, gen.UpdatePlanningGroupParams{
+		Name:                  input.Name,
+		Description:           input.Description,
+		DestinationSpaceID:    destSpaceID,
+		VisaCategory:          input.VisaCategory,
+		TargetDepartureWindow: input.TargetDepartureWindow,
+		TargetDepartureAt:     departureAt,
+		MaxMembers:            input.MaxMembers,
+		IsOpenJoin:            input.IsOpenJoin,
+		ExpiresAt:             expiresAt,
+		ID:                    id,
+	})
 	if err != nil {
 		return fmt.Errorf("planninggroups: update group: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if res == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -400,15 +308,12 @@ UPDATE planning_groups SET %s WHERE id = $%d AND deleted_at IS NULL
 
 // DeleteGroup soft-deletes a planning group by setting deleted_at.
 func (s *Store) DeleteGroup(ctx context.Context, id pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE planning_groups SET deleted_at = now(), updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id)
+	cmd, err := gen.New(s.pool.Writer).SoftDeletePlanningGroup(ctx, id)
 	if err != nil {
 		return fmt.Errorf("planninggroups: delete group: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -418,11 +323,11 @@ WHERE id = $1 AND deleted_at IS NULL
 // JoinGroup inserts a membership row for the given user in the given group.
 // departureDate is optional (may be NULL).
 func (s *Store) JoinGroup(ctx context.Context, groupID, userID pgtype.UUID, departureDate pgtype.Date) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-INSERT INTO planning_group_members (group_id, user_id, departure_date)
-VALUES ($1, $2, $3, $4)
-ON CONFLICT (group_id, user_id) DO NOTHING
-`, groupID, userID, departureDate)
+	err := gen.New(s.pool.Writer).JoinPlanningGroup(ctx, gen.JoinPlanningGroupParams{
+		GroupID:       groupID,
+		UserID:        userID,
+		DepartureDate: departureDate,
+	})
 	if err != nil {
 		return fmt.Errorf("planninggroups: join group: %w", err)
 	}
@@ -432,15 +337,15 @@ ON CONFLICT (group_id, user_id) DO NOTHING
 
 // LeaveGroup removes a membership row for the given user.
 func (s *Store) LeaveGroup(ctx context.Context, groupID, userID pgtype.UUID) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-DELETE FROM planning_group_members
-WHERE group_id = $1 AND user_id = $2
-`, groupID, userID)
+	cmd, err := gen.New(s.pool.Writer).LeavePlanningGroup(ctx, gen.LeavePlanningGroupParams{
+		GroupID: groupID,
+		UserID:  userID,
+	})
 	if err != nil {
 		return fmt.Errorf("planninggroups: leave group: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -450,39 +355,23 @@ WHERE group_id = $1 AND user_id = $2
 // GetMembers returns all members of a planning group, joining users for
 // display name and avatar.
 func (s *Store) GetMembers(ctx context.Context, groupID pgtype.UUID) ([]PlanningGroupMember, error) {
-	const q = `
-SELECT m.group_id, m.user_id, m.departure_date, m.joined_at,
-       u.username, up.avatar_url, u.verified, u.verification_type
-FROM planning_group_members m
-LEFT JOIN users u ON u.id = m.user_id
-LEFT JOIN user_profiles up ON up.user_id = m.user_id
-WHERE m.group_id = $1
-ORDER BY m.joined_at ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, groupID)
+	rows, err := gen.New(s.pool.Reader).ListPlanningGroupMembers(ctx, groupID)
 	if err != nil {
 		return nil, fmt.Errorf("planninggroups: get members: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []PlanningGroupMember
-
-	for rows.Next() {
-		var m PlanningGroupMember
-		if err := rows.Scan(
-			&m.GroupID, &m.UserID, &m.DepartureDate, &m.JoinedAt,
-			&m.Username, &m.AvatarURL, &m.Verified, &m.VerificationType,
-		); err != nil {
-			return nil, fmt.Errorf("planninggroups: scan member: %w", err)
+	out := make([]PlanningGroupMember, 0, len(rows))
+	for _, row := range rows {
+		verified := false
+		if row.Verified != nil {
+			verified = *row.Verified
 		}
 
-		out = append(out, m)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("planninggroups: iterate members: %w", err)
+		out = append(out, PlanningGroupMember{
+			GroupID: row.GroupID, UserID: row.UserID, DepartureDate: row.DepartureDate,
+			JoinedAt: row.JoinedAt, Username: row.Username, AvatarURL: row.AvatarUrl,
+			Verified: verified, VerificationType: row.VerificationType,
+		})
 	}
 
 	return out, nil
@@ -490,20 +379,17 @@ ORDER BY m.joined_at ASC
 
 // CreateMilestone inserts a new milestone for a user in a group.
 func (s *Store) CreateMilestone(ctx context.Context, groupID, userID pgtype.UUID, title string) (PlanningGroupMilestone, error) {
-	const q = `
-INSERT INTO planning_group_milestones (group_id, user_id, title)
-VALUES ($1, $2, $3, $4)
-RETURNING id, group_id, user_id, title, completed, completed_at, created_at
-`
-
-	var m PlanningGroupMilestone
-
-	err := s.pool.Writer.QueryRow(ctx, q, groupID, userID, title).Scan(
-		&m.ID, &m.GroupID, &m.UserID, &m.Title,
-		&m.Completed, &m.CompletedAt, &m.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreatePlanningGroupMilestone(ctx, gen.CreatePlanningGroupMilestoneParams{
+		GroupID: groupID,
+		UserID:  userID,
+		Title:   title,
+	})
 	if err != nil {
 		return PlanningGroupMilestone{}, fmt.Errorf("planninggroups: create milestone: %w", err)
+	}
+	m := PlanningGroupMilestone{
+		ID: row.ID, GroupID: row.GroupID, UserID: row.UserID, Title: row.Title,
+		Completed: row.Completed, CompletedAt: row.CompletedAt, CreatedAt: row.CreatedAt,
 	}
 
 	return m, nil
@@ -511,36 +397,20 @@ RETURNING id, group_id, user_id, title, completed, completed_at, created_at
 
 // ListMilestones returns all milestones for a user in a group.
 func (s *Store) ListMilestones(ctx context.Context, groupID, userID pgtype.UUID) ([]PlanningGroupMilestone, error) {
-	const q = `
-SELECT id, group_id, user_id, title, completed, completed_at, created_at
-FROM planning_group_milestones
-WHERE group_id = $1 AND user_id = $2
-ORDER BY created_at ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, groupID, userID)
+	rows, err := gen.New(s.pool.Reader).ListPlanningGroupMilestones(ctx, gen.ListPlanningGroupMilestonesParams{
+		GroupID: groupID,
+		UserID:  userID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("planninggroups: list milestones: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []PlanningGroupMilestone
-
-	for rows.Next() {
-		var m PlanningGroupMilestone
-		if err := rows.Scan(
-			&m.ID, &m.GroupID, &m.UserID, &m.Title,
-			&m.Completed, &m.CompletedAt, &m.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("planninggroups: scan milestone: %w", err)
-		}
-
-		out = append(out, m)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("planninggroups: iterate milestones: %w", err)
+	out := make([]PlanningGroupMilestone, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, PlanningGroupMilestone{
+			ID: row.ID, GroupID: row.GroupID, UserID: row.UserID, Title: row.Title,
+			Completed: row.Completed, CompletedAt: row.CompletedAt, CreatedAt: row.CreatedAt,
+		})
 	}
 
 	return out, nil
@@ -550,27 +420,24 @@ ORDER BY created_at ASC
 // completed, completed_at is stamped; when un-completing, it is cleared.
 // The milestone must belong to the given group and user (ownership check).
 func (s *Store) UpdateMilestone(ctx context.Context, milestoneID, groupID, userID pgtype.UUID, completed bool) error {
-	var q string
-	if completed {
-		q = `
-UPDATE planning_group_milestones
-SET completed = true, completed_at = now()
-WHERE id = $1 AND group_id = $2 AND user_id = $3
-`
-	} else {
-		q = `
-UPDATE planning_group_milestones
-SET completed = false, completed_at = NULL
-WHERE id = $1 AND group_id = $2 AND user_id = $3
-`
+	params := gen.CompletePlanningGroupMilestoneParams{
+		ID:      milestoneID,
+		GroupID: groupID,
+		UserID:  userID,
 	}
 
-	cmd, err := s.pool.Writer.Exec(ctx, q, milestoneID, groupID, userID)
+	var cmd int64
+	var err error
+	if completed {
+		cmd, err = gen.New(s.pool.Writer).CompletePlanningGroupMilestone(ctx, params)
+	} else {
+		cmd, err = gen.New(s.pool.Writer).UncompletePlanningGroupMilestone(ctx, gen.UncompletePlanningGroupMilestoneParams(params))
+	}
 	if err != nil {
 		return fmt.Errorf("planninggroups: update milestone: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -582,19 +449,25 @@ WHERE id = $1 AND group_id = $2 AND user_id = $3
 // to detect "all milestones complete" after a milestone update (§82
 // Integration with §89 Achievement Feed).
 func (s *Store) CountIncompleteMilestones(ctx context.Context, groupID, userID pgtype.UUID) (int64, error) {
-	const q = `
-SELECT count(*) FROM planning_group_milestones
-WHERE group_id = $1 AND user_id = $2 AND completed = false
-`
-
-	var count int64
-
-	err := s.pool.Reader.QueryRow(ctx, q, groupID, userID).Scan(&count)
+	count, err := gen.New(s.pool.Reader).CountIncompletePlanningMilestones(ctx, gen.CountIncompletePlanningMilestonesParams{
+		GroupID: groupID,
+		UserID:  userID,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("planninggroups: count incomplete milestones: %w", err)
 	}
 
 	return count, nil
+}
+
+// derefStr reads a nullable note column — the original scanned into a
+// plain string (NULL would have errored; notes are always written).
+func derefStr(v *string) string {
+	if v == nil {
+		return ""
+	}
+
+	return *v
 }
 
 // ErrAlreadyCheckedIn is returned when a user submits a second check-in in
@@ -606,17 +479,11 @@ var ErrAlreadyCheckedIn = errors.New("already checked in this week")
 // Returns ErrAlreadyCheckedIn if the user has already checked in this week
 // (unique violation on idx_planning_group_checkins_weekly).
 func (s *Store) CreateCheckin(ctx context.Context, groupID, userID pgtype.UUID, note string) (PlanningGroupCheckin, error) {
-	const q = `
-INSERT INTO planning_group_checkins (group_id, user_id, note)
-VALUES ($1, $2, $3, $4)
-RETURNING id, group_id, user_id, note, created_at
-`
-
-	var c PlanningGroupCheckin
-
-	err := s.pool.Writer.QueryRow(ctx, q, groupID, userID, note).Scan(
-		&c.ID, &c.GroupID, &c.UserID, &c.Note, &c.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreatePlanningGroupCheckin(ctx, gen.CreatePlanningGroupCheckinParams{
+		GroupID: groupID,
+		UserID:  userID,
+		Note:    &note,
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -625,6 +492,9 @@ RETURNING id, group_id, user_id, note, created_at
 
 		return PlanningGroupCheckin{}, fmt.Errorf("planninggroups: create checkin: %w", err)
 	}
+	c := PlanningGroupCheckin{
+		ID: row.ID, GroupID: row.GroupID, UserID: row.UserID, Note: derefStr(row.Note), CreatedAt: row.CreatedAt,
+	}
 
 	return c, nil
 }
@@ -632,39 +502,23 @@ RETURNING id, group_id, user_id, note, created_at
 // ListCheckins returns this week's check-ins for a group, joining users for
 // display name. "This week" is the trailing 7 days from now.
 func (s *Store) ListCheckins(ctx context.Context, groupID pgtype.UUID) ([]PlanningGroupCheckin, error) {
-	const q = `
-SELECT c.id, c.group_id, c.user_id, c.note, c.created_at,
-       u.username, u.verified, u.verification_type
-FROM planning_group_checkins c
-LEFT JOIN users u ON u.id = c.user_id
-WHERE c.group_id = $1
-  AND c.created_at >= now() - interval '7 days'
-ORDER BY c.created_at DESC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, groupID)
+	rows, err := gen.New(s.pool.Reader).ListPlanningGroupCheckins(ctx, groupID)
 	if err != nil {
 		return nil, fmt.Errorf("planninggroups: list checkins: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []PlanningGroupCheckin
-
-	for rows.Next() {
-		var c PlanningGroupCheckin
-		if err := rows.Scan(
-			&c.ID, &c.GroupID, &c.UserID, &c.Note, &c.CreatedAt,
-			&c.Username, &c.Verified, &c.VerificationType,
-		); err != nil {
-			return nil, fmt.Errorf("planninggroups: scan checkin: %w", err)
+	out := make([]PlanningGroupCheckin, 0, len(rows))
+	for _, row := range rows {
+		verified := false
+		if row.Verified != nil {
+			verified = *row.Verified
 		}
 
-		out = append(out, c)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("planninggroups: iterate checkins: %w", err)
+		out = append(out, PlanningGroupCheckin{
+			ID: row.ID, GroupID: row.GroupID, UserID: row.UserID, Note: derefStr(row.Note),
+			CreatedAt: row.CreatedAt, Username: row.Username, Verified: verified,
+			VerificationType: row.VerificationType,
+		})
 	}
 
 	return out, nil
@@ -673,15 +527,15 @@ ORDER BY c.created_at DESC
 // ExtendExpiry updates the expires_at timestamp on a planning group. Used by
 // admins to keep a group alive past its original auto-expiry.
 func (s *Store) ExtendExpiry(ctx context.Context, id pgtype.UUID, newExpiry pgtype.Timestamptz) error {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE planning_groups SET expires_at = $3, updated_at = now()
-WHERE id = $1 AND deleted_at IS NULL
-`, id, newExpiry)
+	cmd, err := gen.New(s.pool.Writer).ExtendPlanningGroupExpiry(ctx, gen.ExtendPlanningGroupExpiryParams{
+		ExpiresAt: newExpiry,
+		ID:        id,
+	})
 	if err != nil {
 		return fmt.Errorf("planninggroups: extend expiry: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -700,29 +554,6 @@ type AdminListGroupsFilter struct {
 // admin review queue (including soft-deleted ones), with member_count.
 // Supports optional destination filter and name search.
 func (s *Store) AdminListGroups(ctx context.Context, f AdminListGroupsFilter) ([]PlanningGroup, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("g.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.Search != "" {
-		conditions = append(conditions, fmt.Sprintf("g.name ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Search+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 25
@@ -737,55 +568,36 @@ func (s *Store) AdminListGroups(ctx context.Context, f AdminListGroupsFilter) ([
 		offset = 0
 	}
 
-	listQ := fmt.Sprintf(`
-SELECT g.id, g.name, g.description, g.destination_space_id, g.visa_category,
-       g.target_departure_window, g.target_departure_at, g.max_members, g.is_open_join,
-       g.owner_id, g.expires_at, g.created_at, g.updated_at, g.deleted_at,
-       COALESCE(m.cnt, 0) AS member_count
-FROM planning_groups g
-LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM planning_group_members GROUP BY group_id) m
-  ON m.group_id = g.id
-WHERE %s
-ORDER BY g.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQ, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListPlanningGroups(ctx, gen.AdminListPlanningGroupsParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		Search:             f.Search,
+		LimitRows:          limit,
+		OffsetRows:         offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("planninggroups: admin list groups: %w", err)
 	}
-	defer rows.Close()
 
-	var out []PlanningGroup
-
-	for rows.Next() {
-		var g PlanningGroup
-		if err := rows.Scan(
-			&g.ID, &g.Name, &g.Description, &g.DestinationSpaceID,
-			&g.VisaCategory, &g.TargetDepartureWindow, &g.TargetDepartureAt,
-			&g.MaxMembers, &g.IsOpenJoin, &g.OwnerID, &g.ExpiresAt,
-			&g.CreatedAt, &g.UpdatedAt, &g.DeletedAt, &g.MemberCount,
-		); err != nil {
-			return nil, 0, fmt.Errorf("planninggroups: admin scan group: %w", err)
-		}
+	out := make([]PlanningGroup, 0, len(rows))
+	for _, row := range rows {
+		g := planningGroupFromFields(gen.PlanningGroup{
+			ID: row.ID, Name: row.Name, Description: row.Description,
+			DestinationSpaceID: row.DestinationSpaceID, VisaCategory: row.VisaCategory,
+			TargetDepartureWindow: row.TargetDepartureWindow, TargetDepartureAt: row.TargetDepartureAt,
+			MaxMembers: row.MaxMembers, IsOpenJoin: row.IsOpenJoin, OwnerID: row.OwnerID,
+			ExpiresAt: row.ExpiresAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+			DeletedAt: row.DeletedAt,
+		})
+		g.MemberCount = row.MemberCount
 
 		out = append(out, g)
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("planninggroups: admin iterate groups: %w", err)
-	}
-
-	countQ := fmt.Sprintf(`
-SELECT COUNT(*) FROM planning_groups g WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQ, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).AdminCountPlanningGroups(ctx, gen.AdminCountPlanningGroupsParams{
+		DestinationSpaceID: f.DestinationSpaceID,
+		Search:             f.Search,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("planninggroups: admin count groups: %w", err)
 	}
 
@@ -796,18 +608,12 @@ SELECT COUNT(*) FROM planning_groups g WHERE %s
 // Returns the number of groups expired. Called nightly by the
 // planning_group:expire Asynq task (§82, ADR-090).
 func (s *Store) ExpireGroups(ctx context.Context) (int64, error) {
-	cmd, err := s.pool.Writer.Exec(ctx, `
-UPDATE planning_groups
-SET deleted_at = now(), updated_at = now()
-WHERE expires_at IS NOT NULL
-  AND expires_at < now()
-  AND deleted_at IS NULL
-`)
+	cmd, err := gen.New(s.pool.Writer).ExpirePlanningGroups(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("planninggroups: expire groups: %w", err)
 	}
 
-	return cmd.RowsAffected(), nil
+	return cmd, nil
 }
 
 // MemberWithoutCheckin — ExpiringGroupOwner is used by SendCheckinReminders to identify members
@@ -821,38 +627,14 @@ type MemberWithoutCheckin struct {
 // a check-in in the current week. Used by the planning_group:checkin_reminder
 // Asynq task (§82, ADR-090) to send weekly reminders.
 func (s *Store) MembersWithoutWeeklyCheckin(ctx context.Context) ([]MemberWithoutCheckin, error) {
-	const q = `
-SELECT m.group_id, m.user_id
-FROM planning_group_members m
-JOIN planning_groups g ON g.id = m.group_id AND g.deleted_at IS NULL
-WHERE NOT EXISTS (
-    SELECT 1 FROM planning_group_checkins c
-    WHERE c.group_id = m.group_id
-      AND c.user_id = m.user_id
-      AND c.created_at >= date_trunc('week', now())
-)
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q)
+	rows, err := gen.New(s.pool.Reader).ListPlanningMembersWithoutWeeklyCheckin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("planninggroups: members without checkin: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []MemberWithoutCheckin
-
-	for rows.Next() {
-		var m MemberWithoutCheckin
-		if err := rows.Scan(&m.GroupID, &m.UserID); err != nil {
-			return nil, fmt.Errorf("planninggroups: scan member without checkin: %w", err)
-		}
-
-		out = append(out, m)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("planninggroups: iterate members without checkin: %w", err)
+	out := make([]MemberWithoutCheckin, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, MemberWithoutCheckin{GroupID: row.GroupID, UserID: row.UserID})
 	}
 
 	return out, nil
@@ -861,11 +643,10 @@ WHERE NOT EXISTS (
 // InviteMember inserts a membership row for an invited user. Used by the
 // POST /planning-groups/:id/invite endpoint (owner only, §82).
 func (s *Store) InviteMember(ctx context.Context, groupID, userID pgtype.UUID) error {
-	_, err := s.pool.Writer.Exec(ctx, `
-INSERT INTO planning_group_members (group_id, user_id)
-VALUES ($1, $2, $3)
-ON CONFLICT (group_id, user_id) DO NOTHING
-`, groupID, userID)
+	err := gen.New(s.pool.Writer).InvitePlanningGroupMember(ctx, gen.InvitePlanningGroupMemberParams{
+		GroupID: groupID,
+		UserID:  userID,
+	})
 	if err != nil {
 		return fmt.Errorf("planninggroups: invite member: %w", err)
 	}
