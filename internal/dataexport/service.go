@@ -331,180 +331,213 @@ func (s *Service) markFailed(ctx context.Context, exportID pgtype.UUID, errMsg s
 	}
 }
 
-// collectData queries the relevant table and returns rows as a slice of
-// map[string]any (column name → value) plus the ordered column names. This
-// uses raw SQL via pgx because each export type queries a different table
-// with different columns.
+// collectData queries the relevant table through the generated export
+// projections and returns rows as a slice of map[string]any (column name →
+// value) plus the ordered column names. The map values reproduce exactly
+// what pgx's generic rows.Values() decoding produced when these queries ran
+// as raw SQL — uuid columns as [16]byte, timestamps as time.Time, jsonb as
+// the unmarshaled document — because renderCSV/renderJSON are value-type
+// sensitive. Every projection selects the metadata columns unconditionally
+// and the includeMetadata=false path drops them here, reproducing the exact
+// column order the old concatenated queries emitted.
 func (s *Service) collectData(ctx context.Context, exportType string, includeMetadata bool) ([]map[string]any, []string, error) {
-	query, args := buildExportQuery(exportType, includeMetadata)
-	if query == "" {
+	qr := gen.New(s.db.Reader)
+
+	var rows []map[string]any
+
+	var colNames []string
+
+	var err error
+
+	switch exportType {
+	case TypeUsers:
+		var genRows []gen.DataExportUsersRow
+		genRows, err = qr.DataExportUsers(ctx)
+		colNames = []string{"username", "email", "profile_type", "status", "display_name", "bio", "id", "created_at", "updated_at"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"username": gr.Username, "email": gr.Email, "profile_type": gr.ProfileType, "status": gr.Status,
+				"display_name": pgxStrVal(gr.DisplayName), "bio": pgxStrVal(gr.Bio),
+				"id": pgxUUIDVal(gr.ID), "created_at": pgxTstzVal(gr.CreatedAt), "updated_at": pgxTstzVal(gr.UpdatedAt),
+			})
+		}
+	case TypePosts:
+		var genRows []gen.DataExportPostsRow
+		genRows, err = qr.DataExportPosts(ctx)
+		colNames = []string{"title", "body", "content_type", "status", "visibility", "slug", "canonical_url", "id", "created_at", "updated_at", "author"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"title": gr.Title, "body": gr.Body, "content_type": gr.ContentType, "status": gr.Status,
+				"visibility": gr.Visibility, "slug": gr.Slug, "canonical_url": pgxStrVal(gr.CanonicalUrl),
+				"id": pgxUUIDVal(gr.ID), "created_at": pgxTstzVal(gr.CreatedAt), "updated_at": pgxTstzVal(gr.UpdatedAt),
+				"author": gr.Author,
+			})
+		}
+	case TypeComments:
+		var genRows []gen.DataExportCommentsRow
+		genRows, err = qr.DataExportComments(ctx)
+		colNames = []string{"body", "id", "created_at", "updated_at", "author", "content_title"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"body":          pgxJSONVal(gr.Body),
+				"id":            pgxUUIDVal(gr.ID),
+				"created_at":    pgxTstzVal(gr.CreatedAt),
+				"updated_at":    pgxTstzVal(gr.UpdatedAt),
+				"author":        gr.Author,
+				"content_title": gr.ContentTitle,
+			})
+		}
+	case TypeOrders:
+		var genRows []gen.DataExportOrdersRow
+		genRows, err = qr.DataExportOrders(ctx)
+		colNames = []string{"provider", "purpose_type", "status", "amount", "currency", "id", "created_at", "updated_at", "buyer"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"provider": gr.Provider, "purpose_type": gr.PurposeType, "status": gr.Status,
+				"amount": gr.Amount, "currency": gr.Currency,
+				"id": pgxUUIDVal(gr.ID), "created_at": pgxTstzVal(gr.CreatedAt), "updated_at": pgxTstzVal(gr.UpdatedAt),
+				"buyer": gr.Buyer,
+			})
+		}
+	case TypeTransactions:
+		var genRows []gen.DataExportTransactionsRow
+		genRows, err = qr.DataExportTransactions(ctx)
+		colNames = []string{"ledger_type", "operation", "amount", "source", "reason", "id", "created_at", "user"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"ledger_type": gr.LedgerType, "operation": gr.Operation, "amount": gr.Amount,
+				"source": pgxStrVal(gr.Source), "reason": pgxStrVal(gr.Reason),
+				"id": pgxUUIDVal(gr.ID), "created_at": pgxTstzVal(gr.CreatedAt),
+				"user": gr.User,
+			})
+		}
+	case TypeAnalytics:
+		var genRows []gen.DataExportAnalyticsRow
+		genRows, err = qr.DataExportAnalytics(ctx)
+		colNames = []string{"event_type", "entity_type", "entity_id", "event_count", "day", "id", "first_seen", "last_seen"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"event_type": gr.EventType, "entity_type": pgxStrVal(gr.EntityType), "entity_id": pgxUUIDVal(gr.EntityID),
+				"event_count": gr.EventCount, "day": pgxTstzVal(gr.Day),
+				"id": pgxUUIDVal(gr.ID), "first_seen": pgxTstzVal(gr.FirstSeen), "last_seen": pgxTstzVal(gr.LastSeen),
+			})
+		}
+	case TypeModeration:
+		var genRows []gen.DataExportModerationRow
+		genRows, err = qr.DataExportModeration(ctx)
+		colNames = []string{"entity_type", "reason", "status", "id", "created_at", "reporter"}
+
+		for _, gr := range genRows {
+			rows = append(rows, map[string]any{
+				"entity_type": gr.EntityType, "reason": gr.Reason, "status": gr.Status,
+				"id": pgxUUIDVal(gr.ID), "created_at": pgxTstzVal(gr.CreatedAt),
+				"reporter": pgxStrVal(gr.Reporter),
+			})
+		}
+	default:
 		return nil, nil, fmt.Errorf("unsupported export type: %s", exportType)
 	}
 
-	rows, err := s.db.Reader.Query(ctx, query, args...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("querying %s: %w", exportType, err)
 	}
-	defer rows.Close()
 
-	fields := rows.FieldDescriptions()
-	colNames := make([]string, len(fields))
-
-	for i, fd := range fields {
-		colNames[i] = fd.Name
+	if !includeMetadata {
+		dropExportMetadata(exportType, rows, &colNames)
 	}
 
-	result := make([]map[string]any, 0)
-
-	for rows.Next() {
-		values, err := rows.Values()
-		if err != nil {
-			return nil, nil, fmt.Errorf("scanning row: %w", err)
-		}
-
-		row := make(map[string]any, len(fields))
-		for i, fd := range fields {
-			row[fd.Name] = values[i]
-		}
-
-		result = append(result, row)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("iterating rows: %w", err)
-	}
-
-	return result, colNames, nil
+	return rows, colNames, nil
 }
 
-// buildExportQuery returns the SQL query and args for the given export type.
-// Each query is platform-scoped. When includeMetadata is false, only the
-// business-data columns are selected (no timestamps/IDs).
-// // Metadata columns are table-prefixed per export type because every JOIN
-// query touches two tables that both have id/created_at/updated_at — a bare
-// `id` would be ambiguous (PostgreSQL error 42702). Metadata columns are only
-// appended for tables that actually have them: wallet_ledger, platform_events,
-// and content_reports have no updated_at column. The analytics query is
-// aggregated (GROUP BY), so metadata is exposed as min() aggregates rather
-// than bare columns (which would violate the GROUP BY rule).
-func buildExportQuery(exportType string, includeMetadata bool) (string, []any) {
-	switch exportType {
-	case TypeUsers:
-		// users table has no display_name/bio — those are in user_profiles.
-		// profile_type is the column (not user_type). Metadata is taken from
-		// the users table (the primary subject of the export).
-		meta := ""
-		if includeMetadata {
-			meta = ", u.id, u.created_at, u.updated_at"
-		}
+// exportMetadataColumns lists the per-type column names the include_metadata
+// toggle appends — the same columns the concatenated queries used to add.
+var exportMetadataColumns = map[string][]string{
+	TypeUsers:        {"id", "created_at", "updated_at"},
+	TypePosts:        {"id", "created_at", "updated_at"},
+	TypeComments:     {"id", "created_at", "updated_at"},
+	TypeOrders:       {"id", "created_at", "updated_at"},
+	TypeTransactions: {"id", "created_at"},
+	TypeAnalytics:    {"id", "first_seen", "last_seen"},
+	TypeModeration:   {"id", "created_at"},
+}
 
-		return `SELECT u.username, u.email, u.profile_type, u.status,
-			p.display_name, p.bio` + meta + `
-			FROM users u
-			LEFT JOIN user_profiles p ON p.user_id = u.id
-			 ORDER BY u.created_at DESC`, nil
-
-	case TypePosts:
-		meta := ""
-		if includeMetadata {
-			meta = ", c.id, c.created_at, c.updated_at"
-		}
-
-		return `SELECT c.title, c.body, c.content_type, c.status, c.visibility,
-			c.slug, c.canonical_url` + meta + `, u.username AS author
-			FROM contents c
-			JOIN users u ON u.id = c.author_id
-			WHERE c.deleted_at IS NULL
-			ORDER BY c.created_at DESC`, nil
-
-	case TypeComments:
-		// comments table uses author_user_id (not user_id) and has no status column.
-		meta := ""
-		if includeMetadata {
-			meta = ", cm.id, cm.created_at, cm.updated_at"
-		}
-
-		return `SELECT cm.body` + meta + `,
-			u.username AS author, c.title AS content_title
-			FROM comments cm
-			JOIN users u ON u.id = cm.author_user_id
-			JOIN contents c ON c.id = cm.content_id
-			WHERE cm.deleted_at IS NULL
-			ORDER BY cm.created_at DESC`, nil
-
-	case TypeOrders:
-		// The orders table is `payments` in JapaConnect.
-		meta := ""
-		if includeMetadata {
-			meta = ", p.id, p.created_at, p.updated_at"
-		}
-
-		return `SELECT p.provider, p.purpose_type, p.status, p.amount, p.currency` + meta + `,
-			u.username AS buyer
-			FROM payments p
-			JOIN users u ON u.id = p.user_id
-			
-			ORDER BY p.created_at DESC`, nil
-
-	case TypeTransactions:
-		// Wallet transactions span the split ledgers — wallet_ledger for
-		// points, credits_ledger for credits (ADR-136, split plan).
-		// Historical credits rows mirrored in wallet_ledger are excluded
-		// via NOT EXISTS. Neither table has updated_at, so only id and
-		// created_at are appended as metadata.
-		meta := ""
-		if includeMetadata {
-			meta = ", w.id, w.created_at"
-		}
-
-		return `SELECT w.ledger_type, w.operation, w.amount, w.source, w.reason` + meta + `,
-			u.username AS user
-			FROM (
-				SELECT wl.id, wl.user_id, wl.ledger_type, wl.operation, wl.amount, wl.source, wl.reason, wl.created_at
-				FROM wallet_ledger wl
-				WHERE wl.ledger_type = 'points'
-				   OR NOT EXISTS (SELECT 1 FROM credits_ledger m WHERE m.id = wl.id)
-				UNION ALL
-				SELECT c.id, c.user_id, 'credits'::text, c.operation, c.amount, c.source, c.reason, c.created_at
-				FROM credits_ledger c
-			) w
-			JOIN users u ON u.id = w.user_id
-
-			ORDER BY w.created_at DESC`, nil
-
-	case TypeAnalytics:
-		// The analytics events table is `platform_events`. The query is
-		// aggregated by day, so metadata is exposed as min() aggregates to
-		// satisfy the GROUP BY rule. platform_events has no updated_at.
-		meta := ""
-		if includeMetadata {
-			meta = ", min(id) AS id, min(created_at) AS first_seen, max(created_at) AS last_seen"
-		}
-
-		return `SELECT event_type, entity_type, entity_id, count(*) AS event_count,
-			date_trunc('day', created_at) AS day` + meta + `
-			FROM platform_events
-			
-			GROUP BY event_type, entity_type, entity_id, day
-			ORDER BY day DESC`, nil
-
-	case TypeModeration:
-		// The moderation reports table is `content_reports`. It has no
-		// updated_at column, so only id and created_at are appended.
-		meta := ""
-		if includeMetadata {
-			meta = ", cr.id, cr.created_at"
-		}
-
-		return `SELECT cr.entity_type, cr.reason, cr.status` + meta + `,
-			u.username AS reporter
-			FROM content_reports cr
-			LEFT JOIN users u ON u.id = cr.reporter_user_id
-			
-			ORDER BY cr.created_at DESC`, nil
+// dropExportMetadata removes the metadata columns from the rows and the
+// ordered column list when include_metadata is false, reproducing the exact
+// projection the concatenated queries emitted.
+func dropExportMetadata(exportType string, rows []map[string]any, colNames *[]string) {
+	meta := exportMetadataColumns[exportType]
+	if len(meta) == 0 {
+		return
 	}
 
-	return "", nil
+	drop := make(map[string]struct{}, len(meta))
+	for _, c := range meta {
+		drop[c] = struct{}{}
+	}
+
+	kept := (*colNames)[:0]
+	for _, c := range *colNames {
+		if _, isMeta := drop[c]; !isMeta {
+			kept = append(kept, c)
+		}
+	}
+
+	*colNames = kept
+
+	for _, row := range rows {
+		for _, c := range meta {
+			delete(row, c)
+		}
+	}
+}
+
+// pgxUUIDVal reproduces pgx's generic uuid decode — [16]byte — so the
+// value-type-sensitive renderers emit the same bytes the raw-SQL export did.
+func pgxUUIDVal(u pgtype.UUID) any {
+	if !u.Valid {
+		return nil
+	}
+
+	return u.Bytes
+}
+
+// pgxTstzVal reproduces pgx's generic timestamptz decode — time.Time.
+func pgxTstzVal(t pgtype.Timestamptz) any {
+	if !t.Valid {
+		return nil
+	}
+
+	return t.Time
+}
+
+// pgxStrVal reproduces pgx's generic nullable-text decode — string or nil.
+func pgxStrVal(s *string) any {
+	if s == nil {
+		return nil
+	}
+
+	return *s
+}
+
+// pgxJSONVal reproduces pgx's generic jsonb decode — the document unmarshaled
+// into map/slice/scalars, not the raw bytes.
+func pgxJSONVal(raw []byte) any {
+	if raw == nil {
+		return nil
+	}
+
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+
+	return v
 }
 
 // generateFile renders the export data in the requested format and stores it

@@ -51,3 +51,69 @@ LIMIT @limit_val;
 UPDATE platform_data_exports
 SET created_by = @target_user_id
 WHERE created_by = @user_id;
+
+-- Export row projections — the include_metadata toggle no longer concatenates
+-- columns into the SQL. Every query selects the full projection (business +
+-- metadata) and collectData drops the metadata columns when the toggle is
+-- off, reproducing the exact column order the concatenation produced.
+
+-- name: DataExportUsers :many
+SELECT u.username, u.email, u.profile_type, u.status,
+	p.display_name, p.bio, u.id, u.created_at, u.updated_at
+	FROM users u
+	LEFT JOIN user_profiles p ON p.user_id = u.id
+	 ORDER BY u.created_at DESC;
+
+-- name: DataExportPosts :many
+SELECT c.title, c.body, c.content_type, c.status, c.visibility,
+	c.slug, c.canonical_url, c.id, c.created_at, c.updated_at, u.username AS author
+	FROM contents c
+	JOIN users u ON u.id = c.author_id
+	WHERE c.deleted_at IS NULL
+	ORDER BY c.created_at DESC;
+
+-- name: DataExportComments :many
+SELECT cm.body, cm.id, cm.created_at, cm.updated_at,
+	u.username AS author, c.title AS content_title
+	FROM comments cm
+	JOIN users u ON u.id = cm.author_user_id
+	JOIN contents c ON c.id = cm.content_id
+	WHERE cm.deleted_at IS NULL
+	ORDER BY cm.created_at DESC;
+
+-- name: DataExportOrders :many
+SELECT p.provider, p.purpose_type, p.status, p.amount, p.currency, p.id, p.created_at, p.updated_at,
+	u.username AS buyer
+	FROM payments p
+	JOIN users u ON u.id = p.user_id
+	ORDER BY p.created_at DESC;
+
+-- name: DataExportTransactions :many
+SELECT w.ledger_type, w.operation, w.amount, w.source, w.reason, w.id, w.created_at,
+	u.username AS "user"
+	FROM (
+		SELECT wl.id, wl.user_id, wl.ledger_type, wl.operation, wl.amount, wl.source, wl.reason, wl.created_at
+		FROM wallet_ledger wl
+		WHERE wl.ledger_type = 'points'
+		   OR NOT EXISTS (SELECT 1 FROM credits_ledger m WHERE m.id = wl.id)
+		UNION ALL
+		SELECT c.id, c.user_id, 'credits'::text, c.operation, c.amount, c.source, c.reason, c.created_at
+		FROM credits_ledger c
+	) w
+	JOIN users u ON u.id = w.user_id
+	ORDER BY w.created_at DESC;
+
+-- name: DataExportAnalytics :many
+SELECT event_type, entity_type, entity_id, count(*) AS event_count,
+	cast(date_trunc('day', created_at) AS timestamptz) AS day,
+	cast(min(id) AS uuid) AS id, cast(min(created_at) AS timestamptz) AS first_seen, cast(max(created_at) AS timestamptz) AS last_seen
+	FROM platform_events
+	GROUP BY event_type, entity_type, entity_id, day
+	ORDER BY day DESC;
+
+-- name: DataExportModeration :many
+SELECT cr.entity_type, cr.reason, cr.status, cr.id, cr.created_at,
+	u.username AS reporter
+	FROM content_reports cr
+	LEFT JOIN users u ON u.id = cr.reporter_user_id
+	ORDER BY cr.created_at DESC;

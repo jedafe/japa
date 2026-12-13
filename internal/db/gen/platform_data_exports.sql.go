@@ -65,6 +65,361 @@ func (q *Queries) CreatePlatformDataExport(ctx context.Context, arg CreatePlatfo
 	return i, err
 }
 
+const dataExportAnalytics = `-- name: DataExportAnalytics :many
+SELECT event_type, entity_type, entity_id, count(*) AS event_count,
+	cast(date_trunc('day', created_at) AS timestamptz) AS day,
+	cast(min(id) AS uuid) AS id, cast(min(created_at) AS timestamptz) AS first_seen, cast(max(created_at) AS timestamptz) AS last_seen
+	FROM platform_events
+	GROUP BY event_type, entity_type, entity_id, day
+	ORDER BY day DESC
+`
+
+type DataExportAnalyticsRow struct {
+	EventType  string             `json:"event_type"`
+	EntityType *string            `json:"entity_type"`
+	EntityID   pgtype.UUID        `json:"entity_id"`
+	EventCount int64              `json:"event_count"`
+	Day        pgtype.Timestamptz `json:"day"`
+	ID         pgtype.UUID        `json:"id"`
+	FirstSeen  pgtype.Timestamptz `json:"first_seen"`
+	LastSeen   pgtype.Timestamptz `json:"last_seen"`
+}
+
+func (q *Queries) DataExportAnalytics(ctx context.Context) ([]DataExportAnalyticsRow, error) {
+	rows, err := q.db.Query(ctx, dataExportAnalytics)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportAnalyticsRow
+	for rows.Next() {
+		var i DataExportAnalyticsRow
+		if err := rows.Scan(
+			&i.EventType,
+			&i.EntityType,
+			&i.EntityID,
+			&i.EventCount,
+			&i.Day,
+			&i.ID,
+			&i.FirstSeen,
+			&i.LastSeen,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const dataExportComments = `-- name: DataExportComments :many
+SELECT cm.body, cm.id, cm.created_at, cm.updated_at,
+	u.username AS author, c.title AS content_title
+	FROM comments cm
+	JOIN users u ON u.id = cm.author_user_id
+	JOIN contents c ON c.id = cm.content_id
+	WHERE cm.deleted_at IS NULL
+	ORDER BY cm.created_at DESC
+`
+
+type DataExportCommentsRow struct {
+	Body         []byte             `json:"body"`
+	ID           pgtype.UUID        `json:"id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	Author       string             `json:"author"`
+	ContentTitle string             `json:"content_title"`
+}
+
+func (q *Queries) DataExportComments(ctx context.Context) ([]DataExportCommentsRow, error) {
+	rows, err := q.db.Query(ctx, dataExportComments)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportCommentsRow
+	for rows.Next() {
+		var i DataExportCommentsRow
+		if err := rows.Scan(
+			&i.Body,
+			&i.ID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Author,
+			&i.ContentTitle,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const dataExportModeration = `-- name: DataExportModeration :many
+SELECT cr.entity_type, cr.reason, cr.status, cr.id, cr.created_at,
+	u.username AS reporter
+	FROM content_reports cr
+	LEFT JOIN users u ON u.id = cr.reporter_user_id
+	ORDER BY cr.created_at DESC
+`
+
+type DataExportModerationRow struct {
+	EntityType string             `json:"entity_type"`
+	Reason     string             `json:"reason"`
+	Status     string             `json:"status"`
+	ID         pgtype.UUID        `json:"id"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	Reporter   *string            `json:"reporter"`
+}
+
+func (q *Queries) DataExportModeration(ctx context.Context) ([]DataExportModerationRow, error) {
+	rows, err := q.db.Query(ctx, dataExportModeration)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportModerationRow
+	for rows.Next() {
+		var i DataExportModerationRow
+		if err := rows.Scan(
+			&i.EntityType,
+			&i.Reason,
+			&i.Status,
+			&i.ID,
+			&i.CreatedAt,
+			&i.Reporter,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const dataExportOrders = `-- name: DataExportOrders :many
+SELECT p.provider, p.purpose_type, p.status, p.amount, p.currency, p.id, p.created_at, p.updated_at,
+	u.username AS buyer
+	FROM payments p
+	JOIN users u ON u.id = p.user_id
+	ORDER BY p.created_at DESC
+`
+
+type DataExportOrdersRow struct {
+	Provider    string             `json:"provider"`
+	PurposeType string             `json:"purpose_type"`
+	Status      string             `json:"status"`
+	Amount      int64              `json:"amount"`
+	Currency    string             `json:"currency"`
+	ID          pgtype.UUID        `json:"id"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+	Buyer       string             `json:"buyer"`
+}
+
+func (q *Queries) DataExportOrders(ctx context.Context) ([]DataExportOrdersRow, error) {
+	rows, err := q.db.Query(ctx, dataExportOrders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportOrdersRow
+	for rows.Next() {
+		var i DataExportOrdersRow
+		if err := rows.Scan(
+			&i.Provider,
+			&i.PurposeType,
+			&i.Status,
+			&i.Amount,
+			&i.Currency,
+			&i.ID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Buyer,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const dataExportPosts = `-- name: DataExportPosts :many
+SELECT c.title, c.body, c.content_type, c.status, c.visibility,
+	c.slug, c.canonical_url, c.id, c.created_at, c.updated_at, u.username AS author
+	FROM contents c
+	JOIN users u ON u.id = c.author_id
+	WHERE c.deleted_at IS NULL
+	ORDER BY c.created_at DESC
+`
+
+type DataExportPostsRow struct {
+	Title        string             `json:"title"`
+	Body         string             `json:"body"`
+	ContentType  string             `json:"content_type"`
+	Status       string             `json:"status"`
+	Visibility   string             `json:"visibility"`
+	Slug         string             `json:"slug"`
+	CanonicalUrl *string            `json:"canonical_url"`
+	ID           pgtype.UUID        `json:"id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	Author       string             `json:"author"`
+}
+
+func (q *Queries) DataExportPosts(ctx context.Context) ([]DataExportPostsRow, error) {
+	rows, err := q.db.Query(ctx, dataExportPosts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportPostsRow
+	for rows.Next() {
+		var i DataExportPostsRow
+		if err := rows.Scan(
+			&i.Title,
+			&i.Body,
+			&i.ContentType,
+			&i.Status,
+			&i.Visibility,
+			&i.Slug,
+			&i.CanonicalUrl,
+			&i.ID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Author,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const dataExportTransactions = `-- name: DataExportTransactions :many
+SELECT w.ledger_type, w.operation, w.amount, w.source, w.reason, w.id, w.created_at,
+	u.username AS "user"
+	FROM (
+		SELECT wl.id, wl.user_id, wl.ledger_type, wl.operation, wl.amount, wl.source, wl.reason, wl.created_at
+		FROM wallet_ledger wl
+		WHERE wl.ledger_type = 'points'
+		   OR NOT EXISTS (SELECT 1 FROM credits_ledger m WHERE m.id = wl.id)
+		UNION ALL
+		SELECT c.id, c.user_id, 'credits'::text, c.operation, c.amount, c.source, c.reason, c.created_at
+		FROM credits_ledger c
+	) w
+	JOIN users u ON u.id = w.user_id
+	ORDER BY w.created_at DESC
+`
+
+type DataExportTransactionsRow struct {
+	LedgerType string             `json:"ledger_type"`
+	Operation  string             `json:"operation"`
+	Amount     int64              `json:"amount"`
+	Source     *string            `json:"source"`
+	Reason     *string            `json:"reason"`
+	ID         pgtype.UUID        `json:"id"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	User       string             `json:"user"`
+}
+
+func (q *Queries) DataExportTransactions(ctx context.Context) ([]DataExportTransactionsRow, error) {
+	rows, err := q.db.Query(ctx, dataExportTransactions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportTransactionsRow
+	for rows.Next() {
+		var i DataExportTransactionsRow
+		if err := rows.Scan(
+			&i.LedgerType,
+			&i.Operation,
+			&i.Amount,
+			&i.Source,
+			&i.Reason,
+			&i.ID,
+			&i.CreatedAt,
+			&i.User,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const dataExportUsers = `-- name: DataExportUsers :many
+
+SELECT u.username, u.email, u.profile_type, u.status,
+	p.display_name, p.bio, u.id, u.created_at, u.updated_at
+	FROM users u
+	LEFT JOIN user_profiles p ON p.user_id = u.id
+	 ORDER BY u.created_at DESC
+`
+
+type DataExportUsersRow struct {
+	Username    string             `json:"username"`
+	Email       string             `json:"email"`
+	ProfileType string             `json:"profile_type"`
+	Status      string             `json:"status"`
+	DisplayName *string            `json:"display_name"`
+	Bio         *string            `json:"bio"`
+	ID          pgtype.UUID        `json:"id"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Export row projections — the include_metadata toggle no longer concatenates
+// columns into the SQL. Every query selects the full projection (business +
+// metadata) and collectData drops the metadata columns when the toggle is
+// off, reproducing the exact column order the concatenation produced.
+func (q *Queries) DataExportUsers(ctx context.Context) ([]DataExportUsersRow, error) {
+	rows, err := q.db.Query(ctx, dataExportUsers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataExportUsersRow
+	for rows.Next() {
+		var i DataExportUsersRow
+		if err := rows.Scan(
+			&i.Username,
+			&i.Email,
+			&i.ProfileType,
+			&i.Status,
+			&i.DisplayName,
+			&i.Bio,
+			&i.ID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deletePlatformDataExport = `-- name: DeletePlatformDataExport :exec
 DELETE FROM platform_data_exports
 WHERE id = $1
