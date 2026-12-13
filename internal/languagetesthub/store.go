@@ -133,33 +133,88 @@ type ScoreStoryRow struct {
 }
 
 // ListTests returns all language_tests rows ordered by id.
-func (s *Store) ListTests(ctx context.Context) ([]TestRow, error) {
-	const q = `
-SELECT id, slug, name, official_url, validity_months
-FROM language_tests
-ORDER BY id
-`
+// numericFromString binds the domain's decimal-string minimum_score for the
+// numeric column — the hand-written queries passed the text representation
+// straight through and let PostgreSQL cast it.
+// numericText reproduces PostgreSQL's canonical numeric::text rendering
+// from the binary pgtype representation — trailing zeros within the column
+// scale are preserved (8.50 stays "8.50"), exactly matching what the
+// hand-written community_rating::text select produced. NULL rides as nil.
+func numericText(n pgtype.Numeric) *string {
+	if !n.Valid || n.NaN {
+		return nil
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, q)
+	digits := n.Int.String()
+	neg := false
+
+	if digits[0] == '-' {
+		neg = true
+		digits = digits[1:]
+	}
+
+	var out string
+
+	switch {
+	case n.Exp >= 0:
+		out = digits + strings.Repeat("0", int(n.Exp))
+	default:
+		point := len(digits) + int(n.Exp)
+		if point > 0 {
+			out = digits[:point] + "." + digits[point:]
+		} else {
+			out = "0." + strings.Repeat("0", -point) + digits
+		}
+	}
+
+	if neg {
+		out = "-" + out
+	}
+
+	return &out
+}
+
+func numericFromString(v string) pgtype.Numeric {
+	var n pgtype.Numeric
+	if v == "" {
+		return n
+	}
+	_ = n.Scan(v)
+	return n
+}
+
+func numericFromStringPtr(v *string) pgtype.Numeric {
+	if v == nil {
+		return pgtype.Numeric{}
+	}
+	return numericFromString(*v)
+}
+
+func requirementRowFromGen(id, destinationSpaceID pgtype.UUID, destSpaceName, destSpaceCode, visaCategory *string,
+	testID pgtype.UUID, testSlug, testName string, minimumScore string, scoreBreakdown []byte,
+	notes, sourceUrl *string, status string, isActive bool, aiGenerated bool,
+	aiModel, aiPromptHash *string, hitlReviewedBy pgtype.UUID, hitlReviewedAt pgtype.Timestamptz,
+	hitlReviewNotes *string, createdAt, updatedAt pgtype.Timestamptz) RequirementRow {
+	return RequirementRow{
+		ID: id, DestinationSpaceID: destinationSpaceID, DestSpaceName: destSpaceName,
+		DestSpaceCode: destSpaceCode, VisaCategory: visaCategory, TestID: testID,
+		TestSlug: testSlug, TestName: testName, MinimumScore: minimumScore,
+		ScoreBreakdown: scoreBreakdown, Notes: notes, SourceURL: sourceUrl, Status: status,
+		IsActive: isActive, AIGenerated: aiGenerated, AIModel: aiModel, AIPromptHash: aiPromptHash,
+		HITLReviewedBy: hitlReviewedBy, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
+func (s *Store) ListTests(ctx context.Context) ([]TestRow, error) {
+	rows, err := gen.New(s.pool.Reader).ListLanguageTests(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("languagetesthub: list tests: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []TestRow
-
-	for rows.Next() {
-		var r TestRow
-		if err := rows.Scan(&r.ID, &r.Slug, &r.Name, &r.OfficialURL, &r.ValidityMonths); err != nil {
-			return nil, fmt.Errorf("languagetesthub: scan test row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("languagetesthub: iterate test rows: %w", err)
+	out := make([]TestRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TestRow{ID: row.ID, Slug: row.Slug, Name: row.Name, OfficialURL: row.OfficialUrl, ValidityMonths: row.ValidityMonths})
 	}
 
 	return out, nil
@@ -167,80 +222,37 @@ ORDER BY id
 
 // GetTestBySlug returns a single language_tests row by its slug.
 func (s *Store) GetTestBySlug(ctx context.Context, slug string) (TestRow, error) {
-	const q = `
-SELECT id, slug, name, official_url, validity_months
-FROM language_tests
-WHERE slug = $1
-LIMIT 1
-`
-
-	var r TestRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, slug).Scan(&r.ID, &r.Slug, &r.Name, &r.OfficialURL, &r.ValidityMonths)
+	row, err := gen.New(s.pool.Reader).GetLanguageTestBySlug(ctx, slug)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return TestRow{}, pgx.ErrNoRows
-		}
-
-		return TestRow{}, fmt.Errorf("languagetesthub: get test by slug: %w", err)
+		return TestRow{}, err
 	}
 
-	return r, nil
+	return TestRow{ID: row.ID, Slug: row.Slug, Name: row.Name, OfficialURL: row.OfficialUrl, ValidityMonths: row.ValidityMonths}, nil
 }
 
 // GetTestByID returns a single language_tests row by its id.
 func (s *Store) GetTestByID(ctx context.Context, id pgtype.UUID) (TestRow, error) {
-	const q = `
-SELECT id, slug, name, official_url, validity_months
-FROM language_tests
-WHERE id = $1
-LIMIT 1
-`
-
-	var r TestRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(&r.ID, &r.Slug, &r.Name, &r.OfficialURL, &r.ValidityMonths)
+	row, err := gen.New(s.pool.Reader).GetLanguageTestByID(ctx, id)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return TestRow{}, pgx.ErrNoRows
-		}
-
-		return TestRow{}, fmt.Errorf("languagetesthub: get test by id: %w", err)
+		return TestRow{}, err
 	}
 
-	return r, nil
+	return TestRow{ID: row.ID, Slug: row.Slug, Name: row.Name, OfficialURL: row.OfficialUrl, ValidityMonths: row.ValidityMonths}, nil
 }
 
 // SearchTests searches language_tests by name or slug.
 func (s *Store) SearchTests(ctx context.Context, query string, limit int32) ([]TestRow, error) {
-	const q = `
-SELECT id, slug, name, official_url, validity_months
-FROM language_tests
-WHERE (name ILIKE $1 OR slug ILIKE $1)
-ORDER BY name
-LIMIT $2
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, "%"+query+"%", limit)
+	rows, err := gen.New(s.pool.Reader).SearchLanguageTests(ctx, gen.SearchLanguageTestsParams{
+		Q:         "%" + query + "%",
+		LimitRows: limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("languagetesthub: search tests: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []TestRow
-
-	for rows.Next() {
-		var r TestRow
-		if err := rows.Scan(&r.ID, &r.Slug, &r.Name, &r.OfficialURL, &r.ValidityMonths); err != nil {
-			return nil, fmt.Errorf("languagetesthub: scan test row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("languagetesthub: iterate test rows: %w", err)
+	out := make([]TestRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TestRow{ID: row.ID, Slug: row.Slug, Name: row.Name, OfficialURL: row.OfficialUrl, ValidityMonths: row.ValidityMonths})
 	}
 
 	return out, nil
@@ -263,109 +275,44 @@ type ListRequirementsFilter struct {
 // requirements endpoint, optionally filtered by destination space and
 // visa category.
 func (s *Store) ListRequirements(ctx context.Context, f ListRequirementsFilter) ([]RequirementRow, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("r.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else {
-		conditions = append(conditions, "r.status = 'published'")
-	}
-
+	// is_active is always filtered — default true unless the caller
+	// explicitly passes false. Status empty → published-only.
 	active := true
 	if f.IsActive != nil {
 		active = *f.IsActive
-	}
-
-	conditions = append(conditions, fmt.Sprintf("r.is_active = $%d", argIdx))
-	args = append(args, active)
-	argIdx++
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("r.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.VisaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("r.visa_category = $%d", argIdx))
-		args = append(args, f.VisaCategory)
-		argIdx++
-	}
-
-	if f.TestID.Valid {
-		conditions = append(conditions, fmt.Sprintf("r.test_id = $%d", argIdx))
-		args = append(args, f.TestID)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
 	}
 
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	q := fmt.Sprintf(`
-SELECT r.id, r.destination_space_id, ds.name AS dest_space_name,
-       ds.geo_code AS dest_space_code, r.visa_category, r.test_id,
-       t.slug AS test_slug, t.name AS test_name, r.minimum_score,
-       r.score_breakdown, r.notes, r.source_url, r.status, r.is_active,
-       r.ai_generated, r.ai_model, r.ai_prompt_hash, r.hitl_reviewed_by,
-       r.hitl_reviewed_at, r.hitl_review_notes, r.created_at, r.updated_at
-FROM language_test_requirements r
-JOIN language_tests t ON t.id = r.test_id
-LEFT JOIN spaces ds ON ds.id = r.destination_space_id
-WHERE %s
-ORDER BY r.destination_space_id, r.visa_category NULLS FIRST, r.test_id
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).ListLanguageTestRequirements(ctx, gen.ListLanguageTestRequirementsParams{
+		Status:       f.Status,
+		IsActive:     active,
+		DestSpace:    f.DestinationSpaceID,
+		VisaCategory: f.VisaCategory,
+		TestID:       f.TestID,
+		LimitRows:    limit,
+		OffsetRows:   offset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("languagetesthub: list requirements: %w", err)
 	}
-	defer rows.Close()
 
-	var out []RequirementRow
-
-	for rows.Next() {
-		var r RequirementRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.DestSpaceCode, &r.VisaCategory, &r.TestID,
-			&r.TestSlug, &r.TestName, &r.MinimumScore,
-			&r.ScoreBreakdown, &r.Notes, &r.SourceURL, &r.Status, &r.IsActive,
-			&r.AIGenerated, &r.AIModel, &r.AIPromptHash, &r.HITLReviewedBy,
-			&r.HITLReviewedAt, &r.HITLReviewNotes, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("languagetesthub: scan requirement row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("languagetesthub: iterate requirement rows: %w", err)
+	out := make([]RequirementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, requirementRowFromGen(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode, row.VisaCategory,
+			row.TestID, row.TestSlug, row.TestName, row.MinimumScore, row.ScoreBreakdown,
+			row.Notes, row.SourceUrl, row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+			row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes, row.CreatedAt, row.UpdatedAt))
 	}
 
 	return out, nil
@@ -384,104 +331,43 @@ type AdminListRequirementsFilter struct {
 // AdminListRequirements returns all requirements (any status) for the
 // admin moderation queue.
 func (s *Store) AdminListRequirements(ctx context.Context, f AdminListRequirementsFilter) ([]RequirementRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("r.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	}
-
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("r.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("(t.name ILIKE $%d OR r.notes ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT r.id, r.destination_space_id, ds.name AS dest_space_name,
-       ds.geo_code AS dest_space_code, r.visa_category, r.test_id,
-       t.slug AS test_slug, t.name AS test_name, r.minimum_score,
-       r.score_breakdown, r.notes, r.source_url, r.status, r.is_active,
-       r.ai_generated, r.ai_model, r.ai_prompt_hash, r.hitl_reviewed_by,
-       r.hitl_reviewed_at, r.hitl_review_notes, r.created_at, r.updated_at
-FROM language_test_requirements r
-JOIN language_tests t ON t.id = r.test_id
-LEFT JOIN spaces ds ON ds.id = r.destination_space_id
-WHERE %s
-ORDER BY r.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	rows, err := gen.New(s.pool.Reader).AdminListLanguageRequirements(ctx, gen.AdminListLanguageRequirementsParams{
+		Status:     f.Status,
+		DestSpace:  f.DestinationSpaceID,
+		Q:          f.Q,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("languagetesthub: admin list requirements: %w", err)
 	}
-	defer rows.Close()
 
-	var out []RequirementRow
-
-	for rows.Next() {
-		var r RequirementRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.DestSpaceCode, &r.VisaCategory, &r.TestID,
-			&r.TestSlug, &r.TestName, &r.MinimumScore,
-			&r.ScoreBreakdown, &r.Notes, &r.SourceURL, &r.Status, &r.IsActive,
-			&r.AIGenerated, &r.AIModel, &r.AIPromptHash, &r.HITLReviewedBy,
-			&r.HITLReviewedAt, &r.HITLReviewNotes, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("languagetesthub: admin scan requirement row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]RequirementRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, requirementRowFromGen(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode, row.VisaCategory,
+			row.TestID, row.TestSlug, row.TestName, row.MinimumScore, row.ScoreBreakdown,
+			row.Notes, row.SourceUrl, row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+			row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes, row.CreatedAt, row.UpdatedAt))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("languagetesthub: admin iterate requirement rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM language_test_requirements r
-JOIN language_tests t ON t.id = r.test_id
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountAdminLanguageRequirements(ctx, gen.CountAdminLanguageRequirementsParams{
+		Status:    f.Status,
+		DestSpace: f.DestinationSpaceID,
+		Q:         f.Q,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("languagetesthub: admin count requirements: %w", err)
 	}
 
@@ -511,44 +397,33 @@ func (s *Store) CreateRequirement(ctx context.Context, in CreateRequirementInput
 	if status == "" {
 		status = StatusPublished
 	}
-
 	scoreBreakdown := in.ScoreBreakdown
 	if scoreBreakdown == nil {
 		scoreBreakdown = []byte("null")
 	}
 
-	const q = `
-INSERT INTO language_test_requirements (
-    destination_space_id, visa_category, test_id, minimum_score,
-    score_breakdown, notes, source_url, status, is_active,
-    ai_generated, ai_model, ai_prompt_hash
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, destination_space_id, visa_category, test_id,
-          minimum_score, score_breakdown, notes, source_url, status,
-          is_active, ai_generated, ai_model, ai_prompt_hash,
-          hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes,
-          created_at, updated_at
-`
-
-	var r RequirementRow
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.DestinationSpaceID, in.VisaCategory, in.TestID,
-		in.MinimumScore, scoreBreakdown, in.Notes, in.SourceURL, status,
-		in.IsActive, in.AIGenerated, in.AIModel, in.AIPromptHash,
-	).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.VisaCategory, &r.TestID,
-		&r.MinimumScore, &r.ScoreBreakdown, &r.Notes, &r.SourceURL, &r.Status,
-		&r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateLanguageRequirement(ctx, gen.CreateLanguageRequirementParams{
+		DestinationSpaceID: in.DestinationSpaceID,
+		VisaCategory:       in.VisaCategory,
+		TestID:             in.TestID,
+		MinimumScore:       numericFromString(in.MinimumScore),
+		ScoreBreakdown:     scoreBreakdown,
+		Notes:              in.Notes,
+		SourceUrl:          in.SourceURL,
+		Status:             status,
+		IsActive:           in.IsActive,
+		AiGenerated:        in.AIGenerated,
+		AiModel:            in.AIModel,
+		AiPromptHash:       in.AIPromptHash,
+	})
 	if err != nil {
 		return RequirementRow{}, fmt.Errorf("languagetesthub: create requirement: %w", err)
 	}
-	// Populate joined fields (test slug/name, space name) via a follow-up
-	// read so the returned DTO is complete.
+
+	r := requirementRowFromGen(row.ID, row.DestinationSpaceID, nil, nil, row.VisaCategory,
+		row.TestID, "", "", row.MinimumScore, row.ScoreBreakdown,
+		row.Notes, row.SourceUrl, row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes, row.CreatedAt, row.UpdatedAt)
 	if err := s.populateRequirementJoins(ctx, &r); err != nil {
 		return RequirementRow{}, err
 	}
@@ -559,18 +434,18 @@ RETURNING id, destination_space_id, visa_category, test_id,
 // populateRequirementJoins fills in the joined test/space columns on a
 // RequirementRow using the row's test_id and destination_space_id.
 func (s *Store) populateRequirementJoins(ctx context.Context, r *RequirementRow) error {
-	const q = `
-SELECT t.slug, t.name, ds.name, ds.geo_code
-FROM language_tests t
-LEFT JOIN spaces ds ON ds.id = $2
-WHERE t.id = $1
-`
-
-	if err := s.pool.Reader.QueryRow(ctx, q, r.TestID, r.DestinationSpaceID).Scan(
-		&r.TestSlug, &r.TestName, &r.DestSpaceName, &r.DestSpaceCode,
-	); err != nil {
+	row, err := gen.New(s.pool.Reader).GetLanguageRequirementJoins(ctx, gen.GetLanguageRequirementJoinsParams{
+		TestID:    r.TestID,
+		DestSpace: r.DestinationSpaceID,
+	})
+	if err != nil {
 		return fmt.Errorf("languagetesthub: populate requirement joins: %w", err)
 	}
+
+	r.TestSlug = row.Slug
+	r.TestName = row.Name
+	r.DestSpaceName = row.DestSpaceName
+	r.DestSpaceCode = row.DestSpaceCode
 
 	return nil
 }
@@ -595,30 +470,7 @@ type UpdateRequirementInput struct {
 // GetRequirementByID returns a single language_test_requirements row
 // by id, scoped to a platform, with test and destination-space joins.
 func (s *Store) GetRequirementByID(ctx context.Context, id pgtype.UUID) (RequirementRow, error) {
-	const q = `
-SELECT r.id, r.destination_space_id, ds.name AS dest_space_name,
-       ds.geo_code AS dest_space_code, r.visa_category, r.test_id,
-       t.slug AS test_slug, t.name AS test_name, r.minimum_score,
-       r.score_breakdown, r.notes, r.source_url, r.status, r.is_active,
-       r.ai_generated, r.ai_model, r.ai_prompt_hash, r.hitl_reviewed_by,
-       r.hitl_reviewed_at, r.hitl_review_notes, r.created_at, r.updated_at
-FROM language_test_requirements r
-JOIN language_tests t ON t.id = r.test_id
-LEFT JOIN spaces ds ON ds.id = r.destination_space_id
-WHERE r.id = $1
-LIMIT 1
-`
-
-	var r RequirementRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-		&r.DestSpaceCode, &r.VisaCategory, &r.TestID,
-		&r.TestSlug, &r.TestName, &r.MinimumScore,
-		&r.ScoreBreakdown, &r.Notes, &r.SourceURL, &r.Status, &r.IsActive,
-		&r.AIGenerated, &r.AIModel, &r.AIPromptHash, &r.HITLReviewedBy,
-		&r.HITLReviewedAt, &r.HITLReviewNotes, &r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetLanguageRequirementByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RequirementRow{}, pgx.ErrNoRows
@@ -627,118 +479,38 @@ LIMIT 1
 		return RequirementRow{}, fmt.Errorf("languagetesthub: get requirement by id: %w", err)
 	}
 
-	return r, nil
+	return requirementRowFromGen(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode, row.VisaCategory,
+		row.TestID, row.TestSlug, row.TestName, row.MinimumScore, row.ScoreBreakdown,
+		row.Notes, row.SourceUrl, row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // UpdateRequirement applies a platform-scoped partial update to a
 // language_test_requirements row. Only non-nil/valid fields in the input
 // are changed. It returns the updated row.
 func (s *Store) UpdateRequirement(ctx context.Context, id pgtype.UUID, in UpdateRequirementInput) (RequirementRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.DestinationSpaceID.Valid {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, in.DestinationSpaceID)
-		argIdx++
-	}
-
-	if in.VisaCategory != nil {
-		sets = append(sets, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, *in.VisaCategory)
-		argIdx++
-	}
-
-	if in.TestID.Valid {
-		sets = append(sets, fmt.Sprintf("test_id = $%d", argIdx))
-		args = append(args, in.TestID)
-		argIdx++
-	}
-
-	if in.MinimumScore != nil {
-		sets = append(sets, fmt.Sprintf("minimum_score = $%d", argIdx))
-		args = append(args, *in.MinimumScore)
-		argIdx++
-	}
-
-	if in.ScoreBreakdown != nil {
-		sets = append(sets, fmt.Sprintf("score_breakdown = $%d", argIdx))
-		args = append(args, in.ScoreBreakdown)
-		argIdx++
-	}
-
-	if in.Notes != nil {
-		sets = append(sets, fmt.Sprintf("notes = $%d", argIdx))
-		args = append(args, *in.Notes)
-		argIdx++
-	}
-
-	if in.SourceURL != nil {
-		sets = append(sets, fmt.Sprintf("source_url = $%d", argIdx))
-		args = append(args, *in.SourceURL)
-		argIdx++
-	}
-
-	if in.Status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *in.Status)
-		argIdx++
-	}
-
-	if in.IsActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *in.IsActive)
-		argIdx++
-	}
-
-	if in.AIGenerated != nil {
-		sets = append(sets, fmt.Sprintf("ai_generated = $%d", argIdx))
-		args = append(args, *in.AIGenerated)
-		argIdx++
-	}
-
-	if in.AIModel != nil {
-		sets = append(sets, fmt.Sprintf("ai_model = $%d", argIdx))
-		args = append(args, *in.AIModel)
-		argIdx++
-	}
-
-	if in.AIPromptHash != nil {
-		sets = append(sets, fmt.Sprintf("ai_prompt_hash = $%d", argIdx))
-		args = append(args, *in.AIPromptHash)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if !in.DestinationSpaceID.Valid && in.VisaCategory == nil && !in.TestID.Valid &&
+		in.MinimumScore == nil && in.ScoreBreakdown == nil && in.Notes == nil &&
+		in.SourceURL == nil && in.Status == nil && in.IsActive == nil &&
+		in.AIGenerated == nil && in.AIModel == nil && in.AIPromptHash == nil {
 		return s.GetRequirementByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
-
-	q := fmt.Sprintf(`
-UPDATE language_test_requirements
-SET %s
-WHERE id = $%d
-RETURNING id, destination_space_id, visa_category, test_id,
-          minimum_score, score_breakdown, notes, source_url, status,
-          is_active, ai_generated, ai_model, ai_prompt_hash,
-          hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes,
-          created_at, updated_at
-`, strings.Join(sets, ", "), argIdx)
-
-	var r RequirementRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.VisaCategory, &r.TestID,
-		&r.MinimumScore, &r.ScoreBreakdown, &r.Notes, &r.SourceURL, &r.Status,
-		&r.IsActive, &r.AIGenerated, &r.AIModel, &r.AIPromptHash,
-		&r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateLanguageRequirement(ctx, gen.UpdateLanguageRequirementParams{
+		DestinationSpaceID: in.DestinationSpaceID,
+		VisaCategory:       in.VisaCategory,
+		TestID:             in.TestID,
+		MinimumScore:       numericFromStringPtr(in.MinimumScore),
+		ScoreBreakdown:     in.ScoreBreakdown,
+		Notes:              in.Notes,
+		SourceUrl:          in.SourceURL,
+		Status:             in.Status,
+		IsActive:           in.IsActive,
+		AiGenerated:        in.AIGenerated,
+		AiModel:            in.AIModel,
+		AiPromptHash:       in.AIPromptHash,
+		ID:                 id,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RequirementRow{}, pgx.ErrNoRows
@@ -747,6 +519,10 @@ RETURNING id, destination_space_id, visa_category, test_id,
 		return RequirementRow{}, fmt.Errorf("languagetesthub: update requirement: %w", err)
 	}
 
+	r := requirementRowFromGen(row.ID, row.DestinationSpaceID, nil, nil, row.VisaCategory,
+		row.TestID, "", "", row.MinimumScore, row.ScoreBreakdown,
+		row.Notes, row.SourceUrl, row.Status, row.IsActive, row.AiGenerated, row.AiModel, row.AiPromptHash,
+		row.HitlReviewedBy, row.HitlReviewedAt, row.HitlReviewNotes, row.CreatedAt, row.UpdatedAt)
 	if err := s.populateRequirementJoins(ctx, &r); err != nil {
 		return RequirementRow{}, err
 	}
@@ -757,14 +533,12 @@ RETURNING id, destination_space_id, visa_category, test_id,
 // DeleteRequirement deletes a language_test_requirements row by id,
 // scoped to a platform.
 func (s *Store) DeleteRequirement(ctx context.Context, id pgtype.UUID) error {
-	const q = `DELETE FROM language_test_requirements WHERE id = $1`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteLanguageRequirement(ctx, id)
 	if err != nil {
 		return fmt.Errorf("languagetesthub: delete requirement: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -775,22 +549,16 @@ func (s *Store) DeleteRequirement(ctx context.Context, id pgtype.UUID) error {
 // admin (HITL approve). Sets hitl_reviewed_by, hitl_reviewed_at=now(),
 // status='published', and optional review notes.
 func (s *Store) ApproveRequirement(ctx context.Context, id, reviewerID pgtype.UUID, reviewNotes *string) error {
-	const q = `
-UPDATE language_test_requirements
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    hitl_review_notes = $3,
-    status = 'published',
-    updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, reviewNotes)
+	cmd, err := gen.New(s.pool.Writer).ApproveLanguageRequirement(ctx, gen.ApproveLanguageRequirementParams{
+		Reviewer: reviewerID,
+		Notes:    reviewNotes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("languagetesthub: approve requirement: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -803,47 +571,29 @@ func (s *Store) ListResources(ctx context.Context, testID pgtype.UUID, limit, of
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	if offset < 0 {
 		offset = 0
 	}
 
-	const q = `
-SELECT id, test_id, title, resource_url, resource_type,
-       community_rating::text, rating_count, created_at
-FROM language_test_resources
-WHERE test_id = $1
-ORDER BY community_rating DESC NULLS LAST, created_at DESC
-LIMIT $2 OFFSET $3
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, testID, limit, offset)
+	rows, err := gen.New(s.pool.Reader).ListLanguageTestResources(ctx, gen.ListLanguageTestResourcesParams{
+		TestID:     testID,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("languagetesthub: list resources: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []ResourceRow
-
-	for rows.Next() {
-		var r ResourceRow
-		if err := rows.Scan(
-			&r.ID, &r.TestID, &r.Title, &r.ResourceURL,
-			&r.ResourceType, &r.CommunityRating, &r.RatingCount, &r.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("languagetesthub: scan resource row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("languagetesthub: iterate resource rows: %w", err)
+	out := make([]ResourceRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ResourceRow{
+			ID: row.ID, TestID: row.TestID, Title: row.Title, ResourceURL: row.ResourceUrl,
+			ResourceType: row.ResourceType, CommunityRating: numericText(row.CommunityRating),
+			RatingCount: row.RatingCount, CreatedAt: row.CreatedAt,
+		})
 	}
 
 	return out, nil
@@ -855,83 +605,32 @@ func (s *Store) ListStories(ctx context.Context, testID, destSpaceID pgtype.UUID
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	if offset < 0 {
 		offset = 0
 	}
 
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	conditions = append(conditions, fmt.Sprintf("s.test_id = $%d", argIdx))
-	args = append(args, testID)
-	argIdx++
-
-	conditions = append(conditions, fmt.Sprintf("s.status = $%d", argIdx))
-	args = append(args, StatusPublished)
-	argIdx++
-
-	conditions = append(conditions, "s.deleted_at IS NULL")
-
-	if destSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("s.destination_space_id = $%d", argIdx))
-		args = append(args, destSpaceID)
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	q := fmt.Sprintf(`
-SELECT s.id, s.user_id, s.test_id, s.starting_level,
-       s.final_score, s.destination_space_id, ds.name AS dest_space_name,
-       s.prep_duration_weeks, s.resources_used, s.advice, s.status,
-       s.created_at, u.username AS author_name,
-       u.verified AS author_verified, u.verification_type AS author_verification_type
-FROM language_score_stories s
-LEFT JOIN spaces ds ON ds.id = s.destination_space_id
-LEFT JOIN users u ON u.id = s.user_id
-WHERE %s
-ORDER BY s.created_at DESC
-LIMIT $%d OFFSET $%d
-`, whereClause, argIdx, argIdx+1)
-
-	args = append(args, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).ListLanguageScoreStories(ctx, gen.ListLanguageScoreStoriesParams{
+		TestID:     testID,
+		DestSpace:  destSpaceID,
+		LimitRows:  limit,
+		OffsetRows: offset,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("languagetesthub: list stories: %w", err)
 	}
-	defer rows.Close()
 
-	var out []ScoreStoryRow
-
-	for rows.Next() {
-		var r ScoreStoryRow
-		if err := rows.Scan(
-			&r.ID, &r.UserID, &r.TestID, &r.StartingLevel,
-			&r.FinalScore, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.PrepDurationWeeks, &r.ResourcesUsed, &r.Advice, &r.Status,
-			&r.CreatedAt, &r.AuthorName,
-			&r.AuthorVerified, &r.AuthorVerificationType,
-		); err != nil {
-			return nil, fmt.Errorf("languagetesthub: scan story row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("languagetesthub: iterate story rows: %w", err)
+	out := make([]ScoreStoryRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ScoreStoryRow{
+			ID: row.ID, UserID: row.UserID, TestID: row.TestID, StartingLevel: row.StartingLevel,
+			FinalScore: row.FinalScore, DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+			PrepDurationWeeks: row.PrepDurationWeeks, ResourcesUsed: row.ResourcesUsed, Advice: row.Advice,
+			Status: row.Status, CreatedAt: row.CreatedAt, AuthorName: row.AuthorName,
+			AuthorVerified: row.AuthorVerified, AuthorVerificationType: row.AuthorVerificationType,
+		})
 	}
 
 	return out, nil
@@ -958,36 +657,37 @@ func (s *Store) CreateStory(ctx context.Context, in CreateStoryInput) (ScoreStor
 		status = StatusPublished
 	}
 
-	const q = `
-INSERT INTO language_score_stories (
-    user_id, test_id, starting_level, final_score,
-    destination_space_id, prep_duration_weeks, resources_used, advice, status
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, user_id, test_id, starting_level, final_score,
-          destination_space_id, prep_duration_weeks, resources_used, advice,
-          status, created_at
-`
-
-	var r ScoreStoryRow
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.UserID, in.TestID, in.StartingLevel, in.FinalScore,
-		in.DestinationSpaceID, in.PrepDurationWeeks, in.ResourcesUsed,
-		in.Advice, status,
-	).Scan(
-		&r.ID, &r.UserID, &r.TestID, &r.StartingLevel,
-		&r.FinalScore, &r.DestinationSpaceID, &r.PrepDurationWeeks,
-		&r.ResourcesUsed, &r.Advice, &r.Status, &r.CreatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateLanguageScoreStory(ctx, gen.CreateLanguageScoreStoryParams{
+		UserID:             in.UserID,
+		TestID:             in.TestID,
+		StartingLevel:      in.StartingLevel,
+		FinalScore:         in.FinalScore,
+		DestinationSpaceID: in.DestinationSpaceID,
+		PrepDurationWeeks:  in.PrepDurationWeeks,
+		ResourcesUsed:      in.ResourcesUsed,
+		Advice:             in.Advice,
+		Status:             status,
+	})
 	if err != nil {
 		return ScoreStoryRow{}, fmt.Errorf("languagetesthub: create story: %w", err)
 	}
+
+	r := ScoreStoryRow{
+		ID: row.ID, UserID: row.UserID, TestID: row.TestID, StartingLevel: row.StartingLevel,
+		FinalScore: row.FinalScore, DestinationSpaceID: row.DestinationSpaceID,
+		PrepDurationWeeks: row.PrepDurationWeeks, ResourcesUsed: row.ResourcesUsed,
+		Advice: row.Advice, Status: row.Status, CreatedAt: row.CreatedAt,
+	}
+
 	// Populate author name + verification join.
-	const uq = `SELECT username, verified, verification_type FROM users WHERE id = $1`
-	if err := s.pool.Reader.QueryRow(ctx, uq, in.UserID).Scan(&r.AuthorName, &r.AuthorVerified, &r.AuthorVerificationType); err != nil {
+	author, err := gen.New(s.pool.Reader).GetLanguageStoryAuthor(ctx, in.UserID)
+	if err != nil {
 		return ScoreStoryRow{}, fmt.Errorf("languagetesthub: create story: fetch author: %w", err)
 	}
+
+	r.AuthorName = &author.Username
+	r.AuthorVerified = &author.Verified
+	r.AuthorVerificationType = author.VerificationType
 
 	return r, nil
 }
@@ -1002,22 +702,17 @@ type CreateLanguageTestInput struct {
 
 // CreateLanguageTest inserts a new language_tests row and returns it.
 func (s *Store) CreateLanguageTest(ctx context.Context, in CreateLanguageTestInput) (TestRow, error) {
-	const q = `
-INSERT INTO language_tests (slug, name, official_url, validity_months)
-VALUES ($1, $2, $3, $4)
-RETURNING id, slug, name, official_url, validity_months
-`
-
-	var r TestRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, in.Slug, in.Name, in.OfficialURL, in.ValidityMonths).Scan(
-		&r.ID, &r.Slug, &r.Name, &r.OfficialURL, &r.ValidityMonths,
-	)
+	row, err := gen.New(s.pool.Writer).CreateLanguageTest(ctx, gen.CreateLanguageTestParams{
+		Slug:           in.Slug,
+		Name:           in.Name,
+		OfficialUrl:    in.OfficialURL,
+		ValidityMonths: in.ValidityMonths,
+	})
 	if err != nil {
 		return TestRow{}, fmt.Errorf("languagetesthub: create language test: %w", err)
 	}
 
-	return r, nil
+	return TestRow{ID: row.ID, Slug: row.Slug, Name: row.Name, OfficialURL: row.OfficialUrl, ValidityMonths: row.ValidityMonths}, nil
 }
 
 // UpdateLanguageTestInput holds the mutable fields for a language test update.
@@ -1030,69 +725,36 @@ type UpdateLanguageTestInput struct {
 
 // UpdateLanguageTest updates a language_tests row by id.
 func (s *Store) UpdateLanguageTest(ctx context.Context, id pgtype.UUID, in UpdateLanguageTestInput) (TestRow, error) {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.Slug != nil {
-		sets = append(sets, fmt.Sprintf("slug = $%d", argIdx))
-		args = append(args, *in.Slug)
-		argIdx++
-	}
-
-	if in.Name != nil {
-		sets = append(sets, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *in.Name)
-		argIdx++
-	}
-
-	if in.OfficialURL != nil {
-		sets = append(sets, fmt.Sprintf("official_url = $%d", argIdx))
-		args = append(args, *in.OfficialURL)
-		argIdx++
-	}
-
-	if in.ValidityMonths != nil {
-		sets = append(sets, fmt.Sprintf("validity_months = $%d", argIdx))
-		args = append(args, *in.ValidityMonths)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if in.Slug == nil && in.Name == nil && in.OfficialURL == nil && in.ValidityMonths == nil {
 		return s.GetTestByID(ctx, id)
 	}
 
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
-
-	q := fmt.Sprintf(
-		"UPDATE language_tests SET %s WHERE id = $%d RETURNING id, slug, name, official_url, validity_months",
-		strings.Join(sets, ", "),
-		argIdx,
-	)
-
-	var r TestRow
-
-	err := s.pool.Writer.QueryRow(ctx, q, args...).Scan(
-		&r.ID, &r.Slug, &r.Name, &r.OfficialURL, &r.ValidityMonths,
-	)
+	row, err := gen.New(s.pool.Writer).UpdateLanguageTest(ctx, gen.UpdateLanguageTestParams{
+		Slug:           in.Slug,
+		Name:           in.Name,
+		OfficialUrl:    in.OfficialURL,
+		ValidityMonths: in.ValidityMonths,
+		ID:             id,
+	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TestRow{}, pgx.ErrNoRows
+		}
+
 		return TestRow{}, fmt.Errorf("languagetesthub: update language test: %w", err)
 	}
 
-	return r, nil
+	return TestRow{ID: row.ID, Slug: row.Slug, Name: row.Name, OfficialURL: row.OfficialUrl, ValidityMonths: row.ValidityMonths}, nil
 }
 
 // DeleteLanguageTest deletes a language_tests row by id.
 func (s *Store) DeleteLanguageTest(ctx context.Context, id pgtype.UUID) error {
-	rows, err := gen.New(s.pool.Writer).DeleteLanguageTest(ctx, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteLanguageTestRow(ctx, id)
 	if err != nil {
 		return fmt.Errorf("languagetesthub: delete language test: %w", err)
 	}
 
-	if rows == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
