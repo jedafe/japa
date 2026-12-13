@@ -267,6 +267,84 @@ func (q *Queries) AdminScholarshipUpcomingDeadlines(ctx context.Context, arg Adm
 	return items, nil
 }
 
+const batchScholarshipDetails = `-- name: BatchScholarshipDetails :many
+SELECT s.id, s.intel_record_id, s.guide_id, s.title, s.slug, c.slug AS guide_slug, c.meta_description,
+       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
+       s.university, s.eligible_countries, s.funding, s.description,
+       (
+           SELECT CAST(COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb) AS jsonb)
+           FROM custom_field_values cfv
+           JOIN custom_fields cf ON cf.id = cfv.field_id
+           WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+             AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+       ) AS field_values
+FROM scholarships s
+JOIN contents c ON c.id = s.guide_id
+WHERE s.guide_id = ANY($1::uuid[])
+  AND c.status = 'published' AND c.deleted_at IS NULL
+  AND c.guide_category = 'scholarship'
+`
+
+type BatchScholarshipDetailsRow struct {
+	ID                pgtype.UUID     `json:"id"`
+	IntelRecordID     pgtype.UUID     `json:"intel_record_id"`
+	GuideID           pgtype.UUID     `json:"guide_id"`
+	Title             string          `json:"title"`
+	Slug              string          `json:"slug"`
+	GuideSlug         string          `json:"guide_slug"`
+	MetaDescription   *string         `json:"meta_description"`
+	Country           string          `json:"country"`
+	CountrySpaceID    pgtype.UUID     `json:"country_space_id"`
+	DegreeLevel       *string         `json:"degree_level"`
+	FieldsOfStudy     []string        `json:"fields_of_study"`
+	Deadline          pgtype.Date     `json:"deadline"`
+	ApplicationUrl    *string         `json:"application_url"`
+	University        *string         `json:"university"`
+	EligibleCountries []string        `json:"eligible_countries"`
+	Funding           json.RawMessage `json:"funding"`
+	Description       *string         `json:"description"`
+	FieldValues       json.RawMessage `json:"field_values"`
+}
+
+func (q *Queries) BatchScholarshipDetails(ctx context.Context, guideIds []pgtype.UUID) ([]BatchScholarshipDetailsRow, error) {
+	rows, err := q.db.Query(ctx, batchScholarshipDetails, guideIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []BatchScholarshipDetailsRow
+	for rows.Next() {
+		var i BatchScholarshipDetailsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.IntelRecordID,
+			&i.GuideID,
+			&i.Title,
+			&i.Slug,
+			&i.GuideSlug,
+			&i.MetaDescription,
+			&i.Country,
+			&i.CountrySpaceID,
+			&i.DegreeLevel,
+			&i.FieldsOfStudy,
+			&i.Deadline,
+			&i.ApplicationUrl,
+			&i.University,
+			&i.EligibleCountries,
+			&i.Funding,
+			&i.Description,
+			&i.FieldValues,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countSavedScholarships = `-- name: CountSavedScholarships :one
 SELECT COUNT(*) AS count
 FROM saved_scholarships ss
@@ -325,6 +403,155 @@ type DeleteSavedScholarshipParams struct {
 func (q *Queries) DeleteSavedScholarship(ctx context.Context, arg DeleteSavedScholarshipParams) error {
 	_, err := q.db.Exec(ctx, deleteSavedScholarship, arg.UserID, arg.ScholarshipID, arg.GuideID)
 	return err
+}
+
+const findScholarships = `-- name: FindScholarships :many
+SELECT s.id, s.intel_record_id,
+       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
+       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
+       s.university, s.eligible_countries, s.funding, s.description,
+       (
+           SELECT CAST(COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb) AS jsonb)
+           FROM custom_field_values cfv
+           JOIN custom_fields cf ON cf.id = cfv.field_id
+           WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+             AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+       ) AS field_values,
+       COUNT(*) OVER() AS total_count
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE ($1::text IS NULL OR s.country ILIKE '%' || $1 || '%')
+  AND ($2::text IS NULL OR $2 = ANY(s.eligible_countries))
+  AND ($3::text IS NULL OR s.funding->>'type' ILIKE '%' || $3 || '%'
+       OR s.funding->>'funding_type' ILIKE '%' || $3 || '%'
+       OR s.funding->>'coverage' ILIKE '%' || $3 || '%')
+  AND ($4::text IS NULL OR s.degree_level ILIKE '%' || $4 || '%')
+  AND ($5::date IS NULL OR s.deadline >= $5::date)
+  AND ($6::date IS NULL OR s.deadline IS NULL OR s.deadline >= $6::date)
+  AND ($7::date IS NULL OR s.deadline <= $7::date)
+  AND ($8::uuid[] IS NULL OR s.id = ANY($8::uuid[]))
+  AND ($9::text IS NULL OR $8::uuid[] IS NOT NULL
+       OR s.title ILIKE '%' || $9 || '%' OR s.university ILIKE '%' || $9 || '%' OR s.description ILIKE '%' || $9 || '%')
+  AND ($10::numeric IS NULL OR
+       (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '') ~ '^[0-9]+(\.[0-9]+)?$'
+        AND (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', ''))::numeric >= $10::numeric))
+  AND ($11::numeric IS NULL OR
+       (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '') ~ '^[0-9]+(\.[0-9]+)?$'
+        AND (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', ''))::numeric <= $11::numeric))
+  AND ($12::text IS NULL
+       OR LOWER(COALESCE(s.renewable::text, s.funding->>'is_renewable', c.field_values->>'is_renewable', '')) = $12
+       OR COALESCE(s.renewable::text, s.funding->>'is_renewable', c.field_values->>'is_renewable', '') =
+          CASE WHEN $12::text = 'true' THEN '1' WHEN $12::text = 'false' THEN '0' ELSE '' END)
+ORDER BY
+  (CASE WHEN CAST($13 AS text) = 'relevance' THEN array_position($8::uuid[], s.id) END) ASC,
+  (CASE WHEN CAST($13 AS text) = 'deadline_asc' THEN extract(epoch FROM s.deadline) END) ASC NULLS LAST,
+  (CASE WHEN CAST($13 AS text) = 'amount_desc' AND COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '') ~ '^[0-9]+(\.[0-9]+)?$'
+        THEN (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', ''))::numeric END) DESC NULLS LAST,
+  (CASE WHEN CAST($13 AS text) = 'created_desc' THEN extract(epoch FROM s.created_at) END) DESC
+LIMIT $15 OFFSET $14
+`
+
+type FindScholarshipsParams struct {
+	Country         *string        `json:"country"`
+	EligibleCountry *string        `json:"eligible_country"`
+	FundingType     *string        `json:"funding_type"`
+	Level           *string        `json:"level"`
+	DeadlineFrom    pgtype.Date    `json:"deadline_from"`
+	ExpiryFloor     pgtype.Date    `json:"expiry_floor"`
+	DeadlineTo      pgtype.Date    `json:"deadline_to"`
+	MatchIds        []pgtype.UUID  `json:"match_ids"`
+	Q               *string        `json:"q"`
+	MinAmount       pgtype.Numeric `json:"min_amount"`
+	MaxAmount       pgtype.Numeric `json:"max_amount"`
+	Renewable       *string        `json:"renewable"`
+	Sort            string         `json:"sort"`
+	OffsetRows      int32          `json:"offset_rows"`
+	LimitRows       int32          `json:"limit_rows"`
+}
+
+type FindScholarshipsRow struct {
+	ID                pgtype.UUID     `json:"id"`
+	IntelRecordID     pgtype.UUID     `json:"intel_record_id"`
+	GuideID           pgtype.UUID     `json:"guide_id"`
+	Title             string          `json:"title"`
+	Slug              string          `json:"slug"`
+	GuideSlug         *string         `json:"guide_slug"`
+	MetaDescription   *string         `json:"meta_description"`
+	Country           string          `json:"country"`
+	CountrySpaceID    pgtype.UUID     `json:"country_space_id"`
+	DegreeLevel       *string         `json:"degree_level"`
+	FieldsOfStudy     []string        `json:"fields_of_study"`
+	Deadline          pgtype.Date     `json:"deadline"`
+	ApplicationUrl    *string         `json:"application_url"`
+	University        *string         `json:"university"`
+	EligibleCountries []string        `json:"eligible_countries"`
+	Funding           json.RawMessage `json:"funding"`
+	Description       *string         `json:"description"`
+	FieldValues       json.RawMessage `json:"field_values"`
+	TotalCount        int64           `json:"total_count"`
+}
+
+// The finder's dynamic WHERE flattens into NULL-armed filters; the sort
+// arrives pre-resolved Go-side as exactly one token, and each CASE column
+// is all-NULL (ordering-neutral) unless its sort is active.
+func (q *Queries) FindScholarships(ctx context.Context, arg FindScholarshipsParams) ([]FindScholarshipsRow, error) {
+	rows, err := q.db.Query(ctx, findScholarships,
+		arg.Country,
+		arg.EligibleCountry,
+		arg.FundingType,
+		arg.Level,
+		arg.DeadlineFrom,
+		arg.ExpiryFloor,
+		arg.DeadlineTo,
+		arg.MatchIds,
+		arg.Q,
+		arg.MinAmount,
+		arg.MaxAmount,
+		arg.Renewable,
+		arg.Sort,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FindScholarshipsRow
+	for rows.Next() {
+		var i FindScholarshipsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.IntelRecordID,
+			&i.GuideID,
+			&i.Title,
+			&i.Slug,
+			&i.GuideSlug,
+			&i.MetaDescription,
+			&i.Country,
+			&i.CountrySpaceID,
+			&i.DegreeLevel,
+			&i.FieldsOfStudy,
+			&i.Deadline,
+			&i.ApplicationUrl,
+			&i.University,
+			&i.EligibleCountries,
+			&i.Funding,
+			&i.Description,
+			&i.FieldValues,
+			&i.TotalCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const findScholarshipsNeedingReminders = `-- name: FindScholarshipsNeedingReminders :many
@@ -455,6 +682,81 @@ func (q *Queries) GetSavedScholarship(ctx context.Context, arg GetSavedScholarsh
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ScholarshipID,
+	)
+	return i, err
+}
+
+const getScholarshipDetail = `-- name: GetScholarshipDetail :one
+SELECT s.id, s.intel_record_id,
+       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
+       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
+       s.university, s.eligible_countries, s.funding, s.description,
+       (
+           SELECT CAST(COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb) AS jsonb)
+           FROM custom_field_values cfv
+           JOIN custom_fields cf ON cf.id = cfv.field_id
+           WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+             AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+       ) AS field_values
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE s.id = $1 OR s.guide_id = $1 OR ($2::text <> '' AND s.slug = $2)
+ORDER BY (s.id = $1) DESC
+LIMIT 1
+`
+
+type GetScholarshipDetailParams struct {
+	ID   pgtype.UUID `json:"id"`
+	Slug string      `json:"slug"`
+}
+
+type GetScholarshipDetailRow struct {
+	ID                pgtype.UUID     `json:"id"`
+	IntelRecordID     pgtype.UUID     `json:"intel_record_id"`
+	GuideID           pgtype.UUID     `json:"guide_id"`
+	Title             string          `json:"title"`
+	Slug              string          `json:"slug"`
+	GuideSlug         *string         `json:"guide_slug"`
+	MetaDescription   *string         `json:"meta_description"`
+	Country           string          `json:"country"`
+	CountrySpaceID    pgtype.UUID     `json:"country_space_id"`
+	DegreeLevel       *string         `json:"degree_level"`
+	FieldsOfStudy     []string        `json:"fields_of_study"`
+	Deadline          pgtype.Date     `json:"deadline"`
+	ApplicationUrl    *string         `json:"application_url"`
+	University        *string         `json:"university"`
+	EligibleCountries []string        `json:"eligible_countries"`
+	Funding           json.RawMessage `json:"funding"`
+	Description       *string         `json:"description"`
+	FieldValues       json.RawMessage `json:"field_values"`
+}
+
+func (q *Queries) GetScholarshipDetail(ctx context.Context, arg GetScholarshipDetailParams) (GetScholarshipDetailRow, error) {
+	row := q.db.QueryRow(ctx, getScholarshipDetail, arg.ID, arg.Slug)
+	var i GetScholarshipDetailRow
+	err := row.Scan(
+		&i.ID,
+		&i.IntelRecordID,
+		&i.GuideID,
+		&i.Title,
+		&i.Slug,
+		&i.GuideSlug,
+		&i.MetaDescription,
+		&i.Country,
+		&i.CountrySpaceID,
+		&i.DegreeLevel,
+		&i.FieldsOfStudy,
+		&i.Deadline,
+		&i.ApplicationUrl,
+		&i.University,
+		&i.EligibleCountries,
+		&i.Funding,
+		&i.Description,
+		&i.FieldValues,
 	)
 	return i, err
 }
@@ -597,6 +899,36 @@ func (q *Queries) ListSavedScholarships(ctx context.Context, arg ListSavedSchola
 	return items, nil
 }
 
+const listScholarshipDegreeLevels = `-- name: ListScholarshipDegreeLevels :many
+SELECT DISTINCT s.degree_level
+FROM scholarships s
+JOIN contents c ON c.id = s.guide_id
+WHERE c.status = 'published' AND c.deleted_at IS NULL
+  AND c.guide_category = 'scholarship'
+  AND s.degree_level IS NOT NULL AND s.degree_level <> ''
+ORDER BY s.degree_level
+`
+
+func (q *Queries) ListScholarshipDegreeLevels(ctx context.Context) ([]*string, error) {
+	rows, err := q.db.Query(ctx, listScholarshipDegreeLevels)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*string
+	for rows.Next() {
+		var degree_level *string
+		if err := rows.Scan(&degree_level); err != nil {
+			return nil, err
+		}
+		items = append(items, degree_level)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listScholarshipDetailsByIDs = `-- name: ListScholarshipDetailsByIDs :many
 
 SELECT
@@ -725,6 +1057,20 @@ func (q *Queries) ListScholarshipIDs(ctx context.Context, arg ListScholarshipIDs
 		return nil, err
 	}
 	return items, nil
+}
+
+const listScholarshipLevelFieldOptions = `-- name: ListScholarshipLevelFieldOptions :one
+SELECT cf.options
+FROM custom_fields cf
+JOIN custom_field_groups g ON g.id = cf.group_id
+WHERE g.slug = 'guide_scholarship_fields' AND cf.key = 'level_of_study'
+`
+
+func (q *Queries) ListScholarshipLevelFieldOptions(ctx context.Context) (json.RawMessage, error) {
+	row := q.db.QueryRow(ctx, listScholarshipLevelFieldOptions)
+	var options json.RawMessage
+	err := row.Scan(&options)
+	return options, err
 }
 
 const listScholarshipsWithoutGuide = `-- name: ListScholarshipsWithoutGuide :many

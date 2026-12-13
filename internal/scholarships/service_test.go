@@ -7,7 +7,6 @@
 package scholarships
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -125,108 +124,114 @@ func TestErrGuideNotFound(t *testing.T) {
 	_ = pgtype.UUID{}
 }
 
-func hasArg(args []interface{}, want string) bool {
-	for _, a := range args {
-		if s, ok := a.(string); ok && s == want {
-			return true
-		}
-	}
-
-	return false
-}
-
-func TestFindScholarshipsQuery_RelevanceSortUsesEngineOrder(t *testing.T) {
+func TestBuildFindScholarshipsParams_RelevanceSortUsesEngineOrder(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
 
 	ids := []pgtype.UUID{{Bytes: [16]byte{1}, Valid: true}, {Bytes: [16]byte{2}, Valid: true}}
-	q, _ := findScholarshipsQuery(ScholarshipFilters{Sort: "relevance", MatchIDs: ids}, now)
-
-	if !strings.Contains(q, "ORDER BY array_position(") {
-		t.Fatalf("expected array_position ordering for relevance sort, got:\n%s", q)
+	params, err := buildFindScholarshipsParams(ScholarshipFilters{Sort: "relevance", MatchIDs: ids}, now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !strings.Contains(q, "::uuid[], s.id)") {
-		t.Fatalf("expected uuid-array cast in array_position, got:\n%s", q)
+	if params.Sort != "relevance" {
+		t.Fatalf("expected relevance sort token for engine-ordered relevance, got %q", params.Sort)
 	}
 }
 
-func TestFindScholarshipsQuery_QueryDefaultsToRelevance(t *testing.T) {
+func TestBuildFindScholarshipsParams_QueryDefaultsToRelevance(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
 
 	ids := []pgtype.UUID{{Bytes: [16]byte{1}, Valid: true}}
-	q, _ := findScholarshipsQuery(ScholarshipFilters{Q: "grant", MatchIDs: ids}, now)
+	params, err := buildFindScholarshipsParams(ScholarshipFilters{Q: "grant", MatchIDs: ids}, now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
-	if !strings.Contains(q, "ORDER BY array_position(") {
-		t.Fatalf("expected implicit relevance ordering when engine ids are present, got:\n%s", q)
+	if params.Sort != "relevance" {
+		t.Fatalf("expected implicit relevance ordering when engine ids are present, got %q", params.Sort)
 	}
 }
 
-func TestFindScholarshipsQuery_RelevanceFallsBackWithoutEngine(t *testing.T) {
+func TestBuildFindScholarshipsParams_RelevanceFallsBackWithoutEngine(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
 
 	// Explicit relevance without an engine round-trip (MatchIDs nil — the
 	// ILIKE fallback path) carries no ranking signal and degrades to newest.
-	q, _ := findScholarshipsQuery(ScholarshipFilters{Sort: "relevance", Q: "grant"}, now)
-
-	if strings.Contains(q, "array_position") {
-		t.Fatalf("expected no array_position without engine ids, got:\n%s", q)
+	params, err := buildFindScholarshipsParams(ScholarshipFilters{Sort: "relevance", Q: "grant"}, now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !strings.Contains(q, "s.created_at DESC") {
-		t.Fatalf("expected created_at fallback ordering, got:\n%s", q)
+	if params.Sort != "created_desc" {
+		t.Fatalf("expected created_desc fallback ordering, got %q", params.Sort)
 	}
 }
 
-func TestFindScholarshipsQuery_ExpiredDefault(t *testing.T) {
+func TestBuildFindScholarshipsParams_ExpiredDefault(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
 
-	q, args := findScholarshipsQuery(ScholarshipFilters{}, now)
-
-	if !strings.Contains(q, "(s.deadline IS NULL OR s.deadline >= $") || !strings.Contains(q, "::date)") {
-		t.Fatalf("expected null-safe expired filter, got:\n%s", q)
+	params, err := buildFindScholarshipsParams(ScholarshipFilters{}, now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !hasArg(args, "2025-09-03") {
-		t.Fatalf("expected cutoff date arg '2025-09-03', got %v", args)
+	if !params.ExpiryFloor.Valid {
+		t.Fatal("expected the expiry floor arm to be armed for the default filter set")
+	}
+
+	if got := params.ExpiryFloor.Time.Format("2006-01-02"); got != "2025-09-03" {
+		t.Fatalf("expected cutoff date '2025-09-03', got %q", got)
 	}
 }
 
-func TestFindScholarshipsQuery_IncludeExpired(t *testing.T) {
+func TestBuildFindScholarshipsParams_IncludeExpiredDisarmsFloor(t *testing.T) {
+	t.Parallel()
+
+	params, err := buildFindScholarshipsParams(ScholarshipFilters{IncludeExpired: true}, time.Now())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if params.ExpiryFloor.Valid {
+		t.Fatal("expected no expiry floor when expired scholarships are included")
+	}
+}
+
+func TestBuildFindScholarshipsParams_InvalidDeadlineFromErrors(t *testing.T) {
+	t.Parallel()
+
+	if _, err := buildFindScholarshipsParams(ScholarshipFilters{DeadlineFrom: "not-a-date"}, time.Now()); err == nil {
+		t.Fatal("expected invalid deadline_from to error, matching the retired SQL-cast failure")
+	}
+}
+
+func TestBuildFindScholarshipsParams_DeadlineFromFilter(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
 
-	q, _ := findScholarshipsQuery(ScholarshipFilters{IncludeExpired: true}, now)
-
-	if strings.Contains(q, "s.deadline >= $") {
-		t.Fatalf("expected no expired filter when IncludeExpired=true, got:\n%s", q)
-	}
-}
-
-func TestFindScholarshipsQuery_DeadlineFromFilter(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2025, 9, 3, 12, 0, 0, 0, time.UTC)
-
-	q, args := findScholarshipsQuery(ScholarshipFilters{DeadlineFrom: "2025-10-01"}, now)
-
-	if !strings.Contains(q, "s.deadline >= $") || !strings.Contains(q, "::date") {
-		t.Fatalf("expected deadline_from filter, got:\n%s", q)
+	params, err := buildFindScholarshipsParams(ScholarshipFilters{DeadlineFrom: "2025-10-01"}, now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !hasArg(args, "2025-10-01") {
-		t.Fatalf("expected deadline_from arg '2025-10-01', got %v", args)
+	if !params.DeadlineFrom.Valid {
+		t.Fatal("expected deadline_from arm to be armed")
 	}
 
-	if hasArg(args, "2025-09-03") {
-		t.Fatalf("expected no default cutoff when deadline_from is explicit, got %v", args)
+	if got := params.DeadlineFrom.Time.Format("2006-01-02"); got != "2025-10-01" {
+		t.Fatalf("expected deadline_from '2025-10-01', got %q", got)
+	}
+
+	if params.ExpiryFloor.Valid {
+		t.Fatal("expected no default expiry floor when deadline_from is explicit")
 	}
 }

@@ -449,11 +449,11 @@ func IsValidStatus(status string) bool {
 
 // Service implements the scholarship finder business logic.
 type Service struct {
-	store       *Store
-	settings    *config.Settings
-	enqueuer    TaskEnqueuer
-	checker     FeatureChecker
-	searcher    Searcher
+	store        *Store
+	settings     *config.Settings
+	enqueuer     TaskEnqueuer
+	checker      FeatureChecker
+	searcher     Searcher
 	stubAuthorID pgtype.UUID
 }
 
@@ -520,224 +520,85 @@ func (s *Service) Statuses() []Option {
 // SetEnqueuer injects the Asynq task enqueuer.
 func (s *Service) SetEnqueuer(e TaskEnqueuer) { s.enqueuer = e }
 
-// findScholarshipsQuery builds the dynamic SQL and argument list for
-// FindScholarships. It is extracted so the filter logic can be unit-tested
-// without a live database. The `now` argument lets tests pin the
-// "hide expired" cutoff to a fixed date.
-func findScholarshipsQuery(filters ScholarshipFilters, now time.Time) (string, []interface{}) {
-	if filters.Limit <= 0 || filters.Limit > 100 {
-		filters.Limit = 20
+// ErrInvalidAmount is returned when min/max amount filters are not numeric.
+var ErrInvalidAmount = errors.New("scholarships: invalid amount filter")
+
+// buildFindScholarshipsParams derives the static query's parameter set from
+// the finder filters — the NULL-armed SQL relies on nil/zero-value params to
+// disable each filter, and the sort token resolves Go-side exactly as the
+// retired dynamic builder resolved it: relevance requires engine match ids,
+// unknown or empty sorts degrade to created_desc.
+func buildFindScholarshipsParams(filters ScholarshipFilters, now time.Time) (gen.FindScholarshipsParams, error) {
+	params := gen.FindScholarshipsParams{
+		DeadlineFrom: pgtype.Date{},
+		ExpiryFloor:  pgtype.Date{},
+		DeadlineTo:   pgtype.Date{},
+		MinAmount:    pgtype.Numeric{},
+		MaxAmount:    pgtype.Numeric{},
+		LimitRows:    int32(filters.Limit),
+		OffsetRows:   int32((filters.Page - 1) * filters.Limit),
+		Sort:         "created_desc",
 	}
-
-	if filters.Page <= 0 {
-		filters.Page = 1
-	}
-	// Clamp page to the largest value that keeps (page-1)*limit inside the int32 range.
-	maxPage := math.MaxInt32 / filters.Limit
-	if filters.Page > maxPage {
-		filters.Page = maxPage
-	}
-
-	offset := (filters.Page - 1) * filters.Limit
-
-	// Build dynamic WHERE clauses against the `scholarships` table.
-	var conditions []string
-
-	var args []interface{}
-
-	argIdx := 1
-
-	// The editorial contents wrapper is optional (ADR-112 + the
-	// projection-keyed saves amendment): projection rows are canonical and
-	// surface in the finder before — or without — a published guide. The
-	// wrapper's publication gates therefore live in the LEFT JOIN clause
-	// below, never in the WHERE clause, so projection-only rows are not
-	// suppressed.
 	if filters.Country != "" {
-		conditions = append(conditions, fmt.Sprintf("s.country ILIKE '%%' || $%d || '%%'", argIdx))
-		args = append(args, filters.Country)
-		argIdx++
+		params.Country = &filters.Country
 	}
-
 	if filters.EligibleCountry != "" {
-		// Matches when the value appears in the projection's
-		// eligible_countries array (mirrors the intel search semantics).
-		conditions = append(conditions, fmt.Sprintf("$%d = ANY(s.eligible_countries)", argIdx))
-		args = append(args, filters.EligibleCountry)
-		argIdx++
+		params.EligibleCountry = &filters.EligibleCountry
 	}
-
 	if filters.FundingType != "" {
-		// Match against the VALUES of the plausible funding-type keys only —
-		// a raw funding::text cast would false-positive on key names (every
-		// row carrying a "tuition" key would match regardless of value).
-		conditions = append(conditions, fmt.Sprintf("(s.funding->>'type' ILIKE '%%' || $%d || '%%' OR s.funding->>'funding_type' ILIKE '%%' || $%d || '%%' OR s.funding->>'coverage' ILIKE '%%' || $%d || '%%')", argIdx, argIdx, argIdx))
-		args = append(args, filters.FundingType)
-		argIdx++
+		params.FundingType = &filters.FundingType
 	}
-
 	if filters.Level != "" {
-		conditions = append(conditions, fmt.Sprintf("s.degree_level ILIKE '%%' || $%d || '%%'", argIdx))
-		args = append(args, filters.Level)
-		argIdx++
+		params.Level = &filters.Level
 	}
-
 	if filters.DeadlineFrom != "" {
-		conditions = append(conditions, fmt.Sprintf("s.deadline >= $%d::date", argIdx))
-		args = append(args, filters.DeadlineFrom)
-		argIdx++
+		// Invalid input errors here rather than at the SQL-side cast — same
+		// failure outcome as the dynamic builder, surfaced one step earlier.
+		if err := params.DeadlineFrom.Scan(filters.DeadlineFrom); err != nil {
+			return params, fmt.Errorf("scholarships: invalid deadline_from: %w", err)
+		}
 	} else if !filters.IncludeExpired {
-		// Default: hide expired records. Open-ended (NULL deadline) scholarships
-		// remain visible so active opportunities without a fixed date surface.
-		conditions = append(conditions, fmt.Sprintf("(s.deadline IS NULL OR s.deadline >= $%d::date)", argIdx))
-		args = append(args, now.UTC().Format("2006-01-02"))
-		argIdx++
+		_ = params.ExpiryFloor.Scan(now.UTC().Format("2006-01-02"))
 	}
-
 	if filters.DeadlineTo != "" {
-		conditions = append(conditions, fmt.Sprintf("s.deadline <= $%d::date", argIdx))
-		args = append(args, filters.DeadlineTo)
-		argIdx++
-	}
-
-	matchIDsArgIdx := 0
-
-	if filters.MatchIDs != nil {
-		// Search-engine round-trip already resolved the text query to
-		// projection ids (§13): filter to them. An empty slice matches no
-		// rows — the engine's zero-hit answer is authoritative.
-		matchIDsArgIdx = argIdx
-		conditions = append(conditions, fmt.Sprintf("s.id = ANY($%d)", argIdx))
-		args = append(args, filters.MatchIDs)
-		argIdx++
-	} else if filters.Q != "" {
-		// SQL fallback when no search engine is wired: match the projection
-		// title (canonical, always present) plus university and description
-		// so projection-only rows match identically to guide-backed rows.
-		conditions = append(conditions, fmt.Sprintf("(s.title ILIKE '%%' || $%d || '%%' OR s.university ILIKE '%%' || $%d || '%%' OR s.description ILIKE '%%' || $%d || '%%')", argIdx, argIdx, argIdx))
-		args = append(args, filters.Q)
-		argIdx++
-	}
-
-	// Award amount and renewable filters look at both the scholarships.funding
-	// JSONB and the legacy contents.field_values so backfilled guides still
-	// match. A safe regex guard prevents non-numeric values from breaking the
-	// cast.
-	const numericRE = `'^[0-9]+(\.[0-9]+)?$'`
-
-	amountValue := "COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '')"
-
-	if filters.MinAmount > 0 {
-		conditions = append(conditions, fmt.Sprintf("(%s ~ %s AND (%s)::numeric >= $%d)", amountValue, numericRE, amountValue, argIdx))
-		args = append(args, filters.MinAmount)
-		argIdx++
-	}
-
-	if filters.MaxAmount > 0 {
-		conditions = append(conditions, fmt.Sprintf("(%s ~ %s AND (%s)::numeric <= $%d)", amountValue, numericRE, amountValue, argIdx))
-		args = append(args, filters.MaxAmount)
-		argIdx++
-	}
-
-	if filters.Renewable != nil {
-		// s.renewable column (extraction) → funding jsonb → legacy field_values.
-		renewableValue := "COALESCE(s.renewable::text, s.funding->>'is_renewable', c.field_values->>'is_renewable', '')"
-		if *filters.Renewable {
-			conditions = append(conditions, fmt.Sprintf("(LOWER(%s) = 'true' OR %s = '1')", renewableValue, renewableValue))
-		} else {
-			conditions = append(conditions, fmt.Sprintf("(LOWER(%s) = 'false' OR %s = '0')", renewableValue, renewableValue))
+		if err := params.DeadlineTo.Scan(filters.DeadlineTo); err != nil {
+			return params, fmt.Errorf("scholarships: invalid deadline_to: %w", err)
 		}
 	}
+	if filters.MatchIDs != nil {
+		params.MatchIds = filters.MatchIDs
+	} else if filters.Q != "" {
+		params.Q = &filters.Q
+	}
+	if filters.MinAmount > 0 {
+		_ = params.MinAmount.Scan(strconv.FormatFloat(filters.MinAmount, 'f', -1, 64))
+	}
+	if filters.MaxAmount > 0 {
+		_ = params.MaxAmount.Scan(strconv.FormatFloat(filters.MaxAmount, 'f', -1, 64))
+	}
+	if filters.Renewable != nil {
+		renewable := "false"
+		if *filters.Renewable {
+			renewable = "true"
+		}
+		params.Renewable = &renewable
+	}
 
-	// Sort order. `amount_desc` has no direct column on the scholarships
-	// table (award amount lives in the `funding` jsonb, which is empty for
-	// backfilled rows); fall back to created_at so the sort param is
-	// accepted without erroring.
-	//
-	// `relevance` orders by the search engine's ranking — array_position
-	// against the engine-returned id list — and is the implicit default
-	// whenever a text query is resolved through the engine, matching
-	// universal search UX. Without an engine round-trip it degrades to
-	// created_at DESC (ILIKE carries no ranking signal).
 	effectiveSort := filters.Sort
 	if effectiveSort == "" && filters.MatchIDs != nil {
 		effectiveSort = "relevance"
 	}
-
-	var orderBy string
-
 	switch effectiveSort {
 	case "relevance":
-		if matchIDsArgIdx > 0 {
-			orderBy = fmt.Sprintf("array_position($%d::uuid[], s.id)", matchIDsArgIdx)
-		} else {
-			orderBy = "s.created_at DESC"
+		if filters.MatchIDs != nil {
+			params.Sort = "relevance"
 		}
-	case "deadline_asc":
-		orderBy = "s.deadline ASC NULLS LAST"
-	case "amount_desc":
-		// Award amount is not a column; try to order by the first non-null
-		// numeric award_amount_usd from funding or field_values. Non-numeric
-		// values fall to the bottom via NULLS LAST.
-		orderBy = fmt.Sprintf("(CASE WHEN %s ~ %s THEN (%s)::numeric ELSE NULL END) DESC NULLS LAST", amountValue, numericRE, amountValue)
-	default:
-		orderBy = "s.created_at DESC"
+	case "deadline_asc", "amount_desc":
+		params.Sort = effectiveSort
 	}
 
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	fieldValueKeys := []string{
-		"'eligibility_criteria'",
-		"'how_to_apply'",
-		"'contact_email'",
-		"'award_amount_usd'",
-		"'is_renewable'",
-		"'provider_institution'",
-		"'countries_eligible'",
-		"'level_of_study'",
-		"'application_deadline'",
-		"'application_link'",
-		"'description'",
-	}
-	fieldValuesSQL := fmt.Sprintf(`(
-		SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
-		FROM custom_field_values cfv
-		JOIN custom_fields cf ON cf.id = cfv.field_id
-		WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
-		  AND cf.key IN (%s)
-	)`, strings.Join(fieldValueKeys, ", "))
-
-	// Single query with COUNT(*) OVER() to get the total count and the
-	// page rows in one pass. The window function appends the full-result
-	// count to every row; we read it from the first row (identical across
-	// rows in the same result set).
-	dataQuery := fmt.Sprintf(`
-		SELECT s.id, s.intel_record_id,
-		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
-		       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
-		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
-		       s.university, s.eligible_countries, s.funding, s.description, %s AS field_values,
-		       COUNT(*) OVER() AS total_count
-		FROM scholarships s
-		LEFT JOIN contents c ON c.id = s.guide_id
-		 AND c.status = 'published'
-		 AND c.deleted_at IS NULL
-		 AND c.guide_category = 'scholarship'
-		WHERE %s
-		ORDER BY %s
-		LIMIT $%d OFFSET $%d`,
-		fieldValuesSQL, whereClause, orderBy, argIdx, argIdx+1)
-
-	args = append(args, filters.Limit, offset)
-
-	return dataQuery, args
+	return params, nil
 }
-
-// ErrInvalidAmount is returned when min/max amount filters are not numeric.
-var ErrInvalidAmount = errors.New("scholarships: invalid amount filter")
 
 // FindScholarships queries published scholarship guides with server-side
 // filtering. Per ADR-112 the structured fields live in the dedicated
@@ -757,77 +618,58 @@ func (s *Service) FindScholarships(ctx context.Context, filters ScholarshipFilte
 		}
 	}
 
-	dataQuery, args := findScholarshipsQuery(filters, time.Now())
-
-	pool := s.store.pool.Reader
-
-	rows, err := pool.Query(ctx, dataQuery, args...)
+	params, err := buildFindScholarshipsParams(filters, time.Now())
 	if err != nil {
 		return nil, 0, fmt.Errorf("scholarships: data query: %w", err)
 	}
 
-	defer rows.Close()
+	rows, err := gen.New(s.store.pool.Reader).FindScholarships(ctx, params)
+	if err != nil {
+		return nil, 0, fmt.Errorf("scholarships: data query: %w", err)
+	}
 
 	var results []ScholarshipResult
 
 	var total int64
 
-	for rows.Next() {
-		var (
-			r                 ScholarshipResult
-			id                pgtype.UUID
-			intelRecordID     pgtype.UUID
-			guideID           pgtype.UUID
-			slug              *string
-			guideSlug         *string
-			summary           *string
-			country           string
-			countrySpaceID    pgtype.UUID
-			degreeLevel       *string
-			fieldsOfStudy     []string
-			deadline          pgtype.Date
-			applicationURL    *string
-			university        *string
-			eligibleCountries []string
-			funding           []byte
-			description       *string
-			fieldValues       []byte
-			rowCount          int64
-		)
-
-		if err := rows.Scan(
-			&id, &intelRecordID, &guideID, &r.Title, &slug, &guideSlug, &summary,
-			&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
-			&university, &eligibleCountries, &funding, &description, &fieldValues,
-			&rowCount,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scholarships: scan row: %w", err)
+	for _, gr := range rows {
+		var r ScholarshipResult
+		if gr.TotalCount > 0 {
+			total = gr.TotalCount
 		}
 
-		if rowCount > 0 {
-			total = rowCount
-		}
-
+		id := gr.ID
+		intelRecordID := gr.IntelRecordID
+		guideID := gr.GuideID
+		countrySpaceID := gr.CountrySpaceID
+		slug := gr.Slug
+		guideSlug := gr.GuideSlug
+		summary := gr.MetaDescription
+		country := gr.Country
+		degreeLevel := gr.DegreeLevel
+		fieldsOfStudy := gr.FieldsOfStudy
+		deadline := gr.Deadline
+		applicationURL := gr.ApplicationUrl
+		university := gr.University
+		eligibleCountries := gr.EligibleCountries
+		funding := []byte(gr.Funding)
+		description := gr.Description
+		fieldValues := []byte(gr.FieldValues)
+		r.Title = gr.Title
 		r.ID = pgtypeUUIDString(id)
 		r.IntelRecordID = pgtypeUUIDString(intelRecordID)
 		r.GuideID = pgtypeUUIDString(guideID)
 		r.CountrySpaceID = pgtypeUUIDString(countrySpaceID)
 		r.FieldsOfStudy = fieldsOfStudy
-
-		if slug != nil {
-			r.Slug = *slug
-		}
-
+		r.Slug = slug
 		if guideSlug != nil {
 			r.GuideSlug = *guideSlug
 		}
-
 		if summary != nil && *summary != "" {
 			r.Summary = *summary
 		} else if description != nil && *description != "" {
 			r.Summary = *description
 		}
-
 		populateScholarshipResult(&r, country, degreeLevel, deadline, applicationURL, university, eligibleCountries, funding, description, fieldValues)
 		results = append(results, r)
 	}
@@ -872,78 +714,33 @@ func (s *Service) GetScholarshipDetailBySlug(ctx context.Context, slug string) (
 }
 
 func (s *Service) getScholarshipDetail(ctx context.Context, guideID pgtype.UUID, slugKey string) (ScholarshipResult, error) {
-	query := `
-		SELECT s.id, s.intel_record_id,
-		       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
-		       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
-		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
-		       s.university, s.eligible_countries, s.funding, s.description,
-		       (
-			   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
-			   FROM custom_field_values cfv
-			   JOIN custom_fields cf ON cf.id = cfv.field_id
-			   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
-			     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
-		       ) AS field_values
-		FROM scholarships s
-		LEFT JOIN contents c ON c.id = s.guide_id
-		 AND c.status = 'published'
-		 AND c.deleted_at IS NULL
-		 AND c.guide_category = 'scholarship'
-		WHERE s.id = $1 OR s.guide_id = $1 OR ($2::text <> '' AND s.slug = $2)
-		ORDER BY (s.id = $1) DESC
-		LIMIT 1`
-
-	var (
-		r                 ScholarshipResult
-		id                pgtype.UUID
-		intelRecordID     pgtype.UUID
-		gID               pgtype.UUID
-		slug              *string
-		guideSlug         *string
-		summary           *string
-		country           string
-		countrySpaceID    pgtype.UUID
-		degreeLevel       *string
-		fieldsOfStudy     []string
-		deadline          pgtype.Date
-		applicationURL    *string
-		university        *string
-		eligibleCountries []string
-		funding           []byte
-		description       *string
-		fieldValues       []byte
-	)
-
-	if err := s.store.pool.Reader.QueryRow(ctx, query, guideID, slugKey).Scan(
-		&id, &intelRecordID, &gID, &r.Title, &slug, &guideSlug, &summary,
-		&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
-		&university, &eligibleCountries, &funding, &description, &fieldValues,
-	); err != nil {
+	gr, err := gen.New(s.store.pool.Reader).GetScholarshipDetail(ctx, gen.GetScholarshipDetailParams{ID: guideID, Slug: slugKey})
+	if err != nil {
 		return ScholarshipResult{}, fmt.Errorf("scholarships: get detail: %w", err)
 	}
 
+	var r ScholarshipResult
+
+	id := gr.ID
+	intelRecordID := gr.IntelRecordID
+	gID := gr.GuideID
+	countrySpaceID := gr.CountrySpaceID
+	r.Title = gr.Title
 	r.ID = pgtypeUUIDString(id)
 	r.IntelRecordID = pgtypeUUIDString(intelRecordID)
 	r.GuideID = pgtypeUUIDString(gID)
 	r.CountrySpaceID = pgtypeUUIDString(countrySpaceID)
-	r.FieldsOfStudy = fieldsOfStudy
-
-	if slug != nil {
-		r.Slug = *slug
+	r.FieldsOfStudy = gr.FieldsOfStudy
+	r.Slug = gr.Slug
+	if gr.GuideSlug != nil {
+		r.GuideSlug = *gr.GuideSlug
 	}
-
-	if guideSlug != nil {
-		r.GuideSlug = *guideSlug
+	if gr.MetaDescription != nil && *gr.MetaDescription != "" {
+		r.Summary = *gr.MetaDescription
+	} else if gr.Description != nil && *gr.Description != "" {
+		r.Summary = *gr.Description
 	}
-
-	if summary != nil && *summary != "" {
-		r.Summary = *summary
-	} else if description != nil && *description != "" {
-		r.Summary = *description
-	}
-
-	populateScholarshipResult(&r, country, degreeLevel, deadline, applicationURL, university, eligibleCountries, funding, description, fieldValues)
+	populateScholarshipResult(&r, gr.Country, gr.DegreeLevel, gr.Deadline, gr.ApplicationUrl, gr.University, gr.EligibleCountries, []byte(gr.Funding), gr.Description, []byte(gr.FieldValues))
 
 	if intelRecordID.Valid {
 		if src, err := s.store.GetSourceByRecordID(ctx, intelRecordID); err == nil {
@@ -1215,12 +1012,7 @@ func (s *Service) DeleteSavedScholarship(ctx context.Context, userID, targetID p
 // distinct raw values). Options are stored as plain strings; value = label.
 // Falls back to distinct degree_level values only if the field def is missing.
 func (s *Service) ListLevels(ctx context.Context) ([]Option, error) {
-	var raw []byte
-	err := s.store.pool.Reader.QueryRow(ctx, `
-		SELECT cf.options
-		FROM custom_fields cf
-		JOIN custom_field_groups g ON g.id = cf.group_id
-		WHERE g.slug = 'guide_scholarship_fields' AND cf.key = 'level_of_study'`).Scan(&raw)
+	raw, err := gen.New(s.store.pool.Reader).ListScholarshipLevelFieldOptions(ctx)
 	if err == nil {
 		var opts []string
 		if json.Unmarshal(raw, &opts) == nil && len(opts) > 0 {
@@ -1232,34 +1024,18 @@ func (s *Service) ListLevels(ctx context.Context) ([]Option, error) {
 		}
 	}
 
-	const query = `
-		SELECT DISTINCT s.degree_level
-		FROM scholarships s
-		JOIN contents c ON c.id = s.guide_id
-		WHERE c.status = 'published' AND c.deleted_at IS NULL
-		  AND c.guide_category = 'scholarship'
-		  AND s.degree_level IS NOT NULL AND s.degree_level <> ''
-		ORDER BY s.degree_level`
-
-	rows, err := s.store.pool.Reader.Query(ctx, query)
+	rows, err := gen.New(s.store.pool.Reader).ListScholarshipDegreeLevels(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("scholarships: list levels: %w", err)
 	}
-	defer rows.Close()
 
 	out := []Option{}
 
-	for rows.Next() {
-		var level string
-		if err := rows.Scan(&level); err != nil {
-			return nil, fmt.Errorf("scholarships: scan level: %w", err)
+	for _, level := range rows {
+		if level == nil {
+			continue
 		}
-
-		out = append(out, Option{Value: level, Label: level})
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("scholarships: iterate levels: %w", err)
+		out = append(out, Option{Value: *level, Label: *level})
 	}
 
 	return out, nil
@@ -1528,92 +1304,36 @@ func (s *Service) getScholarshipDetails(ctx context.Context, guideIDs []pgtype.U
 		return out, nil
 	}
 
-	const query = `
-		SELECT s.id, s.intel_record_id, s.guide_id, s.title, s.slug, c.slug AS guide_slug, c.meta_description,
-		       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
-		       s.university, s.eligible_countries, s.funding, s.description,
-		       (
-				   SELECT COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb)
-				   FROM custom_field_values cfv
-				   JOIN custom_fields cf ON cf.id = cfv.field_id
-				   WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
-				     AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
-		       ) AS field_values
-		FROM scholarships s
-		JOIN contents c ON c.id = s.guide_id
-		WHERE s.guide_id = ANY($1)
-		  AND c.status = 'published' AND c.deleted_at IS NULL
-		  AND c.guide_category = 'scholarship'`
-
-	rows, err := s.store.pool.Reader.Query(ctx, query, guideIDs)
+	rows, err := gen.New(s.store.pool.Reader).BatchScholarshipDetails(ctx, guideIDs)
 	if err != nil {
 		return nil, fmt.Errorf("scholarships: list details: %w", err)
 	}
-	defer rows.Close()
 
 	var intelIDs []pgtype.UUID
 
-	for rows.Next() {
-		var (
-			r                 ScholarshipResult
-			id                pgtype.UUID
-			intelRecordID     pgtype.UUID
-			gID               pgtype.UUID
-			slug              *string
-			guideSlug         *string
-			summary           *string
-			country           string
-			countrySpaceID    pgtype.UUID
-			degreeLevel       *string
-			fieldsOfStudy     []string
-			deadline          pgtype.Date
-			applicationURL    *string
-			university        *string
-			eligibleCountries []string
-			funding           []byte
-			description       *string
-			fieldValues       []byte
-		)
+	for _, gr := range rows {
+		var r ScholarshipResult
 
-		if err := rows.Scan(
-			&id, &intelRecordID, &gID, &r.Title, &slug, &guideSlug, &summary,
-			&country, &countrySpaceID, &degreeLevel, &fieldsOfStudy, &deadline, &applicationURL,
-			&university, &eligibleCountries, &funding, &description, &fieldValues,
-		); err != nil {
-			return nil, fmt.Errorf("scholarships: scan detail: %w", err)
-		}
-
-		r.ID = pgtypeUUIDString(id)
+		intelRecordID := gr.IntelRecordID
+		gID := gr.GuideID
+		r.ID = pgtypeUUIDString(gr.ID)
 		r.IntelRecordID = pgtypeUUIDString(intelRecordID)
 		r.GuideID = pgtypeUUIDString(gID)
-		r.CountrySpaceID = pgtypeUUIDString(countrySpaceID)
-		r.FieldsOfStudy = fieldsOfStudy
-
-		if slug != nil {
-			r.Slug = *slug
+		r.CountrySpaceID = pgtypeUUIDString(gr.CountrySpaceID)
+		r.FieldsOfStudy = gr.FieldsOfStudy
+		r.Title = gr.Title
+		r.Slug = gr.Slug
+		r.GuideSlug = gr.GuideSlug
+		if gr.MetaDescription != nil && *gr.MetaDescription != "" {
+			r.Summary = *gr.MetaDescription
+		} else if gr.Description != nil && *gr.Description != "" {
+			r.Summary = *gr.Description
 		}
-
-		if guideSlug != nil {
-			r.GuideSlug = *guideSlug
-		}
-
-		if summary != nil && *summary != "" {
-			r.Summary = *summary
-		} else if description != nil && *description != "" {
-			r.Summary = *description
-		}
-
-		populateScholarshipResult(&r, country, degreeLevel, deadline, applicationURL, university, eligibleCountries, funding, description, fieldValues)
-
+		populateScholarshipResult(&r, gr.Country, gr.DegreeLevel, gr.Deadline, gr.ApplicationUrl, gr.University, gr.EligibleCountries, []byte(gr.Funding), gr.Description, []byte(gr.FieldValues))
 		out[gID] = r
-
 		if intelRecordID.Valid {
 			intelIDs = append(intelIDs, intelRecordID)
 		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("scholarships: iterate details: %w", err)
 	}
 
 	if len(intelIDs) > 0 {

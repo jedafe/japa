@@ -334,3 +334,109 @@ LIMIT @batch_limit;
 UPDATE scholarships
 SET guide_id = @guide_id, updated_at = now()
 WHERE id = @id AND guide_id IS NULL;
+
+-- name: GetScholarshipDetail :one
+SELECT s.id, s.intel_record_id,
+       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
+       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
+       s.university, s.eligible_countries, s.funding, s.description,
+       (
+           SELECT CAST(COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb) AS jsonb)
+           FROM custom_field_values cfv
+           JOIN custom_fields cf ON cf.id = cfv.field_id
+           WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+             AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+       ) AS field_values
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE s.id = @id OR s.guide_id = @id OR (@slug::text <> '' AND s.slug = @slug)
+ORDER BY (s.id = @id) DESC
+LIMIT 1;
+
+-- name: ListScholarshipLevelFieldOptions :one
+SELECT cf.options
+FROM custom_fields cf
+JOIN custom_field_groups g ON g.id = cf.group_id
+WHERE g.slug = 'guide_scholarship_fields' AND cf.key = 'level_of_study';
+
+-- name: ListScholarshipDegreeLevels :many
+SELECT DISTINCT s.degree_level
+FROM scholarships s
+JOIN contents c ON c.id = s.guide_id
+WHERE c.status = 'published' AND c.deleted_at IS NULL
+  AND c.guide_category = 'scholarship'
+  AND s.degree_level IS NOT NULL AND s.degree_level <> ''
+ORDER BY s.degree_level;
+
+-- name: BatchScholarshipDetails :many
+SELECT s.id, s.intel_record_id, s.guide_id, s.title, s.slug, c.slug AS guide_slug, c.meta_description,
+       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
+       s.university, s.eligible_countries, s.funding, s.description,
+       (
+           SELECT CAST(COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb) AS jsonb)
+           FROM custom_field_values cfv
+           JOIN custom_fields cf ON cf.id = cfv.field_id
+           WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+             AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+       ) AS field_values
+FROM scholarships s
+JOIN contents c ON c.id = s.guide_id
+WHERE s.guide_id = ANY(@guide_ids::uuid[])
+  AND c.status = 'published' AND c.deleted_at IS NULL
+  AND c.guide_category = 'scholarship';
+
+-- name: FindScholarships :many
+-- The finder's dynamic WHERE flattens into NULL-armed filters; the sort
+-- arrives pre-resolved Go-side as exactly one token, and each CASE column
+-- is all-NULL (ordering-neutral) unless its sort is active.
+SELECT s.id, s.intel_record_id,
+       CASE WHEN c.id IS NOT NULL THEN s.guide_id ELSE NULL::uuid END AS guide_id,
+       s.title, s.slug, c.slug AS guide_slug, c.meta_description,
+       s.country, s.country_space_id, s.degree_level, s.fields_of_study, s.deadline, s.application_url,
+       s.university, s.eligible_countries, s.funding, s.description,
+       (
+           SELECT CAST(COALESCE(jsonb_object_agg(cf.key, cfv.value_text), '{}'::jsonb) || COALESCE(c.field_values, '{}'::jsonb) AS jsonb)
+           FROM custom_field_values cfv
+           JOIN custom_fields cf ON cf.id = cfv.field_id
+           WHERE cfv.entity_id = c.id AND cfv.entity_type = 'content'
+             AND cf.key IN ('eligibility_criteria','how_to_apply','contact_email','award_amount_usd','is_renewable','provider_institution','countries_eligible','level_of_study','application_deadline','application_link','description')
+       ) AS field_values,
+       COUNT(*) OVER() AS total_count
+FROM scholarships s
+LEFT JOIN contents c ON c.id = s.guide_id
+ AND c.status = 'published'
+ AND c.deleted_at IS NULL
+ AND c.guide_category = 'scholarship'
+WHERE (sqlc.narg('country')::text IS NULL OR s.country ILIKE '%' || sqlc.narg('country') || '%')
+  AND (sqlc.narg('eligible_country')::text IS NULL OR sqlc.narg('eligible_country') = ANY(s.eligible_countries))
+  AND (sqlc.narg('funding_type')::text IS NULL OR s.funding->>'type' ILIKE '%' || sqlc.narg('funding_type') || '%'
+       OR s.funding->>'funding_type' ILIKE '%' || sqlc.narg('funding_type') || '%'
+       OR s.funding->>'coverage' ILIKE '%' || sqlc.narg('funding_type') || '%')
+  AND (sqlc.narg('level')::text IS NULL OR s.degree_level ILIKE '%' || sqlc.narg('level') || '%')
+  AND (@deadline_from::date IS NULL OR s.deadline >= @deadline_from::date)
+  AND (@expiry_floor::date IS NULL OR s.deadline IS NULL OR s.deadline >= @expiry_floor::date)
+  AND (@deadline_to::date IS NULL OR s.deadline <= @deadline_to::date)
+  AND (@match_ids::uuid[] IS NULL OR s.id = ANY(@match_ids::uuid[]))
+  AND (sqlc.narg('q')::text IS NULL OR @match_ids::uuid[] IS NOT NULL
+       OR s.title ILIKE '%' || sqlc.narg('q') || '%' OR s.university ILIKE '%' || sqlc.narg('q') || '%' OR s.description ILIKE '%' || sqlc.narg('q') || '%')
+  AND (@min_amount::numeric IS NULL OR
+       (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '') ~ '^[0-9]+(\.[0-9]+)?$'
+        AND (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', ''))::numeric >= @min_amount::numeric))
+  AND (@max_amount::numeric IS NULL OR
+       (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '') ~ '^[0-9]+(\.[0-9]+)?$'
+        AND (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', ''))::numeric <= @max_amount::numeric))
+  AND (sqlc.narg('renewable')::text IS NULL
+       OR LOWER(COALESCE(s.renewable::text, s.funding->>'is_renewable', c.field_values->>'is_renewable', '')) = sqlc.narg('renewable')
+       OR COALESCE(s.renewable::text, s.funding->>'is_renewable', c.field_values->>'is_renewable', '') =
+          CASE WHEN sqlc.narg('renewable')::text = 'true' THEN '1' WHEN sqlc.narg('renewable')::text = 'false' THEN '0' ELSE '' END)
+ORDER BY
+  (CASE WHEN CAST(@sort AS text) = 'relevance' THEN array_position(@match_ids::uuid[], s.id) END) ASC,
+  (CASE WHEN CAST(@sort AS text) = 'deadline_asc' THEN extract(epoch FROM s.deadline) END) ASC NULLS LAST,
+  (CASE WHEN CAST(@sort AS text) = 'amount_desc' AND COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', '') ~ '^[0-9]+(\.[0-9]+)?$'
+        THEN (COALESCE(s.funding->>'award_amount_usd', c.field_values->>'award_amount_usd', ''))::numeric END) DESC NULLS LAST,
+  (CASE WHEN CAST(@sort AS text) = 'created_desc' THEN extract(epoch FROM s.created_at) END) DESC
+LIMIT @limit_rows OFFSET @offset_rows;
