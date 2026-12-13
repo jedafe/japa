@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Applicant types (§92).
@@ -65,26 +66,33 @@ func NewStore(database *db.DB) *Store {
 // the service to build human-readable, destination-specific web research
 // queries. If the space is missing, not valid, or soft-deleted, it returns an
 // empty string with no error.
+func guideRowFromGen(id, destinationSpaceID pgtype.UUID, destSpaceName, destSpaceCode *string,
+	visaCategory *string, applicantType string, version int32, status string, isActive, aiGenerated bool,
+	aiModel, aiPromptHash *string, hitlReviewedBy pgtype.UUID, hitlReviewedName *string,
+	hitlReviewedAt pgtype.Timestamptz, hitlReviewNotes *string, isJapabotIndexed bool,
+	createdAt, updatedAt pgtype.Timestamptz) GuideRow {
+	return GuideRow{
+		ID: id, DestinationSpaceID: destinationSpaceID, DestSpaceName: destSpaceName,
+		DestSpaceCode: destSpaceCode, VisaCategory: visaCategory, ApplicantType: applicantType,
+		Version: version, Status: status, IsActive: isActive, AIGenerated: aiGenerated,
+		AIModel: aiModel, AIPromptHash: aiPromptHash, HITLReviewedBy: hitlReviewedBy,
+		HITLReviewedByName: hitlReviewedName, HITLReviewedAt: hitlReviewedAt, HITLReviewNotes: hitlReviewNotes,
+		IsJapabotIndexed: isJapabotIndexed, CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+}
+
 func (s *Store) GetSpaceName(ctx context.Context, spaceID pgtype.UUID) (string, error) {
 	if !spaceID.Valid {
 		return "", nil
 	}
 
-	const q = `
-SELECT name FROM spaces
-WHERE id = $1 AND deleted_at IS NULL
-LIMIT 1
-`
-
-	var name string
-
-	err := s.pool.Reader.QueryRow(ctx, q, spaceID).Scan(&name)
+	name, err := gen.New(s.pool.Reader).ArrivalSpaceName(ctx, spaceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
 		}
 
-		return "", fmt.Errorf("arrivalchecklist: get space name: %w", err)
+		return "", fmt.Errorf("arrivalchecklist: space name: %w", err)
 	}
 
 	return name, nil
@@ -172,143 +180,90 @@ var allowedSortColumns = map[string]string{
 // ListGuides returns a paginated, filtered list of arrival checklist
 // guides. The query joins spaces (destination) and users (HITL reviewer).
 func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow, int64, error) {
-	var (
-		conditions []string
-		args       []any
-		argIdx     = 1
-	)
-
-	if f.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("g.status = $%d", argIdx))
-		args = append(args, f.Status)
-		argIdx++
-	} else if f.PublicOnly {
-		// Public endpoints only see published guides; admin list (PublicOnly=false)
-		// sees all statuses so the HITL queue can review drafts.
-		conditions = append(conditions, "g.status = 'published'")
+	// Sort resolution exactly as the original: whitelist keys pass through,
+	// unknown keys fall back to updated_at; direction clamps to desc unless
+	// explicitly asc.
+	armKey := "updated_at"
+	if _, ok := allowedSortColumns[f.Sort]; ok {
+		armKey = f.Sort
 	}
 
-	if f.DestinationSpaceID.Valid {
-		conditions = append(conditions, fmt.Sprintf("g.destination_space_id = $%d", argIdx))
-		args = append(args, f.DestinationSpaceID)
-		argIdx++
-	}
-
-	if f.VisaCategory != "" {
-		conditions = append(conditions, fmt.Sprintf("g.visa_category = $%d", argIdx))
-		args = append(args, f.VisaCategory)
-		argIdx++
-	}
-
-	if f.ApplicantType != "" {
-		conditions = append(conditions, fmt.Sprintf("g.applicant_type = $%d", argIdx))
-		args = append(args, f.ApplicantType)
-		argIdx++
-	}
-
-	if f.IsActive != nil {
-		conditions = append(conditions, fmt.Sprintf("g.is_active = $%d", argIdx))
-		args = append(args, *f.IsActive)
-		argIdx++
-	}
-
-	if f.AIGenerated != nil {
-		conditions = append(conditions, fmt.Sprintf("g.ai_generated = $%d", argIdx))
-		args = append(args, *f.AIGenerated)
-		argIdx++
-	}
-
-	if f.Q != "" {
-		conditions = append(conditions, fmt.Sprintf("sp.name ILIKE $%d", argIdx))
-		args = append(args, "%"+f.Q+"%")
-		argIdx++
-	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	if whereClause == "" {
-		whereClause = "TRUE"
-	}
-
-	// Resolve sort column (whitelisted to prevent SQL injection).
-	sortCol := allowedSortColumns[f.Sort]
-	if sortCol == "" {
-		sortCol = "g.updated_at"
-	}
-
-	sortDir := strings.ToUpper(f.Order)
-	if sortDir != "ASC" && sortDir != "DESC" {
-		sortDir = "DESC"
+	sortDir := "desc"
+	if strings.EqualFold(f.Order, "asc") {
+		sortDir = "asc"
 	}
 
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 200 {
 		limit = 200
 	}
-
 	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT g.id, g.destination_space_id, sp.name AS dest_space_name,
-       sp.geo_code AS dest_space_code, g.visa_category, g.applicant_type,
-       g.version, g.status, g.is_active, g.ai_generated, g.ai_model,
-       g.ai_prompt_hash, g.hitl_reviewed_by, ru.username AS hitl_reviewed_name,
-       g.hitl_reviewed_at, g.hitl_review_notes, g.is_japabot_indexed,
-       g.created_at, g.updated_at
-FROM arrival_checklist_guides g
-LEFT JOIN spaces sp ON sp.id = g.destination_space_id
-LEFT JOIN users ru ON ru.id = g.hitl_reviewed_by
-WHERE %s
-ORDER BY %s %s
-LIMIT $%d OFFSET $%d
-`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
+	activeSet := f.IsActive != nil
+	activeValue := false
+	if activeSet {
+		activeValue = *f.IsActive
+	}
+	aiSet := f.AIGenerated != nil
+	aiValue := false
+	if aiSet {
+		aiValue = *f.AIGenerated
+	}
 
-	args = append(args, limit, offset)
+	q := ""
+	if f.Q != "" {
+		q = "%" + f.Q + "%"
+	}
 
-	rows, err := s.pool.Reader.Query(ctx, listQuery, args...)
+	params := gen.ListArrivalGuidesParams{
+		Status:        f.Status,
+		PublicOnly:    f.PublicOnly,
+		DestSpace:     f.DestinationSpaceID,
+		VisaCategory:  f.VisaCategory,
+		ApplicantType: f.ApplicantType,
+		ActiveSet:     activeSet,
+		ActiveValue:   activeValue,
+		AiSet:         aiSet,
+		AiValue:       aiValue,
+		Q:             q,
+		SortKey:       armKey,
+		SortDir:       sortDir,
+		LimitRows:     limit,
+		OffsetRows:    offset,
+	}
+
+	rows, err := gen.New(s.pool.Reader).ListArrivalGuides(ctx, params)
 	if err != nil {
 		return nil, 0, fmt.Errorf("arrivalchecklist: list guides: %w", err)
 	}
-	defer rows.Close()
 
-	var out []GuideRow
-
-	for rows.Next() {
-		var r GuideRow
-		if err := rows.Scan(
-			&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-			&r.DestSpaceCode, &r.VisaCategory, &r.ApplicantType,
-			&r.Version, &r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel,
-			&r.AIPromptHash, &r.HITLReviewedBy, &r.HITLReviewedByName,
-			&r.HITLReviewedAt, &r.HITLReviewNotes, &r.IsJapabotIndexed,
-			&r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("arrivalchecklist: scan guide row: %w", err)
-		}
-
-		out = append(out, r)
+	out := make([]GuideRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, guideRowFromGen(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+			row.VisaCategory, row.ApplicantType, row.Version, row.Status, row.IsActive,
+			row.AiGenerated, row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedName,
+			row.HitlReviewedAt, row.HitlReviewNotes, row.IsJapabotIndexed, row.CreatedAt, row.UpdatedAt))
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("arrivalchecklist: iterate guide rows: %w", err)
-	}
-
-	countQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM arrival_checklist_guides g
-LEFT JOIN spaces sp ON sp.id = g.destination_space_id
-WHERE %s
-`, whereClause)
-	countArgs := args[:len(args)-2]
-
-	var total int64
-
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	total, err := gen.New(s.pool.Reader).CountArrivalGuides(ctx, gen.CountArrivalGuidesParams{
+		Status:        params.Status,
+		PublicOnly:    params.PublicOnly,
+		DestSpace:     params.DestSpace,
+		VisaCategory:  params.VisaCategory,
+		ApplicantType: params.ApplicantType,
+		ActiveSet:     params.ActiveSet,
+		ActiveValue:   params.ActiveValue,
+		AiSet:         params.AiSet,
+		AiValue:       params.AiValue,
+		Q:             params.Q,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("arrivalchecklist: count guides: %w", err)
 	}
 
@@ -319,30 +274,7 @@ WHERE %s
 // Returns guides of ANY status — use only from admin contexts. For
 // public/user-facing endpoints use GetPublishedGuideByID instead.
 func (s *Store) GetGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	const q = `
-SELECT g.id, g.destination_space_id, sp.name AS dest_space_name,
-       sp.geo_code AS dest_space_code, g.visa_category, g.applicant_type,
-       g.version, g.status, g.is_active, g.ai_generated, g.ai_model,
-       g.ai_prompt_hash, g.hitl_reviewed_by, ru.username AS hitl_reviewed_name,
-       g.hitl_reviewed_at, g.hitl_review_notes, g.is_japabot_indexed,
-       g.created_at, g.updated_at
-FROM arrival_checklist_guides g
-LEFT JOIN spaces sp ON sp.id = g.destination_space_id
-LEFT JOIN users ru ON ru.id = g.hitl_reviewed_by
-WHERE g.id = $1
-LIMIT 1
-`
-
-	var r GuideRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-		&r.DestSpaceCode, &r.VisaCategory, &r.ApplicantType,
-		&r.Version, &r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel,
-		&r.AIPromptHash, &r.HITLReviewedBy, &r.HITLReviewedByName,
-		&r.HITLReviewedAt, &r.HITLReviewNotes, &r.IsJapabotIndexed,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetArrivalGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
@@ -351,7 +283,10 @@ LIMIT 1
 		return GuideRow{}, fmt.Errorf("arrivalchecklist: get guide by id: %w", err)
 	}
 
-	return r, nil
+	return guideRowFromGen(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+		row.VisaCategory, row.ApplicantType, row.Version, row.Status, row.IsActive,
+		row.AiGenerated, row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedName,
+		row.HitlReviewedAt, row.HitlReviewNotes, row.IsJapabotIndexed, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // GetPublishedGuideByID returns a single published, active guide by its id,
@@ -359,81 +294,37 @@ LIMIT 1
 // draft/ai_draft/pending/rejected guides must never be visible to
 // non-admin callers (§92, ADR-088 HITL gate).
 func (s *Store) GetPublishedGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	const q = `
-SELECT g.id, g.destination_space_id, sp.name AS dest_space_name,
-       sp.geo_code AS dest_space_code, g.visa_category, g.applicant_type,
-       g.version, g.status, g.is_active, g.ai_generated, g.ai_model,
-       g.ai_prompt_hash, g.hitl_reviewed_by, ru.username AS hitl_reviewed_name,
-       g.hitl_reviewed_at, g.hitl_review_notes, g.is_japabot_indexed,
-       g.created_at, g.updated_at
-FROM arrival_checklist_guides g
-LEFT JOIN spaces sp ON sp.id = g.destination_space_id
-LEFT JOIN users ru ON ru.id = g.hitl_reviewed_by
-WHERE g.id = $1
-  AND g.status = 'published'
-  AND g.is_active = true
-LIMIT 1
-`
-
-	var r GuideRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, id).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.DestSpaceName,
-		&r.DestSpaceCode, &r.VisaCategory, &r.ApplicantType,
-		&r.Version, &r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel,
-		&r.AIPromptHash, &r.HITLReviewedBy, &r.HITLReviewedByName,
-		&r.HITLReviewedAt, &r.HITLReviewNotes, &r.IsJapabotIndexed,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Reader).GetPublishedArrivalGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
 		}
 
-		return GuideRow{}, fmt.Errorf("arrivalchecklist: get published guide by id: %w", err)
+		return GuideRow{}, fmt.Errorf("arrivalchecklist: get guide by id: %w", err)
 	}
 
-	return r, nil
+	return guideRowFromGen(row.ID, row.DestinationSpaceID, row.DestSpaceName, row.DestSpaceCode,
+		row.VisaCategory, row.ApplicantType, row.Version, row.Status, row.IsActive,
+		row.AiGenerated, row.AiModel, row.AiPromptHash, row.HitlReviewedBy, row.HitlReviewedName,
+		row.HitlReviewedAt, row.HitlReviewNotes, row.IsJapabotIndexed, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // GetGuideItems returns all items for a published guide, ordered by
 // sort_order. Only published+active guides expose items publicly (§92).
 func (s *Store) GetGuideItems(ctx context.Context, guideID pgtype.UUID) ([]ItemRow, error) {
-	const q = `
-SELECT i.id, i.guide_id, i.phase, i.title, i.description, i.official_link,
-       i.origin_country_modifier, i.sort_order, i.is_flagged, i.created_at
-FROM arrival_checklist_items i
-JOIN arrival_checklist_guides g ON g.id = i.guide_id
-WHERE i.guide_id = $1
-  AND g.status = 'published'
-  AND g.is_active = true
-ORDER BY i.sort_order ASC, i.created_at ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, guideID)
+	rows, err := gen.New(s.pool.Reader).GetArrivalGuideItems(ctx, guideID)
 	if err != nil {
 		return nil, fmt.Errorf("arrivalchecklist: get guide items: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []ItemRow
-
-	for rows.Next() {
-		var r ItemRow
-		if err := rows.Scan(
-			&r.ID, &r.GuideID, &r.Phase, &r.Title, &r.Description,
-			&r.OfficialLink, &r.OriginCountryModifier, &r.SortOrder,
-			&r.IsFlagged, &r.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("arrivalchecklist: scan item row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("arrivalchecklist: iterate item rows: %w", err)
+	out := make([]ItemRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ItemRow{
+			ID: row.ID, GuideID: row.GuideID, Phase: row.Phase, Title: row.Title,
+			Description: row.Description, OfficialLink: row.OfficialLink,
+			OriginCountryModifier: row.OriginCountryModifier, SortOrder: row.SortOrder,
+			IsFlagged: row.IsFlagged, CreatedAt: row.CreatedAt,
+		})
 	}
 
 	return out, nil
@@ -459,44 +350,37 @@ func (s *Store) CreateGuide(ctx context.Context, in CreateGuideInput) (GuideRow,
 	if in.ApplicantType == "" {
 		in.ApplicantType = ApplicantIndividual
 	}
-
 	if in.Version <= 0 {
 		in.Version = 1
 	}
-
 	if in.Status == "" {
 		in.Status = StatusPublished
 	}
 
-	const q = `
-INSERT INTO arrival_checklist_guides (
-    destination_space_id, visa_category, applicant_type, version,
-    status, is_active, ai_generated, ai_model, ai_prompt_hash, is_japabot_indexed
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-RETURNING id, destination_space_id, visa_category, applicant_type,
-          version, status, is_active, ai_generated, ai_model, ai_prompt_hash,
-          hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes,
-          is_japabot_indexed, created_at, updated_at
-`
-
-	var r GuideRow
-
-	err := s.pool.Writer.QueryRow(
-		ctx, q,
-		in.DestinationSpaceID, in.VisaCategory, in.ApplicantType,
-		in.Version, in.Status, in.IsActive, in.AIGenerated, in.AIModel,
-		in.AIPromptHash, in.IsJapabotIndexed,
-	).Scan(
-		&r.ID, &r.DestinationSpaceID, &r.VisaCategory, &r.ApplicantType,
-		&r.Version, &r.Status, &r.IsActive, &r.AIGenerated, &r.AIModel,
-		&r.AIPromptHash, &r.HITLReviewedBy, &r.HITLReviewedAt, &r.HITLReviewNotes,
-		&r.IsJapabotIndexed, &r.CreatedAt, &r.UpdatedAt,
-	)
+	row, err := gen.New(s.pool.Writer).CreateArrivalGuide(ctx, gen.CreateArrivalGuideParams{
+		DestinationSpaceID: in.DestinationSpaceID,
+		VisaCategory:       in.VisaCategory,
+		ApplicantType:      in.ApplicantType,
+		Version:            in.Version,
+		Status:             in.Status,
+		IsActive:           in.IsActive,
+		AiGenerated:        in.AIGenerated,
+		AiModel:            in.AIModel,
+		AiPromptHash:       in.AIPromptHash,
+		IsJapabotIndexed:   in.IsJapabotIndexed,
+	})
 	if err != nil {
 		return GuideRow{}, fmt.Errorf("arrivalchecklist: create guide: %w", err)
 	}
 
-	return r, nil
+	return GuideRow{
+		ID: row.ID, DestinationSpaceID: row.DestinationSpaceID,
+		VisaCategory: row.VisaCategory, ApplicantType: row.ApplicantType,
+		Version: row.Version, Status: row.Status, IsActive: row.IsActive,
+		AIGenerated: row.AiGenerated, AIModel: row.AiModel, AIPromptHash: row.AiPromptHash,
+		HITLReviewedBy: row.HitlReviewedBy, HITLReviewedAt: row.HitlReviewedAt, HITLReviewNotes: row.HitlReviewNotes,
+		IsJapabotIndexed: row.IsJapabotIndexed, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
 
 // CreateItemInput holds the fields for a single arrival_checklist_items row.
@@ -519,18 +403,17 @@ func (s *Store) CreateItems(ctx context.Context, items []CreateItemInput) error 
 		return nil
 	}
 
-	const q = `
-INSERT INTO arrival_checklist_items
-    (guide_id, phase, title, description, official_link, origin_country_modifier, sort_order, is_flagged)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
-
-	batch := s.pool.Writer
 	for i, item := range items {
-		if _, err := batch.Exec(
-			ctx, q,
-			item.GuideID, item.Phase, item.Title, item.Description,
-			item.OfficialLink, item.OriginCountryModifier, item.SortOrder, item.IsFlagged,
-		); err != nil {
+		if err := gen.New(s.pool.Writer).CreateArrivalGuideItem(ctx, gen.CreateArrivalGuideItemParams{
+			GuideID:               item.GuideID,
+			Phase:                 item.Phase,
+			Title:                 item.Title,
+			Description:           item.Description,
+			OfficialLink:          item.OfficialLink,
+			OriginCountryModifier: item.OriginCountryModifier,
+			SortOrder:             item.SortOrder,
+			IsFlagged:             item.IsFlagged,
+		}); err != nil {
 			return fmt.Errorf("arrivalchecklist: create item %d: %w", i, err)
 		}
 	}
@@ -553,79 +436,33 @@ type UpdateGuideInput struct {
 
 // UpdateGuide updates mutable fields on a guide, scoped to .
 func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideInput) error {
-	var (
-		sets   []string
-		args   []any
-		argIdx = 1
-	)
-
-	if in.DestinationSpaceID != nil {
-		sets = append(sets, fmt.Sprintf("destination_space_id = $%d", argIdx))
-		args = append(args, *in.DestinationSpaceID)
-		argIdx++
-	}
-
-	if in.VisaCategory != nil {
-		sets = append(sets, fmt.Sprintf("visa_category = $%d", argIdx))
-		args = append(args, *in.VisaCategory)
-		argIdx++
-	}
-
-	if in.ApplicantType != nil {
-		sets = append(sets, fmt.Sprintf("applicant_type = $%d", argIdx))
-		args = append(args, *in.ApplicantType)
-		argIdx++
-	}
-
-	if in.Version != nil {
-		sets = append(sets, fmt.Sprintf("version = $%d", argIdx))
-		args = append(args, *in.Version)
-		argIdx++
-	}
-
-	if in.Status != nil {
-		sets = append(sets, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *in.Status)
-		argIdx++
-	}
-
-	if in.IsActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *in.IsActive)
-		argIdx++
-	}
-
-	if in.IsJapabotIndexed != nil {
-		sets = append(sets, fmt.Sprintf("is_japabot_indexed = $%d", argIdx))
-		args = append(args, *in.IsJapabotIndexed)
-		argIdx++
-	}
-
-	if in.HITLReviewNotes != nil {
-		sets = append(sets, fmt.Sprintf("hitl_review_notes = $%d", argIdx))
-		args = append(args, *in.HITLReviewNotes)
-		argIdx++
-	}
-
-	if len(sets) == 0 {
+	if in.DestinationSpaceID == nil && in.VisaCategory == nil && in.ApplicantType == nil &&
+		in.Version == nil && in.Status == nil && in.IsActive == nil &&
+		in.IsJapabotIndexed == nil && in.HITLReviewNotes == nil {
 		return nil
 	}
 
-	sets = append(sets, "updated_at = now()")
-	args = append(args, id)
+	var destSpace pgtype.UUID
+	if in.DestinationSpaceID != nil {
+		destSpace = *in.DestinationSpaceID
+	}
 
-	q := fmt.Sprintf(`
-UPDATE arrival_checklist_guides
-SET %s
-WHERE id = $%d
-`, strings.Join(sets, ", "), argIdx)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, args...)
+	cmd, err := gen.New(s.pool.Writer).UpdateArrivalGuide(ctx, gen.UpdateArrivalGuideParams{
+		DestinationSpaceID: destSpace,
+		VisaCategory:       in.VisaCategory,
+		ApplicantType:      in.ApplicantType,
+		Version:            in.Version,
+		Status:             in.Status,
+		IsActive:           in.IsActive,
+		IsJapabotIndexed:   in.IsJapabotIndexed,
+		HitlReviewNotes:    in.HITLReviewNotes,
+		ID:                 id,
+	})
 	if err != nil {
 		return fmt.Errorf("arrivalchecklist: update guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -635,17 +472,12 @@ WHERE id = $%d
 // DeleteGuide deletes an arrival_checklist_guides row and its associated
 // items (ON DELETE CASCADE) by id, scoped to .
 func (s *Store) DeleteGuide(ctx context.Context, id pgtype.UUID) error {
-	const q = `
-DELETE FROM arrival_checklist_guides
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id)
+	cmd, err := gen.New(s.pool.Writer).DeleteArrivalGuide(ctx, id)
 	if err != nil {
 		return fmt.Errorf("arrivalchecklist: delete guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -656,23 +488,16 @@ WHERE id = $1
 // hitl_reviewed_by, hitl_reviewed_at = now(), status = 'published', and
 // optionally records review notes. Scoped to .
 func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	const q = `
-UPDATE arrival_checklist_guides
-SET hitl_reviewed_by = $2,
-    hitl_reviewed_at = now(),
-    status = 'published',
-    hitl_review_notes = $3,
-    is_japabot_indexed = true,
-    updated_at = now()
-WHERE id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, id, reviewerID, notes)
+	cmd, err := gen.New(s.pool.Writer).ApproveArrivalGuide(ctx, gen.ApproveArrivalGuideParams{
+		Reviewer: reviewerID,
+		Notes:    notes,
+		ID:       id,
+	})
 	if err != nil {
 		return fmt.Errorf("arrivalchecklist: approve guide: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -697,56 +522,19 @@ type UserChecklistRow struct {
 // progress on, with item counts and completion counts. Uses checklist_progress
 // with list_type = 'arrival' (migration 000381).
 func (s *Store) ListUserChecklists(ctx context.Context, userID pgtype.UUID) ([]UserChecklistRow, error) {
-	const q = `
-SELECT g.id,
-       sp.name AS dest_space_name,
-       sp.geo_code AS dest_space_code,
-       g.visa_category,
-       g.applicant_type,
-       (SELECT COUNT(*) FROM arrival_checklist_items ii WHERE ii.guide_id = g.id) AS total_items,
-       COUNT(cp.id) FILTER (WHERE cp.completed = true) AS completed_items,
-       MIN(cp.created_at) AS first_progress_at,
-       MAX(cp.updated_at) AS last_progress_at
-FROM arrival_checklist_guides g
-JOIN arrival_checklist_items i ON i.guide_id = g.id
-LEFT JOIN spaces sp ON sp.id = g.destination_space_id
-LEFT JOIN checklist_progress cp
-  ON cp.guide_id = g.id
- AND cp.item_key = i.id::text
- AND cp.user_id = $1
- AND cp.list_type = 'arrival'
-WHERE g.is_active = true
-  AND g.status = 'published'
-  AND cp.id IS NOT NULL
-GROUP BY g.id, sp.name, sp.geo_code, g.visa_category, g.applicant_type
-ORDER BY MAX(cp.updated_at) DESC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, userID)
+	rows, err := gen.New(s.pool.Reader).ListArrivalUserChecklists(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("arrivalchecklist: list user checklists: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []UserChecklistRow
-
-	for rows.Next() {
-		var r UserChecklistRow
-		if err := rows.Scan(
-			&r.GuideID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.VisaCategory, &r.ApplicantType,
-			&r.TotalItems, &r.CompletedItems,
-			&r.FirstProgressAt, &r.LastProgressAt,
-		); err != nil {
-			return nil, fmt.Errorf("arrivalchecklist: scan user checklist row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("arrivalchecklist: iterate user checklist rows: %w", err)
+	out := make([]UserChecklistRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, UserChecklistRow{
+			GuideID: row.ID, DestSpaceName: row.DestSpaceName, DestSpaceCode: row.DestSpaceCode,
+			VisaCategory: row.VisaCategory, ApplicantType: row.ApplicantType,
+			TotalItems: row.TotalItems, CompletedItems: row.CompletedItems,
+			FirstProgressAt: row.FirstProgressAt, LastProgressAt: row.LastProgressAt,
+		})
 	}
 
 	return out, nil
@@ -771,48 +559,22 @@ type UserChecklistDetailRow struct {
 // GetUserChecklistItems returns all items for a guide with the user's progress
 // merged in (left join on checklist_progress with list_type = 'arrival').
 func (s *Store) GetUserChecklistItems(ctx context.Context, userID, guideID pgtype.UUID) ([]UserChecklistDetailRow, error) {
-	const q = `
-SELECT i.id, i.guide_id, i.phase, i.title, i.description, i.official_link,
-       i.sort_order, i.is_flagged,
-       COALESCE(cp.completed, false) AS completed,
-       cp.completed_at, cp.notes
-FROM arrival_checklist_items i
-JOIN arrival_checklist_guides g ON g.id = i.guide_id
-LEFT JOIN checklist_progress cp
-  ON cp.guide_id = i.guide_id
- AND cp.item_key = i.id::text
- AND cp.user_id = $1
- AND cp.list_type = 'arrival'
-WHERE i.guide_id = $2
-  AND g.is_active = true
-  AND g.status = 'published'
-ORDER BY i.sort_order ASC, i.created_at ASC
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, userID, guideID)
+	rows, err := gen.New(s.pool.Reader).GetArrivalUserChecklistItems(ctx, gen.GetArrivalUserChecklistItemsParams{
+		UserID:  userID,
+		GuideID: guideID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("arrivalchecklist: get user checklist items: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []UserChecklistDetailRow
-
-	for rows.Next() {
-		var r UserChecklistDetailRow
-		if err := rows.Scan(
-			&r.ID, &r.GuideID, &r.Phase, &r.Title, &r.Description,
-			&r.OfficialLink, &r.SortOrder, &r.IsFlagged,
-			&r.Completed, &r.CompletedAt, &r.Notes,
-		); err != nil {
-			return nil, fmt.Errorf("arrivalchecklist: scan user checklist item: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("arrivalchecklist: iterate user checklist items: %w", err)
+	out := make([]UserChecklistDetailRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, UserChecklistDetailRow{
+			ID: row.ID, GuideID: row.GuideID, Phase: row.Phase, Title: row.Title,
+			Description: row.Description, OfficialLink: row.OfficialLink,
+			SortOrder: row.SortOrder, IsFlagged: row.IsFlagged,
+			Completed: row.Completed, CompletedAt: row.CompletedAt, Notes: row.Notes,
+		})
 	}
 
 	return out, nil
@@ -826,25 +588,12 @@ func (s *Store) StartChecklist(ctx context.Context, userID, guideID pgtype.UUID)
 	// Insert a progress row for the first item of the guide (if any items
 	// exist), so the user's checklist appears in ListUserChecklists. Uses
 	// ON CONFLICT DO NOTHING for idempotency.
-	const q = `
-INSERT INTO checklist_progress (user_id, guide_id, item_key, completed, list_type)
-SELECT $1, $2, i.id::text, false, 'arrival'
-FROM arrival_checklist_items i
-JOIN arrival_checklist_guides g ON g.id = i.guide_id
-WHERE i.guide_id = $2
-  AND g.is_active = true
-  AND g.status = 'published'
-ORDER BY i.sort_order ASC
-LIMIT 1
-ON CONFLICT (user_id, guide_id, item_key, list_type) DO NOTHING
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, userID, guideID)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).StartArrivalChecklist(ctx, gen.StartArrivalChecklistParams{
+		UserID:  userID,
+		GuideID: guideID,
+	}); err != nil {
 		return fmt.Errorf("arrivalchecklist: start checklist: %w", err)
 	}
-
-	_ = cmd
 
 	return nil
 }
@@ -858,19 +607,14 @@ func (s *Store) TickItem(ctx context.Context, userID, guideID pgtype.UUID, itemI
 		completedAt = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 	}
 
-	const q = `
-INSERT INTO checklist_progress (user_id, guide_id, item_key, completed, completed_at, notes, list_type)
-VALUES ($1, $2, $3, $4, $5, $6, 'arrival')
-ON CONFLICT (user_id, guide_id, item_key, list_type)
-DO UPDATE SET
-    completed = EXCLUDED.completed,
-    completed_at = EXCLUDED.completed_at,
-    notes = COALESCE(EXCLUDED.notes, checklist_progress.notes),
-    updated_at = now()
-`
-
-	_, err := s.pool.Writer.Exec(ctx, q, userID, guideID, itemID, completed, completedAt, notes)
-	if err != nil {
+	if err := gen.New(s.pool.Writer).TickArrivalItem(ctx, gen.TickArrivalItemParams{
+		UserID:      userID,
+		GuideID:     guideID,
+		ItemKey:     itemID,
+		Completed:   completed,
+		CompletedAt: completedAt,
+		Notes:       notes,
+	}); err != nil {
 		return fmt.Errorf("arrivalchecklist: tick item: %w", err)
 	}
 
@@ -881,41 +625,18 @@ DO UPDATE SET
 // combinations that have at least one active published guide, for the
 // public selector endpoint.
 func (s *Store) ListSelectors(ctx context.Context) ([]SelectorRow, error) {
-	const q = `
-SELECT g.destination_space_id, sp.name AS dest_space_name,
-       sp.geo_code AS dest_space_code, g.visa_category,
-       COUNT(*) AS guide_count,
-       (MIN(g.id::text))::uuid AS guide_id
-FROM arrival_checklist_guides g
-LEFT JOIN spaces sp ON sp.id = g.destination_space_id
-WHERE g.is_active = true AND g.status = 'published'
-GROUP BY g.destination_space_id, sp.name, sp.geo_code, g.visa_category
-ORDER BY sp.name ASC, g.visa_category ASC NULLS FIRST
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q)
+	rows, err := gen.New(s.pool.Reader).ListArrivalSelectors(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("arrivalchecklist: list selectors: %w", err)
 	}
 
-	defer rows.Close()
-
-	var out []SelectorRow
-
-	for rows.Next() {
-		var r SelectorRow
-		if err := rows.Scan(
-			&r.DestinationSpaceID, &r.DestSpaceName, &r.DestSpaceCode,
-			&r.VisaCategory, &r.GuideCount, &r.GuideID,
-		); err != nil {
-			return nil, fmt.Errorf("arrivalchecklist: scan selector row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("arrivalchecklist: iterate selector rows: %w", err)
+	out := make([]SelectorRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, SelectorRow{
+			DestinationSpaceID: row.DestinationSpaceID, DestSpaceName: row.DestSpaceName,
+			DestSpaceCode: row.DestSpaceCode, VisaCategory: row.VisaCategory,
+			GuideCount: row.GuideCount, GuideID: row.GuideID,
+		})
 	}
 
 	return out, nil
