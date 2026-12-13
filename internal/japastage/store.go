@@ -18,6 +18,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/db/gen"
+
 	"github.com/jedafe/japa/internal/db"
 )
 
@@ -81,29 +83,31 @@ type DirectoryRow struct {
 
 // GetUserProfile fetches the user_profiles row (with japa_stage columns)
 // for a given user_id, joining users + spaces for display fields.
+func profileUsernamePtr(v string) *string {
+	return &v
+}
+
+func profileRowFromGen(row gen.GetJapaStageUserProfileRow) ProfileRow {
+	return ProfileRow{
+		UserID:            row.UserID,
+		Username:          profileUsernamePtr(row.Username),
+		DisplayName:       row.DisplayName,
+		AvatarURL:         row.AvatarUrl,
+		JapaStage:         row.JapaStage,
+		JapaIntent:        row.JapaIntent,
+		JapaStageDestID:   row.JapaStageDestSpaceID,
+		JapaStageDestName: row.DestSpaceName,
+		JapaStageDestCode: row.DestSpaceCode,
+		JapaStagePublic:   row.JapaStageIsPublic,
+		JapaStageHistory:  row.JapaStageHistory,
+		JapaStageUpdated:  row.JapaStageUpdatedAt,
+		Verified:          row.Verified,
+		VerificationType:  row.VerificationType,
+	}
+}
+
 func (s *Store) GetUserProfile(ctx context.Context, userID pgtype.UUID) (ProfileRow, error) {
-	const q = `
-SELECT up.user_id, u.username, up.display_name, up.avatar_url,
-       up.japa_stage, up.japa_intent, up.japa_stage_dest_space_id,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       up.japa_stage_is_public, up.japa_stage_history, up.japa_stage_updated_at,
-       u.verified, u.verification_type
-FROM user_profiles up
-JOIN users u ON u.id = up.user_id
-LEFT JOIN spaces ds ON ds.id = up.japa_stage_dest_space_id
-WHERE up.user_id = $1
-LIMIT 1
-`
-
-	var r ProfileRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, userID).Scan(
-		&r.UserID, &r.Username, &r.DisplayName, &r.AvatarURL,
-		&r.JapaStage, &r.JapaIntent, &r.JapaStageDestID,
-		&r.JapaStageDestName, &r.JapaStageDestCode,
-		&r.JapaStagePublic, &r.JapaStageHistory, &r.JapaStageUpdated,
-		&r.Verified, &r.VerificationType,
-	)
+	row, err := gen.New(s.pool.Reader).GetJapaStageUserProfile(ctx, userID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ProfileRow{}, pgx.ErrNoRows
@@ -112,34 +116,13 @@ LIMIT 1
 		return ProfileRow{}, fmt.Errorf("japastage: get user profile: %w", err)
 	}
 
-	return r, nil
+	return profileRowFromGen(row), nil
 }
 
 // GetProfileByUsername fetches the japa_stage profile by username (for the
 // public view). Joins users + spaces.
 func (s *Store) GetProfileByUsername(ctx context.Context, username string) (ProfileRow, error) {
-	const q = `
-SELECT up.user_id, u.username, up.display_name, up.avatar_url,
-       up.japa_stage, up.japa_intent, up.japa_stage_dest_space_id,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       up.japa_stage_is_public, up.japa_stage_history, up.japa_stage_updated_at,
-       u.verified, u.verification_type
-FROM user_profiles up
-JOIN users u ON u.id = up.user_id
-LEFT JOIN spaces ds ON ds.id = up.japa_stage_dest_space_id
-WHERE u.username = $1
-LIMIT 1
-`
-
-	var r ProfileRow
-
-	err := s.pool.Reader.QueryRow(ctx, q, username).Scan(
-		&r.UserID, &r.Username, &r.DisplayName, &r.AvatarURL,
-		&r.JapaStage, &r.JapaIntent, &r.JapaStageDestID,
-		&r.JapaStageDestName, &r.JapaStageDestCode,
-		&r.JapaStagePublic, &r.JapaStageHistory, &r.JapaStageUpdated,
-		&r.Verified, &r.VerificationType,
-	)
+	row, err := gen.New(s.pool.Reader).GetJapaStageProfileByUsername(ctx, username)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ProfileRow{}, pgx.ErrNoRows
@@ -148,7 +131,22 @@ LIMIT 1
 		return ProfileRow{}, fmt.Errorf("japastage: get profile by username: %w", err)
 	}
 
-	return r, nil
+	return ProfileRow{
+		UserID:            row.UserID,
+		Username:          profileUsernamePtr(row.Username),
+		DisplayName:       row.DisplayName,
+		AvatarURL:         row.AvatarUrl,
+		JapaStage:         row.JapaStage,
+		JapaIntent:        row.JapaIntent,
+		JapaStageDestID:   row.JapaStageDestSpaceID,
+		JapaStageDestName: row.DestSpaceName,
+		JapaStageDestCode: row.DestSpaceCode,
+		JapaStagePublic:   row.JapaStageIsPublic,
+		JapaStageHistory:  row.JapaStageHistory,
+		JapaStageUpdated:  row.JapaStageUpdatedAt,
+		Verified:          row.Verified,
+		VerificationType:  row.VerificationType,
+	}, nil
 }
 
 // UpdateStage upserts japa_stage, japa_intent, japa_stage_dest_space_id,
@@ -170,55 +168,23 @@ LIMIT 1
 // self-describing (ADR-122). The destination is stored as a `spaces` row
 // (country-level space per ADR-053) because no `geo_countries` table exists.
 func (s *Store) UpdateStage(ctx context.Context, userID pgtype.UUID, stage, intent *string, destSpaceID pgtype.UUID, isPublic *bool) error {
-	const q = `
-INSERT INTO user_profiles (user_id, japa_stage, japa_intent, japa_stage_dest_space_id, japa_stage_updated_at, japa_stage_is_public, japa_stage_history)
-VALUES (
-    $1, NULLIF($2::text, ''), $3::text, $4, now(),
-    COALESCE($5::bool, true),
-    jsonb_build_array(
-        jsonb_build_object(
-            'intent', to_jsonb($3::text),
-            'stage', to_jsonb(NULLIF($2::text, '')),
-            'dest_space_id', to_jsonb($4::uuid),
-            'set_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-        )
-    )
-)
-ON CONFLICT (user_id) DO UPDATE SET
-    japa_stage = CASE WHEN $2::text IS NULL THEN user_profiles.japa_stage ELSE NULLIF($2::text, '') END,
-    japa_intent = CASE WHEN $3::text IS NULL THEN user_profiles.japa_intent ELSE $3::text END,
-    japa_stage_dest_space_id = EXCLUDED.japa_stage_dest_space_id,
-    japa_stage_updated_at = now(),
-    japa_stage_is_public = CASE WHEN $5::bool IS NULL THEN user_profiles.japa_stage_is_public ELSE $5::bool END,
-    japa_stage_history = user_profiles.japa_stage_history || jsonb_build_array(
-        jsonb_build_object(
-            'intent', to_jsonb(COALESCE($3::text, user_profiles.japa_intent)),
-            'stage', to_jsonb(CASE WHEN $2::text IS NULL THEN user_profiles.japa_stage ELSE NULLIF($2::text, '') END),
-            'dest_space_id', to_jsonb($4::uuid),
-            'set_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-        )
-    )
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, userID, stage, intent, destSpaceID, isPublic)
+	cmd, err := gen.New(s.pool.Writer).UpsertJapaStage(ctx, gen.UpsertJapaStageParams{
+		UserID:      userID,
+		Stage:       stage,
+		Intent:      intent,
+		DestSpaceID: destSpaceID,
+		IsPublic:    isPublic,
+	})
 	if err != nil {
 		return fmt.Errorf("japastage: update stage: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
 	return nil
 }
-
-// stageValidCase is the SQL expression for "<stage expr> is valid for
-// the effective intent". %s is substituted with a column/expr name; the
-// effective intent is the second %s (a COALESCE expr or NULLIF param).
-const stageValidCase = `(%[2]s IS NULL OR %[2]s IN ('relocation','study','work','family'))
-           AND %[1]s IN ('considering','planning','preparing','applied','approved','relocated','settled')
-        OR %[2]s IN ('visit','business')
-           AND %[1]s IN ('considering','planning','preparing','applied','approved','traveled','returned')`
 
 // UpsertJourneyClass sets japa_intent and/or japa_stage without touching
 // the destination or visibility fields — and without a read: the ADR-122
@@ -235,56 +201,17 @@ const stageValidCase = `(%[2]s IS NULL OR %[2]s IN ('relocation','study','work',
 // The history entry records the effective post-write pair so the log
 // stays self-describing.
 func (s *Store) UpsertJourneyClass(ctx context.Context, userID pgtype.UUID, intent, stage, source string) error {
-	q := fmt.Sprintf(`
-INSERT INTO user_profiles (user_id, japa_intent, japa_stage, japa_stage_updated_at, japa_stage_history)
-VALUES (
-    $1, NULLIF($2::text, ''),
-    CASE WHEN %[1]s THEN NULLIF($3::text, '') ELSE NULL END,
-    now(),
-    jsonb_build_array(
-        jsonb_build_object(
-            'intent', to_jsonb(NULLIF($2::text, '')),
-            'stage', to_jsonb(CASE WHEN %[1]s THEN NULLIF($3::text, '') ELSE NULL END),
-            'source', to_jsonb($4::text),
-            'set_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-        )
-    )
-)
-ON CONFLICT (user_id) DO UPDATE SET
-    japa_intent = COALESCE(NULLIF($2::text, ''), user_profiles.japa_intent),
-    japa_stage = CASE
-        WHEN %[2]s THEN NULLIF($3::text, '')
-        WHEN %[3]s THEN user_profiles.japa_stage
-        ELSE NULL
-    END,
-    japa_stage_updated_at = now(),
-    japa_stage_history = user_profiles.japa_stage_history || jsonb_build_array(
-        jsonb_build_object(
-            'intent', to_jsonb(COALESCE(NULLIF($2::text, ''), user_profiles.japa_intent)),
-            'stage', to_jsonb(CASE
-                WHEN %[2]s THEN NULLIF($3::text, '')
-                WHEN %[3]s THEN user_profiles.japa_stage
-                ELSE NULL
-            END),
-            'source', to_jsonb($4::text),
-            'set_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-        )
-    )
-`,
-		// %[1]s — submitted stage valid for the submitted intent (INSERT).
-		fmt.Sprintf(stageValidCase, "NULLIF($3::text, '')", "NULLIF($2::text, '')"),
-		// %[2]s — submitted stage valid for the effective intent (UPDATE).
-		fmt.Sprintf(stageValidCase, "NULLIF($3::text, '')", "COALESCE(NULLIF($2::text, ''), user_profiles.japa_intent)"),
-		// %[3]s — stored stage valid for the effective intent (UPDATE).
-		fmt.Sprintf(stageValidCase, "user_profiles.japa_stage", "COALESCE(NULLIF($2::text, ''), user_profiles.japa_intent)"),
-	)
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, userID, intent, stage, source)
+	cmd, err := gen.New(s.pool.Writer).UpsertJapaJourneyClass(ctx, gen.UpsertJapaJourneyClassParams{
+		UserID: userID,
+		Intent: intent,
+		Stage:  stage,
+		Source: source,
+	})
 	if err != nil {
 		return fmt.Errorf("japastage: upsert journey class: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -293,18 +220,15 @@ ON CONFLICT (user_id) DO UPDATE SET
 
 // SetPublic updates the japa_stage_is_public visibility toggle.
 func (s *Store) SetPublic(ctx context.Context, userID pgtype.UUID, isPublic bool) error {
-	const q = `
-UPDATE user_profiles
-SET japa_stage_is_public = $2
-WHERE user_id = $1
-`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, userID, isPublic)
+	cmd, err := gen.New(s.pool.Writer).SetJapaStagePublic(ctx, gen.SetJapaStagePublicParams{
+		IsPublic: isPublic,
+		UserID:   userID,
+	})
 	if err != nil {
 		return fmt.Errorf("japastage: set public: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
@@ -352,21 +276,6 @@ func JoinDirectoryGenders() string {
 	return strings.Join(validDirectoryGenders, ", ")
 }
 
-// directoryOrderBy maps a sort value to its ORDER BY clause. The user_id
-// tiebreaker keeps pagination stable across all orderings.
-func directoryOrderBy(sort string) string {
-	switch DirectorySort(sort) {
-	case DirectorySortName:
-		return "up.display_name ASC NULLS LAST, u.username, up.user_id"
-	case DirectorySortStageUpdated:
-		return "up.japa_stage_updated_at DESC NULLS LAST, up.user_id"
-	default:
-		// §19/ADR-014: members who opted out of online status never expose
-		// activity — they sort last rather than leaking it via position.
-		return "CASE WHEN COALESCE(ups.show_online_status, true) THEN u.last_login_at END DESC NULLS LAST, up.user_id"
-	}
-}
-
 // likeEscape escapes %, _ and \ so a user-supplied search term cannot inject
 // LIKE wildcards (paired with ESCAPE '\' in the query).
 func likeEscape(s string) string {
@@ -386,115 +295,78 @@ func (s *Store) ListByStage(ctx context.Context, stage, intent, q, sort string, 
 	if limit <= 0 {
 		limit = 20
 	}
-
 	if limit > 100 {
 		limit = 100
 	}
-
 	if offset < 0 {
 		offset = 0
 	}
 
 	// §19/§50: the directory is anonymous — members/followers profiles are
 	// excluded regardless of japa_stage_is_public (that flag governs the
-	// stage payload; profile_visibility governs profile presence).
-	listPredicates := []string{
-		"up.japa_stage_is_public = true",
-		"NOT EXISTS (SELECT 1 FROM user_privacy_settings pv WHERE pv.user_id = u.id AND pv.profile_visibility <> 'public')",
-	}
-	countPredicates := []string{
-		"up.japa_stage_is_public = true",
-		"NOT EXISTS (SELECT 1 FROM user_privacy_settings pv WHERE pv.user_id = u.id AND pv.profile_visibility <> 'public')",
-	}
-	listArgs := []any{}
-	countArgs := []any{}
-
-	if stage != "" {
-		listPredicates = append(listPredicates, fmt.Sprintf("up.japa_stage = $%d", len(listArgs)+1))
-		countPredicates = append(countPredicates, fmt.Sprintf("up.japa_stage = $%d", len(countArgs)+1))
-		listArgs = append(listArgs, stage)
-		countArgs = append(countArgs, stage)
+	// stage payload; profile_visibility governs profile presence). The
+	// whitelisted sort keys compile into the CASE-ordering arms in the
+	// catalog query; unknown sorts fall through to "recent".
+	sortKey := "recent"
+	if ValidDirectorySort(sort) {
+		sortKey = sort
 	}
 
-	if intent != "" {
-		listPredicates = append(listPredicates, fmt.Sprintf("up.japa_intent = $%d", len(listArgs)+1))
-		countPredicates = append(countPredicates, fmt.Sprintf("up.japa_intent = $%d", len(countArgs)+1))
-		listArgs = append(listArgs, intent)
-		countArgs = append(countArgs, intent)
-	} else if stage == "" {
-		// Unfiltered directory keeps the ADR-095 shape: members who set a
-		// stage. An intent filter bypasses this so stage-less visit/business
-		// members are listable (ADR-122).
-		listPredicates = append(listPredicates, "up.japa_stage IS NOT NULL")
-		countPredicates = append(countPredicates, "up.japa_stage IS NOT NULL")
-	}
-
-	if destSpaceID.Valid {
-		listPredicates = append(listPredicates, fmt.Sprintf("up.japa_stage_dest_space_id = $%d", len(listArgs)+1))
-		countPredicates = append(countPredicates, fmt.Sprintf("up.japa_stage_dest_space_id = $%d", len(countArgs)+1))
-		listArgs = append(listArgs, destSpaceID)
-		countArgs = append(countArgs, destSpaceID)
-	}
-
-	if gender != "" {
-		// Free-text column — case-insensitive exact match so legacy casing
-		// still filters.
-		listPredicates = append(listPredicates, fmt.Sprintf("LOWER(up.gender) = $%d", len(listArgs)+1))
-		countPredicates = append(countPredicates, fmt.Sprintf("LOWER(up.gender) = $%d", len(countArgs)+1))
-		listArgs = append(listArgs, gender)
-		countArgs = append(countArgs, gender)
-	}
-
+	needle := ""
 	if term := strings.TrimSpace(q); term != "" {
-		needle := "%" + likeEscape(term) + "%"
-		listPredicates = append(listPredicates, fmt.Sprintf(
-			`(u.username ILIKE $%d ESCAPE '\' OR up.display_name ILIKE $%d ESCAPE '\' OR up.profession ILIKE $%d ESCAPE '\' OR EXISTS (SELECT 1 FROM unnest(up.interests) i WHERE i ILIKE $%d ESCAPE '\'))`,
-			len(listArgs)+1, len(listArgs)+1, len(listArgs)+1, len(listArgs)+1))
-		countPredicates = append(countPredicates, fmt.Sprintf(
-			`(u.username ILIKE $%d ESCAPE '\' OR up.display_name ILIKE $%d ESCAPE '\' OR up.profession ILIKE $%d ESCAPE '\' OR EXISTS (SELECT 1 FROM unnest(up.interests) i WHERE i ILIKE $%d ESCAPE '\'))`,
-			len(countArgs)+1, len(countArgs)+1, len(countArgs)+1, len(countArgs)+1))
-		listArgs = append(listArgs, needle)
-		countArgs = append(countArgs, needle)
+		needle = "%" + likeEscape(term) + "%"
 	}
 
-	listQuery := fmt.Sprintf(`
-SELECT up.user_id, u.username, up.display_name, up.avatar_url,
-       up.japa_stage, up.japa_intent, up.japa_stage_dest_space_id,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       up.japa_stage_updated_at,
-       up.bio, up.profession, up.interests, u.verified, u.verification_type, up.cover_url,
-       CASE WHEN COALESCE(ups.show_online_status, true) THEN u.last_login_at END AS last_active_at,
-       am.storage_bucket AS avatar_media_bucket, am.storage_path AS avatar_media_path
-FROM user_profiles up
-JOIN users u ON u.id = up.user_id
-LEFT JOIN spaces ds ON ds.id = up.japa_stage_dest_space_id
-LEFT JOIN user_privacy_settings ups ON ups.user_id = up.user_id
-LEFT JOIN media am ON am.id = up.avatar_media_id AND am.deleted_at IS NULL
-WHERE %s
-ORDER BY %s
-LIMIT $%d OFFSET $%d
-`, strings.Join(listPredicates, "\n  AND "), directoryOrderBy(sort), len(listArgs)+1, len(listArgs)+2)
-
-	listArgs = append(listArgs, limit, offset)
-
-	rows, err := s.pool.Reader.Query(ctx, listQuery, listArgs...)
+	rows, err := gen.New(s.pool.Reader).ListJapaStageDirectory(ctx, gen.ListJapaStageDirectoryParams{
+		Stage:       stage,
+		Intent:      intent,
+		DestSpaceID: destSpaceID,
+		Gender:      gender,
+		Needle:      needle,
+		SortKey:     sortKey,
+		LimitRows:   limit,
+		OffsetRows:  offset,
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("japastage: list by stage: %w", err)
 	}
 
-	defer rows.Close()
-
-	out, err := scanDirectoryRows(rows)
-	if err != nil {
-		return nil, 0, err
+	out := make([]DirectoryRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, DirectoryRow{
+			UserID:            row.UserID,
+			Username:          profileUsernamePtr(row.Username),
+			DisplayName:       row.DisplayName,
+			AvatarURL:         row.AvatarUrl,
+			JapaStage:         row.JapaStage,
+			JapaIntent:        row.JapaIntent,
+			JapaStageDestID:   row.JapaStageDestSpaceID,
+			JapaStageDestName: row.DestSpaceName,
+			JapaStageDestCode: row.DestSpaceCode,
+			JapaStageUpdated:  row.JapaStageUpdatedAt,
+			Bio:               row.Bio,
+			Profession:        row.Profession,
+			Interests:         row.Interests,
+			Verified:          row.Verified,
+			VerificationType:  row.VerificationType,
+			CoverURL:          row.CoverUrl,
+			LastActiveAt:      row.LastActiveAt,
+			AvatarMediaBucket: row.AvatarMediaBucket,
+			AvatarMediaPath:   row.AvatarMediaPath,
+		})
 	}
 
 	// The count query joins users so the q predicate (u.username) resolves
-	// identically to the list query.
-	countQuery := "SELECT COUNT(*) FROM user_profiles up\nJOIN users u ON u.id = up.user_id\nWHERE " + strings.Join(countPredicates, "\n  AND ")
-
-	var total int64
-	if err := s.pool.Reader.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	// identically to the list query — kept as a separate round trip rather
+	// than a windowed count to preserve the original locking/perf shape.
+	total, err := gen.New(s.pool.Reader).CountJapaStageDirectory(ctx, gen.CountJapaStageDirectoryParams{
+		Stage:       stage,
+		Intent:      intent,
+		DestSpaceID: destSpaceID,
+		Gender:      gender,
+		Needle:      needle,
+	})
+	if err != nil {
 		return nil, 0, fmt.Errorf("japastage: count by stage: %w", err)
 	}
 
@@ -519,36 +391,21 @@ type DestinationStatRow struct {
 // hub). intent, when non-empty, scopes the buckets to that journey class.
 // Also returns the total count of staged public profiles.
 func (s *Store) StageCounts(ctx context.Context, intent string) ([]StageCountRow, int64, error) {
-	q := `
-SELECT up.japa_stage, COUNT(*)
-FROM user_profiles up
-WHERE up.japa_stage_is_public = true
-  AND up.japa_stage IS NOT NULL`
-	args := []any{}
-	if intent != "" {
-		q += fmt.Sprintf(" AND up.japa_intent = $%d", len(args)+1)
-		args = append(args, intent)
-	}
-	q += " GROUP BY up.japa_stage"
-
-	rows, err := s.pool.Reader.Query(ctx, q, args...)
+	rows, err := gen.New(s.pool.Reader).JapaStageCounts(ctx, intent)
 	if err != nil {
 		return nil, 0, fmt.Errorf("japastage: stage counts: %w", err)
 	}
-	defer rows.Close()
 
 	out := []StageCountRow{}
 	var total int64
-	for rows.Next() {
-		var r StageCountRow
-		if err := rows.Scan(&r.Stage, &r.Count); err != nil {
-			return nil, 0, fmt.Errorf("japastage: scan stage count: %w", err)
+	for _, row := range rows {
+		r := StageCountRow{}
+		if row.JapaStage != nil {
+			r.Stage = *row.JapaStage
 		}
+		r.Count = row.Count
 		total += r.Count
 		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("japastage: iterate stage counts: %w", err)
 	}
 
 	return out, total, nil
@@ -557,62 +414,19 @@ WHERE up.japa_stage_is_public = true
 // TopDestinations returns the destination spaces with the most staged
 // public members, ordered by member count (§87 discovery hub).
 func (s *Store) TopDestinations(ctx context.Context, limit int32) ([]DestinationStatRow, error) {
-	if limit <= 0 {
-		limit = 5
-	}
-	const q = `
-SELECT ds.id, ds.name, ds.geo_code, COUNT(*) AS members
-FROM user_profiles up
-JOIN spaces ds ON ds.id = up.japa_stage_dest_space_id
-WHERE up.japa_stage_is_public = true
-  AND up.japa_stage IS NOT NULL
-GROUP BY ds.id, ds.name, ds.geo_code
-ORDER BY members DESC, ds.name
-LIMIT $1`
-
-	rows, err := s.pool.Reader.Query(ctx, q, limit)
+	rows, err := gen.New(s.pool.Reader).JapaStageTopDestinations(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("japastage: top destinations: %w", err)
 	}
-	defer rows.Close()
 
-	out := []DestinationStatRow{}
-	for rows.Next() {
-		var r DestinationStatRow
-		if err := rows.Scan(&r.SpaceID, &r.Name, &r.GeoCode, &r.Count); err != nil {
-			return nil, fmt.Errorf("japastage: scan destination stat: %w", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("japastage: iterate destination stats: %w", err)
-	}
-
-	return out, nil
-}
-
-// scanDirectoryRows scans a DirectoryRow set from an open pgx.Rows cursor.
-func scanDirectoryRows(rows pgx.Rows) ([]DirectoryRow, error) {
-	var out []DirectoryRow
-
-	for rows.Next() {
-		var r DirectoryRow
-		if err := rows.Scan(
-			&r.UserID, &r.Username, &r.DisplayName, &r.AvatarURL,
-			&r.JapaStage, &r.JapaIntent, &r.JapaStageDestID,
-			&r.JapaStageDestName, &r.JapaStageDestCode,
-			&r.JapaStageUpdated,
-			&r.Bio, &r.Profession, &r.Interests, &r.Verified, &r.VerificationType, &r.CoverURL,
-			&r.LastActiveAt, &r.AvatarMediaBucket, &r.AvatarMediaPath,
-		); err != nil {
-			return nil, fmt.Errorf("japastage: scan directory row: %w", err)
-		}
-
-		out = append(out, r)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("japastage: iterate directory rows: %w", err)
+	out := make([]DestinationStatRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, DestinationStatRow{
+			SpaceID: row.ID,
+			Name:    profileUsernamePtr(row.Name),
+			GeoCode: row.GeoCode,
+			Count:   row.Members,
+		})
 	}
 
 	return out, nil

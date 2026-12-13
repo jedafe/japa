@@ -1,8 +1,7 @@
 // Package japastage — journeys_store.go is the data-access layer for
-// user_journeys (ADR-136 Concurrent Journeys). Raw pgx queries following
-// the package convention — the table is new and has no sqlc-generated
-// queries. No business logic here; lifecycle and class-rule validation
-// live in journeys.go.
+// user_journeys (ADR-136 Concurrent Journeys). Queries are
+// sqlc-generated (db/queries/japastage_journeys.sql); no business logic
+// here — lifecycle and class-rule validation live in journeys.go.
 //
 // Ref: japaconnect-engineering/sections/87-japa-stage-profiles.md
 //
@@ -17,6 +16,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // JourneyRow is the user_journeys row shape, joined to spaces for the
@@ -39,85 +40,81 @@ type JourneyRow struct {
 	UpdatedAt     pgtype.Timestamptz
 }
 
-// journeyColumns is the shared SELECT list for journey queries — the
-// destination join resolves display names the same way the profile
-// queries resolve japa_stage_dest_space_id (ADR-053 country spaces).
-const journeyColumns = `
-SELECT j.id, j.user_id, j.intent, j.stage, j.destination_space_id,
-       ds.name AS dest_space_name, ds.geo_code AS dest_space_code,
-       j.label, j.travel_start, j.travel_end, j.status, j.is_public,
-       j.history, j.created_at, j.updated_at
-FROM user_journeys j
-LEFT JOIN spaces ds ON ds.id = j.destination_space_id
-`
+// ListJourneys returns the member's non-deleted journeys (including
+// cancelled — ADR-136 keeps cancelled trips visible) ordered by recency.
+// journeyStrPtr adapts schema-NOT-NULL text columns to the domain's
+// pointer shape — pgx scanned into *string always allocated for these,
+// so the pointer form is part of the package contract.
+func journeyStrPtr(v string) *string {
+	return &v
+}
 
-func scanJourneyRows(rows pgx.Rows) ([]JourneyRow, error) {
-	var out []JourneyRow
+func journeyFromJoinRow(row gen.ListUserJourneysRow) JourneyRow {
+	return JourneyRow{
+		ID:            row.ID,
+		UserID:        row.UserID,
+		Intent:        journeyStrPtr(row.Intent),
+		Stage:         journeyStrPtr(row.Stage),
+		DestSpaceID:   row.DestinationSpaceID,
+		DestSpaceName: row.DestSpaceName,
+		DestSpaceCode: row.DestSpaceCode,
+		Label:         row.Label,
+		TravelStart:   row.TravelStart,
+		TravelEnd:     row.TravelEnd,
+		Status:        journeyStrPtr(row.Status),
+		IsPublic:      row.IsPublic,
+		History:       row.History,
+		CreatedAt:     row.CreatedAt,
+		UpdatedAt:     row.UpdatedAt,
+	}
+}
 
-	for rows.Next() {
-		var r JourneyRow
-		if err := rows.Scan(
-			&r.ID, &r.UserID, &r.Intent, &r.Stage, &r.DestSpaceID,
-			&r.DestSpaceName, &r.DestSpaceCode,
-			&r.Label, &r.TravelStart, &r.TravelEnd, &r.Status, &r.IsPublic,
-			&r.History, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("japastage: scan journey row: %w", err)
-		}
-
-		out = append(out, r)
+func (s *Store) ListJourneys(ctx context.Context, userID pgtype.UUID) ([]JourneyRow, error) {
+	rows, err := gen.New(s.pool.Reader).ListUserJourneys(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("japastage: list journeys: %w", err)
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("japastage: iterate journey rows: %w", err)
+	out := make([]JourneyRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, journeyFromJoinRow(row))
 	}
 
 	return out, nil
 }
 
-// ListJourneys returns the member's non-deleted journeys (including
-// cancelled — ADR-136 keeps cancelled trips visible) ordered by recency.
-func (s *Store) ListJourneys(ctx context.Context, userID pgtype.UUID) ([]JourneyRow, error) {
-	const q = journeyColumns + `
-WHERE j.user_id = $1 AND j.deleted_at IS NULL
-ORDER BY j.updated_at DESC, j.id
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, userID)
-	if err != nil {
-		return nil, fmt.Errorf("japastage: list journeys: %w", err)
-	}
-
-	defer rows.Close()
-
-	return scanJourneyRows(rows)
-}
-
 // GetJourney returns a single journey owned by the member, or
 // pgx.ErrNoRows when absent/deleted/foreign.
 func (s *Store) GetJourney(ctx context.Context, userID, journeyID pgtype.UUID) (JourneyRow, error) {
-	const q = journeyColumns + `
-WHERE j.id = $2 AND j.user_id = $1 AND j.deleted_at IS NULL
-LIMIT 1
-`
-
-	rows, err := s.pool.Reader.Query(ctx, q, userID, journeyID)
+	row, err := gen.New(s.pool.Reader).GetUserJourney(ctx, gen.GetUserJourneyParams{
+		JourneyID: journeyID,
+		UserID:    userID,
+	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return JourneyRow{}, pgx.ErrNoRows
+		}
+
 		return JourneyRow{}, fmt.Errorf("japastage: get journey: %w", err)
 	}
 
-	defer rows.Close()
-
-	found, err := scanJourneyRows(rows)
-	if err != nil {
-		return JourneyRow{}, err
-	}
-
-	if len(found) == 0 {
-		return JourneyRow{}, pgx.ErrNoRows
-	}
-
-	return found[0], nil
+	return JourneyRow{
+		ID:            row.ID,
+		UserID:        row.UserID,
+		Intent:        journeyStrPtr(row.Intent),
+		Stage:         journeyStrPtr(row.Stage),
+		DestSpaceID:   row.DestinationSpaceID,
+		DestSpaceName: row.DestSpaceName,
+		DestSpaceCode: row.DestSpaceCode,
+		Label:         row.Label,
+		TravelStart:   row.TravelStart,
+		TravelEnd:     row.TravelEnd,
+		Status:        journeyStrPtr(row.Status),
+		IsPublic:      row.IsPublic,
+		History:       row.History,
+		CreatedAt:     row.CreatedAt,
+		UpdatedAt:     row.UpdatedAt,
+	}, nil
 }
 
 // CountLiveJourneys counts the member's non-deleted journeys in a live
@@ -125,10 +122,8 @@ LIMIT 1
 // japa_stage.max_journeys cap (ADR-136). Completed and cancelled journeys
 // are history and do not count against the cap.
 func (s *Store) CountLiveJourneys(ctx context.Context, userID pgtype.UUID) (int64, error) {
-	const q = `SELECT COUNT(*) FROM user_journeys WHERE user_id = $1 AND deleted_at IS NULL AND status IN ('planned','active')`
-
-	var n int64
-	if err := s.pool.Reader.QueryRow(ctx, q, userID).Scan(&n); err != nil {
+	n, err := gen.New(s.pool.Reader).CountLiveUserJourneys(ctx, userID)
+	if err != nil {
 		return 0, fmt.Errorf("japastage: count journeys: %w", err)
 	}
 
@@ -138,48 +133,45 @@ func (s *Store) CountLiveJourneys(ctx context.Context, userID pgtype.UUID) (int6
 // CreateJourney inserts a journey row and seeds history with the initial
 // state (source 'journey_ui' — members create journeys from the
 // /japa-stage/me surface). Returns the full row via RETURNING.
-func (s *Store) CreateJourney(ctx context.Context, userID pgtype.UUID, intent, stage, destSpaceID, label, travelStart, travelEnd, status string, isPublic *bool) (JourneyRow, error) {
-	const q = `
-INSERT INTO user_journeys (user_id, intent, stage, destination_space_id, label, travel_start, travel_end, status, is_public, history)
-VALUES (
-    $1, $2, $3, $4, NULLIF(BTRIM($5::text), ''), $6, $7, $8, COALESCE($9::bool, false),
-    jsonb_build_array(
-        jsonb_build_object(
-            'intent', to_jsonb($2::text),
-            'stage', to_jsonb($3::text),
-            'source', to_jsonb('journey_ui'::text),
-            'set_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-        )
-    )
-)
-RETURNING id, user_id, intent, stage, destination_space_id, label,
-          travel_start, travel_end, status, is_public, history,
-          created_at, updated_at
-`
+func journeyFromReturning(id, userID pgtype.UUID, intent, stage string, destinationSpaceID pgtype.UUID,
+	label *string, travelStart, travelEnd pgtype.Date, status string, isPublic bool,
+	history []byte, createdAt, updatedAt pgtype.Timestamptz) JourneyRow {
+	return JourneyRow{
+		ID:          id,
+		UserID:      userID,
+		Intent:      journeyStrPtr(intent),
+		Stage:       journeyStrPtr(stage),
+		DestSpaceID: destinationSpaceID,
+		Label:       label,
+		TravelStart: travelStart,
+		TravelEnd:   travelEnd,
+		Status:      journeyStrPtr(status),
+		IsPublic:    isPublic,
+		History:     history,
+		CreatedAt:   createdAt,
+		UpdatedAt:   updatedAt,
+	}
+}
 
-	row, err := s.pool.Writer.Query(ctx, q,
-		userID, intent, stage, uuidOrNil(destSpaceID), label,
-		dateOrNil(travelStart), dateOrNil(travelEnd), status, isPublic,
-	)
+func (s *Store) CreateJourney(ctx context.Context, userID pgtype.UUID, intent, stage, destSpaceID, label, travelStart, travelEnd, status string, isPublic *bool) (JourneyRow, error) {
+	row, err := gen.New(s.pool.Writer).CreateUserJourney(ctx, gen.CreateUserJourneyParams{
+		UserID:             userID,
+		Intent:             intent,
+		Stage:              stage,
+		DestinationSpaceID: uuidOrNil(destSpaceID),
+		Label:              label,
+		TravelStart:        dateOrNil(travelStart),
+		TravelEnd:          dateOrNil(travelEnd),
+		Status:             status,
+		IsPublic:           isPublic,
+	})
 	if err != nil {
 		return JourneyRow{}, fmt.Errorf("japastage: create journey: %w", err)
 	}
 
-	defer row.Close()
-
-	var r JourneyRow
-
-	if !row.Next() {
-		return JourneyRow{}, errors.New("japastage: create journey: no row returned")
-	}
-
-	if err := row.Scan(&r.ID, &r.UserID, &r.Intent, &r.Stage, &r.DestSpaceID, &r.Label,
-		&r.TravelStart, &r.TravelEnd, &r.Status, &r.IsPublic, &r.History,
-		&r.CreatedAt, &r.UpdatedAt); err != nil {
-		return JourneyRow{}, fmt.Errorf("japastage: scan created journey: %w", err)
-	}
-
-	return r, nil
+	return journeyFromReturning(row.ID, row.UserID, row.Intent, row.Stage, row.DestinationSpaceID,
+		row.Label, row.TravelStart, row.TravelEnd, row.Status, row.IsPublic,
+		row.History, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // UpdateJourney applies a partial update validated by the service. The
@@ -190,89 +182,51 @@ RETURNING id, user_id, intent, stage, destination_space_id, label,
 // recording the effective triple plus the effective destination
 // (destSpaceID, resolved by the service).
 func (s *Store) UpdateJourney(ctx context.Context, userID, journeyID pgtype.UUID, intent, stage string, destSpaceID pgtype.UUID, recordHistory bool, in JourneyPatchInput) (JourneyRow, error) {
-	const q = `
-UPDATE user_journeys SET
-    intent = $3,
-    stage = $4,
-    destination_space_id = CASE
-        WHEN NULLIF($5::text, '') IS NOT NULL THEN $5::uuid
-        WHEN $6::bool THEN NULL
-        ELSE destination_space_id
-    END,
-    label = CASE
-        WHEN NULLIF(BTRIM($7::text), '') IS NOT NULL THEN BTRIM($7::text)
-        WHEN $8::bool THEN NULL
-        ELSE label
-    END,
-    travel_start = CASE
-        WHEN NULLIF($9::text, '') IS NOT NULL THEN $9::date
-        WHEN $10::bool THEN NULL
-        ELSE travel_start
-    END,
-    travel_end = CASE
-        WHEN NULLIF($11::text, '') IS NOT NULL THEN $11::date
-        WHEN $10::bool THEN NULL
-        ELSE travel_end
-    END,
-    status = COALESCE(NULLIF($12::text, ''), status),
-    is_public = COALESCE($13::bool, is_public),
-    updated_at = now(),
-    history = CASE
-        WHEN $14::bool THEN history || jsonb_build_array(
-            jsonb_build_object(
-                'intent', to_jsonb($3::text),
-                'stage', to_jsonb($4::text),
-                'status', to_jsonb(COALESCE(NULLIF($12::text, ''), status)),
-                'dest_space_id', to_jsonb($15::uuid),
-                'source', to_jsonb('journey_ui'::text),
-                'set_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-            )
-        )
-        ELSE history
-    END
-WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
-RETURNING id, user_id, intent, stage, destination_space_id, label,
-          travel_start, travel_end, status, is_public, history,
-          created_at, updated_at
-`
-
-	row, err := s.pool.Writer.Query(ctx, q,
-		journeyID, userID, intent, stage,
-		in.DestSpaceID, in.ClearDest, in.Label, in.ClearLabel,
-		in.TravelStart, in.ClearWindow, in.TravelEnd,
-		in.Status, in.IsPublic, recordHistory, destSpaceID,
-	)
+	// The patch arms carry typed-empty values — uuidOrNil/dateOrNil degrade
+	// invalid input to NULL exactly as the create path does, and the
+	// submitted-value-wins-over-Clear* contract resolves inside the SQL.
+	row, err := gen.New(s.pool.Writer).UpdateUserJourney(ctx, gen.UpdateUserJourneyParams{
+		Intent:               intent,
+		Stage:                stage,
+		PatchDestSpaceID:     uuidOrNil(in.DestSpaceID),
+		ClearDest:            in.ClearDest,
+		PatchLabel:           in.Label,
+		ClearLabel:           in.ClearLabel,
+		PatchTravelStart:     dateOrNil(in.TravelStart),
+		ClearWindow:          in.ClearWindow,
+		PatchTravelEnd:       dateOrNil(in.TravelEnd),
+		PatchStatus:          in.Status,
+		PatchIsPublic:        in.IsPublic,
+		RecordHistory:        recordHistory,
+		EffectiveDestSpaceID: destSpaceID,
+		JourneyID:            journeyID,
+		UserID:               userID,
+	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return JourneyRow{}, pgx.ErrNoRows
+		}
+
 		return JourneyRow{}, fmt.Errorf("japastage: update journey: %w", err)
 	}
 
-	defer row.Close()
-
-	if !row.Next() {
-		return JourneyRow{}, pgx.ErrNoRows
-	}
-
-	var r JourneyRow
-	if err := row.Scan(&r.ID, &r.UserID, &r.Intent, &r.Stage, &r.DestSpaceID, &r.Label,
-		&r.TravelStart, &r.TravelEnd, &r.Status, &r.IsPublic, &r.History,
-		&r.CreatedAt, &r.UpdatedAt); err != nil {
-		return JourneyRow{}, fmt.Errorf("japastage: scan updated journey: %w", err)
-	}
-
-	return r, nil
+	return journeyFromReturning(row.ID, row.UserID, row.Intent, row.Stage, row.DestinationSpaceID,
+		row.Label, row.TravelStart, row.TravelEnd, row.Status, row.IsPublic,
+		row.History, row.CreatedAt, row.UpdatedAt), nil
 }
 
 // DeleteJourney soft-deletes a journey owned by the member (Rule 11).
 // Returns pgx.ErrNoRows when absent, already deleted, or foreign-owned.
 func (s *Store) DeleteJourney(ctx context.Context, userID, journeyID pgtype.UUID) error {
-	const q = `UPDATE user_journeys SET deleted_at = now(), updated_at = now() WHERE id = $2 AND user_id = $1 AND deleted_at IS NULL`
-
-	cmd, err := s.pool.Writer.Exec(ctx, q, userID, journeyID)
+	cmd, err := gen.New(s.pool.Writer).DeleteUserJourney(ctx, gen.DeleteUserJourneyParams{
+		JourneyID: journeyID,
+		UserID:    userID,
+	})
 	if err != nil {
 		return fmt.Errorf("japastage: delete journey: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
+	if cmd == 0 {
 		return pgx.ErrNoRows
 	}
 
