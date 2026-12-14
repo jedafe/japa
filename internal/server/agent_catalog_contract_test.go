@@ -868,6 +868,8 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 		},
 		"wiki.generate_draft":       {"space_slug", "page_slug", "title", "category", "prompt"},
 		"wiki_page.submit_revision": {"space_slug", "page_slug", "content", "ops", "summary"},
+		"tools.list":                {"category"},
+		"tools.read":                {"tool_type", "tool_id"},
 		"crs.calculate": {
 			"marital_status", "age", "education", "first_language", "clb_first",
 			"clb_second", "french_clb", "canadian_experience_years", "foreign_experience_years",
@@ -894,6 +896,7 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 	requiredPins := map[string][]string{
 		"academy.tracks.update":  {"track_id"},
 		"academy.lessons.update": {"lesson_id"},
+		"tools.read":             {"tool_type", "tool_id"},
 	}
 
 	for name, want := range requiredPins {
