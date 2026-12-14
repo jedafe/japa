@@ -50,8 +50,8 @@ var specCorpusFileExts = map[string]bool{
 }
 
 // specCorpusMaxFileBytes skips oversized files (generated dumps, vendored
-// blobs) — 200 KB per §121.
-const specCorpusMaxFileBytes = 200 * 1024
+// blobs) — 512 KB per the §121 large-catalog amendment.
+const specCorpusMaxFileBytes = 512 * 1024
 
 // SpecEntityID returns the deterministic entity UUID for a corpus-relative
 // path: UUIDv5(URL namespace, "jeos:"+path). Re-indexing a file maps to the
