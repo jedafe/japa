@@ -520,6 +520,7 @@ const listSpaceIDsForReindex = `-- name: ListSpaceIDsForReindex :many
 
 SELECT id, visibility FROM spaces
 WHERE status = 'active'
+ AND deleted_at IS NULL
 ORDER BY created_at DESC, id DESC
 LIMIT $2 OFFSET $1
 `

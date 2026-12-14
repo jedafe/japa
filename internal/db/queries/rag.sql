@@ -354,6 +354,7 @@ LIMIT @page_limit OFFSET @page_offset;
 -- Scoped retrieval: returns each space's visibility for scope metadata.
 SELECT id, visibility FROM spaces
 WHERE status = 'active'
+ AND deleted_at IS NULL
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
