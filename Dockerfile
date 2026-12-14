@@ -41,7 +41,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-migrat
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-seed-geo-cities ./cmd/seed-geo-cities/ && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-requeue-universities ./cmd/requeue-universities/ && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-bulk-enqueue ./cmd/bulk-enqueue/ && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-reindex ./cmd/reindex/
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-reindex ./cmd/reindex/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-jeos-indexer ./cmd/jeos-indexer/
+
+# Package the vendored engineering spec corpus for the §121 spec-doc
+# indexer. CI may not always have submodule credentials; create the package
+# directory unconditionally so the runtime COPY remains stable and the
+# indexer can report an empty corpus instead of the image build failing.
+RUN mkdir -p /jeos-package && \
+    if [ -d /build/.jeos ]; then cp -a /build/.jeos/. /jeos-package/; fi
 
 # Stage 2: minimal runtime image
 FROM alpine:3.23
@@ -64,6 +72,8 @@ COPY --from=builder /japa-seed-geo-cities /app/japa-seed-geo-cities
 COPY --from=builder /japa-requeue-universities /app/japa-requeue-universities
 COPY --from=builder /japa-bulk-enqueue /app/japa-bulk-enqueue
 COPY --from=builder /japa-reindex /app/japa-reindex
+COPY --from=builder /japa-jeos-indexer /app/japa-jeos-indexer
+COPY --from=builder /jeos-package/ /app/.jeos/
 
 # Migration files (FindMigrationsDir resolves ./migrations under WORKDIR)
 # and the geo/university seed data seed-geo-cities + wikifacts read via

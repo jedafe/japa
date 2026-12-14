@@ -126,6 +126,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Initialize the private JEOS submodule when its credential exists
+        env:
+          JEOS_SUBMODULE_TOKEN: ${{ secrets.JEOS_SUBMODULE_TOKEN }}
+        run: |
+          if [ -z "$JEOS_SUBMODULE_TOKEN" ]; then
+            echo "::warning::JEOS_SUBMODULE_TOKEN is not configured; the api image will carry an empty spec corpus"
+            exit 0
+          fi
+          git config --global "url.https://x-access-token:${JEOS_SUBMODULE_TOKEN}@github.com/.insteadOf" "https://github.com/"
+          git submodule update --init .jeos
       - name: Log in to registry
         run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
       - uses: docker/setup-buildx-action@v4

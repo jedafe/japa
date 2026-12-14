@@ -41,6 +41,42 @@ periodic tasks). Workers/HTTP scale freely — Asynq distributes tasks.
 | imgproxy | `darthsim/imgproxy` | no | `IMGPROXY_KEY`/`IMGPROXY_SALT` |
 | glitchtip | `glitchtip/glitchtip:latest` | yes | `DATABASE_URL`, `REDIS_URL`, `SECRET_KEY` |
 | umami | `ghcr.io/umami-software/umami:postgresql-v2.20.2` | yes | `DATABASE_URL`, `APP_SECRET` |
+| embeddings | `ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4` | yes | internal only; see below |
+
+### Embedding provider service
+
+RAG and spec search need one OpenAI-compatible embedding endpoint. Run Text
+Embeddings Inference as an internal service on the shared Coolify network —
+no public domain, no published host port. It is stateless, so one constrained
+container can serve staging and production; the model cache volume is the
+only state.
+
+```
+docker volume create japa-embeddings-models
+docker run -d --name japa-embeddings --restart unless-stopped \
+  --network coolify --network-alias japa-embeddings \
+  --memory 2g --cpus 1.5 \
+  -v japa-embeddings-models:/data \
+  ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4 \
+  --model-id sentence-transformers/all-MiniLM-L6-v2
+```
+
+Then configure the single embedding row in each environment's `ai_providers`
+as type `ollama`/`custom` (both use the OpenAI-compatible client),
+`base_url=http://japa-embeddings/v1`,
+`model=sentence-transformers/all-MiniLM-L6-v2`, enabled. Keep
+`rag.embedding_model` equal to the same model. HTTP is acceptable here only
+because the endpoint is a single-label private container-service hostname;
+bare private IPs and dotted internal hostnames are still rejected by the api
+SSRF guard (§20 container-local provider amendment). If `API_KEY` is enabled
+on TEI later, store that key in the provider row rather than reusing any
+external provider credential.
+
+After changing the embedding model or restoring a broken provider, reindex
+both corpora: `POST /api/v1/admin/rag/reindex` for platform content and
+`POST /api/v1/admin/rag/reindex-specs` (or `cmd/jeos-indexer`) for the JEOS
+spec corpus. Embeddings from different models are not comparable, so a model
+change is always a full-reindex event.
 
 **Optional:** `postgres-replica` (read replica — dev stack has it; deploy if you
 want read scaling), `honcho` (no published image — build from the Plastic Labs
