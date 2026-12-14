@@ -947,6 +947,45 @@ func TestPhase2SemanticTierAllowed(t *testing.T) {
 	}
 }
 
+// TestLaneScopedAuthoringSupportGates pins §119 v1.11: non-persisting
+// authoring copilots and operational reads are reachable to an agent.use key
+// so lane-scoped publishing credentials can plan without full agent.write.
+func TestLaneScopedAuthoringSupportGates(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	names := []string{
+		"content.list",
+		"content.generate_draft",
+		"content.generate_og",
+		"content.improve",
+		"content.suggest_tags",
+		"content.summarize",
+		"external.search",
+		"external.fetch",
+		"settings.get",
+		"roadmap.release.get",
+		"roadmap.releases.list",
+	}
+	for _, name := range names {
+		deps.registry.RegisterConfig(name, ai.ToolConfig{FunctionName: name}, "", pgtype.UUID{})
+	}
+
+	ctx := apiKeyCtx(withUser(t.Context(), testUserID), "agent.use")
+	status, out := postJSON(t, srv, ctx, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %v", status, out)
+	}
+
+	seen := map[string]bool{}
+	for _, tool := range out["result"].(map[string]any)["tools"].([]any) {
+		seen[tool.(map[string]any)["name"].(string)] = true
+	}
+	for _, name := range names {
+		if !seen[name] {
+			t.Fatalf("expected %s visible to agent.use lane-scoped key", name)
+		}
+	}
+}
+
 // §119 v1.3: an API key carrying the admin-only agent.write scope bypasses
 // the read-only gate map and sees the owner's full RBAC-filtered catalog —
 // write tools included, no api.read.* scope requirements.

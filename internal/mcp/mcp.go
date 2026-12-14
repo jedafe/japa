@@ -195,6 +195,20 @@ var apiKeyToolGates = map[string]toolGate{
 	// lane-scoped publishing credentials without full agent.write (§119 v1.10).
 	"agent.capabilities": {scope: agentUsePermission},
 	"spec.search":        {scope: agentUsePermission},
+	// Non-persisting authoring copilots and operational reads needed by
+	// lane-scoped publishing workflows (§119 v1.11). Their executor RBAC
+	// nodes and AI quota/cost controls still apply underneath.
+	"content.list":           {scope: agentUsePermission},
+	"content.generate_draft": {scope: agentUsePermission},
+	"content.generate_og":    {scope: agentUsePermission},
+	"content.improve":        {scope: agentUsePermission},
+	"content.suggest_tags":   {scope: agentUsePermission},
+	"content.summarize":      {scope: agentUsePermission},
+	"external.search":        {scope: agentUsePermission},
+	"external.fetch":         {scope: agentUsePermission},
+	"settings.get":           {scope: agentUsePermission},
+	"roadmap.release.get":    {scope: agentUsePermission},
+	"roadmap.releases.list":  {scope: agentUsePermission},
 	// tags.list is the lone non-agent.use addition: tags are public
 	// data with an existing §47 read scope of their own.
 	"tags.list": {scope: "api.read.tags"},
