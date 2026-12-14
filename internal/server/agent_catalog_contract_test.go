@@ -923,6 +923,29 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			}
 		}
 	}
+
+	descriptionPins := map[string]map[string]string{
+		"comparison.create": {
+			"depth":      "JCE comparison depth: quick or detailed. Pass explicitly — item_ref use without depth defaults to quick, while omitting depth for plain-name items uses the legacy comparison flow. Quick workspaces are private drafts; detailed matrices are publishable.",
+			"visibility": "Visibility for a detailed JCE comparison. Detailed matrices default to private when omitted; quick workspaces are always private. Only the legacy no-depth fallback defaults to members.",
+		},
+	}
+
+	for name, props := range descriptionPins {
+		row, ok := cat.rows[name]
+		if !ok {
+			t.Errorf("%s: not present in replayed catalog", name)
+			continue
+		}
+		params, _ := row.config["parameters"].(map[string]any)
+		schemaProps, _ := params["properties"].(map[string]any)
+		for prop, want := range props {
+			propSchema, _ := schemaProps[prop].(map[string]any)
+			if got, _ := propSchema["description"].(string); got != want {
+				t.Errorf("%s.%s description = %q, want %q", name, prop, got, want)
+			}
+		}
+	}
 }
 
 // TestAgentToolMCPAnnotationPins pins exact MCP safety metadata for tools
