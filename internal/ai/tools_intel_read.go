@@ -21,6 +21,7 @@ package ai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 )
 
 // intelRecordListCap bounds a single intel.record.list page — the extraction
@@ -40,6 +42,16 @@ func tsOrNil(t pgtype.Timestamptz) any {
 	}
 
 	return t.Time.Format(time.RFC3339)
+}
+
+// base64Encode returns the standard base64 encoding of b, or "" for empty
+// bodies.
+func base64Encode(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+
+	return base64.StdEncoding.EncodeToString(b)
 }
 
 // rawOrNil wraps a JSONB column as json.RawMessage so the payload embeds
@@ -152,6 +164,7 @@ func IntelRecordGetHandler(deps *ToolDeps) ToolHandler {
 		return successToolResult(map[string]any{
 			"id":                 uuidString(rec.ID),
 			"source_id":          uuidString(rec.SourceID),
+			"raw_document_id":    uuidString(rec.RawDocumentID),
 			"entity_type":        rec.EntityType,
 			"external_key":       rec.ExternalKey,
 			"status":             rec.Status,
@@ -232,6 +245,7 @@ func IntelRecordListHandler(deps *ToolDeps) ToolHandler {
 			records = append(records, map[string]any{
 				"id":                 uuidString(r.ID),
 				"source_id":          uuidString(r.SourceID),
+				"raw_document_id":    uuidString(r.RawDocumentID),
 				"entity_type":        r.EntityType,
 				"external_key":       r.ExternalKey,
 				"status":             r.Status,
@@ -248,6 +262,117 @@ func IntelRecordListHandler(deps *ToolDeps) ToolHandler {
 			"count":   len(records),
 			"limit":   params.RowLimit,
 			"offset":  params.RowOffset,
+		}), nil
+	}
+}
+
+// ---------------------------------------------------------------------------
+// intel.raw_document.get
+// ---------------------------------------------------------------------------
+
+type intelRawDocumentGetArgs struct {
+	ID string `json:"id"`
+}
+
+// IntelRawDocumentGetHandler returns a ToolHandler that reads a single raw
+// crawled document — the body as base64 (the binary-safe envelope the admin
+// REST route already uses), content hash/type, and fetch metadata. This is
+// the extraction input for the external-extraction workflow: the agent
+// decodes the body, performs extraction in its own session, and submits the
+// result through intel.extract_external.
+func IntelRawDocumentGetHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.IntelQuerier == nil {
+			return errorToolResult("intel_unavailable", "intel querier is not configured"), nil
+		}
+
+		var a intelRawDocumentGetArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		if a.ID == "" {
+			return errorToolResult("missing_id", "id is required"), nil
+		}
+
+		docID, err := scanUUID(a.ID)
+		if err != nil {
+			return errorToolResult("invalid_id", "id is not a valid UUID"), nil
+		}
+
+		doc, err := deps.IntelQuerier.GetIntelRawDocument(ctx, docID)
+		if err != nil {
+			return errorToolResult("raw_document_not_found", "intel raw document not found"), nil
+		}
+
+		var contentType string
+		if doc.ContentType != nil {
+			contentType = *doc.ContentType
+		}
+
+		return successToolResult(map[string]any{
+			"id":           uuidString(doc.ID),
+			"source_id":    uuidString(doc.SourceID),
+			"channel_id":   uuidString(doc.ChannelID),
+			"url":          doc.Url,
+			"content_hash": doc.ContentHash,
+			"content_type": contentType,
+			"http_status":  doc.HttpStatus,
+			"retrieved_at": tsOrNil(doc.RetrievedAt),
+			"body_b64":     base64Encode(doc.Body),
+		}), nil
+	}
+}
+
+// ---------------------------------------------------------------------------
+// intel.extraction_schema.get
+// ---------------------------------------------------------------------------
+
+type intelExtractionSchemaGetArgs struct {
+	EntityType string `json:"entity_type"`
+}
+
+// IntelExtractionSchemaGetHandler returns a ToolHandler that exposes the
+// canonical extraction schema for an entity type exactly as the backend
+// extraction registry defines it, plus the per-field triple contract the
+// intel.extract_external submission must follow. Schemas are defined in
+// exactly one place — the registry — so external extractors never hardcode
+// a copy that drifts.
+func IntelExtractionSchemaGetHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		var a intelExtractionSchemaGetArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		if a.EntityType == "" {
+			return errorToolResult("missing_entity_type", "entity_type is required"), nil
+		}
+
+		schema, ok := schemas.ForEntityType(a.EntityType)
+		if !ok {
+			return errorToolResult("extraction_schema_not_found", fmt.Sprintf("no extraction schema registered for entity type %q", a.EntityType)), nil
+		}
+
+		fields := make([]map[string]any, 0, len(schema.Fields))
+		for _, f := range schema.Fields {
+			fields = append(fields, map[string]any{
+				"name":        f.Name,
+				"type":        f.Type,
+				"required":    f.Required,
+				"enum_values": f.EnumValues,
+			})
+		}
+
+		return successToolResult(map[string]any{
+			"entity_type": schema.EntityType,
+			"curate_only": schema.CurateOnly,
+			"fields":      fields,
+			"triple_contract": map[string]any{
+				"shape":      "{field: {value, confidence, evidence}}",
+				"confidence": "number in [0,1]",
+				"evidence":   "non-empty supporting quote or source reference — required for every non-null value (the hallucination guard, enforced)",
+			},
 		}), nil
 	}
 }

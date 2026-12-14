@@ -169,6 +169,12 @@ var ScopeCatalog = []ScopeOption{
 		AdminOnly:   true,
 	},
 	{
+		Value:       "agent.write.intel",
+		Label:       "Intel Write",
+		Description: "Intel pipeline write lane — external-extraction submission onto intel records; never approves or promotes (admin-approved; ADR-144 amendment, specs/2026-12-14-external-intel-extraction.md)",
+		AdminOnly:   true,
+	},
+	{
 		Value:       "agent.write.records",
 		Label:       "Records Write",
 		Description: "Tool-record data write lane — reference-data CRUD across the tools surfaces (admin-approved; §119 v1.8, ADR-144)",

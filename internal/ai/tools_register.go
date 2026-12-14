@@ -112,6 +112,13 @@ func RegisterPhase4Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	registry.RegisterHandler("intel.source.get", IntelSourceGetHandler(deps))
 	registry.RegisterHandler("intel.record.get", IntelRecordGetHandler(deps))
 	registry.RegisterHandler("intel.record.list", IntelRecordListHandler(deps))
+	// Raw-document + schema reads and the external-extraction write
+	// (specs/2026-12-14-external-intel-extraction.md): the operator-driven
+	// extraction loop that runs in the agent session instead of the
+	// server-side extraction provider.
+	registry.RegisterHandler("intel.raw_document.get", IntelRawDocumentGetHandler(deps))
+	registry.RegisterHandler("intel.extraction_schema.get", IntelExtractionSchemaGetHandler(deps))
+	registry.RegisterHandler("intel.extract_external", IntelExtractExternalHandler(deps))
 
 	// --- Comparison tools (Phase 7, task 7.06) ---
 	RegisterPhase7ComparisonTools(registry, deps)

@@ -185,6 +185,13 @@ RETURNING *;
 -- name: GetIntelRecord :one
 SELECT * FROM intel_records WHERE id = $1;
 
+-- name: GetIntelRecordForUpdate :one
+-- Row-locking read for the external-extraction write path
+-- (specs/2026-12-14-external-intel-extraction.md): the merge/validate/update/
+-- review-log sequence runs inside one transaction and must serialize against
+-- concurrent human review edits.
+SELECT * FROM intel_records WHERE id = $1 FOR UPDATE;
+
 -- name: GetIntelRecordByExternalKey :one
 SELECT * FROM intel_records WHERE source_id = $1 AND external_key = $2;
 
@@ -235,6 +242,18 @@ WHERE status = 'rejected' AND $1::int > 0
 -- (projections are only created by intel:promote after approval), so edits
 -- must land on the intel_record itself for promotion to respect them.
 UPDATE intel_records SET extracted = $2, last_verified_at = now() WHERE id = $1;
+
+-- name: UpdateIntelRecordExternalExtraction :exec
+-- External-extraction merge write (specs/2026-12-14-external-intel-extraction.md):
+-- one-shot update of the merged extraction payload, the recomputed
+-- confidence_overall, and the status (review_required -> extracted on the
+-- stub-advance path; unchanged otherwise) inside the extraction transaction.
+UPDATE intel_records
+SET extracted = $2,
+    confidence_overall = $3,
+    status = $4,
+    last_verified_at = now()
+WHERE id = $1;
 
 -- name: ListIntelRecordsFiltered :many
 -- Filtered intel records list for the admin review queue / records browser:
@@ -631,7 +650,7 @@ SELECT EXISTS(
 -- JSONB payloads (extracted/confidence/evidence). intel.record.get returns
 -- the full row for a single record. Optional source/status/entity_type
 -- filters; newest first.
-SELECT id, source_id, entity_type, external_key, confidence_overall, status, freshness_score, extracted_at, last_verified_at, promoted_record_id
+SELECT id, source_id, raw_document_id, entity_type, external_key, confidence_overall, status, freshness_score, extracted_at, last_verified_at, promoted_record_id
 FROM intel_records
 WHERE (sqlc.narg(source_id)::uuid IS NULL OR source_id = sqlc.narg(source_id)::uuid)
   AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status)::text)

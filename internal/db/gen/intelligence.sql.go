@@ -702,6 +702,37 @@ func (q *Queries) GetIntelRecordByExternalKey(ctx context.Context, arg GetIntelR
 	return i, err
 }
 
+const getIntelRecordForUpdate = `-- name: GetIntelRecordForUpdate :one
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE id = $1 FOR UPDATE
+`
+
+// Row-locking read for the external-extraction write path
+// (specs/2026-12-14-external-intel-extraction.md): the merge/validate/update/
+// review-log sequence runs inside one transaction and must serialize against
+// concurrent human review edits.
+func (q *Queries) GetIntelRecordForUpdate(ctx context.Context, id pgtype.UUID) (IntelRecord, error) {
+	row := q.db.QueryRow(ctx, getIntelRecordForUpdate, id)
+	var i IntelRecord
+	err := row.Scan(
+		&i.ID,
+		&i.SourceID,
+		&i.RawDocumentID,
+		&i.EntityType,
+		&i.ExternalKey,
+		&i.Extracted,
+		&i.Confidence,
+		&i.Evidence,
+		&i.ConfidenceOverall,
+		&i.Status,
+		&i.FreshnessScore,
+		&i.GeoSpaceIds,
+		&i.ExtractedAt,
+		&i.LastVerifiedAt,
+		&i.PromotedRecordID,
+	)
+	return i, err
+}
+
 const getIntelSource = `-- name: GetIntelSource :one
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources WHERE id = $1
 `
@@ -1605,7 +1636,7 @@ func (q *Queries) ListIntelRecordsFiltered(ctx context.Context, arg ListIntelRec
 }
 
 const listIntelRecordsForAgent = `-- name: ListIntelRecordsForAgent :many
-SELECT id, source_id, entity_type, external_key, confidence_overall, status, freshness_score, extracted_at, last_verified_at, promoted_record_id
+SELECT id, source_id, raw_document_id, entity_type, external_key, confidence_overall, status, freshness_score, extracted_at, last_verified_at, promoted_record_id
 FROM intel_records
 WHERE ($1::uuid IS NULL OR source_id = $1::uuid)
   AND ($2::text IS NULL OR status = $2::text)
@@ -1625,6 +1656,7 @@ type ListIntelRecordsForAgentParams struct {
 type ListIntelRecordsForAgentRow struct {
 	ID                pgtype.UUID        `json:"id"`
 	SourceID          pgtype.UUID        `json:"source_id"`
+	RawDocumentID     pgtype.UUID        `json:"raw_document_id"`
 	EntityType        string             `json:"entity_type"`
 	ExternalKey       string             `json:"external_key"`
 	ConfidenceOverall float32            `json:"confidence_overall"`
@@ -1657,6 +1689,7 @@ func (q *Queries) ListIntelRecordsForAgent(ctx context.Context, arg ListIntelRec
 		if err := rows.Scan(
 			&i.ID,
 			&i.SourceID,
+			&i.RawDocumentID,
 			&i.EntityType,
 			&i.ExternalKey,
 			&i.ConfidenceOverall,
@@ -3012,6 +3045,36 @@ func (q *Queries) TransitionIntelRecordStatus(ctx context.Context, arg Transitio
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const updateIntelRecordExternalExtraction = `-- name: UpdateIntelRecordExternalExtraction :exec
+UPDATE intel_records
+SET extracted = $2,
+    confidence_overall = $3,
+    status = $4,
+    last_verified_at = now()
+WHERE id = $1
+`
+
+type UpdateIntelRecordExternalExtractionParams struct {
+	ID                pgtype.UUID     `json:"id"`
+	Extracted         json.RawMessage `json:"extracted"`
+	ConfidenceOverall float32         `json:"confidence_overall"`
+	Status            string          `json:"status"`
+}
+
+// External-extraction merge write (specs/2026-12-14-external-intel-extraction.md):
+// one-shot update of the merged extraction payload, the recomputed
+// confidence_overall, and the status (review_required -> extracted on the
+// stub-advance path; unchanged otherwise) inside the extraction transaction.
+func (q *Queries) UpdateIntelRecordExternalExtraction(ctx context.Context, arg UpdateIntelRecordExternalExtractionParams) error {
+	_, err := q.db.Exec(ctx, updateIntelRecordExternalExtraction,
+		arg.ID,
+		arg.Extracted,
+		arg.ConfidenceOverall,
+		arg.Status,
+	)
+	return err
 }
 
 const updateIntelRecordExtracted = `-- name: UpdateIntelRecordExtracted :exec

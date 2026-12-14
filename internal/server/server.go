@@ -3027,6 +3027,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		WithCache(agentCache).
 		WithTaskEnqueuer(taskEnqueuer).
 		WithIntelQuerier(gen.New(database.Reader)).
+		WithIntelExtractionWriter(intelStores).
 		WithScholarshipSearcher(newAgentScholarshipAdapter(scholarshipsService))
 	agentDeps.ContentCreator = contentCreatorBridge.create
 	agentDeps.ContentUpdater = contentUpdaterBridge.update

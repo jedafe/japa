@@ -67,6 +67,14 @@ func (s *stubIntelQuerier) ListIntelRecordsForAgent(ctx context.Context, arg gen
 	return s.records, nil
 }
 
+func (s *stubIntelQuerier) GetIntelRawDocument(ctx context.Context, id pgtype.UUID) (gen.IntelRawDocument, error) {
+	if s.err != nil {
+		return gen.IntelRawDocument{}, s.err
+	}
+
+	return gen.IntelRawDocument{}, nil
+}
+
 func TestSourceCrawlNowHandler(t *testing.T) {
 	t.Parallel()
 

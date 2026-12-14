@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/content/visibility"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/extriple"
 	"github.com/jedafe/japa/internal/visitor"
 )
 
@@ -806,6 +807,9 @@ type ToolDeps struct {
 	TaskEnqueuer       TaskEnqueuer       // nil disables agent-triggered background tasks
 	IntelQuerier       IntelQuerier       // nil disables source/record validation
 	IntelSourceManager IntelSourceManager // nil disables source.discover
+	// IntelExtractionWriter backs intel.extract_external — nil disables the
+	// write tool (the reads stay available).
+	IntelExtractionWriter IntelExtractionWriter
 
 	// SearchWebFunc overrides SearchWeb for tests and custom search wiring.
 	// If nil, SourceDiscoverHandler calls SearchWeb directly.
@@ -1474,6 +1478,16 @@ type IntelQuerier interface {
 	GetIntelRecord(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error)
 	GetIntelSourceByURL(ctx context.Context, sourceUrl string) (gen.IntelSource, error)
 	ListIntelRecordsForAgent(ctx context.Context, arg gen.ListIntelRecordsForAgentParams) ([]gen.ListIntelRecordsForAgentRow, error)
+	GetIntelRawDocument(ctx context.Context, id pgtype.UUID) (gen.IntelRawDocument, error)
+}
+
+// IntelExtractionWriter applies one validated external-extraction merge to
+// an intel record inside a transaction (status contract + audit log
+// included) and returns the updated row. Satisfied directly by the
+// intelligence stores package in production wiring.
+// // Ref: .jeos/specs/2026-12-14-external-intel-extraction.md
+type IntelExtractionWriter interface {
+	ApplyExternalExtraction(ctx context.Context, recordID, actorUserID pgtype.UUID, submitted extriple.Extraction, extractorIdentity string) (gen.IntelRecord, error)
 }
 
 // IntelSourceManager creates and looks up sources for the source.discover
@@ -1788,6 +1802,13 @@ func (d *ToolDeps) WithTaskEnqueuer(e TaskEnqueuer) *ToolDeps {
 // source/record IDs before enqueueing background work.
 func (d *ToolDeps) WithIntelQuerier(q IntelQuerier) *ToolDeps {
 	d.IntelQuerier = q
+	return d
+}
+
+// WithIntelExtractionWriter injects the transactional external-extraction
+// write store backing intel.extract_external.
+func (d *ToolDeps) WithIntelExtractionWriter(w IntelExtractionWriter) *ToolDeps {
+	d.IntelExtractionWriter = w
 	return d
 }
 

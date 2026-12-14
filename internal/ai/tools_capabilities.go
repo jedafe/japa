@@ -33,6 +33,7 @@ var agentCapabilitiesDefaultKeys = []string{
 	"agent.external_search",
 	"agent.external_fetch",
 	"intel.review.view",
+	"intel.review.edit",
 	"content.create",
 	"content.edit_any",
 	"content.publish",

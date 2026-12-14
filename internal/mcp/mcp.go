@@ -145,6 +145,12 @@ var apiKeyToolGates = map[string]toolGate{
 	"intel.source.get":  {scope: agentUsePermission},
 	"intel.record.get":  {scope: agentUsePermission},
 	"intel.record.list": {scope: agentUsePermission},
+	// intel.raw_document.get / intel.extraction_schema.get (migration
+	// 001333) — the read half of the external-extraction loop; same
+	// agent-infrastructure gate as the intel reads above. The executor
+	// still enforces intel.review.view on the key owner underneath.
+	"intel.raw_document.get":      {scope: agentUsePermission},
+	"intel.extraction_schema.get": {scope: agentUsePermission},
 	// col.city.get (migration 000843) — §72 cost-of-living data is public
 	// on the calculator surface but has no api.read.* scope of its own, so
 	// it gates on agent.use like the other agent-infrastructure reads.
@@ -291,6 +297,11 @@ var apiKeyWriteScopes = map[string]string{
 	"roadmap.release.create":       "agent.write.roadmap",
 	"roadmap.release.set_status":   "agent.write.roadmap",
 	"roadmap.release.update":       "agent.write.roadmap",
+
+	// agent.write.intel — external-extraction submission onto intel records
+	// (specs/2026-12-14-external-intel-extraction.md). Never approves or
+	// promotes; the review queue stays the human gate.
+	"intel.extract_external": "agent.write.intel",
 
 	// agent.write.comparisons — comparison engine.
 	"comparison.add_dimension": "agent.write.comparisons",
