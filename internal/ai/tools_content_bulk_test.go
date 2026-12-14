@@ -104,6 +104,59 @@ func TestContentBulkCreateHandler_Success(t *testing.T) {
 	}
 }
 
+func TestContentBulkCreateHandler_PreservesProvenanceExtensionKeys(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	contentID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	intelID := "00000000-0000-0000-0000-0000000000aa"
+
+	deps := &ToolDeps{
+		ContentCreator: func(ctx context.Context, input ContentCreateInput) (ContentCreateRow, error) {
+			var fv map[string]any
+			if err := json.Unmarshal(input.FieldValues, &fv); err != nil {
+				t.Fatalf("field values not valid JSON: %v", err)
+			}
+
+			prov, ok := fv["_ai_provenance"].(map[string]any)
+			if !ok {
+				t.Fatal("_ai_provenance is not an object")
+			}
+
+			if prov["ai_generated"] != true {
+				t.Errorf("caller must not override ai_generated, got %v", prov["ai_generated"])
+			}
+
+			if prov["prompted_by_user_id"] != userID.String() {
+				t.Errorf("caller must not override prompted_by_user_id, got %v", prov["prompted_by_user_id"])
+			}
+
+			if prov["source"] != "studio_web_external" || prov["intel_record_id"] != intelID || prov["entity_type"] != "visa_route" {
+				t.Errorf("workflow provenance keys were not preserved: %v", prov)
+			}
+
+			return ContentCreateRow{ID: contentID, Title: input.Title, Slug: "bulk-item", Status: "draft", AuthorID: input.AuthorID}, nil
+		},
+	}
+
+	handler := ContentBulkCreateHandler(deps)
+	args := fmt.Sprintf(`{"items":[{"title":"Bulk item","content_type":"blog_post","field_values":{"_ai_provenance":{"ai_generated":false,"prompted_by_user_id":"00000000-0000-0000-0000-0000000000ff","source":"studio_web_external","intel_record_id":%q,"entity_type":"visa_route"}}}]}`, intelID)
+
+	tr, err := handler(t.Context(), json.RawMessage(args), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success (%s)", tr.Status, tr.Content)
+	}
+
+	m := parseToolResult(t, tr)
+	if m["succeeded"].(float64) != 1 {
+		t.Errorf("expected 1 succeeded, got %v", m["succeeded"])
+	}
+}
+
 func TestContentBulkCreateHandler_PartialFailure(t *testing.T) {
 	t.Parallel()
 

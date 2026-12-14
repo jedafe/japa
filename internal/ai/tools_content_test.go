@@ -529,6 +529,53 @@ func TestContentCreateHandler_Success(t *testing.T) {
 	}
 }
 
+func TestContentCreateHandler_PreservesProvenanceExtensionKeys(t *testing.T) {
+	t.Parallel()
+
+	contentID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	userID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	intelID := "00000000-0000-0000-0000-0000000000aa"
+	deps := &ToolDeps{
+		ContentCreator: func(ctx context.Context, input ContentCreateInput) (ContentCreateRow, error) {
+			var fv map[string]any
+			if err := json.Unmarshal(input.FieldValues, &fv); err != nil {
+				t.Fatalf("field values not valid JSON: %v", err)
+			}
+
+			prov, ok := fv["_ai_provenance"].(map[string]any)
+			if !ok {
+				t.Fatal("_ai_provenance is not an object")
+			}
+
+			if prov["ai_generated"] != true {
+				t.Errorf("caller must not override ai_generated, got %v", prov["ai_generated"])
+			}
+
+			if prov["prompted_by_user_id"] != userID.String() {
+				t.Errorf("caller must not override prompted_by_user_id, got %v", prov["prompted_by_user_id"])
+			}
+
+			if prov["source"] != "studio_web_external" || prov["intel_record_id"] != intelID || prov["entity_type"] != "visa_route" {
+				t.Errorf("workflow provenance keys were not preserved: %v", prov)
+			}
+
+			return ContentCreateRow{ID: contentID, Title: input.Title, Slug: "test-slug", Status: "draft", ContentType: input.ContentType, AuthorID: input.AuthorID, CreatedAt: pgtype.Timestamptz{}}, nil
+		},
+	}
+
+	handler := ContentCreateHandler(deps)
+	args := fmt.Sprintf(`{"title":"Test Article","content_type":"article","body":"body","field_values":{"_ai_provenance":{"ai_generated":false,"prompted_by_user_id":"00000000-0000-0000-0000-0000000000ff","source":"studio_web_external","intel_record_id":%q,"entity_type":"visa_route"}}}`, intelID)
+
+	tr, err := handler(t.Context(), json.RawMessage(args), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success (%s)", tr.Status, tr.Content)
+	}
+}
+
 func TestContentCreateHandler_OrganizationAndPublishAt(t *testing.T) {
 	t.Parallel()
 

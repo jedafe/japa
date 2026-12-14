@@ -204,7 +204,7 @@ func createOneBulkItem(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, 
 		fieldValues = map[string]any{}
 	}
 
-	fieldValues["_ai_provenance"] = buildProvenance(item.Provenance, userID)
+	fieldValues["_ai_provenance"] = mergeCreateProvenance(fieldValues, buildProvenance(item.Provenance, userID))
 
 	fvJSON, err := json.Marshal(fieldValues)
 	if err != nil {

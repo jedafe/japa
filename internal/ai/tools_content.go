@@ -500,24 +500,24 @@ func ContentReadPrivacyTarget(ctx context.Context, args json.RawMessage) (Privac
 // _ai_provenance into the FieldValues JSONB. Status is intentionally not
 // accepted — the agent always creates draft content (§103).
 type contentCreateArgs struct {
-	Title          string            `json:"title"`
-	Body           string            `json:"body"`
-	ContentType    string            `json:"content_type"`
-	AuthorID       string            `json:"author_id"`
-	GeoSpaceID     string            `json:"geo_space_id,omitempty"`
-	SpaceID        string            `json:"space_id,omitempty"`
-	OrganizationID string            `json:"organization_id,omitempty"`
-	PublishAt      string            `json:"publish_at,omitempty"`
-	GuideCategory  string            `json:"guide_category,omitempty"`
-	Tags           []string          `json:"tags,omitempty"`
-	FieldValues    map[string]any    `json:"field_values,omitempty"`
-	MetaTitle      *string           `json:"meta_title,omitempty"`
-	MetaDescription *string          `json:"meta_description,omitempty"`
-	OgImageURL     *string           `json:"og_image_url,omitempty"`
-	SeoIndexable   *bool             `json:"seo_indexable,omitempty"`
-	FeaturedImageID string           `json:"featured_image_id,omitempty"`
-	Visibility     string            `json:"visibility,omitempty"`
-	Provenance     *aiProvenanceArgs `json:"_ai_provenance,omitempty"`
+	Title           string            `json:"title"`
+	Body            string            `json:"body"`
+	ContentType     string            `json:"content_type"`
+	AuthorID        string            `json:"author_id"`
+	GeoSpaceID      string            `json:"geo_space_id,omitempty"`
+	SpaceID         string            `json:"space_id,omitempty"`
+	OrganizationID  string            `json:"organization_id,omitempty"`
+	PublishAt       string            `json:"publish_at,omitempty"`
+	GuideCategory   string            `json:"guide_category,omitempty"`
+	Tags            []string          `json:"tags,omitempty"`
+	FieldValues     map[string]any    `json:"field_values,omitempty"`
+	MetaTitle       *string           `json:"meta_title,omitempty"`
+	MetaDescription *string           `json:"meta_description,omitempty"`
+	OgImageURL      *string           `json:"og_image_url,omitempty"`
+	SeoIndexable    *bool             `json:"seo_indexable,omitempty"`
+	FeaturedImageID string            `json:"featured_image_id,omitempty"`
+	Visibility      string            `json:"visibility,omitempty"`
+	Provenance      *aiProvenanceArgs `json:"_ai_provenance,omitempty"`
 }
 
 // aiProvenanceArgs is the provenance metadata injected into field_values.
@@ -630,7 +630,7 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			fieldValues["tags"] = mergedTags
 		}
 
-		fieldValues["_ai_provenance"] = buildProvenance(a.Provenance, userID)
+		fieldValues["_ai_provenance"] = mergeCreateProvenance(fieldValues, buildProvenance(a.Provenance, userID))
 
 		fvJSON, err := json.Marshal(fieldValues)
 		if err != nil {
@@ -655,7 +655,6 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			}
 			featuredImageID = fid
 		}
-
 
 		row, err := deps.ContentCreator(ctx, ContentCreateInput{
 			AuthorID:        authorID,
@@ -798,6 +797,31 @@ func buildProvenance(p *aiProvenanceArgs, userID pgtype.UUID) map[string]any {
 	}
 
 	return out
+}
+
+// mergeCreateProvenance preserves caller-supplied provenance extension keys
+// while keeping the server-written authorship baseline authoritative. The
+// baseline is applied after the caller object, so a caller cannot override
+// ai_generated/prompted_by_user_id or a server-resolved persona/prompt, but
+// workflow keys such as source/intel_record_id/previous_content_id survive
+// creation. Non-object caller provenance is replaced by the authoritative
+// object rather than preserved as an opaque scalar.
+func mergeCreateProvenance(fieldValues map[string]any, baseline map[string]any) map[string]any {
+	merged := map[string]any{}
+
+	if fieldValues != nil {
+		if caller, ok := fieldValues["_ai_provenance"].(map[string]any); ok {
+			for key, value := range caller {
+				merged[key] = value
+			}
+		}
+	}
+
+	for key, value := range baseline {
+		merged[key] = value
+	}
+
+	return merged
 }
 
 // mergeFieldTags combines explicit top-level tags with any tags already
@@ -1016,10 +1040,10 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 			fieldValues["tags"] = mergedTags
 		}
 
-		fieldValues["_ai_provenance"] = buildProvenance(&aiProvenanceArgs{
+		fieldValues["_ai_provenance"] = mergeCreateProvenance(fieldValues, buildProvenance(&aiProvenanceArgs{
 			AIPersonaID:    personaIDStr,
 			OriginalPrompt: a.OriginalPrompt,
-		}, userID)
+		}, userID))
 
 		fvJSON, err := json.Marshal(fieldValues)
 		if err != nil {
@@ -1147,14 +1171,14 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 // contentUpdateArgs is the argument shape for content.update. Only the
 // fields the LLM provides are updated; omitted fields are left unchanged.
 type contentUpdateArgs struct {
-	ContentID   string         `json:"content_id"`
-	Title       *string        `json:"title,omitempty"`
-	Body        *string        `json:"body,omitempty"`
-	Slug        *string        `json:"slug,omitempty"`
-	Status      *string        `json:"status,omitempty"`
-	AuthorID    *string        `json:"author_id,omitempty"`
-	GeoSpaceID  *string        `json:"geo_space_id,omitempty"`
-	FieldValues map[string]any `json:"field_values,omitempty"`
+	ContentID       string         `json:"content_id"`
+	Title           *string        `json:"title,omitempty"`
+	Body            *string        `json:"body,omitempty"`
+	Slug            *string        `json:"slug,omitempty"`
+	Status          *string        `json:"status,omitempty"`
+	AuthorID        *string        `json:"author_id,omitempty"`
+	GeoSpaceID      *string        `json:"geo_space_id,omitempty"`
+	FieldValues     map[string]any `json:"field_values,omitempty"`
 	MetaTitle       *string        `json:"meta_title,omitempty"`
 	MetaDescription *string        `json:"meta_description,omitempty"`
 	OgImageURL      *string        `json:"og_image_url,omitempty"`
@@ -1258,17 +1282,17 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		row, err := deps.ContentUpdater(ctx, contentID, userID, ContentUpdateInput{
-			Title:           a.Title,
-			Body:            a.Body,
-			Slug:            a.Slug,
-			Status:          a.Status,
-			AuthorID:        authorID,
-			GeoSpaceID:      geoSpaceID,
-			FieldValues:     fvJSON,
-			MetaTitle:       a.MetaTitle,
-			MetaDescription: a.MetaDescription,
-			OgImageURL:      a.OgImageURL,
-			SeoIndexable:    a.SeoIndexable,
+			Title:              a.Title,
+			Body:               a.Body,
+			Slug:               a.Slug,
+			Status:             a.Status,
+			AuthorID:           authorID,
+			GeoSpaceID:         geoSpaceID,
+			FieldValues:        fvJSON,
+			MetaTitle:          a.MetaTitle,
+			MetaDescription:    a.MetaDescription,
+			OgImageURL:         a.OgImageURL,
+			SeoIndexable:       a.SeoIndexable,
 			FeaturedImageID:    featuredImageID,
 			ClearFeaturedImage: clearFeatured,
 			Visibility:         a.Visibility,
@@ -1290,20 +1314,20 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 // ContentUpdateInput is the provider-agnostic input for content update.
 // Pointer fields are nil when the LLM did not provide them (no change).
 type ContentUpdateInput struct {
-	Title           *string
-	Body            *string
-	Slug            *string
-	Status          *string
-	AuthorID        *pgtype.UUID
-	GeoSpaceID      *pgtype.UUID
-	FieldValues     []byte
-	MetaTitle       *string
-	MetaDescription *string
-	OgImageURL      *string
-	SeoIndexable    *bool
+	Title              *string
+	Body               *string
+	Slug               *string
+	Status             *string
+	AuthorID           *pgtype.UUID
+	GeoSpaceID         *pgtype.UUID
+	FieldValues        []byte
+	MetaTitle          *string
+	MetaDescription    *string
+	OgImageURL         *string
+	SeoIndexable       *bool
 	FeaturedImageID    *pgtype.UUID
 	ClearFeaturedImage bool
-	Visibility      *string
+	Visibility         *string
 }
 
 // ContentUpdateRow is the provider-agnostic return shape.

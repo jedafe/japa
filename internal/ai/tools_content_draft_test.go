@@ -188,6 +188,87 @@ func TestContentCreateDraftHandler_Success_PersonaAuthor(t *testing.T) {
 	}
 }
 
+func TestContentCreateDraftHandler_PreservesProvenanceExtensionKeys(t *testing.T) {
+	t.Parallel()
+
+	contentID := mustUUID(t, "00000000-0000-0000-0000-000000000001")
+	personaUserID := mustUUID(t, "00000000-0000-0000-0000-0000000000bb")
+	personaID := mustUUID(t, "00000000-0000-0000-0000-0000000000cc")
+	callingUserID := mustUUID(t, "00000000-0000-0000-0000-000000000099")
+	intelID := "00000000-0000-0000-0000-0000000000aa"
+
+	var capturedInput ContentCreateInput
+
+	deps := &ToolDeps{
+		ContentCreator: func(ctx context.Context, input ContentCreateInput) (ContentCreateRow, error) {
+			capturedInput = input
+			return ContentCreateRow{ID: contentID, Title: input.Title, Slug: "test-draft", Status: "draft", ContentType: input.ContentType, AuthorID: input.AuthorID, CreatedAt: pgtype.Timestamptz{}}, nil
+		},
+		Persona: &stubPersonaResolver{userID: personaUserID},
+		HITL:    &stubHITLStore{},
+	}
+
+	args := map[string]any{
+		"title":           "Draft Article",
+		"body":            "Draft body synthesized from external results.",
+		"content_type":    "article",
+		"ai_persona_id":   personaID.String(),
+		"original_prompt": "Refresh the visa-route page",
+		"field_values": map[string]any{
+			"_ai_provenance": map[string]any{
+				"ai_generated":        false,
+				"prompted_by_user_id": "00000000-0000-0000-0000-0000000000ff",
+				"source":              "studio_web_external",
+				"intel_record_id":     intelID,
+				"entity_type":         "visa_route",
+				"previous_content_id": "00000000-0000-0000-0000-000000000042",
+			},
+		},
+	}
+	argsJSON, _ := json.Marshal(args)
+
+	handler := ContentCreateDraftHandler(deps)
+
+	tr, err := handler(t.Context(), argsJSON, callingUserID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success; content=%s", tr.Status, tr.Content)
+	}
+
+	var fv map[string]any
+	if err := json.Unmarshal(capturedInput.FieldValues, &fv); err != nil {
+		t.Fatalf("field values not valid JSON: %v", err)
+	}
+
+	prov, ok := fv["_ai_provenance"].(map[string]any)
+	if !ok {
+		t.Fatal("expected _ai_provenance object in field_values")
+	}
+
+	if prov["ai_generated"] != true {
+		t.Errorf("caller must not override ai_generated, got %v", prov["ai_generated"])
+	}
+
+	if prov["prompted_by_user_id"] != callingUserID.String() {
+		t.Errorf("caller must not override prompted_by_user_id, got %v", prov["prompted_by_user_id"])
+	}
+
+	if prov["ai_persona_id"] != personaID.String() {
+		t.Errorf("server-resolved persona id missing: %v", prov["ai_persona_id"])
+	}
+
+	if prov["original_prompt"] != "Refresh the visa-route page" {
+		t.Errorf("server-resolved original prompt missing: %v", prov["original_prompt"])
+	}
+
+	if prov["source"] != "studio_web_external" || prov["intel_record_id"] != intelID || prov["entity_type"] != "visa_route" || prov["previous_content_id"] != "00000000-0000-0000-0000-000000000042" {
+		t.Errorf("workflow provenance keys were not preserved: %v", prov)
+	}
+}
+
 func TestContentCreateDraftHandler_FallsBackToCallingUser_WhenPersonaResolverNil(t *testing.T) {
 	t.Parallel()
 
