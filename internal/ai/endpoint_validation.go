@@ -59,17 +59,18 @@ func validateEndpointAllowHTTP(rawURL string) error {
 }
 
 // validateEndpointWithPolicy is the shared validation logic. When
-// allowHTTP is true, HTTP scheme is permitted for loopback hosts only
-// (development mode — local LLM proxies like Ollama at
-// http://localhost:11434). When false, HTTPS is required and all
-// internal hosts are rejected (production mode).
+// allowHTTP is true, HTTP is permitted for loopback hosts and single-label
+// container/service hostnames (development mode — local LLM proxies like
+// Ollama at http://localhost:11434, and private Docker-network services
+// such as http://japa-embeddings/v1). When false, HTTPS is required and
+// all internal hosts are rejected (production mode).
 //
-// SSRF protection applies to ALL schemes: non-loopback internal hosts
+// SSRF protection applies to ALL schemes: bare internal IP literals
 // (private ranges, link-local/cloud-metadata, unspecified) are rejected
-// for both HTTP and HTTPS. Only loopback (127.0.0.0/8, ::1, localhost)
-// is permitted with HTTP — this covers the local development proxy use
-// case while blocking SSRF to cloud metadata (169.254.169.254) and
-// internal services (10.x, 172.16.x, 192.168.x) via HTTP.
+// for both HTTP and HTTPS. Only loopback (127.0.0.0/8, ::1, localhost) and
+// single-label service hostnames are permitted with HTTP — public internet
+// endpoints must use HTTPS so bearer credentials are never sent in the
+// clear beyond the deployment's private network.
 func validateEndpointWithPolicy(rawURL string, allowHTTP bool) error {
 	if strings.TrimSpace(rawURL) == "" {
 		return errInvalidEndpoint
@@ -97,10 +98,11 @@ func validateEndpointWithPolicy(rawURL string, allowHTTP bool) error {
 		return errInvalidEndpoint
 	}
 
-	// HTTP is loopback-only — a public http:// endpoint would carry Bearer
-	// credentials in cleartext across the internet (same policy as the
-	// email gateway).
-	if u.Scheme == "http" && !isLoopbackHost(host) {
+	// HTTP is loopback/container-service-only — a public http:// endpoint
+	// would carry Bearer credentials in cleartext across the internet
+	// (same policy as the email gateway). Single-label hostnames are the
+	// Docker/service-discovery case; dotted hostnames must use HTTPS.
+	if u.Scheme == "http" && !isLoopbackHost(host) && !isClusterLocalHostname(host) {
 		return errInvalidEndpoint
 	}
 
@@ -177,6 +179,33 @@ func isInternalIP(ip net.IP) bool {
 	}
 
 	return false
+}
+
+// isClusterLocalHostname reports whether host is a single-label service
+// name suitable for container-network HTTP, such as "ollama" or
+// "japa-embeddings". Dotted hostnames, IP literals, localhost, and empty
+// values are not cluster-local names for this policy. The shape follows
+// RFC1123 label rules used by Docker network aliases.
+func isClusterLocalHostname(host string) bool {
+	if host == "" || host == "localhost" || strings.ContainsAny(host, ".:") {
+		return false
+	}
+	if net.ParseIP(host) != nil || normalizeNumericIP(host) != nil {
+		return false
+	}
+	if len(host) > 63 || host[0] == '-' || host[len(host)-1] == '-' {
+		return false
+	}
+
+	for _, r := range host {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			continue
+		}
+
+		return false
+	}
+
+	return true
 }
 
 // normalizeNumericIP parses decimal/hex/octal IPv4 forms that net.ParseIP
@@ -310,9 +339,9 @@ func safeInt64ToInt32(n int64) int32 {
 // setting baseURL directly) and makes the guard visible at the sink.
 //
 // validateEndpointAllowHTTP permits HTTP only to loopback addresses
-// (localhost, 127.0.0.0/8, ::1) for local development proxies (Ollama).
-// Non-loopback internal hosts (cloud metadata 169.254.169.254, private
-// ranges 10.x/172.16.x/192.168.x) are rejected for all schemes.
+// (localhost, 127.0.0.0/8, ::1) and single-label container/service
+// hostnames. Bare internal IP literals (cloud metadata 169.254.169.254,
+// private ranges 10.x/172.16.x/192.168.x) are rejected for all schemes.
 func newValidatedHTTPRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {
 	if err := validateEndpointAllowHTTP(rawURL); err != nil {
 		return nil, err
@@ -406,7 +435,10 @@ func isProxyEndpointAddr(addr string) bool {
 
 // guardedDialContext dials then inspects the connected remote address.
 // Loopback is exempt for plain HTTP (local dev proxies like Ollama at
-// http://localhost:11434 are a supported configuration).
+// http://localhost:11434 are a supported configuration). Private-network
+// remotes are additionally exempt when the dialed target is a single-label
+// container/service hostname; bare internal IP literals remain rejected at
+// validation time and reserved non-private ranges stay blocked here.
 func guardedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	conn, err := endpointDialer.DialContext(ctx, network, addr)
 	if err != nil {
@@ -417,7 +449,7 @@ func guardedDialContext(ctx context.Context, network, addr string) (net.Conn, er
 		return conn, nil
 	}
 
-	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && isBlockedRemoteIP(ta.IP) {
+	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && isBlockedRemoteIP(ta.IP) && !isAllowedClusterRemote(addr, ta.IP) {
 		_ = conn.Close()
 
 		return nil, errInvalidEndpoint
@@ -470,6 +502,20 @@ func guardedDialTLSContext(ctx context.Context, network, addr string) (net.Conn,
 	}
 
 	return tlsConn, nil
+}
+
+// isAllowedClusterRemote reports whether a private remote IP is the
+// resolution of the single-label service hostname that was actually dialed.
+// The exemption is deliberately narrower than "any internal remote": only
+// RFC1918/ULA addresses are allowed, so cloud metadata, link-local, CGNAT,
+// and reserved ranges remain blocked even if internal DNS is misconfigured.
+func isAllowedClusterRemote(addr string, ip net.IP) bool {
+	if !ip.IsPrivate() {
+		return false
+	}
+
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && isClusterLocalHostname(host)
 }
 
 // isBlockedRemoteIP reports whether a connected remote IP is internal but

@@ -128,6 +128,41 @@ func TestValidateEndpointAllowHTTP_HTTP_Loopback_Allowed(t *testing.T) {
 	}
 }
 
+func TestValidateEndpointAllowHTTP_ContainerServiceHostname(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{
+		"http://ollama:11434/v1/embeddings",
+		"http://japa-embeddings/v1/embeddings",
+		"http://embedding-1:80/v1/embeddings",
+	}
+	for _, url := range valid {
+		t.Run(url, func(t *testing.T) {
+			t.Parallel()
+
+			if err := validateEndpointAllowHTTP(url); err != nil {
+				t.Errorf("validateEndpointAllowHTTP(%q) = %v, want nil for a container service name", url, err)
+			}
+		})
+	}
+
+	invalid := []string{
+		"http://embeddings.internal/v1", // dotted hostnames must use HTTPS
+		"http://-embeddings/v1",
+		"http://embeddings-/v1",
+		"http://embedding_service/v1",
+	}
+	for _, url := range invalid {
+		t.Run(url, func(t *testing.T) {
+			t.Parallel()
+
+			if err := validateEndpointAllowHTTP(url); err == nil {
+				t.Errorf("validateEndpointAllowHTTP(%q) = nil, want error", url)
+			}
+		})
+	}
+}
+
 func TestValidateEndpointAllowHTTP_HTTP_NonLoopbackInternal_Rejected(t *testing.T) {
 	t.Parallel()
 
@@ -356,6 +391,35 @@ func TestIsBlockedRemoteIP(t *testing.T) {
 
 			if got := isBlockedRemoteIP(net.ParseIP(tt.ip)); got != tt.blocked {
 				t.Fatalf("isBlockedRemoteIP(%s) = %v, want %v", tt.ip, got, tt.blocked)
+			}
+		})
+	}
+}
+
+func TestIsAllowedClusterRemote(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		addr string
+		ip   string
+		want bool
+	}{
+		{"private docker IPv4", "japa-embeddings:80", "10.0.1.20", true},
+		{"private docker ULA IPv6", "japa-embeddings:80", "fd8a:e711:544::20", true},
+		{"cloud metadata stays blocked", "japa-embeddings:80", "169.254.169.254", false},
+		{"CGNAT stays blocked", "japa-embeddings:80", "100.64.0.1", false},
+		{"dotted host not exempt", "embeddings.internal:80", "10.0.1.20", false},
+		{"bare IP target not exempt", "10.0.1.20:80", "10.0.1.20", false},
+		{"malformed addr not exempt", "japa-embeddings", "10.0.1.20", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isAllowedClusterRemote(tt.addr, net.ParseIP(tt.ip)); got != tt.want {
+				t.Fatalf("isAllowedClusterRemote(%q, %s) = %v, want %v", tt.addr, tt.ip, got, tt.want)
 			}
 		})
 	}

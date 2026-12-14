@@ -108,6 +108,18 @@ func TestNewProviderFromConfig_SSRF_AllowsHTTPForLocalProxy(t *testing.T) {
 	}
 }
 
+func TestNewProviderFromConfig_SSRF_AllowsContainerServiceHTTP(t *testing.T) {
+	cfg := ProviderConfig{
+		ProviderType: "ollama",
+		BaseURL:      "http://japa-embeddings/v1",
+		Name:         "test-container-embeddings",
+	}
+
+	if _, err := NewProviderFromConfig(cfg, "local-unused-key"); err != nil {
+		t.Fatalf("NewProviderFromConfig(container service HTTP) = %v, want nil", err)
+	}
+}
+
 func TestNewProviderFromConfig_SSRF_AllowsPublicHTTPS(t *testing.T) {
 	// HTTPS to a public host must be allowed.
 	publicURLs := []string{
