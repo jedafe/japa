@@ -25,6 +25,9 @@ func RegisterPhase4Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 		return
 	}
 
+	// --- Agent self-introspection (§103 capability amendment, 2026-12-14) ---
+	registry.RegisterHandler("agent.capabilities", AgentCapabilitiesHandler(deps))
+
 	// --- Content tools (tasks 4.01-4.04) ---
 	registry.RegisterHandler("content.search", ContentSearchHandler(deps))
 	registry.RegisterHandler("content.read", ContentReadHandler(deps))
