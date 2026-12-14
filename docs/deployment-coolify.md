@@ -167,8 +167,17 @@ variable. The api image also packages the private `.jeos` spec corpus for
 repository, add repo secret `JEOS_SUBMODULE_TOKEN` as a least-privilege
 fine-grained PAT with **Contents: read** on `jedafe/japaconnect-engineering`
 only. Without it the api build still succeeds, but the packaged corpus is
-empty and the workflow emits a warning; run a one-off indexer or fix the
-secret before relying on `spec.search` after a redeploy.
+empty and the workflow emits a warning.
+
+Until that least-privilege token exists, the Coolify api applications use a
+read-corpus bind mount instead: the host checkout at
+`/home/japa/japaconnect/.jeos` is mounted at `/app/.jeos` for both staging
+and production, and each app's post-deployment command is
+`/app/japa-migrate && /app/japa-jeos-indexer`. This is deliberately a host
+operational fallback, not a replacement for the immutable-image design —
+the corpus is private and must not be copied into the public application
+repository. If the checkout moves, update both Coolify directory mounts or
+configure `JEOS_SUBMODULE_TOKEN` and remove the fallback.
 
 ### The CI registry path: direct edge on `registry-ci.japa.to:5443`
 
