@@ -285,3 +285,173 @@ describe('generated frontmatter block', () => {
 		expect(fm.title).toBe('C:\\new "quoted" path');
 	});
 });
+
+describe('intel prompt block (spec 2026-12-14-studio-intel-workflow)', () => {
+	const lookups: PromptLookups = {
+		contentTypeName: 'Guide',
+		guideCategoryName: '',
+		personaName: 'Test Persona',
+		voiceName: '',
+		spaceName: ''
+	};
+
+	function intelValues(overrides: Partial<PromptFormValues['intel'] & object> = {}): PromptFormValues {
+		const values = structuredClone(DEFAULT_PROMPT_VALUES);
+		values.title = 'Scholarship X in Canada';
+		values.content_type = 'guide';
+		values.intel = {
+			record_id: 'rec-1',
+			entity_type: 'scholarship',
+			record_status: 'published',
+			extraction_json: JSON.stringify({ amount: { value: '$10,000' }, deadline: { value: '2026-03-01' } }, null, 2),
+			extraction_field_count: 2,
+			extraction_truncated: false,
+			target_content_id: '',
+			target_content_title: '',
+			mode: 'create',
+			source_url: 'https://example.edu/scholarship-x',
+			extracted_at: '2026-01-01T00:00:00Z',
+			...overrides
+		};
+		return values;
+	}
+
+	it('injects the ground-truth block when an intel record is selected', () => {
+		const out = buildPrompt(intelValues(), lookups);
+		expect(out).toContain('## Ground truth — structured intel data (entity: scholarship)');
+		expect(out).toContain('Never use');
+		expect(out).toContain('training-data memory');
+		expect(out).toContain('https://example.edu/scholarship-x');
+	});
+
+	it('instructs refresh tasks to correct figures and ask for the body', () => {
+		const out = buildPrompt(intelValues({ mode: 'refresh', target_content_id: 'c-1' }), lookups);
+		expect(out).toContain('Rewrite the existing article so every figure');
+		expect(out).toContain('ask the user to paste it');
+		// The generic "write a new article" instruction must not contradict
+		// the refresh task.
+		expect(out).not.toContain('Write a new article on the topic.');
+	});
+
+	it('frames create tasks as grounded generation', () => {
+		const out = buildPrompt(intelValues({ mode: 'create' }), lookups);
+		expect(out).toContain('Write a new article grounded in this data.');
+	});
+
+	it('omits the block entirely in freeform mode', () => {
+		const values = structuredClone(DEFAULT_PROMPT_VALUES);
+		values.title = 'Plain article';
+		const out = buildPrompt(values, lookups);
+		expect(out).not.toContain('Ground truth');
+		expect(out).not.toContain('_ai_provenance');
+	});
+
+	it('embeds _ai_provenance in the frontmatter field_values', () => {
+		const out = buildPrompt(intelValues({ mode: 'refresh', target_content_id: 'c-9' }), lookups);
+		expect(out).toContain('_ai_provenance');
+		expect(out).toContain('intel_record_id');
+		expect(out).toContain('rec-1');
+		expect(out).toContain('previous_content_id');
+		expect(out).toContain('studio_web_external');
+	});
+
+	it('marks empty extractions instead of fabricating data', () => {
+		const out = buildPrompt(intelValues({ extraction_field_count: 0, extraction_json: '{}' }), lookups);
+		expect(out).toContain('no structured extraction yet');
+	});
+
+	it('notes truncation when the extraction exceeds the cap', () => {
+		const out = buildPrompt(intelValues({ extraction_truncated: true }), lookups);
+		expect(out).toContain('truncated');
+	});
+});
+
+describe('prepareExtractionInjection', () => {
+	it('unwraps canonical extraction triples to their values', async () => {
+		const { prepareExtractionInjection } = await import('./prompt');
+		const triples = {
+			amount: { value: 10000, confidence: 0.9, evidence: 'states amount' },
+			deadline: { value: '2026-03-01', confidence: 0.8, evidence: 'states deadline' }
+		};
+		const prep = prepareExtractionInjection(triples);
+		const parsed = JSON.parse(prep.json);
+		expect(parsed.amount).toBe(10000);
+		expect(parsed.deadline).toBe('2026-03-01');
+		expect(prep.truncated).toBe(false);
+		expect(prep.fieldCount).toBe(2);
+	});
+
+	it('passes flat legacy extraction through unchanged', async () => {
+		const { prepareExtractionInjection } = await import('./prompt');
+		const prep = prepareExtractionInjection({ title: 'Flat', amount: 5000 });
+		const parsed = JSON.parse(prep.json);
+		expect(parsed.title).toBe('Flat');
+		expect(parsed.amount).toBe(5000);
+	});
+
+	it('returns empty object shape for non-object extraction', async () => {
+		const { prepareExtractionInjection } = await import('./prompt');
+		expect(prepareExtractionInjection(null).json).toBe('{}');
+		expect(prepareExtractionInjection([1, 2]).fieldCount).toBe(0);
+	});
+
+	it('truncates oversize extractions with a note, preferring non-null keys', async () => {
+		const { prepareExtractionInjection, INTEL_EXTRACTION_CAP } = await import('./prompt');
+		const big: Record<string, unknown> = {};
+		for (let i = 0; i < 200; i++) {
+			big[`field_${i}`] = { value: 'x'.repeat(200), confidence: 0.5, evidence: 'e' };
+		}
+		const prep = prepareExtractionInjection(big);
+		expect(prep.truncated).toBe(true);
+		expect(prep.json.length).toBeLessThanOrEqual(INTEL_EXTRACTION_CAP + 200);
+		const parsed = JSON.parse(prep.json);
+		expect(parsed._truncated).toBeTruthy();
+	});
+});
+
+describe('intelProvenance', () => {
+	it('builds the canonical-shape provenance for refresh mode', async () => {
+		const { intelProvenance } = await import('./prompt');
+		const values = structuredClone(DEFAULT_PROMPT_VALUES);
+		values.intel = {
+			record_id: 'rec-7',
+			entity_type: 'scholarship',
+			record_status: 'published',
+			extraction_json: '{}',
+			extraction_field_count: 0,
+			extraction_truncated: false,
+			target_content_id: 'content-9',
+			target_content_title: '',
+			mode: 'refresh',
+			source_url: '',
+			extracted_at: '2026-01-02T00:00:00Z'
+		};
+		const prov = intelProvenance(values)!;
+		expect(prov.ai_generated).toBe(true);
+		expect(prov.source).toBe('studio_web_external');
+		expect(prov.intel_record_id).toBe('rec-7');
+		expect(prov.previous_content_id).toBe('content-9');
+		expect(prov.extracted_at).toBe('2026-01-02T00:00:00Z');
+	});
+
+	it('omits previous_content_id in create mode and returns null in freeform', async () => {
+		const { intelProvenance } = await import('./prompt');
+		const values = structuredClone(DEFAULT_PROMPT_VALUES);
+		values.intel = {
+			record_id: 'rec-8',
+			entity_type: 'policy',
+			record_status: 'extracted',
+			extraction_json: '{}',
+			extraction_field_count: 0,
+			extraction_truncated: false,
+			target_content_id: 'should-not-appear',
+			target_content_title: '',
+			mode: 'create',
+			source_url: '',
+			extracted_at: ''
+		};
+		const prov = intelProvenance(values)!;
+		expect(prov.previous_content_id).toBeUndefined();
+		expect(intelProvenance(structuredClone(DEFAULT_PROMPT_VALUES))).toBeNull();
+	});
+});

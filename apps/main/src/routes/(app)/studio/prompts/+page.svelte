@@ -9,6 +9,7 @@
 	import PromptBuilder from '#lib/components/studio/PromptBuilder.svelte';
 	import PromptRightPanel from '#lib/components/studio/PromptRightPanel.svelte';
 	import ImportPanel from '#lib/components/studio/ImportPanel.svelte';
+	import IntelWorkflow from '#lib/components/studio/intel/IntelWorkflow.svelte';
 	import { loadStudioDefaults } from '#lib/studio/defaults.js';
 	import { studioMobile, resetStudioMobileBridge } from '#lib/studio/mobileView.svelte.js';
 	import {
@@ -21,6 +22,18 @@
 	let { data }: { data: PageData } = $props();
 
 	let values = $state<PromptFormValues>(structuredClone(DEFAULT_PROMPT_VALUES));
+
+	// Spec 2026-12-14-studio-intel-workflow.md — the tab bar switches between
+	// the freeform builder and the intel-grounded workflow. Switching back to
+	// freeform clears values.intel so a stale record cannot silently leak
+	// into an unrelated prompt.
+	let activeTab = $state<'freeform' | 'intel'>('freeform');
+	function selectTab(tab: 'freeform' | 'intel') {
+		activeTab = tab;
+		if (tab === 'freeform' && values.intel) {
+			values = { ...values, intel: null };
+		}
+	}
 
 	// Local reactive copy of the spaces list — SpaceSelector appends a newly
 	// created space via bind:, and load data is not a valid binding target.
@@ -88,8 +101,37 @@
 	</div>
 {/if}
 
+{#if data.canIntel}
+	<div class="studio-tabbar" role="tablist">
+		<button
+			type="button"
+			role="tab"
+			aria-selected={activeTab === 'freeform'}
+			class:active={activeTab === 'freeform'}
+			onclick={() => selectTab('freeform')}
+		>
+			{t('studio.prompts.tab_freeform', 'Freeform')}
+		</button>
+		<button
+			type="button"
+			role="tab"
+			aria-selected={activeTab === 'intel'}
+			class:active={activeTab === 'intel'}
+			onclick={() => selectTab('intel')}
+		>
+			{t('studio.prompts.tab_intel', 'From Intel')}
+		</button>
+	</div>
+{/if}
+
 <div class="composer-grid" data-mobile-section={studioMobile.section}>
 	<div class="composer-main">
+		{#if activeTab === 'intel' && data.canIntel}
+			<IntelWorkflow
+				intel={values.intel}
+				onChange={(intel) => (values = { ...values, intel })}
+			/>
+		{/if}
 		<PromptBuilder
 			bind:values
 			contentTypes={data.contentTypes}
@@ -107,6 +149,7 @@
 			statusOptions={data.statusOptions}
 			{canSkipHitl}
 			{contentMinLength}
+			intel={activeTab === 'intel' ? values.intel : null}
 		/>
 	</div>
 
@@ -128,6 +171,34 @@
 </div>
 
 <style>
+	.studio-tabbar {
+		display: flex;
+		gap: 0.25rem;
+		margin-bottom: 1rem;
+		border-bottom: 1px solid var(--color-border);
+	}
+
+	.studio-tabbar button {
+		border: none;
+		background: none;
+		padding: 0.5rem 1rem;
+		font-size: 0.875rem;
+		color: var(--color-muted);
+		cursor: pointer;
+		border-bottom: 2px solid transparent;
+		margin-bottom: -1px;
+	}
+
+	.studio-tabbar button:hover {
+		color: var(--color-text);
+	}
+
+	.studio-tabbar button.active {
+		color: var(--color-text);
+		font-weight: 600;
+		border-bottom-color: var(--color-primary);
+	}
+
 	.lookup-warning {
 		margin-bottom: 1rem;
 		border: 1px solid var(--color-border);

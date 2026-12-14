@@ -81,9 +81,11 @@ export const load: PageServerLoad = async (event) => {
 		return undefined;
 	};
 
-	const canPersona =
-		permsRes.status === 'fulfilled' &&
-		(permsRes.value?.permissions ?? []).includes('persona.view');
+	const perms = permsRes.status === 'fulfilled' ? (permsRes.value?.permissions ?? []) : [];
+	const canPersona = perms.includes('persona.view');
+	// From Intel tab gate (spec 2026-12-14-studio-intel-workflow.md §3) — the
+	// record picker reads GET /intel/records, which requires intel.review.view.
+	const canIntel = perms.includes('*') || perms.includes('intel.review.view');
 	if (permsRes.status !== 'fulfilled') lookupWarnings.push('permissions');
 
 	let voices: VoiceOption[] = [];
@@ -111,6 +113,7 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	return {
+		canIntel,
 		contentTypes: settled(typesRes, 'content types')?.items ?? [],
 		spaces: settled(spacesRes, 'spaces')?.items ?? [],
 		drafts: settled(draftsRes, 'drafts')?.items ?? [],
@@ -274,6 +277,31 @@ export const actions: Actions = {
 		// exists, so an error result would invite a retry that duplicates it.
 		// Collect them as warnings the UI surfaces instead.
 		const warnings: string[] = [];
+		// From-Intel provenance merge (spec 2026-12-14-studio-intel-workflow.md
+		// §4): when the payload carries _ai_provenance inside field_values on an
+		// update, merge over the target's existing provenance keys instead of
+		// replacing the object — every key already present survives, so the
+		// regeneration history across canonical and external paths accretes
+		// rather than clobbering itself.
+		if (contentId && payload.field_values && typeof payload.field_values === 'object') {
+			const fv = payload.field_values as Record<string, unknown>;
+			const incoming = fv._ai_provenance;
+			if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+				try {
+					const existing = await apiGet<ContentRecord>(ctx, `/me/content/${contentId}`);
+					const existingFv = (existing as unknown as Record<string, unknown>)?.field_values as Record<string, unknown> | undefined;
+					const existingProv = existingFv?._ai_provenance;
+					if (existingProv && typeof existingProv === 'object' && !Array.isArray(existingProv)) {
+						fv._ai_provenance = { ...(existingProv as Record<string, unknown>), ...(incoming as Record<string, unknown>) };
+					}
+				} catch {
+					// Best-effort merge — a provenance lookup failure must not block
+					// the save; the incoming provenance still lands.
+					warnings.push('provenance_merge_failed');
+				}
+			}
+		}
+
 		try {
 			let content: ContentRecord;
 			if (contentId) {

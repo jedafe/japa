@@ -31,9 +31,19 @@
 		/** system_settings content.min_length — the same floor the API
 		 *  enforces server-side; falls back to the validator default. */
 		contentMinLength?: number;
+		/** From-Intel workflow state (spec 2026-12-14-studio-intel-workflow.md
+		 *  §4) — drives the refresh-target content_id injection and the
+		 *  _ai_provenance keys merged into field_values on save. */
+		intel?: {
+			record_id: string;
+			entity_type: string;
+			target_content_id: string;
+			mode: 'refresh' | 'create';
+			extracted_at: string;
+		} | null;
 	}
 
-	let { contentTypes, spaces, drafts, visibilityOptions, statusOptions, canSkipHitl = false, contentMinLength }: Props = $props();
+	let { contentTypes, spaces, drafts, visibilityOptions, statusOptions, canSkipHitl = false, contentMinLength, intel = null }: Props = $props();
 
 	let raw = $state('');
 	let parsed = $state(false);
@@ -138,6 +148,35 @@
 	function payloadJson(): string {
 		const payload: Record<string, unknown> = { ...fm, body };
 		if (conflictingDraft) payload.content_id = conflictingDraft.id;
+		// From-Intel (spec 2026-12-14 §4): refresh mode saves against the
+		// picked target regardless of slug matching, and the provenance keys
+		// merge into field_values — belt-and-braces for agents that dropped
+		// the frontmatter _ai_provenance block the prompt asked for.
+		if (intel?.record_id) {
+			if (intel.mode === 'refresh' && intel.target_content_id) {
+				payload.content_id = intel.target_content_id;
+			}
+			const fv = { ...((payload.field_values as Record<string, unknown>) ?? {}) };
+			const existing = (fv._ai_provenance && typeof fv._ai_provenance === 'object' && !Array.isArray(fv._ai_provenance))
+				? (fv._ai_provenance as Record<string, unknown>)
+				: {};
+			// Agent-emitted keys (ai_model etc.) survive as additional detail;
+			// the workflow-owned linkage keys always win — a hallucinated or
+			// stale intel_record_id in the generated frontmatter must not
+			// re-link the article to the wrong record.
+			fv._ai_provenance = {
+				...existing,
+				ai_generated: true,
+				source: 'studio_web_external',
+				intel_record_id: intel.record_id,
+				entity_type: intel.entity_type,
+				...(intel.mode === 'refresh' && intel.target_content_id
+					? { previous_content_id: intel.target_content_id }
+					: {}),
+				...(intel.extracted_at ? { extracted_at: intel.extracted_at } : {})
+			};
+			payload.field_values = fv;
+		}
 		if (highStakes && (str('status') === 'published' || str('status') === 'scheduled')) {
 			payload.status = 'in_review';
 		}

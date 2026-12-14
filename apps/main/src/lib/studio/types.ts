@@ -70,6 +70,31 @@ export type PromptTone =
 	| 'casual';
 export type HumanizeLevel = 'off' | 'light' | 'medium' | 'heavy';
 
+// Intel workflow state (spec 2026-12-14-studio-intel-workflow.md). Populated
+// when the operator picks an intel record in the From Intel tab — drives the
+// ground-truth prompt block, the refresh/create task framing, and the
+// _ai_provenance merge on import save.
+export interface IntelWorkflowValues {
+	/** intel_records.id of the selected record. */
+	record_id: string;
+	entity_type: string;
+	record_status: string;
+	/** Pretty-printed extraction JSON for prompt injection (post-truncation). */
+	extraction_json: string;
+	/** Count of top-level extraction fields — for the summary card. */
+	extraction_field_count: number;
+	/** True when the extraction JSON was over the injection cap and the
+	 *  prompt carries the truncation note. */
+	extraction_truncated: boolean;
+	/** Refresh target contents.id — empty in create mode. */
+	target_content_id: string;
+	target_content_title: string;
+	mode: 'refresh' | 'create';
+	/** Canonical source URL the record was extracted from (may be empty). */
+	source_url: string;
+	extracted_at: string;
+}
+
 // Contract: voice_id resolves to a shared persona voice (voice_prompt) for the prompt.
 // tone is an inline prompt instruction ("Tone Variant") and is independent of voice_id;
 // it is not persisted in frontmatter; voice_id is written to frontmatter in operator mode.
@@ -119,6 +144,8 @@ export interface PromptFormValues {
 	 * POST /series/{id}/posts on save, matching the composer). */
 	series_id: string;
 	field_values: Record<string, string>;
+	/** From-Intel workflow state — null in freeform mode. */
+	intel: IntelWorkflowValues | null;
 }
 
 export const DEFAULT_PROMPT_VALUES: PromptFormValues = {
@@ -163,7 +190,8 @@ export const DEFAULT_PROMPT_VALUES: PromptFormValues = {
 	header_image_id: '',
 	featured_image_id: '',
 	series_id: '',
-	field_values: {}
+	field_values: {},
+	intel: null
 };
 
 /**

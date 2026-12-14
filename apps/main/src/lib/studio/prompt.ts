@@ -133,6 +133,129 @@ function categoryFieldsInstruction(fields: CustomFieldDef[], categoryName: strin
 	return `Category custom fields — the "${categoryName}" guide category defines these extra fields. Include every key inside field_values in the frontmatter below; required fields must have a non-empty value:\n${lines.join('\n')}\n\n`;
 }
 
+/**
+ * Extraction-injection cap for the intel ground-truth block (spec
+ * 2026-12-14-studio-intel-workflow.md §3) — beyond this the workflow
+ * truncates to the schema-required keys first and marks the prompt with
+ * the truncation note rather than silently dropping data.
+ */
+export const INTEL_EXTRACTION_CAP = 12_000;
+
+/**
+ * Prepare the extraction JSON for prompt injection: pretty-printed, capped
+ * at INTEL_EXTRACTION_CAP. When over cap the keys most relevant per the
+ * entity type — approximated by the keys already carrying non-null values,
+ * since those are the data the pipeline actually extracted — survive, and
+ * the caller marks the prompt with the truncation note. Never silently
+ * drops: the note is part of the contract.
+ */
+export function prepareExtractionInjection(extracted: unknown): { json: string; truncated: boolean; fieldCount: number } {
+	if (extracted == null || typeof extracted !== 'object' || Array.isArray(extracted)) {
+		return { json: '{}', truncated: false, fieldCount: 0 };
+	}
+	const entries = Object.entries(extracted as Record<string, unknown>);
+	const fieldCount = entries.length;
+
+	// Flatten to the value-only projection — the prompt needs the data, not
+	// the per-field confidence/evidence scaffolding. Canonical triples
+	// ({value, confidence, evidence}) unwrap to their value; flat legacy
+	// entries pass through unchanged.
+	const projected: Record<string, unknown> = {};
+	for (const [k, v] of entries) {
+		if (v !== null && typeof v === 'object' && !Array.isArray(v) && 'value' in (v as Record<string, unknown>)) {
+			projected[k] = (v as Record<string, unknown>).value;
+		} else {
+			projected[k] = v;
+		}
+	}
+
+	const full = JSON.stringify(projected, null, 2);
+	if (full.length <= INTEL_EXTRACTION_CAP) {
+		return { json: full, truncated: false, fieldCount };
+	}
+
+	// Over cap: keep non-null-valued keys first (they carry the facts), then
+	// fill with null-valued keys until the cap. Always terminate with the
+	// truncation note inside the JSON comment-style key so a conforming
+	// agent sees it in-context.
+	const nonNull = entries.filter(([k]) => projected[k] != null);
+	const nullish = entries.filter(([k]) => projected[k] == null);
+	const kept: Record<string, unknown> = {};
+	let size = 2;
+	for (const [k] of [...nonNull, ...nullish]) {
+		const piece = JSON.stringify(k) + ': ' + JSON.stringify(projected[k]);
+		if (size + piece.length + 200 > INTEL_EXTRACTION_CAP) break;
+		kept[k] = projected[k];
+		size += piece.length + 2;
+	}
+	kept['_truncated'] = `extraction exceeds prompt cap — ${fieldCount - Object.keys(kept).length + 1} fields omitted; fetch the record for the full data`;
+	return { json: JSON.stringify(kept, null, 2), truncated: true, fieldCount };
+}
+
+/**
+ * The ground-truth + task block injected into the prompt when an intel
+ * record is selected (spec §3 "The intel prompt block").
+ */
+function intelPromptBlock(values: PromptFormValues): string {
+	const intel = values.intel;
+	if (!intel?.record_id) return '';
+
+	const emptyData = intel.extraction_field_count === 0;
+	const dataSection = emptyData
+		? `(no structured extraction yet — the record is a stub awaiting extraction; use the source URL below as your primary source and mark unverifiable claims for human review)`
+		: intel.extraction_json;
+
+	const sourceLine = intel.source_url ? `Source URL: ${intel.source_url}
+` : '';
+
+	const task = intel.mode === 'refresh'
+		? `Rewrite the existing article so every figure, date, deadline, fee, and eligibility rule matches the data above; correct anything the current text gets wrong. Preserve the structure and voice unless they conflict with accuracy. The current article body is not inlined here — if it has not been provided to you, ask the user to paste it before writing.`
+		: `Write a new article grounded in this data.`;
+
+	return `## Ground truth — structured intel data (entity: ${intel.entity_type})
+
+The JSON below is the authoritative, freshly-extracted data for this article.
+Every fact, figure, date, deadline, fee, and eligibility rule in your output
+MUST come from this data or from the source URL cited inside it. Never use
+training-data memory for facts that this data contradicts or omits — if a
+needed fact is absent, omit the claim or mark it explicitly for human
+verification.
+
+${sourceLine}\`\`\`json
+${dataSection}
+\`\`\`
+${intel.extraction_truncated ? '\nNote: the extraction was truncated to fit this prompt — fetch the full record before relying on fields not shown.\n' : ''}
+## Task
+
+${task}
+
+`;
+}
+
+/**
+ * The provenance object the import path merges into field_values (spec §4)
+ * — deliberately the same shape family content.regenerate_from_source
+ * writes so downstream freshness/reverify tooling cannot tell the paths
+ * apart.
+ */
+export function intelProvenance(values: PromptFormValues): Record<string, unknown> | null {
+	const intel = values.intel;
+	if (!intel?.record_id) return null;
+	const provenance: Record<string, unknown> = {
+		ai_generated: true,
+		source: 'studio_web_external',
+		intel_record_id: intel.record_id,
+		entity_type: intel.entity_type
+	};
+	if (intel.mode === 'refresh' && intel.target_content_id) {
+		provenance.previous_content_id = intel.target_content_id;
+	}
+	if (intel.extracted_at) {
+		provenance.extracted_at = intel.extracted_at;
+	}
+	return provenance;
+}
+
 export function buildPrompt(
 	values: PromptFormValues,
 	lookups: PromptLookups,
@@ -188,6 +311,18 @@ export function buildPrompt(
 			? ''
 			: `Write in a way that sounds ${values.humanize_level === 'heavy' ? 'very ' : ''}natural and human. Avoid obvious AI phrasing and generic filler.`;
 
+	const intelModeInstruction: Record<string, string> | null = values.intel?.record_id
+		? {
+				generate:
+					values.intel.mode === 'refresh'
+						? `Rewrite the article and save it to ${filePath}.`
+						: `Write the article grounded in the intel data. Save it to ${filePath}.`,
+				improve: `Improve the existing article at ${filePath}. Keep the same frontmatter unless instructed otherwise, and rewrite the body for clarity, flow, and accuracy.`,
+				extend: `Expand the existing article at ${filePath}. Add depth, new sections, and updated information while keeping the existing frontmatter unless it needs correction.`,
+				shorten: `Shorten the existing article at ${filePath}. Preserve the key points and frontmatter, but make it more concise.`
+			}
+		: null;
+
 	const modeInstruction: Record<string, string> = {
 		generate: `Write a new article on the topic. Save it to ${filePath}.`,
 		improve: `Improve the existing article at ${filePath}. Keep the same frontmatter unless instructed otherwise, and rewrite the body for clarity, flow, and accuracy.`,
@@ -218,6 +353,24 @@ export function buildPrompt(
 		lookups.guideCategoryName || values.guide_category
 	);
 
+	// From-Intel provenance (spec 2026-12-14 §4) — the generated frontmatter
+	// carries the _ai_provenance keys inside field_values so a conforming
+	// agent emits them; the import merge is belt-and-braces for agents that
+	// drop them.
+	const provenance = intelProvenance(values);
+	const fieldValuesYamlBlock = (() => {
+		const base = categoryFieldValuesYaml(categoryFields, values.field_values);
+		if (!provenance) return base;
+		const merged: Record<string, unknown> = { ...values.field_values };
+		for (const f of categoryFields) merged[f.key] = merged[f.key] ?? '';
+		merged._ai_provenance = provenance;
+		const dumped = yaml.dump(merged, { lineWidth: -1, indent: 2 }).trim();
+		return `field_values:\n${dumped
+			.split('\n')
+			.map((line) => `    ${line}`)
+			.join('\n')}\n`;
+	})();
+
 	return `${authorBlock}
 
 Topic: ${topicLine || '(not provided)'}
@@ -227,9 +380,9 @@ Tone variant: ${values.tone}
 Voice: ${lookups.voiceName || '(not selected)'}
 Humanize: ${values.humanize_level}
 ${constraints.length > 0 ? `${constraints.join('\n')}\n` : ''}${frameworkInstruction ? `${frameworkInstruction}\n` : ''}
-${modeInstruction[values.mode]}
+${(intelModeInstruction ?? modeInstruction)[values.mode]}
 
-Structure and content rules:
+${intelPromptBlock(values)}Structure and content rules:
 - Use Markdown. H1 for the title, H2 for each major section.
 ${structuralParts.map((p) => `- ${p}`).join('\n')}
 ${linkInstructions.map((p) => `- ${p}`).join('\n')}
@@ -252,7 +405,7 @@ ${frontmatterLine('series_id', values.series_id)}
 ${isMember ? '' : frontmatterLine('persona_id', values.persona_id) + (values.persona_id ? '\n' : '')}${isMember ? '' : frontmatterLine('voice_id', values.voice_id) + (values.voice_id ? '\n' : '')}${frontmatterLine('status', status)}
 ${frontmatterLine('visibility', values.visibility)}
 ${publishAt}${tagsYaml}
-${categoryFieldValuesYaml(categoryFields, values.field_values)}${frontmatterLine('header_image_id', values.header_image_id)}
+${fieldValuesYamlBlock}${frontmatterLine('header_image_id', values.header_image_id)}
 ${frontmatterLine('featured_image_id', values.featured_image_id)}
 ${frontmatterLine('meta_title', values.meta_title)}
 ${frontmatterLine('meta_description', values.meta_description)}
