@@ -845,6 +845,11 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			"meta_title", "meta_description", "og_image_url",
 			"seo_indexable", "featured_image_id", "visibility",
 		},
+		"content.create_draft": {
+			"title", "body", "content_type", "author_id", "geo_space_id",
+			"space_id", "organization_id", "publish_at", "guide_category",
+			"tags", "field_values", "original_prompt", "ai_persona_id",
+		},
 		"content.update": {
 			"content_id", "meta_title", "meta_description", "og_image_url",
 			"seo_indexable", "featured_image_id", "visibility",
