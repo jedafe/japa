@@ -12,7 +12,7 @@ SET config = jsonb_set(
         config,
         '{parameters,properties,sort_order}',
         '{"type":"integer","description":"Release ordering position (lower sorts earlier)"}'::jsonb,
-        false
+        true
     ),
     updated_at = now()
 WHERE name IN ('roadmap.release.create', 'roadmap.release.update');

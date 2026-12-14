@@ -14,7 +14,7 @@ SET config = jsonb_set(
         config,
         '{parameters,properties,release_id}',
         '{"type":"string","description":"Release UUID to attach (shipped items only); empty string on update detaches the item from its release"}'::jsonb,
-        false
+        true
     ),
     updated_at = now()
 WHERE name IN ('roadmap.item.create', 'roadmap.item.update');

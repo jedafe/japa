@@ -391,17 +391,104 @@ func whereNames(where string) []string {
 	return nil
 }
 
-func applyConfigPatch(cfg map[string]any, path []string, value any) {
+type jsonbSetAssignment struct {
+	path          []string
+	rawExpr       string
+	createMissing bool
+}
+
+var jsonbSetPrefixRe = regexp.MustCompile(`(?is)^config\s*=\s*jsonb_set\(\s*`)
+
+// parseJsonbSetAssignment parses the supported jsonb_set assignment form
+// using the same string/parenthesis-aware lexer as the surrounding SQL
+// replay. A regular expression cannot separate the replacement expression
+// from the optional create_missing boolean reliably: a non-greedy capture
+// can absorb the boolean into the JSON expression, silently replaying a
+// production no-op as if it had created the key.
+func parseJsonbSetAssignment(assign string) (jsonbSetAssignment, bool) {
+	var out jsonbSetAssignment
+
+	loc := jsonbSetPrefixRe.FindStringIndex(assign)
+	if loc == nil || loc[0] != 0 {
+		return out, false
+	}
+
+	// The prefix regexp consumes the opening parenthesis. Scan to its
+	// matching close while honoring Postgres string literals.
+	depth := 1
+	start := loc[1]
+	end := -1
+	for i := start; i < len(assign); i++ {
+		switch assign[i] {
+		case '\'':
+			_, ni := scanPGString(assign, i)
+			i = ni - 1
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				end = i
+			}
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 || strings.TrimSpace(assign[end+1:]) != "" {
+		return out, false
+	}
+
+	parts := splitTopLevelCommas(assign[start:end])
+	if len(parts) != 3 && len(parts) != 4 {
+		return out, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(parts[0]), "config") {
+		return out, false
+	}
+
+	pathText := strings.TrimSpace(unquote(parts[1]))
+	if len(pathText) < 2 || pathText[0] != '{' || pathText[len(pathText)-1] != '}' {
+		return out, false
+	}
+	pathText = pathText[1 : len(pathText)-1]
+	for _, part := range strings.Split(pathText, ",") {
+		out.path = append(out.path, strings.TrimSpace(part))
+	}
+
+	out.rawExpr = strings.TrimSpace(parts[2])
+	out.createMissing = true
+	if len(parts) == 4 {
+		switch strings.ToLower(strings.TrimSpace(parts[3])) {
+		case "true":
+			out.createMissing = true
+		case "false":
+			out.createMissing = false
+		default:
+			return out, false
+		}
+	}
+
+	return out, true
+}
+
+func applyConfigPatch(cfg map[string]any, path []string, value any, createMissing bool) {
 	if len(path) == 1 {
+		if !createMissing {
+			if _, ok := cfg[path[0]]; !ok {
+				return
+			}
+		}
 		cfg[path[0]] = value
 		return
 	}
-	next, _ := cfg[path[0]].(map[string]any)
-	if next == nil {
-		next = map[string]any{}
-		cfg[path[0]] = next
+	next, ok := cfg[path[0]].(map[string]any)
+	if !ok {
+		// PostgreSQL jsonb_set never creates missing intermediate path
+		// elements, even when create_missing is true.
+		return
 	}
-	applyConfigPatch(next, path[1:], value)
+	applyConfigPatch(next, path[1:], value, createMissing)
 }
 
 func mergeConfig(cfg map[string]any, patch map[string]any) {
@@ -411,13 +498,12 @@ func mergeConfig(cfg map[string]any, patch map[string]any) {
 }
 
 var (
-	whereRe    = regexp.MustCompile(`\sWHERE\s`)
-	jsonbSetRe = regexp.MustCompile(`(?is)^config\s*=\s*jsonb_set\(\s*config\s*,\s*'\{([^}]*)\}'\s*,\s*(.+?)(\s*,\s*(true|false))?$`)
-	mergeRe    = regexp.MustCompile(`(?is)^config\s*=\s*config\s*\|\|\s*(.+)$`)
-	replaceRe  = regexp.MustCompile(`(?is)^config\s*=\s*'(.*)$`)
-	enabledRe  = regexp.MustCompile(`(?is)^is_enabled\s*=\s*(true|false)$`)
-	permRe     = regexp.MustCompile(`(?is)^required_permission\s*=\s*(.+)$`)
-	ignoredRe  = regexp.MustCompile(`(?is)^(updated_at|description|category)\s*=`)
+	whereRe   = regexp.MustCompile(`\sWHERE\s`)
+	mergeRe   = regexp.MustCompile(`(?is)^config\s*=\s*config\s*\|\|\s*(.+)$`)
+	replaceRe = regexp.MustCompile(`(?is)^config\s*=\s*'(.*)$`)
+	enabledRe = regexp.MustCompile(`(?is)^is_enabled\s*=\s*(true|false)$`)
+	permRe    = regexp.MustCompile(`(?is)^required_permission\s*=\s*(.+)$`)
+	ignoredRe = regexp.MustCompile(`(?is)^(updated_at|description|category)\s*=`)
 )
 
 // applyUpdate applies one UPDATE statement's assignments to the replayed
@@ -464,6 +550,7 @@ func applyUpdate(cat *replayedCatalog, stmt string) bool {
 
 	for _, assign := range splitTopLevelCommas(setClause) {
 		assign = strings.TrimSpace(assign)
+		jsonbSet, isJSONBSet := parseJsonbSetAssignment(assign)
 		switch {
 		case ignoredRe.MatchString(assign):
 			// description/category/updated_at — no contract impact
@@ -486,13 +573,10 @@ func applyUpdate(cat *replayedCatalog, stmt string) bool {
 					}
 				}
 			}
-		case jsonbSetRe.MatchString(assign):
-			mm := jsonbSetRe.FindStringSubmatch(assign)
-			path := strings.Split(mm[1], ",")
-			for i := range path {
-				path[i] = strings.TrimSpace(path[i])
-			}
-			rawExpr := strings.TrimSpace(mm[2])
+		case isJSONBSet:
+			createMissing := jsonbSet.createMissing
+			path := jsonbSet.path
+			rawExpr := jsonbSet.rawExpr
 			toJsonb := false
 			if strings.HasPrefix(strings.ToLower(rawExpr), "to_jsonb(") {
 				// to_jsonb('text'::text) — a JSON string value of the inner literal
@@ -516,7 +600,7 @@ func applyUpdate(cat *replayedCatalog, stmt string) bool {
 			}
 			for _, n := range names {
 				if row, ok := cat.rows[n]; ok {
-					applyConfigPatch(row.config, path, val)
+					applyConfigPatch(row.config, path, val, createMissing)
 				}
 			}
 		case mergeRe.MatchString(assign):
