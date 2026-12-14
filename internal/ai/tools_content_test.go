@@ -388,6 +388,7 @@ func TestContentReadHandler_Success(t *testing.T) {
 				Body:        "body text",
 				Status:      "published",
 				Visibility:  "public",
+				FieldValues: []byte(`{"editorial_key":"value","_ai_provenance":{"ai_generated":true,"source":"studio_web_external"}}`),
 			},
 		},
 		CustomFields: &stubCustomFieldsService{
@@ -414,6 +415,17 @@ func TestContentReadHandler_Success(t *testing.T) {
 	fvs, _ := m["field_values"].([]any)
 	if len(fvs) != 1 {
 		t.Fatalf("expected 1 non-exempt field value, got %d", len(fvs))
+	}
+
+	content, _ := m["content"].(map[string]any)
+	rowFieldValues, _ := content["field_values"].(map[string]any)
+	if rowFieldValues["editorial_key"] != "value" {
+		t.Fatalf("content.field_values editorial_key = %v, want value", rowFieldValues["editorial_key"])
+	}
+
+	provenance, _ := rowFieldValues["_ai_provenance"].(map[string]any)
+	if provenance["ai_generated"] != true || provenance["source"] != "studio_web_external" {
+		t.Fatalf("_ai_provenance = %v, want generated studio_web_external provenance", provenance)
 	}
 }
 

@@ -440,6 +440,16 @@ func ContentReadHandler(deps *ToolDeps) ToolHandler {
 			// On error, fieldValues stays as empty slice — non-fatal.
 		}
 
+		// The row's own contents.field_values bag is distinct from the custom
+		// field service values above: it carries type-specific editorial data and
+		// system provenance such as _ai_provenance. Emit it decoded, mirroring
+		// the REST detail DTO, so agents can perform provenance-aware
+		// read-modify-write cycles. Ref: §103 Content row field-values read parity.
+		rowFieldValues := json.RawMessage(`{}`)
+		if len(content.FieldValues) > 0 && json.Valid(content.FieldValues) {
+			rowFieldValues = json.RawMessage(content.FieldValues)
+		}
+
 		return successToolResult(map[string]any{
 			"content": map[string]any{
 				"id":           uuidString(content.ID),
@@ -454,6 +464,7 @@ func ContentReadHandler(deps *ToolDeps) ToolHandler {
 				"geo_space_id": uuidString(content.GeoSpaceID),
 				"created_at":   timestampString(content.CreatedAt),
 				"updated_at":   timestampString(content.UpdatedAt),
+				"field_values": rowFieldValues,
 				// §103 Content Tagging Agent Tools (2026-12-10) — the
 				// attached taxonomy slugs so verification passes can
 				// check tagging state. Never fails the read.
