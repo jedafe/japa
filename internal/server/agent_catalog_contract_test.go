@@ -872,6 +872,7 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 		"roadmap.release.update":    {"id", "version", "slug", "title", "summary", "body", "surface", "is_esr", "released_at", "eol_at", "sort_order"},
 		"tools.list":                {"category"},
 		"tools.read":                {"tool_type", "tool_id"},
+		"content.campaign.create":   {"prompt", "count", "content_type", "persona_ids", "auto_provision_personas", "auto_assign", "target_space_id", "target_tags", "run_immediately"},
 		"crs.calculate": {
 			"marital_status", "age", "education", "first_language", "clb_first",
 			"clb_second", "french_clb", "canadian_experience_years", "foreign_experience_years",
@@ -896,9 +897,10 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 	}
 
 	requiredPins := map[string][]string{
-		"academy.tracks.update":  {"track_id"},
-		"academy.lessons.update": {"lesson_id"},
-		"tools.read":             {"tool_type", "tool_id"},
+		"academy.tracks.update":   {"track_id"},
+		"academy.lessons.update":  {"lesson_id"},
+		"tools.read":              {"tool_type", "tool_id"},
+		"content.campaign.create": {"prompt", "count"},
 	}
 
 	for name, want := range requiredPins {
