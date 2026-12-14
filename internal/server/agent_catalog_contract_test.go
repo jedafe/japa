@@ -868,6 +868,8 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 		},
 		"wiki.generate_draft":       {"space_slug", "page_slug", "title", "category", "prompt"},
 		"wiki_page.submit_revision": {"space_slug", "page_slug", "content", "ops", "summary"},
+		"roadmap.release.create":    {"version", "slug", "title", "summary", "body", "surface", "is_esr", "released_at", "eol_at", "sort_order", "status"},
+		"roadmap.release.update":    {"id", "version", "slug", "title", "summary", "body", "surface", "is_esr", "released_at", "eol_at", "sort_order"},
 		"tools.list":                {"category"},
 		"tools.read":                {"tool_type", "tool_id"},
 		"crs.calculate": {
