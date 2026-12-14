@@ -652,6 +652,29 @@ func (s *Service) reindexForumThreads() {
 	}
 }
 
+// IndexSpace indexes one active space into content_embeddings using the same
+// text composition and single-entity upsert path as the full reindex sweep.
+// It returns indexed=false when the space has no indexable text. The method is
+// exported for the operator backfill CLI; callers remain responsible for
+// passing active-space refs from ListSpaceIDs.
+func (s *Service) IndexSpace(ctx context.Context, ref ReindexRef, language string) (bool, error) {
+	text, err := s.fetchSpaceText(ctx, ref.ID)
+	if err != nil {
+		return false, fmt.Errorf("fetch space text: %w", err)
+	}
+
+	if text == "" {
+		return false, nil
+	}
+
+	if err := s.IndexEntity(ctx, EntityTypeSpace, ref.ID,
+		ref.Visibility, ref.ID, pgtype.UUID{}, text, language); err != nil {
+		return false, fmt.Errorf("index space entity: %w", err)
+	}
+
+	return true, nil
+}
+
 // reindexSpaces enumerates all active spaces for the platform and re-indexes
 // them into content_embeddings. Fire-and-forget — called in a goroutine from
 // QueueReindex.
@@ -681,23 +704,15 @@ func (s *Service) reindexSpaces() {
 		}
 
 		for _, ref := range ids {
-			text, err := s.fetchSpaceText(ctx, ref.ID)
+			indexed, err := s.IndexSpace(ctx, ref, language)
 			if err != nil {
-				slog.Warn("rag: reindex spaces: fetch failed", "space_id", ref.ID.String(), "error", err)
-				continue
-			}
-
-			if text == "" {
-				continue
-			}
-
-			if err := s.IndexEntity(ctx, EntityTypeSpace, ref.ID,
-				ref.Visibility, ref.ID, pgtype.UUID{}, text, language); err != nil {
 				slog.Warn("rag: reindex spaces: index failed", "space_id", ref.ID.String(), "error", err)
 				continue
 			}
 
-			total++
+			if indexed {
+				total++
+			}
 		}
 
 		offset += batchSize

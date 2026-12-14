@@ -42,7 +42,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-migrat
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-requeue-universities ./cmd/requeue-universities/ && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-bulk-enqueue ./cmd/bulk-enqueue/ && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-reindex ./cmd/reindex/ && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-jeos-indexer ./cmd/jeos-indexer/
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-jeos-indexer ./cmd/jeos-indexer/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-rag-space-backfill ./cmd/rag-space-backfill/
 
 # Package the vendored engineering spec corpus for the §121 spec-doc
 # indexer. CI may not always have submodule credentials; create the package
@@ -73,6 +74,7 @@ COPY --from=builder /japa-requeue-universities /app/japa-requeue-universities
 COPY --from=builder /japa-bulk-enqueue /app/japa-bulk-enqueue
 COPY --from=builder /japa-reindex /app/japa-reindex
 COPY --from=builder /japa-jeos-indexer /app/japa-jeos-indexer
+COPY --from=builder /japa-rag-space-backfill /app/japa-rag-space-backfill
 COPY --from=builder /jeos-package/ /app/.jeos/
 
 # Migration files (FindMigrationsDir resolves ./migrations under WORKDIR)

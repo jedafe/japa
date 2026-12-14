@@ -179,6 +179,23 @@ the corpus is private and must not be copied into the public application
 repository. If the checkout moves, update both Coolify directory mounts or
 configure `JEOS_SUBMODULE_TOKEN` and remove the fallback.
 
+### RAG space backfill
+
+The api image also packages `/app/japa-rag-space-backfill`, the synchronous
+operator backfill for the `space` branch of the RAG corpus (Ref:
+`.jeos/sections/69-rag-knowledge-layer.md`). It is intentionally not part of
+the post-deployment command: a full space corpus can contain ~100k rows and
+the run may take tens of minutes even with the local embedding provider.
+Run it deliberately after deploys or corpus resets, for example:
+
+```sh
+docker exec <api-container> /app/japa-rag-space-backfill -workers 4 -progress-every 1000
+```
+
+Use `-max-entities 25` first for smoke validation. The command upserts
+chunks idempotently and can be rerun safely; individual row failures are
+counted in its final `failed` total.
+
 ### The CI registry path: direct edge on `registry-ci.japa.to:5443`
 
 CI pushes images **directly** to `registry-ci.japa.to:5443` — no SSH
