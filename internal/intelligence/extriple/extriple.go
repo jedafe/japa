@@ -306,6 +306,49 @@ func ParseExternal(raw json.RawMessage) (Extraction, error) {
 // top-level keys only. An unparseable stored payload is treated as empty
 // rather than failing the write — external extraction is the repair path
 // for exactly such rows.
+// IsEmptyExtraction reports whether a stored extracted payload carries no
+// fields at all — the extraction-failure stub shape (spec
+// 2026-12-14-external-intel-extraction.md step 6). Null bytes, empty input,
+// and "{}" all count as empty; an unparseable payload does not (corrupt
+// data must not masquerade as a stub).
+func IsEmptyExtraction(extractedJSON []byte) bool {
+	trimmed := len(extractedJSON) == 0 || string(extractedJSON) == "null"
+	if trimmed {
+		return true
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(extractedJSON, &fields); err != nil {
+		return false
+	}
+
+	return len(fields) == 0
+}
+
+// HasNonNullValue reports whether a stored extracted payload carries at
+// least one triple-shaped field with a non-null value — "real extraction
+// data" in the sense of the external-extraction spec's advancement rule.
+// An all-null submission is honest nothing-to-extract signal, not data.
+func HasNonNullValue(extractedJSON []byte) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(extractedJSON, &fields); err != nil {
+		return false
+	}
+
+	for _, rawField := range fields {
+		var fe Triple
+		if err := json.Unmarshal(rawField, &fe); err != nil {
+			continue
+		}
+
+		if fe.Value != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
 func MergeExtracted(stored []byte, submitted Extraction) ([]byte, error) {
 	merged := make(map[string]json.RawMessage)
 	if len(stored) > 0 {

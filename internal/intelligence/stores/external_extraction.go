@@ -44,7 +44,8 @@ var externalExtractionTargetStatuses = map[string]bool{
 //   - record locked FOR UPDATE — serializes against concurrent review edits
 //   - status contract enforced (ErrIntelRecordTerminal)
 //   - per-field merge: submitted fields overwrite, absent fields preserved
-//   - review_required records advance to extracted (the stub-repair path)
+//   - review_required stubs advance to extracted only when the merged
+//     payload carries real data (spec step 6)
 //   - confidence_overall recomputed across the merged payload
 //   - intel_review_log row written action='edit' — same action the human
 //     review-edit path uses, because external extraction IS a review edit
@@ -73,8 +74,15 @@ func (s *Store) ApplyExternalExtraction(ctx context.Context, recordID, actorUser
 			return fmt.Errorf("stores: merge extraction: %w", err)
 		}
 
+		// Spec step 6: advance review_required → extracted only for the
+		// stub-repair case — the record's extraction was empty AND the merged
+		// payload now carries real (non-null) data. A review_required record
+		// with pre-existing extraction was routed to humans deliberately
+		// (e.g. kicked back for correction); advancing it would subvert that
+		// routing. An all-null submission is honest nothing-to-extract
+		// signal, not data — the record keeps its place in the human queue.
 		status := record.Status
-		if status == "review_required" {
+		if status == "review_required" && extriple.IsEmptyExtraction(record.Extracted) && extriple.HasNonNullValue(merged) {
 			status = "extracted"
 		}
 

@@ -179,6 +179,16 @@ the corpus is private and must not be copied into the public application
 repository. If the checkout moves, update both Coolify directory mounts or
 configure `JEOS_SUBMODULE_TOKEN` and remove the fallback.
 
+The bind mount is read-write because Coolify persistent volumes have no
+read-only flag — hardening it to `:ro` is not expressible in
+`local_persistent_volumes`, and hand-editing the generated compose does not
+survive redeploys. This is acceptable because the mount is read-only in
+practice (the indexer only reads; no container code writes `.jeos`) and
+host-side editing/git operations are unaffected either way — but it is one
+more reason the immutable-image design is the proper end state: once the
+corpus is packaged into the image there is no mutable host path to harden
+at all.
+
 ### RAG space backfill
 
 The api image also packages `/app/japa-rag-space-backfill`, the synchronous
