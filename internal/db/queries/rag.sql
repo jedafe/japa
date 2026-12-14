@@ -326,7 +326,7 @@ WHERE entity_type = @entity_type AND entity_id = @entity_id;
 SELECT id, visibility, space_id, author_id FROM contents
 WHERE status = 'published'
  AND deleted_at IS NULL
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- =====================================================================
@@ -342,7 +342,7 @@ SELECT ft.id, COALESCE(sp.visibility, 'private') AS visibility,
 FROM forum_threads ft
 LEFT JOIN spaces sp ON sp.id = ft.space_id
 WHERE ft.deleted_at IS NULL
-ORDER BY ft.created_at DESC
+ORDER BY ft.created_at DESC, ft.id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- =====================================================================
@@ -354,7 +354,7 @@ LIMIT @page_limit OFFSET @page_offset;
 -- Scoped retrieval: returns each space's visibility for scope metadata.
 SELECT id, visibility FROM spaces
 WHERE status = 'active'
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- =====================================================================
@@ -367,7 +367,7 @@ LIMIT @page_limit OFFSET @page_offset;
 -- name: ListAcademyTrackIDsForReindex :many
 SELECT id FROM academy_tracks
 WHERE is_published = true
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT @page_limit OFFSET @page_offset;
 
 -- =====================================================================

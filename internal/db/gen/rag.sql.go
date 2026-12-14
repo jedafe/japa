@@ -277,7 +277,7 @@ const listAcademyTrackIDsForReindex = `-- name: ListAcademyTrackIDsForReindex :m
 
 SELECT id FROM academy_tracks
 WHERE is_published = true
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT $2 OFFSET $1
 `
 
@@ -345,7 +345,7 @@ SELECT ft.id, COALESCE(sp.visibility, 'private') AS visibility,
 FROM forum_threads ft
 LEFT JOIN spaces sp ON sp.id = ft.space_id
 WHERE ft.deleted_at IS NULL
-ORDER BY ft.created_at DESC
+ORDER BY ft.created_at DESC, ft.id DESC
 LIMIT $2 OFFSET $1
 `
 
@@ -428,7 +428,7 @@ const listPublishedContentIDsForReindex = `-- name: ListPublishedContentIDsForRe
 SELECT id, visibility, space_id, author_id FROM contents
 WHERE status = 'published'
  AND deleted_at IS NULL
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT $2 OFFSET $1
 `
 
@@ -520,7 +520,7 @@ const listSpaceIDsForReindex = `-- name: ListSpaceIDsForReindex :many
 
 SELECT id, visibility FROM spaces
 WHERE status = 'active'
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT $2 OFFSET $1
 `
 
