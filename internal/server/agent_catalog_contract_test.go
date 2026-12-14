@@ -935,7 +935,7 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			"tags", "field_values", "original_prompt", "ai_persona_id",
 		},
 		"content.update": {
-			"content_id", "meta_title", "meta_description", "og_image_url",
+			"content_id", "author_id", "meta_title", "meta_description", "og_image_url",
 			"seo_indexable", "featured_image_id", "visibility",
 		},
 		"academy.lessons.create": {
@@ -1015,6 +1015,13 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 	}
 
 	descriptionPins := map[string]map[string]string{
+		"content.update": {
+			"author_id":    "Author UUID. Omit to keep the current author. Changing authorship requires content.assign_author; non-self targets must be AI persona bot accounts",
+			"field_values": "Replacement editorial JSONB bag for contents.field_values. Omitted top-level keys whose names begin with _ are preserved server-side, but nested _ai_provenance objects are not deep-merged — read content.field_values, merge provenance keys, resubmit the complete bag, and verify the readback. Not for structured custom field values.",
+		},
+		"content.create": {
+			"field_values": "Free-form JSONB for the contents.field_values column (page builder blocks, workflow provenance). A caller-supplied _ai_provenance object keeps workflow extension keys, while server-resolved ai_generated, prompted_by_user_id, ai_persona_id, and original_prompt fields remain authoritative. Not for structured custom field values — use custom_field_values.bulk_set after content creation.",
+		},
 		"comparison.create": {
 			"depth":      "JCE comparison depth: quick or detailed. Pass explicitly — item_ref use without depth defaults to quick, while omitting depth for plain-name items uses the legacy comparison flow. Quick workspaces are private drafts; detailed matrices are publishable.",
 			"visibility": "Visibility for a detailed JCE comparison. Detailed matrices default to private when omitted; quick workspaces are always private. Only the legacy no-depth fallback defaults to members.",

@@ -168,7 +168,6 @@ type docsCreateArgs struct {
 	Slug         string          `json:"slug"`
 	Audience     string          `json:"audience"`
 	Content      json.RawMessage `json:"content,omitempty"`
-	AIGenerated  bool            `json:"ai_generated,omitempty"`
 	ReviewStatus string          `json:"review_status,omitempty"`
 	ParentID     *string         `json:"parent_id,omitempty"`
 	Position     int32           `json:"position,omitempty"`
