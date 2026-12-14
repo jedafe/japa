@@ -162,7 +162,13 @@ Dockerfiles' `ARG`s (`PUBLIC_JC_API_URL`, `PUBLIC_JC_WS_URL`,
 URLs are **environment secrets** (`COOLIFY_WEBHOOK_*` on `production`,
 `*_STAGING` on `staging`). Registry credentials are repo secrets
 (`REGISTRY_USERNAME`/`REGISTRY_PASSWORD`); `REGISTRY_HOST` is a repo
-variable.
+variable. The api image also packages the private `.jeos` spec corpus for
+`spec.search`. Because `GITHUB_TOKEN` cannot read a second private
+repository, add repo secret `JEOS_SUBMODULE_TOKEN` as a least-privilege
+fine-grained PAT with **Contents: read** on `jedafe/japaconnect-engineering`
+only. Without it the api build still succeeds, but the packaged corpus is
+empty and the workflow emits a warning; run a one-off indexer or fix the
+secret before relying on `spec.search` after a redeploy.
 
 ### The CI registry path: direct edge on `registry-ci.japa.to:5443`
 

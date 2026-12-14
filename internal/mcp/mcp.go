@@ -190,6 +190,11 @@ var apiKeyToolGates = map[string]toolGate{
 	"publishing.verify":        {scope: agentUsePermission},
 	"media.list":               {scope: agentUsePermission},
 	"media.get":                {scope: agentUsePermission},
+	// agent.capabilities is self-introspection only; spec.search remains
+	// RBAC-gated by agent.spec_search underneath. Both are required by
+	// lane-scoped publishing credentials without full agent.write (§119 v1.10).
+	"agent.capabilities": {scope: agentUsePermission},
+	"spec.search":        {scope: agentUsePermission},
 	// tags.list is the lone non-agent.use addition: tags are public
 	// data with an existing §47 read scope of their own.
 	"tags.list": {scope: "api.read.tags"},

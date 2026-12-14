@@ -670,6 +670,8 @@ func TestAPIKeyCallerGetsReadOnlyCatalog(t *testing.T) {
 	deps.registry.RegisterConfig("content.read", ai.ToolConfig{FunctionName: "content.read"}, "", pgtype.UUID{})
 	deps.registry.RegisterConfig("destination.brief", ai.ToolConfig{FunctionName: "destination.brief"}, "", pgtype.UUID{})
 	deps.registry.RegisterConfig("persona_voices.list", ai.ToolConfig{FunctionName: "persona_voices.list"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("agent.capabilities", ai.ToolConfig{FunctionName: "agent.capabilities"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("spec.search", ai.ToolConfig{FunctionName: "spec.search"}, "", pgtype.UUID{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
 		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
@@ -707,6 +709,14 @@ func TestAPIKeyCallerGetsReadOnlyCatalog(t *testing.T) {
 
 	if !seen["persona_voices.list"] {
 		t.Fatal("expected persona_voices.list to remain visible to agent.use-scoped key")
+	}
+
+	if !seen["agent.capabilities"] {
+		t.Fatal("expected agent.capabilities visible to agent.use-scoped key")
+	}
+
+	if !seen["spec.search"] {
+		t.Fatal("expected spec.search visible to agent.use-scoped key")
 	}
 }
 
