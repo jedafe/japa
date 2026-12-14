@@ -19,11 +19,11 @@ package server
 
 import (
 	"context"
-	"net/netip"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -989,12 +989,12 @@ func (a *agentAcademyAdapter) CreateTrack(ctx context.Context, input ai.AcademyC
 
 func (a *agentAcademyAdapter) UpdateTrack(ctx context.Context, id pgtype.UUID, input ai.AcademyUpdateTrackInput) (*ai.AcademyTrack, error) {
 	t, err := a.store.UpdateTrack(ctx, id, academy.UpdateTrackInput{
-		Title:                ptrOrNil(input.Title),
+		Title:                input.Title,
 		Description:          input.Description,
-		Difficulty:           ptrOrNil(input.Difficulty),
+		Difficulty:           input.Difficulty,
 		CoverMediaID:         input.CoverMediaID,
-		IsPublished:          ptrOrNil(input.IsPublished),
-		SortOrder:            ptrOrNil(input.SortOrder),
+		IsPublished:          input.IsPublished,
+		SortOrder:            input.SortOrder,
 		Category:             input.Category,
 		SubscriptionEligible: input.SubscriptionEligible,
 	})
@@ -1044,13 +1044,13 @@ func (a *agentAcademyAdapter) CreateLesson(ctx context.Context, moduleID pgtype.
 
 func (a *agentAcademyAdapter) UpdateLesson(ctx context.Context, id pgtype.UUID, input ai.AcademyUpdateLessonInput) (*ai.AcademyLesson, error) {
 	l, err := a.store.UpdateLesson(ctx, id, academy.UpdateLessonInput{
-		Title:           ptrOrNil(input.Title),
-		LessonType:      ptrOrNil(input.LessonType),
+		Title:           input.Title,
+		LessonType:      input.LessonType,
 		Content:         input.Content,
 		MediaID:         input.MediaID,
 		DurationMinutes: input.DurationMinutes,
-		SortOrder:       ptrOrNil(input.SortOrder),
-		IsPublished:     ptrOrNil(input.IsPublished),
+		SortOrder:       input.SortOrder,
+		IsPublished:     input.IsPublished,
 		IsPreview:       input.IsPreview,
 	})
 	if err != nil {

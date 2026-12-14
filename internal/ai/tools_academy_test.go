@@ -10,15 +10,18 @@ import (
 )
 
 type stubAcademyStore struct {
-	modules    []AcademyModule
-	tracks     []AcademyTrack
-	lessons    []AcademyLesson
-	module     *AcademyModule
-	listErr    error
-	createErr  error
-	updateErr  error
-	deleteErr  error
-	updatedPos []int32
+	modules           []AcademyModule
+	tracks            []AcademyTrack
+	lessons           []AcademyLesson
+	module            *AcademyModule
+	listErr           error
+	createErr         error
+	updateErr         error
+	deleteErr         error
+	updatedPos        []int32
+	updateTrackInput  *AcademyUpdateTrackInput
+	createLessonInput *AcademyCreateLessonInput
+	updateLessonInput *AcademyUpdateLessonInput
 }
 
 func (s *stubAcademyStore) ListTracks(ctx context.Context) ([]AcademyTrack, error) {
@@ -28,16 +31,19 @@ func (s *stubAcademyStore) CreateTrack(ctx context.Context, input AcademyCreateT
 	return nil, nil
 }
 func (s *stubAcademyStore) UpdateTrack(ctx context.Context, id pgtype.UUID, input AcademyUpdateTrackInput) (*AcademyTrack, error) {
-	return nil, nil
+	s.updateTrackInput = &input
+	return &AcademyTrack{ID: id}, nil
 }
 func (s *stubAcademyStore) ListLessons(ctx context.Context) ([]AcademyLesson, error) {
 	return s.lessons, nil
 }
 func (s *stubAcademyStore) CreateLesson(ctx context.Context, moduleID pgtype.UUID, input AcademyCreateLessonInput) (*AcademyLesson, error) {
-	return nil, nil
+	s.createLessonInput = &input
+	return &AcademyLesson{ModuleID: moduleID, Title: input.Title, Slug: input.Slug, LessonType: input.LessonType}, nil
 }
 func (s *stubAcademyStore) UpdateLesson(ctx context.Context, id pgtype.UUID, input AcademyUpdateLessonInput) (*AcademyLesson, error) {
-	return nil, nil
+	s.updateLessonInput = &input
+	return &AcademyLesson{ID: id}, nil
 }
 func (s *stubAcademyStore) ReorderLessons(ctx context.Context, entries []AcademyReorderEntry) error {
 	return nil
@@ -206,13 +212,142 @@ func TestAcademyModulesCreateDerivesSlug(t *testing.T) {
 	}
 }
 
+func TestAcademyTracksUpdatePreservesOmittedScalars(t *testing.T) {
+	store := &stubAcademyStore{}
+	h := AcademyTracksUpdateHandler(&ToolDeps{Academy: store})
+
+	res, err := h(context.Background(), json.RawMessage(`{"track_id":"11111111-1111-1111-1111-111111111111","is_published":false,"sort_order":0}`), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if code, ok := out["code"]; ok {
+		t.Fatalf("update failed: %v", code)
+	}
+
+	in := store.updateTrackInput
+	if in == nil {
+		t.Fatal("update input was not captured")
+	}
+	if in.Title != nil || in.Difficulty != nil || in.Description != nil {
+		t.Fatalf("omitted fields must stay nil, got title=%v difficulty=%v description=%v", in.Title, in.Difficulty, in.Description)
+	}
+	if in.IsPublished == nil || *in.IsPublished != false {
+		t.Fatalf("explicit false is_published must be preserved as present, got %v", in.IsPublished)
+	}
+	if in.SortOrder == nil || *in.SortOrder != 0 {
+		t.Fatalf("explicit zero sort_order must be preserved as present, got %v", in.SortOrder)
+	}
+}
+
+func TestAcademyLessonsCreateDefaultsAndValidatesLessonType(t *testing.T) {
+	store := &stubAcademyStore{}
+	h := AcademyLessonsCreateHandler(&ToolDeps{Academy: store})
+
+	res, _ := h(context.Background(), json.RawMessage(`{"module_id":"11111111-1111-1111-1111-111111111111","title":"Lesson","slug":"lesson"}`), pgtype.UUID{})
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if code, ok := out["code"]; ok {
+		t.Fatalf("create failed: %v", code)
+	}
+	if store.createLessonInput == nil || store.createLessonInput.LessonType != "article" {
+		t.Fatalf("omitted lesson_type must default to article, got %+v", store.createLessonInput)
+	}
+
+	res, _ = h(context.Background(), json.RawMessage(`{"module_id":"11111111-1111-1111-1111-111111111111","title":"Lesson","slug":"lesson","lesson_type":"text"}`), pgtype.UUID{})
+	json.Unmarshal([]byte(res.Content), &out)
+	if out["code"] != "invalid_lesson_type" {
+		t.Fatalf("text must be rejected as a legacy invalid type, got %v", out["code"])
+	}
+}
+
+func TestAcademyLessonsUpdatePreservesOmittedScalars(t *testing.T) {
+	store := &stubAcademyStore{}
+	h := AcademyLessonsUpdateHandler(&ToolDeps{Academy: store})
+
+	res, err := h(context.Background(), json.RawMessage(`{"lesson_id":"11111111-1111-1111-1111-111111111111","is_published":false,"sort_order":0}`), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var out map[string]any
+	json.Unmarshal([]byte(res.Content), &out)
+	if code, ok := out["code"]; ok {
+		t.Fatalf("update failed: %v", code)
+	}
+
+	in := store.updateLessonInput
+	if in == nil {
+		t.Fatal("update input was not captured")
+	}
+	if in.Title != nil || in.LessonType != nil || in.Content != nil {
+		t.Fatalf("omitted fields must stay nil, got title=%v lesson_type=%v content=%v", in.Title, in.LessonType, in.Content)
+	}
+	if in.IsPublished == nil || *in.IsPublished != false {
+		t.Fatalf("explicit false is_published must be preserved as present, got %v", in.IsPublished)
+	}
+	if in.SortOrder == nil || *in.SortOrder != 0 {
+		t.Fatalf("explicit zero sort_order must be preserved as present, got %v", in.SortOrder)
+	}
+	if in.MediaID.Valid {
+		t.Fatal("omitted media_id must remain the invalid preserve sentinel")
+	}
+}
+
+func TestAcademyLessonsUpdateMediaIDTriState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		payload   string
+		wantValid bool
+		wantZero  bool
+		wantCode  string
+	}{
+		{name: "omitted preserves", payload: ``, wantValid: false},
+		{name: "empty detaches", payload: `,"media_id":""`, wantValid: true, wantZero: true},
+		{name: "uuid replaces", payload: `,"media_id":"22222222-2222-2222-2222-222222222222"`, wantValid: true},
+		{name: "invalid rejected", payload: `,"media_id":"not-a-uuid"`, wantCode: "invalid_media_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &stubAcademyStore{}
+			h := AcademyLessonsUpdateHandler(&ToolDeps{Academy: store})
+			payload := `{"lesson_id":"11111111-1111-1111-1111-111111111111"` + tc.payload + `}`
+
+			res, _ := h(context.Background(), json.RawMessage(payload), pgtype.UUID{})
+			var out map[string]any
+			json.Unmarshal([]byte(res.Content), &out)
+			if tc.wantCode != "" {
+				if out["code"] != tc.wantCode {
+					t.Fatalf("code = %v, want %v", out["code"], tc.wantCode)
+				}
+				return
+			}
+			if code, ok := out["code"]; ok {
+				t.Fatalf("update failed: %v", code)
+			}
+
+			in := store.updateLessonInput
+			if in == nil {
+				t.Fatal("update input was not captured")
+			}
+			if in.MediaID.Valid != tc.wantValid {
+				t.Fatalf("media valid = %v, want %v", in.MediaID.Valid, tc.wantValid)
+			}
+			if tc.wantZero && in.MediaID.String() != "00000000-0000-0000-0000-000000000000" {
+				t.Fatalf("detach sentinel = %s, want zero UUID", in.MediaID.String())
+			}
+		})
+	}
+}
+
 func TestAcademySlugify(t *testing.T) {
 	cases := map[string]string{
-		"Visa Basics":          "visa-basics",
-		"  Spaced   Out  ":     "spaced-out",
-		"Café au lait!":        "caf-au-lait",
-		"already-slugged":      "already-slugged",
-		"Numbers 101 inside":   "numbers-101-inside",
+		"Visa Basics":        "visa-basics",
+		"  Spaced   Out  ":   "spaced-out",
+		"Café au lait!":      "caf-au-lait",
+		"already-slugged":    "already-slugged",
+		"Numbers 101 inside": "numbers-101-inside",
 	}
 	for in, want := range cases {
 		if got := academySlugify(in); got != want {

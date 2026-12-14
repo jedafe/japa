@@ -854,6 +854,18 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 			"content_id", "meta_title", "meta_description", "og_image_url",
 			"seo_indexable", "featured_image_id", "visibility",
 		},
+		"academy.lessons.create": {
+			"module_id", "title", "slug", "lesson_type", "content", "media_id",
+			"duration_minutes", "sort_order", "is_published", "is_preview",
+		},
+		"academy.lessons.update": {
+			"lesson_id", "title", "lesson_type", "content", "media_id",
+			"duration_minutes", "sort_order", "is_published", "is_preview",
+		},
+		"academy.tracks.update": {
+			"track_id", "title", "description", "difficulty", "cover_media_id",
+			"is_published", "sort_order", "category", "subscription_eligible",
+		},
 		"wiki.generate_draft":       {"space_slug", "page_slug", "title", "category", "prompt"},
 		"wiki_page.submit_revision": {"space_slug", "page_slug", "content", "ops", "summary"},
 		"crs.calculate": {
@@ -875,6 +887,36 @@ func TestAgentToolSchemaDriftPins(t *testing.T) {
 		for _, prop := range wantProps {
 			if _, ok := props[prop]; !ok {
 				t.Errorf("%s: handler accepts %q but the advertised schema does not (schema/handler drift)", name, prop)
+			}
+		}
+	}
+
+	requiredPins := map[string][]string{
+		"academy.tracks.update":  {"track_id"},
+		"academy.lessons.update": {"lesson_id"},
+	}
+
+	for name, want := range requiredPins {
+		row, ok := cat.rows[name]
+		if !ok {
+			t.Errorf("%s: not present in replayed catalog", name)
+			continue
+		}
+		params, _ := row.config["parameters"].(map[string]any)
+		rawRequired, _ := params["required"].([]any)
+		got := make(map[string]bool, len(rawRequired))
+		for _, v := range rawRequired {
+			if sv, ok := v.(string); ok {
+				got[sv] = true
+			}
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: required set = %v, want exactly %v", name, rawRequired, want)
+			continue
+		}
+		for _, prop := range want {
+			if !got[prop] {
+				t.Errorf("%s: required set = %v, missing %q", name, rawRequired, prop)
 			}
 		}
 	}

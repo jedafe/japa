@@ -425,14 +425,17 @@ type AcademyCreateTrackInput struct {
 	SubscriptionEligible bool        `json:"subscription_eligible,omitempty"`
 }
 
-// AcademyUpdateTrackInput mirrors academy.UpdateTrackInput.
+// AcademyUpdateTrackInput mirrors academy.UpdateTrackInput. Optional scalar
+// fields are pointers so omission remains distinguishable from an explicit
+// zero value across the agent boundary (§103 Academy agent lesson/update
+// contract parity).
 type AcademyUpdateTrackInput struct {
-	Title                string      `json:"title"`
+	Title                *string     `json:"title,omitempty"`
 	Description          *string     `json:"description,omitempty"`
-	Difficulty           string      `json:"difficulty"`
+	Difficulty           *string     `json:"difficulty,omitempty"`
 	CoverMediaID         pgtype.UUID `json:"cover_media_id"`
-	IsPublished          bool        `json:"is_published"`
-	SortOrder            int32       `json:"sort_order"`
+	IsPublished          *bool       `json:"is_published,omitempty"`
+	SortOrder            *int32      `json:"sort_order,omitempty"`
 	Category             *string     `json:"category,omitempty"`
 	SubscriptionEligible *bool       `json:"subscription_eligible,omitempty"`
 }
@@ -467,15 +470,18 @@ type AcademyCreateLessonInput struct {
 	IsPreview       bool        `json:"is_preview"`
 }
 
-// AcademyUpdateLessonInput mirrors academy.UpdateLessonInput.
+// AcademyUpdateLessonInput mirrors academy.UpdateLessonInput. Optional scalar
+// fields are pointers so omission remains distinguishable from an explicit
+// zero value across the agent boundary (§103 Academy agent lesson/update
+// contract parity).
 type AcademyUpdateLessonInput struct {
-	Title           string      `json:"title"`
-	LessonType      string      `json:"lesson_type"`
+	Title           *string     `json:"title,omitempty"`
+	LessonType      *string     `json:"lesson_type,omitempty"`
 	Content         *string     `json:"content,omitempty"`
 	MediaID         pgtype.UUID `json:"media_id"`
 	DurationMinutes *int32      `json:"duration_minutes,omitempty"`
-	SortOrder       int32       `json:"sort_order"`
-	IsPublished     bool        `json:"is_published"`
+	SortOrder       *int32      `json:"sort_order,omitempty"`
+	IsPublished     *bool       `json:"is_published,omitempty"`
 	IsPreview       *bool       `json:"is_preview,omitempty"`
 }
 

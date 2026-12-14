@@ -26,10 +26,10 @@
 package ai
 
 import (
-	"strings"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -193,12 +193,12 @@ func AcademyTracksCreateHandler(deps *ToolDeps) ToolHandler {
 // academy.tracks.update.
 type learnTrackUpdateArgs struct {
 	TrackID              string  `json:"track_id"`
-	Title                string  `json:"title"`
+	Title                *string `json:"title,omitempty"`
 	Description          *string `json:"description,omitempty"`
-	Difficulty           string  `json:"difficulty,omitempty"`
+	Difficulty           *string `json:"difficulty,omitempty"`
 	CoverMediaID         string  `json:"cover_media_id,omitempty"`
-	IsPublished          bool    `json:"is_published,omitempty"`
-	SortOrder            int32   `json:"sort_order,omitempty"`
+	IsPublished          *bool   `json:"is_published,omitempty"`
+	SortOrder            *int32  `json:"sort_order,omitempty"`
 	Category             *string `json:"category,omitempty"`
 	SubscriptionEligible *bool   `json:"subscription_eligible,omitempty"`
 }
@@ -221,13 +221,8 @@ func AcademyTracksUpdateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
 		}
 
-		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
-		}
-
-		difficulty := a.Difficulty
-		if difficulty == "" {
-			difficulty = "beginner"
+		if a.Title != nil && strings.TrimSpace(*a.Title) == "" {
+			return errorToolResult("invalid_title", "title must not be empty when supplied"), nil
 		}
 
 		coverMediaID, err := optionalUUID(a.CoverMediaID)
@@ -238,7 +233,7 @@ func AcademyTracksUpdateHandler(deps *ToolDeps) ToolHandler {
 		track, err := deps.Academy.UpdateTrack(ctx, trackID, AcademyUpdateTrackInput{
 			Title:                a.Title,
 			Description:          a.Description,
-			Difficulty:           difficulty,
+			Difficulty:           a.Difficulty,
 			CoverMediaID:         coverMediaID,
 			IsPublished:          a.IsPublished,
 			SortOrder:            a.SortOrder,
@@ -303,6 +298,42 @@ func AcademyLessonsListHandler(deps *ToolDeps) ToolHandler {
 	}
 }
 
+// validAcademyLessonTypes mirrors the §36 lesson player/authoring vocabulary.
+// Keep this in sync with internal/academy/creator's validation; the ai package
+// uses mirror types to avoid an import cycle, so the vocabulary is duplicated
+// deliberately and pinned by handler tests.
+var validAcademyLessonTypes = map[string]bool{
+	"article":    true,
+	"video":      true,
+	"quiz":       true,
+	"checklist":  true,
+	"youtube":    true,
+	"screencast": true,
+	"document":   true,
+	"audio":      true,
+	"link":       true,
+}
+
+func validAcademyLessonType(v string) bool {
+	return validAcademyLessonTypes[v]
+}
+
+// academyLessonUpdateMediaID implements the §103 tri-state lesson media
+// contract: nil preserves the attachment (invalid UUID), the empty string
+// detaches it (valid zero UUID sentinel in the store query), and a UUID
+// replaces it.
+func academyLessonUpdateMediaID(v *string) (pgtype.UUID, error) {
+	if v == nil {
+		return pgtype.UUID{}, nil
+	}
+
+	if *v == "" {
+		return pgtype.UUID{Valid: true}, nil
+	}
+
+	return scanUUID(*v)
+}
+
 // ---------------------------------------------------------------------------
 // academy.lessons.create (task 9.02e)
 // ---------------------------------------------------------------------------
@@ -352,7 +383,10 @@ func AcademyLessonsCreateHandler(deps *ToolDeps) ToolHandler {
 
 		lessonType := a.LessonType
 		if lessonType == "" {
-			lessonType = "text"
+			lessonType = "article"
+		}
+		if !validAcademyLessonType(lessonType) {
+			return errorToolResult("invalid_lesson_type", "lesson_type must be one of: article, video, quiz, checklist, youtube, screencast, document, audio, link"), nil
 		}
 
 		mediaID, err := optionalUUID(a.MediaID)
@@ -395,13 +429,13 @@ func AcademyLessonsCreateHandler(deps *ToolDeps) ToolHandler {
 // academy.lessons.update.
 type learnLessonUpdateArgs struct {
 	LessonID        string  `json:"lesson_id"`
-	Title           string  `json:"title"`
-	LessonType      string  `json:"lesson_type,omitempty"`
+	Title           *string `json:"title,omitempty"`
+	LessonType      *string `json:"lesson_type,omitempty"`
 	Content         *string `json:"content,omitempty"`
-	MediaID         string  `json:"media_id,omitempty"`
+	MediaID         *string `json:"media_id,omitempty"`
 	DurationMinutes *int32  `json:"duration_minutes,omitempty"`
-	SortOrder       int32   `json:"sort_order,omitempty"`
-	IsPublished     bool    `json:"is_published,omitempty"`
+	SortOrder       *int32  `json:"sort_order,omitempty"`
+	IsPublished     *bool   `json:"is_published,omitempty"`
 	IsPreview       *bool   `json:"is_preview,omitempty"`
 }
 
@@ -422,23 +456,22 @@ func AcademyLessonsUpdateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_lesson_id", "lesson_id is not a valid UUID"), nil
 		}
 
-		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+		if a.Title != nil && strings.TrimSpace(*a.Title) == "" {
+			return errorToolResult("invalid_title", "title must not be empty when supplied"), nil
 		}
 
-		lessonType := a.LessonType
-		if lessonType == "" {
-			lessonType = "text"
+		if a.LessonType != nil && !validAcademyLessonType(*a.LessonType) {
+			return errorToolResult("invalid_lesson_type", "lesson_type must be one of: article, video, quiz, checklist, youtube, screencast, document, audio, link"), nil
 		}
 
-		mediaID, err := optionalUUID(a.MediaID)
+		mediaID, err := academyLessonUpdateMediaID(a.MediaID)
 		if err != nil {
 			return errorToolResult("invalid_media_id", "media_id is not a valid UUID"), nil
 		}
 
 		lesson, err := deps.Academy.UpdateLesson(ctx, lessonID, AcademyUpdateLessonInput{
 			Title:           a.Title,
-			LessonType:      lessonType,
+			LessonType:      a.LessonType,
 			Content:         a.Content,
 			MediaID:         mediaID,
 			DurationMinutes: a.DurationMinutes,
