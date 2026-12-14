@@ -442,11 +442,8 @@ func (s *Store) DeleteSpecSourceByPath(ctx context.Context, path string) error {
 func (s *Store) SearchSpecs(ctx context.Context, queryVector []float32, language string, topK int32, pathPrefix string) ([]RetrievedChunk, error) {
 	vec := pgvector.NewVector(queryVector)
 
-	var prefix *string
-	if pathPrefix != "" {
-		escaped := escapeLikePrefix(pathPrefix)
-		prefix = &escaped
-	}
+	escaped := escapeLikePrefix(pathPrefix)
+	prefix := &escaped
 
 	rows, err := s.queries.SearchSpecEmbeddings(ctx, gen.SearchSpecEmbeddingsParams{
 		QueryEmbedding: &vec,

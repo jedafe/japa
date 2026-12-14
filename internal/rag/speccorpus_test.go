@@ -5,6 +5,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pgvector/pgvector-go"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 func TestSpecEntityIDDeterministic(t *testing.T) {
@@ -98,5 +104,56 @@ func TestRetrievePrivilegedFlagOff(t *testing.T) {
 	_, err := svc.RetrievePrivileged(t.Context(), "q", "en", "", 5)
 	if !errors.Is(err, ErrSpecCorpusDisabled) {
 		t.Fatalf("expected ErrSpecCorpusDisabled, got %v", err)
+	}
+}
+
+var errCaptureSpecQuery = errors.New("capture spec query")
+
+type captureSpecQueryDB struct {
+	args []interface{}
+}
+
+func (db *captureSpecQueryDB) Exec(context.Context, string, ...interface{}) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errCaptureSpecQuery
+}
+
+func (db *captureSpecQueryDB) Query(_ context.Context, _ string, args ...interface{}) (pgx.Rows, error) {
+	db.args = append([]interface{}(nil), args...)
+	return nil, errCaptureSpecQuery
+}
+
+func (db *captureSpecQueryDB) QueryRow(context.Context, string, ...interface{}) pgx.Row {
+	return nil
+}
+
+func (db *captureSpecQueryDB) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errCaptureSpecQuery
+}
+
+func (db *captureSpecQueryDB) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults {
+	return nil
+}
+
+func TestSearchSpecsEmptyPathPrefixIsNotNull(t *testing.T) {
+	t.Parallel()
+
+	dbtx := &captureSpecQueryDB{}
+	store := &Store{queries: gen.New(dbtx)}
+	vec := pgvector.NewVector(make([]float32, 1536))
+
+	_, err := store.SearchSpecs(t.Context(), vec.Slice(), "en", 3, "")
+	if !errors.Is(err, errCaptureSpecQuery) {
+		t.Fatalf("expected capture sentinel, got %v", err)
+	}
+	if len(dbtx.args) != 4 {
+		t.Fatalf("expected 4 query args, got %d", len(dbtx.args))
+	}
+
+	prefix, ok := dbtx.args[2].(*string)
+	if !ok || prefix == nil {
+		t.Fatalf("empty path_prefix must bind as an empty string pointer, got %#v", dbtx.args[2])
+	}
+	if *prefix != "" {
+		t.Fatalf("empty path_prefix must stay empty, got %q", *prefix)
 	}
 }
