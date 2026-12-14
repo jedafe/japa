@@ -530,6 +530,17 @@ func keyHasAgentWrite(ctx context.Context) bool {
 	return key != nil && publicapi.HasScope(key.Scopes, agentWriteScope)
 }
 
+// keyHasInternalContentRead reports whether a delegated credential carries
+// a content write lane. ADR-144 keys that can author or maintain content
+// keep the executor's principal-scoped visibility for content reads; keys
+// without a content write lane remain narrowed to the public contract.
+func keyHasInternalContentRead(ctx context.Context) bool {
+	key := publicapi.APIKeyFromContext(ctx)
+	return key != nil && (publicapi.HasScope(key.Scopes, agentWriteScope) ||
+		publicapi.HasScope(key.Scopes, "api.write.content") ||
+		publicapi.HasScope(key.Scopes, "agent.write.editorial"))
+}
+
 // toolDeniedWithTier is toolDenied with the caller's tier supplied by the
 // caller, so list endpoints can resolve it once for the whole catalog.
 func (s *Server) toolDeniedWithTier(ctx context.Context, user *auth.AuthenticatedUser, name, tier string) string {

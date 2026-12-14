@@ -180,6 +180,59 @@ func TestPublicReadFilter_AgentWriteKeyUnaffected(t *testing.T) {
 	}
 }
 
+// ADR-144 lane keys that can author or maintain content are not read-only:
+// they keep the principal-scoped internal view needed to verify drafts.
+func TestPublicReadFilter_ContentWriteLaneUnaffected(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	registerContentTools(deps)
+
+	ctx := apiKeyCtx(withUser(t.Context(), testUserID), "agent.use", "api.read.content", "api.write.content")
+
+	_, out := postJSON(t, srv, ctx, `{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": {"name": "content.read", "arguments": {"content_id": "c-private"}}
+	}`)
+
+	res := out["result"].(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("api.write.content key narrowed unexpectedly: %v", res)
+	}
+}
+
+func TestPublicReadFilter_EditorialLaneUnaffected(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	registerContentTools(deps)
+
+	ctx := apiKeyCtx(withUser(t.Context(), testUserID), "agent.use", "api.read.content", "agent.write.editorial")
+
+	_, out := postJSON(t, srv, ctx, `{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": {"name": "content.read", "arguments": {"content_id": "c-private"}}
+	}`)
+
+	res := out["result"].(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("agent.write.editorial key narrowed unexpectedly: %v", res)
+	}
+}
+
+func TestPublicReadFilter_NonContentLaneStillNarrowed(t *testing.T) {
+	srv, deps := newTestMCP(t)
+	registerContentTools(deps)
+
+	ctx := apiKeyCtx(withUser(t.Context(), testUserID), "agent.use", "api.read.content", "agent.write.docs")
+
+	_, out := postJSON(t, srv, ctx, `{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": {"name": "content.read", "arguments": {"content_id": "c-private"}}
+	}`)
+
+	res := out["result"].(map[string]any)
+	if res["isError"] != true {
+		t.Fatalf("expected docs-only lane to remain narrowed, got %v", res)
+	}
+}
+
 // Malformed batch elements must get their own -32600 entry, not sink the
 // batch or pass silently as notifications.
 func TestMCP_BatchMalformedElements(t *testing.T) {

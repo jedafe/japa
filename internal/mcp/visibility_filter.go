@@ -5,8 +5,9 @@
 // — the agent is trusted like a staff service and may surface drafts and
 // non-public rows to its principal). The §119 read gate, however, is the same
 // contract as /api/v1/public: published + public only. JWT callers keep the
-// full internal catalog behaviour; elevated agent.write keys keep it too —
-// only the read-only gate population is narrowed here.
+// full internal catalog behaviour; elevated agent.write keys and ADR-144
+// content write lanes keep it too — only credentials that are read-only for
+// content are narrowed here.
 package mcp
 
 import (
@@ -96,11 +97,11 @@ func applyPublicReadFilter(toolName, text string) (string, bool) {
 	return text, false
 }
 
-// filterReadOnlyResult applies the public-read narrowing for read-only
-// key/OAuth callers on the gated content tools. JWT callers and elevated
-// agent.write keys are unaffected.
+// filterReadOnlyResult applies the public-read narrowing for key/OAuth
+// callers that are read-only for content. JWT callers, elevated agent.write
+// keys, and keys carrying a content write lane are unaffected.
 func (s *Server) filterReadOnlyResult(ctx context.Context, toolName, text string) (string, bool) {
-	if !isAPIKeyCaller(ctx) || keyHasAgentWrite(ctx) {
+	if !isAPIKeyCaller(ctx) || keyHasInternalContentRead(ctx) {
 		return text, false
 	}
 
