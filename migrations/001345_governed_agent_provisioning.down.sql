@@ -1,0 +1,19 @@
+-- 001345_governed_agent_provisioning.down.sql
+
+BEGIN;
+
+DELETE FROM ai_tools WHERE name = 'spaces.types.list';
+
+UPDATE ai_tools SET
+  description = 'Create a new space.',
+  config = '{"function_name":"spaces.create","handler":"SpacesCreate","is_blocked":false,"parameters":{"type":"object","required":["name","slug","level"],"properties":{"name":{"type":"string","description":"Space name"},"slug":{"type":"string","description":"URL slug"},"level":{"type":"string","description":"Level (country, state, city, community, university)"},"status":{"type":"string","description":"Status (active, dormant) — default active"},"geo_code":{"type":"string","description":"Country geo code (optional)"},"parent_id":{"type":"string","description":"Parent space UUID (optional)"},"visibility":{"type":"string","description":"Visibility (public, private) — default public"},"description":{"type":"string","description":"Description (optional)"},"joining_perm":{"type":"string","description":"Joining permission (open, approval, invite) — default open"},"posting_perm":{"type":"string","description":"Posting permission (members, mods, admins) — default members"},"replying_perm":{"type":"string","description":"Replying permission — default members"},"space_type_id":{"type":"string","description":"Space type UUID (optional)"},"commenting_perm":{"type":"string","description":"Commenting permission — default members"},"client_operation_id":{"type":"string","maxLength":128,"description":"Optional idempotency key that makes this write retry-safe. Generate one unique key per logical write operation (a UUID is recommended), pass it on the first attempt, and reuse it verbatim on any retry: a repeated call carrying the same key with an identical payload replays the original response instead of executing twice. Never reuse a key with a different payload — the call fails with idempotency_key_reuse. Must be a non-blank string of at most 128 characters."}}},"description":"Create a new space.","requires_hitl":true,"mcp_annotations":{"read_only_hint":false,"idempotent_hint":false,"open_world_hint":false,"destructive_hint":false},"reads_user_data":false,"writes_user_data":true}'::jsonb,
+  updated_at = now()
+WHERE name = 'spaces.create';
+
+UPDATE ai_tools SET
+  description = 'Create one or more AI personas with complete identities.',
+  config = '{"function_name":"personas.create","handler":"PersonasCreate","is_blocked":false,"parameters":{"type":"object","required":["personas"],"properties":{"personas":{"type":"array","items":{"type":"object","required":["name","slug","tagline","voice_prompt"],"properties":{"name":{"type":"string","description":"Display name of the persona"},"slug":{"type":"string","description":"URL-safe unique slug"},"tagline":{"type":"string","description":"Short professional tagline"},"role_focus":{"type":"string","description":"Primary role focus (e.g. immigration_lawyer, travel_blogger)"},"voice_prompt":{"type":"string","description":"Voice and tone guidance for content generation"}}},"description":"List of persona definitions to create"},"client_operation_id":{"type":"string","maxLength":128,"description":"Optional idempotency key that makes this write retry-safe. Generate one unique key per logical write operation (a UUID is recommended), pass it on the first attempt, and reuse it verbatim on any retry: a repeated call carrying the same key with an identical payload replays the original response instead of executing twice. Never reuse a key with a different payload — the call fails with idempotency_key_reuse. Must be a non-blank string of at most 128 characters."}}},"description":"Create one or more AI personas with complete identities.","requires_hitl":false,"mcp_annotations":{"read_only_hint":false,"idempotent_hint":false,"open_world_hint":false,"destructive_hint":false},"reads_user_data":false,"writes_user_data":true}'::jsonb,
+  updated_at = now()
+WHERE name = 'personas.create';
+
+COMMIT;

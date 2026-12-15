@@ -6,6 +6,7 @@
 //   - spaces.find   — find a space by city name, geo code, or keywords
 //   - spaces.read   — read a single space by ID
 //   - spaces.list   — list spaces for the platform (viewer-scoped)
+//   - spaces.types.list — list the space type catalog used before creation
 //   - spaces.create — create a new space (admin, HITL)
 //   - spaces.update — update an existing space (admin, HITL)
 //
@@ -22,6 +23,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
@@ -178,29 +181,150 @@ func SpacesListHandler(deps *ToolDeps) ToolHandler {
 }
 
 // ---------------------------------------------------------------------------
+// spaces.types.list
+// ---------------------------------------------------------------------------
+
+// spacesTypesListArgs is the optional filter shape for spaces.types.list.
+// selectable_only mirrors the member creation flow: only types with a
+// category are selectable for member-created custom spaces.
+type spacesTypesListArgs struct {
+	Q              string `json:"q,omitempty"`
+	Category       string `json:"category,omitempty"`
+	SelectableOnly bool   `json:"selectable_only,omitempty"`
+}
+
+// SpacesTypesListHandler returns a ToolHandler that lists the space type
+// catalog. Publishing agents use this before spaces.create so type ids/slugs
+// are discovered from the live catalog rather than hardcoded.
+func SpacesTypesListHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Spaces == nil {
+			return errorToolResult("spaces_unavailable", "spaces service is not configured"), nil
+		}
+
+		var a spacesTypesListArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		types, err := deps.Spaces.ListSpaceTypesFiltered(ctx, strings.TrimSpace(a.Q), strings.TrimSpace(a.Category), a.SelectableOnly)
+		if err != nil {
+			return errorToolResult("space_types_list_failed", err.Error()), nil
+		}
+
+		out := make([]map[string]any, 0, len(types))
+		for _, t := range types {
+			entry := map[string]any{
+				"id":        uuidString(t.ID),
+				"name":      t.Name,
+				"slug":      t.Slug,
+				"is_system": t.IsSystem,
+				"wiki_only": t.WikiOnly,
+			}
+			if t.Description != nil {
+				entry["description"] = *t.Description
+			}
+			if t.Category != nil {
+				entry["category"] = *t.Category
+			}
+			if t.FieldGroupID.Valid {
+				entry["field_group_id"] = uuidString(t.FieldGroupID)
+			}
+			out = append(out, entry)
+		}
+
+		return successToolResult(map[string]any{
+			"types": out,
+			"total": len(out),
+		}), nil
+	}
+}
+
+// ---------------------------------------------------------------------------
 // spaces.create (task 9.01d)
 // ---------------------------------------------------------------------------
 
 // spacesCreateArgs is the LLM-produced argument shape for spaces.create.
 type spacesCreateArgs struct {
-	ParentID       string  `json:"parent_id,omitempty"`
-	SpaceTypeID    string  `json:"space_type_id,omitempty"`
-	Name           string  `json:"name"`
-	Slug           string  `json:"slug"`
-	Description    *string `json:"description,omitempty"`
-	GeoCode        *string `json:"geo_code,omitempty"`
-	Level          string  `json:"level"`
-	Visibility     string  `json:"visibility,omitempty"`
-	PostingPerm    string  `json:"posting_perm,omitempty"`
-	ReplyingPerm   string  `json:"replying_perm,omitempty"`
-	CommentingPerm string  `json:"commenting_perm,omitempty"`
-	JoiningPerm    string  `json:"joining_perm,omitempty"`
-	Status         string  `json:"status,omitempty"`
+	ParentID       string   `json:"parent_id,omitempty"`
+	ParentSpaceIDs []string `json:"parent_space_ids,omitempty"`
+	SpaceTypeID    string   `json:"space_type_id,omitempty"`
+	SpaceTypeSlug  string   `json:"space_type_slug,omitempty"`
+	Name           string   `json:"name"`
+	Slug           string   `json:"slug"`
+	Description    *string  `json:"description,omitempty"`
+	GeoCode        *string  `json:"geo_code,omitempty"`
+	Level          string   `json:"level"`
+	Visibility     string   `json:"visibility,omitempty"`
+	PostingPerm    string   `json:"posting_perm,omitempty"`
+	ReplyingPerm   string   `json:"replying_perm,omitempty"`
+	CommentingPerm string   `json:"commenting_perm,omitempty"`
+	JoiningPerm    string   `json:"joining_perm,omitempty"`
+	Status         string   `json:"status,omitempty"`
 }
 
-// SpacesCreateHandler returns a ToolHandler that creates a new space. The
-// executor's RBAC gate checks the required_permission (spaces.create); the
-// tool config sets requires_hitl = true so a human reviews the creation.
+var (
+	agentSpaceSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,63}$`)
+	agentUUIDLikeRe  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+var agentReservedSpaceSlugs = map[string]bool{
+	"search": true, "regions": true, "region-options": true, "subregions": true,
+	"suggest-parents": true, "me": true, "admin": true, "new": true,
+}
+
+func agentValidSpaceLevel(level string) bool {
+	switch level {
+	case "country", "state", "city", "custom", "university", "global":
+		return true
+	default:
+		return false
+	}
+}
+
+func agentIsPrimarySpaceLevel(level string) bool {
+	switch level {
+	case "country", "state", "city", "university", "global":
+		return true
+	default:
+		return false
+	}
+}
+
+func agentIsGeoParentLevel(level string) bool {
+	return level == "country" || level == "state" || level == "city"
+}
+
+func agentValidSpaceVisibility(v string) bool {
+	return v == "public" || v == "members" || v == "private"
+}
+
+func agentValidSpaceEngagementPerm(v string) bool {
+	return v == "open" || v == "members" || v == "verified" || v == "moderators" || v == "admins"
+}
+
+func agentValidSpaceJoiningPerm(v string) bool {
+	return v == "open" || v == "request" || v == "invite"
+}
+
+func agentAppendUniqueSpaceID(ids []pgtype.UUID, id pgtype.UUID) []pgtype.UUID {
+	if !id.Valid {
+		return ids
+	}
+	for _, existing := range ids {
+		if existing == id {
+			return ids
+		}
+	}
+	return append(ids, id)
+}
+
+// SpacesCreateHandler returns a ToolHandler that creates a new space through
+// the same operator contract as the REST creation route: slug/level/axis
+// validation, primary-level admin gating, quota enforcement, primary-parent
+// resolution, and transactional owner/parent-link creation. The executor's
+// RBAC gate checks spaces.create before dispatch; primary levels additionally
+// require spaces.admin here, mirroring POST /api/v1/spaces.
 func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Spaces == nil {
@@ -212,96 +336,218 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
-		if a.Name == "" {
-			return errorToolResult("missing_name", "name is required"), nil
+		name := strings.TrimSpace(a.Name)
+		slug := strings.ToLower(strings.TrimSpace(a.Slug))
+		level := strings.TrimSpace(a.Level)
+		typeIDArg := strings.TrimSpace(a.SpaceTypeID)
+		typeSlug := strings.ToLower(strings.TrimSpace(a.SpaceTypeSlug))
+
+		if name == "" || slug == "" || level == "" {
+			return errorToolResult("missing_fields", "name, slug, and level are required"), nil
 		}
 
-		if a.Slug == "" {
-			return errorToolResult("missing_slug", "slug is required"), nil
+		if (typeIDArg == "") == (typeSlug == "") {
+			return errorToolResult("missing_space_type", "exactly one of space_type_id or space_type_slug is required"), nil
 		}
 
-		if a.Level == "" {
-			return errorToolResult("missing_level", "level is required"), nil
+		if !agentValidSpaceLevel(level) {
+			return errorToolResult("invalid_level", "level must be country, state, city, custom, university, or global"), nil
 		}
 
-		parentID, err := optionalUUID(a.ParentID)
-		if err != nil {
-			return errorToolResult("invalid_parent_id", "parent_id is not a valid UUID"), nil
-		}
-
-		spaceTypeID, err := optionalUUID(a.SpaceTypeID)
-		if err != nil {
-			return errorToolResult("invalid_space_type_id", "space_type_id is not a valid UUID"), nil
-		}
-
-		// Default permissions/visibility/status when not provided.
-		visibility := a.Visibility
-		if visibility == "" {
-			visibility = "public"
-		}
-
-		// §05 open-by-default amendment: engagement axes default to "open" on
-		// public spaces; primary levels (geo/university/global) also default
-		// posting to "open" — member-created spaces keep "members" posting.
-		isPrimaryLevel := a.Level == "country" || a.Level == "state" ||
-			a.Level == "city" || a.Level == "university" || a.Level == "global"
-
-		postingPerm := a.PostingPerm
-		if postingPerm == "" {
-			postingPerm = "members"
-			if isPrimaryLevel {
-				postingPerm = "open"
+		// Primary levels are platform-run public squares. The REST operator
+		// contract requires spaces.admin for them even when the caller holds
+		// spaces.create; custom spaces remain available to the base node.
+		if level != "custom" {
+			if deps.Permission == nil || !deps.Permission.HasPermission(ctx, userID, "spaces.admin") {
+				return errorToolResult("unauthorized_primary_level", "only platform admins can create primary-level spaces"), nil
 			}
 		}
 
-		replyingPerm := a.ReplyingPerm
+		if !agentSpaceSlugRe.MatchString(slug) || agentUUIDLikeRe.MatchString(slug) || agentReservedSpaceSlugs[slug] {
+			return errorToolResult("invalid_slug", "slug must be 2-64 chars of lowercase letters, numbers, or hyphens, and not reserved or UUID-shaped"), nil
+		}
+
+		var typeRow gen.SpaceType
+		var err error
+		if typeSlug != "" {
+			typeRow, err = deps.Spaces.GetSpaceTypeBySlug(ctx, typeSlug)
+			if err != nil {
+				return errorToolResult("invalid_space_type", "space_type_slug was not found in the live type catalog"), nil
+			}
+		} else {
+			var typeID pgtype.UUID
+			typeID, err = scanUUID(typeIDArg)
+			if err != nil || !typeID.Valid {
+				return errorToolResult("invalid_space_type_id", "space_type_id is not a valid UUID"), nil
+			}
+			typeRow, err = deps.Spaces.GetSpaceType(ctx, typeID)
+			if err != nil {
+				return errorToolResult("invalid_space_type", "space_type_id was not found in the live type catalog"), nil
+			}
+		}
+
+		// §26 / §03 quota enforcement. Zero means no creation grant, positive
+		// values cap creator_user_id rows, and -1 means unlimited. Lookup/count
+		// failures fail closed rather than bypassing the cap.
+		maxSpaces, err := deps.Spaces.GetUserMaxSpacesCreatable(ctx, userID)
+		if err != nil {
+			return errorToolResult("space_quota_check_failed", "failed to verify space creation quota"), nil
+		}
+		if maxSpaces == 0 {
+			return errorToolResult("quota_exceeded", "this account is not allowed to create spaces"), nil
+		}
+		if maxSpaces > 0 {
+			currentCount, err := deps.Spaces.CountSpacesByOwner(ctx, userID)
+			if err != nil {
+				return errorToolResult("space_quota_check_failed", "failed to verify space creation quota"), nil
+			}
+			if currentCount >= maxSpaces {
+				return errorToolResult("quota_exceeded", "space creation quota reached"), nil
+			}
+		}
+
+		var primaryParentID pgtype.UUID
+		parentSpaceIDs := make([]pgtype.UUID, 0, len(a.ParentSpaceIDs)+1)
+		if strings.TrimSpace(a.ParentID) != "" {
+			primaryParentID, err = scanUUID(strings.TrimSpace(a.ParentID))
+			if err != nil || !primaryParentID.Valid {
+				return errorToolResult("invalid_parent_id", "parent_id is not a valid UUID"), nil
+			}
+			parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, primaryParentID)
+		}
+
+		for _, raw := range a.ParentSpaceIDs {
+			id, scanErr := scanUUID(strings.TrimSpace(raw))
+			if scanErr != nil || !id.Valid {
+				return errorToolResult("invalid_parent_space_id", "every parent_space_ids entry must be a valid UUID"), nil
+			}
+			parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, id)
+		}
+
+		for _, id := range parentSpaceIDs {
+			parent, getErr := deps.Spaces.GetSpace(ctx, id)
+			if getErr != nil {
+				return errorToolResult("invalid_parent", "parent space not found"), nil
+			}
+			if parent.Status != "active" {
+				return errorToolResult("invalid_parent", "parent space is not active"), nil
+			}
+			if !agentIsGeoParentLevel(parent.Level) {
+				return errorToolResult("invalid_parent", "parent spaces must be primary country, state, or city spaces"), nil
+			}
+		}
+
+		// Custom spaces must belong to at least one primary parent. When the
+		// caller did not provide one, use the same name/geo keyword inference as
+		// the REST route rather than inventing a parent.
+		if level == "custom" && len(parentSpaceIDs) == 0 {
+			geoCode := ""
+			if a.GeoCode != nil {
+				geoCode = strings.TrimSpace(*a.GeoCode)
+			}
+			matchedParentID, matchedParentIDs, linkErr := deps.Spaces.LinkSpaceToPrimarySpaces(ctx, pgtype.UUID{}, name, geoCode)
+			if linkErr != nil {
+				return errorToolResult("parent_resolution_failed", linkErr.Error()), nil
+			}
+			if !matchedParentID.Valid {
+				return errorToolResult("missing_primary_parent", "custom spaces must be linked to at least one primary space — include a country, state, or city in the space name or parent_space_ids"), nil
+			}
+			primaryParentID = matchedParentID
+			for _, id := range matchedParentIDs {
+				parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, id)
+			}
+			parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, matchedParentID)
+		}
+
+		visibility := strings.TrimSpace(a.Visibility)
+		if visibility == "" {
+			visibility = "public"
+		}
+		if !agentValidSpaceVisibility(visibility) {
+			return errorToolResult("invalid_visibility", "visibility must be public, members, or private"), nil
+		}
+
+		postingPerm := strings.TrimSpace(a.PostingPerm)
+		if postingPerm == "" {
+			postingPerm = "members"
+			if agentIsPrimarySpaceLevel(level) {
+				postingPerm = "open"
+			}
+		}
+		replyingPerm := strings.TrimSpace(a.ReplyingPerm)
 		if replyingPerm == "" {
 			replyingPerm = "open"
 		}
-
-		commentingPerm := a.CommentingPerm
+		commentingPerm := strings.TrimSpace(a.CommentingPerm)
 		if commentingPerm == "" {
 			commentingPerm = "open"
 		}
+		for field, value := range map[string]string{"posting_perm": postingPerm, "replying_perm": replyingPerm, "commenting_perm": commentingPerm} {
+			if !agentValidSpaceEngagementPerm(value) {
+				return errorToolResult("invalid_permission_axis", field+" must be open, members, verified, moderators, or admins"), nil
+			}
+		}
 
-		joiningPerm := a.JoiningPerm
+		joiningPerm := strings.TrimSpace(a.JoiningPerm)
 		if joiningPerm == "" {
 			joiningPerm = "open"
 		}
-
-		status := a.Status
-		if status == "" {
-			status = "active"
+		if !agentValidSpaceJoiningPerm(joiningPerm) {
+			return errorToolResult("invalid_joining_perm", "joining_perm must be open, request, or invite"), nil
 		}
 
-		space, err := deps.Spaces.CreateSpace(ctx, gen.CreateSpaceParams{
-			ParentID:       parentID,
-			SpaceTypeID:    spaceTypeID,
-			Name:           a.Name,
-			Slug:           a.Slug,
+		// REST creation always creates active spaces. Accepting archived/dormant
+		// here would let the agent create invisible structure that the operator
+		// did not explicitly review in the normal creation flow.
+		if status := strings.TrimSpace(a.Status); status != "" && status != "active" {
+			return errorToolResult("invalid_status", "spaces.create creates active spaces; omit status or pass active"), nil
+		}
+
+		space, err := deps.Spaces.CreateSpaceWithOwner(ctx, gen.CreateSpaceParams{
+			ParentID:       primaryParentID,
+			SpaceTypeID:    typeRow.ID,
+			Name:           name,
+			Slug:           slug,
 			Description:    a.Description,
 			WikiContent:    []byte("null"),
 			GeoCode:        a.GeoCode,
-			Level:          a.Level,
+			Level:          level,
 			Visibility:     visibility,
 			PostingPerm:    postingPerm,
 			ReplyingPerm:   replyingPerm,
 			CommentingPerm: commentingPerm,
 			JoiningPerm:    joiningPerm,
-			Status:         status,
-		})
+			Status:         "active",
+		}, userID, parentSpaceIDs)
 		if err != nil {
 			return errorToolResult("space_create_failed", err.Error()), nil
 		}
 
+		// Match the REST route's asynchronous discovery side effects. Search
+		// indexing is unconditional; auto-population is meaningful for primary
+		// spaces and wiki-only types, not ordinary custom community spaces.
+		if level != "custom" || typeRow.WikiOnly {
+			deps.Spaces.EnqueueAutoPopulate(ctx, space.ID)
+		}
+		deps.Spaces.EnqueueSearchIndex(ctx, space.ID, "index")
+
+		parentOut := make([]string, 0, len(parentSpaceIDs))
+		for _, id := range parentSpaceIDs {
+			parentOut = append(parentOut, uuidString(id))
+		}
+
 		return successToolResult(map[string]any{
-			"space_id":   uuidString(space.ID),
-			"name":       space.Name,
-			"slug":       space.Slug,
-			"level":      space.Level,
-			"status":     space.Status,
-			"visibility": space.Visibility,
-			"created_at": timestampString(space.CreatedAt),
+			"space_id":         uuidString(space.ID),
+			"name":             space.Name,
+			"slug":             space.Slug,
+			"level":            space.Level,
+			"status":           space.Status,
+			"visibility":       space.Visibility,
+			"space_type_id":    uuidString(space.SpaceTypeID),
+			"space_type_slug":  typeRow.Slug,
+			"owner_user_id":    uuidString(userID),
+			"parent_space_ids": parentOut,
+			"created_at":       timestampString(space.CreatedAt),
 		}), nil
 	}
 }

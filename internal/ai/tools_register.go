@@ -203,6 +203,7 @@ func RegisterPhase9Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	registry.RegisterHandler("spaces.find", SpacesFindHandler(deps))
 	registry.RegisterHandler("spaces.read", SpacesReadHandler(deps))
 	registry.RegisterHandler("spaces.list", SpacesListHandler(deps))
+	registry.RegisterHandler("spaces.types.list", SpacesTypesListHandler(deps))
 	registry.RegisterHandler("spaces.create", SpacesCreateHandler(deps))
 	registry.RegisterHandler("spaces.update", SpacesUpdateHandler(deps))
 

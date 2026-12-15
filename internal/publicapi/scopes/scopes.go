@@ -187,9 +187,21 @@ var ScopeCatalog = []ScopeOption{
 		AdminOnly:   true,
 	},
 	{
+		Value:       "agent.write.spaces",
+		Label:       "Space Provisioning Write",
+		Description: "Governed space creation lane — spaces.create only; never update/delete/type administration (admin-approved; ADR-144 amendment, specs/2026-12-15-governed-agent-provisioning.md)",
+		AdminOnly:   true,
+	},
+	{
+		Value:       "agent.write.personas",
+		Label:       "Persona Provisioning Write",
+		Description: "Governed persona creation lane — personas.create only; never persona editing or orchestration controls (admin-approved; ADR-144 amendment, specs/2026-12-15-governed-agent-provisioning.md)",
+		AdminOnly:   true,
+	},
+	{
 		Value:       "agent.write.*",
-		Label:       "All Editorial Write Lanes",
-		Description: "Wildcard — every agent.write.<surface> editorial lane without full-catalog agent.write elevation (admin-approved; ADR-144)",
+		Label:       "All Scoped Write Lanes",
+		Description: "Wildcard — every agent.write.<surface> lane, including external campaigns/intel and creation-only provisioning, without full-catalog agent.write elevation (admin-approved; ADR-144)",
 		AdminOnly:   true,
 	},
 	{

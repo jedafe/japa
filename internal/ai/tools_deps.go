@@ -350,7 +350,16 @@ type SpacesService interface {
 	FindSpacesByKeywords(ctx context.Context, keywords []string) ([]gen.FindSpacesByKeywordsRow, error)
 	GetSpace(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByIDRow, error)
 	ListSpaces(ctx context.Context, viewerUserID pgtype.UUID) ([]gen.ListSpacesRow, error)
+	ListSpaceTypesFiltered(ctx context.Context, search, categoryFilter string, selectableOnly bool) ([]gen.SpaceType, error)
+	GetSpaceType(ctx context.Context, id pgtype.UUID) (gen.SpaceType, error)
+	GetSpaceTypeBySlug(ctx context.Context, slug string) (gen.SpaceType, error)
 	CreateSpace(ctx context.Context, params gen.CreateSpaceParams) (gen.CreateSpaceRow, error)
+	CreateSpaceWithOwner(ctx context.Context, params gen.CreateSpaceParams, creatorUserID pgtype.UUID, parentSpaceIDs []pgtype.UUID) (gen.CreateSpaceRow, error)
+	GetUserMaxSpacesCreatable(ctx context.Context, userID pgtype.UUID) (int, error)
+	CountSpacesByOwner(ctx context.Context, userID pgtype.UUID) (int, error)
+	LinkSpaceToPrimarySpaces(ctx context.Context, spaceID pgtype.UUID, name, geoCode string) (pgtype.UUID, []pgtype.UUID, error)
+	EnqueueAutoPopulate(ctx context.Context, spaceID pgtype.UUID)
+	EnqueueSearchIndex(ctx context.Context, spaceID pgtype.UUID, operation string)
 	UpdateSpace(ctx context.Context, params gen.UpdateSpaceParams) (gen.UpdateSpaceRow, error)
 }
 
@@ -1322,7 +1331,9 @@ type PersonaDefinition struct {
 	Name           string         `json:"name"`
 	Slug           string         `json:"slug"`
 	Tagline        string         `json:"tagline,omitempty"`
-	VoicePrompt    string         `json:"voice_prompt"`
+	VoiceID        string         `json:"voice_id,omitempty"`
+	VoicePrompt    string         `json:"voice_prompt,omitempty"`
+	GeoSpace       string         `json:"geo_space,omitempty"`
 	DisclosureMode string         `json:"disclosure_mode,omitempty"`
 	AutonomyMode   string         `json:"autonomy_mode,omitempty"`
 	ActivityPolicy map[string]any `json:"activity_policy,omitempty"`

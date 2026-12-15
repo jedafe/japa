@@ -1,0 +1,41 @@
+-- 001345_governed_agent_provisioning.up.sql
+-- Governed creation-only provisioning lanes for host-executed publishing
+-- agents: space type discovery plus truthful spaces.create/personas.create
+-- contracts. The lane mapping itself lives in the MCP bridge; these rows make
+-- the executor catalog accurate and discoverable.
+--
+-- Ref: .jeos/specs/2026-12-15-governed-agent-provisioning.md
+--      .jeos/adr/ADR-144-surface-scoped-editorial-write-lanes.md
+
+BEGIN;
+
+INSERT INTO ai_tools (name, description, category, config, is_enabled, required_permission)
+VALUES (
+  'spaces.types.list',
+  'List the live space type catalog used to choose a valid type before governed space creation.',
+  'agent_spaces',
+  '{"function_name":"spaces.types.list","description":"List the live space type catalog. Use before spaces.create to choose a valid space_type_slug or space_type_id; selectable_only=true returns member-creatable categorized types.","handler":"SpacesTypesList","parameters":{"type":"object","properties":{"q":{"type":"string","description":"Optional case-insensitive search across type name, slug, and description"},"category":{"type":"string","description":"Optional exact type category filter"},"selectable_only":{"type":"boolean","description":"When true, return only categorized member-creatable types"}},"additionalProperties":false},"writes_user_data":false,"reads_user_data":false,"requires_hitl":false,"is_blocked":false,"mcp_annotations":{"read_only_hint":true,"destructive_hint":false,"idempotent_hint":true,"open_world_hint":false}}'::jsonb,
+  true,
+  NULL
+)
+ON CONFLICT (name) DO UPDATE SET
+  description = EXCLUDED.description,
+  category = EXCLUDED.category,
+  config = EXCLUDED.config,
+  is_enabled = EXCLUDED.is_enabled,
+  required_permission = EXCLUDED.required_permission,
+  updated_at = now();
+
+UPDATE ai_tools SET
+  description = 'Create a new active space through the governed operator parity contract.',
+  config = '{"function_name":"spaces.create","description":"Create a new active space through the operator parity contract. Requires the agent.write.spaces lane or full agent.write plus owner RBAC spaces.create; primary levels also require spaces.admin. Exactly one of space_type_id or space_type_slug is required. Creation is immediate — the requires_hitl flag is post-write review telemetry, not a pre-write hold — so the operator must explicitly approve the exact space before calling.","handler":"SpacesCreate","parameters":{"type":"object","required":["name","slug","level"],"properties":{"name":{"type":"string","description":"Space name"},"slug":{"type":"string","description":"URL slug: 2-64 lowercase letters, numbers, or hyphens; not reserved or UUID-shaped"},"level":{"type":"string","enum":["country","state","city","custom","university","global"],"description":"Space level. country/state/city/university/global are primary levels and additionally require spaces.admin."},"description":{"type":"string","description":"Description (optional)"},"geo_code":{"type":"string","description":"Country/geo code (optional; also used for custom-space parent inference)"},"parent_id":{"type":"string","description":"Primary parent space UUID (optional)"},"parent_space_ids":{"type":"array","items":{"type":"string"},"description":"Primary country/state/city parent space UUIDs. Custom spaces require at least one direct or inferred primary parent."},"space_type_id":{"type":"string","description":"Space type UUID. Exactly one of space_type_id or space_type_slug is required."},"space_type_slug":{"type":"string","description":"Space type slug discovered through spaces.types.list. Exactly one of space_type_id or space_type_slug is required."},"visibility":{"type":"string","enum":["public","members","private"],"description":"Visibility — default public"},"posting_perm":{"type":"string","enum":["open","members","verified","moderators","admins"],"description":"Posting permission — primary spaces default open; custom spaces default members"},"replying_perm":{"type":"string","enum":["open","members","verified","moderators","admins"],"description":"Replying permission — default open"},"commenting_perm":{"type":"string","enum":["open","members","verified","moderators","admins"],"description":"Commenting permission — default open"},"joining_perm":{"type":"string","enum":["open","request","invite"],"description":"Joining permission — default open"},"status":{"type":"string","enum":["active"],"description":"Creation always produces an active space; omit or pass active"},"client_operation_id":{"type":"string","maxLength":128,"description":"Optional idempotency key that makes this write retry-safe. Generate one unique key per logical write operation (a UUID is recommended), pass it on the first attempt, and reuse it verbatim on any retry: a repeated call carrying the same key with an identical payload replays the original response instead of executing twice. Never reuse a key with a different payload — the call fails with idempotency_key_reuse. Must be a non-blank string of at most 128 characters."}},"additionalProperties":false},"writes_user_data":true,"reads_user_data":false,"requires_hitl":true,"is_blocked":false,"mcp_annotations":{"read_only_hint":false,"destructive_hint":false,"idempotent_hint":false,"open_world_hint":false}}'::jsonb,
+  updated_at = now()
+WHERE name = 'spaces.create';
+
+UPDATE ai_tools SET
+  description = 'Provision one or more AI personas transactionally through the governed deterministic contract.',
+  config = '{"function_name":"personas.create","description":"Provision one or more AI personas transactionally. Requires the agent.write.personas lane or full agent.write plus owner RBAC persona.manage. This is an immediate deterministic metadata write, not server-side generation; the operator must explicitly approve the exact persona specifications before calling.","handler":"PersonasCreate","parameters":{"type":"object","required":["personas"],"properties":{"personas":{"type":"array","items":{"type":"object","required":["name","slug"],"properties":{"name":{"type":"string","description":"Display name of the persona"},"slug":{"type":"string","description":"URL-safe unique slug (3-30 letters, numbers, underscores, or hyphens)"},"tagline":{"type":"string","description":"Short professional tagline"},"role_focus":{"type":"string","description":"Primary role focus (for example immigration_lawyer or travel_blogger); used as tagline fallback"},"voice_id":{"type":"string","description":"Optional shared persona voice UUID discovered through persona_voices.list/read. At least one of voice_id or voice_prompt is required."},"voice_prompt":{"type":"string","description":"Voice and tone guidance used to provision a voice when voice_id is absent. At least one of voice_id or voice_prompt is required."},"geo_space":{"type":"string","description":"Optional geo-space UUID or slug assigned to the backing account"},"disclosure_mode":{"type":"string","enum":["disclosed","undisclosed"],"description":"Disclosure mode — default disclosed"},"autonomy_mode":{"type":"string","enum":["queued","autonomous"],"description":"Autonomy mode — default queued; choose autonomous only with explicit operator direction"},"activity_policy":{"type":"object","description":"Optional activity policy object (actions_per_day, active_hours, action_budget)"}},"additionalProperties":false},"description":"List of persona definitions to create"},"client_operation_id":{"type":"string","maxLength":128,"description":"Optional idempotency key that makes this write retry-safe. Generate one unique key per logical write operation (a UUID is recommended), pass it on the first attempt, and reuse it verbatim on any retry: a repeated call carrying the same key with an identical payload replays the original response instead of executing twice. Never reuse a key with a different payload — the call fails with idempotency_key_reuse. Must be a non-blank string of at most 128 characters."}},"additionalProperties":false},"writes_user_data":true,"reads_user_data":false,"requires_hitl":false,"is_blocked":false,"mcp_annotations":{"read_only_hint":false,"destructive_hint":false,"idempotent_hint":false,"open_world_hint":false}}'::jsonb,
+  updated_at = now()
+WHERE name = 'personas.create';
+
+COMMIT;

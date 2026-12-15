@@ -155,6 +155,9 @@ var apiKeyToolGates = map[string]toolGate{
 	// on the calculator surface but has no api.read.* scope of its own, so
 	// it gates on agent.use like the other agent-infrastructure reads.
 	"col.city.get": {scope: agentUsePermission},
+	// spaces.types.list is taxonomy discovery required before a governed
+	// space-creation lane write; executor visibility/RBAC still applies.
+	"spaces.types.list": {scope: agentUsePermission},
 	// Roadmap read tools (migration 000928) — agent infrastructure like
 	// the intel reads; the catalog's roadmap.view RBAC filter still
 	// applies to the key owner. The write tools are deliberately absent from
@@ -242,11 +245,12 @@ var apiKeyToolGates = map[string]toolGate{
 //     so publishing operators no longer need full-catalog agent.write.
 //
 // Platform-structure and server-side generation operations (settings.set,
-// menu.*, spaces.*, personas.create, server-generated campaigns,
+// menu.*, spaces.update, persona editing, server-generated campaigns,
 // regeneration, intel pipelines, field/group definitions, forum writes,
 // user profile) are deliberately absent — they remain full agent.write
-// only. Host-executed external campaign import/attachment is the scoped
-// exception because it performs no server inference. The executor's RBAC
+// only. Host-executed external campaign import/attachment and the narrow
+// creation-only spaces/personas provisioning lanes are scoped exceptions
+// because they perform no server inference. The executor's RBAC
 // catalog filter still applies the key owner's permission nodes
 // underneath every lane.
 var apiKeyWriteScopes = map[string]string{
@@ -320,6 +324,13 @@ var apiKeyWriteScopes = map[string]string{
 	// targets; server-generated create/run remain full-write-only.
 	"content.campaign.create_external": "agent.write.campaigns",
 	"content.campaign.attach_external": "agent.write.campaigns",
+
+	// agent.write.spaces / agent.write.personas — deterministic creation-only
+	// provisioning lanes (specs/2026-12-15-governed-agent-provisioning.md).
+	// They deliberately exclude update/delete/admin operations; sensitive owner
+	// RBAC nodes remain enforced underneath.
+	"spaces.create":   "agent.write.spaces",
+	"personas.create": "agent.write.personas",
 
 	// agent.write.comparisons — comparison engine.
 	"comparison.add_dimension": "agent.write.comparisons",

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -37,8 +38,11 @@ func PersonasCreateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		for i, p := range a.Personas {
-			if p.Name == "" || p.Slug == "" || p.VoicePrompt == "" {
-				return errorToolResult("invalid_persona", fmt.Sprintf("persona %d is missing name, slug, or voice_prompt", i)), nil
+			if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.Slug) == "" {
+				return errorToolResult("invalid_persona", fmt.Sprintf("persona %d is missing name or slug", i)), nil
+			}
+			if strings.TrimSpace(p.VoiceID) == "" && strings.TrimSpace(p.VoicePrompt) == "" {
+				return errorToolResult("invalid_persona", fmt.Sprintf("persona %d must provide voice_id or voice_prompt", i)), nil
 			}
 		}
 

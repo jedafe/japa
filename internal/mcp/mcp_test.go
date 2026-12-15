@@ -1231,6 +1231,9 @@ func TestEditorialLaneEnforcement(t *testing.T) {
 	deps.registry.RegisterConfig("scholarship.create", ai.ToolConfig{FunctionName: "scholarship.create"}, "", pgtype.UUID{})
 	deps.registry.RegisterConfig("content.campaign.create_external", ai.ToolConfig{FunctionName: "content.campaign.create_external"}, "", pgtype.UUID{})
 	deps.registry.RegisterConfig("content.campaign.attach_external", ai.ToolConfig{FunctionName: "content.campaign.attach_external"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("spaces.types.list", ai.ToolConfig{FunctionName: "spaces.types.list"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("spaces.create", ai.ToolConfig{FunctionName: "spaces.create"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("personas.create", ai.ToolConfig{FunctionName: "personas.create"}, "", pgtype.UUID{})
 
 	call := func(scopes []string, tool string) string {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
@@ -1280,6 +1283,31 @@ func TestEditorialLaneEnforcement(t *testing.T) {
 	body = call([]string{"agent.use", "agent.write.campaigns"}, "content.campaign.create")
 	if !strings.Contains(body, "not available to API-key callers") {
 		t.Fatalf("server-generated campaign creation must remain full-write-only: %s", body[:200])
+	}
+
+	// spaces.types.list is a delegated taxonomy read: agent.use is enough.
+	body = call([]string{"agent.use"}, "spaces.types.list")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.use must authorize spaces.types.list: %s", body[:200])
+	}
+
+	// Creation-only provisioning lanes authorize exactly their own writes and
+	// do not bleed across platform surfaces.
+	body = call([]string{"agent.use", "agent.write.spaces"}, "spaces.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.spaces must authorize spaces.create: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "agent.write.personas"}, "personas.create")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.personas must authorize personas.create: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "agent.write.editorial"}, "spaces.create")
+	if !strings.Contains(body, "agent.write.spaces") {
+		t.Fatalf("editorial lane must not authorize spaces.create: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "agent.write.spaces"}, "personas.create")
+	if !strings.Contains(body, "agent.write.personas") {
+		t.Fatalf("spaces lane must not authorize personas.create: %s", body[:200])
 	}
 
 	// api.write.media authorizes media ingest; content tags ride the
