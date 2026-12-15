@@ -1553,6 +1553,7 @@ type PersonaVoicesService interface {
 type AgentPersonaItem struct {
 	ID                  string          `json:"id"`
 	ProfileName         string          `json:"profile_name"`
+	ProfileTagline      *string         `json:"profile_tagline,omitempty"`
 	BackingUsername     string          `json:"backing_username"`
 	DisclosureMode      string          `json:"disclosure_mode"`
 	AutonomyMode        string          `json:"autonomy_mode"`

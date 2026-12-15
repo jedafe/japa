@@ -179,10 +179,25 @@ func SpacesReadHandler(deps *ToolDeps) ToolHandler {
 				"level": child.Level, "status": child.Status,
 			})
 		}
+		parentTruncated := len(parentIDs) > agentSpaceHierarchySummaryLimit
+		if parentTruncated {
+			parentIDs = parentIDs[:agentSpaceHierarchySummaryLimit]
+			parentSummaries = parentSummaries[:agentSpaceHierarchySummaryLimit]
+		}
+		childTruncated := len(childIDs) > agentSpaceHierarchySummaryLimit
+		if childTruncated {
+			childIDs = childIDs[:agentSpaceHierarchySummaryLimit]
+			childSummaries = childSummaries[:agentSpaceHierarchySummaryLimit]
+		}
+
 		out["parent_space_ids"] = parentIDs
 		out["parent_spaces"] = parentSummaries
+		out["parent_space_count"] = len(parents)
+		out["parent_spaces_truncated"] = parentTruncated
 		out["child_space_ids"] = childIDs
 		out["child_spaces"] = childSummaries
+		out["child_space_count"] = len(children)
+		out["child_spaces_truncated"] = childTruncated
 		out["caller_is_member"] = isMember
 		out["caller_is_owner"] = isOwner
 
@@ -315,6 +330,11 @@ var agentReservedSpaceSlugs = map[string]bool{
 	"search": true, "regions": true, "region-options": true, "subregions": true,
 	"suggest-parents": true, "me": true, "admin": true, "new": true,
 }
+
+// agentSpaceHierarchySummaryLimit caps the id/summary arrays embedded in a
+// spaces.read response. The exact counts remain available separately; large
+// hubs must not flood the caller's context with every child summary.
+const agentSpaceHierarchySummaryLimit = 50
 
 func agentValidSpaceLevel(level string) bool {
 	switch level {

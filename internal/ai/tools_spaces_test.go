@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -224,6 +225,41 @@ func TestSpacesReadHandlerIncludesHierarchyAndOwnershipReadback(t *testing.T) {
 	childIDs := space["child_space_ids"].([]any)
 	if len(childIDs) != 1 || childIDs[0] != uuidString(childID) {
 		t.Fatalf("child ids = %#v, want %s", childIDs, uuidString(childID))
+	}
+	if space["parent_space_count"] != float64(1) || space["child_space_count"] != float64(1) {
+		t.Fatalf("hierarchy counts = %v/%v, want 1/1", space["parent_space_count"], space["child_space_count"])
+	}
+	if space["parent_spaces_truncated"] != false || space["child_spaces_truncated"] != false {
+		t.Fatalf("single-row hierarchy unexpectedly truncated")
+	}
+}
+
+func TestSpacesReadHandlerCapsLargeHierarchyReadback(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUID(t, "11111111-1111-1111-1111-111111111111")
+	spaceID := mustUUID(t, "99999999-9999-9999-9999-999999999999")
+	children := make([]gen.GetChildSpacesByParentIDRow, 0, agentSpaceHierarchySummaryLimit+1)
+	for i := 0; i < agentSpaceHierarchySummaryLimit+1; i++ {
+		id := mustUUID(t, fmt.Sprintf("33333333-3333-3333-3333-%012d", i+1))
+		children = append(children, gen.GetChildSpacesByParentIDRow{ID: id, Name: "Child", Slug: "child", Level: "custom", Status: "active"})
+	}
+	svc := &stubAgentSpacesService{
+		spaces: map[string]gen.GetSpaceByIDRow{
+			uuidString(spaceID): {ID: spaceID, Name: "Hub", Slug: "hub", Level: "custom", Status: "active"},
+		},
+		children: children,
+	}
+	tr, err := SpacesReadHandler(&ToolDeps{Spaces: svc})(t.Context(), json.RawMessage(`{"space_id":"99999999-9999-9999-9999-999999999999"}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	space := parseToolResult(t, tr)["space"].(map[string]any)
+	if got := len(space["child_space_ids"].([]any)); got != agentSpaceHierarchySummaryLimit {
+		t.Fatalf("child id len = %d, want cap %d", got, agentSpaceHierarchySummaryLimit)
+	}
+	if space["child_space_count"] != float64(agentSpaceHierarchySummaryLimit+1) || space["child_spaces_truncated"] != true {
+		t.Fatalf("child count/truncated = %v/%v", space["child_space_count"], space["child_spaces_truncated"])
 	}
 }
 

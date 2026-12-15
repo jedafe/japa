@@ -3272,6 +3272,7 @@ func (a *agentPersonaCatalogAdapter) ListPersonas(ctx context.Context, status, q
 		out = append(out, ai.AgentPersonaItem{
 			ID:                  p.ID,
 			ProfileName:         p.ProfileName,
+			ProfileTagline:      p.ProfileTagline,
 			BackingUsername:     p.BackingUsername,
 			DisclosureMode:      p.DisclosureMode,
 			AutonomyMode:        p.AutonomyMode,
@@ -3302,6 +3303,7 @@ func (a *agentPersonaCatalogAdapter) GetPersona(ctx context.Context, id pgtype.U
 	return ai.AgentPersonaItem{
 		ID:                  d.ID,
 		ProfileName:         d.ProfileName,
+		ProfileTagline:      d.ProfileTagline,
 		BackingUsername:     d.BackingUsername,
 		DisclosureMode:      d.DisclosureMode,
 		AutonomyMode:        d.AutonomyMode,
