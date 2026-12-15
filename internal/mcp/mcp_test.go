@@ -947,7 +947,7 @@ func TestPhase2SemanticTierAllowed(t *testing.T) {
 	}
 }
 
-// TestLaneScopedAuthoringSupportGates pins §119 v1.11: non-persisting
+// TestLaneScopedAuthoringSupportGates pins §119 v1.11/v1.12: non-persisting
 // authoring copilots and operational reads are reachable to an agent.use key
 // so lane-scoped publishing credentials can plan without full agent.write.
 func TestLaneScopedAuthoringSupportGates(t *testing.T) {
@@ -964,6 +964,7 @@ func TestLaneScopedAuthoringSupportGates(t *testing.T) {
 		"settings.get",
 		"roadmap.release.get",
 		"roadmap.releases.list",
+		"roadmap.entries.list",
 	}
 	for _, name := range names {
 		deps.registry.RegisterConfig(name, ai.ToolConfig{FunctionName: name}, "", pgtype.UUID{})

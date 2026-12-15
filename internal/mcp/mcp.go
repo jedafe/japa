@@ -157,8 +157,8 @@ var apiKeyToolGates = map[string]toolGate{
 	"col.city.get": {scope: agentUsePermission},
 	// Roadmap read tools (migration 000928) — agent infrastructure like
 	// the intel reads; the catalog's roadmap.view RBAC filter still
-	// applies to the key owner. The write tools are deliberately absent —
-	// only agent.write-elevated keys reach them.
+	// applies to the key owner. The write tools are deliberately absent from
+	// this read gate; lane/full-write authorization is handled separately.
 	"roadmap.categories.list": {scope: agentUsePermission},
 	"roadmap.items.list":      {scope: agentUsePermission},
 	"roadmap.item.get":        {scope: agentUsePermission},
@@ -215,6 +215,9 @@ var apiKeyToolGates = map[string]toolGate{
 	"settings.get":           {scope: agentUsePermission},
 	"roadmap.release.get":    {scope: agentUsePermission},
 	"roadmap.releases.list":  {scope: agentUsePermission},
+	// §119 v1.12 — the release workflow's entry-queue read is part of the
+	// lane-scoped operational read set; roadmap.view remains enforced below.
+	"roadmap.entries.list": {scope: agentUsePermission},
 	// tags.list is the lone non-agent.use addition: tags are public
 	// data with an existing §47 read scope of their own.
 	"tags.list": {scope: "api.read.tags"},
