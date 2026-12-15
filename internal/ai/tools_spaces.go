@@ -532,7 +532,10 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		for _, id := range parentSpaceIDs {
-			parent, getErr := deps.Spaces.GetSpace(ctx, id)
+			// Writer-bound validation read (§103 validation-read consistency):
+			// the explicit parent may have been created moments earlier by the
+			// same operator in a chained provisioning flow.
+			parent, getErr := deps.Spaces.GetSpaceStrong(ctx, id)
 			if getErr != nil {
 				return errorToolResult("invalid_parent", "parent space not found"), nil
 			}
@@ -566,13 +569,16 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, matchedParentID)
 		}
 
+		// WikiContent is deliberately omitted so the column persists SQL NULL
+		// exactly like the REST creation route. A jsonb 'null' literal is not
+		// equivalent: len() is non-zero downstream (RAG embedding text) and
+		// unmarshalling it zeroes a Go map (wiki:populate_facts merge path).
 		space, err := deps.Spaces.CreateSpaceWithOwner(ctx, gen.CreateSpaceParams{
 			ParentID:       primaryParentID,
 			SpaceTypeID:    typeRow.ID,
 			Name:           name,
 			Slug:           slug,
 			Description:    a.Description,
-			WikiContent:    []byte("null"),
 			GeoCode:        a.GeoCode,
 			Level:          level,
 			Visibility:     visibility,
@@ -593,6 +599,15 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			deps.Spaces.EnqueueAutoPopulate(ctx, space.ID)
 		}
 		deps.Spaces.EnqueueSearchIndex(ctx, space.ID, "index")
+
+		// RAG embedding — fire-and-forget, mirroring POST /api/v1/spaces
+		// (§69/ADR-069 BUG-001: spaces are part of the rag.search corpus;
+		// without it lane-created spaces stay invisible to rag.search).
+		desc := ""
+		if a.Description != nil {
+			desc = *a.Description
+		}
+		deps.Spaces.IndexSpaceRAG(ctx, space.ID, visibility, name, desc, nil)
 
 		parentOut := make([]string, 0, len(parentSpaceIDs))
 		for _, id := range parentSpaceIDs {

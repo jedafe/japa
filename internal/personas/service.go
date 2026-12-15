@@ -357,9 +357,19 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 	}
 
 	// Validate every input up front so we fail fast before opening a tx.
+	// Free-text operator input is canonicalized before validation *and*
+	// persistence: untrimmed whitespace would otherwise survive into display
+	// names and taglines, and a padded slug would fail the username pattern
+	// for a reason the operator cannot see.
 	for i, in := range inputs {
+		in.Name = strings.TrimSpace(in.Name)
+		in.Slug = strings.TrimSpace(in.Slug)
+		in.Tagline = strings.TrimSpace(in.Tagline)
+		in.VoiceID = strings.TrimSpace(in.VoiceID)
 		in.VoicePrompt = strings.TrimSpace(in.VoicePrompt)
-		inputs[i].VoicePrompt = in.VoicePrompt
+		in.TypeID = strings.TrimSpace(in.TypeID)
+		in.GeoSpace = strings.TrimSpace(in.GeoSpace)
+		inputs[i] = in
 		if in.Name == "" || in.Slug == "" {
 			return nil, fmt.Errorf("personas: input %d: name and slug are required: %w", i, errpkg.ErrInvalid)
 		}
@@ -403,13 +413,19 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 	// BUG-001: pre-validate slugs against existing rows. Without this, a slug
 	// that already exists in users hits UNIQUE(email)/UNIQUE(username)
 	// mid-transaction and the admin gets a generic "provisioning_failed"
-	// with no indication of which slug collided.
+	// with no indication of which slug collided. Writer-bound (§103
+	// validation-read consistency): the check feeds a mutation decision in a
+	// chained write flow, and a replica-lagged read degrades its accuracy in
+	// both directions — missing a username committed moments earlier (the
+	// mid-tx UNIQUE violation then surfaces as a generic provisioning
+	// failure) or reporting a conflict for a username already released on
+	// the primary.
 	slugs := make([]string, 0, len(inputs))
 	for _, in := range inputs {
 		slugs = append(slugs, in.Slug)
 	}
 
-	taken, err := gen.New(s.store.DB().Reader).ListTakenUsernames(ctx, slugs)
+	taken, err := gen.New(s.store.DB().Writer).ListTakenUsernames(ctx, slugs)
 	if err != nil {
 		return nil, fmt.Errorf("personas: checking existing slugs: %w", err)
 	}
@@ -420,14 +436,16 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 
 	// Resolve geo_space refs up front so an unknown slug / non-geo space
 	// fails fast as validation_error instead of a mid-tx
-	// provisioning_failed (mirrors the slug pre-check above).
+	// provisioning_failed (mirrors the slug pre-check above). Writer-bound:
+	// governed provisioning chains spaces.create → personas.create, and a
+	// replica-lagged read would false-negative the just-created space.
 	resolvedGeo := make([]pgtype.UUID, len(inputs))
 	for i, in := range inputs {
 		if strings.TrimSpace(in.GeoSpace) == "" {
 			continue
 		}
 
-		spaceID, err := s.resolveGeoSpace(ctx, gen.New(s.store.DB().Reader), in.GeoSpace)
+		spaceID, err := s.resolveGeoSpace(ctx, gen.New(s.store.DB().Writer), in.GeoSpace)
 		if err != nil {
 			return nil, fmt.Errorf("personas: input %d: %w", i, err)
 		}
@@ -582,6 +600,17 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 				}
 
 				_ = voice
+			}
+
+			if !createdVoice {
+				// Every derived slug attempt collided. Falling through would
+				// persist the persona with no voice at all — a silent contract
+				// violation, since voice_prompt is the operator's explicit
+				// request for a dedicated voice. Fail loudly instead; the
+				// operator can retry with a different slug or link a voice_id.
+				err := fmt.Errorf("exhausted voice slug attempts for %q", in.Slug)
+				results[i] = ProvisionResult{Input: in, Error: err.Error()}
+				return results, fmt.Errorf("personas: input %d: %w", i, err)
 			}
 		}
 

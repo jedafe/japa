@@ -294,6 +294,16 @@ func (s *Store) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCam
 	return s.read.GetContentCampaign(ctx, id)
 }
 
+// GetCampaignStrong reads the campaign through the writer pool. Validation
+// reads that feed a mutation decision must observe the caller's own writes:
+// agent workflows chain import → attach → completion within milliseconds,
+// and a replica-lagged read produces false-negative validation failures that
+// the executor idempotency layer then caches as deterministic (§103
+// validation-read consistency amendment).
+func (s *Store) GetCampaignStrong(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
+	return s.write.GetContentCampaign(ctx, id)
+}
+
 // ListCampaigns returns a paginated list of campaigns for a platform.
 func (s *Store) ListCampaigns(ctx context.Context, f CampaignListFilter) ([]gen.ContentCampaign, int64, error) {
 	if f.Limit <= 0 {
@@ -335,9 +345,23 @@ func (s *Store) ListCampaignItemsByCampaign(ctx context.Context, campaignID pgty
 	)
 }
 
-// GetCampaignItem returns a single campaign item by ID.
+// ListCampaignItemsByCampaignStrong reads the items through the writer pool
+// for mutation-decision paths — most importantly the post-attachment
+// completion check, which runs milliseconds after the final item update
+// committed and would otherwise race the replica (§103 validation-read
+// consistency amendment).
+func (s *Store) ListCampaignItemsByCampaignStrong(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
+	return s.write.ListContentCampaignItemsByCampaign(ctx,
+		campaignID,
+	)
+}
+
+// GetCampaignItem returns a single campaign item by ID. Every caller is a
+// mutation-decision path (attach validation, retry, cancel), so the read is
+// writer-bound: attachment chains import → attach within milliseconds and a
+// replica-lagged miss would falsely report the just-imported item as absent.
 func (s *Store) GetCampaignItem(ctx context.Context, id pgtype.UUID) (gen.ContentCampaignItem, error) {
-	return s.read.GetContentCampaignItem(ctx, id)
+	return s.write.GetContentCampaignItem(ctx, id)
 }
 
 // GetCampaignItemByStudioJob returns the campaign item linked to a Studio job.
@@ -346,26 +370,33 @@ func (s *Store) GetCampaignItemByStudioJob(ctx context.Context, studioJobID pgty
 }
 
 // GetCampaignItemByReviewID returns the campaign item linked to a HITL review.
+// Writer-bound: the review-outcome sync runs immediately after the review
+// decision commits and feeds a conditional item mutation.
 func (s *Store) GetCampaignItemByReviewID(ctx context.Context, reviewID pgtype.UUID) (gen.ContentCampaignItem, error) {
-	return s.read.GetContentCampaignItemByReviewID(ctx, reviewID)
+	return s.write.GetContentCampaignItemByReviewID(ctx, reviewID)
 }
 
 // GetHITLReview reads a current ai_hitl_reviews row for external-outcome
 // attachment validation. The generated query lives in ai_hitl.sql; wrapping
 // it here keeps the campaign service behind the campaign store boundary.
+// Writer-bound: hosts attach outcomes seconds after content.create_draft
+// committed the review row, so a replica read can false-negative into a
+// cached campaign_review_mismatch.
 func (s *Store) GetHITLReview(ctx context.Context, reviewID pgtype.UUID) (gen.GetHITLReviewRow, error) {
-	return s.read.GetHITLReview(ctx, reviewID)
+	return s.write.GetHITLReview(ctx, reviewID)
 }
 
 // GetAIPersona reads one persona row for author-validation during external
-// attachment.
+// attachment. Writer-bound — same chained-mutation consistency rule.
 func (s *Store) GetAIPersona(ctx context.Context, personaID pgtype.UUID) (gen.GetAIPersonaByIDRow, error) {
-	return s.read.GetAIPersonaByID(ctx, personaID)
+	return s.write.GetAIPersonaByID(ctx, personaID)
 }
 
 // GetContentsTarget reads the validation fields of a contents-table target.
+// Writer-bound: the target draft is typically created moments before the
+// attachment that validates it.
 func (s *Store) GetContentsTarget(ctx context.Context, contentID pgtype.UUID) (gen.GetCampaignContentsTargetRow, error) {
-	return s.read.GetCampaignContentsTarget(ctx, contentID)
+	return s.write.GetCampaignContentsTarget(ctx, contentID)
 }
 
 // UpdateCampaignItemExternal conditionally attaches an external outcome.
@@ -390,25 +421,31 @@ func (s *Store) ListActivePersonas(ctx context.Context) ([]gen.ListContentCampai
 }
 
 // ListActivePersonasByIDs returns the active personas from a provided pool.
+// Writer-bound: callers are mutation-validation paths — a host that just
+// provisioned a persona and imports a campaign referencing it must not hit a
+// replica-lagged false 'missing or inactive' validation failure.
 func (s *Store) ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error) {
-	return s.read.ListContentCampaignActivePersonasByIDs(ctx,
+	return s.write.ListContentCampaignActivePersonasByIDs(ctx,
 
 		ids,
 	)
 }
 
-// SpaceExists checks whether a space exists and belongs to the given platform.
-func (s *Store) SpaceExists(ctx context.Context, id pgtype.UUID) (bool, error) {
-	_, err := s.read.GetSpaceByID(ctx, id)
+// SpaceStatus returns the lifecycle status of a space, or found=false when
+// the space does not exist (or is soft-deleted). Writer-bound for
+// chained-validation consistency: campaign import validates target spaces
+// that may have been provisioned moments earlier.
+func (s *Store) SpaceStatus(ctx context.Context, id pgtype.UUID) (status string, found bool, err error) {
+	row, err := s.write.GetSpaceByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
+			return "", false, nil
 		}
 
-		return false, err
+		return "", false, err
 	}
 
-	return true, nil
+	return row.Status, true, nil
 }
 
 func campaignItemParams(campaign gen.ContentCampaign, it CampaignItemPlan, sortOrder int) (gen.CreateContentCampaignItemParams, error) {

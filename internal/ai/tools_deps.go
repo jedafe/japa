@@ -349,6 +349,9 @@ type SpacesService interface {
 	GetSpaceByGeoCode(ctx context.Context, countryCode string) (gen.GetSpaceByGeoCodeRow, error)
 	FindSpacesByKeywords(ctx context.Context, keywords []string) ([]gen.FindSpacesByKeywordsRow, error)
 	GetSpace(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByIDRow, error)
+	// GetSpaceStrong is the writer-pool variant used for validation reads
+	// inside chained write flows (§103 validation-read consistency).
+	GetSpaceStrong(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByIDRow, error)
 	GetParentSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetParentSpacesBySpaceIDRow, error)
 	GetChildSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetChildSpacesByParentIDRow, error)
 	IsMember(ctx context.Context, spaceID, userID pgtype.UUID) (bool, error)
@@ -364,6 +367,11 @@ type SpacesService interface {
 	LinkSpaceToPrimarySpaces(ctx context.Context, spaceID pgtype.UUID, name, geoCode string) (pgtype.UUID, []pgtype.UUID, error)
 	EnqueueAutoPopulate(ctx context.Context, spaceID pgtype.UUID)
 	EnqueueSearchIndex(ctx context.Context, spaceID pgtype.UUID, operation string)
+	// IndexSpaceRAG embeds the space into content_embeddings fire-and-forget
+	// (§69/ADR-069 BUG-001 — spaces are part of the rag.search corpus). The
+	// REST creation route performs the same side effect; the governed lane
+	// must match it for operator parity.
+	IndexSpaceRAG(ctx context.Context, spaceID pgtype.UUID, visibility, name, description string, keywords []string)
 	UpdateSpace(ctx context.Context, params gen.UpdateSpaceParams) (gen.UpdateSpaceRow, error)
 }
 

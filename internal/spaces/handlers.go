@@ -147,58 +147,13 @@ func (h *Handlers) SetRAGIndexer(r RAGEntityIndexer) { h.ragIndexer = r }
 // back to compiled-in defaults.
 func (h *Handlers) SetSettings(s settingsReader) { h.settings = s }
 
-// indexSpaceRAG fires-and-forgets a RAG indexing call for a space. The body
-// is the space name + description + keywords concatenated for embedding.
-// Errors are logged, never propagated (Rule 8).
+// indexSpaceRAG fires-and-forgets a RAG indexing call for a space. The
+// canonical implementation lives on the service so every creation path —
+// this REST route, the governed agent spaces.create lane, future write
+// paths — shares one embedding side effect (§69/ADR-069). The handler-level
+// ragIndexer remains for purge/reconcile operations.
 func (h *Handlers) indexSpaceRAG(ctx context.Context, spaceID pgtype.UUID, visibility, name, description string, keywords []string) {
-	if h.ragIndexer == nil {
-		return
-	}
-
-	text := name
-	if description != "" {
-		if text != "" {
-			text += "\n\n"
-		}
-
-		text += description
-	}
-
-	if len(keywords) > 0 {
-		if text != "" {
-			text += "\n\n"
-		}
-
-		text += strings.Join(keywords, ", ")
-	}
-
-	if text == "" {
-		return
-	}
-	// BUG-002 (rag-audit): resolve the indexing language from
-	// i18n.default_language (§7 i18n) instead of hardcoding "en". Falls back
-	// to "en" when settings are not injected or the key is unset.
-	language := "en"
-	if h.settings != nil {
-		language = h.settings.GetStringOr(ctx, "i18n.default_language", "en")
-	}
-
-	go func() { // #nosec G118 -- fire-and-forget: request ctx is cancelled on HTTP return (Rule 8)
-		bgCtx := context.Background()
-
-		err := rag.IndexWithRetry(bgCtx, "space", spaceID.String(), "index", func(ctx context.Context) error {
-			return h.ragIndexer.IndexEntity(ctx, "space", spaceID, visibility, spaceID, pgtype.UUID{}, text, language)
-		})
-		if err != nil {
-			slog.Warn("spaces: RAG index failed for space",
-				"space_id", spaceID.String(), "error", err)
-
-			if recErr := h.ragIndexer.RecordIndexFailure(bgCtx, "space", spaceID, "index", err); recErr != nil {
-				slog.Warn("spaces: RAG index failure record failed",
-					"space_id", spaceID.String(), "error", recErr)
-			}
-		}
-	}()
+	h.Service.IndexSpaceRAG(ctx, spaceID, visibility, name, description, keywords)
 }
 
 // purgeSpaceRAG fires-and-forgets a RAG purge for a deleted space.

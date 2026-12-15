@@ -2971,6 +2971,11 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// (§69/ADR-069). These handlers were created earlier; ragService is
 	// created above.
 	spaceHandlers.SetRAGIndexer(ragService)
+	// Service-level injection covers the creation embedding for every write
+	// path — the REST route delegates to it and the governed agent
+	// spaces.create lane calls it through the shared service (the handler
+	// injection above remains for purge/reconcile operations).
+	spaceService.SetRAGIndexer(ragService)
 	academyHandlers.SetRAGIndexer(ragService)
 	creatorHandlers.SetRAGIndexer(ragService)
 	// BUG-002 (rag-audit): inject the settings reader so the spaces and

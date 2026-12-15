@@ -810,6 +810,23 @@ func (s *Service) GetSpace(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByI
 	return space, nil
 }
 
+// GetSpaceStrong reads the space through the writer pool. Validation reads
+// feeding mutation decisions in chained write flows must observe the
+// caller's own writes: the governed agent lane validates an explicit
+// parent_id that may have been created moments earlier by the same operator,
+// and a replica-lagged read falsely rejects the chain (§103 validation-read
+// consistency amendment).
+func (s *Service) GetSpaceStrong(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByIDRow, error) {
+	space, err := s.write.GetSpaceByID(ctx,
+		id,
+	)
+	if err != nil {
+		return gen.GetSpaceByIDRow{}, fmt.Errorf("getting space: %w", err)
+	}
+
+	return space, nil
+}
+
 // GetSpaceBySlug returns the space matching the given slug, scoped to the
 // platform.
 func (s *Service) GetSpaceBySlug(ctx context.Context, slug string) (gen.GetSpaceBySlugRow, error) {

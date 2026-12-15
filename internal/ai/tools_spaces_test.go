@@ -29,6 +29,10 @@ type stubAgentSpacesService struct {
 	createParentIDs   []pgtype.UUID
 	autoPopulateCalls int
 	searchIndexCalls  int
+	ragIndexCalls     int
+	ragVisibility     string
+	ragText           string
+	strongReads       int
 }
 
 func (s *stubAgentSpacesService) FindCitySpaceByName(ctx context.Context, cityName string) (gen.FindCitySpaceByNameRow, error) {
@@ -48,6 +52,11 @@ func (s *stubAgentSpacesService) GetSpace(ctx context.Context, id pgtype.UUID) (
 		return row, nil
 	}
 	return gen.GetSpaceByIDRow{}, errors.New("not found")
+}
+
+func (s *stubAgentSpacesService) GetSpaceStrong(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByIDRow, error) {
+	s.strongReads++
+	return s.GetSpace(ctx, id)
 }
 
 func (s *stubAgentSpacesService) GetParentSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetParentSpacesBySpaceIDRow, error) {
@@ -136,6 +145,12 @@ func (s *stubAgentSpacesService) EnqueueAutoPopulate(ctx context.Context, spaceI
 
 func (s *stubAgentSpacesService) EnqueueSearchIndex(ctx context.Context, spaceID pgtype.UUID, operation string) {
 	s.searchIndexCalls++
+}
+
+func (s *stubAgentSpacesService) IndexSpaceRAG(ctx context.Context, spaceID pgtype.UUID, visibility, name, description string, keywords []string) {
+	s.ragIndexCalls++
+	s.ragVisibility = visibility
+	s.ragText = name + "|" + description
 }
 
 func (s *stubAgentSpacesService) UpdateSpace(ctx context.Context, params gen.UpdateSpaceParams) (gen.UpdateSpaceRow, error) {
@@ -341,6 +356,34 @@ func TestSpacesCreateHandlerUsesOwnerPathAndParent(t *testing.T) {
 	}
 	if svc.autoPopulateCalls != 0 {
 		t.Fatalf("auto-populate calls = %d, want 0 for ordinary custom space", svc.autoPopulateCalls)
+	}
+
+	// F1 regression: wiki_content must persist SQL NULL exactly like the REST
+	// route. A jsonb 'null' literal is not equivalent — it pollutes RAG
+	// embedding text and nil-map panics the wikidata stamp merge in
+	// wiki:populate_facts.
+	if len(svc.createParams.WikiContent) != 0 {
+		t.Fatalf("wiki_content = %q, want empty (SQL NULL)", string(svc.createParams.WikiContent))
+	}
+
+	// F2 regression: the creation must fire the same RAG embedding side
+	// effect as POST /api/v1/spaces so lane-created spaces join the
+	// rag.search corpus (§69/ADR-069 BUG-001).
+	if svc.ragIndexCalls != 1 {
+		t.Fatalf("rag index calls = %d, want 1", svc.ragIndexCalls)
+	}
+	if svc.ragVisibility != "public" {
+		t.Fatalf("rag visibility = %q, want public", svc.ragVisibility)
+	}
+	if svc.ragText != "Canada PR Support|" {
+		t.Fatalf("rag text seed = %q, want name with empty description", svc.ragText)
+	}
+
+	// F3 regression: explicit parent validation is a writer-bound strong read
+	// — the parent may have been created moments earlier in a chained
+	// provisioning flow, and a replica-lagged read falsely rejects it.
+	if svc.strongReads != 1 {
+		t.Fatalf("strong parent reads = %d, want 1", svc.strongReads)
 	}
 
 	m := parseToolResult(t, tr)

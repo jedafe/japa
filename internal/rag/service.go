@@ -824,7 +824,11 @@ func (s *Service) fetchSpaceText(ctx context.Context, spaceID pgtype.UUID) (stri
 		text += *row.Description
 	}
 
-	if len(row.WikiContent) > 0 {
+	// A jsonb 'null' literal is not content: len() is non-zero for the
+	// four-byte literal, so without the guard the embedding text would
+	// literally absorb the string "null". Rows in that shape existed while
+	// the agent spaces.create lane wrote []byte("null") instead of SQL NULL.
+	if len(row.WikiContent) > 0 && string(row.WikiContent) != "null" {
 		if text != "" {
 			text += "\n\n"
 		}

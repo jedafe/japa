@@ -264,6 +264,9 @@ type sourceManager interface {
 // spaceSettingsReader is the subset of config.Settings used by the space service.
 type spaceSettingsReader interface {
 	GetSettingBool(ctx context.Context, key string) (bool, error)
+	// GetStringOr resolves hot-reloadable string settings (e.g.
+	// i18n.default_language for RAG indexing language selection).
+	GetStringOr(ctx context.Context, key, fallback string) string
 }
 
 // Service provides space operations with reader/writer pool separation.
@@ -279,6 +282,11 @@ type Service struct {
 	sources  sourceManager
 	siteURL  string
 	settings spaceSettingsReader
+	// ragIndexer embeds spaces into content_embeddings on creation
+	// (§69/ADR-069 BUG-001). Service-level so every write path — REST
+	// handlers, the governed agent lane, future callers — shares the one
+	// implementation instead of each path remembering to index. nil disables.
+	ragIndexer RAGEntityIndexer
 	// followInv invalidates jc:is_following keys for every follower of a
 	// deleted space (wired to follows.Service.InvalidateEntityFollowers).
 	followInv func(ctx context.Context, entityType string, entityID pgtype.UUID)

@@ -426,16 +426,9 @@ func (a *ProcessorAdapter) PopulateWikiFacts(ctx context.Context, spaceID string
 	}
 
 	// Stamp the QID into wiki_content so re-runs dedup (skip on dry_run).
-	// Guard: if wiki_content holds a valid non-object JSON (array/scalar),
-	// merging into an empty map would clobber it — skip the stamp instead.
 	if !dryRun {
-		m := map[string]any{}
-		contentOK := len(space.WikiContent) == 0 || json.Unmarshal(space.WikiContent, &m) == nil
-		if contentOK && m["wikidata_id"] != qid {
-			m["wikidata_id"] = qid
-			if raw, err := json.Marshal(m); err == nil {
-				_, _ = a.svc.UpdateSpaceWikiContent(ctx, space.ID, raw)
-			}
+		if raw, ok := mergeWikidataIDStamp(space.WikiContent, qid); ok {
+			_, _ = a.svc.UpdateSpaceWikiContent(ctx, space.ID, raw)
 		}
 	}
 
@@ -634,4 +627,33 @@ func firstString(claims []struct {
 		}
 	}
 	return ""
+}
+
+// mergeWikidataIDStamp merges the wikidata_id stamp into a space's
+// wiki_content for re-run dedup. It returns ok=false when the existing
+// content holds valid non-object JSON (array/scalar) — merging into an
+// empty map would clobber it, so the stamp is skipped instead. SQL NULL and
+// the jsonb 'null' literal both merge into a fresh object: the literal
+// unmarshals without error but zeroes the Go map, and writing into that nil
+// map panics — the exact defect this guard exists to prevent. Mirrors
+// stampSpaceWikidataID in attraction_populate.go.
+func mergeWikidataIDStamp(wikiContent []byte, qid string) (raw []byte, ok bool) {
+	m := map[string]any{}
+	if len(wikiContent) > 0 && json.Unmarshal(wikiContent, &m) != nil {
+		return nil, false
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	if m["wikidata_id"] == qid {
+		return nil, false
+	}
+	m["wikidata_id"] = qid
+
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, false
+	}
+
+	return raw, true
 }

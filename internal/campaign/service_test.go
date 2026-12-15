@@ -204,7 +204,11 @@ func TestCampaignNameFromPrompt(t *testing.T) {
 
 func TestValidateTargetSpace(t *testing.T) {
 	validSpace := pgtype.UUID{Bytes: [16]byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}, Valid: true}
-	store := &fakeSpaceStore{exists: map[string]bool{validSpace.String(): true}}
+	archivedSpace := pgtype.UUID{Bytes: [16]byte{0x66, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}, Valid: true}
+	store := &fakeSpaceStore{
+		exists:   map[string]bool{validSpace.String(): true, archivedSpace.String(): true},
+		statuses: map[string]string{archivedSpace.String(): "archived"},
+	}
 	s := &Service{store: store}
 
 	if err := s.validateTargetSpace(t.Context(), validSpace.String()); err != nil {
@@ -217,6 +221,15 @@ func TestValidateTargetSpace(t *testing.T) {
 
 	if err := s.validateTargetSpace(t.Context(), "11111111-1111-1111-1111-111111111111"); err == nil {
 		t.Fatalf("expected error for missing space")
+	}
+
+	// Non-active spaces are offline for ordinary members (§47 BUG-006), so a
+	// campaign targeting one produces invisible content — the validation
+	// boundary must reject it as a planning error.
+	if err := s.validateTargetSpace(t.Context(), archivedSpace.String()); err == nil {
+		t.Fatalf("expected error for archived target space")
+	} else if !strings.Contains(err.Error(), "not active") {
+		t.Fatalf("expected not-active error, got: %v", err)
 	}
 }
 
@@ -264,14 +277,21 @@ func TestCampaignItemFromGen(t *testing.T) {
 	}
 }
 
-// fakeSpaceStore is a test double that only implements SpaceExists.
+// fakeSpaceStore is a test double that only implements SpaceStatus.
 type fakeSpaceStore struct {
 	storer
-	exists map[string]bool
+	exists   map[string]bool
+	statuses map[string]string
 }
 
-func (f *fakeSpaceStore) SpaceExists(ctx context.Context, id pgtype.UUID) (bool, error) {
-	return f.exists[id.String()], nil
+func (f *fakeSpaceStore) SpaceStatus(ctx context.Context, id pgtype.UUID) (string, bool, error) {
+	if !f.exists[id.String()] {
+		return "", false, nil
+	}
+	if s, ok := f.statuses[id.String()]; ok {
+		return s, true, nil
+	}
+	return "active", true, nil
 }
 
 // fakeReviewSyncStore is a test double that supports the review lifecycle hooks.
@@ -311,8 +331,16 @@ func (f *fakeReviewSyncStore) GetCampaign(ctx context.Context, id pgtype.UUID) (
 	return gen.ContentCampaign{ID: id, Status: CampaignStatusGenerating}, nil
 }
 
+func (f *fakeReviewSyncStore) GetCampaignStrong(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
+	return f.GetCampaign(ctx, id)
+}
+
 func (f *fakeReviewSyncStore) ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
 	return []gen.ContentCampaignItem{f.item}, nil
+}
+
+func (f *fakeReviewSyncStore) ListCampaignItemsByCampaignStrong(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
+	return f.ListCampaignItemsByCampaign(ctx, campaignID)
 }
 
 // TransitionCampaignStatus mirrors the conditional-update semantics for the
@@ -444,6 +472,10 @@ func (f *fakeRunStore) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.Con
 	return gen.ContentCampaign{ID: id, Status: f.status, Name: "test campaign", ExecutionMode: f.executionMode}, nil
 }
 
+func (f *fakeRunStore) GetCampaignStrong(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
+	return f.GetCampaign(ctx, id)
+}
+
 // TransitionCampaignStatus mirrors the SQL semantics: the update only lands
 // when the stored status matches expectedStatus; otherwise pgx.ErrNoRows.
 func (f *fakeRunStore) TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error) {
@@ -459,6 +491,10 @@ func (f *fakeRunStore) TransitionCampaignStatus(ctx context.Context, id pgtype.U
 
 func (f *fakeRunStore) ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
 	return f.items, nil
+}
+
+func (f *fakeRunStore) ListCampaignItemsByCampaignStrong(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
+	return f.ListCampaignItemsByCampaign(ctx, campaignID)
 }
 
 func (f *fakeRunStore) UpdateCampaignItem(ctx context.Context, params gen.UpdateContentCampaignItemParams) (gen.ContentCampaignItem, error) {
@@ -708,8 +744,11 @@ type fakeExternalStore struct {
 	transitionCalls []string
 }
 
-func (f *fakeExternalStore) SpaceExists(ctx context.Context, id pgtype.UUID) (bool, error) {
-	return f.spaces[id.String()], nil
+func (f *fakeExternalStore) SpaceStatus(ctx context.Context, id pgtype.UUID) (string, bool, error) {
+	if !f.spaces[id.String()] {
+		return "", false, nil
+	}
+	return "active", true, nil
 }
 
 func (f *fakeExternalStore) ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error) {
@@ -761,6 +800,10 @@ func (f *fakeExternalStore) GetCampaign(ctx context.Context, id pgtype.UUID) (ge
 	return f.campaign, nil
 }
 
+func (f *fakeExternalStore) GetCampaignStrong(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
+	return f.GetCampaign(ctx, id)
+}
+
 func (f *fakeExternalStore) GetHITLReview(ctx context.Context, reviewID pgtype.UUID) (gen.GetHITLReviewRow, error) {
 	if f.hitl.ID == reviewID {
 		return f.hitl, nil
@@ -795,6 +838,10 @@ func (f *fakeExternalStore) UpdateCampaignItemExternal(ctx context.Context, para
 
 func (f *fakeExternalStore) ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
 	return []gen.ContentCampaignItem{f.item}, nil
+}
+
+func (f *fakeExternalStore) ListCampaignItemsByCampaignStrong(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
+	return f.ListCampaignItemsByCampaign(ctx, campaignID)
 }
 
 func (f *fakeExternalStore) TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error) {

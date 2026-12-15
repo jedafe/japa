@@ -76,8 +76,10 @@ type storer interface {
 	UpdateCampaignStatus(ctx context.Context, id pgtype.UUID, status string, planJSON []byte) (gen.ContentCampaign, error)
 	TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error)
 	GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error)
+	GetCampaignStrong(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error)
 	ListCampaigns(ctx context.Context, f CampaignListFilter) ([]gen.ContentCampaign, int64, error)
 	ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error)
+	ListCampaignItemsByCampaignStrong(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error)
 	GetCampaignItem(ctx context.Context, id pgtype.UUID) (gen.ContentCampaignItem, error)
 	GetCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.ContentCampaignItem, error)
 	GetCampaignItemByReviewID(ctx context.Context, reviewID pgtype.UUID) (gen.ContentCampaignItem, error)
@@ -91,7 +93,7 @@ type storer interface {
 	LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error
 	ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
 	ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error)
-	SpaceExists(ctx context.Context, id pgtype.UUID) (bool, error)
+	SpaceStatus(ctx context.Context, id pgtype.UUID) (status string, found bool, err error)
 }
 
 // personaProvisioner is the subset of the personas service the campaign layer
@@ -192,7 +194,9 @@ func (s *Service) CreateCampaign(ctx context.Context, userID pgtype.UUID, in Cre
 			slog.Warn("campaign: run immediately failed after plan", "campaign_id", campaign.ID, "error", err)
 		}
 		// Reload so the returned campaign and items reflect the latest state.
-		reloaded, reloadedItems, reloadErr := s.GetCampaign(ctx, campaign.ID)
+		// Writer-bound: the plan/run mutations committed moments ago and this
+		// is the post-mutation confirmation read inside the mutation response.
+		reloaded, reloadedItems, reloadErr := s.getCampaign(ctx, campaign.ID, true)
 		if reloadErr != nil {
 			slog.Warn("campaign: reload after run failed", "campaign_id", campaign.ID, "error", reloadErr)
 		} else {
@@ -351,7 +355,7 @@ func (s *Service) CreateExternalCampaign(ctx context.Context, userID pgtype.UUID
 // allowed, generates a content plan, and persists the items with the campaign
 // in the 'planned' status.
 func (s *Service) PlanCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (Campaign, []CampaignItem, error) {
-	campaign, err := s.store.GetCampaign(ctx, campaignID)
+	campaign, err := s.store.GetCampaignStrong(ctx, campaignID)
 	if err != nil {
 		return Campaign{}, nil, fmt.Errorf("campaign: get campaign: %w", err)
 	}
@@ -423,7 +427,7 @@ func (s *Service) PlanCampaign(ctx context.Context, userID, campaignID pgtype.UU
 		return Campaign{}, nil, fmt.Errorf("campaign: finalize campaign: %w", err)
 	}
 
-	updated, err := s.store.GetCampaign(ctx, campaign.ID)
+	updated, err := s.store.GetCampaignStrong(ctx, campaign.ID)
 	if err != nil {
 		return Campaign{}, nil, fmt.Errorf("campaign: reload campaign: %w", err)
 	}
@@ -453,7 +457,7 @@ func (s *Service) PlanCampaign(ctx context.Context, userID, campaignID pgtype.UU
 // the Studio batch. If dispatch fails after the transition, the campaign
 // reverts to 'planned' so the caller can retry.
 func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (studio.Batch, []studio.Job, error) {
-	campaign, err := s.store.GetCampaign(ctx, campaignID)
+	campaign, err := s.store.GetCampaignStrong(ctx, campaignID)
 	if err != nil {
 		return studio.Batch{}, nil, fmt.Errorf("campaign: get campaign: %w", err)
 	}
@@ -496,7 +500,7 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 		}
 	}
 
-	items, err := s.store.ListCampaignItemsByCampaign(ctx, campaignID)
+	items, err := s.store.ListCampaignItemsByCampaignStrong(ctx, campaignID)
 	if err != nil {
 		revertToPlanned()
 
@@ -602,7 +606,7 @@ func (s *Service) AttachExternalItem(ctx context.Context, _ pgtype.UUID, in Atta
 		return CampaignItem{}, fmt.Errorf("campaign: get external item: %w", err)
 	}
 
-	camp, err := s.store.GetCampaign(ctx, item.CampaignID)
+	camp, err := s.store.GetCampaignStrong(ctx, item.CampaignID)
 	if err != nil {
 		return CampaignItem{}, fmt.Errorf("campaign: get external campaign: %w", err)
 	}
@@ -724,7 +728,24 @@ func (s *Service) ListCampaigns(ctx context.Context, f CampaignListFilter) ([]Ca
 
 // GetCampaign returns a campaign and all its items.
 func (s *Service) GetCampaign(ctx context.Context, campaignID pgtype.UUID) (Campaign, []CampaignItem, error) {
-	campaign, err := s.store.GetCampaign(ctx, campaignID)
+	return s.getCampaign(ctx, campaignID, false)
+}
+
+// getCampaign backs GetCampaign. strong=true switches the row reads to the
+// writer pool — required for post-mutation confirmation reads inside a
+// mutation response (the create-with-run-immediately reload), since the
+// mutations committed moments earlier and a replica read can lag behind
+// (§103 validation-read consistency / write-confirmation consistency).
+func (s *Service) getCampaign(ctx context.Context, campaignID pgtype.UUID, strong bool) (Campaign, []CampaignItem, error) {
+	var (
+		campaign gen.ContentCampaign
+		err      error
+	)
+	if strong {
+		campaign, err = s.store.GetCampaignStrong(ctx, campaignID)
+	} else {
+		campaign, err = s.store.GetCampaign(ctx, campaignID)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Campaign{}, nil, fmt.Errorf("campaign: %w: campaign not found", errpkg.ErrNotFound)
@@ -732,7 +753,12 @@ func (s *Service) GetCampaign(ctx context.Context, campaignID pgtype.UUID) (Camp
 		return Campaign{}, nil, fmt.Errorf("campaign: get campaign: %w", err)
 	}
 
-	items, err := s.store.ListCampaignItemsByCampaign(ctx, campaignID)
+	var items []gen.ContentCampaignItem
+	if strong {
+		items, err = s.store.ListCampaignItemsByCampaignStrong(ctx, campaignID)
+	} else {
+		items, err = s.store.ListCampaignItemsByCampaign(ctx, campaignID)
+	}
 	if err != nil {
 		return Campaign{}, nil, fmt.Errorf("campaign: list items: %w", err)
 	}
@@ -766,7 +792,7 @@ func (s *Service) RetryItem(ctx context.Context, userID, itemID pgtype.UUID) err
 		return fmt.Errorf("campaign: %w: only failed items can be retried (current: %s)", errpkg.ErrInvalidStatusTransition, item.Status)
 	}
 
-	campaign, err := s.store.GetCampaign(ctx, item.CampaignID)
+	campaign, err := s.store.GetCampaignStrong(ctx, item.CampaignID)
 	if err != nil {
 		return fmt.Errorf("campaign: get item campaign: %w", err)
 	}
@@ -792,7 +818,7 @@ func (s *Service) RetryItem(ctx context.Context, userID, itemID pgtype.UUID) err
 
 // CancelCampaign cancels a campaign and fails all non-final items.
 func (s *Service) CancelCampaign(ctx context.Context, userID, campaignID pgtype.UUID) error {
-	campaign, err := s.store.GetCampaign(ctx, campaignID)
+	campaign, err := s.store.GetCampaignStrong(ctx, campaignID)
 	if err != nil {
 		return fmt.Errorf("campaign: get campaign: %w", err)
 	}
@@ -801,7 +827,7 @@ func (s *Service) CancelCampaign(ctx context.Context, userID, campaignID pgtype.
 		return fmt.Errorf("campaign: %w: cannot cancel campaign in status %s", errpkg.ErrInvalidStatusTransition, campaign.Status)
 	}
 
-	items, err := s.store.ListCampaignItemsByCampaign(ctx, campaignID)
+	items, err := s.store.ListCampaignItemsByCampaignStrong(ctx, campaignID)
 	if err != nil {
 		return fmt.Errorf("campaign: list items: %w", err)
 	}
@@ -944,7 +970,7 @@ func (s *Service) updateItemByReview(ctx context.Context, reviewID pgtype.UUID, 
 }
 
 func (s *Service) maybeCompleteCampaign(ctx context.Context, campaignID pgtype.UUID) error {
-	campaign, err := s.store.GetCampaign(ctx, campaignID)
+	campaign, err := s.store.GetCampaignStrong(ctx, campaignID)
 	if err != nil {
 		return err
 	}
@@ -953,7 +979,7 @@ func (s *Service) maybeCompleteCampaign(ctx context.Context, campaignID pgtype.U
 		return nil
 	}
 
-	items, err := s.store.ListCampaignItemsByCampaign(ctx, campaignID)
+	items, err := s.store.ListCampaignItemsByCampaignStrong(ctx, campaignID)
 	if err != nil {
 		return err
 	}
@@ -1325,12 +1351,18 @@ func (s *Service) validateExternalTargetSpace(ctx context.Context, id string) er
 		return fmt.Errorf("campaign: %w: invalid target_space_id %q", ErrInvalidTargetSpace, id)
 	}
 
-	exists, err := s.store.SpaceExists(ctx, sid)
+	status, found, err := s.store.SpaceStatus(ctx, sid)
 	if err != nil {
 		return fmt.Errorf("campaign: validate target space: %w", err)
 	}
-	if !exists {
+	if !found {
 		return fmt.Errorf("campaign: %w: target space %s does not exist", ErrInvalidTargetSpace, id)
+	}
+	if status != "active" {
+		// Non-active spaces are offline for ordinary members (§47 BUG-006);
+		// content produced into them is invisible, so a non-active target is
+		// a planning error the import boundary must catch.
+		return fmt.Errorf("campaign: %w: target space %s is not active (status: %s)", ErrInvalidTargetSpace, id, status)
 	}
 
 	return nil
@@ -1455,13 +1487,17 @@ func (s *Service) validateTargetSpace(ctx context.Context, id string) error {
 		return fmt.Errorf("campaign: %w: invalid target_space_id %q", errpkg.ErrInvalid, id)
 	}
 
-	exists, err := s.store.SpaceExists(ctx, sid)
+	status, found, err := s.store.SpaceStatus(ctx, sid)
 	if err != nil {
 		return fmt.Errorf("campaign: validate target space: %w", err)
 	}
 
-	if !exists {
+	if !found {
 		return fmt.Errorf("campaign: %w: target space %s does not exist or does not belong to this platform", errpkg.ErrInvalid, id)
+	}
+
+	if status != "active" {
+		return fmt.Errorf("campaign: %w: target space %s is not active (status: %s)", errpkg.ErrInvalid, id, status)
 	}
 
 	return nil
@@ -1496,13 +1532,17 @@ func (s *Service) validatePlanTargetSpaces(ctx context.Context, campaign gen.Con
 	}
 
 	for _, sid := range ids {
-		exists, err := s.store.SpaceExists(ctx, sid)
+		status, found, err := s.store.SpaceStatus(ctx, sid)
 		if err != nil {
 			return fmt.Errorf("campaign: validate target space: %w", err)
 		}
 
-		if !exists {
+		if !found {
 			return fmt.Errorf("campaign: %w: target space %s does not exist or does not belong to this platform", errpkg.ErrInvalid, sid)
+		}
+
+		if status != "active" {
+			return fmt.Errorf("campaign: %w: target space %s is not active (status: %s)", errpkg.ErrInvalid, sid, status)
 		}
 	}
 
