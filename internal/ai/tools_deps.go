@@ -1250,7 +1250,12 @@ type WikiAgentService interface {
 	// the draft lands as a pending ai_generated revision whether the page
 	// pre-exists (stub filling) or is provisioned by the call.
 	GenerateDraft(ctx context.Context, userID pgtype.UUID, in WikiGenerateDraftInput) (*WikiGenerateDraftResult, error)
-	SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (revID string, err error)
+	// SubmitRevision submits a prose body edit. autoApproved reports the
+	// §80 Super-Admin Direct Publish outcome — the service approves
+	// super-admin submissions in-line, and the tool result must reflect
+	// that (never a hardcoded "pending") so callers do not mistake live
+	// content for queued review.
+	SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (revID string, autoApproved bool, err error)
 	// SubmitFieldOps submits §80 structured field ops (optionally with
 	// prose — a mixed revision). ops is the raw ops array; the adapter
 	// decodes it via wiki.ParseOps. canManage flags wiki.fields.manage

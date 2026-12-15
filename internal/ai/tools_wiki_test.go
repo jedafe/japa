@@ -92,14 +92,14 @@ func (s *stubWikiService) CreatePageShell(ctx context.Context, spaceID, createdB
 	return s.pageID, nil
 }
 
-func (s *stubWikiService) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (string, error) {
+func (s *stubWikiService) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (string, bool, error) {
 	if s.submitErr != nil {
-		return "", s.submitErr
+		return "", false, s.submitErr
 	}
 
 	s.gotSubmit = &wikiSubmitCapture{spaceSlug: spaceSlug, pageSlug: pageSlug, content: content, summary: summary}
 
-	return s.revID, nil
+	return s.revID, s.autoApproved, nil
 }
 
 func (s *stubWikiService) SubmitFieldOps(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content, ops json.RawMessage, summary string, canManage bool) (string, bool, error) {
@@ -409,6 +409,32 @@ func TestWikiPageSubmitRevisionHandler_SubmitsPending(t *testing.T) {
 
 	if wiki.gotSubmit == nil || wiki.gotSubmit.spaceSlug != "canada" || wiki.gotSubmit.summary != "fix visa section" {
 		t.Fatalf("submit not forwarded correctly: %+v", wiki.gotSubmit)
+	}
+}
+
+func TestWikiPageSubmitRevisionHandler_ReportsAutoApproved(t *testing.T) {
+	// §80 Super-Admin Direct Publish: when the service approves the
+	// submission in-line the tool must report approved/auto_approved —
+	// a hardcoded "pending" would misreport live content as queued.
+	wiki := &stubWikiService{revID: "44444444-4444-4444-4444-444444444444", communityOK: true, minRep: 0, autoApproved: true}
+	deps := &ToolDeps{Wiki: wiki}
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	res, err := WikiPageSubmitRevisionHandler(deps)(t.Context(), json.RawMessage(`{
+		"space_slug": "canada", "page_slug": "visa-routes",
+		"content": {"type": "doc", "content": []}, "summary": "direct publish"
+	}`), userID)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if out["status"] != "approved" || out["auto_approved"] != true {
+		t.Fatalf("auto-approval misreported: %v", out)
 	}
 }
 

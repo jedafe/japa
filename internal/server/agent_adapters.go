@@ -3652,13 +3652,13 @@ func (a *agentWikiAdapter) CreatePageShell(ctx context.Context, spaceID, created
 	return id.String(), nil
 }
 
-func (a *agentWikiAdapter) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (string, error) {
-	revID, _, _, err := a.svc.SubmitRevision(ctx, userID, spaceSlug, pageSlug, wiki.SubmitRevisionInput{
+func (a *agentWikiAdapter) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content json.RawMessage, summary string) (string, bool, error) {
+	revID, _, autoApproved, err := a.svc.SubmitRevision(ctx, userID, spaceSlug, pageSlug, wiki.SubmitRevisionInput{
 		Content: content,
 		Summary: summary,
 	})
 
-	return revID, err
+	return revID, autoApproved, err
 }
 
 // GenerateDraft delegates to the ADR-088 Content Agent pipeline

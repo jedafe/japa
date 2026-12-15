@@ -260,14 +260,23 @@ func WikiPageSubmitRevisionHandler(deps *ToolDeps) ToolHandler {
 			}), nil
 		}
 
-		revID, err := deps.Wiki.SubmitRevision(ctx, userID, a.SpaceSlug, a.PageSlug, a.Content, a.Summary)
+		revID, autoApproved, err := deps.Wiki.SubmitRevision(ctx, userID, a.SpaceSlug, a.PageSlug, a.Content, a.Summary)
 		if err != nil {
 			return errorToolResult("wiki_submit_failed", err.Error()), nil
 		}
 
+		// §80 Super-Admin Direct Publish: the service approves super-admin
+		// submissions in-line — report that truthfully, mirroring the REST
+		// route, so the caller never mistakes live content for queued review.
+		status := "pending"
+		if autoApproved {
+			status = "approved"
+		}
+
 		return successToolResult(map[string]any{
-			"revision_id": revID,
-			"status":      "pending",
+			"revision_id":   revID,
+			"status":        status,
+			"auto_approved": autoApproved,
 		}), nil
 	}
 }
