@@ -20,13 +20,13 @@ import (
 // stubExtractionWriter records ApplyExternalExtraction calls and returns a
 // configurable result.
 type stubExtractionWriter struct {
-	called            bool
-	gotRecordID       pgtype.UUID
-	gotActorID        pgtype.UUID
-	gotSubmitted      extriple.Extraction
-	gotExtractor      string
-	returnRecord      gen.IntelRecord
-	returnErr         error
+	called       bool
+	gotRecordID  pgtype.UUID
+	gotActorID   pgtype.UUID
+	gotSubmitted extriple.Extraction
+	gotExtractor string
+	returnRecord gen.IntelRecord
+	returnErr    error
 }
 
 func (s *stubExtractionWriter) ApplyExternalExtraction(ctx context.Context, recordID, actorUserID pgtype.UUID, submitted extriple.Extraction, extractorIdentity string) (gen.IntelRecord, error) {
@@ -145,6 +145,10 @@ func TestIntelExtractExternal_RejectsFlatShape(t *testing.T) {
 
 	if !strings.Contains(tr.Content, "extraction_validation_failed") {
 		t.Fatalf("expected extraction_validation_failed, got %s", tr.Content)
+	}
+
+	if !strings.Contains(tr.Content, "fresh client_operation_id") {
+		t.Fatalf("validation failure must not instruct callers to reuse the cached operation key, got %s", tr.Content)
 	}
 
 	if writer.called {
@@ -282,9 +286,9 @@ func TestIntelExtractionSchemaGet_Scholarship(t *testing.T) {
 	}
 
 	var out struct {
-		EntityType     string `json:"entity_type"`
-		CurateOnly     bool   `json:"curate_only"`
-		Fields         []struct {
+		EntityType string `json:"entity_type"`
+		CurateOnly bool   `json:"curate_only"`
+		Fields     []struct {
 			Name       string   `json:"name"`
 			Type       string   `json:"type"`
 			Required   bool     `json:"required"`

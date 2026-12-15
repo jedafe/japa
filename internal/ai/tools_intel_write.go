@@ -8,8 +8,8 @@
 // because the submitting agent can read the errors and resubmit). The merge,
 // status contract, confidence recompute, and audit write run inside one
 // transaction in the stores layer. Idempotency is the executor-level
-// mechanism — client_operation_id is a required schema property, so every
-// call is retry-safe with no per-tool logic.
+// mechanism — client_operation_id is an optional schema property that
+// callers should send, so keyed calls are retry-safe with no per-tool logic.
 //
 // The tool never approves or promotes: extraction fills the record, the
 // human review queue remains the gate.
@@ -149,7 +149,7 @@ func validationFailedResult(errs []extriple.ValidationError) *ToolResult {
 	// Standard tool error shape ({"error","code"}) plus the per-field detail
 	// the submitting agent reads to correct and resubmit.
 	payload, _ := json.Marshal(map[string]any{
-		"error":  "extraction failed schema validation — correct the fields and resubmit with the same client_operation_id",
+		"error":  "extraction failed schema validation — correct the fields and resubmit as a new logical operation (fresh client_operation_id when idempotency keys are used)",
 		"code":   "extraction_validation_failed",
 		"fields": fields,
 	})
