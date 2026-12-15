@@ -41,6 +41,10 @@ type ContentService interface {
 	SearchContentsBySpace(ctx context.Context, spaceID pgtype.UUID, query string, limit, offset int32, filter visibility.VisibilityFilter) ([]gen.SearchContentsBySpaceRow, error)
 	// GetContent returns a single content row by ID.
 	GetContent(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
+	// GetContentStrong returns the same row read through the writer pool —
+	// the verification path needs read-your-writes consistency so a lagging
+	// read replica can never misreport a freshly written or deleted row.
+	GetContentStrong(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
 	// AddContentTag attaches a tag row to content (idempotent — the
 	// content_tags insert is ON CONFLICT DO NOTHING).
 	AddContentTag(ctx context.Context, contentID, tagID pgtype.UUID) error

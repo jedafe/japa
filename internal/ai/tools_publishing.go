@@ -169,7 +169,11 @@ func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
-		content, err := deps.Content.GetContent(ctx, contentID)
+		// Strong read — verification is the read-back half of the
+		// publish-then-verify contract and must observe the caller's own
+		// writes. A replica-lagged read here could report a freshly
+		// published row as missing (or a freshly deleted one as present).
+		content, err := deps.Content.GetContentStrong(ctx, contentID)
 		if err != nil {
 			return successToolResult(map[string]any{
 				"exists":   false,

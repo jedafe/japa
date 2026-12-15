@@ -1195,6 +1195,22 @@ func (s *Service) GetContent(ctx context.Context, id pgtype.UUID) (gen.GetConten
 	return content, nil
 }
 
+// GetContentStrong returns the same row read through the writer pool.
+// Verification paths (publishing.verify) need read-your-writes consistency:
+// once a read replica backs s.read, a verify that lands before replication
+// catches up would report a freshly written or freshly deleted row
+// incorrectly — the publish-then-verify contract cannot tolerate that.
+func (s *Service) GetContentStrong(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error) {
+	content, err := s.write.GetContentByID(ctx,
+		id,
+	)
+	if err != nil {
+		return gen.GetContentByIDRow{}, fmt.Errorf("getting content: %w", err)
+	}
+
+	return content, nil
+}
+
 // GetContentByStudioJob looks up the draft a generation execution already
 // produced for a studio job (ADR-076 final hardening — draft adoption). A
 // re-claiming execution calls this before regenerating: when a prior

@@ -56,6 +56,10 @@ func (s *stubContentService) GetContent(ctx context.Context, id pgtype.UUID) (ge
 	return s.content, s.getContentErr
 }
 
+func (s *stubContentService) GetContentStrong(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error) {
+	return s.content, s.getContentErr
+}
+
 func (s *stubContentService) AddContentTag(ctx context.Context, contentID, tagID pgtype.UUID) error {
 	if s.addTagErr != nil {
 		return s.addTagErr
