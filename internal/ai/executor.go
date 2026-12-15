@@ -751,7 +751,7 @@ func (e *Executor) Execute(ctx context.Context, p ExecuteParams) (res *ToolResul
 		hres.Status = ToolCallStatusHITLQueued
 	}
 
-	if (cfg.RequiresHITL || (hres != nil && hres.ForceHITL)) && e.store != nil && !skipHITL && !hitlReviewID.Valid {
+	if shouldCreateGenericHITL(cfg, hres, e.store != nil, skipHITL, hitlReviewID.Valid) {
 		review, hitlErr := e.createHITL(ctx, p, call, cfg, hres)
 		if hitlErr != nil {
 			slog.Warn("ai: HITL review creation failed; tool result returned without review",
@@ -775,6 +775,21 @@ func (e *Executor) Execute(ctx context.Context, p ExecuteParams) (res *ToolResul
 	resultContent = hres.Content
 
 	return hres, nil
+}
+
+// shouldCreateGenericHITL gates executor-created review telemetry to
+// successful writes. A requires_hitl catalog row describes post-write review
+// telemetry; it must not convert validation, quota, or business-rule failures
+// into hitl_queued successes. Handler-precreated reviews are linked before
+// this helper is consulted and bypass it through preexistingReview.
+func shouldCreateGenericHITL(cfg ToolConfig, res *ToolResult, hasStore, skipHITL, preexistingReview bool) bool {
+	if !hasStore || skipHITL || preexistingReview || res == nil {
+		return false
+	}
+	if !cfg.RequiresHITL && !res.ForceHITL {
+		return false
+	}
+	return res.Status == "" || res.Status == ToolCallStatusSuccess
 }
 
 // createHITL builds and persists an ai_hitl_reviews row for a tool call that

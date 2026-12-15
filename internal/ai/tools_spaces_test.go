@@ -227,6 +227,35 @@ func TestSpacesReadHandlerIncludesHierarchyAndOwnershipReadback(t *testing.T) {
 	}
 }
 
+func TestSpacesCreateRejectsMalformedAxesBeforeParentResolution(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		args string
+		code string
+	}{
+		{"status", `{"name":"Status Circle","slug":"status-circle","level":"custom","space_type_slug":"community","status":"draft"}`, "invalid_status"},
+		{"visibility", `{"name":"Visibility Circle","slug":"visibility-circle","level":"custom","space_type_slug":"community","visibility":"everyone"}`, "invalid_visibility"},
+		{"posting", `{"name":"Posting Circle","slug":"posting-circle","level":"custom","space_type_slug":"community","posting_perm":"public"}`, "invalid_permission_axis"},
+		{"joining", `{"name":"Joining Circle","slug":"joining-circle","level":"custom","space_type_slug":"community","joining_perm":"members"}`, "invalid_joining_perm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := &stubAgentSpacesService{}
+			deps := &ToolDeps{Spaces: svc, Permission: &stubAgentPermissionChecker{perms: map[string]bool{}}}
+			tr, err := SpacesCreateHandler(deps)(t.Context(), json.RawMessage(tc.args), pgtype.UUID{})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			m := parseToolResult(t, tr)
+			if m["code"] != tc.code {
+				t.Fatalf("code = %v, want %s", m["code"], tc.code)
+			}
+		})
+	}
+}
+
 func TestSpacesCreateHandlerUsesOwnerPathAndParent(t *testing.T) {
 	t.Parallel()
 

@@ -410,6 +410,50 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("invalid_slug", "slug must be 2-64 chars of lowercase letters, numbers, or hyphens, and not reserved or UUID-shaped"), nil
 		}
 
+		visibility := strings.TrimSpace(a.Visibility)
+		if visibility == "" {
+			visibility = "public"
+		}
+		if !agentValidSpaceVisibility(visibility) {
+			return errorToolResult("invalid_visibility", "visibility must be public, members, or private"), nil
+		}
+
+		postingPerm := strings.TrimSpace(a.PostingPerm)
+		if postingPerm == "" {
+			postingPerm = "members"
+			if agentIsPrimarySpaceLevel(level) {
+				postingPerm = "open"
+			}
+		}
+		replyingPerm := strings.TrimSpace(a.ReplyingPerm)
+		if replyingPerm == "" {
+			replyingPerm = "open"
+		}
+		commentingPerm := strings.TrimSpace(a.CommentingPerm)
+		if commentingPerm == "" {
+			commentingPerm = "open"
+		}
+		for field, value := range map[string]string{"posting_perm": postingPerm, "replying_perm": replyingPerm, "commenting_perm": commentingPerm} {
+			if !agentValidSpaceEngagementPerm(value) {
+				return errorToolResult("invalid_permission_axis", field+" must be open, members, verified, moderators, or admins"), nil
+			}
+		}
+
+		joiningPerm := strings.TrimSpace(a.JoiningPerm)
+		if joiningPerm == "" {
+			joiningPerm = "open"
+		}
+		if !agentValidSpaceJoiningPerm(joiningPerm) {
+			return errorToolResult("invalid_joining_perm", "joining_perm must be open, request, or invite"), nil
+		}
+
+		// REST creation always creates active spaces. Accepting archived/dormant
+		// here would let the agent create invisible structure that the operator
+		// did not explicitly review in the normal creation flow.
+		if status := strings.TrimSpace(a.Status); status != "" && status != "active" {
+			return errorToolResult("invalid_status", "spaces.create creates active spaces; omit status or pass active"), nil
+		}
+
 		var typeRow gen.SpaceType
 		var err error
 		if typeSlug != "" {
@@ -500,50 +544,6 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 				parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, id)
 			}
 			parentSpaceIDs = agentAppendUniqueSpaceID(parentSpaceIDs, matchedParentID)
-		}
-
-		visibility := strings.TrimSpace(a.Visibility)
-		if visibility == "" {
-			visibility = "public"
-		}
-		if !agentValidSpaceVisibility(visibility) {
-			return errorToolResult("invalid_visibility", "visibility must be public, members, or private"), nil
-		}
-
-		postingPerm := strings.TrimSpace(a.PostingPerm)
-		if postingPerm == "" {
-			postingPerm = "members"
-			if agentIsPrimarySpaceLevel(level) {
-				postingPerm = "open"
-			}
-		}
-		replyingPerm := strings.TrimSpace(a.ReplyingPerm)
-		if replyingPerm == "" {
-			replyingPerm = "open"
-		}
-		commentingPerm := strings.TrimSpace(a.CommentingPerm)
-		if commentingPerm == "" {
-			commentingPerm = "open"
-		}
-		for field, value := range map[string]string{"posting_perm": postingPerm, "replying_perm": replyingPerm, "commenting_perm": commentingPerm} {
-			if !agentValidSpaceEngagementPerm(value) {
-				return errorToolResult("invalid_permission_axis", field+" must be open, members, verified, moderators, or admins"), nil
-			}
-		}
-
-		joiningPerm := strings.TrimSpace(a.JoiningPerm)
-		if joiningPerm == "" {
-			joiningPerm = "open"
-		}
-		if !agentValidSpaceJoiningPerm(joiningPerm) {
-			return errorToolResult("invalid_joining_perm", "joining_perm must be open, request, or invite"), nil
-		}
-
-		// REST creation always creates active spaces. Accepting archived/dormant
-		// here would let the agent create invisible structure that the operator
-		// did not explicitly review in the normal creation flow.
-		if status := strings.TrimSpace(a.Status); status != "" && status != "active" {
-			return errorToolResult("invalid_status", "spaces.create creates active spaces; omit status or pass active"), nil
 		}
 
 		space, err := deps.Spaces.CreateSpaceWithOwner(ctx, gen.CreateSpaceParams{

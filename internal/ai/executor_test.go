@@ -197,6 +197,30 @@ func newTestExecutor(t *testing.T, perms *stubPerms, privacy *stubPrivacy, reg *
 	)
 }
 
+func TestShouldCreateGenericHITLRequiresSuccessfulWrite(t *testing.T) {
+	t.Parallel()
+
+	cfg := ToolConfig{RequiresHITL: true}
+	if !shouldCreateGenericHITL(cfg, &ToolResult{Status: ToolCallStatusSuccess}, true, false, false) {
+		t.Fatal("successful write should queue generic HITL")
+	}
+	if shouldCreateGenericHITL(cfg, &ToolResult{Status: ToolCallStatusError}, true, false, false) {
+		t.Fatal("error result must not queue generic HITL")
+	}
+	if shouldCreateGenericHITL(cfg, &ToolResult{Status: ToolCallStatusSuccess}, true, false, true) {
+		t.Fatal("preexisting handler-created review must not queue a duplicate")
+	}
+	if shouldCreateGenericHITL(cfg, &ToolResult{Status: ToolCallStatusSuccess}, true, true, false) {
+		t.Fatal("agent.skip_hitl must bypass generic HITL")
+	}
+	if shouldCreateGenericHITL(ToolConfig{}, &ToolResult{Status: ToolCallStatusSuccess}, true, false, false) {
+		t.Fatal("successful write without requires_hitl or force_hitl must not queue")
+	}
+	if !shouldCreateGenericHITL(ToolConfig{}, &ToolResult{Status: ToolCallStatusSuccess, ForceHITL: true}, true, false, false) {
+		t.Fatal("forced HITL on a successful write should queue")
+	}
+}
+
 func TestExecute_Success(t *testing.T) {
 	t.Parallel()
 
