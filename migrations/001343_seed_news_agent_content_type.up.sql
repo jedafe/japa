@@ -1,4 +1,4 @@
--- 001344_seed_news_agent_content_type.up.sql
+-- 001343_seed_news_agent_content_type.up.sql
 -- Seed the missing per-type agent grant for news. §14 makes news a
 -- user-authored standard composer type as well as the intelligence-pipeline
 -- promotion target, and §103 gates agent/MCP creation by

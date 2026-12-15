@@ -1,4 +1,4 @@
--- 001344_seed_news_agent_content_type.down.sql
+-- 001343_seed_news_agent_content_type.down.sql
 
 BEGIN;
 
