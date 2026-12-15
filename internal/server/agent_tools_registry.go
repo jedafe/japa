@@ -265,11 +265,16 @@ var toolCatalog = []toolCatalogDef{
 		readSQL:  "SELECT id, name, slug, logo_media_id, website_url, data_source, is_active, display_order, created_at FROM remittance_providers WHERE id = $1",
 	},
 	{
+		// The dedicated writers manage readiness assessment *forms* (forms
+		// with form_type='assessment'), not users' scored assessment_results.
+		// Keep the generic readback on the same entity the writers return —
+		// otherwise a create/update id can never be read back and user result
+		// rows are exposed through a reference-data path.
 		toolType: "readiness_assessment",
 		label:    "Readiness Assessments",
 		category: "community",
-		countSQL: "SELECT COUNT(*) FROM assessment_results",
-		readSQL:  "SELECT id, user_id, submission_id, total_score, dimension_scores, threshold_label, roadmap_content, created_at FROM assessment_results WHERE id = $1",
+		countSQL: "SELECT COUNT(*) FROM forms WHERE form_type = 'assessment'",
+		readSQL:  "SELECT id, name, slug, description, is_multi_step, submit_label, status, is_system, space_id, form_type, scoring_config, submission_fee_credits, created_at FROM forms WHERE id = $1 AND form_type = 'assessment'",
 	},
 	{
 		toolType: "tax_treaty_pair",

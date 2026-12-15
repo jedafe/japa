@@ -116,6 +116,14 @@ func TestToolCatalogCountShapes(t *testing.T) {
 			}
 			continue
 		}
+		if def.toolType == "readiness_assessment" {
+			// The readiness writers manage assessment forms, so the count is
+			// filtered to forms.form_type='assessment' — pinned below.
+			if m != nil {
+				t.Errorf("readiness_assessment countSQL unexpectedly plain — review the pin")
+			}
+			continue
+		}
 		if m == nil {
 			t.Errorf("%s: countSQL %q is not the plain SELECT COUNT(*) shape — "+
 				"a non-plain count needs a documented pin like mentorship_connection", def.toolType, def.countSQL)
@@ -166,21 +174,51 @@ func TestToolCatalogColumnsExist(t *testing.T) {
 			}
 		}
 
-		// Single-row shape: id projected first, exactly WHERE id = $1.
+		// Single-row shape: id projected first, exactly WHERE id = $1 except
+		// for documented filtered read models.
 		first := strings.TrimSpace(strings.SplitN(projection, ",", 2)[0])
 		if first != "id" {
 			t.Errorf("%s: projection does not start with id", def.toolType)
 		}
-		if strings.TrimSpace(where) != "id = $1" {
-			t.Errorf("%s: WHERE tail %q is not exactly 'id = $1'", def.toolType, where)
+		expectedWhere := "id = $1"
+		if def.toolType == "readiness_assessment" {
+			expectedWhere = "id = $1 AND form_type = 'assessment'"
+		}
+		if strings.TrimSpace(where) != expectedWhere {
+			t.Errorf("%s: WHERE tail %q is not exactly %q", def.toolType, where, expectedWhere)
 		}
 	}
 }
 
-// TestMentorshipReadModelShape pins the one read-model entry in the
-// catalog — the mentorship booking projection documented at the catalog
-// site (service_bookings rows mapped back onto the legacy connection
-// vocabulary). Any drift in its anchors fails here rather than at runtime.
+// TestReadinessAssessmentReadModelShape pins the assessment-form filter:
+// the dedicated writers return form ids, so generic readback must not drift
+// back onto users' scored assessment_results rows.
+func TestReadinessAssessmentReadModelShape(t *testing.T) {
+	var def *toolCatalogDef
+	for i := range toolCatalog {
+		if toolCatalog[i].toolType == "readiness_assessment" {
+			def = &toolCatalog[i]
+		}
+	}
+	if def == nil {
+		t.Skip("readiness_assessment no longer catalogued")
+	}
+
+	if !strings.Contains(def.countSQL, "FROM forms WHERE form_type = 'assessment'") {
+		t.Errorf("readiness count lost its assessment-form filter: %q", def.countSQL)
+	}
+	if !strings.Contains(def.readSQL, "FROM forms WHERE id = $1 AND form_type = 'assessment'") {
+		t.Errorf("readiness read lost its assessment-form filter: %q", def.readSQL)
+	}
+	if strings.Contains(def.readSQL, "assessment_results") || strings.Contains(def.countSQL, "assessment_results") {
+		t.Errorf("readiness readback must not expose scored user results as the writer entity")
+	}
+}
+
+// TestMentorshipReadModelShape pins the mentorship booking projection
+// documented at the catalog site (service_bookings rows mapped back onto the
+// legacy connection vocabulary). Any drift in its anchors fails here rather
+// than at runtime.
 func TestMentorshipReadModelShape(t *testing.T) {
 	models := modelColumns(t)
 
