@@ -349,6 +349,10 @@ type SpacesService interface {
 	GetSpaceByGeoCode(ctx context.Context, countryCode string) (gen.GetSpaceByGeoCodeRow, error)
 	FindSpacesByKeywords(ctx context.Context, keywords []string) ([]gen.FindSpacesByKeywordsRow, error)
 	GetSpace(ctx context.Context, id pgtype.UUID) (gen.GetSpaceByIDRow, error)
+	GetParentSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetParentSpacesBySpaceIDRow, error)
+	GetChildSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetChildSpacesByParentIDRow, error)
+	IsMember(ctx context.Context, spaceID, userID pgtype.UUID) (bool, error)
+	IsOwner(ctx context.Context, spaceID, userID pgtype.UUID) (bool, error)
 	ListSpaces(ctx context.Context, viewerUserID pgtype.UUID) ([]gen.ListSpacesRow, error)
 	ListSpaceTypesFiltered(ctx context.Context, search, categoryFilter string, selectableOnly bool) ([]gen.SpaceType, error)
 	GetSpaceType(ctx context.Context, id pgtype.UUID) (gen.SpaceType, error)
@@ -1547,18 +1551,23 @@ type PersonaVoicesService interface {
 // subset the personas.list / personas.read agent tools surface. VoicePrompt
 // holds the resolved prompt (persona override wins over the shared voice).
 type AgentPersonaItem struct {
-	ID              string          `json:"id"`
-	ProfileName     string          `json:"profile_name"`
-	BackingUsername string          `json:"backing_username"`
-	DisclosureMode  string          `json:"disclosure_mode"`
-	AutonomyMode    string          `json:"autonomy_mode"`
-	VoiceID         string          `json:"voice_id,omitempty"`
-	VoiceName       *string         `json:"voice_name,omitempty"`
-	VoicePrompt     *string         `json:"voice_prompt,omitempty"`
-	ActivityPolicy  json.RawMessage `json:"activity_policy,omitempty"`
-	Status          string          `json:"status"`
-	CreatedAt       string          `json:"created_at"`
-	TotalActions    int64           `json:"total_actions,omitempty"`
+	ID                  string          `json:"id"`
+	ProfileName         string          `json:"profile_name"`
+	BackingUsername     string          `json:"backing_username"`
+	DisclosureMode      string          `json:"disclosure_mode"`
+	AutonomyMode        string          `json:"autonomy_mode"`
+	VoiceID             string          `json:"voice_id,omitempty"`
+	VoiceName           *string         `json:"voice_name,omitempty"`
+	VoicePrompt         *string         `json:"voice_prompt,omitempty"`
+	VoicePromptOverride *string         `json:"voice_prompt_override,omitempty"`
+	ActivityPolicy      json.RawMessage `json:"activity_policy,omitempty"`
+	GeoSpaceID          string          `json:"geo_space_id,omitempty"`
+	GeoSpaceName        *string         `json:"geo_space_name,omitempty"`
+	GeoSpaceSlug        *string         `json:"geo_space_slug,omitempty"`
+	GeoSpaceLevel       *string         `json:"geo_space_level,omitempty"`
+	Status              string          `json:"status"`
+	CreatedAt           string          `json:"created_at"`
+	TotalActions        int64           `json:"total_actions,omitempty"`
 }
 
 // PersonaCatalogService is the subset of internal/personas.Service the

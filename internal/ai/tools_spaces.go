@@ -143,8 +143,51 @@ func SpacesReadHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("space_not_found", fmt.Sprintf("space not found: %v", err)), nil
 		}
 
+		parents, err := deps.Spaces.GetParentSpaces(ctx, spaceID)
+		if err != nil {
+			return errorToolResult("space_hierarchy_failed", fmt.Sprintf("parent space readback failed: %v", err)), nil
+		}
+		children, err := deps.Spaces.GetChildSpaces(ctx, spaceID)
+		if err != nil {
+			return errorToolResult("space_hierarchy_failed", fmt.Sprintf("child space readback failed: %v", err)), nil
+		}
+		isMember, err := deps.Spaces.IsMember(ctx, spaceID, userID)
+		if err != nil {
+			return errorToolResult("space_membership_failed", fmt.Sprintf("membership readback failed: %v", err)), nil
+		}
+		isOwner, err := deps.Spaces.IsOwner(ctx, spaceID, userID)
+		if err != nil {
+			return errorToolResult("space_membership_failed", fmt.Sprintf("ownership readback failed: %v", err)), nil
+		}
+
+		out := spaceRowToMap(space)
+		parentIDs := make([]string, 0, len(parents))
+		parentSummaries := make([]map[string]any, 0, len(parents))
+		for _, parent := range parents {
+			parentIDs = append(parentIDs, uuidString(parent.ID))
+			parentSummaries = append(parentSummaries, map[string]any{
+				"id": uuidString(parent.ID), "name": parent.Name, "slug": parent.Slug,
+				"level": parent.Level, "status": parent.Status,
+			})
+		}
+		childIDs := make([]string, 0, len(children))
+		childSummaries := make([]map[string]any, 0, len(children))
+		for _, child := range children {
+			childIDs = append(childIDs, uuidString(child.ID))
+			childSummaries = append(childSummaries, map[string]any{
+				"id": uuidString(child.ID), "name": child.Name, "slug": child.Slug,
+				"level": child.Level, "status": child.Status,
+			})
+		}
+		out["parent_space_ids"] = parentIDs
+		out["parent_spaces"] = parentSummaries
+		out["child_space_ids"] = childIDs
+		out["child_spaces"] = childSummaries
+		out["caller_is_member"] = isMember
+		out["caller_is_owner"] = isOwner
+
 		return successToolResult(map[string]any{
-			"space": spaceRowToMap(space),
+			"space": out,
 		}), nil
 	}
 }

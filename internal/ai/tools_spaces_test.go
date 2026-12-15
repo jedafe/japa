@@ -14,6 +14,10 @@ type stubAgentSpacesService struct {
 	types             []gen.SpaceType
 	typeBySlug        map[string]gen.SpaceType
 	spaces            map[string]gen.GetSpaceByIDRow
+	parents           []gen.GetParentSpacesBySpaceIDRow
+	children          []gen.GetChildSpacesByParentIDRow
+	isMember          bool
+	isOwner           bool
 	maxSpaces         int
 	count             int
 	inferParent       pgtype.UUID
@@ -43,6 +47,22 @@ func (s *stubAgentSpacesService) GetSpace(ctx context.Context, id pgtype.UUID) (
 		return row, nil
 	}
 	return gen.GetSpaceByIDRow{}, errors.New("not found")
+}
+
+func (s *stubAgentSpacesService) GetParentSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetParentSpacesBySpaceIDRow, error) {
+	return append([]gen.GetParentSpacesBySpaceIDRow(nil), s.parents...), nil
+}
+
+func (s *stubAgentSpacesService) GetChildSpaces(ctx context.Context, spaceID pgtype.UUID) ([]gen.GetChildSpacesByParentIDRow, error) {
+	return append([]gen.GetChildSpacesByParentIDRow(nil), s.children...), nil
+}
+
+func (s *stubAgentSpacesService) IsMember(ctx context.Context, spaceID, userID pgtype.UUID) (bool, error) {
+	return s.isMember, nil
+}
+
+func (s *stubAgentSpacesService) IsOwner(ctx context.Context, spaceID, userID pgtype.UUID) (bool, error) {
+	return s.isOwner, nil
 }
 
 func (s *stubAgentSpacesService) ListSpaces(ctx context.Context, viewerUserID pgtype.UUID) ([]gen.ListSpacesRow, error) {
@@ -159,6 +179,51 @@ func TestSpacesTypesListHandlerSuccess(t *testing.T) {
 	first := types[0].(map[string]any)
 	if first["slug"] != "community" || first["category"] != "community" {
 		t.Fatalf("unexpected first type: %#v", first)
+	}
+}
+
+func TestSpacesReadHandlerIncludesHierarchyAndOwnershipReadback(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUID(t, "11111111-1111-1111-1111-111111111111")
+	spaceID := mustUUID(t, "99999999-9999-9999-9999-999999999999")
+	parentID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+	childID := mustUUID(t, "33333333-3333-3333-3333-333333333333")
+	svc := &stubAgentSpacesService{
+		spaces: map[string]gen.GetSpaceByIDRow{
+			uuidString(spaceID): {ID: spaceID, Name: "Canada Nigerians", Slug: "canada-nigerians", Level: "custom", Status: "active"},
+		},
+		parents: []gen.GetParentSpacesBySpaceIDRow{
+			{ID: parentID, Name: "Canada", Slug: "canada", Level: "country", Status: "active"},
+		},
+		children: []gen.GetChildSpacesByParentIDRow{
+			{ID: childID, Name: "Toronto Nigerians", Slug: "toronto-nigerians", Level: "custom", Status: "active"},
+		},
+		isMember: true,
+		isOwner:  true,
+	}
+	deps := &ToolDeps{Spaces: svc}
+
+	tr, err := SpacesReadHandler(deps)(t.Context(), json.RawMessage(`{"space_id":"99999999-9999-9999-9999-999999999999"}`), userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success: %s", tr.Status, tr.Content)
+	}
+
+	m := parseToolResult(t, tr)
+	space := m["space"].(map[string]any)
+	if space["caller_is_member"] != true || space["caller_is_owner"] != true {
+		t.Fatalf("membership readback = %v/%v, want true/true", space["caller_is_member"], space["caller_is_owner"])
+	}
+	parentIDs := space["parent_space_ids"].([]any)
+	if len(parentIDs) != 1 || parentIDs[0] != uuidString(parentID) {
+		t.Fatalf("parent ids = %#v, want %s", parentIDs, uuidString(parentID))
+	}
+	childIDs := space["child_space_ids"].([]any)
+	if len(childIDs) != 1 || childIDs[0] != uuidString(childID) {
+		t.Fatalf("child ids = %#v, want %s", childIDs, uuidString(childID))
 	}
 }
 

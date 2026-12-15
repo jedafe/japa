@@ -3270,18 +3270,23 @@ func (a *agentPersonaCatalogAdapter) ListPersonas(ctx context.Context, status, q
 	out := make([]ai.AgentPersonaItem, 0, len(items))
 	for _, p := range items {
 		out = append(out, ai.AgentPersonaItem{
-			ID:              p.ID,
-			ProfileName:     p.ProfileName,
-			BackingUsername: p.BackingUsername,
-			DisclosureMode:  p.DisclosureMode,
-			AutonomyMode:    p.AutonomyMode,
-			VoiceID:         p.VoiceID,
-			VoiceName:       p.VoiceName,
-			VoicePrompt:     p.VoicePrompt,
-			ActivityPolicy:  p.ActivityPolicy,
-			Status:          p.Status,
-			CreatedAt:       p.CreatedAt,
-			TotalActions:    p.TotalActions,
+			ID:                  p.ID,
+			ProfileName:         p.ProfileName,
+			BackingUsername:     p.BackingUsername,
+			DisclosureMode:      p.DisclosureMode,
+			AutonomyMode:        p.AutonomyMode,
+			VoiceID:             p.VoiceID,
+			VoiceName:           p.VoiceName,
+			VoicePrompt:         p.VoicePrompt,
+			VoicePromptOverride: p.VoicePromptOverride,
+			ActivityPolicy:      p.ActivityPolicy,
+			GeoSpaceID:          p.GeoSpaceID,
+			GeoSpaceName:        p.GeoSpaceName,
+			GeoSpaceSlug:        p.GeoSpaceSlug,
+			GeoSpaceLevel:       p.GeoSpaceLevel,
+			Status:              p.Status,
+			CreatedAt:           p.CreatedAt,
+			TotalActions:        p.TotalActions,
 		})
 	}
 
@@ -3295,17 +3300,22 @@ func (a *agentPersonaCatalogAdapter) GetPersona(ctx context.Context, id pgtype.U
 	}
 
 	return ai.AgentPersonaItem{
-		ID:              d.ID,
-		ProfileName:     d.ProfileName,
-		BackingUsername: d.BackingUsername,
-		DisclosureMode:  d.DisclosureMode,
-		AutonomyMode:    d.AutonomyMode,
-		VoiceID:         d.VoiceID,
-		VoiceName:       d.VoiceName,
-		VoicePrompt:     d.VoicePrompt,
-		ActivityPolicy:  d.ActivityPolicy,
-		Status:          d.Status,
-		CreatedAt:       d.CreatedAt,
+		ID:                  d.ID,
+		ProfileName:         d.ProfileName,
+		BackingUsername:     d.BackingUsername,
+		DisclosureMode:      d.DisclosureMode,
+		AutonomyMode:        d.AutonomyMode,
+		VoiceID:             d.VoiceID,
+		VoiceName:           d.VoiceName,
+		VoicePrompt:         d.VoicePrompt,
+		VoicePromptOverride: d.VoicePromptOverride,
+		ActivityPolicy:      d.ActivityPolicy,
+		GeoSpaceID:          d.GeoSpaceID,
+		GeoSpaceName:        d.GeoSpaceName,
+		GeoSpaceSlug:        d.GeoSpaceSlug,
+		GeoSpaceLevel:       d.GeoSpaceLevel,
+		Status:              d.Status,
+		CreatedAt:           d.CreatedAt,
 	}, nil
 }
 
