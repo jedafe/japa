@@ -95,6 +95,7 @@ type Handlers struct {
 	Spaces              SpaceVerifier // Optional — wired by server after spaces.Service is constructed
 	Tasks               TaskEnqueuer
 	StudioHook          StudioReviewHook
+	CampaignReviewHook  CampaignReviewHook         // Optional — syncs externally linked campaign items after non-studio review decisions
 	DraftPublishHook    DraftPublishHook           // Optional — publishes non-studio ai_hitl_reviews targets on approve (§103)
 	ToolReviewHook      ToolReviewHook             // Optional — §§107–110 tool entities in the unified queue
 	DefaultFolderSetter auth.DefaultFolderProvider // Optional — wired by server after bookmarkfolders.Service is constructed (§50)
@@ -139,6 +140,15 @@ func (h *Handlers) SetLiteralCatalog(c *literals.Catalog) { h.Catalog = c }
 type StudioReviewHook interface {
 	OnStudioReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
 	OnStudioReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+}
+
+// CampaignReviewHook is the generalized campaign synchronizer for non-studio
+// ai_hitl_reviews rows. It runs after the human review decision commits and
+// is deliberately best-effort: review moderation must not fail because
+// campaign metadata could not be updated.
+type CampaignReviewHook interface {
+	OnHITLReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+	OnHITLReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
 }
 
 // DraftPublishHook is the subset of the HITL target publisher the
@@ -270,6 +280,12 @@ func (h *Handlers) SetSpaceVerifier(s SpaceVerifier) {
 // approved or rejected (§75, ADR-076 §3).
 func (h *Handlers) SetStudioReviewHook(s StudioReviewHook) {
 	h.StudioHook = s
+}
+
+// SetCampaignReviewHook injects the campaign service synchronizer used
+// after non-studio ai_hitl_reviews approval/rejection commits.
+func (h *Handlers) SetCampaignReviewHook(c CampaignReviewHook) {
+	h.CampaignReviewHook = c
 }
 
 // SetDraftPublishHook injects the publisher that takes a non-studio

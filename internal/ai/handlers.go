@@ -70,6 +70,14 @@ type StudioReviewHook interface {
 	OnStudioReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
 }
 
+// CampaignReviewHook synchronizes externally linked campaign items after a
+// non-studio ai_hitl_reviews decision commits. It is best-effort metadata
+// maintenance and must never fail the human review act.
+type CampaignReviewHook interface {
+	OnHITLReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+	OnHITLReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+}
+
 // DraftPublishHook publishes the target of a non-studio ai_hitl_reviews row
 // when it is approved (§103: "Approve → publish" for agent_draft_request
 // drafts and manual submissions that carry a content_id). target_table
@@ -95,6 +103,7 @@ type Handlers struct {
 	costs                *CostEstimator       // estimates per-request USD cost from token usage
 	PersonaVoiceResolver                      // optional voice prompt resolver (persona_voices)
 	StudioReviewHook                          // optional hook for studio HITL review lifecycle
+	CampaignReviewHook                        // optional hook — sync external campaign items after non-studio review decisions
 	DraftPublishHook                          // optional hook — publish non-studio review targets on approve
 	userContext          UserContextProvider  // per-category user activity data (BUG-001)
 	Convos               *ConversationService // ADR-130 unified transcript store (nil = unified surface off)
@@ -108,6 +117,12 @@ type Handlers struct {
 // approve/reject can transition studio_jobs and linked tool-table rows.
 func (h *Handlers) SetStudioReviewHook(sh StudioReviewHook) {
 	h.StudioReviewHook = sh
+}
+
+// SetCampaignReviewHook injects the campaign synchronizer used after
+// non-studio HITL review decisions commit.
+func (h *Handlers) SetCampaignReviewHook(ch CampaignReviewHook) {
+	h.CampaignReviewHook = ch
 }
 
 // SetDraftPublishHook injects the publisher that takes a non-studio HITL
@@ -2094,6 +2109,12 @@ func (h *Handlers) HandleApproveHITL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if review.Source != HITLSourceStudio && h.CampaignReviewHook != nil {
+		if err := h.CampaignReviewHook.OnHITLReviewApproved(r.Context(), reviewID, user.UserID); err != nil {
+			slog.Warn("campaign review approve sync failed", "review_id", reviewID, "error", err)
+		}
+	}
+
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"status": "approved"}})
 }
 
@@ -2146,6 +2167,12 @@ func (h *Handlers) HandleRejectHITL(w http.ResponseWriter, r *http.Request) {
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
 
 		return
+	}
+
+	if review.Source != HITLSourceStudio && h.CampaignReviewHook != nil {
+		if err := h.CampaignReviewHook.OnHITLReviewRejected(r.Context(), reviewID, user.UserID); err != nil {
+			slog.Warn("campaign review reject sync failed", "review_id", reviewID, "error", err)
+		}
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"status": "rejected"}})

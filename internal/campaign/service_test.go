@@ -296,6 +296,17 @@ func (f *fakeReviewSyncStore) UpdateCampaignItem(ctx context.Context, params gen
 	return f.item, nil
 }
 
+func (f *fakeReviewSyncStore) UpdateCampaignItemFromReview(ctx context.Context, params gen.UpdateContentCampaignItemFromReviewParams) (gen.ContentCampaignItem, error) {
+	if f.item.Status != ItemStatusInReview {
+		return gen.ContentCampaignItem{}, pgx.ErrNoRows
+	}
+
+	f.lastStatus = params.NewStatus
+	f.item.Status = params.NewStatus
+
+	return f.item, nil
+}
+
 func (f *fakeReviewSyncStore) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
 	return gen.ContentCampaign{ID: id, Status: CampaignStatusGenerating}, nil
 }
@@ -421,6 +432,7 @@ func TestValidateContentType(t *testing.T) {
 type fakeRunStore struct {
 	storer
 	status          string
+	executionMode   string
 	items           []gen.ContentCampaignItem
 	transitionCalls []string
 	updatedItems    int
@@ -429,7 +441,7 @@ type fakeRunStore struct {
 }
 
 func (f *fakeRunStore) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
-	return gen.ContentCampaign{ID: id, Status: f.status, Name: "test campaign"}, nil
+	return gen.ContentCampaign{ID: id, Status: f.status, Name: "test campaign", ExecutionMode: f.executionMode}, nil
 }
 
 // TransitionCampaignStatus mirrors the SQL semantics: the update only lands
@@ -674,5 +686,395 @@ func TestRunCampaignLinkFailureCompensates(t *testing.T) {
 	}
 	if store.linkedItems != 0 {
 		t.Fatalf("no items may be linked on failure, got %d", store.linkedItems)
+	}
+}
+
+// --- External campaign execution (specs/2026-12-15) ---
+
+type fakeExternalStore struct {
+	storer
+	spaces          map[string]bool
+	activePersonas  []gen.ListContentCampaignActivePersonasByIDsRow
+	createdInput    CreateExternalCampaignInput
+	createdPlan     CampaignPlanResult
+	createRows      CampaignRows
+	item            gen.ContentCampaignItem
+	campaign        gen.ContentCampaign
+	hitl            gen.GetHITLReviewRow
+	persona         gen.GetAIPersonaByIDRow
+	contents        gen.GetCampaignContentsTargetRow
+	updateParams    gen.UpdateContentCampaignItemExternalParams
+	updateCalls     int
+	transitionCalls []string
+}
+
+func (f *fakeExternalStore) SpaceExists(ctx context.Context, id pgtype.UUID) (bool, error) {
+	return f.spaces[id.String()], nil
+}
+
+func (f *fakeExternalStore) ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error) {
+	return f.activePersonas, nil
+}
+
+func (f *fakeExternalStore) CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in CreateExternalCampaignInput, plan CampaignPlanResult) (CampaignRows, error) {
+	f.createdInput = in
+	f.createdPlan = plan
+	if f.createRows.Campaign.ID.Valid {
+		return f.createRows, nil
+	}
+
+	campaignID := campaignTestUUID(1)
+	campaign := gen.ContentCampaign{
+		ID:             campaignID,
+		Name:           in.Name,
+		Prompt:         in.Prompt,
+		Status:         CampaignStatusGenerating,
+		RequestedCount: int32(len(in.Items)), // #nosec G115 — service caps at 100
+		ExecutionMode:  ExecutionModeExternal,
+	}
+	items := make([]gen.ContentCampaignItem, 0, len(in.Items))
+	for i, item := range in.Items {
+		var personaID pgtype.UUID
+		_ = personaID.Scan(item.PersonaID)
+		items = append(items, gen.ContentCampaignItem{
+			ID:          campaignTestUUID(byte(20 + i)),
+			CampaignID:  campaignID,
+			SortOrder:   int32(i), // #nosec G115 — bounded by campaign cap
+			PersonaID:   personaID,
+			ContentType: item.ContentType,
+			TopicPrompt: item.TopicPrompt,
+			Status:      ItemStatusPlanned,
+		})
+	}
+
+	return CampaignRows{Campaign: campaign, Items: items}, nil
+}
+
+func (f *fakeExternalStore) GetCampaignItem(ctx context.Context, id pgtype.UUID) (gen.ContentCampaignItem, error) {
+	if f.item.ID == id {
+		return f.item, nil
+	}
+	return gen.ContentCampaignItem{}, pgx.ErrNoRows
+}
+
+func (f *fakeExternalStore) GetCampaign(ctx context.Context, id pgtype.UUID) (gen.ContentCampaign, error) {
+	return f.campaign, nil
+}
+
+func (f *fakeExternalStore) GetHITLReview(ctx context.Context, reviewID pgtype.UUID) (gen.GetHITLReviewRow, error) {
+	if f.hitl.ID == reviewID {
+		return f.hitl, nil
+	}
+	return gen.GetHITLReviewRow{}, pgx.ErrNoRows
+}
+
+func (f *fakeExternalStore) GetAIPersona(ctx context.Context, personaID pgtype.UUID) (gen.GetAIPersonaByIDRow, error) {
+	return f.persona, nil
+}
+
+func (f *fakeExternalStore) GetContentsTarget(ctx context.Context, contentID pgtype.UUID) (gen.GetCampaignContentsTargetRow, error) {
+	if f.contents.ID == contentID {
+		return f.contents, nil
+	}
+	return gen.GetCampaignContentsTargetRow{}, pgx.ErrNoRows
+}
+
+func (f *fakeExternalStore) UpdateCampaignItemExternal(ctx context.Context, params gen.UpdateContentCampaignItemExternalParams) (gen.ContentCampaignItem, error) {
+	f.updateCalls++
+	f.updateParams = params
+	if f.item.Status != params.ExpectedStatus {
+		return gen.ContentCampaignItem{}, pgx.ErrNoRows
+	}
+	f.item.Status = params.NewStatus
+	f.item.TargetTable = params.TargetTable
+	f.item.ContentID = params.ContentID
+	f.item.ReviewID = params.ReviewID
+	f.item.ErrorMessage = params.ErrorMessage
+	return f.item, nil
+}
+
+func (f *fakeExternalStore) ListCampaignItemsByCampaign(ctx context.Context, campaignID pgtype.UUID) ([]gen.ContentCampaignItem, error) {
+	return []gen.ContentCampaignItem{f.item}, nil
+}
+
+func (f *fakeExternalStore) TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error) {
+	f.transitionCalls = append(f.transitionCalls, expectedStatus+"->"+newStatus)
+	if f.campaign.Status != expectedStatus {
+		return gen.ContentCampaign{}, pgx.ErrNoRows
+	}
+	f.campaign.Status = newStatus
+	return f.campaign, nil
+}
+
+func campaignTestUUID(n byte) pgtype.UUID {
+	return pgtype.UUID{Bytes: [16]byte{n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n}, Valid: true}
+}
+
+func externalTestService(store storer) *Service {
+	s := &Service{store: store, studio: &fakeStudioContentTypes{types: []string{"blog_post", "wiki_page"}}}
+	s.checker = enabledFeatureChecker{}
+	return s
+}
+
+func TestCreateExternalCampaignSuccess(t *testing.T) {
+	spaceID := campaignTestUUID(8)
+	personaA := campaignTestUUID(9)
+	personaB := campaignTestUUID(10)
+	store := &fakeExternalStore{
+		spaces: map[string]bool{spaceID.String(): true},
+		activePersonas: []gen.ListContentCampaignActivePersonasByIDsRow{
+			{ID: personaA, ProfileName: "Persona A"},
+			{ID: personaB, ProfileName: "Persona B"},
+		},
+	}
+	s := externalTestService(store)
+
+	camp, items, err := s.CreateExternalCampaign(t.Context(), campaignTestUUID(99), CreateExternalCampaignInput{
+		Name:             "External campaign",
+		Prompt:           "write two grounded pieces",
+		ContentType:      "blog_post",
+		TargetSpaceID:    spaceID.String(),
+		ExternalExecutor: "japa-publisher/test",
+		Items: []CampaignItemPlan{
+			{PersonaID: personaA.String(), ContentType: "blog_post", Title: "One", TopicPrompt: "first angle"},
+			{PersonaID: personaB.String(), ContentType: "blog_post", Title: "Two", TopicPrompt: "second angle"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateExternalCampaign failed: %v", err)
+	}
+	if camp.ExecutionMode != ExecutionModeExternal || camp.Status != CampaignStatusGenerating {
+		t.Fatalf("unexpected campaign state mode=%s status=%s", camp.ExecutionMode, camp.Status)
+	}
+	if len(items) != 2 || items[0].Status != ItemStatusPlanned {
+		t.Fatalf("expected two planned items, got %+v", items)
+	}
+	if len(store.createdPlan.Items) != 2 {
+		t.Fatalf("host plan was not preserved: %+v", store.createdPlan)
+	}
+}
+
+func TestCreateExternalCampaignRejectsWhitespaceOnlyOptionalFields(t *testing.T) {
+	persona := campaignTestUUID(9)
+	store := &fakeExternalStore{}
+	s := externalTestService(store)
+
+	_, _, err := s.CreateExternalCampaign(t.Context(), campaignTestUUID(99), CreateExternalCampaignInput{
+		Prompt: "whitespace validation",
+		Items: []CampaignItemPlan{
+			{PersonaID: persona.String(), ContentType: "blog_post", Title: "   ", TopicPrompt: "one"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "whitespace-only") {
+		t.Fatalf("expected whitespace title validation, got %v", err)
+	}
+
+	_, _, err = s.CreateExternalCampaign(t.Context(), campaignTestUUID(99), CreateExternalCampaignInput{
+		Prompt:        "whitespace validation",
+		TargetSpaceID: "   ",
+		Items: []CampaignItemPlan{
+			{PersonaID: persona.String(), ContentType: "blog_post", TopicPrompt: "one"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "target_space_id cannot be whitespace-only") {
+		t.Fatalf("expected whitespace target space validation, got %v", err)
+	}
+}
+
+func TestCreateExternalCampaignRejectsDuplicatePersona(t *testing.T) {
+	persona := campaignTestUUID(9)
+	store := &fakeExternalStore{}
+	s := externalTestService(store)
+
+	_, _, err := s.CreateExternalCampaign(t.Context(), campaignTestUUID(99), CreateExternalCampaignInput{
+		Prompt: "duplicate persona plan",
+		Items: []CampaignItemPlan{
+			{PersonaID: persona.String(), ContentType: "blog_post", TopicPrompt: "one"},
+			{PersonaID: persona.String(), ContentType: "blog_post", TopicPrompt: "two"},
+		},
+	})
+	if !errors.Is(err, ErrDuplicatePersona) {
+		t.Fatalf("expected ErrDuplicatePersona, got %v", err)
+	}
+}
+
+func externalAttachFixture() (*fakeExternalStore, AttachExternalItemInput) {
+	campaignID := campaignTestUUID(1)
+	itemID := campaignTestUUID(2)
+	personaID := campaignTestUUID(3)
+	personaUserID := campaignTestUUID(4)
+	contentID := campaignTestUUID(5)
+	reviewID := campaignTestUUID(6)
+
+	store := &fakeExternalStore{
+		campaign: gen.ContentCampaign{ID: campaignID, Status: CampaignStatusGenerating, ExecutionMode: ExecutionModeExternal},
+		item: gen.ContentCampaignItem{
+			ID:          itemID,
+			CampaignID:  campaignID,
+			PersonaID:   personaID,
+			ContentType: "blog_post",
+			Status:      ItemStatusPlanned,
+		},
+		hitl: gen.GetHITLReviewRow{
+			ID:          reviewID,
+			ContentID:   contentID,
+			ContentType: "blog_post",
+			Status:      "pending",
+			TargetTable: "contents",
+		},
+		persona:  gen.GetAIPersonaByIDRow{ID: personaID, UserID: personaUserID},
+		contents: gen.GetCampaignContentsTargetRow{ID: contentID, Status: "draft", ContentType: "blog_post", AuthorID: personaUserID},
+	}
+	input := AttachExternalItemInput{
+		CampaignItemID: itemID.String(),
+		Status:         ItemStatusInReview,
+		TargetTable:    "contents",
+		ContentID:      contentID.String(),
+		ReviewID:       reviewID.String(),
+	}
+
+	return store, input
+}
+
+func TestAttachExternalItemInReviewSuccess(t *testing.T) {
+	store, input := externalAttachFixture()
+	s := externalTestService(store)
+
+	item, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if err != nil {
+		t.Fatalf("AttachExternalItem failed: %v", err)
+	}
+	if item.Status != ItemStatusInReview || item.ReviewID != input.ReviewID || item.TargetTable != "contents" {
+		t.Fatalf("unexpected attached item: %+v", item)
+	}
+	if store.updateCalls != 1 {
+		t.Fatalf("expected one conditional update, got %d", store.updateCalls)
+	}
+	if len(store.transitionCalls) != 1 || store.transitionCalls[0] != "generating->completed" {
+		t.Fatalf("terminal item must run guarded campaign completion, got %v", store.transitionCalls)
+	}
+}
+
+func TestAttachExternalItemReviewMismatch(t *testing.T) {
+	store, input := externalAttachFixture()
+	store.hitl.ContentID = campaignTestUUID(42)
+	s := externalTestService(store)
+
+	_, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if !errors.Is(err, ErrCampaignReviewMismatch) {
+		t.Fatalf("expected ErrCampaignReviewMismatch, got %v", err)
+	}
+	if store.updateCalls != 0 {
+		t.Fatal("mismatched review must not update the item")
+	}
+}
+
+func TestAttachExternalItemRejectsStudioCampaign(t *testing.T) {
+	store, input := externalAttachFixture()
+	store.campaign.ExecutionMode = ExecutionModeStudio
+	s := externalTestService(store)
+
+	_, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if !errors.Is(err, ErrInvalidExecutionMode) {
+		t.Fatalf("expected ErrInvalidExecutionMode, got %v", err)
+	}
+	if store.updateCalls != 0 {
+		t.Fatal("studio campaign must not accept external attachment")
+	}
+}
+
+func TestAttachExternalItemSuccessTerminalProtection(t *testing.T) {
+	store, input := externalAttachFixture()
+	store.item.Status = ItemStatusPublished
+	targetTable := input.TargetTable
+	store.item.TargetTable = &targetTable
+	_ = store.item.ContentID.Scan(input.ContentID)
+	_ = store.item.ReviewID.Scan(input.ReviewID)
+	input.Status = ItemStatusDraftReady
+	input.ReviewID = ""
+	s := externalTestService(store)
+
+	_, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if !errors.Is(err, errpkg.ErrInvalidStatusTransition) {
+		t.Fatalf("expected invalid status transition, got %v", err)
+	}
+	if store.updateCalls != 0 {
+		t.Fatal("success-terminal item must not be overwritten")
+	}
+}
+
+func TestAttachExternalItemFailedRequiresRetryForReplacement(t *testing.T) {
+	store, input := externalAttachFixture()
+	failure := "first failure"
+	store.item.Status = ItemStatusFailed
+	store.item.ErrorMessage = &failure
+	s := externalTestService(store)
+
+	input = AttachExternalItemInput{
+		CampaignItemID: store.item.ID.String(),
+		Status:         ItemStatusFailed,
+		ErrorMessage:   "replacement failure",
+	}
+	_, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if !errors.Is(err, errpkg.ErrInvalidStatusTransition) {
+		t.Fatalf("expected retry boundary error, got %v", err)
+	}
+
+	input.Retry = true
+	item, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if err != nil {
+		t.Fatalf("retry:true replacement failed: %v", err)
+	}
+	if item.Status != ItemStatusFailed || item.ErrorMessage != "replacement failure" {
+		t.Fatalf("unexpected retry outcome: %+v", item)
+	}
+}
+
+func TestRunCampaignRejectsExternalExecutionMode(t *testing.T) {
+	campaignID, _, batchID, userID := runTestIDs()
+	store := &fakeRunStore{status: CampaignStatusGenerating, executionMode: ExecutionModeExternal}
+	st := &fakeRunStudio{batchID: batchID}
+	s := runTestService(store, st)
+
+	_, _, err := s.RunCampaign(t.Context(), userID, campaignID)
+	if !errors.Is(err, ErrInvalidExecutionMode) {
+		t.Fatalf("expected ErrInvalidExecutionMode, got %v", err)
+	}
+	if st.createCall != 0 {
+		t.Fatal("external campaign must never create a Studio batch")
+	}
+	if len(store.transitionCalls) != 0 {
+		t.Fatalf("external campaign must not enter the Studio transition path, got %v", store.transitionCalls)
+	}
+}
+
+func TestRetryItemRejectsExternalExecutionMode(t *testing.T) {
+	campaignID, itemID, _, userID := runTestIDs()
+	// RetryItem reads the item through GetCampaignItem; use the external fake
+	// for this focused path.
+	ext := &fakeExternalStore{
+		campaign: gen.ContentCampaign{ID: campaignID, Status: CampaignStatusGenerating, ExecutionMode: ExecutionModeExternal},
+		item:     gen.ContentCampaignItem{ID: itemID, CampaignID: campaignID, Status: ItemStatusFailed},
+	}
+	s := externalTestService(ext)
+
+	err := s.RetryItem(t.Context(), userID, itemID)
+	if !errors.Is(err, ErrInvalidExecutionMode) {
+		t.Fatalf("expected ErrInvalidExecutionMode, got %v", err)
+	}
+}
+
+func TestAttachExternalDraftReadyCompletesCampaign(t *testing.T) {
+	store, input := externalAttachFixture()
+	input.Status = ItemStatusDraftReady
+	input.ReviewID = ""
+	s := externalTestService(store)
+
+	_, err := s.AttachExternalItem(t.Context(), campaignTestUUID(99), input)
+	if err != nil {
+		t.Fatalf("draft_ready attachment failed: %v", err)
+	}
+	if len(store.transitionCalls) != 1 || store.transitionCalls[0] != "generating->completed" {
+		t.Fatalf("draft_ready is generation-terminal and must complete the campaign, got %v", store.transitionCalls)
 	}
 }

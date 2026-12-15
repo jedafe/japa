@@ -8,7 +8,7 @@
 -- =====================================================================
 
 -- name: CreateContentCampaign :one
-INSERT INTO content_campaigns (name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by) VALUES (@name, @prompt, @status, sqlc.narg(content_type), @requested_count, sqlc.narg(persona_pool), @auto_provision_personas, @auto_assign, sqlc.narg(target_space_id), sqlc.narg(target_tags), sqlc.narg(plan_json), @created_by)
+INSERT INTO content_campaigns (name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, execution_mode, external_executor, created_by) VALUES (@name, @prompt, @status, sqlc.narg(content_type), @requested_count, sqlc.narg(persona_pool), @auto_provision_personas, @auto_assign, sqlc.narg(target_space_id), sqlc.narg(target_tags), sqlc.narg(plan_json), @execution_mode, sqlc.narg(external_executor), @created_by)
 RETURNING *;
 
 -- name: GetContentCampaign :one
@@ -73,10 +73,26 @@ ORDER BY sort_order, created_at;
 UPDATE content_campaign_items
 SET status = @status,
  studio_job_id = COALESCE(sqlc.narg(studio_job_id), studio_job_id),
+ target_table = COALESCE(sqlc.narg(target_table), target_table),
  content_id = COALESCE(sqlc.narg(content_id), content_id),
  review_id = COALESCE(sqlc.narg(review_id), review_id),
  error_message = sqlc.narg(error_message)
 WHERE id = @id
+RETURNING *;
+
+-- name: UpdateContentCampaignItemExternal :one
+-- External-outcome attachment (specs/2026-12-15-external-content-campaigns.md).
+-- Unlike the studio sync update this assigns target/review ids directly so a
+-- retry can clear replaced linkage, and it is conditional on the status the
+-- service validated so a concurrent transition fails closed instead of being
+-- overwritten.
+UPDATE content_campaign_items
+SET status = @new_status,
+ target_table = sqlc.narg(target_table),
+ content_id = sqlc.narg(content_id),
+ review_id = sqlc.narg(review_id),
+ error_message = sqlc.narg(error_message)
+WHERE id = @id AND status = @expected_status
 RETURNING *;
 
 -- =====================================================================
@@ -114,7 +130,24 @@ ORDER BY COALESCE(up.display_name, u.username, '');
 -- means the item is terminal or cancelled and the write must not land.
 UPDATE content_campaign_items
 SET status = @status,
+ target_table = COALESCE(sqlc.narg(target_table), target_table),
  content_id = COALESCE(sqlc.narg(content_id), content_id),
  review_id = COALESCE(sqlc.narg(review_id), review_id),
  error_message = sqlc.narg(error_message)
 WHERE id = @id AND status NOT IN ('in_review', 'approved', 'published', 'rejected', 'failed');
+
+-- name: GetCampaignContentsTarget :one
+-- Validation read for external attachment when target_table='contents'.
+SELECT id, status, content_type, author_id, deleted_at
+FROM contents
+WHERE id = @id;
+
+-- name: UpdateContentCampaignItemFromReview :one
+-- Review-outcome synchronization. The guard is deliberately status='in_review':
+-- a late review decision must not regress a cancelled, retried, or otherwise
+-- replaced item. Zero rows (sqlc/pgx ErrNoRows) means the item already left
+-- the review-waiting state and the sync is a no-op.
+UPDATE content_campaign_items
+SET status = @new_status
+WHERE id = @id AND status = 'in_review'
+RETURNING *;

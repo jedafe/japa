@@ -16,10 +16,26 @@ import (
 
 // stubCampaignService implements CampaignService for handler tests.
 type stubCampaignService struct {
-	runResult CampaignRunResult
-	runErr    error
-	lastRunID pgtype.UUID
-	runCalled bool
+	runResult      CampaignRunResult
+	runErr         error
+	lastRunID      pgtype.UUID
+	runCalled      bool
+	listResult     CampaignListResult
+	listErr        error
+	lastListStatus string
+	lastListLimit  int
+	lastListOffset int
+	detailResult   CampaignDetailResult
+	detailErr      error
+	lastDetailID   pgtype.UUID
+	externalResult CampaignExternalCreateResult
+	externalErr    error
+	externalInput  CampaignExternalCreateInput
+	externalCalled bool
+	attachResult   CampaignExternalAttachResult
+	attachErr      error
+	attachInput    CampaignExternalAttachInput
+	attachCalled   bool
 }
 
 func (s *stubCampaignService) CreateCampaign(ctx context.Context, userID pgtype.UUID, in CampaignCreateInput) (CampaignCreateResult, error) {
@@ -35,6 +51,30 @@ func (s *stubCampaignService) RunCampaign(ctx context.Context, userID, campaignI
 	}
 
 	return s.runResult, nil
+}
+
+func (s *stubCampaignService) ListCampaigns(ctx context.Context, userID pgtype.UUID, status string, limit, offset int) (CampaignListResult, error) {
+	s.lastListStatus = status
+	s.lastListLimit = limit
+	s.lastListOffset = offset
+	return s.listResult, s.listErr
+}
+
+func (s *stubCampaignService) GetCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (CampaignDetailResult, error) {
+	s.lastDetailID = campaignID
+	return s.detailResult, s.detailErr
+}
+
+func (s *stubCampaignService) CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in CampaignExternalCreateInput) (CampaignExternalCreateResult, error) {
+	s.externalCalled = true
+	s.externalInput = in
+	return s.externalResult, s.externalErr
+}
+
+func (s *stubCampaignService) AttachExternalCampaignItem(ctx context.Context, userID pgtype.UUID, in CampaignExternalAttachInput) (CampaignExternalAttachResult, error) {
+	s.attachCalled = true
+	s.attachInput = in
+	return s.attachResult, s.attachErr
 }
 
 func mustScanUUID(t *testing.T, raw string) pgtype.UUID {
@@ -199,5 +239,158 @@ func TestContentCampaignRunHandler_FeatureDisabled(t *testing.T) {
 	}
 	if code := toolErrorCode(t, res); code != "campaign_disabled" {
 		t.Fatalf("expected campaign_disabled machine code, got %q", code)
+	}
+}
+
+func TestContentCampaignListHandlerClampsLimitAndPassesFilters(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubCampaignService{listResult: CampaignListResult{Total: 3}}
+	handler := ContentCampaignListHandler(&ToolDeps{Campaign: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		"status": "generating",
+		"limit":  500,
+		"offset": 10,
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.Status != ToolCallStatusSuccess {
+		t.Fatalf("expected success, got %s: %s", res.Status, res.Content)
+	}
+	if stub.lastListStatus != "generating" || stub.lastListLimit != 100 || stub.lastListOffset != 10 {
+		t.Fatalf("unexpected service pagination/filter: %+v", stub)
+	}
+}
+
+func TestContentCampaignGetHandlerInvalidUUID(t *testing.T) {
+	t.Parallel()
+
+	handler := ContentCampaignGetHandler(&ToolDeps{Campaign: &stubCampaignService{}})
+	res, err := handler(context.Background(), runToolArgs(t, map[string]string{"campaign_id": "bad"}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if got := toolErrorCode(t, res); got != "invalid_campaign_id" {
+		t.Fatalf("expected invalid_campaign_id, got %q", got)
+	}
+}
+
+func TestContentCampaignCreateExternalHandlerSuccess(t *testing.T) {
+	t.Parallel()
+
+	itemID := "00000000-0000-0000-0000-000000000123"
+	stub := &stubCampaignService{externalResult: CampaignExternalCreateResult{
+		CampaignID:     "00000000-0000-0000-0000-000000000456",
+		Status:         "generating",
+		ExecutionMode:  "external",
+		RequestedCount: 1,
+		Items:          []CampaignItemDetail{{ID: itemID, Status: "planned"}},
+	}}
+	handler := ContentCampaignCreateExternalHandler(&ToolDeps{Campaign: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		"prompt":            "write one guide",
+		"external_executor": "japa-publisher/test",
+		"items": []map[string]any{{
+			"persona_id":   "00000000-0000-0000-0000-000000000777",
+			"content_type": "blog_post",
+			"topic_prompt": "grounded angle",
+		}},
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.Status != ToolCallStatusSuccess || !strings.Contains(res.Content, itemID) {
+		t.Fatalf("expected successful import carrying item id, got %s: %s", res.Status, res.Content)
+	}
+	if !stub.externalCalled || len(stub.externalInput.Items) != 1 {
+		t.Fatalf("service did not receive the external plan: %+v", stub.externalInput)
+	}
+}
+
+func TestContentCampaignCreateExternalHandlerMapsDuplicatePersona(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubCampaignService{externalErr: ErrCampaignDuplicatePersona}
+	handler := ContentCampaignCreateExternalHandler(&ToolDeps{Campaign: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		"prompt": "x",
+		"items": []map[string]any{{
+			"persona_id": "00000000-0000-0000-0000-000000000777", "content_type": "blog_post", "topic_prompt": "x",
+		}},
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if got := toolErrorCode(t, res); got != "duplicate_persona" {
+		t.Fatalf("expected duplicate_persona, got %q", got)
+	}
+}
+
+func TestContentCampaignAttachExternalHandlerSuccess(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubCampaignService{attachResult: CampaignExternalAttachResult{Item: CampaignItemDetail{
+		ID: "00000000-0000-0000-0000-000000000123", Status: "in_review", TargetTable: "contents",
+	}}}
+	handler := ContentCampaignAttachExternalHandler(&ToolDeps{Campaign: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]string{
+		"campaign_item_id": "00000000-0000-0000-0000-000000000123",
+		"status":           "in_review",
+		"content_id":       "00000000-0000-0000-0000-000000000456",
+		"review_id":        "00000000-0000-0000-0000-000000000789",
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.Status != ToolCallStatusSuccess {
+		t.Fatalf("expected success, got %s: %s", res.Status, res.Content)
+	}
+	if !stub.attachCalled || stub.attachInput.Status != "in_review" || stub.attachInput.ReviewID == "" {
+		t.Fatalf("service did not receive attachment payload: %+v", stub.attachInput)
+	}
+}
+
+func TestContentCampaignAttachExternalHandlerMapsReviewMismatch(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubCampaignService{attachErr: ErrCampaignReviewMismatch}
+	handler := ContentCampaignAttachExternalHandler(&ToolDeps{Campaign: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]string{
+		"campaign_item_id": "00000000-0000-0000-0000-000000000123",
+		"status":           "in_review",
+		"content_id":       "00000000-0000-0000-0000-000000000456",
+		"review_id":        "00000000-0000-0000-0000-000000000789",
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if got := toolErrorCode(t, res); got != "campaign_review_mismatch" {
+		t.Fatalf("expected campaign_review_mismatch, got %q", got)
+	}
+}
+
+func TestContentCampaignAttachExternalHandlerMapsInvalidTargetTable(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubCampaignService{attachErr: ErrCampaignInvalidTargetTable}
+	handler := ContentCampaignAttachExternalHandler(&ToolDeps{Campaign: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]string{
+		"campaign_item_id": "00000000-0000-0000-0000-000000000123",
+		"status":           "draft_ready",
+		"target_table":     "Bad Table",
+		"content_id":       "00000000-0000-0000-0000-000000000456",
+	}), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if got := toolErrorCode(t, res); got != "invalid_target_table" {
+		t.Fatalf("expected invalid_target_table, got %q", got)
 	}
 }

@@ -1978,11 +1978,39 @@ func (h *Handlers) updateAIHITLReview(ctx context.Context, id, reviewerID pgtype
 		return true, nil
 	}
 
+	// The review decision is committed. Campaign synchronization is metadata
+	// maintenance and intentionally best-effort: a campaign sync failure must
+	// never fail or roll back the human moderation act.
+	h.callCampaignReviewHook(ctx, id, reviewerID, action)
+
 	if reason != "" {
 		slog.Info("moderation: ai_hitl review reason", "id", id.String(), "action", action, "reason", reason)
 	}
 
 	return true, nil
+}
+
+// callCampaignReviewHook invokes the generalized non-studio campaign review
+// synchronizer after the review status commits. Failures are logged only —
+// unlike the studio publish hook, campaign metadata synchronization is not
+// part of the moderation transaction's correctness boundary.
+func (h *Handlers) callCampaignReviewHook(ctx context.Context, id, reviewerID pgtype.UUID, action string) {
+	if h.CampaignReviewHook == nil {
+		return
+	}
+
+	var err error
+	switch action {
+	case "approve":
+		err = h.CampaignReviewHook.OnHITLReviewApproved(ctx, id, reviewerID)
+	case "reject", "delete":
+		err = h.CampaignReviewHook.OnHITLReviewRejected(ctx, id, reviewerID)
+	default:
+		return
+	}
+	if err != nil {
+		slog.Warn("moderation: campaign review sync failed", "review_id", id, "action", action, "error", err)
+	}
 }
 
 // callStudioHook invokes the injected StudioReviewHook for approve/reject.

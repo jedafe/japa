@@ -201,6 +201,12 @@ var apiKeyToolGates = map[string]toolGate{
 	// lane-scoped publishing credentials without full agent.write (§119 v1.10).
 	"agent.capabilities": {scope: agentUsePermission},
 	"spec.search":        {scope: agentUsePermission},
+	// Campaign reads are lane-scoped workflow infrastructure: external
+	// executors need item ids, target linkage, and terminal state without
+	// full agent.write. campaign.view remains executor-enforced underneath
+	// (§119 v1.13).
+	"content.campaign.list": {scope: agentUsePermission},
+	"content.campaign.get":  {scope: agentUsePermission},
 	// Non-persisting authoring copilots and operational reads needed by
 	// lane-scoped publishing workflows (§119 v1.11). Their executor RBAC
 	// nodes and AI quota/cost controls still apply underneath.
@@ -235,10 +241,12 @@ var apiKeyToolGates = map[string]toolGate{
 //     never OAuth. Each lane unlocks exactly one editorial surface
 //     so publishing operators no longer need full-catalog agent.write.
 //
-// Platform-structure and generation operations (settings.set, menu.*,
-// spaces.*, personas.create, campaigns, regeneration, intel pipelines,
-// field/group definitions, forum writes, user profile) are deliberately
-// absent — they remain full agent.write only. The executor's RBAC
+// Platform-structure and server-side generation operations (settings.set,
+// menu.*, spaces.*, personas.create, server-generated campaigns,
+// regeneration, intel pipelines, field/group definitions, forum writes,
+// user profile) are deliberately absent — they remain full agent.write
+// only. Host-executed external campaign import/attachment is the scoped
+// exception because it performs no server inference. The executor's RBAC
 // catalog filter still applies the key owner's permission nodes
 // underneath every lane.
 var apiKeyWriteScopes = map[string]string{
@@ -305,6 +313,13 @@ var apiKeyWriteScopes = map[string]string{
 	// (specs/2026-12-14-external-intel-extraction.md). Never approves or
 	// promotes; the review queue stays the human gate.
 	"intel.extract_external": "agent.write.intel",
+
+	// agent.write.campaigns — deterministic host-executed campaign import
+	// and outcome attachment (specs/2026-12-15-external-content-campaigns.md).
+	// These never invoke server-side planning/generation or publish/approve
+	// targets; server-generated create/run remain full-write-only.
+	"content.campaign.create_external": "agent.write.campaigns",
+	"content.campaign.attach_external": "agent.write.campaigns",
 
 	// agent.write.comparisons — comparison engine.
 	"comparison.add_dimension": "agent.write.comparisons",

@@ -1490,6 +1490,8 @@ type ContentCampaign struct {
 	CreatedBy             pgtype.UUID        `json:"created_by"`
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	ExecutionMode         string             `json:"execution_mode"`
+	ExternalExecutor      *string            `json:"external_executor"`
 }
 
 type ContentCampaignItem struct {
@@ -1508,6 +1510,7 @@ type ContentCampaignItem struct {
 	ReviewID      pgtype.UUID        `json:"review_id"`
 	ErrorMessage  *string            `json:"error_message"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	TargetTable   *string            `json:"target_table"`
 }
 
 type ContentEmbedding struct {

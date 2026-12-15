@@ -114,9 +114,48 @@ func wikiCreateFallback(ctx context.Context, deps *ToolDeps, userID pgtype.UUID,
 	}), nil
 }
 
+// wikiRevisionGateError applies the §80 community-edits and reputation
+// gates shared by content-bearing creates and revision submissions. Empty
+// strings mean the actor may write. The points lookup fails closed because
+// the gate is a community-abuse control, not optional telemetry.
+func wikiRevisionGateError(ctx context.Context, deps *ToolDeps, userID pgtype.UUID) (string, string) {
+	// When community edits are disabled only wiki.review/wiki.manage holders
+	// may submit, mirroring HandleSubmitRevision.
+	isMod := deps.Permission != nil &&
+		(deps.Permission.HasPermission(ctx, userID, "wiki.review") ||
+			deps.Permission.HasPermission(ctx, userID, "wiki.manage"))
+	if !deps.Wiki.CommunityEditsAllowed(ctx) && !isMod {
+		return "community_edits_disabled", "community edits are currently disabled for this wiki"
+	}
+
+	// Reputation gate (wiki.min_reputation_to_edit). §80 Super-Admin Direct
+	// Publish: super_admins bypass — the floor is a community contribution
+	// gate, not an admin restriction (mirrors checkReputationGate).
+	if threshold := deps.Wiki.MinReputationToEdit(ctx); threshold > 0 && !actorIsSuperAdmin(ctx, deps, userID) {
+		if deps.Points == nil {
+			return "reputation_check_unavailable", "reputation verification is currently unavailable"
+		}
+
+		points, err := deps.Points.GetPointsBalance(ctx, userID)
+		if err != nil {
+			return "reputation_check_failed", "failed to verify reputation"
+		}
+
+		if points < int64(threshold) {
+			return "insufficient_reputation", "you need more reputation to edit this wiki page"
+		}
+	}
+
+	return "", ""
+}
+
 // wikiCreateWithRevision handles the content-bearing branch of
 // wiki_page.create — page + initial pending revision in one transaction.
 func wikiCreateWithRevision(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, payload map[string]any, slug, title, category string, content json.RawMessage) (*ToolResult, error) {
+	if code, message := wikiRevisionGateError(ctx, deps, userID); code != "" {
+		return errorToolResult(code, message), nil
+	}
+
 	spaceSlug, _ := payload["space_slug"].(string)
 	if spaceSlug == "" {
 		id, err := wikiSpaceID(ctx, deps.Wiki, payload)
@@ -141,7 +180,7 @@ func wikiCreateWithRevision(ctx context.Context, deps *ToolDeps, userID pgtype.U
 
 	summary, _ := payload["summary"].(string)
 
-	pageID, revID, pageSlug, err := deps.Wiki.CreatePageWithRevision(ctx, userID, WikiCreatePageInput{
+	pageID, revID, pageSlug, autoApproved, err := deps.Wiki.CreatePageWithRevision(ctx, userID, WikiCreatePageInput{
 		SpaceSlug: spaceSlug,
 		Slug:      slug,
 		Title:     title,
@@ -154,11 +193,17 @@ func wikiCreateWithRevision(ctx context.Context, deps *ToolDeps, userID pgtype.U
 		return errorToolResult("wiki_create_failed", err.Error()), nil
 	}
 
+	status := "pending"
+	if autoApproved {
+		status = "approved"
+	}
+
 	return successToolResult(map[string]any{
-		"page_id":     pageID,
-		"revision_id": revID,
-		"slug":        pageSlug,
-		"status":      "pending",
+		"page_id":       pageID,
+		"revision_id":   revID,
+		"slug":          pageSlug,
+		"status":        status,
+		"auto_approved": autoApproved,
 	}), nil
 }
 
@@ -202,34 +247,8 @@ func WikiPageSubmitRevisionHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("missing_content", "content or field ops are required"), nil
 		}
 
-		// §80 gates, mirroring HandleSubmitRevision: when community edits
-		// are disabled only wiki.review/wiki.manage holders may submit.
-		isMod := deps.Permission != nil &&
-			(deps.Permission.HasPermission(ctx, userID, "wiki.review") ||
-				deps.Permission.HasPermission(ctx, userID, "wiki.manage"))
-		if !deps.Wiki.CommunityEditsAllowed(ctx) && !isMod {
-			return errorToolResult("community_edits_disabled", "community edits are currently disabled for this wiki"), nil
-		}
-
-		// Reputation gate (wiki.min_reputation_to_edit). Fail closed when
-		// the points reader is unavailable — same convention as the REST
-		// handler's BUG-004 fix. On the page route the gate applies to
-		// prose and ops submissions alike. §80 Super-Admin Direct Publish:
-		// super_admins bypass — the floor is a community contribution
-		// gate, not an admin restriction (mirrors checkReputationGate).
-		if threshold := deps.Wiki.MinReputationToEdit(ctx); threshold > 0 && !actorIsSuperAdmin(ctx, deps, userID) {
-			if deps.Points == nil {
-				return errorToolResult("reputation_check_unavailable", "reputation verification is currently unavailable"), nil
-			}
-
-			points, err := deps.Points.GetPointsBalance(ctx, userID)
-			if err != nil {
-				return errorToolResult("reputation_check_failed", "failed to verify reputation"), nil
-			}
-
-			if points < int64(threshold) {
-				return errorToolResult("insufficient_reputation", "you need more reputation to edit this wiki page"), nil
-			}
+		if code, message := wikiRevisionGateError(ctx, deps, userID); code != "" {
+			return errorToolResult(code, message), nil
 		}
 
 		// Field-ops path (§80 structured edits): gated by the

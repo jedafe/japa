@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/personas"
@@ -37,10 +39,39 @@ var ErrInvalidContentType = errors.New("invalid_content_type")
 // 404 campaign_disabled (ADR-042).
 var ErrDisabled = errors.New("campaign: feature is disabled")
 
+// ErrInvalidExecutionMode is returned when a Studio-only operation is attempted
+// on an external campaign (or the reverse).
+var ErrInvalidExecutionMode = errors.New("invalid_execution_mode")
+
+// ErrDuplicatePersona is returned when an imported external plan assigns the
+// same persona to more than one item.
+var ErrDuplicatePersona = errors.New("duplicate_persona")
+
+// ErrInvalidPersona is returned when an imported external plan references a
+// missing or inactive persona.
+var ErrInvalidPersona = errors.New("invalid_persona")
+
+// ErrInvalidTargetSpace is returned when a campaign or item target space does
+// not exist.
+var ErrInvalidTargetSpace = errors.New("invalid_target_space")
+
+// ErrInvalidTargetTable is returned when an external outcome uses a malformed
+// polymorphic target-table token.
+var ErrInvalidTargetTable = errors.New("invalid_target_table")
+
+// ErrCampaignReviewMismatch is returned when a supplied HITL review does not
+// exist or does not match the attached target/item/status.
+var ErrCampaignReviewMismatch = errors.New("campaign_review_mismatch")
+
+// ErrCampaignTargetMismatch is returned when a contents target does not match
+// the item type, persona authorship, or claimed state.
+var ErrCampaignTargetMismatch = errors.New("campaign_target_mismatch")
+
 // storer is the storage interface required by the service. The concrete
 // *Store satisfies it; tests can provide a fake implementation.
 type storer interface {
 	CreateCampaign(ctx context.Context, userID pgtype.UUID, in CreateCampaignInput) (gen.ContentCampaign, error)
+	CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in CreateExternalCampaignInput, plan CampaignPlanResult) (CampaignRows, error)
 	CreateCampaignItemsAndFinalize(ctx context.Context, campaign gen.ContentCampaign, items []CampaignItemPlan, plan CampaignPlanResult) ([]gen.ContentCampaignItem, error)
 	UpdateCampaignStatus(ctx context.Context, id pgtype.UUID, status string, planJSON []byte) (gen.ContentCampaign, error)
 	TransitionCampaignStatus(ctx context.Context, id pgtype.UUID, expectedStatus, newStatus string) (gen.ContentCampaign, error)
@@ -50,7 +81,12 @@ type storer interface {
 	GetCampaignItem(ctx context.Context, id pgtype.UUID) (gen.ContentCampaignItem, error)
 	GetCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID) (gen.ContentCampaignItem, error)
 	GetCampaignItemByReviewID(ctx context.Context, reviewID pgtype.UUID) (gen.ContentCampaignItem, error)
+	GetHITLReview(ctx context.Context, reviewID pgtype.UUID) (gen.GetHITLReviewRow, error)
+	GetAIPersona(ctx context.Context, personaID pgtype.UUID) (gen.GetAIPersonaByIDRow, error)
+	GetContentsTarget(ctx context.Context, contentID pgtype.UUID) (gen.GetCampaignContentsTargetRow, error)
 	UpdateCampaignItem(ctx context.Context, params gen.UpdateContentCampaignItemParams) (gen.ContentCampaignItem, error)
+	UpdateCampaignItemExternal(ctx context.Context, params gen.UpdateContentCampaignItemExternalParams) (gen.ContentCampaignItem, error)
+	UpdateCampaignItemFromReview(ctx context.Context, params gen.UpdateContentCampaignItemFromReviewParams) (gen.ContentCampaignItem, error)
 	SyncItemFromGeneration(ctx context.Context, params gen.SyncContentCampaignItemFromGenerationParams) (bool, error)
 	LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error
 	ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
@@ -165,6 +201,150 @@ func (s *Service) CreateCampaign(ctx context.Context, userID pgtype.UUID, in Cre
 	}
 
 	return planned, items, nil
+}
+
+// CreateExternalCampaign validates and imports a complete host-produced
+// campaign plan. Unlike CreateCampaign it performs no server-side planning,
+// persona generation, or Studio dispatch: the external agent host is the
+// cognitive worker, while the platform validates and persists the resulting
+// first-class campaign rows (specs/2026-12-15-external-content-campaigns.md).
+func (s *Service) CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in CreateExternalCampaignInput) (Campaign, []CampaignItem, error) {
+	if !s.isEnabled(ctx) {
+		return Campaign{}, nil, ErrDisabled
+	}
+
+	in.Prompt = strings.TrimSpace(in.Prompt)
+	if in.Prompt == "" {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: prompt is required", errpkg.ErrRequired)
+	}
+
+	if blankWhenPresent(in.Name) {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: name cannot be whitespace-only", errpkg.ErrInvalid)
+	}
+	if blankWhenPresent(in.ContentType) {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: content_type cannot be whitespace-only", errpkg.ErrInvalid)
+	}
+	if blankWhenPresent(in.ExternalExecutor) {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: external_executor cannot be whitespace-only", errpkg.ErrInvalid)
+	}
+	if blankWhenPresent(in.TargetSpaceID) {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: target_space_id cannot be whitespace-only", errpkg.ErrInvalid)
+	}
+
+	in.Name = strings.TrimSpace(in.Name)
+	in.ContentType = strings.TrimSpace(in.ContentType)
+	in.ExternalExecutor = strings.TrimSpace(in.ExternalExecutor)
+	in.TargetSpaceID = strings.TrimSpace(in.TargetSpaceID)
+	if len(in.ExternalExecutor) > 128 {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: external_executor must be at most 128 characters", errpkg.ErrInvalid)
+	}
+
+	if err := s.validateCount(ctx, len(in.Items)); err != nil {
+		return Campaign{}, nil, err
+	}
+
+	if in.TargetSpaceID != "" {
+		if err := s.validateExternalTargetSpace(ctx, in.TargetSpaceID); err != nil {
+			return Campaign{}, nil, err
+		}
+	}
+
+	var err error
+	in.TargetTags, err = normalizeExternalTags(in.TargetTags)
+	if err != nil {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: target_tags contain a blank entry", errpkg.ErrInvalid)
+	}
+
+	validTypes, validTypeList := s.externalContentTypes(ctx)
+	if in.ContentType != "" && !validTypes[in.ContentType] {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: %w: %q is not a valid external campaign content type (valid: %s)", errpkg.ErrInvalid, ErrInvalidContentType, in.ContentType, strings.Join(validTypeList, ", "))
+	}
+
+	normalized := make([]CampaignItemPlan, len(in.Items))
+	personaIDs := make([]pgtype.UUID, 0, len(in.Items))
+	seenPersonas := make(map[string]bool, len(in.Items))
+
+	for i, raw := range in.Items {
+		item := raw
+		if blankWhenPresent(item.Title) {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: item %d title cannot be whitespace-only", errpkg.ErrInvalid, i)
+		}
+		if blankWhenPresent(item.TargetSpaceID) {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: item %d target_space_id cannot be whitespace-only", errpkg.ErrInvalid, i)
+		}
+
+		item.PersonaID = strings.TrimSpace(item.PersonaID)
+		item.ContentType = strings.TrimSpace(item.ContentType)
+		item.Title = strings.TrimSpace(item.Title)
+		item.TopicPrompt = strings.TrimSpace(item.TopicPrompt)
+		item.TargetSpaceID = strings.TrimSpace(item.TargetSpaceID)
+
+		var personaID pgtype.UUID
+		if err := personaID.Scan(item.PersonaID); err != nil {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: item %d invalid persona_id %q", ErrInvalidPersona, i, item.PersonaID)
+		}
+
+		canonicalPersonaID := personaID.String()
+		if seenPersonas[canonicalPersonaID] {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: persona %s is assigned to more than one item", ErrDuplicatePersona, canonicalPersonaID)
+		}
+		seenPersonas[canonicalPersonaID] = true
+		personaIDs = append(personaIDs, personaID)
+		item.PersonaID = canonicalPersonaID
+
+		if item.ContentType == "" {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: item %d missing content_type", errpkg.ErrRequired, i)
+		}
+		if !validTypes[item.ContentType] {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: %w: item %d content_type %q is not valid (valid: %s)", errpkg.ErrInvalid, ErrInvalidContentType, i, item.ContentType, strings.Join(validTypeList, ", "))
+		}
+		if in.ContentType != "" && item.ContentType != in.ContentType {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: %w: item %d content_type %q does not match pinned campaign content_type %q", errpkg.ErrInvalid, ErrInvalidContentType, i, item.ContentType, in.ContentType)
+		}
+		if item.TopicPrompt == "" {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: item %d missing topic_prompt", errpkg.ErrRequired, i)
+		}
+
+		item.TargetTags, err = normalizeExternalTags(item.TargetTags)
+		if err != nil {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: item %d target_tags contain a blank entry", errpkg.ErrInvalid, i)
+		}
+
+		if item.TargetSpaceID != "" {
+			if err := s.validateExternalTargetSpace(ctx, item.TargetSpaceID); err != nil {
+				return Campaign{}, nil, fmt.Errorf("campaign: item %d target space: %w", i, err)
+			}
+		}
+
+		normalized[i] = item
+	}
+
+	personaRows, err := s.store.ListActivePersonasByIDs(ctx, personaIDs)
+	if err != nil {
+		return Campaign{}, nil, fmt.Errorf("campaign: validate external personas: %w", err)
+	}
+	if len(personaRows) != len(personaIDs) {
+		return Campaign{}, nil, fmt.Errorf("campaign: %w: one or more personas are missing or inactive", ErrInvalidPersona)
+	}
+
+	personaNames := make(map[string]string, len(personaRows))
+	for _, row := range personaRows {
+		personaNames[row.ID.String()] = row.ProfileName
+	}
+
+	in.Items = normalized
+	plan := CampaignPlanResult{Items: normalized, ExternalExecutor: in.ExternalExecutor}
+	rows, err := s.store.CreateExternalCampaign(ctx, userID, in, plan)
+	if err != nil {
+		return Campaign{}, nil, err
+	}
+
+	itemDTOs := make([]CampaignItem, 0, len(rows.Items))
+	for _, item := range rows.Items {
+		itemDTOs = append(itemDTOs, campaignItemFromGen(item, personaNames))
+	}
+
+	return campaignFromGen(rows.Campaign), itemDTOs, nil
 }
 
 // PlanCampaign validates the persona pool, provisions missing personas if
@@ -287,6 +467,10 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 		return studio.Batch{}, nil, ErrDisabled
 	}
 
+	if campaign.ExecutionMode == ExecutionModeExternal {
+		return studio.Batch{}, nil, fmt.Errorf("campaign: %w: external campaigns are executed by their connected agent host and cannot be dispatched to Studio", ErrInvalidExecutionMode)
+	}
+
 	if _, err := s.store.TransitionCampaignStatus(ctx, campaignID, CampaignStatusPlanned, CampaignStatusGenerating); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return studio.Batch{}, nil, fmt.Errorf("campaign: %w: campaign must be planned to run (current: %s)", errpkg.ErrInvalidStatusTransition, campaign.Status)
@@ -386,6 +570,135 @@ func (s *Service) RunCampaign(ctx context.Context, userID, campaignID pgtype.UUI
 	return batch, createdJobs, nil
 }
 
+// AttachExternalItem validates and attaches one host-produced outcome to an
+// external campaign item. It records only the outcome of writes that already
+// happened through their surface-specific tools; it never creates, publishes,
+// approves, or rejects the target itself.
+func (s *Service) AttachExternalItem(ctx context.Context, _ pgtype.UUID, in AttachExternalItemInput) (CampaignItem, error) {
+	if !s.isEnabled(ctx) {
+		return CampaignItem{}, ErrDisabled
+	}
+
+	in.CampaignItemID = strings.TrimSpace(in.CampaignItemID)
+	in.Status = strings.TrimSpace(in.Status)
+	in.TargetTable = strings.TrimSpace(in.TargetTable)
+	in.ContentID = strings.TrimSpace(in.ContentID)
+	in.ReviewID = strings.TrimSpace(in.ReviewID)
+	in.ErrorMessage = strings.TrimSpace(in.ErrorMessage)
+	if len(in.ErrorMessage) > 2000 {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: error_message must be at most 2000 characters", errpkg.ErrInvalid)
+	}
+
+	var itemID pgtype.UUID
+	if err := itemID.Scan(in.CampaignItemID); err != nil {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: campaign_item_id must be a UUID", errpkg.ErrInvalid)
+	}
+
+	item, err := s.store.GetCampaignItem(ctx, itemID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CampaignItem{}, fmt.Errorf("campaign: %w: campaign item not found", errpkg.ErrNotFound)
+		}
+		return CampaignItem{}, fmt.Errorf("campaign: get external item: %w", err)
+	}
+
+	camp, err := s.store.GetCampaign(ctx, item.CampaignID)
+	if err != nil {
+		return CampaignItem{}, fmt.Errorf("campaign: get external campaign: %w", err)
+	}
+	if camp.ExecutionMode != ExecutionModeExternal {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: item belongs to a %s campaign", ErrInvalidExecutionMode, camp.ExecutionMode)
+	}
+	if camp.Status == CampaignStatusCancelled || camp.Status == CampaignStatusFailed {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: cannot attach to a campaign in status %s", errpkg.ErrInvalidStatusTransition, camp.Status)
+	}
+
+	switch in.Status {
+	case ItemStatusDraftReady, ItemStatusInReview, ItemStatusPublished, ItemStatusRejected, ItemStatusFailed:
+	default:
+		return CampaignItem{}, fmt.Errorf("campaign: %w: status must be one of draft_ready, in_review, published, rejected, failed", errpkg.ErrInvalid)
+	}
+
+	contentID, err := scanExternalUUID(in.ContentID)
+	if err != nil {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: content_id must be a UUID", errpkg.ErrInvalid)
+	}
+	reviewID, err := scanExternalUUID(in.ReviewID)
+	if err != nil {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: review_id must be a UUID", errpkg.ErrInvalid)
+	}
+
+	if in.Status == ItemStatusFailed {
+		in.TargetTable = ""
+	} else if in.TargetTable == "" {
+		in.TargetTable = "contents"
+	}
+
+	if in.TargetTable != "" && !externalTargetTablePattern.MatchString(in.TargetTable) {
+		return CampaignItem{}, fmt.Errorf("campaign: %w: target_table must be a lowercase PostgreSQL-style identifier of at most 63 characters", ErrInvalidTargetTable)
+	}
+
+	if err := validateExternalOutcomeShape(in, contentID, reviewID); err != nil {
+		return CampaignItem{}, err
+	}
+
+	if reviewID.Valid {
+		if err := s.validateExternalReview(ctx, reviewID, contentID, in.TargetTable, item.ContentType, in.Status); err != nil {
+			return CampaignItem{}, err
+		}
+	}
+
+	if contentID.Valid && in.TargetTable == "contents" {
+		if err := s.validateExternalContentsTarget(ctx, item, contentID, in.Status); err != nil {
+			return CampaignItem{}, err
+		}
+	}
+
+	if externalAttachmentEquivalent(item, in, contentID, reviewID) {
+		return campaignItemFromGen(item, nil), nil
+	}
+
+	if err := validateExternalAttachmentTransition(item, in, contentID, reviewID); err != nil {
+		return CampaignItem{}, err
+	}
+
+	var targetTable *string
+	if in.TargetTable != "" {
+		targetTable = &in.TargetTable
+	}
+
+	var errorMessage *string
+	if in.ErrorMessage != "" {
+		errorMessage = &in.ErrorMessage
+	}
+
+	updated, err := s.store.UpdateCampaignItemExternal(ctx, gen.UpdateContentCampaignItemExternalParams{
+		ID:             item.ID,
+		ExpectedStatus: item.Status,
+		NewStatus:      in.Status,
+		TargetTable:    targetTable,
+		ContentID:      contentID,
+		ReviewID:       reviewID,
+		ErrorMessage:   errorMessage,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			current, rerr := s.store.GetCampaignItem(ctx, item.ID)
+			if rerr == nil && externalAttachmentEquivalent(current, in, contentID, reviewID) {
+				return campaignItemFromGen(current, nil), nil
+			}
+			return CampaignItem{}, fmt.Errorf("campaign: %w: item changed while attaching outcome", errpkg.ErrInvalidStatusTransition)
+		}
+		return CampaignItem{}, fmt.Errorf("campaign: attach external outcome: %w", err)
+	}
+
+	if err := s.maybeCompleteCampaign(ctx, item.CampaignID); err != nil {
+		slog.Warn("campaign: check external completion failed", "campaign_id", item.CampaignID, "error", err)
+	}
+
+	return campaignItemFromGen(updated, nil), nil
+}
+
 // ListCampaigns returns a paginated list of campaigns for a platform.
 func (s *Service) ListCampaigns(ctx context.Context, f CampaignListFilter) ([]Campaign, int64, error) {
 	if f.Limit <= 0 {
@@ -413,6 +726,9 @@ func (s *Service) ListCampaigns(ctx context.Context, f CampaignListFilter) ([]Ca
 func (s *Service) GetCampaign(ctx context.Context, campaignID pgtype.UUID) (Campaign, []CampaignItem, error) {
 	campaign, err := s.store.GetCampaign(ctx, campaignID)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Campaign{}, nil, fmt.Errorf("campaign: %w: campaign not found", errpkg.ErrNotFound)
+		}
 		return Campaign{}, nil, fmt.Errorf("campaign: get campaign: %w", err)
 	}
 
@@ -448,6 +764,14 @@ func (s *Service) RetryItem(ctx context.Context, userID, itemID pgtype.UUID) err
 
 	if item.Status != ItemStatusFailed {
 		return fmt.Errorf("campaign: %w: only failed items can be retried (current: %s)", errpkg.ErrInvalidStatusTransition, item.Status)
+	}
+
+	campaign, err := s.store.GetCampaign(ctx, item.CampaignID)
+	if err != nil {
+		return fmt.Errorf("campaign: get item campaign: %w", err)
+	}
+	if campaign.ExecutionMode == ExecutionModeExternal {
+		return fmt.Errorf("campaign: %w: external items are retried through content.campaign.attach_external with retry:true", ErrInvalidExecutionMode)
 	}
 
 	if item.StudioJobID.Valid {
@@ -516,7 +840,7 @@ func (s *Service) CancelCampaign(ctx context.Context, userID, campaignID pgtype.
 // Studio job and, when every item has reached a terminal state, transitions the
 // campaign to 'completed'. It is safe to call for jobs that do not belong to a
 // campaign; in that case it returns nil without error.
-func (s *Service) SyncCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID, status string, contentID, reviewID pgtype.UUID, errMsg *string) error {
+func (s *Service) SyncCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID, status string, contentID, reviewID pgtype.UUID, errMsg *string, targetTables ...string) error {
 	item, err := s.store.GetCampaignItemByStudioJob(ctx, studioJobID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -532,10 +856,16 @@ func (s *Service) SyncCampaignItemByStudioJob(ctx context.Context, studioJobID p
 	// NOT regress it (ADR-076 cancellation amendment). The completion check
 	// is likewise skipped: the transition that actually terminated the item
 	// already ran it.
+	var targetTable *string
+	if len(targetTables) > 0 && targetTables[0] != "" {
+		targetTable = &targetTables[0]
+	}
+
 	synced, err := s.store.SyncItemFromGeneration(ctx, gen.SyncContentCampaignItemFromGenerationParams{
 		ID: item.ID,
 
 		Status:       status,
+		TargetTable:  targetTable,
 		ContentID:    contentID,
 		ReviewID:     reviewID,
 		ErrorMessage: errMsg,
@@ -570,6 +900,18 @@ func (s *Service) OnStudioReviewRejected(ctx context.Context, reviewID, reviewer
 	return s.updateItemByReview(ctx, reviewID, ItemStatusRejected)
 }
 
+// OnHITLReviewApproved is the generalized campaign review synchronizer used
+// for non-studio ai_hitl_reviews rows after the review decision commits.
+func (s *Service) OnHITLReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error {
+	return s.updateItemByReview(ctx, reviewID, ItemStatusPublished)
+}
+
+// OnHITLReviewRejected is the generalized campaign review synchronizer used
+// for non-studio ai_hitl_reviews rows after the review decision commits.
+func (s *Service) OnHITLReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error {
+	return s.updateItemByReview(ctx, reviewID, ItemStatusRejected)
+}
+
 func (s *Service) updateItemByReview(ctx context.Context, reviewID pgtype.UUID, status string) error {
 	item, err := s.store.GetCampaignItemByReviewID(ctx, reviewID)
 	if err != nil {
@@ -580,12 +922,17 @@ func (s *Service) updateItemByReview(ctx context.Context, reviewID pgtype.UUID, 
 		return fmt.Errorf("campaign: find item by review: %w", err)
 	}
 
-	_, err = s.store.UpdateCampaignItem(ctx, gen.UpdateContentCampaignItemParams{
-		ID: item.ID,
-
-		Status: status,
-	})
-	if err != nil {
+	// Guarded write: only an item still waiting on this review may advance. A
+	// zero-row conditional update is a no-op, not an error — the item may have
+	// been cancelled or deliberately retried while review was open, and a late
+	// review decision must not regress the newer state.
+	if _, err := s.store.UpdateCampaignItemFromReview(ctx, gen.UpdateContentCampaignItemFromReviewParams{
+		ID:        item.ID,
+		NewStatus: status,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return fmt.Errorf("campaign: sync item by review: %w", err)
 	}
 
@@ -612,11 +959,12 @@ func (s *Service) maybeCompleteCampaign(ctx context.Context, campaignID pgtype.U
 	}
 
 	terminal := map[string]bool{
-		ItemStatusInReview:  true,
-		ItemStatusApproved:  true,
-		ItemStatusPublished: true,
-		ItemStatusRejected:  true,
-		ItemStatusFailed:    true,
+		ItemStatusDraftReady: true,
+		ItemStatusInReview:   true,
+		ItemStatusApproved:   true,
+		ItemStatusPublished:  true,
+		ItemStatusRejected:   true,
+		ItemStatusFailed:     true,
 	}
 	for _, it := range items {
 		if !terminal[it.Status] {
@@ -740,6 +1088,252 @@ func (s *Service) buildPersonaPool(ctx context.Context, campaign gen.ContentCamp
 	}
 
 	return pool, nil
+}
+
+var externalTargetTablePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+func blankWhenPresent(value string) bool {
+	return value != "" && strings.TrimSpace(value) == ""
+}
+
+func scanExternalUUID(raw string) (pgtype.UUID, error) {
+	if raw == "" {
+		return pgtype.UUID{}, nil
+	}
+
+	var id pgtype.UUID
+	if err := id.Scan(raw); err != nil {
+		return pgtype.UUID{}, err
+	}
+
+	return id, nil
+}
+
+func validateExternalOutcomeShape(in AttachExternalItemInput, contentID, reviewID pgtype.UUID) error {
+	if in.Status == ItemStatusFailed {
+		if in.ErrorMessage == "" {
+			return fmt.Errorf("campaign: %w: error_message is required for failed external items", errpkg.ErrRequired)
+		}
+		if contentID.Valid || reviewID.Valid {
+			return fmt.Errorf("campaign: %w: failed external items cannot carry content_id or review_id", errpkg.ErrInvalid)
+		}
+		return nil
+	}
+
+	if in.ErrorMessage != "" {
+		return fmt.Errorf("campaign: %w: error_message is only valid for failed external items", errpkg.ErrInvalid)
+	}
+	if !contentID.Valid {
+		return fmt.Errorf("campaign: %w: content_id is required for target-bearing external outcomes", errpkg.ErrRequired)
+	}
+
+	switch in.Status {
+	case ItemStatusDraftReady:
+		if reviewID.Valid {
+			return fmt.Errorf("campaign: %w: draft_ready cannot carry review_id; use in_review for a pending review", errpkg.ErrInvalid)
+		}
+	case ItemStatusInReview, ItemStatusRejected:
+		if !reviewID.Valid {
+			return fmt.Errorf("campaign: %w: review_id is required for %s", errpkg.ErrRequired, in.Status)
+		}
+	case ItemStatusPublished:
+		// review_id is optional: direct-publish identities and surface-specific
+		// publication paths can legitimately produce a live target without a
+		// pending HITL row.
+	}
+
+	return nil
+}
+
+func (s *Service) validateExternalReview(ctx context.Context, reviewID, contentID pgtype.UUID, targetTable, contentType, status string) error {
+	review, err := s.store.GetHITLReview(ctx, reviewID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("campaign: %w: review not found", ErrCampaignReviewMismatch)
+		}
+		return fmt.Errorf("campaign: load review for external attachment: %w", err)
+	}
+
+	if review.ContentID != contentID {
+		return fmt.Errorf("campaign: %w: review target id does not match content_id", ErrCampaignReviewMismatch)
+	}
+
+	reviewTargetTable := review.TargetTable
+	if reviewTargetTable == "" {
+		reviewTargetTable = "contents"
+	}
+	if reviewTargetTable != targetTable {
+		return fmt.Errorf("campaign: %w: review target_table %q does not match attachment target_table %q", ErrCampaignReviewMismatch, reviewTargetTable, targetTable)
+	}
+	if review.ContentType != contentType {
+		return fmt.Errorf("campaign: %w: review content_type %q does not match item content_type %q", ErrCampaignReviewMismatch, review.ContentType, contentType)
+	}
+
+	wantReviewStatus := map[string]string{
+		ItemStatusInReview:  "pending",
+		ItemStatusPublished: "approved",
+		ItemStatusRejected:  "rejected",
+	}[status]
+	if wantReviewStatus != "" && review.Status != wantReviewStatus {
+		return fmt.Errorf("campaign: %w: review status %q does not support item status %q", ErrCampaignReviewMismatch, review.Status, status)
+	}
+
+	return nil
+}
+
+func (s *Service) validateExternalContentsTarget(ctx context.Context, item gen.ContentCampaignItem, contentID pgtype.UUID, status string) error {
+	target, err := s.store.GetContentsTarget(ctx, contentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("campaign: %w: contents target not found", ErrCampaignTargetMismatch)
+		}
+		return fmt.Errorf("campaign: load contents target for external attachment: %w", err)
+	}
+
+	if target.DeletedAt.Valid {
+		return fmt.Errorf("campaign: %w: contents target is deleted", ErrCampaignTargetMismatch)
+	}
+	if target.ContentType != item.ContentType {
+		return fmt.Errorf("campaign: %w: contents target type %q does not match item type %q", ErrCampaignTargetMismatch, target.ContentType, item.ContentType)
+	}
+
+	persona, err := s.store.GetAIPersona(ctx, item.PersonaID)
+	if err != nil {
+		return fmt.Errorf("campaign: load item persona for external attachment: %w", err)
+	}
+	if target.AuthorID != persona.UserID {
+		return fmt.Errorf("campaign: %w: contents target author is not the backing user of the item persona", ErrCampaignTargetMismatch)
+	}
+
+	if status == ItemStatusPublished {
+		if target.Status != "published" {
+			return fmt.Errorf("campaign: %w: contents target status %q does not support published outcome", ErrCampaignTargetMismatch, target.Status)
+		}
+		return nil
+	}
+
+	// Draft, pending-review, and rejected outcomes all leave the backing
+	// contents row unpublished. The current review pipeline uses status='draft'
+	// for those rows.
+	if target.Status != "draft" {
+		return fmt.Errorf("campaign: %w: contents target status %q does not support %s outcome", ErrCampaignTargetMismatch, target.Status, status)
+	}
+
+	return nil
+}
+
+func externalAttachmentEquivalent(item gen.ContentCampaignItem, in AttachExternalItemInput, contentID, reviewID pgtype.UUID) bool {
+	if item.Status != in.Status || item.ContentID != contentID || item.ReviewID != reviewID {
+		return false
+	}
+
+	currentTargetTable := ""
+	if item.TargetTable != nil {
+		currentTargetTable = *item.TargetTable
+	}
+	if currentTargetTable != in.TargetTable {
+		return false
+	}
+
+	currentError := ""
+	if item.ErrorMessage != nil {
+		currentError = *item.ErrorMessage
+	}
+
+	return currentError == in.ErrorMessage
+}
+
+func validateExternalAttachmentTransition(item gen.ContentCampaignItem, in AttachExternalItemInput, contentID, reviewID pgtype.UUID) error {
+	if item.Status == ItemStatusFailed && item.ErrorMessage != nil && *item.ErrorMessage == "cancelled" {
+		return fmt.Errorf("campaign: %w: cancelled items cannot be resurrected", errpkg.ErrInvalidStatusTransition)
+	}
+
+	switch item.Status {
+	case ItemStatusPlanned, ItemStatusGenerating, ItemStatusDraftReady:
+		return nil
+	case ItemStatusFailed, ItemStatusRejected:
+		if !in.Retry {
+			return fmt.Errorf("campaign: %w: replacing a %s external outcome requires retry:true", errpkg.ErrInvalidStatusTransition, item.Status)
+		}
+		return nil
+	case ItemStatusInReview:
+		// The one lawful post-review transition is publication/rejection of the
+		// same linked review target. This also lets an operator reconcile a
+		// review outcome if the best-effort lifecycle hook was unavailable.
+		if (in.Status == ItemStatusPublished || in.Status == ItemStatusRejected) && item.ContentID == contentID && item.ReviewID == reviewID {
+			return nil
+		}
+		return fmt.Errorf("campaign: %w: item is already in review", errpkg.ErrInvalidStatusTransition)
+	case ItemStatusApproved, ItemStatusPublished:
+		return fmt.Errorf("campaign: %w: item is already success-terminal", errpkg.ErrInvalidStatusTransition)
+	default:
+		return fmt.Errorf("campaign: %w: item status %s cannot accept an external outcome", errpkg.ErrInvalidStatusTransition, item.Status)
+	}
+}
+
+// externalContentTypes is the external-plan type vocabulary: the universal
+// contents types plus the Studio generation types. The union is deliberate —
+// host-executed campaigns may target either contents rows or structured rows
+// whose type already exists in the generation vocabulary.
+func (s *Service) externalContentTypes(ctx context.Context) (map[string]bool, []string) {
+	valid := make(map[string]bool)
+	for _, typ := range content.ContentTypes() {
+		valid[typ] = true
+	}
+
+	if s.studio != nil {
+		resp := s.studio.ListContentTypes(ctx)
+		for _, typ := range resp.Types {
+			valid[typ.Type] = true
+		}
+	}
+
+	list := make([]string, 0, len(valid))
+	for typ := range valid {
+		list = append(list, typ)
+	}
+	sort.Strings(list)
+
+	return valid, list
+}
+
+func normalizeExternalTags(tags []string) ([]string, error) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
+
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]bool, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" {
+			return nil, errors.New("blank tag")
+		}
+		if seen[tag] {
+			continue
+		}
+		seen[tag] = true
+		out = append(out, tag)
+	}
+
+	return out, nil
+}
+
+func (s *Service) validateExternalTargetSpace(ctx context.Context, id string) error {
+	var sid pgtype.UUID
+	if err := sid.Scan(strings.TrimSpace(id)); err != nil {
+		return fmt.Errorf("campaign: %w: invalid target_space_id %q", ErrInvalidTargetSpace, id)
+	}
+
+	exists, err := s.store.SpaceExists(ctx, sid)
+	if err != nil {
+		return fmt.Errorf("campaign: validate target space: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("campaign: %w: target space %s does not exist", ErrInvalidTargetSpace, id)
+	}
+
+	return nil
 }
 
 func (s *Service) validateCount(ctx context.Context, count int) error {

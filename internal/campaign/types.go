@@ -21,6 +21,12 @@ const (
 	CampaignStatusCancelled  = "cancelled"
 )
 
+// Campaign execution mode constants.
+const (
+	ExecutionModeStudio   = "studio"
+	ExecutionModeExternal = "external"
+)
+
 // Campaign item status constants.
 const (
 	ItemStatusPlanned    = "planned"
@@ -49,6 +55,31 @@ type CreateCampaignInput struct {
 	RunImmediately        bool
 }
 
+// CreateExternalCampaignInput is the service-layer payload for importing a
+// complete host-produced campaign plan. The server validates and persists it
+// but performs no planning or inference (specs/2026-12-15-external-content-campaigns.md).
+type CreateExternalCampaignInput struct {
+	Prompt           string
+	Name             string
+	ContentType      string
+	TargetSpaceID    string
+	TargetTags       []string
+	ExternalExecutor string
+	Items            []CampaignItemPlan
+}
+
+// AttachExternalItemInput is the service-layer payload for attaching one
+// externally produced outcome to one external campaign item.
+type AttachExternalItemInput struct {
+	CampaignItemID string
+	Status         string
+	TargetTable    string
+	ContentID      string
+	ReviewID       string
+	ErrorMessage   string
+	Retry          bool
+}
+
 // CampaignListFilter holds optional filters and pagination for ListCampaigns.
 // //nolint:revive // exported: stutter naming is intentional.
 type CampaignListFilter struct {
@@ -72,6 +103,8 @@ type Campaign struct {
 	TargetSpaceID         string   `json:"target_space_id,omitempty"`
 	TargetTags            []string `json:"target_tags,omitempty"`
 	PlanJSON              []byte   `json:"-"`
+	ExecutionMode         string   `json:"execution_mode"`
+	ExternalExecutor      string   `json:"external_executor,omitempty"`
 	ProvisionedPersonas   int      `json:"provisioned_personas"`
 	CreatedBy             string   `json:"created_by"`
 	CreatedAt             string   `json:"created_at"`
@@ -93,6 +126,7 @@ type CampaignItem struct {
 	TargetTags    []string `json:"target_tags,omitempty"`
 	Status        string   `json:"status"`
 	StudioJobID   string   `json:"studio_job_id,omitempty"`
+	TargetTable   string   `json:"target_table,omitempty"`
 	ContentID     string   `json:"content_id,omitempty"`
 	ReviewID      string   `json:"review_id,omitempty"`
 	ErrorMessage  string   `json:"error_message,omitempty"`
@@ -126,8 +160,9 @@ type PersonaSpec struct {
 // envelope; PlanContent itself only returns Items.
 // //nolint:revive // exported: stutter naming is intentional.
 type CampaignPlanResult struct {
-	NewPersonas []PersonaSpec      `json:"new_personas,omitempty"`
-	Items       []CampaignItemPlan `json:"items"`
+	NewPersonas      []PersonaSpec      `json:"new_personas,omitempty"`
+	Items            []CampaignItemPlan `json:"items"`
+	ExternalExecutor string             `json:"external_executor,omitempty"`
 }
 
 // campaignFromGen converts a generated ContentCampaign row to the API DTO.
@@ -143,6 +178,7 @@ func campaignFromGen(c gen.ContentCampaign) Campaign {
 		AutoAssign:            c.AutoAssign,
 		TargetTags:            c.TargetTags,
 		PlanJSON:              c.PlanJson,
+		ExecutionMode:         c.ExecutionMode,
 		ProvisionedPersonas:   countNewPersonas(c.PlanJson),
 		CreatedBy:             c.CreatedBy.String(),
 		CreatedAt:             formatTimestamp(c.CreatedAt),
@@ -164,6 +200,10 @@ func campaignFromGen(c gen.ContentCampaign) Campaign {
 
 	if c.TargetSpaceID.Valid {
 		camp.TargetSpaceID = c.TargetSpaceID.String()
+	}
+
+	if c.ExternalExecutor != nil {
+		camp.ExternalExecutor = *c.ExternalExecutor
 	}
 
 	return camp
@@ -212,6 +252,10 @@ func campaignItemFromGen(i gen.ContentCampaignItem, personaNames map[string]stri
 
 	if i.StudioJobID.Valid {
 		item.StudioJobID = i.StudioJobID.String()
+	}
+
+	if i.TargetTable != nil {
+		item.TargetTable = *i.TargetTable
 	}
 
 	if i.ContentID.Valid {

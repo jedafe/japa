@@ -14,22 +14,23 @@ import (
 // ---------------------------------------------------------------------------
 
 type stubWikiService struct {
-	pageID       string
-	revID        string
-	createErr    error
-	submitErr    error
-	reviewErr    error
-	listErr      error
-	readErr      error
-	revsErr      error
-	fieldsErr    error
-	communityOK  bool
-	structuredOK bool
-	autoApproved bool
-	minRep       int
-	spaceSlug    string
-	spaceID      pgtype.UUID
-	spaceErr     error
+	createAutoApproved bool
+	pageID             string
+	revID              string
+	createErr          error
+	submitErr          error
+	reviewErr          error
+	listErr            error
+	readErr            error
+	revsErr            error
+	fieldsErr          error
+	communityOK        bool
+	structuredOK       bool
+	autoApproved       bool
+	minRep             int
+	spaceSlug          string
+	spaceID            pgtype.UUID
+	spaceErr           error
 
 	pages       []WikiPageListItem
 	pagesTotal  int64
@@ -74,14 +75,14 @@ type wikiSubmitCapture struct {
 	canManage bool
 }
 
-func (s *stubWikiService) CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in WikiCreatePageInput) (string, string, string, error) {
+func (s *stubWikiService) CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in WikiCreatePageInput) (string, string, string, bool, error) {
 	if s.createErr != nil {
-		return "", "", "", s.createErr
+		return "", "", "", false, s.createErr
 	}
 
 	s.gotCreate = &in
 
-	return s.pageID, s.revID, in.Slug, nil
+	return s.pageID, s.revID, in.Slug, s.createAutoApproved, nil
 }
 
 func (s *stubWikiService) CreatePageShell(ctx context.Context, spaceID, createdBy pgtype.UUID, slug, title, category string) (string, error) {
@@ -290,9 +291,10 @@ func TestWikiPageCreateHandler_ShellWithoutContent(t *testing.T) {
 
 func TestWikiPageCreateHandler_WithContentCreatesPendingRevision(t *testing.T) {
 	wiki := &stubWikiService{
-		pageID:    "11111111-1111-1111-1111-111111111111",
-		revID:     "44444444-4444-4444-4444-444444444444",
-		spaceSlug: "canada",
+		pageID:      "11111111-1111-1111-1111-111111111111",
+		revID:       "44444444-4444-4444-4444-444444444444",
+		spaceSlug:   "canada",
+		communityOK: true,
 	}
 	deps := &ToolDeps{Wiki: wiki}
 	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
@@ -330,6 +332,72 @@ func TestWikiPageCreateHandler_WithContentCreatesPendingRevision(t *testing.T) {
 	var decoded string
 	if err := json.Unmarshal(wiki.gotCreate.Content, &decoded); err != nil || decoded != "<p>Express Entry overview</p>" {
 		t.Fatalf("content should be a JSON string: %s", wiki.gotCreate.Content)
+	}
+}
+
+func TestWikiPageCreateHandler_WithContentReportsAutoApproval(t *testing.T) {
+	wiki := &stubWikiService{
+		pageID:             "11111111-1111-1111-1111-111111111111",
+		revID:              "44444444-4444-4444-4444-444444444444",
+		spaceSlug:          "canada",
+		communityOK:        true,
+		createAutoApproved: true,
+	}
+	deps := &ToolDeps{Wiki: wiki}
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+
+	res, err := WikiPageCreateHandler(deps)(t.Context(), json.RawMessage(`{
+		"payload": {
+			"space_slug": "canada",
+			"slug": "visa-routes",
+			"title": "Visa Routes",
+			"content": "<p>Express Entry overview</p>"
+		}
+	}`), userID)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out["status"] != "approved" || out["auto_approved"] != true {
+		t.Fatalf("super-admin auto-approval must be reported truthfully: %v", out)
+	}
+}
+
+func TestWikiPageCreateHandler_WithContentAppliesCommunityAndReputationGates(t *testing.T) {
+	userID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+	args := json.RawMessage(`{
+		"payload": {"space_slug":"canada", "slug":"visa-routes", "title":"Visa Routes", "content":"body"}
+	}`)
+
+	// Community edits disabled blocks a non-moderator before the service write.
+	wiki := &stubWikiService{communityOK: false, spaceSlug: "canada"}
+	deps := &ToolDeps{Wiki: wiki, Permission: stubPermChecker{}}
+	res, _ := WikiPageCreateHandler(deps)(t.Context(), args, userID)
+	if got := resultErrorCode(t, res); got != "community_edits_disabled" {
+		t.Fatalf("want community_edits_disabled, got %q", got)
+	}
+	if wiki.gotCreate != nil {
+		t.Fatal("blocked create must not reach the revision service")
+	}
+
+	// A positive reputation floor fails closed/below threshold the same way
+	// submit_revision does; shell creation remains an admin provisioning path
+	// and is intentionally not part of this content gate.
+	wiki = &stubWikiService{communityOK: true, minRep: 100, spaceSlug: "canada"}
+	deps = &ToolDeps{Wiki: wiki, Points: &stubPointsReader{balance: 10}}
+	res, _ = WikiPageCreateHandler(deps)(t.Context(), args, userID)
+	if got := resultErrorCode(t, res); got != "insufficient_reputation" {
+		t.Fatalf("want insufficient_reputation, got %q", got)
+	}
+
+	deps.Points = &stubPointsReader{balance: 150}
+	res, err := WikiPageCreateHandler(deps)(t.Context(), args, userID)
+	if err != nil || resultErrorCode(t, res) != "" {
+		t.Fatalf("expected create at threshold: %v %v", err, res.Content)
 	}
 }
 

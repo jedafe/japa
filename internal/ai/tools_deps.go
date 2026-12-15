@@ -1240,15 +1240,16 @@ type WikiRevisionInfo struct {
 
 // WikiAgentService is the subset of internal/wiki.Service/Store the wiki
 // agent tools call. SubmitRevision and CreatePageWithRevision are the
-// §80 revision-queue writes: submissions create *pending* revisions, so
-// agent-produced content still passes moderator review. CreatePageShell
+// §80 revision writes: routine submissions create pending revisions, while
+// privileged identities can auto-approve inline and the boolean must be
+// preserved so agents report the true outcome. CreatePageShell
 // covers content-less provisioning calls. ApproveRevision/RejectRevision
 // are the moderator queue actions (revision-keyed). The List*/Get* methods
 // are the discovery surface (page index, page detail, revision queues,
 // entity field schema) so the agent can find pages and inspect their
 // assigned fields before submitting edits.
 type WikiAgentService interface {
-	CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in WikiCreatePageInput) (pageID, revID, pageSlug string, err error)
+	CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in WikiCreatePageInput) (pageID, revID, pageSlug string, autoApproved bool, err error)
 	CreatePageShell(ctx context.Context, spaceID, createdBy pgtype.UUID, slug, title, category string) (pageID string, err error)
 	// GenerateDraft runs the ADR-088 Content Agent pipeline for a page —
 	// the draft lands as a pending ai_generated revision whether the page
@@ -1382,11 +1383,126 @@ type CampaignRunResult struct {
 	JobCount   int    `json:"job_count"`
 }
 
-// CampaignService is the subset of the campaign service used by the
-// content.campaign.create / content.campaign.run agent tools.
+// CampaignSummary is the read-model view returned by campaign list/get tools.
+type CampaignSummary struct {
+	ID                    string   `json:"id"`
+	Name                  string   `json:"name"`
+	Prompt                string   `json:"prompt,omitempty"`
+	Status                string   `json:"status"`
+	ContentType           string   `json:"content_type,omitempty"`
+	RequestedCount        int      `json:"requested_count"`
+	PersonaPool           []string `json:"persona_pool,omitempty"`
+	AutoProvisionPersonas bool     `json:"auto_provision_personas"`
+	AutoAssign            bool     `json:"auto_assign"`
+	TargetSpaceID         string   `json:"target_space_id,omitempty"`
+	TargetTags            []string `json:"target_tags,omitempty"`
+	ExecutionMode         string   `json:"execution_mode"`
+	ExternalExecutor      string   `json:"external_executor,omitempty"`
+	ProvisionedPersonas   int      `json:"provisioned_personas"`
+	CreatedBy             string   `json:"created_by"`
+	CreatedAt             string   `json:"created_at"`
+	UpdatedAt             string   `json:"updated_at"`
+}
+
+// CampaignItemDetail is the read/attachment view of one campaign item. The
+// target pair target_table+content_id is polymorphic: content_id is not
+// necessarily a contents.id.
+type CampaignItemDetail struct {
+	ID            string   `json:"id"`
+	CampaignID    string   `json:"campaign_id"`
+	SortOrder     int      `json:"sort_order"`
+	PersonaID     string   `json:"persona_id"`
+	PersonaName   string   `json:"persona_name,omitempty"`
+	ContentType   string   `json:"content_type"`
+	TopicPrompt   string   `json:"topic_prompt"`
+	Title         string   `json:"title,omitempty"`
+	TargetSpaceID string   `json:"target_space_id,omitempty"`
+	TargetTags    []string `json:"target_tags,omitempty"`
+	Status        string   `json:"status"`
+	StudioJobID   string   `json:"studio_job_id,omitempty"`
+	TargetTable   string   `json:"target_table,omitempty"`
+	ContentID     string   `json:"content_id,omitempty"`
+	ReviewID      string   `json:"review_id,omitempty"`
+	ErrorMessage  string   `json:"error_message,omitempty"`
+	CreatedAt     string   `json:"created_at"`
+}
+
+// CampaignListResult is the paginated campaign read result.
+type CampaignListResult struct {
+	Campaigns []CampaignSummary `json:"campaigns"`
+	Total     int64             `json:"total"`
+	Limit     int               `json:"limit"`
+	Offset    int               `json:"offset"`
+}
+
+// CampaignDetailResult is the canonical verification read for external
+// campaign execution: campaign metadata plus the item ids used as attachment
+// handles.
+type CampaignDetailResult struct {
+	Campaign CampaignSummary      `json:"campaign"`
+	Items    []CampaignItemDetail `json:"items"`
+}
+
+// CampaignExternalItemInput is one host-planned campaign item imported
+// verbatim after deterministic validation.
+type CampaignExternalItemInput struct {
+	PersonaID     string   `json:"persona_id"`
+	ContentType   string   `json:"content_type"`
+	Title         string   `json:"title,omitempty"`
+	TopicPrompt   string   `json:"topic_prompt"`
+	TargetSpaceID string   `json:"target_space_id,omitempty"`
+	TargetTags    []string `json:"target_tags,omitempty"`
+}
+
+// CampaignExternalCreateInput is the import payload for
+// content.campaign.create_external.
+type CampaignExternalCreateInput struct {
+	Name             string                      `json:"name,omitempty"`
+	Prompt           string                      `json:"prompt"`
+	ContentType      string                      `json:"content_type,omitempty"`
+	TargetSpaceID    string                      `json:"target_space_id,omitempty"`
+	TargetTags       []string                    `json:"target_tags,omitempty"`
+	ExternalExecutor string                      `json:"external_executor,omitempty"`
+	Items            []CampaignExternalItemInput `json:"items"`
+}
+
+// CampaignExternalCreateResult returns the imported campaign plus item ids in
+// sort order.
+type CampaignExternalCreateResult struct {
+	CampaignID     string               `json:"campaign_id"`
+	Name           string               `json:"name"`
+	Status         string               `json:"status"`
+	ExecutionMode  string               `json:"execution_mode"`
+	RequestedCount int                  `json:"requested_count"`
+	Items          []CampaignItemDetail `json:"items"`
+}
+
+// CampaignExternalAttachInput is the outcome-attachment payload for
+// content.campaign.attach_external.
+type CampaignExternalAttachInput struct {
+	CampaignItemID string `json:"campaign_item_id"`
+	Status         string `json:"status"`
+	TargetTable    string `json:"target_table,omitempty"`
+	ContentID      string `json:"content_id,omitempty"`
+	ReviewID       string `json:"review_id,omitempty"`
+	ErrorMessage   string `json:"error_message,omitempty"`
+	Retry          bool   `json:"retry,omitempty"`
+}
+
+// CampaignExternalAttachResult is the updated item after attachment.
+type CampaignExternalAttachResult struct {
+	Item CampaignItemDetail `json:"item"`
+}
+
+// CampaignService is the subset of the campaign service used by the campaign
+// agent tools.
 type CampaignService interface {
 	CreateCampaign(ctx context.Context, userID pgtype.UUID, in CampaignCreateInput) (CampaignCreateResult, error)
 	RunCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (CampaignRunResult, error)
+	ListCampaigns(ctx context.Context, userID pgtype.UUID, status string, limit, offset int) (CampaignListResult, error)
+	GetCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (CampaignDetailResult, error)
+	CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in CampaignExternalCreateInput) (CampaignExternalCreateResult, error)
+	AttachExternalCampaignItem(ctx context.Context, userID pgtype.UUID, in CampaignExternalAttachInput) (CampaignExternalAttachResult, error)
 }
 
 // ---------------------------------------------------------------------------

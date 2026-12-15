@@ -175,6 +175,12 @@ var ScopeCatalog = []ScopeOption{
 		AdminOnly:   true,
 	},
 	{
+		Value:       "agent.write.campaigns",
+		Label:       "External Campaigns Write",
+		Description: "External campaign write lane — host-planned campaign import and outcome attachment; never invokes server-side generation or approves/publishes targets (admin-approved; ADR-144 amendment, specs/2026-12-15-external-content-campaigns.md)",
+		AdminOnly:   true,
+	},
+	{
 		Value:       "agent.write.records",
 		Label:       "Records Write",
 		Description: "Tool-record data write lane — reference-data CRUD across the tools surfaces (admin-approved; §119 v1.8, ADR-144)",

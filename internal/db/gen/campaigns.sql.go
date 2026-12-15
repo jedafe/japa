@@ -27,8 +27,8 @@ func (q *Queries) CountContentCampaigns(ctx context.Context, status string) (int
 const createContentCampaign = `-- name: CreateContentCampaign :one
 
 
-INSERT INTO content_campaigns (name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at
+INSERT INTO content_campaigns (name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, execution_mode, external_executor, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at, execution_mode, external_executor
 `
 
 type CreateContentCampaignParams struct {
@@ -43,6 +43,8 @@ type CreateContentCampaignParams struct {
 	TargetSpaceID         pgtype.UUID     `json:"target_space_id"`
 	TargetTags            []string        `json:"target_tags"`
 	PlanJson              json.RawMessage `json:"plan_json"`
+	ExecutionMode         string          `json:"execution_mode"`
+	ExternalExecutor      *string         `json:"external_executor"`
 	CreatedBy             pgtype.UUID     `json:"created_by"`
 }
 
@@ -66,6 +68,8 @@ func (q *Queries) CreateContentCampaign(ctx context.Context, arg CreateContentCa
 		arg.TargetSpaceID,
 		arg.TargetTags,
 		arg.PlanJson,
+		arg.ExecutionMode,
+		arg.ExternalExecutor,
 		arg.CreatedBy,
 	)
 	var i ContentCampaign
@@ -85,6 +89,8 @@ func (q *Queries) CreateContentCampaign(ctx context.Context, arg CreateContentCa
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ExecutionMode,
+		&i.ExternalExecutor,
 	)
 	return i, err
 }
@@ -92,7 +98,7 @@ func (q *Queries) CreateContentCampaign(ctx context.Context, arg CreateContentCa
 const createContentCampaignItem = `-- name: CreateContentCampaignItem :one
 
 INSERT INTO content_campaign_items (campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'planned')
-RETURNING id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at
+RETURNING id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table
 `
 
 type CreateContentCampaignItemParams struct {
@@ -137,12 +143,41 @@ func (q *Queries) CreateContentCampaignItem(ctx context.Context, arg CreateConte
 		&i.ReviewID,
 		&i.ErrorMessage,
 		&i.CreatedAt,
+		&i.TargetTable,
+	)
+	return i, err
+}
+
+const getCampaignContentsTarget = `-- name: GetCampaignContentsTarget :one
+SELECT id, status, content_type, author_id, deleted_at
+FROM contents
+WHERE id = $1
+`
+
+type GetCampaignContentsTargetRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	Status      string             `json:"status"`
+	ContentType string             `json:"content_type"`
+	AuthorID    pgtype.UUID        `json:"author_id"`
+	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
+}
+
+// Validation read for external attachment when target_table='contents'.
+func (q *Queries) GetCampaignContentsTarget(ctx context.Context, id pgtype.UUID) (GetCampaignContentsTargetRow, error) {
+	row := q.db.QueryRow(ctx, getCampaignContentsTarget, id)
+	var i GetCampaignContentsTargetRow
+	err := row.Scan(
+		&i.ID,
+		&i.Status,
+		&i.ContentType,
+		&i.AuthorID,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getContentCampaign = `-- name: GetContentCampaign :one
-SELECT id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at FROM content_campaigns
+SELECT id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at, execution_mode, external_executor FROM content_campaigns
 WHERE id = $1
 `
 
@@ -165,12 +200,14 @@ func (q *Queries) GetContentCampaign(ctx context.Context, id pgtype.UUID) (Conte
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ExecutionMode,
+		&i.ExternalExecutor,
 	)
 	return i, err
 }
 
 const getContentCampaignItem = `-- name: GetContentCampaignItem :one
-SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at FROM content_campaign_items
+SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table FROM content_campaign_items
 WHERE id = $1
 `
 
@@ -193,12 +230,13 @@ func (q *Queries) GetContentCampaignItem(ctx context.Context, id pgtype.UUID) (C
 		&i.ReviewID,
 		&i.ErrorMessage,
 		&i.CreatedAt,
+		&i.TargetTable,
 	)
 	return i, err
 }
 
 const getContentCampaignItemByReviewID = `-- name: GetContentCampaignItemByReviewID :one
-SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at FROM content_campaign_items
+SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table FROM content_campaign_items
 WHERE review_id = $1
 `
 
@@ -221,12 +259,13 @@ func (q *Queries) GetContentCampaignItemByReviewID(ctx context.Context, reviewID
 		&i.ReviewID,
 		&i.ErrorMessage,
 		&i.CreatedAt,
+		&i.TargetTable,
 	)
 	return i, err
 }
 
 const getContentCampaignItemByStudioJob = `-- name: GetContentCampaignItemByStudioJob :one
-SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at FROM content_campaign_items
+SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table FROM content_campaign_items
 WHERE studio_job_id = $1
 `
 
@@ -249,6 +288,7 @@ func (q *Queries) GetContentCampaignItemByStudioJob(ctx context.Context, studioJ
 		&i.ReviewID,
 		&i.ErrorMessage,
 		&i.CreatedAt,
+		&i.TargetTable,
 	)
 	return i, err
 }
@@ -331,7 +371,7 @@ func (q *Queries) ListContentCampaignActivePersonasByIDs(ctx context.Context, id
 }
 
 const listContentCampaignItemsByCampaign = `-- name: ListContentCampaignItemsByCampaign :many
-SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at FROM content_campaign_items
+SELECT id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table FROM content_campaign_items
 WHERE campaign_id = $1
 ORDER BY sort_order, created_at
 `
@@ -361,6 +401,7 @@ func (q *Queries) ListContentCampaignItemsByCampaign(ctx context.Context, campai
 			&i.ReviewID,
 			&i.ErrorMessage,
 			&i.CreatedAt,
+			&i.TargetTable,
 		); err != nil {
 			return nil, err
 		}
@@ -373,7 +414,7 @@ func (q *Queries) ListContentCampaignItemsByCampaign(ctx context.Context, campai
 }
 
 const listContentCampaigns = `-- name: ListContentCampaigns :many
-SELECT id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at FROM content_campaigns
+SELECT id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at, execution_mode, external_executor FROM content_campaigns
 WHERE ($1::text = '' OR status = $1)
 ORDER BY created_at DESC
 LIMIT $3 OFFSET $2
@@ -410,6 +451,8 @@ func (q *Queries) ListContentCampaigns(ctx context.Context, arg ListContentCampa
 			&i.CreatedBy,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ExecutionMode,
+			&i.ExternalExecutor,
 		); err != nil {
 			return nil, err
 		}
@@ -424,14 +467,16 @@ func (q *Queries) ListContentCampaigns(ctx context.Context, arg ListContentCampa
 const syncContentCampaignItemFromGeneration = `-- name: SyncContentCampaignItemFromGeneration :execrows
 UPDATE content_campaign_items
 SET status = $1,
- content_id = COALESCE($2, content_id),
- review_id = COALESCE($3, review_id),
- error_message = $4
-WHERE id = $5 AND status NOT IN ('in_review', 'approved', 'published', 'rejected', 'failed')
+ target_table = COALESCE($2, target_table),
+ content_id = COALESCE($3, content_id),
+ review_id = COALESCE($4, review_id),
+ error_message = $5
+WHERE id = $6 AND status NOT IN ('in_review', 'approved', 'published', 'rejected', 'failed')
 `
 
 type SyncContentCampaignItemFromGenerationParams struct {
 	Status       string      `json:"status"`
+	TargetTable  *string     `json:"target_table"`
 	ContentID    pgtype.UUID `json:"content_id"`
 	ReviewID     pgtype.UUID `json:"review_id"`
 	ErrorMessage *string     `json:"error_message"`
@@ -450,6 +495,7 @@ type SyncContentCampaignItemFromGenerationParams struct {
 func (q *Queries) SyncContentCampaignItemFromGeneration(ctx context.Context, arg SyncContentCampaignItemFromGenerationParams) (int64, error) {
 	result, err := q.db.Exec(ctx, syncContentCampaignItemFromGeneration,
 		arg.Status,
+		arg.TargetTable,
 		arg.ContentID,
 		arg.ReviewID,
 		arg.ErrorMessage,
@@ -467,7 +513,7 @@ SET status = $1,
  updated_at = now()
 WHERE id = $2
   AND status = $3
-RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at
+RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at, execution_mode, external_executor
 `
 
 type TransitionContentCampaignStatusParams struct {
@@ -498,6 +544,8 @@ func (q *Queries) TransitionContentCampaignStatus(ctx context.Context, arg Trans
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ExecutionMode,
+		&i.ExternalExecutor,
 	)
 	return i, err
 }
@@ -506,16 +554,18 @@ const updateContentCampaignItem = `-- name: UpdateContentCampaignItem :one
 UPDATE content_campaign_items
 SET status = $1,
  studio_job_id = COALESCE($2, studio_job_id),
- content_id = COALESCE($3, content_id),
- review_id = COALESCE($4, review_id),
- error_message = $5
-WHERE id = $6
-RETURNING id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at
+ target_table = COALESCE($3, target_table),
+ content_id = COALESCE($4, content_id),
+ review_id = COALESCE($5, review_id),
+ error_message = $6
+WHERE id = $7
+RETURNING id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table
 `
 
 type UpdateContentCampaignItemParams struct {
 	Status       string      `json:"status"`
 	StudioJobID  pgtype.UUID `json:"studio_job_id"`
+	TargetTable  *string     `json:"target_table"`
 	ContentID    pgtype.UUID `json:"content_id"`
 	ReviewID     pgtype.UUID `json:"review_id"`
 	ErrorMessage *string     `json:"error_message"`
@@ -526,6 +576,7 @@ func (q *Queries) UpdateContentCampaignItem(ctx context.Context, arg UpdateConte
 	row := q.db.QueryRow(ctx, updateContentCampaignItem,
 		arg.Status,
 		arg.StudioJobID,
+		arg.TargetTable,
 		arg.ContentID,
 		arg.ReviewID,
 		arg.ErrorMessage,
@@ -548,6 +599,105 @@ func (q *Queries) UpdateContentCampaignItem(ctx context.Context, arg UpdateConte
 		&i.ReviewID,
 		&i.ErrorMessage,
 		&i.CreatedAt,
+		&i.TargetTable,
+	)
+	return i, err
+}
+
+const updateContentCampaignItemExternal = `-- name: UpdateContentCampaignItemExternal :one
+UPDATE content_campaign_items
+SET status = $1,
+ target_table = $2,
+ content_id = $3,
+ review_id = $4,
+ error_message = $5
+WHERE id = $6 AND status = $7
+RETURNING id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table
+`
+
+type UpdateContentCampaignItemExternalParams struct {
+	NewStatus      string      `json:"new_status"`
+	TargetTable    *string     `json:"target_table"`
+	ContentID      pgtype.UUID `json:"content_id"`
+	ReviewID       pgtype.UUID `json:"review_id"`
+	ErrorMessage   *string     `json:"error_message"`
+	ID             pgtype.UUID `json:"id"`
+	ExpectedStatus string      `json:"expected_status"`
+}
+
+// External-outcome attachment (specs/2026-12-15-external-content-campaigns.md).
+// Unlike the studio sync update this assigns target/review ids directly so a
+// retry can clear replaced linkage, and it is conditional on the status the
+// service validated so a concurrent transition fails closed instead of being
+// overwritten.
+func (q *Queries) UpdateContentCampaignItemExternal(ctx context.Context, arg UpdateContentCampaignItemExternalParams) (ContentCampaignItem, error) {
+	row := q.db.QueryRow(ctx, updateContentCampaignItemExternal,
+		arg.NewStatus,
+		arg.TargetTable,
+		arg.ContentID,
+		arg.ReviewID,
+		arg.ErrorMessage,
+		arg.ID,
+		arg.ExpectedStatus,
+	)
+	var i ContentCampaignItem
+	err := row.Scan(
+		&i.ID,
+		&i.CampaignID,
+		&i.SortOrder,
+		&i.PersonaID,
+		&i.ContentType,
+		&i.TopicPrompt,
+		&i.Title,
+		&i.TargetSpaceID,
+		&i.TargetTags,
+		&i.Status,
+		&i.StudioJobID,
+		&i.ContentID,
+		&i.ReviewID,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.TargetTable,
+	)
+	return i, err
+}
+
+const updateContentCampaignItemFromReview = `-- name: UpdateContentCampaignItemFromReview :one
+UPDATE content_campaign_items
+SET status = $1
+WHERE id = $2 AND status = 'in_review'
+RETURNING id, campaign_id, sort_order, persona_id, content_type, topic_prompt, title, target_space_id, target_tags, status, studio_job_id, content_id, review_id, error_message, created_at, target_table
+`
+
+type UpdateContentCampaignItemFromReviewParams struct {
+	NewStatus string      `json:"new_status"`
+	ID        pgtype.UUID `json:"id"`
+}
+
+// Review-outcome synchronization. The guard is deliberately status='in_review':
+// a late review decision must not regress a cancelled, retried, or otherwise
+// replaced item. Zero rows (sqlc/pgx ErrNoRows) means the item already left
+// the review-waiting state and the sync is a no-op.
+func (q *Queries) UpdateContentCampaignItemFromReview(ctx context.Context, arg UpdateContentCampaignItemFromReviewParams) (ContentCampaignItem, error) {
+	row := q.db.QueryRow(ctx, updateContentCampaignItemFromReview, arg.NewStatus, arg.ID)
+	var i ContentCampaignItem
+	err := row.Scan(
+		&i.ID,
+		&i.CampaignID,
+		&i.SortOrder,
+		&i.PersonaID,
+		&i.ContentType,
+		&i.TopicPrompt,
+		&i.Title,
+		&i.TargetSpaceID,
+		&i.TargetTags,
+		&i.Status,
+		&i.StudioJobID,
+		&i.ContentID,
+		&i.ReviewID,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.TargetTable,
 	)
 	return i, err
 }
@@ -558,7 +708,7 @@ SET status = $1,
  plan_json = COALESCE($2, plan_json),
  updated_at = now()
 WHERE id = $3
-RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at
+RETURNING id, name, prompt, status, content_type, requested_count, persona_pool, auto_provision_personas, auto_assign, target_space_id, target_tags, plan_json, created_by, created_at, updated_at, execution_mode, external_executor
 `
 
 type UpdateContentCampaignStatusParams struct {
@@ -586,6 +736,8 @@ func (q *Queries) UpdateContentCampaignStatus(ctx context.Context, arg UpdateCon
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ExecutionMode,
+		&i.ExternalExecutor,
 	)
 	return i, err
 }

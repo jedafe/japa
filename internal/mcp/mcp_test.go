@@ -965,6 +965,8 @@ func TestLaneScopedAuthoringSupportGates(t *testing.T) {
 		"roadmap.release.get",
 		"roadmap.releases.list",
 		"roadmap.entries.list",
+		"content.campaign.list",
+		"content.campaign.get",
 	}
 	for _, name := range names {
 		deps.registry.RegisterConfig(name, ai.ToolConfig{FunctionName: name}, "", pgtype.UUID{})
@@ -1227,6 +1229,8 @@ func TestEditorialLaneEnforcement(t *testing.T) {
 	deps.registry.RegisterConfig("media.ingest_url", ai.ToolConfig{FunctionName: "media.ingest_url"}, "", pgtype.UUID{})
 	deps.registry.RegisterConfig("content.add_tags", ai.ToolConfig{FunctionName: "content.add_tags"}, "", pgtype.UUID{})
 	deps.registry.RegisterConfig("scholarship.create", ai.ToolConfig{FunctionName: "scholarship.create"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("content.campaign.create_external", ai.ToolConfig{FunctionName: "content.campaign.create_external"}, "", pgtype.UUID{})
+	deps.registry.RegisterConfig("content.campaign.attach_external", ai.ToolConfig{FunctionName: "content.campaign.attach_external"}, "", pgtype.UUID{})
 
 	call := func(scopes []string, tool string) string {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
@@ -1261,6 +1265,21 @@ func TestEditorialLaneEnforcement(t *testing.T) {
 	body = call([]string{"agent.use", "agent.write.records"}, "scholarship.create")
 	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
 		t.Fatalf("agent.write.records must authorize scholarship.create: %s", body[:200])
+	}
+
+	// agent.write.campaigns authorizes deterministic external campaign import
+	// and attachment, but not server-side campaign generation.
+	body = call([]string{"agent.use", "agent.write.campaigns"}, "content.campaign.create_external")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.campaigns must authorize create_external: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "agent.write.campaigns"}, "content.campaign.attach_external")
+	if strings.Contains(body, "requires scope") || strings.Contains(body, "not available") {
+		t.Fatalf("agent.write.campaigns must authorize attach_external: %s", body[:200])
+	}
+	body = call([]string{"agent.use", "agent.write.campaigns"}, "content.campaign.create")
+	if !strings.Contains(body, "not available to API-key callers") {
+		t.Fatalf("server-generated campaign creation must remain full-write-only: %s", body[:200])
 	}
 
 	// api.write.media authorizes media ingest; content tags ride the

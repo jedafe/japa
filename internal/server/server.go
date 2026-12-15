@@ -2863,6 +2863,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	studioReviewHook := &multiStudioReviewHook{hooks: []studioReviewHookLike{studioService, campaignService}}
 	adminHandlers.SetStudioReviewHook(studioReviewHook)
+	adminHandlers.SetCampaignReviewHook(campaignService)
 	// §103 "Approve → publish": non-studio ai_hitl_reviews rows moderated via
 	// PATCH /admin/moderation-queue publish their content_id target on
 	// approve (agent_draft_request drafts enter the queue unpublished).
@@ -2903,6 +2904,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	aiHandlers.SetFeatureChecker(featureChecker) // feature.japabot reads feature_flags (same key as the route gate)
 	aiHandlers.SetRBAC(rbacResolver)             // ADR-025: ai.context.* category node checks
 	aiHandlers.SetStudioReviewHook(studioReviewHook)
+	aiHandlers.SetCampaignReviewHook(campaignService)
 	// §103 "Approve → publish": non-studio HITL reviews carrying a content_id
 	// (agent_draft_request drafts, manual submissions) publish their target
 	// on approve; without this the review is approved but the draft stays

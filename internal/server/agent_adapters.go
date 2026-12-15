@@ -1488,7 +1488,7 @@ type studioDraftProcessorAdapter struct {
 // campaignItemSyncer is the subset of the campaign service the Studio processor
 // uses to keep campaign_items in sync with their Studio jobs.
 type campaignItemSyncer interface {
-	SyncCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID, status string, contentID, reviewID pgtype.UUID, errMsg *string) error
+	SyncCampaignItemByStudioJob(ctx context.Context, studioJobID pgtype.UUID, status string, contentID, reviewID pgtype.UUID, errMsg *string, targetTables ...string) error
 }
 
 // arrivalDraftGenerator is the subset of *arrivalchecklist.Service needed
@@ -1774,7 +1774,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 				return fmt.Errorf("studio: generate: mark adopted published: %w", err)
 			}
 
-			a.syncCampaignItem(ctx, jobID, "published", adopted.ID, pgtype.UUID{}, nil)
+			a.syncCampaignItem(ctx, jobID, "published", adopted.ID, pgtype.UUID{}, nil, "contents")
 			a.transitionIntelRecordOnPublish(ctx, job.IntelRecordID)
 
 			return nil
@@ -1889,7 +1889,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 
 						slog.Warn("studio: generate: mark job published failed", "job_id", jobID, "error", err)
 					} else {
-						a.syncCampaignItem(ctx, jobID, "published", draftID, pgtype.UUID{}, nil)
+						a.syncCampaignItem(ctx, jobID, "published", draftID, pgtype.UUID{}, nil, targetTable)
 					}
 
 					// The publish side effect already committed, so the
@@ -1916,7 +1916,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 				return fmt.Errorf("studio: generate: mark generated: %w", err)
 			}
 
-			a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil)
+			a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil, targetTable)
 			a.routeToHITL(ctx, jobID, draftID, targetTable, job.ContentType, aiModel, fvJSON, attemptID)
 
 			return nil
@@ -1977,7 +1977,7 @@ func (a *studioDraftProcessorAdapter) completeContentsDraft(ctx context.Context,
 				return fmt.Errorf("studio: generate: mark generated: %w", err)
 			}
 
-			a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil)
+			a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil, "contents")
 			a.routeToHITL(ctx, jobID, draftID, "contents", job.ContentType, aiModel, fvJSON, attemptID)
 
 			return nil
@@ -1991,7 +1991,7 @@ func (a *studioDraftProcessorAdapter) completeContentsDraft(ctx context.Context,
 
 			slog.Warn("studio: generate: mark job published failed", "job_id", jobID, "error", err)
 		} else {
-			a.syncCampaignItem(ctx, jobID, "published", draftID, pgtype.UUID{}, nil)
+			a.syncCampaignItem(ctx, jobID, "published", draftID, pgtype.UUID{}, nil, "contents")
 		}
 		// Transition the linked intel_record to 'published' (§75: "On
 		// successful publish the linked intel_records row transitions to
@@ -2012,7 +2012,7 @@ func (a *studioDraftProcessorAdapter) completeContentsDraft(ctx context.Context,
 		return fmt.Errorf("studio: generate: mark generated: %w", err)
 	}
 
-	a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil)
+	a.syncCampaignItem(ctx, jobID, "draft_ready", draftID, pgtype.UUID{}, nil, "contents")
 
 	// Step 8 (ADR-076 §2): route to the HITL review queue.
 	// NOTE: this path is the contents-creation fallback. Tool-table types
@@ -2537,12 +2537,12 @@ func (a *studioDraftProcessorAdapter) tryToolTableRouting(
 // syncCampaignItem keeps the campaign_items table in sync with Studio job
 // lifecycle events. It is best-effort and logs failures without failing the
 // job, because a campaign item is metadata around a Studio job.
-func (a *studioDraftProcessorAdapter) syncCampaignItem(ctx context.Context, jobID pgtype.UUID, status string, contentID, reviewID pgtype.UUID, errMsg *string) {
+func (a *studioDraftProcessorAdapter) syncCampaignItem(ctx context.Context, jobID pgtype.UUID, status string, contentID, reviewID pgtype.UUID, errMsg *string, targetTables ...string) {
 	if a.campaignSvc == nil {
 		return
 	}
 
-	if err := a.campaignSvc.SyncCampaignItemByStudioJob(ctx, jobID, status, contentID, reviewID, errMsg); err != nil {
+	if err := a.campaignSvc.SyncCampaignItemByStudioJob(ctx, jobID, status, contentID, reviewID, errMsg, targetTables...); err != nil {
 		slog.Warn("studio: sync campaign item failed", "job_id", jobID, "status", status, "error", err)
 	}
 }
@@ -2579,7 +2579,7 @@ func (a *studioDraftProcessorAdapter) routeToHITL(
 		return
 	}
 
-	a.syncCampaignItem(ctx, jobID, "in_review", draftID, review.ID, nil)
+	a.syncCampaignItem(ctx, jobID, "in_review", draftID, review.ID, nil, targetTable)
 	slog.Info("studio: generate: draft routed to review", "job_id", jobID, "draft_id", draftID, "target_table", targetTable, "review_id", review.ID)
 }
 
@@ -2872,6 +2872,183 @@ func (a *agentCampaignAdapter) RunCampaign(ctx context.Context, userID, campaign
 		BatchID:    batch.ID.String(),
 		JobCount:   len(jobs),
 	}, nil
+}
+
+func (a *agentCampaignAdapter) ListCampaigns(ctx context.Context, userID pgtype.UUID, status string, limit, offset int) (ai.CampaignListResult, error) {
+	campaigns, total, err := a.svc.ListCampaigns(ctx, campaign.CampaignListFilter{
+		Status: status,
+		Limit:  int32(limit),  // #nosec G115 — handler caps at 100 before dispatch
+		Offset: int32(offset), // #nosec G115 — validated non-negative before dispatch
+	})
+	if err != nil {
+		return ai.CampaignListResult{}, translateCampaignToolError(err)
+	}
+
+	out := ai.CampaignListResult{
+		Campaigns: make([]ai.CampaignSummary, 0, len(campaigns)),
+		Total:     total,
+		Limit:     limit,
+		Offset:    offset,
+	}
+	for _, c := range campaigns {
+		out.Campaigns = append(out.Campaigns, campaignSummaryForAgent(c))
+	}
+
+	return out, nil
+}
+
+func (a *agentCampaignAdapter) GetCampaign(ctx context.Context, userID, campaignID pgtype.UUID) (ai.CampaignDetailResult, error) {
+	c, items, err := a.svc.GetCampaign(ctx, campaignID)
+	if err != nil {
+		return ai.CampaignDetailResult{}, translateCampaignToolError(err)
+	}
+
+	out := ai.CampaignDetailResult{
+		Campaign: campaignSummaryForAgent(c),
+		Items:    make([]ai.CampaignItemDetail, 0, len(items)),
+	}
+	for _, item := range items {
+		out.Items = append(out.Items, campaignItemDetailForAgent(item))
+	}
+
+	return out, nil
+}
+
+func (a *agentCampaignAdapter) CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in ai.CampaignExternalCreateInput) (ai.CampaignExternalCreateResult, error) {
+	items := make([]campaign.CampaignItemPlan, 0, len(in.Items))
+	for _, item := range in.Items {
+		items = append(items, campaign.CampaignItemPlan{
+			PersonaID:     item.PersonaID,
+			ContentType:   item.ContentType,
+			Title:         item.Title,
+			TopicPrompt:   item.TopicPrompt,
+			TargetSpaceID: item.TargetSpaceID,
+			TargetTags:    item.TargetTags,
+		})
+	}
+
+	c, createdItems, err := a.svc.CreateExternalCampaign(ctx, userID, campaign.CreateExternalCampaignInput{
+		Name:             in.Name,
+		Prompt:           in.Prompt,
+		ContentType:      in.ContentType,
+		TargetSpaceID:    in.TargetSpaceID,
+		TargetTags:       in.TargetTags,
+		ExternalExecutor: in.ExternalExecutor,
+		Items:            items,
+	})
+	if err != nil {
+		return ai.CampaignExternalCreateResult{}, translateCampaignToolError(err)
+	}
+
+	out := ai.CampaignExternalCreateResult{
+		CampaignID:     c.ID,
+		Name:           c.Name,
+		Status:         c.Status,
+		ExecutionMode:  c.ExecutionMode,
+		RequestedCount: c.RequestedCount,
+		Items:          make([]ai.CampaignItemDetail, 0, len(createdItems)),
+	}
+	for _, item := range createdItems {
+		out.Items = append(out.Items, campaignItemDetailForAgent(item))
+	}
+
+	return out, nil
+}
+
+func (a *agentCampaignAdapter) AttachExternalCampaignItem(ctx context.Context, userID pgtype.UUID, in ai.CampaignExternalAttachInput) (ai.CampaignExternalAttachResult, error) {
+	item, err := a.svc.AttachExternalItem(ctx, userID, campaign.AttachExternalItemInput{
+		CampaignItemID: in.CampaignItemID,
+		Status:         in.Status,
+		TargetTable:    in.TargetTable,
+		ContentID:      in.ContentID,
+		ReviewID:       in.ReviewID,
+		ErrorMessage:   in.ErrorMessage,
+		Retry:          in.Retry,
+	})
+	if err != nil {
+		return ai.CampaignExternalAttachResult{}, translateCampaignToolError(err)
+	}
+
+	return ai.CampaignExternalAttachResult{Item: campaignItemDetailForAgent(item)}, nil
+}
+
+func campaignSummaryForAgent(c campaign.Campaign) ai.CampaignSummary {
+	return ai.CampaignSummary{
+		ID:                    c.ID,
+		Name:                  c.Name,
+		Prompt:                c.Prompt,
+		Status:                c.Status,
+		ContentType:           c.ContentType,
+		RequestedCount:        c.RequestedCount,
+		PersonaPool:           append([]string(nil), c.PersonaPool...),
+		AutoProvisionPersonas: c.AutoProvisionPersonas,
+		AutoAssign:            c.AutoAssign,
+		TargetSpaceID:         c.TargetSpaceID,
+		TargetTags:            append([]string(nil), c.TargetTags...),
+		ExecutionMode:         c.ExecutionMode,
+		ExternalExecutor:      c.ExternalExecutor,
+		ProvisionedPersonas:   c.ProvisionedPersonas,
+		CreatedBy:             c.CreatedBy,
+		CreatedAt:             c.CreatedAt,
+		UpdatedAt:             c.UpdatedAt,
+	}
+}
+
+func campaignItemDetailForAgent(item campaign.CampaignItem) ai.CampaignItemDetail {
+	return ai.CampaignItemDetail{
+		ID:            item.ID,
+		CampaignID:    item.CampaignID,
+		SortOrder:     item.SortOrder,
+		PersonaID:     item.PersonaID,
+		PersonaName:   item.PersonaName,
+		ContentType:   item.ContentType,
+		TopicPrompt:   item.TopicPrompt,
+		Title:         item.Title,
+		TargetSpaceID: item.TargetSpaceID,
+		TargetTags:    append([]string(nil), item.TargetTags...),
+		Status:        item.Status,
+		StudioJobID:   item.StudioJobID,
+		TargetTable:   item.TargetTable,
+		ContentID:     item.ContentID,
+		ReviewID:      item.ReviewID,
+		ErrorMessage:  item.ErrorMessage,
+		CreatedAt:     item.CreatedAt,
+	}
+}
+
+// translateCampaignToolError maps campaign-domain sentinels onto the ai
+// package's cycle-safe sentinels while preserving the original detailed error
+// in the chain/message.
+func translateCampaignToolError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	if errors.Is(err, campaign.ErrDisabled) {
+		return errors.Join(errpkg.ErrFeatureDisabled, err)
+	}
+
+	mappings := []struct {
+		from error
+		to   error
+	}{
+		{campaign.ErrInvalidExecutionMode, ai.ErrCampaignInvalidExecutionMode},
+		{campaign.ErrDuplicatePersona, ai.ErrCampaignDuplicatePersona},
+		{campaign.ErrInvalidPersona, ai.ErrCampaignInvalidPersona},
+		{campaign.ErrInvalidTargetSpace, ai.ErrCampaignInvalidTargetSpace},
+		{campaign.ErrInvalidTargetTable, ai.ErrCampaignInvalidTargetTable},
+		{campaign.ErrCampaignReviewMismatch, ai.ErrCampaignReviewMismatch},
+		{campaign.ErrCampaignTargetMismatch, ai.ErrCampaignTargetMismatch},
+		{campaign.ErrInvalidContentType, ai.ErrCampaignInvalidContentType},
+		{campaign.ErrPersonaPoolTooSmall, ai.ErrCampaignPersonaPoolTooSmall},
+	}
+	for _, mapping := range mappings {
+		if errors.Is(err, mapping.from) {
+			return errors.Join(mapping.to, err)
+		}
+	}
+
+	return err
 }
 
 // agentContentTypesAdapter adapts the content package's type catalog plus
@@ -3629,8 +3806,8 @@ type agentWikiAdapter struct {
 	store *wiki.Store
 }
 
-func (a *agentWikiAdapter) CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in ai.WikiCreatePageInput) (string, string, string, error) {
-	pageID, revID, pageSlug, _, err := a.svc.CreatePageWithRevision(ctx, userID, wiki.CreateWikiPageInput{
+func (a *agentWikiAdapter) CreatePageWithRevision(ctx context.Context, userID pgtype.UUID, in ai.WikiCreatePageInput) (string, string, string, bool, error) {
+	pageID, revID, pageSlug, autoApproved, err := a.svc.CreatePageWithRevision(ctx, userID, wiki.CreateWikiPageInput{
 		SpaceSlug: in.SpaceSlug,
 		Slug:      in.Slug,
 		Title:     in.Title,
@@ -3640,7 +3817,7 @@ func (a *agentWikiAdapter) CreatePageWithRevision(ctx context.Context, userID pg
 		Position:  in.Position,
 	})
 
-	return pageID, revID, pageSlug, err
+	return pageID, revID, pageSlug, autoApproved, err
 }
 
 func (a *agentWikiAdapter) CreatePageShell(ctx context.Context, spaceID, createdBy pgtype.UUID, slug, title, category string) (string, error) {

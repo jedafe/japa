@@ -83,7 +83,103 @@ func (s *Store) CreateCampaign(ctx context.Context, userID pgtype.UUID, in Creat
 		AutoAssign:            in.AutoAssign,
 		TargetSpaceID:         targetSpaceID,
 		TargetTags:            in.TargetTags,
+		ExecutionMode:         ExecutionModeStudio,
 		CreatedBy:             userID,
+	})
+}
+
+// CampaignRows is the atomic campaign+items persistence result used when a
+// complete external plan is imported in one transaction.
+type CampaignRows struct {
+	Campaign gen.ContentCampaign
+	Items    []gen.ContentCampaignItem
+}
+
+// CreateExternalCampaign persists a complete host-produced campaign plan in a
+// single transaction. The row starts in 'generating' because execution belongs
+// to the external agent from this point forward; no Studio batch or server
+// planner is involved (specs/2026-12-15-external-content-campaigns.md).
+func (s *Store) CreateExternalCampaign(ctx context.Context, userID pgtype.UUID, in CreateExternalCampaignInput, plan CampaignPlanResult) (CampaignRows, error) {
+	planJSON, err := json.Marshal(plan)
+	if err != nil {
+		return CampaignRows{}, fmt.Errorf("campaign: marshal external plan_json: %w", err)
+	}
+
+	var contentType *string
+	if in.ContentType != "" {
+		contentType = &in.ContentType
+	}
+
+	var targetSpaceID pgtype.UUID
+	if in.TargetSpaceID != "" {
+		if err := targetSpaceID.Scan(in.TargetSpaceID); err != nil {
+			return CampaignRows{}, fmt.Errorf("campaign: invalid target_space_id: %w", err)
+		}
+	}
+
+	personaPool := make([]pgtype.UUID, 0, len(in.Items))
+	seenPersonas := make(map[string]bool, len(in.Items))
+	for _, item := range in.Items {
+		if seenPersonas[item.PersonaID] {
+			continue
+		}
+
+		var personaID pgtype.UUID
+		if err := personaID.Scan(item.PersonaID); err != nil {
+			return CampaignRows{}, fmt.Errorf("campaign: invalid item persona_id %q: %w", item.PersonaID, err)
+		}
+
+		seenPersonas[item.PersonaID] = true
+		personaPool = append(personaPool, personaID)
+	}
+
+	var executor *string
+	if in.ExternalExecutor != "" {
+		executor = &in.ExternalExecutor
+	}
+
+	name := in.Name
+	if name == "" {
+		name = campaignNameFromPrompt(in.Prompt)
+	}
+
+	return db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (CampaignRows, error) {
+		campaign, err := q.CreateContentCampaign(ctx, gen.CreateContentCampaignParams{
+			Name:                  name,
+			Prompt:                in.Prompt,
+			Status:                CampaignStatusGenerating,
+			ContentType:           contentType,
+			RequestedCount:        int32(len(in.Items)), // #nosec
+			PersonaPool:           personaPool,
+			AutoProvisionPersonas: false,
+			AutoAssign:            false,
+			TargetSpaceID:         targetSpaceID,
+			TargetTags:            in.TargetTags,
+			PlanJson:              planJSON,
+			ExecutionMode:         ExecutionModeExternal,
+			ExternalExecutor:      executor,
+			CreatedBy:             userID,
+		})
+		if err != nil {
+			return CampaignRows{}, fmt.Errorf("campaign: create external campaign: %w", err)
+		}
+
+		created := make([]gen.ContentCampaignItem, 0, len(in.Items))
+		for i, item := range in.Items {
+			params, perr := campaignItemParams(campaign, item, i)
+			if perr != nil {
+				return CampaignRows{}, perr
+			}
+
+			row, perr := q.CreateContentCampaignItem(ctx, params)
+			if perr != nil {
+				return CampaignRows{}, fmt.Errorf("campaign: create external campaign item: %w", perr)
+			}
+
+			created = append(created, row)
+		}
+
+		return CampaignRows{Campaign: campaign, Items: created}, nil
 	})
 }
 
@@ -252,6 +348,34 @@ func (s *Store) GetCampaignItemByStudioJob(ctx context.Context, studioJobID pgty
 // GetCampaignItemByReviewID returns the campaign item linked to a HITL review.
 func (s *Store) GetCampaignItemByReviewID(ctx context.Context, reviewID pgtype.UUID) (gen.ContentCampaignItem, error) {
 	return s.read.GetContentCampaignItemByReviewID(ctx, reviewID)
+}
+
+// GetHITLReview reads a current ai_hitl_reviews row for external-outcome
+// attachment validation. The generated query lives in ai_hitl.sql; wrapping
+// it here keeps the campaign service behind the campaign store boundary.
+func (s *Store) GetHITLReview(ctx context.Context, reviewID pgtype.UUID) (gen.GetHITLReviewRow, error) {
+	return s.read.GetHITLReview(ctx, reviewID)
+}
+
+// GetAIPersona reads one persona row for author-validation during external
+// attachment.
+func (s *Store) GetAIPersona(ctx context.Context, personaID pgtype.UUID) (gen.GetAIPersonaByIDRow, error) {
+	return s.read.GetAIPersonaByID(ctx, personaID)
+}
+
+// GetContentsTarget reads the validation fields of a contents-table target.
+func (s *Store) GetContentsTarget(ctx context.Context, contentID pgtype.UUID) (gen.GetCampaignContentsTargetRow, error) {
+	return s.read.GetCampaignContentsTarget(ctx, contentID)
+}
+
+// UpdateCampaignItemExternal conditionally attaches an external outcome.
+func (s *Store) UpdateCampaignItemExternal(ctx context.Context, params gen.UpdateContentCampaignItemExternalParams) (gen.ContentCampaignItem, error) {
+	return s.write.UpdateContentCampaignItemExternal(ctx, params)
+}
+
+// UpdateCampaignItemFromReview advances an item still waiting on its review.
+func (s *Store) UpdateCampaignItemFromReview(ctx context.Context, params gen.UpdateContentCampaignItemFromReviewParams) (gen.ContentCampaignItem, error) {
+	return s.write.UpdateContentCampaignItemFromReview(ctx, params)
 }
 
 // UpdateCampaignItem updates an item's status and optional related IDs.
