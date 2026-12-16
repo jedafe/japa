@@ -110,7 +110,7 @@ func CommentsListHandler(deps *ToolDeps) ToolHandler {
 func CommentsCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comments == nil {
-			return errorToolResult("comments_unavailable", "comments service is not configured"), nil
+			return errorToolResultWriteFree("comments_unavailable", "comments service is not configured"), nil
 		}
 
 		var a struct {
@@ -121,14 +121,14 @@ func CommentsCreateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		in := CommentCreateInput{IsAnonymous: a.IsAnonymous}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
 		in.ContentID = contentID
@@ -136,7 +136,7 @@ func CommentsCreateHandler(deps *ToolDeps) ToolHandler {
 		if a.ParentID != "" {
 			parentID, err := scanUUID(a.ParentID)
 			if err != nil {
-				return errorToolResult("invalid_parent_id", "parent_id is not a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_parent_id", "parent_id is not a valid UUID"), nil
 			}
 
 			in.ParentID = parentID
@@ -144,14 +144,14 @@ func CommentsCreateHandler(deps *ToolDeps) ToolHandler {
 
 		body, err := bodyToTipTap(a.Body)
 		if err != nil {
-			return errorToolResult("invalid_body", err.Error()), nil
+			return errorToolResultWriteFree("invalid_body", err.Error()), nil
 		}
 
 		in.Body = body
 
 		comment, err := deps.Comments.CreateComment(ctx, userID, in)
 		if err != nil {
-			return errorToolResult("comment_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("comment_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -173,7 +173,7 @@ func CommentsCreateHandler(deps *ToolDeps) ToolHandler {
 func CommentsUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comments == nil {
-			return errorToolResult("comments_unavailable", "comments service is not configured"), nil
+			return errorToolResultWriteFree("comments_unavailable", "comments service is not configured"), nil
 		}
 
 		var a struct {
@@ -182,22 +182,22 @@ func CommentsUpdateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		id, err := scanUUID(a.CommentID)
 		if err != nil {
-			return errorToolResult("invalid_comment_id", "comment_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_comment_id", "comment_id is not a valid UUID"), nil
 		}
 
 		body, err := bodyToTipTap(a.Body)
 		if err != nil {
-			return errorToolResult("invalid_body", err.Error()), nil
+			return errorToolResultWriteFree("invalid_body", err.Error()), nil
 		}
 
 		comment, err := deps.Comments.UpdateComment(ctx, id, userID, body)
 		if err != nil {
-			return errorToolResult("comment_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("comment_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -213,7 +213,7 @@ func CommentsUpdateHandler(deps *ToolDeps) ToolHandler {
 func CommentsDeleteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comments == nil {
-			return errorToolResult("comments_unavailable", "comments service is not configured"), nil
+			return errorToolResultWriteFree("comments_unavailable", "comments service is not configured"), nil
 		}
 
 		var a struct {
@@ -221,16 +221,16 @@ func CommentsDeleteHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		id, err := scanUUID(a.CommentID)
 		if err != nil {
-			return errorToolResult("invalid_comment_id", "comment_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_comment_id", "comment_id is not a valid UUID"), nil
 		}
 
 		if err := deps.Comments.SoftDeleteCommentByAuthor(ctx, id, userID); err != nil {
-			return errorToolResult("comment_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("comment_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"deleted": true, "comment_id": a.CommentID}), nil
@@ -246,7 +246,7 @@ func CommentsDeleteHandler(deps *ToolDeps) ToolHandler {
 func CommentsVoteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comments == nil {
-			return errorToolResult("comments_unavailable", "comments service is not configured"), nil
+			return errorToolResultWriteFree("comments_unavailable", "comments service is not configured"), nil
 		}
 
 		var a struct {
@@ -255,28 +255,28 @@ func CommentsVoteHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		id, err := scanUUID(a.CommentID)
 		if err != nil {
-			return errorToolResult("invalid_comment_id", "comment_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_comment_id", "comment_id is not a valid UUID"), nil
 		}
 
 		if a.Value == 0 {
 			if err := deps.Comments.RemoveCommentVote(ctx, id, userID); err != nil {
-				return errorToolResult("vote_remove_failed", err.Error()), nil
+				return errorToolResultWriteFree("vote_remove_failed", err.Error()), nil
 			}
 
 			return successToolResult(map[string]any{"voted": false, "comment_id": a.CommentID}), nil
 		}
 
 		if a.Value != 1 && a.Value != -1 {
-			return errorToolResult("invalid_vote_value", "value must be 1 (up), -1 (down), or 0 (remove)"), nil
+			return errorToolResultWriteFree("invalid_vote_value", "value must be 1 (up), -1 (down), or 0 (remove)"), nil
 		}
 
 		if err := deps.Comments.VoteComment(ctx, id, userID, a.Value); err != nil {
-			return errorToolResult("vote_failed", err.Error()), nil
+			return errorToolResultWriteFree("vote_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"voted": true, "comment_id": a.CommentID, "value": a.Value}), nil

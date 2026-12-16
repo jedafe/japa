@@ -651,27 +651,27 @@ type spacesUpdateArgs struct {
 func SpacesUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Spaces == nil {
-			return errorToolResult("spaces_unavailable", "spaces service is not configured"), nil
+			return errorToolResultWriteFree("spaces_unavailable", "spaces service is not configured"), nil
 		}
 
 		var a spacesUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		spaceID, err := scanUUID(a.SpaceID)
 		if err != nil {
-			return errorToolResult("invalid_space_id", "space_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_space_id", "space_id is not a valid UUID"), nil
 		}
 
 		if a.Name == "" {
-			return errorToolResult("missing_name", "name is required"), nil
+			return errorToolResultWriteFree("missing_name", "name is required"), nil
 		}
 
 		// Fetch existing to preserve fields not in the update args.
 		existing, err := deps.Spaces.GetSpace(ctx, spaceID)
 		if err != nil {
-			return errorToolResult("space_not_found", fmt.Sprintf("space not found: %v", err)), nil
+			return errorToolResultWriteFree("space_not_found", fmt.Sprintf("space not found: %v", err)), nil
 		}
 
 		visibility := a.Visibility
@@ -729,7 +729,7 @@ func SpacesUpdateHandler(deps *ToolDeps) ToolHandler {
 			Status:         status,
 		})
 		if err != nil {
-			return errorToolResult("space_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("space_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{

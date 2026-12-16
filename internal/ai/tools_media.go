@@ -187,28 +187,28 @@ type mediaUpdateArgs struct {
 func MediaUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Media == nil {
-			return errorToolResult("media_unavailable", "media service is not configured"), nil
+			return errorToolResultWriteFree("media_unavailable", "media service is not configured"), nil
 		}
 
 		var a mediaUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		mediaID, err := scanUUID(a.MediaID)
 		if err != nil {
-			return errorToolResult("invalid_media_id", "media_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_media_id", "media_id is not a valid UUID"), nil
 		}
 		if a.AltText == nil && a.Caption == nil {
-			return errorToolResult("invalid_arguments", "at least one of alt_text or caption is required"), nil
+			return errorToolResultWriteFree("invalid_arguments", "at least one of alt_text or caption is required"), nil
 		}
 
 		if err := deps.Media.UpdateMetadataOwn(ctx, userID, mediaID, a.AltText, a.Caption, nil, nil, nil, pgtype.UUID{}); err != nil {
 			if errors.Is(err, ErrMediaNotFound) {
-				return errorToolResult("media_not_found", "media not found"), nil
+				return errorToolResultWriteFree("media_not_found", "media not found"), nil
 			}
 
-			return errorToolResult("media_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("media_update_failed", err.Error()), nil
 		}
 
 		out := map[string]any{"media_id": a.MediaID, "updated": true}
@@ -233,25 +233,25 @@ type mediaDeleteArgs struct {
 func MediaDeleteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Media == nil {
-			return errorToolResult("media_unavailable", "media service is not configured"), nil
+			return errorToolResultWriteFree("media_unavailable", "media service is not configured"), nil
 		}
 
 		var a mediaDeleteArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		mediaID, err := scanUUID(a.MediaID)
 		if err != nil {
-			return errorToolResult("invalid_media_id", "media_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_media_id", "media_id is not a valid UUID"), nil
 		}
 
 		if err := deps.Media.DeleteMediaOwn(ctx, userID, mediaID); err != nil {
 			if errors.Is(err, ErrMediaNotFound) {
-				return errorToolResult("media_not_found", "media not found"), nil
+				return errorToolResultWriteFree("media_not_found", "media not found"), nil
 			}
 
-			return errorToolResult("media_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("media_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"media_id": a.MediaID, "deleted": true}), nil

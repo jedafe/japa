@@ -110,20 +110,20 @@ type menuCreateArgs struct {
 func MenuCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Menus == nil {
-			return errorToolResult("menus_unavailable", "menus service is not configured"), nil
+			return errorToolResultWriteFree("menus_unavailable", "menus service is not configured"), nil
 		}
 
 		var a menuCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.MenuID == "" {
-			return errorToolResult("missing_menu_id", "menu_id is required"), nil
+			return errorToolResultWriteFree("missing_menu_id", "menu_id is required"), nil
 		}
 
 		if a.Label == "" {
-			return errorToolResult("missing_label", "label is required"), nil
+			return errorToolResultWriteFree("missing_label", "label is required"), nil
 		}
 
 		visibility := a.Visibility
@@ -152,7 +152,7 @@ func MenuCreateHandler(deps *ToolDeps) ToolHandler {
 			Status:           a.Status,
 		})
 		if err != nil {
-			return errorToolResult("menu_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("menu_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -195,21 +195,21 @@ type menuUpdateArgs struct {
 func MenuUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Menus == nil {
-			return errorToolResult("menus_unavailable", "menus service is not configured"), nil
+			return errorToolResultWriteFree("menus_unavailable", "menus service is not configured"), nil
 		}
 
 		var a menuUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		itemID, err := scanUUID(a.ItemID)
 		if err != nil {
-			return errorToolResult("invalid_item_id", "item_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_item_id", "item_id is not a valid UUID"), nil
 		}
 
 		if a.Label == "" {
-			return errorToolResult("missing_label", "label is required"), nil
+			return errorToolResultWriteFree("missing_label", "label is required"), nil
 		}
 
 		visibility := a.Visibility
@@ -242,7 +242,7 @@ func MenuUpdateHandler(deps *ToolDeps) ToolHandler {
 			Status:           status,
 		})
 		if err != nil {
-			return errorToolResult("menu_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("menu_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -269,21 +269,21 @@ type menuDeleteArgs struct {
 func MenuDeleteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Menus == nil {
-			return errorToolResult("menus_unavailable", "menus service is not configured"), nil
+			return errorToolResultWriteFree("menus_unavailable", "menus service is not configured"), nil
 		}
 
 		var a menuDeleteArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		itemID, err := scanUUID(a.ItemID)
 		if err != nil {
-			return errorToolResult("invalid_item_id", "item_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_item_id", "item_id is not a valid UUID"), nil
 		}
 
 		if err := deps.Menus.DeleteMenuItem(ctx, itemID); err != nil {
-			return errorToolResult("menu_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("menu_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
