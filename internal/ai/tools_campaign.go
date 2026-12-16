@@ -232,21 +232,21 @@ type campaignExternalCreateArgs struct {
 func ContentCampaignCreateExternalHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Campaign == nil {
-			return errorToolResult("campaign_not_configured", "campaign service is not configured"), nil
+			return errorToolResultWriteFree("campaign_not_configured", "campaign service is not configured"), nil
 		}
 
 		var a campaignExternalCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 		if a.Prompt == "" {
-			return errorToolResult("missing_prompt", "prompt is required"), nil
+			return errorToolResultWriteFree("missing_prompt", "prompt is required"), nil
 		}
 		if len(a.Items) == 0 {
-			return errorToolResult("invalid_count", "items must contain at least one planned item"), nil
+			return errorToolResultWriteFree("invalid_count", "items must contain at least one planned item"), nil
 		}
 		if len(a.Items) > 100 {
-			return errorToolResult("invalid_count", "items cannot exceed the hard campaign cap of 100"), nil
+			return errorToolResultWriteFree("invalid_count", "items cannot exceed the hard campaign cap of 100"), nil
 		}
 
 		result, err := deps.Campaign.CreateExternalCampaign(ctx, userID, CampaignExternalCreateInput{
@@ -259,7 +259,7 @@ func ContentCampaignCreateExternalHandler(deps *ToolDeps) ToolHandler {
 			Items:            a.Items,
 		})
 		if err != nil {
-			return campaignErrorToolResult("campaign_create_external_failed", err), nil
+			return campaignErrorToolResultWriteFree("campaign_create_external_failed", err), nil
 		}
 
 		return successToolResult(result), nil
@@ -285,18 +285,18 @@ type campaignExternalAttachArgs struct {
 func ContentCampaignAttachExternalHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Campaign == nil {
-			return errorToolResult("campaign_not_configured", "campaign service is not configured"), nil
+			return errorToolResultWriteFree("campaign_not_configured", "campaign service is not configured"), nil
 		}
 
 		var a campaignExternalAttachArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 		if a.CampaignItemID == "" {
-			return errorToolResult("missing_campaign_item_id", "campaign_item_id is required"), nil
+			return errorToolResultWriteFree("missing_campaign_item_id", "campaign_item_id is required"), nil
 		}
 		if a.Status == "" {
-			return errorToolResult("missing_status", "status is required"), nil
+			return errorToolResultWriteFree("missing_status", "status is required"), nil
 		}
 
 		result, err := deps.Campaign.AttachExternalCampaignItem(ctx, userID, CampaignExternalAttachInput{
@@ -309,7 +309,7 @@ func ContentCampaignAttachExternalHandler(deps *ToolDeps) ToolHandler {
 			Retry:          a.Retry,
 		})
 		if err != nil {
-			return campaignErrorToolResult("campaign_attach_external_failed", err), nil
+			return campaignErrorToolResultWriteFree("campaign_attach_external_failed", err), nil
 		}
 
 		return successToolResult(result), nil
@@ -331,6 +331,17 @@ var (
 	ErrCampaignInvalidContentType   = errors.New("invalid_content_type")
 	ErrCampaignPersonaPoolTooSmall  = errors.New("persona_pool_too_small")
 )
+
+// campaignErrorToolResultWriteFree is the write-free variant for the external
+// execution handlers: create_external validates fully before a single atomic
+// store composition, and attach_external validates before one guarded update
+// (its completion check is warn-only), so every error they surface means the
+// logical write never happened.
+func campaignErrorToolResultWriteFree(fallbackCode string, err error) *ToolResult {
+	res := campaignErrorToolResult(fallbackCode, err)
+	res.ReleaseOperationKey = true
+	return res
+}
 
 // campaignErrorToolResult maps the campaign service's sentinel errors onto
 // stable machine-readable tool codes. The full service message is preserved so

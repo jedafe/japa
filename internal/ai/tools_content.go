@@ -544,27 +544,27 @@ type aiProvenanceArgs struct {
 func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil {
-			return errorToolResult("content_create_unavailable", "tool deps not configured"), nil
+			return errorToolResultWriteFree("content_create_unavailable", "tool deps not configured"), nil
 		}
 
 		var a contentCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		if a.ContentType == "" {
-			return errorToolResult("missing_content_type", "content_type is required"), nil
+			return errorToolResultWriteFree("missing_content_type", "content_type is required"), nil
 		}
 
 		// §14 visibility enum — validated with the other input checks so a
 		// caller gets a stable error code rather than a store-layer failure.
 		// Empty means the REST default (public).
 		if a.Visibility != "" && a.Visibility != "public" && a.Visibility != "members" && a.Visibility != "private" {
-			return errorToolResult("invalid_visibility", "visibility must be one of public, members, private"), nil
+			return errorToolResultWriteFree("invalid_visibility", "visibility must be one of public, members, private"), nil
 		}
 
 		authorID, err := scanUUID(a.AuthorID)
@@ -574,31 +574,31 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if code, msg, failed := validateAuthorOverride(ctx, deps, userID, authorID); failed {
-			return errorToolResult(code, msg), nil
+			return errorToolResultWriteFree(code, msg), nil
 		}
 
 		permittedTypes, err := allowedContentTypes(ctx, deps, userID)
 		if err != nil {
-			return errorToolResult("content_type_check_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_type_check_failed", err.Error()), nil
 		}
 
 		if ok, msg := isContentTypePermitted(permittedTypes, a.ContentType); !ok {
-			return errorToolResult("unauthorized_content_type", msg), nil
+			return errorToolResultWriteFree("unauthorized_content_type", msg), nil
 		}
 
 		spaceID, err := optionalUUID(a.SpaceID)
 		if err != nil {
-			return errorToolResult("invalid_space_id", "space_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_space_id", "space_id is not a valid UUID"), nil
 		}
 
 		geoSpaceID, err := optionalUUID(a.GeoSpaceID)
 		if err != nil {
-			return errorToolResult("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
 		}
 
 		organizationID, err := optionalUUID(a.OrganizationID)
 		if err != nil {
-			return errorToolResult("invalid_organization_id", "organization_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_organization_id", "organization_id is not a valid UUID"), nil
 		}
 
 		var publishAt pgtype.Timestamptz
@@ -606,7 +606,7 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 		if a.PublishAt != "" {
 			t, err := time.Parse(time.RFC3339, a.PublishAt)
 			if err != nil {
-				return errorToolResult("invalid_publish_at", "publish_at is not a valid RFC 3339 timestamp"), nil
+				return errorToolResultWriteFree("invalid_publish_at", "publish_at is not a valid RFC 3339 timestamp"), nil
 			}
 
 			publishAt = pgtype.Timestamptz{Time: t, Valid: true}
@@ -634,7 +634,7 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 
 		fvJSON, err := json.Marshal(fieldValues)
 		if err != nil {
-			return errorToolResult("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
+			return errorToolResultWriteFree("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
 		}
 
 		// We cannot call content.Service.CreateContent directly through the
@@ -644,14 +644,14 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 		// provides by wrapping the real service. This keeps the ai package
 		// free of an import on internal/content (avoiding a cycle risk).
 		if deps.ContentCreator == nil {
-			return errorToolResult("content_create_unavailable", "content creation is not wired"), nil
+			return errorToolResultWriteFree("content_create_unavailable", "content creation is not wired"), nil
 		}
 
 		var featuredImageID pgtype.UUID
 		if a.FeaturedImageID != "" {
 			fid, ferr := scanUUID(a.FeaturedImageID)
 			if ferr != nil {
-				return errorToolResult("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
 			}
 			featuredImageID = fid
 		}
@@ -676,7 +676,7 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			Visibility:      a.Visibility,
 		})
 		if err != nil {
-			return errorToolResult("content_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_create_failed", err.Error()), nil
 		}
 
 		out := map[string]any{
@@ -932,28 +932,28 @@ type contentCreateDraftArgs struct {
 func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil {
-			return errorToolResult("content_create_draft_unavailable", "tool deps not configured"), nil
+			return errorToolResultWriteFree("content_create_draft_unavailable", "tool deps not configured"), nil
 		}
 
 		if deps.ContentCreator == nil {
-			return errorToolResult("content_create_draft_unavailable", "content creation is not wired"), nil
+			return errorToolResultWriteFree("content_create_draft_unavailable", "content creation is not wired"), nil
 		}
 
 		var a contentCreateDraftArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		if a.ContentType == "" {
-			return errorToolResult("missing_content_type", "content_type is required"), nil
+			return errorToolResultWriteFree("missing_content_type", "content_type is required"), nil
 		}
 
 		if a.Body == "" {
-			return errorToolResult("missing_body", "body is required for a draft request"), nil
+			return errorToolResultWriteFree("missing_body", "body is required for a draft request"), nil
 		}
 
 		// Resolve the author: prefer the persona's backing user_id. The
@@ -987,31 +987,31 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 		// requires content.assign_author, unless the draft is being
 		// authored by the configured AI persona (§103 Content Request Flow).
 		if authorID.Valid && authorID != userID && !assignedByPersona && !permissionCanAssignAuthor(ctx, deps, userID) {
-			return errorToolResult("unauthorized_author", "setting author_id to another user requires content.assign_author permission"), nil
+			return errorToolResultWriteFree("unauthorized_author", "setting author_id to another user requires content.assign_author permission"), nil
 		}
 
 		permittedTypes, err := allowedContentTypes(ctx, deps, userID)
 		if err != nil {
-			return errorToolResult("content_type_check_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_type_check_failed", err.Error()), nil
 		}
 
 		if ok, msg := isContentTypePermitted(permittedTypes, a.ContentType); !ok {
-			return errorToolResult("unauthorized_content_type", msg), nil
+			return errorToolResultWriteFree("unauthorized_content_type", msg), nil
 		}
 
 		spaceID, err := optionalUUID(a.SpaceID)
 		if err != nil {
-			return errorToolResult("invalid_space_id", "space_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_space_id", "space_id is not a valid UUID"), nil
 		}
 
 		geoSpaceID, err := optionalUUID(a.GeoSpaceID)
 		if err != nil {
-			return errorToolResult("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
 		}
 
 		organizationID, err := optionalUUID(a.OrganizationID)
 		if err != nil {
-			return errorToolResult("invalid_organization_id", "organization_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_organization_id", "organization_id is not a valid UUID"), nil
 		}
 
 		var publishAt pgtype.Timestamptz
@@ -1019,7 +1019,7 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 		if a.PublishAt != "" {
 			t, err := time.Parse(time.RFC3339, a.PublishAt)
 			if err != nil {
-				return errorToolResult("invalid_publish_at", "publish_at is not a valid RFC 3339 timestamp"), nil
+				return errorToolResultWriteFree("invalid_publish_at", "publish_at is not a valid RFC 3339 timestamp"), nil
 			}
 
 			publishAt = pgtype.Timestamptz{Time: t, Valid: true}
@@ -1047,7 +1047,7 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 
 		fvJSON, err := json.Marshal(fieldValues)
 		if err != nil {
-			return errorToolResult("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
+			return errorToolResultWriteFree("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
 		}
 
 		row, err := deps.ContentCreator(ctx, ContentCreateInput{
@@ -1064,7 +1064,7 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 			PublishAt:      publishAt,
 		})
 		if err != nil {
-			return errorToolResult("content_create_draft_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_create_draft_failed", err.Error()), nil
 		}
 
 		// Create a HITL review with source='agent_draft_request' + the
@@ -1198,25 +1198,25 @@ type contentUpdateArgs struct {
 func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil {
-			return errorToolResult("content_update_unavailable", "tool deps not configured"), nil
+			return errorToolResultWriteFree("content_update_unavailable", "tool deps not configured"), nil
 		}
 
 		if deps.ContentUpdater == nil {
-			return errorToolResult("content_update_unavailable", "content update is not wired"), nil
+			return errorToolResultWriteFree("content_update_unavailable", "content update is not wired"), nil
 		}
 
 		var a contentUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
 		if a.Visibility != nil && *a.Visibility != "public" && *a.Visibility != "members" && *a.Visibility != "private" {
-			return errorToolResult("invalid_visibility", "visibility must be one of public, members, private"), nil
+			return errorToolResultWriteFree("invalid_visibility", "visibility must be one of public, members, private"), nil
 		}
 
 		// Verify the content exists and is not exempt (defense-in-depth on
@@ -1224,7 +1224,7 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 		if deps.Privacy != nil {
 			exempt, err := deps.Privacy.IsExempt(ctx, PrivacyEntityContent, contentID)
 			if err != nil {
-				return errorToolResult("privacy_check_failed", err.Error()), nil
+				return errorToolResultWriteFree("privacy_check_failed", err.Error()), nil
 			}
 
 			if exempt {
@@ -1237,7 +1237,7 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 		if a.GeoSpaceID != nil {
 			id, err := optionalUUID(*a.GeoSpaceID)
 			if err != nil {
-				return errorToolResult("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_geo_space_id", "geo_space_id is not a valid UUID"), nil
 			}
 
 			geoSpaceID = &id
@@ -1249,10 +1249,10 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 		if a.AuthorID != nil && *a.AuthorID != "" {
 			id, err := scanUUID(*a.AuthorID)
 			if err != nil || !id.Valid {
-				return errorToolResult("invalid_author_id", "author_id is not a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_author_id", "author_id is not a valid UUID"), nil
 			}
 			if code, msg, failed := validateAuthorOverride(ctx, deps, userID, id); failed {
-				return errorToolResult(code, msg), nil
+				return errorToolResultWriteFree(code, msg), nil
 			}
 			authorID = &id
 		}
@@ -1261,7 +1261,7 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 		if a.FieldValues != nil {
 			fvJSON, err = json.Marshal(a.FieldValues)
 			if err != nil {
-				return errorToolResult("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
+				return errorToolResultWriteFree("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
 			}
 		}
 
@@ -1275,7 +1275,7 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			} else {
 				fid, ferr := scanUUID(*a.FeaturedImageID)
 				if ferr != nil {
-					return errorToolResult("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
+					return errorToolResultWriteFree("invalid_featured_image_id", "featured_image_id is not a valid UUID"), nil
 				}
 				featuredImageID = &fid
 			}
@@ -1298,6 +1298,12 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			Visibility:         a.Visibility,
 		})
 		if err != nil {
+			// Never write-free: the service creates the content revision and
+			// re-syncs content_spaces AFTER the update transaction commits, so
+			// a failure in either returns this error with the update already
+			// committed — the cached key must keep protecting against
+			// duplicate re-execution. (Validation errors above remain
+			// write-free: they precede every mutation.)
 			return errorToolResult("content_update_failed", err.Error()), nil
 		}
 
@@ -1576,17 +1582,17 @@ type contentDeleteArgs struct {
 func ContentDeleteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.ContentLifecycle == nil {
-			return errorToolResult("content_lifecycle_unavailable", "content lifecycle service is not configured"), nil
+			return errorToolResultWriteFree("content_lifecycle_unavailable", "content lifecycle service is not configured"), nil
 		}
 
 		var a contentDeleteArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
 		// Defense-in-depth: check the content's exemption status before
@@ -1596,7 +1602,7 @@ func ContentDeleteHandler(deps *ToolDeps) ToolHandler {
 		if deps.Privacy != nil {
 			exempt, err := deps.Privacy.IsExempt(ctx, PrivacyEntityContent, contentID)
 			if err != nil {
-				return errorToolResult("privacy_check_failed", err.Error()), nil
+				return errorToolResultWriteFree("privacy_check_failed", err.Error()), nil
 			}
 
 			if exempt {
@@ -1605,7 +1611,7 @@ func ContentDeleteHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := deps.ContentLifecycle.DeleteContent(ctx, contentID); err != nil {
-			return errorToolResult("content_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -1763,17 +1769,17 @@ type contentPublishArgs struct {
 func ContentPublishHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.ContentLifecycle == nil {
-			return errorToolResult("content_lifecycle_unavailable", "content lifecycle service is not configured"), nil
+			return errorToolResultWriteFree("content_lifecycle_unavailable", "content lifecycle service is not configured"), nil
 		}
 
 		var a contentPublishArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
 		status := a.Status
@@ -1785,7 +1791,7 @@ func ContentPublishHandler(deps *ToolDeps) ToolHandler {
 		if deps.Privacy != nil {
 			exempt, err := deps.Privacy.IsExempt(ctx, PrivacyEntityContent, contentID)
 			if err != nil {
-				return errorToolResult("privacy_check_failed", err.Error()), nil
+				return errorToolResultWriteFree("privacy_check_failed", err.Error()), nil
 			}
 
 			if exempt {
@@ -1795,7 +1801,7 @@ func ContentPublishHandler(deps *ToolDeps) ToolHandler {
 
 		row, err := deps.ContentLifecycle.UpdateContentStatus(ctx, contentID, status)
 		if err != nil {
-			return errorToolResult("content_publish_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_publish_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{

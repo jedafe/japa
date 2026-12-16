@@ -182,30 +182,30 @@ type docsCreateArgs struct {
 func DocsCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Docs == nil {
-			return errorToolResult("docs_unavailable", "docs service is not configured"), nil
+			return errorToolResultWriteFree("docs_unavailable", "docs service is not configured"), nil
 		}
 
 		var a docsCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		if a.Slug == "" {
-			return errorToolResult("missing_slug", "slug is required"), nil
+			return errorToolResultWriteFree("missing_slug", "slug is required"), nil
 		}
 
 		if a.Audience == "" {
-			return errorToolResult("missing_audience", "audience is required"), nil
+			return errorToolResultWriteFree("missing_audience", "audience is required"), nil
 		}
 
 		// The agent never approves or publishes (§44 + §103 amendment) — the
 		// approved → published transition is a human reviewer action.
 		if a.ReviewStatus == "published" || a.ReviewStatus == "approved" {
-			return errorToolResult("cannot_publish_directly", "review_status accepts 'draft'/'in_review' only; use docs.approve and docs.publish for the reviewer transitions"), nil
+			return errorToolResultWriteFree("cannot_publish_directly", "review_status accepts 'draft'/'in_review' only; use docs.approve and docs.publish for the reviewer transitions"), nil
 		}
 
 		reviewStatus := a.ReviewStatus
@@ -228,7 +228,7 @@ func DocsCreateHandler(deps *ToolDeps) ToolHandler {
 			Subcategory:  a.Subcategory,
 		}, userID) // stamps created_by — §44 self-review (approver ≠ creator)
 		if err != nil {
-			return errorToolResult("docs_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("docs_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -264,23 +264,23 @@ type docsUpdateArgs struct {
 func DocsUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Docs == nil {
-			return errorToolResult("docs_unavailable", "docs service is not configured"), nil
+			return errorToolResultWriteFree("docs_unavailable", "docs service is not configured"), nil
 		}
 
 		var a docsUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		docID, err := scanUUID(a.DocID)
 		if err != nil {
-			return errorToolResult("invalid_doc_id", "doc_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_doc_id", "doc_id is not a valid UUID"), nil
 		}
 
 		// The agent never approves or publishes via update (§44 + §103) —
 		// reviewer transitions go through docs.approve / docs.publish.
 		if a.ReviewStatus == "published" || a.ReviewStatus == "approved" {
-			return errorToolResult("cannot_publish_directly", "review_status accepts 'draft'/'in_review' only; use docs.approve and docs.publish for the reviewer transitions"), nil
+			return errorToolResultWriteFree("cannot_publish_directly", "review_status accepts 'draft'/'in_review' only; use docs.approve and docs.publish for the reviewer transitions"), nil
 		}
 
 		// Only normalize when content was actually supplied — the service
@@ -302,7 +302,7 @@ func DocsUpdateHandler(deps *ToolDeps) ToolHandler {
 			Category:     a.Category,
 			Subcategory:  a.Subcategory,
 		}); err != nil {
-			return errorToolResult("docs_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("docs_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -334,20 +334,20 @@ type docsOrganizeEntry struct {
 func DocsOrganizeHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil {
-			return errorToolResult("docs_unavailable", "tool deps not configured"), nil
+			return errorToolResultWriteFree("docs_unavailable", "tool deps not configured"), nil
 		}
 
 		if deps.DocsOrganize == nil {
-			return errorToolResult("docs_organize_unavailable", "docs.organize bridge is not wired — the docs service does not currently expose a parent_id/position update method"), nil
+			return errorToolResultWriteFree("docs_organize_unavailable", "docs.organize bridge is not wired — the docs service does not currently expose a parent_id/position update method"), nil
 		}
 
 		var a docsOrganizeArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if len(a.Entries) == 0 {
-			return errorToolResult("empty_entries", "at least one organize entry is required"), nil
+			return errorToolResultWriteFree("empty_entries", "at least one organize entry is required"), nil
 		}
 
 		entries := make([]DocsOrganizeEntry, 0, len(a.Entries))
@@ -355,7 +355,7 @@ func DocsOrganizeHandler(deps *ToolDeps) ToolHandler {
 		for _, e := range a.Entries {
 			id, err := scanUUID(e.DocID)
 			if err != nil {
-				return errorToolResult("invalid_doc_id", fmt.Sprintf("doc_id %q is not a valid UUID", e.DocID)), nil
+				return errorToolResultWriteFree("invalid_doc_id", fmt.Sprintf("doc_id %q is not a valid UUID", e.DocID)), nil
 			}
 
 			var parentID *pgtype.UUID
@@ -363,7 +363,7 @@ func DocsOrganizeHandler(deps *ToolDeps) ToolHandler {
 			if e.ParentID != nil && *e.ParentID != "" {
 				pid, err := scanUUID(*e.ParentID)
 				if err != nil {
-					return errorToolResult("invalid_parent_id", fmt.Sprintf("parent_id %q is not a valid UUID", *e.ParentID)), nil
+					return errorToolResultWriteFree("invalid_parent_id", fmt.Sprintf("parent_id %q is not a valid UUID", *e.ParentID)), nil
 				}
 
 				parentID = &pid
@@ -401,21 +401,21 @@ type docsReviewArgs struct {
 func DocsApproveHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Docs == nil {
-			return errorToolResult("docs_unavailable", "docs service is not configured"), nil
+			return errorToolResultWriteFree("docs_unavailable", "docs service is not configured"), nil
 		}
 
 		var a docsReviewArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		docID, err := scanUUID(a.DocID)
 		if err != nil {
-			return errorToolResult("invalid_doc_id", "doc_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_doc_id", "doc_id is not a valid UUID"), nil
 		}
 
 		if err := deps.Docs.ApproveDocPage(ctx, docID, userID); err != nil {
-			return errorToolResult("docs_approve_failed", err.Error()), nil
+			return errorToolResultWriteFree("docs_approve_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -432,21 +432,21 @@ func DocsApproveHandler(deps *ToolDeps) ToolHandler {
 func DocsPublishHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Docs == nil {
-			return errorToolResult("docs_unavailable", "docs service is not configured"), nil
+			return errorToolResultWriteFree("docs_unavailable", "docs service is not configured"), nil
 		}
 
 		var a docsReviewArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		docID, err := scanUUID(a.DocID)
 		if err != nil {
-			return errorToolResult("invalid_doc_id", "doc_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_doc_id", "doc_id is not a valid UUID"), nil
 		}
 
 		if err := deps.Docs.PublishDocPage(ctx, docID, userID); err != nil {
-			return errorToolResult("docs_publish_failed", err.Error()), nil
+			return errorToolResultWriteFree("docs_publish_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -466,21 +466,21 @@ func DocsPublishHandler(deps *ToolDeps) ToolHandler {
 func DocsDeleteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Docs == nil {
-			return errorToolResult("docs_unavailable", "docs service is not configured"), nil
+			return errorToolResultWriteFree("docs_unavailable", "docs service is not configured"), nil
 		}
 
 		var a docsReviewArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		docID, err := scanUUID(a.DocID)
 		if err != nil {
-			return errorToolResult("invalid_doc_id", "doc_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_doc_id", "doc_id is not a valid UUID"), nil
 		}
 
 		if err := deps.Docs.DeleteDocPage(ctx, docID); err != nil {
-			return errorToolResult("docs_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("docs_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
