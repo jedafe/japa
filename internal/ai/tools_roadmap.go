@@ -51,6 +51,19 @@ func roadmapErrResult(fallback string, err error) *ToolResult {
 	return errorToolResult(fallback, err.Error())
 }
 
+// roadmapErrResultWriteFree is the write-free twin — used only where every
+// failure the service can return is verified to carry no committed state
+// (roadmap create: validation precedes the single insert and all post-commit
+// shadow/stamp/attach work absorbs failures into the success result).
+func roadmapErrResultWriteFree(fallback string, err error) *ToolResult {
+	var rerr *RoadmapServiceError
+	if errors.As(err, &rerr) {
+		return errorToolResultWriteFree(rerr.Code, rerr.Message)
+	}
+
+	return errorToolResultWriteFree(fallback, err.Error())
+}
+
 // roadmapItemArgs is the shared argument shape for create/update —
 // pointer fields distinguish "absent" (keep current / default) from
 // "set", matching the REST adminItemRequest contract.
@@ -254,26 +267,26 @@ func RoadmapItemGetHandler(deps *ToolDeps) ToolHandler {
 func RoadmapItemCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Roadmap == nil {
-			return errorToolResult("roadmap_unavailable", "roadmap service is not configured"), nil
+			return errorToolResultWriteFree("roadmap_unavailable", "roadmap service is not configured"), nil
 		}
 
 		var a roadmapItemArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == nil || *a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		in, err := a.toInput(userID)
 		if err != nil {
-			return errorToolResult("invalid_category_id", "category_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_category_id", "category_id is not a valid UUID"), nil
 		}
 
 		item, err := deps.Roadmap.CreateItem(ctx, in)
 		if err != nil {
-			return roadmapErrResult("roadmap_create_failed", err), nil
+			return roadmapErrResultWriteFree("roadmap_create_failed", err), nil
 		}
 
 		return successToolResult(item), nil
@@ -289,16 +302,16 @@ func RoadmapItemCreateHandler(deps *ToolDeps) ToolHandler {
 func RoadmapItemUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Roadmap == nil {
-			return errorToolResult("roadmap_unavailable", "roadmap service is not configured"), nil
+			return errorToolResultWriteFree("roadmap_unavailable", "roadmap service is not configured"), nil
 		}
 
 		var a roadmapItemArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.ID == nil || *a.ID == "" {
-			return errorToolResult("missing_id", "id is required"), nil
+			return errorToolResultWriteFree("missing_id", "id is required"), nil
 		}
 
 		// Status is collected in the shared args shape but PATCH semantics
@@ -307,17 +320,17 @@ func RoadmapItemUpdateHandler(deps *ToolDeps) ToolHandler {
 		// Failing loudly beats the REST surface's silent no-op, which would
 		// leave an agent believing a transition it requested never ran.
 		if a.Status != nil && *a.Status != "" {
-			return errorToolResult("use_set_status", "status is not changed by roadmap.item.update — call roadmap.item.set_status"), nil
+			return errorToolResultWriteFree("use_set_status", "status is not changed by roadmap.item.update — call roadmap.item.set_status"), nil
 		}
 
 		id, err := scanUUID(*a.ID)
 		if err != nil {
-			return errorToolResult("invalid_id", "id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_id", "id is not a valid UUID"), nil
 		}
 
 		in, err := a.toInput(userID)
 		if err != nil {
-			return errorToolResult("invalid_category_id", "category_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_category_id", "category_id is not a valid UUID"), nil
 		}
 
 		item, err := deps.Roadmap.UpdateItem(ctx, id, in)
@@ -345,25 +358,25 @@ type roadmapSetStatusArgs struct {
 func RoadmapItemSetStatusHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Roadmap == nil {
-			return errorToolResult("roadmap_unavailable", "roadmap service is not configured"), nil
+			return errorToolResultWriteFree("roadmap_unavailable", "roadmap service is not configured"), nil
 		}
 
 		var a roadmapSetStatusArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.ID == "" {
-			return errorToolResult("missing_id", "id is required"), nil
+			return errorToolResultWriteFree("missing_id", "id is required"), nil
 		}
 
 		if a.Status == "" {
-			return errorToolResult("missing_status", "status is required"), nil
+			return errorToolResultWriteFree("missing_status", "status is required"), nil
 		}
 
 		id, err := scanUUID(a.ID)
 		if err != nil {
-			return errorToolResult("invalid_id", "id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_id", "id is not a valid UUID"), nil
 		}
 
 		item, err := deps.Roadmap.SetItemStatus(ctx, id, a.Status, userID)

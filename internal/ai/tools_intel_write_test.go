@@ -147,8 +147,12 @@ func TestIntelExtractExternal_RejectsFlatShape(t *testing.T) {
 		t.Fatalf("expected extraction_validation_failed, got %s", tr.Content)
 	}
 
-	if !strings.Contains(tr.Content, "fresh client_operation_id") {
-		t.Fatalf("validation failure must not instruct callers to reuse the cached operation key, got %s", tr.Content)
+	if !strings.Contains(tr.Content, "operation key was released") {
+		t.Fatalf("validation failure must report the write-free key release, got %s", tr.Content)
+	}
+
+	if !tr.ReleaseOperationKey {
+		t.Error("validation failure precedes any write — the operation key must be released for re-execution")
 	}
 
 	if writer.called {

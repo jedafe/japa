@@ -133,20 +133,20 @@ type learnTrackCreateArgs struct {
 func AcademyTracksCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a learnTrackCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		if a.Slug == "" {
-			return errorToolResult("missing_slug", "slug is required"), nil
+			return errorToolResultWriteFree("missing_slug", "slug is required"), nil
 		}
 
 		difficulty := a.Difficulty
@@ -156,7 +156,7 @@ func AcademyTracksCreateHandler(deps *ToolDeps) ToolHandler {
 
 		coverMediaID, err := optionalUUID(a.CoverMediaID)
 		if err != nil {
-			return errorToolResult("invalid_cover_media_id", "cover_media_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_cover_media_id", "cover_media_id is not a valid UUID"), nil
 		}
 
 		track, err := deps.Academy.CreateTrack(ctx, AcademyCreateTrackInput{
@@ -171,7 +171,7 @@ func AcademyTracksCreateHandler(deps *ToolDeps) ToolHandler {
 			SubscriptionEligible: a.SubscriptionEligible,
 		})
 		if err != nil {
-			return errorToolResult("learn_track_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("learn_track_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -208,26 +208,26 @@ type learnTrackUpdateArgs struct {
 func AcademyTracksUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a learnTrackUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		trackID, err := scanUUID(a.TrackID)
 		if err != nil {
-			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_track_id", "track_id is not a valid UUID"), nil
 		}
 
 		if a.Title != nil && strings.TrimSpace(*a.Title) == "" {
-			return errorToolResult("invalid_title", "title must not be empty when supplied"), nil
+			return errorToolResultWriteFree("invalid_title", "title must not be empty when supplied"), nil
 		}
 
 		coverMediaID, err := optionalUUID(a.CoverMediaID)
 		if err != nil {
-			return errorToolResult("invalid_cover_media_id", "cover_media_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_cover_media_id", "cover_media_id is not a valid UUID"), nil
 		}
 
 		track, err := deps.Academy.UpdateTrack(ctx, trackID, AcademyUpdateTrackInput{
@@ -241,7 +241,7 @@ func AcademyTracksUpdateHandler(deps *ToolDeps) ToolHandler {
 			SubscriptionEligible: a.SubscriptionEligible,
 		})
 		if err != nil {
-			return errorToolResult("learn_track_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("learn_track_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -360,25 +360,25 @@ type learnLessonCreateArgs struct {
 func AcademyLessonsCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a learnLessonCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		if a.Slug == "" {
-			return errorToolResult("missing_slug", "slug is required"), nil
+			return errorToolResultWriteFree("missing_slug", "slug is required"), nil
 		}
 
 		moduleID, err := scanUUID(a.ModuleID)
 		if err != nil || !moduleID.Valid {
-			return errorToolResult("missing_or_invalid_module_id", "module_id is required and must be a valid UUID"), nil
+			return errorToolResultWriteFree("missing_or_invalid_module_id", "module_id is required and must be a valid UUID"), nil
 		}
 
 		lessonType := a.LessonType
@@ -386,12 +386,12 @@ func AcademyLessonsCreateHandler(deps *ToolDeps) ToolHandler {
 			lessonType = "article"
 		}
 		if !validAcademyLessonType(lessonType) {
-			return errorToolResult("invalid_lesson_type", "lesson_type must be one of: article, video, quiz, checklist, youtube, screencast, document, audio, link"), nil
+			return errorToolResultWriteFree("invalid_lesson_type", "lesson_type must be one of: article, video, quiz, checklist, youtube, screencast, document, audio, link"), nil
 		}
 
 		mediaID, err := optionalUUID(a.MediaID)
 		if err != nil {
-			return errorToolResult("invalid_media_id", "media_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_media_id", "media_id is not a valid UUID"), nil
 		}
 
 		lesson, err := deps.Academy.CreateLesson(ctx, moduleID, AcademyCreateLessonInput{
@@ -406,7 +406,7 @@ func AcademyLessonsCreateHandler(deps *ToolDeps) ToolHandler {
 			IsPreview:       a.IsPreview,
 		})
 		if err != nil {
-			return errorToolResult("learn_lesson_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("learn_lesson_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -443,30 +443,30 @@ type learnLessonUpdateArgs struct {
 func AcademyLessonsUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a learnLessonUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		lessonID, err := scanUUID(a.LessonID)
 		if err != nil {
-			return errorToolResult("invalid_lesson_id", "lesson_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_lesson_id", "lesson_id is not a valid UUID"), nil
 		}
 
 		if a.Title != nil && strings.TrimSpace(*a.Title) == "" {
-			return errorToolResult("invalid_title", "title must not be empty when supplied"), nil
+			return errorToolResultWriteFree("invalid_title", "title must not be empty when supplied"), nil
 		}
 
 		if a.LessonType != nil && !validAcademyLessonType(*a.LessonType) {
-			return errorToolResult("invalid_lesson_type", "lesson_type must be one of: article, video, quiz, checklist, youtube, screencast, document, audio, link"), nil
+			return errorToolResultWriteFree("invalid_lesson_type", "lesson_type must be one of: article, video, quiz, checklist, youtube, screencast, document, audio, link"), nil
 		}
 
 		mediaID, err := academyLessonUpdateMediaID(a.MediaID)
 		if err != nil {
-			return errorToolResult("invalid_media_id", "media_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_media_id", "media_id is not a valid UUID"), nil
 		}
 
 		lesson, err := deps.Academy.UpdateLesson(ctx, lessonID, AcademyUpdateLessonInput{
@@ -480,7 +480,7 @@ func AcademyLessonsUpdateHandler(deps *ToolDeps) ToolHandler {
 			IsPreview:       a.IsPreview,
 		})
 		if err != nil {
-			return errorToolResult("learn_lesson_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("learn_lesson_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -513,16 +513,16 @@ type learnLessonReorderEntry struct {
 func AcademyLessonsReorderHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a learnLessonReorderArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if len(a.Entries) == 0 {
-			return errorToolResult("empty_entries", "at least one reorder entry is required"), nil
+			return errorToolResultWriteFree("empty_entries", "at least one reorder entry is required"), nil
 		}
 
 		entries := make([]AcademyReorderEntry, 0, len(a.Entries))
@@ -530,7 +530,7 @@ func AcademyLessonsReorderHandler(deps *ToolDeps) ToolHandler {
 		for _, e := range a.Entries {
 			id, err := scanUUID(e.LessonID)
 			if err != nil {
-				return errorToolResult("invalid_lesson_id", fmt.Sprintf("lesson_id %q is not a valid UUID", e.LessonID)), nil
+				return errorToolResultWriteFree("invalid_lesson_id", fmt.Sprintf("lesson_id %q is not a valid UUID", e.LessonID)), nil
 			}
 
 			entries = append(entries, AcademyReorderEntry{
@@ -661,20 +661,20 @@ type academyModulesCreateArgs struct {
 func AcademyModulesCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a academyModulesCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 		if a.Title == "" {
-			return errorToolResult("invalid_arguments", "title is required"), nil
+			return errorToolResultWriteFree("invalid_arguments", "title is required"), nil
 		}
 
 		trackID, err := scanUUID(a.TrackID)
 		if err != nil {
-			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_track_id", "track_id is not a valid UUID"), nil
 		}
 
 		slug := a.Slug
@@ -682,7 +682,7 @@ func AcademyModulesCreateHandler(deps *ToolDeps) ToolHandler {
 			slug = academySlugify(a.Title)
 		}
 		if slug == "" {
-			return errorToolResult("invalid_arguments", "slug could not be derived from the title; provide slug explicitly"), nil
+			return errorToolResultWriteFree("invalid_arguments", "slug could not be derived from the title; provide slug explicitly"), nil
 		}
 
 		m, err := deps.Academy.CreateModule(ctx, trackID, AcademyCreateModuleInput{
@@ -692,7 +692,7 @@ func AcademyModulesCreateHandler(deps *ToolDeps) ToolHandler {
 			SortOrder:   a.SortOrder,
 		})
 		if err != nil {
-			return errorToolResult("module_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("module_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"module": academyModuleOut(m)}), nil
@@ -710,17 +710,17 @@ type academyModulesUpdateArgs struct {
 func AcademyModulesUpdateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a academyModulesUpdateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		moduleID, err := scanUUID(a.ModuleID)
 		if err != nil {
-			return errorToolResult("invalid_module_id", "module_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_module_id", "module_id is not a valid UUID"), nil
 		}
 
 		m, err := deps.Academy.UpdateModule(ctx, moduleID, AcademyUpdateModuleInput{
@@ -729,7 +729,7 @@ func AcademyModulesUpdateHandler(deps *ToolDeps) ToolHandler {
 			SortOrder:   a.SortOrder,
 		})
 		if err != nil {
-			return errorToolResult("module_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("module_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"module": academyModuleOut(m)}), nil
@@ -746,20 +746,20 @@ type academyModulesReorderArgs struct {
 func AcademyModulesReorderHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a academyModulesReorderArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		trackID, err := scanUUID(a.TrackID)
 		if err != nil {
-			return errorToolResult("invalid_track_id", "track_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_track_id", "track_id is not a valid UUID"), nil
 		}
 		if len(a.ModuleIDs) == 0 {
-			return errorToolResult("invalid_arguments", "module_ids must not be empty"), nil
+			return errorToolResultWriteFree("invalid_arguments", "module_ids must not be empty"), nil
 		}
 
 		// Validate every module belongs to the stated track before touching
@@ -768,7 +768,7 @@ func AcademyModulesReorderHandler(deps *ToolDeps) ToolHandler {
 		// inconsistent ordering behind.
 		trackModules, err := deps.Academy.ListModules(ctx, trackID)
 		if err != nil {
-			return errorToolResult("module_reorder_failed", err.Error()), nil
+			return errorToolResultWriteFree("module_reorder_failed", err.Error()), nil
 		}
 		membership := map[pgtype.UUID]bool{}
 		for _, m := range trackModules {
@@ -781,10 +781,10 @@ func AcademyModulesReorderHandler(deps *ToolDeps) ToolHandler {
 		for i, raw := range a.ModuleIDs {
 			moduleID, err := scanUUID(raw)
 			if err != nil {
-				return errorToolResult("invalid_module_id", fmt.Sprintf("module_ids[%d] is not a valid UUID", i)), nil
+				return errorToolResultWriteFree("invalid_module_id", fmt.Sprintf("module_ids[%d] is not a valid UUID", i)), nil
 			}
 			if !membership[moduleID] {
-				return errorToolResult("module_not_in_track", fmt.Sprintf("module_ids[%d] does not belong to the track", i)), nil
+				return errorToolResultWriteFree("module_not_in_track", fmt.Sprintf("module_ids[%d] does not belong to the track", i)), nil
 			}
 			ids[i] = moduleID
 		}
@@ -809,17 +809,17 @@ type academyModulesDeleteArgs struct {
 func AcademyModulesDeleteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Academy == nil {
-			return errorToolResult("academy_unavailable", "academy store is not configured"), nil
+			return errorToolResultWriteFree("academy_unavailable", "academy store is not configured"), nil
 		}
 
 		var a academyModulesDeleteArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		moduleID, err := scanUUID(a.ModuleID)
 		if err != nil {
-			return errorToolResult("invalid_module_id", "module_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_module_id", "module_id is not a valid UUID"), nil
 		}
 
 		// The academy_lessons module FK is ON DELETE CASCADE — an unguarded
@@ -828,7 +828,7 @@ func AcademyModulesDeleteHandler(deps *ToolDeps) ToolHandler {
 		// delete the lessons first.
 		lessons, err := deps.Academy.ListLessons(ctx)
 		if err != nil {
-			return errorToolResult("module_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("module_delete_failed", err.Error()), nil
 		}
 		lessonCount := 0
 		for _, l := range lessons {
@@ -837,11 +837,11 @@ func AcademyModulesDeleteHandler(deps *ToolDeps) ToolHandler {
 			}
 		}
 		if lessonCount > 0 {
-			return errorToolResult("module_not_empty", fmt.Sprintf("module still contains %d lesson(s) — move or delete them first", lessonCount)), nil
+			return errorToolResultWriteFree("module_not_empty", fmt.Sprintf("module still contains %d lesson(s) — move or delete them first", lessonCount)), nil
 		}
 
 		if err := deps.Academy.DeleteModule(ctx, moduleID); err != nil {
-			return errorToolResult("module_delete_failed", err.Error()), nil
+			return errorToolResultWriteFree("module_delete_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"deleted": true, "module_id": a.ModuleID}), nil

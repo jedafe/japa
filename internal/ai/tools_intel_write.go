@@ -52,30 +52,30 @@ type intelExtractExternalArgs struct {
 func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.IntelExtractionWriter == nil || deps.IntelQuerier == nil {
-			return errorToolResult("intel_unavailable", "intel extraction store is not configured"), nil
+			return errorToolResultWriteFree("intel_unavailable", "intel extraction store is not configured"), nil
 		}
 
 		var a intelExtractExternalArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.RecordID == "" {
-			return errorToolResult("missing_record_id", "record_id is required"), nil
+			return errorToolResultWriteFree("missing_record_id", "record_id is required"), nil
 		}
 
 		recordID, err := scanUUID(a.RecordID)
 		if err != nil {
-			return errorToolResult("invalid_record_id", "record_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_record_id", "record_id is not a valid UUID"), nil
 		}
 
 		if len(a.Extracted) == 0 {
-			return errorToolResult("missing_extracted", "extracted is required and must be a non-empty object of {field: {value, confidence, evidence}} triples"), nil
+			return errorToolResultWriteFree("missing_extracted", "extracted is required and must be a non-empty object of {field: {value, confidence, evidence}} triples"), nil
 		}
 
 		identity := strings.TrimSpace(a.ExternalExtractor)
 		if len(identity) > intelExtractExternalMaxExtractorLen {
-			return errorToolResult("invalid_external_extractor", fmt.Sprintf("external_extractor must be at most %d characters", intelExtractExternalMaxExtractorLen)), nil
+			return errorToolResultWriteFree("invalid_external_extractor", fmt.Sprintf("external_extractor must be at most %d characters", intelExtractExternalMaxExtractorLen)), nil
 		}
 
 		// Parse strict — flat non-triple shapes reject here with guidance.
@@ -85,7 +85,7 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if len(submitted) > intelExtractExternalMaxFields {
-			return errorToolResult("extraction_validation_failed", fmt.Sprintf("extracted carries %d fields; the maximum is %d", len(submitted), intelExtractExternalMaxFields)), nil
+			return errorToolResultWriteFree("extraction_validation_failed", fmt.Sprintf("extracted carries %d fields; the maximum is %d", len(submitted), intelExtractExternalMaxFields)), nil
 		}
 
 		// Load the record for its entity_type — validation is a pure function
@@ -94,12 +94,12 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 		// between this read and the write.
 		record, err := deps.IntelQuerier.GetIntelRecord(ctx, recordID)
 		if err != nil {
-			return errorToolResult("intel_record_not_found", "intel record not found"), nil
+			return errorToolResultWriteFree("intel_record_not_found", "intel record not found"), nil
 		}
 
 		schema, ok := schemas.ForEntityType(record.EntityType)
 		if !ok {
-			return errorToolResult("extraction_schema_not_found", fmt.Sprintf("no extraction schema registered for entity type %q — unvalidated extraction is never persisted", record.EntityType)), nil
+			return errorToolResultWriteFree("extraction_schema_not_found", fmt.Sprintf("no extraction schema registered for entity type %q — unvalidated extraction is never persisted", record.EntityType)), nil
 		}
 
 		cleaned, validationErrs := extriple.ValidateExternal(submitted, schema)
@@ -110,14 +110,14 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 		updated, err := deps.IntelExtractionWriter.ApplyExternalExtraction(ctx, recordID, userID, cleaned, identity)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return errorToolResult("intel_record_not_found", "intel record not found"), nil
+				return errorToolResultWriteFree("intel_record_not_found", "intel record not found"), nil
 			}
 
 			if errors.Is(err, intelstores.ErrIntelRecordTerminal) {
-				return errorToolResult("intel_record_terminal", fmt.Sprintf("extraction is pre-review data — the record status %q is outside the pre-review set; only review_required, extracted, and deduped records are valid targets", record.Status)), nil
+				return errorToolResultWriteFree("intel_record_terminal", fmt.Sprintf("extraction is pre-review data — the record status %q is outside the pre-review set; only review_required, extracted, and deduped records are valid targets", record.Status)), nil
 			}
 
-			return errorToolResult("extraction_write_failed", fmt.Sprintf("failed to apply extraction: %v", err)), nil
+			return errorToolResultWriteFree("extraction_write_failed", fmt.Sprintf("failed to apply extraction: %v", err)), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -149,13 +149,14 @@ func validationFailedResult(errs []extriple.ValidationError) *ToolResult {
 	// Standard tool error shape ({"error","code"}) plus the per-field detail
 	// the submitting agent reads to correct and resubmit.
 	payload, _ := json.Marshal(map[string]any{
-		"error":  "extraction failed schema validation — correct the fields and resubmit as a new logical operation (fresh client_operation_id when idempotency keys are used)",
+		"error":  "extraction failed schema validation — correct the fields and resubmit; the failure is write-free, so the operation key was released and a same-key retry re-executes",
 		"code":   "extraction_validation_failed",
 		"fields": fields,
 	})
 
 	return &ToolResult{
-		Status:  ToolCallStatusError,
-		Content: string(payload),
+		Status:              ToolCallStatusError,
+		Content:             string(payload),
+		ReleaseOperationKey: true,
 	}
 }
