@@ -981,8 +981,11 @@ func (h *Handlers) CreateSpace(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// BUG-004: parent_id must resolve to a primary (country/state/city)
-		// space — the same rule applied to parent_space_ids below.
-		parent, err := h.Service.GetSpace(r.Context(), parentID)
+		// space — the same rule applied to parent_space_ids below. Strong
+		// read (§103 validation-read consistency, lane and REST alike): an
+		// API client chaining parent-then-child creation within milliseconds
+		// must not hit a replica-lagged invalid_parent false negative.
+		parent, err := h.Service.GetSpaceStrong(r.Context(), parentID)
 		if err != nil {
 			errpkg.WriteError(w, http.StatusBadRequest, "invalid_parent", "Parent space not found")
 			return
@@ -1012,7 +1015,7 @@ func (h *Handlers) CreateSpace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		parent, err := h.Service.GetSpace(r.Context(), psid)
+		parent, err := h.Service.GetSpaceStrong(r.Context(), psid)
 		if err != nil {
 			handleServiceError(w, err)
 			return
