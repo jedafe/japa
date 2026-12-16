@@ -81,6 +81,9 @@ type JCEComparisonResult struct {
 	Status     string      `json:"status"`
 	Depth      string      `json:"depth"`
 	SpaceID    pgtype.UUID `json:"space_id"`
+	// TypeID is the comparison type the content was created against — see
+	// CreateComparisonResult.TypeID.
+	TypeID pgtype.UUID `json:"type_id"`
 }
 
 // JCEComparison is the assembled detail view for the JCE API.
@@ -313,7 +316,6 @@ func (s *Service) createJCEContentAndMetadata(
 
 	return contentRow, metadata, nil
 }
-
 
 // modalItemGeoSpace returns the most common valid geo space across the
 // comparison's items. Ties and empty input yield an invalid UUID so the
@@ -548,140 +550,229 @@ func (s *Service) CreateJCEComparison(ctx context.Context, userID pgtype.UUID, i
 	input.Dimensions = dedupeStringDimensions(input.Dimensions)
 
 	result, err := db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (JCEComparisonResult, error) {
-		contentRow, metadata, err := s.createJCEContentAndMetadata(ctx, q, userID, input)
+		return s.createJCEComparisonQ(ctx, q, userID, input, typeCfg, autoFields)
+	})
+	if err != nil {
+		return JCEComparisonResult{}, err
+	}
+
+	s.recordDailyComparison(ctx, userID)
+
+	return result, nil
+}
+
+// createJCEComparisonQ is the transaction-composable core of
+// CreateJCEComparison: content row + metadata + items + dimensions through
+// the caller's querier, so a new comparison type can commit in the same
+// transaction as the comparison that uses it. input.TypeID must already
+// name the type — pre-resolved, or the just-inserted row inside the
+// composition.
+func (s *Service) createJCEComparisonQ(ctx context.Context, q *gen.Queries, userID pgtype.UUID, input CreateJCEComparisonInput, typeCfg jceTypeConfig, autoFields []dimensionField) (JCEComparisonResult, error) {
+	contentRow, metadata, err := s.createJCEContentAndMetadata(ctx, q, userID, input)
+	if err != nil {
+		return JCEComparisonResult{}, err
+	}
+
+	for i, item := range input.Items {
+		resolved, err := s.resolveItemRef(ctx, item)
 		if err != nil {
-			return JCEComparisonResult{}, err
+			return JCEComparisonResult{}, fmt.Errorf("resolving item ref %d: %w", i, err)
 		}
 
-		for i, item := range input.Items {
-			resolved, err := s.resolveItemRef(ctx, item)
-			if err != nil {
-				return JCEComparisonResult{}, fmt.Errorf("resolving item ref %d: %w", i, err)
+		// Validate item_ref against the comparison type configuration.
+		if resolved != nil {
+			refType := resolved.Type
+			if input.TypeID.Valid && len(typeCfg.ItemRefTypes) > 0 && !sliceContains(typeCfg.ItemRefTypes, refType) {
+				return JCEComparisonResult{}, fmt.Errorf("%w: item_ref type %q is not allowed for this comparison type", errpkg.ErrInvalid, refType)
 			}
 
-			// Validate item_ref against the comparison type configuration.
-			if resolved != nil {
-				refType := resolved.Type
-				if input.TypeID.Valid && len(typeCfg.ItemRefTypes) > 0 && !sliceContains(typeCfg.ItemRefTypes, refType) {
-					return JCEComparisonResult{}, fmt.Errorf("%w: item_ref type %q is not allowed for this comparison type", errpkg.ErrInvalid, refType)
+			if refType == "comparison" {
+				// feature.jce.nested_items (§30): nested item refs are an
+				// opt-in sub-feature — the flag gates them globally before
+				// the per-type AllowNestedComparisons check.
+				if !s.flagOn(ctx, "feature.jce.nested_items") {
+					return JCEComparisonResult{}, fmt.Errorf("%w: nested comparisons are disabled", ErrNestedNotAllowed)
 				}
 
-				if refType == "comparison" {
-					// feature.jce.nested_items (§30): nested item refs are an
-					// opt-in sub-feature — the flag gates them globally before
-					// the per-type AllowNestedComparisons check.
-					if !s.flagOn(ctx, "feature.jce.nested_items") {
-						return JCEComparisonResult{}, fmt.Errorf("%w: nested comparisons are disabled", ErrNestedNotAllowed)
-					}
+				if !typeCfg.AllowNestedComparisons {
+					return JCEComparisonResult{}, fmt.Errorf("%w: nested comparisons are not enabled for this type", ErrNestedNotAllowed)
+				}
 
-					if !typeCfg.AllowNestedComparisons {
-						return JCEComparisonResult{}, fmt.Errorf("%w: nested comparisons are not enabled for this type", ErrNestedNotAllowed)
-					}
-
-					if len(typeCfg.AllowedNestedTypes) > 0 {
-						nestedSlug, _ := resolved.Metadata["type_slug"].(string)
-						if !sliceContains(typeCfg.AllowedNestedTypes, nestedSlug) {
-							return JCEComparisonResult{}, fmt.Errorf("%w: nested comparison type %q is not allowed", ErrNestedNotAllowed, nestedSlug)
-						}
+				if len(typeCfg.AllowedNestedTypes) > 0 {
+					nestedSlug, _ := resolved.Metadata["type_slug"].(string)
+					if !sliceContains(typeCfg.AllowedNestedTypes, nestedSlug) {
+						return JCEComparisonResult{}, fmt.Errorf("%w: nested comparison type %q is not allowed", ErrNestedNotAllowed, nestedSlug)
 					}
 				}
 			}
+		}
 
-			title := item.Title
-			if title == "" && resolved != nil {
-				title = resolved.Title
-			}
+		title := item.Title
+		if title == "" && resolved != nil {
+			title = resolved.Title
+		}
 
-			if title == "" {
+		if title == "" {
+			continue
+		}
+
+		desc := toNullableString(item.Description)
+		if desc == nil && resolved != nil && resolved.Description != "" {
+			desc = &resolved.Description
+		}
+
+		itemTypeID := item.TypeID
+		if !itemTypeID.Valid && input.TypeID.Valid {
+			itemTypeID = input.TypeID
+		}
+
+		_, ierr := q.CreateComparisonItem(ctx, gen.CreateComparisonItemParams{
+			ContentID: contentRow.ID,
+
+			TypeID:      itemTypeID,
+			Title:       title,
+			Description: desc,
+			ImageID:     item.ImageID,
+			GeoSpaceID:  item.GeoSpaceID,
+			Position:    toInt32(i),
+			ItemRef:     item.ItemRef,
+		})
+		if ierr != nil {
+			return JCEComparisonResult{}, fmt.Errorf("creating comparison item %d: %w", i, ierr)
+		}
+	}
+
+	if autoFields != nil {
+		for i, f := range autoFields {
+			if f.Key == "" {
 				continue
 			}
 
-			desc := toNullableString(item.Description)
-			if desc == nil && resolved != nil && resolved.Description != "" {
-				desc = &resolved.Description
+			dimType := fieldToDimensionType(f.FieldType, f.Options)
+			if dimType == "" {
+				// Non-comparable composite (§80 Wiki Topic Pages — a
+				// price_parts field with no usable primary_part).
+				continue
 			}
 
-			itemTypeID := item.TypeID
-			if !itemTypeID.Valid && input.TypeID.Valid {
-				itemTypeID = input.TypeID
-			}
-
-			_, ierr := q.CreateComparisonItem(ctx, gen.CreateComparisonItemParams{
+			_, derr := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
 				ContentID: contentRow.ID,
 
-				TypeID:      itemTypeID,
-				Title:       title,
-				Description: desc,
-				ImageID:     item.ImageID,
-				GeoSpaceID:  item.GeoSpaceID,
-				Position:    toInt32(i),
-				ItemRef:     item.ItemRef,
+				TypeID:        input.TypeID,
+				Label:         f.Label,
+				DimensionType: dimType,
+				Position:      toInt32(i),
+				// §30 Sub-spec 5: link the dimension to its source field so
+				// matrix cells can hydrate from entity field values.
+				SourceFieldID: f.ID,
 			})
-			if ierr != nil {
-				return JCEComparisonResult{}, fmt.Errorf("creating comparison item %d: %w", i, ierr)
+			if derr != nil {
+				return JCEComparisonResult{}, fmt.Errorf("auto-creating dimension %d: %w", i, derr)
 			}
 		}
-
-		if autoFields != nil {
-			for i, f := range autoFields {
-				if f.Key == "" {
-					continue
-				}
-
-				dimType := fieldToDimensionType(f.FieldType, f.Options)
-				if dimType == "" {
-					// Non-comparable composite (§80 Wiki Topic Pages — a
-					// price_parts field with no usable primary_part).
-					continue
-				}
-
-				_, derr := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
-					ContentID: contentRow.ID,
-
-					TypeID:        input.TypeID,
-					Label:         f.Label,
-					DimensionType: dimType,
-					Position:      toInt32(i),
-					// §30 Sub-spec 5: link the dimension to its source field so
-					// matrix cells can hydrate from entity field values.
-					SourceFieldID: f.ID,
-				})
-				if derr != nil {
-					return JCEComparisonResult{}, fmt.Errorf("auto-creating dimension %d: %w", i, derr)
-				}
+	} else {
+		for i, label := range input.Dimensions {
+			if label == "" {
+				continue
 			}
-		} else {
-			for i, label := range input.Dimensions {
-				if label == "" {
-					continue
-				}
 
-				_, derr := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
-					ContentID: contentRow.ID,
+			_, derr := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
+				ContentID: contentRow.ID,
 
-					TypeID:        input.TypeID,
-					Label:         label,
-					DimensionType: DimensionTypeText,
-					Position:      toInt32(i),
-					SourceFieldID: pgtype.UUID{},
-				})
-				if derr != nil {
-					return JCEComparisonResult{}, fmt.Errorf("creating comparison dimension %d: %w", i, derr)
-				}
+				TypeID:        input.TypeID,
+				Label:         label,
+				DimensionType: DimensionTypeText,
+				Position:      toInt32(i),
+				SourceFieldID: pgtype.UUID{},
+			})
+			if derr != nil {
+				return JCEComparisonResult{}, fmt.Errorf("creating comparison dimension %d: %w", i, derr)
 			}
 		}
+	}
 
-		return JCEComparisonResult{
-			ID: contentRow.ID,
+	return JCEComparisonResult{
+		ID: contentRow.ID,
 
-			AuthorID:   contentRow.AuthorID,
-			Title:      contentRow.Title,
-			Slug:       contentRow.Slug,
-			Visibility: contentRow.Visibility,
-			Status:     contentRow.Status,
-			Depth:      metadata.Depth,
-			SpaceID:    contentRow.SpaceID,
-		}, nil
+		AuthorID:   contentRow.AuthorID,
+		Title:      contentRow.Title,
+		Slug:       contentRow.Slug,
+		Visibility: contentRow.Visibility,
+		Status:     contentRow.Status,
+		Depth:      metadata.Depth,
+		SpaceID:    contentRow.SpaceID,
+		TypeID:     input.TypeID,
+	}, nil
+}
+
+// CreateJCEComparisonWithType creates a new comparison type and a JCE
+// comparison of it in a single writer transaction — committing them
+// separately orphans an empty type behind an error result when the
+// comparison write fails. New types have no dimension-pool bindings yet,
+// so field_ids/group_ids dimension sources are rejected as a client error;
+// explicit dimensions and items compose fully.
+func (s *Service) CreateJCEComparisonWithType(ctx context.Context, userID pgtype.UUID, typeInput CreateComparisonTypeInput, input CreateJCEComparisonInput) (JCEComparisonResult, error) {
+	if typeInput.Name == "" {
+		return JCEComparisonResult{}, errors.New("name is required")
+	}
+
+	if typeInput.Slug == "" {
+		return JCEComparisonResult{}, errors.New("slug is required")
+	}
+
+	if typeInput.ItemLabel == "" {
+		typeInput.ItemLabel = "Item"
+	}
+
+	if len(input.FieldIDs) > 0 || len(input.GroupIDs) > 0 {
+		return JCEComparisonResult{}, fmt.Errorf("%w: field_ids/group_ids require an existing comparison type", errpkg.ErrInvalid)
+	}
+
+	description, icon, typeConfig, err := prepComparisonTypeConfig(typeInput)
+	if err != nil {
+		return JCEComparisonResult{}, err
+	}
+
+	typeCfg, err := parseJCETypeConfig(typeConfig)
+	if err != nil {
+		return JCEComparisonResult{}, fmt.Errorf("parsing comparison type config: %w", err)
+	}
+
+	if typeCfg.MaxItemCount > 0 && len(input.Items) > typeCfg.MaxItemCount {
+		return JCEComparisonResult{}, fmt.Errorf("%w: too many items (max %d)", errpkg.ErrInvalid, typeCfg.MaxItemCount)
+	}
+
+	// Auto-dimensions from the type's default field group — the same
+	// fallback CreateJCEComparison runs for an existing type.
+	var autoFields []dimensionField
+
+	if len(input.Dimensions) == 0 && typeInput.FieldGroupID.Valid {
+		fields, ferr := s.cfSvc.ListFieldsByGroup(ctx, typeInput.FieldGroupID)
+		if ferr != nil {
+			return JCEComparisonResult{}, fmt.Errorf("listing field-group fields: %w", ferr)
+		}
+
+		autoFields = dimensionFieldsFromGroup(filterFieldsByConfigSections(fields, typeConfig))
+	}
+
+	// Enforce the per-tier daily creation quota
+	// (jce.comparisons.max_per_day.{tier}) before persisting.
+	if err := s.checkDailyComparisonLimit(ctx, userID); err != nil {
+		return JCEComparisonResult{}, err
+	}
+
+	input.Items = dedupeJCEItemInputs(input.Items)
+	input.Dimensions = dedupeStringDimensions(input.Dimensions)
+
+	result, err := db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (JCEComparisonResult, error) {
+		typeRow, err := s.createComparisonTypeQ(ctx, q, typeInput, description, icon, typeConfig)
+		if err != nil {
+			return JCEComparisonResult{}, fmt.Errorf("creating comparison type: %w", err)
+		}
+
+		input.TypeID = typeRow.ID
+
+		return s.createJCEComparisonQ(ctx, q, userID, input, typeCfg, autoFields)
 	})
 	if err != nil {
 		return JCEComparisonResult{}, err

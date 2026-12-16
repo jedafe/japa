@@ -1831,13 +1831,16 @@ func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceS
 
 	input.Content = normalizedContent
 
+	var binding *lazyPageBinding
+
 	page, err := s.store.GetWikiPageBySlug(ctx, spaceSlug, pageSlug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// §80 lazy pages: the first prose submission materializes
-			// the row (bound to the resolved page template or category
-			// stub), then the revision attaches normally.
-			page, err = s.materializeLazyPage(ctx, spaceID, spaceSlug, spaceName, userID, pageSlug)
+			// the row. Only the binding resolves here — materialization
+			// itself moves inside the revision transaction so a failed
+			// submit never leaves an empty committed page row behind.
+			binding, err = s.resolveLazyPageBinding(ctx, spaceID, spaceName, pageSlug)
 		}
 
 		if err != nil {
@@ -1853,7 +1856,14 @@ func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceS
 
 	// B6: acquire the per-user-per-page edit lock. SET NX EX 5m.
 	// Platform-scoped per Rule 4 (VALKEY-004): jc:wiki_edit_lock:{page_id}:{user_id}
-	lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", page.ID.String(), userID.String())
+	lockPageKey := page.ID.String()
+	if binding != nil {
+		// Lazy page — no row id exists yet; key the lock on the slug pair
+		// so concurrent first submissions still serialize per user.
+		lockPageKey = spaceSlug + "/" + pageSlug
+	}
+
+	lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", lockPageKey, userID.String())
 	if s.vk != nil {
 		acquired, lerr := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
 		if lerr != nil {
@@ -1872,7 +1882,20 @@ func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceS
 
 	// Content-only path — structured field ops submitted alongside prose are
 	// routed through SubmitFieldOps (§80 community field ops).
-	revID, err := s.store.SubmitRevision(ctx, page.ID, userID, "content", input.Content, nil, input.Summary, nil, pgtype.UUID{})
+	//
+	// Materialization, revision insert, and the super-admin approval commit
+	// in one writer transaction: a failure after any of them as separate
+	// commits would error the result with partial state committed (an empty
+	// materialized page, or a pending revision the caller believes failed),
+	// and a retry would double-submit.
+	var materialize materializePageFunc
+	if binding != nil {
+		materialize = func(ctx context.Context, q *gen.Queries) (pgtype.UUID, error) {
+			return s.materializePageTx(ctx, q, spaceID, userID, spaceSlug, binding)
+		}
+	}
+
+	revID, pageID, err := s.submitRevisionAtomic(ctx, page.ID, materialize, userID, input.Content, input.Summary, superAdmin)
 	if err != nil {
 		if errors.Is(err, ErrDuplicateContent) {
 			return "", pgtype.UUID{}, false, ErrDuplicateContent
@@ -1881,98 +1904,136 @@ func (s *Service) SubmitRevision(ctx context.Context, userID pgtype.UUID, spaceS
 		return "", pgtype.UUID{}, false, fmt.Errorf("wiki: submit: %w", err)
 	}
 
-	if !superAdmin {
-		return revID.String(), page.ID, false, nil
+	if superAdmin {
+		// Approval is what makes prose public — fire the same post-commit
+		// lifecycle hook the store-boundary approval path fires.
+		s.onPageLifecycle(ctx, pageID)
 	}
 
-	// §80 Super-Admin Direct Publish: approve in-line — the same status
-	// flip the reviewer path runs, so the row stays as the audit record.
-	// Store.ApproveRevisionByID runs the UPDATE on the writer — going
-	// through Service.ApproveRevisionByID would read the just-inserted
-	// row back from the replica and race replication lag (the ops path
-	// avoids this by approving inside a writer transaction).
-	if _, err := s.store.ApproveRevisionByID(ctx, revID, userID, "auto-approved (super_admin)"); err != nil {
-		return revID.String(), page.ID, false, fmt.Errorf("wiki: submit: auto-approve: %w", err)
-	}
-
-	return revID.String(), page.ID, true, nil
+	return revID.String(), pageID, superAdmin, nil
 }
 
-// materializeLazyPage creates the wiki_pages row for a lazy page (§80):
-// the slug must resolve to a page template or a category stub on the
-// space's type — unresolved slugs keep returning pgx.ErrNoRows. Templates
-// win on a slug collision (same precedence as getLazyPage). Returns the
-// synthesized page for callers that need the row id (revision attach,
-// edit lock).
-func (s *Service) materializeLazyPage(ctx context.Context, spaceID pgtype.UUID, spaceSlug, spaceName string, createdBy pgtype.UUID, pageSlug string) (WikiPageWithSpace, error) {
-	// Deliberately no WikiPageRowExists check here (unlike GetWikiPage's
-	// lazy-render guard): an inactive row still occupies the partial unique
-	// index, so createPageBound returns ErrPageExists → re-resolve → 404 —
-	// deactivated pages stay dead; a soft-deleted row is outside the index
-	// (migration 000744), so its slug is legitimately re-creatable. The
-	// asymmetry is intended — do not "fix" it by gating on row existence.
+// submitRevisionAtomic inserts the pending revision and — for super-admins
+// — the in-line approval inside a single writer transaction (§80
+// Super-Admin Direct Publish: the same status flip the reviewer path runs,
+// so the row stays as the audit record). Approving through
+// Service.ApproveRevisionByID would read the just-inserted row back from
+// the replica and race replication lag.
+func (s *Service) submitRevisionAtomic(ctx context.Context, pageID pgtype.UUID, materialize materializePageFunc, userID pgtype.UUID, content []byte, summary string, approve bool) (pgtype.UUID, pgtype.UUID, error) {
+	tx, err := s.store.BeginTx(ctx)
+	if err != nil {
+		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	q := s.store.write.WithTx(tx)
+
+	if materialize != nil {
+		// §80 lazy pages: materialize inside the revision transaction —
+		// a failed submit rolls the empty page row back with it.
+		pageID, err = materialize(ctx, q)
+		if err != nil {
+			return pgtype.UUID{}, pgtype.UUID{}, err
+		}
+	}
+
+	revID, err := s.store.insertRevision(ctx, q, pageID, userID, "content", content, nil, summary, nil, pgtype.UUID{}, false, "", "")
+	if err != nil {
+		return pgtype.UUID{}, pgtype.UUID{}, err
+	}
+
+	if approve {
+		if _, err := s.store.ApproveRevisionTx(ctx, tx, revID, userID, "auto-approved (super_admin)"); err != nil {
+			return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("auto-approve: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("commit: %w", err)
+	}
+
+	return revID, pageID, nil
+}
+
+// lazyPageBinding carries the resolved template/category binding for a
+// lazy page (§80) — everything materialization needs, resolved by reads
+// before the write transaction opens so the tx itself holds only writes.
+type lazyPageBinding struct {
+	slug     string
+	title    string
+	category string
+	tmplID   pgtype.UUID
+	groupID  pgtype.UUID
+	position int32
+}
+
+// resolveLazyPageBinding resolves the template or category stub a lazy
+// page slug binds to — the read half of materializeLazyPage, split out so
+// submit paths can compose materialization with the revision insert in
+// one writer transaction. Templates win on a slug collision (same
+// precedence as getLazyPage). Returns pgx.ErrNoRows when the slug matches
+// neither.
+func (s *Service) resolveLazyPageBinding(ctx context.Context, spaceID pgtype.UUID, spaceName, pageSlug string) (*lazyPageBinding, error) {
 	tmpl, err := s.store.GetPageTemplateBySlug(ctx, spaceID, pageSlug)
 	if err == nil {
-		title := substituteTemplateLabel(tmpl.Label, spaceName)
-		return s.createLazyBoundPage(ctx, spaceID, spaceSlug, spaceName, createdBy,
-			pageSlug, title, tmpl.CategoryToken, tmpl.ID, tmpl.FieldGroupID, tmpl.Position)
+		return &lazyPageBinding{
+			slug:     pageSlug,
+			title:    substituteTemplateLabel(tmpl.Label, spaceName),
+			category: tmpl.CategoryToken,
+			tmplID:   tmpl.ID,
+			groupID:  tmpl.FieldGroupID,
+			position: tmpl.Position,
+		}, nil
 	}
 
 	if !errors.Is(err, ErrWikiPageTemplateNotFound) {
-		return WikiPageWithSpace{}, fmt.Errorf("wiki: materialize page: resolve template: %w", err)
+		return nil, fmt.Errorf("wiki: materialize page: resolve template: %w", err)
 	}
 
 	// Category stub: binds the category token/group, no page_template_id.
 	cat, cerr := s.store.GetCategoryForSpace(ctx, spaceID, pageSlug)
 	if cerr != nil {
 		if errors.Is(cerr, ErrWikiCategoryNotFound) {
-			return WikiPageWithSpace{}, pgx.ErrNoRows
+			return nil, pgx.ErrNoRows
 		}
 
-		return WikiPageWithSpace{}, fmt.Errorf("wiki: materialize page: resolve category: %w", cerr)
+		return nil, fmt.Errorf("wiki: materialize page: resolve category: %w", cerr)
 	}
 
-	title := substituteTemplateLabel(cat.Label, spaceName)
-
-	return s.createLazyBoundPage(ctx, spaceID, spaceSlug, spaceName, createdBy,
-		cat.Slug, title, cat.Category, pgtype.UUID{}, cat.FieldGroupID, cat.Position)
+	return &lazyPageBinding{
+		slug:     cat.Slug,
+		title:    substituteTemplateLabel(cat.Label, spaceName),
+		category: cat.Category,
+		groupID:  cat.FieldGroupID,
+		position: cat.Position,
+	}, nil
 }
 
-// createLazyBoundPage is the shared create-race tail of
-// materializeLazyPage — ErrPageExists means a concurrent first submission
-// won the unique index; re-resolve the row and return it.
-func (s *Service) createLazyBoundPage(ctx context.Context, spaceID pgtype.UUID, spaceSlug, spaceName string, createdBy pgtype.UUID, slug, title, category string, tmplID, groupID pgtype.UUID, position int32) (WikiPageWithSpace, error) {
-	pageID, err := s.store.createPageBound(ctx, s.store.write, spaceID, createdBy, slug, title, category, tmplID, groupID, position)
-	if err != nil {
-		if errors.Is(err, ErrPageExists) {
-			// Concurrent first submission lost the create race — the page
-			// row exists now; re-resolve and continue.
-			page, rerr := s.store.GetWikiPageBySlug(ctx, spaceSlug, slug)
-			if rerr != nil {
-				return WikiPageWithSpace{}, pgx.ErrNoRows
-			}
-
-			return page, nil
-		}
-
-		return WikiPageWithSpace{}, fmt.Errorf("wiki: materialize page: %w", err)
+// materializePageTx creates the lazy page's wiki_pages row inside the
+// caller's transaction. A concurrent first submission that wins the
+// create race is re-resolved inside the same transaction — the write pool
+// sees the winner's committed row without crossing a replication lag
+// boundary, so the composition never aborts on a benign race.
+func (s *Service) materializePageTx(ctx context.Context, q *gen.Queries, spaceID, createdBy pgtype.UUID, spaceSlug string, binding *lazyPageBinding) (pgtype.UUID, error) {
+	pageID, err := s.store.createPageBound(ctx, q, spaceID, createdBy, binding.slug, binding.title, binding.category, binding.tmplID, binding.groupID, binding.position)
+	if err == nil {
+		return pageID, nil
 	}
 
-	return WikiPageWithSpace{
-		WikiPage: WikiPage{
-			ID:             pageID,
-			SpaceID:        spaceID,
-			Slug:           slug,
-			Title:          title,
-			Category:       category,
-			IsActive:       true,
-			PageTemplateID: tmplID,
-			FieldGroupID:   groupID,
-			Position:       position,
-		},
+	if !errors.Is(err, ErrPageExists) {
+		return pgtype.UUID{}, fmt.Errorf("wiki: materialize page: %w", err)
+	}
+
+	// Lost the create race — re-resolve the winner's row inside this tx.
+	r, rerr := q.GetWikiPageBySlug(ctx, gen.GetWikiPageBySlugParams{
 		SpaceSlug: spaceSlug,
-		SpaceName: spaceName,
-	}, nil
+		PageSlug:  binding.slug,
+	})
+	if rerr != nil {
+		return pgtype.UUID{}, fmt.Errorf("wiki: materialize page: re-resolve after race: %w", rerr)
+	}
+
+	return r.ID, nil
 }
 
 // canonicalizePageInput trims and validates the create payload: slug must
@@ -2086,7 +2147,34 @@ func (s *Service) CreatePageWithRevision(ctx context.Context, userID pgtype.UUID
 		position = *input.Position
 	}
 
-	pageID, revID, err := s.store.CreatePageWithRevision(ctx, spaceID, userID, slug, title, category, normalizedContent, input.Summary, tmplID, tmplGroupID, position)
+	superAdmin := s.isSuperAdmin(ctx, userID)
+
+	if !superAdmin {
+		pageID, revID, err := s.store.CreatePageWithRevision(ctx, spaceID, userID, slug, title, category, normalizedContent, input.Summary, tmplID, tmplGroupID, position)
+		if err != nil {
+			if errors.Is(err, ErrPageExists) {
+				return "", "", "", false, ErrPageExists
+			}
+
+			return "", "", "", false, fmt.Errorf("wiki: create page: %w", err)
+		}
+
+		// Pending pages mint no thread — the anchor lands on first
+		// approval (ApproveRevisionByID) once the page is public.
+		return pageID.String(), revID.String(), slug, false, nil
+	}
+
+	// §80 Super-Admin Direct Publish: create + approve commit in one
+	// transaction — a post-commit approval failure would otherwise error
+	// the result with the page and revision already committed, and a
+	// retry would hit ErrPageExists against its own half-finished write.
+	tx, err := s.store.BeginTx(ctx)
+	if err != nil {
+		return "", "", "", false, fmt.Errorf("wiki: create page: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	pageID, revID, err := s.store.createPageWithRevisionTx(ctx, s.store.write.WithTx(tx), spaceID, userID, slug, title, category, normalizedContent, input.Summary, tmplID, tmplGroupID, position)
 	if err != nil {
 		if errors.Is(err, ErrPageExists) {
 			return "", "", "", false, ErrPageExists
@@ -2095,22 +2183,19 @@ func (s *Service) CreatePageWithRevision(ctx context.Context, userID pgtype.UUID
 		return "", "", "", false, fmt.Errorf("wiki: create page: %w", err)
 	}
 
-	if !s.isSuperAdmin(ctx, userID) {
-		// Pending pages mint no thread — the anchor lands on first
-		// approval (ApproveRevisionByID) once the page is public.
-		return pageID.String(), revID.String(), slug, false, nil
+	if _, err := s.store.ApproveRevisionTx(ctx, tx, revID, userID, "auto-approved (super_admin)"); err != nil {
+		return "", "", "", false, fmt.Errorf("wiki: create page: auto-approve: %w", err)
 	}
 
-	// §80 Super-Admin Direct Publish: approve in-line — the same status
-	// flip the reviewer path runs, so the page goes live immediately.
-	// Store.ApproveRevisionByID runs the UPDATE on the writer — the
-	// service-level variant reads the just-inserted revision back from
-	// the replica first and would race replication lag.
-	if _, err := s.store.ApproveRevisionByID(ctx, revID, userID, "auto-approved (super_admin)"); err != nil {
-		return pageID.String(), revID.String(), slug, false, fmt.Errorf("wiki: create page: auto-approve: %w", err)
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", "", false, fmt.Errorf("wiki: create page: commit: %w", err)
 	}
 
+	// Approval is what makes prose public — fire the same post-commit
+	// lifecycle hook the store-boundary approval path fires.
+	s.onPageLifecycle(ctx, pageID)
 	s.mintThreadAnchor(ctx, userID, pageID)
+
 	return pageID.String(), revID.String(), slug, true, nil
 }
 

@@ -812,7 +812,14 @@ func (s *Service) entityTypeCategories(ctx context.Context, spaceTypeID pgtype.U
 // parity); lazy materialization goes through createEntityPageBound which
 // also records the birth revision.
 func (s *Store) createEntityPageRow(ctx context.Context, kind string, entityID, createdBy pgtype.UUID, slug, title, category string, tmplID, groupID pgtype.UUID) (pgtype.UUID, error) {
-	row, err := s.write.CreateEntityWikiPage(ctx, gen.CreateEntityWikiPageParams{
+	return s.createEntityPageRowQ(ctx, s.write, kind, entityID, createdBy, slug, title, category, tmplID, groupID)
+}
+
+// createEntityPageRowQ is the querier-scoped form of createEntityPageRow —
+// submit paths compose materialization with the revision insert inside one
+// writer transaction.
+func (s *Store) createEntityPageRowQ(ctx context.Context, q *gen.Queries, kind string, entityID, createdBy pgtype.UUID, slug, title, category string, tmplID, groupID pgtype.UUID) (pgtype.UUID, error) {
+	row, err := q.CreateEntityWikiPage(ctx, gen.CreateEntityWikiPageParams{
 		EntityType:     &kind,
 		EntityID:       entityID,
 		Slug:           slug,
@@ -847,6 +854,28 @@ func (s *Store) createEntityPageBound(ctx context.Context, kind string, entityID
 		ContentHash: &contentHash,
 	}); err != nil {
 		slog.Warn("wiki: entity page initial revision failed", "page_id", pageID.String(), "error", err)
+	}
+	return pageID, nil
+}
+
+// createEntityPageBoundQ is the transaction-composable form of
+// createEntityPageBound. Inside a caller's transaction the birth revision
+// cannot be warn-only — a failed insert poisons the transaction either
+// way, so it is a hard error here, which is also the more correct semantic
+// for a materialization record.
+func (s *Store) createEntityPageBoundQ(ctx context.Context, q *gen.Queries, kind string, entityID, createdBy pgtype.UUID, slug, title, category string, tmplID, groupID pgtype.UUID) (pgtype.UUID, error) {
+	pageID, err := s.createEntityPageRowQ(ctx, q, kind, entityID, createdBy, slug, title, category, tmplID, groupID)
+	if err != nil {
+		return pgtype.UUID{}, err
+	}
+	contentHash := revisionContentHash(nil, nil)
+	if _, err := q.InsertInitialWikiRevision(ctx, gen.InsertInitialWikiRevisionParams{
+		WikiPageID:  pageID,
+		Content:     nil,
+		SubmittedBy: createdBy,
+		ContentHash: &contentHash,
+	}); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("wiki: entity page birth revision: %w", err)
 	}
 	return pageID, nil
 }
@@ -889,14 +918,17 @@ func (s *Service) ensureEntityPage(ctx context.Context, userID pgtype.UUID, cfg 
 
 // SubmitEntityRevision mirrors SubmitRevision for entity-bound pages:
 // resolve type+entity, materialize the page when the slug is a known
-// template/category, attach the revision.
+// template/category, attach the revision. Materialization, insert, and
+// the super-admin approval commit in one writer transaction — as separate
+// commits a failure errors the result with partial state committed, and a
+// retry double-submits.
 func (s *Service) SubmitEntityRevision(ctx context.Context, userID pgtype.UUID, typeSlug, entityRef, pageSlug string, content json.RawMessage, summary string) (string, pgtype.UUID, bool, error) {
 	cfg, ref, err := s.resolveEntityTarget(ctx, typeSlug, entityRef)
 	if err != nil {
 		return "", pgtype.UUID{}, false, err
 	}
 
-	page, err := s.ensureEntityPage(ctx, userID, cfg, ref, typeSlug, pageSlug)
+	page, materialize, err := s.resolveEntityPageTarget(ctx, userID, cfg, ref, typeSlug, pageSlug)
 	if err != nil {
 		return "", pgtype.UUID{}, false, fmt.Errorf("wiki: entity submit: %w", err)
 	}
@@ -911,17 +943,61 @@ func (s *Service) SubmitEntityRevision(ctx context.Context, userID pgtype.UUID, 
 		return "", pgtype.UUID{}, false, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
-	revID, err := s.store.SubmitRevision(ctx, page.ID, userID, "content", normalized, nil, summary, nil, pgtype.UUID{})
+	revID, pageID, err := s.submitRevisionAtomic(ctx, page.ID, materialize, userID, normalized, summary, superAdmin)
 	if err != nil {
 		return "", pgtype.UUID{}, false, fmt.Errorf("wiki: entity submit: %w", err)
 	}
-	if !superAdmin {
-		return revID.String(), page.ID, false, nil
+
+	if superAdmin {
+		s.onPageLifecycle(ctx, pageID)
 	}
-	if _, err := s.store.ApproveRevisionByID(ctx, revID, userID, "auto-approved (super_admin)"); err != nil {
-		return revID.String(), page.ID, false, fmt.Errorf("wiki: entity submit: auto-approve: %w", err)
+
+	return revID.String(), pageID, superAdmin, nil
+}
+
+// resolveEntityPageTarget is the read-only front half of ensureEntityPage:
+// resolves the entity page row, or — for a lazy template/category slug —
+// the materialization closure the submit transaction runs. Same
+// canonicalization and ErrPageDeleted semantics as ensureEntityPage.
+func (s *Service) resolveEntityPageTarget(ctx context.Context, userID pgtype.UUID, cfg gen.GetWikiTypeConfigForKindRow, ref EntityRef, typeSlug, pageSlug string) (gen.GetEntityWikiPageRow, materializePageFunc, error) {
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return gen.GetEntityWikiPageRow{}, nil, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
 	}
-	return revID.String(), page.ID, true, nil
+
+	kind := ref.Kind
+	page, err := s.store.read.GetEntityWikiPage(ctx, gen.GetEntityWikiPageParams{
+		EntityType: &kind, EntityID: ref.ID, PageSlug: pageSlug,
+	})
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return page, nil, err
+	}
+
+	lazy, lerr := s.entityLazyPage(ctx, userID, cfg.SpaceTypeID, kind, typeSlug, ref, pageSlug)
+	if lerr != nil {
+		return page, nil, lerr
+	}
+
+	var groupID, tmplID pgtype.UUID
+	if lazy.FieldGroupID != nil {
+		_ = groupID.Scan(*lazy.FieldGroupID)
+	}
+
+	entityID := ref.ID
+	materialize := func(ctx context.Context, q *gen.Queries) (pgtype.UUID, error) {
+		pageID, err := s.store.createEntityPageBoundQ(ctx, q, kind, entityID, userID,
+			pageSlug, lazy.Title, lazy.Category, tmplID, groupID)
+		if errors.Is(err, ErrPageExists) {
+			// Unique-index hit with the read returning NoRows → an inactive
+			// or deleted row occupies the slug. Deleted rows release the
+			// slug via the partial index (000904), so this is a deactivated
+			// page — the same 410 the read path reports.
+			return pgtype.UUID{}, ErrPageDeleted
+		}
+		return pageID, err
+	}
+
+	return page, materialize, nil
 }
 
 // SubmitEntityPageFieldOps is the entity-bound counterpart of
@@ -941,7 +1017,7 @@ func (s *Service) SubmitEntityPageFieldOps(ctx context.Context, userID pgtype.UU
 		return "", false, err
 	}
 
-	page, err := s.ensureEntityPage(ctx, userID, cfg, ref, typeSlug, pageSlug)
+	page, materialize, err := s.resolveEntityPageTarget(ctx, userID, cfg, ref, typeSlug, pageSlug)
 	if err != nil {
 		return "", false, err
 	}
@@ -949,7 +1025,7 @@ func (s *Service) SubmitEntityPageFieldOps(ctx context.Context, userID pgtype.UU
 		return "", false, ErrPageLocked
 	}
 
-	return s.persistFieldOps(ctx, userID, page.ID, normBody, targetType, targetID, ops, summary, canManage)
+	return s.persistFieldOps(ctx, userID, page.ID, materialize, typeSlug+"/"+entityRef+"/"+pageSlug, normBody, targetType, targetID, ops, summary, canManage)
 }
 
 // resolveEntityTarget is the shared front-half of entity page reads and
@@ -1131,7 +1207,19 @@ func (s *Service) CreateEntityPageWithRevision(ctx context.Context, userID pgtyp
 		tmplGroupID = t.FieldGroupID
 	}
 
-	pageID, err := s.store.createEntityPageRow(ctx, kind, ref.ID, userID,
+	// Page row, initial revision, and the super-admin approval commit in
+	// one writer transaction — as separate commits a failure errors the
+	// result with the page (and possibly the revision) already committed,
+	// and a retry hits ErrPageExists against its own half-finished write.
+	tx, err := s.store.BeginTx(ctx)
+	if err != nil {
+		return "", "", "", false, fmt.Errorf("wiki: create entity page: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	q := s.store.write.WithTx(tx)
+
+	pageID, err := s.store.createEntityPageRowQ(ctx, q, kind, ref.ID, userID,
 		slug, title, category, tmplID, tmplGroupID)
 	if err != nil {
 		if errors.Is(err, ErrPageExists) {
@@ -1147,7 +1235,7 @@ func (s *Service) CreateEntityPageWithRevision(ctx context.Context, userID pgtyp
 	if input.Summary != "" {
 		summaryPtr = &input.Summary
 	}
-	revID, err := s.store.write.InsertInitialWikiRevision(ctx, gen.InsertInitialWikiRevisionParams{
+	revID, err := q.InsertInitialWikiRevision(ctx, gen.InsertInitialWikiRevisionParams{
 		WikiPageID:  pageID,
 		Content:     normalizedContent,
 		Summary:     summaryPtr,
@@ -1158,14 +1246,25 @@ func (s *Service) CreateEntityPageWithRevision(ctx context.Context, userID pgtyp
 		return "", "", "", false, fmt.Errorf("wiki: create entity page: revision: %w", err)
 	}
 
-	if !s.isSuperAdmin(ctx, userID) {
+	superAdmin := s.isSuperAdmin(ctx, userID)
+
+	if superAdmin {
+		if _, err := s.store.ApproveRevisionTx(ctx, tx, revID, userID, "auto-approved (super_admin)"); err != nil {
+			return "", "", "", false, fmt.Errorf("wiki: create entity page: auto-approve: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", "", false, fmt.Errorf("wiki: create entity page: commit: %w", err)
+	}
+
+	if !superAdmin {
 		// Pending pages mint no thread — the anchor lands on first
 		// approval (ApproveRevisionByID) once the page is public.
 		return pageID.String(), revID.String(), slug, false, nil
 	}
-	if _, err := s.store.ApproveRevisionByID(ctx, revID, userID, "auto-approved (super_admin)"); err != nil {
-		return pageID.String(), revID.String(), slug, false, fmt.Errorf("wiki: create entity page: auto-approve: %w", err)
-	}
+
+	s.onPageLifecycle(ctx, pageID)
 	s.mintThreadAnchor(ctx, userID, pageID)
 	return pageID.String(), revID.String(), slug, true, nil
 }

@@ -41,8 +41,9 @@ type stubComparisonService struct {
 	typeBySlug  map[string]gen.GetComparisonTypeBySlugRow
 	createdType gen.CreateComparisonTypeRow
 
-	createComparisonResult ComparisonCreateResult
-	createComparisonErr    error
+	createComparisonResult   ComparisonCreateResult
+	createComparisonErr      error
+	createDimensionsBatchErr error
 
 	detail ComparisonDetail
 	matrix []ComparisonMatrixItem
@@ -107,6 +108,26 @@ func (s *stubComparisonService) GetComparisonMatrix(_ context.Context, contentID
 
 func (s *stubComparisonService) CreateComparisonDimension(_ context.Context, input ComparisonDimensionCreateInput) (gen.CreateComparisonDimensionRow, error) {
 	return s.createdDimension, nil
+}
+
+func (s *stubComparisonService) CreateComparisonDimensionsBatch(_ context.Context, inputs []ComparisonDimensionCreateInput) ([]gen.CreateComparisonDimensionRow, error) {
+	rows := make([]gen.CreateComparisonDimensionRow, 0, len(inputs))
+	for range inputs {
+		rows = append(rows, s.createdDimension)
+	}
+
+	return rows, s.createDimensionsBatchErr
+}
+
+func (s *stubComparisonService) CreateComparisonWithType(_ context.Context, userID pgtype.UUID, typeInput ComparisonTypeCreateInput, input ComparisonCreateInput) (ComparisonCreateResult, error) {
+	if s.createComparisonErr != nil {
+		return ComparisonCreateResult{}, s.createComparisonErr
+	}
+
+	res := s.createComparisonResult
+	res.TypeID = s.createdType.ID
+
+	return res, nil
 }
 
 func (s *stubComparisonService) UpsertComparisonValueWithMetadata(_ context.Context, input ComparisonValueUpsertInput, metadata []byte) (gen.ComparisonValue, error) {

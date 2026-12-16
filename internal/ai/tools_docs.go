@@ -377,7 +377,7 @@ func DocsOrganizeHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := deps.DocsOrganize(ctx, entries); err != nil {
-			return errorToolResult("docs_organize_failed", err.Error()), nil
+			return errorToolResultWriteFree("docs_organize_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{

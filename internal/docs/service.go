@@ -825,11 +825,18 @@ var patchAllowedStatuses = map[string]bool{"draft": true, "in_review": true}
 // in the same audience, and must not be the page itself or one of its
 // descendants (cycle guard — walks the ancestor chain; §44 amendment 2).
 func (s *Service) validateParent(ctx context.Context, pageID, parentID pgtype.UUID, audience string) error {
+	return s.validateParentQ(ctx, s.store.write, pageID, parentID, audience)
+}
+
+// validateParentQ is the tx-composable form of validateParent — the chain
+// walk reads through q so a batch move validates against the transaction's
+// own earlier writes, not pre-batch state.
+func (s *Service) validateParentQ(ctx context.Context, q *gen.Queries, pageID, parentID pgtype.UUID, audience string) error {
 	if pageID.Valid && parentID.String() == pageID.String() {
 		return fmt.Errorf("%w: a page cannot be its own parent", errpkg.ErrInvalid)
 	}
 
-	parent, err := s.store.getByID(ctx, parentID)
+	parent, err := getByIDQ(ctx, q, parentID)
 	if err != nil {
 		return fmt.Errorf("%w: parent page not found", errpkg.ErrInvalid)
 	}
@@ -850,7 +857,7 @@ func (s *Service) validateParent(ctx context.Context, pageID, parentID pgtype.UU
 			return fmt.Errorf("%w: parent is a descendant of this page (cycle)", errpkg.ErrInvalid)
 		}
 
-		ancestor, err = s.store.getByID(ctx, ancestor.ParentID)
+		ancestor, err = getByIDQ(ctx, q, ancestor.ParentID)
 		if err != nil {
 			// Dangling ancestor reference — treat the chain as terminated
 			// rather than failing the assignment.
@@ -1017,17 +1024,34 @@ func (s *Service) CreateDocPage(ctx context.Context, req CreateDocPageRequest) (
 // are enforced: PATCH may move a page to draft/in_review only — approving or
 // publishing requires the dedicated endpoints so reviewer metadata stays
 // truthful. last_reviewed_by/at are never written here.
-func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateDocPageRequest) error {
+// docPageUpdateOutcome carries what the post-commit invalidation needs to
+// know about a committed page update.
+type docPageUpdateOutcome struct {
+	rows         int64
+	oldAudience  string
+	oldSlug      string
+	newAudience  string
+	newSlug      string
+	coordsChange bool
+}
+
+// updateDocPageQ is the tx-composable core of UpdateDocPage — every read
+// (existing row, parent chain, feature image) and every write (page update,
+// revision snapshot) runs through q, so a batch of moves commits as one
+// transaction and validates against its own earlier writes.
+func (s *Service) updateDocPageQ(ctx context.Context, q *gen.Queries, id pgtype.UUID, req UpdateDocPageRequest) (docPageUpdateOutcome, error) {
+	var out docPageUpdateOutcome
+
 	// Single fetch drives fallbacks, transition checks, hierarchy validation,
 	// and cache invalidation.
-	existing, err := s.store.getByID(ctx, id)
+	existing, err := getByIDQ(ctx, q, id)
 	if err != nil {
-		return fmt.Errorf("fetching existing page: %w", err)
+		return out, fmt.Errorf("fetching existing page: %w", err)
 	}
 
 	// Trashed pages are read-only — restore before editing (Rule 11).
 	if existing.DeletedAt.Valid {
-		return errPageDeleted
+		return out, errPageDeleted
 	}
 
 	// Status: absent preserves the stored status (§44 amendment 2 — an absent
@@ -1036,11 +1060,11 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 
 	if req.ReviewStatus != "" {
 		if !ValidReviewStatuses[req.ReviewStatus] {
-			return fmt.Errorf("%w: review_status %q", errpkg.ErrInvalid, req.ReviewStatus)
+			return out, fmt.Errorf("%w: review_status %q", errpkg.ErrInvalid, req.ReviewStatus)
 		}
 
 		if req.ReviewStatus != existing.ReviewStatus && !patchAllowedStatuses[req.ReviewStatus] {
-			return fmt.Errorf("%w: %q requires the approve/publish endpoints", errpkg.ErrInvalidStatusTransition, req.ReviewStatus)
+			return out, fmt.Errorf("%w: %q requires the approve/publish endpoints", errpkg.ErrInvalidStatusTransition, req.ReviewStatus)
 		}
 
 		status = req.ReviewStatus
@@ -1055,7 +1079,7 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 	}
 
 	if len(contentBytes) > maxDocContentBytes {
-		return fmt.Errorf("%w: content exceeds %d bytes", errpkg.ErrInvalid, maxDocContentBytes)
+		return out, fmt.Errorf("%w: content exceeds %d bytes", errpkg.ErrInvalid, maxDocContentBytes)
 	}
 
 	title := req.Title
@@ -1069,7 +1093,7 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 
 	if req.Audience != nil && *req.Audience != "" && *req.Audience != existing.Audience {
 		if !ValidAudiences[*req.Audience] {
-			return fmt.Errorf("%w: audience %q", errpkg.ErrInvalid, *req.Audience)
+			return out, fmt.Errorf("%w: audience %q", errpkg.ErrInvalid, *req.Audience)
 		}
 
 		audience = *req.Audience
@@ -1083,7 +1107,7 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 		candidate := slugify(*req.Slug)
 		if candidate != existing.Slug {
 			if err := validateDocSlug(audience, candidate); err != nil {
-				return err
+				return out, err
 			}
 
 			slug = candidate
@@ -1101,7 +1125,7 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 
 		if *req.ParentID != "" {
 			if err := parentID.Scan(*req.ParentID); err != nil {
-				return fmt.Errorf("%w: parent_id %q", errpkg.ErrInvalid, *req.ParentID)
+				return out, fmt.Errorf("%w: parent_id %q", errpkg.ErrInvalid, *req.ParentID)
 			}
 		}
 	}
@@ -1111,8 +1135,8 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 	// change must not silently leave a cross-audience parent behind (the
 	// caller must clear parent_id or pick one in the new audience).
 	if parentID.Valid && (req.ParentID != nil || audience != existing.Audience) {
-		if err := s.validateParent(ctx, id, parentID, audience); err != nil {
-			return err
+		if err := s.validateParentQ(ctx, q, id, parentID, audience); err != nil {
+			return out, err
 		}
 	}
 
@@ -1122,7 +1146,7 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 	if req.ExpectedUpdatedAt != nil && *req.ExpectedUpdatedAt != "" {
 		t, err := time.Parse(time.RFC3339, *req.ExpectedUpdatedAt)
 		if err != nil {
-			return fmt.Errorf("%w: expected_updated_at must be RFC3339", errpkg.ErrInvalid)
+			return out, fmt.Errorf("%w: expected_updated_at must be RFC3339", errpkg.ErrInvalid)
 		}
 
 		expectedUpdatedAt = pgtype.Timestamptz{Time: t, Valid: true}
@@ -1152,7 +1176,7 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 
 	if req.Category != nil {
 		if category, err = normalizeTaxonomy(req.Category); err != nil {
-			return err
+			return out, err
 		}
 	}
 
@@ -1160,13 +1184,13 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 
 	if req.Subcategory != nil {
 		if subcategory, err = normalizeTaxonomy(req.Subcategory); err != nil {
-			return err
+			return out, err
 		}
 	}
 
-	featureImage, err := s.resolveFeatureImage(ctx, req.FeatureImageID, existing.FeatureImageID)
+	featureImage, err := s.resolveFeatureImageQ(ctx, q, req.FeatureImageID, existing.FeatureImageID)
 	if err != nil {
-		return err
+		return out, err
 	}
 
 	// §44 amendment 5: snapshot the write as a revision only when the
@@ -1174,54 +1198,73 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 	// (slug/category/parent/position/audience) never version.
 	writeRevision := revisionRequired(existing.DocPage, title, contentBytes, featureImage)
 
-	var rows int64
-	err = s.withWriteTx(ctx, func(q *gen.Queries) error {
-		var uerr error
-		rows, uerr = q.UpdateDocPage(ctx, gen.UpdateDocPageParams{
-			ID: id,
+	rows, uerr := q.UpdateDocPage(ctx, gen.UpdateDocPageParams{
+		ID: id,
 
-			Title:             title,
-			Content:           contentBytes,
-			ReviewStatus:      status,
-			Slug:              slug,
-			ParentID:          parentID,
-			Position:          position,
-			Audience:          audience,
-			Category:          category,
-			Subcategory:       subcategory,
-			FeatureImageID:    featureImage,
-			ExpectedUpdatedAt: expectedUpdatedAt,
-			ClearReview:       &clearReview,
-		})
-		if uerr != nil {
-			return fmt.Errorf("updating doc page: %w", mapWriteErr(uerr))
-		}
-		if rows == 0 {
-			return nil // stale-write guard handled by the caller
-		}
-		if !writeRevision {
-			return nil
-		}
+		Title:             title,
+		Content:           contentBytes,
+		ReviewStatus:      status,
+		Slug:              slug,
+		ParentID:          parentID,
+		Position:          position,
+		Audience:          audience,
+		Category:          category,
+		Subcategory:       subcategory,
+		FeatureImageID:    featureImage,
+		ExpectedUpdatedAt: expectedUpdatedAt,
+		ClearReview:       &clearReview,
+	})
+	if uerr != nil {
+		return out, fmt.Errorf("updating doc page: %w", mapWriteErr(uerr))
+	}
 
+	if rows == 0 {
+		out.rows = 0
+		return out, nil // stale-write guard handled by the caller
+	}
+
+	if writeRevision {
 		var createdBy pgtype.UUID
 		if u := auth.FromContext(ctx); u != nil {
 			createdBy = u.UserID
 		}
 
-		return insertRevisionPruned(ctx, q, gen.InsertDocPageRevisionParams{
+		if err := insertRevisionPruned(ctx, q, gen.InsertDocPageRevisionParams{
 			DocPageID:      id,
 			Title:          title,
 			Content:        contentBytes,
 			FeatureImageID: featureImage,
 			Summary:        req.Summary,
 			CreatedBy:      createdBy,
-		})
+		}); err != nil {
+			return out, err
+		}
+	}
+
+	out.rows = rows
+	out.oldAudience = existing.Audience
+	out.oldSlug = existing.Slug
+	out.newAudience = audience
+	out.newSlug = slug
+	out.coordsChange = audience != existing.Audience || slug != existing.Slug
+
+	return out, nil
+}
+
+// UpdateDocPage applies a single page edit in its own writer transaction.
+func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateDocPageRequest) error {
+	var out docPageUpdateOutcome
+
+	err := s.withWriteTx(ctx, func(q *gen.Queries) error {
+		var uerr error
+		out, uerr = s.updateDocPageQ(ctx, q, id, req)
+		return uerr
 	})
 	if err != nil {
 		return err
 	}
 
-	if rows == 0 {
+	if out.rows == 0 {
 		// The WHERE guard rejected the write. If the page still exists, the
 		// expected_updated_at precondition failed — stale write.
 		if _, gerr := s.store.getByID(ctx, id); gerr != nil {
@@ -1233,10 +1276,68 @@ func (s *Service) UpdateDocPage(ctx context.Context, id pgtype.UUID, req UpdateD
 
 	// Invalidate nav + the page caches at both the old and new coordinates
 	// (BUG-016 fix extended to slug/audience moves).
-	s.invalidateCache(ctx, existing.Audience, existing.Slug)
+	s.invalidateCache(ctx, out.oldAudience, out.oldSlug)
 
-	if audience != existing.Audience || slug != existing.Slug {
-		s.invalidateCache(ctx, audience, slug)
+	if out.coordsChange {
+		s.invalidateCache(ctx, out.newAudience, out.newSlug)
+	}
+
+	return nil
+}
+
+// OrganizeEntry is one nav-tree move in a batch reorganization.
+type OrganizeEntry struct {
+	ID       pgtype.UUID
+	ParentID *pgtype.UUID
+	Position int32
+}
+
+// OrganizeDocPages applies a batch of nav-tree moves in ONE writer
+// transaction — the agent's docs.organize tool reorganizes many pages at
+// once, and a mid-batch failure must roll the whole reorganization back
+// rather than strand a partial tree behind an error result. Parent-chain
+// validation reads through the transaction, so moves within one batch see
+// each other (a batch that swaps two subtrees validates correctly, and a
+// batch that creates a cycle across two moves is rejected).
+func (s *Service) OrganizeDocPages(ctx context.Context, entries []OrganizeEntry) error {
+	outcomes := make([]docPageUpdateOutcome, 0, len(entries))
+
+	err := s.withWriteTx(ctx, func(q *gen.Queries) error {
+		for _, e := range entries {
+			req := UpdateDocPageRequest{Position: &e.Position}
+
+			if e.ParentID != nil {
+				str := e.ParentID.String()
+				req.ParentID = &str
+			}
+
+			out, uerr := s.updateDocPageQ(ctx, q, e.ID, req)
+			if uerr != nil {
+				return uerr
+			}
+
+			if out.rows == 0 {
+				return fmt.Errorf("%w: page %s no longer exists", errpkg.ErrInvalid, e.ID)
+			}
+
+			outcomes = append(outcomes, out)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	seen := make(map[string]bool)
+	for _, out := range outcomes {
+		for _, coords := range [][2]string{{out.oldAudience, out.oldSlug}, {out.newAudience, out.newSlug}} {
+			key := coords[0] + "/" + coords[1]
+			if !seen[key] {
+				seen[key] = true
+				s.invalidateCache(ctx, coords[0], coords[1])
+			}
+		}
 	}
 
 	return nil
@@ -1647,6 +1748,11 @@ func docMediaURL(bucket, path *string) string {
 // resolveFeatureImage validates a request's feature_image_id: nil preserves
 // the fallback, "" clears (NULL), a uuid must reference a live media row.
 func (s *Service) resolveFeatureImage(ctx context.Context, raw *string, fallback pgtype.UUID) (pgtype.UUID, error) {
+	return s.resolveFeatureImageQ(ctx, s.store.read, raw, fallback)
+}
+
+// resolveFeatureImageQ is the tx-composable form of resolveFeatureImage.
+func (s *Service) resolveFeatureImageQ(ctx context.Context, q *gen.Queries, raw *string, fallback pgtype.UUID) (pgtype.UUID, error) {
 	if raw == nil {
 		return fallback, nil
 	}
@@ -1660,7 +1766,7 @@ func (s *Service) resolveFeatureImage(ctx context.Context, raw *string, fallback
 		return pgtype.UUID{}, fmt.Errorf("%w: feature_image_id %q", errpkg.ErrInvalid, *raw)
 	}
 
-	if _, err := s.store.read.GetMediaByID(ctx, id); err != nil {
+	if _, err := q.GetMediaByID(ctx, id); err != nil {
 		return pgtype.UUID{}, fmt.Errorf("%w: feature_image_id %q", errpkg.ErrInvalid, *raw)
 	}
 

@@ -3063,20 +3063,19 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// §44 amendment 2: PATCH now carries parent_id/position with hierarchy
 	// validation, so the docs.organize bridge resolves through the service.
 	agentDeps.DocsOrganize = func(ctx context.Context, entries []ai.DocsOrganizeEntry) error {
+		svcEntries := make([]docs.OrganizeEntry, 0, len(entries))
 		for _, e := range entries {
-			req := docs.UpdateDocPageRequest{Position: &e.Position}
-
-			if e.ParentID != nil {
-				s := e.ParentID.String()
-				req.ParentID = &s
-			}
-
-			if err := docsService.UpdateDocPage(ctx, e.ID, req); err != nil {
-				return err
-			}
+			svcEntries = append(svcEntries, docs.OrganizeEntry{
+				ID:       e.ID,
+				ParentID: e.ParentID,
+				Position: e.Position,
+			})
 		}
 
-		return nil
+		// One writer transaction for the whole reorganization — a mid-batch
+		// failure rolls back rather than stranding a partial nav tree behind
+		// an error result the caller would retry.
+		return docsService.OrganizeDocPages(ctx, svcEntries)
 	}
 	// settings.get / settings.set — raw store + catalog metadata bridge.
 	agentDeps.SettingsStore = settingsService

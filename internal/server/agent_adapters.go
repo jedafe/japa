@@ -438,6 +438,7 @@ func (a *agentComparisonAdapter) CreateComparison(ctx context.Context, userID pg
 			Visibility: res.Visibility,
 			SpaceID:    res.SpaceID,
 			Depth:      res.Depth,
+			TypeID:     res.TypeID,
 		}, nil
 	}
 
@@ -468,6 +469,112 @@ func (a *agentComparisonAdapter) CreateComparison(ctx context.Context, userID pg
 		Slug:       res.Slug,
 		Visibility: res.Visibility,
 		SpaceID:    res.SpaceID,
+		TypeID:     res.TypeID,
+	}, nil
+}
+
+// CreateComparisonWithType commits the new type and the comparison in one
+// transaction through the service-level compositions — the agent's
+// type-then-comparison flow otherwise orphans an empty type when the
+// comparison write fails.
+func (a *agentComparisonAdapter) CreateComparisonWithType(ctx context.Context, userID pgtype.UUID, typeInput ai.ComparisonTypeCreateInput, input ai.ComparisonCreateInput) (ai.ComparisonCreateResult, error) {
+	svcTypeInput := comparison.CreateComparisonTypeInput{
+		Name:         typeInput.Name,
+		Slug:         typeInput.Slug,
+		Description:  typeInput.Description,
+		Icon:         typeInput.Icon,
+		FieldGroupID: typeInput.FieldGroupID,
+		ItemLabel:    typeInput.ItemLabel,
+		IsSystem:     typeInput.IsSystem,
+	}
+
+	usesJCE := input.Depth == comparison.DepthQuick || input.Depth == comparison.DepthDetailed
+	if !usesJCE {
+		for _, it := range input.Items {
+			if len(it.ItemRef) > 0 {
+				usesJCE = true
+				break
+			}
+		}
+	}
+
+	if usesJCE {
+		items := make([]comparison.JCEItemInput, 0, len(input.Items))
+
+		for i, it := range input.Items {
+			var refBytes []byte
+
+			if len(it.ItemRef) > 0 {
+				b, err := json.Marshal(it.ItemRef)
+				if err != nil {
+					return ai.ComparisonCreateResult{}, fmt.Errorf("marshaling item_ref for item %d: %w", i, err)
+				}
+
+				refBytes = b
+			}
+
+			items = append(items, comparison.JCEItemInput{
+				Title:    it.Name,
+				TypeID:   input.TypeID,
+				Position: int32(i), //nolint:gosec // G115: bounded
+				ItemRef:  refBytes,
+			})
+		}
+
+		res, err := a.svc.CreateJCEComparisonWithType(ctx, userID, svcTypeInput, comparison.CreateJCEComparisonInput{
+			Title:      input.Title,
+			Body:       input.Body,
+			Visibility: input.Visibility,
+			Status:     input.Status,
+			SpaceID:    input.SpaceID,
+			Depth:      input.Depth,
+			Items:      items,
+			Dimensions: input.Dimensions,
+		})
+		if err != nil {
+			return ai.ComparisonCreateResult{}, err
+		}
+
+		return ai.ComparisonCreateResult{
+			ID: res.ID,
+
+			AuthorID:   res.AuthorID,
+			Title:      res.Title,
+			Slug:       res.Slug,
+			Visibility: res.Visibility,
+			SpaceID:    res.SpaceID,
+			Depth:      res.Depth,
+			TypeID:     res.TypeID,
+		}, nil
+	}
+
+	items := make([]comparison.ComparisonItemInput, 0, len(input.Items))
+	for _, it := range input.Items {
+		items = append(items, comparison.ComparisonItemInput{Name: it.Name, Slug: it.Slug})
+	}
+
+	res, err := a.svc.CreateComparisonWithType(ctx, userID, svcTypeInput, comparison.CreateComparisonInput{
+		Title:      input.Title,
+		Body:       input.Body,
+		Visibility: input.Visibility,
+		Status:     input.Status,
+		SpaceID:    input.SpaceID,
+		Items:      items,
+		Dimensions: input.Dimensions,
+	})
+	if err != nil {
+		return ai.ComparisonCreateResult{}, err
+	}
+
+	return ai.ComparisonCreateResult{
+		ID: res.ID,
+
+		AuthorID:   res.AuthorID,
+		Title:      res.Title,
+		Slug:       res.Slug,
+		Visibility: res.Visibility,
+		SpaceID:    res.SpaceID,
+		TypeID:     res.TypeID,
 	}, nil
 }
 
@@ -547,6 +654,20 @@ func (a *agentComparisonAdapter) CreateComparisonDimension(ctx context.Context, 
 		DimensionType: input.DimensionType,
 		Position:      input.Position,
 	})
+}
+
+func (a *agentComparisonAdapter) CreateComparisonDimensionsBatch(ctx context.Context, inputs []ai.ComparisonDimensionCreateInput) ([]gen.CreateComparisonDimensionRow, error) {
+	svcInputs := make([]comparison.CreateComparisonDimensionInput, 0, len(inputs))
+	for _, input := range inputs {
+		svcInputs = append(svcInputs, comparison.CreateComparisonDimensionInput{
+			ContentID:     input.ContentID,
+			Label:         input.Label,
+			DimensionType: input.DimensionType,
+			Position:      input.Position,
+		})
+	}
+
+	return a.svc.CreateComparisonDimensionsBatch(ctx, svcInputs)
 }
 
 func (a *agentComparisonAdapter) UpsertComparisonValueWithMetadata(ctx context.Context, input ai.ComparisonValueUpsertInput, metadata []byte) (gen.ComparisonValue, error) {
@@ -1062,24 +1183,27 @@ func (a *agentAcademyAdapter) UpdateLesson(ctx context.Context, id pgtype.UUID, 
 	return &aiL, nil
 }
 
-// ReorderLessons updates each lesson's sort_order sequentially. The
-// academy.Store does not expose a bulk reorder query, so we call
-// UpdateLesson per entry. A failure on one entry aborts the reorder
-// (the caller can retry). This is acceptable for the AI agent's use
-// case (small batches).
+// ReorderLessons applies the batch through the store's atomic reorder —
+// a mid-batch failure rolls the whole permutation back rather than
+// stranding the curriculum half-reordered behind an error result.
 func (a *agentAcademyAdapter) ReorderLessons(ctx context.Context, entries []ai.AcademyReorderEntry) error {
+	storeEntries := make([]academy.ReorderEntry, 0, len(entries))
 	for _, e := range entries {
-		// UpdateLessonInput is partial-update safe — nil fields are left
-		// untouched, so a reorder only needs to send sort_order.
-		_, err := a.store.UpdateLesson(ctx, e.ID, academy.UpdateLessonInput{
-			SortOrder: ptrOrNil(e.SortOrder),
-		})
-		if err != nil {
-			return fmt.Errorf("reorder: updating lesson %s sort_order: %w", e.ID, err)
-		}
+		storeEntries = append(storeEntries, academy.ReorderEntry{ID: e.ID, SortOrder: e.SortOrder})
 	}
 
-	return nil
+	return a.store.ReorderLessons(ctx, storeEntries)
+}
+
+// ReorderModules is the module twin of ReorderLessons — same atomic
+// batch transaction.
+func (a *agentAcademyAdapter) ReorderModules(ctx context.Context, entries []ai.AcademyReorderEntry) error {
+	storeEntries := make([]academy.ReorderEntry, 0, len(entries))
+	for _, e := range entries {
+		storeEntries = append(storeEntries, academy.ReorderEntry{ID: e.ID, SortOrder: e.SortOrder})
+	}
+
+	return a.store.ReorderModules(ctx, storeEntries)
 }
 
 func academyModuleToAI(m academy.Module) ai.AcademyModule {

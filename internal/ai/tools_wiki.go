@@ -79,7 +79,7 @@ func WikiPageCreateHandler(deps *ToolDeps) ToolHandler {
 
 		pageID, err := deps.Wiki.CreatePageShell(ctx, spaceID, userID, slug, title, category)
 		if err != nil {
-			return errorToolResult("wiki_create_failed", err.Error()), nil
+			return errorToolResultWriteFree("wiki_create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -105,7 +105,7 @@ func wikiCreateFallback(ctx context.Context, deps *ToolDeps, userID pgtype.UUID,
 
 	record, err := deps.ToolsRegistry.CreateTool(ctx, userID, "wiki_page", payload)
 	if err != nil {
-		return errorToolResult("wiki_create_failed", err.Error()), nil
+		return errorToolResultWriteFree("wiki_create_failed", err.Error()), nil
 	}
 
 	return successToolResult(map[string]any{
@@ -190,7 +190,7 @@ func wikiCreateWithRevision(ctx context.Context, deps *ToolDeps, userID pgtype.U
 		Position:  position,
 	})
 	if err != nil {
-		return errorToolResult("wiki_create_failed", err.Error()), nil
+		return errorToolResultWriteFree("wiki_create_failed", err.Error()), nil
 	}
 
 	status := "pending"
@@ -264,7 +264,7 @@ func WikiPageSubmitRevisionHandler(deps *ToolDeps) ToolHandler {
 
 			revID, autoApproved, err := deps.Wiki.SubmitFieldOps(ctx, userID, a.SpaceSlug, a.PageSlug, a.Content, a.Ops, a.Summary, canManage)
 			if err != nil {
-				return errorToolResult("wiki_submit_failed", err.Error()), nil
+				return errorToolResultWriteFree("wiki_submit_failed", err.Error()), nil
 			}
 
 			status := "pending"
@@ -281,7 +281,7 @@ func WikiPageSubmitRevisionHandler(deps *ToolDeps) ToolHandler {
 
 		revID, autoApproved, err := deps.Wiki.SubmitRevision(ctx, userID, a.SpaceSlug, a.PageSlug, a.Content, a.Summary)
 		if err != nil {
-			return errorToolResult("wiki_submit_failed", err.Error()), nil
+			return errorToolResultWriteFree("wiki_submit_failed", err.Error()), nil
 		}
 
 		// §80 Super-Admin Direct Publish: the service approves super-admin

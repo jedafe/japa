@@ -1672,8 +1672,23 @@ func (s *Store) CreatePageWithRevision(ctx context.Context, spaceID, userID pgty
 	}
 	defer tx.Rollback(ctx)
 
-	q := s.write.WithTx(tx)
+	pageIDResult, revIDResult, err := s.createPageWithRevisionTx(ctx, s.write.WithTx(tx), spaceID, userID, slug, title, category, content, summary, pageTemplateID, fieldGroupID, position)
+	if err != nil {
+		return pgtype.UUID{}, pgtype.UUID{}, err
+	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("wiki: create page commit: %w", err)
+	}
+
+	return pageIDResult, revIDResult, nil
+}
+
+// createPageWithRevisionTx is the transaction-scoped core of
+// CreatePageWithRevision: page row + initial pending revision through the
+// caller's querier, so composing callers (the super-admin auto-approve
+// path) can commit them atomically with the approval flip.
+func (s *Store) createPageWithRevisionTx(ctx context.Context, q *gen.Queries, spaceID, userID pgtype.UUID, slug, title, category string, content []byte, summary string, pageTemplateID, fieldGroupID pgtype.UUID, position int32) (pageID, revID pgtype.UUID, err error) {
 	// Insert the page, ignoring duplicate (space_id, slug).
 	pageIDResult, err := s.createPageBound(ctx, q, spaceID, userID, slug, title, category, pageTemplateID, fieldGroupID, position)
 	if err != nil {
@@ -1704,10 +1719,6 @@ func (s *Store) CreatePageWithRevision(ctx context.Context, spaceID, userID pgty
 		}
 
 		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("wiki: create page revision: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return pgtype.UUID{}, pgtype.UUID{}, fmt.Errorf("wiki: create page commit: %w", err)
 	}
 
 	return pageIDResult, revIDResult, nil

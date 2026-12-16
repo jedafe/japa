@@ -91,11 +91,17 @@ type ComparisonService interface {
 
 	// Comparison content (creates a content_type='comparison' row + items + dimensions).
 	CreateComparison(ctx context.Context, userID pgtype.UUID, input ComparisonCreateInput) (ComparisonCreateResult, error)
+	// CreateComparisonWithType commits a new type and the comparison using
+	// it in one transaction — no orphaned empty type behind an error.
+	CreateComparisonWithType(ctx context.Context, userID pgtype.UUID, typeInput ComparisonTypeCreateInput, input ComparisonCreateInput) (ComparisonCreateResult, error)
 	GetComparisonDetail(ctx context.Context, id pgtype.UUID) (ComparisonDetail, error)
 	GetComparisonMatrix(ctx context.Context, contentID pgtype.UUID) ([]ComparisonMatrixItem, error)
 
 	// Dimensions.
 	CreateComparisonDimension(ctx context.Context, input ComparisonDimensionCreateInput) (gen.CreateComparisonDimensionRow, error)
+	// CreateComparisonDimensionsBatch commits a batch of dimensions in one
+	// transaction — no partial set behind an error result.
+	CreateComparisonDimensionsBatch(ctx context.Context, inputs []ComparisonDimensionCreateInput) ([]gen.CreateComparisonDimensionRow, error)
 
 	// Values (with provenance metadata for AI-filled values).
 	UpsertComparisonValueWithMetadata(ctx context.Context, input ComparisonValueUpsertInput, metadata []byte) (gen.ComparisonValue, error)
@@ -216,6 +222,7 @@ type ComparisonCreateResult struct {
 	Visibility string      `json:"visibility"`
 	SpaceID    pgtype.UUID `json:"space_id"`
 	Depth      string      `json:"depth"`
+	TypeID     pgtype.UUID `json:"type_id"`
 }
 
 // ComparisonPromoteResult mirrors comparison.JCEComparisonResult for the
@@ -388,6 +395,7 @@ type AcademyStore interface {
 	CreateLesson(ctx context.Context, moduleID pgtype.UUID, input AcademyCreateLessonInput) (*AcademyLesson, error)
 	UpdateLesson(ctx context.Context, id pgtype.UUID, input AcademyUpdateLessonInput) (*AcademyLesson, error)
 	ReorderLessons(ctx context.Context, entries []AcademyReorderEntry) error
+	ReorderModules(ctx context.Context, entries []AcademyReorderEntry) error
 	ListModules(ctx context.Context, trackID pgtype.UUID) ([]AcademyModule, error)
 	ListAllModules(ctx context.Context) ([]AcademyModule, error)
 	CreateModule(ctx context.Context, trackID pgtype.UUID, input AcademyCreateModuleInput) (*AcademyModule, error)

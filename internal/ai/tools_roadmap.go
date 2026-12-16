@@ -335,7 +335,7 @@ func RoadmapItemUpdateHandler(deps *ToolDeps) ToolHandler {
 
 		item, err := deps.Roadmap.UpdateItem(ctx, id, in)
 		if err != nil {
-			return roadmapErrResult("roadmap_update_failed", err), nil
+			return roadmapErrResultWriteFree("roadmap_update_failed", err), nil
 		}
 
 		return successToolResult(item), nil
@@ -381,7 +381,7 @@ func RoadmapItemSetStatusHandler(deps *ToolDeps) ToolHandler {
 
 		item, err := deps.Roadmap.SetItemStatus(ctx, id, a.Status, userID)
 		if err != nil {
-			return roadmapErrResult("roadmap_status_failed", err), nil
+			return roadmapErrResultWriteFree("roadmap_status_failed", err), nil
 		}
 
 		return successToolResult(item), nil

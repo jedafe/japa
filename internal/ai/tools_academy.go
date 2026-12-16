@@ -540,7 +540,7 @@ func AcademyLessonsReorderHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if err := deps.Academy.ReorderLessons(ctx, entries); err != nil {
-			return errorToolResult("learn_lessons_reorder_failed", err.Error()), nil
+			return errorToolResultWriteFree("learn_lessons_reorder_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -789,12 +789,16 @@ func AcademyModulesReorderHandler(deps *ToolDeps) ToolHandler {
 			ids[i] = moduleID
 		}
 
-		// Phase 2 — apply positions.
+		// Phase 2 — apply positions in one atomic batch transaction: a
+		// mid-loop failure must roll the whole permutation back, not strand
+		// the track half-reordered behind an error result.
+		entries := make([]AcademyReorderEntry, len(ids))
 		for i, moduleID := range ids {
-			pos := int32(i)
-			if _, err := deps.Academy.UpdateModule(ctx, moduleID, AcademyUpdateModuleInput{SortOrder: &pos}); err != nil {
-				return errorToolResult("module_reorder_failed", err.Error()), nil
-			}
+			entries[i] = AcademyReorderEntry{ID: moduleID, SortOrder: int32(i)}
+		}
+
+		if err := deps.Academy.ReorderModules(ctx, entries); err != nil {
+			return errorToolResultWriteFree("module_reorder_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{"reordered": len(a.ModuleIDs)}), nil

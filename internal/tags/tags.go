@@ -32,11 +32,14 @@ import (
 type Service struct {
 	read  *gen.Queries
 	write *gen.Queries
+	// pool is retained for multi-statement writes — the batch get-or-create
+	// inserts every missing tag in one transaction.
+	pool *db.DB
 }
 
 // NewService creates a Service backed by the given database.
 func NewService(database *db.DB) *Service {
-	return &Service{read: gen.New(database.Reader), write: gen.New(database.Writer)}
+	return &Service{read: gen.New(database.Reader), write: gen.New(database.Writer), pool: database}
 }
 
 // ListTags returns every tag for the platform, alphabetically.
@@ -197,10 +200,22 @@ func (s *Service) GetOrCreateTagSlugs(ctx context.Context, slugs []string) (map[
 	byNorm := tagsByNormSlug(rows)
 	m := make(map[string]pgtype.UUID, len(slugs))
 
+	type missingTag struct {
+		raw  string
+		norm string
+		name string
+	}
+
+	missing := []missingTag{}
+	plannedNorms := make(map[string]bool, len(slugs))
+	seen := make(map[string]bool, len(slugs))
+
 	for _, raw := range slugs {
-		if _, exists := m[raw]; exists {
+		if seen[raw] {
 			continue
 		}
+
+		seen[raw] = true
 
 		norm := content.Slugify(raw)
 		if id, ok := byNorm[norm]; ok {
@@ -208,35 +223,92 @@ func (s *Service) GetOrCreateTagSlugs(ctx context.Context, slugs []string) (map[
 			continue
 		}
 
+		// Distinct raws can slugify to the same norm ("My Tag" / "my-tag")
+		// — insert the tag once and map every raw to the single row.
+		if plannedNorms[norm] {
+			continue
+		}
+
+		plannedNorms[norm] = true
+
 		// name keeps the user's display casing; slug is canonical lowercase.
 		name := strings.TrimSpace(raw)
 		if name == "" {
 			name = norm
 		}
 
-		tag, cerr := s.CreateTag(ctx, CreateTagInput{
-			Name:     name,
-			Slug:     norm,
-			IsSystem: false,
-		})
-		if cerr != nil {
-			// A concurrent call may have just created this tag. Re-resolve
-			// the single input; if it now exists, use it. Otherwise propagate.
-			retry, rerr := s.ResolveTagSlugs(ctx, []string{raw})
-			if rerr == nil {
-				if id, ok := tagsByNormSlug(retry)[norm]; ok {
-					m[raw] = id
-					byNorm[norm] = id
+		missing = append(missing, missingTag{raw: raw, norm: norm, name: name})
+	}
 
-					continue
-				}
+	if len(missing) == 0 {
+		return m, nil
+	}
+
+	// Every missing tag inserts in ONE writer transaction — a mid-batch
+	// failure rolls the whole set back rather than stranding unlinked tag
+	// rows behind an error result the caller cannot safely retry.
+	created := make(map[string]pgtype.UUID, len(missing))
+
+	txErr := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		for _, mt := range missing {
+			tag, cerr := q.CreateTag(ctx, gen.CreateTagParams{
+				Name:        mt.name,
+				Slug:        mt.norm,
+				IsSystem:    false,
+				FieldValues: []byte("{}"),
+			})
+			if cerr != nil {
+				return fmt.Errorf("creating tag %q: %w", mt.raw, cerr)
 			}
 
-			return nil, fmt.Errorf("creating tag %q: %w", raw, cerr)
+			created[mt.norm] = tag.ID
 		}
 
-		m[raw] = tag.ID
-		byNorm[norm] = tag.ID
+		return nil
+	})
+	if txErr != nil {
+		// A concurrent call may have created some of these tags — the batch
+		// rolled back, so re-resolve every input; whatever now exists was
+		// committed by the concurrent winner and is safe to use.
+		retry, rerr := s.ResolveTagSlugs(ctx, slugs)
+		if rerr != nil {
+			return nil, txErr
+		}
+
+		retryByNorm := tagsByNormSlug(retry)
+		unresolved := false
+
+		for norm := range plannedNorms {
+			if _, ok := retryByNorm[norm]; !ok {
+				unresolved = true
+			}
+		}
+
+		if unresolved {
+			return nil, txErr
+		}
+
+		for _, raw := range slugs {
+			if _, ok := m[raw]; ok {
+				continue
+			}
+
+			if id, ok := retryByNorm[content.Slugify(raw)]; ok {
+				m[raw] = id
+			}
+		}
+
+		return m, nil
+	}
+
+	for _, raw := range slugs {
+		if _, ok := m[raw]; ok {
+			continue
+		}
+
+		if id, ok := created[content.Slugify(raw)]; ok {
+			m[raw] = id
+		}
 	}
 
 	return m, nil

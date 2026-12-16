@@ -289,7 +289,7 @@ func (s *Service) SubmitFieldOps(ctx context.Context, userID, pageID pgtype.UUID
 		return "", false, err
 	}
 
-	return s.persistFieldOps(ctx, userID, pageID, normBody, targetType, targetID, ops, summary, canManage)
+	return s.persistFieldOps(ctx, userID, pageID, nil, "", normBody, targetType, targetID, ops, summary, canManage)
 }
 
 // SubmitPageFieldOps is the page-slug-keyed ops entry behind
@@ -304,17 +304,51 @@ func (s *Service) SubmitPageFieldOps(ctx context.Context, userID pgtype.UUID, sp
 		return "", false, err
 	}
 
-	pageID, _, locked, err := s.GetPageEntityTarget(ctx, userID, spaceSlug, pageSlug)
-	if err != nil {
-		return "", false, err
+	// Resolution is read-only here — lazy materialization moves inside the
+	// persist transaction so a failed submission never commits an empty
+	// wiki_pages row. Same canonicalization and not-found semantics as
+	// GetPageEntityTarget.
+	pageSlug = slugpkg.Normalize(pageSlug)
+	if pageSlug == "" {
+		return "", false, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
 	}
+
+	spaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, ErrSpaceNotFound
+		}
+
+		return "", false, fmt.Errorf("wiki: entity target: resolve space: %w", err)
+	}
+
+	var binding *lazyPageBinding
+
+	page, err := s.store.GetWikiPageBySlug(ctx, spaceSlug, pageSlug)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			binding, err = s.resolveLazyPageBinding(ctx, spaceID, spaceName, pageSlug)
+		}
+
+		if err != nil {
+			return "", false, err
+		}
+	}
+
 	// §80 Super-Admin Direct Publish — super_admin submissions ignore
 	// is_locked on the ops path exactly like the prose path does.
-	if locked && !s.isSuperAdmin(ctx, userID) {
+	if page.IsLocked && !s.isSuperAdmin(ctx, userID) {
 		return "", false, ErrPageLocked
 	}
 
-	return s.persistFieldOps(ctx, userID, pageID, normBody, targetType, targetID, ops, summary, canManage)
+	var materialize materializePageFunc
+	if binding != nil {
+		materialize = func(ctx context.Context, q *gen.Queries) (pgtype.UUID, error) {
+			return s.materializePageTx(ctx, q, spaceID, userID, spaceSlug, binding)
+		}
+	}
+
+	return s.persistFieldOps(ctx, userID, page.ID, materialize, spaceSlug+"/"+pageSlug, normBody, targetType, targetID, ops, summary, canManage)
 }
 
 // validateFieldOps runs every pageID-independent check on a field-ops
@@ -383,13 +417,23 @@ func (s *Service) validateFieldOps(ctx context.Context, userID pgtype.UUID, enti
 // edit lock (B6, page-scoped), ops marshal, revision insert, and the
 // canManage auto-approve (§6 step 2). Validation must already have run via
 // validateFieldOps; body is the normalized form it returns.
-func (s *Service) persistFieldOps(ctx context.Context, userID, pageID pgtype.UUID, body []byte, targetType string, targetID pgtype.UUID, ops []FieldOp, summary string, canManage bool) (revID string, autoApproved bool, err error) {
+// materializePageFunc materializes a lazy page row inside the caller's
+// writer transaction and returns the new (or race-resolved) page id —
+// implemented per lane (space-bound, entity-bound) over the q-scoped
+// creation primitives.
+type materializePageFunc func(ctx context.Context, q *gen.Queries) (pgtype.UUID, error)
+
+func (s *Service) persistFieldOps(ctx context.Context, userID, pageID pgtype.UUID, materialize materializePageFunc, lockPageKey string, body []byte, targetType string, targetID pgtype.UUID, ops []FieldOp, summary string, canManage bool) (revID string, autoApproved bool, err error) {
 	// B6 edit lock — reused only when a host page exists. Page-less suggest
 	// submissions take no lock: two pending revisions may target the same
 	// entity+field and both can be approved (last-approver wins on the value —
 	// standard wiki semantics; content_hash dedupes identical submissions).
-	if pageID.Valid && s.vk != nil {
-		lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", pageID.String(), userID.String())
+	if pageID.Valid {
+		lockPageKey = pageID.String()
+	}
+
+	if lockPageKey != "" && s.vk != nil {
+		lockKey := valkey.MustKey("wiki_edit_lock:%s:%s", lockPageKey, userID.String())
 
 		acquired, lerr := s.vk.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
 
@@ -418,7 +462,27 @@ func (s *Service) persistFieldOps(ctx context.Context, userID, pageID pgtype.UUI
 		targetPtr = &targetType
 	}
 
-	revUUID, err := s.store.SubmitRevision(ctx, pageID, userID, DeriveKind(len(body) > 0, ops), body, opsJSON, summary, targetPtr, targetID)
+	// Materialization (lazy pages), revision insert, and the manage-tier
+	// approve+apply commit in one writer transaction: as separate commits a
+	// failure errors the result with partial state — an empty materialized
+	// page or a pending revision the caller believes failed — and a retry
+	// double-submits.
+	tx, err := s.store.BeginTx(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("wiki: submit fields: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	q := s.store.write.WithTx(tx)
+
+	if materialize != nil {
+		pageID, err = materialize(ctx, q)
+		if err != nil {
+			return "", false, err
+		}
+	}
+
+	revUUID, err := s.store.insertRevision(ctx, q, pageID, userID, DeriveKind(len(body) > 0, ops), body, opsJSON, summary, targetPtr, targetID, false, "", "")
 	if err != nil {
 		if errors.Is(err, ErrDuplicateContent) {
 			return "", false, ErrDuplicateContent
@@ -427,19 +491,37 @@ func (s *Service) persistFieldOps(ctx context.Context, userID, pageID pgtype.UUI
 		return "", false, fmt.Errorf("wiki: submit fields: %w", err)
 	}
 
-	if !canManage {
-		return revUUID.String(), false, nil
+	var approvedRev WikiRevision
+	approved := false
+
+	if canManage {
+		// Manage tier (§6 step 2): approve + apply immediately — the same
+		// transaction the reviewer path uses, composed here with the insert
+		// so the submission never half-exists. The row stays in the queue as
+		// an approved audit record.
+		approvedRev, err = s.approveOpsRevisionTxCore(ctx, tx, revUUID, userID, "auto-approved (wiki.fields.manage)", ops)
+		if err != nil {
+			return "", false, fmt.Errorf("wiki: submit fields: auto-approve: %w", err)
+		}
+
+		approved = true
 	}
 
-	// Manage tier (§6 step 2): approve + apply immediately — the same
-	// transaction the reviewer path uses. The row stays in the queue as an
-	// approved audit record. On failure the revision remains pending and the
-	// error is returned so the caller can surface it.
-	if err := s.approveOpsRevision(ctx, revUUID, userID, "auto-approved (wiki.fields.manage)", ops); err != nil {
-		return revUUID.String(), false, fmt.Errorf("wiki: submit fields: auto-approve: %w", err)
+	if err := tx.Commit(ctx); err != nil {
+		return "", false, fmt.Errorf("wiki: submit fields: commit: %w", err)
 	}
 
-	return revUUID.String(), true, nil
+	if approved {
+		// Mixed/prose ops approvals publish a new searchable revision — the
+		// store-boundary hook cannot fire for a service-composed transaction.
+		if approvedRev.WikiPageID.Valid && approvedRev.Kind != "fields" {
+			s.onPageLifecycle(ctx, approvedRev.WikiPageID)
+		}
+
+		s.propagateFields(ctx, approvedRev, ops)
+	}
+
+	return revUUID.String(), approved, nil
 }
 
 // SuggestFields is the entity-keyed entry point behind POST /wiki/suggest
@@ -960,46 +1042,6 @@ func (s *Service) StructuredEditsEnabled(ctx context.Context) bool {
 	return s.settings.GetBoolOr(ctx, "wiki.structured_edits", false)
 }
 
-// GetPageEntityTarget resolves a wiki page (by space slug + page slug) to
-// the IDs an entity-targeted ops submission needs: the page ID the revision
-// attaches to, the host space ID the ops apply to, and whether the page is
-// locked to mod-only edits (§80 — ops submissions on a locked page are
-// rejected with the same rule as prose submissions). A slug matching a
-// page template but no wiki_pages row materializes the lazy template page
-// on the spot (§80: template pages materialize on first submission).
-// Returns ErrSpaceNotFound for unknown spaces and pgx.ErrNoRows for
-// unknown/untemplated pages.
-func (s *Service) GetPageEntityTarget(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string) (pageID, spaceID pgtype.UUID, locked bool, err error) {
-	// This path can materialize a lazy page too, so the URL slug must be
-	// canonical before it is used for lookup or persistence.
-	pageSlug = slugpkg.Normalize(pageSlug)
-	if pageSlug == "" {
-		return pgtype.UUID{}, pgtype.UUID{}, false, fmt.Errorf("%w: invalid page slug", ErrInvalidInput)
-	}
-
-	resolvedSpaceID, spaceName, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return pgtype.UUID{}, pgtype.UUID{}, false, ErrSpaceNotFound
-		}
-
-		return pgtype.UUID{}, pgtype.UUID{}, false, fmt.Errorf("wiki: entity target: resolve space: %w", err)
-	}
-
-	page, err := s.store.GetWikiPageBySlug(ctx, spaceSlug, pageSlug)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			page, err = s.materializeLazyPage(ctx, resolvedSpaceID, spaceSlug, spaceName, userID, pageSlug)
-		}
-
-		if err != nil {
-			return pgtype.UUID{}, pgtype.UUID{}, false, err
-		}
-	}
-
-	return page.ID, page.SpaceID, page.IsLocked, nil
-}
-
 // GetRevision returns a single revision by ID — used by the revision-keyed
 // admin approve route to fetch content for post-approval RAG indexing (B8).
 func (s *Service) GetRevision(ctx context.Context, revID pgtype.UUID) (WikiRevision, error) {
@@ -1151,6 +1193,16 @@ func (s *Service) ClearRevisions(ctx context.Context, pageID pgtype.UUID) (int64
 // approveOpsRevision flips a revision to approved and applies its ops array
 // inside one writer transaction — no partial application (§6 step 3). After
 // commit it propagates JCE cache busts for the revision's target entity.
+// applyStageError marks a failure in the schema/apply stage of ops
+// approval — as opposed to the approval flip itself — so the standalone
+// review path can persist the reason on the revision row. Submit-time
+// compositions roll the whole transaction back instead: nothing exists to
+// record the error on.
+type applyStageError struct{ err error }
+
+func (e applyStageError) Error() string { return e.err.Error() }
+func (e applyStageError) Unwrap() error { return e.err }
+
 func (s *Service) approveOpsRevision(ctx context.Context, revID, reviewerID pgtype.UUID, notes string, ops []FieldOp) error {
 	tx, err := s.store.BeginTx(ctx)
 	if err != nil {
@@ -1159,9 +1211,50 @@ func (s *Service) approveOpsRevision(ctx context.Context, revID, reviewerID pgty
 
 	defer tx.Rollback(ctx)
 
+	rev, err := s.approveOpsRevisionTxCore(ctx, tx, revID, reviewerID, notes, ops)
+	if err != nil {
+		var stageErr applyStageError
+		if errors.As(err, &stageErr) {
+			// Roll back explicitly BEFORE recording the failure — the tx
+			// holds a row lock on this revision (ApproveRevisionTx already
+			// UPDATEd it), so SetApplyError's separate-pool write would
+			// deadlock waiting for that lock. Then persist the reason so
+			// reviewers see why the revision cannot be approved instead of
+			// a bare pending row (§80).
+			_ = tx.Rollback(ctx)
+
+			if serr := s.store.SetApplyError(ctx, revID, stageErr.err.Error()); serr != nil {
+				slog.Warn("wiki: record apply error failed", "revision_id", revID.String(), "error", serr)
+			}
+		}
+
+		return fmt.Errorf("wiki: approve ops: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("wiki: approve ops: commit: %w", err)
+	}
+
+	// Mixed/prose ops approvals publish a new searchable revision. This path
+	// shares one caller-owned transaction, so the store-level post-commit
+	// hook in ApproveRevisionByID cannot fire here.
+	if rev.WikiPageID.Valid && rev.Kind != "fields" {
+		s.onPageLifecycle(ctx, rev.WikiPageID)
+	}
+
+	s.propagateFields(ctx, rev, ops)
+
+	return nil
+}
+
+// approveOpsRevisionTxCore is the transaction-scoped core of ops approval:
+// the status flip plus the schema rebuild and ops application, composable
+// with the submit-time revision insert so auto-approved submissions commit
+// as one write. Apply-stage failures are returned as applyStageError.
+func (s *Service) approveOpsRevisionTxCore(ctx context.Context, tx pgx.Tx, revID, reviewerID pgtype.UUID, notes string, ops []FieldOp) (WikiRevision, error) {
 	rev, err := s.store.ApproveRevisionTx(ctx, tx, revID, reviewerID, notes)
 	if err != nil {
-		return fmt.Errorf("wiki: approve ops: %w", err)
+		return WikiRevision{}, fmt.Errorf("wiki: approve ops: %w", err)
 	}
 
 	// Rebuild the target entity's assigned-group schema inside the
@@ -1186,44 +1279,14 @@ func (s *Service) approveOpsRevision(ctx context.Context, revID, reviewerID pgty
 
 	schema, err := s.entitySchemaTx(ctx, tx, targetType, targetID)
 	if err != nil {
-		_ = tx.Rollback(ctx)
-
-		if serr := s.store.SetApplyError(ctx, revID, err.Error()); serr != nil {
-			slog.Warn("wiki: record apply error failed", "revision_id", revID.String(), "error", serr)
-		}
-
-		return fmt.Errorf("wiki: approve ops: %w", err)
+		return WikiRevision{}, applyStageError{fmt.Errorf("wiki: approve ops: %w", err)}
 	}
 
 	if err := s.applyOps(ctx, tx, ops, schema); err != nil {
-		// Roll back explicitly BEFORE recording the failure — the tx holds a
-		// row lock on this revision (ApproveRevisionTx already UPDATEd it),
-		// so SetApplyError's separate-pool write would deadlock waiting for
-		// that lock. Then persist the reason so reviewers see why the
-		// revision cannot be approved instead of a bare pending row (§80).
-		_ = tx.Rollback(ctx)
-
-		if serr := s.store.SetApplyError(ctx, revID, err.Error()); serr != nil {
-			slog.Warn("wiki: record apply error failed", "revision_id", revID.String(), "error", serr)
-		}
-
-		return fmt.Errorf("wiki: approve ops: %w", err)
+		return WikiRevision{}, applyStageError{fmt.Errorf("wiki: approve ops: %w", err)}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("wiki: approve ops: commit: %w", err)
-	}
-
-	// Mixed/prose ops approvals publish a new searchable revision. This path
-	// shares one caller-owned transaction, so the store-level post-commit
-	// hook in ApproveRevisionByID cannot fire here.
-	if rev.WikiPageID.Valid && rev.Kind != "fields" {
-		s.onPageLifecycle(ctx, rev.WikiPageID)
-	}
-
-	s.propagateFields(ctx, rev, ops)
-
-	return nil
+	return rev, nil
 }
 
 // PropagateFields busts JCE comparison caches for one entity — the body of

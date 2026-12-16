@@ -172,25 +172,22 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 		// one by slug.
 		var typeID pgtype.UUID
 
-		createdType := false
+		var typeInput *ComparisonTypeCreateInput
 
 		if a.CreateType != nil {
 			if a.CreateType.Name == "" || a.CreateType.Slug == "" {
 				return errorToolResultWriteFree("invalid_type", "create_type requires name and slug"), nil
 			}
 
-			td, err := deps.Comparison.CreateComparisonType(ctx, ComparisonTypeCreateInput{
+			// Creation defers to the engine call below so the type and the
+			// comparison commit in one transaction — a comparison failure
+			// must not orphan an empty type behind the error result.
+			typeInput = &ComparisonTypeCreateInput{
 				Name:        a.CreateType.Name,
 				Slug:        a.CreateType.Slug,
 				Description: a.CreateType.Description,
 				ItemLabel:   a.CreateType.ItemLabel,
-			})
-			if err != nil {
-				return errorToolResultWriteFree("type_create_failed", fmt.Sprintf("creating comparison type: %v", err)), nil
 			}
-
-			typeID = td.ID
-			createdType = true
 		} else if a.EntityType != "" {
 			td, err := deps.Comparison.GetComparisonTypeBySlug(ctx, a.EntityType)
 			if err != nil {
@@ -211,7 +208,8 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		res, err := engine.CreateComparison(ctx, userID, CreateComparisonInput{
-			CreateType: false, // type already created/resolved above
+			CreateType: typeInput != nil,
+			TypeInput:  derefTypeInput(typeInput),
 			TypeID:     typeID,
 			Title:      a.Title,
 			Body:       a.Body,
@@ -222,7 +220,7 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 			Dimensions: a.Dimensions,
 		})
 		if err != nil {
-			return errorToolResult("create_failed", err.Error()), nil
+			return errorToolResultWriteFree("create_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -230,7 +228,7 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 			"type_id":       uuidString(res.TypeID),
 			"title":         res.Title,
 			"slug":          res.Slug,
-			"created_type":  createdType,
+			"created_type":  typeInput != nil,
 			"depth":         res.Depth,
 			"dimension_ids": uuidsToStrings(res.DimensionIDs),
 			"item_ids":      uuidsToStrings(res.ItemIDs),
@@ -470,7 +468,7 @@ func ComparisonAddDimensionHandler(deps *ToolDeps) ToolHandler {
 
 		created, err := engine.AddDimensions(ctx, inputs)
 		if err != nil {
-			return errorToolResult("add_dimension_failed", err.Error()), nil
+			return errorToolResultWriteFree("add_dimension_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -763,4 +761,13 @@ func uuidsToStrings(ids []pgtype.UUID) []string {
 	}
 
 	return out
+}
+
+// derefTypeInput unwraps the optional create-type payload for the engine input.
+func derefTypeInput(in *ComparisonTypeCreateInput) ComparisonTypeCreateInput {
+	if in == nil {
+		return ComparisonTypeCreateInput{}
+	}
+
+	return *in
 }

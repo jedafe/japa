@@ -1934,6 +1934,25 @@ func (q *Queries) UpdateAcademyLesson(ctx context.Context, arg UpdateAcademyLess
 	return i, err
 }
 
+const updateAcademyLessonSortOrder = `-- name: UpdateAcademyLessonSortOrder :exec
+UPDATE academy_lessons
+SET sort_order = $1,
+ updated_at = now()
+WHERE id = $2
+`
+
+type UpdateAcademyLessonSortOrderParams struct {
+	SortOrder int32       `json:"sort_order"`
+	ID        pgtype.UUID `json:"id"`
+}
+
+// Lean sort-order-only update for batch reorders — the full merge update
+// would rewrite every column per entry inside the reorder transaction.
+func (q *Queries) UpdateAcademyLessonSortOrder(ctx context.Context, arg UpdateAcademyLessonSortOrderParams) error {
+	_, err := q.db.Exec(ctx, updateAcademyLessonSortOrder, arg.SortOrder, arg.ID)
+	return err
+}
+
 const updateAcademyModule = `-- name: UpdateAcademyModule :one
 UPDATE academy_modules
 SET title = COALESCE($1, title),
@@ -1970,6 +1989,24 @@ func (q *Queries) UpdateAcademyModule(ctx context.Context, arg UpdateAcademyModu
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const updateAcademyModuleSortOrder = `-- name: UpdateAcademyModuleSortOrder :exec
+UPDATE academy_modules
+SET sort_order = $1,
+ updated_at = now()
+WHERE id = $2
+`
+
+type UpdateAcademyModuleSortOrderParams struct {
+	SortOrder int32       `json:"sort_order"`
+	ID        pgtype.UUID `json:"id"`
+}
+
+// Lean sort-order-only update for batch reorders — see the lesson twin.
+func (q *Queries) UpdateAcademyModuleSortOrder(ctx context.Context, arg UpdateAcademyModuleSortOrderParams) error {
+	_, err := q.db.Exec(ctx, updateAcademyModuleSortOrder, arg.SortOrder, arg.ID)
+	return err
 }
 
 const updateAcademyTrack = `-- name: UpdateAcademyTrack :one

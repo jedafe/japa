@@ -114,6 +114,13 @@ INSERT INTO academy_modules (track_id, title, slug, description, sort_order) VAL
 
 RETURNING id, track_id, title, slug, description, sort_order, created_at, updated_at;
 
+-- name: UpdateAcademyModuleSortOrder :exec
+-- Lean sort-order-only update for batch reorders — see the lesson twin.
+UPDATE academy_modules
+SET sort_order = @sort_order,
+ updated_at = now()
+WHERE id = @id;
+
 -- name: UpdateAcademyModule :one
 UPDATE academy_modules
 SET title = COALESCE(sqlc.narg(title), title),
@@ -210,6 +217,14 @@ ORDER BY lm.sort_order ASC, ll.sort_order ASC, ll.created_at DESC;
 INSERT INTO academy_lessons (module_id, title, slug, lesson_type, content, media_id, duration_minutes, sort_order, is_published, is_preview) VALUES (@module_id, @title, @slug, @lesson_type, sqlc.narg(content), sqlc.narg(media_id), sqlc.narg(duration_minutes), @sort_order, @is_published, @is_preview)
 
 RETURNING id, module_id, title, slug, lesson_type, content, media_id, duration_minutes, sort_order, is_published, is_preview, created_at, updated_at;
+
+-- name: UpdateAcademyLessonSortOrder :exec
+-- Lean sort-order-only update for batch reorders — the full merge update
+-- would rewrite every column per entry inside the reorder transaction.
+UPDATE academy_lessons
+SET sort_order = @sort_order,
+ updated_at = now()
+WHERE id = @id;
 
 -- name: UpdateAcademyLesson :one
 UPDATE academy_lessons

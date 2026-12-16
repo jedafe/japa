@@ -51,23 +51,34 @@ func (s *Service) CreateComparisonType(ctx context.Context, input CreateComparis
 		input.ItemLabel = "Item"
 	}
 
-	var description *string
+	description, icon, config, err := prepComparisonTypeConfig(input)
+	if err != nil {
+		return gen.CreateComparisonTypeRow{}, err
+	}
+
+	return db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (gen.CreateComparisonTypeRow, error) {
+		return s.createComparisonTypeQ(ctx, q, input, description, icon, config)
+	})
+}
+
+// prepComparisonTypeConfig normalizes a type-creation payload — nullable
+// description/icon, the '{}' config default, and the seeded UI option lists
+// the JCE comparison builder relies on so it never falls back to hardcoded
+// frontend defaults.
+func prepComparisonTypeConfig(input CreateComparisonTypeInput) (description, icon *string, config []byte, err error) {
 	if input.Description != "" {
 		description = &input.Description
 	}
 
-	var icon *string
 	if input.Icon != "" {
 		icon = &input.Icon
 	}
 
-	config := input.Config
+	config = input.Config
 	if len(config) == 0 {
 		config = []byte("{}")
 	}
 
-	// Seed default UI option lists so the JCE comparison builder never falls
-	// back to hardcoded frontend defaults.
 	var cfg map[string]any
 	if err := json.Unmarshal(config, &cfg); err != nil {
 		cfg = map[string]any{}
@@ -81,39 +92,45 @@ func (s *Service) CreateComparisonType(ctx context.Context, input CreateComparis
 		cfg["sort_options"] = []string{"title", "title_desc", "members", "newest"}
 	}
 
-	config, err := json.Marshal(cfg)
+	config, err = json.Marshal(cfg)
 	if err != nil {
-		return gen.CreateComparisonTypeRow{}, fmt.Errorf("marshalling comparison type config: %w", err)
+		return nil, nil, nil, fmt.Errorf("marshalling comparison type config: %w", err)
 	}
 
-	return db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (gen.CreateComparisonTypeRow, error) {
-		row, err := q.CreateComparisonType(ctx, gen.CreateComparisonTypeParams{
-			Name:         input.Name,
-			Slug:         input.Slug,
-			Description:  description,
-			Icon:         icon,
-			FieldGroupID: input.FieldGroupID,
-			ItemLabel:    input.ItemLabel,
-			IsSystem:     input.IsSystem,
-			Config:       config,
-		})
-		if err != nil {
-			return row, err
-		}
+	return description, icon, config, nil
+}
 
-		// Sub-spec 6: the bound group is always the pool's default member.
-		if input.FieldGroupID.Valid {
-			if err := q.CreateComparisonTypeFieldGroup(ctx, gen.CreateComparisonTypeFieldGroupParams{
-				TypeID:    row.ID,
-				GroupID:   input.FieldGroupID,
-				IsDefault: true,
-			}); err != nil {
-				return row, fmt.Errorf("seeding dimension pool: %w", err)
-			}
-		}
-
-		return row, nil
+// createComparisonTypeQ is the transaction-composable core of
+// CreateComparisonType: the type row plus the dimension-pool seed through
+// the caller's querier, so CreateComparisonWithType can commit the type in
+// the same transaction as the comparison that uses it.
+func (s *Service) createComparisonTypeQ(ctx context.Context, q *gen.Queries, input CreateComparisonTypeInput, description, icon *string, config []byte) (gen.CreateComparisonTypeRow, error) {
+	row, err := q.CreateComparisonType(ctx, gen.CreateComparisonTypeParams{
+		Name:         input.Name,
+		Slug:         input.Slug,
+		Description:  description,
+		Icon:         icon,
+		FieldGroupID: input.FieldGroupID,
+		ItemLabel:    input.ItemLabel,
+		IsSystem:     input.IsSystem,
+		Config:       config,
 	})
+	if err != nil {
+		return row, err
+	}
+
+	// Sub-spec 6: the bound group is always the pool's default member.
+	if input.FieldGroupID.Valid {
+		if err := q.CreateComparisonTypeFieldGroup(ctx, gen.CreateComparisonTypeFieldGroupParams{
+			TypeID:    row.ID,
+			GroupID:   input.FieldGroupID,
+			IsDefault: true,
+		}); err != nil {
+			return row, fmt.Errorf("seeding dimension pool: %w", err)
+		}
+	}
+
+	return row, nil
 }
 
 // GetComparisonType retrieves a comparison type by ID.
@@ -381,6 +398,10 @@ type CreateComparisonResult struct {
 	Slug       string      `json:"slug"`
 	Visibility string      `json:"visibility"`
 	SpaceID    pgtype.UUID `json:"space_id"`
+	// TypeID is the comparison type the content was created against — set
+	// from input.TypeID inside the write transaction, so composed
+	// type+comparison creation surfaces the new type's id.
+	TypeID pgtype.UUID `json:"type_id"`
 }
 
 // fieldTypeToDimensionType maps a custom_field field_type to a comparison
@@ -630,6 +651,9 @@ func (s *Service) CreateComparison(ctx context.Context, userID pgtype.UUID, inpu
 		autoFields = filterFieldsByConfigSections(fields, typeDef.Config)
 	}
 
+	input.Visibility = visibility
+	input.Status = status
+
 	// Collapse duplicate inputs so the transaction cannot insert multiple
 	// rows for the same logical item or dimension.
 	input.Items = dedupeComparisonItemInputs(input.Items)
@@ -640,102 +664,181 @@ func (s *Service) CreateComparison(ctx context.Context, userID pgtype.UUID, inpu
 	// comparison — no orphaned content rows without items/dimensions.
 	// Ref: §6.2 transaction boundary, BUG-001.
 	return db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (CreateComparisonResult, error) {
-		contentRow, err := s.contentSvc.CreateContentWithQueries(ctx, q, content.CreateContentInput{
-			AuthorID:      userID,
-			SpaceID:       input.SpaceID,
-			ContentType:   content.TypeComparison,
-			Title:         input.Title,
-			Body:          input.Body,
-			SeoIndexable:  true, // default: indexable — matches the column DEFAULT
-			Status:        status,
-			Visibility:    visibility,
-			JourneyStage:  input.JourneyStage,
-			VisaRoute:     input.VisaRoute,
-			SourceCountry: input.SourceCountry,
-			TargetCountry: input.TargetCountry,
-		})
-		if err != nil {
-			return CreateComparisonResult{}, fmt.Errorf("creating comparison content: %w", err)
+		return s.createComparisonQ(ctx, q, userID, input, autoFields)
+	})
+}
+
+// createComparisonQ is the transaction-composable core of CreateComparison:
+// content row + items + dimensions through the caller's querier, so
+// CreateComparisonWithType can commit the type and the comparison in one
+// transaction. input.TypeID must already name the type — pre-resolved for
+// existing types, or the just-inserted row inside the composition.
+func (s *Service) createComparisonQ(ctx context.Context, q *gen.Queries, userID pgtype.UUID, input CreateComparisonInput, autoFields []gen.ListCustomFieldsByGroupRow) (CreateComparisonResult, error) {
+	contentRow, err := s.contentSvc.CreateContentWithQueries(ctx, q, content.CreateContentInput{
+		AuthorID:      userID,
+		SpaceID:       input.SpaceID,
+		ContentType:   content.TypeComparison,
+		Title:         input.Title,
+		Body:          input.Body,
+		SeoIndexable:  true, // default: indexable — matches the column DEFAULT
+		Status:        input.Status,
+		Visibility:    input.Visibility,
+		JourneyStage:  input.JourneyStage,
+		VisaRoute:     input.VisaRoute,
+		SourceCountry: input.SourceCountry,
+		TargetCountry: input.TargetCountry,
+	})
+	if err != nil {
+		return CreateComparisonResult{}, fmt.Errorf("creating comparison content: %w", err)
+	}
+
+	// Create items supplied by the wizard (BUG-002).
+	for i, item := range input.Items {
+		if item.Name == "" {
+			continue
 		}
 
-		// Create items supplied by the wizard (BUG-002).
-		for i, item := range input.Items {
-			if item.Name == "" {
+		_, err := q.CreateComparisonItem(ctx, gen.CreateComparisonItemParams{
+			ContentID: contentRow.ID,
+
+			TypeID:   input.TypeID,
+			Title:    item.Name,
+			Position: toInt32(i),
+		})
+		if err != nil {
+			return CreateComparisonResult{}, fmt.Errorf("creating comparison item %d: %w", i, err)
+		}
+	}
+
+	// Auto-generate dimensions from the type's field group (Section 30).
+	if autoFields != nil {
+		pos := 0
+
+		for _, f := range autoFields {
+			dimType := fieldToDimensionType(f.FieldType, f.Options)
+			if dimType == "" {
+				// Non-comparable composite (§80 Wiki Topic Pages — a
+				// price_parts field with no usable primary_part).
 				continue
 			}
 
-			_, err := q.CreateComparisonItem(ctx, gen.CreateComparisonItemParams{
+			_, derr := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
 				ContentID: contentRow.ID,
 
-				TypeID:   input.TypeID,
-				Title:    item.Name,
-				Position: toInt32(i),
+				TypeID:        input.TypeID,
+				Label:         f.Label,
+				DimensionType: dimType,
+				Position:      toInt32(pos),
+				// §30 Sub-spec 5: link the dimension to its source field so
+				// matrix cells can hydrate from entity field values.
+				SourceFieldID: f.ID,
+			})
+			if derr != nil {
+				return CreateComparisonResult{}, fmt.Errorf("auto-creating dimension %d: %w", pos, derr)
+			}
+
+			pos++
+		}
+	} else {
+		// Use caller-supplied dimension labels.
+		for i, label := range input.Dimensions {
+			if label == "" {
+				continue
+			}
+
+			_, err := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
+				ContentID: contentRow.ID,
+
+				TypeID:        input.TypeID,
+				Label:         label,
+				DimensionType: DimensionTypeText,
+				Position:      toInt32(i),
+				SourceFieldID: pgtype.UUID{},
 			})
 			if err != nil {
-				return CreateComparisonResult{}, fmt.Errorf("creating comparison item %d: %w", i, err)
+				return CreateComparisonResult{}, fmt.Errorf("creating comparison dimension %d: %w", i, err)
 			}
 		}
+	}
 
-		// Auto-generate dimensions from the type's field group (Section 30).
-		if autoFields != nil {
-			pos := 0
+	return CreateComparisonResult{
+		ID: contentRow.ID,
 
-			for _, f := range autoFields {
-				dimType := fieldToDimensionType(f.FieldType, f.Options)
-				if dimType == "" {
-					// Non-comparable composite (§80 Wiki Topic Pages — a
-					// price_parts field with no usable primary_part).
-					continue
-				}
+		AuthorID:   contentRow.AuthorID,
+		Title:      contentRow.Title,
+		Slug:       contentRow.Slug,
+		Visibility: contentRow.Visibility,
+		SpaceID:    contentRow.SpaceID,
+		TypeID:     input.TypeID,
+	}, nil
+}
 
-				_, derr := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
-					ContentID: contentRow.ID,
+// CreateComparisonWithType creates a new comparison type and a comparison
+// of it in a single writer transaction — the agent publishing flow
+// otherwise commits the type before the comparison write runs, orphaning
+// an empty type behind an error result when the comparison fails. The
+// type carries no access rows at birth, so the canCreate check is
+// unrestricted by construction (see accessGrantsCreate).
+func (s *Service) CreateComparisonWithType(ctx context.Context, userID pgtype.UUID, typeInput CreateComparisonTypeInput, input CreateComparisonInput) (CreateComparisonResult, error) {
+	if typeInput.Name == "" {
+		return CreateComparisonResult{}, errors.New("name is required")
+	}
 
-					TypeID:        input.TypeID,
-					Label:         f.Label,
-					DimensionType: dimType,
-					Position:      toInt32(pos),
-					// §30 Sub-spec 5: link the dimension to its source field so
-					// matrix cells can hydrate from entity field values.
-					SourceFieldID: f.ID,
-				})
-				if derr != nil {
-					return CreateComparisonResult{}, fmt.Errorf("auto-creating dimension %d: %w", pos, derr)
-				}
+	if typeInput.Slug == "" {
+		return CreateComparisonResult{}, errors.New("slug is required")
+	}
 
-				pos++
-			}
-		} else {
-			// Use caller-supplied dimension labels.
-			for i, label := range input.Dimensions {
-				if label == "" {
-					continue
-				}
+	if typeInput.ItemLabel == "" {
+		typeInput.ItemLabel = "Item"
+	}
 
-				_, err := q.CreateComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
-					ContentID: contentRow.ID,
+	if input.Title == "" {
+		return CreateComparisonResult{}, errors.New("title is required")
+	}
 
-					TypeID:        input.TypeID,
-					Label:         label,
-					DimensionType: DimensionTypeText,
-					Position:      toInt32(i),
-					SourceFieldID: pgtype.UUID{},
-				})
-				if err != nil {
-					return CreateComparisonResult{}, fmt.Errorf("creating comparison dimension %d: %w", i, err)
-				}
-			}
+	description, icon, typeConfig, err := prepComparisonTypeConfig(typeInput)
+	if err != nil {
+		return CreateComparisonResult{}, err
+	}
+
+	visibility := input.Visibility
+	if visibility == "" {
+		visibility = content.VisibilityMembers
+	}
+
+	status := input.Status
+	if status == "" {
+		status = content.StatusPublished
+	}
+	input.Visibility = visibility
+	input.Status = status
+
+	// Auto-dimension fields resolve from the type input's field group —
+	// the type does not exist yet, so the config sections filter runs
+	// against the normalized creation config.
+	var autoFields []gen.ListCustomFieldsByGroupRow
+
+	if len(input.Dimensions) == 0 && typeInput.FieldGroupID.Valid {
+		fields, ferr := s.cfSvc.ListFieldsByGroup(ctx, typeInput.FieldGroupID)
+		if ferr != nil {
+			return CreateComparisonResult{}, fmt.Errorf("listing field-group fields: %w", ferr)
 		}
 
-		return CreateComparisonResult{
-			ID: contentRow.ID,
+		autoFields = filterFieldsByConfigSections(fields, typeConfig)
+	}
 
-			AuthorID:   contentRow.AuthorID,
-			Title:      contentRow.Title,
-			Slug:       contentRow.Slug,
-			Visibility: contentRow.Visibility,
-			SpaceID:    contentRow.SpaceID,
-		}, nil
+	input.Items = dedupeComparisonItemInputs(input.Items)
+	input.Dimensions = dedupeStringDimensions(input.Dimensions)
+
+	return db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (CreateComparisonResult, error) {
+		typeRow, err := s.createComparisonTypeQ(ctx, q, typeInput, description, icon, typeConfig)
+		if err != nil {
+			return CreateComparisonResult{}, fmt.Errorf("creating comparison type: %w", err)
+		}
+
+		input.TypeID = typeRow.ID
+
+		return s.createComparisonQ(ctx, q, userID, input, autoFields)
 	})
 }
 
@@ -1335,21 +1438,35 @@ type CreateComparisonDimensionInput struct {
 
 // CreateComparisonDimension adds a new dimension to a comparison.
 func (s *Service) CreateComparisonDimension(ctx context.Context, input CreateComparisonDimensionInput) (gen.CreateComparisonDimensionRow, error) {
+	params, err := s.prepareComparisonDimension(ctx, input)
+	if err != nil {
+		return gen.CreateComparisonDimensionRow{}, err
+	}
+
+	return s.store.createComparisonDimension(ctx, params)
+}
+
+// prepareComparisonDimension runs every validation read for a dimension
+// creation — field resolution, dimension-pool membership, parent type
+// check — and returns the insert params. Split from the insert so batch
+// creation can validate everything up front and commit all rows in one
+// transaction.
+func (s *Service) prepareComparisonDimension(ctx context.Context, input CreateComparisonDimensionInput) (gen.CreateComparisonDimensionParams, error) {
 	var sourceFieldID pgtype.UUID
 
 	if input.FieldID != "" {
 		fid, err := resolver.ParseUUID(input.FieldID)
 		if err != nil {
-			return gen.CreateComparisonDimensionRow{}, fmt.Errorf("%w: invalid field_id", errpkg.ErrInvalid)
+			return gen.CreateComparisonDimensionParams{}, fmt.Errorf("%w: invalid field_id", errpkg.ErrInvalid)
 		}
 
 		fields, err := s.store.listCustomFieldsByIDs(ctx, []pgtype.UUID{fid})
 		if err != nil {
-			return gen.CreateComparisonDimensionRow{}, err
+			return gen.CreateComparisonDimensionParams{}, err
 		}
 
 		if len(fields) == 0 {
-			return gen.CreateComparisonDimensionRow{}, fmt.Errorf("%w: field not found", errpkg.ErrInvalid)
+			return gen.CreateComparisonDimensionParams{}, fmt.Errorf("%w: field not found", errpkg.ErrInvalid)
 		}
 
 		f := fields[0]
@@ -1358,7 +1475,7 @@ func (s *Service) CreateComparisonDimension(ctx context.Context, input CreateCom
 		// first typed item, same rule as promote (Sub-spec 6).
 		items, ierr := s.store.listComparisonItemsByContent(ctx, input.ContentID)
 		if ierr != nil {
-			return gen.CreateComparisonDimensionRow{}, ierr
+			return gen.CreateComparisonDimensionParams{}, ierr
 		}
 
 		var typeID pgtype.UUID
@@ -1373,11 +1490,11 @@ func (s *Service) CreateComparisonDimension(ctx context.Context, input CreateCom
 		if typeID.Valid {
 			n, cerr := s.store.countPoolFieldsByIDs(ctx, typeID, []pgtype.UUID{fid})
 			if cerr != nil {
-				return gen.CreateComparisonDimensionRow{}, cerr
+				return gen.CreateComparisonDimensionParams{}, cerr
 			}
 
 			if n == 0 {
-				return gen.CreateComparisonDimensionRow{}, fmt.Errorf("%w: field is outside this comparison's dimension pool", errpkg.ErrInvalid)
+				return gen.CreateComparisonDimensionParams{}, fmt.Errorf("%w: field is outside this comparison's dimension pool", errpkg.ErrInvalid)
 			}
 		}
 
@@ -1390,36 +1507,69 @@ func (s *Service) CreateComparisonDimension(ctx context.Context, input CreateCom
 		}
 
 		if input.DimensionType == "" {
-			return gen.CreateComparisonDimensionRow{}, fmt.Errorf("%w: field is not comparable", errpkg.ErrInvalid)
+			return gen.CreateComparisonDimensionParams{}, fmt.Errorf("%w: field is not comparable", errpkg.ErrInvalid)
 		}
 
 		sourceFieldID = f.ID
 	}
 
 	if input.Label == "" {
-		return gen.CreateComparisonDimensionRow{}, errors.New("label is required")
+		return gen.CreateComparisonDimensionParams{}, errors.New("label is required")
 	}
 
 	if !IsValidDimensionType(input.DimensionType) {
-		return gen.CreateComparisonDimensionRow{}, fmt.Errorf("invalid dimension type: %s", input.DimensionType)
+		return gen.CreateComparisonDimensionParams{}, fmt.Errorf("invalid dimension type: %s", input.DimensionType)
 	}
 
 	parent, err := s.contentSvc.GetContent(ctx, input.ContentID)
 	if err != nil {
-		return gen.CreateComparisonDimensionRow{}, fmt.Errorf("getting comparison for dimension: %w", err)
+		return gen.CreateComparisonDimensionParams{}, fmt.Errorf("getting comparison for dimension: %w", err)
 	}
 
 	if parent.ContentType != content.TypeComparison {
-		return gen.CreateComparisonDimensionRow{}, pgx.ErrNoRows
+		return gen.CreateComparisonDimensionParams{}, pgx.ErrNoRows
 	}
 
-	return s.store.createComparisonDimension(ctx, gen.CreateComparisonDimensionParams{
+	return gen.CreateComparisonDimensionParams{
 		ContentID: input.ContentID,
 
 		Label:         input.Label,
 		DimensionType: input.DimensionType,
 		Position:      input.Position,
 		SourceFieldID: sourceFieldID,
+	}, nil
+}
+
+// CreateComparisonDimensionsBatch creates a batch of dimensions in a single
+// writer transaction — the agent's add_dimension tool applies several at
+// once, and a mid-batch failure must roll the whole batch back rather than
+// strand a partial set behind an error result. All validation reads run
+// before the transaction opens.
+func (s *Service) CreateComparisonDimensionsBatch(ctx context.Context, inputs []CreateComparisonDimensionInput) ([]gen.CreateComparisonDimensionRow, error) {
+	params := make([]gen.CreateComparisonDimensionParams, 0, len(inputs))
+
+	for _, input := range inputs {
+		p, err := s.prepareComparisonDimension(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+
+		params = append(params, p)
+	}
+
+	return db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) ([]gen.CreateComparisonDimensionRow, error) {
+		rows := make([]gen.CreateComparisonDimensionRow, 0, len(params))
+
+		for i, p := range params {
+			row, err := q.CreateComparisonDimension(ctx, p)
+			if err != nil {
+				return nil, fmt.Errorf("creating dimension %d: %w", i, err)
+			}
+
+			rows = append(rows, row)
+		}
+
+		return rows, nil
 	})
 }
 

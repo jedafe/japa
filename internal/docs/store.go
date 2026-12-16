@@ -138,9 +138,13 @@ func (s *Store) getBySlugAnyStatus(ctx context.Context, audience, slug, lang str
 
 // getByID returns a doc page by ID.
 func (s *Store) getByID(ctx context.Context, id pgtype.UUID) (docPageRow, error) {
-	row, err := s.read.GetDocPageByID(ctx,
-		id,
-	)
+	return getByIDQ(ctx, s.read, id)
+}
+
+// getByIDQ is the tx-scoped form of getByID — reads through q so callers
+// inside a writer transaction see the transaction's own writes.
+func getByIDQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (docPageRow, error) {
+	row, err := q.GetDocPageByID(ctx, id)
 	if err != nil {
 		return docPageRow{}, fmt.Errorf("getting doc page by ID: %w", err)
 	}

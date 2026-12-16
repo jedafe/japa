@@ -1006,28 +1006,53 @@ func (s *Service) AdminUpdateItem(ctx context.Context, id pgtype.UUID, in AdminI
 		return gen.RoadmapItem{}, err
 	}
 
-	item, err := s.store.updateItem(ctx, params)
-	if err != nil {
-		return gen.RoadmapItem{}, mapWriteErr(err)
+	// The update and the flag-link status sync commit in one writer
+	// transaction: as separate commits a status-sync failure errors the
+	// result with the edit already committed, and a retry double-applies.
+	var item gen.RoadmapItem
+	shipNotify := false
+
+	applyUpdate := func(q *gen.Queries) error {
+		row, err := q.UpdateRoadmapItem(ctx, params)
+		if err != nil {
+			return mapWriteErr(fmt.Errorf("updating roadmap item: %w", err))
+		}
+
+		item = row
+
+		// A link set by this PATCH hands the lifecycle to the flag — apply
+		// its current phase-derived status right away, bypassing the manual
+		// state machine (§4.2). updateItemStatus stamps shipped_at SQL-side;
+		// the voter fan-out only fires on a real transition into shipped.
+		if linkStatus != "" && ItemStatus(item.Status) != linkStatus {
+			prev := ItemStatus(item.Status)
+
+			updated, err := q.UpdateRoadmapItemStatus(ctx, gen.UpdateRoadmapItemStatusParams{
+				ID:     id,
+				Status: string(linkStatus),
+			})
+			if err != nil {
+				return fmt.Errorf("updating roadmap item status: %w", err)
+			}
+
+			item = updated
+			shipNotify = linkStatus == StatusShipped && prev != StatusShipped
+		}
+
+		return nil
 	}
 
-	// A link set by this PATCH hands the lifecycle to the flag — apply its
-	// current phase-derived status right away, bypassing the manual state
-	// machine (§4.2). updateItemStatus stamps shipped_at SQL-side; the
-	// voter fan-out only fires on a real transition into shipped.
-	if linkStatus != "" && ItemStatus(item.Status) != linkStatus {
-		prev := ItemStatus(item.Status)
+	if s.store.db != nil {
+		err = db.WithTx(ctx, s.store.db.Writer, applyUpdate)
+	} else {
+		err = applyUpdate(s.store.write)
+	}
+	if err != nil {
+		return gen.RoadmapItem{}, err
+	}
 
-		updated, err := s.store.updateItemStatus(ctx, id, string(linkStatus))
-		if err != nil {
-			return gen.RoadmapItem{}, err
-		}
-
-		item = updated
-
-		if linkStatus == StatusShipped && prev != StatusShipped {
-			s.enqueueShipNotify(item)
-		}
+	if shipNotify {
+		s.enqueueShipNotify(item)
 	}
 
 	s.syncShadowContent(ctx, item, in.ActorID)
@@ -1210,27 +1235,6 @@ func (s *Service) AdminSetStatus(ctx context.Context, id pgtype.UUID, to ItemSta
 		return gen.RoadmapItem{}, fmt.Errorf("%w: %s → %s", ErrInvalidTransition, from, to)
 	}
 
-	// Approving a community submission records the approving moderator. The
-	// full-row update is required to set approved_by — UpdateRoadmapItemStatus
-	// only touches status/shipped_at.
-	if from == StatusPending && to == StatusUnderReview {
-		if _, err := s.store.updateItem(ctx, gen.UpdateRoadmapItemParams{
-			ID:             id,
-			Title:          current.Title,
-			Slug:           current.Slug,
-			Summary:        current.Summary,
-			Body:           current.Body,
-			CategoryID:     current.CategoryID,
-			SortOrder:      current.SortOrder,
-			IsFlagship:     current.IsFlagship,
-			TargetWindow:   current.TargetWindow,
-			FeatureFlagKey: current.FeatureFlagKey,
-			ApprovedBy:     actorID,
-		}); err != nil {
-			return gen.RoadmapItem{}, err
-		}
-	}
-
 	// Ensure the §49 shadow contents row exists whenever the item lands on a
 	// public status — not only pending→under_review approval. A declined→
 	// under_review reopen reaches the public board through a different path
@@ -1244,7 +1248,49 @@ func (s *Service) AdminSetStatus(ctx context.Context, id pgtype.UUID, to ItemSta
 		}
 	}
 
-	item, err := s.store.updateItemStatus(ctx, id, string(to))
+	// The approval stamp (a full-row update — UpdateRoadmapItemStatus only
+	// touches status/shipped_at) and the status flip commit in one writer
+	// transaction: as separate commits a flip failure errors the result with
+	// approved_by already stamped, and a retry double-applies.
+	var item gen.RoadmapItem
+
+	applyStatus := func(q *gen.Queries) error {
+		// Approving a community submission records the approving moderator.
+		if from == StatusPending && to == StatusUnderReview {
+			if _, err := q.UpdateRoadmapItem(ctx, gen.UpdateRoadmapItemParams{
+				ID:             id,
+				Title:          current.Title,
+				Slug:           current.Slug,
+				Summary:        current.Summary,
+				Body:           current.Body,
+				CategoryID:     current.CategoryID,
+				SortOrder:      current.SortOrder,
+				IsFlagship:     current.IsFlagship,
+				TargetWindow:   current.TargetWindow,
+				FeatureFlagKey: current.FeatureFlagKey,
+				ApprovedBy:     actorID,
+			}); err != nil {
+				return fmt.Errorf("updating roadmap item: %w", err)
+			}
+		}
+
+		row, err := q.UpdateRoadmapItemStatus(ctx, gen.UpdateRoadmapItemStatusParams{
+			ID:     id,
+			Status: string(to),
+		})
+		if err != nil {
+			return fmt.Errorf("updating roadmap item status: %w", err)
+		}
+
+		item = row
+		return nil
+	}
+
+	if s.store.db != nil {
+		err = db.WithTx(ctx, s.store.db.Writer, applyStatus)
+	} else {
+		err = applyStatus(s.store.write)
+	}
 	if err != nil {
 		return gen.RoadmapItem{}, err
 	}

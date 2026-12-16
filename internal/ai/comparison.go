@@ -393,7 +393,10 @@ func (e *ComparisonEngine) AddDimensions(
 		}
 	}
 
-	created := make([]CreatedDimension, 0, len(inputs))
+	// The batch commits atomically — a failure on any dimension rolls the
+	// whole set back rather than stranding a partial ordering behind the
+	// error result.
+	createInputs := make([]ComparisonDimensionCreateInput, 0, len(inputs))
 
 	for _, in := range inputs {
 		dimType := in.DimensionType
@@ -403,16 +406,23 @@ func (e *ComparisonEngine) AddDimensions(
 
 		pos := positionByContent[in.ContentID]
 
-		row, err := e.deps.Comparison.CreateComparisonDimension(ctx, ComparisonDimensionCreateInput{
+		createInputs = append(createInputs, ComparisonDimensionCreateInput{
 			ContentID:     in.ContentID,
 			Label:         in.Label,
 			DimensionType: dimType,
 			Position:      pos,
 		})
-		if err != nil {
-			return created, fmt.Errorf("creating dimension %q: %w", in.Label, err)
-		}
+		positionByContent[in.ContentID] = pos + 1
+	}
 
+	rows, err := e.deps.Comparison.CreateComparisonDimensionsBatch(ctx, createInputs)
+	if err != nil {
+		return nil, fmt.Errorf("creating dimensions: %w", err)
+	}
+
+	created := make([]CreatedDimension, 0, len(rows))
+
+	for _, row := range rows {
 		created = append(created, CreatedDimension{
 			ID:            row.ID,
 			ContentID:     row.ContentID,
@@ -420,7 +430,6 @@ func (e *ComparisonEngine) AddDimensions(
 			DimensionType: row.DimensionType,
 			Position:      row.Position,
 		})
-		positionByContent[in.ContentID] = pos + 1
 	}
 
 	return created, nil
@@ -503,36 +512,54 @@ func (e *ComparisonEngine) CreateComparison(
 
 	createdType := false
 
+	var res ComparisonCreateResult
+
+	var err error
+
 	if in.CreateType {
 		if in.TypeInput.Name == "" || in.TypeInput.Slug == "" {
 			return nil, errors.New("create_type requires name and slug")
 		}
 
-		td, err := e.deps.Comparison.CreateComparisonType(ctx, in.TypeInput)
+		// Type and comparison commit in one transaction — a comparison
+		// failure must not orphan an empty type behind the error result.
+		res, err = e.deps.Comparison.CreateComparisonWithType(ctx, userID, in.TypeInput, ComparisonCreateInput{
+			Title:      in.Title,
+			Body:       in.Body,
+			Visibility: in.Visibility,
+			Status:     in.Status,
+			SpaceID:    in.SpaceID,
+			Depth:      in.Depth,
+			Items:      in.Items,
+			Dimensions: in.Dimensions,
+		})
 		if err != nil {
-			return nil, fmt.Errorf("creating comparison type: %w", err)
+			return nil, fmt.Errorf("creating comparison with type: %w", err)
 		}
 
-		typeID = td.ID
 		createdType = true
 	} else {
 		typeID = in.TypeID
+
+		// Build the comparison content row with items + dimensions.
+		res, err = e.deps.Comparison.CreateComparison(ctx, userID, ComparisonCreateInput{
+			Title:      in.Title,
+			Body:       in.Body,
+			Visibility: in.Visibility,
+			Status:     in.Status,
+			SpaceID:    in.SpaceID,
+			TypeID:     typeID,
+			Depth:      in.Depth,
+			Items:      in.Items,
+			Dimensions: in.Dimensions,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("creating comparison content: %w", err)
+		}
 	}
 
-	// Build the comparison content row with items + dimensions.
-	res, err := e.deps.Comparison.CreateComparison(ctx, userID, ComparisonCreateInput{
-		Title:      in.Title,
-		Body:       in.Body,
-		Visibility: in.Visibility,
-		Status:     in.Status,
-		SpaceID:    in.SpaceID,
-		TypeID:     typeID,
-		Depth:      in.Depth,
-		Items:      in.Items,
-		Dimensions: in.Dimensions,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("creating comparison content: %w", err)
+	if createdType {
+		typeID = res.TypeID
 	}
 
 	// Read back the created items + dimensions to surface their IDs.

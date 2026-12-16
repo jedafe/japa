@@ -46,6 +46,18 @@ func (s *stubAcademyStore) UpdateLesson(ctx context.Context, id pgtype.UUID, inp
 	return &AcademyLesson{ID: id}, nil
 }
 func (s *stubAcademyStore) ReorderLessons(ctx context.Context, entries []AcademyReorderEntry) error {
+	for _, e := range entries {
+		s.updatedPos = append(s.updatedPos, e.SortOrder)
+	}
+
+	return nil
+}
+
+func (s *stubAcademyStore) ReorderModules(ctx context.Context, entries []AcademyReorderEntry) error {
+	for _, e := range entries {
+		s.updatedPos = append(s.updatedPos, e.SortOrder)
+	}
+
 	return nil
 }
 func (s *stubAcademyStore) ListModules(ctx context.Context, trackID pgtype.UUID) ([]AcademyModule, error) {

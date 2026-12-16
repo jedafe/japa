@@ -1253,6 +1253,48 @@ func (s *Store) UpdateLesson(ctx context.Context, id pgtype.UUID, input UpdateLe
 	return &l, nil
 }
 
+// ReorderEntry is one (id, sort_order) pair of a batch reorder.
+type ReorderEntry struct {
+	ID        pgtype.UUID
+	SortOrder int32
+}
+
+// ReorderLessons applies a batch of sort_order updates in a single writer
+// transaction — a mid-batch failure rolls the whole reorder back instead
+// of stranding the curriculum in a half-permuted state the caller can only
+// repair by retrying from scratch.
+func (s *Store) ReorderLessons(ctx context.Context, entries []ReorderEntry) error {
+	return db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error {
+		for _, e := range entries {
+			if err := q.UpdateAcademyLessonSortOrder(ctx, gen.UpdateAcademyLessonSortOrderParams{
+				ID:        e.ID,
+				SortOrder: e.SortOrder,
+			}); err != nil {
+				return fmt.Errorf("reorder: updating lesson %s sort_order: %w", e.ID, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// ReorderModules applies a batch of sort_order updates atomically — the
+// module twin of ReorderLessons.
+func (s *Store) ReorderModules(ctx context.Context, entries []ReorderEntry) error {
+	return db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error {
+		for _, e := range entries {
+			if err := q.UpdateAcademyModuleSortOrder(ctx, gen.UpdateAcademyModuleSortOrderParams{
+				ID:        e.ID,
+				SortOrder: e.SortOrder,
+			}); err != nil {
+				return fmt.Errorf("reorder: updating module %s sort_order: %w", e.ID, err)
+			}
+		}
+
+		return nil
+	})
+}
+
 // DeleteLesson soft-deletes a lesson.
 func (s *Store) DeleteLesson(ctx context.Context, id pgtype.UUID) error {
 	tag, err := gen.New(s.db.Writer).DeleteAcademyLessonRows(ctx, id)

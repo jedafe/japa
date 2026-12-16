@@ -53,30 +53,30 @@ type contentTagsArgs struct {
 func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Content == nil || deps.Tags == nil {
-			return errorToolResult("tags_unavailable", "content or tags service is not configured"), nil
+			return errorToolResultWriteFree("tags_unavailable", "content or tags service is not configured"), nil
 		}
 
 		var a contentTagsArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
 		pairs := tagSlugPairs(a.Tags)
 		if len(pairs) == 0 {
-			return errorToolResult("invalid_arguments", "tags must contain at least one non-empty slug"), nil
+			return errorToolResultWriteFree("invalid_arguments", "tags must contain at least one non-empty slug"), nil
 		}
 
 		content, err := deps.Content.GetContent(ctx, contentID)
 		if err != nil {
-			return errorToolResult("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
+			return errorToolResultWriteFree("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
 		}
 		if denied := tagEditDenied(ctx, deps, userID, content.AuthorID, content.CreatedByUserID); denied != "" {
-			return errorToolResult("permission_denied", denied), nil
+			return errorToolResultWriteFree("permission_denied", denied), nil
 		}
 
 		maxTags := taggingMaxTagsFallback
@@ -86,7 +86,7 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 
 		existing, err := deps.Content.ListContentTags(ctx, contentID)
 		if err != nil {
-			return errorToolResult("tags_list_failed", err.Error()), nil
+			return errorToolResultWriteFree("tags_list_failed", err.Error()), nil
 		}
 
 		attached := make(map[string]bool, len(existing))
@@ -106,7 +106,7 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if len(existing)+len(toResolve) > maxTags {
-			return errorToolResult("too_many_tags", fmt.Sprintf("content would exceed the maximum number of tags (%d)", maxTags)), nil
+			return errorToolResultWriteFree("too_many_tags", fmt.Sprintf("content would exceed the maximum number of tags (%d)", maxTags)), nil
 		}
 
 		added := []string{}
@@ -123,7 +123,7 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 
 			slugMap, err := deps.Tags.GetOrCreateTagSlugs(ctx, raws)
 			if err != nil {
-				return errorToolResult("tag_resolution_failed", err.Error()), nil
+				return errorToolResultWriteFree("tag_resolution_failed", err.Error()), nil
 			}
 
 			for _, p := range toResolve {
@@ -156,35 +156,35 @@ func ContentAddTagsHandler(deps *ToolDeps) ToolHandler {
 func ContentRemoveTagsHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Content == nil || deps.Tags == nil {
-			return errorToolResult("tags_unavailable", "content or tags service is not configured"), nil
+			return errorToolResultWriteFree("tags_unavailable", "content or tags service is not configured"), nil
 		}
 
 		var a contentTagsArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id is not a valid UUID"), nil
 		}
 
 		slugs := normalizeTagSlugs(a.Tags)
 		if len(slugs) == 0 {
-			return errorToolResult("invalid_arguments", "tags must contain at least one non-empty slug"), nil
+			return errorToolResultWriteFree("invalid_arguments", "tags must contain at least one non-empty slug"), nil
 		}
 
 		content, err := deps.Content.GetContent(ctx, contentID)
 		if err != nil {
-			return errorToolResult("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
+			return errorToolResultWriteFree("content_not_found", fmt.Sprintf("content not found: %v", err)), nil
 		}
 		if denied := tagEditDenied(ctx, deps, userID, content.AuthorID, content.CreatedByUserID); denied != "" {
-			return errorToolResult("permission_denied", denied), nil
+			return errorToolResultWriteFree("permission_denied", denied), nil
 		}
 
 		existing, err := deps.Content.ListContentTags(ctx, contentID)
 		if err != nil {
-			return errorToolResult("tags_list_failed", err.Error()), nil
+			return errorToolResultWriteFree("tags_list_failed", err.Error()), nil
 		}
 
 		attachedIDs := make(map[string]pgtype.UUID, len(existing))
@@ -236,12 +236,12 @@ type tagsListArgs struct {
 func TagsListHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Tags == nil {
-			return errorToolResult("tags_unavailable", "tags service is not configured"), nil
+			return errorToolResultWriteFree("tags_unavailable", "tags service is not configured"), nil
 		}
 
 		var a tagsListArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		limit := a.Limit
@@ -260,12 +260,12 @@ func TagsListHandler(deps *ToolDeps) ToolHandler {
 			PageLimit:  limit,
 		})
 		if err != nil {
-			return errorToolResult("tags_list_failed", err.Error()), nil
+			return errorToolResultWriteFree("tags_list_failed", err.Error()), nil
 		}
 
 		total, err := deps.Tags.CountTagsPaginated(ctx, a.Query)
 		if err != nil {
-			return errorToolResult("tags_list_failed", err.Error()), nil
+			return errorToolResultWriteFree("tags_list_failed", err.Error()), nil
 		}
 
 		tags := make([]map[string]any, 0, len(rows))
