@@ -1304,8 +1304,8 @@ func validateExternalAttachmentTransition(item gen.ContentCampaignItem, in Attac
 		return nil
 	case ItemStatusInReview:
 		// The one lawful post-review transition is publication/rejection of the
-		// same linked review target. This also lets an operator reconcile a
-		// review outcome if the best-effort lifecycle hook was unavailable.
+		// same linked review target. This also lets an operator reconcile an
+		// item stranded by the pre-transactional lifecycle sync window.
 		if (in.Status == ItemStatusPublished || in.Status == ItemStatusRejected) && item.ContentID == contentID && item.ReviewID == reviewID {
 			return nil
 		}
