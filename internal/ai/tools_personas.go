@@ -25,30 +25,30 @@ type personasCreateArgs struct {
 func PersonasCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.PersonaProvisioner == nil {
-			return errorToolResult("personas_not_configured", "persona provisioning is not configured"), nil
+			return errorToolResultWriteFree("personas_not_configured", "persona provisioning is not configured"), nil
 		}
 
 		var a personasCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if len(a.Personas) == 0 {
-			return errorToolResult("missing_personas", "personas array is required"), nil
+			return errorToolResultWriteFree("missing_personas", "personas array is required"), nil
 		}
 
 		for i, p := range a.Personas {
 			if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.Slug) == "" {
-				return errorToolResult("invalid_persona", fmt.Sprintf("persona %d is missing name or slug", i)), nil
+				return errorToolResultWriteFree("invalid_persona", fmt.Sprintf("persona %d is missing name or slug", i)), nil
 			}
 			if strings.TrimSpace(p.VoiceID) == "" && strings.TrimSpace(p.VoicePrompt) == "" {
-				return errorToolResult("invalid_persona", fmt.Sprintf("persona %d must provide voice_id or voice_prompt", i)), nil
+				return errorToolResultWriteFree("invalid_persona", fmt.Sprintf("persona %d must provide voice_id or voice_prompt", i)), nil
 			}
 		}
 
 		results, err := deps.PersonaProvisioner.ProvisionPersonas(ctx, userID, a.Personas)
 		if err != nil {
-			return errorToolResult("personas_provision_failed", err.Error()), nil
+			return errorToolResultWriteFree("personas_provision_failed", err.Error()), nil
 		}
 
 		var provisioned int

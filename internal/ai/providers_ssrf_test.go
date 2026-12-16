@@ -13,6 +13,8 @@ import (
 	"testing"
 )
 
+const ssrfOpenAIProviderType = "openai"
+
 func TestNewProviderFromConfig_SSRF_RejectsInternalHTTPS(t *testing.T) {
 	// HTTPS to an internal/loopback address must be rejected for every
 	// provider type that accepts an admin-supplied base URL.
@@ -23,7 +25,7 @@ func TestNewProviderFromConfig_SSRF_RejectsInternalHTTPS(t *testing.T) {
 		"https://10.0.0.1/v1",
 		"https://192.168.1.1/v1",
 	}
-	providerTypes := []string{"openai", "anthropic", "devin", "cursor"}
+	providerTypes := []string{ssrfOpenAIProviderType, AnthropicProviderName, DevinProviderName, "cursor", TypeSafeProviderType}
 
 	for _, pt := range providerTypes {
 		for _, u := range internalURLs {
@@ -72,7 +74,7 @@ func TestNewProviderFromConfig_SSRF_AllowsEmptyBaseURL(t *testing.T) {
 	// An empty BaseURL must be allowed — the constructor falls back to a
 	// hardcoded default HTTPS endpoint. This is the common case for admins
 	// who select a provider type without overriding the endpoint.
-	providerTypes := []string{"openai", "anthropic", "devin", "cursor"}
+	providerTypes := []string{"openai", AnthropicProviderName, DevinProviderName, "cursor", TypeSafeProviderType}
 	for _, pt := range providerTypes {
 		cfg := ProviderConfig{
 			ProviderType: pt,
@@ -155,7 +157,7 @@ func TestNewProviderFromConfig_SSRF_RejectsInternalHTTP(t *testing.T) {
 		"http://192.168.1.1/v1",
 		"http://0.0.0.0/v1",
 	}
-	providerTypes := []string{"openai", "anthropic", "devin", "cursor"}
+	providerTypes := []string{"openai", AnthropicProviderName, DevinProviderName, "cursor", TypeSafeProviderType}
 
 	for _, pt := range providerTypes {
 		for _, u := range internalHTTPURLs {

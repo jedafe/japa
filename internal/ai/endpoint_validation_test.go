@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const endpointValidationChatCategory = "chat"
+
 func TestValidateEndpoint_HTTPS_Valid(t *testing.T) {
 	t.Parallel()
 
@@ -559,6 +561,19 @@ func TestIsRestrictedRemoteIP(t *testing.T) {
 	}
 }
 
+func TestNewProviderFromConfigTypeSafeRejectsGenerativeCategory(t *testing.T) {
+	t.Parallel()
+
+	_, err := NewProviderFromConfig(ProviderConfig{
+		Name:         "typesafe-out-of-band",
+		ProviderType: TypeSafeProviderType,
+		Categories:   []string{endpointValidationChatCategory},
+	}, "sk-test")
+	if err == nil || !strings.Contains(err.Error(), systemOneTestCategoryBoundaryError) {
+		t.Fatalf("NewProviderFromConfig error = %v, want typed-category boundary error", err)
+	}
+}
+
 func TestValidateProviderConfig(t *testing.T) {
 	t.Parallel()
 
@@ -567,7 +582,7 @@ func TestValidateProviderConfig(t *testing.T) {
 		ProviderType: "openai",
 		BaseURL:      "https://api.openai.com/v1",
 		Model:        "gpt-5.4",
-		Categories:   []string{"chat"},
+		Categories:   []string{endpointValidationChatCategory},
 	}
 
 	cases := []struct {
@@ -588,6 +603,19 @@ func TestValidateProviderConfig(t *testing.T) {
 		{"empty base_url allowed", func(c *ProviderConfig) { c.BaseURL = "" }, "sk-test", ""},
 		{"decimal ip base_url rejected", func(c *ProviderConfig) { c.BaseURL = "https://2130706433" }, "sk-test", "invalid base_url"},
 		{"model optional", func(c *ProviderConfig) { c.Model = "" }, "sk-test", ""},
+		{"typesafe classification valid", func(c *ProviderConfig) {
+			c.ProviderType = TypeSafeProviderType
+			c.Categories = []string{systemOneTestClassificationCategory}
+		}, "sk-test", ""},
+		{"typesafe moderation valid", func(c *ProviderConfig) { c.ProviderType = TypeSafeProviderType; c.Categories = []string{"moderation"} }, "sk-test", ""},
+		{"typesafe chat rejected", func(c *ProviderConfig) {
+			c.ProviderType = TypeSafeProviderType
+			c.Categories = []string{endpointValidationChatCategory}
+		}, "sk-test", systemOneTestCategoryBoundaryError},
+		{"typesafe extraction rejected", func(c *ProviderConfig) {
+			c.ProviderType = TypeSafeProviderType
+			c.Categories = []string{"classification", "extraction"}
+		}, "sk-test", systemOneTestCategoryBoundaryError},
 	}
 
 	for _, tc := range cases {

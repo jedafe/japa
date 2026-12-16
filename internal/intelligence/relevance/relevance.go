@@ -15,7 +15,7 @@
 //  3. Borderline band → the Classifier port (§20 AI gateway,
 //     category="classification"), bounded by a per-channel-per-day rate
 //     cap counter (jc:intel:relevance:crawl:{channel_id}:{date}) and
-//     cached under jc:intel:relevance:verdict:{sha256(channel_id|title|url)} (7d).
+//     cached under jc:intel:relevance:verdict:{sha256(channel_id|v2|title|url)} (7d).
 //
 // Modes (channel.relevance_mode): open → everything passes; filtered →
 // channel topics ∪ category-map topics + classifier; custom → only the
@@ -31,6 +31,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/url"
@@ -76,6 +77,38 @@ type ItemInput struct {
 // caller passes the item through.
 type Classifier interface {
 	Classify(ctx context.Context, item ItemInput, topics []string) (onTopic bool, err error)
+}
+
+// ClassifierResult is the richer judgment shape used by typed decision
+// backends (ADR-145). OnTopic is the binary interpretation only when
+// Uncertain is false; an uncertain middle-band probability must remain
+// Borderline rather than being forced into a boolean. Engine and Model are
+// observability metadata stored beside cached verdicts so operators can tell
+// which classifier produced them.
+type ClassifierResult struct {
+	OnTopic        bool
+	Probability    float64
+	HasProbability bool
+	Uncertain      bool
+	Engine         string
+	Model          string
+}
+
+// DetailedClassifier is an optional extension of Classifier for backends
+// that can expose probabilities and uncertainty. Implementations should
+// still provide Classify for compatibility with older callers.
+type DetailedClassifier interface {
+	ClassifyDetailed(ctx context.Context, item ItemInput, topics []string) (ClassifierResult, error)
+}
+
+// cachedVerdict is the versioned verdict-cache payload. Legacy v1 keys held
+// the bare verdict string; v2 keys are JSON and are namespaced by the cache
+// key itself, so no backwards-compatible decode is required here.
+type cachedVerdict struct {
+	Verdict     Verdict  `json:"verdict"`
+	Probability *float64 `json:"probability,omitempty"`
+	Engine      string   `json:"engine,omitempty"`
+	Model       string   `json:"model,omitempty"`
 }
 
 // Cache backs the verdict cache and the per-crawl classifier rate
@@ -251,11 +284,18 @@ func (g Gate) borderline(ctx context.Context, item ItemInput, ch sources.Channel
 
 	if g.Cache != nil {
 		if cached, err := g.Cache.Get(ctx, cacheKey); err == nil {
-			switch Verdict(cached) {
-			case VerdictOnTopic:
-				return VerdictOnTopic, nil
-			case VerdictOffTopic:
-				return VerdictOffTopic, nil
+			var cv cachedVerdict
+			if json.Unmarshal([]byte(cached), &cv) == nil {
+				switch cv.Verdict {
+				case VerdictOnTopic:
+					return VerdictOnTopic, nil
+				case VerdictOffTopic:
+					return VerdictOffTopic, nil
+				case VerdictBorderline:
+					// Uncertain outcomes are never written by this version. If an
+					// operator or older experiment inserted one, ignore it and
+					// reclassify rather than persisting the ambiguity for 7 days.
+				}
 			}
 			// Unknown cached value — ignore and reclassify.
 		}
@@ -290,31 +330,61 @@ func (g Gate) borderline(ctx context.Context, item ItemInput, ch sources.Channel
 		return VerdictBorderline, nil
 	}
 
-	onTopic, err := g.Classifier.Classify(ctx, item, topics)
+	result, err := g.classify(ctx, item, topics)
 	if err != nil {
 		return VerdictBorderline, err
 	}
 
+	if result.Uncertain {
+		return VerdictBorderline, nil
+	}
+
 	verdict := VerdictOffTopic
-	if onTopic {
+	if result.OnTopic {
 		verdict = VerdictOnTopic
 	}
 
-	if err := g.Cache.Set(ctx, cacheKey, string(verdict), VerdictCacheTTL); err != nil {
-		slog.Warn("relevance: verdict cache write failed", "key", cacheKey, "error", err)
+	cv := cachedVerdict{Verdict: verdict, Engine: result.Engine, Model: result.Model}
+	if result.HasProbability {
+		cv.Probability = &result.Probability
+	}
+
+	payload, marshalErr := json.Marshal(cv)
+	if marshalErr == nil {
+		if err := g.Cache.Set(ctx, cacheKey, string(payload), VerdictCacheTTL); err != nil {
+			slog.Warn("relevance: verdict cache write failed", "key", cacheKey, "error", err)
+		}
+	} else {
+		slog.Warn("relevance: verdict cache encode failed", "key", cacheKey, "error", marshalErr)
 	}
 
 	return verdict, nil
 }
 
-// verdictCacheKey builds jc:intel:relevance:verdict:{sha256(channel_id|title|url)}.
+// classify invokes the classifier port, preferring the detailed judgment
+// contract when the implementation supports it. Plain Classifier
+// implementations retain their legacy boolean semantics.
+func (g Gate) classify(ctx context.Context, item ItemInput, topics []string) (ClassifierResult, error) {
+	if detailed, ok := g.Classifier.(DetailedClassifier); ok {
+		return detailed.ClassifyDetailed(ctx, item, topics)
+	}
+
+	onTopic, err := g.Classifier.Classify(ctx, item, topics)
+	if err != nil {
+		return ClassifierResult{}, err
+	}
+
+	return ClassifierResult{OnTopic: onTopic}, nil
+}
+
+// verdictCacheKey builds jc:intel:relevance:verdict:{sha256(channel_id|v2|title|url)}.
 // The verdict is channel-scoped: the classifier answers "is this item
 // on-topic for THIS channel's vocabulary", so the same title+url must not
 // inherit another channel's verdict. When no channel row exists the
 // worker seeds ch.ID with the source id — the scope degrades to
 // per-source, never cross-source.
 func verdictCacheKey(item ItemInput, ch sources.Channel) string {
-	h := sha256.Sum256([]byte(ch.ID.String() + "|" + item.Title + "|" + item.URL))
+	h := sha256.Sum256([]byte(ch.ID.String() + "|v2|" + item.Title + "|" + item.URL))
 
 	return "jc:intel:relevance:verdict:" + hex.EncodeToString(h[:])
 }

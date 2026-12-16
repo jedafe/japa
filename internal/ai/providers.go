@@ -498,6 +498,23 @@ func NewProviderFromConfig(cfg ProviderConfig, apiKey string) (Provider, error) 
 		p := NewPerplexityProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
 
 		return p, nil
+	case TypeSafeProviderType:
+		// TypeSafe Jev / compatible System One endpoint — typed judgments only,
+		// not generative chat. Base URL defaults to https://api.typesafe.ai and
+		// may be a compatible /v1 endpoint for evaluation or self-hosting.
+		if err := validateSystemOneProviderCategories(cfg); err != nil {
+			return nil, err
+		}
+
+		if cfg.BaseURL != "" {
+			if err := validateEndpointAllowHTTP(cfg.BaseURL); err != nil {
+				return nil, fmt.Errorf("ai: invalid base URL for typesafe provider: %w", err)
+			}
+		}
+
+		p := NewTypeSafeProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
+
+		return p, nil
 	default:
 		return nil, fmt.Errorf("unsupported provider type %q", cfg.ProviderType)
 	}
@@ -610,6 +627,24 @@ func LoadAndRegisterProviders(ctx context.Context, store *ProviderStore, dispatc
 	return nil
 }
 
+// validateSystemOneProviderCategories enforces the ADR-145 category boundary
+// both at control-plane validation time and when rows are instantiated into
+// the dispatcher. The factory check is defense-in-depth for rows written
+// outside the control plane.
+func validateSystemOneProviderCategories(cfg ProviderConfig) error {
+	if cfg.ProviderType != TypeSafeProviderType {
+		return nil
+	}
+
+	for _, cat := range cfg.Categories {
+		if cat != "classification" && cat != "moderation" {
+			return fmt.Errorf("invalid category %q for provider_type %q: systemone providers support classification and moderation only", cat, cfg.ProviderType)
+		}
+	}
+
+	return nil
+}
+
 // ValidateProviderConfig checks a provider config before it is persisted —
 // catches configs that would persist fine but silently degrade dispatches
 // at runtime (missing key, bad base_url). apiKey is the plaintext key being
@@ -647,6 +682,10 @@ func ValidateProviderConfig(cfg ProviderConfig, apiKey string) error {
 		}
 	}
 
+	if err := validateSystemOneProviderCategories(cfg); err != nil {
+		return err
+	}
+
 	// A base URL is only meaningful for types that consume it — xiaomi
 	// ignores it entirely — but validating when set keeps typos out of the
 	// row regardless of type.
@@ -679,6 +718,7 @@ func SupportedProviderTypes() []string {
 		"cursor",
 		"perplexity",
 		"custom",
+		TypeSafeProviderType,
 	}
 }
 

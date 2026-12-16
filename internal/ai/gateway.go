@@ -290,6 +290,59 @@ func (d *Dispatcher) ChatWithTools(ctx context.Context, category string, req Cha
 	return ChatWithToolsResponse{}, fmt.Errorf("ai: all providers for category %q failed: %w", category, lastErr)
 }
 
+// DispatchSystemOne dispatches a typed judgment to the first provider in the
+// category that implements SystemOneJudge. Generative providers in the same
+// category are deliberately skipped rather than asked to emulate the typed
+// contract. If providers exist but none implement the capability, the error
+// matches ErrNoSystemOneProviders so callers can fall back intentionally.
+//
+// Ref: japaconnect-engineering/adr/ADR-145-systemone-typed-judgments.md.
+func (d *Dispatcher) DispatchSystemOne(ctx context.Context, category string, req SystemOneRequest) (SystemOneResponse, error) {
+	providers := d.providersForModel(category, req.Model)
+
+	if len(providers) == 0 {
+		return SystemOneResponse{}, fmt.Errorf("%w for category %q", ErrNoProviders, category)
+	}
+
+	capable := make([]Provider, 0, len(providers))
+	for _, p := range providers {
+		if _, ok := p.(SystemOneJudge); ok {
+			capable = append(capable, p)
+		}
+	}
+
+	if len(capable) == 0 {
+		return SystemOneResponse{}, fmt.Errorf("%w for category %q", ErrNoSystemOneProviders, category)
+	}
+
+	var lastErr error
+
+	for i, p := range capable {
+		judge, ok := p.(SystemOneJudge)
+		if !ok {
+			continue
+		}
+
+		resp, err := judge.JudgeSystemOne(ctx, req)
+		if err == nil {
+			resp.ProviderName = p.Name()
+			return resp, nil
+		}
+
+		lastErr = err
+		if i < len(capable)-1 {
+			slog.Error(
+				"ai systemone provider failed, trying next",
+				"provider", p.Name(),
+				"category", category,
+				"error", err,
+			)
+		}
+	}
+
+	return SystemOneResponse{}, fmt.Errorf("ai: all systemone providers for category %q failed: %w", category, lastErr)
+}
+
 // ExtractText normalizes a provider Response's Raw payload into the
 // generated-text string every consumer adapter needs. Providers write
 // different shapes into Raw — plain "text"/"content"/"output" strings

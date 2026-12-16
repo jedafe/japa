@@ -88,6 +88,7 @@
 		devin: { label: t('ai_providers.type_devin', 'Devin (Cognition)'), baseUrlHint: 'https://api.devin.ai/v3/organizations/org-xxxxx (include org ID!) — model field = devin_mode (normal/fast/lite/ultra/fusion)', modelHint: 'normal, fast, lite, ultra, fusion' },
 		cursor: { label: t('ai_providers.type_cursor', 'Cursor (Anysphere)'), baseUrlHint: 'https://api.cursor.com/v1 (Basic auth, key from Cursor Dashboard)', modelHint: 'composer-2.5, composer-2, auto-smart, grok-4.5' },
 		perplexity: { label: t('ai_providers.type_perplexity', 'Perplexity (Agent)'), baseUrlHint: 'https://api.perplexity.ai — use provider-prefixed models (perplexity/sonar, openai/gpt-5.6-sol) or presets (low, medium, high, fast, xhigh)', modelHint: 'perplexity/sonar, low, medium, high, openai/gpt-5.6-sol' },
+		typesafe: { label: t('ai_providers.type_typesafe', 'TypeSafe Jev (System One)'), baseUrlHint: 'https://api.typesafe.ai — typed judgments only; use classification/moderation categories', modelHint: 'jev-1.14.0' },
 		custom: { label: t('ai_providers.type_custom', 'Custom'), baseUrlHint: 'Any OpenAI-compatible /v1 endpoint' }
 	};
 
@@ -160,6 +161,14 @@ const providerPresets: ProviderPreset[] = [
 		categories: ['content_generation', 'chat', 'extraction']
 	},
 	{
+		label: 'TypeSafe Jev',
+		name: 'TypeSafe Jev',
+		provider_type: 'typesafe',
+		base_url: 'https://api.typesafe.ai',
+		model: 'jev-1.14.0',
+		categories: ['classification']
+	},
+	{
 		label: 'Ollama Cloud',
 		name: 'Ollama Cloud',
 		provider_type: 'ollama',
@@ -182,7 +191,8 @@ const providerPresets: ProviderPreset[] = [
 		chat: t('ai_providers.cat_chat', 'Chat (JapaBot)'),
 		embedding: t('ai_providers.cat_embedding', 'Embedding'),
 		moderation: t('ai_providers.cat_moderation', 'Moderation'),
-		extraction: t('ai_providers.cat_extraction', 'Extraction')
+		extraction: t('ai_providers.cat_extraction', 'Extraction'),
+		classification: t('ai_providers.cat_classification', 'Classification')
 	};
 
 	// Fetch valid provider types and categories from the API (Rule 16).
@@ -489,7 +499,20 @@ const providerPresets: ProviderPreset[] = [
 		testing = null;
 	}
 
+	function isCategoryAllowedForProvider(cat: string, providerType = form.provider_type): boolean {
+		return providerType !== 'typesafe' || cat === 'classification' || cat === 'moderation';
+	}
+
+	function selectProviderType(providerType: string) {
+		form.provider_type = providerType;
+		if (providerType === 'typesafe') {
+			form.categories = form.categories.filter((cat) => isCategoryAllowedForProvider(cat, providerType));
+			if (form.categories.length === 0) form.categories = ['classification'];
+		}
+	}
+
 	function toggleCategory(cat: string) {
+		if (!isCategoryAllowedForProvider(cat)) return;
 		if (form.categories.includes(cat)) {
 			form.categories = form.categories.filter((c) => c !== cat);
 		} else {
@@ -717,7 +740,7 @@ const providerPresets: ProviderPreset[] = [
 						initialFetcher={fetchProviderTypesInitial}
 						selectedId={form.provider_type || null}
 						selectedLabel={getProviderTypeSelectedLabel(form.provider_type)}
-						onSelect={(item) => (form.provider_type = item.id)}
+						onSelect={(item) => selectProviderType(item.id)}
 						onClear={() => (form.provider_type = '')}
 					/>
 				</div>
@@ -783,7 +806,8 @@ const providerPresets: ProviderPreset[] = [
 								type="button"
 								class="rounded-9px border px-3 py-1.5 text-xs font-medium transition-colors {form.categories.includes(cat.value)
 									? 'bg-accent text-accent-foreground border-accent'
-									: 'border-border-input bg-background-alt text-foreground hover:bg-muted'}"
+									: 'border-border-input bg-background-alt text-foreground hover:bg-muted'} {!isCategoryAllowedForProvider(cat.value) ? 'cursor-not-allowed opacity-40' : ''}"
+								disabled={!isCategoryAllowedForProvider(cat.value)}
 								onclick={() => toggleCategory(cat.value)}
 							>
 								{cat.label}
@@ -871,7 +895,7 @@ const providerPresets: ProviderPreset[] = [
 						initialFetcher={fetchProviderTypesInitial}
 						selectedId={form.provider_type || null}
 						selectedLabel={getProviderTypeSelectedLabel(form.provider_type)}
-						onSelect={(item) => (form.provider_type = item.id)}
+						onSelect={(item) => selectProviderType(item.id)}
 						onClear={() => (form.provider_type = '')}
 					/>
 				</div>
@@ -939,7 +963,8 @@ const providerPresets: ProviderPreset[] = [
 								type="button"
 								class="rounded-9px border px-3 py-1.5 text-xs font-medium transition-colors {form.categories.includes(cat.value)
 									? 'bg-accent text-accent-foreground border-accent'
-									: 'border-border-input bg-background-alt text-foreground hover:bg-muted'}"
+									: 'border-border-input bg-background-alt text-foreground hover:bg-muted'} {!isCategoryAllowedForProvider(cat.value) ? 'cursor-not-allowed opacity-40' : ''}"
+								disabled={!isCategoryAllowedForProvider(cat.value)}
 								onclick={() => toggleCategory(cat.value)}
 							>
 								{cat.label}

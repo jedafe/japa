@@ -28,6 +28,11 @@ var validProviderTypes = buildValidSet(ai.SupportedProviderTypes())
 // and dispatcher registration stay in sync.
 var validAICategories = buildValidSet(ai.SupportedAICategories())
 
+const (
+	aiProviderTestMessageKey        = "message"
+	aiProviderSystemOneProbeTextKey = "text"
+)
+
 // buildValidSet converts a slice of strings into a membership set for fast,
 // repeated lookups by the create/update handlers.
 func buildValidSet(items []string) map[string]bool {
@@ -378,6 +383,45 @@ func (h *Handlers) TestAIProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// System One providers are not chat providers. Probe them with the
+	// smallest possible typed judgment instead of a completion request so the
+	// test verifies the same contract production classification uses.
+	if judge, ok := p.(ai.SystemOneJudge); ok {
+		resp, judgeErr := judge.JudgeSystemOne(r.Context(), ai.SystemOneRequest{
+			Model: provider.Model,
+			State: map[string]any{
+				"probe":                         "japaconnect_control_plane_connectivity_test",
+				aiProviderSystemOneProbeTextKey: "student visa guidance",
+			},
+			Questions: map[string]ai.SystemOneQuestion{
+				"connectivity_probe": {
+					Type:         ai.SystemOneQuestionTypeNoul,
+					Instructions: "Is this probe text about migration, visas, studying abroad, relocation, or settlement?",
+				},
+			},
+		})
+		if judgeErr != nil {
+			errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+				"data": map[string]any{
+					"status":                 "failed",
+					aiProviderTestMessageKey: judgeErr.Error(),
+				},
+			})
+
+			return
+		}
+
+		errpkg.WriteJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"status":                 "success",
+				"provider_ref":           resp.ProviderRef,
+				aiProviderTestMessageKey: "System One provider responded successfully",
+			},
+		})
+
+		return
+	}
+
 	// Send a minimal test request through the provider.
 	resp, err := p.Send(r.Context(), ai.Request{
 		Category: "content_generation",
@@ -389,8 +433,8 @@ func (h *Handlers) TestAIProvider(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{
-				"status":  "failed",
-				"message": err.Error(),
+				"status":                 "failed",
+				aiProviderTestMessageKey: err.Error(),
 			},
 		})
 
@@ -399,9 +443,9 @@ func (h *Handlers) TestAIProvider(w http.ResponseWriter, r *http.Request) {
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
-			"status":       "success",
-			"provider_ref": resp.ProviderRef,
-			"message":      "Provider responded successfully",
+			"status":                 "success",
+			"provider_ref":           resp.ProviderRef,
+			aiProviderTestMessageKey: "Provider responded successfully",
 		},
 	})
 }

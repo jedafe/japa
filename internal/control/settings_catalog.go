@@ -865,6 +865,10 @@ var settingsCatalog = map[string]settingMeta{
 	"intel.relevance.borderline_rate_cap":         {Type: "int", DefaultValue: "50", Min: 0, Description: "Max borderline-band classifier calls per channel per day; 0 disables the band's AI call (fail-open).", Panel: "control"},
 	"intel.relevance.classifier_enabled":          {Type: "bool", DefaultValue: "true", Description: "Enable the borderline-band AI classifier in the relevance gate.", Panel: "control"},
 	"intel.relevance.classifier_model":            {Type: "string", DefaultValue: "", Description: "Model override for the relevance classifier; empty = category-default routing via the §20 AI gateway.", Panel: "control"},
+	"intel.relevance.classifier_backend":          {Type: "string", DefaultValue: "auto", Description: "Borderline classifier routing: auto (typed System One first with generative fallback), systemone, or generative (ADR-145).", Options: `[{"value":"auto","label":"Auto — System One first"},{"value":"systemone","label":"System One only"},{"value":"generative","label":"Generative fallback only"}]`, Panel: "control"},
+	"intel.relevance.systemone_on_threshold":      {Type: "float", DefaultValue: "0.65", Min: 0, Max: 1, Description: "System One noul probability at/above which a borderline item is decisively on-topic.", Panel: "control"},
+	"intel.relevance.systemone_off_threshold":     {Type: "float", DefaultValue: "0.35", Min: 0, Max: 1, Description: "System One noul probability at/below which a borderline item is decisively off-topic; the middle band stays borderline/pass-through.", Panel: "control"},
+	"intel.relevance.systemone_timeout_ms":        {Type: "int", DefaultValue: "8000", Min: 1000, Max: 30000, Description: "Timeout in milliseconds for one typed System One relevance judgment.", Panel: "control"},
 	"intel.consecutive_failure_disable_threshold": {Type: "int", DefaultValue: "5", Min: 1, Description: "Consecutive failed channel crawls before the channel auto-disables.", Panel: "control"},
 	// Intel channels — Phase 2/3 placeholders (spec §System settings; no
 	// Phase 1 consumer — registered so the keys are documented/editable).
@@ -1033,6 +1037,7 @@ var settingsCatalog = map[string]settingMeta{
 	"japa_stage.top_destinations_limit": {Type: "int", DefaultValue: "5", Min: 1, Description: "Max destinations returned by GET /japa-stage/stats (§87 discovery hub).", Panel: "control"},
 
 	"ai.provider.xiaomi.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0", Min: 0, Description: "USD cost per 1k tokens for the Xiaomi provider (flat-key override, resolution tier 3 — §ai cost chain).", Panel: "control"},
+	"ai.provider.typesafe.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0.000042", Min: 0, Description: "USD cost per 1k input tokens for TypeSafe/Jev System One judgments (flat-key override; output currently free).", Panel: "control"},
 	"ai.provider.xiaomi.mimo-v2-5.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0", Min: 0, Description: "USD cost per 1k tokens for Xiaomi mimo-v2-5 (flat-key override, resolution tier 1).", Panel: "control"},
 	"ai.provider.xiaomi.mimo-v2-flash.cost_per_1k_tokens_usd": {Type: "float", DefaultValue: "0", Min: 0, Description: "USD cost per 1k tokens for Xiaomi mimo-v2-flash (flat-key override, resolution tier 1).", Panel: "control"},
 	"travel.results_retention_days": {Type: "int", DefaultValue: "30", Min: 1, Description: "Days expired travel search results are retained before the weekly purge.", Panel: "control"},

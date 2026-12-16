@@ -1476,6 +1476,19 @@ func errorToolResult(code, message string) *ToolResult {
 	return &ToolResult{Status: ToolCallStatusError, Content: string(b)}
 }
 
+// errorToolResultWriteFree returns an error ToolResult for failures where the
+// logical write verifiably never happened — validation, quota, conflict, or
+// permission rejections raised before any mutation committed. The executor
+// releases the idempotency key instead of caching the failure (§103 step 4),
+// so a same-key retry re-executes once the underlying cause is corrected. Use
+// only when every code path to the error is mutation-free; a partial-write
+// failure must stay cached so the key keeps protecting against duplication.
+func errorToolResultWriteFree(code, message string) *ToolResult {
+	res := errorToolResult(code, message)
+	res.ReleaseOperationKey = true
+	return res
+}
+
 // privacyBlockedResult returns a privacy_blocked ToolResult.
 func privacyBlockedResult(message string) *ToolResult {
 	b, _ := json.Marshal(map[string]string{"error": message, "code": "privacy_blocked"})

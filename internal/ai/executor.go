@@ -47,6 +47,16 @@ type ToolResult struct {
 	Status    string         `json:"status"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 	ForceHITL bool           `json:"-"`
+	// ReleaseOperationKey marks an error-status result as write-free: the
+	// failure verifiably means the logical write never happened (validation,
+	// quota, conflict, or permission rejections raised before any mutation
+	// committed). The executor releases the idempotency key instead of
+	// caching the failure, so a same-key retry re-executes after the
+	// underlying cause is corrected (§103 "Executor-Level Write
+	// Idempotency" step 4). Honored only on error-status results — success
+	// and hitl_queued are always cached, because releasing a key whose write
+	// committed would defeat the protection itself.
+	ReleaseOperationKey bool `json:"-"`
 }
 
 // Tool call status constants — match the ai_agent_tool_calls.status CHECK
@@ -684,16 +694,22 @@ func (e *Executor) Execute(ctx context.Context, p ExecuteParams) (res *ToolResul
 			defer func() {
 				// Complete or abandon the operation row once the terminal
 				// result is known. A Go error (infrastructure failure or
-				// panic) releases the key so a retry re-executes; any
-				// produced result — success, business error, or
-				// hitl_queued — is deterministic and cached. Uses a
+				// panic) releases the key so a retry re-executes, as does an
+				// error-status result the handler marked write-free; every
+				// other produced result — success, cacheable business error,
+				// or hitl_queued — is deterministic and cached. Uses a
 				// detached context: the request context may already be
 				// cancelled by the client that timed out, which is exactly
 				// the retry scenario this mechanism exists for.
 				ectx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 
-				if err != nil || res == nil {
+				writeFree := err == nil && res != nil && res.Status == ToolCallStatusError && res.ReleaseOperationKey
+				if err != nil || res == nil || writeFree {
+					// Write-free business errors join Go errors here: the failure
+					// verifiably means nothing was created, so the key must not
+					// cache a stale rejection that world-state remediation (raised
+					// quota, retired slug, new grant) can obsolete.
 					if aerr := e.store.AbandonOperation(ectx, p.UserID, call.Name, opID); aerr != nil {
 						slog.Warn("ai: idempotency abandon failed", "tool", call.Name, "op", opID, "error", aerr)
 					}

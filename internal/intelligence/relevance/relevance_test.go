@@ -2,6 +2,7 @@ package relevance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -81,6 +82,26 @@ func (f *fakeClassifier) Classify(_ context.Context, _ ItemInput, _ []string) (b
 	f.calls++
 
 	return f.onTopic, f.err
+}
+
+// fakeDetailedClassifier exercises the optional probability/uncertainty
+// contract used by typed System One backends.
+type fakeDetailedClassifier struct {
+	calls  int
+	result ClassifierResult
+	err    error
+}
+
+func (f *fakeDetailedClassifier) Classify(_ context.Context, _ ItemInput, _ []string) (bool, error) {
+	f.calls++
+
+	return f.result.OnTopic, f.err
+}
+
+func (f *fakeDetailedClassifier) ClassifyDetailed(_ context.Context, _ ItemInput, _ []string) (ClassifierResult, error) {
+	f.calls++
+
+	return f.result, f.err
 }
 
 // chID returns a deterministic valid pgtype.UUID for cap-key tests.
@@ -462,6 +483,97 @@ func TestEvaluate_BorderlineClassifier(t *testing.T) {
 
 		if cls.calls != 0 {
 			t.Fatalf("classifier calls = %d, want 0", cls.calls)
+		}
+	})
+}
+
+//nolint:gocyclo // assertion-heavy cache/uncertainty contract test.
+func TestEvaluate_DetailedClassifierUncertaintyAndCacheMetadata(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uncertain detailed judgment stays borderline and is not cached", func(t *testing.T) {
+		t.Parallel()
+
+		cls := &fakeDetailedClassifier{result: ClassifierResult{
+			OnTopic:        true,
+			Probability:    0.5,
+			HasProbability: true,
+			Uncertain:      true,
+			Engine:         "systemone",
+			Model:          "jev-test",
+		}}
+		cache := newFakeCache()
+		ch := filteredChannel([]string{"visa"}, nil)
+		ch.ID = chID(t, "33333333-3333-4333-8333-333333333333")
+		g := Gate{ClassifierEnabled: true, BorderlineRateCap: 5, Classifier: cls, Cache: cache}
+
+		item := borderlineItem()
+		for i := range 2 {
+			v, err := g.Evaluate(t.Context(), item, ch, nil)
+
+			if err != nil || v != VerdictBorderline {
+				t.Fatalf("Evaluate %d = %v, %v; want borderline", i, v, err)
+			}
+		}
+
+		if cls.calls != 2 {
+			t.Fatalf("classifier calls = %d, want 2 (uncertain outcome must not cache)", cls.calls)
+		}
+
+		if _, ok := cache.vals[verdictCacheKey(item, ch)]; ok {
+			t.Fatal("uncertain outcome was written to verdict cache")
+		}
+	})
+
+	t.Run("decisive detailed judgment caches probability engine and model", func(t *testing.T) {
+		t.Parallel()
+
+		cls := &fakeDetailedClassifier{result: ClassifierResult{
+			OnTopic:        true,
+			Probability:    0.91,
+			HasProbability: true,
+			Engine:         "systemone",
+			Model:          "jev-1.14.0",
+		}}
+		cache := newFakeCache()
+		ch := filteredChannel([]string{"visa"}, nil)
+		ch.ID = chID(t, "44444444-4444-4444-8444-444444444444")
+		g := Gate{ClassifierEnabled: true, BorderlineRateCap: 5, Classifier: cls, Cache: cache}
+
+		item := borderlineItem()
+		v, err := g.Evaluate(t.Context(), item, ch, nil)
+
+		if err != nil || v != VerdictOnTopic {
+			t.Fatalf("Evaluate = %v, %v; want on_topic", v, err)
+		}
+
+		raw, ok := cache.vals[verdictCacheKey(item, ch)]
+		if !ok {
+			t.Fatal("decisive verdict missing from cache")
+		}
+
+		var cached cachedVerdict
+		if err := json.Unmarshal([]byte(raw), &cached); err != nil {
+			t.Fatalf("cached verdict is not JSON: %v (%q)", err, raw)
+		}
+
+		if cached.Verdict != VerdictOnTopic || cached.Engine != "systemone" || cached.Model != "jev-1.14.0" {
+			t.Errorf("cached metadata = %+v", cached)
+		}
+
+		if cached.Probability == nil || *cached.Probability != 0.91 {
+			t.Errorf("cached probability = %v, want 0.91", cached.Probability)
+		}
+
+		// A second evaluation must decode the JSON cache entry rather than
+		// treating it as an unknown bare string and calling the backend again.
+		v, err = g.Evaluate(t.Context(), item, ch, nil)
+		if err != nil || v != VerdictOnTopic {
+			t.Fatalf("second Evaluate = %v, %v; want cached on_topic", v, err)
+		}
+
+		if cls.calls != 1 {
+			t.Fatalf("classifier calls = %d, want 1", cls.calls)
 		}
 	})
 }
