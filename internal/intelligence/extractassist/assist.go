@@ -34,7 +34,7 @@ const (
 	BackendSystemOne = "systemone"
 
 	classificationCategory = "classification"
-	cacheSchemaVersion     = "v1"
+	cacheSchemaVersion     = "v2"
 	// MetadataSchemaVersion is the version marker written to the diagnostic
 	// confidence/evidence JSON envelopes on assisted intel_records.
 	MetadataSchemaVersion = "intel.systemone_extraction_assist/v1"
@@ -293,7 +293,7 @@ func (a *Assessor) Assess(ctx context.Context, schema schemas.EntitySchema, sour
 		return out, nil
 	}
 
-	cacheKey := assessmentCacheKey(schema.EntityType, cfg.model, sourceText, extraction)
+	cacheKey := assessmentCacheKey(schema.EntityType, a.cacheModelIdentity(cfg), sourceURL, sourceText, extraction)
 
 	// The rollout timeout bounds the whole cache+provider judgment for one
 	// record, not merely the upstream HTTP call. A slow cache must not be able
@@ -356,6 +356,27 @@ func meanConfidence(extraction extriple.Extraction) float32 {
 	}
 
 	return float32(sum / float64(count))
+}
+
+type categoryCacheVersioner interface {
+	CategoryCacheVersion(category string) string
+}
+
+// cacheModelIdentity combines the explicit model override with the
+// classification provider-chain revision. The override alone is not a cache
+// identity when empty because the effective model then lives on the provider
+// row; chain revisions make Control Plane model/endpoint/priority edits
+// invalidate older judgments without carrying any secret material in the key.
+func (a *Assessor) cacheModelIdentity(cfg runtimeConfig) string {
+	chainVersion := "unversioned"
+
+	if versioner, ok := a.dispatcher.(categoryCacheVersioner); ok {
+		if version := versioner.CategoryCacheVersion(classificationCategory); version != "" {
+			chainVersion = version
+		}
+	}
+
+	return "model=" + cfg.model + "|chain=" + chainVersion
 }
 
 func (a *Assessor) config(ctx context.Context) runtimeConfig {
@@ -484,13 +505,29 @@ func boundedStateValue(value any, maxRunes int) any {
 	return value
 }
 
-func assessmentCacheKey(entityType, model, sourceText string, extraction extriple.Extraction) string {
+func assessmentCacheKey(entityType, modelIdentity, sourceURL, sourceText string, extraction extriple.Extraction) string {
 	extractionJSON, err := json.Marshal(extraction)
 	if err != nil {
 		extractionJSON = []byte{}
 	}
 
-	h := sha256.Sum256([]byte(entityType + "\x00" + cacheSchemaVersion + "\x00" + model + "\x00" + sourceText + "\x00" + string(extractionJSON)))
+	// Serialize the logical tuple as JSON before hashing so fields containing
+	// separators cannot collide. sourceURL is part of the key because it is
+	// part of the typed judgment state; mirrored pages receive independent
+	// entries rather than alternately overwriting one shared entry.
+	material, err := json.Marshal([]string{
+		entityType,
+		cacheSchemaVersion,
+		modelIdentity,
+		sourceURL,
+		sourceText,
+		string(extractionJSON),
+	})
+	if err != nil {
+		material = []byte(entityType + "\x00" + cacheSchemaVersion + "\x00" + modelIdentity + "\x00" + sourceURL + "\x00" + sourceText + "\x00" + string(extractionJSON))
+	}
+
+	h := sha256.Sum256(material)
 
 	return "jc:intel:extraction_assist:" + hex.EncodeToString(h[:])
 }

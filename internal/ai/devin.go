@@ -636,3 +636,10 @@ func coalesce(values ...string) string {
 
 	return ""
 }
+
+// configuredModel and configuredBaseURL expose non-secret construction
+// configuration for dispatcher cache revisions. API keys are deliberately not
+// part of provider-chain identity.
+func (p *DevinProvider) configuredModel() string { return p.model }
+
+func (p *DevinProvider) configuredBaseURL() string { return p.baseURL }

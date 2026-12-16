@@ -188,3 +188,43 @@ func TestCheckAcrossSources_DifferentSourceConflict(t *testing.T) {
 		t.Fatalf("got %v, want %v (different source = conflict)", got, CheckResultConflict)
 	}
 }
+
+func TestCheckForRecordExcludesCandidateSelfMatch(t *testing.T) {
+	t.Parallel()
+
+	candidateID := pgtype.UUID{Bytes: [16]byte{9, 9, 9}, Valid: true}
+	sourceID := pgtype.UUID{Bytes: [16]byte{1, 2, 3}, Valid: true}
+
+	t.Run("self match is new", func(t *testing.T) {
+		t.Parallel()
+
+		mock := &mockLister{record: gen.IntelRecord{ID: candidateID, ExternalKey: "ext-123"}}
+		svc := NewService(mock)
+
+		got, err := svc.CheckForRecord(t.Context(), candidateID, sourceID, "ext-123")
+		if err != nil {
+			t.Fatalf("CheckForRecord: %v", err)
+		}
+
+		if got != CheckResultNew {
+			t.Fatalf("got %v, want %v for candidate self-match", got, CheckResultNew)
+		}
+	})
+
+	t.Run("different row is update", func(t *testing.T) {
+		t.Parallel()
+
+		existingID := pgtype.UUID{Bytes: [16]byte{8, 8, 8}, Valid: true}
+		mock := &mockLister{record: gen.IntelRecord{ID: existingID, ExternalKey: "ext-123"}}
+		svc := NewService(mock)
+
+		got, err := svc.CheckForRecord(t.Context(), candidateID, sourceID, "ext-123")
+		if err != nil {
+			t.Fatalf("CheckForRecord: %v", err)
+		}
+
+		if got != CheckResultUpdate {
+			t.Fatalf("got %v, want %v for pre-existing row", got, CheckResultUpdate)
+		}
+	})
+}

@@ -430,3 +430,43 @@ func TestValidateSystemOneRequest(t *testing.T) {
 		t.Fatal("unsupported type accepted")
 	}
 }
+
+func TestTypeSafeRetriesTruncatedSuccessfulResponseBody(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := calls.Add(1)
+		if call == 1 {
+			// Declare a larger body than the server actually writes. The client
+			// observes unexpected EOF while reading a 200 response; that is a
+			// transport-class truncation and must be retryable.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "256")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"model":"jev-1.14.0"`))
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul","noul":0.8}},"usage":{"input_tokens":2,"output_tokens":0}}`))
+	}))
+	defer server.Close()
+
+	p := NewTypeSafeProvider(systemOneTestProviderName, "ts-key", server.URL, "")
+
+	resp, err := p.JudgeSystemOne(t.Context(), systemOneTestRequest())
+	if err != nil {
+		t.Fatalf("JudgeSystemOne: %v", err)
+	}
+
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+
+	if answer := resp.Answers[systemOneTestQuestionOnTopic]; answer.Noul == nil || *answer.Noul != 0.8 {
+		t.Errorf("noul = %+v, want 0.8", answer.Noul)
+	}
+}

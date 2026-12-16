@@ -91,7 +91,16 @@ func (r CheckResult) String() string {
 // is handled by CheckAcrossSources. Any error other than "no rows" is
 // returned to the caller unchanged.
 func (s *Service) Check(ctx context.Context, sourceID pgtype.UUID, externalKey string) (CheckResult, error) {
-	_, err := s.store.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+	return s.CheckForRecord(ctx, pgtype.UUID{}, sourceID, externalKey)
+}
+
+// CheckForRecord is the pipeline-safe form of Check. The extraction worker
+// inserts intel_records before enqueueing dedup, so a bare natural-key lookup
+// would always find the candidate row itself and misclassify every new entity
+// as an update. Passing the candidate ID excludes that self-match; only a
+// genuinely pre-existing same-source row can produce CheckResultUpdate.
+func (s *Service) CheckForRecord(ctx context.Context, recordID, sourceID pgtype.UUID, externalKey string) (CheckResult, error) {
+	row, err := s.store.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
 		SourceID:    sourceID,
 		ExternalKey: externalKey,
 	})
@@ -102,8 +111,13 @@ func (s *Service) Check(ctx context.Context, sourceID pgtype.UUID, externalKey s
 
 		return 0, fmt.Errorf("dedup: check by external key: %w", err)
 	}
-	// A row exists for this (source_id, external_key) pair — it is a
-	// re-extraction of an entity this source already tracks.
+
+	if recordID.Valid && row.ID == recordID {
+		return CheckResultNew, nil
+	}
+
+	// A different row exists for this (source_id, external_key) pair — it is
+	// a re-extraction of an entity this source already tracks.
 	return CheckResultUpdate, nil
 }
 

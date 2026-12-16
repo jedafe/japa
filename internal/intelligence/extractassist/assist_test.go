@@ -794,7 +794,7 @@ func TestAssessCacheRejectsStructurallyInvalidJudgments(t *testing.T) {
 		t.Fatalf("seed Assess: %v", err)
 	}
 
-	key := assessmentCacheKey(schemas.Scholarship.EntityType, "", scholarshipSource, extraction)
+	key := assessmentCacheKey(schemas.Scholarship.EntityType, assessor.cacheModelIdentity(runtimeConfig{}), "https://example.com/scholarship", scholarshipSource, extraction)
 	rdb := valkeycompat.NewAdapter(vk)
 
 	assertRefetched := func(label string, mutate func(*judgmentCacheEntry)) {
@@ -982,4 +982,92 @@ func TestBuildSystemOneRequestShapeOmitsFullSource(t *testing.T) {
 	if req.Questions[recordTrustQuestion].Type != ai.SystemOneQuestionTypeNoul {
 		t.Error("missing record trust noul question")
 	}
+}
+
+type fakeVersionedDispatcher struct {
+	fakeDispatcher
+	version string
+}
+
+func (d *fakeVersionedDispatcher) CategoryCacheVersion(string) string { return d.version }
+
+func extractionAssistTestCache(t *testing.T) (*miniredis.Miniredis, valkeycompat.Cmdable) {
+	t.Helper()
+
+	mr := miniredis.RunT(t)
+
+	vk, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{mr.Addr()}, DisableCache: true})
+	if err != nil {
+		t.Fatalf("valkey.NewClient: %v", err)
+	}
+
+	t.Cleanup(vk.Close)
+
+	return mr, valkeycompat.NewAdapter(vk)
+}
+
+func TestAssessCacheSourceURLSeparatesMirroredDocuments(t *testing.T) {
+	t.Parallel()
+
+	_, cache := extractionAssistTestCache(t)
+	dispatcher := &fakeDispatcher{respond: responseForFields(0.91, 0.93, scholarshipStudyModeOnline, 0.88)}
+	assessor := NewAssessor(dispatcher, assistTestSettings(), cache)
+	extraction := scholarshipExtraction()
+
+	for index, sourceURL := range []string{
+		"https://example.com/scholarship",
+		"https://mirror.example/scholarship",
+		"https://example.com/scholarship",
+	} {
+		out, err := assessor.Assess(t.Context(), schemas.Scholarship, sourceURL, scholarshipSource, extraction)
+		if err != nil {
+			t.Fatalf("Assess %d: %v", index, err)
+		}
+
+		if !out.Assessed {
+			t.Fatalf("Assess %d was not assessed", index)
+		}
+	}
+
+	if dispatcher.calls != 2 {
+		t.Fatalf("dispatcher calls = %d, want 2: mirrored URLs get independent entries and the first entry must survive", dispatcher.calls)
+	}
+}
+
+func TestAssessCacheInvalidatesOnClassificationChainRevision(t *testing.T) {
+	t.Parallel()
+
+	_, cache := extractionAssistTestCache(t)
+	dispatcher := &fakeVersionedDispatcher{
+		fakeDispatcher: fakeDispatcher{respond: responseForFields(0.91, 0.93, scholarshipStudyModeOnline, 0.88)},
+		version:        "chain-v1",
+	}
+	assessor := NewAssessor(dispatcher, assistTestSettings(), cache)
+	extraction := scholarshipExtraction()
+	sourceURL := "https://example.com/scholarship"
+
+	assess := func(label string, wantCalls int, wantCacheHit bool) {
+		t.Helper()
+
+		out, err := assessor.Assess(t.Context(), schemas.Scholarship, sourceURL, scholarshipSource, extraction)
+		if err != nil {
+			t.Fatalf("%s: Assess: %v", label, err)
+		}
+
+		if dispatcher.calls != wantCalls {
+			t.Fatalf("%s: dispatcher calls = %d, want %d", label, dispatcher.calls, wantCalls)
+		}
+
+		if out.Assessment == nil || out.Assessment.CacheHit != wantCacheHit {
+			t.Fatalf("%s: cache hit = %#v, want %v", label, out.Assessment, wantCacheHit)
+		}
+	}
+
+	assess("initial", 1, false)
+	assess("same chain", 1, true)
+
+	dispatcher.version = "chain-v2"
+
+	assess("changed chain", 2, false)
+	assess("changed chain cached", 2, true)
 }

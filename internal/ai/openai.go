@@ -715,3 +715,10 @@ func (p *OpenAIProvider) sendEmbedding(ctx context.Context, req Request) (Respon
 		Raw:    map[string]any{"embedding": parsed.Data[0].Embedding},
 	}, nil
 }
+
+// configuredModel and configuredBaseURL expose non-secret construction
+// configuration for dispatcher cache revisions. API keys are deliberately not
+// part of provider-chain identity.
+func (p *OpenAIProvider) configuredModel() string { return p.model }
+
+func (p *OpenAIProvider) configuredBaseURL() string { return p.baseURL }

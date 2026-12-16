@@ -12,8 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/dedup"
 	"github.com/jedafe/japa/internal/intelligence/relevance"
 	"github.com/jedafe/japa/internal/intelligence/sources"
+	"github.com/jedafe/japa/internal/intelligence/stores"
 )
 
 // ---------------------------------------------------------------------------
@@ -573,7 +575,7 @@ func TestHandleIntelExtract_RelevanceGate(t *testing.T) {
 	payload, _ := json.Marshal(intelExtractPayload{
 		Version:   intelPayloadVersion,
 		RawDocID:  rawDoc.ID.String(),
-		ChannelID: ch.ID.String(),
+		ChannelID: rawDoc.ChannelID.String(),
 	})
 
 	if err := HandleIntelExtract(t.Context(), asynq.NewTask(TypeIntelExtract, payload)); err != nil {
@@ -819,7 +821,7 @@ func TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence(t *testing.T) {
 	payload, _ := json.Marshal(intelExtractPayload{
 		Version:   intelPayloadVersion,
 		RawDocID:  rawDoc.ID.String(),
-		ChannelID: ch.ID.String(),
+		ChannelID: rawDoc.ChannelID.String(),
 	})
 
 	if err := HandleIntelExtract(t.Context(), asynq.NewTask(TypeIntelExtract, payload)); err != nil {
@@ -850,5 +852,474 @@ func TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence(t *testing.T) {
 
 	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 0 {
 		t.Errorf("dedup tasks = %d, want 0", n)
+	}
+}
+
+// TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow covers the crash
+// window between row insertion and the original dedup enqueue. A retry may
+// skip the duplicate row, but only after repairing the missing pipeline edge.
+func TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	setRelevanceGate(t, func(context.Context, relevance.ItemInput, sources.Channel, []string) (relevance.Verdict, error) {
+		return relevance.VerdictOnTopic, nil
+	})
+
+	src := mkIntelTestSource(t, srcStore, "extract-recover-src", nil)
+	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
+		a.CrawlMethod = "static"
+		a.Pipeline = "extract"
+		a.EntityTypes = []string{"news"}
+	})
+
+	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID:    src.ID,
+		ChannelID:   ch.ID,
+		Url:         ch.EntryUrl,
+		HttpStatus:  200,
+		HttpHeaders: []byte(`{}`),
+		Body:        []byte("<html><body><article><h1>News page</h1><p>Visa bulletin and migration coverage.</p></article></body></html>"),
+		ContentHash: "extractrecoverhash",
+	})
+	if err != nil {
+		t.Fatalf("create raw doc: %v", err)
+	}
+
+	// Simulate the row left behind by a crash after insert but before the
+	// original dedup enqueue. It is still in the pre-dedup 'extracted' state.
+	stranded, err := intelDocStore.CreateIntelRecord(t.Context(), gen.CreateIntelRecordParams{
+		SourceID:      src.ID,
+		RawDocumentID: rawDoc.ID,
+		EntityType:    "news",
+		ExternalKey:   "recover-dedup-1",
+		Extracted:     []byte(`{"title":{"value":"Visa bulletin","confidence":0.9,"evidence":"Visa bulletin"}}`),
+		Confidence:    []byte(`{}`),
+		Evidence:      []byte(`{}`),
+		GeoSpaceIds:   []pgtype.UUID{},
+	})
+	if err != nil {
+		t.Fatalf("create stranded record: %v", err)
+	}
+
+	ext := &fakeIntelExtractor{results: []IntelExtractResult{
+		{
+			RawExtraction: marshalCuratedExtraction(t, map[string]any{
+				"title":       "Visa bulletin",
+				"article_url": "https://news.example.com/recover",
+			}),
+			ConfidenceOverall: 0.9,
+			ExternalKey:       "recover-dedup-1",
+		},
+	}}
+
+	oldExt := intelExtractor
+	intelExtractor = ext
+
+	t.Cleanup(func() { intelExtractor = oldExt })
+
+	payload, _ := json.Marshal(intelExtractPayload{
+		Version:   intelPayloadVersion,
+		RawDocID:  rawDoc.ID.String(),
+		ChannelID: ch.ID.String(),
+	})
+	task := asynq.NewTask(TypeIntelExtract, payload)
+
+	if err := HandleIntelExtract(t.Context(), task); err != nil {
+		t.Fatalf("HandleIntelExtract: %v", err)
+	}
+
+	tasks := pendingTasks(t, inspector, TypeIntelDedup)
+	if len(tasks) != 1 {
+		t.Fatalf("dedup tasks = %d, want 1 recovery enqueue", len(tasks))
+	}
+
+	var dedupPayload intelRecordPayload
+	if err := json.Unmarshal(tasks[0].Payload, &dedupPayload); err != nil {
+		t.Fatalf("decode dedup payload: %v", err)
+	}
+
+	if dedupPayload.RecordID != stranded.ID.String() {
+		t.Errorf("recovery dedup record id = %q, want stranded row %q", dedupPayload.RecordID, stranded.ID.String())
+	}
+
+	// A second extraction retry must be idempotent. The unique dedup edge is
+	// already pending, so enqueue dedup reports duplicate-as-success rather
+	// than turning the extraction task into a retry loop.
+	if err := HandleIntelExtract(t.Context(), task); err != nil {
+		t.Fatalf("HandleIntelExtract retry: %v", err)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 1 {
+		t.Errorf("dedup tasks after retry = %d, want 1", n)
+	}
+
+	var count int
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT count(*) FROM intel_records WHERE source_id = $1 AND external_key = $2`,
+		src.ID, "recover-dedup-1").Scan(&count); err != nil {
+		t.Fatalf("count records: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("record count = %d, want 1", count)
+	}
+}
+
+func mkIntelExtractRawFixture(t *testing.T, srcStore *sources.Store, intelDocStore *stores.Store, prefix string) (gen.IntelSource, gen.IntelRawDocument) {
+	t.Helper()
+
+	src := mkIntelTestSource(t, srcStore, prefix+"-src", func(a *gen.CreateIntelSourceParams) {
+		a.Category = "scholarship"
+	})
+	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
+		a.CrawlMethod = "static"
+		a.Pipeline = "extract"
+		a.EntityTypes = []string{"scholarship"}
+	})
+
+	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID:    src.ID,
+		ChannelID:   ch.ID,
+		Url:         ch.EntryUrl,
+		HttpStatus:  200,
+		HttpHeaders: []byte(`{}`),
+		Body:        []byte("<html><body><article><h1>Scholarship page</h1><p>Example scholarship evidence.</p></article></body></html>"),
+		ContentHash: prefix + "hash",
+	})
+	if err != nil {
+		t.Fatalf("create raw doc %s: %v", prefix, err)
+	}
+
+	return src, rawDoc
+}
+
+// TestHandleIntelExtract_ExtractionAssistCrossSourceWarning verifies that a
+// review-parked assisted row still receives the dedup lane's cross-source
+// conflict signal before it stops for human review.
+//
+//nolint:gocyclo // live-database integration test keeps the routing assertions explicit.
+func TestHandleIntelExtract_ExtractionAssistCrossSourceWarning(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	oldDedupService := intelDedupService
+	intelDedupService = dedup.NewService(intelDocStore)
+
+	t.Cleanup(func() { intelDedupService = oldDedupService })
+
+	setRelevanceGate(t, func(context.Context, relevance.ItemInput, sources.Channel, []string) (relevance.Verdict, error) {
+		return relevance.VerdictOnTopic, nil
+	})
+
+	otherSrc, otherRawDoc := mkIntelExtractRawFixture(t, srcStore, intelDocStore, "assist-cross-other")
+
+	if _, err := intelDocStore.CreateIntelRecord(t.Context(), gen.CreateIntelRecordParams{
+		SourceID:      otherSrc.ID,
+		RawDocumentID: otherRawDoc.ID,
+		EntityType:    "scholarship",
+		ExternalKey:   "shared-scholarship-key",
+		Extracted:     []byte(`{"title":{"value":"Example Scholarship","confidence":0.9,"evidence":"Example Scholarship"}}`),
+		Confidence:    []byte(`{}`),
+		Evidence:      []byte(`{}`),
+		GeoSpaceIds:   []pgtype.UUID{},
+	}); err != nil {
+		t.Fatalf("create cross-source record: %v", err)
+	}
+
+	_, rawDoc := mkIntelExtractRawFixture(t, srcStore, intelDocStore, "assist-cross")
+
+	diagnosticConfidence := []byte(`{"schema":"intel.systemone_extraction_assist/v1","requires_review":true,"review_reasons":["support_contradicted:title"]}`)
+	ext := &fakeIntelExtractor{results: []IntelExtractResult{
+		{
+			RawExtraction: marshalCuratedExtraction(t, map[string]any{
+				"title": "Example Scholarship",
+			}),
+			ConfidenceOverall: 0.25,
+			ExternalKey:       "shared-scholarship-key",
+			Confidence:        diagnosticConfidence,
+			Evidence:          []byte(`{"schema":"intel.systemone_extraction_assist/v1","fields":{}}`),
+			RequiresReview:    true,
+			ReviewReason:      extractionAssistReviewReason,
+		},
+	}}
+
+	oldExt := intelExtractor
+	intelExtractor = ext
+
+	t.Cleanup(func() { intelExtractor = oldExt })
+
+	payload, _ := json.Marshal(intelExtractPayload{
+		Version:   intelPayloadVersion,
+		RawDocID:  rawDoc.ID.String(),
+		ChannelID: rawDoc.ChannelID.String(),
+	})
+
+	if err := HandleIntelExtract(t.Context(), asynq.NewTask(TypeIntelExtract, payload)); err != nil {
+		t.Fatalf("HandleIntelExtract: %v", err)
+	}
+
+	var (
+		status     string
+		confidence []byte
+	)
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT status, confidence FROM intel_records WHERE raw_document_id = $1 AND external_key = $2`,
+		rawDoc.ID, "shared-scholarship-key").Scan(&status, &confidence); err != nil {
+		t.Fatalf("load assisted record: %v", err)
+	}
+
+	if status != "review_required" {
+		t.Errorf("status = %q, want review_required", status)
+	}
+
+	var diagnostic map[string]any
+	if err := json.Unmarshal(confidence, &diagnostic); err != nil {
+		t.Fatalf("confidence diagnostic invalid JSON: %v", err)
+	}
+
+	if diagnostic["cross_source_conflict"] != true {
+		t.Errorf("cross_source_conflict diagnostic = %#v, want true", diagnostic["cross_source_conflict"])
+	}
+
+	reasons, ok := diagnostic["review_reasons"].([]any)
+	if !ok {
+		t.Fatalf("review_reasons = %#v, want array", diagnostic["review_reasons"])
+	}
+
+	foundReason := false
+
+	for _, reason := range reasons {
+		if reason == "cross_source_conflict" {
+			foundReason = true
+		}
+	}
+
+	if !foundReason {
+		t.Errorf("review_reasons = %#v, missing cross_source_conflict", reasons)
+	}
+
+	var note string
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT note FROM intel_review_log rl JOIN intel_records ir ON ir.id = rl.intel_record_id WHERE ir.raw_document_id = $1 AND ir.external_key = $2 AND rl.action = 'route_to_review'`,
+		rawDoc.ID, "shared-scholarship-key").Scan(&note); err != nil {
+		t.Fatalf("load review log: %v", err)
+	}
+
+	if !strings.Contains(note, "cross_source_conflict") {
+		t.Errorf("review note = %q, want cross_source_conflict", note)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 0 {
+		t.Errorf("dedup tasks = %d, want 0 for review-parked assisted row", n)
+	}
+}
+
+// TestHandleIntelExtract_EnqueueFailureRetriesAndRecovers exercises the full
+// crash-window repair path: the first attempt commits the row but cannot
+// reach Asynq, returns a retryable error, and the retry re-enqueues dedup
+// instead of silently skipping the duplicate database row.
+func TestHandleIntelExtract_EnqueueFailureRetriesAndRecovers(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	setRelevanceGate(t, func(context.Context, relevance.ItemInput, sources.Channel, []string) (relevance.Verdict, error) {
+		return relevance.VerdictOnTopic, nil
+	})
+
+	src := mkIntelTestSource(t, srcStore, "extract-enqueue-failure-src", nil)
+	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
+		a.CrawlMethod = "static"
+		a.Pipeline = "extract"
+		a.EntityTypes = []string{"news"}
+	})
+
+	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID:    src.ID,
+		ChannelID:   ch.ID,
+		Url:         ch.EntryUrl,
+		HttpStatus:  200,
+		HttpHeaders: []byte(`{}`),
+		Body:        []byte("<html><body><article><h1>News page</h1><p>Visa bulletin and migration coverage.</p></article></body></html>"),
+		ContentHash: "extractenqueuefailurehash",
+	})
+	if err != nil {
+		t.Fatalf("create raw doc: %v", err)
+	}
+
+	ext := &fakeIntelExtractor{results: []IntelExtractResult{
+		{
+			RawExtraction: marshalCuratedExtraction(t, map[string]any{
+				"title":       "Visa bulletin",
+				"article_url": "https://news.example.com/enqueue-recovery",
+			}),
+			ConfidenceOverall: 0.9,
+			ExternalKey:       "enqueue-failure-1",
+			Confidence:        []byte(`{"schema":"intel.systemone_extraction_assist/v1","requires_review":false,"review_reasons":[]}`),
+			Evidence:          []byte(`{"schema":"intel.systemone_extraction_assist/v1","fields":{}}`),
+		},
+	}}
+
+	oldExt := intelExtractor
+	intelExtractor = ext
+
+	t.Cleanup(func() { intelExtractor = oldExt })
+
+	payload, _ := json.Marshal(intelExtractPayload{
+		Version:   intelPayloadVersion,
+		RawDocID:  rawDoc.ID.String(),
+		ChannelID: ch.ID.String(),
+	})
+	task := asynq.NewTask(TypeIntelExtract, payload)
+
+	oldClient := intelAsynqClient
+	unreachableClient := asynq.NewClient(asynq.RedisClientOpt{Addr: "127.0.0.1:1"})
+	intelAsynqClient = unreachableClient
+
+	firstErr := HandleIntelExtract(t.Context(), task)
+	if firstErr == nil {
+		t.Fatal("first HandleIntelExtract succeeded despite unreachable Asynq client")
+	}
+
+	if !strings.Contains(firstErr.Error(), "enqueue dedup") {
+		t.Fatalf("first error = %v, want retryable dedup enqueue failure", firstErr)
+	}
+
+	var recordID string
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT id::text FROM intel_records WHERE source_id = $1 AND external_key = $2`,
+		src.ID, "enqueue-failure-1").Scan(&recordID); err != nil {
+		t.Fatalf("row should have committed before enqueue failure: %v", err)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 0 {
+		t.Fatalf("dedup tasks after failed enqueue = %d, want 0", n)
+	}
+
+	intelAsynqClient = oldClient
+	_ = unreachableClient.Close()
+
+	if err := HandleIntelExtract(t.Context(), task); err != nil {
+		t.Fatalf("retry HandleIntelExtract: %v", err)
+	}
+
+	tasks := pendingTasks(t, inspector, TypeIntelDedup)
+	if len(tasks) != 1 {
+		t.Fatalf("dedup tasks after retry = %d, want 1", len(tasks))
+	}
+
+	var dedupPayload intelRecordPayload
+	if err := json.Unmarshal(tasks[0].Payload, &dedupPayload); err != nil {
+		t.Fatalf("decode dedup payload: %v", err)
+	}
+
+	if dedupPayload.RecordID != recordID {
+		t.Errorf("recovery dedup record id = %q, want %q", dedupPayload.RecordID, recordID)
+	}
+}
+
+func TestExtractionAssistDiagnosticsRequireReview(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		confidence string
+		want       bool
+	}{
+		{"unassisted empty object", `{}`, false},
+		{"malformed", `{`, false},
+		{"assisted pass", `{"schema":"intel.systemone_extraction_assist/v1","requires_review":false}`, false},
+		{"assisted review", `{"schema":"intel.systemone_extraction_assist/v1","requires_review":true}`, true},
+		{"assisted missing boolean is conservative", `{"schema":"intel.systemone_extraction_assist/v1"}`, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := extractionAssistDiagnosticsRequireReview([]byte(tc.confidence)); got != tc.want {
+				t.Errorf("extractionAssistDiagnosticsRequireReview = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHandleIntelDedup_CrossSourceConflictExcludesCandidateSelfMatch proves
+// the extraction-time insert does not mask conflict detection: the dedup
+// same-source lookup must ignore the candidate row itself, otherwise every
+// candidate is misclassified as an update and the cross-source branch is
+// unreachable.
+func TestHandleIntelDedup_CrossSourceConflictExcludesCandidateSelfMatch(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	oldDedupService := intelDedupService
+	intelDedupService = dedup.NewService(intelDocStore)
+
+	t.Cleanup(func() { intelDedupService = oldDedupService })
+
+	makeFixture := func(prefix string) (gen.IntelSource, gen.IntelRawDocument) {
+		t.Helper()
+
+		return mkIntelExtractRawFixture(t, srcStore, intelDocStore, prefix)
+	}
+
+	otherSrc, otherRawDoc := makeFixture("dedup-cross-other")
+	if _, err := intelDocStore.CreateIntelRecord(t.Context(), gen.CreateIntelRecordParams{
+		SourceID:      otherSrc.ID,
+		RawDocumentID: otherRawDoc.ID,
+		EntityType:    "scholarship",
+		ExternalKey:   "dedup-cross-key",
+		Extracted:     []byte(`{"title":{"value":"Example Scholarship","confidence":0.9,"evidence":"Example Scholarship"}}`),
+		Confidence:    []byte(`{}`),
+		Evidence:      []byte(`{}`),
+		GeoSpaceIds:   []pgtype.UUID{},
+	}); err != nil {
+		t.Fatalf("create other-source record: %v", err)
+	}
+
+	candidateSrc, candidateRawDoc := makeFixture("dedup-cross-candidate")
+
+	candidate, err := intelDocStore.CreateIntelRecord(t.Context(), gen.CreateIntelRecordParams{
+		SourceID:      candidateSrc.ID,
+		RawDocumentID: candidateRawDoc.ID,
+		EntityType:    "scholarship",
+		ExternalKey:   "dedup-cross-key",
+		Extracted:     []byte(`{"title":{"value":"Example Scholarship","confidence":0.9,"evidence":"Example Scholarship"}}`),
+		Confidence:    []byte(`{}`),
+		Evidence:      []byte(`{}`),
+		GeoSpaceIds:   []pgtype.UUID{},
+	})
+	if err != nil {
+		t.Fatalf("create candidate record: %v", err)
+	}
+
+	payload, _ := json.Marshal(intelRecordPayload{
+		Version:   intelPayloadVersion,
+		RecordID:  candidate.ID.String(),
+		ChannelID: candidateRawDoc.ChannelID.String(),
+	})
+
+	if err := HandleIntelDedup(t.Context(), asynq.NewTask(TypeIntelDedup, payload)); err != nil {
+		t.Fatalf("HandleIntelDedup: %v", err)
+	}
+
+	var status string
+	if err := database.Writer.QueryRow(t.Context(), `SELECT status FROM intel_records WHERE id = $1`, candidate.ID).Scan(&status); err != nil {
+		t.Fatalf("load candidate status: %v", err)
+	}
+
+	if status != "review_required" {
+		t.Errorf("candidate status = %q, want review_required cross-source conflict", status)
+	}
+
+	var conflictLogs int
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT count(*) FROM intel_review_log WHERE intel_record_id = $1 AND action = 'conflict_detected'`, candidate.ID).Scan(&conflictLogs); err != nil {
+		t.Fatalf("count conflict logs: %v", err)
+	}
+
+	if conflictLogs != 1 {
+		t.Errorf("conflict logs = %d, want 1", conflictLogs)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelPublishGate)); n != 0 {
+		t.Errorf("publish gate tasks = %d, want 0 for conflicted record", n)
 	}
 }

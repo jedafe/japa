@@ -595,9 +595,12 @@ func LoadAndRegisterProviders(ctx context.Context, store *ProviderStore, dispatc
 	}
 
 	chains := make(map[string][]Provider, len(cats))
+	versions := make(map[string]string, len(cats))
 
 	for cat := range cats {
 		var chain []Provider
+
+		versionEntries := make([]providerChainConfigEntry, 0, len(byCategory[cat]))
 
 		for _, entry := range byCategory[cat] {
 			p, err := NewProviderFromConfig(entry.config, entry.apiKey)
@@ -607,6 +610,28 @@ func LoadAndRegisterProviders(ctx context.Context, store *ProviderStore, dispatc
 			}
 
 			chain = append(chain, p)
+
+			versionEntry := providerChainConfigEntry{
+				ProviderType: entry.config.ProviderType,
+				Name:         entry.config.Name,
+				BaseURL:      entry.config.BaseURL,
+				Model:        entry.config.Model,
+				Priority:     entry.config.Priority,
+			}
+
+			// Constructors apply provider-type defaults when a row leaves model
+			// or base_url empty. Use the effective non-secret values when the
+			// concrete provider exposes them so a code-default change cannot be
+			// mistaken for unchanged behavior across a redeploy.
+			if configurable, ok := p.(configuredBaseURLProvider); ok {
+				versionEntry.BaseURL = configurable.configuredBaseURL()
+			}
+
+			if configurable, ok := p.(configuredModelProvider); ok {
+				versionEntry.Model = configurable.configuredModel()
+			}
+
+			versionEntries = append(versionEntries, versionEntry)
 		}
 
 		// No usable DB provider → restore the env-registered chain so the
@@ -619,10 +644,14 @@ func LoadAndRegisterProviders(ctx context.Context, store *ProviderStore, dispatc
 		// into RegisteredCategories even though it has no providers.
 		if len(chain) > 0 {
 			chains[cat] = chain
+
+			if len(versionEntries) > 0 {
+				versions[cat] = providerChainConfigVersion(versionEntries)
+			}
 		}
 	}
 
-	dispatcher.ReplaceProviders(chains)
+	dispatcher.ReplaceProvidersWithVersions(chains, versions)
 
 	return nil
 }

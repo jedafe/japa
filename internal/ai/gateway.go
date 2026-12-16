@@ -5,6 +5,9 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -25,6 +28,7 @@ var ErrNoProviders = errors.New("ai: no providers registered")
 type Dispatcher struct {
 	mu                  sync.RWMutex
 	providersByCategory map[string][]Provider
+	categoryVersions    map[string]string
 }
 
 // NewDispatcher creates an empty Dispatcher. Providers are registered
@@ -32,6 +36,7 @@ type Dispatcher struct {
 func NewDispatcher() *Dispatcher {
 	return &Dispatcher{
 		providersByCategory: make(map[string][]Provider),
+		categoryVersions:    make(map[string]string),
 	}
 }
 
@@ -41,6 +46,7 @@ func (d *Dispatcher) RegisterProvider(category string, p Provider) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.providersByCategory[category] = append(d.providersByCategory[category], p)
+	d.categoryVersions[category] = intrinsicProviderChainVersion(d.providersByCategory[category])
 }
 
 // SnapshotProviders returns a copy of the current category→chain map.
@@ -66,9 +72,121 @@ func (d *Dispatcher) SnapshotProviders() map[string][]Provider {
 // rebuilt (empty) category — which would surface as ErrNoProviders and
 // permanently drop a queued request.
 func (d *Dispatcher) ReplaceProviders(chains map[string][]Provider) {
+	d.ReplaceProvidersWithVersions(chains, nil)
+}
+
+// ReplaceProvidersWithVersions atomically swaps the category chains and
+// records their configuration revisions. LoadAndRegisterProviders supplies
+// exact DB-row revisions so provider model/endpoint/priority edits invalidate
+// derived caches even when two provider instances are otherwise opaque to the
+// dispatcher. Versions must never include API keys.
+func (d *Dispatcher) ReplaceProvidersWithVersions(chains map[string][]Provider, versions map[string]string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
 	d.providersByCategory = chains
+	d.categoryVersions = make(map[string]string, len(chains))
+
+	for category, chain := range chains {
+		version := versions[category]
+		if version == "" {
+			version = intrinsicProviderChainVersion(chain)
+		}
+
+		d.categoryVersions[category] = version
+	}
+}
+
+// CategoryCacheVersion returns the opaque configuration revision for a
+// provider category. It is suitable only as cache-identity input: it contains
+// no secrets and does not expose provider configuration to callers.
+func (d *Dispatcher) CategoryCacheVersion(category string) string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	return d.categoryVersions[category]
+}
+
+type configuredModelProvider interface {
+	configuredModel() string
+}
+
+type configuredBaseURLProvider interface {
+	configuredBaseURL() string
+}
+
+type providerChainIdentityEntry struct {
+	Type             string   `json:"type"`
+	Name             string   `json:"name"`
+	BaseURL          string   `json:"base_url,omitempty"`
+	ConfiguredModel  string   `json:"configured_model,omitempty"`
+	AdvertisedModels []string `json:"advertised_models,omitempty"`
+}
+
+// intrinsicProviderChainVersion is the fallback revision for providers
+// registered directly (notably env providers). It intentionally uses only
+// non-secret configuration. DB-backed chains use the exact row revision built
+// by LoadAndRegisterProviders instead.
+func intrinsicProviderChainVersion(chain []Provider) string {
+	entries := make([]providerChainIdentityEntry, 0, len(chain))
+
+	for _, p := range chain {
+		if p == nil {
+			continue
+		}
+
+		entry := providerChainIdentityEntry{
+			Type: fmt.Sprintf("%T", p),
+			Name: p.Name(),
+		}
+
+		if configurable, ok := p.(configuredBaseURLProvider); ok {
+			entry.BaseURL = configurable.configuredBaseURL()
+		}
+
+		if configurable, ok := p.(configuredModelProvider); ok {
+			entry.ConfiguredModel = configurable.configuredModel()
+		}
+
+		for _, model := range p.Models() {
+			if model.ID != "" {
+				entry.AdvertisedModels = append(entry.AdvertisedModels, model.ID)
+			}
+		}
+
+		entries = append(entries, entry)
+	}
+
+	payload, err := json.Marshal(entries)
+	if err != nil {
+		return ""
+	}
+
+	sum := sha256.Sum256(payload)
+
+	return hex.EncodeToString(sum[:])
+}
+
+type providerChainConfigEntry struct {
+	ProviderType string `json:"provider_type"`
+	Name         string `json:"name"`
+	BaseURL      string `json:"base_url"`
+	Model        string `json:"model"`
+	Priority     int    `json:"priority"`
+}
+
+// providerChainConfigVersion hashes the behavior-relevant, non-secret fields
+// of the DB rows that constructed one category chain. Row order is meaningful
+// because dispatch fallback is priority-ordered.
+func providerChainConfigVersion(entries []providerChainConfigEntry) string {
+	payload, err := json.Marshal(entries)
+	if err != nil {
+		return ""
+	}
+
+	sum := sha256.Sum256(payload)
+
+	return hex.EncodeToString(sum[:])
 }
 
 // HasCategory reports whether any provider is registered for the category.
@@ -78,6 +196,21 @@ func (d *Dispatcher) HasCategory(category string) bool {
 	_, ok := d.providersByCategory[category]
 
 	return ok && len(d.providersByCategory[category]) > 0
+}
+
+// HasSystemOneProvider reports whether the category contains at least one
+// provider implementing the typed System One judgment capability.
+func (d *Dispatcher) HasSystemOneProvider(category string) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	for _, provider := range d.providersByCategory[category] {
+		if _, ok := provider.(SystemOneJudge); ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // RegisteredModels returns the union of models exposed by every registered
@@ -226,9 +359,27 @@ func (d *Dispatcher) Dispatch(ctx context.Context, category string, req Request)
 		return Response{}, fmt.Errorf("%w for category %q", ErrNoProviders, category)
 	}
 
+	// Typed-only providers are valid category members for DispatchSystemOne,
+	// but they must not be mistaken for prompt/chat providers by the legacy
+	// generative dispatch path. Skipping them up front avoids guaranteed
+	// failures, extra latency, and misleading provider-error noise when a
+	// category mixes both families.
+	generativeProviders := make([]Provider, 0, len(providers))
+	for _, p := range providers {
+		if capability, ok := p.(interface{ SupportsGenerativeDispatch() bool }); ok && !capability.SupportsGenerativeDispatch() {
+			continue
+		}
+
+		generativeProviders = append(generativeProviders, p)
+	}
+
+	if len(generativeProviders) == 0 {
+		return Response{}, fmt.Errorf("%w for category %q with generative capability", ErrNoProviders, category)
+	}
+
 	var lastErr error
 
-	for i, p := range providers {
+	for i, p := range generativeProviders {
 		resp, err := p.Send(ctx, req)
 		if err == nil {
 			resp.ProviderName = p.Name()
@@ -236,7 +387,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, category string, req Request)
 		}
 
 		lastErr = err
-		if i < len(providers)-1 {
+		if i < len(generativeProviders)-1 {
 			slog.Error(
 				"ai provider failed, trying next",
 				"provider", p.Name(),

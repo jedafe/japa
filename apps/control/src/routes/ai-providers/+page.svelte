@@ -257,6 +257,10 @@ const providerPresets: ProviderPreset[] = [
 		loading = false;
 	}
 
+	let hasEnabledTypeSafeModeration = $derived(
+		providers.some((p) => p.enabled && p.provider_type === 'typesafe' && p.categories?.includes('moderation'))
+	);
+
 	let filtered = $derived(
 		providers.filter((p) => {
 			if (!filter) return true;
@@ -663,6 +667,12 @@ const providerPresets: ProviderPreset[] = [
 	{/if}
 </div>
 
+{#if hasEnabledTypeSafeModeration}
+	<div class="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300">
+		{t('ai_providers.typesafe_moderation_warning', 'TypeSafe provides typed moderation judgments only. Keep a generative provider registered for existing prompt-based spam moderation; use TypeSafe only through typed System One consumers.')}
+	</div>
+{/if}
+
 {#if testResult}
 	<div
 		class="mb-4 flex items-center gap-2 rounded-xl border px-4 py-3 text-sm {testResult.status === 'success'
@@ -814,6 +824,11 @@ const providerPresets: ProviderPreset[] = [
 							</button>
 						{/each}
 					</div>
+					{#if form.provider_type === 'typesafe' && form.categories.includes('moderation')}
+						<p class="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+							{t('ai_providers.typesafe_moderation_warning', 'TypeSafe provides typed moderation judgments only. Keep a generative provider registered for existing prompt-based spam moderation; use TypeSafe only through typed System One consumers.')}
+						</p>
+					{/if}
 				</div>
 
 				<!-- Priority + Enabled -->
@@ -971,6 +986,11 @@ const providerPresets: ProviderPreset[] = [
 							</button>
 						{/each}
 					</div>
+					{#if form.provider_type === 'typesafe' && form.categories.includes('moderation')}
+						<p class="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+							{t('ai_providers.typesafe_moderation_warning', 'TypeSafe provides typed moderation judgments only. Keep a generative provider registered for existing prompt-based spam moderation; use TypeSafe only through typed System One consumers.')}
+						</p>
+					{/if}
 				</div>
 
 				<!-- Priority + Enabled -->

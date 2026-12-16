@@ -342,23 +342,35 @@ func RegisterIntelRelevanceClassifier(c relevance.Classifier) {
 	intelRelevanceClassifier = c
 }
 
-// enqueueIntel enqueues a follow-up intelligence task on the shared Asynq
-// client, routing it to the queue tier inferred from the task type. It is
-// fire-and-forget: enqueue failures are logged but do not fail the current
-// handler (the chain resumes on the next crawl cycle).
-func enqueueIntel(taskType string, payload []byte) {
+// enqueueIntelE enqueues a follow-up intelligence task on the shared Asynq
+// client, routing it to the queue tier inferred from the task type. Duplicate
+// submissions for task types registered with asynq.Unique are success: they
+// mean the pipeline side effect already exists. Other enqueue failures are
+// returned so pipeline-critical callers can retry instead of stranding rows.
+func enqueueIntelE(taskType string, payload []byte) error {
 	if intelAsynqClient == nil {
-		slog.Warn("intel: asynq client not configured, skipping enqueue", "task", taskType)
-		return
+		return errors.New("intel: asynq client not configured")
 	}
 
 	// TaskOpts applies the queue tier + per-task Timeout/MaxRetry declared
 	// in enqueuer.go — without it, follow-up enqueues silently fell back
 	// to asynq's global defaults.
-	if _, err := intelAsynqClient.Enqueue(
+	_, err := intelAsynqClient.Enqueue(
 		asynq.NewTask(taskType, payload),
 		TaskOpts(taskType)...,
-	); err != nil {
+	)
+	if errors.Is(err, asynq.ErrDuplicateTask) {
+		return nil
+	}
+
+	return err
+}
+
+// enqueueIntel enqueues a non-critical follow-up task fire-and-forget.
+// Pipeline chain edges whose loss would strand a database row call
+// enqueueIntelE and propagate the error instead.
+func enqueueIntel(taskType string, payload []byte) {
+	if err := enqueueIntelE(taskType, payload); err != nil {
 		slog.Error("intel: failed to enqueue follow-up task", "task", taskType, "error", err)
 	}
 }
@@ -2301,23 +2313,15 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 		}
 
 		// Extraction-assist review routing is atomic with record insertion.
-		// Because the relevance gate has topicality precedence, evaluate it
-		// before the transaction for assisted rows; ordinary rows keep the
-		// historical post-insert gate so duplicate recrawls do not pay an
-		// unnecessary classification cost.
+		// Evaluate only the review decision here; topicality is evaluated after
+		// the duplicate preflight below so retrying an already-claimed item does
+		// not spend another classifier call.
 		assistReviewReason := ""
-		assistOffTopic := false
-		assistRelevanceChecked := false
 
 		if result.RequiresReview {
 			assistReviewReason = result.ReviewReason
 			if assistReviewReason == "" {
 				assistReviewReason = "unspecified"
-			}
-
-			if rel != nil {
-				assistOffTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
-				assistRelevanceChecked = true
 			}
 		}
 
@@ -2333,21 +2337,78 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 			GeoSpaceIds:       []pgtype.UUID{},
 		}
 
+		// Duplicate preflight: retries and repeated crawls must not pay a
+		// classifier call for an already-claimed extraction. More importantly,
+		// an existing row still in extracted status may have lost its original
+		// post-commit dedup enqueue; repair that edge before skipping it.
+		existing, lookupErr := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+			SourceID:    sourceID,
+			ExternalKey: result.ExternalKey,
+		})
+		if lookupErr == nil {
+			if !result.RequiresReview {
+				if recoveryErr := intelRecoverExtractedRecordDedup(ctx, existing, channelIDStr); recoveryErr != nil {
+					return persisted, fmt.Errorf("task:intel:extract: recover existing record %d dedup enqueue: %w", i, recoveryErr)
+				}
+			}
+
+			slog.Info("task:intel:extract: record already exists, skipping", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType)
+
+			continue
+		}
+
+		if !errors.Is(lookupErr, pgx.ErrNoRows) {
+			return persisted, fmt.Errorf("task:intel:extract: check existing record %d: %w", i, lookupErr)
+		}
+
+		// Relevance gate (Task 10): evaluate once before insertion so insert +
+		// off-topic marking can commit atomically. The duplicate preflight above
+		// preserves the prior cost-saving property for repeated crawls.
+		offTopic := false
+
+		if rel != nil {
+			offTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
+		}
+
+		// Assisted rows stop before the dedup task, so the dedup task's normal
+		// cross-source conflict branch never runs for them. Detect the same
+		// condition here and persist it as reviewer-visible diagnostic pressure.
+		// This is deliberately a warning only: approval remains the human
+		// override, and a lookup failure must not turn the optional review path
+		// into an extraction outage.
+		if result.RequiresReview && !offTopic && intelDedupService != nil {
+			crossResult, crossErr := intelDedupService.CheckAcrossSources(ctx, sourceID, result.ExternalKey)
+			if crossErr != nil {
+				slog.Warn("task:intel:extract: assisted cross-source conflict check failed", "source_id", sourceID.String(), "external_key", result.ExternalKey, "error", crossErr)
+			} else if crossResult == dedup.CheckResultConflict {
+				assistReviewReason = appendIntelReviewReason(assistReviewReason, "cross_source_conflict")
+				confidence = intelConfidenceWithCrossSourceConflict(confidence)
+				createParams.Confidence = confidence
+
+				slog.Info("task:intel:extract: assisted record has cross-source conflict", "source_id", sourceID.String(), "external_key", result.ExternalKey)
+			}
+		}
+
 		var record gen.IntelRecord
 
 		var err error
 		if result.RequiresReview {
-			record, err = intelCreateExtractionAssistRecord(ctx, createParams, assistOffTopic, assistReviewReason)
+			record, err = intelCreateExtractionAssistRecord(ctx, createParams, offTopic, assistReviewReason)
 		} else {
-			record, err = intelStores.CreateIntelRecord(ctx, createParams)
+			record, err = intelCreateExtractionRecord(ctx, createParams, offTopic)
 		}
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				// Extraction-assist inserts either committed with their final
-				// topicality/review routing or rolled back completely. A duplicate
-				// therefore belongs to a completed attempt or an older persisted row;
-				// in both cases the existing record must win.
+				// A concurrent extraction or a retry of a crash window can race the
+				// preflight. The existing row wins; repair only a safe ordinary
+				// extracted row whose dedup enqueue may have been lost.
+				if !result.RequiresReview {
+					if recoveryErr := intelRecoverExtractedDedupByKey(ctx, sourceID, result.ExternalKey, channelIDStr); recoveryErr != nil {
+						return persisted, fmt.Errorf("task:intel:extract: recover duplicate record %d dedup enqueue: %w", i, recoveryErr)
+					}
+				}
+
 				slog.Info("task:intel:extract: record already exists, skipping", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType)
 				continue
 			}
@@ -2357,31 +2418,7 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 
 		persisted++
 
-		// Relevance gate (Task 10): an off_topic verdict flips the row to
-		// 'off_topic' and stops the chain — no dedup/publish enqueue. Assisted
-		// rows were evaluated before their insert transaction so topicality and
-		// review routing could commit atomically; ordinary rows keep the
-		// historical post-insert evaluation.
-		offTopic := false
-
-		if rel != nil {
-			if assistRelevanceChecked {
-				offTopic = assistOffTopic
-			} else {
-				offTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
-			}
-		}
-
 		if offTopic {
-			if !result.RequiresReview {
-				if uerr := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-					ID:     record.ID,
-					Status: "off_topic",
-				}); uerr != nil {
-					return persisted, fmt.Errorf("task:intel:extract: set off_topic status: %w", uerr)
-				}
-			}
-
 			slog.Info("task:intel:extract: record off-topic", "record_id", record.ID.String(), "index", i, "entity_type", entityType, "external_key", result.ExternalKey)
 
 			continue
@@ -2404,12 +2441,184 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 			RecordID:  record.ID.String(),
 			ChannelID: channelIDStr,
 		})
-		if payload != nil {
-			enqueueIntel(TypeIntelDedup, payload)
+		if payload == nil {
+			return persisted, fmt.Errorf("task:intel:extract: marshal dedup payload for record %d", i)
+		}
+
+		// This is a pipeline chain edge, not best-effort telemetry. Returning the
+		// enqueue error makes asynq retry the extraction task; the duplicate
+		// preflight on retry repairs/reuses this committed row instead of
+		// stranding it in extracted status.
+		if err := enqueueIntelE(TypeIntelDedup, payload); err != nil {
+			return persisted, fmt.Errorf("task:intel:extract: enqueue dedup for record %d: %w", i, err)
 		}
 	}
 
 	return persisted, nil
+}
+
+func appendIntelReviewReason(existing, addition string) string {
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return existing
+	}
+
+	parts := make([]string, 0, 4)
+
+	for _, part := range strings.Split(existing, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+
+		if part == addition {
+			return existing
+		}
+
+		parts = append(parts, part)
+	}
+
+	parts = append(parts, addition)
+
+	return strings.Join(parts, ",")
+}
+
+// intelConfidenceWithCrossSourceConflict annotates the machine diagnostic
+// envelope without touching extraction values. It is intentionally tolerant:
+// malformed or non-SystemOne confidence JSON is left unchanged because the
+// review queue must never lose the original extractor metadata.
+func intelConfidenceWithCrossSourceConflict(confidence []byte) []byte {
+	var payload map[string]any
+	if err := json.Unmarshal(confidence, &payload); err != nil || payload == nil {
+		return confidence
+	}
+
+	if payload["schema"] != "intel.systemone_extraction_assist/v1" {
+		return confidence
+	}
+
+	payload["cross_source_conflict"] = true
+
+	reasons := make([]string, 0, 4)
+
+	if raw, ok := payload["review_reasons"].([]any); ok {
+		for _, value := range raw {
+			if reason, ok := value.(string); ok && reason != "" {
+				reasons = append(reasons, reason)
+			}
+		}
+	}
+
+	found := false
+
+	for _, reason := range reasons {
+		if reason == "cross_source_conflict" {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		reasons = append(reasons, "cross_source_conflict")
+	}
+
+	payload["review_reasons"] = reasons
+
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return confidence
+	}
+
+	return out
+}
+
+// intelCreateExtractionRecord atomically inserts an ordinary extraction row
+// and, when relevance has already judged it off-topic, its terminal status.
+// Without the transaction a crash between insert and UpdateIntelRecordStatus
+// could leave a known off-topic row visible as extracted for a retry to
+// misinterpret as a lost dedup enqueue.
+func intelCreateExtractionRecord(ctx context.Context, params gen.CreateIntelRecordParams, offTopic bool) (gen.IntelRecord, error) {
+	var record gen.IntelRecord
+
+	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		created, err := tx.CreateIntelRecord(ctx, params)
+		if err != nil {
+			return err
+		}
+
+		record = created
+
+		if !offTopic {
+			return nil
+		}
+
+		return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+			ID:     record.ID,
+			Status: "off_topic",
+		})
+	})
+
+	return record, err
+}
+
+func extractionAssistDiagnosticsRequireReview(confidence []byte) bool {
+	var envelope struct {
+		Schema         string `json:"schema"`
+		RequiresReview *bool  `json:"requires_review"`
+	}
+
+	if json.Unmarshal(confidence, &envelope) != nil || envelope.Schema != "intel.systemone_extraction_assist/v1" {
+		return false
+	}
+
+	// The machine-generated envelope always carries the boolean. Treat its
+	// absence as review-required rather than risking automated publication of
+	// a row whose terminal routing metadata is incomplete.
+	return envelope.RequiresReview == nil || *envelope.RequiresReview
+}
+
+// intelRecoverExtractedRecordDedup repairs the post-commit enqueue edge for
+// an existing row still in extracted status. Assisted rows that passed review
+// are ordinary dedup candidates and must be repaired; rows whose diagnostics
+// required review are terminal pre-dedup and must never be repaired into
+// automated publication.
+func intelRecoverExtractedRecordDedup(_ context.Context, existing gen.IntelRecord, channelIDStr string) error {
+	if existing.Status != "extracted" || extractionAssistDiagnosticsRequireReview(existing.Confidence) {
+		return nil
+	}
+
+	payload := marshalPayload(intelRecordPayload{
+		Version:   intelPayloadVersion,
+		RecordID:  existing.ID.String(),
+		ChannelID: channelIDStr,
+	})
+	if payload == nil {
+		return errors.New("marshal dedup recovery payload")
+	}
+
+	if err := enqueueIntelE(TypeIntelDedup, payload); err != nil {
+		return err
+	}
+
+	slog.Info("task:intel:extract: recovered missing dedup enqueue", "record_id", existing.ID.String(), "source_id", existing.SourceID.String(), "external_key", existing.ExternalKey)
+
+	return nil
+}
+
+func intelRecoverExtractedDedupByKey(ctx context.Context, sourceID pgtype.UUID, externalKey, channelIDStr string) error {
+	existing, err := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+		SourceID:    sourceID,
+		ExternalKey: externalKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return intelRecoverExtractedRecordDedup(ctx, existing, channelIDStr)
 }
 
 // intelCreateExtractionAssistRecord atomically inserts an assisted record
@@ -3243,7 +3452,7 @@ func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("task:intel:dedup: get record: %w", err)
 	}
 
-	result, err := intelDedupService.Check(ctx, record.SourceID, record.ExternalKey)
+	result, err := intelDedupService.CheckForRecord(ctx, record.ID, record.SourceID, record.ExternalKey)
 	if err != nil {
 		return fmt.Errorf("task:intel:dedup: check: %w", err)
 	}

@@ -520,7 +520,7 @@ func TestEvaluate_DetailedClassifierUncertaintyAndCacheMetadata(t *testing.T) {
 			t.Fatalf("classifier calls = %d, want 2 (uncertain outcome must not cache)", cls.calls)
 		}
 
-		if _, ok := cache.vals[verdictCacheKey(item, ch)]; ok {
+		if _, ok := cache.vals[verdictCacheKey(item, ch, []string{"visa"}, legacyClassifierCacheIdentity)]; ok {
 			t.Fatal("uncertain outcome was written to verdict cache")
 		}
 	})
@@ -547,7 +547,7 @@ func TestEvaluate_DetailedClassifierUncertaintyAndCacheMetadata(t *testing.T) {
 			t.Fatalf("Evaluate = %v, %v; want on_topic", v, err)
 		}
 
-		raw, ok := cache.vals[verdictCacheKey(item, ch)]
+		raw, ok := cache.vals[verdictCacheKey(item, ch, []string{"visa"}, legacyClassifierCacheIdentity)]
 		if !ok {
 			t.Fatal("decisive verdict missing from cache")
 		}
@@ -677,5 +677,127 @@ func TestEvaluate_EndToEndWithValkey(t *testing.T) {
 	wantCounter := "jc:intel:relevance:crawl:33333333-3333-4333-8333-333333333333:2026-09-20"
 	if !mr.Exists(wantCounter) {
 		t.Errorf("counter key %q not created; keys=%v", wantCounter, mr.Keys())
+	}
+}
+
+// fakeCacheIdentityClassifier exercises the backend-aware cache identity
+// extension used by the server-side System One/generative adapter.
+type fakeCacheIdentityClassifier struct {
+	calls       int
+	readIDs     []string
+	writeID     string
+	result      ClassifierResult
+	classifyErr error
+}
+
+func (f *fakeCacheIdentityClassifier) Classify(_ context.Context, _ ItemInput, _ []string) (bool, error) {
+	f.calls++
+
+	return f.result.OnTopic, f.classifyErr
+}
+
+func (f *fakeCacheIdentityClassifier) ClassifyDetailed(_ context.Context, _ ItemInput, _ []string) (ClassifierResult, error) {
+	f.calls++
+
+	return f.result, f.classifyErr
+}
+
+func (f *fakeCacheIdentityClassifier) ClassifierCacheReadIdentities(context.Context) []string {
+	return f.readIDs
+}
+
+func (f *fakeCacheIdentityClassifier) ClassifierCacheWriteIdentity(context.Context, ClassifierResult) string {
+	return f.writeID
+}
+
+func TestEvaluate_CacheIdentitySeparatesSystemOneAndGenerativeVerdicts(t *testing.T) {
+	t.Parallel()
+
+	cache := newFakeCache()
+	ch := filteredChannel([]string{"visa"}, nil)
+	ch.ID = chID(t, "55555555-5555-4555-8555-555555555555")
+	item := borderlineItem()
+
+	systemOne := &fakeCacheIdentityClassifier{
+		readIDs: []string{"systemone|model=jev-a|chain=one"},
+		writeID: "systemone|model=jev-a|chain=one",
+		result:  ClassifierResult{OnTopic: true, Engine: "systemone"},
+	}
+	generative := &fakeCacheIdentityClassifier{
+		readIDs: []string{"generative|model=chat-a|chain=one"},
+		writeID: "generative|model=chat-a|chain=one",
+		result:  ClassifierResult{OnTopic: false, Engine: "generative"},
+	}
+
+	g := Gate{ClassifierEnabled: true, BorderlineRateCap: 5, Classifier: systemOne, Cache: cache}
+
+	if verdict, err := g.Evaluate(t.Context(), item, ch, nil); err != nil || verdict != VerdictOnTopic {
+		t.Fatalf("systemone Evaluate = %v, %v; want on_topic", verdict, err)
+	}
+
+	g.Classifier = generative
+
+	if verdict, err := g.Evaluate(t.Context(), item, ch, nil); err != nil || verdict != VerdictOffTopic {
+		t.Fatalf("generative Evaluate = %v, %v; want off_topic rather than reused typed cache", verdict, err)
+	}
+
+	if generative.calls != 1 {
+		t.Fatalf("generative calls = %d, want 1", generative.calls)
+	}
+
+	if verdict, err := g.Evaluate(t.Context(), item, ch, nil); err != nil || verdict != VerdictOffTopic {
+		t.Fatalf("cached generative Evaluate = %v, %v; want off_topic", verdict, err)
+	}
+
+	if generative.calls != 1 {
+		t.Fatalf("generative calls after cache hit = %d, want 1", generative.calls)
+	}
+}
+
+func TestEvaluate_EmptyCacheWriteIdentityDoesNotCacheFallback(t *testing.T) {
+	t.Parallel()
+
+	cls := &fakeCacheIdentityClassifier{
+		readIDs: []string{"systemone|model=jev-a|chain=one"},
+		writeID: "", // auto-mode generative fallback after a typed-provider failure
+		result:  ClassifierResult{OnTopic: true, Engine: "generative"},
+	}
+	cache := newFakeCache()
+	ch := filteredChannel([]string{"visa"}, nil)
+	ch.ID = chID(t, "66666666-6666-4666-8666-666666666666")
+	g := Gate{ClassifierEnabled: true, BorderlineRateCap: 5, Classifier: cls, Cache: cache}
+
+	for i := range 2 {
+		if verdict, err := g.Evaluate(t.Context(), borderlineItem(), ch, nil); err != nil || verdict != VerdictOnTopic {
+			t.Fatalf("Evaluate %d = %v, %v; want on_topic", i, verdict, err)
+		}
+	}
+
+	if cls.calls != 2 {
+		t.Fatalf("classifier calls = %d, want 2 (transient fallback must not cache)", cls.calls)
+	}
+}
+
+func TestVerdictCacheKeyIncludesBackendTopicsAndSummary(t *testing.T) {
+	t.Parallel()
+
+	ch := filteredChannel([]string{"visa"}, nil)
+	ch.ID = chID(t, "77777777-7777-4777-8777-777777777777")
+	item := borderlineItem()
+	base := verdictCacheKey(item, ch, []string{"visa"}, "systemone|model=jev-a|chain=one")
+
+	variants := map[string]string{
+		"backend": verdictCacheKey(item, ch, []string{"visa"}, "generative|model=chat-a|chain=one"),
+		"topics":  verdictCacheKey(item, ch, []string{"visa", "immigration"}, "systemone|model=jev-a|chain=one"),
+	}
+
+	changedSummary := item
+	changedSummary.Summary += " Updated guidance."
+	variants["summary"] = verdictCacheKey(changedSummary, ch, []string{"visa"}, "systemone|model=jev-a|chain=one")
+
+	for label, key := range variants {
+		if key == base {
+			t.Errorf("%s variant reused base cache key %q", label, base)
+		}
 	}
 }

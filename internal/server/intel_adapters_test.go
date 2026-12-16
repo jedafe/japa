@@ -24,6 +24,7 @@ import (
 const (
 	relevanceTestJevTestModel         = "jev-test"
 	relevanceTestJevPinnedModel       = "jev-1.14.0"
+	relevanceTestGenerativeModel      = "generative-chat-model"
 	relevanceTestOnTopicQuestion      = "on_topic"
 	relevanceTestTypeSafeProviderName = "typesafe"
 	relevanceTestGenerativeProvider   = "generative"
@@ -479,10 +480,11 @@ type relevanceTestSystemOneProvider struct {
 	judgeCalls int
 }
 
-// Send mirrors the production TypeSafe provider's non-generative behavior:
-// prompt-only requests fail before a network call so Dispatcher fallback can
-// reach a generative provider. Typed payload adaptation itself is covered in
-// the ai package tests.
+// Send mirrors the production TypeSafe provider's typed-payload adaptation.
+// SupportsGenerativeDispatch keeps prompt-only dispatcher traffic away from it;
+// direct typed payload adaptation itself is covered in the ai package tests.
+func (p *relevanceTestSystemOneProvider) SupportsGenerativeDispatch() bool { return false }
+
 func (p *relevanceTestSystemOneProvider) Send(_ context.Context, req ai.Request) (ai.Response, error) {
 	p.sendCalls++
 
@@ -1104,4 +1106,189 @@ func TestIntelExtractorPortAdapter_SystemOneAssistMaxRecordsLeavesAdditionalBase
 	if len(usageStore.rows) != 1 {
 		t.Errorf("usage rows = %d, want 1", len(usageStore.rows))
 	}
+}
+
+func TestIntelRelevanceClassifierAdapter_BackendSpecificModelOverrides(t *testing.T) {
+	t.Parallel()
+
+	newJudge := func(captured *string) *relevanceTestSystemOneProvider {
+		return &relevanceTestSystemOneProvider{
+			relevanceTestProvider: relevanceTestProvider{name: relevanceTestTypeSafeProviderName},
+			judgeFn: func(_ context.Context, req ai.SystemOneRequest) (ai.SystemOneResponse, error) {
+				*captured = req.Model
+
+				prob := 0.9
+
+				return ai.SystemOneResponse{
+					Model:   relevanceTestJevPinnedModel,
+					Answers: map[string]ai.SystemOneAnswer{relevanceTestOnTopicQuestion: {Type: ai.SystemOneQuestionTypeNoul, Noul: &prob}},
+					Usage:   ai.SystemOneUsage{InputTokens: 5},
+				}, nil
+			},
+		}
+	}
+
+	t.Run("typed path uses systemone override only", func(t *testing.T) {
+		t.Parallel()
+
+		var typedModel string
+
+		judge := newJudge(&typedModel)
+		d := ai.NewDispatcher()
+		d.RegisterProvider(relevanceTestClassification, judge)
+
+		adapter := &intelRelevanceClassifierAdapter{
+			d: d,
+			settings: relevanceAdapterSettings{strings: map[string]string{
+				"intel.relevance.classifier_backend": intelRelevanceBackendSystemOne,
+				"intel.relevance.systemone_model":    relevanceTestJevPinnedModel,
+				"intel.relevance.classifier_model":   relevanceTestGenerativeModel,
+			}},
+		}
+		item, topics := relevanceAdapterItem()
+
+		if _, err := adapter.ClassifyDetailed(t.Context(), item, topics); err != nil {
+			t.Fatalf("ClassifyDetailed: %v", err)
+		}
+
+		if typedModel != relevanceTestJevPinnedModel {
+			t.Errorf("typed model = %q, want backend-specific jev override", typedModel)
+		}
+	})
+
+	t.Run("generative path uses classifier override only", func(t *testing.T) {
+		t.Parallel()
+
+		var generativeModel string
+
+		generative := &relevanceTestProvider{name: relevanceTestGenerativeProvider, sendFn: func(_ context.Context, req ai.Request) (ai.Response, error) {
+			generativeModel, _ = req.Payload["model"].(string)
+
+			return generativeClassifierResponse(true), nil
+		}}
+		d := ai.NewDispatcher()
+		d.RegisterProvider(relevanceTestClassification, generative)
+
+		adapter := &intelRelevanceClassifierAdapter{
+			d: d,
+			settings: relevanceAdapterSettings{strings: map[string]string{
+				"intel.relevance.classifier_backend": intelRelevanceBackendGenerative,
+				"intel.relevance.systemone_model":    relevanceTestJevPinnedModel,
+				"intel.relevance.classifier_model":   relevanceTestGenerativeModel,
+			}},
+		}
+		item, topics := relevanceAdapterItem()
+
+		if _, err := adapter.ClassifyDetailed(t.Context(), item, topics); err != nil {
+			t.Fatalf("ClassifyDetailed: %v", err)
+		}
+
+		if generativeModel != relevanceTestGenerativeModel {
+			t.Errorf("generative model = %q, want legacy classifier override", generativeModel)
+		}
+	})
+}
+
+//nolint:gocyclo // identity matrix is intentionally explicit.
+func TestIntelRelevanceClassifierAdapter_CacheIdentityPolicy(t *testing.T) {
+	t.Parallel()
+
+	newAdapter := func(withTyped bool, backend string) (*intelRelevanceClassifierAdapter, *ai.Dispatcher) {
+		d := ai.NewDispatcher()
+
+		if withTyped {
+			d.RegisterProvider(relevanceTestClassification, &relevanceTestSystemOneProvider{
+				relevanceTestProvider: relevanceTestProvider{name: relevanceTestTypeSafeProviderName},
+			})
+		}
+
+		d.RegisterProvider(relevanceTestClassification, &relevanceTestProvider{name: relevanceTestGenerativeProvider})
+
+		settings := relevanceAdapterSettings{strings: map[string]string{
+			"intel.relevance.systemone_model":  relevanceTestJevPinnedModel,
+			"intel.relevance.classifier_model": relevanceTestGenerativeModel,
+		}, floats: map[string]float64{
+			"intel.relevance.systemone_on_threshold":  0.8,
+			"intel.relevance.systemone_off_threshold": 0.2,
+		}}
+		if backend != "" {
+			settings.strings["intel.relevance.classifier_backend"] = backend
+		}
+
+		return &intelRelevanceClassifierAdapter{d: d, settings: settings}, d
+	}
+
+	t.Run("auto reads typed identity only while typed provider exists", func(t *testing.T) {
+		t.Parallel()
+
+		adapter, _ := newAdapter(true, intelRelevanceBackendAuto)
+		identities := adapter.ClassifierCacheReadIdentities(t.Context())
+
+		if len(identities) != 1 || !strings.HasPrefix(identities[0], "systemone|") {
+			t.Fatalf("read identities = %#v, want typed only", identities)
+		}
+
+		if !strings.Contains(identities[0], "model="+relevanceTestJevPinnedModel) || !strings.Contains(identities[0], "on=0.8") || !strings.Contains(identities[0], "off=0.2") {
+			t.Errorf("typed identity missing model/thresholds: %q", identities[0])
+		}
+
+		writeIdentity := adapter.ClassifierCacheWriteIdentity(t.Context(), relevance.ClassifierResult{Engine: intelRelevanceBackendGenerative})
+		if writeIdentity != "" {
+			t.Errorf("transient generative fallback write identity = %q, want empty", writeIdentity)
+		}
+
+		writeIdentity = adapter.ClassifierCacheWriteIdentity(t.Context(), relevance.ClassifierResult{Engine: intelRelevanceBackendSystemOne})
+		if !strings.HasPrefix(writeIdentity, "systemone|") {
+			t.Errorf("typed write identity = %q", writeIdentity)
+		}
+	})
+
+	t.Run("auto uses generative identity only when no typed provider exists", func(t *testing.T) {
+		t.Parallel()
+
+		adapter, _ := newAdapter(false, intelRelevanceBackendAuto)
+		identities := adapter.ClassifierCacheReadIdentities(t.Context())
+
+		if len(identities) != 1 || !strings.HasPrefix(identities[0], "generative|") {
+			t.Fatalf("read identities = %#v, want generative only", identities)
+		}
+
+		writeIdentity := adapter.ClassifierCacheWriteIdentity(t.Context(), relevance.ClassifierResult{Engine: intelRelevanceBackendGenerative})
+		if writeIdentity != identities[0] {
+			t.Errorf("generative write identity = %q, want %q", writeIdentity, identities[0])
+		}
+	})
+
+	t.Run("provider chain revision changes typed identity", func(t *testing.T) {
+		t.Parallel()
+
+		adapter, d := newAdapter(true, intelRelevanceBackendSystemOne)
+		before := adapter.ClassifierCacheReadIdentities(t.Context())[0]
+
+		providers := d.SnapshotProviders()
+		d.ReplaceProvidersWithVersions(providers, map[string]string{relevanceTestClassification: "classification-revision-b"})
+
+		after := adapter.ClassifierCacheReadIdentities(t.Context())[0]
+		if before == after {
+			t.Errorf("typed cache identity did not change after chain revision: %q", before)
+		}
+
+		if !strings.Contains(after, "chain=classification-revision-b") {
+			t.Errorf("typed cache identity missing exact chain revision: %q", after)
+		}
+	})
+
+	t.Run("explicit modes never share identities", func(t *testing.T) {
+		t.Parallel()
+
+		typedAdapter, _ := newAdapter(true, intelRelevanceBackendSystemOne)
+		generativeAdapter, _ := newAdapter(true, intelRelevanceBackendGenerative)
+
+		typedIdentity := typedAdapter.ClassifierCacheReadIdentities(t.Context())[0]
+		generativeIdentity := generativeAdapter.ClassifierCacheReadIdentities(t.Context())[0]
+
+		if !strings.HasPrefix(typedIdentity, "systemone|") || !strings.HasPrefix(generativeIdentity, "generative|") || typedIdentity == generativeIdentity {
+			t.Errorf("explicit identities typed/generative = %q/%q", typedIdentity, generativeIdentity)
+		}
+	})
 }

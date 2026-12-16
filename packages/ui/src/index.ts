@@ -41,6 +41,8 @@ export { default as MediaLightbox } from './media/MediaLightbox.svelte';
 // Structured JSON editor — replaces raw JSON textareas in admin/control
 // configuration forms with object rows, array repeaters and typed inputs.
 export { default as JsonValueEditor } from './json/JsonValueEditor.svelte';
+export { default as SystemOneExtractionDiagnostics } from './SystemOneExtractionDiagnostics.svelte';
+export { hasSystemOneExtractionDiagnostics, SYSTEMONE_EXTRACTION_ASSIST_SCHEMA } from './systemoneDiagnostics';
 export type { JsonEditorLabels } from './json/types';
 export { convertImageToModernFormat } from './media/imageConvert';
 export { mediaSized, mediaSrcSet } from './media/resize';

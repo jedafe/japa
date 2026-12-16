@@ -605,3 +605,10 @@ func truncate(s string, maxLen int) string {
 
 	return s[:maxLen] + "..."
 }
+
+// configuredModel and configuredBaseURL expose non-secret construction
+// configuration for dispatcher cache revisions. API keys are deliberately not
+// part of provider-chain identity.
+func (p *XiaomiProvider) configuredModel() string { return p.model }
+
+func (p *XiaomiProvider) configuredBaseURL() string { return p.baseURL }

@@ -11,7 +11,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+)
+
+const (
+	gatewayTestModerationCategory     = "moderation"
+	gatewayTestGenerativeProviderName = "generative"
+	gatewayTestPrimaryProviderName    = "primary"
+	gatewayTestOpenAIProviderType     = "openai"
+	gatewayTestOpenAIBaseURL          = "https://api.openai.com/v1"
+	gatewayTestOpenAIModel            = "gpt-4o-mini"
 )
 
 // ---------------------------------------------------------------------------
@@ -434,5 +446,111 @@ func TestChatWithToolsRespectsContextCancellation(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("ChatWithTools() expected error from cancelled context, got nil")
+	}
+}
+
+func TestDispatchSkipsTypedOnlyProvidersForGenerativeRequests(t *testing.T) {
+	t.Parallel()
+
+	var typeSafeCalls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		typeSafeCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	d := NewDispatcher()
+	d.RegisterProvider(gatewayTestModerationCategory, NewTypeSafeProvider("typesafe", "ts-key", server.URL, ""))
+
+	_, err := d.Dispatch(t.Context(), gatewayTestModerationCategory, Request{
+		Category: gatewayTestModerationCategory,
+		Payload:  map[string]any{systemOneTestPromptKey: "classify this content"},
+	})
+	if err == nil {
+		t.Fatal("Dispatch succeeded with only a typed-only provider")
+	}
+
+	if !errors.Is(err, ErrNoProviders) {
+		t.Fatalf("Dispatch error = %v, want errors.Is ErrNoProviders", err)
+	}
+
+	if got := typeSafeCalls.Load(); got != 0 {
+		t.Fatalf("TypeSafe HTTP calls = %d, want 0", got)
+	}
+
+	generative := &mockProvider{name: gatewayTestGenerativeProviderName}
+	d.RegisterProvider(gatewayTestModerationCategory, generative)
+
+	resp, err := d.Dispatch(t.Context(), gatewayTestModerationCategory, Request{
+		Category: gatewayTestModerationCategory,
+		Payload:  map[string]any{systemOneTestPromptKey: "classify this content"},
+	})
+	if err != nil {
+		t.Fatalf("Dispatch with generative fallback: %v", err)
+	}
+
+	if resp.ProviderName != gatewayTestGenerativeProviderName || generative.sendCallCount != 1 {
+		t.Errorf("provider/calls = %q/%d, want generative/1", resp.ProviderName, generative.sendCallCount)
+	}
+
+	if got := typeSafeCalls.Load(); got != 0 {
+		t.Fatalf("TypeSafe HTTP calls after fallback = %d, want 0", got)
+	}
+}
+
+func TestProviderChainConfigVersionReflectsBehaviorRelevantConfig(t *testing.T) {
+	t.Parallel()
+
+	baseEntries := []providerChainConfigEntry{{
+		ProviderType: gatewayTestOpenAIProviderType,
+		Name:         gatewayTestPrimaryProviderName,
+		BaseURL:      gatewayTestOpenAIBaseURL,
+		Model:        gatewayTestOpenAIModel,
+		Priority:     10,
+	}}
+
+	base := providerChainConfigVersion(baseEntries)
+	if base == "" {
+		t.Fatal("base provider-chain version is empty")
+	}
+
+	variants := map[string][]providerChainConfigEntry{
+		"provider_type":          {{ProviderType: "typesafe", Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 10}},
+		"name":                   {{ProviderType: gatewayTestOpenAIProviderType, Name: "renamed", BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 10}},
+		"base_url":               {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: "https://openrouter.ai/api/v1", Model: gatewayTestOpenAIModel, Priority: 10}},
+		typeSafeResponseKeyModel: {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: "gpt-4o", Priority: 10}},
+		"priority":               {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 20}},
+		"composition":            append(append([]providerChainConfigEntry{}, baseEntries...), providerChainConfigEntry{ProviderType: "typesafe", Name: "typed", BaseURL: "https://api.typesafe.ai", Model: "jev-1.14.0", Priority: 20}),
+	}
+
+	for label, entries := range variants {
+		if got := providerChainConfigVersion(entries); got == base {
+			t.Errorf("%s variant reused base chain version", label)
+		}
+	}
+}
+
+func TestDispatcherCategoryCacheVersionUsesSuppliedRevision(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+	provider := &mockProvider{name: gatewayTestPrimaryProviderName}
+	d.ReplaceProvidersWithVersions(
+		map[string][]Provider{systemOneTestClassificationCategory: {provider}},
+		map[string]string{systemOneTestClassificationCategory: "revision-a"},
+	)
+
+	if got := d.CategoryCacheVersion(systemOneTestClassificationCategory); got != "revision-a" {
+		t.Fatalf("CategoryCacheVersion = %q, want revision-a", got)
+	}
+
+	d.ReplaceProvidersWithVersions(
+		map[string][]Provider{systemOneTestClassificationCategory: {provider}},
+		map[string]string{systemOneTestClassificationCategory: "revision-b"},
+	)
+
+	if got := d.CategoryCacheVersion(systemOneTestClassificationCategory); got != "revision-b" {
+		t.Fatalf("CategoryCacheVersion after replacement = %q, want revision-b", got)
 	}
 }

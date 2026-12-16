@@ -13,7 +13,7 @@
 	import { goto } from '$app/navigation';
 	import type { ActionItem, FilterDef } from '#lib/components/ui/data-table/index.js';
 	import { intelReviewApi, adminCatalogApi, type CatalogOption } from '#lib/api.js';
-	import { JsonValueEditor } from '@japaconnect/ui';
+	import { JsonValueEditor, SystemOneExtractionDiagnostics, hasSystemOneExtractionDiagnostics } from '@japaconnect/ui';
 
 	type ReviewRecord = {
 		id: string;
@@ -210,14 +210,6 @@
 
 	function decodeEvidence(rec: ReviewRecord): string {
 		return jsonBlobToText(rec.evidence) || '—';
-	}
-
-	function hasExtractionAssistDiagnostics(rec: ReviewRecord): boolean {
-		return (
-			typeof rec.confidence === 'object' &&
-			rec.confidence !== null &&
-			(rec.confidence as { schema?: unknown }).schema === 'intel.systemone_extraction_assist/v1'
-		);
 	}
 
 	// Map an intel entity_type to a Studio content_type. Most guide-like
@@ -586,17 +578,21 @@
 			<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.extracted', 'Extracted Data')}</p>
 			<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeExtracted(row)}</pre>
 		</div>
-		{#if row.confidence}
-			<div>
-				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.confidence_detail', 'Confidence Detail')}</p>
-				<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeConfidence(row)}</pre>
-			</div>
-		{/if}
-		{#if hasExtractionAssistDiagnostics(row)}
-			<div>
-				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.evidence_detail', 'Evidence Assessment')}</p>
-				<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeEvidence(row)}</pre>
-			</div>
+		{#if hasSystemOneExtractionDiagnostics(row.confidence)}
+			<SystemOneExtractionDiagnostics confidence={row.confidence} evidence={row.evidence} {t} />
+		{:else}
+			{#if row.confidence}
+				<div>
+					<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.confidence_detail', 'Confidence Detail')}</p>
+					<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeConfidence(row)}</pre>
+				</div>
+			{/if}
+			{#if row.evidence}
+				<div>
+					<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.evidence_detail', 'Evidence Detail')}</p>
+					<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeEvidence(row)}</pre>
+				</div>
+			{/if}
 		{/if}
 	</div>
 {/snippet}

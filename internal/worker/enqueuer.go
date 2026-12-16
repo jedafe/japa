@@ -71,6 +71,7 @@ func TaskOpts(taskType string) []asynq.Option {
 // get a 24h TTL; notification/email tasks get a 1h TTL via this method plus a
 // shorter TTL via the task-level Unique call.
 var idempotentTasks = map[string]bool{
+	TypeIntelDedup:                      true, // extraction/curate pipeline edge — collapse duplicate record deductions for retry recovery
 	TypeEmailSend:                       true,
 	TypePushDelivery:                    true,
 	TypeScheduledPublish:                true,
@@ -111,7 +112,7 @@ func taskDefaults(taskType string) []asynq.Option {
 		ttl := 1 * time.Hour
 
 		switch taskType {
-		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission, TypeFormFireSubmissionTriggers:
+		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission, TypeFormFireSubmissionTriggers, TypeIntelDedup:
 			ttl = 24 * time.Hour
 		}
 

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { t } from '#lib/stores/i18n.svelte.js';
 	import { Sparkles, AlertTriangle, CheckCircle2 } from 'lucide-svelte';
+	import { SystemOneExtractionDiagnostics, hasSystemOneExtractionDiagnostics } from '@japaconnect/ui';
 
 	// ExtractionPane renders the extraction results for an intel record.
 	// The `extracted` blob is the structured output from the extractor; the
@@ -41,6 +42,7 @@
 	const extractedJson = $derived(stringify(extracted));
 	const confidenceJson = $derived(stringify(confidence));
 	const evidenceJson = $derived(stringify(evidence));
+	const hasSystemOneDiagnostics = $derived(hasSystemOneExtractionDiagnostics(confidence));
 
 	const hasData = $derived(!!extractedJson || !!confidenceJson || !!evidenceJson);
 
@@ -107,6 +109,12 @@
 				<p class="mt-2">{t('intel.no_extraction', 'No extraction data available')}</p>
 			</div>
 		{:else}
+			{#if hasSystemOneDiagnostics}
+				<div class="mb-4">
+					<SystemOneExtractionDiagnostics {confidence} {evidence} {t} />
+				</div>
+			{/if}
+
 			{#if extractedJson}
 				<div class="mb-4">
 					<h4 class="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wider">
@@ -118,7 +126,7 @@
 				</div>
 			{/if}
 
-			{#if confidenceJson}
+			{#if confidenceJson && !hasSystemOneDiagnostics}
 				<div class="mb-4">
 					<h4 class="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wider">
 						{t('intel.confidence_scores', 'Confidence Scores')}
@@ -129,7 +137,7 @@
 				</div>
 			{/if}
 
-			{#if evidenceJson}
+			{#if evidenceJson && !hasSystemOneDiagnostics}
 				<div>
 					<h4 class="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wider">
 						{t('intel.evidence', 'Evidence')}

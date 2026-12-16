@@ -745,3 +745,10 @@ func (p *PerplexityProvider) FetchModels(ctx context.Context) ([]ModelInfo, erro
 
 	return models, nil
 }
+
+// configuredModel and configuredBaseURL expose non-secret construction
+// configuration for dispatcher cache revisions. API keys are deliberately not
+// part of provider-chain identity.
+func (p *PerplexityProvider) configuredModel() string { return p.model }
+
+func (p *PerplexityProvider) configuredBaseURL() string { return p.baseURL }

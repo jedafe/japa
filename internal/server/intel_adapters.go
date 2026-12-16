@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -341,6 +342,108 @@ type intelRelevanceClassifierAdapter struct {
 	usage    *intelUsageRecorder
 }
 
+// classifierBackend resolves the hot-reloadable backend mode using the
+// spec's unknown-value-as-auto rule.
+func (a *intelRelevanceClassifierAdapter) classifierBackend(ctx context.Context) string {
+	backend := intelRelevanceBackendAuto
+	if a.settings != nil {
+		backend = strings.ToLower(strings.TrimSpace(a.settings.GetStringOr(ctx, "intel.relevance.classifier_backend", intelRelevanceBackendAuto)))
+	}
+
+	switch backend {
+	case intelRelevanceBackendSystemOne, intelRelevanceBackendGenerative:
+		return backend
+	default:
+		return intelRelevanceBackendAuto
+	}
+}
+
+func (a *intelRelevanceClassifierAdapter) systemOneModel(ctx context.Context) string {
+	if a.settings == nil {
+		return ""
+	}
+
+	return strings.TrimSpace(a.settings.GetStringOr(ctx, "intel.relevance.systemone_model", ""))
+}
+
+func (a *intelRelevanceClassifierAdapter) generativeModel(ctx context.Context) string {
+	if a.settings == nil {
+		return ""
+	}
+
+	return strings.TrimSpace(a.settings.GetStringOr(ctx, "intel.relevance.classifier_model", ""))
+}
+
+func (a *intelRelevanceClassifierAdapter) classificationChainVersion() string {
+	if a.d == nil {
+		return "unversioned"
+	}
+
+	if version := a.d.CategoryCacheVersion(intelRelevanceClassificationCategory); version != "" {
+		return version
+	}
+
+	return "unversioned"
+}
+
+func (a *intelRelevanceClassifierAdapter) systemOneCacheIdentity(ctx context.Context) string {
+	onThreshold, offThreshold := intelSystemOneThresholds(ctx, a.settings)
+
+	return "systemone|model=" + a.systemOneModel(ctx) +
+		"|on=" + strconv.FormatFloat(onThreshold, 'f', -1, 64) +
+		"|off=" + strconv.FormatFloat(offThreshold, 'f', -1, 64) +
+		"|chain=" + a.classificationChainVersion()
+}
+
+func (a *intelRelevanceClassifierAdapter) generativeCacheIdentity(ctx context.Context) string {
+	return "generative|model=" + a.generativeModel(ctx) +
+		"|chain=" + a.classificationChainVersion()
+}
+
+// ClassifierCacheReadIdentities implements relevance.CacheIdentityProvider.
+// Auto mode deliberately does not read generative entries while a typed
+// provider is registered: a transient fallback outcome must not suppress the
+// preferred typed backend for the seven-day cache lifetime.
+func (a *intelRelevanceClassifierAdapter) ClassifierCacheReadIdentities(ctx context.Context) []string {
+	systemOneIdentity := a.systemOneCacheIdentity(ctx)
+	generativeIdentity := a.generativeCacheIdentity(ctx)
+
+	switch a.classifierBackend(ctx) {
+	case intelRelevanceBackendSystemOne:
+		return []string{systemOneIdentity}
+	case intelRelevanceBackendGenerative:
+		return []string{generativeIdentity}
+	default:
+		if a.d != nil && a.d.HasSystemOneProvider(intelRelevanceClassificationCategory) {
+			return []string{systemOneIdentity}
+		}
+
+		return []string{generativeIdentity}
+	}
+}
+
+// ClassifierCacheWriteIdentity implements relevance.CacheIdentityProvider.
+// A generative result is cacheable in explicit generative mode, or in auto
+// mode only when no typed provider exists at decision time. A fallback caused
+// by a typed-provider outage returns an empty identity and is not cached.
+func (a *intelRelevanceClassifierAdapter) ClassifierCacheWriteIdentity(ctx context.Context, result relevance.ClassifierResult) string {
+	switch result.Engine {
+	case intelRelevanceBackendSystemOne:
+		return a.systemOneCacheIdentity(ctx)
+	case intelRelevanceBackendGenerative:
+		backend := a.classifierBackend(ctx)
+		if backend == intelRelevanceBackendGenerative {
+			return a.generativeCacheIdentity(ctx)
+		}
+
+		if backend == intelRelevanceBackendAuto && (a.d == nil || !a.d.HasSystemOneProvider(intelRelevanceClassificationCategory)) {
+			return a.generativeCacheIdentity(ctx)
+		}
+	}
+
+	return ""
+}
+
 // Classify preserves the original boolean port for compatibility. The
 // relevance gate prefers ClassifyDetailed; this wrapper treats the uncertain
 // middle band as pass-through-positive rather than manufacturing a negative.
@@ -362,17 +465,7 @@ func (a *intelRelevanceClassifierAdapter) ClassifyDetailed(ctx context.Context, 
 		return relevance.ClassifierResult{}, errors.New(`intel: no AI provider registered for category "classification"`)
 	}
 
-	backend := intelRelevanceBackendAuto
-	if a.settings != nil {
-		backend = strings.ToLower(strings.TrimSpace(a.settings.GetStringOr(ctx, "intel.relevance.classifier_backend", intelRelevanceBackendAuto)))
-	}
-
-	switch backend {
-	case intelRelevanceBackendSystemOne, intelRelevanceBackendGenerative:
-		// Explicit modes are valid as-is.
-	default:
-		backend = intelRelevanceBackendAuto
-	}
+	backend := a.classifierBackend(ctx)
 
 	if backend != intelRelevanceBackendGenerative {
 		result, err := a.classifySystemOne(ctx, item, topics)
@@ -400,7 +493,7 @@ func (a *intelRelevanceClassifierAdapter) ClassifyDetailed(ctx context.Context, 
 func (a *intelRelevanceClassifierAdapter) classifySystemOne(ctx context.Context, item relevance.ItemInput, topics []string) (relevance.ClassifierResult, error) {
 	model := ""
 	if a.settings != nil {
-		model = strings.TrimSpace(a.settings.GetStringOr(ctx, "intel.relevance.classifier_model", ""))
+		model = a.systemOneModel(ctx)
 	}
 
 	onThreshold, offThreshold := intelSystemOneThresholds(ctx, a.settings)
@@ -518,7 +611,7 @@ func intelSystemOneTimeout(ctx context.Context, settings intelRelevanceSettingsR
 func (a *intelRelevanceClassifierAdapter) classifyGenerative(ctx context.Context, item relevance.ItemInput, topics []string) (relevance.ClassifierResult, error) {
 	model := ""
 	if a.settings != nil {
-		model = a.settings.GetStringOr(ctx, "intel.relevance.classifier_model", "")
+		model = a.generativeModel(ctx)
 	}
 
 	var b strings.Builder

@@ -426,3 +426,10 @@ func (p *CursorProvider) FetchModels(ctx context.Context) ([]ModelInfo, error) {
 
 	return models, nil
 }
+
+// configuredModel and configuredBaseURL expose non-secret construction
+// configuration for dispatcher cache revisions. API keys are deliberately not
+// part of provider-chain identity.
+func (p *CursorProvider) configuredModel() string { return p.model }
+
+func (p *CursorProvider) configuredBaseURL() string { return p.baseURL }

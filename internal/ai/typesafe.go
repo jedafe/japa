@@ -113,6 +113,13 @@ func (p *TypeSafeProvider) ChatWithTools(_ context.Context, _ ChatWithToolsReque
 	return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
 }
 
+// SupportsGenerativeDispatch explicitly opts TypeSafe out of the legacy
+// prompt/chat Dispatcher path. Typed System One callers must use
+// DispatchSystemOne; moderation/classification categories may contain both
+// provider families without every generative call first paying a doomed
+// typed-provider attempt.
+func (p *TypeSafeProvider) SupportsGenerativeDispatch() bool { return false }
+
 // Send adapts a typed payload to the legacy generic Provider interface. The
 // payload must contain either a top-level "systemone" object or state +
 // questions fields. A prompt-only generative request fails before any network
@@ -333,7 +340,11 @@ func (p *TypeSafeProvider) doSystemOne(ctx context.Context, body []byte, images,
 
 	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, 10<<20))
 	if err != nil {
-		return nil, httpResp.StatusCode, httpResp.Header, fmt.Errorf("typesafe: read systemone response: %w", err)
+		// A truncated/reset body after a 2xx is transport-class failure: the
+		// judgment never arrived intact. Return status 0 so the bounded retry
+		// loop treats it as transient instead of permanently rejecting what is
+		// often a momentary connection failure.
+		return nil, 0, httpResp.Header, fmt.Errorf("typesafe: read systemone response: %w", err)
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
@@ -558,3 +569,10 @@ func minDuration(a, b time.Duration) time.Duration {
 
 	return a
 }
+
+// configuredModel and configuredBaseURL expose non-secret construction
+// configuration for dispatcher cache revisions. API keys are deliberately not
+// part of provider-chain identity.
+func (p *TypeSafeProvider) configuredModel() string { return p.model }
+
+func (p *TypeSafeProvider) configuredBaseURL() string { return p.baseURL }
