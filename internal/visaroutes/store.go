@@ -326,7 +326,14 @@ func (s *Store) List(ctx context.Context, f ListFilter) ([]RouteRow, int64, erro
 // GetByID returns a single visa route by its primary key. Public callers
 // should filter to published+active; admin callers may fetch any row.
 func (s *Store) GetByID(ctx context.Context, id pgtype.UUID) (RouteRow, error) {
-	row, err := gen.New(s.pool.Reader).GetVisaRouteByID(ctx, id)
+	return getVisaRouteRow(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getVisaRouteRow loads a route through any querier so write paths can
+// reload inside the write transaction — a post-commit reload on the reader
+// pool can lose the row to replica lag or error a write that committed.
+func getVisaRouteRow(ctx context.Context, q *gen.Queries, id pgtype.UUID) (RouteRow, error) {
+	row, err := q.GetVisaRouteByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RouteRow{}, pgx.ErrNoRows
@@ -560,35 +567,44 @@ func (s *Store) Create(ctx context.Context, input CreateRoute) (RouteRow, error)
 		requirementsJSON = []byte("{}")
 	}
 
-	id, err := gen.New(s.pool.Writer).CreateVisaRoute(ctx, gen.CreateVisaRouteParams{
-		DestinationSpaceID:   input.DestinationSpaceID,
-		VisaCategory:         input.VisaCategory,
-		Name:                 input.Name,
-		Slug:                 input.Slug,
-		EligibilitySummary:   input.EligibilitySummary,
-		RequirementsJson:     requirementsJSON,
-		TypicalFeeUsd:        floatPtrToNumeric(input.TypicalFeeUSD),
-		PathToPr:             input.PathToPR,
-		RenewalTerms:         input.RenewalTerms,
-		Restrictions:         input.Restrictions,
-		GovSourceUrl:         input.GovSourceURL,
-		SourceUrlLastChecked: input.SourceURLLastChecked,
-		Status:               status,
-		IsActive:             input.IsActive,
-		AiGenerated:          input.AIGenerated,
-		AiModel:              input.AIModel,
-		AiPromptHash:         input.AIPromptHash,
-		GuideID:              input.GuideID,
-	})
-	if err != nil {
-		if isDuplicateKey(err) {
-			return RouteRow{}, ErrDuplicateSlug
+	var row RouteRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		id, err := q.CreateVisaRoute(ctx, gen.CreateVisaRouteParams{
+			DestinationSpaceID:   input.DestinationSpaceID,
+			VisaCategory:         input.VisaCategory,
+			Name:                 input.Name,
+			Slug:                 input.Slug,
+			EligibilitySummary:   input.EligibilitySummary,
+			RequirementsJson:     requirementsJSON,
+			TypicalFeeUsd:        floatPtrToNumeric(input.TypicalFeeUSD),
+			PathToPr:             input.PathToPR,
+			RenewalTerms:         input.RenewalTerms,
+			Restrictions:         input.Restrictions,
+			GovSourceUrl:         input.GovSourceURL,
+			SourceUrlLastChecked: input.SourceURLLastChecked,
+			Status:               status,
+			IsActive:             input.IsActive,
+			AiGenerated:          input.AIGenerated,
+			AiModel:              input.AIModel,
+			AiPromptHash:         input.AIPromptHash,
+			GuideID:              input.GuideID,
+		})
+		if err != nil {
+			if isDuplicateKey(err) {
+				return ErrDuplicateSlug
+			}
+
+			return fmt.Errorf("visaroutes: create: %w", err)
 		}
 
-		return RouteRow{}, fmt.Errorf("visaroutes: create: %w", err)
+		row, err = getVisaRouteRow(ctx, q, id)
+		return err
+	})
+	if err != nil {
+		return RouteRow{}, err
 	}
 
-	return s.GetByID(ctx, id)
+	return row, nil
 }
 
 // UpdateRoute holds the mutable fields for a PATCH update. Only non-nil
@@ -646,41 +662,50 @@ func (s *Store) Update(ctx context.Context, id pgtype.UUID, input UpdateRoute) (
 		clearGuide = !input.GuideID.Valid
 	}
 
-	cmd, err := gen.New(s.pool.Writer).UpdateVisaRoute(ctx, gen.UpdateVisaRouteParams{
-		DestinationSpaceID:   destSpace,
-		VisaCategory:         input.VisaCategory,
-		Name:                 input.Name,
-		Slug:                 input.Slug,
-		EligibilitySummary:   input.EligibilitySummary,
-		RequirementsJson:     input.RequirementsJSON,
-		TypicalFeeUsd:        floatPtrToNumeric(input.TypicalFeeUSD),
-		PathToPr:             input.PathToPR,
-		RenewalTerms:         input.RenewalTerms,
-		Restrictions:         input.Restrictions,
-		GovSourceUrl:         input.GovSourceURL,
-		SourceUrlLastChecked: lastChecked,
-		Status:               input.Status,
-		IsActive:             input.IsActive,
-		AiGenerated:          input.AIGenerated,
-		AiModel:              input.AIModel,
-		AiPromptHash:         input.AIPromptHash,
-		ClearGuideID:         clearGuide,
-		GuideID:              guideID,
-		ID:                   id,
-	})
-	if err != nil {
-		if isDuplicateKey(err) {
-			return RouteRow{}, ErrDuplicateSlug
+	var row RouteRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateVisaRoute(ctx, gen.UpdateVisaRouteParams{
+			DestinationSpaceID:   destSpace,
+			VisaCategory:         input.VisaCategory,
+			Name:                 input.Name,
+			Slug:                 input.Slug,
+			EligibilitySummary:   input.EligibilitySummary,
+			RequirementsJson:     input.RequirementsJSON,
+			TypicalFeeUsd:        floatPtrToNumeric(input.TypicalFeeUSD),
+			PathToPr:             input.PathToPR,
+			RenewalTerms:         input.RenewalTerms,
+			Restrictions:         input.Restrictions,
+			GovSourceUrl:         input.GovSourceURL,
+			SourceUrlLastChecked: lastChecked,
+			Status:               input.Status,
+			IsActive:             input.IsActive,
+			AiGenerated:          input.AIGenerated,
+			AiModel:              input.AIModel,
+			AiPromptHash:         input.AIPromptHash,
+			ClearGuideID:         clearGuide,
+			GuideID:              guideID,
+			ID:                   id,
+		})
+		if err != nil {
+			if isDuplicateKey(err) {
+				return ErrDuplicateSlug
+			}
+
+			return fmt.Errorf("visaroutes: update: %w", err)
 		}
 
-		return RouteRow{}, fmt.Errorf("visaroutes: update: %w", err)
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getVisaRouteRow(ctx, q, id)
+		return err
+	})
+	if err != nil {
+		return RouteRow{}, err
 	}
 
-	if cmd == 0 {
-		return RouteRow{}, pgx.ErrNoRows
-	}
-
-	return s.GetByID(ctx, id)
+	return row, nil
 }
 
 // Approve sets the HITL review fields: hitl_reviewed_by, hitl_reviewed_at

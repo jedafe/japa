@@ -265,10 +265,10 @@ func (s *Store) GetRateByID(ctx context.Context, id pgtype.UUID) (gen.Remittance
 }
 
 // UpdateRate updates a remittance_rate row by id and platform, returning the row.
-func (s *Store) UpdateRate(ctx context.Context, id pgtype.UUID, in UpdateRateStoreInput) (gen.RemittanceRate, error) {
+func (s *Store) UpdateRate(ctx context.Context, id pgtype.UUID, in UpdateRateStoreInput) (gen.RemittanceRate, gen.RemittanceProvider, error) {
 	existing, err := s.GetRateByID(ctx, id)
 	if err != nil {
-		return gen.RemittanceRate{}, fmt.Errorf("remittance: update rate: %w", err)
+		return gen.RemittanceRate{}, gen.RemittanceProvider{}, fmt.Errorf("remittance: update rate: %w", err)
 	}
 
 	providerID := existing.ProviderID
@@ -307,22 +307,41 @@ func (s *Store) UpdateRate(ctx context.Context, id pgtype.UUID, in UpdateRateSto
 		feePctNum = numericFromFloat(*in.FeePct)
 	}
 
-	r, err := gen.New(s.pool.Writer).UpdateRemittanceRate(ctx, gen.UpdateRemittanceRateParams{
-		ProviderID:      providerID,
-		SendCurrency:    sendCurrency,
-		ReceiveCurrency: receiveCurrency,
-		Rate:            rateNum,
-		FeeFlat:         feeFlatNum,
-		FeePct:          feePctNum,
-		TransferTime:    transferTime,
-		SourceUrl:       sourceURL,
-		ID:              id,
+	var r gen.RemittanceRate
+	var provider gen.RemittanceProvider
+	err = db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		r, err = q.UpdateRemittanceRate(ctx, gen.UpdateRemittanceRateParams{
+			ProviderID:      providerID,
+			SendCurrency:    sendCurrency,
+			ReceiveCurrency: receiveCurrency,
+			Rate:            rateNum,
+			FeeFlat:         feeFlatNum,
+			FeePct:          feePctNum,
+			TransferTime:    transferTime,
+			SourceUrl:       sourceURL,
+			ID:              id,
+		})
+		if err != nil {
+			return fmt.Errorf("remittance: update rate: %w", err)
+		}
+
+		// The response carries the provider's display fields — read inside
+		// the transaction so a transient failure rolls back instead of
+		// erroring a committed update.
+		provider, err = q.GetRemittanceProviderByID(ctx,
+			r.ProviderID,
+		)
+		if err != nil {
+			return fmt.Errorf("remittance: update rate: get provider: %w", err)
+		}
+
+		return nil
 	})
 	if err != nil {
-		return gen.RemittanceRate{}, fmt.Errorf("remittance: update rate: %w", err)
+		return gen.RemittanceRate{}, gen.RemittanceProvider{}, err
 	}
 
-	return r, nil
+	return r, provider, nil
 }
 
 // DeleteRate deletes a remittance_rate row by id and platform.

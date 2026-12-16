@@ -462,10 +462,7 @@ func (s *Service) CreateGuide(ctx context.Context, req CreateGuideRequest) (Guid
 		return GuideDTO{}, fmt.Errorf("arrivalchecklist: create guide: %w", err)
 	}
 
-	dto, err := s.getGuideDTOByID(ctx, row.ID)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("arrivalchecklist: create guide: reload: %w", err)
-	}
+	dto := guideRowToDTO(row)
 
 	return dto, nil
 }
@@ -501,7 +498,8 @@ func (s *Service) UpdateGuide(ctx context.Context, id pgtype.UUID, req UpdateGui
 		in.DestinationSpaceID = &sid
 	}
 
-	if err := s.store.UpdateGuide(ctx, id, in); err != nil {
+	row, err := s.store.UpdateGuide(ctx, id, in)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideDTO{}, pgx.ErrNoRows
 		}
@@ -509,10 +507,7 @@ func (s *Service) UpdateGuide(ctx context.Context, id pgtype.UUID, req UpdateGui
 		return GuideDTO{}, fmt.Errorf("arrivalchecklist: update guide: %w", err)
 	}
 
-	dto, err := s.getGuideDTOByID(ctx, id)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("arrivalchecklist: update guide: reload: %w", err)
-	}
+	dto := guideRowToDTO(row)
 
 	return dto, nil
 }
@@ -534,7 +529,8 @@ func (s *Service) DeleteGuide(ctx context.Context, id pgtype.UUID) error {
 // ApproveGuide performs the human-in-the-loop approval: sets
 // hitl_reviewed_by, hitl_reviewed_at = now(), and status = 'published'.
 func (s *Service) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, req ApproveGuideRequest) (GuideDTO, error) {
-	if err := s.store.ApproveGuide(ctx, id, reviewerID, req.Notes); err != nil {
+	row, err := s.store.ApproveGuide(ctx, id, reviewerID, req.Notes)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideDTO{}, pgx.ErrNoRows
 		}
@@ -542,10 +538,7 @@ func (s *Service) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, 
 		return GuideDTO{}, fmt.Errorf("arrivalchecklist: approve guide: %w", err)
 	}
 
-	dto, err := s.getGuideDTOByID(ctx, id)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("arrivalchecklist: approve guide: reload: %w", err)
-	}
+	dto := guideRowToDTO(row)
 
 	return dto, nil
 }

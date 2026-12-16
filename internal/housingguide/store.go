@@ -279,7 +279,14 @@ func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow,
 // must use GetPublishedGuideByID so drafts/ai_drafts stay invisible
 // (§97 precedent, geo-aware pattern "AI drafts must not be visible").
 func (s *Store) GetGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	row, err := gen.New(s.pool.Reader).GetHousingGuideByID(ctx, id)
+	return getGuideRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getGuideRowQ loads the guide through any querier so write paths can
+// reload inside the write transaction — a post-commit reload can error
+// after the write committed, reporting failure for a write that succeeded.
+func getGuideRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (GuideRow, error) {
+	row, err := q.GetHousingGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
@@ -327,7 +334,7 @@ func (s *Store) GetPublishedGuideByID(ctx context.Context, id pgtype.UUID) (Guid
 
 // CreateGuide inserts a new housing_guides row and returns the id of the
 // newly created guide.
-func (s *Store) CreateGuide(ctx context.Context, input CreateGuideInput) (pgtype.UUID, error) {
+func (s *Store) CreateGuide(ctx context.Context, input CreateGuideInput) (GuideRow, error) {
 	searchPlatforms := input.SearchPlatforms
 	if searchPlatforms == nil {
 		searchPlatforms = []byte("[]")
@@ -349,34 +356,46 @@ func (s *Store) CreateGuide(ctx context.Context, input CreateGuideInput) (pgtype
 	// destination × city × accommodation_type combination yields zero
 	// RETURNING rows, surfacing as pgx.ErrNoRows so callers can either
 	// claim the winner (editorial hook) or report a duplicate (admin).
-	id, err := gen.New(s.pool.Writer).CreateHousingGuide(ctx, gen.CreateHousingGuideParams{
-		DestinationSpaceID:   input.DestinationSpaceID,
-		CitySpaceID:          input.CitySpaceID,
-		AccommodationType:    input.AccommodationType,
-		SearchPlatforms:      searchPlatforms,
-		LandlordRequirements: input.LandlordRequirements,
-		RentRanges:           rentRanges,
-		ScamCategories:       input.ScamCategories,
-		Tips:                 input.Tips,
-		Status:               status,
-		IsActive:             input.IsActive,
-		AiGenerated:          input.AIGenerated,
-		AiModel:              input.AIModel,
-		AiPromptHash:         input.AIPromptHash,
-		LastVerifiedAt:       input.LastVerifiedAt,
-		GuideText:            uuidOrEmpty(input.GuideID),
-		HitlReviewNotes:      input.HITLReviewNotes,
+	var row GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		id, err := q.CreateHousingGuide(ctx, gen.CreateHousingGuideParams{
+			DestinationSpaceID:   input.DestinationSpaceID,
+			CitySpaceID:          input.CitySpaceID,
+			AccommodationType:    input.AccommodationType,
+			SearchPlatforms:      searchPlatforms,
+			LandlordRequirements: input.LandlordRequirements,
+			RentRanges:           rentRanges,
+			ScamCategories:       input.ScamCategories,
+			Tips:                 input.Tips,
+			Status:               status,
+			IsActive:             input.IsActive,
+			AiGenerated:          input.AIGenerated,
+			AiModel:              input.AIModel,
+			AiPromptHash:         input.AIPromptHash,
+			LastVerifiedAt:       input.LastVerifiedAt,
+			GuideText:            uuidOrEmpty(input.GuideID),
+			HitlReviewNotes:      input.HITLReviewNotes,
+		})
+		if err != nil {
+			return fmt.Errorf("housingguide: create guide: %w", err)
+		}
+
+		// Reload inside the transaction — the caller builds its response
+		// from the joined row, and a post-commit reload failure must not
+		// error a write that already committed.
+		row, err = getGuideRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("housingguide: create guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	return id, nil
+	return row, nil
 }
 
 // UpdateGuide updates the mutable fields on a housing_guides row. Only
 // the fields set on UpdateGuideInput are applied.
-func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, input UpdateGuideInput) error {
+func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, input UpdateGuideInput) (GuideRow, error) {
 	// The original builder returned without writing when nothing was set —
 	// the no-op shortcut is preserved so an empty patch neither bumps
 	// updated_at nor errors.
@@ -385,7 +404,7 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, input UpdateGui
 		input.RentRanges == nil && input.ScamCategories == nil && input.Tips == nil &&
 		input.Status == nil && input.IsActive == nil && input.AIModel == nil && input.AIPromptHash == nil &&
 		!input.LastVerifiedAt.Valid && !input.ClearLastVerified {
-		return nil
+		return s.GetGuideByID(ctx, id)
 	}
 
 	// Validity-as-set adapters: an invalid pgtype encodes NULL and rides
@@ -398,33 +417,43 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, input UpdateGui
 		lastVerified = input.LastVerifiedAt
 	}
 
-	cmd, err := gen.New(s.pool.Writer).UpdateHousingGuide(ctx, gen.UpdateHousingGuideParams{
-		DestinationSpaceID:   input.DestinationSpaceID,
-		ClearCity:            input.ClearCitySpaceID,
-		CitySpaceID:          input.CitySpaceID,
-		AccommodationType:    input.AccommodationType,
-		SearchPlatforms:      input.SearchPlatforms,
-		LandlordRequirements: input.LandlordRequirements,
-		RentRanges:           input.RentRanges,
-		ScamCategories:       input.ScamCategories,
-		Tips:                 input.Tips,
-		Status:               input.Status,
-		IsActive:             input.IsActive,
-		AiModel:              input.AIModel,
-		AiPromptHash:         input.AIPromptHash,
-		LastVerifiedAt:       lastVerified,
-		ClearVerified:        input.ClearLastVerified,
-		ID:                   id,
+	var row GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateHousingGuide(ctx, gen.UpdateHousingGuideParams{
+			DestinationSpaceID:   input.DestinationSpaceID,
+			ClearCity:            input.ClearCitySpaceID,
+			CitySpaceID:          input.CitySpaceID,
+			AccommodationType:    input.AccommodationType,
+			SearchPlatforms:      input.SearchPlatforms,
+			LandlordRequirements: input.LandlordRequirements,
+			RentRanges:           input.RentRanges,
+			ScamCategories:       input.ScamCategories,
+			Tips:                 input.Tips,
+			Status:               input.Status,
+			IsActive:             input.IsActive,
+			AiModel:              input.AIModel,
+			AiPromptHash:         input.AIPromptHash,
+			LastVerifiedAt:       lastVerified,
+			ClearVerified:        input.ClearLastVerified,
+			ID:                   id,
+		})
+		if err != nil {
+			return fmt.Errorf("housingguide: update guide: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getGuideRowQ(ctx, q, id)
+		return err
+
 	})
 	if err != nil {
-		return fmt.Errorf("housingguide: update guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return row, nil
 }
 
 // ApproveGuide marks a housing guide as reviewed, active, and published

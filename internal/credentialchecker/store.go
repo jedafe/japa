@@ -393,7 +393,14 @@ func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]Pathw
 // GetPathwayByID returns a single credential pathway by its id, joining
 // credential_professions + spaces (issuing + destination).
 func (s *Store) GetPathwayByID(ctx context.Context, id pgtype.UUID) (PathwayRow, error) {
-	row, err := gen.New(s.pool.Reader).GetCredentialPathwayByID(ctx, id)
+	return getPathwayRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getPathwayRowQ loads the pathway through any querier so write paths can
+// reload inside the write transaction — a post-commit reload can error
+// after the write committed, reporting failure for a write that succeeded.
+func getPathwayRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (PathwayRow, error) {
+	row, err := q.GetCredentialPathwayByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PathwayRow{}, pgx.ErrNoRows
@@ -436,7 +443,7 @@ func (s *Store) GetPathwayNotes(ctx context.Context, pathwayID pgtype.UUID) ([]C
 
 // CreatePathway inserts a new credential_pathways row and returns the
 // inserted id.
-func (s *Store) CreatePathway(ctx context.Context, input CreatePathwayInput) (pgtype.UUID, error) {
+func (s *Store) CreatePathway(ctx context.Context, input CreatePathwayInput) (PathwayRow, error) {
 	// Empty status must land as draft, never published — publication is
 	// an approve-endpoint decision with HITL stamps (ADR-088). The column
 	// DEFAULT 'published' is a schema trap for raw inserts; every Go
@@ -456,7 +463,7 @@ func (s *Store) CreatePathway(ctx context.Context, input CreatePathwayInput) (pg
 
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: begin tx: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: create pathway: begin tx: %w", err)
 	}
 
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -487,27 +494,35 @@ func (s *Store) CreatePathway(ctx context.Context, input CreatePathwayInput) (pg
 		GuideID:                guideID,
 	})
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: create pathway: %w", err)
 	}
 
 	// Seed the canonical CFV row in the same transaction (§94 CFV/surface
 	// integration) so the editable value never diverges from the
 	// admin-authored base at creation time.
 	if err := syncPathwayStepsCFV(ctx, tx, id, steps, "seed"); err != nil {
-		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: seed pathway_steps cfv: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: create pathway: seed pathway_steps cfv: %w", err)
+	}
+
+	// Reload inside the transaction: the caller needs the joined row for
+	// its response, and a post-commit reload failure must not error a
+	// write that already committed.
+	row, err := getPathwayRowQ(ctx, gen.New(tx), id)
+	if err != nil {
+		return PathwayRow{}, fmt.Errorf("credentialchecker: create pathway: reload: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return pgtype.UUID{}, fmt.Errorf("credentialchecker: create pathway: commit: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: create pathway: commit: %w", err)
 	}
 
-	return id, nil
+	return row, nil
 }
 
 // UpdatePathway updates the mutable fields on a credential_pathways row.
 // Only non-nil pointers in the input are applied. Returns pgx.ErrNoRows
 // if the row does not exist for the given platform.
-func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdatePathwayInput) error {
+func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdatePathwayInput) (PathwayRow, error) {
 	// Stable step identity — new steps introduced by an admin replacement
 	// gain ids here; existing ids are never rewritten. Normalizing before
 	// the tx keeps the typed write and the CFV sync byte-identical.
@@ -524,7 +539,7 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 		input.PathwayType == nil && input.TimelineEstimate == nil && input.CostEstimateUSD == nil &&
 		input.PathwayDescription == nil && input.PathwaySteps == nil && input.OfficialApplicationURL == nil &&
 		input.SourceURLLastChecked == nil && input.Status == nil && input.IsActive == nil {
-		return nil
+		return s.GetPathwayByID(ctx, id)
 	}
 
 	// Nil-means-unchanged adapters: pgtype zero values encode NULL and
@@ -552,7 +567,7 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("credentialchecker: update pathway: begin tx: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: begin tx: %w", err)
 	}
 
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -562,7 +577,7 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 	// this write actually changed.
 	prevRow, err := gen.New(tx).GetCredentialPathwayWriteScalars(ctx, id)
 	if err != nil {
-		return fmt.Errorf("credentialchecker: update pathway: pre-read: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: pre-read: %w", err)
 	}
 
 	cmd, err := gen.New(tx).UpdateCredentialPathway(ctx, gen.UpdateCredentialPathwayParams{
@@ -584,11 +599,11 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 		ID:                     id,
 	})
 	if err != nil {
-		return fmt.Errorf("credentialchecker: update pathway: %w", err)
+		return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: %w", err)
 	}
 
 	if cmd == 0 {
-		return pgx.ErrNoRows
+		return PathwayRow{}, pgx.ErrNoRows
 	}
 
 	// A non-nil PathwaySteps is an intentional steps edit and replaces the
@@ -597,7 +612,7 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 	// typed base.
 	if input.PathwaySteps != nil {
 		if err := syncPathwayStepsCFV(ctx, tx, id, *input.PathwaySteps, "admin"); err != nil {
-			return fmt.Errorf("credentialchecker: update pathway: sync pathway_steps cfv: %w", err)
+			return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: sync pathway_steps cfv: %w", err)
 		}
 	}
 
@@ -618,15 +633,22 @@ func (s *Store) UpdatePathway(ctx context.Context, id pgtype.UUID, input UpdateP
 			continue
 		}
 		if err := guideprop.MirrorScalar(ctx, tx, propagationSpec, id, m.key, *m.in, "admin"); err != nil {
-			return fmt.Errorf("credentialchecker: update pathway: mirror %s: %w", m.key, err)
+			return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: mirror %s: %w", m.key, err)
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("credentialchecker: update pathway: commit: %w", err)
+	// Reload inside the transaction for the same reason as create — the
+	// caller's response is built from this row.
+	row, err := getPathwayRowQ(ctx, gen.New(tx), id)
+	if err != nil {
+		return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: reload: %w", err)
 	}
 
-	return nil
+	if err := tx.Commit(ctx); err != nil {
+		return PathwayRow{}, fmt.Errorf("credentialchecker: update pathway: commit: %w", err)
+	}
+
+	return row, nil
 }
 
 // strPtrDiff reports whether two nullable strings differ.

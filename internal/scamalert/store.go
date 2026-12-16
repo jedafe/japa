@@ -341,7 +341,14 @@ func (s *Store) GetReport(ctx context.Context, id pgtype.UUID) (ScamReportRow, e
 // GetReportForUpdate returns a single non-deleted report by id, regardless of
 // status. Used by the public edit path before an ownership/permission check.
 func (s *Store) GetReportForUpdate(ctx context.Context, id pgtype.UUID) (ScamReportRow, error) {
-	row, err := gen.New(s.pool.Reader).GetScamReportAnyStatus(ctx, id)
+	return getReportForUpdateQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getReportForUpdateQ loads the report through any querier so write paths
+// can reload inside the write transaction — a post-commit reload can error
+// after the write committed, reporting failure for a write that succeeded.
+func getReportForUpdateQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (ScamReportRow, error) {
+	row, err := q.GetScamReportAnyStatus(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ScamReportRow{}, pgx.ErrNoRows
@@ -357,28 +364,36 @@ func (s *Store) GetReportForUpdate(ctx context.Context, id pgtype.UUID) (ScamRep
 // returns the refreshed row. Status, moderation metadata and ownership fields
 // are not changed.
 func (s *Store) UpdateReport(ctx context.Context, id pgtype.UUID, report ScamReport) (ScamReportRow, error) {
-	rowsAffected, err := gen.New(s.pool.Writer).UpdateScamReport(ctx, gen.UpdateScamReportParams{
-		ScamType:              report.ScamType,
-		DestinationSpaceID:    report.DestinationSpaceID,
-		OriginSpaceID:         report.OriginSpaceID,
-		OriginCommunity:       report.OriginCommunity,
-		PlatformUsed:          report.PlatformUsed,
-		ApproximateDate:       report.ApproximateDate,
-		AmountRange:           report.AmountRange,
-		Description:           report.Description,
-		ReportedToAuthorities: report.ReportedToAuthorities,
-		ID:                    id,
+	var row ScamReportRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		rowsAffected, err := q.UpdateScamReport(ctx, gen.UpdateScamReportParams{
+			ScamType:              report.ScamType,
+			DestinationSpaceID:    report.DestinationSpaceID,
+			OriginSpaceID:         report.OriginSpaceID,
+			OriginCommunity:       report.OriginCommunity,
+			PlatformUsed:          report.PlatformUsed,
+			ApproximateDate:       report.ApproximateDate,
+			AmountRange:           report.AmountRange,
+			Description:           report.Description,
+			ReportedToAuthorities: report.ReportedToAuthorities,
+			ID:                    id,
+		})
+		if err != nil {
+			return fmt.Errorf("scamalert: update report: %w", err)
+		}
+
+		if rowsAffected == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getReportForUpdateQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return ScamReportRow{}, fmt.Errorf("scamalert: update report: %w", err)
+		return ScamReportRow{}, err
 	}
 
-	if rowsAffected == 0 {
-		return ScamReportRow{}, pgx.ErrNoRows
-	}
-
-	// Re-fetch with the same joins used by GetReportForUpdate.
-	return s.GetReportForUpdate(ctx, id)
+	return row, nil
 }
 
 // ListReportsFilter holds the filter parameters for listing confirmed reports.

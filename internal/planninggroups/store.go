@@ -122,22 +122,40 @@ func planningGroupFromFields(row gen.PlanningGroup) PlanningGroup {
 
 // CreateGroup inserts a new planning group and returns the created row.
 func (s *Store) CreateGroup(ctx context.Context, group PlanningGroup) (PlanningGroup, error) {
-	row, err := gen.New(s.pool.Writer).CreatePlanningGroup(ctx, gen.CreatePlanningGroupParams{
-		Name:                  group.Name,
-		Description:           group.Description,
-		DestinationSpaceID:    group.DestinationSpaceID,
-		VisaCategory:          group.VisaCategory,
-		TargetDepartureWindow: group.TargetDepartureWindow,
-		TargetDepartureAt:     pgtype.Date{Time: group.TargetDepartureAt.Time, Valid: group.TargetDepartureAt.Valid},
-		MaxMembers:            group.MaxMembers.Int32,
-		IsOpenJoin:            group.IsOpenJoin,
-		OwnerID:               group.OwnerID,
-		ExpiresAt:             group.ExpiresAt,
+	var g PlanningGroup
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		row, err := q.CreatePlanningGroup(ctx, gen.CreatePlanningGroupParams{
+			Name:                  group.Name,
+			Description:           group.Description,
+			DestinationSpaceID:    group.DestinationSpaceID,
+			VisaCategory:          group.VisaCategory,
+			TargetDepartureWindow: group.TargetDepartureWindow,
+			TargetDepartureAt:     pgtype.Date{Time: group.TargetDepartureAt.Time, Valid: group.TargetDepartureAt.Valid},
+			MaxMembers:            group.MaxMembers.Int32,
+			IsOpenJoin:            group.IsOpenJoin,
+			OwnerID:               group.OwnerID,
+			ExpiresAt:             group.ExpiresAt,
+		})
+		if err != nil {
+			return fmt.Errorf("planninggroups: create group: %w", err)
+		}
+
+		// The owner is automatically a member of their own group — in the
+		// same transaction, or a join failure would strand a memberless group.
+		if err := q.JoinPlanningGroup(ctx, gen.JoinPlanningGroupParams{
+			GroupID:       row.ID,
+			UserID:        group.OwnerID,
+			DepartureDate: pgtype.Date{},
+		}); err != nil {
+			return fmt.Errorf("planninggroups: create: auto-join owner: %w", err)
+		}
+
+		g = planningGroupFromFields(row)
+		return nil
 	})
 	if err != nil {
-		return PlanningGroup{}, fmt.Errorf("planninggroups: create group: %w", err)
+		return PlanningGroup{}, err
 	}
-	g := planningGroupFromFields(row)
 
 	return g, nil
 }
@@ -168,7 +186,14 @@ func (s *Store) IsMember(ctx context.Context, groupID, userID pgtype.UUID) (bool
 // GetGroup returns a single planning group by id (must not be soft-deleted).
 // Includes a member_count subquery.
 func (s *Store) GetGroup(ctx context.Context, id pgtype.UUID) (PlanningGroup, error) {
-	row, err := gen.New(s.pool.Reader).GetPlanningGroup(ctx, id)
+	return getGroupRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getGroupRowQ loads the group through any querier so the update path can
+// reload inside the write transaction — a post-commit reload can error
+// after the write committed, reporting failure for a write that succeeded.
+func getGroupRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (PlanningGroup, error) {
+	row, err := q.GetPlanningGroup(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PlanningGroup{}, pgx.ErrNoRows
@@ -267,7 +292,7 @@ type StoreUpdateInput struct {
 
 // UpdateGroup updates the mutable fields on a planning group. Only the
 // provided (non-nil) fields are written.
-func (s *Store) UpdateGroup(ctx context.Context, id pgtype.UUID, input StoreUpdateInput) error {
+func (s *Store) UpdateGroup(ctx context.Context, id pgtype.UUID, input StoreUpdateInput) (PlanningGroup, error) {
 	var destSpaceID pgtype.UUID
 	if input.DestinationSpaceID != nil {
 		destSpaceID = *input.DestinationSpaceID
@@ -283,27 +308,36 @@ func (s *Store) UpdateGroup(ctx context.Context, id pgtype.UUID, input StoreUpda
 		expiresAt = *input.ExpiresAt
 	}
 
-	res, err := gen.New(s.pool.Writer).UpdatePlanningGroup(ctx, gen.UpdatePlanningGroupParams{
-		Name:                  input.Name,
-		Description:           input.Description,
-		DestinationSpaceID:    destSpaceID,
-		VisaCategory:          input.VisaCategory,
-		TargetDepartureWindow: input.TargetDepartureWindow,
-		TargetDepartureAt:     departureAt,
-		MaxMembers:            input.MaxMembers,
-		IsOpenJoin:            input.IsOpenJoin,
-		ExpiresAt:             expiresAt,
-		ID:                    id,
+	var g PlanningGroup
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		res, err := q.UpdatePlanningGroup(ctx, gen.UpdatePlanningGroupParams{
+			Name:                  input.Name,
+			Description:           input.Description,
+			DestinationSpaceID:    destSpaceID,
+			VisaCategory:          input.VisaCategory,
+			TargetDepartureWindow: input.TargetDepartureWindow,
+			TargetDepartureAt:     departureAt,
+			MaxMembers:            input.MaxMembers,
+			IsOpenJoin:            input.IsOpenJoin,
+			ExpiresAt:             expiresAt,
+			ID:                    id,
+		})
+		if err != nil {
+			return fmt.Errorf("planninggroups: update group: %w", err)
+		}
+
+		if res == 0 {
+			return pgx.ErrNoRows
+		}
+
+		g, err = getGroupRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("planninggroups: update group: %w", err)
+		return PlanningGroup{}, err
 	}
 
-	if res == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return g, nil
 }
 
 // DeleteGroup soft-deletes a planning group by setting deleted_at.

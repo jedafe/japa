@@ -623,7 +623,7 @@ func (s *Service) Create(ctx context.Context, input CreateGuideRequest) (GuideDT
 		storeInput.AIPromptHash = &input.AIPromptHash
 	}
 
-	id, err := s.store.CreateGuide(ctx, storeInput)
+	row, err := s.store.CreateGuide(ctx, storeInput)
 	if err != nil {
 		// Natural-key conflict (ON CONFLICT DO NOTHING → no RETURNING
 		// row): the destination × city × accommodation_type combination
@@ -642,10 +642,7 @@ func (s *Service) Create(ctx context.Context, input CreateGuideRequest) (GuideDT
 		return GuideDTO{}, fmt.Errorf("housingguide: create: %w", err)
 	}
 
-	row, err := s.store.GetGuideByID(ctx, id)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("housingguide: create: fetch created: %w", err)
-	}
+	id := row.ID
 
 	// The index gate makes this a no-op for drafts — the row only
 	// reaches Meilisearch on approval or a later publish transition.
@@ -743,7 +740,8 @@ func (s *Service) Update(ctx context.Context, id pgtype.UUID, input UpdateGuideR
 		storeInput.RentRanges = rr
 	}
 
-	if err := s.store.UpdateGuide(ctx, id, storeInput); err != nil {
+	row, err := s.store.UpdateGuide(ctx, id, storeInput)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideDTO{}, pgx.ErrNoRows
 		}
@@ -759,11 +757,6 @@ func (s *Service) Update(ctx context.Context, id pgtype.UUID, input UpdateGuideR
 		}
 
 		return GuideDTO{}, fmt.Errorf("housingguide: update: %w", err)
-	}
-
-	row, err := s.store.GetGuideByID(ctx, id)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("housingguide: update: fetch updated: %w", err)
 	}
 
 	// Re-sync the search doc — a published guide edited by an admin must
@@ -989,7 +982,7 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateGuideRequest)
 
 	tipsPtr := &tips
 
-	id, err := s.store.CreateGuide(ctx, CreateGuideInput{
+	draftRow, err := s.store.CreateGuide(ctx, CreateGuideInput{
 		DestinationSpaceID: destSpaceID,
 		CitySpaceID:        citySpaceID,
 		AccommodationType:  accomTypePtr,
@@ -1015,7 +1008,7 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateGuideRequest)
 	return GenerateDraftResponse{
 		Status:             "accepted",
 		Message:            "Content Agent draft created in 'ai_draft' status. Review and approve to publish.",
-		GuideID:            id.String(),
+		GuideID:            draftRow.ID.String(),
 		DestinationSpaceID: destSpaceID.String(),
 	}, nil
 }

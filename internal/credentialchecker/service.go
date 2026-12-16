@@ -647,7 +647,7 @@ func (s *Service) CreatePathway(ctx context.Context, req CreatePathwayRequest) (
 		input.AIPromptHash = &req.AIPromptHash
 	}
 
-	id, err := s.store.CreatePathway(ctx, input)
+	row, err := s.store.CreatePathway(ctx, input)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -655,11 +655,6 @@ func (s *Service) CreatePathway(ctx context.Context, req CreatePathwayRequest) (
 		}
 
 		return PathwayDTO{}, fmt.Errorf("credentialchecker: create pathway: %w", err)
-	}
-
-	row, err := s.store.GetPathwayByID(ctx, id)
-	if err != nil {
-		return PathwayDTO{}, fmt.Errorf("credentialchecker: fetch created pathway: %w", err)
 	}
 
 	return pathwayRowToDTO(row), nil
@@ -741,7 +736,8 @@ func (s *Service) UpdatePathway(ctx context.Context, id pgtype.UUID, req UpdateP
 		input.SourceURLLastChecked = &d
 	}
 
-	if err := s.store.UpdatePathway(ctx, id, input); err != nil {
+	row, err := s.store.UpdatePathway(ctx, id, input)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PathwayDTO{}, pgx.ErrNoRows
 		}
@@ -751,11 +747,6 @@ func (s *Service) UpdatePathway(ctx context.Context, id pgtype.UUID, req UpdateP
 		}
 
 		return PathwayDTO{}, fmt.Errorf("credentialchecker: update pathway: %w", err)
-	}
-
-	row, err := s.store.GetPathwayByID(ctx, id)
-	if err != nil {
-		return PathwayDTO{}, fmt.Errorf("credentialchecker: fetch updated pathway: %w", err)
 	}
 
 	// Re-sync the search doc — a published pathway edited by an admin must
@@ -1073,12 +1064,12 @@ Respond with ONLY a JSON object (no markdown fences) in this format:
 		return GeneratePathwayResponse{}, fmt.Errorf("credentialchecker: generate draft: %w", err)
 	}
 
-	slog.Info("credentialchecker: content agent draft created", "pathway_id", id.String(), "profession_id", req.ProfessionID)
+	slog.Info("credentialchecker: content agent draft created", "pathway_id", id.ID.String(), "profession_id", req.ProfessionID)
 
 	return GeneratePathwayResponse{
 		Status:             "accepted",
 		Message:            "Content Agent draft created in 'ai_draft' status. Review and approve to publish.",
-		PathwayID:          id.String(),
+		PathwayID:          id.ID.String(),
 		ProfessionID:       req.ProfessionID,
 		IssuingSpaceID:     req.IssuingSpaceID,
 		DestinationSpaceID: req.DestinationSpaceID,

@@ -258,11 +258,6 @@ func (s *Service) Create(ctx context.Context, ownerID pgtype.UUID, input CreateG
 		return PlanningGroupDTO{}, fmt.Errorf("planninggroups: create: %w", err)
 	}
 
-	// The owner is automatically a member of their own group.
-	if err := s.store.JoinGroup(ctx, group.ID, ownerID, pgtype.Date{}); err != nil {
-		return PlanningGroupDTO{}, fmt.Errorf("planninggroups: create: auto-join owner: %w", err)
-	}
-
 	return groupToDTO(group), nil
 }
 
@@ -365,7 +360,8 @@ func (s *Service) UpdateOwn(ctx context.Context, id, userID pgtype.UUID, input U
 		storeInput.ExpiresAt = &ts
 	}
 
-	if err := s.store.UpdateGroup(ctx, id, storeInput); err != nil {
+	group, err := s.store.UpdateGroup(ctx, id, storeInput)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PlanningGroupDTO{}, pgx.ErrNoRows
 		}
@@ -375,7 +371,7 @@ func (s *Service) UpdateOwn(ctx context.Context, id, userID pgtype.UUID, input U
 
 	cdn.PurgePublicPaths(ctx, []string{"planning_group:" + id.String()}, "/planning-groups/"+id.String(), "/planning-groups")
 
-	return s.Get(ctx, id)
+	return groupToDTO(group), nil
 }
 
 // DeleteOwn soft-deletes a planning group owned by the requesting user.

@@ -23,51 +23,55 @@ import (
 // write-free at both the service and store layers: every error path either
 // precedes the atomic mutation or is the mutation's own rollback, with no
 // post-commit error-returned work (no error-returned reloads, no sequential
-// post-commit mutations). Ops absent from this set keep legacy caching —
-// several were audited and deliberately excluded because a failure can
-// carry committed state: visa_route create/update (store-level trailing
-// reload errors the result), calendar_entry update (same), mutual_aid and
-// planning_group create/update (re-fetch/post-join errors after commit),
-// remittance_rate update, readiness_assessment create/update, tax guide and
-// treaty creates/updates (store-level reloads), arrival_checklist and
-// credential_pathway create/update (error-returned reloads),
-// scam_report update (post-commit provenance stamp), scholarship update /
-// delete (sequential writes), crs_ruleset update (unverified factor-write
-// atomicity), and housing_guide / attestation_guide writes. An error result
-// replayed for these protects against duplicate writes — the correct
-// conservative default.
+// post-commit mutations). The visa_route, calendar_entry, mutual_aid,
+// planning_group, tax guide/treaty, arrival_checklist and credential_pathway
+// lanes were hardened for exactly this: their writes and response reloads
+// now commit in one transaction (and the planning_group owner auto-join
+// folded into the create tx), so a reload failure rolls back instead of
+// erroring a committed write. The same hardening covers scam_report (the
+// agent provenance stamp now commits with the content update), scholarship
+// delete (companion-guide soft-delete folds into the delete tx), remittance
+// rate update (provider enrichment reads inside the tx) and readiness
+// assessment update (invariant fields read moved ahead of the write);
+// crs_ruleset update was verified already transactional. attestation_guide
+// update/delete are not agent-wired (disabled in 000788) — nothing to
+// verify. Ops absent from this set keep legacy caching as the conservative
+// default.
 var writeFreeToolOps = map[string]map[string]bool{
 	"appointment_alert":         {"create": true, "update": true, "delete": true, "assign_geo": true},
 	"embassy":                   {"create": true, "update": true},
-	"calendar_entry":            {"create": true, "delete": true},
+	"calendar_entry":            {"create": true, "update": true, "delete": true},
 	"community_organisation":    {"create": true, "delete": true},
 	"credential_profession":     {"create": true, "update": true, "delete": true, "assign_geo": true},
 	"crs_draw":                  {"create": true, "update": true, "delete": true},
-	"crs_ruleset":               {"create": true, "delete": true},
+	"crs_ruleset":               {"create": true, "update": true, "delete": true},
 	"cv_formatter":              {"create": true, "update": true, "delete": true, "assign_geo": true},
 	"digest_edition":            {"create": true, "update": true, "delete": true},
 	"eca_guide":                 {"create": true, "update": true, "delete": true, "assign_geo": true},
 	"eca_provider":              {"create": true, "update": true, "delete": true},
 	"language_test":             {"create": true, "update": true, "delete": true},
 	"language_test_requirement": {"create": true, "update": true, "delete": true, "assign_geo": true},
-	"mutual_aid":                {"delete": true},
-	"planning_group":            {"delete": true},
+	"mutual_aid":                {"create": true, "update": true, "delete": true},
+	"planning_group":            {"create": true, "update": true, "delete": true},
 	"pof_requirement":           {"create": true, "update": true, "delete": true},
 	"processing_time":           {"create": true, "update": true, "delete": true},
-	"readiness_assessment":      {"delete": true},
+	"readiness_assessment":      {"create": true, "update": true, "delete": true},
 	"remittance_provider":       {"create": true, "update": true, "delete": true, "assign_geo": true},
-	"remittance_rate":           {"create": true, "delete": true},
-	"scam_report":               {"create": true},
-	"scholarship":               {"create": true},
+	"remittance_rate":           {"create": true, "update": true, "delete": true},
+	"scam_report":               {"create": true, "update": true},
+	"scholarship":               {"create": true, "update": true, "delete": true},
 	"sop_field":                 {"create": true, "update": true, "delete": true},
 	"sop_sample":                {"create": true, "update": true, "delete": true},
 	"sop_template":              {"create": true, "update": true, "delete": true},
-	"tax_obligation_guide":      {"delete": true},
-	"tax_treaty_pair":           {"delete": true},
+	"tax_obligation_guide":      {"create": true, "update": true, "delete": true},
+	"tax_treaty_pair":           {"create": true, "update": true, "delete": true},
 	"travel_provider":           {"create": true, "update": true, "delete": true, "assign_geo": true},
+	"visa_route":                {"create": true, "update": true},
+	"housing_guide":             {"create": true, "update": true},
+	"attestation_guide":         {"create": true},
 	"visa_timeline":             {"create": true, "delete": true},
-	"arrival_checklist":         {"delete": true},
-	"credential_pathway":        {"delete": true},
+	"arrival_checklist":         {"create": true, "update": true, "delete": true},
+	"credential_pathway":        {"create": true, "update": true, "delete": true},
 }
 
 // useCaseErrResult renders the write-tool error for a lane operation,

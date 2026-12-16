@@ -1073,14 +1073,9 @@ func (s *Service) UpdateRate(ctx context.Context, id pgtype.UUID, input UpdateRa
 		return RateInfo{}, errors.New("receive_currency cannot be empty")
 	}
 
-	r, err := s.store.UpdateRate(ctx, id, UpdateRateStoreInput(input))
+	r, provider, err := s.store.UpdateRate(ctx, id, UpdateRateStoreInput(input))
 	if err != nil {
 		return RateInfo{}, fmt.Errorf("remittance: update rate: %w", err)
-	}
-
-	provider, err := s.store.GetProviderByID(ctx, r.ProviderID)
-	if err != nil {
-		return RateInfo{}, fmt.Errorf("remittance: update rate: get provider: %w", err)
 	}
 
 	s.InvalidateRateCache(ctx, r.SendCurrency, r.ReceiveCurrency)

@@ -261,5 +261,5 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 		return fmt.Errorf("housingguide: auto-create guide for content %s: %w", contentID, err)
 	}
 
-	return s.store.LinkGuideToContent(ctx, created, contentID)
+	return s.store.LinkGuideToContent(ctx, created.ID, contentID)
 }

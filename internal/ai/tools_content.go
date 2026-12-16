@@ -1304,7 +1304,7 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			// committed — the cached key must keep protecting against
 			// duplicate re-execution. (Validation errors above remain
 			// write-free: they precede every mutation.)
-			return errorToolResult("content_update_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_update_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{

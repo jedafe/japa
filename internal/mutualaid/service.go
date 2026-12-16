@@ -195,16 +195,9 @@ func (s *Service) Create(ctx context.Context, userID pgtype.UUID, input CreatePo
 		storeInput.Description = &input.Description
 	}
 
-	post, err := s.store.CreatePost(ctx, storeInput)
+	row, err := s.store.CreatePost(ctx, storeInput)
 	if err != nil {
 		return PostDTO{}, fmt.Errorf("mutualaid: create: %w", err)
-	}
-
-	// Re-fetch via GetPost to populate joined space/author fields.
-	row, err := s.store.GetPost(ctx, post.ID)
-	if err != nil {
-		slog.Error("mutualaid: create re-fetch failed", "post_id", post.ID, "error", err)
-		return PostDTO{}, fmt.Errorf("mutualaid: create re-fetch: %w", err)
 	}
 
 	return rowToDTO(row), nil
@@ -291,13 +284,9 @@ func (s *Service) UpdateOwn(ctx context.Context, id, userID pgtype.UUID, input U
 		storeInput.Description = input.Description
 	}
 
-	if err := s.store.UpdatePost(ctx, id, storeInput); err != nil {
-		return PostDTO{}, fmt.Errorf("mutualaid: update: %w", err)
-	}
-
-	row, err := s.store.GetPost(ctx, id)
+	row, err := s.store.UpdatePost(ctx, id, storeInput)
 	if err != nil {
-		return PostDTO{}, fmt.Errorf("mutualaid: update re-fetch: %w", err)
+		return PostDTO{}, fmt.Errorf("mutualaid: update: %w", err)
 	}
 
 	cdn.PurgePublicPaths(ctx, []string{"mutual_aid:" + id.String()}, "/mutual-aid/"+id.String(), "/mutual-aid")
@@ -384,13 +373,9 @@ func (s *Service) Renew(ctx context.Context, id, userID pgtype.UUID) (PostDTO, e
 	}
 
 	newExpiry := pgtype.Timestamptz{Time: time.Now().UTC().Add(PostExpiry), Valid: true}
-	if err := s.store.RenewPost(ctx, id, newExpiry); err != nil {
-		return PostDTO{}, fmt.Errorf("mutualaid: renew: %w", err)
-	}
-
-	row, err := s.store.GetPost(ctx, id)
+	row, err := s.store.RenewPost(ctx, id, newExpiry)
 	if err != nil {
-		return PostDTO{}, fmt.Errorf("mutualaid: renew re-fetch: %w", err)
+		return PostDTO{}, fmt.Errorf("mutualaid: renew: %w", err)
 	}
 
 	cdn.PurgePublicPaths(ctx, []string{"mutual_aid:" + id.String()}, "/mutual-aid/"+id.String(), "/mutual-aid")

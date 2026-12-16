@@ -9,11 +9,14 @@ package scamalert
 
 import (
 	"context"
+	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/content"
+	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
 )
 
@@ -94,23 +97,46 @@ func (w *AgentWriter) UpdateReport(ctx context.Context, id pgtype.UUID, report S
 		}
 	}
 	stampAgentProvenance(&report)
-	row, err := w.Store.UpdateReport(ctx, id, report)
+
+	// Content update + provenance stamp + reload in one transaction —
+	// separately, a stamp failure would error the result with the content
+	// update already committed (and a missing stamp misstates provenance).
+	var row ScamReportRow
+	err := db.WithTx(ctx, w.pool.Writer, func(q *gen.Queries) error {
+		rowsAffected, err := q.UpdateScamReport(ctx, gen.UpdateScamReportParams{
+			ScamType:              report.ScamType,
+			DestinationSpaceID:    report.DestinationSpaceID,
+			OriginSpaceID:         report.OriginSpaceID,
+			OriginCommunity:       report.OriginCommunity,
+			PlatformUsed:          report.PlatformUsed,
+			ApproximateDate:       report.ApproximateDate,
+			AmountRange:           report.AmountRange,
+			Description:           report.Description,
+			ReportedToAuthorities: report.ReportedToAuthorities,
+			ID:                    id,
+		})
+		if err != nil {
+			return fmt.Errorf("scamalert: update report: %w", err)
+		}
+
+		if rowsAffected == 0 {
+			return pgx.ErrNoRows
+		}
+
+		model := "agent-tool"
+		if err := q.MarkScamReportAIGenerated(ctx, gen.MarkScamReportAIGeneratedParams{
+			ID:      id,
+			AiModel: &model,
+		}); err != nil {
+			return fmt.Errorf("scamalert: stamp agent provenance: %w", err)
+		}
+
+		row, err = getReportForUpdateQ(ctx, q, id)
+		return err
+	})
 	if err != nil {
 		return ScamReportRow{}, err
 	}
-	// Persist the provenance stamp — UpdateReport only writes content
-	// fields.
-	model := "agent-tool"
 
-	uerr := gen.New(w.pool.Writer).MarkScamReportAIGenerated(ctx, gen.MarkScamReportAIGeneratedParams{
-		ID:      id,
-		AiModel: &model,
-	})
-	if uerr != nil {
-		return row, uerr
-	}
-	row.AiGenerated = true
-	m := "agent-tool"
-	row.AiModel = &m
 	return row, nil
 }

@@ -274,7 +274,14 @@ func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow,
 // Returns guides of ANY status — use only from admin contexts. For
 // public/user-facing endpoints use GetPublishedGuideByID instead.
 func (s *Store) GetGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	row, err := gen.New(s.pool.Reader).GetArrivalGuideByID(ctx, id)
+	return getGuideRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getGuideRowQ loads the guide through any querier so write paths can
+// reload inside the write transaction — a post-commit reload can error
+// (or miss the row under replica lag) after the write committed.
+func getGuideRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (GuideRow, error) {
+	row, err := q.GetArrivalGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
@@ -357,30 +364,32 @@ func (s *Store) CreateGuide(ctx context.Context, in CreateGuideInput) (GuideRow,
 		in.Status = StatusPublished
 	}
 
-	row, err := gen.New(s.pool.Writer).CreateArrivalGuide(ctx, gen.CreateArrivalGuideParams{
-		DestinationSpaceID: in.DestinationSpaceID,
-		VisaCategory:       in.VisaCategory,
-		ApplicantType:      in.ApplicantType,
-		Version:            in.Version,
-		Status:             in.Status,
-		IsActive:           in.IsActive,
-		AiGenerated:        in.AIGenerated,
-		AiModel:            in.AIModel,
-		AiPromptHash:       in.AIPromptHash,
-		IsJapabotIndexed:   in.IsJapabotIndexed,
+	var guide GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		row, err := q.CreateArrivalGuide(ctx, gen.CreateArrivalGuideParams{
+			DestinationSpaceID: in.DestinationSpaceID,
+			VisaCategory:       in.VisaCategory,
+			ApplicantType:      in.ApplicantType,
+			Version:            in.Version,
+			Status:             in.Status,
+			IsActive:           in.IsActive,
+			AiGenerated:        in.AIGenerated,
+			AiModel:            in.AIModel,
+			AiPromptHash:       in.AIPromptHash,
+			IsJapabotIndexed:   in.IsJapabotIndexed,
+		})
+		if err != nil {
+			return fmt.Errorf("arrivalchecklist: create guide: %w", err)
+		}
+
+		guide, err = getGuideRowQ(ctx, q, row.ID)
+		return err
 	})
 	if err != nil {
-		return GuideRow{}, fmt.Errorf("arrivalchecklist: create guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	return GuideRow{
-		ID: row.ID, DestinationSpaceID: row.DestinationSpaceID,
-		VisaCategory: row.VisaCategory, ApplicantType: row.ApplicantType,
-		Version: row.Version, Status: row.Status, IsActive: row.IsActive,
-		AIGenerated: row.AiGenerated, AIModel: row.AiModel, AIPromptHash: row.AiPromptHash,
-		HITLReviewedBy: row.HitlReviewedBy, HITLReviewedAt: row.HitlReviewedAt, HITLReviewNotes: row.HitlReviewNotes,
-		IsJapabotIndexed: row.IsJapabotIndexed, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
-	}, nil
+	return guide, nil
 }
 
 // CreateItemInput holds the fields for a single arrival_checklist_items row.
@@ -435,11 +444,11 @@ type UpdateGuideInput struct {
 }
 
 // UpdateGuide updates mutable fields on a guide, scoped to .
-func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideInput) error {
+func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideInput) (GuideRow, error) {
 	if in.DestinationSpaceID == nil && in.VisaCategory == nil && in.ApplicantType == nil &&
 		in.Version == nil && in.Status == nil && in.IsActive == nil &&
 		in.IsJapabotIndexed == nil && in.HITLReviewNotes == nil {
-		return nil
+		return s.GetGuideByID(ctx, id)
 	}
 
 	var destSpace pgtype.UUID
@@ -447,26 +456,35 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideI
 		destSpace = *in.DestinationSpaceID
 	}
 
-	cmd, err := gen.New(s.pool.Writer).UpdateArrivalGuide(ctx, gen.UpdateArrivalGuideParams{
-		DestinationSpaceID: destSpace,
-		VisaCategory:       in.VisaCategory,
-		ApplicantType:      in.ApplicantType,
-		Version:            in.Version,
-		Status:             in.Status,
-		IsActive:           in.IsActive,
-		IsJapabotIndexed:   in.IsJapabotIndexed,
-		HitlReviewNotes:    in.HITLReviewNotes,
-		ID:                 id,
+	var guide GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateArrivalGuide(ctx, gen.UpdateArrivalGuideParams{
+			DestinationSpaceID: destSpace,
+			VisaCategory:       in.VisaCategory,
+			ApplicantType:      in.ApplicantType,
+			Version:            in.Version,
+			Status:             in.Status,
+			IsActive:           in.IsActive,
+			IsJapabotIndexed:   in.IsJapabotIndexed,
+			HitlReviewNotes:    in.HITLReviewNotes,
+			ID:                 id,
+		})
+		if err != nil {
+			return fmt.Errorf("arrivalchecklist: update guide: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		guide, err = getGuideRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("arrivalchecklist: update guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return guide, nil
 }
 
 // DeleteGuide deletes an arrival_checklist_guides row and its associated
@@ -487,21 +505,30 @@ func (s *Store) DeleteGuide(ctx context.Context, id pgtype.UUID) error {
 // ApproveGuide performs the human-in-the-loop approval: sets
 // hitl_reviewed_by, hitl_reviewed_at = now(), status = 'published', and
 // optionally records review notes. Scoped to .
-func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	cmd, err := gen.New(s.pool.Writer).ApproveArrivalGuide(ctx, gen.ApproveArrivalGuideParams{
-		Reviewer: reviewerID,
-		Notes:    notes,
-		ID:       id,
+func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) (GuideRow, error) {
+	var guide GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.ApproveArrivalGuide(ctx, gen.ApproveArrivalGuideParams{
+			Reviewer: reviewerID,
+			Notes:    notes,
+			ID:       id,
+		})
+		if err != nil {
+			return fmt.Errorf("arrivalchecklist: approve guide: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		guide, err = getGuideRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("arrivalchecklist: approve guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return guide, nil
 }
 
 // UserChecklistRow is a user's saved arrival checklist with progress summary.

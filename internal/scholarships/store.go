@@ -544,29 +544,38 @@ func (s *Store) UpdateScholarship(ctx context.Context, id pgtype.UUID, in Update
 // DeleteScholarship removes a scholarship projection row and soft-deletes the
 // linked guide content row for platform isolation.
 func (s *Store) DeleteScholarship(ctx context.Context, id pgtype.UUID) error {
-	sch, err := s.queries.GetScholarship(ctx,
-
-		id,
-	)
-	if err != nil {
-		return fmt.Errorf("scholarships: delete (get): %w", err)
-	}
-
-	if sch.GuideID.Valid {
-		if err := s.queries.DeleteContent(ctx,
-			sch.GuideID,
-		); err != nil {
-			return fmt.Errorf("scholarships: delete (soft-delete guide): %w", err)
+	// The companion-guide soft-delete and the scholarship delete must
+	// commit together — otherwise a scholarship can vanish while its guide
+	// stays live (or the reverse), and a retry duplicates neither.
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		sch, err := q.GetScholarship(ctx,
+			id,
+		)
+		if err != nil {
+			return fmt.Errorf("scholarships: delete (get): %w", err)
 		}
-	}
 
-	rows, err := gen.New(s.pool.Writer).DeleteScholarship(ctx, id)
+		if sch.GuideID.Valid {
+			if err := q.DeleteContent(ctx,
+				sch.GuideID,
+			); err != nil {
+				return fmt.Errorf("scholarships: delete (soft-delete guide): %w", err)
+			}
+		}
+
+		rows, err := q.DeleteScholarship(ctx, id)
+		if err != nil {
+			return fmt.Errorf("scholarships: delete: %w", err)
+		}
+
+		if rows == 0 {
+			return errors.New("scholarships: delete: no rows affected")
+		}
+
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("scholarships: delete: %w", err)
-	}
-
-	if rows == 0 {
-		return errors.New("scholarships: delete: no rows affected")
+		return err
 	}
 
 	worker.EnqueueSearchIndexSync(ctx, "scholarship", id)

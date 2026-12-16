@@ -302,24 +302,20 @@ func (s *Service) UpdateGuide(ctx context.Context, id pgtype.UUID, req UpdateGui
 		checklist = c
 	}
 
-	if err := s.store.UpdateGuide(ctx, id, UpdateGuideInput{
+	row, err := s.store.UpdateGuide(ctx, id, UpdateGuideInput{
 		ResidencyTrigger:     req.ResidencyTrigger,
 		WorldwideIncomeTaxed: req.WorldwideIncomeTaxed,
 		FirstYearObligations: req.FirstYearObligations,
 		ActionChecklist:      checklist,
 		Status:               req.Status,
 		IsActive:             req.IsActive,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideDTO{}, pgx.ErrNoRows
 		}
 
 		return GuideDTO{}, fmt.Errorf("taxcalculator: update guide: %w", err)
-	}
-
-	row, err := s.store.GetGuideByID(ctx, id)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("taxcalculator: update guide: reload: %w", err)
 	}
 
 	return guideRowToDTO(row), nil
@@ -347,17 +343,13 @@ func (s *Service) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, 
 		notes = req.Notes
 	}
 
-	if err := s.store.ApproveGuide(ctx, id, reviewerID, notes); err != nil {
+	row, err := s.store.ApproveGuide(ctx, id, reviewerID, notes)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideDTO{}, pgx.ErrNoRows
 		}
 
 		return GuideDTO{}, fmt.Errorf("taxcalculator: approve guide: %w", err)
-	}
-
-	row, err := s.store.GetGuideByID(ctx, id)
-	if err != nil {
-		return GuideDTO{}, fmt.Errorf("taxcalculator: approve guide: reload: %w", err)
 	}
 
 	return guideRowToDTO(row), nil

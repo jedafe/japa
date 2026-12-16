@@ -459,7 +459,14 @@ func (s *Store) SpaceNames(ctx context.Context, ids []pgtype.UUID) (map[string]s
 // GetEntryForUpdate returns a single non-deleted calendar entry by id,
 // regardless of status. Used by the public edit path.
 func (s *Store) GetEntryForUpdate(ctx context.Context, id pgtype.UUID) (CalendarEntry, error) {
-	row, err := gen.New(s.pool.Writer).GetCalendarEntryForUpdate(ctx, id)
+	return getEntryForUpdateQ(ctx, gen.New(s.pool.Writer), id)
+}
+
+// getEntryForUpdateQ runs the reload through any querier so the update
+// path can reload inside the write transaction — otherwise a transient
+// read failure errors a write that already committed.
+func getEntryForUpdateQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (CalendarEntry, error) {
+	row, err := q.GetCalendarEntryForUpdate(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return CalendarEntry{}, pgx.ErrNoRows
@@ -484,30 +491,39 @@ func (s *Store) GetEntryForUpdate(ctx context.Context, id pgtype.UUID) (Calendar
 // returns the refreshed row. Status, moderation and ownership fields are
 // left unchanged.
 func (s *Store) UpdateEntry(ctx context.Context, id pgtype.UUID, entry CalendarEntry) (CalendarEntry, error) {
-	cmd, err := gen.New(s.pool.Writer).UpdateCalendarEntry(ctx, gen.UpdateCalendarEntryParams{
-		Title:              entry.Title,
-		Description:        entry.Description,
-		Category:           entry.Category,
-		DestinationSpaceID: entry.DestinationSpaceID,
-		OriginSpaceID:      entry.OriginSpaceID,
-		OccursAt:           entry.OccursAt,
-		EndsAt:             entry.EndsAt,
-		IsRecurring:        entry.IsRecurring,
-		RecurrencePattern:  entry.RecurrencePattern,
-		SourceUrl:          entry.SourceURL,
-		StalenessCheckDue:  entry.StalenessCheckDue,
-		Timezone:           tzParam(entry.Timezone),
-		ID:                 id,
+	var updated CalendarEntry
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateCalendarEntry(ctx, gen.UpdateCalendarEntryParams{
+			Title:              entry.Title,
+			Description:        entry.Description,
+			Category:           entry.Category,
+			DestinationSpaceID: entry.DestinationSpaceID,
+			OriginSpaceID:      entry.OriginSpaceID,
+			OccursAt:           entry.OccursAt,
+			EndsAt:             entry.EndsAt,
+			IsRecurring:        entry.IsRecurring,
+			RecurrencePattern:  entry.RecurrencePattern,
+			SourceUrl:          entry.SourceURL,
+			StalenessCheckDue:  entry.StalenessCheckDue,
+			Timezone:           tzParam(entry.Timezone),
+			ID:                 id,
+		})
+		if err != nil {
+			return fmt.Errorf("calendar: update entry: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		updated, err = getEntryForUpdateQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return CalendarEntry{}, fmt.Errorf("calendar: update entry: %w", err)
+		return CalendarEntry{}, err
 	}
 
-	if cmd == 0 {
-		return CalendarEntry{}, pgx.ErrNoRows
-	}
-
-	return s.GetEntryForUpdate(ctx, id)
+	return updated, nil
 }
 
 // ResetStatusToPending returns an entry to the moderation queue after an

@@ -650,14 +650,9 @@ func (s *Service) Create(ctx context.Context, input CreatePathwayInput) (Pathway
 		}
 	}
 
-	created, err := s.store.CreatePathway(ctx, p)
+	row, err := s.store.CreatePathway(ctx, p)
 	if err != nil {
 		return PathwayDTO{}, fmt.Errorf("attestationguide: create: %w", err)
-	}
-
-	row, err := s.store.GetPathwayByID(ctx, created.ID)
-	if err != nil {
-		return PathwayDTO{}, fmt.Errorf("attestationguide: create: reload: %w", err)
 	}
 
 	return pathwayRowToDTO(row), nil

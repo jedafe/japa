@@ -61,7 +61,7 @@ func TestUseCaseCreate_UnverifiedOpStaysCached(t *testing.T) {
 	t.Parallel()
 
 	deps := &ToolDeps{ToolsRegistry: &stubToolsRegistry{err: errors.New("duplicate")}}
-	handler := UseCaseCreateHandler(deps, "mutual_aid")
+	handler := UseCaseCreateHandler(deps, "unverified_lane")
 
 	tr, _ := handler(t.Context(), json.RawMessage(`{"title":"x"}`), pgtype.UUID{})
 	if tr.Status != ToolCallStatusError {
@@ -69,7 +69,7 @@ func TestUseCaseCreate_UnverifiedOpStaysCached(t *testing.T) {
 	}
 
 	if tr.ReleaseOperationKey {
-		t.Error("mutual_aid create carries committed state on reload failure — the key must stay cached")
+		t.Error("a lane absent from the verified write-free set must stay cached — replay is the conservative default")
 	}
 }
 
@@ -85,10 +85,16 @@ func TestUseCaseUpdate_AtomicityFollowsPerTypeVerdict(t *testing.T) {
 		t.Error("crs_draw update is verified write-free — the key must release")
 	}
 
-	cached := UseCaseUpdateHandler(deps, "visa_route")
+	cached := UseCaseUpdateHandler(deps, "unverified_lane")
 	tr, _ = cached(t.Context(), args, pgtype.UUID{})
 	if tr.ReleaseOperationKey {
-		t.Error("visa_route update errors after commit on the store reload — the key must stay cached")
+		t.Error("a lane absent from the verified write-free set must stay cached — replay is the conservative default")
+	}
+
+	verified := UseCaseUpdateHandler(deps, "visa_route")
+	tr, _ = verified(t.Context(), args, pgtype.UUID{})
+	if !tr.ReleaseOperationKey {
+		t.Error("visa_route update is write-free — write and reload commit in one transaction")
 	}
 }
 

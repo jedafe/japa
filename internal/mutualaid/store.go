@@ -215,29 +215,46 @@ func adminPostRowFromGen(row gen.AdminListMutualAidPostsRow) PostRow {
 		row.CitySpaceName, row.CitySpaceCode)
 }
 
-func (s *Store) CreatePost(ctx context.Context, input CreatePostInput) (Post, error) {
-	row, err := gen.New(s.pool.Writer).CreateMutualAidPost(ctx, gen.CreateMutualAidPostParams{
-		UserID:             input.UserID,
-		PostType:           input.PostType,
-		Category:           input.Category,
-		Title:              input.Title,
-		Description:        input.Description,
-		DestinationSpaceID: input.DestinationSpaceID,
-		CitySpaceID:        input.CitySpaceID,
-		ExpiresAt:          input.ExpiresAt,
+func (s *Store) CreatePost(ctx context.Context, input CreatePostInput) (PostRow, error) {
+	var row PostRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		created, err := q.CreateMutualAidPost(ctx, gen.CreateMutualAidPostParams{
+			UserID:             input.UserID,
+			PostType:           input.PostType,
+			Category:           input.Category,
+			Title:              input.Title,
+			Description:        input.Description,
+			DestinationSpaceID: input.DestinationSpaceID,
+			CitySpaceID:        input.CitySpaceID,
+			ExpiresAt:          input.ExpiresAt,
+		})
+		if err != nil {
+			return fmt.Errorf("mutualaid: create post: %w", err)
+		}
+
+		row, err = getPostRowQ(ctx, q, created.ID)
+		return err
 	})
 	if err != nil {
-		return Post{}, fmt.Errorf("mutualaid: create post: %w", err)
+		return PostRow{}, err
 	}
 
-	return postFromGen(row), nil
+	return row, nil
 }
 
 // GetPost returns a single publicly-visible post by id. A post is publicly
 // visible only when not soft-deleted AND not moderated/removed (BUG-009).
 // Removed posts are reachable via the admin endpoints, not the public one.
 func (s *Store) GetPost(ctx context.Context, id pgtype.UUID) (PostRow, error) {
-	row, err := gen.New(s.pool.Reader).GetMutualAidPost(ctx, id)
+	return getPostRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getPostRowQ loads the joined post row through any querier so write
+// paths can reload inside the write transaction — a post-commit reload
+// can error (or miss the row under replica lag) after the write committed,
+// reporting failure for a write that succeeded.
+func getPostRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (PostRow, error) {
+	row, err := q.GetMutualAidPost(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PostRow{}, pgx.ErrNoRows
@@ -317,22 +334,31 @@ func (s *Store) ListPosts(ctx context.Context, f ListPostsFilter) ([]PostRow, in
 
 // UpdatePost updates the mutable fields of the author's own post. Only
 // non-nil fields in input are applied.
-func (s *Store) UpdatePost(ctx context.Context, id pgtype.UUID, input UpdatePostInput) error {
-	cmd, err := gen.New(s.pool.Writer).UpdateMutualAidPost(ctx, gen.UpdateMutualAidPostParams{
-		Category:    input.Category,
-		Title:       input.Title,
-		Description: input.Description,
-		ID:          id,
+func (s *Store) UpdatePost(ctx context.Context, id pgtype.UUID, input UpdatePostInput) (PostRow, error) {
+	var row PostRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateMutualAidPost(ctx, gen.UpdateMutualAidPostParams{
+			Category:    input.Category,
+			Title:       input.Title,
+			Description: input.Description,
+			ID:          id,
+		})
+		if err != nil {
+			return fmt.Errorf("mutualaid: update post: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getPostRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("mutualaid: update post: %w", err)
+		return PostRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return row, nil
 }
 
 // DeletePost soft-deletes a post (sets deleted_at = now()).
@@ -366,20 +392,29 @@ func (s *Store) MarkFulfilled(ctx context.Context, id pgtype.UUID) error {
 // RenewPost extends expires_at by 30 days from newExpiry. The post is
 // flipped back to status='active' if it had expired, but is_fulfilled
 // is NOT reset (BUG-015: renewing should not un-fulfill a post).
-func (s *Store) RenewPost(ctx context.Context, id pgtype.UUID, newExpiry pgtype.Timestamptz) error {
-	cmd, err := gen.New(s.pool.Writer).RenewMutualAidPost(ctx, gen.RenewMutualAidPostParams{
-		ExpiresAt: newExpiry,
-		ID:        id,
+func (s *Store) RenewPost(ctx context.Context, id pgtype.UUID, newExpiry pgtype.Timestamptz) (PostRow, error) {
+	var row PostRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.RenewMutualAidPost(ctx, gen.RenewMutualAidPostParams{
+			ExpiresAt: newExpiry,
+			ID:        id,
+		})
+		if err != nil {
+			return fmt.Errorf("mutualaid: renew post: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getPostRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("mutualaid: renew post: %w", err)
+		return PostRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return row, nil
 }
 
 // AdminListPosts returns all posts (any status) for the moderation queue.

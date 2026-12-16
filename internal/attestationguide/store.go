@@ -488,7 +488,14 @@ func (s *Store) ListPathways(ctx context.Context, f ListPathwaysFilter) ([]Pathw
 // (used by admin handlers). Public handlers must use GetPublishedPathwayByID
 // to avoid leaking draft/ai_draft/pending/rejected pathways (BUG-001).
 func (s *Store) GetPathwayByID(ctx context.Context, id pgtype.UUID) (PathwayRow, error) {
-	row, err := gen.New(s.pool.Reader).GetAttestationPathwayByID(ctx, id)
+	return getPathwayRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getPathwayRowQ loads the pathway through any querier so write paths can
+// reload inside the write transaction — a post-commit reload can error
+// after the write committed, reporting failure for a write that succeeded.
+func getPathwayRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (PathwayRow, error) {
+	row, err := q.GetAttestationPathwayByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PathwayRow{}, pgx.ErrNoRows
@@ -519,7 +526,7 @@ func (s *Store) GetPublishedPathwayByID(ctx context.Context, id pgtype.UUID) (Pa
 
 // CreatePathway inserts a new attestation_pathways row.
 // is_japabot_indexed is a GENERATED column and is NOT inserted.
-func (s *Store) CreatePathway(ctx context.Context, p Pathway) (Pathway, error) {
+func (s *Store) CreatePathway(ctx context.Context, p Pathway) (PathwayRow, error) {
 	steps := p.PathwaySteps
 	if steps == nil {
 		steps = []byte("[]")
@@ -535,7 +542,7 @@ func (s *Store) CreatePathway(ctx context.Context, p Pathway) (Pathway, error) {
 
 	tx, err := s.pool.Writer.Begin(ctx)
 	if err != nil {
-		return Pathway{}, fmt.Errorf("attestationguide: create pathway: begin tx: %w", err)
+		return PathwayRow{}, fmt.Errorf("attestationguide: create pathway: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -556,7 +563,7 @@ func (s *Store) CreatePathway(ctx context.Context, p Pathway) (Pathway, error) {
 		HitlReviewNotes:       p.HITLReviewNotes,
 	})
 	if err != nil {
-		return Pathway{}, fmt.Errorf("attestationguide: create pathway: %w", err)
+		return PathwayRow{}, fmt.Errorf("attestationguide: create pathway: %w", err)
 	}
 	out := pathwayFromGen(
 		row.ID, row.DocumentType, row.IssuingSpaceID, row.DestinationSpaceID,
@@ -570,14 +577,22 @@ func (s *Store) CreatePathway(ctx context.Context, p Pathway) (Pathway, error) {
 	// can win on public reads without risking a stale backfill shadowing later
 	// admin edits — MutatePathway keeps the two write paths convergent.
 	if err := syncPathwayStepsCFV(ctx, tx, out.ID, steps, "seed"); err != nil {
-		return Pathway{}, err
+		return PathwayRow{}, err
+	}
+
+	// Reload inside the transaction — callers build their responses from
+	// the joined row, and a post-commit reload failure must not error a
+	// write that already committed.
+	full, err := getPathwayRowQ(ctx, gen.New(tx), out.ID)
+	if err != nil {
+		return PathwayRow{}, fmt.Errorf("attestationguide: create pathway: reload: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return Pathway{}, fmt.Errorf("attestationguide: create pathway: commit: %w", err)
+		return PathwayRow{}, fmt.Errorf("attestationguide: create pathway: commit: %w", err)
 	}
 
-	return out, nil
+	return full, nil
 }
 
 // GetPathwayForUpdate locks a pathway row inside the given transaction and

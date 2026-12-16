@@ -210,7 +210,14 @@ func (s *Store) ListGuides(ctx context.Context, f ListGuidesFilter) ([]GuideRow,
 
 // GetGuideByID returns a single tax obligation guide by its primary key.
 func (s *Store) GetGuideByID(ctx context.Context, id pgtype.UUID) (GuideRow, error) {
-	row, err := gen.New(s.pool.Reader).GetTaxGuideByID(ctx, id)
+	return getTaxGuideRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getTaxGuideRowQ loads the guide through any querier so write paths can
+// reload inside the write transaction — a post-commit reload can error
+// (or miss the row under replica lag) after the write committed.
+func getTaxGuideRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (GuideRow, error) {
+	row, err := q.GetTaxGuideByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return GuideRow{}, pgx.ErrNoRows
@@ -274,27 +281,31 @@ func (s *Store) CreateGuide(ctx context.Context, in CreateGuideInput) (GuideRow,
 		status = GuideStatusDraft
 	}
 
-	id, err := gen.New(s.pool.Writer).CreateTaxGuide(ctx, gen.CreateTaxGuideParams{
-		OriginSpaceID:        in.OriginSpaceID,
-		DestinationSpaceID:   in.DestinationSpaceID,
-		EmploymentStatus:     in.EmploymentStatus,
-		ResidencyTrigger:     in.ResidencyTrigger,
-		WorldwideIncomeTaxed: in.WorldwideIncomeTaxed,
-		FirstYearObligations: in.FirstYearObligations,
-		ActionChecklist:      checklist,
-		Status:               status,
-		IsActive:             in.IsActive,
-		AiGenerated:          in.AIGenerated,
-		AiModel:              in.AIModel,
-		AiPromptHash:         in.AIPromptHash,
+	var row GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		id, err := q.CreateTaxGuide(ctx, gen.CreateTaxGuideParams{
+			OriginSpaceID:        in.OriginSpaceID,
+			DestinationSpaceID:   in.DestinationSpaceID,
+			EmploymentStatus:     in.EmploymentStatus,
+			ResidencyTrigger:     in.ResidencyTrigger,
+			WorldwideIncomeTaxed: in.WorldwideIncomeTaxed,
+			FirstYearObligations: in.FirstYearObligations,
+			ActionChecklist:      checklist,
+			Status:               status,
+			IsActive:             in.IsActive,
+			AiGenerated:          in.AIGenerated,
+			AiModel:              in.AIModel,
+			AiPromptHash:         in.AIPromptHash,
+		})
+		if err != nil {
+			return fmt.Errorf("taxcalculator: create guide: %w", err)
+		}
+
+		row, err = getTaxGuideRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return GuideRow{}, fmt.Errorf("taxcalculator: create guide: %w", err)
-	}
-
-	row, err := s.GetGuideByID(ctx, id)
-	if err != nil {
-		return GuideRow{}, fmt.Errorf("taxcalculator: create guide: reload: %w", err)
+		return GuideRow{}, err
 	}
 
 	return row, nil
@@ -312,11 +323,11 @@ type UpdateGuideInput struct {
 }
 
 // UpdateGuide updates the mutable fields on a tax_obligation_guides row.
-func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideInput) error {
+func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideInput) (GuideRow, error) {
 	if in.ResidencyTrigger == nil && in.WorldwideIncomeTaxed == nil &&
 		in.FirstYearObligations == nil && in.ActionChecklist == nil &&
 		in.Status == nil && in.IsActive == nil {
-		return nil
+		return s.GetGuideByID(ctx, id)
 	}
 
 	// BUG-004: Only ApproveGuide may set status='published'.
@@ -332,24 +343,33 @@ func (s *Store) UpdateGuide(ctx context.Context, id pgtype.UUID, in UpdateGuideI
 		status = &st
 	}
 
-	cmd, err := gen.New(s.pool.Writer).UpdateTaxGuide(ctx, gen.UpdateTaxGuideParams{
-		ResidencyTrigger:     in.ResidencyTrigger,
-		WorldwideIncomeTaxed: in.WorldwideIncomeTaxed,
-		FirstYearObligations: in.FirstYearObligations,
-		ActionChecklist:      in.ActionChecklist,
-		Status:               status,
-		IsActive:             in.IsActive,
-		ID:                   id,
+	var row GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateTaxGuide(ctx, gen.UpdateTaxGuideParams{
+			ResidencyTrigger:     in.ResidencyTrigger,
+			WorldwideIncomeTaxed: in.WorldwideIncomeTaxed,
+			FirstYearObligations: in.FirstYearObligations,
+			ActionChecklist:      in.ActionChecklist,
+			Status:               status,
+			IsActive:             in.IsActive,
+			ID:                   id,
+		})
+		if err != nil {
+			return fmt.Errorf("taxcalculator: update guide: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getTaxGuideRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("taxcalculator: update guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return row, nil
 }
 
 // DeleteGuide deletes a tax_obligation_guides row by id and .
@@ -369,21 +389,30 @@ func (s *Store) DeleteGuide(ctx context.Context, id pgtype.UUID) error {
 // ApproveGuide performs the Human-in-the-Loop approval: sets
 // hitl_reviewed_by, hitl_reviewed_at = now(), status = 'published', and
 // optional review notes.
-func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) error {
-	cmd, err := gen.New(s.pool.Writer).ApproveTaxGuide(ctx, gen.ApproveTaxGuideParams{
-		Reviewer: reviewerID,
-		Notes:    notes,
-		ID:       id,
+func (s *Store) ApproveGuide(ctx context.Context, id, reviewerID pgtype.UUID, notes *string) (GuideRow, error) {
+	var row GuideRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.ApproveTaxGuide(ctx, gen.ApproveTaxGuideParams{
+			Reviewer: reviewerID,
+			Notes:    notes,
+			ID:       id,
+		})
+		if err != nil {
+			return fmt.Errorf("taxcalculator: approve guide: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getTaxGuideRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("taxcalculator: approve guide: %w", err)
+		return GuideRow{}, err
 	}
 
-	if cmd == 0 {
-		return pgx.ErrNoRows
-	}
-
-	return nil
+	return row, nil
 }
 
 // TreatyUpsertInput holds the fields for creating or updating a
@@ -400,19 +429,35 @@ type TreatyUpsertInput struct {
 // ( origin_space_id, destination_space_id). On conflict it
 // updates the mutable fields and returns the resulting row.
 func (s *Store) CreateOrUpdateTreaty(ctx context.Context, in TreatyUpsertInput) (TreatyRow, error) {
-	if _, err := gen.New(s.pool.Writer).UpsertTaxTreaty(ctx, gen.UpsertTaxTreatyParams{
-		OriginSpaceID:      in.OriginSpaceID,
-		DestinationSpaceID: in.DestinationSpaceID,
-		TreatyExists:       in.TreatyExists,
-		TreatySummary:      in.TreatySummary,
-		TreatySourceUrl:    in.TreatySourceURL,
-	}); err != nil {
-		return TreatyRow{}, fmt.Errorf("taxcalculator: upsert treaty: %w", err)
-	}
+	var row TreatyRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		if _, err := q.UpsertTaxTreaty(ctx, gen.UpsertTaxTreatyParams{
+			OriginSpaceID:      in.OriginSpaceID,
+			DestinationSpaceID: in.DestinationSpaceID,
+			TreatyExists:       in.TreatyExists,
+			TreatySummary:      in.TreatySummary,
+			TreatySourceUrl:    in.TreatySourceURL,
+		}); err != nil {
+			return fmt.Errorf("taxcalculator: upsert treaty: %w", err)
+		}
 
-	row, err := s.GetTreatyByPair(ctx, in.OriginSpaceID, in.DestinationSpaceID)
+		// Reload inside the transaction — a post-commit reload failure
+		// must not error a write that already committed.
+		r, err := q.GetTaxTreatyByPair(ctx, gen.GetTaxTreatyByPairParams{
+			OriginSpaceID:      in.OriginSpaceID,
+			DestinationSpaceID: in.DestinationSpaceID,
+		})
+		if err != nil {
+			return fmt.Errorf("taxcalculator: upsert treaty: reload: %w", err)
+		}
+
+		row = treatyRowFromGen(r.ID, r.OriginSpaceID, r.OriginSpaceName, r.DestinationSpaceID,
+			r.DestinationSpaceName, r.TreatyExists, r.TreatySummary, r.TreatySourceUrl,
+			r.CreatedAt, r.UpdatedAt)
+		return nil
+	})
 	if err != nil {
-		return TreatyRow{}, fmt.Errorf("taxcalculator: upsert treaty: reload: %w", err)
+		return TreatyRow{}, err
 	}
 
 	return row, nil
@@ -429,7 +474,13 @@ type UpdateTreatyInput struct {
 // getTreatyByID returns a tax_treaty_pairs row by its primary key and
 // , joined with spaces for origin/destination names.
 func (s *Store) getTreatyByID(ctx context.Context, id pgtype.UUID) (TreatyRow, error) {
-	row, err := gen.New(s.pool.Reader).GetTaxTreatyByID(ctx, id)
+	return getTreatyRowQ(ctx, gen.New(s.pool.Reader), id)
+}
+
+// getTreatyRowQ loads the treaty through any querier so the update path
+// can reload inside the write transaction.
+func getTreatyRowQ(ctx context.Context, q *gen.Queries, id pgtype.UUID) (TreatyRow, error) {
+	row, err := q.GetTaxTreatyByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return TreatyRow{}, pgx.ErrNoRows
@@ -450,21 +501,30 @@ func (s *Store) UpdateTreaty(ctx context.Context, id pgtype.UUID, in UpdateTreat
 		return s.getTreatyByID(ctx, id)
 	}
 
-	cmd, err := gen.New(s.pool.Writer).UpdateTaxTreaty(ctx, gen.UpdateTaxTreatyParams{
-		TreatyExists:    in.TreatyExists,
-		TreatySummary:   in.TreatySummary,
-		TreatySourceUrl: in.TreatySourceURL,
-		ID:              id,
+	var row TreatyRow
+	err := db.WithTx(ctx, s.pool.Writer, func(q *gen.Queries) error {
+		cmd, err := q.UpdateTaxTreaty(ctx, gen.UpdateTaxTreatyParams{
+			TreatyExists:    in.TreatyExists,
+			TreatySummary:   in.TreatySummary,
+			TreatySourceUrl: in.TreatySourceURL,
+			ID:              id,
+		})
+		if err != nil {
+			return fmt.Errorf("taxcalculator: update treaty: %w", err)
+		}
+
+		if cmd == 0 {
+			return pgx.ErrNoRows
+		}
+
+		row, err = getTreatyRowQ(ctx, q, id)
+		return err
 	})
 	if err != nil {
-		return TreatyRow{}, fmt.Errorf("taxcalculator: update treaty: %w", err)
+		return TreatyRow{}, err
 	}
 
-	if cmd == 0 {
-		return TreatyRow{}, pgx.ErrNoRows
-	}
-
-	return s.getTreatyByID(ctx, id)
+	return row, nil
 }
 
 // DeleteTreaty deletes a tax_treaty_pairs row by id and .

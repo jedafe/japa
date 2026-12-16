@@ -2214,6 +2214,7 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 	// leave tracking rows describing the pre-update field set. The
 	// nil-guard keeps bare Service{read, write} test doubles working.
 	var content gen.UpdateContentRow
+	var spacesSynced bool
 	runUpdate := func(read, write *gen.Queries) error {
 		var err error
 		content, err = write.UpdateContent(ctx, params)
@@ -2254,6 +2255,67 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 			}
 		}
 
+		// content_spaces re-assignment and the revision row commit with the
+		// update: post-commit, either failure would error the result with
+		// the content write already committed — a retry then double-writes.
+		if input.SpaceID.Valid || input.GeoSpaceID.Valid {
+			existingSpaces, err := read.GetContentSpaces(ctx, content.ID)
+			if err != nil {
+				return fmt.Errorf("getting content spaces for update: %w", err)
+			}
+
+			additional := make([]pgtype.UUID, 0, len(existingSpaces))
+			syncNeeded := true
+
+			for _, sp := range existingSpaces {
+				if sp.IsPrimary && isSameUUID(sp.SpaceID, primarySpaceID) {
+					// Primary unchanged — the delete+reinsert below would only
+					// churn identical rows and stamp a second updated_at on every
+					// autosave. Skip it. (No is_primary row → keep syncing to
+					// repair drift.)
+					syncNeeded = false
+				}
+				if !isSameUUID(sp.SpaceID, primarySpaceID) {
+					additional = append(additional, sp.SpaceID)
+				}
+			}
+
+			// §79 stories always sync — UpdateContentSpaces re-appends the
+			// destination-country assignment, so skipping here would let a
+			// removed destination stay un-federated.
+			if existing.ContentType == TypeStory {
+				syncNeeded = true
+			}
+
+			if syncNeeded {
+				spacesUpdatedAt, err := s.updateContentSpacesQ(ctx, write, content.ID, editedBy, primarySpaceID, additional, input.BypassSpaceCheck)
+				if err != nil {
+					return fmt.Errorf("updating content spaces: %w", err)
+				}
+
+				// The space sync stamps a second updated_at on the row — the
+				// response must report that later timestamp or the caller's
+				// expected_updated_at precondition 409s on the very next save.
+				if spacesUpdatedAt.Valid {
+					content.UpdatedAt = spacesUpdatedAt
+				}
+
+				spacesSynced = true
+			}
+		}
+
+		// Create a revision.
+		if _, err := write.CreateContentRevision(ctx, gen.CreateContentRevisionParams{
+			ContentID:   id,
+			FieldValues: params.FieldValues,
+			Title:       input.Title,
+			Body:        input.Body,
+			BodyHtml:    input.BodyHtml,
+			EditedBy:    editedBy,
+		}); err != nil {
+			return fmt.Errorf("creating revision: %w", err)
+		}
+
 		return nil
 	}
 
@@ -2268,51 +2330,10 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		return gen.UpdateContentRow{}, err
 	}
 
-	// Synchronize content_spaces when the primary space changes, preserving
-	// any additional space assignments. This keeps content_spaces
-	// authoritative and the legacy contents.space_id / geo_space_id in sync.
-	if input.SpaceID.Valid || input.GeoSpaceID.Valid {
-		existingSpaces, err := s.read.GetContentSpaces(ctx, content.ID)
-		if err != nil {
-			return gen.UpdateContentRow{}, fmt.Errorf("getting content spaces for update: %w", err)
-		}
-
-		additional := make([]pgtype.UUID, 0, len(existingSpaces))
-		syncNeeded := true
-
-		for _, sp := range existingSpaces {
-			if sp.IsPrimary && isSameUUID(sp.SpaceID, primarySpaceID) {
-				// Primary unchanged — the delete+reinsert below would only
-				// churn identical rows and stamp a second updated_at on every
-				// autosave. Skip it. (No is_primary row → keep syncing to
-				// repair drift.)
-				syncNeeded = false
-			}
-			if !isSameUUID(sp.SpaceID, primarySpaceID) {
-				additional = append(additional, sp.SpaceID)
-			}
-		}
-
-		// §79 stories always sync — UpdateContentSpaces re-appends the
-		// destination-country assignment, so skipping here would let a
-		// removed destination stay un-federated.
-		if existing.ContentType == TypeStory {
-			syncNeeded = true
-		}
-
-		if syncNeeded {
-			spacesUpdatedAt, err := s.UpdateContentSpaces(ctx, content.ID, editedBy, primarySpaceID, additional, input.BypassSpaceCheck)
-			if err != nil {
-				return gen.UpdateContentRow{}, fmt.Errorf("updating content spaces: %w", err)
-			}
-
-			// The space sync stamps a second updated_at on the row — the
-			// response must report that later timestamp or the caller's
-			// expected_updated_at precondition 409s on the very next save.
-			if spacesUpdatedAt.Valid {
-				content.UpdatedAt = spacesUpdatedAt
-			}
-		}
+	// Re-filing inside the update transaction changed the thread's space
+	// gate — reconcile post-commit exactly like the standalone spaces path.
+	if spacesSynced && primarySpaceID.Valid {
+		s.reconcileThreadAnchorSpace(ctx, content.ID, primarySpaceID)
 	}
 
 	// §79: keep story_meta in sync after story updates through the generic
@@ -2330,18 +2351,6 @@ func (s *Service) UpdateContent(ctx context.Context, id, editedBy pgtype.UUID, i
 		}
 
 		s.syncStoryMetaBestEffort(ctx, s.write, content.ID, src, dst, params.FieldValues)
-	}
-
-	// Create a revision.
-	if _, err := s.write.CreateContentRevision(ctx, gen.CreateContentRevisionParams{
-		ContentID:   id,
-		FieldValues: params.FieldValues,
-		Title:       input.Title,
-		Body:        input.Body,
-		BodyHtml:    input.BodyHtml,
-		EditedBy:    editedBy,
-	}); err != nil {
-		return gen.UpdateContentRow{}, fmt.Errorf("creating revision: %w", err)
 	}
 
 	s.emitWebhook(ctx, "content.updated", map[string]any{
@@ -4414,135 +4423,9 @@ func (s *Service) UpdateContentSpaces(ctx context.Context, contentID, userID, pr
 	var updatedAt pgtype.Timestamptz
 
 	err := db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error {
-		row, err := q.GetContentByID(ctx, contentID)
-		if err != nil {
-			return fmt.Errorf("getting content for spaces update: %w", err)
-		}
-
-		// Snapshot current assignments — the posting-permission gate below
-		// only applies to spaces newly added by this call. Re-checking
-		// grandfathered assignments on every save blocks plain edits when a
-		// space's posting_perm tightens after the post was filed (verified /
-		// moderators / inactive) — editing is not a new posting. The legacy
-		// contents.space_id/geo_space_id columns count as assigned too —
-		// rows filed before content_spaces existed carry no join rows yet.
-		existingSet := map[[16]byte]bool{}
-		if row.SpaceID.Valid {
-			existingSet[row.SpaceID.Bytes] = true
-		}
-		if row.GeoSpaceID.Valid {
-			existingSet[row.GeoSpaceID.Bytes] = true
-		}
-		if rows, err := q.GetContentSpaces(ctx, contentID); err == nil {
-			for _, sp := range rows {
-				existingSet[sp.SpaceID.Bytes] = true
-			}
-		}
-
-		// Validate that the primary and all additional spaces exist in
-		// this platform before mutating anything (BUG-018).
-		spaceIDs := append([]pgtype.UUID{primarySpaceID}, additionalSpaceIDs...)
-		for _, sid := range spaceIDs {
-			if !sid.Valid {
-				return ErrInvalidSpace
-			}
-
-			if _, err := q.GetSpaceByID(ctx,
-				sid,
-			); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return ErrInvalidSpace
-				}
-
-				return fmt.Errorf("validating content space: %w", err)
-			}
-		}
-
-		// Enforce the space posting-permission / membership axis for
-		// non-admin callers (Section 45 / BUG-018) — new assignments only.
-		if !bypassSpaceCheck && s.spaceChecker != nil {
-			for _, sid := range spaceIDs {
-				if existingSet[sid.Bytes] {
-					continue
-				}
-
-				ok, err := s.spaceChecker.CanPostInSpace(ctx, sid, userID)
-				if err != nil {
-					return fmt.Errorf("checking space permission: %w", err)
-				}
-
-				if !ok {
-					return ErrNotSpaceMember
-				}
-			}
-		}
-
-		// §79: a story always federates into its destination country Space
-		// feed — keep story_meta.destination_space_id in the assignment set
-		// even when the caller (e.g. the composer's space editor) replaces it,
-		// or every save would silently un-federate the story. The destination
-		// never requires a posting grant and never displaces the primary.
-		if row.ContentType == TypeStory {
-			if meta, err := q.GetStoryMetaByContent(ctx, contentID); err == nil && meta.DestinationSpaceID.Valid && !isSameUUID(meta.DestinationSpaceID, primarySpaceID) {
-				present := false
-				for _, sid := range additionalSpaceIDs {
-					if isSameUUID(sid, meta.DestinationSpaceID) {
-						present = true
-						break
-					}
-				}
-				if !present {
-					additionalSpaceIDs = append(additionalSpaceIDs, meta.DestinationSpaceID)
-				}
-			}
-		}
-
-		// Clear existing assignments.
-		if err := q.DeleteContentSpaces(ctx, contentID); err != nil {
-			return fmt.Errorf("deleting content_spaces: %w", err)
-		}
-
-		// Insert primary space and keep the contents row in sync.
-		if err := q.AddContentSpace(ctx, gen.AddContentSpaceParams{
-			ContentID: contentID,
-			SpaceID:   primarySpaceID,
-			IsPrimary: true,
-		}); err != nil {
-			return fmt.Errorf("adding primary content_space: %w", err)
-		}
-
-		if err := q.SetContentSpaceID(ctx, gen.SetContentSpaceIDParams{
-			ContentID: contentID,
-			SpaceID:   primarySpaceID,
-		}); err != nil {
-			return fmt.Errorf("setting primary space on content: %w", err)
-		}
-
-		// Insert additional spaces.
-		for _, sid := range additionalSpaceIDs {
-			if isSameUUID(sid, primarySpaceID) {
-				continue // don't duplicate the primary
-			}
-
-			if err := q.AddContentSpace(ctx, gen.AddContentSpaceParams{
-				ContentID: contentID,
-				SpaceID:   sid,
-				IsPrimary: false,
-			}); err != nil {
-				return fmt.Errorf("adding content_space: %w", err)
-			}
-		}
-
-		// Read back the bumped updated_at — SetContentSpaceID stamps it and
-		// callers need the value to keep the U1 optimistic lock in sync
-		// (BUG-CE-006). Inside the tx so the read can't race a later write.
-		row, err = q.GetContentByID(ctx, contentID)
-		if err != nil {
-			return fmt.Errorf("reading content updated_at: %w", err)
-		}
-		updatedAt = row.UpdatedAt
-
-		return nil
+		var err error
+		updatedAt, err = s.updateContentSpacesQ(ctx, q, contentID, userID, primarySpaceID, additionalSpaceIDs, bypassSpaceCheck)
+		return err
 	})
 
 	// Unified-discussion spec: re-filing changes the thread's space gate —
@@ -4553,6 +4436,144 @@ func (s *Service) UpdateContentSpaces(ctx context.Context, contentID, userID, pr
 	}
 
 	return updatedAt, err
+}
+
+// updateContentSpacesQ runs the content_spaces re-assignment through an
+// existing transaction's querier so callers (notably UpdateContent) can
+// commit it with their own writes — a standalone post-commit sync errors
+// the result with the content update already committed.
+func (s *Service) updateContentSpacesQ(ctx context.Context, q *gen.Queries, contentID, userID, primarySpaceID pgtype.UUID, additionalSpaceIDs []pgtype.UUID, bypassSpaceCheck bool) (pgtype.Timestamptz, error) {
+	var updatedAt pgtype.Timestamptz
+
+	row, err := q.GetContentByID(ctx, contentID)
+	if err != nil {
+		return pgtype.Timestamptz{}, fmt.Errorf("getting content for spaces update: %w", err)
+	}
+
+	// Snapshot current assignments — the posting-permission gate below
+	// only applies to spaces newly added by this call. Re-checking
+	// grandfathered assignments on every save blocks plain edits when a
+	// space's posting_perm tightens after the post was filed (verified /
+	// moderators / inactive) — editing is not a new posting. The legacy
+	// contents.space_id/geo_space_id columns count as assigned too —
+	// rows filed before content_spaces existed carry no join rows yet.
+	existingSet := map[[16]byte]bool{}
+	if row.SpaceID.Valid {
+		existingSet[row.SpaceID.Bytes] = true
+	}
+	if row.GeoSpaceID.Valid {
+		existingSet[row.GeoSpaceID.Bytes] = true
+	}
+	if rows, err := q.GetContentSpaces(ctx, contentID); err == nil {
+		for _, sp := range rows {
+			existingSet[sp.SpaceID.Bytes] = true
+		}
+	}
+
+	// Validate that the primary and all additional spaces exist in
+	// this platform before mutating anything (BUG-018).
+	spaceIDs := append([]pgtype.UUID{primarySpaceID}, additionalSpaceIDs...)
+	for _, sid := range spaceIDs {
+		if !sid.Valid {
+			return pgtype.Timestamptz{}, ErrInvalidSpace
+		}
+
+		if _, err := q.GetSpaceByID(ctx,
+			sid,
+		); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pgtype.Timestamptz{}, ErrInvalidSpace
+			}
+
+			return pgtype.Timestamptz{}, fmt.Errorf("validating content space: %w", err)
+		}
+	}
+
+	// Enforce the space posting-permission / membership axis for
+	// non-admin callers (Section 45 / BUG-018) — new assignments only.
+	if !bypassSpaceCheck && s.spaceChecker != nil {
+		for _, sid := range spaceIDs {
+			if existingSet[sid.Bytes] {
+				continue
+			}
+
+			ok, err := s.spaceChecker.CanPostInSpace(ctx, sid, userID)
+			if err != nil {
+				return pgtype.Timestamptz{}, fmt.Errorf("checking space permission: %w", err)
+			}
+
+			if !ok {
+				return pgtype.Timestamptz{}, ErrNotSpaceMember
+			}
+		}
+	}
+
+	// §79: a story always federates into its destination country Space
+	// feed — keep story_meta.destination_space_id in the assignment set
+	// even when the caller (e.g. the composer's space editor) replaces it,
+	// or every save would silently un-federate the story. The destination
+	// never requires a posting grant and never displaces the primary.
+	if row.ContentType == TypeStory {
+		if meta, err := q.GetStoryMetaByContent(ctx, contentID); err == nil && meta.DestinationSpaceID.Valid && !isSameUUID(meta.DestinationSpaceID, primarySpaceID) {
+			present := false
+			for _, sid := range additionalSpaceIDs {
+				if isSameUUID(sid, meta.DestinationSpaceID) {
+					present = true
+					break
+				}
+			}
+			if !present {
+				additionalSpaceIDs = append(additionalSpaceIDs, meta.DestinationSpaceID)
+			}
+		}
+	}
+
+	// Clear existing assignments.
+	if err := q.DeleteContentSpaces(ctx, contentID); err != nil {
+		return pgtype.Timestamptz{}, fmt.Errorf("deleting content_spaces: %w", err)
+	}
+
+	// Insert primary space and keep the contents row in sync.
+	if err := q.AddContentSpace(ctx, gen.AddContentSpaceParams{
+		ContentID: contentID,
+		SpaceID:   primarySpaceID,
+		IsPrimary: true,
+	}); err != nil {
+		return pgtype.Timestamptz{}, fmt.Errorf("adding primary content_space: %w", err)
+	}
+
+	if err := q.SetContentSpaceID(ctx, gen.SetContentSpaceIDParams{
+		ContentID: contentID,
+		SpaceID:   primarySpaceID,
+	}); err != nil {
+		return pgtype.Timestamptz{}, fmt.Errorf("setting primary space on content: %w", err)
+	}
+
+	// Insert additional spaces.
+	for _, sid := range additionalSpaceIDs {
+		if isSameUUID(sid, primarySpaceID) {
+			continue // don't duplicate the primary
+		}
+
+		if err := q.AddContentSpace(ctx, gen.AddContentSpaceParams{
+			ContentID: contentID,
+			SpaceID:   sid,
+			IsPrimary: false,
+		}); err != nil {
+			return pgtype.Timestamptz{}, fmt.Errorf("adding content_space: %w", err)
+		}
+	}
+
+	// Read back the bumped updated_at — SetContentSpaceID stamps it and
+	// callers need the value to keep the U1 optimistic lock in sync
+	// (BUG-CE-006). Inside the tx so the read can't race a later write.
+	row, err = q.GetContentByID(ctx, contentID)
+	if err != nil {
+		return pgtype.Timestamptz{}, fmt.Errorf("reading content updated_at: %w", err)
+	}
+	updatedAt = row.UpdatedAt
+
+	return updatedAt, nil
 }
 
 // ClearContentSpaces removes every space assignment for a content item and

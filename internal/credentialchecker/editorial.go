@@ -178,7 +178,7 @@ func (s *Service) OnGuidePublished(ctx context.Context, contentID pgtype.UUID, g
 		return fmt.Errorf("credentialchecker: auto-create pathway for guide %s: %w", contentID, err)
 	}
 
-	return s.store.LinkPathwayToContent(ctx, created, contentID)
+	return s.store.LinkPathwayToContent(ctx, created.ID, contentID)
 }
 
 // linkAndPropagate stamps the canonical link, then runs editorial scalar

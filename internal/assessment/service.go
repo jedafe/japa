@@ -1345,14 +1345,17 @@ func (s *Service) UpdateAssessment(ctx context.Context, id pgtype.UUID, input Up
 		return nil, errors.New("slug cannot be empty")
 	}
 
+	// The update writes only the form row — the child custom fields are
+	// invariant across it, so reading them before the write yields the
+	// same data while keeping every error path ahead of the mutation.
+	fields, err := s.store.GetAssessmentFormFields(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("assessment: get form fields before update: %w", err)
+	}
+
 	form, err := s.store.UpdateAssessmentForm(ctx, id, input)
 	if err != nil {
 		return nil, fmt.Errorf("assessment: update assessment: %w", err)
-	}
-
-	fields, err := s.store.GetAssessmentFormFields(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("assessment: get form fields after update: %w", err)
 	}
 
 	return formToDTO(form, fields), nil
