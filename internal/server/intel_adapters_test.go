@@ -807,6 +807,17 @@ func TestIntelSystemOneThresholdAndTimeoutSettings(t *testing.T) {
 		t.Errorf("inverted values should reset to defaults, got %v/%v", on, off)
 	}
 
+	// NaN is rejected too: system_settings values are operator-controlled
+	// strings, and ParseFloat accepts "NaN" even though every ordinary range
+	// comparison against it is false.
+	on, off = intelSystemOneThresholds(ctx, relevanceAdapterSettings{floats: map[string]float64{
+		"intel.relevance.systemone_on_threshold":  math.NaN(),
+		"intel.relevance.systemone_off_threshold": 0.2,
+	}})
+	if on != intelSystemOneDefaultOnThreshold || off != intelSystemOneDefaultOffThreshold {
+		t.Errorf("NaN threshold should reset to defaults, got %v/%v", on, off)
+	}
+
 	if got := intelSystemOneTimeout(ctx, relevanceAdapterSettings{ints: map[string]int{"intel.relevance.systemone_timeout_ms": 1}}); got != time.Duration(intelSystemOneMinTimeoutMS)*time.Millisecond {
 		t.Errorf("min clamp = %v", got)
 	}

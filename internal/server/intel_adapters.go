@@ -581,11 +581,18 @@ func intelSystemOneThresholds(ctx context.Context, settings intelRelevanceSettin
 	configuredOn := settings.GetFloatOr(ctx, "intel.relevance.systemone_on_threshold", on)
 	configuredOff := settings.GetFloatOr(ctx, "intel.relevance.systemone_off_threshold", off)
 
-	if configuredOn < 0 || configuredOn > 1 || configuredOff < 0 || configuredOff > 1 || configuredOff >= configuredOn {
+	if !intelFiniteUnitInterval(configuredOn) || !intelFiniteUnitInterval(configuredOff) || configuredOff >= configuredOn {
 		return on, off
 	}
 
 	return configuredOn, configuredOff
+}
+
+// intelFiniteUnitInterval validates operator-configured probabilities.
+// ParseFloat accepts NaN and ±Inf, and the ordinary <0||>1 range test fails
+// to reject NaN because every comparison against NaN is false.
+func intelFiniteUnitInterval(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 && value <= 1
 }
 
 // intelSystemOneTimeout resolves and clamps the typed-classification deadline.

@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -172,6 +173,13 @@ func TestValidateSystemOneAnswers(t *testing.T) {
 		t.Fatal("out-of-range noul accepted")
 	}
 
+	nanProbability := math.NaN()
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{
+		systemOneTestQuestionOnTopic: {Type: SystemOneQuestionTypeNoul, Noul: &nanProbability},
+	}); err == nil {
+		t.Fatal("NaN noul probability accepted")
+	}
+
 	choiceConfidence := 0.9
 	validChoice := SystemOneAnswer{
 		Type:          SystemOneQuestionTypeChoice,
@@ -254,5 +262,12 @@ func TestValidateSystemOneAnswers(t *testing.T) {
 	outOfRangeBox.Box = &SystemOneBox{Top: -0.1, Bottom: 0.8, Left: 0.2, Right: 0.7}
 	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{systemOneTestBoxLocation: outOfRangeBox}); err == nil {
 		t.Fatal("out-of-range box coordinate accepted")
+	}
+
+	nanBox := validBox
+	nanBox.Box = &SystemOneBox{Top: math.NaN(), Bottom: 0.8, Left: 0.2, Right: 0.7}
+
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{systemOneTestBoxLocation: nanBox}); err == nil {
+		t.Fatal("NaN box coordinate accepted")
 	}
 }

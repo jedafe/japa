@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ErrNoSystemOneProviders marks typed-judgment dispatch failures caused by
@@ -237,13 +238,21 @@ func validateSystemOneBoxAnswer(name string, answer SystemOneAnswer) error {
 	return validateSystemOneBoxCoordinates(name, answer.Box)
 }
 
+// systemOneUnitInterval reports whether value is a finite number inside the
+// wire contract's inclusive [0,1] probability/coordinate range. The explicit
+// NaN rejection matters because every floating-point comparison against NaN
+// is false.
+func systemOneUnitInterval(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 && value <= 1
+}
+
 // validateSystemOneNoulAnswer validates the scalar yes/no probability.
 func validateSystemOneNoulAnswer(name string, probability *float64) error {
 	if probability == nil {
 		return fmt.Errorf("ai: systemone noul answer %q is missing probability", name)
 	}
 
-	if *probability < 0 || *probability > 1 {
+	if !systemOneUnitInterval(*probability) {
 		return fmt.Errorf("ai: systemone noul answer %q is out of range", name)
 	}
 
@@ -280,7 +289,7 @@ func validateSystemOneBoxCoordinates(name string, box *SystemOneBox) error {
 	}
 
 	for _, edge := range edges {
-		if edge.value < 0 || edge.value > 1 {
+		if !systemOneUnitInterval(edge.value) {
 			return fmt.Errorf("ai: systemone box answer %q %s coordinate is out of range", name, edge.name)
 		}
 	}
@@ -291,12 +300,12 @@ func validateSystemOneBoxCoordinates(name string, box *SystemOneBox) error {
 // validateSystemOneAnswerProbabilities validates optional confidence and
 // every distribution entry shared by the structured answer types.
 func validateSystemOneAnswerProbabilities(name string, answer SystemOneAnswer) error {
-	if answer.Confidence != nil && (*answer.Confidence < 0 || *answer.Confidence > 1) {
+	if answer.Confidence != nil && !systemOneUnitInterval(*answer.Confidence) {
 		return fmt.Errorf("ai: systemone answer %q confidence is out of range", name)
 	}
 
 	for option, probability := range answer.Probabilities {
-		if probability < 0 || probability > 1 {
+		if !systemOneUnitInterval(probability) {
 			return fmt.Errorf("ai: systemone answer %q probability for %q is out of range", name, option)
 		}
 	}
