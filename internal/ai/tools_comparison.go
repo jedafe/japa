@@ -139,20 +139,20 @@ type comparisonCreateTypeArg struct {
 func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comparison == nil {
-			return errorToolResult("comparison_unavailable", "Comparison service is not configured"), nil
+			return errorToolResultWriteFree("comparison_unavailable", "Comparison service is not configured"), nil
 		}
 
 		var a comparisonCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.Title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		if len(a.Items) == 0 {
-			return errorToolResult("missing_items", "at least one item is required"), nil
+			return errorToolResultWriteFree("missing_items", "at least one item is required"), nil
 		}
 
 		engine := NewComparisonEngine(deps)
@@ -164,7 +164,7 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 
 			spaceID, err = scanUUID(a.SpaceID)
 			if err != nil {
-				return errorToolResult("invalid_space_id", "space_id is not a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_space_id", "space_id is not a valid UUID"), nil
 			}
 		}
 
@@ -176,7 +176,7 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 
 		if a.CreateType != nil {
 			if a.CreateType.Name == "" || a.CreateType.Slug == "" {
-				return errorToolResult("invalid_type", "create_type requires name and slug"), nil
+				return errorToolResultWriteFree("invalid_type", "create_type requires name and slug"), nil
 			}
 
 			td, err := deps.Comparison.CreateComparisonType(ctx, ComparisonTypeCreateInput{
@@ -186,7 +186,7 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 				ItemLabel:   a.CreateType.ItemLabel,
 			})
 			if err != nil {
-				return errorToolResult("type_create_failed", fmt.Sprintf("creating comparison type: %v", err)), nil
+				return errorToolResultWriteFree("type_create_failed", fmt.Sprintf("creating comparison type: %v", err)), nil
 			}
 
 			typeID = td.ID
@@ -194,7 +194,7 @@ func ComparisonCreateHandler(deps *ToolDeps) ToolHandler {
 		} else if a.EntityType != "" {
 			td, err := deps.Comparison.GetComparisonTypeBySlug(ctx, a.EntityType)
 			if err != nil {
-				return errorToolResult("type_not_found", fmt.Sprintf("comparison type %q not found: %v", a.EntityType, err)), nil
+				return errorToolResultWriteFree("type_not_found", fmt.Sprintf("comparison type %q not found: %v", a.EntityType, err)), nil
 			}
 
 			typeID = td.ID
@@ -287,20 +287,20 @@ var validConfidenceLevels = map[string]bool{
 func ComparisonFillValuesHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comparison == nil {
-			return errorToolResult("comparison_unavailable", "Comparison service is not configured"), nil
+			return errorToolResultWriteFree("comparison_unavailable", "Comparison service is not configured"), nil
 		}
 
 		var a comparisonFillValuesArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.ContentID == "" {
-			return errorToolResult("missing_content_id", "content_id is required"), nil
+			return errorToolResultWriteFree("missing_content_id", "content_id is required"), nil
 		}
 
 		if len(a.Values) == 0 {
-			return errorToolResult("missing_values", "at least one value is required"), nil
+			return errorToolResultWriteFree("missing_values", "at least one value is required"), nil
 		}
 
 		inputs := make([]FillValueInput, 0, len(a.Values))
@@ -308,19 +308,19 @@ func ComparisonFillValuesHandler(deps *ToolDeps) ToolHandler {
 		for _, v := range a.Values {
 			dimID, err := scanUUID(v.DimensionID)
 			if err != nil {
-				return errorToolResult("invalid_dimension_id", "dimension_id must be a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_dimension_id", "dimension_id must be a valid UUID"), nil
 			}
 
 			itemID, err := scanUUID(v.ItemID)
 			if err != nil {
-				return errorToolResult("invalid_item_id", "item_id must be a valid UUID"), nil
+				return errorToolResultWriteFree("invalid_item_id", "item_id must be a valid UUID"), nil
 			}
 
 			source := v.Source
 			if source == "" {
 				source = ProvenanceSourceLLM
 			} else if !validProvenanceSources[source] {
-				return errorToolResult("invalid_source",
+				return errorToolResultWriteFree("invalid_source",
 					fmt.Sprintf("source must be one of: custom_field, rag, external, llm_knowledge (got %q)", source)), nil
 			}
 
@@ -328,7 +328,7 @@ func ComparisonFillValuesHandler(deps *ToolDeps) ToolHandler {
 			if confidence == "" {
 				confidence = ConfidenceMedium
 			} else if !validConfidenceLevels[confidence] {
-				return errorToolResult("invalid_confidence",
+				return errorToolResultWriteFree("invalid_confidence",
 					fmt.Sprintf("confidence must be one of: high, medium, low (got %q)", confidence)), nil
 			}
 
@@ -346,12 +346,12 @@ func ComparisonFillValuesHandler(deps *ToolDeps) ToolHandler {
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id must be a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id must be a valid UUID"), nil
 		}
 
 		result, err := engine.FillValues(ctx, inputs)
 		if err != nil {
-			return errorToolResult("fill_failed", err.Error()), nil
+			return errorToolResultWriteFree("fill_failed", err.Error()), nil
 		}
 
 		deps.Comparison.DeleteJCEComparisonCaches(ctx, contentID)
@@ -419,25 +419,25 @@ var validDimensionTypes = map[string]bool{
 func ComparisonAddDimensionHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comparison == nil {
-			return errorToolResult("comparison_unavailable", "Comparison service is not configured"), nil
+			return errorToolResultWriteFree("comparison_unavailable", "Comparison service is not configured"), nil
 		}
 
 		var a comparisonAddDimensionArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.ContentID == "" {
-			return errorToolResult("missing_content_id", "content_id is required"), nil
+			return errorToolResultWriteFree("missing_content_id", "content_id is required"), nil
 		}
 
 		if len(a.Dimensions) == 0 {
-			return errorToolResult("missing_dimensions", "at least one dimension is required"), nil
+			return errorToolResultWriteFree("missing_dimensions", "at least one dimension is required"), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id must be a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id must be a valid UUID"), nil
 		}
 
 		inputs := make([]AddDimensionInput, 0, len(a.Dimensions))
@@ -451,7 +451,7 @@ func ComparisonAddDimensionHandler(deps *ToolDeps) ToolHandler {
 			if dimType == "" {
 				dimType = "text"
 			} else if !validDimensionTypes[dimType] {
-				return errorToolResult("invalid_dimension_type",
+				return errorToolResultWriteFree("invalid_dimension_type",
 					fmt.Sprintf("dimension_type must be one of: text, rating, boolean, number, currency (got %q)", dimType)), nil
 			}
 
@@ -463,7 +463,7 @@ func ComparisonAddDimensionHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		if len(inputs) == 0 {
-			return errorToolResult("missing_dimensions", "at least one dimension with a label is required"), nil
+			return errorToolResultWriteFree("missing_dimensions", "at least one dimension with a label is required"), nil
 		}
 
 		engine := NewComparisonEngine(deps)
@@ -575,21 +575,21 @@ type comparisonPromoteArgs struct {
 func ComparisonPromoteHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Comparison == nil {
-			return errorToolResult("comparison_unavailable", "comparison service is not configured"), nil
+			return errorToolResultWriteFree("comparison_unavailable", "comparison service is not configured"), nil
 		}
 
 		var a comparisonPromoteArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.ContentID == "" {
-			return errorToolResult("missing_content_id", "content_id is required"), nil
+			return errorToolResultWriteFree("missing_content_id", "content_id is required"), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id must be a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id must be a valid UUID"), nil
 		}
 
 		bypass := deps.Permission != nil &&
@@ -597,7 +597,7 @@ func ComparisonPromoteHandler(deps *ToolDeps) ToolHandler {
 
 		res, err := deps.Comparison.PromoteComparison(ctx, contentID, userID, bypass)
 		if err != nil {
-			return errorToolResult("promote_failed", err.Error()), nil
+			return errorToolResultWriteFree("promote_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{

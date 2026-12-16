@@ -77,26 +77,26 @@ func bulkMaxItems(ctx context.Context, settings SettingsReader, key string) int 
 func ContentBulkCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.ContentCreator == nil {
-			return errorToolResult("content_bulk_create_unavailable", "content bulk creation is not wired"), nil
+			return errorToolResultWriteFree("content_bulk_create_unavailable", "content bulk creation is not wired"), nil
 		}
 
 		var a bulkCreateArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if len(a.Items) == 0 {
-			return errorToolResult("missing_items", "items array is required"), nil
+			return errorToolResultWriteFree("missing_items", "items array is required"), nil
 		}
 
 		maxItems := bulkMaxItems(ctx, deps.Settings, "agent.bulk_create_max_items")
 		if len(a.Items) > maxItems {
-			return errorToolResult("too_many_items", fmt.Sprintf("bulk_create supports at most %d items", maxItems)), nil
+			return errorToolResultWriteFree("too_many_items", fmt.Sprintf("bulk_create supports at most %d items", maxItems)), nil
 		}
 
 		permittedTypes, err := allowedContentTypes(ctx, deps, userID)
 		if err != nil {
-			return errorToolResult("content_type_check_failed", err.Error()), nil
+			return errorToolResultWriteFree("content_type_check_failed", err.Error()), nil
 		}
 
 		results := make([]bulkCreateResult, 0, len(a.Items))
@@ -266,21 +266,21 @@ type bulkPublishResult struct {
 func ContentBulkPublishHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.ContentLifecycle == nil {
-			return errorToolResult("content_bulk_publish_unavailable", "content lifecycle service is not configured"), nil
+			return errorToolResultWriteFree("content_bulk_publish_unavailable", "content lifecycle service is not configured"), nil
 		}
 
 		var a bulkPublishArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if len(a.ContentIDs) == 0 {
-			return errorToolResult("missing_content_ids", "content_ids array is required"), nil
+			return errorToolResultWriteFree("missing_content_ids", "content_ids array is required"), nil
 		}
 
 		maxItems := bulkMaxItems(ctx, deps.Settings, "agent.bulk_publish_max_items")
 		if len(a.ContentIDs) > maxItems {
-			return errorToolResult("too_many_items", fmt.Sprintf("bulk_publish supports at most %d items", maxItems)), nil
+			return errorToolResultWriteFree("too_many_items", fmt.Sprintf("bulk_publish supports at most %d items", maxItems)), nil
 		}
 
 		status := a.Status

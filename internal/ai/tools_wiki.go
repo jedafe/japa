@@ -39,7 +39,7 @@ func WikiPageCreateHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		payload, err := payloadFromArgs(args)
 		if err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if deps == nil || deps.Wiki == nil {
@@ -48,12 +48,12 @@ func WikiPageCreateHandler(deps *ToolDeps) ToolHandler {
 
 		slug, _ := payload["slug"].(string)
 		if slug == "" {
-			return errorToolResult("missing_slug", "slug is required"), nil
+			return errorToolResultWriteFree("missing_slug", "slug is required"), nil
 		}
 
 		title, _ := payload["title"].(string)
 		if title == "" {
-			return errorToolResult("missing_title", "title is required"), nil
+			return errorToolResultWriteFree("missing_title", "title is required"), nil
 		}
 
 		category, _ := payload["category"].(string)
@@ -63,7 +63,7 @@ func WikiPageCreateHandler(deps *ToolDeps) ToolHandler {
 
 		content, err := rawContent(payload["content"])
 		if err != nil {
-			return errorToolResult("invalid_content", fmt.Sprintf("invalid content: %v", err)), nil
+			return errorToolResultWriteFree("invalid_content", fmt.Sprintf("invalid content: %v", err)), nil
 		}
 
 		if len(content) > 0 {
@@ -74,7 +74,7 @@ func WikiPageCreateHandler(deps *ToolDeps) ToolHandler {
 		// behaviour for callers that manage page bodies separately).
 		spaceID, err := wikiSpaceID(ctx, deps.Wiki, payload)
 		if err != nil {
-			return errorToolResult("invalid_space", err.Error()), nil
+			return errorToolResultWriteFree("invalid_space", err.Error()), nil
 		}
 
 		pageID, err := deps.Wiki.CreatePageShell(ctx, spaceID, userID, slug, title, category)
@@ -96,7 +96,7 @@ func WikiPageCreateHandler(deps *ToolDeps) ToolHandler {
 // instead of silently dropping the body into a shell page.
 func wikiCreateFallback(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, payload map[string]any) (*ToolResult, error) {
 	if content, _ := rawContent(payload["content"]); len(content) > 0 {
-		return errorToolResult("wiki_unavailable", "wiki service is not configured; content-bearing creates need the §80 revision path"), nil
+		return errorToolResultWriteFree("wiki_unavailable", "wiki service is not configured; content-bearing creates need the §80 revision path"), nil
 	}
 
 	if deps == nil || deps.ToolsRegistry == nil {
@@ -153,19 +153,19 @@ func wikiRevisionGateError(ctx context.Context, deps *ToolDeps, userID pgtype.UU
 // wiki_page.create — page + initial pending revision in one transaction.
 func wikiCreateWithRevision(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, payload map[string]any, slug, title, category string, content json.RawMessage) (*ToolResult, error) {
 	if code, message := wikiRevisionGateError(ctx, deps, userID); code != "" {
-		return errorToolResult(code, message), nil
+		return errorToolResultWriteFree(code, message), nil
 	}
 
 	spaceSlug, _ := payload["space_slug"].(string)
 	if spaceSlug == "" {
 		id, err := wikiSpaceID(ctx, deps.Wiki, payload)
 		if err != nil {
-			return errorToolResult("invalid_space", err.Error()), nil
+			return errorToolResultWriteFree("invalid_space", err.Error()), nil
 		}
 
 		spaceSlug, err = deps.Wiki.SpaceSlugByID(ctx, id)
 		if err != nil {
-			return errorToolResult("invalid_space", fmt.Sprintf("could not resolve space: %v", err)), nil
+			return errorToolResultWriteFree("invalid_space", fmt.Sprintf("could not resolve space: %v", err)), nil
 		}
 	}
 
@@ -230,25 +230,25 @@ type wikiSubmitRevisionArgs struct {
 func WikiPageSubmitRevisionHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Wiki == nil {
-			return errorToolResult("wiki_unavailable", "wiki service is not configured"), nil
+			return errorToolResultWriteFree("wiki_unavailable", "wiki service is not configured"), nil
 		}
 
 		var a wikiSubmitRevisionArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.SpaceSlug == "" || a.PageSlug == "" {
-			return errorToolResult("missing_slug", "space_slug and page_slug are required"), nil
+			return errorToolResultWriteFree("missing_slug", "space_slug and page_slug are required"), nil
 		}
 
 		hasOps := len(a.Ops) > 0 && string(a.Ops) != "null" && string(a.Ops) != "[]"
 		if len(a.Content) == 0 && !hasOps {
-			return errorToolResult("missing_content", "content or field ops are required"), nil
+			return errorToolResultWriteFree("missing_content", "content or field ops are required"), nil
 		}
 
 		if code, message := wikiRevisionGateError(ctx, deps, userID); code != "" {
-			return errorToolResult(code, message), nil
+			return errorToolResultWriteFree(code, message), nil
 		}
 
 		// Field-ops path (§80 structured edits): gated by the
@@ -256,7 +256,7 @@ func WikiPageSubmitRevisionHandler(deps *ToolDeps) ToolHandler {
 		// auto-apply their ops instead of queueing.
 		if hasOps {
 			if !deps.Wiki.StructuredEditsEnabled(ctx) {
-				return errorToolResult("feature_disabled", "structured field edits are not available"), nil
+				return errorToolResultWriteFree("feature_disabled", "structured field edits are not available"), nil
 			}
 
 			canManage := deps.Permission != nil &&
@@ -509,30 +509,30 @@ type wikiReviewRevisionArgs struct {
 func WikiPageReviewRevisionHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Wiki == nil {
-			return errorToolResult("wiki_unavailable", "wiki service is not configured"), nil
+			return errorToolResultWriteFree("wiki_unavailable", "wiki service is not configured"), nil
 		}
 
 		var a wikiReviewRevisionArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		revID, err := scanUUID(a.RevisionID)
 		if err != nil {
-			return errorToolResult("invalid_revision_id", "revision_id must be a UUID"), nil
+			return errorToolResultWriteFree("invalid_revision_id", "revision_id must be a UUID"), nil
 		}
 
 		switch a.Action {
 		case "approve":
 			if err := deps.Wiki.ApproveRevision(ctx, revID, userID, a.Notes); err != nil {
-				return errorToolResult("wiki_approve_failed", err.Error()), nil
+				return errorToolResultWriteFree("wiki_approve_failed", err.Error()), nil
 			}
 		case "reject":
 			if err := deps.Wiki.RejectRevision(ctx, revID, userID, a.Notes); err != nil {
-				return errorToolResult("wiki_reject_failed", err.Error()), nil
+				return errorToolResultWriteFree("wiki_reject_failed", err.Error()), nil
 			}
 		default:
-			return errorToolResult("invalid_action", "action must be \"approve\" or \"reject\""), nil
+			return errorToolResultWriteFree("invalid_action", "action must be \"approve\" or \"reject\""), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -579,20 +579,20 @@ type wikiGenerateDraftArgs struct {
 func WikiGenerateDraftHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.Wiki == nil {
-			return errorToolResult("wiki_unavailable", "wiki service is not configured"), nil
+			return errorToolResultWriteFree("wiki_unavailable", "wiki service is not configured"), nil
 		}
 
 		var a wikiGenerateDraftArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.SpaceSlug == "" {
-			return errorToolResult("missing_space", "space_slug is required"), nil
+			return errorToolResultWriteFree("missing_space", "space_slug is required"), nil
 		}
 
 		if a.PageSlug == "" && a.Title == "" {
-			return errorToolResult("missing_target", "page_slug or title is required"), nil
+			return errorToolResultWriteFree("missing_target", "page_slug or title is required"), nil
 		}
 
 		result, err := deps.Wiki.GenerateDraft(ctx, userID, WikiGenerateDraftInput{
@@ -605,13 +605,13 @@ func WikiGenerateDraftHandler(deps *ToolDeps) ToolHandler {
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrWikiGenerationPageLocked):
-				return errorToolResult("page_locked", "this wiki page is locked to moderator edits — generation refused"), nil
+				return errorToolResultWriteFree("page_locked", "this wiki page is locked to moderator edits — generation refused"), nil
 			case errors.Is(err, ErrWikiGenerationSpaceMissing):
-				return errorToolResult("space_not_found", "destination space not found"), nil
+				return errorToolResultWriteFree("space_not_found", "destination space not found"), nil
 			case errors.Is(err, ErrWikiGenerationPageRemoved):
-				return errorToolResult("page_removed", "the wiki page was removed — generation will not resurrect it"), nil
+				return errorToolResultWriteFree("page_removed", "the wiki page was removed — generation will not resurrect it"), nil
 			case errors.Is(err, ErrWikiGenerationDuplicate):
-				return errorToolResult("duplicate_content", "the generated draft duplicates the page's current pending content — supply editorial direction in prompt to vary it"), nil
+				return errorToolResultWriteFree("duplicate_content", "the generated draft duplicates the page's current pending content — supply editorial direction in prompt to vary it"), nil
 			default:
 				return errorToolResult("wiki_generate_failed", err.Error()), nil
 			}

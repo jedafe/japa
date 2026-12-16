@@ -37,21 +37,21 @@ type jceArgs struct {
 func JCERefreshHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.JCE == nil {
-			return errorToolResult("jce_unavailable", "JCE service is not configured"), nil
+			return errorToolResultWriteFree("jce_unavailable", "JCE service is not configured"), nil
 		}
 
 		var a jceArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.ContentID == "" {
-			return errorToolResult("missing_content_id", "content_id is required"), nil
+			return errorToolResultWriteFree("missing_content_id", "content_id is required"), nil
 		}
 
 		contentID, err := scanUUID(a.ContentID)
 		if err != nil {
-			return errorToolResult("invalid_content_id", "content_id must be a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_content_id", "content_id must be a valid UUID"), nil
 		}
 
 		// The refresh tool writes an ingestion job and enqueues a worker

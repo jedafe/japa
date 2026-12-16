@@ -236,26 +236,26 @@ func cfvActorProvenance(ctx context.Context, deps *ToolDeps, userID pgtype.UUID)
 func CFVSetHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.CustomFields == nil {
-			return errorToolResult("custom_fields_unavailable", "custom fields service is not configured"), nil
+			return errorToolResultWriteFree("custom_fields_unavailable", "custom fields service is not configured"), nil
 		}
 
 		var a cfvSetArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		fieldID, err := scanUUID(a.FieldID)
 		if err != nil {
-			return errorToolResult("invalid_field_id", "field_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_field_id", "field_id is not a valid UUID"), nil
 		}
 
 		entityID, err := scanUUID(a.EntityID)
 		if err != nil {
-			return errorToolResult("invalid_entity_id", "entity_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_entity_id", "entity_id is not a valid UUID"), nil
 		}
 
 		if a.EntityType == "" {
-			return errorToolResult("missing_entity_type", "entity_type is required"), nil
+			return errorToolResultWriteFree("missing_entity_type", "entity_type is required"), nil
 		}
 
 		params := gen.UpsertCustomFieldValueParams{
@@ -270,7 +270,7 @@ func CFVSetHandler(deps *ToolDeps) ToolHandler {
 		if a.ValueNumber != nil {
 			var n pgtype.Numeric
 			if err := n.Scan(a.ValueNumber.String()); err != nil {
-				return errorToolResult("invalid_value_number", "value_number is not a valid number"), nil
+				return errorToolResultWriteFree("invalid_value_number", "value_number is not a valid number"), nil
 			}
 
 			params.ValueNumber = n
@@ -283,7 +283,7 @@ func CFVSetHandler(deps *ToolDeps) ToolHandler {
 		if a.ValueDate != nil {
 			var t pgtype.Timestamptz
 			if err := t.Scan(*a.ValueDate); err != nil {
-				return errorToolResult("invalid_value_date", "value_date is not a valid timestamp"), nil
+				return errorToolResultWriteFree("invalid_value_date", "value_date is not a valid timestamp"), nil
 			}
 
 			params.ValueDate = t
@@ -292,12 +292,12 @@ func CFVSetHandler(deps *ToolDeps) ToolHandler {
 		// REST parity: §06 field-level can_edit + field-type column/value
 		// validation run before the upsert reaches the database.
 		if err := deps.CustomFields.ValidateFieldValueWriteForUser(ctx, fieldID, userID, actorIsSuperAdmin(ctx, deps, userID), params); err != nil {
-			return errorToolResult("field_write_rejected", err.Error()), nil
+			return errorToolResultWriteFree("field_write_rejected", err.Error()), nil
 		}
 
 		cfv, err := deps.CustomFields.UpsertFieldValue(ctx, params)
 		if err != nil {
-			return errorToolResult("cfv_set_failed", err.Error()), nil
+			return errorToolResultWriteFree("cfv_set_failed", err.Error()), nil
 		}
 
 		return successToolResult(map[string]any{
@@ -362,25 +362,25 @@ type cfvBulkEntry struct {
 func CFVBulkSetHandler(deps *ToolDeps) ToolHandler {
 	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
 		if deps == nil || deps.CustomFields == nil {
-			return errorToolResult("custom_fields_unavailable", "custom fields service is not configured"), nil
+			return errorToolResultWriteFree("custom_fields_unavailable", "custom fields service is not configured"), nil
 		}
 
 		var a cfvBulkSetArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResult("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
 		if a.EntityType == "" {
-			return errorToolResult("missing_entity_type", "entity_type is required"), nil
+			return errorToolResultWriteFree("missing_entity_type", "entity_type is required"), nil
 		}
 
 		entityID, err := scanUUID(a.EntityID)
 		if err != nil {
-			return errorToolResult("invalid_entity_id", "entity_id is not a valid UUID"), nil
+			return errorToolResultWriteFree("invalid_entity_id", "entity_id is not a valid UUID"), nil
 		}
 
 		if len(a.Values) == 0 {
-			return errorToolResult("empty_values", "at least one value entry is required"), nil
+			return errorToolResultWriteFree("empty_values", "at least one value entry is required"), nil
 		}
 
 		// Defense-in-depth: check the target entity's exemption status before
@@ -391,7 +391,7 @@ func CFVBulkSetHandler(deps *ToolDeps) ToolHandler {
 			if et, ok := privacyEntityTypeFor(a.EntityType); ok {
 				exempt, err := deps.Privacy.IsExempt(ctx, et, entityID)
 				if err != nil {
-					return errorToolResult("privacy_check_failed", err.Error()), nil
+					return errorToolResultWriteFree("privacy_check_failed", err.Error()), nil
 				}
 
 				if exempt {
