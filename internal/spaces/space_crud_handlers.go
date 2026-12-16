@@ -1038,6 +1038,15 @@ func (h *Handlers) CreateSpace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// Same active-status rule as the singular parent_id above — a dormant
+		// or archived primary must not acquire new children through the plural
+		// field. The agent lane validates this for every parent; REST was
+		// inconsistent with itself here.
+		if parent.Status != StatusActive {
+			errpkg.WriteError(w, http.StatusBadRequest, "invalid_parent", "Parent space is not active")
+			return
+		}
+
 		if parent.Level != LevelCountry && parent.Level != LevelState && parent.Level != LevelCity {
 			errpkg.WriteError(w, http.StatusBadRequest, "invalid_parent",
 				"Parent spaces must be primary (country, state, or city)")

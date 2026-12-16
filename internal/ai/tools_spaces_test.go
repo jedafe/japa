@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
 type stubAgentSpacesService struct {
@@ -33,6 +34,7 @@ type stubAgentSpacesService struct {
 	ragVisibility     string
 	ragText           string
 	strongReads       int
+	createErr         error
 }
 
 func (s *stubAgentSpacesService) FindCitySpaceByName(ctx context.Context, cityName string) (gen.FindCitySpaceByNameRow, error) {
@@ -108,6 +110,9 @@ func (s *stubAgentSpacesService) CreateSpaceWithOwner(ctx context.Context, param
 	s.createParams = params
 	s.createCreator = creatorUserID
 	s.createParentIDs = append([]pgtype.UUID(nil), parentSpaceIDs...)
+	if s.createErr != nil {
+		return gen.CreateSpaceRow{}, s.createErr
+	}
 	id, _ := scanUUID("99999999-9999-9999-9999-999999999999")
 	return gen.CreateSpaceRow{
 		ID:             id,
@@ -455,5 +460,42 @@ func TestSpacesCreateHandlerRejectsZeroQuota(t *testing.T) {
 	m := parseToolResult(t, tr)
 	if m["code"] != "quota_exceeded" {
 		t.Fatalf("code = %v, want quota_exceeded", m["code"])
+	}
+}
+
+func TestSpacesCreateHandlerMapsDuplicateSlug(t *testing.T) {
+	t.Parallel()
+
+	// A taken slug surfaces as the distinct machine-readable space_slug_taken
+	// code — not a raw SQLSTATE dump inside space_create_failed — so the host
+	// can re-plan with a different slug. The service wraps errpkg.ErrDuplicate
+	// for both the advisory pre-check and a raced 23505 (mirroring the
+	// personas taken-username pattern).
+	userID := mustUUID(t, "11111111-1111-1111-1111-111111111111")
+	parentID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
+	typeRow := testSpaceType(t, "community")
+	svc := &stubAgentSpacesService{
+		typeBySlug: map[string]gen.SpaceType{"community": typeRow},
+		maxSpaces:  5,
+		spaces: map[string]gen.GetSpaceByIDRow{
+			uuidString(parentID): {ID: parentID, Name: "Canada", Level: "country", Status: "active"},
+		},
+		createErr: fmt.Errorf("space slug %q is already taken: %w", "test-space", errpkg.ErrDuplicate),
+	}
+	deps := &ToolDeps{Spaces: svc, Permission: &stubAgentPermissionChecker{perms: map[string]bool{}}}
+	args := json.RawMessage(`{
+		"name":"Canada PR Support",
+		"slug":"test-space",
+		"level":"custom",
+		"space_type_slug":"community",
+		"parent_space_ids":["` + uuidString(parentID) + `"]
+	}`)
+	tr, err := SpacesCreateHandler(deps)(t.Context(), args, userID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m := parseToolResult(t, tr)
+	if m["code"] != "space_slug_taken" {
+		t.Fatalf("code = %v, want space_slug_taken", m["code"])
 	}
 }

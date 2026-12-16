@@ -1246,8 +1246,15 @@ func (h *Handlers) UpdateUniversityStatus(w http.ResponseWriter, r *http.Request
 
 // isDuplicateSlugError reports whether err is a Postgres 23505
 // unique-violation (a bulk-import row whose slug already exists). Only that
-// code counts as skipped; every other create error counts as failed.
+// code counts as skipped; every other create error counts as failed. The
+// service layer's advisory slug pre-check surfaces the same condition as
+// errpkg.ErrDuplicate before the insert is even attempted, so both error
+// shapes mean "slug taken" here.
 func isDuplicateSlugError(err error) bool {
+	if errors.Is(err, errpkg.ErrDuplicate) {
+		return true
+	}
+
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }

@@ -1983,3 +1983,11 @@ UPDATE space_invites
 SET status = 'revoked', responded_at = now(), updated_at = now()
 WHERE id = @id AND space_id = @space_id AND status = 'pending'
 RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, responded_at;
+
+-- name: GetSpaceIDByExactSlug :one
+-- Exact case-sensitive slug lookup over live rows, mirroring the partial
+-- unique index idx_spaces_slug_global. Used by the creation conflict
+-- pre-check so a taken slug surfaces as a clean duplicate error instead of a
+-- raw unique-violation dump. The index remains the authoritative guard.
+SELECT id FROM spaces
+WHERE slug = @slug AND deleted_at IS NULL;

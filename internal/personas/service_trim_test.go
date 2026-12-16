@@ -68,7 +68,6 @@ func TestProvisionPersonasCanonicalizesPaddedInputsInPlace(t *testing.T) {
 			Name:     "  Ada Lovelace  ",
 			Slug:     " ada-lovelace ",
 			Tagline:  "  writes about immigration  ",
-			TypeID:   " contributor ",
 			GeoSpace: " some-space ",
 		},
 		{
@@ -91,9 +90,6 @@ func TestProvisionPersonasCanonicalizesPaddedInputsInPlace(t *testing.T) {
 	}
 	if first.Tagline != "writes about immigration" {
 		t.Fatalf("tagline = %q, want trimmed", first.Tagline)
-	}
-	if first.TypeID != "contributor" {
-		t.Fatalf("type_id = %q, want trimmed", first.TypeID)
 	}
 	if first.GeoSpace != "some-space" {
 		t.Fatalf("geo_space = %q, want trimmed", first.GeoSpace)

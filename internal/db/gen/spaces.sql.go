@@ -2158,6 +2158,22 @@ func (q *Queries) GetSpaceCountryCurrencyCode(ctx context.Context, spaceID pgtyp
 	return currency_code, err
 }
 
+const getSpaceIDByExactSlug = `-- name: GetSpaceIDByExactSlug :one
+SELECT id FROM spaces
+WHERE slug = $1 AND deleted_at IS NULL
+`
+
+// Exact case-sensitive slug lookup over live rows, mirroring the partial
+// unique index idx_spaces_slug_global. Used by the creation conflict
+// pre-check so a taken slug surfaces as a clean duplicate error instead of a
+// raw unique-violation dump. The index remains the authoritative guard.
+func (q *Queries) GetSpaceIDByExactSlug(ctx context.Context, slug string) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getSpaceIDByExactSlug, slug)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getSpaceIndexSignals = `-- name: GetSpaceIndexSignals :one
 SELECT s.member_count, s.post_count,
  (SELECT count(*) FROM contents c JOIN forum_threads ft ON ft.content_id = c.id

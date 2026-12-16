@@ -415,9 +415,19 @@ func (s *Store) UpdateCampaignItem(ctx context.Context, params gen.UpdateContent
 }
 
 // ListActivePersonas returns all active personas for a platform with the
-// information needed by the content planner.
+// information needed by the content planner. Replica-backed: used for
+// display-only persona name mapping in read paths.
 func (s *Store) ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error) {
 	return s.read.ListContentCampaignActivePersonas(ctx)
+}
+
+// ListActivePersonasStrong reads the active persona catalog through the
+// writer pool. Used by the studio default-pool build: a host that just
+// provisioned personas through the governed lane must not have them missed
+// by a replica-lagged read, or the deficit calculation over-provisions
+// duplicates (§103 validation-read consistency).
+func (s *Store) ListActivePersonasStrong(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error) {
+	return s.write.ListContentCampaignActivePersonas(ctx)
 }
 
 // ListActivePersonasByIDs returns the active personas from a provided pool.

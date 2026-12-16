@@ -73,7 +73,6 @@ type PersonaInput struct {
 	DisclosureMode string         `json:"disclosure_mode"`
 	AutonomyMode   string         `json:"autonomy_mode"`
 	ActivityPolicy ActivityPolicy `json:"activity_policy"`
-	TypeID         string         `json:"type_id"`   // optional; defaults to "contributor"/"columnist" lookup
 	GeoSpace       string         `json:"geo_space"` // optional space UUID or slug (§68 Geo Space Assignment)
 }
 
@@ -367,7 +366,6 @@ func (s *Service) ProvisionPersonas(ctx context.Context, adminUserID pgtype.UUID
 		in.Tagline = strings.TrimSpace(in.Tagline)
 		in.VoiceID = strings.TrimSpace(in.VoiceID)
 		in.VoicePrompt = strings.TrimSpace(in.VoicePrompt)
-		in.TypeID = strings.TrimSpace(in.TypeID)
 		in.GeoSpace = strings.TrimSpace(in.GeoSpace)
 		inputs[i] = in
 		if in.Name == "" || in.Slug == "" {

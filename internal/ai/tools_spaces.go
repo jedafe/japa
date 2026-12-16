@@ -22,12 +22,14 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/db/gen"
+	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
 // ---------------------------------------------------------------------------
@@ -589,6 +591,12 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			Status:         "active",
 		}, userID, parentSpaceIDs)
 		if err != nil {
+			// Duplicate slugs are a distinct machine-readable code so the host
+			// can re-plan with a different slug rather than diagnosing a raw
+			// creation failure.
+			if errors.Is(err, errpkg.ErrDuplicate) {
+				return errorToolResult("space_slug_taken", err.Error()), nil
+			}
 			return errorToolResult("space_create_failed", err.Error()), nil
 		}
 

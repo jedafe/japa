@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/brand"
 	"github.com/jedafe/japa/internal/db"
@@ -429,9 +430,13 @@ func (s *Service) ListSpacesByOwner(ctx context.Context, userID pgtype.UUID, sea
 }
 
 // CountSpacesByOwner returns the number of spaces the user owns, for the
-// max_spaces_creatable quota check (Section 03, §26).
+// max_spaces_creatable quota check (Section 03, §26). Writer-bound (§103
+// validation-read consistency): the count enumerates the caller's own writes
+// and feeds the creation mutation decision, so chained provisioning against
+// a cap must not read a replica-lagged count and over-create. Neither quota
+// helper has read-only callers.
 func (s *Service) CountSpacesByOwner(ctx context.Context, userID pgtype.UUID) (int, error) {
-	count, err := s.read.CountSpacesByOwnerUser(ctx,
+	count, err := s.write.CountSpacesByOwnerUser(ctx,
 		userID,
 	)
 	if err != nil {
@@ -443,8 +448,10 @@ func (s *Service) CountSpacesByOwner(ctx context.Context, userID pgtype.UUID) (i
 
 // GetUserMaxSpacesCreatable returns the most permissive max_spaces_creatable
 // from the user's group memberships. -1 = unlimited, 0 = none, N = capped.
+// Writer-bound alongside CountSpacesByOwner — the two values are compared in
+// the same validation decision and both are read only on creation paths.
 func (s *Service) GetUserMaxSpacesCreatable(ctx context.Context, userID pgtype.UUID) (int, error) {
-	max, err := s.read.GetUserMaxSpacesCreatable(ctx,
+	max, err := s.write.GetUserMaxSpacesCreatable(ctx,
 
 		userID,
 	)
@@ -872,6 +879,43 @@ func (s *Service) GetPublicSpaceByGeoCode(ctx context.Context, geoCode string) (
 	return space, nil
 }
 
+// spaceSlugTakenError is the canonical duplicate-slug error: it wraps
+// errpkg.ErrDuplicate so REST surfaces 409 already_exists and agent callers
+// can detect the conflict class instead of parsing a raw unique violation.
+func spaceSlugTakenError(slug string) error {
+	return fmt.Errorf("space slug %q is already taken: %w", slug, errpkg.ErrDuplicate)
+}
+
+// checkSpaceSlugAvailable is the advisory pre-check mirroring the personas
+// taken-username pattern: the partial unique index idx_spaces_slug_global
+// remains the authoritative guard, but the common-case conflict should
+// produce a clean duplicate error rather than a raw SQLSTATE dump. Exact
+// case-sensitive match, live rows only — same semantics as the index.
+func checkSpaceSlugAvailable(ctx context.Context, q *gen.Queries, slug string) error {
+	_, err := q.GetSpaceIDByExactSlug(ctx, slug)
+	if err == nil {
+		return spaceSlugTakenError(slug)
+	}
+
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("checking space slug availability: %w", err)
+	}
+
+	return nil
+}
+
+// mapSpaceInsertUniqueViolation converts a raced 23505 on the space insert
+// into the canonical duplicate error. Applied only to the CreateSpace step
+// itself — the owner/parent-link steps have their own constraint vocabulary.
+func mapSpaceInsertUniqueViolation(err error, slug string) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return spaceSlugTakenError(slug)
+	}
+
+	return fmt.Errorf("creating space: %w", err)
+}
+
 // CreateSpace creates a new space. The caller is responsible for validating
 // the level and permission axes before calling this method.
 func (s *Service) CreateSpace(ctx context.Context, params gen.CreateSpaceParams) (gen.CreateSpaceRow, error) {
@@ -879,9 +923,13 @@ func (s *Service) CreateSpace(ctx context.Context, params gen.CreateSpaceParams)
 	s.coerceWikiOnlyAxes(ctx, &params)
 	s.coercePrimaryVerification(&params)
 
+	if err := checkSpaceSlugAvailable(ctx, s.write, params.Slug); err != nil {
+		return gen.CreateSpaceRow{}, err
+	}
+
 	space, err := s.write.CreateSpace(ctx, params)
 	if err != nil {
-		return gen.CreateSpaceRow{}, fmt.Errorf("creating space: %w", err)
+		return gen.CreateSpaceRow{}, mapSpaceInsertUniqueViolation(err, params.Slug)
 	}
 
 	return space, nil
@@ -910,9 +958,13 @@ func (s *Service) CreateSpaceWithOwner(
 	params.CreatorUserID = creatorUserID
 
 	space, err := db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (gen.CreateSpaceRow, error) {
+		if err := checkSpaceSlugAvailable(ctx, q, params.Slug); err != nil {
+			return gen.CreateSpaceRow{}, err
+		}
+
 		space, err := q.CreateSpace(ctx, params)
 		if err != nil {
-			return gen.CreateSpaceRow{}, fmt.Errorf("creating space: %w", err)
+			return gen.CreateSpaceRow{}, mapSpaceInsertUniqueViolation(err, params.Slug)
 		}
 
 		if err := q.AddSpaceOwner(ctx, gen.AddSpaceOwnerParams{

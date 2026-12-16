@@ -92,6 +92,7 @@ type storer interface {
 	SyncItemFromGeneration(ctx context.Context, params gen.SyncContentCampaignItemFromGenerationParams) (bool, error)
 	LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error
 	ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
+	ListActivePersonasStrong(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
 	ListActivePersonasByIDs(ctx context.Context, ids []pgtype.UUID) ([]gen.ListContentCampaignActivePersonasByIDsRow, error)
 	SpaceStatus(ctx context.Context, id pgtype.UUID) (status string, found bool, err error)
 }
@@ -1044,7 +1045,11 @@ func (s *Service) buildPersonaPool(ctx context.Context, campaign gen.ContentCamp
 			})
 		}
 	} else {
-		rows, err := s.store.ListActivePersonas(ctx)
+		// Writer-bound (§103 validation-read consistency): the pool feeds the
+		// auto-provision deficit calculation, and personas provisioned through
+		// the governed lane moments earlier must be visible or the campaign
+		// over-provisions duplicates.
+		rows, err := s.store.ListActivePersonasStrong(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("campaign: load active personas: %w", err)
 		}
