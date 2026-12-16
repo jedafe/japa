@@ -296,6 +296,8 @@ func HandleServiceError(w http.ResponseWriter, err error) {
 		WriteError(w, http.StatusForbidden, "forbidden", stripSentinelPrefix(err, ErrForbidden))
 	case errors.Is(err, ErrBelongsToAnother):
 		WriteError(w, http.StatusForbidden, "forbidden", stripSentinelPrefix(err, ErrBelongsToAnother))
+	case errors.Is(err, ErrQuotaExceeded):
+		WriteError(w, http.StatusForbidden, "quota_exceeded", stripSentinelPrefix(err, ErrQuotaExceeded))
 
 	// --- 401 Unauthorized ---
 	case errors.Is(err, ErrExpired):

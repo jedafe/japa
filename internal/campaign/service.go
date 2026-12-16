@@ -89,6 +89,7 @@ type storer interface {
 	UpdateCampaignItem(ctx context.Context, params gen.UpdateContentCampaignItemParams) (gen.ContentCampaignItem, error)
 	UpdateCampaignItemExternal(ctx context.Context, params gen.UpdateContentCampaignItemExternalParams) (gen.ContentCampaignItem, error)
 	UpdateCampaignItemFromReview(ctx context.Context, params gen.UpdateContentCampaignItemFromReviewParams) (gen.ContentCampaignItem, error)
+	DecideHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID, decision string, reason *string) error
 	SyncItemFromGeneration(ctx context.Context, params gen.SyncContentCampaignItemFromGenerationParams) (bool, error)
 	LinkCampaignItemsToStudioJobs(ctx context.Context, links []ItemJobLink) error
 	ListActivePersonas(ctx context.Context) ([]gen.ListContentCampaignActivePersonasRow, error)
@@ -927,16 +928,25 @@ func (s *Service) OnStudioReviewRejected(ctx context.Context, reviewID, reviewer
 	return s.updateItemByReview(ctx, reviewID, ItemStatusRejected)
 }
 
-// OnHITLReviewApproved is the generalized campaign review synchronizer used
-// for non-studio ai_hitl_reviews rows after the review decision commits.
-func (s *Service) OnHITLReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error {
-	return s.updateItemByReview(ctx, reviewID, ItemStatusPublished)
+// ApproveHITLReviewAndSync commits a non-studio review approval and the
+// linked campaign item advancement in one transaction (external campaigns
+// spec §8.1 — transactional coupling). It replaces the post-commit
+// best-effort synchronizer: a transient failure now aborts the decision
+// itself, leaving the review pending for retry instead of stranding the
+// item in in_review permanently.
+func (s *Service) ApproveHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID) error {
+	return s.store.DecideHITLReviewAndSync(ctx, reviewID, reviewerID, ReviewDecisionApproved, nil)
 }
 
-// OnHITLReviewRejected is the generalized campaign review synchronizer used
-// for non-studio ai_hitl_reviews rows after the review decision commits.
-func (s *Service) OnHITLReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error {
-	return s.updateItemByReview(ctx, reviewID, ItemStatusRejected)
+// RejectHITLReviewAndSync is the rejection counterpart of
+// ApproveHITLReviewAndSync.
+func (s *Service) RejectHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID, reason string) error {
+	var reasonPtr *string
+	if reason != "" {
+		reasonPtr = &reason
+	}
+
+	return s.store.DecideHITLReviewAndSync(ctx, reviewID, reviewerID, ReviewDecisionRejected, reasonPtr)
 }
 
 func (s *Service) updateItemByReview(ctx context.Context, reviewID pgtype.UUID, status string) error {
@@ -970,6 +980,19 @@ func (s *Service) updateItemByReview(ctx context.Context, reviewID pgtype.UUID, 
 	return nil
 }
 
+// terminalItemStatuses is the completion-check vocabulary shared by the
+// post-attachment check and the transactional review-decision composition:
+// a campaign completes only when every item has left the planning/generation
+// states.
+var terminalItemStatuses = map[string]bool{
+	ItemStatusDraftReady: true,
+	ItemStatusInReview:   true,
+	ItemStatusApproved:   true,
+	ItemStatusPublished:  true,
+	ItemStatusRejected:   true,
+	ItemStatusFailed:     true,
+}
+
 func (s *Service) maybeCompleteCampaign(ctx context.Context, campaignID pgtype.UUID) error {
 	campaign, err := s.store.GetCampaignStrong(ctx, campaignID)
 	if err != nil {
@@ -985,16 +1008,8 @@ func (s *Service) maybeCompleteCampaign(ctx context.Context, campaignID pgtype.U
 		return err
 	}
 
-	terminal := map[string]bool{
-		ItemStatusDraftReady: true,
-		ItemStatusInReview:   true,
-		ItemStatusApproved:   true,
-		ItemStatusPublished:  true,
-		ItemStatusRejected:   true,
-		ItemStatusFailed:     true,
-	}
 	for _, it := range items {
-		if !terminal[it.Status] {
+		if !terminalItemStatuses[it.Status] {
 			return nil
 		}
 	}

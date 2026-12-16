@@ -1991,3 +1991,12 @@ RETURNING id, space_id, inviter_id, invitee_id, status, created_at, updated_at, 
 -- raw unique-violation dump. The index remains the authoritative guard.
 SELECT id FROM spaces
 WHERE slug = @slug AND deleted_at IS NULL;
+
+-- name: LockSpaceCreationQuota :exec
+-- Per-creator advisory transaction lock serializing the quota check+insert
+-- critical section inside CreateSpaceWithOwner. Without it two concurrent
+-- creations can both pass a cap check and over-create; the lock makes the
+-- second transaction observe the first's committed write before counting.
+-- hashtextextended keys the lock on the user id text; pg_advisory_xact_lock
+-- releases automatically at commit/rollback.
+SELECT pg_advisory_xact_lock(hashtextextended(@user_id::text, 0));

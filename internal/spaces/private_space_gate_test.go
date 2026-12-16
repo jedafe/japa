@@ -111,7 +111,7 @@ func TestPrivateSpaceGate_GetSpace(t *testing.T) {
 			CommentingPerm: PermMembers,
 			JoiningPerm:    JoiningOpen,
 			Status:         StatusActive,
-		}, owner, nil)
+		}, owner, nil, false)
 		if err != nil {
 			t.Fatalf("create space %s: %v", slug, err)
 		}

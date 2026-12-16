@@ -142,13 +142,14 @@ type StudioReviewHook interface {
 	OnStudioReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
 }
 
-// CampaignReviewHook is the generalized campaign synchronizer for non-studio
-// ai_hitl_reviews rows. It runs after the human review decision commits and
-// is deliberately best-effort: review moderation must not fail because
-// campaign metadata could not be updated.
+// CampaignReviewHook commits a non-studio ai_hitl_reviews decision and the
+// linked campaign item advancement atomically (external campaigns spec §8.1
+// transactional coupling). The composition owns the review decision write
+// itself: a sync failure aborts the decision, so a transient error leaves
+// the review pending for retry instead of stranding the item.
 type CampaignReviewHook interface {
-	OnHITLReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
-	OnHITLReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+	ApproveHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+	RejectHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID, reason string) error
 }
 
 // DraftPublishHook is the subset of the HITL target publisher the

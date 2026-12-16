@@ -495,25 +495,11 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			}
 		}
 
-		// §26 / §03 quota enforcement. Zero means no creation grant, positive
-		// values cap creator_user_id rows, and -1 means unlimited. Lookup/count
-		// failures fail closed rather than bypassing the cap.
-		maxSpaces, err := deps.Spaces.GetUserMaxSpacesCreatable(ctx, userID)
-		if err != nil {
-			return errorToolResult("space_quota_check_failed", "failed to verify space creation quota"), nil
-		}
-		if maxSpaces == 0 {
-			return errorToolResult("quota_exceeded", "this account is not allowed to create spaces"), nil
-		}
-		if maxSpaces > 0 {
-			currentCount, err := deps.Spaces.CountSpacesByOwner(ctx, userID)
-			if err != nil {
-				return errorToolResult("space_quota_check_failed", "failed to verify space creation quota"), nil
-			}
-			if currentCount >= maxSpaces {
-				return errorToolResult("quota_exceeded", "space creation quota reached"), nil
-			}
-		}
+		// §26 / §03 quota enforcement is transactional inside
+		// CreateSpaceWithOwner (enforceQuota=true below): the per-creator
+		// advisory lock and in-transaction grant/count reads close the
+		// check-then-insert race and keep chained provisioning honest under
+		// replication lag (§103 validation-read consistency).
 
 		var primaryParentID pgtype.UUID
 		parentSpaceIDs := make([]pgtype.UUID, 0, len(a.ParentSpaceIDs)+1)
@@ -589,13 +575,16 @@ func SpacesCreateHandler(deps *ToolDeps) ToolHandler {
 			CommentingPerm: commentingPerm,
 			JoiningPerm:    joiningPerm,
 			Status:         "active",
-		}, userID, parentSpaceIDs)
+		}, userID, parentSpaceIDs, true)
 		if err != nil {
 			// Duplicate slugs are a distinct machine-readable code so the host
 			// can re-plan with a different slug rather than diagnosing a raw
 			// creation failure.
 			if errors.Is(err, errpkg.ErrDuplicate) {
 				return errorToolResult("space_slug_taken", err.Error()), nil
+			}
+			if errors.Is(err, errpkg.ErrQuotaExceeded) {
+				return errorToolResult("quota_exceeded", err.Error()), nil
 			}
 			return errorToolResult("space_create_failed", err.Error()), nil
 		}

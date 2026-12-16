@@ -95,7 +95,7 @@ func TestSeedAttractions_LiveDB(t *testing.T) {
 			Visibility:  VisibilityPublic,
 			PostingPerm: PermAdmins,
 			Status:      "active",
-		}, creatorID, nil)
+		}, creatorID, nil, false)
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
 		}

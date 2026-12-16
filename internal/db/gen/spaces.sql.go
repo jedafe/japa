@@ -5544,6 +5544,21 @@ func (q *Queries) ListViewerSpaceRelations(ctx context.Context, arg ListViewerSp
 	return items, nil
 }
 
+const lockSpaceCreationQuota = `-- name: LockSpaceCreationQuota :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+// Per-creator advisory transaction lock serializing the quota check+insert
+// critical section inside CreateSpaceWithOwner. Without it two concurrent
+// creations can both pass a cap check and over-create; the lock makes the
+// second transaction observe the first's committed write before counting.
+// hashtextextended keys the lock on the user id text; pg_advisory_xact_lock
+// releases automatically at commit/rollback.
+func (q *Queries) LockSpaceCreationQuota(ctx context.Context, userID string) error {
+	_, err := q.db.Exec(ctx, lockSpaceCreationQuota, userID)
+	return err
+}
+
 const removeParentSpace = `-- name: RemoveParentSpace :exec
 DELETE FROM space_parent_spaces
 WHERE space_id = $1 AND parent_space_id = $2

@@ -298,7 +298,10 @@ func (a *ProcessorAdapter) seedAttractions(ctx context.Context, parentID pgtype.
 			CommentingPerm: string(axes.Commenting),
 			JoiningPerm:    string(axes.Joining),
 			Status:         "active",
-		}, a.systemUserID, extraParents[c.QID])
+		// false: the seeder writes on behalf of a system identity that holds
+		// no user-group quota grant — operator quotas must not cap platform
+		// enrichment.
+		}, a.systemUserID, extraParents[c.QID], false)
 		if err != nil {
 			slog.Warn("wiki:seed_attractions: create failed", "name", c.Name, "qid", c.QID, "error", err)
 

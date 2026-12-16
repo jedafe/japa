@@ -20,8 +20,6 @@ type stubAgentSpacesService struct {
 	children          []gen.GetChildSpacesByParentIDRow
 	isMember          bool
 	isOwner           bool
-	maxSpaces         int
-	count             int
 	inferParent       pgtype.UUID
 	inferParentIDs    []pgtype.UUID
 	created           bool
@@ -105,7 +103,7 @@ func (s *stubAgentSpacesService) CreateSpace(ctx context.Context, params gen.Cre
 	return gen.CreateSpaceRow{}, errors.New("CreateSpace must not be used by governed operator creation")
 }
 
-func (s *stubAgentSpacesService) CreateSpaceWithOwner(ctx context.Context, params gen.CreateSpaceParams, creatorUserID pgtype.UUID, parentSpaceIDs []pgtype.UUID) (gen.CreateSpaceRow, error) {
+func (s *stubAgentSpacesService) CreateSpaceWithOwner(ctx context.Context, params gen.CreateSpaceParams, creatorUserID pgtype.UUID, parentSpaceIDs []pgtype.UUID, enforceQuota bool) (gen.CreateSpaceRow, error) {
 	s.created = true
 	s.createParams = params
 	s.createCreator = creatorUserID
@@ -130,14 +128,6 @@ func (s *stubAgentSpacesService) CreateSpaceWithOwner(ctx context.Context, param
 		JoiningPerm:    params.JoiningPerm,
 		Status:         params.Status,
 	}, nil
-}
-
-func (s *stubAgentSpacesService) GetUserMaxSpacesCreatable(ctx context.Context, userID pgtype.UUID) (int, error) {
-	return s.maxSpaces, nil
-}
-
-func (s *stubAgentSpacesService) CountSpacesByOwner(ctx context.Context, userID pgtype.UUID) (int, error) {
-	return s.count, nil
 }
 
 func (s *stubAgentSpacesService) LinkSpaceToPrimarySpaces(ctx context.Context, spaceID pgtype.UUID, name, geoCode string) (pgtype.UUID, []pgtype.UUID, error) {
@@ -320,7 +310,6 @@ func TestSpacesCreateHandlerUsesOwnerPathAndParent(t *testing.T) {
 	typeRow := testSpaceType(t, "community")
 	svc := &stubAgentSpacesService{
 		typeBySlug: map[string]gen.SpaceType{"community": typeRow},
-		maxSpaces:  5,
 		spaces: map[string]gen.GetSpaceByIDRow{
 			uuidString(parentID): {ID: parentID, Name: "Canada", Level: "country", Status: "active"},
 		},
@@ -403,7 +392,6 @@ func TestSpacesCreateHandlerRejectsMissingPrimaryParent(t *testing.T) {
 	typeRow := testSpaceType(t, "community")
 	svc := &stubAgentSpacesService{
 		typeBySlug: map[string]gen.SpaceType{"community": typeRow},
-		maxSpaces:  5,
 	}
 	deps := &ToolDeps{Spaces: svc, Permission: &stubAgentPermissionChecker{perms: map[string]bool{}}}
 	args := json.RawMessage(`{"name":"Remote Workers","slug":"remote-workers","level":"custom","space_type_slug":"community"}`)
@@ -429,7 +417,6 @@ func TestSpacesCreateHandlerRejectsPrimaryLevelWithoutAdmin(t *testing.T) {
 	typeRow := testSpaceType(t, "country")
 	svc := &stubAgentSpacesService{
 		typeBySlug: map[string]gen.SpaceType{"country": typeRow},
-		maxSpaces:  -1,
 	}
 	deps := &ToolDeps{Spaces: svc, Permission: &stubAgentPermissionChecker{perms: map[string]bool{}}}
 	args := json.RawMessage(`{"name":"Atlantis","slug":"atlantis","level":"country","space_type_slug":"country"}`)
@@ -443,17 +430,33 @@ func TestSpacesCreateHandlerRejectsPrimaryLevelWithoutAdmin(t *testing.T) {
 	}
 }
 
-func TestSpacesCreateHandlerRejectsZeroQuota(t *testing.T) {
+func TestSpacesCreateHandlerMapsQuotaExceeded(t *testing.T) {
 	t.Parallel()
 
+	// Quota enforcement is transactional inside the real service (the
+	// per-creator advisory lock plus in-transaction grant/count reads close
+	// the check-then-insert race, §103). The lane's responsibility is the
+	// machine-readable mapping: errpkg.ErrQuotaExceeded must surface as the
+	// quota_exceeded tool code, not a raw creation failure.
+	userID := mustUUID(t, "11111111-1111-1111-1111-111111111111")
+	parentID := mustUUID(t, "22222222-2222-2222-2222-222222222222")
 	typeRow := testSpaceType(t, "community")
 	svc := &stubAgentSpacesService{
 		typeBySlug: map[string]gen.SpaceType{"community": typeRow},
-		maxSpaces:  0,
+		spaces: map[string]gen.GetSpaceByIDRow{
+			uuidString(parentID): {ID: parentID, Name: "Canada", Level: "country", Status: "active"},
+		},
+		createErr: fmt.Errorf("%w: maximum number of creatable spaces reached", errpkg.ErrQuotaExceeded),
 	}
 	deps := &ToolDeps{Spaces: svc, Permission: &stubAgentPermissionChecker{perms: map[string]bool{}}}
-	args := json.RawMessage(`{"name":"Test","slug":"test-space","level":"custom","space_type_slug":"community"}`)
-	tr, err := SpacesCreateHandler(deps)(t.Context(), args, pgtype.UUID{})
+	args := json.RawMessage(`{
+		"name":"Canada PR Support",
+		"slug":"test-space",
+		"level":"custom",
+		"space_type_slug":"community",
+		"parent_space_ids":["` + uuidString(parentID) + `"]
+	}`)
+	tr, err := SpacesCreateHandler(deps)(t.Context(), args, userID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -476,7 +479,6 @@ func TestSpacesCreateHandlerMapsDuplicateSlug(t *testing.T) {
 	typeRow := testSpaceType(t, "community")
 	svc := &stubAgentSpacesService{
 		typeBySlug: map[string]gen.SpaceType{"community": typeRow},
-		maxSpaces:  5,
 		spaces: map[string]gen.GetSpaceByIDRow{
 			uuidString(parentID): {ID: parentID, Name: "Canada", Level: "country", Status: "active"},
 		},

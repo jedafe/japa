@@ -1962,55 +1962,50 @@ func (h *Handlers) updateAIHITLReview(ctx context.Context, id, reviewerID pgtype
 		}
 	}
 
-	var reasonPtr *string
-	if reason != "" {
-		reasonPtr = &reason
-	}
+	if h.CampaignReviewHook != nil {
+		// Transactional composition (external campaigns spec §8.1): the
+		// review decision, the guarded item advancement, and the completion
+		// check commit atomically. A transient failure aborts the decision
+		// itself — the review stays pending and the moderator can retry —
+		// instead of stranding the item in in_review with no recovery path.
+		var syncErr error
+		switch action {
+		case "approve":
+			syncErr = h.CampaignReviewHook.ApproveHITLReviewAndSync(ctx, id, reviewerID)
+		case "reject", "delete":
+			syncErr = h.CampaignReviewHook.RejectHITLReviewAndSync(ctx, id, reviewerID, reason)
+		}
+		if syncErr != nil {
+			// Surface the failure: the decision did NOT commit, so the
+			// moderator must see the error to know the review is still
+			// pending and can be retried. A swallowed error here would
+			// display success for a moderation act that never happened.
+			slog.Error("moderation: ai_hitl review decision+sync failed", "id", id, "action", action, "error", syncErr)
+			return true, syncErr
+		}
+	} else {
+		var reasonPtr *string
+		if reason != "" {
+			reasonPtr = &reason
+		}
 
-	err := gen.New(h.DB.Writer).SetAIHITLReviewStatus(ctx, gen.SetAIHITLReviewStatusParams{
-		Status:     newHITLStatus,
-		ReviewerID: reviewerID,
-		Reason:     reasonPtr,
-		ID:         id,
-	})
-	if err != nil {
-		slog.Error("moderation: ai_hitl_reviews update failed", "id", id, "error", err)
-		return true, nil
+		err := gen.New(h.DB.Writer).SetAIHITLReviewStatus(ctx, gen.SetAIHITLReviewStatusParams{
+			Status:     newHITLStatus,
+			ReviewerID: reviewerID,
+			Reason:     reasonPtr,
+			ID:         id,
+		})
+		if err != nil {
+			slog.Error("moderation: ai_hitl_reviews update failed", "id", id, "error", err)
+			return true, err
+		}
 	}
-
-	// The review decision is committed. Campaign synchronization is metadata
-	// maintenance and intentionally best-effort: a campaign sync failure must
-	// never fail or roll back the human moderation act.
-	h.callCampaignReviewHook(ctx, id, reviewerID, action)
 
 	if reason != "" {
 		slog.Info("moderation: ai_hitl review reason", "id", id.String(), "action", action, "reason", reason)
 	}
 
 	return true, nil
-}
-
-// callCampaignReviewHook invokes the generalized non-studio campaign review
-// synchronizer after the review status commits. Failures are logged only —
-// unlike the studio publish hook, campaign metadata synchronization is not
-// part of the moderation transaction's correctness boundary.
-func (h *Handlers) callCampaignReviewHook(ctx context.Context, id, reviewerID pgtype.UUID, action string) {
-	if h.CampaignReviewHook == nil {
-		return
-	}
-
-	var err error
-	switch action {
-	case "approve":
-		err = h.CampaignReviewHook.OnHITLReviewApproved(ctx, id, reviewerID)
-	case "reject", "delete":
-		err = h.CampaignReviewHook.OnHITLReviewRejected(ctx, id, reviewerID)
-	default:
-		return
-	}
-	if err != nil {
-		slog.Warn("moderation: campaign review sync failed", "review_id", id, "action", action, "error", err)
-	}
 }
 
 // callStudioHook invokes the injected StudioReviewHook for approve/reject.

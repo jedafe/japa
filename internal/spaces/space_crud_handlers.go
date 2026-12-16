@@ -960,32 +960,12 @@ func (h *Handlers) CreateSpace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// §26 / Section 03: enforce max_spaces_creatable quota from the caller's
-	// user group. -1 = unlimited, 0 = none, N = capped at N spaces.
-	maxSpaces, err := h.Service.GetUserMaxSpacesCreatable(r.Context(), user.UserID)
-	if err != nil {
-		// BUG-012: fail closed — a quota lookup error must not bypass the cap.
-		slog.Warn("create space: failed to load max_spaces_creatable quota",
-			"user_id", user.UserID.String(), "error", err)
-		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to verify space quota")
-		return
-	} else if maxSpaces == 0 {
-		errpkg.WriteError(w, http.StatusForbidden, "quota_exceeded",
-			"Your account is not allowed to create spaces")
-		return
-	} else if maxSpaces > 0 {
-		currentCount, err := h.Service.CountSpacesByOwner(r.Context(), user.UserID)
-		if err != nil {
-			slog.Warn("create space: failed to count owned spaces",
-				"user_id", user.UserID.String(), "error", err)
-			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to verify space quota")
-			return
-		} else if currentCount >= maxSpaces {
-			errpkg.WriteError(w, http.StatusForbidden, "quota_exceeded",
-				"You have reached the maximum number of spaces you can create")
-			return
-		}
-	}
+	// §26 / Section 03 quota enforcement lives inside the creation
+	// transaction (CreateSpaceWithOwner, enforceQuota=true): the per-creator
+	// advisory lock plus in-transaction grant/count reads close the
+	// check-then-insert race an outside pre-check cannot, and
+	// errpkg.ErrQuotaExceeded surfaces here as 403 quota_exceeded through
+	// handleServiceError.
 
 	var spaceTypeID pgtype.UUID
 	if err := spaceTypeID.Scan(req.SpaceTypeID); err != nil {
@@ -1123,7 +1103,7 @@ func (h *Handlers) CreateSpace(w http.ResponseWriter, r *http.Request) {
 		JoiningPerm:    axes.Joining,
 		Status:         StatusActive,
 		FederateOptOut: req.FederateOptOut,
-	}, user.UserID, parentSpaceUUIDs)
+	}, user.UserID, parentSpaceUUIDs, true)
 	if err != nil {
 		handleServiceError(w, err)
 		return

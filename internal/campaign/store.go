@@ -501,3 +501,108 @@ func campaignNameFromPrompt(prompt string) string {
 
 	return string(runes[:80])
 }
+
+// Review decision vocabulary for DecideHITLReviewAndSync.
+const (
+	ReviewDecisionApproved = "approved"
+	ReviewDecisionRejected = "rejected"
+)
+
+// DecideHITLReviewAndSync commits a non-studio HITL review decision and the
+// linked campaign item advancement in a single database transaction (§104
+// external campaigns spec §8.1 — transactional coupling). A transient failure
+// anywhere in the composition aborts the decision itself: the review stays
+// pending and the moderator can retry, so there is no window in which the
+// review is decided but the item never advances. Reviews with no linked
+// campaign item commit the decision alone — the item lookup no-ops.
+func (s *Store) DecideHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID, decision string, reason *string) error {
+	return db.WithTx(ctx, s.db.Writer, func(q *gen.Queries) error {
+		var rows int64
+		var err error
+
+		switch decision {
+		case ReviewDecisionApproved:
+			rows, err = q.ApproveHITLReview(ctx, gen.ApproveHITLReviewParams{
+				ReviewerID: reviewerID,
+				ID:         reviewID,
+			})
+		case ReviewDecisionRejected:
+			rows, err = q.RejectHITLReview(ctx, gen.RejectHITLReviewParams{
+				ReviewerID: reviewerID,
+				Reason:     reason,
+				ID:         reviewID,
+			})
+		default:
+			return fmt.Errorf("campaign: unknown review decision %q", decision)
+		}
+		if err != nil {
+			return fmt.Errorf("campaign: committing review decision: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("campaign: review not found or already processed: %w", pgx.ErrNoRows)
+		}
+
+		item, err := q.GetContentCampaignItemByReviewID(ctx, reviewID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// No campaign linkage — the decision alone is the transaction.
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("campaign: find item by review: %w", err)
+		}
+
+		newStatus := ItemStatusPublished
+		if decision == ReviewDecisionRejected {
+			newStatus = ItemStatusRejected
+		}
+
+		// Guarded write: only an item still waiting on this review may
+		// advance. Zero rows (ErrNoRows) is a no-op — the item may have been
+		// cancelled or retried while the review was open, and a late decision
+		// must not regress the newer state.
+		if _, err := q.UpdateContentCampaignItemFromReview(ctx, gen.UpdateContentCampaignItemFromReviewParams{
+			ID:        item.ID,
+			NewStatus: newStatus,
+		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("campaign: sync item by review: %w", err)
+		}
+
+		return completeCampaignIfTerminalTx(ctx, q, item.CampaignID)
+	})
+}
+
+// completeCampaignIfTerminalTx is the transaction-scoped campaign completion
+// check: when every item has reached a terminal state the campaign
+// transitions generating → completed atomically. The conditional transition
+// protects against a concurrent cancel/failure having claimed the row first.
+func completeCampaignIfTerminalTx(ctx context.Context, q *gen.Queries, campaignID pgtype.UUID) error {
+	campaign, err := q.GetContentCampaign(ctx, campaignID)
+	if err != nil {
+		return fmt.Errorf("campaign: completion check read: %w", err)
+	}
+
+	if campaign.Status != CampaignStatusGenerating {
+		return nil
+	}
+
+	items, err := q.ListContentCampaignItemsByCampaign(ctx, campaignID)
+	if err != nil {
+		return fmt.Errorf("campaign: completion check items: %w", err)
+	}
+
+	for _, it := range items {
+		if !terminalItemStatuses[it.Status] {
+			return nil
+		}
+	}
+
+	if _, err := q.TransitionContentCampaignStatus(ctx, gen.TransitionContentCampaignStatusParams{
+		ID:             campaignID,
+		ExpectedStatus: CampaignStatusGenerating,
+		NewStatus:      CampaignStatusCompleted,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("campaign: complete transition: %w", err)
+	}
+
+	return nil
+}

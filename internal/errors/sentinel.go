@@ -63,6 +63,11 @@ var (
 	// ErrRateLimited indicates the caller exceeded a rate or quota limit.
 	ErrRateLimited = errors.New("rate_limited")
 
+	// ErrQuotaExceeded indicates a per-account creation quota rejected the
+	// write (e.g. max_spaces_creatable). Distinct from ErrRateLimited: quota
+	// is a standing account grant, not a time-windowed rate.
+	ErrQuotaExceeded = errors.New("quota_exceeded")
+
 	// ErrStatusDerived indicates the resource's status is owned by an
 	// external source of truth (e.g. a feature flag's rollout phase on a
 	// linked roadmap item) and cannot be changed directly.

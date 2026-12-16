@@ -429,39 +429,6 @@ func (s *Service) ListSpacesByOwner(ctx context.Context, userID pgtype.UUID, sea
 	return spaces, nil
 }
 
-// CountSpacesByOwner returns the number of spaces the user owns, for the
-// max_spaces_creatable quota check (Section 03, §26). Writer-bound (§103
-// validation-read consistency): the count enumerates the caller's own writes
-// and feeds the creation mutation decision, so chained provisioning against
-// a cap must not read a replica-lagged count and over-create. Neither quota
-// helper has read-only callers.
-func (s *Service) CountSpacesByOwner(ctx context.Context, userID pgtype.UUID) (int, error) {
-	count, err := s.write.CountSpacesByOwnerUser(ctx,
-		userID,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("counting spaces by owner: %w", err)
-	}
-
-	return int(count), nil
-}
-
-// GetUserMaxSpacesCreatable returns the most permissive max_spaces_creatable
-// from the user's group memberships. -1 = unlimited, 0 = none, N = capped.
-// Writer-bound alongside CountSpacesByOwner — the two values are compared in
-// the same validation decision and both are read only on creation paths.
-func (s *Service) GetUserMaxSpacesCreatable(ctx context.Context, userID pgtype.UUID) (int, error) {
-	max, err := s.write.GetUserMaxSpacesCreatable(ctx,
-
-		userID,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("getting max_spaces_creatable: %w", err)
-	}
-
-	return int(max), nil
-}
-
 // ListPublicByMemberUser returns the PUBLIC, active spaces the given user is
 // a member of, paginated. Powers the public profile Spaces tab — excludes
 // members-only/private and non-active spaces.
@@ -935,10 +902,54 @@ func (s *Service) CreateSpace(ctx context.Context, params gen.CreateSpaceParams)
 	return space, nil
 }
 
+// enforceSpaceCreationQuota is the transactional quota gate. The advisory
+// lock must be acquired before counting: it serializes concurrent creation
+// transactions for the same creator, so a racing transaction either waits
+// for the winner's insert to commit (and then counts it) or reads a state
+// the winner never committed. Grant/count lookup failures fail closed —
+// a quota lookup error must never bypass the cap (BUG-012). -1 is unlimited,
+// 0 means the account holds no creation grant at all.
+func enforceSpaceCreationQuota(ctx context.Context, q *gen.Queries, creatorUserID pgtype.UUID) error {
+	if err := q.LockSpaceCreationQuota(ctx, creatorUserID.String()); err != nil {
+		return fmt.Errorf("locking space creation quota: %w", err)
+	}
+
+	maxSpaces, err := q.GetUserMaxSpacesCreatable(ctx, creatorUserID)
+	if err != nil {
+		return fmt.Errorf("loading max_spaces_creatable quota: %w", err)
+	}
+
+	if maxSpaces == 0 {
+		return fmt.Errorf("%w: account is not allowed to create spaces", errpkg.ErrQuotaExceeded)
+	}
+
+	if maxSpaces > 0 {
+		count, err := q.CountSpacesByOwnerUser(ctx, creatorUserID)
+		if err != nil {
+			return fmt.Errorf("counting owned spaces for quota: %w", err)
+		}
+
+		if int(count) >= int(maxSpaces) {
+			return fmt.Errorf("%w: maximum number of creatable spaces reached", errpkg.ErrQuotaExceeded)
+		}
+	}
+
+	return nil
+}
+
 // CreateSpaceWithOwner creates a space, adds the creator as owner, increments
 // the member count, and links any primary parent spaces — all in a single
 // transaction (BUG-001). If any step fails the entire operation rolls back,
 // preventing orphaned spaces without owners.
+//
+// When enforceQuota is true the max_spaces_creatable grant is enforced
+// inside the transaction: a per-creator advisory lock serializes concurrent
+// creation attempts and the grant/count reads run against the transaction's
+// own consistent view, closing the check-then-insert race an outside
+// pre-check can never close (§103 validation-read consistency amendment).
+// Operator-facing paths (REST route, agent lane) must opt in; system
+// provisioning paths (the attraction seeder's service identity) hold no
+// quota grant and must pass false.
 //
 // Ref: sections/05-geo-first-space-system.md lines 198-224 (moderator
 // assignment requires creator ownership).
@@ -947,6 +958,7 @@ func (s *Service) CreateSpaceWithOwner(
 	params gen.CreateSpaceParams,
 	creatorUserID pgtype.UUID,
 	parentSpaceIDs []pgtype.UUID,
+	enforceQuota bool,
 ) (gen.CreateSpaceRow, error) {
 	params.Slug = slugify(params.Slug)
 	s.coerceWikiOnlyAxes(ctx, &params)
@@ -958,6 +970,12 @@ func (s *Service) CreateSpaceWithOwner(
 	params.CreatorUserID = creatorUserID
 
 	space, err := db.WithTxResult(ctx, s.db.Writer, func(q *gen.Queries) (gen.CreateSpaceRow, error) {
+		if enforceQuota {
+			if err := enforceSpaceCreationQuota(ctx, q, creatorUserID); err != nil {
+				return gen.CreateSpaceRow{}, err
+			}
+		}
+
 		if err := checkSpaceSlugAvailable(ctx, q, params.Slug); err != nil {
 			return gen.CreateSpaceRow{}, err
 		}

@@ -115,7 +115,7 @@ func TestWikiOnlyType_Gating(t *testing.T) {
 		CommentingPerm: PermOpen,
 		JoiningPerm:    JoiningOpen,
 		Status:         "active",
-	}, creatorID, nil)
+	}, creatorID, nil, false)
 	if err != nil {
 		t.Fatalf("create space: %v", err)
 	}
@@ -381,7 +381,7 @@ func TestAttractionP131ParentLinking(t *testing.T) {
 			Visibility:  VisibilityPublic,
 			PostingPerm: PermAdmins,
 			Status:      "active",
-		}, creatorID, parents)
+		}, creatorID, parents, false)
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
 		}

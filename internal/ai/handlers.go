@@ -70,12 +70,14 @@ type StudioReviewHook interface {
 	OnStudioReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
 }
 
-// CampaignReviewHook synchronizes externally linked campaign items after a
-// non-studio ai_hitl_reviews decision commits. It is best-effort metadata
-// maintenance and must never fail the human review act.
+// CampaignReviewHook commits a non-studio ai_hitl_reviews decision and the
+// linked campaign item advancement atomically (external campaigns spec §8.1
+// transactional coupling). The composition owns the review decision write
+// itself: a sync failure aborts the decision, so a transient error leaves
+// the review pending for retry instead of stranding the item.
 type CampaignReviewHook interface {
-	OnHITLReviewApproved(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
-	OnHITLReviewRejected(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+	ApproveHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID) error
+	RejectHITLReviewAndSync(ctx context.Context, reviewID, reviewerID pgtype.UUID, reason string) error
 }
 
 // DraftPublishHook publishes the target of a non-studio ai_hitl_reviews row
@@ -2102,17 +2104,23 @@ func (h *Handlers) HandleApproveHITL(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := ApproveReview(r.Context(), h.Store, reviewID, user.UserID); err != nil {
+	// Non-studio reviews decide through the transactional campaign
+	// composition when it is wired: the decision, the guarded item
+	// advancement, and the completion check commit atomically (spec §8.1).
+	// Studio reviews keep the plain decision here — their lifecycle is
+	// already gated pre-commit by the studio hook above.
+	if review.Source != HITLSourceStudio && h.CampaignReviewHook != nil {
+		if err := h.CampaignReviewHook.ApproveHITLReviewAndSync(r.Context(), reviewID, user.UserID); err != nil {
+			slog.Error("approving HITL review", "error", err)
+			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
+
+			return
+		}
+	} else if err := ApproveReview(r.Context(), h.Store, reviewID, user.UserID); err != nil {
 		slog.Error("approving HITL review", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
 
 		return
-	}
-
-	if review.Source != HITLSourceStudio && h.CampaignReviewHook != nil {
-		if err := h.CampaignReviewHook.OnHITLReviewApproved(r.Context(), reviewID, user.UserID); err != nil {
-			slog.Warn("campaign review approve sync failed", "review_id", reviewID, "error", err)
-		}
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"status": "approved"}})
@@ -2151,6 +2159,15 @@ func (h *Handlers) HandleRejectHITL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// RejectReview has always required a non-empty reason for every path;
+	// the transactional campaign composition does not repeat that validation,
+	// so enforce it here before either branch.
+	if input.Reason == "" {
+		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
+
+		return
+	}
+
 	// For studio-sourced reviews, run the studio hook first and only commit
 	// the review status if the hook succeeds (BUG-004).
 	if review.Source == HITLSourceStudio && h.StudioReviewHook != nil {
@@ -2162,17 +2179,18 @@ func (h *Handlers) HandleRejectHITL(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := RejectReview(r.Context(), h.Store, reviewID, user.UserID, input.Reason); err != nil {
+	if review.Source != HITLSourceStudio && h.CampaignReviewHook != nil {
+		if err := h.CampaignReviewHook.RejectHITLReviewAndSync(r.Context(), reviewID, user.UserID, input.Reason); err != nil {
+			slog.Error("rejecting HITL review", "error", err)
+			errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
+
+			return
+		}
+	} else if err := RejectReview(r.Context(), h.Store, reviewID, user.UserID, input.Reason); err != nil {
 		slog.Error("rejecting HITL review", "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
 
 		return
-	}
-
-	if review.Source != HITLSourceStudio && h.CampaignReviewHook != nil {
-		if err := h.CampaignReviewHook.OnHITLReviewRejected(r.Context(), reviewID, user.UserID); err != nil {
-			slog.Warn("campaign review reject sync failed", "review_id", reviewID, "error", err)
-		}
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"status": "rejected"}})
