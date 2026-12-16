@@ -2163,7 +2163,7 @@ func (h *Handlers) HandleRejectHITL(w http.ResponseWriter, r *http.Request) {
 	// the transactional campaign composition does not repeat that validation,
 	// so enforce it here before either branch.
 	if input.Reason == "" {
-		errpkg.WriteError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred")
+		errpkg.WriteError(w, http.StatusBadRequest, "validation_error", "rejection reason is required")
 
 		return
 	}

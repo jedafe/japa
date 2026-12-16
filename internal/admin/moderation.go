@@ -1630,12 +1630,15 @@ func (h *Handlers) ModerateItem(w http.ResponseWriter, r *http.Request) {
 	// for an ai_hitl_reviews ID and would fail the request.
 	handled, hookErr := h.handleStudioReview(ctx, rid, user.UserID, input.Action, input.Reason)
 	if hookErr != nil {
-		// Fail closed (BUG-004): the studio hook ran before the review status
-		// was committed, so the review stays pending and the reviewer sees
-		// why the publish/reject step failed.
-		slog.Error("moderation: studio hook failed", "item_id", id, "action", input.Action, "error", hookErr)
-		errpkg.WriteError(w, http.StatusBadGateway, "studio_hook_failed",
-			fmt.Sprintf("The studio %s step failed: %v. The review status has not been changed", input.Action, hookErr))
+		// Fail closed (BUG-004): the hook/composition ran before the review
+		// status was committed, so the review stays pending and the reviewer
+		// sees why the publish/reject step failed. The framing stays neutral —
+		// handleStudioReview also dispatches non-studio ai_hitl_reviews rows,
+		// whose failures are publish-hook or campaign-composition errors, not
+		// studio errors.
+		slog.Error("moderation: review hook failed", "item_id", id, "action", input.Action, "error", hookErr)
+		errpkg.WriteError(w, http.StatusBadGateway, "review_hook_failed",
+			fmt.Sprintf("The review %s step failed: %v. The review status has not been changed", input.Action, hookErr))
 
 		return
 	}
