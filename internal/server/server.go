@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jedafe/japa/internal/brand"
-	"github.com/jedafe/japa/internal/buymeacoffee"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,6 +16,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/jedafe/japa/internal/brand"
+	"github.com/jedafe/japa/internal/buymeacoffee"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/hibiken/asynq"
@@ -93,6 +94,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/curator"
 	"github.com/jedafe/japa/internal/intelligence/dedup"
 	"github.com/jedafe/japa/internal/intelligence/events"
+	"github.com/jedafe/japa/internal/intelligence/extractassist"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	intel_fetcher "github.com/jedafe/japa/internal/intelligence/fetcher"
@@ -3413,7 +3415,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// source content skips the LLM call (24hr TTL, cataloged key).
 		extractor.WithCache(vkClient.Redis()),
 	)
-	intelExtractorAdapter := &intelExtractorPortAdapter{ext: intelExtractor}
+	intelExtractionAssessor := extractassist.NewAssessor(aiDispatcher, settingsService, vkClient.Redis())
+	intelExtractorAdapter := &intelExtractorPortAdapter{ext: intelExtractor, assist: intelExtractionAssessor, usage: intelAIUsage}
 
 	// Resolve the fallback author ID for intelligence promoters. The
 	// intel.default_persona_id system setting points to an AI persona whose

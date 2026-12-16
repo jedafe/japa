@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/curator"
+	"github.com/jedafe/japa/internal/intelligence/extractassist"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/promoter"
@@ -146,7 +147,9 @@ func (g *intelMeteredAIGateway) ChatWithTools(ctx context.Context, category stri
 // by entityType from the schemas registry; the worker derives entityType
 // from the source's category via schemas.CategoryToEntityType.
 type intelExtractorPortAdapter struct {
-	ext *extractor.Extractor
+	ext    *extractor.Extractor
+	assist *extractassist.Assessor
+	usage  *intelUsageRecorder
 }
 
 // Extract calls the underlying extractor with the schema for the given
@@ -192,7 +195,20 @@ func (a *intelExtractorPortAdapter) Extract(ctx context.Context, entityType, sou
 		return nil, err
 	}
 
-	return a.recordsToResults(sourceURL, result.Records)
+	return a.recordsToResultsWithAssist(ctx, schema, sourceURL, sourceText, result.Records)
+}
+
+// WithExtractionAssistBudget attaches one per-document assessment budget to
+// the worker context. A mixed source can run several entity-type extraction
+// passes; without a shared budget each pass would receive the configured
+// record cap independently. The method is deliberately optional at the worker
+// port level so test adapters do not need to implement it.
+func (a *intelExtractorPortAdapter) WithExtractionAssistBudget(ctx context.Context) context.Context {
+	if a.assist == nil || extractassist.AssessmentBudgetFromContext(ctx) != nil {
+		return ctx
+	}
+
+	return extractassist.WithAssessmentBudget(ctx, extractassist.NewAssessmentBudget())
 }
 
 // SupportsPrompt reports whether the extractor has a prompt template
@@ -632,6 +648,97 @@ func parseClassifierVerdict(text string) (bool, error) {
 	}
 
 	return false, fmt.Errorf("intel: unparseable classifier response: %q", cleaned)
+}
+
+// recordsToResultsWithAssist converts LLM-extracted records and then applies
+// the optional System One extraction-assist pilot. Assist is deliberately
+// fail-open: a typed-provider failure logs and leaves that record exactly as
+// the extraction provider produced it. Rule-based and deterministic
+// extractions bypass this method because they are not LLM output.
+func (a *intelExtractorPortAdapter) recordsToResultsWithAssist(ctx context.Context, schema schemas.EntitySchema, sourceURL, sourceText string, records []extractor.Extraction) ([]worker.IntelExtractResult, error) {
+	results, err := a.recordsToResults(sourceURL, records)
+	if err != nil || a.assist == nil || !a.assist.Enabled(ctx) {
+		return results, err
+	}
+
+	maxRecords := a.assist.MaxRecords(ctx)
+	budget := extractassist.AssessmentBudgetFromContext(ctx)
+	assessedInPass := 0
+
+	for i := range results {
+		if !acquireExtractionAssistSlot(budget, maxRecords, assessedInPass) {
+			break
+		}
+
+		outcome, assessErr := a.assist.Assess(ctx, schema, sourceURL, sourceText, records[i])
+		if assessErr != nil {
+			slog.Warn("intel: extraction assist failed, using baseline extraction", "entity_type", schema.EntityType, "record_index", i, "error", assessErr)
+			// A typed-provider outage must not multiply worker latency or spend by
+			// the per-document record cap. Later records keep baseline behavior;
+			// the next document/crawl gets its own opportunity.
+			break
+		}
+
+		if !outcome.Assessed {
+			// Records with no non-null evidence-bearing fields cost no typed
+			// judgment and do not consume the per-document assessment budget.
+			if budget != nil {
+				budget.Release()
+			}
+
+			continue
+		}
+
+		assessedInPass++
+
+		if err := a.applyExtractionAssistOutcome(ctx, schema, i, outcome, &results[i]); err != nil {
+			return nil, err
+		}
+	}
+
+	return results, nil
+}
+
+// acquireExtractionAssistSlot consumes one shared per-document slot when the
+// worker attached a budget. Without that context (direct/tests), the per-pass
+// fallback compares the number of records already assessed in this pass.
+func acquireExtractionAssistSlot(budget *extractassist.AssessmentBudget, maxRecords, assessedInPass int) bool {
+	if budget != nil {
+		return budget.TryAcquire(maxRecords)
+	}
+
+	return assessedInPass < maxRecords
+}
+
+// applyExtractionAssistOutcome meters and copies one successful assessment
+// into its extraction result. Values and evidence remain untouched; only
+// confidence, routing metadata, and diagnostics change.
+func (a *intelExtractorPortAdapter) applyExtractionAssistOutcome(ctx context.Context, schema schemas.EntitySchema, index int, outcome extractassist.Outcome, result *worker.IntelExtractResult) error {
+	if outcome.Assessment != nil && !outcome.Assessment.CacheHit && a.usage != nil {
+		usage := outcome.Assessment.Usage.TokenUsage()
+		a.usage.recordTypeSafeSystemOne(ctx, "intel_extraction_assist", outcome.Assessment.Provider, outcome.Assessment.Model, outcome.Assessment.ProviderRef, usage)
+	}
+
+	raw, marshalErr := json.Marshal(outcome.Extraction)
+	if marshalErr != nil {
+		return fmt.Errorf("intel: marshal assisted record %d: %w", index, marshalErr)
+	}
+
+	result.RawExtraction = raw
+	result.ConfidenceOverall = outcome.ConfidenceOverall
+	result.RequiresReview = outcome.RequiresReview
+	result.ReviewReason = strings.Join(outcome.ReviewReasons, ",")
+
+	confidenceBlob, evidenceBlob, diagnosticErr := outcome.DiagnosticBlobs()
+	if diagnosticErr != nil {
+		slog.Warn("intel: extraction assist diagnostics failed", "entity_type", schema.EntityType, "record_index", index, "error", diagnosticErr)
+		return nil
+	}
+
+	result.Confidence = confidenceBlob
+	result.Evidence = evidenceBlob
+
+	return nil
 }
 
 // recordsToResults converts validated extractor records into the worker's

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hibiken/asynq"
@@ -619,5 +621,234 @@ func TestIntelRelevanceCall_VerdictFailOpen(t *testing.T) {
 	rc := &intelRelevanceCall{ch: sources.Channel{}}
 	if got := rc.verdict(t.Context(), relevance.ItemInput{Title: "x"}, "test"); got != relevance.VerdictOnTopic {
 		t.Fatalf("verdict on error = %v, want on_topic (fail-open)", got)
+	}
+}
+
+const extractionAssistReviewReason = "support_contradicted:title"
+
+// assertJSONSemanticallyEqual compares JSONB values after database
+// canonicalization. jsonb does not preserve object key order or insignificant
+// whitespace, so byte equality is not the persistence contract.
+func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {
+	t.Helper()
+
+	var gotValue, wantValue any
+	if err := json.Unmarshal(got, &gotValue); err != nil {
+		t.Fatalf("%s: got invalid JSON %s: %v", label, got, err)
+	}
+
+	if err := json.Unmarshal(want, &wantValue); err != nil {
+		t.Fatalf("%s: fixture invalid JSON %s: %v", label, want, err)
+	}
+
+	if !reflect.DeepEqual(gotValue, wantValue) {
+		t.Errorf("%s = %s, want semantically %s", label, got, want)
+	}
+}
+
+// TestHandleIntelExtract_ExtractionAssistReview covers the worker-side
+// routing contract for System One extraction assist: the row is persisted
+// with diagnostics, parked in review_required, audited, and not enqueued to
+// dedup. Gated on JC_TEST_DATABASE_URL through wireIntelChannelDeps.
+func TestHandleIntelExtract_ExtractionAssistReview(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	setRelevanceGate(t, func(context.Context, relevance.ItemInput, sources.Channel, []string) (relevance.Verdict, error) {
+		return relevance.VerdictOnTopic, nil
+	})
+
+	src := mkIntelTestSource(t, srcStore, "assist-review-src", func(a *gen.CreateIntelSourceParams) {
+		a.Category = "scholarship"
+	})
+	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
+		a.CrawlMethod = "static"
+		a.Pipeline = "extract"
+		a.EntityTypes = []string{"scholarship"}
+	})
+
+	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID:    src.ID,
+		ChannelID:   ch.ID,
+		Url:         ch.EntryUrl,
+		HttpStatus:  200,
+		HttpHeaders: []byte(`{}`),
+		Body:        []byte("<html><body><article><h1>Scholarship page</h1><p>Example scholarship evidence.</p></article></body></html>"),
+		ContentHash: "assistreviewhash",
+	})
+	if err != nil {
+		t.Fatalf("create raw doc: %v", err)
+	}
+
+	diagnosticConfidence := []byte(`{"schema":"intel.systemone_extraction_assist/v1","requires_review":true}`)
+	diagnosticEvidence := []byte(`{"schema":"intel.systemone_extraction_assist/v1","fields":{}}`)
+	ext := &fakeIntelExtractor{results: []IntelExtractResult{
+		{
+			RawExtraction: marshalCuratedExtraction(t, map[string]any{
+				"title": "Example Scholarship",
+			}),
+			ConfidenceOverall: 0.25,
+			ExternalKey:       "assist-review-1",
+			Confidence:        diagnosticConfidence,
+			Evidence:          diagnosticEvidence,
+			RequiresReview:    true,
+			ReviewReason:      extractionAssistReviewReason,
+		},
+	}}
+
+	oldExt := intelExtractor
+	intelExtractor = ext
+
+	t.Cleanup(func() { intelExtractor = oldExt })
+
+	payload, _ := json.Marshal(intelExtractPayload{
+		Version:   intelPayloadVersion,
+		RawDocID:  rawDoc.ID.String(),
+		ChannelID: ch.ID.String(),
+	})
+
+	task := asynq.NewTask(TypeIntelExtract, payload)
+	if err := HandleIntelExtract(t.Context(), task); err != nil {
+		t.Fatalf("HandleIntelExtract: %v", err)
+	}
+
+	var (
+		status               string
+		confidence, evidence []byte
+	)
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT status, confidence, evidence FROM intel_records WHERE raw_document_id = $1 AND external_key = $2`,
+		rawDoc.ID, "assist-review-1").Scan(&status, &confidence, &evidence); err != nil {
+		t.Fatalf("load record: %v", err)
+	}
+
+	if status != "review_required" {
+		t.Errorf("status = %q, want review_required", status)
+	}
+
+	assertJSONSemanticallyEqual(t, "confidence diagnostic", confidence, diagnosticConfidence)
+	assertJSONSemanticallyEqual(t, "evidence diagnostic", evidence, diagnosticEvidence)
+
+	// A retry re-runs extraction but collides with the atomically routed row.
+	// The existing row wins and the machine audit entry is not duplicated.
+	if err := HandleIntelExtract(t.Context(), task); err != nil {
+		t.Fatalf("HandleIntelExtract retry: %v", err)
+	}
+
+	var routeLogCount int
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT count(*) FROM intel_review_log rl JOIN intel_records ir ON ir.id = rl.intel_record_id WHERE ir.raw_document_id = $1 AND ir.external_key = $2 AND rl.action = 'route_to_review'`,
+		rawDoc.ID, "assist-review-1").Scan(&routeLogCount); err != nil {
+		t.Fatalf("count review logs: %v", err)
+	}
+
+	if routeLogCount != 1 {
+		t.Fatalf("route_to_review logs = %d, want exactly 1 after retry", routeLogCount)
+	}
+
+	var (
+		action, note string
+		actorIsNull  bool
+	)
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT action, note, actor_user_id IS NULL FROM intel_review_log rl JOIN intel_records ir ON ir.id = rl.intel_record_id WHERE ir.raw_document_id = $1 AND ir.external_key = $2`,
+		rawDoc.ID, "assist-review-1").Scan(&action, &note, &actorIsNull); err != nil {
+		t.Fatalf("load review log: %v", err)
+	}
+
+	if action != "route_to_review" || !strings.Contains(note, "systemone extraction assessment: "+extractionAssistReviewReason) || !actorIsNull {
+		t.Errorf("review log action/note/actor_null = %q/%q/%v", action, note, actorIsNull)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 0 {
+		t.Errorf("dedup tasks = %d, want 0", n)
+	}
+}
+
+// TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence verifies that the
+// existing relevance gate keeps topicality precedence: even when extraction
+// assist requests review, an off-topic record stops as off_topic without a
+// machine review-routing audit entry or dedup enqueue.
+func TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	setRelevanceGate(t, func(context.Context, relevance.ItemInput, sources.Channel, []string) (relevance.Verdict, error) {
+		return relevance.VerdictOffTopic, nil
+	})
+
+	src := mkIntelTestSource(t, srcStore, "assist-offtopic-src", func(a *gen.CreateIntelSourceParams) {
+		a.Category = "scholarship"
+	})
+	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
+		a.CrawlMethod = "static"
+		a.Pipeline = "extract"
+		a.EntityTypes = []string{"scholarship"}
+	})
+
+	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID:    src.ID,
+		ChannelID:   ch.ID,
+		Url:         ch.EntryUrl,
+		HttpStatus:  200,
+		HttpHeaders: []byte(`{}`),
+		Body:        []byte("<html><body><article><h1>Scholarship page</h1><p>Example scholarship evidence.</p></article></body></html>"),
+		ContentHash: "assistofftopichash",
+	})
+	if err != nil {
+		t.Fatalf("create raw doc: %v", err)
+	}
+
+	ext := &fakeIntelExtractor{results: []IntelExtractResult{
+		{
+			RawExtraction: marshalCuratedExtraction(t, map[string]any{
+				"title": "Example Scholarship",
+			}),
+			ConfidenceOverall: 0.25,
+			ExternalKey:       "assist-offtopic-1",
+			Confidence:        []byte(`{"schema":"intel.systemone_extraction_assist/v1","requires_review":true}`),
+			Evidence:          []byte(`{"schema":"intel.systemone_extraction_assist/v1","fields":{}}`),
+			RequiresReview:    true,
+			ReviewReason:      extractionAssistReviewReason,
+		},
+	}}
+
+	oldExt := intelExtractor
+	intelExtractor = ext
+
+	t.Cleanup(func() { intelExtractor = oldExt })
+
+	payload, _ := json.Marshal(intelExtractPayload{
+		Version:   intelPayloadVersion,
+		RawDocID:  rawDoc.ID.String(),
+		ChannelID: ch.ID.String(),
+	})
+
+	if err := HandleIntelExtract(t.Context(), asynq.NewTask(TypeIntelExtract, payload)); err != nil {
+		t.Fatalf("HandleIntelExtract: %v", err)
+	}
+
+	var status string
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT status FROM intel_records WHERE raw_document_id = $1 AND external_key = $2`,
+		rawDoc.ID, "assist-offtopic-1").Scan(&status); err != nil {
+		t.Fatalf("load record: %v", err)
+	}
+
+	if status != "off_topic" {
+		t.Errorf("status = %q, want off_topic", status)
+	}
+
+	var reviewLogCount int
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT count(*) FROM intel_review_log rl JOIN intel_records ir ON ir.id = rl.intel_record_id WHERE ir.raw_document_id = $1 AND ir.external_key = $2 AND rl.action = 'route_to_review'`,
+		rawDoc.ID, "assist-offtopic-1").Scan(&reviewLogCount); err != nil {
+		t.Fatalf("count review logs: %v", err)
+	}
+
+	if reviewLogCount != 0 {
+		t.Errorf("route_to_review logs = %d, want 0 for off-topic record", reviewLogCount)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 0 {
+		t.Errorf("dedup tasks = %d, want 0", n)
 	}
 }

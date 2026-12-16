@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/ai"
+	"github.com/jedafe/japa/internal/intelligence/extractassist"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/promoter"
 	"github.com/jedafe/japa/internal/intelligence/relevance"
@@ -64,6 +65,162 @@ func TestIntelExtractorPortAdapter_Extract_SingleRecord(t *testing.T) {
 
 	if results[0].ConfidenceOverall == 0 {
 		t.Errorf("expected non-zero confidence overall")
+	}
+}
+
+type extractionAssistTestDispatcher struct {
+	respond     func(req ai.SystemOneRequest) (ai.SystemOneResponse, error)
+	calls       int
+	lastRequest ai.SystemOneRequest
+}
+
+func (d *extractionAssistTestDispatcher) DispatchSystemOne(_ context.Context, _ string, req ai.SystemOneRequest) (ai.SystemOneResponse, error) {
+	d.calls++
+	d.lastRequest = req
+
+	if d.respond != nil {
+		return d.respond(req)
+	}
+
+	return ai.SystemOneResponse{}, errors.New("no extraction assist response configured")
+}
+
+func extractionAssistTestResponse(supportProbability float64) func(ai.SystemOneRequest) (ai.SystemOneResponse, error) {
+	return func(req ai.SystemOneRequest) (ai.SystemOneResponse, error) {
+		answers := make(map[string]ai.SystemOneAnswer, len(req.Questions))
+		for name, question := range req.Questions {
+			switch question.Type {
+			case ai.SystemOneQuestionTypeNoul:
+				probability := supportProbability
+				if name == "record_trustworthy" {
+					probability = 0.92
+				}
+
+				answers[name] = ai.SystemOneAnswer{Type: ai.SystemOneQuestionTypeNoul, Noul: &probability}
+			case ai.SystemOneQuestionTypeChoice:
+				probability := 0.91
+				answers[name] = ai.SystemOneAnswer{
+					Type:          ai.SystemOneQuestionTypeChoice,
+					Choice:        "online",
+					Confidence:    &probability,
+					Probabilities: map[string]float64{"online": probability},
+				}
+			}
+		}
+
+		return ai.SystemOneResponse{
+			Model:        "jev-extraction-test",
+			ProviderName: "typesafe-extraction-test",
+			ProviderRef:  "extract-assist-req",
+			Answers:      answers,
+			Usage:        ai.SystemOneUsage{InputTokens: 42, OutputTokens: 2, TotalTokens: 44},
+		}, nil
+	}
+}
+
+func extractionAssistTestSettings() relevanceAdapterSettings {
+	return relevanceAdapterSettings{
+		strings: map[string]string{"intel.extraction_assist_backend": "systemone"},
+		ints: map[string]int{
+			"intel.extraction_assist_timeout_ms":  1000,
+			"intel.extraction_assist_max_records": 3,
+			"intel.extraction_assist_max_fields":  8,
+		},
+		floats: map[string]float64{"intel.extraction_confidence_review": 0.50},
+	}
+}
+
+const (
+	extractionAssistSourceText = "Example Scholarship is open. Study mode is online."
+	extractionAssistLLMBody    = `{"title":{"value":"Example Scholarship","confidence":0.95,"evidence":"Example Scholarship is open"},"study_mode":{"value":"online","confidence":0.90,"evidence":"Study mode is online"}}`
+)
+
+//nolint:gocyclo // assertion-heavy extraction-assist adapter contract test.
+func TestIntelExtractorPortAdapter_SystemOneAssistRoutesReviewAndPersistsDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	gw := &staticGateway{content: extractionAssistLLMBody}
+	ext := extractor.NewExtractor(gw)
+	dispatcher := &extractionAssistTestDispatcher{respond: extractionAssistTestResponse(0.10)}
+	assessor := extractassist.NewAssessor(dispatcher, extractionAssistTestSettings(), nil)
+	usageStore := &relevanceUsageStoreFake{}
+	usage := &intelUsageRecorder{store: usageStore, costs: ai.NewCostEstimator(extractionAssistTestSettings())}
+	adapter := &intelExtractorPortAdapter{ext: ext, assist: assessor, usage: usage}
+
+	results, err := adapter.Extract(t.Context(), "scholarship", "https://example.org/scholarship", "html", extractionAssistSourceText)
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+
+	result := results[0]
+	if !result.RequiresReview {
+		t.Fatal("extraction assist did not request review")
+	}
+
+	if !strings.Contains(result.ReviewReason, "support_contradicted:title") {
+		t.Errorf("review reason = %q", result.ReviewReason)
+	}
+
+	var extracted map[string]struct {
+		Confidence float64 `json:"confidence"`
+	}
+	if err := json.Unmarshal(result.RawExtraction, &extracted); err != nil {
+		t.Fatalf("raw extraction JSON: %v", err)
+	}
+
+	if extracted["title"].Confidence != 0.25 {
+		t.Errorf("title confidence = %v, want 0.25", extracted["title"].Confidence)
+	}
+
+	if len(result.Confidence) == 0 || string(result.Confidence) == `{}` || len(result.Evidence) == 0 || string(result.Evidence) == `{}` {
+		t.Errorf("diagnostic blobs missing: confidence=%s evidence=%s", result.Confidence, result.Evidence)
+	}
+
+	if len(usageStore.rows) != 1 {
+		t.Fatalf("usage rows = %d, want 1", len(usageStore.rows))
+	}
+
+	row := usageStore.rows[0]
+	if row.taskType != "intel_extraction_assist" || row.provider != "typesafe-extraction-test" || row.model != "jev-extraction-test" || row.promptTokens != 42 || row.totalTokens != 44 {
+		t.Errorf("usage row = %+v", row)
+	}
+}
+
+func TestIntelExtractorPortAdapter_SystemOneAssistFailureIsFailOpen(t *testing.T) {
+	t.Parallel()
+
+	gw := &staticGateway{content: extractionAssistLLMBody}
+	ext := extractor.NewExtractor(gw)
+	dispatcher := &extractionAssistTestDispatcher{respond: func(ai.SystemOneRequest) (ai.SystemOneResponse, error) {
+		return ai.SystemOneResponse{}, errors.New("typed backend unavailable")
+	}}
+	assessor := extractassist.NewAssessor(dispatcher, extractionAssistTestSettings(), nil)
+	adapter := &intelExtractorPortAdapter{ext: ext, assist: assessor}
+
+	results, err := adapter.Extract(t.Context(), "scholarship", "https://example.org/scholarship", "html", extractionAssistSourceText)
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+
+	result := results[0]
+	if result.RequiresReview {
+		t.Fatalf("provider failure must not create review pressure: %q", result.ReviewReason)
+	}
+
+	if result.ConfidenceOverall != float32(0.925) {
+		t.Errorf("confidence overall = %v, want baseline 0.925", result.ConfidenceOverall)
+	}
+
+	if len(result.Confidence) != 0 || len(result.Evidence) != 0 {
+		t.Errorf("failed assist should not write diagnostics: confidence=%s evidence=%s", result.Confidence, result.Evidence)
 	}
 }
 
@@ -835,5 +992,116 @@ func TestIntelRelevanceClassifierAdapter_MalformedTypedAnswerFallsBackInAuto(t *
 
 	if judge.judgeCalls != 1 || generative.sendCalls != 1 {
 		t.Errorf("calls judge/generative = %d/%d, want 1/1", judge.judgeCalls, generative.sendCalls)
+	}
+}
+
+func TestIntelExtractorPortAdapter_SystemOneAssistBudgetSharedAcrossExtractionPasses(t *testing.T) {
+	t.Parallel()
+
+	body := `{"title":{"value":"Example Scholarship","confidence":0.95,"evidence":"Example Scholarship is open"},"study_mode":{"value":"online","confidence":0.90,"evidence":"Study mode is online"}}`
+	gw := &staticGateway{content: body}
+	ext := extractor.NewExtractor(gw)
+	dispatcher := &extractionAssistTestDispatcher{respond: extractionAssistTestResponse(0.10)}
+	settings := extractionAssistTestSettings()
+	settings.ints["intel.extraction_assist_max_records"] = 1
+	assessor := extractassist.NewAssessor(dispatcher, settings, nil)
+	adapter := &intelExtractorPortAdapter{ext: ext, assist: assessor}
+	ctx := adapter.WithExtractionAssistBudget(t.Context())
+
+	first, err := adapter.Extract(ctx, "scholarship", "https://example.org/scholarship", "html", extractionAssistSourceText)
+	if err != nil {
+		t.Fatalf("first Extract: %v", err)
+	}
+
+	second, err := adapter.Extract(ctx, "scholarship", "https://example.org/scholarship", "html", extractionAssistSourceText)
+	if err != nil {
+		t.Fatalf("second Extract: %v", err)
+	}
+
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("result lengths = %d/%d, want 1/1", len(first), len(second))
+	}
+
+	if !first[0].RequiresReview {
+		t.Error("first extraction pass did not consume the shared assessment slot")
+	}
+
+	if second[0].RequiresReview || len(second[0].Confidence) != 0 || len(second[0].Evidence) != 0 {
+		t.Error("second extraction pass exceeded the shared per-document budget")
+	}
+
+	if dispatcher.calls != 1 {
+		t.Errorf("dispatcher calls = %d, want 1 across both passes", dispatcher.calls)
+	}
+}
+
+func TestIntelExtractorPortAdapter_SystemOneAssistUnassessableRecordDoesNotConsumeCap(t *testing.T) {
+	t.Parallel()
+
+	body := `{"records":[{"title":null},{"title":{"value":"Example Scholarship","confidence":0.95,"evidence":"Example Scholarship is open"},"study_mode":{"value":"online","confidence":0.90,"evidence":"Study mode is online"}}]}`
+	gw := &staticGateway{content: body}
+	ext := extractor.NewExtractor(gw)
+	dispatcher := &extractionAssistTestDispatcher{respond: extractionAssistTestResponse(0.10)}
+	settings := extractionAssistTestSettings()
+	settings.ints["intel.extraction_assist_max_records"] = 1
+	assessor := extractassist.NewAssessor(dispatcher, settings, nil)
+	adapter := &intelExtractorPortAdapter{ext: ext, assist: assessor}
+	ctx := adapter.WithExtractionAssistBudget(t.Context())
+
+	results, err := adapter.Extract(ctx, "scholarship", "https://example.org/scholarship", "html", extractionAssistSourceText)
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+
+	if results[0].RequiresReview || len(results[0].Confidence) != 0 || len(results[0].Evidence) != 0 {
+		t.Error("empty first record unexpectedly consumed assessment")
+	}
+
+	if !results[1].RequiresReview {
+		t.Error("second assessable record did not receive the assessment slot")
+	}
+
+	if dispatcher.calls != 1 {
+		t.Errorf("dispatcher calls = %d, want 1 for the assessable record", dispatcher.calls)
+	}
+}
+
+func TestIntelExtractorPortAdapter_SystemOneAssistMaxRecordsLeavesAdditionalBaseline(t *testing.T) {
+	t.Parallel()
+
+	body := `{"records":[{"title":{"value":"Example Scholarship","confidence":0.95,"evidence":"Example Scholarship is open"},"study_mode":{"value":"online","confidence":0.90,"evidence":"Study mode is online"}},{"title":{"value":"Example Scholarship","confidence":0.95,"evidence":"Example Scholarship is open"},"study_mode":{"value":"online","confidence":0.90,"evidence":"Study mode is online"}}]}`
+	gw := &staticGateway{content: body}
+	ext := extractor.NewExtractor(gw)
+	dispatcher := &extractionAssistTestDispatcher{respond: extractionAssistTestResponse(0.10)}
+	settings := extractionAssistTestSettings()
+	settings.ints["intel.extraction_assist_max_records"] = 1
+	assessor := extractassist.NewAssessor(dispatcher, settings, nil)
+	usageStore := &relevanceUsageStoreFake{}
+	usage := &intelUsageRecorder{store: usageStore, costs: ai.NewCostEstimator(settings)}
+	adapter := &intelExtractorPortAdapter{ext: ext, assist: assessor, usage: usage}
+
+	results, err := adapter.Extract(t.Context(), "scholarship", "https://example.org/scholarship", "html", extractionAssistSourceText)
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+
+	if !results[0].RequiresReview || results[1].RequiresReview {
+		t.Errorf("review states = %v/%v, want assessed-first/baseline-second", results[0].RequiresReview, results[1].RequiresReview)
+	}
+
+	if len(results[1].Confidence) != 0 || len(results[1].Evidence) != 0 {
+		t.Error("second record unexpectedly carries assist diagnostics")
+	}
+
+	if len(usageStore.rows) != 1 {
+		t.Errorf("usage rows = %d, want 1", len(usageStore.rows))
 	}
 }

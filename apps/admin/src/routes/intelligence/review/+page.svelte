@@ -208,6 +208,18 @@
 		return jsonBlobToText(rec.confidence) || '—';
 	}
 
+	function decodeEvidence(rec: ReviewRecord): string {
+		return jsonBlobToText(rec.evidence) || '—';
+	}
+
+	function hasExtractionAssistDiagnostics(rec: ReviewRecord): boolean {
+		return (
+			typeof rec.confidence === 'object' &&
+			rec.confidence !== null &&
+			(rec.confidence as { schema?: unknown }).schema === 'intel.systemone_extraction_assist/v1'
+		);
+	}
+
 	// Map an intel entity_type to a Studio content_type. Most guide-like
 	// entities funnel into the generic "guide" content type; a few have
 	// dedicated Studio content types.
@@ -578,6 +590,12 @@
 			<div>
 				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.confidence_detail', 'Confidence Detail')}</p>
 				<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeConfidence(row)}</pre>
+			</div>
+		{/if}
+		{#if hasExtractionAssistDiagnostics(row)}
+			<div>
+				<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t('intel.evidence_detail', 'Evidence Assessment')}</p>
+				<pre class="mt-1 rounded-md border p-3 text-xs overflow-x-auto" style="border-color: var(--color-border); background: var(--color-surface); color: var(--color-foreground)">{decodeEvidence(row)}</pre>
 			</div>
 		{/if}
 	</div>

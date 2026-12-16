@@ -119,6 +119,13 @@ type intelExtractorPort interface {
 	SupportsPrompt(entityType string) bool
 }
 
+// intelExtractionAssistBudgeter is an optional production-adapter hook that
+// scopes extraction-assessment spend to the whole raw document rather than to
+// each entity-type pass. Test adapters are not required to implement it.
+type intelExtractionAssistBudgeter interface {
+	WithExtractionAssistBudget(ctx context.Context) context.Context
+}
+
 // IntelExtractResult mirrors the fields the worker persists from one record
 // of an extractor.ExtractResult. Exported so the server package can build port
 // adapters that satisfy intelExtractorPort from outside the worker package.
@@ -126,6 +133,19 @@ type IntelExtractResult struct {
 	RawExtraction     []byte
 	ConfidenceOverall float32
 	ExternalKey       string
+	// Confidence and Evidence carry the optional extraction-time System One
+	// diagnostic envelopes (specs/2026-12-16-intel-systemone-extraction-assist.md).
+	// They are empty for unassisted records and preserve the historical '{}'
+	// column behavior.
+	Confidence []byte
+	Evidence   []byte
+	// RequiresReview is the extraction-assist routing signal. When true the
+	// worker persists the row for inspection, marks it review_required, and
+	// stops before dedup so uncertain machine extraction cannot auto-publish
+	// or auto-reject. ReviewReason carries stable machine-readable flags for
+	// the review log.
+	RequiresReview bool
+	ReviewReason   string
 }
 
 // ErrIntelExtractionRetriesExhausted is the port-level sentinel returned by
@@ -1970,6 +1990,13 @@ func HandleIntelExtract(ctx context.Context, t *asynq.Task) error {
 
 	var lastEntityErr error
 
+	// The extraction assist cap is per raw document, not per entity type.
+	// Production adapters install a shared budget here; test/simple adapters
+	// that do not implement the optional hook keep their per-pass behavior.
+	if budgeted, ok := intelExtractor.(intelExtractionAssistBudgeter); ok {
+		ctx = budgeted.WithExtractionAssistBudget(ctx)
+	}
+
 	for _, entityType := range entityTypes {
 		// Curate-only entity types (article, event, dataset) have no LLM
 		// prompt template — a dispatch here means a curate/hybrid channel
@@ -2263,20 +2290,64 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 			continue
 		}
 
-		record, err := intelStores.CreateIntelRecord(ctx, gen.CreateIntelRecordParams{
+		confidence := result.Confidence
+		if len(confidence) == 0 {
+			confidence = []byte(`{}`)
+		}
+
+		evidence := result.Evidence
+		if len(evidence) == 0 {
+			evidence = []byte(`{}`)
+		}
+
+		// Extraction-assist review routing is atomic with record insertion.
+		// Because the relevance gate has topicality precedence, evaluate it
+		// before the transaction for assisted rows; ordinary rows keep the
+		// historical post-insert gate so duplicate recrawls do not pay an
+		// unnecessary classification cost.
+		assistReviewReason := ""
+		assistOffTopic := false
+		assistRelevanceChecked := false
+
+		if result.RequiresReview {
+			assistReviewReason = result.ReviewReason
+			if assistReviewReason == "" {
+				assistReviewReason = "unspecified"
+			}
+
+			if rel != nil {
+				assistOffTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
+				assistRelevanceChecked = true
+			}
+		}
+
+		createParams := gen.CreateIntelRecordParams{
 			SourceID:          sourceID,
 			RawDocumentID:     rawDocID,
 			EntityType:        entityType,
 			ExternalKey:       result.ExternalKey,
 			Extracted:         result.RawExtraction,
-			Confidence:        []byte(`{}`),
-			Evidence:          []byte(`{}`),
+			Confidence:        confidence,
+			Evidence:          evidence,
 			ConfidenceOverall: result.ConfidenceOverall,
 			GeoSpaceIds:       []pgtype.UUID{},
-		})
+		}
+
+		var record gen.IntelRecord
+
+		var err error
+		if result.RequiresReview {
+			record, err = intelCreateExtractionAssistRecord(ctx, createParams, assistOffTopic, assistReviewReason)
+		} else {
+			record, err = intelStores.CreateIntelRecord(ctx, createParams)
+		}
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				// Extraction-assist inserts either committed with their final
+				// topicality/review routing or rolled back completely. A duplicate
+				// therefore belongs to a completed attempt or an older persisted row;
+				// in both cases the existing record must win.
 				slog.Info("task:intel:extract: record already exists, skipping", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType)
 				continue
 			}
@@ -2287,16 +2358,41 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 		persisted++
 
 		// Relevance gate (Task 10): an off_topic verdict flips the row to
-		// 'off_topic' and stops the chain — no dedup/publish enqueue.
-		if rel != nil && rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic {
-			if uerr := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-				ID:     record.ID,
-				Status: "off_topic",
-			}); uerr != nil {
-				return persisted, fmt.Errorf("task:intel:extract: set off_topic status: %w", uerr)
+		// 'off_topic' and stops the chain — no dedup/publish enqueue. Assisted
+		// rows were evaluated before their insert transaction so topicality and
+		// review routing could commit atomically; ordinary rows keep the
+		// historical post-insert evaluation.
+		offTopic := false
+
+		if rel != nil {
+			if assistRelevanceChecked {
+				offTopic = assistOffTopic
+			} else {
+				offTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
+			}
+		}
+
+		if offTopic {
+			if !result.RequiresReview {
+				if uerr := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+					ID:     record.ID,
+					Status: "off_topic",
+				}); uerr != nil {
+					return persisted, fmt.Errorf("task:intel:extract: set off_topic status: %w", uerr)
+				}
 			}
 
 			slog.Info("task:intel:extract: record off-topic", "record_id", record.ID.String(), "index", i, "entity_type", entityType, "external_key", result.ExternalKey)
+
+			continue
+		}
+
+		// System One extraction assist (ADR-145): decisive evidence/enum
+		// contradictions park the row in review_required before dedup. The
+		// transition and audit entry committed with the insert transaction;
+		// reaching this branch means the row remained a topical candidate.
+		if result.RequiresReview {
+			slog.Info("task:intel:extract: extraction assist routed record to review", "record_id", record.ID.String(), "index", i, "entity_type", entityType, "external_key", result.ExternalKey, "reason", assistReviewReason)
 
 			continue
 		}
@@ -2314,6 +2410,65 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 	}
 
 	return persisted, nil
+}
+
+// intelCreateExtractionAssistRecord atomically inserts an assisted record
+// and its terminal pre-dedup routing. Off-topic rows commit directly as
+// off_topic; topical review candidates commit as review_required with the
+// machine-generated audit entry. Keeping all three writes in one transaction
+// means an asynq retry can never find a machine-owned row stranded in the
+// intermediate extracted state.
+func intelCreateExtractionAssistRecord(ctx context.Context, params gen.CreateIntelRecordParams, offTopic bool, reason string) (gen.IntelRecord, error) {
+	var record gen.IntelRecord
+
+	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		created, err := tx.CreateIntelRecord(ctx, params)
+		if err != nil {
+			return err
+		}
+
+		record = created
+
+		if offTopic {
+			return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+				ID:     record.ID,
+				Status: "off_topic",
+			})
+		}
+
+		return intelRouteExtractionAssistReviewTx(ctx, tx, record.ID, reason)
+	})
+	if err != nil {
+		return gen.IntelRecord{}, err
+	}
+
+	return record, nil
+}
+
+// intelRouteExtractionAssistReviewTx parks a newly inserted record in
+// review_required and writes the machine-generated audit entry in the caller's
+// transaction. A missed transition is impossible for the just-inserted row in
+// normal operation; treat it as an invariant violation and roll back rather
+// than commit a machine-owned row stranded in extracted state.
+func intelRouteExtractionAssistReviewTx(ctx context.Context, tx *stores.Store, recordID pgtype.UUID, reason string) error {
+	note := "systemone extraction assessment: " + reason
+
+	transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, "extracted", "review_required")
+	if err != nil {
+		return err
+	}
+
+	if !transitioned {
+		return fmt.Errorf("task:intel:extract: extraction assist review transition missed new record %s", recordID.String())
+	}
+
+	return tx.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
+		IntelRecordID: recordID,
+		ActorUserID:   pgtype.UUID{}, // NULL denotes a system-generated entry; see migration 000747.
+		Action:        "route_to_review",
+		FieldChanges:  []byte(`[]`),
+		Note:          &note,
+	})
 }
 
 // intelCreateReviewStub creates a stub intel_record in review_required when
