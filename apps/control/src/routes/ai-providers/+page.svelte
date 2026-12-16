@@ -281,7 +281,7 @@ const providerPresets: ProviderPreset[] = [
 		})
 	);
 
-	let paged = $derived(sorted.slice(page * pageSize, (page - 1) * pageSize));
+	let paged = $derived(sorted.slice((page - 1) * pageSize, page * pageSize));
 
 	const columns: DataTableColumn[] = [
 		{
