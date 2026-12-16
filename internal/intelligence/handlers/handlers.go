@@ -35,6 +35,7 @@ import (
 	"github.com/jedafe/japa/internal/reports"
 	"github.com/jedafe/japa/internal/scholarships"
 	"github.com/jedafe/japa/internal/tags"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // TaskIntelPromote is the Asynq task name the review-approve handler
@@ -272,7 +273,7 @@ func (h *Handlers) enqueueIntelPromote(ctx context.Context, recordID, reviewerUs
 		return fmt.Errorf("intel: marshal promote payload: %w", err)
 	}
 
-	if _, err := h.asynqClient.EnqueueContext(ctx, asynq.NewTask(TaskIntelPromote, payload)); err != nil {
+	if _, err := h.asynqClient.EnqueueContext(ctx, asynq.NewTask(TaskIntelPromote, payload), worker.TaskOpts(worker.TypeIntelPromote)...); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
 		return fmt.Errorf("intel: enqueue promote: %w", err)
 	}
 

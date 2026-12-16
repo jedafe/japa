@@ -179,6 +179,7 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("approve status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
 	}
+
 	if got := countPendingType(t, inspector, TaskIntelPromote); got != 1 {
 		t.Fatalf("pending promote tasks after approve = %d, want 1", got)
 	}
@@ -196,14 +197,17 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 	h.HandleReviewApprove(rr, authedReviewRequest(http.MethodPost, "/", "record_id", approveRec.ID.String(), `{}`, userID))
 	assertErrorCode(t, rr, http.StatusConflict, "invalid_record_state")
 
-	// Approved-but-unpublished records can explicitly requeue promotion.
+	// Approved-but-unpublished records can explicitly requeue promotion. While
+	// the first identical delivery is still pending, asynq uniqueness folds the
+	// operator retry into that delivery instead of double-promoting the record.
 	rr = httptest.NewRecorder()
 	h.HandleRequeuePromote(rr, authedReviewRequest(http.MethodPost, "/", "id", approveRec.ID.String(), `{}`, userID))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("requeue promote status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
 	}
-	if got := countPendingType(t, inspector, TaskIntelPromote); got != 2 {
-		t.Fatalf("pending promote tasks after requeue = %d, want 2", got)
+
+	if got := countPendingType(t, inspector, TaskIntelPromote); got != 1 {
+		t.Fatalf("pending promote tasks after requeue = %d, want 1 (duplicate folded by asynq uniqueness)", got)
 	}
 
 	// Reject transitions a separate review record and does not enqueue promote.
@@ -212,8 +216,9 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("reject status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
 	}
-	if got := countPendingType(t, inspector, TaskIntelPromote); got != 2 {
-		t.Fatalf("pending promote tasks after reject = %d, want unchanged 2", got)
+
+	if got := countPendingType(t, inspector, TaskIntelPromote); got != 1 {
+		t.Fatalf("pending promote tasks after reject = %d, want unchanged 1", got)
 	}
 
 	rejected, err := intelStore.GetIntelRecord(ctx, rejectRec.ID)

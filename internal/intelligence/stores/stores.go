@@ -490,6 +490,19 @@ func (s *Store) TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID,
 	return affected > 0, nil
 }
 
+// UpdateIntelRecordConfidence replaces the machine diagnostic confidence
+// envelope without touching canonical extraction values or freshness. Pipeline
+// routing uses it to annotate an existing System One assessment (for example
+// with a cross-source conflict marker); it must never be used to rewrite the
+// extraction itself.
+func (s *Store) UpdateIntelRecordConfidence(ctx context.Context, arg gen.UpdateIntelRecordConfidenceParams) error {
+	if err := s.queries.UpdateIntelRecordConfidence(ctx, arg); err != nil {
+		return fmt.Errorf("stores: update intel record confidence: %w", err)
+	}
+
+	return nil
+}
+
 // UpdateIntelRecordFreshness sets the freshness score of an intel record and
 // automatically transitions the status to 'stale' when the score drops to
 // 40 or below. The ID is stamped into the query params regardless of

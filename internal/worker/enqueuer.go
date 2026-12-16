@@ -72,6 +72,9 @@ func TaskOpts(taskType string) []asynq.Option {
 // shorter TTL via the task-level Unique call.
 var idempotentTasks = map[string]bool{
 	TypeIntelDedup:                      true, // extraction/curate pipeline edge — collapse duplicate record deductions for retry recovery
+	TypeIntelPublishGate:                true, // collapse duplicate automated routing decisions for the same record payload
+	TypeIntelPromote:                    true, // promotion fans out domain writes — collapse duplicate deliveries while pending
+	TypeIntelPostPublish:                true, // collapse duplicate index/event fan-out for the same projection payload
 	TypeEmailSend:                       true,
 	TypePushDelivery:                    true,
 	TypeScheduledPublish:                true,
@@ -112,7 +115,7 @@ func taskDefaults(taskType string) []asynq.Option {
 		ttl := 1 * time.Hour
 
 		switch taskType {
-		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission, TypeFormFireSubmissionTriggers, TypeIntelDedup:
+		case TypeScheduledPublish, TypeNewsletterSend, TypeDigestSendEmail, TypeAffiliateCreditCommission, TypeAffiliateCreditAuthorCommission, TypeFormFireSubmissionTriggers, TypeIntelDedup, TypeIntelPublishGate, TypeIntelPromote, TypeIntelPostPublish:
 			ttl = 24 * time.Hour
 		}
 

@@ -3047,6 +3047,24 @@ func (q *Queries) TransitionIntelRecordStatus(ctx context.Context, arg Transitio
 	return result.RowsAffected(), nil
 }
 
+const updateIntelRecordConfidence = `-- name: UpdateIntelRecordConfidence :exec
+UPDATE intel_records SET confidence = $2 WHERE id = $1
+`
+
+type UpdateIntelRecordConfidenceParams struct {
+	ID         pgtype.UUID     `json:"id"`
+	Confidence json.RawMessage `json:"confidence"`
+}
+
+// Updates the machine diagnostic confidence envelope without touching the
+// canonical extraction payload or freshness timestamp. Used when pipeline
+// routing adds reviewer-visible metadata (for example a cross-source
+// conflict marker) to an existing System One assessment envelope.
+func (q *Queries) UpdateIntelRecordConfidence(ctx context.Context, arg UpdateIntelRecordConfidenceParams) error {
+	_, err := q.db.Exec(ctx, updateIntelRecordConfidence, arg.ID, arg.Confidence)
+	return err
+}
+
 const updateIntelRecordExternalExtraction = `-- name: UpdateIntelRecordExternalExtraction :exec
 UPDATE intel_records
 SET extracted = $2,

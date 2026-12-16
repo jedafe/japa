@@ -217,6 +217,13 @@ UPDATE intel_records SET status = $2, last_verified_at = now() WHERE id = $1;
 -- the caller maps that to 409 invalid_record_state.
 UPDATE intel_records SET status = $2, last_verified_at = now() WHERE id = $1 AND status = $3;
 
+-- name: UpdateIntelRecordConfidence :exec
+-- Updates the machine diagnostic confidence envelope without touching the
+-- canonical extraction payload or freshness timestamp. Used when pipeline
+-- routing adds reviewer-visible metadata (for example a cross-source
+-- conflict marker) to an existing System One assessment envelope.
+UPDATE intel_records SET confidence = $2 WHERE id = $1;
+
 -- name: UpdateIntelRecordFreshness :exec
 UPDATE intel_records SET freshness_score = $2, status = CASE WHEN $2 <= 40 THEN 'stale' ELSE status END WHERE id = $1;
 

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2498,6 +2499,10 @@ func intelConfidenceWithCrossSourceConflict(confidence []byte) []byte {
 	}
 
 	payload["cross_source_conflict"] = true
+	// Cross-source conflict is decisive review pressure even when the typed
+	// assessment otherwise passed: the envelope must agree with the row's
+	// review_required routing instead of displaying "no review required".
+	payload["requires_review"] = true
 
 	reasons := make([]string, 0, 4)
 
@@ -3426,6 +3431,27 @@ func intelPersistOffTopicRecord(ctx context.Context, rawDoc gen.IntelRawDocument
 	return intelPersistInserted
 }
 
+// intelPreAutomationStatus reports whether a record is still in the part of
+// the extraction spine where dedup/publish-gate automation may act. Once a
+// row enters human review, approval, publication, rejection, staleness, or
+// topical death, stale duplicate tasks must leave its state alone.
+func intelPreAutomationStatus(status string) bool {
+	return status == "extracted" || status == "deduped"
+}
+
+// intelPromotableStatus reports whether a record may still enter promotion.
+// auto_published is the curated direct-promotion input state; approved is
+// the human-review input state. extracted/deduped cover the automated gate
+// path because the gate does not stamp an intermediate state before enqueue.
+func intelPromotableStatus(status string) bool {
+	switch status {
+	case "extracted", "deduped", "auto_published", "approved":
+		return true
+	default:
+		return false
+	}
+}
+
 // HandleIntelDedup checks (source_id, external_key) uniqueness and enqueues
 // publish_gate for the routing decision (Section 4, step 5).
 func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
@@ -3450,6 +3476,11 @@ func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
 	record, err := intelStores.GetIntelRecord(ctx, recordID)
 	if err != nil {
 		return fmt.Errorf("task:intel:dedup: get record: %w", err)
+	}
+
+	if !intelPreAutomationStatus(record.Status) {
+		slog.Info("task:intel:dedup: record no longer in pre-automation state, skipping", "record_id", p.RecordID, "status", record.Status)
+		return nil
 	}
 
 	result, err := intelDedupService.CheckForRecord(ctx, record.ID, record.SourceID, record.ExternalKey)
@@ -3478,16 +3509,24 @@ func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
 		ChannelID: p.ChannelID,
 	})
 	if payload != nil {
-		enqueueIntel(TypeIntelPublishGate, payload)
+		if err := enqueueIntelE(TypeIntelPublishGate, payload); err != nil {
+			return fmt.Errorf("task:intel:dedup: enqueue publish gate: %w", err)
+		}
 	}
 
 	return nil
 }
 
+// errIntelConflictTransitionLost is internal control flow for the conflict
+// transaction: another state transition won while we were routing the row, so
+// the retry must stop without writing a duplicate audit entry.
+var errIntelConflictTransitionLost = errors.New("intel: conflict transition lost to concurrent state change")
+
 // intelHandleCrossSourceConflict checks whether a different source already
-// claims the record's external_key. On conflict it routes the record to
-// review_required, writes a conflict review log, and returns handled=true so
-// the caller stops the chain.
+// claims the record's external_key. On conflict it atomically annotates the
+// diagnostic envelope, conditionally routes the record to review_required,
+// and writes exactly one conflict review log. A retry after the transaction
+// commits loses the conditional transition and becomes a no-op.
 func intelHandleCrossSourceConflict(ctx context.Context, recordID pgtype.UUID, record gen.IntelRecord) (bool, error) {
 	crossResult, err := intelDedupService.CheckAcrossSources(ctx, record.SourceID, record.ExternalKey)
 	if err != nil {
@@ -3500,22 +3539,43 @@ func intelHandleCrossSourceConflict(ctx context.Context, recordID pgtype.UUID, r
 
 	slog.Info("task:intel:dedup: cross-source conflict detected", "record_id", recordID.String(), "external_key", record.ExternalKey)
 
-	if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-		ID:     recordID,
-		Status: "review_required",
-	}); err != nil {
-		return false, fmt.Errorf("task:intel:dedup: set conflict review status: %w", err)
+	annotatedConfidence := intelConfidenceWithCrossSourceConflict(record.Confidence)
+	conflictNote := "cross-source conflict: same external_key from a different source"
+
+	err = intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, record.Status, "review_required")
+		if err != nil {
+			return err
+		}
+
+		if !transitioned {
+			return errIntelConflictTransitionLost
+		}
+
+		if !bytes.Equal(annotatedConfidence, record.Confidence) {
+			if err := tx.UpdateIntelRecordConfidence(ctx, gen.UpdateIntelRecordConfidenceParams{
+				ID:         recordID,
+				Confidence: annotatedConfidence,
+			}); err != nil {
+				return err
+			}
+		}
+
+		return tx.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
+			IntelRecordID: recordID,
+			ActorUserID:   pgtype.UUID{}, // system-generated, no human actor
+			Action:        "conflict_detected",
+			FieldChanges:  []byte(`[]`),
+			Note:          &conflictNote,
+		})
+	})
+	if errors.Is(err, errIntelConflictTransitionLost) {
+		slog.Info("task:intel:dedup: conflict routing already superseded, skipping duplicate write", "record_id", recordID.String())
+		return true, nil
 	}
 
-	conflictNote := "cross-source conflict: same external_key from a different source"
-	if err := intelStores.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
-		IntelRecordID: recordID,
-		ActorUserID:   pgtype.UUID{}, // system-generated, no human actor
-		Action:        "conflict_detected",
-		FieldChanges:  []byte(`[]`),
-		Note:          &conflictNote,
-	}); err != nil {
-		return false, fmt.Errorf("task:intel:dedup: write conflict review log: %w", err)
+	if err != nil {
+		return false, fmt.Errorf("task:intel:dedup: route conflict to review: %w", err)
 	}
 
 	return true, nil
@@ -3554,6 +3614,11 @@ func HandleIntelPublishGate(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("task:intel:publish_gate: get record: %w", err)
 	}
 
+	if !intelPreAutomationStatus(record.Status) {
+		slog.Info("task:intel:publish_gate: record no longer in pre-automation state, skipping", "record_id", p.RecordID, "status", record.Status)
+		return nil
+	}
+
 	// Resolve the source to get its trust_level for the gate decision.
 	source, err := intelStores.GetIntelSource(ctx, record.SourceID)
 	if err != nil {
@@ -3589,31 +3654,82 @@ func HandleIntelPublishGate(ctx context.Context, t *asynq.Task) error {
 			ChannelID: p.ChannelID,
 		})
 		if payload != nil {
-			enqueueIntel(TypeIntelPromote, payload)
+			if err := enqueueIntelE(TypeIntelPromote, payload); err != nil {
+				return fmt.Errorf("task:intel:publish_gate: enqueue promote: %w", err)
+			}
 		}
 	case services.GateReviewRequired:
 		slog.Info("task:intel:publish_gate: review-required", "record_id", p.RecordID, "confidence", record.ConfidenceOverall, "trust_level", source.TrustLevel)
 
-		if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     recordID,
-			Status: "review_required",
-		}); err != nil {
+		moved, err := intelStores.TransitionIntelRecordStatus(ctx, recordID, record.Status, "review_required")
+		if err != nil {
 			return fmt.Errorf("task:intel:publish_gate: set review status: %w", err)
+		}
+
+		if !moved {
+			slog.Info("task:intel:publish_gate: review transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
+			return nil
 		}
 		// Stop the chain — record is in the review queue for human action.
 	case services.GateReject:
 		slog.Info("task:intel:publish_gate: rejected", "record_id", p.RecordID, "confidence", record.ConfidenceOverall, "trust_level", source.TrustLevel)
 
 		// Stop the chain — record is rejected, no promotion.
-		if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     recordID,
-			Status: "rejected",
-		}); err != nil {
+		moved, err := intelStores.TransitionIntelRecordStatus(ctx, recordID, record.Status, "rejected")
+		if err != nil {
 			return fmt.Errorf("task:intel:publish_gate: set reject status: %w", err)
+		}
+
+		if !moved {
+			slog.Info("task:intel:publish_gate: reject transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
 		}
 	}
 
 	return nil
+}
+
+// errIntelReviewTransitionLost is internal control flow for promote-time
+// review routing: the row's state changed after the task loaded it, so the
+// stale delivery must stop instead of overwriting the winning transition.
+var errIntelReviewTransitionLost = errors.New("intel: review transition lost to concurrent state change")
+
+// intelRoutePromoteRecordToReview atomically moves a promotable row to
+// review_required and optionally writes the machine route_to_review audit
+// entry. The transition is conditional on the status read at task start; a
+// retry or concurrent human action that already changed the row returns
+// routed=false rather than clobbering it or duplicating the audit entry.
+func intelRoutePromoteRecordToReview(ctx context.Context, recordID pgtype.UUID, expectedStatus, note string, writeLog bool) (bool, error) {
+	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, expectedStatus, "review_required")
+		if err != nil {
+			return err
+		}
+
+		if !transitioned {
+			return errIntelReviewTransitionLost
+		}
+
+		if !writeLog {
+			return nil
+		}
+
+		return tx.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
+			IntelRecordID: recordID,
+			ActorUserID:   pgtype.UUID{}, // system-generated, no human actor
+			Action:        "route_to_review",
+			FieldChanges:  []byte(`[]`),
+			Note:          &note,
+		})
+	})
+	if errors.Is(err, errIntelReviewTransitionLost) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // HandleIntelPromote maps the intel_record to its domain projection
@@ -3646,6 +3762,11 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("task:intel:promote: load record: %w", err)
 	}
 
+	if !intelPromotableStatus(record.Status) {
+		slog.Info("task:intel:promote: record not in promotable state, skipping", "record_id", p.RecordID, "status", record.Status)
+		return nil
+	}
+
 	// Refuse to promote a record whose extraction carries no field values
 	// (empty {} stubs and all-null skeletons). Promoters fall back to the
 	// source name as title, so an empty record would publish a content row
@@ -3654,22 +3775,15 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 	if !schemas.HasExtractedValues(record.Extracted) {
 		slog.Warn("task:intel:promote: record has no extracted values, routing to review", "record_id", p.RecordID, "entity_type", record.EntityType)
 
-		if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     recordID,
-			Status: "review_required",
-		}); err != nil {
-			return fmt.Errorf("task:intel:promote: set review status: %w", err)
+		note := "promote refused: record has no extracted field values — edit the extraction or reject the record"
+
+		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, note, true)
+		if rerr != nil {
+			return fmt.Errorf("task:intel:promote: route empty record to review: %w", rerr)
 		}
 
-		note := "promote refused: record has no extracted field values — edit the extraction or reject the record"
-		if lerr := intelStores.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
-			IntelRecordID: recordID,
-			ActorUserID:   pgtype.UUID{}, // system-generated, no human actor
-			Action:        "route_to_review",
-			FieldChanges:  []byte(`[]`),
-			Note:          &note,
-		}); lerr != nil {
-			return fmt.Errorf("task:intel:promote: write empty-record log: %w", lerr)
+		if !routed {
+			slog.Info("task:intel:promote: empty-record review transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
 		}
 
 		return nil
@@ -3681,11 +3795,13 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 	if !intelDomainEnabled(ctx, record.EntityType) {
 		slog.Info("task:intel:promote: domain disabled, routing to review", "record_id", p.RecordID, "entity_type", record.EntityType)
 
-		if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     recordID,
-			Status: "review_required",
-		}); err != nil {
-			return fmt.Errorf("task:intel:promote: set review status: %w", err)
+		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, "", false)
+		if rerr != nil {
+			return fmt.Errorf("task:intel:promote: route disabled-domain record to review: %w", rerr)
+		}
+
+		if !routed {
+			slog.Info("task:intel:promote: disabled-domain review transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
 		}
 
 		return nil
@@ -3695,11 +3811,13 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 	if !ok {
 		slog.Warn("task:intel:promote: no promoter registered for entity type, routing to review", "record_id", p.RecordID, "entity_type", record.EntityType)
 
-		if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     recordID,
-			Status: "review_required",
-		}); err != nil {
-			return fmt.Errorf("task:intel:promote: set review status: %w", err)
+		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, "", false)
+		if rerr != nil {
+			return fmt.Errorf("task:intel:promote: route missing-promoter record to review: %w", rerr)
+		}
+
+		if !routed {
+			slog.Info("task:intel:promote: missing-promoter review transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
 		}
 
 		return nil
@@ -3731,22 +3849,15 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 			slog.Warn("task:intel:promote: unresolvable record data, routing to review",
 				"record_id", p.RecordID, "entity_type", record.EntityType, "reason", err)
 
-			if uerr := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-				ID:     recordID,
-				Status: "review_required",
-			}); uerr != nil {
-				return fmt.Errorf("task:intel:promote: set review status: %w", uerr)
+			note := err.Error()
+
+			routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, note, true)
+			if rerr != nil {
+				return fmt.Errorf("task:intel:promote: route unresolvable record to review: %w", rerr)
 			}
 
-			note := err.Error()
-			if lerr := intelStores.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
-				IntelRecordID: recordID,
-				ActorUserID:   pgtype.UUID{}, // system-generated, no human actor
-				Action:        "route_to_review",
-				FieldChanges:  []byte(`[]`),
-				Note:          &note,
-			}); lerr != nil {
-				return fmt.Errorf("task:intel:promote: write route-to-review log: %w", lerr)
+			if !routed {
+				slog.Info("task:intel:promote: unresolvable-record review transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
 			}
 
 			return nil
