@@ -7,8 +7,12 @@ import (
 )
 
 const (
-	systemOneTestProviderNameB = "typesafe-b"
-	systemOneTestChoiceVisa    = "visa"
+	systemOneTestProviderNameB  = "typesafe-b"
+	systemOneTestChoiceVisa     = "visa"
+	systemOneTestScoreSeverity  = "severity"
+	systemOneTestBoxLocation    = "location"
+	systemOneTestScoreLevelZero = "0"
+	systemOneTestScoreLevelOne  = "1"
 )
 
 type mockSystemOneProvider struct {
@@ -168,22 +172,87 @@ func TestValidateSystemOneAnswers(t *testing.T) {
 		t.Fatal("out-of-range noul accepted")
 	}
 
+	choiceConfidence := 0.9
+	validChoice := SystemOneAnswer{
+		Type:          SystemOneQuestionTypeChoice,
+		Choice:        systemOneTestChoiceVisa,
+		Confidence:    &choiceConfidence,
+		Probabilities: map[string]float64{systemOneTestChoiceVisa: 1},
+	}
 	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{
-		systemOneTestQuestionKind: {Type: SystemOneQuestionTypeChoice, Choice: systemOneTestChoiceVisa, Probabilities: map[string]float64{systemOneTestChoiceVisa: 1}},
+		systemOneTestQuestionKind: validChoice,
 	}); err != nil {
 		t.Fatalf("valid choice: %v", err)
 	}
 
+	missingChoiceConfidence := validChoice
+	missingChoiceConfidence.Confidence = nil
 	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{
-		systemOneTestQuestionKind: {Type: SystemOneQuestionTypeChoice, Choice: systemOneTestChoiceVisa, Probabilities: map[string]float64{systemOneTestChoiceVisa: 1.01}},
+		systemOneTestQuestionKind: missingChoiceConfidence,
+	}); err == nil {
+		t.Fatal("choice missing confidence accepted")
+	}
+
+	missingSelectedProbability := validChoice
+	missingSelectedProbability.Probabilities = map[string]float64{"other": 1}
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{
+		systemOneTestQuestionKind: missingSelectedProbability,
+	}); err == nil {
+		t.Fatal("choice missing selected probability accepted")
+	}
+
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{
+		systemOneTestQuestionKind: {
+			Type:          SystemOneQuestionTypeChoice,
+			Choice:        systemOneTestChoiceVisa,
+			Confidence:    &choiceConfidence,
+			Probabilities: map[string]float64{systemOneTestChoiceVisa: 1.01},
+		},
 	}); err == nil {
 		t.Fatal("out-of-range choice probability accepted")
 	}
 
 	badConfidence := -0.01
 	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{
-		systemOneTestQuestionKind: {Type: SystemOneQuestionTypeChoice, Choice: systemOneTestChoiceVisa, Confidence: &badConfidence, Probabilities: map[string]float64{systemOneTestChoiceVisa: 1}},
+		systemOneTestQuestionKind: {
+			Type:          SystemOneQuestionTypeChoice,
+			Choice:        systemOneTestChoiceVisa,
+			Confidence:    &badConfidence,
+			Probabilities: map[string]float64{systemOneTestChoiceVisa: 1},
+		},
 	}); err == nil {
 		t.Fatal("out-of-range confidence accepted")
+	}
+
+	score := 1.0
+	validScore := SystemOneAnswer{
+		Type:          SystemOneQuestionTypeScore,
+		Score:         &score,
+		Confidence:    &choiceConfidence,
+		Legend:        map[string]any{systemOneTestScoreLevelZero: ConfidenceLow, systemOneTestScoreLevelOne: ConfidenceHigh},
+		Probabilities: map[string]float64{systemOneTestScoreLevelZero: 0.25, systemOneTestScoreLevelOne: 0.75},
+	}
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{systemOneTestScoreSeverity: validScore}); err != nil {
+		t.Fatalf("valid score: %v", err)
+	}
+
+	mismatchedScore := validScore
+	mismatchedScore.Probabilities = map[string]float64{systemOneTestScoreLevelZero: 1}
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{systemOneTestScoreSeverity: mismatchedScore}); err == nil {
+		t.Fatal("score with mismatched legend/probabilities accepted")
+	}
+
+	validBox := SystemOneAnswer{
+		Type: SystemOneQuestionTypeBox,
+		Box:  &SystemOneBox{Top: 0.1, Bottom: 0.8, Left: 0.2, Right: 0.7},
+	}
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{systemOneTestBoxLocation: validBox}); err != nil {
+		t.Fatalf("valid box: %v", err)
+	}
+
+	outOfRangeBox := validBox
+	outOfRangeBox.Box = &SystemOneBox{Top: -0.1, Bottom: 0.8, Left: 0.2, Right: 0.7}
+	if err := ValidateSystemOneAnswers(map[string]SystemOneAnswer{systemOneTestBoxLocation: outOfRangeBox}); err == nil {
+		t.Fatal("out-of-range box coordinate accepted")
 	}
 }

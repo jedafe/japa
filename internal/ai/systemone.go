@@ -193,22 +193,48 @@ func validateSystemOneAnswerType(name string, answer SystemOneAnswer) error {
 	case SystemOneQuestionTypeNoul:
 		return validateSystemOneNoulAnswer(name, answer.Noul)
 	case SystemOneQuestionTypeChoice:
-		if answer.Choice == "" || answer.Probabilities == nil {
-			return fmt.Errorf("ai: systemone choice answer %q is incomplete", name)
-		}
+		return validateSystemOneChoiceAnswer(name, answer)
 	case SystemOneQuestionTypeScore:
-		if answer.Score == nil || answer.Probabilities == nil || answer.Legend == nil {
-			return fmt.Errorf("ai: systemone score answer %q is incomplete", name)
-		}
+		return validateSystemOneScoreAnswer(name, answer)
 	case SystemOneQuestionTypeBox:
-		if answer.Box == nil {
-			return fmt.Errorf("ai: systemone box answer %q is missing coordinates", name)
-		}
+		return validateSystemOneBoxAnswer(name, answer)
 	default:
 		return fmt.Errorf("ai: unsupported systemone answer type %q for %q", answer.Type, name)
 	}
+}
+
+// validateSystemOneChoiceAnswer validates a selected option and its
+// distribution. Confidence is required for choice answers on the wire.
+func validateSystemOneChoiceAnswer(name string, answer SystemOneAnswer) error {
+	if answer.Choice == "" || answer.Probabilities == nil || answer.Confidence == nil {
+		return fmt.Errorf("ai: systemone choice answer %q is incomplete", name)
+	}
+
+	if _, ok := answer.Probabilities[answer.Choice]; !ok {
+		return fmt.Errorf("ai: systemone choice answer %q is missing the selected choice probability", name)
+	}
 
 	return nil
+}
+
+// validateSystemOneScoreAnswer validates a rubric score and requires the
+// legend and probability distribution to describe the same levels.
+func validateSystemOneScoreAnswer(name string, answer SystemOneAnswer) error {
+	if answer.Score == nil || answer.Probabilities == nil || answer.Legend == nil || answer.Confidence == nil {
+		return fmt.Errorf("ai: systemone score answer %q is incomplete", name)
+	}
+
+	return validateSystemOneScoreDistribution(name, answer.Legend, answer.Probabilities)
+}
+
+// validateSystemOneBoxAnswer validates normalized image coordinates.
+// Confidence is nullable for box answers on the wire.
+func validateSystemOneBoxAnswer(name string, answer SystemOneAnswer) error {
+	if answer.Box == nil {
+		return fmt.Errorf("ai: systemone box answer %q is missing coordinates", name)
+	}
+
+	return validateSystemOneBoxCoordinates(name, answer.Box)
 }
 
 // validateSystemOneNoulAnswer validates the scalar yes/no probability.
@@ -219,6 +245,44 @@ func validateSystemOneNoulAnswer(name string, probability *float64) error {
 
 	if *probability < 0 || *probability > 1 {
 		return fmt.Errorf("ai: systemone noul answer %q is out of range", name)
+	}
+
+	return nil
+}
+
+// validateSystemOneScoreDistribution enforces the wire contract that score
+// probabilities use exactly the same level keys as the returned legend.
+func validateSystemOneScoreDistribution(name string, legend map[string]any, probabilities map[string]float64) error {
+	if len(legend) != len(probabilities) {
+		return fmt.Errorf("ai: systemone score answer %q legend and probabilities differ", name)
+	}
+
+	for level := range legend {
+		if _, ok := probabilities[level]; !ok {
+			return fmt.Errorf("ai: systemone score answer %q is missing probability for level %q", name, level)
+		}
+	}
+
+	return nil
+}
+
+// validateSystemOneBoxCoordinates enforces the normalized-coordinate range
+// promised by the wire contract. Confidence remains nullable for box answers.
+func validateSystemOneBoxCoordinates(name string, box *SystemOneBox) error {
+	edges := []struct {
+		name  string
+		value float64
+	}{
+		{"top", box.Top},
+		{"bottom", box.Bottom},
+		{"left", box.Left},
+		{"right", box.Right},
+	}
+
+	for _, edge := range edges {
+		if edge.value < 0 || edge.value > 1 {
+			return fmt.Errorf("ai: systemone box answer %q %s coordinate is out of range", name, edge.name)
+		}
 	}
 
 	return nil

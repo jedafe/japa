@@ -242,6 +242,23 @@ func TestTypeSafeMissingRequestedAnswerIsError(t *testing.T) {
 	}
 }
 
+func TestTypeSafeRequestedAnswerTypeMismatchIsError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"choice","choice":"yes","confidence":0.9,"probabilities":{"yes":1}}},"usage":{"input_tokens":1,"output_tokens":0}}`))
+	}))
+	defer server.Close()
+
+	p := NewTypeSafeProvider(systemOneTestProviderName, "ts-key", server.URL, "")
+
+	_, err := p.JudgeSystemOne(t.Context(), systemOneTestRequest())
+	if err == nil || !strings.Contains(err.Error(), "has type") {
+		t.Fatalf("JudgeSystemOne error = %v, want answer type mismatch", err)
+	}
+}
+
 func TestTypeSafeDangerZoneHeaders(t *testing.T) {
 	t.Parallel()
 
