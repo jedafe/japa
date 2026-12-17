@@ -286,3 +286,100 @@ func TestUnifiedQueue_LongBodyTruncatesWithEllipsis(t *testing.T) {
 		t.Fatalf("truncated preview must end with ellipsis, got suffix %q", (*row.Body)[len(*row.Body)-10:])
 	}
 }
+
+// insertAgentToolRowWithContent creates a content-linked agent_tool review —
+// the shape the executor now produces for high-stakes content.create writes
+// after the linkage amendment.
+func insertAgentToolRowWithContent(t *testing.T, database *db.DB) (reviewID, contentID pgtype.UUID) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	var authorID pgtype.UUID
+	if err := database.Writer.QueryRow(ctx, `
+		INSERT INTO users (id,email,username,profile_type,status,created_at,updated_at,follower_count,force_password_change)
+		VALUES (gen_random_uuid(),gen_random_uuid()::text||'@test.local','modq_'||replace(gen_random_uuid()::text,'-',''),'regular','active',now(),now(),0,false)
+		RETURNING id`).Scan(&authorID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	if err := database.Writer.QueryRow(ctx, `
+		INSERT INTO contents (id,author_id,title,slug,status,visibility,content_type,body,created_at,updated_at)
+		VALUES (gen_random_uuid(),$1,'High-Stakes Visa Guide','modq-'||replace(gen_random_uuid()::text,'-',''),'draft','public','guide','High-stakes body prose.',now(),now())
+		RETURNING id`, authorID).Scan(&contentID); err != nil {
+		t.Fatalf("insert contents: %v", err)
+	}
+
+	toolOutput := `{"content_id":"` + contentID.String() + `","title":"High-Stakes Visa Guide","status":"draft"}`
+	if err := database.Writer.QueryRow(ctx, `
+		INSERT INTO ai_hitl_reviews (content_type, ai_output, source, status, content_id)
+		VALUES ('content', $1::jsonb, 'agent_tool', 'pending', $2)
+		RETURNING id`, toolOutput, contentID).Scan(&reviewID); err != nil {
+		t.Fatalf("insert ai_hitl_reviews: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM ai_hitl_reviews WHERE id = $1`, reviewID)
+		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM contents WHERE id = $1`, contentID)
+		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, authorID)
+	})
+
+	return reviewID, contentID
+}
+
+func TestUnifiedQueue_AgentToolWithContentLinkSurfaces(t *testing.T) {
+	t.Parallel()
+
+	database := moderationQueueDB(t)
+	reviewID, contentID := insertAgentToolRowWithContent(t, database)
+
+	row, found := queueRowByID(t, database, reviewID)
+	if !found {
+		t.Fatal("content-linked agent_tool row must surface — approval publishes its draft")
+	}
+
+	if row.Body == nil || !strings.Contains(*row.Body, "High-Stakes Visa Guide") {
+		t.Fatalf("body = %v, want linked draft prose", row.Body)
+	}
+
+	if !row.ContentID.Valid || row.ContentID != contentID {
+		t.Fatalf("content_id = %v, want %v", row.ContentID, contentID)
+	}
+}
+
+func TestUnifiedQueue_GroundingVerdictDetailExtracts(t *testing.T) {
+	t.Parallel()
+
+	database := moderationQueueDB(t)
+	id := insertHITLRow(t, database, "agent_draft_request", groundingVerdictPayload)
+
+	row, found := queueRowByID(t, database, id)
+	if !found {
+		t.Fatal("row must surface")
+	}
+
+	if row.GroundingVerdict == nil {
+		t.Fatal("grounding_verdict must extract for current-schema rows")
+	}
+
+	if !strings.Contains(*row.GroundingVerdict, `"severity": "contradicted"`) {
+		t.Fatalf("grounding_verdict = %q, want the full verdict object", *row.GroundingVerdict)
+	}
+}
+
+func TestUnifiedQueue_StaleSchemaCarriesNoVerdictDetail(t *testing.T) {
+	t.Parallel()
+
+	database := moderationQueueDB(t)
+	stalePayload := `{"_grounding":{"schema_version":"content.grounding_verification/v0","severity":"contradicted"}}`
+	id := insertHITLRow(t, database, "agent_draft_request", stalePayload)
+
+	row, found := queueRowByID(t, database, id)
+	if !found {
+		t.Fatal("row must surface")
+	}
+
+	if row.GroundingVerdict != nil {
+		t.Fatalf("stale-schema verdict must not extract, got %q", *row.GroundingVerdict)
+	}
+}

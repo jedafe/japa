@@ -44,6 +44,10 @@ type ModerationItem struct {
 	// ContentID links ai_hitl draft reviews to the backing contents row so
 	// reviewers can navigate to the full draft — empty for every other lane.
 	ContentID string `json:"content_id,omitempty"`
+	// GroundingVerdict carries the full System One fidelity verdict as raw
+	// JSON for the detail modal's structured rendering — schema-version-gated
+	// in SQL exactly like the severity, omitted when absent or stale.
+	GroundingVerdict json.RawMessage `json:"grounding_verdict,omitempty"`
 }
 
 // ListModeration handles GET /api/v1/admin/moderation.
@@ -153,6 +157,10 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 
 		if row.ContentID.Valid {
 			item.ContentID = row.ContentID.String()
+		}
+
+		if row.GroundingVerdict != nil && *row.GroundingVerdict != "" {
+			item.GroundingVerdict = json.RawMessage(*row.GroundingVerdict)
 		}
 
 		items = append(items, item)

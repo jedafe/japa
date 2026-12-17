@@ -25,7 +25,46 @@
 		entity_ref?: string;
 		grounding_severity?: string;
 		content_id?: string;
+		grounding_verdict?: string;
 	};
+
+	type GroundingFieldVerdict = {
+		field: string;
+		value_text?: string;
+		treatment: string;
+		contradicts_probability?: number;
+		flags?: string[];
+	};
+
+	type GroundingVerdictDetail = {
+		severity: string;
+		fields?: GroundingFieldVerdict[];
+		contradicted_fields?: string[];
+		fabrication_probability?: number;
+		provider?: string;
+		model?: string;
+		assessed_at?: string;
+	};
+
+	// The verdict arrives as a raw JSON string extracted in SQL under the
+	// schema-version guard; a parse failure degrades to no detail rendering
+	// rather than breaking the modal.
+	function parseGroundingVerdict(raw?: string): GroundingVerdictDetail | null {
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== "object" || !parsed.severity) return null;
+			return parsed as GroundingVerdictDetail;
+		} catch {
+			return null;
+		}
+	}
+
+	function treatmentChipClass(treatment: string): string {
+		if (treatment === "contradicts") return "bg-danger/15 text-danger dark:text-danger";
+		if (treatment === "consistent") return "bg-success/15 text-success dark:text-success";
+		return "";
+	}
 
 	const canModerate = $derived(hasPermission("admin.moderation"));
 
@@ -499,9 +538,45 @@
 			{#if row.content}
 				<div class="col-span-2">
 					<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t("moderation.content_preview", "Content Preview")}</p>
-					<p class="mt-1 rounded-lg p-3 text-sm" style="background: var(--color-surface); color: var(--color-foreground)">{row.content}</p>
+					<p class="mt-1 whitespace-pre-wrap rounded-lg p-3 text-sm" style="background: var(--color-surface); color: var(--color-foreground)">{row.content}</p>
 				</div>
 			{/if}
 		</div>
+		{#if row.grounding_verdict}
+			{@const verdict = parseGroundingVerdict(row.grounding_verdict)}
+			{#if verdict}
+			<div class="mt-4 rounded-lg border p-3" style="border-color: var(--color-border)">
+				<div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+					<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t("moderation.grounding_verdict", "Fidelity verdict")}</p>
+					<span class="inline-block rounded-full px-2 py-0.5 text-xs font-medium {verdict.severity === 'contradicted' || verdict.severity === 'fabrication_risk' ? 'bg-danger/15 text-danger dark:text-danger' : verdict.severity === 'uncertain' ? 'bg-warning/15 text-warning dark:text-warning' : 'bg-success/15 text-success dark:text-success'}">{verdict.severity.replace("_", " ")}</span>
+					{#if verdict.fabrication_probability != null}
+						<span class="text-xs" style="color: var(--color-muted)">{t("moderation.fabrication_probability", "fabrication")} {(verdict.fabrication_probability * 100).toFixed(0)}%</span>
+					{/if}
+					{#if verdict.provider || verdict.model}
+						<span class="text-xs" style="color: var(--color-muted)">{[verdict.provider, verdict.model].filter(Boolean).join("/")}</span>
+					{/if}
+					{#if verdict.assessed_at}
+						<span class="text-xs" style="color: var(--color-muted)">{new Date(verdict.assessed_at).toLocaleString()}</span>
+					{/if}
+				</div>
+				{#if verdict.fields && verdict.fields.length > 0}
+					<div class="mt-2 space-y-1">
+						{#each verdict.fields as field (field.field)}
+							<div class="flex flex-wrap items-baseline gap-x-2 text-sm">
+								<span class="inline-block rounded-full px-2 py-0.5 text-xs font-medium {treatmentChipClass(field.treatment)}" style={treatmentChipClass(field.treatment) ? "" : "background: var(--color-surface); color: var(--color-muted)"}>{field.treatment}</span>
+								<span class="font-medium" style="color: var(--color-foreground)">{field.field}</span>
+								{#if field.value_text}
+									<span class="text-xs" style="color: var(--color-muted)">{t("moderation.reference_value", "reference")}: {field.value_text}</span>
+								{/if}
+								{#if field.contradicts_probability != null}
+									<span class="text-xs" style="color: var(--color-muted)">{(field.contradicts_probability * 100).toFixed(0)}%</span>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</div>
+			{/if}
+		{/if}
 	</div>
 {/snippet}

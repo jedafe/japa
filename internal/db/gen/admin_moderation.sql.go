@@ -915,7 +915,8 @@ SELECT COALESCE(SUM(cnt), 0)::int FROM (
     UNION ALL
     SELECT COUNT(*)
     FROM ai_hitl_reviews ah
-    WHERE ah.source IN ('studio', 'agent_draft_request')
+    WHERE (ah.source IN ('studio', 'agent_draft_request')
+           OR (ah.source = 'agent_tool' AND ah.content_id IS NOT NULL))
       AND ($1::text = '' OR ah.status = $1)
       AND ($2::text = '' OR ah.content_type = $2)
       AND ($3::text = '%' OR (ah.human_feedback::text ILIKE $3 OR ah.ai_output::text ILIKE $3))
@@ -1996,7 +1997,7 @@ func (q *Queries) ListSystemAdminIDs(ctx context.Context) ([]pgtype.UUID, error)
 }
 
 const listUnifiedModerationQueue = `-- name: ListUnifiedModerationQueue :many
-SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source, grounding_severity, content_id
+SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source, grounding_severity, content_id, grounding_verdict
 FROM (
     SELECT r.id,
            r.body,
@@ -2007,7 +2008,8 @@ FROM (
            COALESCE(u.username, 'unknown') AS author_username,
            'review' AS queue_source,
            NULL::text AS grounding_severity,
-           NULL::uuid AS content_id
+           NULL::uuid AS content_id,
+           NULL::text AS grounding_verdict
     FROM reviews r
     LEFT JOIN users u ON u.id = r.reviewer_user_id
     WHERE ($1::text = '' OR r.status = $1)
@@ -2023,7 +2025,8 @@ FROM (
            COALESCE(u.username, 'unknown') AS author_username,
            'content_review' AS queue_source,
            NULL::text AS grounding_severity,
-           NULL::uuid AS content_id
+           NULL::uuid AS content_id,
+           NULL::text AS grounding_verdict
     FROM content_reviews cr
     LEFT JOIN users u ON u.id = cr.reviewer_user_id
     WHERE cr.source = 'persona_action'
@@ -2046,17 +2049,21 @@ FROM (
            CASE WHEN ah.ai_output -> '_grounding' ->> 'schema_version' = 'content.grounding_verification/v1'
                 THEN ah.ai_output -> '_grounding' ->> 'severity'
                 ELSE NULL END AS grounding_severity,
-           ah.content_id
+           ah.content_id,
+           CASE WHEN ah.ai_output -> '_grounding' ->> 'schema_version' = 'content.grounding_verification/v1'
+                THEN (ah.ai_output -> '_grounding')::text
+                ELSE NULL END AS grounding_verdict
     FROM ai_hitl_reviews ah
     LEFT JOIN users u ON u.id = ah.reviewer_id
     LEFT JOIN contents c ON c.id = ah.content_id
-    WHERE ah.source IN ('studio', 'agent_draft_request')
+    WHERE (ah.source IN ('studio', 'agent_draft_request')
+           OR (ah.source = 'agent_tool' AND ah.content_id IS NOT NULL))
       AND ($1::text = '' OR ah.status = $1)
       AND ($2::text = '' OR ah.content_type = $2)
       AND ($3::text = '%' OR (ah.human_feedback::text ILIKE $3 OR ah.ai_output::text ILIKE $3))
     UNION ALL
     SELECT cr.id, cr.version_label, cr.status, 'crs_ruleset', cr.created_at,
-           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
+           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid, NULL::text
     FROM crs_rulesets cr
     WHERE cr.status IN ('draft','ai_draft','pending')
       AND ($1::text = '' OR cr.status = $1)
@@ -2064,7 +2071,7 @@ FROM (
       AND ($3::text = '%' OR cr.version_label ILIKE $3)
     UNION ALL
     SELECT p.id, p.program_label || ' (' || p.visa_type || ')', p.status, 'pof_requirement',
-           p.created_at, NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
+           p.created_at, NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid, NULL::text
     FROM pof_requirements p
     WHERE p.status IN ('draft','ai_draft','pending')
       AND ($1::text = '' OR p.status = $1)
@@ -2072,7 +2079,7 @@ FROM (
       AND ($3::text = '%' OR (p.program_label ILIKE $3 OR p.visa_type ILIKE $3))
     UNION ALL
     SELECT g.id, g.purpose || ' guide — ' || COALESCE(ep.name,''), g.status, 'eca_guide',
-           g.created_at, NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
+           g.created_at, NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid, NULL::text
     FROM eca_guides g
     LEFT JOIN eca_providers ep ON ep.id = g.provider_id
     WHERE g.status IN ('draft','ai_draft','pending')
@@ -2081,7 +2088,7 @@ FROM (
       AND ($3::text = '%' OR g.purpose ILIKE $3)
     UNION ALL
     SELECT cu.id, COALESCE(cu.note, cu.fee_estimate, ''), cu.status, 'eca_update',
-           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool', NULL::text, NULL::uuid
+           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool', NULL::text, NULL::uuid, NULL::text
     FROM eca_community_updates cu
     LEFT JOIN user_profiles up ON up.user_id = cu.user_id
     WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
@@ -2090,7 +2097,7 @@ FROM (
       AND ($3::text = '%' OR COALESCE(cu.note,'') ILIKE $3)
     UNION ALL
     SELECT st.id, st.title, st.status, 'sop_template', st.created_at,
-           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
+           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid, NULL::text
     FROM sop_templates st
     WHERE st.status IN ('draft','ai_draft','pending')
       AND ($1::text = '' OR st.status = $1)
@@ -2098,7 +2105,7 @@ FROM (
       AND ($3::text = '%' OR st.title ILIKE $3)
     UNION ALL
     SELECT ss.id, ss.title, ss.status, 'sop_sample', ss.created_at,
-           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
+           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid, NULL::text
     FROM sop_samples ss
     WHERE ss.status IN ('draft','ai_draft','pending')
       AND ($1::text = '' OR ss.status = $1)
@@ -2128,6 +2135,7 @@ type ListUnifiedModerationQueueRow struct {
 	QueueSource       string             `json:"queue_source"`
 	GroundingSeverity *string            `json:"grounding_severity"`
 	ContentID         pgtype.UUID        `json:"content_id"`
+	GroundingVerdict  *string            `json:"grounding_verdict"`
 }
 
 // Unified moderation queue (§29 reviews + §76 persona actions + §75 studio
@@ -2159,6 +2167,7 @@ func (q *Queries) ListUnifiedModerationQueue(ctx context.Context, arg ListUnifie
 			&i.QueueSource,
 			&i.GroundingSeverity,
 			&i.ContentID,
+			&i.GroundingVerdict,
 		); err != nil {
 			return nil, err
 		}

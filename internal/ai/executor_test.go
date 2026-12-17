@@ -648,3 +648,46 @@ func TestToolConfigUnmarshalsMCPAnnotations(t *testing.T) {
 		t.Fatalf("unexpected mcp annotation values: %#v", cfg.MCPAnnotations)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// hitlContentLinkFromResult (specs/2026-12-18-agent-hitl-queue-surfacing.md —
+// linkage amendment): the review gate is real only when the review carries
+// the backing content id — approve runs the publish hook solely off it.
+// ---------------------------------------------------------------------------
+
+func TestHitlContentLinkFromResult(t *testing.T) {
+	t.Parallel()
+
+	validID := "11111111-2222-3333-4444-555555555555"
+
+	tests := []struct {
+		name      string
+		output    string
+		wantValid bool
+	}{
+		{"content create response links", `{"content_id":"` + validID + `","title":"T","status":"draft"}`, true},
+		{"content update response links", `{"content_id":"` + validID + `","updated_at":"2026-12-18T00:00:00Z"}`, true},
+		{"no content_id key stays unlinked", `{"ok":true,"affected":3}`, false},
+		{"empty content_id stays unlinked", `{"content_id":""}`, false},
+		{"malformed uuid ignored", `{"content_id":"not-a-uuid"}`, false},
+		{"non-object payload ignored", `"just a string"`, false},
+		{"invalid json ignored", `{not json`, false},
+		{"empty payload ignored", ``, false},
+		{"nested content_id does not link", `{"nested":{"content_id":"` + validID + `"}}`, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := hitlContentLinkFromResult([]byte(tc.output))
+			if got.Valid != tc.wantValid {
+				t.Fatalf("valid = %v, want %v", got.Valid, tc.wantValid)
+			}
+
+			if tc.wantValid && got.String() != validID {
+				t.Fatalf("id = %q, want %q", got.String(), validID)
+			}
+		})
+	}
+}

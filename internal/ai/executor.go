@@ -811,8 +811,10 @@ func shouldCreateGenericHITL(cfg ToolConfig, res *ToolResult, hasStore, skipHITL
 // createHITL builds and persists an ai_hitl_reviews row for a tool call that
 // requested human review. content_type is derived from the tool name's
 // namespace (e.g. "content.create" → "content"); ai_output is the tool
-// result JSON. content_id is left null — the agent may create a HITL review
-// for an operation that has no backing content row (e.g. a bulk field set).
+// result JSON. content_id is extracted from the result payload when the tool
+// emits one (every content write tool does) so the review can actually
+// publish its target on approve; operations with no backing content row
+// (e.g. a bulk field set) leave it null.
 // // The source is set to 'agent_tool' (migration 000395) so the admin panel
 // can filter tool-triggered HITL reviews from agent draft requests
 // ('agent_draft_request') and manual/admin reviews ('manual'). The
@@ -831,9 +833,35 @@ func (e *Executor) createHITL(ctx context.Context, p ExecuteParams, call ToolCal
 		ContentType: contentType,
 		AIOutput:    aiOutput,
 		Source:      HITLSourceAgentTool,
+		ContentID:   hitlContentLinkFromResult(aiOutput),
 	}
 
 	return CreateHITLReview(ctx, e.store, review)
+}
+
+// hitlContentLinkFromResult extracts the backing content row id from a tool
+// result payload (specs/2026-12-18-agent-hitl-queue-surfacing.md — linkage
+// amendment). Every content write tool emits a top-level "content_id" string
+// in its response; linking it is what makes the review gate real — approve
+// runs the DraftPublishHook only when content_id is valid, so an unlinked
+// review can never publish the draft it gates. Tools whose results carry no
+// such key produce exactly the unlinked rows they did before; a malformed
+// value is ignored rather than failing review creation.
+func hitlContentLinkFromResult(aiOutput []byte) pgtype.UUID {
+	var payload struct {
+		ContentID string `json:"content_id"`
+	}
+
+	if err := json.Unmarshal(aiOutput, &payload); err != nil || payload.ContentID == "" {
+		return pgtype.UUID{}
+	}
+
+	var id pgtype.UUID
+	if err := id.Scan(payload.ContentID); err != nil || !id.Valid {
+		return pgtype.UUID{}
+	}
+
+	return id
 }
 
 // deriveContentType extracts the HITL content_type from a tool function name.
