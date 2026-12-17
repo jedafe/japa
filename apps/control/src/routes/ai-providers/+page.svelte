@@ -88,7 +88,7 @@
 		devin: { label: t('ai_providers.type_devin', 'Devin (Cognition)'), baseUrlHint: 'https://api.devin.ai/v3/organizations/org-xxxxx (include org ID!) — model field = devin_mode (normal/fast/lite/ultra/fusion)', modelHint: 'normal, fast, lite, ultra, fusion' },
 		cursor: { label: t('ai_providers.type_cursor', 'Cursor (Anysphere)'), baseUrlHint: 'https://api.cursor.com/v1 (Basic auth, key from Cursor Dashboard)', modelHint: 'composer-2.5, composer-2, auto-smart, grok-4.5' },
 		perplexity: { label: t('ai_providers.type_perplexity', 'Perplexity (Agent)'), baseUrlHint: 'https://api.perplexity.ai — use provider-prefixed models (perplexity/sonar, openai/gpt-5.6-sol) or presets (low, medium, high, fast, xhigh)', modelHint: 'perplexity/sonar, low, medium, high, openai/gpt-5.6-sol' },
-		typesafe: { label: t('ai_providers.type_typesafe', 'TypeSafe Jev (System One)'), baseUrlHint: 'https://api.typesafe.ai — typed judgments only; use classification/moderation categories', modelHint: 'jev-1.14.0' },
+		typesafe: { label: t('ai_providers.type_typesafe', 'TypeSafe Jev (System One)'), baseUrlHint: 'https://api.typesafe.ai — typed judgments only; use classification/moderation categories', modelHint: 'jev-1.16.0' },
 		custom: { label: t('ai_providers.type_custom', 'Custom'), baseUrlHint: 'Any OpenAI-compatible /v1 endpoint' }
 	};
 
@@ -165,7 +165,7 @@ const providerPresets: ProviderPreset[] = [
 		name: 'TypeSafe Jev',
 		provider_type: 'typesafe',
 		base_url: 'https://api.typesafe.ai',
-		model: 'jev-1.14.0',
+		model: 'jev-1.16.0',
 		categories: ['classification']
 	},
 	{

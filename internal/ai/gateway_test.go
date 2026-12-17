@@ -521,7 +521,7 @@ func TestProviderChainConfigVersionReflectsBehaviorRelevantConfig(t *testing.T) 
 		"base_url":               {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: "https://openrouter.ai/api/v1", Model: gatewayTestOpenAIModel, Priority: 10}},
 		typeSafeResponseKeyModel: {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: "gpt-4o", Priority: 10}},
 		"priority":               {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 20}},
-		"composition":            append(append([]providerChainConfigEntry{}, baseEntries...), providerChainConfigEntry{ProviderType: "typesafe", Name: "typed", BaseURL: "https://api.typesafe.ai", Model: "jev-1.14.0", Priority: 20}),
+		"composition":            append(append([]providerChainConfigEntry{}, baseEntries...), providerChainConfigEntry{ProviderType: "typesafe", Name: "typed", BaseURL: "https://api.typesafe.ai", Model: "jev-1.16.0", Priority: 20}),
 	}
 
 	for label, entries := range variants {

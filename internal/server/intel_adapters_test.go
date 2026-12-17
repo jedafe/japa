@@ -23,7 +23,7 @@ import (
 
 const (
 	relevanceTestJevTestModel         = "jev-test"
-	relevanceTestJevPinnedModel       = "jev-1.14.0"
+	relevanceTestJevPinnedModel       = "jev-1.16.0"
 	relevanceTestGenerativeModel      = "generative-chat-model"
 	relevanceTestOnTopicQuestion      = "on_topic"
 	relevanceTestTypeSafeProviderName = "typesafe"

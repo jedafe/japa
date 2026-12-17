@@ -12,7 +12,7 @@ import (
 
 const (
 	systemOneTestQuestionOnTopic        = "on_topic"
-	systemOneTestJevModel               = "jev-1.14.0"
+	systemOneTestJevModel               = "jev-1.16.0"
 	systemOneTestProviderName           = "typesafe"
 	systemOneTestClassificationCategory = "classification"
 	systemOneTestKeyText                = "text"
@@ -64,7 +64,7 @@ func TestTypeSafeJudgeSystemOneSuccess(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("x-typesafe-request-id", "req-test-1")
 		_, _ = w.Write([]byte(`{
-			"model":"jev-1.14.0",
+			"model":"jev-1.16.0",
 			"answers":{"on_topic":{"type":"noul","noul":0.91}},
 			"usage":{"input_tokens":123,"output_tokens":0}
 		}`))
@@ -131,7 +131,7 @@ func TestTypeSafeEndpointDoesNotDoubleV1(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 
@@ -157,7 +157,7 @@ func TestTypeSafeRetriesRetryableStatusAndHonorsRetryAfterMS(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul","noul":0.8}},"usage":{"input_tokens":2,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"noul","noul":0.8}},"usage":{"input_tokens":2,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 
@@ -215,7 +215,7 @@ func TestTypeSafeMalformedNoulAnswerIsError(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul"}},"usage":{"input_tokens":1,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"noul"}},"usage":{"input_tokens":1,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 
@@ -230,7 +230,7 @@ func TestTypeSafeMissingRequestedAnswerIsError(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"other":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"other":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 
@@ -247,7 +247,7 @@ func TestTypeSafeRequestedAnswerTypeMismatchIsError(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"choice","choice":"yes","confidence":0.9,"probabilities":{"yes":1}}},"usage":{"input_tokens":1,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"choice","choice":"yes","confidence":0.9,"probabilities":{"yes":1}}},"usage":{"input_tokens":1,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 
@@ -272,7 +272,7 @@ func TestTypeSafeDangerZoneHeaders(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 
@@ -329,7 +329,7 @@ func TestTypeSafeSendAcceptsTypedPayload(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul","noul":0.7}},"usage":{"input_tokens":5,"output_tokens":0},"request_id":"req-send"}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"noul","noul":0.7}},"usage":{"input_tokens":5,"output_tokens":0},"request_id":"req-send"}`))
 	}))
 	defer server.Close()
 
@@ -374,7 +374,7 @@ func TestTypeSafeFetchModels(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"models":[{"name":"jev-1.14.0","description":"System One","release_date":"2026-01-15"},{"name":"jev-latest","description":"Latest stable","release_date":""}]}`))
+		_, _ = w.Write([]byte(`{"models":[{"name":"jev-1.16.0","description":"System One","release_date":"2026-01-15"},{"name":"jev-latest","description":"Latest stable","release_date":""}]}`))
 	}))
 	defer server.Close()
 
@@ -445,13 +445,13 @@ func TestTypeSafeRetriesTruncatedSuccessfulResponseBody(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Length", "256")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"model":"jev-1.14.0"`))
+			_, _ = w.Write([]byte(`{"model":"jev-1.16.0"`))
 
 			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"on_topic":{"type":"noul","noul":0.8}},"usage":{"input_tokens":2,"output_tokens":0}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"on_topic":{"type":"noul","noul":0.8}},"usage":{"input_tokens":2,"output_tokens":0}}`))
 	}))
 	defer server.Close()
 

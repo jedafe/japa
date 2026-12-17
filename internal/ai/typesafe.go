@@ -25,7 +25,7 @@ const (
 	TypeSafeDefaultBaseURL = "https://api.typesafe.ai"
 	// TypeSafeDefaultModel is deliberately pinned. Moving aliases make
 	// production classification behavior difficult to reproduce and evaluate.
-	TypeSafeDefaultModel = "jev-1.14.0"
+	TypeSafeDefaultModel = "jev-1.16.0"
 	// TypeSafeProviderType is the ai_providers.provider_type discriminator.
 	TypeSafeProviderType = "typesafe"
 

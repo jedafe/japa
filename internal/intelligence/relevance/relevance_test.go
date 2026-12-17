@@ -533,7 +533,7 @@ func TestEvaluate_DetailedClassifierUncertaintyAndCacheMetadata(t *testing.T) {
 			Probability:    0.91,
 			HasProbability: true,
 			Engine:         "systemone",
-			Model:          "jev-1.14.0",
+			Model:          "jev-1.16.0",
 		}}
 		cache := newFakeCache()
 		ch := filteredChannel([]string{"visa"}, nil)
@@ -557,7 +557,7 @@ func TestEvaluate_DetailedClassifierUncertaintyAndCacheMetadata(t *testing.T) {
 			t.Fatalf("cached verdict is not JSON: %v (%q)", err, raw)
 		}
 
-		if cached.Verdict != VerdictOnTopic || cached.Engine != "systemone" || cached.Model != "jev-1.14.0" {
+		if cached.Verdict != VerdictOnTopic || cached.Engine != "systemone" || cached.Model != "jev-1.16.0" {
 			t.Errorf("cached metadata = %+v", cached)
 		}
 
