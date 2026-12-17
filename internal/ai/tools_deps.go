@@ -20,7 +20,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/content/visibility"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
+	intelstores "github.com/jedafe/japa/internal/intelligence/stores"
 	"github.com/jedafe/japa/internal/visitor"
 )
 
@@ -847,6 +849,9 @@ type ToolDeps struct {
 	// IntelExtractionWriter backs intel.extract_external — nil disables the
 	// write tool (the reads stay available).
 	IntelExtractionWriter IntelExtractionWriter
+	// IntelExtractionAssessor runs the System One extraction-assist check on
+	// external submissions — nil skips assessment (baseline validated write).
+	IntelExtractionAssessor IntelExtractionAssessor
 
 	// SearchWebFunc overrides SearchWeb for tests and custom search wiring.
 	// If nil, SourceDiscoverHandler calls SearchWeb directly.
@@ -1652,8 +1657,42 @@ type IntelQuerier interface {
 // included) and returns the updated row. Satisfied directly by the
 // intelligence stores package in production wiring.
 // // Ref: .jeos/specs/2026-12-14-external-intel-extraction.md
+// IntelExtractionWriter is the transactional external-extraction write
+// surface. The assist verdict type lives in the stores package because the
+// write contract owns it — this package already imports stores for the
+// terminal-status error, and the reverse import would be circular. nil
+// assist means the write is unassessed: the merge behaves exactly as the
+// pre-assist contract except that stale per-field diagnostic entries for
+// overwritten fields are still dropped — diagnostics must never describe a
+// value that has since been replaced.
 type IntelExtractionWriter interface {
-	ApplyExternalExtraction(ctx context.Context, recordID, actorUserID pgtype.UUID, submitted extriple.Extraction, extractorIdentity string) (gen.IntelRecord, error)
+	ApplyExternalExtraction(ctx context.Context, recordID, actorUserID pgtype.UUID, submitted extriple.Extraction, extractorIdentity string, assist *intelstores.IntelExternalExtractionAssist) (gen.IntelRecord, error)
+}
+
+// IntelExtractionAssessment is the lane-neutral result of one System One
+// assist assessment over an external extraction submission. The concrete
+// assessor lives behind an interface because the extraction-assist package
+// imports this one for typed-dispatch types — a direct dependency would be
+// circular. Extraction carries the confidence-capped submission when
+// Assessed; values and evidence are never rewritten.
+type IntelExtractionAssessment struct {
+	Assessed       bool
+	Extraction     extriple.Extraction
+	RequiresReview bool
+	ReviewReasons  []string
+	ConfidenceBlob json.RawMessage
+	EvidenceBlob   json.RawMessage
+	CacheHit       bool
+	Provider       string
+	Model          string
+}
+
+// IntelExtractionAssessor assesses one cleaned external extraction
+// submission before the merge write. Implementations must treat provider
+// absence as a normal unassessed outcome; transport/parse failures are
+// returned as errors so the caller can apply the fail-open invariant.
+type IntelExtractionAssessor interface {
+	AssessExternalExtraction(ctx context.Context, schema schemas.EntitySchema, sourceURL, sourceText string, extraction extriple.Extraction) (*IntelExtractionAssessment, error)
 }
 
 // IntelSourceManager creates and looks up sources for the source.discover
@@ -1975,6 +2014,13 @@ func (d *ToolDeps) WithIntelQuerier(q IntelQuerier) *ToolDeps {
 // write store backing intel.extract_external.
 func (d *ToolDeps) WithIntelExtractionWriter(w IntelExtractionWriter) *ToolDeps {
 	d.IntelExtractionWriter = w
+	return d
+}
+
+// WithIntelExtractionAssessor injects the System One assessment surface for
+// externally submitted extraction.
+func (d *ToolDeps) WithIntelExtractionAssessor(a IntelExtractionAssessor) *ToolDeps {
+	d.IntelExtractionAssessor = a
 	return d
 }
 

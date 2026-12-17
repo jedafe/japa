@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
 	intelstores "github.com/jedafe/japa/internal/intelligence/stores"
 )
@@ -25,16 +26,18 @@ type stubExtractionWriter struct {
 	gotActorID   pgtype.UUID
 	gotSubmitted extriple.Extraction
 	gotExtractor string
+	gotAssist    *intelstores.IntelExternalExtractionAssist
 	returnRecord gen.IntelRecord
 	returnErr    error
 }
 
-func (s *stubExtractionWriter) ApplyExternalExtraction(ctx context.Context, recordID, actorUserID pgtype.UUID, submitted extriple.Extraction, extractorIdentity string) (gen.IntelRecord, error) {
+func (s *stubExtractionWriter) ApplyExternalExtraction(_ context.Context, recordID, actorUserID pgtype.UUID, submitted extriple.Extraction, extractorIdentity string, assist *intelstores.IntelExternalExtractionAssist) (gen.IntelRecord, error) {
 	s.called = true
 	s.gotRecordID = recordID
 	s.gotActorID = actorUserID
 	s.gotSubmitted = submitted
 	s.gotExtractor = extractorIdentity
+	s.gotAssist = assist
 
 	if s.returnErr != nil {
 		return gen.IntelRecord{}, s.returnErr
@@ -380,3 +383,177 @@ func TestIntelRawDocumentGet_InvalidID(t *testing.T) {
 		t.Fatalf("expected invalid_id, got %s", tr.Content)
 	}
 }
+
+// --- System One extraction-assist lane ------------------------------------
+// Ref: specs/2026-12-16-intel-systemone-extraction-assist.md ("External
+// extraction lane")
+
+type stubExtractionAssessor struct {
+	called        bool
+	gotSchema     schemas.EntitySchema
+	gotSourceURL  string
+	gotSourceTxt  string
+	gotExtraction extriple.Extraction
+	outcome       *IntelExtractionAssessment
+	returnErr     error
+}
+
+func (s *stubExtractionAssessor) AssessExternalExtraction(_ context.Context, schema schemas.EntitySchema, sourceURL, sourceText string, extraction extriple.Extraction) (*IntelExtractionAssessment, error) {
+	s.called = true
+	s.gotSchema = schema
+	s.gotSourceURL = sourceURL
+	s.gotSourceTxt = sourceText
+	s.gotExtraction = extraction
+
+	if s.returnErr != nil {
+		return nil, s.returnErr
+	}
+
+	return s.outcome, nil
+}
+
+func extractArgsForHandler(t *testing.T, recordID string) json.RawMessage {
+	t.Helper()
+	return json.RawMessage(`{"record_id":"` + recordID + `",` + validExtractionArg + `,"external_extractor":"test-suite/1.0"}`)
+}
+
+func intelWriteRecordForID(recordID string) gen.IntelRecord {
+	record := gen.IntelRecord{
+		EntityType: "scholarship",
+		Status:     "review_required",
+		Extracted:  []byte(`{}`),
+	}
+	_ = record.ID.Scan(recordID)
+
+	return record
+}
+
+func TestIntelExtractExternal_AssistVerdictReachesWriter(t *testing.T) {
+	t.Parallel()
+
+	recordID := "11111111-1111-1111-1111-111111111111"
+	record := intelWriteRecordForID(recordID)
+	writer := &stubExtractionWriter{returnRecord: record}
+	deps := intelWriteDeps(record, writer)
+
+	capped := extriple.Extraction{
+		systemOneTestKeyTitle: {Value: "Chevening Scholarship", Confidence: 0.4, Evidence: ptrStr("Chevening applications open for 2027")},
+	}
+	assessor := &stubExtractionAssessor{
+		outcome: &IntelExtractionAssessment{
+			Assessed:       true,
+			Extraction:     capped,
+			RequiresReview: true,
+			ReviewReasons:  []string{"support_contradicted"},
+			ConfidenceBlob: json.RawMessage(`{"schema":"intel-extraction-assist/v1","fields":{"title":{"original":0.95,"adjusted":0.4}}}`),
+			EvidenceBlob:   json.RawMessage(`{"schema":"intel-extraction-assist/v1","fields":{"title":{}}}`),
+			Provider:       "typesafe",
+			Model:          "jev-1.16.0",
+		},
+	}
+	deps.IntelExtractionAssessor = assessor
+
+	handler := IntelExtractExternalHandler(deps)
+
+	tr, err := handler(t.Context(), extractArgsForHandler(t, recordID), scanTestUUID(t, "22222222-2222-2222-2222-222222222222"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success: %s", tr.Status, tr.Content)
+	}
+
+	if !assessor.called {
+		t.Fatal("assessor was not invoked")
+	}
+
+	if writer.gotAssist == nil {
+		t.Fatal("writer received no assist verdict")
+	}
+
+	if !writer.gotAssist.RequiresReview {
+		t.Error("verdict RequiresReview = false, want true")
+	}
+
+	// The merge input must be the capped extraction, not the submitted one:
+	// confidence lowered, value/evidence untouched.
+	merged, ok := writer.gotSubmitted[systemOneTestKeyTitle]
+	if !ok {
+		t.Fatal("merge input missing title")
+	}
+
+	if merged.Confidence != 0.4 {
+		t.Errorf("merged confidence = %v, want 0.4 (capped)", merged.Confidence)
+	}
+
+	if merged.Value != "Chevening Scholarship" {
+		t.Errorf("merged value rewritten to %v — values must never be rewritten", merged.Value)
+	}
+
+	if !strings.Contains(tr.Content, `"requires_review":true`) {
+		t.Errorf("response payload missing assist summary: %s", tr.Content)
+	}
+}
+
+func TestIntelExtractExternal_AssistFailureIsFailOpen(t *testing.T) {
+	t.Parallel()
+
+	recordID := "11111111-1111-1111-1111-111111111111"
+	record := intelWriteRecordForID(recordID)
+	writer := &stubExtractionWriter{returnRecord: record}
+	deps := intelWriteDeps(record, writer)
+	deps.IntelExtractionAssessor = &stubExtractionAssessor{returnErr: errors.New("typed provider unavailable")}
+
+	handler := IntelExtractExternalHandler(deps)
+
+	tr, err := handler(t.Context(), extractArgsForHandler(t, recordID), scanTestUUID(t, "22222222-2222-2222-2222-222222222222"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success — provider failure must never block a schema-valid submission: %s", tr.Status, tr.Content)
+	}
+
+	if writer.gotAssist != nil {
+		t.Error("fail-open write must carry no verdict")
+	}
+
+	// Baseline write: the original submission confidence survives uncapped.
+	merged := writer.gotSubmitted[systemOneTestKeyTitle]
+	if merged.Confidence != 0.95 {
+		t.Errorf("merged confidence = %v, want 0.95 (uncapped baseline)", merged.Confidence)
+	}
+}
+
+func TestIntelExtractExternal_UnassessedOutcomeCarriesNoVerdict(t *testing.T) {
+	t.Parallel()
+
+	recordID := "11111111-1111-1111-1111-111111111111"
+	record := intelWriteRecordForID(recordID)
+	writer := &stubExtractionWriter{returnRecord: record}
+	deps := intelWriteDeps(record, writer)
+	deps.IntelExtractionAssessor = &stubExtractionAssessor{outcome: &IntelExtractionAssessment{Assessed: false}}
+
+	handler := IntelExtractExternalHandler(deps)
+
+	tr, err := handler(t.Context(), extractArgsForHandler(t, recordID), scanTestUUID(t, "22222222-2222-2222-2222-222222222222"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("status = %q, want success: %s", tr.Status, tr.Content)
+	}
+
+	if writer.gotAssist != nil {
+		t.Error("unassessed outcome must carry no verdict")
+	}
+
+	if !strings.Contains(tr.Content, `"assessed":false`) {
+		t.Errorf("response payload should report the unassessed outcome: %s", tr.Content)
+	}
+}
+
+func ptrStr(s string) *string { return &s }

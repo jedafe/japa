@@ -287,6 +287,8 @@ SET extracted = $2,
     END,
     confidence_overall = $3,
     status = $4,
+    confidence = $5,
+    evidence = $6,
     last_verified_at = now()
 WHERE id = $1;
 

@@ -3416,6 +3416,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	)
 	intelExtractionAssessor := extractassist.NewAssessor(aiDispatcher, settingsService, vkClient.Redis())
 	intelExtractorAdapter := &intelExtractorPortAdapter{ext: intelExtractor, assist: intelExtractionAssessor, usage: intelAIUsage}
+	// External-extraction assist (specs/2026-12-16-intel-systemone-extraction-assist.md
+	// — "External extraction lane"): agent-submitted extractions receive the
+	// same System One verification as worker-lane extraction. agentDeps is a
+	// shared pointer consumed at request time, so late field assignment is
+	// safe even though the deps block wires earlier in this function.
+	agentDeps.IntelExtractionAssessor = &intelExternalExtractionAssessor{assist: intelExtractionAssessor, usage: intelAIUsage}
 
 	// Resolve the fallback author ID for intelligence promoters. The
 	// intel.default_persona_id system setting points to an AI persona whose

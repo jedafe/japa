@@ -22,11 +22,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	gen "github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
 	"github.com/jedafe/japa/internal/intelligence/pipeline"
@@ -108,7 +110,28 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 			return validationFailedResult(validationErrs), nil
 		}
 
-		updated, err := deps.IntelExtractionWriter.ApplyExternalExtraction(ctx, recordID, userID, cleaned, identity)
+		// System One extraction assist (specs/2026-12-16-intel-systemone-extraction-assist.md
+		// — "External extraction lane"). Shape validation is not semantic
+		// verification: the submitting agent is outside platform control, so the
+		// same hallucination pressure the worker lane guards against applies
+		// here. The lane is fail-open — assessment errors and missing raw
+		// documents degrade to the baseline validated write, never to a blocked
+		// submission.
+		assessment, mergeInput := assessExternalSubmission(ctx, deps, record, schema, cleaned)
+
+		var verdict *intelstores.IntelExternalExtractionAssist
+
+		if assessment != nil && assessment.Assessed {
+			mergeInput = assessment.Extraction
+			verdict = &intelstores.IntelExternalExtractionAssist{
+				RequiresReview: assessment.RequiresReview,
+				ReviewReasons:  assessment.ReviewReasons,
+				ConfidenceBlob: assessment.ConfidenceBlob,
+				EvidenceBlob:   assessment.EvidenceBlob,
+			}
+		}
+
+		updated, err := deps.IntelExtractionWriter.ApplyExternalExtraction(ctx, recordID, userID, mergeInput, identity, verdict)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errorToolResultWriteFree("intel_record_not_found", "intel record not found"), nil
@@ -142,7 +165,60 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 			"last_verified_at":   tsOrNil(updated.LastVerifiedAt),
 			"merged_fields":      len(cleaned),
 			"review_note":        "extraction merged — records still in review require human approval; approval is never performed by this tool",
+			"assist":             assistSummaryPayload(assessment),
 		}), nil
+	}
+}
+
+// assessExternalSubmission runs the System One assist assessment for one
+// cleaned submission when the lane is wired. It returns (nil, cleaned) —
+// baseline behavior — whenever the assessor is absent, the raw document
+// cannot be loaded, or the assessment itself fails: failure is never treated
+// as evidence against the extraction.
+func assessExternalSubmission(ctx context.Context, deps *ToolDeps, record gen.IntelRecord, schema schemas.EntitySchema, cleaned extriple.Extraction) (*IntelExtractionAssessment, extriple.Extraction) {
+	if deps.IntelExtractionAssessor == nil {
+		return nil, cleaned
+	}
+
+	rawDoc, err := deps.IntelQuerier.GetIntelRawDocument(ctx, record.RawDocumentID)
+	if err != nil {
+		slog.Warn("intel.extract_external: raw document unavailable for assist, using baseline write", "record_id", record.ID.String(), "error", err)
+		return nil, cleaned
+	}
+
+	assessment, err := deps.IntelExtractionAssessor.AssessExternalExtraction(ctx, schema, rawDoc.Url, string(rawDoc.Body), cleaned)
+	if err != nil {
+		slog.Warn("intel.extract_external: extraction assist failed, using baseline write", "record_id", record.ID.String(), "error", err)
+		return nil, cleaned
+	}
+
+	if !assessment.Assessed {
+		return nil, cleaned
+	}
+
+	return assessment, cleaned
+}
+
+// assistSummaryPayload renders the telemetry object the submitting agent
+// reads. It is deliberately informational only — approval remains
+// exclusively human regardless of what the agent does with the summary.
+func assistSummaryPayload(assessment *IntelExtractionAssessment) map[string]any {
+	if assessment == nil || !assessment.Assessed {
+		return map[string]any{"assessed": false}
+	}
+
+	reasons := assessment.ReviewReasons
+	if reasons == nil {
+		reasons = []string{}
+	}
+
+	return map[string]any{
+		"assessed":               true,
+		"requires_review":        assessment.RequiresReview,
+		"review_reasons":         reasons,
+		"cache_hit":              assessment.CacheHit,
+		"provider":               assessment.Provider,
+		typeSafeResponseKeyModel: assessment.Model,
 	}
 }
 

@@ -112,7 +112,7 @@ func TestApplyIntelReviewEditReopensUnprojectedAutoPublishedRecord(t *testing.T)
 		t.Fatalf("load auto_published edit result: %v", err)
 	}
 
-	if status != "extracted" {
+	if status != intelStoreTestStatusExtracted {
 		t.Errorf("status = %q, want extracted after material edit", status)
 	}
 

@@ -3230,6 +3230,8 @@ SET extracted = $2,
     END,
     confidence_overall = $3,
     status = $4,
+    confidence = $5,
+    evidence = $6,
     last_verified_at = now()
 WHERE id = $1
 `
@@ -3239,6 +3241,8 @@ type UpdateIntelRecordExternalExtractionParams struct {
 	Extracted         json.RawMessage `json:"extracted"`
 	ConfidenceOverall float32         `json:"confidence_overall"`
 	Status            string          `json:"status"`
+	Confidence        json.RawMessage `json:"confidence"`
+	Evidence          json.RawMessage `json:"evidence"`
 }
 
 // External-extraction merge write (specs/2026-12-14-external-intel-extraction.md):
@@ -3251,6 +3255,8 @@ func (q *Queries) UpdateIntelRecordExternalExtraction(ctx context.Context, arg U
 		arg.Extracted,
 		arg.ConfidenceOverall,
 		arg.Status,
+		arg.Confidence,
+		arg.Evidence,
 	)
 	return err
 }
