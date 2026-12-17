@@ -50,7 +50,7 @@ func Validate(ext Extraction, schema schemas.EntitySchema) (Extraction, []Valida
 			cleaned[spec.Name] = FieldExtraction{Value: nil, Confidence: 0, Evidence: nil}
 
 			if spec.Required {
-				errs = append(errs, ValidationError{spec.Name, "required field missing"})
+				errs = append(errs, ValidationError{Field: spec.Name, Message: "required field missing"})
 			}
 
 			continue
@@ -59,7 +59,7 @@ func Validate(ext Extraction, schema schemas.EntitySchema) (Extraction, []Valida
 		// Hallucination guard: non-null value MUST have non-empty evidence.
 		if field.Value != nil {
 			if field.Evidence == nil || strings.TrimSpace(*field.Evidence) == "" {
-				errs = append(errs, ValidationError{spec.Name, "non-null value without evidence — treated as hallucination, reset to null"})
+				errs = append(errs, ValidationError{Field: spec.Name, Message: "non-null value without evidence — treated as hallucination, reset to null"})
 				cleaned[spec.Name] = FieldExtraction{Value: nil, Confidence: 0, Evidence: nil}
 
 				continue
@@ -67,14 +67,14 @@ func Validate(ext Extraction, schema schemas.EntitySchema) (Extraction, []Valida
 		} else {
 			// value is null -> evidence MUST be null (consistency).
 			if field.Evidence != nil && strings.TrimSpace(*field.Evidence) != "" {
-				errs = append(errs, ValidationError{spec.Name, "null value with non-empty evidence — inconsistent, evidence cleared"})
+				errs = append(errs, ValidationError{Field: spec.Name, Message: "null value with non-empty evidence — inconsistent, evidence cleared"})
 				field.Evidence = nil
 			}
 		}
 
 		// Confidence sanity: out-of-range confidence is clamped to 0.
 		if field.Confidence < 0 || field.Confidence > 1 {
-			errs = append(errs, ValidationError{spec.Name, fmt.Sprintf("confidence %f out of [0,1] — clamped to 0", field.Confidence)})
+			errs = append(errs, ValidationError{Field: spec.Name, Message: fmt.Sprintf("confidence %f out of [0,1] — clamped to 0", field.Confidence)})
 			field.Confidence = 0
 		}
 
@@ -82,7 +82,7 @@ func Validate(ext Extraction, schema schemas.EntitySchema) (Extraction, []Valida
 		if field.Value != nil {
 			coerced, coerceErr := extriple.CoerceType(field.Value, spec)
 			if coerceErr != nil {
-				errs = append(errs, ValidationError{spec.Name, coerceErr.Error()})
+				errs = append(errs, ValidationError{Field: spec.Name, Message: coerceErr.Error()})
 				cleaned[spec.Name] = FieldExtraction{Value: nil, Confidence: 0, Evidence: nil}
 
 				continue
