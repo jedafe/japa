@@ -22,7 +22,6 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 	"github.com/jedafe/japa/internal/intelligence/services"
 	slugpkg "github.com/jedafe/japa/internal/slug"
-	"github.com/jedafe/japa/internal/worker"
 )
 
 // Store is the persistence surface the ScholarshipPromoter needs.
@@ -39,9 +38,10 @@ type Store interface {
 	GetScholarshipByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.Scholarship, error)
 	CreateScholarship(ctx context.Context, arg gen.CreateScholarshipParams) (gen.Scholarship, error)
 	UpdateScholarship(ctx context.Context, arg gen.UpdateScholarshipParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
-	UpdateIntelRecordPromoted(ctx context.Context, arg gen.UpdateIntelRecordPromotedParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
+	TransitionIntelRecordPromoted(ctx context.Context, id, promotedRecordID pgtype.UUID, from string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
+	ListIntelReviewLog(ctx context.Context, intelRecordID pgtype.UUID) ([]gen.IntelReviewLog, error)
 	// GetCountrySpace resolves the country-level geo space (§05) id for an
 	// ISO-3 country code, so the promoter can stamp scholarships.country_space_id.
 	// Returns (pgtype.UUID{}, nil) when no country space exists yet; the
@@ -62,10 +62,11 @@ type Store interface {
 // interface (via WithTx's callback), and the test mock satisfies it
 // directly.
 type TxStore interface {
+	GetIntelRecordForUpdate(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error)
 	CreateScholarship(ctx context.Context, arg gen.CreateScholarshipParams) (gen.Scholarship, error)
 	ScholarshipSlugExists(ctx context.Context, slug string) (bool, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
-	UpdateIntelRecordPromoted(ctx context.Context, arg gen.UpdateIntelRecordPromotedParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
+	TransitionIntelRecordPromoted(ctx context.Context, id, promotedRecordID pgtype.UUID, from string) (bool, error)
 	UpdateScholarship(ctx context.Context, arg gen.UpdateScholarshipParams) error
 	CreateContent(ctx context.Context, arg gen.CreateContentParams) (gen.CreateContentRow, error)
 	GetContentByID(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
@@ -181,6 +182,10 @@ func (p *ScholarshipPromoter) Promote(ctx context.Context, recordID uuid.UUID) (
 		return PromoteResult{}, fmt.Errorf("promoter: load intel record: %w", err)
 	}
 
+	if err := ensurePromotableIntelRecord(record); err != nil {
+		return PromoteResult{}, err
+	}
+
 	if record.EntityType != p.Entity() {
 		return PromoteResult{}, ErrNotScholarship
 	}
@@ -215,18 +220,6 @@ func (p *ScholarshipPromoter) Promote(ctx context.Context, recordID uuid.UUID) (
 		result, err = p.updatePath(ctx, record, source, existing, ext)
 	}
 
-	// §127 A2: a scholarship guide row written inside the promoter's tx
-	// bypasses content.Service — project it into the author's mini-PDS
-	// repo here, post-commit. The task re-checks eligibility and resolves
-	// the owning repo at write time (authors without accounts are a
-	// permanent skip). Verified bumps write no content — nothing to emit.
-	if err == nil && result.ContentID != uuid.Nil &&
-		(result.Action == ActionCreated || result.Action == ActionUpdated) {
-		worker.EnqueueAtprotoPublishContent(ctx, uuidToPg(result.ContentID))
-	}
-	if err == nil && result.DomainID != uuid.Nil {
-		worker.EnqueueSearchIndexSync(ctx, "scholarship", uuidToPg(result.DomainID))
-	}
 	return result, err
 }
 
@@ -251,19 +244,44 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 	}
 
 	reviewerID, hasReviewer := reviewerctx.ReviewerFromContext(ctx)
+
+	reviewLogs, err := p.store.ListIntelReviewLog(ctx, record.ID)
+	if err != nil {
+		return PromoteResult{}, fmt.Errorf("promoter: load review edit history: %w", err)
+	}
+
+	reviewEditOverrides := editorialOverridesFromReviewEdits(reviewLogs)
+	if len(reviewEditOverrides) > 0 && string(reviewEditOverrides) != `{}` {
+		ext, err = extractionWithEditorialOverrides(ext, reviewEditOverrides)
+		if err != nil {
+			return PromoteResult{}, fmt.Errorf("promoter: apply review edit overrides: %w", err)
+		}
+	}
+
+	// status='approved' is itself proof of the human boundary crossing. The
+	// reviewer id normally rides the promote payload so HITL provenance can be
+	// stamped, but a legacy/operator requeue without it must still publish —
+	// never reinterpret the approved row as a machine candidate and pull it
+	// back into review.
+	humanApproved := hasReviewer || record.Status == statusApproved
+	// published/stale are post-projection editorial states even when a legacy
+	// row is awaiting projection-link repair. A missing domain row must be
+	// recreated as published; low machine confidence must not pull terminal
+	// editorial state back into review.
+	editoriallyPublished := record.Status == statusPublished || record.Status == statusStale
 	autoPublish := p.shouldAutoPublish(record, source, hasReviewer)
 	now := p.now()
 
 	var result PromoteResult
 
-	err := p.store.WithTx(ctx, func(tx TxStore) error {
+	err = p.store.WithTx(ctx, func(tx TxStore) error {
 		var guideID pgtype.UUID
 
 		verificationStatus := "needs_review"
 		overrideSource := overrideSourceIngestion
 		intelStatus := "review_required"
 
-		if autoPublish || hasReviewer {
+		if autoPublish || humanApproved || editoriallyPublished {
 			g, err := p.createScholarshipGuide(ctx, tx, record, source, ext, hasReviewer, reviewerID, countrySpaceID, now)
 			if err != nil {
 				return err
@@ -274,7 +292,7 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 			verificationStatus = ActionVerified
 			overrideSource = overrideSourceIngestion
 
-			if hasReviewer {
+			if humanApproved || editoriallyPublished {
 				overrideSource = overrideSourceEditorial
 			}
 
@@ -296,6 +314,7 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 
 		scholarshipParams := buildCreateParams(record, source, guideID, ext, verificationStatus, overrideSource)
 		scholarshipParams.CountrySpaceID = countrySpaceID
+		scholarshipParams.EditorialOverrides = reviewEditOverrides
 
 		slug, err := p.ensureUniqueScholarshipSlug(ctx, tx, scholarshipSlugBase(record, source, ext))
 		if err != nil {
@@ -310,10 +329,7 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 		}
 
 		if intelStatus == statusPublished {
-			if err := tx.UpdateIntelRecordPromoted(ctx, gen.UpdateIntelRecordPromotedParams{
-				ID:               record.ID,
-				PromotedRecordID: scholarship.ID,
-			}); err != nil {
+			if err := transitionIntelRecordPromotedForPromotion(ctx, tx, record, scholarship.ID); err != nil {
 				return fmt.Errorf("promoter: mark intel record promoted: %w", err)
 			}
 
@@ -323,10 +339,7 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 				Action:    ActionCreated,
 			}
 		} else {
-			if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-				ID:     record.ID,
-				Status: "review_required",
-			}); err != nil {
+			if err := transitionIntelRecordForPromotion(ctx, tx, record, "review_required"); err != nil {
 				return fmt.Errorf("promoter: mark intel record review required: %w", err)
 			}
 
@@ -488,19 +501,32 @@ func (p *ScholarshipPromoter) createScholarshipGuideStub(ctx context.Context, tx
 // edits. When a human reviewer approves a review-required record, it creates
 // the contents guide and publishes the scholarship in one transaction.
 func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction) (PromoteResult, error) {
-	overrides, err := parseOverrideKeys(existing.EditorialOverrides)
+	// editorial_overrides is the durable human-correction contract, not merely
+	// a skip-list: a value-bearing override is the authoritative field value,
+	// while marker-only entries (for example guide-authored true markers) pin
+	// the existing projection column. Materializing those semantics into the
+	// extraction here lets the ordinary update/body machinery correct stale
+	// projection columns after a review edit instead of preserving whatever
+	// value happened to be present before the override was written.
+	effectiveExt, err := extractionWithEditorialOverrides(ext, existing.EditorialOverrides)
 	if err != nil {
 		return PromoteResult{}, fmt.Errorf("promoter: parse editorial overrides: %w", err)
 	}
 
-	params, changed := buildUpdateParams(existing, ext, overrides)
+	// The skip-list has already been applied to effectiveExt, so downstream
+	// helpers must not skip the materialized override values a second time.
+	effectiveOverrides := map[string]struct{}{}
+
+	params, changed := buildUpdateParams(existing, effectiveExt, effectiveOverrides)
 	params.ConfidenceOverall = record.ConfidenceOverall
 	params.FreshnessScore = freshScore
 	reviewerID, hasReviewer := reviewerctx.ReviewerFromContext(ctx)
 	// Approval publishes the wrapper: before the stub invariant the signal
 	// was a missing guide_id; now every projection carries a linked draft
-	// stub, so the review state lives in verification_status instead.
-	approving := hasReviewer && existing.VerificationStatus != ActionVerified
+	// stub, so the review state lives in verification_status instead. The
+	// approved lifecycle status is authoritative even when a legacy payload
+	// lacks the reviewer id used for HITL metadata.
+	approving := (hasReviewer || record.Status == statusApproved) && existing.VerificationStatus != ActionVerified
 	now := p.now()
 
 	if approving {
@@ -531,7 +557,8 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 
 	err = p.store.WithTx(ctx, func(tx TxStore) error {
 		var txErr error
-		result, txErr = p.applyUpdateTx(ctx, tx, record, source, existing, ext, overrides, &params, reviewLogParams, contentRow, changed, approving, reviewerID, now)
+
+		result, txErr = p.applyUpdateTx(ctx, tx, record, source, existing, effectiveExt, effectiveOverrides, &params, reviewLogParams, contentRow, changed, approving, reviewerID, now)
 
 		return txErr
 	})
@@ -544,6 +571,21 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 // intel-record promotion marking, and the auto_update review log. It returns
 // the PromoteResult to assign on success.
 func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params *gen.UpdateScholarshipParams, reviewLogParams *gen.CreateIntelReviewLogParams, contentRow gen.GetContentByIDRow, changed []string, approving bool, reviewerID pgtype.UUID, now time.Time) (PromoteResult, error) {
+	// Lock the intel row before touching the scholarship projection. This
+	// keeps lock ordering consistent with review edits (intel → scholarship)
+	// and, just as importantly, verifies that ingestion/review editing did not
+	// advance the extraction snapshot while this promoter was building its
+	// update params. Without the generation check a blocked stale writer could
+	// commit after the edit and erase the editorial-overrides mirror.
+	lockedRecord, err := tx.GetIntelRecordForUpdate(ctx, record.ID)
+	if err != nil {
+		return PromoteResult{}, fmt.Errorf("promoter: lock intel record for scholarship update: %w", err)
+	}
+
+	if lockedRecord.Status != record.Status || lockedRecord.PipelineGeneration != record.PipelineGeneration {
+		return PromoteResult{}, fmt.Errorf("%w: intel record advanced during scholarship update", errIntelPromoteStateChanged)
+	}
+
 	if approving {
 		if err := p.createGuideOnApprove(ctx, tx, source, existing, ext, overrides, params, reviewerID, now); err != nil {
 			return PromoteResult{}, err
@@ -566,10 +608,7 @@ func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, rec
 	}
 
 	if approving {
-		if err := tx.UpdateIntelRecordPromoted(ctx, gen.UpdateIntelRecordPromotedParams{
-			ID:               record.ID,
-			PromotedRecordID: existing.ID,
-		}); err != nil {
+		if err := transitionIntelRecordPromotedForPromotion(ctx, tx, record, existing.ID); err != nil {
 			return PromoteResult{}, fmt.Errorf("promoter: mark intel record promoted on approve: %w", err)
 		}
 	}
@@ -1819,6 +1858,144 @@ func parseOverrideKeys(raw []byte) (map[string]struct{}, error) {
 	}
 
 	return out, nil
+}
+
+// editorialOverridesFromReviewEdits reconstructs the sparse override object
+// for a record whose projection does not exist yet. Review-edit audit rows
+// carry the exact field map the reviewer submitted; merging them oldest-first
+// preserves the normal "latest edit wins" behavior and lets the initial
+// scholarship projection protect approve-with-edit values from later crawls.
+func editorialOverridesFromReviewEdits(logs []gen.IntelReviewLog) json.RawMessage {
+	merged := make(map[string]json.RawMessage)
+
+	// ListIntelReviewLog is newest-first; apply oldest-first so a later edit
+	// of the same key replaces the earlier value.
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].Action != "edit" {
+			continue
+		}
+		// External extraction deliberately reuses action='edit' for audit
+		// compatibility, but it is machine-supplied pre-review data rather
+		// than an editorial correction. Its note prefix is the only actor-type
+		// signal available in the legacy audit schema.
+		if logs[i].Note != nil && strings.HasPrefix(*logs[i].Note, "external extraction") {
+			continue
+		}
+
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(logs[i].FieldChanges, &fields); err != nil {
+			continue
+		}
+
+		for key, value := range fields {
+			merged[key] = value
+		}
+	}
+
+	if len(merged) == 0 {
+		return emptyJSONObject()
+	}
+
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return emptyJSONObject()
+	}
+
+	return raw
+}
+
+// extractionWithEditorialOverrides materializes the editorial-overrides
+// contract into the extraction the promoter is about to apply. Every override
+// key first removes the same-named crawled field: even a marker-only override
+// means "do not let the crawler write this field". Value-bearing overrides
+// are then overlaid as extraction fields so stale projection columns and the
+// guide body converge back to the human-corrected value. Boolean true is the
+// established marker-only encoding used by guide-authored rows; boolean false
+// remains value-bearing because false is a legitimate edited value.
+func extractionWithEditorialOverrides(ext extractor.Extraction, rawOverrides []byte) (extractor.Extraction, error) {
+	overrideKeys, err := parseOverrideKeys(rawOverrides)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(extractor.Extraction, len(ext)+len(overrideKeys))
+	for key, field := range ext {
+		out[key] = field
+	}
+
+	deleteOverriddenKeys(out, overrideKeys)
+
+	if len(rawOverrides) == 0 {
+		return out, nil
+	}
+
+	if err := overlayValueBearingOverrides(out, rawOverrides); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+// descriptionFieldAliases are the accepted extraction aliases for the
+// description concept. The editorial override key is conventionally
+// "description", but deleting only the exact override key would let
+// description_summary leak back through and defeat a marker-only human
+// edit, so an override on any alias suppresses them all.
+var descriptionFieldAliases = []string{"description_summary", "description", "eligibility", "abstract"}
+
+// deleteOverriddenKeys removes every override-named field from the crawled
+// extraction: even a marker-only override means "do not let the crawler
+// write this field".
+func deleteOverriddenKeys(out extractor.Extraction, overrideKeys map[string]struct{}) {
+	for key := range overrideKeys {
+		if isDescriptionAlias(key) {
+			for _, alias := range descriptionFieldAliases {
+				delete(out, alias)
+			}
+
+			continue
+		}
+
+		delete(out, key)
+	}
+}
+
+// isDescriptionAlias reports whether key names any of the description
+// concept's extraction aliases.
+func isDescriptionAlias(key string) bool {
+	for _, alias := range descriptionFieldAliases {
+		if key == alias {
+			return true
+		}
+	}
+
+	return false
+}
+
+// overlayValueBearingOverrides parses the override document as an extraction
+// and overlays each value-bearing field so stale projection columns and the
+// guide body converge back to the human-corrected value. Boolean true is the
+// established marker-only encoding used by guide-authored rows; boolean
+// false remains value-bearing because false is a legitimate edited value.
+func overlayValueBearingOverrides(out extractor.Extraction, rawOverrides []byte) error {
+	overrideExt, err := parseExtraction(rawOverrides)
+	if err != nil {
+		return err
+	}
+
+	for key, field := range overrideExt {
+		if field.Value == nil {
+			continue
+		}
+
+		if marker, ok := field.Value.(bool); ok && marker {
+			continue
+		}
+
+		out[key] = field
+	}
+
+	return nil
 }
 
 // fieldChange is one entry in the intel_review_log.field_changes JSON array.

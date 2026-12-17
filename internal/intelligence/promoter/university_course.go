@@ -24,7 +24,6 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/stores"
-	"github.com/jedafe/japa/internal/worker"
 )
 
 // iso4217 is a strict 3-letter currency check — anything else fails the
@@ -41,7 +40,7 @@ type UniversityCourseStore interface {
 	GetUniversitySpaceByName(ctx context.Context, name string) ([]gen.GetUniversitySpaceByNameRow, error)
 	GetCourseCatalogBySlug(ctx context.Context, slug string) (gen.GetCourseCatalogBySlugRow, error)
 	GetCourseOfferingByCourseUniversity(ctx context.Context, arg gen.GetCourseOfferingByCourseUniversityParams) (gen.GetCourseOfferingByCourseUniversityRow, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	WithTx(ctx context.Context, fn func(UniversityCourseTxStore) error) error
 }
 
@@ -53,7 +52,7 @@ type UniversityCourseTxStore interface {
 	CreateCourseCatalogIntel(ctx context.Context, arg gen.CreateCourseCatalogIntelParams) (pgtype.UUID, error)
 	CreateCourseOfferingIntel(ctx context.Context, arg gen.CreateCourseOfferingIntelParams) (pgtype.UUID, error)
 	UpdateCourseOfferingIntel(ctx context.Context, arg gen.UpdateCourseOfferingIntelParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
 
@@ -103,9 +102,6 @@ var ErrNotUniversityCourse = errors.New("promoter: intel record is not a univers
 // the promoteDomain skeleton's flow directly.
 func (p *UniversityCoursePromoter) Promote(ctx context.Context, recordID uuid.UUID) (PromoteResult, error) {
 	result, err := p.promote(ctx, recordID)
-	if err == nil && result.DomainID != uuid.Nil {
-		worker.EnqueueSearchIndexSync(ctx, "course", uuidToPg(result.DomainID))
-	}
 	return result, err
 }
 
@@ -115,6 +111,10 @@ func (p *UniversityCoursePromoter) promote(ctx context.Context, recordID uuid.UU
 	record, err := p.store.GetIntelRecord(ctx, pgID)
 	if err != nil {
 		return PromoteResult{}, fmt.Errorf("promoter: load intel record: %w", err)
+	}
+
+	if err := ensurePromotableIntelRecord(record); err != nil {
+		return PromoteResult{}, err
 	}
 
 	if record.EntityType != p.Entity() {
@@ -260,10 +260,7 @@ func (p *UniversityCoursePromoter) courseCreatePath(ctx context.Context, record 
 			return fmt.Errorf("promoter: create course offering: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

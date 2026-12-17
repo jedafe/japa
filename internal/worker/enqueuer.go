@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -56,6 +57,31 @@ func (e *Enqueuer) Enqueue(taskType string, payload []byte, opts ...interface{})
 	return err
 }
 
+// EnqueueContext is Enqueue with the caller's context propagated into the
+// Redis write — pipeline edges use it so a canceled worker task does not
+// block on an unreachable queue past its own deadline.
+func (e *Enqueuer) EnqueueContext(ctx context.Context, taskType string, payload []byte, opts ...interface{}) error {
+	if e == nil {
+		return nil // not wired — graceful degradation (tests, development)
+	}
+
+	if e.client == nil {
+		return errors.New("worker: asynq client not configured — task " + taskType + " dropped")
+	}
+
+	asynqOpts := TaskOpts(taskType)
+
+	for _, o := range opts {
+		if opt, ok := o.(asynq.Option); ok {
+			asynqOpts = append(asynqOpts, opt)
+		}
+	}
+
+	_, err := e.client.EnqueueContext(ctx, asynq.NewTask(taskType, payload), asynqOpts...)
+
+	return err
+}
+
 // TaskOpts returns the queue tier + per-type timeout/retry defaults for a
 // task — the same options enqueueIntel and Enqueue apply. Callers that
 // must EnqueueContext directly (HTTP handlers enqueuing intel tasks)
@@ -75,6 +101,7 @@ var idempotentTasks = map[string]bool{
 	TypeIntelPublishGate:                true, // collapse duplicate automated routing decisions for the same record payload
 	TypeIntelPromote:                    true, // promotion fans out domain writes — collapse duplicate deliveries while pending
 	TypeIntelPostPublish:                true, // collapse duplicate index/event fan-out for the same projection payload
+	TypeIntelPipelineOutbox:             true, // payload-empty relay sweep — one pending drain is enough
 	TypeEmailSend:                       true,
 	TypePushDelivery:                    true,
 	TypeScheduledPublish:                true,
@@ -587,6 +614,7 @@ var taskTypeCatalog = []struct {
 	{TypeIntelPublishGate, "default", "Confidence x trust-tier routing decision"},
 	{TypeIntelPromote, "default", "Promote intel record to scholarships + contents projection"},
 	{TypeIntelPostPublish, "default", "Post-publish fan-out: Meilisearch index + RAG embedding + event publish"},
+	{TypeIntelPipelineOutbox, "default", "Drain durable intelligence pipeline edge intents"},
 	{TypeIntelNotifyDiscoveries, "default", "Fan-out discovery notifications to country space followers"},
 	{TypeIntelDiscoveryFanout, "default", "Create intel.discovery notifications for space followers (consumes .discovered events)"},
 	{TypeIntelRetryFailedSource, "default", "Manual retry trigger for a failed intelligence source"},

@@ -22,6 +22,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/sources"
 	"github.com/jedafe/japa/internal/intelligence/stores"
 	"github.com/jedafe/japa/internal/reports"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 func authedReviewRequest(method, target, paramName, recordID, body string, userID pgtype.UUID) *http.Request {
@@ -78,10 +79,24 @@ func countPendingType(t *testing.T, inspector *asynq.Inspector, taskType string)
 	return count
 }
 
+func countRecordOutboxType(t *testing.T, database *db.DB, recordID pgtype.UUID, taskType string) int {
+	t.Helper()
+
+	var count int
+	if err := database.Writer.QueryRow(t.Context(), `
+		SELECT count(*) FROM intel_pipeline_outbox
+		WHERE task_type = $1 AND payload->>'record_id' = $2`, taskType, recordID.String()).Scan(&count); err != nil {
+		t.Fatalf("count record outbox tasks: %v", err)
+	}
+
+	return count
+}
+
 // TestReviewModerationMutations_LiveDB exercises the previously unverified
 // review-mutation chain end to end: edit merges extraction and writes a review
-// log, approve atomically transitions + queues intel:promote, duplicate approve
-// is a conflict, approved records can be re-queued for promotion, reject uses
+// log, approve atomically transitions + writes the durable promote edge,
+// duplicate approve is a conflict, approved records can be re-queued for
+// promotion, reject uses
 // the same guarded transition without queueing promotion, and terminal records
 // are not editable.
 func TestReviewModerationMutations_LiveDB(t *testing.T) {
@@ -141,6 +156,7 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
+		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM intel_pipeline_outbox WHERE payload->>'record_id' IN (SELECT id::text FROM intel_records WHERE source_id = $1)`, sourceID)
 		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM intel_sources WHERE id = $1`, sourceID)
 		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
 	})
@@ -168,20 +184,34 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 		t.Fatalf("edited extracted title = %v, want reviewer correction", extracted["title"])
 	}
 
+	if edited.PipelineGeneration != approveRec.PipelineGeneration+1 {
+		t.Fatalf("pipeline generation after semantic review edit = %d, want %d", edited.PipelineGeneration, approveRec.PipelineGeneration+1)
+	}
+
 	logs, err := intelStore.ListIntelReviewLog(ctx, approveRec.ID)
 	if err != nil || len(logs) != 1 || logs[0].Action != "edit" {
 		t.Fatalf("edit review logs len/action incorrect: len=%d err=%v", len(logs), err)
 	}
 
-	// Approve transitions atomically and queues the promotion task.
+	// Approve transitions atomically and commits the durable promotion edge.
+	// The direct intel:promote task appears only after the worker's outbox
+	// relay drains that row; the immediate low-latency hint is the relay task.
 	rr = httptest.NewRecorder()
 	h.HandleReviewApprove(rr, authedReviewRequest(http.MethodPost, "/", "record_id", approveRec.ID.String(), `{}`, userID))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("approve status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
 	}
 
-	if got := countPendingType(t, inspector, TaskIntelPromote); got != 1 {
-		t.Fatalf("pending promote tasks after approve = %d, want 1", got)
+	if got := countRecordOutboxType(t, database, approveRec.ID, TaskIntelPromote); got != 1 {
+		t.Fatalf("promote outbox rows after approve = %d, want 1", got)
+	}
+
+	if got := countPendingType(t, inspector, TaskIntelPromote); got != 0 {
+		t.Fatalf("pending promote tasks after approve = %d, want 0 before relay drain", got)
+	}
+
+	if got := countPendingType(t, inspector, worker.TypeIntelPipelineOutbox); got != 1 {
+		t.Fatalf("pending outbox relay tasks after approve = %d, want 1", got)
 	}
 
 	approved, err := intelStore.GetIntelRecord(ctx, approveRec.ID)
@@ -197,13 +227,21 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 	h.HandleReviewApprove(rr, authedReviewRequest(http.MethodPost, "/", "record_id", approveRec.ID.String(), `{}`, userID))
 	assertErrorCode(t, rr, http.StatusConflict, "invalid_record_state")
 
-	// Approved-but-unpublished records can explicitly requeue promotion. While
-	// the first identical delivery is still pending, asynq uniqueness folds the
-	// operator retry into that delivery instead of double-promoting the record.
+	// Approved-but-unpublished records can explicitly requeue promotion. The
+	// operator retry uses the same generationed payload the eventual relay
+	// delivery carries; while that delivery is pending, asynq uniqueness folds
+	// a repeated operator retry instead of double-promoting the record.
 	rr = httptest.NewRecorder()
 	h.HandleRequeuePromote(rr, authedReviewRequest(http.MethodPost, "/", "id", approveRec.ID.String(), `{}`, userID))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("requeue promote status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	rr = httptest.NewRecorder()
+	h.HandleRequeuePromote(rr, authedReviewRequest(http.MethodPost, "/", "id", approveRec.ID.String(), `{}`, userID))
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("duplicate requeue promote status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
 	}
 
 	if got := countPendingType(t, inspector, TaskIntelPromote); got != 1 {
@@ -232,6 +270,16 @@ func TestReviewModerationMutations_LiveDB(t *testing.T) {
 	logs, err = intelStore.ListIntelReviewLog(ctx, rejectRec.ID)
 	if err != nil || len(logs) != 1 || logs[0].Action != "reject" {
 		t.Fatalf("reject review logs len/action incorrect: len=%d err=%v", len(logs), err)
+	}
+
+	// A duplicate/raced rejection conflicts without writing a second audit row.
+	rr = httptest.NewRecorder()
+	h.HandleReviewReject(rr, authedReviewRequest(http.MethodPost, "/", "record_id", rejectRec.ID.String(), `{}`, userID))
+	assertErrorCode(t, rr, http.StatusConflict, "invalid_record_state")
+
+	logs, err = intelStore.ListIntelReviewLog(ctx, rejectRec.ID)
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("reject review logs after duplicate len incorrect: len=%d err=%v", len(logs), err)
 	}
 
 	// Terminal records cannot be edited.

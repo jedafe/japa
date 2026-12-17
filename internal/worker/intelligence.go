@@ -26,6 +26,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/events"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/fetcher"
+	"github.com/jedafe/japa/internal/intelligence/pipeline"
 	"github.com/jedafe/japa/internal/intelligence/probe"
 	"github.com/jedafe/japa/internal/intelligence/relevance"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
@@ -348,7 +349,7 @@ func RegisterIntelRelevanceClassifier(c relevance.Classifier) {
 // submissions for task types registered with asynq.Unique are success: they
 // mean the pipeline side effect already exists. Other enqueue failures are
 // returned so pipeline-critical callers can retry instead of stranding rows.
-func enqueueIntelE(taskType string, payload []byte) error {
+func enqueueIntelStrictE(taskType string, payload []byte) error {
 	if intelAsynqClient == nil {
 		return errors.New("intel: asynq client not configured")
 	}
@@ -360,6 +361,12 @@ func enqueueIntelE(taskType string, payload []byte) error {
 		asynq.NewTask(taskType, payload),
 		TaskOpts(taskType)...,
 	)
+
+	return err
+}
+
+func enqueueIntelE(taskType string, payload []byte) error {
+	err := enqueueIntelStrictE(taskType, payload)
 	if errors.Is(err, asynq.ErrDuplicateTask) {
 		return nil
 	}
@@ -408,7 +415,31 @@ func recoverPanic(taskType string) {
 // Version is set to "v1" on enqueue and checked on decode; an empty string
 // is treated as legacy "v1" for backward compatibility with queued tasks.
 
-const intelPayloadVersion = "v1"
+const intelPayloadVersion = pipeline.PayloadVersion
+
+// Intel lifecycle states. These mirror the intel_records.status CHECK
+// constraint; centralizing them keeps the state-machine branches explicit.
+const (
+	intelStatusExtracted      = "extracted"
+	intelStatusDeduped        = "deduped"
+	intelStatusAutoPublished  = "auto_published"
+	intelStatusReviewRequired = "review_required"
+	intelStatusApproved       = "approved"
+	intelStatusPublished      = "published"
+	intelStatusRejected       = "rejected"
+	intelStatusStale          = "stale"
+	intelStatusOffTopic       = "off_topic"
+
+	// Entity-type literals shared by the pipeline dispatch/mapping logic and
+	// the worker test fixtures (goconst).
+	intelEntityScholarship             = "scholarship"
+	intelEntityVisa                    = "visa"
+	intelEntityWikiPage                = "wiki_page"
+	intelEntityCredentialPathway       = "credential_pathway" //nolint:gosec // G101: entity-type name, not a credential
+	intelEntityLanguageTestRequirement = "language_test_requirement"
+	intelEntityNews                    = "news"
+	intelEntityRemittance              = "remittance"
+)
 
 type intelSourcePayload struct {
 	Version  string `json:"version"`
@@ -482,21 +513,12 @@ type intelCurateChannelPayload struct {
 	RawDocID  string `json:"raw_doc_id"`
 }
 
-type intelRecordPayload struct {
-	Version  string `json:"version"`
-	RecordID string `json:"record_id"`
+// The durable pipeline package owns the canonical payload shapes so the
+// stores layer, agent tools, and worker relay cannot drift apart. Type aliases
+// keep the existing worker-local names without copying the struct definitions.
+type intelRecordPayload = pipeline.RecordPayload
 
-	ReviewerUserID string `json:"reviewer_user_id,omitempty"` // INTEL-026: set on approve, empty on auto-publish
-	ChannelID      string `json:"channel_id,omitempty"`       // propagated through dedup → gate → promote for Task 9 pipeline routing
-}
-
-type intelPostPublishPayload struct {
-	Version    string `json:"version"`
-	RecordID   string `json:"record_id"`
-	DomainID   string `json:"domain_id"`
-	EntityType string `json:"entity_type"`
-	ContentID  string `json:"content_id,omitempty"`
-}
+type intelPostPublishPayload = pipeline.PostPublishPayload
 
 // ---------------------------------------------------------------------------
 // Handlers
@@ -982,7 +1004,9 @@ func intelFetchChannel(ctx context.Context, logPrefix string, src gen.IntelSourc
 		PriorHash: priorHash,
 	})
 	if payload != nil {
-		enqueueIntel(TypeIntelDetectChanges, payload)
+		if err := enqueueIntelE(TypeIntelDetectChanges, payload); err != nil {
+			return fmt.Errorf("%s: enqueue detect-changes edge: %w", logPrefix, err)
+		}
 	}
 
 	return nil
@@ -1480,7 +1504,9 @@ func HandleIntelDetectChanges(ctx context.Context, t *asynq.Task) error {
 		// config would be wrong. The doc still stops here either way.
 		if chResolved && intelManifestMethod(ch.CrawlMethod) &&
 			(decision == changedetector.DecisionChanged || decision == changedetector.DecisionFirstCrawl) {
-			intelExpandManifest(ctx, ch, rawDoc)
+			if err := intelExpandManifest(ctx, ch, rawDoc); err != nil {
+				return err
+			}
 
 			// Spider manifests carry the page's outbound link set —
 			// harvest them into source candidates even when the internal
@@ -1526,7 +1552,9 @@ func HandleIntelDetectChanges(ctx context.Context, t *asynq.Task) error {
 			RawDocID:  p.RawDocID,
 		})
 		if payload != nil {
-			enqueueIntel(TypeIntelCurateChannel, payload)
+			if err := enqueueIntelE(TypeIntelCurateChannel, payload); err != nil {
+				return fmt.Errorf("task:intel:detect_changes: enqueue curate edge: %w", err)
+			}
 		}
 
 		return nil
@@ -1541,7 +1569,9 @@ func HandleIntelDetectChanges(ctx context.Context, t *asynq.Task) error {
 		ChannelID: channelIDStr,
 	})
 	if payload != nil {
-		enqueueIntel(TypeIntelExtract, payload)
+		if err := enqueueIntelE(TypeIntelExtract, payload); err != nil {
+			return fmt.Errorf("task:intel:detect_changes: enqueue extract edge: %w", err)
+		}
 	}
 
 	return nil
@@ -1600,9 +1630,67 @@ func intelIsManifestDoc(doc gen.IntelRawDocument) bool {
 // expands again instead of a static page body that can only extract junk.
 // provider_config is resolved channel-first (same as fetch time) so a
 // '{}' channel still honours the source's max_urls/url_filter.
-func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifestDoc gen.IntelRawDocument) {
-	var prevBody []byte
+func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifestDoc gen.IntelRawDocument) error {
+	prevBody := intelPrevManifestBody(ctx, ch, manifestDoc)
 
+	changed := fetcher.DiffManifest(manifestDoc.Body, prevBody)
+	if len(changed) == 0 {
+		return nil
+	}
+
+	fanout := resolveIntelManifestFanout(ctx, ch, manifestDoc)
+	enqueued := 0
+
+	for _, u := range changed {
+		if enqueued >= fanout.maxChildren {
+			slog.Info("task:intel:detect_changes: manifest fan-out capped", "channel_id", ch.ID.String(), "max", fanout.maxChildren, "changed_total", len(changed))
+			break
+		}
+
+		if !fanout.childEligible(ch.ID, u) {
+			continue
+		}
+
+		// Fail-fast: a lost child enqueue must not complete silently — the
+		// URL entered the manifest with this capture, so the next diff
+		// baseline already contains it and no future crawl would ever
+		// redispatch it. Returning the error retries the idempotent
+		// detect edge; children already enqueued re-enqueue as cheap
+		// unchanged-content no-ops or dedupe at the extraction insert.
+		ok, err := fanout.enqueueChild(ch, manifestDoc, u)
+		if err != nil {
+			return err
+		}
+
+		if ok {
+			enqueued++
+		}
+	}
+
+	slog.Info("task:intel:detect_changes: manifest fan-out", "channel_id", ch.ID.String(), "raw_doc_id", manifestDoc.ID.String(), "changed", len(changed), "enqueued", enqueued, "sitemap_children", fanout.sitemapChild, "spider_child", fanout.spiderChild, "spider_depth", fanout.spiderDepth)
+
+	return nil
+}
+
+// intelManifestFanout is the resolved fan-out configuration for one manifest
+// expansion — provider_config merged channel-first, per-kind child caps, and
+// the spider scope/depth shape for nested walks.
+type intelManifestFanout struct {
+	kind         string
+	filter       string
+	maxChildren  int
+	sitemapChild bool
+	spiderChild  bool
+	spiderDepth  int
+	spiderScope  string
+}
+
+// intelPrevManifestBody loads the diff baseline for a manifest doc: derived
+// manifests (sitemapindex members) compare against the previous capture of
+// their own URL, top-level manifests against the channel's previous one. A
+// lookup failure other than no-rows degrades to an empty baseline — every
+// URL then counts as changed, matching the pre-refactor behavior.
+func intelPrevManifestBody(ctx context.Context, ch gen.IntelSourceChannel, manifestDoc gen.IntelRawDocument) []byte {
 	var prevErr error
 
 	var prev gen.IntelRawDocument
@@ -1614,16 +1702,21 @@ func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifes
 	}
 
 	if prevErr == nil {
-		prevBody = prev.Body
-	} else if !errors.Is(prevErr, pgx.ErrNoRows) {
+		return prev.Body
+	}
+
+	if !errors.Is(prevErr, pgx.ErrNoRows) {
 		slog.Warn("task:intel:detect_changes: prev manifest lookup failed, treating all URLs as changed", "channel_id", ch.ID.String(), "error", prevErr)
 	}
 
-	changed := fetcher.DiffManifest(manifestDoc.Body, prevBody)
-	if len(changed) == 0 {
-		return
-	}
+	return nil
+}
 
+// resolveIntelManifestFanout merges the channel/provider configuration into
+// the fan-out shape for one manifest expansion. provider_config is resolved
+// channel-first (same as fetch time) so a '{}' channel still honours the
+// source's max_urls/url_filter.
+func resolveIntelManifestFanout(ctx context.Context, ch gen.IntelSourceChannel, manifestDoc gen.IntelRawDocument) intelManifestFanout {
 	providerConfig := ch.ProviderConfig
 
 	if intelSourcesStore != nil {
@@ -1635,12 +1728,14 @@ func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifes
 	var cfg map[string]any
 	_ = json.Unmarshal(providerConfig, &cfg)
 
-	manifestKind := intelManifestKind(manifestDoc)
+	fanout := intelManifestFanout{
+		kind:   intelManifestKind(manifestDoc),
+		filter: intelCfgString(cfg, "url_filter"),
+	}
 
-	filter := intelCfgString(cfg, "url_filter")
 	maxChildren := intelCfgInt(cfg, "max_urls", 0)
 
-	if manifestKind == fetcher.ManifestKindSpider {
+	if fanout.kind == fetcher.ManifestKindSpider {
 		// max_children overrides max_urls for spider manifests —
 		// max_urls also caps the manifest's breadth at fetch time, so a
 		// channel wanting a wide link index but a tight crawl needs the
@@ -1651,7 +1746,7 @@ func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifes
 	}
 
 	if maxChildren <= 0 && appSettings != nil {
-		if manifestKind == fetcher.ManifestKindSpider {
+		if fanout.kind == fetcher.ManifestKindSpider {
 			maxChildren = appSettings.GetIntOr(ctx, "intel.spider.max_children_per_crawl", 25)
 		} else {
 			maxChildren = appSettings.GetIntOr(ctx, "intel.sitemap.max_children_per_crawl", 25)
@@ -1662,10 +1757,12 @@ func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifes
 		maxChildren = 25
 	}
 
+	fanout.maxChildren = maxChildren
+
 	// Sitemapindex children are member sitemaps — fetch them as nested
 	// manifests (sitemap adapter), not static pages. The shape rides the
 	// manifest doc's recorded headers (X-Intel-Manifest-Kind).
-	sitemapChild := manifestKind == fetcher.ManifestKindIndex
+	fanout.sitemapChild = fanout.kind == fetcher.ManifestKindIndex
 
 	// Spider manifests (Phase-4): children at depth+1 stay under the same
 	// host and fetch as nested spider manifests while inside the channel's
@@ -1674,65 +1771,69 @@ func intelExpandManifest(ctx context.Context, ch gen.IntelSourceChannel, manifes
 	// page address — because the doc's url field is the entry URL and a
 	// cross-host redirect (example.com → www.example.com) must not drop
 	// every child.
-	spiderDepth, spiderMaxDepth, spiderChild := 0, 1, false
-	spiderScope := ""
+	if fanout.kind == fetcher.ManifestKindSpider {
+		fanout.spiderDepth = fetcher.SpiderManifestDepth(intelDocHeaders(manifestDoc))
+		spiderMaxDepth := fetcher.SpiderMaxDepth(providerConfig)
+		fanout.spiderChild = fanout.spiderDepth+1 < spiderMaxDepth
 
-	if manifestKind == fetcher.ManifestKindSpider {
-		spiderDepth = fetcher.SpiderManifestDepth(intelDocHeaders(manifestDoc))
-		spiderMaxDepth = fetcher.SpiderMaxDepth(providerConfig)
-		spiderChild = spiderDepth+1 < spiderMaxDepth
-
-		spiderScope = intelDocHeaders(manifestDoc)[fetcher.SpiderScopeHeader]
-		if spiderScope == "" {
-			spiderScope = manifestDoc.Url
+		fanout.spiderScope = intelDocHeaders(manifestDoc)[fetcher.SpiderScopeHeader]
+		if fanout.spiderScope == "" {
+			fanout.spiderScope = manifestDoc.Url
 		}
 	}
 
-	enqueued := 0
-	for _, u := range changed {
-		if enqueued >= maxChildren {
-			slog.Info("task:intel:detect_changes: manifest fan-out capped", "channel_id", ch.ID.String(), "max", maxChildren, "changed_total", len(changed))
-			break
-		}
+	return fanout
+}
 
-		parsed, err := url.Parse(u)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || sources.IsPrivateIPLiteral(parsed.Hostname()) {
-			slog.Warn("task:intel:detect_changes: skipping invalid manifest URL", "channel_id", ch.ID.String(), "url", u)
-			continue
-		}
-
-		if manifestKind == fetcher.ManifestKindSpider && !fetcher.SpiderSameScope(u, spiderScope) {
-			// Defense in depth — the fetcher already scoped extraction to
-			// the page's host+port origin, but a replayed/hand-edited
-			// manifest must never fan a fetch out of scope.
-			slog.Warn("task:intel:detect_changes: skipping out-of-scope spider URL", "channel_id", ch.ID.String(), "url", u)
-			continue
-		}
-
-		if filter != "" && !intelManifestURLMatch(filter, u) {
-			continue
-		}
-
-		payload := marshalPayload(intelChannelPayload{
-			Version:      intelPayloadVersion,
-			ChannelID:    ch.ID.String(),
-			SourceID:     ch.SourceID.String(),
-			URLOverride:  u,
-			ParentDocID:  manifestDoc.ID.String(),
-			SitemapChild: sitemapChild,
-			SpiderChild:  spiderChild,
-			SpiderDepth:  spiderDepth + 1,
-		})
-		if payload == nil {
-			continue
-		}
-
-		enqueueIntel(TypeIntelFetchChannel, payload)
-
-		enqueued++
+// childEligible reports whether a manifest child URL may fan out: absolute
+// http(s), not a private literal, inside the spider scope, and matching the
+// optional url_filter glob. Manifests are attacker-controlled content, so
+// invalid children are skipped with a warning rather than failing the crawl.
+func (f intelManifestFanout) childEligible(channelID pgtype.UUID, u string) bool {
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || sources.IsPrivateIPLiteral(parsed.Hostname()) {
+		slog.Warn("task:intel:detect_changes: skipping invalid manifest URL", "channel_id", channelID.String(), "url", u)
+		return false
 	}
 
-	slog.Info("task:intel:detect_changes: manifest fan-out", "channel_id", ch.ID.String(), "raw_doc_id", manifestDoc.ID.String(), "changed", len(changed), "enqueued", enqueued, "sitemap_children", sitemapChild, "spider_child", spiderChild, "spider_depth", spiderDepth)
+	if f.kind == fetcher.ManifestKindSpider && !fetcher.SpiderSameScope(u, f.spiderScope) {
+		// Defense in depth — the fetcher already scoped extraction to
+		// the page's host+port origin, but a replayed/hand-edited
+		// manifest must never fan a fetch out of scope.
+		slog.Warn("task:intel:detect_changes: skipping out-of-scope spider URL", "channel_id", channelID.String(), "url", u)
+		return false
+	}
+
+	if f.filter != "" && !intelManifestURLMatch(f.filter, u) {
+		return false
+	}
+
+	return true
+}
+
+// enqueueChild builds and dispatches one derived intel:fetch_channel for a
+// manifest child URL. The bool reports whether a task was actually accepted
+// (a nil payload marshal skips without counting against the fan-out cap).
+func (f intelManifestFanout) enqueueChild(ch gen.IntelSourceChannel, manifestDoc gen.IntelRawDocument, u string) (bool, error) {
+	payload := marshalPayload(intelChannelPayload{
+		Version:      intelPayloadVersion,
+		ChannelID:    ch.ID.String(),
+		SourceID:     ch.SourceID.String(),
+		URLOverride:  u,
+		ParentDocID:  manifestDoc.ID.String(),
+		SitemapChild: f.sitemapChild,
+		SpiderChild:  f.spiderChild,
+		SpiderDepth:  f.spiderDepth + 1,
+	})
+	if payload == nil {
+		return false, nil
+	}
+
+	if err := enqueueIntelE(TypeIntelFetchChannel, payload); err != nil {
+		return false, fmt.Errorf("task:intel:detect_changes: enqueue manifest child fetch: %w", err)
+	}
+
+	return true, nil
 }
 
 // intelManifestKind reads the manifest shape marker the fetch adapter
@@ -2274,6 +2375,224 @@ func intelDeterministicExtract(name, entityType, body string) ([]IntelExtractRes
 	return results, nil
 }
 
+// intelRecrawlRoute is the lifecycle decision for an existing
+// (source_id, external_key) row. edgeTaskType empty means no automated edge
+// should exist after the update (human-owned, terminal, or review-routed).
+type intelRecrawlRoute struct {
+	Skip             bool
+	SkipReason       string
+	Changed          bool
+	Projected        bool
+	TargetStatus     string
+	EdgeTaskType     string
+	ReviewTransition bool
+}
+
+// intelRecrawlOwnershipSkip returns the terminal/human ownership decision
+// that must precede every automated re-crawl classification.
+func intelRecrawlOwnershipSkip(existing gen.IntelRecord, entityType string) (intelRecrawlRoute, bool) {
+	if existing.EntityType != entityType {
+		return intelRecrawlRoute{Skip: true, SkipReason: "entity_type_mismatch"}, true
+	}
+
+	switch existing.Status {
+	case intelStatusReviewRequired, intelStatusApproved:
+		return intelRecrawlRoute{Skip: true, SkipReason: "human_owned"}, true
+	case intelStatusRejected, intelStatusOffTopic:
+		return intelRecrawlRoute{Skip: true, SkipReason: "terminal"}, true
+	default:
+		return intelRecrawlRoute{}, false
+	}
+}
+
+// intelRecrawlReviewPressure reports whether the fresh or historical System
+// One diagnostic envelope requires the updated payload to park in review.
+func intelRecrawlReviewPressure(existingConfidence, newConfidence []byte, reviewRequired bool) bool {
+	newAssessmentRequires, newAssessmentPresent := extractionAssistDiagnosticsReviewState(newConfidence)
+	historicalRequires, _ := extractionAssistDiagnosticsReviewState(existingConfidence)
+	unassessedHistoricalPressure := historicalRequires && !newAssessmentPresent
+
+	return reviewRequired || newAssessmentRequires || unassessedHistoricalPressure
+}
+
+func intelProjectedRecrawlRoute(existing gen.IntelRecord, changed bool) intelRecrawlRoute {
+	targetStatus := existing.Status
+	if targetStatus == intelStatusStale {
+		// Stale is a freshness-decay state of a published projection. A
+		// successful same-key re-crawl verifies it back into the published
+		// lifecycle before the idempotent promoter applies any field diff.
+		targetStatus = intelStatusPublished
+	}
+
+	return intelRecrawlRoute{
+		Changed:      changed,
+		Projected:    true,
+		TargetStatus: targetStatus,
+		EdgeTaskType: TypeIntelPromote,
+	}
+}
+
+func intelMachineRecrawlRoute(existing gen.IntelRecord, changed bool, inputStatus, firstEdge string) intelRecrawlRoute {
+	if changed {
+		return intelRecrawlRoute{
+			Changed:      true,
+			TargetStatus: inputStatus,
+			EdgeTaskType: firstEdge,
+		}
+	}
+
+	route := intelRecrawlRoute{
+		TargetStatus: existing.Status,
+	}
+
+	switch existing.Status {
+	case intelStatusExtracted:
+		route.EdgeTaskType = TypeIntelDedup
+	case intelStatusDeduped:
+		route.EdgeTaskType = TypeIntelPublishGate
+	case intelStatusAutoPublished:
+		route.EdgeTaskType = TypeIntelPromote
+	}
+
+	return route
+}
+
+// intelClassifyExistingRecrawl applies the lifecycle contract in
+// specs/2026-12-17-intel-pipeline-lifecycle-outbox.md. Human-owned and
+// terminal rows are hard boundaries; projected rows re-enter promotion;
+// machine-owned pre-projection rows either resume the edge appropriate to
+// their current state or, when their payload changed, restart at the lane's
+// first edge. An off-topic relevance decision terminally closes an
+// unprojected machine row; it does not unpublish a row that already has a
+// projection. A System One review decision takes precedence over both machine
+// and projected automation for the updated payload.
+func intelClassifyExistingRecrawl(ctx context.Context, store *stores.Store, existing gen.IntelRecord, newExtracted, newConfidence []byte, entityType, inputStatus, firstEdge string, reviewRequired bool) (intelRecrawlRoute, error) {
+	if route, done := intelRecrawlOwnershipSkip(existing, entityType); done {
+		return route, nil
+	}
+
+	changed := !pipeline.JSONEqual(existing.Extracted, newExtracted)
+
+	projected, err := intelHasProjectionLink(ctx, store, existing.ID)
+	if err != nil {
+		return intelRecrawlRoute{}, err
+	}
+
+	// Legacy rows can predate the projection-link table. published/stale are
+	// post-projection lifecycle states in practice, so treat them as projected
+	// even when their marker row still needs repair.
+	if existing.Status == intelStatusPublished || existing.Status == intelStatusStale {
+		projected = true
+	}
+
+	// Relevance is terminal only before projection. There is no projection-
+	// demotion lifecycle in this pass, so an already-projected row continues
+	// through re-promotion even when the latest item verdict is off-topic.
+	if inputStatus == intelStatusOffTopic && !projected {
+		return intelRecrawlRoute{
+			Changed:      changed,
+			TargetStatus: intelStatusOffTopic,
+		}, nil
+	}
+
+	// A historical assisted row whose diagnostic envelope required review must
+	// never be repaired back into automation merely because a later extraction
+	// pass did not repeat the assessment. Treat the persisted diagnostic as
+	// continuing review pressure until either a human resolves it or a fresh
+	// valid assessment explicitly passes the updated payload.
+	if intelRecrawlReviewPressure(existing.Confidence, newConfidence, reviewRequired) {
+		return intelRecrawlRoute{
+			Changed:          changed,
+			TargetStatus:     intelStatusReviewRequired,
+			ReviewTransition: true,
+		}, nil
+	}
+
+	if projected {
+		return intelProjectedRecrawlRoute(existing, changed), nil
+	}
+
+	switch existing.Status {
+	case intelStatusExtracted, intelStatusDeduped, intelStatusAutoPublished:
+		return intelMachineRecrawlRoute(existing, changed, inputStatus, firstEdge), nil
+	default:
+		return intelRecrawlRoute{Skip: true, SkipReason: "unroutable_status"}, nil
+	}
+}
+
+// intelApplyExistingRecrawl atomically refreshes an existing natural-key row
+// and commits the lifecycle edge implied by its current state. The row is
+// locked and re-classified inside the transaction so a concurrent human
+// transition cannot be overwritten by a stale preflight decision.
+func intelApplyExistingRecrawl(ctx context.Context, existing gen.IntelRecord, params gen.CreateIntelRecordParams, inputStatus, firstEdge, channelIDStr string, reviewRequired bool, reviewReason string) (intelRecrawlRoute, error) {
+	var route intelRecrawlRoute
+
+	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		locked, err := tx.GetIntelRecordForUpdate(ctx, existing.ID)
+		if err != nil {
+			return err
+		}
+
+		route, err = intelClassifyExistingRecrawl(ctx, tx, locked, params.Extracted, params.Confidence, params.EntityType, inputStatus, firstEdge, reviewRequired)
+		if err != nil {
+			return err
+		}
+
+		if route.Skip {
+			return nil
+		}
+
+		if err := tx.UpdateIntelRecordRecrawl(ctx, gen.UpdateIntelRecordRecrawlParams{
+			ID:                locked.ID,
+			RawDocumentID:     params.RawDocumentID,
+			Extracted:         params.Extracted,
+			Confidence:        params.Confidence,
+			Evidence:          params.Evidence,
+			ConfidenceOverall: params.ConfidenceOverall,
+			Status:            route.TargetStatus,
+		}); err != nil {
+			return err
+		}
+
+		if route.ReviewTransition {
+			if strings.TrimSpace(reviewReason) == "" {
+				reviewReason = "unspecified"
+			}
+
+			note := "systemone extraction assessment re-crawl: " + reviewReason
+			if err := tx.CreateIntelReviewLog(ctx, gen.CreateIntelReviewLogParams{
+				IntelRecordID: locked.ID,
+				ActorUserID:   pgtype.UUID{}, // machine-generated transition
+				Action:        "route_to_review",
+				FieldChanges:  []byte(`[]`),
+				Note:          &note,
+			}); err != nil {
+				return err
+			}
+		}
+
+		if route.EdgeTaskType == "" {
+			return nil
+		}
+
+		generation := locked.PipelineGeneration
+		if route.Changed {
+			generation++
+		}
+
+		return intelPipelineOutboxRecordEdgeTx(ctx, tx, route.EdgeTaskType, locked.ID.String(), channelIDStr, "", generation)
+	})
+	if err != nil {
+		return route, err
+	}
+
+	if route.EdgeTaskType != "" && !route.Skip {
+		intelTriggerPipelineOutbox()
+	}
+
+	return route, nil
+}
+
 func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, channelID pgtype.UUID, entityType, platformStr string, results []IntelExtractResult, rel *intelRelevanceCall, skipItems map[string]struct{}) (int, error) {
 	persisted := 0
 
@@ -2338,46 +2657,13 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 			GeoSpaceIds:       []pgtype.UUID{},
 		}
 
-		// Duplicate preflight: retries and repeated crawls must not pay a
-		// classifier call for an already-claimed extraction. More importantly,
-		// an existing row still in extracted status may have lost its original
-		// post-commit dedup enqueue; repair that edge before skipping it.
-		existing, lookupErr := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
-			SourceID:    sourceID,
-			ExternalKey: result.ExternalKey,
-		})
-		if lookupErr == nil {
-			if !result.RequiresReview {
-				if recoveryErr := intelRecoverExtractedRecordDedup(ctx, existing, channelIDStr); recoveryErr != nil {
-					return persisted, fmt.Errorf("task:intel:extract: recover existing record %d dedup enqueue: %w", i, recoveryErr)
-				}
-			}
-
-			slog.Info("task:intel:extract: record already exists, skipping", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType)
-
-			continue
-		}
-
-		if !errors.Is(lookupErr, pgx.ErrNoRows) {
-			return persisted, fmt.Errorf("task:intel:extract: check existing record %d: %w", i, lookupErr)
-		}
-
-		// Relevance gate (Task 10): evaluate once before insertion so insert +
-		// off-topic marking can commit atomically. The duplicate preflight above
-		// preserves the prior cost-saving property for repeated crawls.
-		offTopic := false
-
-		if rel != nil {
-			offTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
-		}
-
 		// Assisted rows stop before the dedup task, so the dedup task's normal
 		// cross-source conflict branch never runs for them. Detect the same
-		// condition here and persist it as reviewer-visible diagnostic pressure.
-		// This is deliberately a warning only: approval remains the human
-		// override, and a lookup failure must not turn the optional review path
-		// into an extraction outage.
-		if result.RequiresReview && !offTopic && intelDedupService != nil {
+		// condition before either insert or same-key update and persist it as
+		// reviewer-visible diagnostic pressure. This is deliberately a warning
+		// only: approval remains the human override, and a lookup failure must
+		// not turn the optional review path into an extraction outage.
+		if result.RequiresReview && intelDedupService != nil {
 			crossResult, crossErr := intelDedupService.CheckAcrossSources(ctx, sourceID, result.ExternalKey)
 			if crossErr != nil {
 				slog.Warn("task:intel:extract: assisted cross-source conflict check failed", "source_id", sourceID.String(), "external_key", result.ExternalKey, "error", crossErr)
@@ -2390,27 +2676,102 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 			}
 		}
 
+		// Duplicate preflight: the natural key identifies the upstream object,
+		// so a re-crawl updates the existing row instead of inserting a second
+		// one. The lifecycle classifier decides whether that means restarting
+		// dedup, resuming the current edge, re-promoting a projection, parking
+		// for System One review, or leaving a human/terminal row untouched.
+		existing, lookupErr := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+			SourceID:    sourceID,
+			ExternalKey: result.ExternalKey,
+		})
+		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
+			return persisted, fmt.Errorf("task:intel:extract: check existing record %d: %w", i, lookupErr)
+		}
+
+		// Relevance can change the lifecycle decision only for a new row or an
+		// unprojected machine-owned row. Human-owned, terminal, and projected
+		// rows ignore the verdict by contract, so do not spend a classifier
+		// call on them. The locked classifier rechecks projection ownership in
+		// the update transaction; this precheck is purely a cost guard.
+		evaluateRelevance := errors.Is(lookupErr, pgx.ErrNoRows)
+
+		if lookupErr == nil {
+			switch existing.Status {
+			case intelStatusExtracted, intelStatusDeduped, intelStatusAutoPublished:
+				projected, projectionErr := intelHasProjectionLink(ctx, intelStores, existing.ID)
+				if projectionErr != nil {
+					return persisted, fmt.Errorf("task:intel:extract: check projection link %d: %w", i, projectionErr)
+				}
+
+				evaluateRelevance = !projected
+			}
+		}
+
+		offTopic := false
+
+		if evaluateRelevance && rel != nil {
+			offTopic = rel.verdict(ctx, intelItemFromExtraction(result.RawExtraction), "task:intel:extract") == relevance.VerdictOffTopic
+		}
+
+		inputStatus := intelStatusExtracted
+		firstEdge := TypeIntelDedup
+
+		if offTopic {
+			inputStatus = intelStatusOffTopic
+			firstEdge = ""
+		}
+
+		if lookupErr == nil {
+			route, updateErr := intelApplyExistingRecrawl(ctx, existing, createParams, inputStatus, firstEdge, channelIDStr, result.RequiresReview, assistReviewReason)
+			if updateErr != nil {
+				return persisted, fmt.Errorf("task:intel:extract: update existing record %d: %w", i, updateErr)
+			}
+
+			// The extractor did produce a usable upstream item, even when its
+			// lifecycle owner caused the update to be skipped. Count it as
+			// handled so a mixed-type pass does not mistake "all items were
+			// re-crawls" for "extraction yielded nothing".
+			persisted++
+
+			if route.Skip {
+				slog.Info("task:intel:extract: existing record left unchanged", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType, "reason", route.SkipReason)
+			} else {
+				slog.Info("task:intel:extract: existing record re-crawl applied", "record_id", existing.ID.String(), "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType, "changed", route.Changed, "projected", route.Projected, "status", route.TargetStatus, "edge", route.EdgeTaskType)
+			}
+
+			continue
+		}
+
 		var record gen.IntelRecord
 
 		var err error
 		if result.RequiresReview {
 			record, err = intelCreateExtractionAssistRecord(ctx, createParams, offTopic, assistReviewReason)
 		} else {
-			record, err = intelCreateExtractionRecord(ctx, createParams, offTopic)
+			record, err = intelCreateExtractionRecord(ctx, createParams, offTopic, channelIDStr)
 		}
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				// A concurrent extraction or a retry of a crash window can race the
-				// preflight. The existing row wins; repair only a safe ordinary
-				// extracted row whose dedup enqueue may have been lost.
-				if !result.RequiresReview {
-					if recoveryErr := intelRecoverExtractedDedupByKey(ctx, sourceID, result.ExternalKey, channelIDStr); recoveryErr != nil {
-						return persisted, fmt.Errorf("task:intel:extract: recover duplicate record %d dedup enqueue: %w", i, recoveryErr)
-					}
+				// A concurrent extraction raced the preflight. The unique natural
+				// key still identifies the upstream object, so apply the same
+				// locked re-crawl lifecycle update to the winning row.
+				existing, lookupErr := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+					SourceID:    sourceID,
+					ExternalKey: result.ExternalKey,
+				})
+				if lookupErr != nil {
+					return persisted, fmt.Errorf("task:intel:extract: load raced duplicate record %d: %w", i, lookupErr)
 				}
 
-				slog.Info("task:intel:extract: record already exists, skipping", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType)
+				if _, updateErr := intelApplyExistingRecrawl(ctx, existing, createParams, inputStatus, firstEdge, channelIDStr, result.RequiresReview, assistReviewReason); updateErr != nil {
+					return persisted, fmt.Errorf("task:intel:extract: update raced duplicate record %d: %w", i, updateErr)
+				}
+
+				persisted++
+
+				slog.Info("task:intel:extract: raced duplicate re-crawl applied", "source_id", sourceID.String(), "external_key", result.ExternalKey, "entity_type", entityType)
 				continue
 			}
 
@@ -2437,22 +2798,6 @@ func intelPersistExtractedRecords(ctx context.Context, sourceID, rawDocID, chann
 
 		slog.Info("task:intel:extract: extracted", "record_id", record.ID.String(), "index", i, "entity_type", entityType, "confidence", result.ConfidenceOverall)
 
-		payload := marshalPayload(intelRecordPayload{
-			Version:   intelPayloadVersion,
-			RecordID:  record.ID.String(),
-			ChannelID: channelIDStr,
-		})
-		if payload == nil {
-			return persisted, fmt.Errorf("task:intel:extract: marshal dedup payload for record %d", i)
-		}
-
-		// This is a pipeline chain edge, not best-effort telemetry. Returning the
-		// enqueue error makes asynq retry the extraction task; the duplicate
-		// preflight on retry repairs/reuses this committed row instead of
-		// stranding it in extracted status.
-		if err := enqueueIntelE(TypeIntelDedup, payload); err != nil {
-			return persisted, fmt.Errorf("task:intel:extract: enqueue dedup for record %d: %w", i, err)
-		}
 	}
 
 	return persisted, nil
@@ -2542,7 +2887,7 @@ func intelConfidenceWithCrossSourceConflict(confidence []byte) []byte {
 // Without the transaction a crash between insert and UpdateIntelRecordStatus
 // could leave a known off-topic row visible as extracted for a retry to
 // misinterpret as a lost dedup enqueue.
-func intelCreateExtractionRecord(ctx context.Context, params gen.CreateIntelRecordParams, offTopic bool) (gen.IntelRecord, error) {
+func intelCreateExtractionRecord(ctx context.Context, params gen.CreateIntelRecordParams, offTopic bool, channelIDStr string) (gen.IntelRecord, error) {
 	var record gen.IntelRecord
 
 	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
@@ -2553,77 +2898,50 @@ func intelCreateExtractionRecord(ctx context.Context, params gen.CreateIntelReco
 
 		record = created
 
-		if !offTopic {
-			return nil
+		if offTopic {
+			return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+				ID:     record.ID,
+				Status: intelStatusOffTopic,
+			})
 		}
 
-		return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "off_topic",
-		})
+		// The record and its first downstream edge commit together. The relay
+		// performs the actual Asynq enqueue after commit, so a crash or queue
+		// outage cannot strand this row in extracted state.
+		return intelPipelineOutboxRecordEdgeTx(ctx, tx, TypeIntelDedup, record.ID.String(), channelIDStr, "", record.PipelineGeneration)
 	})
+	if err != nil {
+		return gen.IntelRecord{}, err
+	}
 
-	return record, err
+	if !offTopic {
+		intelTriggerPipelineOutbox()
+	}
+
+	return record, nil
 }
 
-func extractionAssistDiagnosticsRequireReview(confidence []byte) bool {
+// extractionAssistDiagnosticsReviewState parses the extraction-assist
+// diagnostic envelope. present=false means the payload is absent, malformed,
+// or belongs to another schema and therefore is not a fresh assessment. A
+// valid envelope missing requires_review is conservatively treated as
+// review-required.
+func extractionAssistDiagnosticsReviewState(confidence []byte) (requiresReview, present bool) {
 	var envelope struct {
 		Schema         string `json:"schema"`
 		RequiresReview *bool  `json:"requires_review"`
 	}
 
 	if json.Unmarshal(confidence, &envelope) != nil || envelope.Schema != "intel.systemone_extraction_assist/v1" {
-		return false
+		return false, false
 	}
 
-	// The machine-generated envelope always carries the boolean. Treat its
-	// absence as review-required rather than risking automated publication of
-	// a row whose terminal routing metadata is incomplete.
-	return envelope.RequiresReview == nil || *envelope.RequiresReview
+	return envelope.RequiresReview == nil || *envelope.RequiresReview, true
 }
 
-// intelRecoverExtractedRecordDedup repairs the post-commit enqueue edge for
-// an existing row still in extracted status. Assisted rows that passed review
-// are ordinary dedup candidates and must be repaired; rows whose diagnostics
-// required review are terminal pre-dedup and must never be repaired into
-// automated publication.
-func intelRecoverExtractedRecordDedup(_ context.Context, existing gen.IntelRecord, channelIDStr string) error {
-	if existing.Status != "extracted" || extractionAssistDiagnosticsRequireReview(existing.Confidence) {
-		return nil
-	}
-
-	payload := marshalPayload(intelRecordPayload{
-		Version:   intelPayloadVersion,
-		RecordID:  existing.ID.String(),
-		ChannelID: channelIDStr,
-	})
-	if payload == nil {
-		return errors.New("marshal dedup recovery payload")
-	}
-
-	if err := enqueueIntelE(TypeIntelDedup, payload); err != nil {
-		return err
-	}
-
-	slog.Info("task:intel:extract: recovered missing dedup enqueue", "record_id", existing.ID.String(), "source_id", existing.SourceID.String(), "external_key", existing.ExternalKey)
-
-	return nil
-}
-
-func intelRecoverExtractedDedupByKey(ctx context.Context, sourceID pgtype.UUID, externalKey, channelIDStr string) error {
-	existing, err := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
-		SourceID:    sourceID,
-		ExternalKey: externalKey,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-
-	if err != nil {
-		return err
-	}
-
-	return intelRecoverExtractedRecordDedup(ctx, existing, channelIDStr)
+func extractionAssistDiagnosticsRequireReview(confidence []byte) bool {
+	requiresReview, _ := extractionAssistDiagnosticsReviewState(confidence)
+	return requiresReview
 }
 
 // intelCreateExtractionAssistRecord atomically inserts an assisted record
@@ -2646,7 +2964,7 @@ func intelCreateExtractionAssistRecord(ctx context.Context, params gen.CreateInt
 		if offTopic {
 			return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
 				ID:     record.ID,
-				Status: "off_topic",
+				Status: intelStatusOffTopic,
 			})
 		}
 
@@ -2667,7 +2985,7 @@ func intelCreateExtractionAssistRecord(ctx context.Context, params gen.CreateInt
 func intelRouteExtractionAssistReviewTx(ctx context.Context, tx *stores.Store, recordID pgtype.UUID, reason string) error {
 	note := "systemone extraction assessment: " + reason
 
-	transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, "extracted", "review_required")
+	transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, intelStatusExtracted, intelStatusReviewRequired)
 	if err != nil {
 		return err
 	}
@@ -2699,7 +3017,7 @@ func intelCreateReviewStub(ctx context.Context, sourceID, rawDocID pgtype.UUID, 
 		"detail":      detail,
 	})
 
-	record, cErr := intelStores.CreateIntelRecord(ctx, gen.CreateIntelRecordParams{
+	params := gen.CreateIntelRecordParams{
 		SourceID:          sourceID,
 		RawDocumentID:     rawDocID,
 		EntityType:        entityType,
@@ -2709,24 +3027,53 @@ func intelCreateReviewStub(ctx context.Context, sourceID, rawDocID pgtype.UUID, 
 		Evidence:          evidence,
 		ConfidenceOverall: 0,
 		GeoSpaceIds:       []pgtype.UUID{},
+	}
+
+	// Insert and review transition are one transaction. The previous two-write
+	// sequence had a crash window that could leave an invisible extracted stub
+	// with no downstream edge and no review-queue membership.
+	cErr := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		record, err := tx.CreateIntelRecord(ctx, params)
+		if err != nil {
+			return err
+		}
+
+		return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+			ID:     record.ID,
+			Status: intelStatusReviewRequired,
+		})
 	})
 	if cErr != nil {
 		var pgErr *pgconn.PgError
 		if !errors.As(cErr, &pgErr) || pgErr.Code != "23505" {
 			return fmt.Errorf("task:intel:extract: create review stub: %w", cErr)
 		}
-		// Unique-violation — a review record already exists for this source +
-		// external_key. Treat as already handled instead of failing the task.
-		slog.Warn("task:intel:extract: review record already exists, updating status", "raw_doc_id", rawDocID.String())
+
+		// Unique-violation — a record already exists for this source +
+		// external_key. If it is still an empty extracted stub, it is exactly
+		// the pre-transaction crash/recovery shape and can safely resume its
+		// review transition. Do not touch a non-empty row: external extraction
+		// may already have repaired it into an extracted machine record.
+		existing, lookupErr := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+			SourceID:    sourceID,
+			ExternalKey: params.ExternalKey,
+		})
+		if lookupErr != nil {
+			return fmt.Errorf("task:intel:extract: load existing review stub: %w", lookupErr)
+		}
+
+		if existing.Status == intelStatusExtracted && pipeline.JSONEqual(existing.Extracted, params.Extracted) {
+			moved, transitionErr := intelStores.TransitionIntelRecordStatus(ctx, existing.ID, intelStatusExtracted, intelStatusReviewRequired)
+			if transitionErr != nil {
+				return fmt.Errorf("task:intel:extract: recover review stub status: %w", transitionErr)
+			}
+
+			if moved {
+				slog.Warn("task:intel:extract: recovered stranded review stub", "raw_doc_id", rawDocID.String(), "record_id", existing.ID.String())
+			}
+		}
 
 		return nil
-	}
-
-	if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-		ID:     record.ID,
-		Status: "review_required",
-	}); err != nil {
-		return fmt.Errorf("task:intel:extract: set review status: %w", err)
 	}
 
 	return nil // do NOT retry — record is in the review queue
@@ -2735,6 +3082,44 @@ func intelCreateReviewStub(ctx context.Context, sourceID, rawDocID pgtype.UUID, 
 // ---------------------------------------------------------------------------
 // intel:curate_channel (intel-channels Phase 1)
 // ---------------------------------------------------------------------------
+
+// intelShouldEvaluateCurateRelevance applies the same ownership-first cost
+// guard used by extraction re-crawls. Relevance cannot affect human-owned,
+// terminal, or already-projected rows, so the classifier is not invoked for
+// them. New rows and unprojected machine rows still require the verdict.
+func intelShouldEvaluateCurateRelevance(ctx context.Context, sourceID pgtype.UUID, externalKey, entityType string) (bool, error) {
+	if externalKey == "" {
+		return true, nil
+	}
+
+	existing, err := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+		SourceID:    sourceID,
+		ExternalKey: externalKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	if existing.EntityType != entityType {
+		return false, nil
+	}
+
+	switch existing.Status {
+	case intelStatusExtracted, intelStatusDeduped, intelStatusAutoPublished:
+		projected, err := intelHasProjectionLink(ctx, intelStores, existing.ID)
+		if err != nil {
+			return false, err
+		}
+
+		return !projected, nil
+	default:
+		return false, nil
+	}
+}
 
 // HandleIntelCurateChannel runs the deterministic curator for a channel's
 // raw document: the curator registry dispatches on channel.crawl_method
@@ -2791,7 +3176,10 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 		// No channel exists to route by — treat the doc like a legacy
 		// source-level fetch and send it through the extract pipeline.
 		slog.Info("task:intel:curate_channel: no channel resolved, falling back to extract", "raw_doc_id", p.RawDocID)
-		intelEnqueueExtractFallback(p.RawDocID, p.ChannelID, nil)
+
+		if err := intelEnqueueExtractFallback(p.RawDocID, p.ChannelID, nil); err != nil {
+			return fmt.Errorf("task:intel:curate_channel: enqueue extract fallback: %w", err)
+		}
 
 		return nil
 	}
@@ -2810,7 +3198,10 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 		// Curator port not wired (dev/test) — degrade to the extract path
 		// rather than dropping the document.
 		slog.Warn("task:intel:curate_channel: curator not wired, falling back to extract", "channel_id", ch.ID.String())
-		intelEnqueueExtractFallback(p.RawDocID, ch.ID.String(), nil)
+
+		if err := intelEnqueueExtractFallback(p.RawDocID, ch.ID.String(), nil); err != nil {
+			return fmt.Errorf("task:intel:curate_channel: enqueue extract fallback: %w", err)
+		}
 
 		return nil
 	}
@@ -2855,7 +3246,10 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 			}
 
 			slog.Info("task:intel:curate_channel: no curator for method, falling back to extract", "channel_id", ch.ID.String(), "crawl_method", ch.CrawlMethod)
-			intelEnqueueExtractFallback(p.RawDocID, ch.ID.String(), nil)
+
+			if err := intelEnqueueExtractFallback(p.RawDocID, ch.ID.String(), nil); err != nil {
+				return fmt.Errorf("task:intel:curate_channel: enqueue extract fallback: %w", err)
+			}
 
 			return nil
 		}
@@ -2924,11 +3318,23 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 
 		// Relevance gate — an off_topic verdict persists the row as
 		// 'off_topic' (auditable + dedupes on re-crawl) and skips the
-		// downstream chain entirely.
-		if rel != nil && rel.verdict(ctx, item, "task:intel:curate_channel") == relevance.VerdictOffTopic {
+		// downstream chain entirely. Existing-row ownership is checked first:
+		// human, terminal, and projected rows do not pay for a verdict that
+		// cannot change their lifecycle decision.
+		evaluateRelevance, relevanceErr := intelShouldEvaluateCurateRelevance(ctx, rawDoc.SourceID, rec.ExternalKey, entityType)
+		if relevanceErr != nil {
+			return fmt.Errorf("task:intel:curate_channel: check existing record lifecycle: %w", relevanceErr)
+		}
+
+		if rel != nil && evaluateRelevance && rel.verdict(ctx, item, "task:intel:curate_channel") == relevance.VerdictOffTopic {
 			gated++
 
-			if intelPersistOffTopicRecord(ctx, rawDoc, ch, rec, entityType, "task:intel:curate_channel") != intelPersistFailed {
+			outcome, perr := intelPersistOffTopicRecord(ctx, rawDoc, ch, rec, entityType, "task:intel:curate_channel")
+			if perr != nil {
+				return fmt.Errorf("task:intel:curate_channel: persist off-topic record: %w", perr)
+			}
+
+			if outcome != intelPersistFailed {
 				claimItem()
 			}
 
@@ -2942,7 +3348,11 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 		// LLM-extracted, so they park in review_required.
 		if hybrid && intelMissingRequiredFields(rec.RawExtraction, entityType) {
 			if schemas.IsCurateOnly(entityType) {
-				recordID, outcome := intelPersistCuratedRecord(ctx, rawDoc, ch, rec, entityType)
+				_, outcome, perr := intelInsertCuratedReviewRecord(ctx, rawDoc, ch, rec, entityType)
+				if perr != nil {
+					return fmt.Errorf("task:intel:curate_channel: persist curate-only review record: %w", perr)
+				}
+
 				if outcome != intelPersistInserted {
 					// An already-existing row still claims the item for
 					// the extract fallback's skip set.
@@ -2953,13 +3363,6 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 					skipped++
 
 					continue
-				}
-
-				if uerr := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-					ID:     recordID,
-					Status: "review_required",
-				}); uerr != nil {
-					return fmt.Errorf("task:intel:curate_channel: set review status: %w", uerr)
 				}
 
 				persisted++
@@ -2978,7 +3381,26 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 			continue
 		}
 
-		recordID, outcome := intelPersistCuratedRecord(ctx, rawDoc, ch, rec, entityType)
+		// Trust gate (Task 11): sources at or below
+		// intel.curate.auto_publish_trust_max (default 2) skip
+		// dedup+publish_gate and promote directly as 'auto_published' —
+		// UNLESS the record's entity type is high-stakes: ADR-088 makes the
+		// immigration/financial/grants/health review gate unconditional, so
+		// those records always take the dedup → publish_gate path where
+		// services.Classify routes them to review regardless of trust.
+		initialStatus := intelStatusExtracted
+		firstEdge := TypeIntelDedup
+
+		if intelCurateShouldAutoPublish(ctx, src, entityType) {
+			initialStatus = intelStatusAutoPublished
+			firstEdge = TypeIntelPromote
+		}
+
+		_, outcome, perr := intelUpsertTopicalCuratedRecord(ctx, rawDoc, ch, rec, entityType, initialStatus, firstEdge, channelIDStr)
+		if perr != nil {
+			return fmt.Errorf("task:intel:curate_channel: persist curated record: %w", perr)
+		}
+
 		if outcome != intelPersistInserted {
 			if outcome == intelPersistExists {
 				claimItem()
@@ -2992,53 +3414,15 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 		persisted++
 
 		claimItem()
-
-		// Trust gate (Task 11): sources at or below
-		// intel.curate.auto_publish_trust_max (default 2) skip
-		// dedup+publish_gate and promote directly as 'auto_published' —
-		// UNLESS the record's entity type is high-stakes: ADR-088 makes the
-		// immigration/financial/grants/health review gate unconditional, so
-		// those records always take the dedup → publish_gate path where
-		// services.Classify routes them to review regardless of trust.
-		// The promote handler + promoters select records by id/entity_type
-		// with no status filter, so 'auto_published' rows are processed
-		// exactly like gate-approved ones — and they never enter the
-		// review queue, which lists only 'review_required'.
-		if intelCurateShouldAutoPublish(ctx, src, entityType) {
-			if uerr := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-				ID:     recordID,
-				Status: "auto_published",
-			}); uerr != nil {
-				return fmt.Errorf("task:intel:curate_channel: set auto_published status: %w", uerr)
-			}
-
-			payload := marshalPayload(intelRecordPayload{
-				Version:   intelPayloadVersion,
-				RecordID:  recordID.String(),
-				ChannelID: channelIDStr,
-			})
-			if payload != nil {
-				enqueueIntel(TypeIntelPromote, payload)
-			}
-
-			continue
-		}
-
-		payload := marshalPayload(intelRecordPayload{
-			Version:   intelPayloadVersion,
-			RecordID:  recordID.String(),
-			ChannelID: channelIDStr,
-		})
-		if payload != nil {
-			enqueueIntel(TypeIntelDedup, payload)
-		}
 	}
 
 	// Deferred hybrid enqueue — the payload must carry the COMPLETE
 	// claimed-item URL set, so it fires only after every record has been
 	// evaluated.
 	if extractEnqueued {
-		intelEnqueueExtractFallback(p.RawDocID, channelIDStr, claimedURLs)
+		if err := intelEnqueueExtractFallback(p.RawDocID, channelIDStr, claimedURLs); err != nil {
+			return fmt.Errorf("task:intel:curate_channel: enqueue hybrid extract fallback: %w", err)
+		}
 	}
 
 	slog.Info("task:intel:curate_channel: done", "channel_id", channelIDStr, "raw_doc_id", p.RawDocID, "records", len(records), "persisted", persisted, "gated", gated, "skipped", skipped, "extract_fallback", extractEnqueued)
@@ -3052,16 +3436,21 @@ func HandleIntelCurateChannel(ctx context.Context, t *asynq.Task) error {
 // already persisted for the doc (hybrid missing-fields routing only —
 // nil everywhere else); the extract persist loop suppresses those items
 // so they do not double-persist under extractor-derived external keys.
-func intelEnqueueExtractFallback(rawDocID, channelID string, skipItemURLs []string) {
+func intelEnqueueExtractFallback(rawDocID, channelID string, skipItemURLs []string) error {
 	payload := marshalPayload(intelExtractPayload{
 		Version:      intelPayloadVersion,
 		RawDocID:     rawDocID,
 		ChannelID:    channelID,
 		SkipItemURLs: skipItemURLs,
 	})
-	if payload != nil {
-		enqueueIntel(TypeIntelExtract, payload)
+	if payload == nil {
+		return errors.New("marshal extract fallback payload")
 	}
+
+	// This is a pipeline edge, not telemetry. Returning enqueue failure makes
+	// the curate task retry; persisted rows are idempotently re-crawl-updated
+	// on that retry instead of being stranded without the extract pass.
+	return enqueueIntelE(TypeIntelExtract, payload)
 }
 
 // intelCurateDefaultEntityType resolves the record entity type when a
@@ -3132,20 +3521,14 @@ const (
 	intelPersistExists                              // 23505 — a prior crawl's row already claims the key
 )
 
-// intelPersistCuratedRecord inserts one curated record as an intel_record
-// in 'extracted' status and returns its id plus the outcome. A
-// (source_id, external_key) unique-violation is a re-crawl of unchanged
-// content — reported as intelPersistExists, not an error. The evidence
-// column notes the curator origin so reviewers can tell deterministic
-// records from LLM extractions.
-func intelPersistCuratedRecord(ctx context.Context, rawDoc gen.IntelRawDocument, ch gen.IntelSourceChannel, rec IntelCuratedRecord, entityType string) (pgtype.UUID, intelPersistOutcome) {
-	// Defense-in-depth: a curated record whose extraction carries no field
-	// values is junk — the curator parsed a node but mapped nothing. Skip it
-	// rather than persisting an empty record (same rule as the LLM path).
+// intelCuratedCreateParams builds the common intel_record insert payload for
+// one curated record. The boolean is false when the extraction carries no
+// field values and must not be persisted at all.
+func intelCuratedCreateParams(rawDoc gen.IntelRawDocument, ch gen.IntelSourceChannel, rec IntelCuratedRecord, entityType string) (gen.CreateIntelRecordParams, bool) {
 	if !schemas.HasExtractedValues(rec.RawExtraction) {
 		slog.Info("task:intel:curate_channel: curated record has no field values, skipping", "source_id", rawDoc.SourceID.String(), "external_key", rec.ExternalKey, "entity_type", entityType)
 
-		return pgtype.UUID{}, intelPersistFailed
+		return gen.CreateIntelRecordParams{}, false
 	}
 
 	confidence := rec.ConfidenceOverall
@@ -3159,7 +3542,7 @@ func intelPersistCuratedRecord(ctx context.Context, rawDoc gen.IntelRawDocument,
 		"channel_id":   ch.ID.String(),
 	})
 
-	record, err := intelStores.CreateIntelRecord(ctx, gen.CreateIntelRecordParams{
+	return gen.CreateIntelRecordParams{
 		SourceID:          rawDoc.SourceID,
 		RawDocumentID:     rawDoc.ID,
 		EntityType:        entityType,
@@ -3169,22 +3552,145 @@ func intelPersistCuratedRecord(ctx context.Context, rawDoc gen.IntelRawDocument,
 		Evidence:          evidence,
 		ConfidenceOverall: confidence,
 		GeoSpaceIds:       []pgtype.UUID{},
-	})
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			slog.Info("task:intel:curate_channel: record already exists, skipping", "source_id", rawDoc.SourceID.String(), "external_key", rec.ExternalKey, "entity_type", entityType)
-			return pgtype.UUID{}, intelPersistExists
+	}, true
+}
+
+// intelInsertCuratedRecord atomically inserts one curated row, its initial
+// lifecycle status, and its first pipeline edge. This replaces the former
+// insert → status update → fire-and-forget enqueue sequence whose crash
+// windows could strand trusted rows in extracted/auto_published states.
+func intelInsertCuratedRecord(ctx context.Context, params gen.CreateIntelRecordParams, initialStatus, edgeTaskType, channelIDStr string) (pgtype.UUID, error) {
+	var recordID pgtype.UUID
+
+	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		record, err := tx.CreateIntelRecord(ctx, params)
+		if err != nil {
+			return err
 		}
 
-		slog.Error("task:intel:curate_channel: create record failed", "external_key", rec.ExternalKey, "entity_type", entityType, "error", err)
+		recordID = record.ID
 
-		return pgtype.UUID{}, intelPersistFailed
+		if initialStatus != "" && initialStatus != intelStatusExtracted {
+			if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+				ID:     record.ID,
+				Status: initialStatus,
+			}); err != nil {
+				return err
+			}
+		}
+
+		if edgeTaskType == "" {
+			return nil
+		}
+
+		return intelPipelineOutboxRecordEdgeTx(ctx, tx, edgeTaskType, record.ID.String(), channelIDStr, "", record.PipelineGeneration)
+	})
+	if err != nil {
+		return pgtype.UUID{}, err
 	}
 
-	slog.Info("task:intel:curate_channel: curated", "record_id", record.ID.String(), "entity_type", entityType, "external_key", rec.ExternalKey, "confidence", confidence)
+	if edgeTaskType != "" {
+		intelTriggerPipelineOutbox()
+	}
 
-	return record.ID, intelPersistInserted
+	return recordID, nil
+}
+
+// intelApplyCuratedRecrawlByKey loads the natural-key winner and applies the
+// shared locked re-crawl lifecycle update. found=false means no row exists.
+func intelApplyCuratedRecrawlByKey(ctx context.Context, params gen.CreateIntelRecordParams, inputStatus, firstEdge, channelIDStr string) (pgtype.UUID, bool, error) {
+	existing, err := intelStores.GetIntelRecordByExternalKey(ctx, gen.GetIntelRecordByExternalKeyParams{
+		SourceID:    params.SourceID,
+		ExternalKey: params.ExternalKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgtype.UUID{}, false, nil
+	}
+
+	if err != nil {
+		return pgtype.UUID{}, false, err
+	}
+
+	if _, err := intelApplyExistingRecrawl(ctx, existing, params, inputStatus, firstEdge, channelIDStr, false, ""); err != nil {
+		return pgtype.UUID{}, true, err
+	}
+
+	return existing.ID, true, nil
+}
+
+// intelUpsertTopicalCuratedRecord creates or re-crawl-updates one topical
+// curated row. initialStatus/firstEdge encode the lane decision already made
+// by the caller: trusted low-risk rows enter as auto_published+promote;
+// ordinary rows enter as extracted+dedup.
+func intelUpsertTopicalCuratedRecord(ctx context.Context, rawDoc gen.IntelRawDocument, ch gen.IntelSourceChannel, rec IntelCuratedRecord, entityType, initialStatus, firstEdge, channelIDStr string) (pgtype.UUID, intelPersistOutcome, error) {
+	params, ok := intelCuratedCreateParams(rawDoc, ch, rec, entityType)
+	if !ok {
+		return pgtype.UUID{}, intelPersistFailed, nil
+	}
+
+	if existingID, found, err := intelApplyCuratedRecrawlByKey(ctx, params, initialStatus, firstEdge, channelIDStr); found || err != nil {
+		return existingID, intelPersistExists, err
+	}
+
+	recordID, err := intelInsertCuratedRecord(ctx, params, initialStatus, firstEdge, channelIDStr)
+	if err == nil {
+		slog.Info("task:intel:curate_channel: curated", "record_id", recordID.String(), "entity_type", entityType, "external_key", rec.ExternalKey, "confidence", params.ConfidenceOverall, "status", initialStatus, "edge", firstEdge)
+
+		return recordID, intelPersistInserted, nil
+	}
+
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		return pgtype.UUID{}, intelPersistFailed, fmt.Errorf("insert curated record: %w", err)
+	}
+
+	existingID, found, lookupErr := intelApplyCuratedRecrawlByKey(ctx, params, initialStatus, firstEdge, channelIDStr)
+	if lookupErr != nil {
+		return pgtype.UUID{}, intelPersistFailed, fmt.Errorf("apply raced curated duplicate: %w", lookupErr)
+	}
+
+	if !found {
+		return pgtype.UUID{}, intelPersistFailed, errors.New("curated duplicate vanished after unique violation")
+	}
+
+	return existingID, intelPersistExists, nil
+}
+
+// intelInsertCuratedReviewRecord atomically creates a curate-only incomplete
+// row directly in review_required. Existing natural-key rows pass through the
+// same lifecycle classifier as every other re-crawl: human/terminal owners
+// are left untouched, projected rows re-enter promotion, and changed machine
+// rows are rewritten into review rather than silently keeping stale data.
+func intelInsertCuratedReviewRecord(ctx context.Context, rawDoc gen.IntelRawDocument, ch gen.IntelSourceChannel, rec IntelCuratedRecord, entityType string) (pgtype.UUID, intelPersistOutcome, error) {
+	params, ok := intelCuratedCreateParams(rawDoc, ch, rec, entityType)
+	if !ok {
+		return pgtype.UUID{}, intelPersistFailed, nil
+	}
+
+	if existingID, found, err := intelApplyCuratedRecrawlByKey(ctx, params, intelStatusReviewRequired, "", ch.ID.String()); found || err != nil {
+		return existingID, intelPersistExists, err
+	}
+
+	recordID, err := intelInsertCuratedRecord(ctx, params, intelStatusReviewRequired, "", ch.ID.String())
+	if err == nil {
+		return recordID, intelPersistInserted, nil
+	}
+
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		return pgtype.UUID{}, intelPersistFailed, err
+	}
+
+	existingID, found, applyErr := intelApplyCuratedRecrawlByKey(ctx, params, intelStatusReviewRequired, "", ch.ID.String())
+	if applyErr != nil {
+		return pgtype.UUID{}, intelPersistFailed, applyErr
+	}
+
+	if !found {
+		return pgtype.UUID{}, intelPersistFailed, errors.New("curated review duplicate vanished after unique violation")
+	}
+
+	return existingID, intelPersistExists, nil
 }
 
 // intelCurateAutoPublish reports whether the source's trust level clears
@@ -3409,43 +3915,315 @@ func intelNormalizeItemURLSet(raw []string) map[string]struct{} {
 	return out
 }
 
-// intelPersistOffTopicRecord persists a gated-out record as an
-// intel_records row with status 'off_topic' so the item is auditable and
-// re-crawls dedupe on (source_id, external_key). A unique-violation or
-// insert failure is already logged by intelPersistCuratedRecord — the
-// outcome is returned so the caller can claim the item's URL for the
-// hybrid extract fallback's suppression set whenever a row covers it.
-func intelPersistOffTopicRecord(ctx context.Context, rawDoc gen.IntelRawDocument, ch sources.Channel, rec IntelCuratedRecord, entityType, logPrefix string) intelPersistOutcome {
-	recordID, outcome := intelPersistCuratedRecord(ctx, rawDoc, ch, rec, entityType)
-	if outcome != intelPersistInserted {
-		return outcome // 23505 re-crawl dedup or logged insert failure
+// intelPersistOffTopicRecord persists a gated-out record directly as
+// 'off_topic' in one transaction so a failure cannot leave an unrouted
+// extracted row behind. Existing natural-key rows stay under their current
+// lifecycle owner; the outcome still claims the item for hybrid suppression.
+func intelPersistOffTopicRecord(ctx context.Context, rawDoc gen.IntelRawDocument, ch sources.Channel, rec IntelCuratedRecord, entityType, logPrefix string) (intelPersistOutcome, error) {
+	params, ok := intelCuratedCreateParams(rawDoc, ch, rec, entityType)
+	if !ok {
+		return intelPersistFailed, nil
 	}
 
-	if err := intelStores.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-		ID:     recordID,
-		Status: "off_topic",
-	}); err != nil {
-		slog.Error(logPrefix+": set off_topic status failed", "record_id", recordID.String(), "external_key", rec.ExternalKey, "error", err)
+	if _, found, err := intelApplyCuratedRecrawlByKey(ctx, params, intelStatusOffTopic, "", ch.ID.String()); err != nil {
+		slog.Error(logPrefix+": update existing off-topic record failed", "external_key", rec.ExternalKey, "entity_type", entityType, "error", err)
+
+		return intelPersistFailed, err
+	} else if found {
+		return intelPersistExists, nil
 	}
 
-	return intelPersistInserted
+	if _, err := intelInsertCuratedRecord(ctx, params, intelStatusOffTopic, "", ch.ID.String()); err != nil {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			slog.Error(logPrefix+": persist off-topic record failed", "external_key", rec.ExternalKey, "entity_type", entityType, "error", err)
+
+			return intelPersistFailed, err
+		}
+
+		_, found, applyErr := intelApplyCuratedRecrawlByKey(ctx, params, intelStatusOffTopic, "", ch.ID.String())
+		if applyErr != nil || !found {
+			slog.Error(logPrefix+": update raced off-topic record failed", "external_key", rec.ExternalKey, "entity_type", entityType, "error", applyErr)
+
+			if applyErr != nil {
+				return intelPersistFailed, applyErr
+			}
+
+			return intelPersistFailed, errors.New("raced off-topic record vanished")
+		}
+
+		return intelPersistExists, nil
+	}
+
+	return intelPersistInserted, nil
 }
 
-// intelPreAutomationStatus reports whether a record is still in the part of
-// the extraction spine where dedup/publish-gate automation may act. Once a
-// row enters human review, approval, publication, rejection, staleness, or
+// ---------------------------------------------------------------------------
+// intel:pipeline_outbox — durable pipeline-edge relay
+// ---------------------------------------------------------------------------
+
+func intelPipelineOutboxRecordEdgeTx(ctx context.Context, tx *stores.Store, taskType, recordID, channelID, reviewerUserID string, generation int64) error {
+	payload, err := pipeline.MarshalRecordPayload(recordID, channelID, reviewerUserID, generation)
+	if err != nil {
+		return err
+	}
+
+	return tx.UpsertIntelPipelineOutbox(ctx, gen.UpsertIntelPipelineOutboxParams{
+		DedupKey: pipeline.RecordEdgeKey(taskType, recordID),
+		TaskType: taskType,
+		Payload:  payload,
+	})
+}
+
+func intelPipelineOutboxPostPublishEdgeTx(ctx context.Context, tx *stores.Store, recordID, domainID, entityType, contentID string) error {
+	payload, err := pipeline.MarshalPostPublishPayload(recordID, domainID, entityType, contentID)
+	if err != nil {
+		return err
+	}
+
+	return tx.UpsertIntelPipelineOutbox(ctx, gen.UpsertIntelPipelineOutboxParams{
+		DedupKey: pipeline.PostPublishEdgeKey(recordID, domainID),
+		TaskType: TypeIntelPostPublish,
+		Payload:  payload,
+	})
+}
+
+// intelTriggerPipelineOutbox is the low-latency producer hint. It is
+// deliberately best-effort: the durable row plus the scheduler sweep are
+// the correctness mechanism, not this enqueue.
+func intelTriggerPipelineOutbox() {
+	if err := enqueueIntelE(TypeIntelPipelineOutbox, []byte(`{}`)); err != nil {
+		slog.Warn("intel: pipeline outbox relay enqueue failed; scheduler sweep will retry", "error", err)
+	}
+}
+
+func intelValidPipelineOutboxTask(taskType string) bool {
+	switch taskType {
+	case TypeIntelDedup, TypeIntelPublishGate, TypeIntelPromote, TypeIntelPostPublish:
+		return true
+	default:
+		return false
+	}
+}
+
+func intelPipelineOutboxBatchSize(ctx context.Context) int32 {
+	batchSize := 100
+	if appSettings != nil {
+		batchSize = appSettings.GetIntOr(ctx, "intel.pipeline_outbox_batch", 100)
+	}
+
+	if batchSize < 1 {
+		batchSize = 1
+	}
+
+	if batchSize > 500 {
+		batchSize = 500
+	}
+
+	return int32(batchSize) // #nosec G115 — clamped to 1–500 above
+}
+
+func intelMarkPipelineOutboxRetry(ctx context.Context, row gen.IntelPipelineOutbox, errMsg string) {
+	if runes := []rune(errMsg); len(runes) > 1000 {
+		errMsg = string(runes[:1000])
+	}
+
+	if err := intelStores.MarkIntelPipelineOutboxRetry(ctx, gen.MarkIntelPipelineOutboxRetryParams{ID: row.ID, LastError: &errMsg}); err != nil {
+		slog.Error("task:intel:pipeline_outbox: mark retry failed", "outbox_id", row.ID.String(), "error", err)
+	}
+}
+
+// intelRelayPipelineOutboxRow dispatches one durable edge. The exact payload
+// generation read by the relay is deleted only after the queue accepts it.
+func intelRelayPipelineOutboxRow(ctx context.Context, row gen.IntelPipelineOutbox) error {
+	if !intelValidPipelineOutboxTask(row.TaskType) {
+		err := errors.New("unsupported pipeline outbox task type: " + row.TaskType)
+		slog.Error("task:intel:pipeline_outbox: invalid edge intent", "outbox_id", row.ID.String(), "task_type", row.TaskType)
+		intelMarkPipelineOutboxRetry(ctx, row, err.Error())
+
+		return err
+	}
+
+	// PostgreSQL jsonb does not preserve byte-level representation (notably
+	// whitespace), while Asynq uniqueness hashes the exact payload bytes.
+	// Re-marshal the versioned edge struct so the relay produces the same
+	// canonical bytes as the producer paths it may deduplicate against.
+	payload, err := intelCanonicalPipelineOutboxPayload(row.TaskType, row.Payload)
+	if err != nil {
+		slog.Error("task:intel:pipeline_outbox: invalid edge payload", "outbox_id", row.ID.String(), "task_type", row.TaskType, "error", err)
+		intelMarkPipelineOutboxRetry(ctx, row, err.Error())
+
+		return err
+	}
+
+	// A duplicate rejection is not proof of eventual successful delivery —
+	// only that the uniqueness lease is currently held. Keep the durable row
+	// so the sweep can recreate the edge after that lease is released.
+	if err := enqueueIntelStrictE(row.TaskType, payload); err != nil {
+		intelMarkPipelineOutboxRetry(ctx, row, err.Error())
+		slog.Warn("task:intel:pipeline_outbox: enqueue edge failed", "outbox_id", row.ID.String(), "task_type", row.TaskType, "error", err)
+
+		return err
+	}
+
+	if err := intelStores.DeleteIntelPipelineOutbox(ctx, gen.DeleteIntelPipelineOutboxParams{ID: row.ID, Payload: row.Payload}); err != nil {
+		slog.Error("task:intel:pipeline_outbox: delete dispatched row failed", "outbox_id", row.ID.String(), "task_type", row.TaskType, "error", err)
+
+		return err
+	}
+
+	return nil
+}
+
+// intelCanonicalPipelineOutboxPayload round-trips a durable edge payload
+// through its versioned task struct. jsonb storage is semantic, not byte
+// preserving; this function restores the compact producer encoding used as
+// Asynq's uniqueness identity.
+func intelCanonicalPipelineOutboxPayload(taskType string, payload []byte) ([]byte, error) {
+	switch taskType {
+	case TypeIntelDedup, TypeIntelPublishGate, TypeIntelPromote:
+		var edge intelRecordPayload
+		if err := json.Unmarshal(payload, &edge); err != nil {
+			return nil, fmt.Errorf("decode record edge payload: %w", err)
+		}
+
+		if edge.Version != intelPayloadVersion {
+			return nil, fmt.Errorf("unsupported record edge payload version %q", edge.Version)
+		}
+
+		if _, err := scanUUID(edge.RecordID); err != nil {
+			return nil, fmt.Errorf("invalid record edge payload record_id: %w", err)
+		}
+
+		canonical, err := json.Marshal(edge)
+		if err != nil {
+			return nil, fmt.Errorf("encode record edge payload: %w", err)
+		}
+
+		return canonical, nil
+	case TypeIntelPostPublish:
+		var edge intelPostPublishPayload
+		if err := json.Unmarshal(payload, &edge); err != nil {
+			return nil, fmt.Errorf("decode post-publish edge payload: %w", err)
+		}
+
+		if edge.Version != intelPayloadVersion {
+			return nil, fmt.Errorf("unsupported post-publish edge payload version %q", edge.Version)
+		}
+
+		if _, err := scanUUID(edge.RecordID); err != nil {
+			return nil, fmt.Errorf("invalid post-publish edge payload record_id: %w", err)
+		}
+
+		if _, err := scanUUID(edge.DomainID); err != nil {
+			return nil, fmt.Errorf("invalid post-publish edge payload domain_id: %w", err)
+		}
+
+		if edge.EntityType == "" {
+			return nil, errors.New("post-publish edge payload missing entity_type")
+		}
+
+		canonical, err := json.Marshal(edge)
+		if err != nil {
+			return nil, fmt.Errorf("encode post-publish edge payload: %w", err)
+		}
+
+		return canonical, nil
+	default:
+		return nil, errors.New("unsupported pipeline outbox task type: " + taskType)
+	}
+}
+
+// HandleIntelPipelineOutbox drains persisted pipeline-edge intents. A row is
+// deleted only after its stored Asynq task has been accepted; failed enqueues
+// remain in PostgreSQL for the next minutely sweep.
+func HandleIntelPipelineOutbox(ctx context.Context, _ *asynq.Task) error {
+	defer recoverPanic("TypeIntelPipelineOutbox")
+
+	slog.Info("task:intel:pipeline_outbox")
+
+	if intelStores == nil {
+		slog.Warn("task:intel:pipeline_outbox: store not wired, skipping")
+		return nil
+	}
+
+	rows, err := intelStores.ListDueIntelPipelineOutbox(ctx, intelPipelineOutboxBatchSize(ctx))
+	if err != nil {
+		return fmt.Errorf("task:intel:pipeline_outbox: list due rows: %w", err)
+	}
+
+	if len(rows) == 0 {
+		return nil
+	}
+
+	dispatched := 0
+	failures := 0
+
+	for _, row := range rows {
+		if err := intelRelayPipelineOutboxRow(ctx, row); err != nil {
+			failures++
+		} else {
+			dispatched++
+		}
+	}
+
+	slog.Info("task:intel:pipeline_outbox: drain complete", "rows", len(rows), "dispatched", dispatched, "failures", failures)
+
+	if failures > 0 {
+		return fmt.Errorf("task:intel:pipeline_outbox: %d of %d rows not dispatched", failures, len(rows))
+	}
+
+	return nil
+}
+
+// intelDedupInputStatus reports whether dedup automation may still act.
+// Dedup is idempotent and accepts either pre-gate machine state. Once a row
+// enters human review, approval, publication, rejection, staleness, or
 // topical death, stale duplicate tasks must leave its state alone.
-func intelPreAutomationStatus(status string) bool {
-	return status == "extracted" || status == "deduped"
+func intelDedupInputStatus(status string) bool {
+	return status == intelStatusExtracted || status == intelStatusDeduped
 }
+
+// intelPublishGateInputStatus is deliberately narrower than the dedup input
+// set: the publish gate may run only after this lifecycle generation has
+// stamped deduped. Accepting extracted here would let a stale gate delivery
+// overtake a same-key re-crawl that has just restarted the dedup edge.
+func intelPublishGateInputStatus(status string) bool {
+	return status == intelStatusDeduped
+}
+
+// intelHasProjectionLink reports whether the record has already been
+// projected at least once. pgx.ErrNoRows is the normal negative case.
+func intelHasProjectionLink(ctx context.Context, store *stores.Store, recordID pgtype.UUID) (bool, error) {
+	_, err := store.GetIntelProjectionLink(ctx, recordID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// errIntelPipelineStateChanged is internal control flow for a locked
+// transition transaction whose row became ineligible before the lock was
+// acquired. It is a successful stale-task no-op, not a retryable failure.
+var errIntelPipelineStateChanged = errors.New("intel: pipeline record state changed")
 
 // intelPromotableStatus reports whether a record may still enter promotion.
-// auto_published is the curated direct-promotion input state; approved is
-// the human-review input state. extracted/deduped cover the automated gate
-// path because the gate does not stamp an intermediate state before enqueue.
+// auto_published is the machine input state; approved is the human-review
+// input state. extracted/deduped remain valid both for legacy direct
+// deliveries and for crash recovery before the projection link commits;
+// ingestion-generation validation, not the overloaded status alone, is what
+// prevents stale queue deliveries from overtaking a re-crawl. published and
+// stale remain valid re-promotion inputs for same-key source updates —
+// promotion is idempotent and respects editorial overrides — while rejected,
+// review_required, and off_topic rows remain protected.
 func intelPromotableStatus(status string) bool {
 	switch status {
-	case "extracted", "deduped", "auto_published", "approved":
+	case intelStatusExtracted, intelStatusDeduped, intelStatusAutoPublished, intelStatusApproved, intelStatusPublished, intelStatusStale:
 		return true
 	default:
 		return false
@@ -3456,6 +4234,7 @@ func intelPromotableStatus(status string) bool {
 // publish_gate for the routing decision (Section 4, step 5).
 func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
 	defer recoverPanic("TypeIntelDedup")
+
 	slog.Info("task:intel:dedup")
 
 	if intelDedupService == nil || intelStores == nil {
@@ -3473,13 +4252,12 @@ func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("task:intel:dedup: %w", err)
 	}
 
-	record, err := intelStores.GetIntelRecord(ctx, recordID)
+	record, skip, err := intelDedupAdmission(ctx, p, recordID)
 	if err != nil {
-		return fmt.Errorf("task:intel:dedup: get record: %w", err)
+		return err
 	}
 
-	if !intelPreAutomationStatus(record.Status) {
-		slog.Info("task:intel:dedup: record no longer in pre-automation state, skipping", "record_id", p.RecordID, "status", record.Status)
+	if skip {
 		return nil
 	}
 
@@ -3503,18 +4281,99 @@ func HandleIntelDedup(ctx context.Context, t *asynq.Task) error {
 		}
 	}
 
-	payload := marshalPayload(intelRecordPayload{
-		Version:   intelPayloadVersion,
-		RecordID:  p.RecordID,
-		ChannelID: p.ChannelID,
-	})
-	if payload != nil {
-		if err := enqueueIntelE(TypeIntelPublishGate, payload); err != nil {
-			return fmt.Errorf("task:intel:dedup: enqueue publish gate: %w", err)
-		}
+	if err := intelCommitDedupGateEdge(ctx, p, recordID); err != nil {
+		return fmt.Errorf("task:intel:dedup: commit publish-gate edge: %w", err)
 	}
 
+	intelTriggerPipelineOutbox()
+
 	return nil
+}
+
+// intelDedupAdmission applies the stale-delivery skip rules before the dedup
+// check runs: the row must still exist at the payload's generation, still be
+// in a pre-automation status, and still be unprojected. A concurrent
+// transition since enqueue makes the delivery a no-op rather than an error.
+func intelDedupAdmission(ctx context.Context, p intelRecordPayload, recordID pgtype.UUID) (gen.IntelRecord, bool, error) {
+	record, err := intelStores.GetIntelRecord(ctx, recordID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		slog.Info("task:intel:dedup: record no longer exists, skipping stale edge", "record_id", p.RecordID)
+		return gen.IntelRecord{}, true, nil
+	}
+
+	if err != nil {
+		return gen.IntelRecord{}, false, fmt.Errorf("task:intel:dedup: get record: %w", err)
+	}
+
+	if !pipeline.GenerationMatches(p.Generation, record.PipelineGeneration) {
+		slog.Info("task:intel:dedup: stale ingestion generation, skipping", "record_id", p.RecordID, "payload_generation", p.Generation, "current_generation", record.PipelineGeneration)
+		return gen.IntelRecord{}, true, nil
+	}
+
+	if !intelDedupInputStatus(record.Status) {
+		slog.Info("task:intel:dedup: record no longer in pre-automation state, skipping", "record_id", p.RecordID, "status", record.Status)
+		return gen.IntelRecord{}, true, nil
+	}
+
+	projected, err := intelHasProjectionLink(ctx, intelStores, recordID)
+	if err != nil {
+		return gen.IntelRecord{}, false, fmt.Errorf("task:intel:dedup: check projection link: %w", err)
+	}
+
+	if projected {
+		slog.Info("task:intel:dedup: record already projected, skipping stale pre-projection task", "record_id", p.RecordID, "status", record.Status)
+		return gen.IntelRecord{}, true, nil
+	}
+
+	return record, false, nil
+}
+
+// intelCommitDedupGateEdge marks the dedup stage explicitly and commits the
+// downstream gate edge in the same transaction. Retrying an already-deduped
+// row simply refreshes the durable edge; it must not duplicate audit rows or
+// require the original direct enqueue to have survived. A row that became
+// ineligible before the edge commit is a logged no-op, not an error.
+func intelCommitDedupGateEdge(ctx context.Context, p intelRecordPayload, recordID pgtype.UUID) error {
+	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		locked, err := tx.GetIntelRecordForUpdate(ctx, recordID)
+		if err != nil {
+			return err
+		}
+
+		if !pipeline.GenerationMatches(p.Generation, locked.PipelineGeneration) {
+			return errIntelPipelineStateChanged
+		}
+
+		if !intelDedupInputStatus(locked.Status) {
+			return errIntelPipelineStateChanged
+		}
+
+		projected, err := intelHasProjectionLink(ctx, tx, recordID)
+		if err != nil {
+			return err
+		}
+
+		if projected {
+			return errIntelPipelineStateChanged
+		}
+
+		if locked.Status == intelStatusExtracted {
+			if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+				ID:     recordID,
+				Status: intelStatusDeduped,
+			}); err != nil {
+				return err
+			}
+		}
+
+		return intelPipelineOutboxRecordEdgeTx(ctx, tx, TypeIntelPublishGate, p.RecordID, p.ChannelID, "", locked.PipelineGeneration)
+	})
+	if errors.Is(err, errIntelPipelineStateChanged) {
+		slog.Info("task:intel:dedup: record became ineligible before edge commit, skipping", "record_id", p.RecordID)
+		return nil
+	}
+
+	return err
 }
 
 // errIntelConflictTransitionLost is internal control flow for the conflict
@@ -3539,11 +4398,34 @@ func intelHandleCrossSourceConflict(ctx context.Context, recordID pgtype.UUID, r
 
 	slog.Info("task:intel:dedup: cross-source conflict detected", "record_id", recordID.String(), "external_key", record.ExternalKey)
 
-	annotatedConfidence := intelConfidenceWithCrossSourceConflict(record.Confidence)
 	conflictNote := "cross-source conflict: same external_key from a different source"
 
 	err = intelStores.WithTx(ctx, func(tx *stores.Store) error {
-		transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, record.Status, "review_required")
+		locked, err := tx.GetIntelRecordForUpdate(ctx, recordID)
+		if err != nil {
+			return err
+		}
+
+		// The conflict query ran before this lock was acquired. Revalidate the
+		// ingestion generation and lifecycle ownership against the locked row so
+		// a same-key re-crawl or projection cannot be routed by a stale delivery.
+		if !pipeline.GenerationMatches(record.PipelineGeneration, locked.PipelineGeneration) ||
+			!intelDedupInputStatus(locked.Status) {
+			return errIntelConflictTransitionLost
+		}
+
+		projected, err := intelHasProjectionLink(ctx, tx, recordID)
+		if err != nil {
+			return err
+		}
+
+		if projected {
+			return errIntelConflictTransitionLost
+		}
+
+		annotatedConfidence := intelConfidenceWithCrossSourceConflict(locked.Confidence)
+
+		transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, locked.Status, intelStatusReviewRequired)
 		if err != nil {
 			return err
 		}
@@ -3552,7 +4434,7 @@ func intelHandleCrossSourceConflict(ctx context.Context, recordID pgtype.UUID, r
 			return errIntelConflictTransitionLost
 		}
 
-		if !bytes.Equal(annotatedConfidence, record.Confidence) {
+		if !bytes.Equal(annotatedConfidence, locked.Confidence) {
 			if err := tx.UpdateIntelRecordConfidence(ctx, gen.UpdateIntelRecordConfidenceParams{
 				ID:         recordID,
 				Confidence: annotatedConfidence,
@@ -3610,12 +4492,32 @@ func HandleIntelPublishGate(ctx context.Context, t *asynq.Task) error {
 	}
 
 	record, err := intelStores.GetIntelRecord(ctx, recordID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		slog.Info("task:intel:publish_gate: record no longer exists, skipping stale edge", "record_id", p.RecordID)
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("task:intel:publish_gate: get record: %w", err)
 	}
 
-	if !intelPreAutomationStatus(record.Status) {
+	if !pipeline.GenerationMatches(p.Generation, record.PipelineGeneration) {
+		slog.Info("task:intel:publish_gate: stale ingestion generation, skipping", "record_id", p.RecordID, "payload_generation", p.Generation, "current_generation", record.PipelineGeneration)
+		return nil
+	}
+
+	if !intelPublishGateInputStatus(record.Status) {
 		slog.Info("task:intel:publish_gate: record no longer in pre-automation state, skipping", "record_id", p.RecordID, "status", record.Status)
+		return nil
+	}
+
+	projected, err := intelHasProjectionLink(ctx, intelStores, recordID)
+	if err != nil {
+		return fmt.Errorf("task:intel:publish_gate: check projection link: %w", err)
+	}
+
+	if projected {
+		slog.Info("task:intel:publish_gate: record already projected, skipping stale pre-projection task", "record_id", p.RecordID, "status", record.Status)
 		return nil
 	}
 
@@ -3636,53 +4538,95 @@ func HandleIntelPublishGate(ctx context.Context, t *asynq.Task) error {
 		reviewThreshold = appSettings.GetFloatOr(ctx, "intel.extraction_confidence_review", 0.50)
 	}
 
-	decision := services.Classify(services.GateInput{
-		EntityType:        record.EntityType,
-		ConfidenceOverall: float64(record.ConfidenceOverall),
-		TrustLevel:        source.TrustLevel,
-		AutoThreshold:     autoThreshold,
-		ReviewThreshold:   reviewThreshold,
-	})
+	var finalDecision services.GateDecision
 
-	switch decision {
+	edgeCommitted := false
+
+	// Lock the row, re-read the latest confidence/extraction state, make the
+	// routing decision, stamp the resulting state, and write the downstream
+	// edge intent atomically. Re-reading inside the lock matters because a
+	// same-key re-crawl may replace the payload while this task is in flight.
+	err = intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		locked, err := tx.GetIntelRecordForUpdate(ctx, recordID)
+		if err != nil {
+			return err
+		}
+
+		if !pipeline.GenerationMatches(p.Generation, locked.PipelineGeneration) {
+			return errIntelPipelineStateChanged
+		}
+
+		if !intelPublishGateInputStatus(locked.Status) {
+			return errIntelPipelineStateChanged
+		}
+
+		projected, err := intelHasProjectionLink(ctx, tx, recordID)
+		if err != nil {
+			return err
+		}
+
+		if projected {
+			return errIntelPipelineStateChanged
+		}
+
+		finalDecision = services.Classify(services.GateInput{
+			EntityType:        locked.EntityType,
+			ConfidenceOverall: float64(locked.ConfidenceOverall),
+			TrustLevel:        source.TrustLevel,
+			AutoThreshold:     autoThreshold,
+			ReviewThreshold:   reviewThreshold,
+		})
+
+		switch finalDecision {
+		case services.GateAutoPublish:
+			if locked.Status != intelStatusAutoPublished {
+				if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+					ID:     recordID,
+					Status: intelStatusAutoPublished,
+				}); err != nil {
+					return err
+				}
+			}
+
+			if err := intelPipelineOutboxRecordEdgeTx(ctx, tx, TypeIntelPromote, p.RecordID, p.ChannelID, "", locked.PipelineGeneration); err != nil {
+				return err
+			}
+
+			edgeCommitted = true
+		case services.GateReviewRequired:
+			return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+				ID:     recordID,
+				Status: intelStatusReviewRequired,
+			})
+		case services.GateReject:
+			return tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
+				ID:     recordID,
+				Status: intelStatusRejected,
+			})
+		}
+
+		return nil
+	})
+	if errors.Is(err, errIntelPipelineStateChanged) {
+		slog.Info("task:intel:publish_gate: record became ineligible before routing commit, skipping", "record_id", p.RecordID, "status", record.Status)
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("task:intel:publish_gate: commit routing decision: %w", err)
+	}
+
+	switch finalDecision {
 	case services.GateAutoPublish:
 		slog.Info("task:intel:publish_gate: auto-publish", "record_id", p.RecordID, "confidence", record.ConfidenceOverall, "trust_level", source.TrustLevel)
-
-		payload := marshalPayload(intelRecordPayload{
-			Version:   intelPayloadVersion,
-			RecordID:  p.RecordID,
-			ChannelID: p.ChannelID,
-		})
-		if payload != nil {
-			if err := enqueueIntelE(TypeIntelPromote, payload); err != nil {
-				return fmt.Errorf("task:intel:publish_gate: enqueue promote: %w", err)
-			}
-		}
 	case services.GateReviewRequired:
 		slog.Info("task:intel:publish_gate: review-required", "record_id", p.RecordID, "confidence", record.ConfidenceOverall, "trust_level", source.TrustLevel)
-
-		moved, err := intelStores.TransitionIntelRecordStatus(ctx, recordID, record.Status, "review_required")
-		if err != nil {
-			return fmt.Errorf("task:intel:publish_gate: set review status: %w", err)
-		}
-
-		if !moved {
-			slog.Info("task:intel:publish_gate: review transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
-			return nil
-		}
-		// Stop the chain — record is in the review queue for human action.
 	case services.GateReject:
 		slog.Info("task:intel:publish_gate: rejected", "record_id", p.RecordID, "confidence", record.ConfidenceOverall, "trust_level", source.TrustLevel)
+	}
 
-		// Stop the chain — record is rejected, no promotion.
-		moved, err := intelStores.TransitionIntelRecordStatus(ctx, recordID, record.Status, "rejected")
-		if err != nil {
-			return fmt.Errorf("task:intel:publish_gate: set reject status: %w", err)
-		}
-
-		if !moved {
-			slog.Info("task:intel:publish_gate: reject transition superseded, stopping stale task", "record_id", p.RecordID, "status", record.Status)
-		}
+	if edgeCommitted {
+		intelTriggerPipelineOutbox()
 	}
 
 	return nil
@@ -3698,9 +4642,22 @@ var errIntelReviewTransitionLost = errors.New("intel: review transition lost to 
 // entry. The transition is conditional on the status read at task start; a
 // retry or concurrent human action that already changed the row returns
 // routed=false rather than clobbering it or duplicating the audit entry.
-func intelRoutePromoteRecordToReview(ctx context.Context, recordID pgtype.UUID, expectedStatus, note string, writeLog bool) (bool, error) {
+func intelRoutePromoteRecordToReview(ctx context.Context, recordID pgtype.UUID, expectedStatus string, expectedGeneration int64, note string, writeLog bool) (bool, error) {
 	err := intelStores.WithTx(ctx, func(tx *stores.Store) error {
-		transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, expectedStatus, "review_required")
+		locked, err := tx.GetIntelRecordForUpdate(ctx, recordID)
+		if err != nil {
+			return err
+		}
+
+		// The promoter prefatory checks run after the row lock from the initial
+		// read has been released. Revalidate the delivery generation and state
+		// under this lock so a same-key re-crawl cannot inherit a review route
+		// decision made for the replaced extraction.
+		if !pipeline.GenerationMatches(expectedGeneration, locked.PipelineGeneration) || locked.Status != expectedStatus {
+			return errIntelReviewTransitionLost
+		}
+
+		transitioned, err := tx.TransitionIntelRecordStatus(ctx, recordID, locked.Status, intelStatusReviewRequired)
 		if err != nil {
 			return err
 		}
@@ -3732,6 +4689,134 @@ func intelRoutePromoteRecordToReview(ctx context.Context, recordID pgtype.UUID, 
 	return true, nil
 }
 
+// intelCommitProjectionLifecycleTx is the row-locking transactional half of
+// the projection lifecycle commit. Keeping it separate makes the serialization
+// rule explicit: ingestion, projection-marker repair, and generation-recovery
+// edge creation all observe the same locked row state.
+func intelCommitProjectionLifecycleTx(ctx context.Context, tx *stores.Store, recordID pgtype.UUID, recordIDStr string, record gen.IntelRecord, result IntelPromoteResult, domainID pgtype.UUID, contentID, channelID, reviewerUserID string) (bool, error) {
+	locked, err := tx.GetIntelRecordForUpdate(ctx, recordID)
+	if err != nil {
+		return false, err
+	}
+
+	// A verified/skipped action normally means unchanged content and does not
+	// fan out. The exception is a missing projection link: that means either a
+	// legacy row predates the marker table or a previous delivery crashed after
+	// the promoter committed but before lifecycle metadata committed. In that
+	// case this re-run is the recovery delivery and must recreate the fan-out
+	// edge even though the promoter correctly reports no field diff.
+	linkExists, err := intelHasProjectionLink(ctx, tx, recordID)
+	if err != nil {
+		return false, err
+	}
+
+	projectionWriteNeedsFanout := result.Action == "created" || result.Action == "updated" || !linkExists
+	stillPromotable := intelPromotableStatus(locked.Status)
+	generationCurrent := locked.PipelineGeneration == record.PipelineGeneration
+
+	// The promoter may have been working from an extraction that ingestion
+	// replaced while the domain write was in flight. Do not fan that stale
+	// projection into search/embeddings/events: the recovery promote below is
+	// the durable path that will fan out the current payload. Likewise, a row
+	// now owned by human review or a terminal state must not leak into public
+	// fan-out merely because the older promoter transaction already committed.
+	needsPostPublish := projectionWriteNeedsFanout && stillPromotable && generationCurrent
+
+	if err := tx.UpsertIntelProjectionLink(ctx, gen.UpsertIntelProjectionLinkParams{
+		IntelRecordID: recordID,
+		EntityType:    locked.EntityType,
+		DomainID:      domainID,
+	}); err != nil {
+		return false, err
+	}
+
+	if needsPostPublish {
+		if err := intelPipelineOutboxPostPublishEdgeTx(ctx, tx, recordIDStr, result.DomainID.String(), locked.EntityType, contentID); err != nil {
+			return false, err
+		}
+	}
+
+	// Ingestion increments pipeline_generation while holding this same row
+	// lock. A mismatch therefore proves a re-crawl committed after this promote
+	// delivery read the row. The promoter write is still useful (the next pass
+	// is idempotent), but the fresh generation must receive its own promote
+	// edge now that the projection marker exists.
+	if !generationCurrent && stillPromotable {
+		if err := intelWriteRecoveryPromoteEdgeTx(ctx, tx, locked, recordIDStr, channelID, reviewerUserID); err != nil {
+			return false, err
+		}
+	}
+
+	return needsPostPublish, nil
+}
+
+// intelWriteRecoveryPromoteEdgeTx writes the durable promote edge that
+// re-drives a row whose generation advanced while a stale promote delivery
+// was in flight. The re-crawl may also have replaced the raw document while
+// the stale promoter was running, so the channel comes from the locked row's
+// current raw document rather than the older edge payload's channel.
+func intelWriteRecoveryPromoteEdgeTx(ctx context.Context, tx *stores.Store, locked gen.IntelRecord, recordIDStr, channelID, reviewerUserID string) error {
+	recoveryChannelID := channelID
+
+	if locked.RawDocumentID.Valid {
+		rawDoc, rawErr := tx.GetIntelRawDocument(ctx, locked.RawDocumentID)
+		if rawErr != nil && !errors.Is(rawErr, pgx.ErrNoRows) {
+			return fmt.Errorf("load recovery raw document: %w", rawErr)
+		}
+
+		if rawErr == nil && rawDoc.ChannelID.Valid {
+			recoveryChannelID = rawDoc.ChannelID.String()
+		}
+	}
+
+	if err := intelPipelineOutboxRecordEdgeTx(ctx, tx, TypeIntelPromote, recordIDStr, recoveryChannelID, reviewerUserID, locked.PipelineGeneration); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// intelCommitProjectionLifecycle persists the projection marker and any
+// post-publish fan-out intent in one transaction before firing best-effort
+// adjacent work. Even a verified/skipped result can repair a missing legacy
+// projection link; only created/updated projections normally need fan-out.
+//
+// The transaction locks the intel record before writing the marker. That
+// serializes the marker against same-key ingestion: if a re-crawl won the
+// lock first and restarted upstream edges, this commit observes the newer
+// ingestion generation and writes a recovery promote edge for it instead of
+// leaving the fresh payload stranded behind the just-created projection link.
+func intelCommitProjectionLifecycle(ctx context.Context, recordID pgtype.UUID, recordIDStr string, record gen.IntelRecord, result IntelPromoteResult, channelID, reviewerUserID string) (bool, error) {
+	if result.DomainID == uuid.Nil {
+		return false, nil
+	}
+
+	domainID, err := scanUUID(result.DomainID.String())
+	if err != nil {
+		return false, fmt.Errorf("task:intel:promote: parse domain uuid: %w", err)
+	}
+
+	contentID := ""
+	if result.ContentID != uuid.Nil {
+		contentID = result.ContentID.String()
+	}
+
+	needsPostPublish := false
+
+	err = intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		var err error
+
+		needsPostPublish, err = intelCommitProjectionLifecycleTx(ctx, tx, recordID, recordIDStr, record, result, domainID, contentID, channelID, reviewerUserID)
+
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("task:intel:promote: commit projection lifecycle metadata: %w", err)
+	}
+
+	return needsPostPublish, nil
+}
+
 // HandleIntelPromote maps the intel_record to its domain projection
 // (scholarships + contents guide, or the equivalent for jobs/visa/fx/
 // remittance/cost_of_living/housing) and enqueues post_publish
@@ -3755,11 +4840,33 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 	if err != nil {
 		return fmt.Errorf("task:intel:promote: %w", err)
 	}
-	// Load the record to resolve its entity_type so we can dispatch to the
-	// correct domain promoter from the registry.
-	record, err := intelStores.GetIntelRecord(ctx, recordID)
+	// Load the record through a short row-locking transaction. Ingestion
+	// increments pipeline_generation while holding the same lock, so this
+	// read cannot slip between an already-started re-crawl write and its
+	// commit and then act on the pre-write generation. The lock is released
+	// before the promoter runs; the projection-lifecycle commit revalidates
+	// the generation and writes recovery edges for any later re-crawl.
+	var record gen.IntelRecord
+
+	err = intelStores.WithTx(ctx, func(tx *stores.Store) error {
+		var err error
+
+		record, err = tx.GetIntelRecordForUpdate(ctx, recordID)
+
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		slog.Info("task:intel:promote: record no longer exists, skipping stale edge", "record_id", p.RecordID)
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("task:intel:promote: load record: %w", err)
+	}
+
+	if !pipeline.GenerationMatches(p.Generation, record.PipelineGeneration) {
+		slog.Info("task:intel:promote: stale ingestion generation, skipping", "record_id", p.RecordID, "payload_generation", p.Generation, "current_generation", record.PipelineGeneration)
+		return nil
 	}
 
 	if !intelPromotableStatus(record.Status) {
@@ -3777,7 +4884,7 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 
 		note := "promote refused: record has no extracted field values — edit the extraction or reject the record"
 
-		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, note, true)
+		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, p.Generation, note, true)
 		if rerr != nil {
 			return fmt.Errorf("task:intel:promote: route empty record to review: %w", rerr)
 		}
@@ -3795,7 +4902,7 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 	if !intelDomainEnabled(ctx, record.EntityType) {
 		slog.Info("task:intel:promote: domain disabled, routing to review", "record_id", p.RecordID, "entity_type", record.EntityType)
 
-		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, "", false)
+		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, p.Generation, "", false)
 		if rerr != nil {
 			return fmt.Errorf("task:intel:promote: route disabled-domain record to review: %w", rerr)
 		}
@@ -3811,7 +4918,7 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 	if !ok {
 		slog.Warn("task:intel:promote: no promoter registered for entity type, routing to review", "record_id", p.RecordID, "entity_type", record.EntityType)
 
-		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, "", false)
+		routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, p.Generation, "", false)
 		if rerr != nil {
 			return fmt.Errorf("task:intel:promote: route missing-promoter record to review: %w", rerr)
 		}
@@ -3851,7 +4958,7 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 
 			note := err.Error()
 
-			routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, note, true)
+			routed, rerr := intelRoutePromoteRecordToReview(ctx, recordID, record.Status, p.Generation, note, true)
 			if rerr != nil {
 				return fmt.Errorf("task:intel:promote: route unresolvable record to review: %w", rerr)
 			}
@@ -3868,19 +4975,19 @@ func HandleIntelPromote(ctx context.Context, t *asynq.Task) error {
 
 	slog.Info("task:intel:promote: promoted", "record_id", p.RecordID, "entity_type", record.EntityType, "action", result.Action, "domain_id", result.DomainID)
 
+	_, err = intelCommitProjectionLifecycle(ctx, recordID, p.RecordID, record, result, p.ChannelID, p.ReviewerUserID)
+	if err != nil {
+		return err
+	}
+
+	// The lifecycle transaction can write a recovery promote edge even when
+	// this particular projection was verified and needs no post-publish
+	// fan-out, so give the relay one best-effort hint after every successful
+	// metadata commit.
+	intelTriggerPipelineOutbox()
+
 	intelMaybeAutoPromoteStudio(ctx, recordID, p.RecordID, record, result)
 	intelMaybeEnqueueRegeneration(ctx, record, result)
-
-	payload := marshalPayload(intelPostPublishPayload{
-		Version:    intelPayloadVersion,
-		RecordID:   p.RecordID,
-		DomainID:   result.DomainID.String(),
-		EntityType: record.EntityType,
-		ContentID:  result.ContentID.String(),
-	})
-	if payload != nil {
-		enqueueIntel(TypeIntelPostPublish, payload)
-	}
 
 	return nil
 }
@@ -3949,6 +5056,29 @@ func intelMaybeEnqueueRegeneration(ctx context.Context, record gen.IntelRecord, 
 	}
 }
 
+// intelPostPublishSearchEntityType maps an intelligence entity type to the
+// search-index entity type owned by its projection. The empty string means
+// the projection has no first-class/backing search synchronization beyond a
+// content-backed row. Visa and university-course rows are not first-class
+// search documents, but the search task treats those backing entity types as
+// wiki-dependent fan-out triggers.
+func intelPostPublishSearchEntityType(entityType string) string {
+	switch entityType {
+	case intelEntityScholarship, intelEntityWikiPage, intelEntityCredentialPathway, intelEntityLanguageTestRequirement:
+		return entityType
+	case intelEntityVisa:
+		return "visa_route"
+	case "university_course":
+		return "course"
+	case "university":
+		return entityTypeSpace
+	case "housing":
+		return "housing_guide"
+	default:
+		return ""
+	}
+}
+
 // HandleIntelPostPublish performs the post-promotion fan-out: Meilisearch
 // indexing, RAG embedding generation, and domain event publication
 // (Section 4, step 8). The event type and entity_type are derived from
@@ -3958,8 +5088,10 @@ func HandleIntelPostPublish(ctx context.Context, t *asynq.Task) error {
 	slog.Info("task:intel:post_publish")
 
 	if intelEventPublisher == nil {
-		slog.Warn("task:intel:post_publish: event publisher not wired, skipping")
-		return nil
+		// The durable edge promises domain-event fan-out as well as indexing.
+		// Treat missing wiring as retryable misconfiguration rather than
+		// silently dropping the entire post-publish edge.
+		return errors.New("task:intel:post_publish: event publisher not wired")
 	}
 
 	var p intelPostPublishPayload
@@ -3995,19 +5127,47 @@ func HandleIntelPostPublish(ctx context.Context, t *asynq.Task) error {
 
 	slog.Info("task:intel:post_publish: event published", "entity_type", p.EntityType, "domain_id", domainID.String())
 
-	// When the promoter wrote a real contents row (guide_content domains),
-	// sync it into the index side-effects — §69 scoped-retrieval amendment:
-	// every publish transition must re-index, not just those flowing through
-	// the HTTP update handler. Without this, intel-promoted contents never
-	// reach Meilisearch or the RAG embedding store. Projection-table domains
-	// (ContentID unset) skip — Studio owns their contents row lifecycle.
+	// Index the projection through the durable post-publish edge rather than
+	// inside the promoter. This keeps fire-and-forget search writes from
+	// leaking a stale intermediate projection when ingestion advanced while
+	// the promoter was running. Search-index tasks are idempotent because the
+	// indexer re-reads canonical row state, so retry duplication converges.
+	var fanoutErr error
+
+	if searchEntityType := intelPostPublishSearchEntityType(p.EntityType); searchEntityType != "" {
+		if err := EnqueueSearchIndexSyncE(ctx, searchEntityType, domainID); err != nil {
+			fanoutErr = errors.Join(fanoutErr, err)
+		}
+	}
+
+	// When the promoter wrote a real contents row (guide_content domains or
+	// a scholarship guide), sync it into the content side-effects — §69
+	// scoped-retrieval amendment: every publish transition must re-index,
+	// not just those flowing through the HTTP update handler. Without this,
+	// intel-promoted contents never reach Meilisearch, the RAG embedding
+	// store, or the author's AT-protocol projection. Projection-table domains
+	// without a contents row (ContentID unset) skip this half — Studio owns
+	// their contents row lifecycle.
 	if p.ContentID != "" && p.ContentID != uuid.Nil.String() {
 		if contentID, cerr := scanUUID(p.ContentID); cerr == nil {
-			EnqueueSearchIndexSync(ctx, entityTypeContent, contentID)
-			EnqueueContentEmbedding(ctx, contentID)
+			if err := EnqueueSearchIndexSyncE(ctx, entityTypeContent, contentID); err != nil {
+				fanoutErr = errors.Join(fanoutErr, err)
+			}
+
+			if err := EnqueueContentEmbeddingE(ctx, contentID); err != nil {
+				fanoutErr = errors.Join(fanoutErr, err)
+			}
+
+			if err := EnqueueAtprotoPublishContentE(ctx, contentID); err != nil {
+				fanoutErr = errors.Join(fanoutErr, err)
+			}
 		} else {
 			slog.Warn("task:intel:post_publish: bad content_id, skipping index fan-out", "content_id", p.ContentID, "error", cerr)
 		}
+	}
+
+	if fanoutErr != nil {
+		return fmt.Errorf("task:intel:post_publish: enqueue fan-out: %w", fanoutErr)
 	}
 
 	return nil
@@ -4108,7 +5268,7 @@ func HandleIntelNotifyDiscoveries(ctx context.Context, t *asynq.Task) error {
 	country := ""
 
 	switch p.EntityType {
-	case "scholarship":
+	case intelEntityScholarship:
 		s, err := intelStores.GetScholarship(ctx, domainID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -4308,7 +5468,7 @@ func HandleIntelRefreshFreshness(ctx context.Context, _ *asynq.Task) error {
 	}
 
 	now := time.Now()
-	reEnqueuedSources := make(map[string]bool) // dedup source re-enqueue
+	reEnqueuedSources := make(map[string]bool) // dedup channel/source re-enqueue
 	policies := make(map[string]string)        // per-entity-type decay policy cache
 
 	for _, record := range stale {
@@ -4338,19 +5498,46 @@ func HandleIntelRefreshFreshness(ctx context.Context, _ *asynq.Task) error {
 			continue
 		}
 
-		// Re-enqueue fetch_source for the source (deduped — only once per
-		// source per freshness cycle, even if multiple records are stale).
-		sourceKey := record.SourceID.String()
-		if !reEnqueuedSources[sourceKey] {
-			reEnqueuedSources[sourceKey] = true
+		// Re-enqueue the crawl that owns the stale record (deduped — only
+		// once per channel/source per freshness cycle, even when multiple
+		// records are stale). Channel-stamped raw documents must refresh their
+		// own channel: falling back to the source's default channel would crawl
+		// the wrong document for multi-channel sources. Legacy rows without a
+		// channel stamp keep the fetch_source compatibility path.
+		crawlKey := "source:" + record.SourceID.String()
+		taskType := TypeIntelFetchSource
 
-			payload := marshalPayload(intelSourcePayload{
-				Version:  intelPayloadVersion,
-				SourceID: sourceKey,
-			})
-			if payload != nil {
-				enqueueIntel(TypeIntelFetchSource, payload)
+		var payload []byte
+
+		if record.RawDocumentID.Valid {
+			rawDoc, docErr := intelStores.GetIntelRawDocument(ctx, record.RawDocumentID)
+			if docErr != nil && !errors.Is(docErr, pgx.ErrNoRows) {
+				slog.Warn("task:intel:refresh_freshness: load raw document for channel resolution failed", "record_id", record.ID.String(), "raw_doc_id", record.RawDocumentID.String(), "error", docErr)
 			}
+
+			if docErr == nil && rawDoc.ChannelID.Valid {
+				crawlKey = "channel:" + rawDoc.ChannelID.String()
+				taskType = TypeIntelFetchChannel
+				payload = marshalPayload(intelChannelPayload{
+					Version:   intelPayloadVersion,
+					SourceID:  record.SourceID.String(),
+					ChannelID: rawDoc.ChannelID.String(),
+				})
+			}
+		}
+
+		if payload == nil {
+			taskType = TypeIntelFetchSource
+			payload = marshalPayload(intelSourcePayload{
+				Version:  intelPayloadVersion,
+				SourceID: record.SourceID.String(),
+			})
+		}
+
+		if payload != nil && !reEnqueuedSources[crawlKey] {
+			reEnqueuedSources[crawlKey] = true
+
+			enqueueIntel(taskType, payload)
 		}
 	}
 

@@ -380,6 +380,17 @@ func (s *Store) GetIntelRecord(ctx context.Context, id pgtype.UUID) (gen.IntelRe
 	return row, nil
 }
 
+// GetIntelRecordForUpdate loads one record under a row lock inside the
+// caller's transaction.
+func (s *Store) GetIntelRecordForUpdate(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error) {
+	row, err := s.queries.GetIntelRecordForUpdate(ctx, id)
+	if err != nil {
+		return gen.IntelRecord{}, fmt.Errorf("stores: get intel record for update: %w", err)
+	}
+
+	return row, nil
+}
+
 // GetIntelRecordByExternalKey fetches a single intel record by the
 // (source_id, external_key) natural key. Used by the dedup stage (Task 17)
 // to detect re-extractions of the same upstream entity. The ID is
@@ -527,6 +538,36 @@ func (s *Store) UpdateIntelRecordPromoted(ctx context.Context, arg gen.UpdateInt
 	return nil
 }
 
+// PublishIntelRecord performs the bounded terminal publication transition.
+// False means the row is missing or already in a terminal non-publishable
+// moderation state (rejected/off_topic); callers treat that as a lifecycle
+// warning rather than retrying automation over a human terminal decision.
+func (s *Store) PublishIntelRecord(ctx context.Context, id pgtype.UUID) (bool, error) {
+	affected, err := s.queries.PublishIntelRecord(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("stores: publish intel record: %w", err)
+	}
+
+	return affected > 0, nil
+}
+
+// TransitionIntelRecordPromoted atomically records the promoted projection
+// row id and flips the record to published only while it remains in the
+// expected prior state. Promoters use the false result as a rollback signal
+// so a racing human/ingestion transition is never overwritten.
+func (s *Store) TransitionIntelRecordPromoted(ctx context.Context, id, promotedRecordID pgtype.UUID, from string) (bool, error) {
+	affected, err := s.queries.TransitionIntelRecordPromoted(ctx, gen.TransitionIntelRecordPromotedParams{
+		ID:               id,
+		PromotedRecordID: promotedRecordID,
+		Status:           from,
+	})
+	if err != nil {
+		return false, fmt.Errorf("stores: transition intel record promoted: %w", err)
+	}
+
+	return affected > 0, nil
+}
+
 // PurgeRejectedIntelRecords permanently deletes records that have sat in
 // status='rejected' for longer than retentionDays — the write side of the
 // intel:prune_rejected_records sweep (intel.rejected_retention_days).
@@ -550,6 +591,76 @@ func (s *Store) UpdateIntelRecordExtracted(ctx context.Context, arg gen.UpdateIn
 	}
 
 	return nil
+}
+
+// UpdateIntelRecordRecrawl refreshes one existing record from a same-key
+// re-crawl. The SQL itself preserves extracted_at for an unchanged payload.
+func (s *Store) UpdateIntelRecordRecrawl(ctx context.Context, arg gen.UpdateIntelRecordRecrawlParams) error {
+	if err := s.queries.UpdateIntelRecordRecrawl(ctx, arg); err != nil {
+		return fmt.Errorf("stores: update intel record recrawl: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertIntelPipelineOutbox inserts or refreshes one durable pipeline-edge
+// intent. It is safe to call inside the caller's state-transition transaction.
+func (s *Store) UpsertIntelPipelineOutbox(ctx context.Context, arg gen.UpsertIntelPipelineOutboxParams) error {
+	if err := s.queries.UpsertIntelPipelineOutbox(ctx, arg); err != nil {
+		return fmt.Errorf("stores: upsert intel pipeline outbox: %w", err)
+	}
+
+	return nil
+}
+
+// ListDueIntelPipelineOutbox returns due pipeline-edge intents for the relay.
+func (s *Store) ListDueIntelPipelineOutbox(ctx context.Context, limit int32) ([]gen.IntelPipelineOutbox, error) {
+	rows, err := s.queries.ListDueIntelPipelineOutbox(ctx, limit)
+	if err != nil {
+		return nil, fmt.Errorf("stores: list due intel pipeline outbox: %w", err)
+	}
+
+	return rows, nil
+}
+
+// DeleteIntelPipelineOutbox removes the exact payload generation that was
+// successfully dispatched. If a producer refreshed the payload concurrently,
+// the delete affects no row and the newer generation remains for a later sweep.
+func (s *Store) DeleteIntelPipelineOutbox(ctx context.Context, arg gen.DeleteIntelPipelineOutboxParams) error {
+	if err := s.queries.DeleteIntelPipelineOutbox(ctx, arg); err != nil {
+		return fmt.Errorf("stores: delete intel pipeline outbox: %w", err)
+	}
+
+	return nil
+}
+
+// MarkIntelPipelineOutboxRetry preserves a failed dispatch attempt for the
+// next relay sweep and records diagnostic metadata.
+func (s *Store) MarkIntelPipelineOutboxRetry(ctx context.Context, arg gen.MarkIntelPipelineOutboxRetryParams) error {
+	if err := s.queries.MarkIntelPipelineOutboxRetry(ctx, arg); err != nil {
+		return fmt.Errorf("stores: mark intel pipeline outbox retry: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertIntelProjectionLink records that an intel record has been projected.
+func (s *Store) UpsertIntelProjectionLink(ctx context.Context, arg gen.UpsertIntelProjectionLinkParams) error {
+	if err := s.queries.UpsertIntelProjectionLink(ctx, arg); err != nil {
+		return fmt.Errorf("stores: upsert intel projection link: %w", err)
+	}
+
+	return nil
+}
+
+// GetIntelProjectionLink loads the projection marker for one intel record.
+func (s *Store) GetIntelProjectionLink(ctx context.Context, intelRecordID pgtype.UUID) (gen.IntelProjectionLink, error) {
+	row, err := s.queries.GetIntelProjectionLink(ctx, intelRecordID)
+	if err != nil {
+		return gen.IntelProjectionLink{}, fmt.Errorf("stores: get intel projection link: %w", err)
+	}
+
+	return row, nil
 }
 
 // ListIntelRecordsFiltered returns a page of intel records filtered by

@@ -834,6 +834,7 @@ var settingsCatalog = map[string]settingMeta{
 	// Intelligence System (§INTEL, ADR-112)
 	"intel.enabled":                           {Type: "bool", DefaultValue: "true", Description: "Global intelligence system toggle.", Panel: "control"},
 	"intel.schedule_batch_size":               {Type: "int", DefaultValue: "50", Min: 1, Max: 1000, Description: "Max sources selected per scheduler tick.", Panel: "control"},
+	"intel.pipeline_outbox_batch":             {Type: "int", DefaultValue: "100", Min: 1, Max: 500, Description: "Max due intelligence pipeline-outbox rows drained per relay run.", Panel: "control"},
 	"intel.extraction_confidence_auto":        {Type: "float", DefaultValue: "0.85", Min: 0, Max: 1, Description: "Auto-publish threshold (confidence ≥ this AND source Tier 1-2 → AUTO_PUBLISH).", Panel: "control"},
 	"intel.extraction_confidence_review":      {Type: "float", DefaultValue: "0.50", Min: 0, Max: 1, Description: "Review threshold (confidence ≥ this but below auto → REVIEW_REQUIRED).", Panel: "control"},
 	"intel.extraction_confidence_reject":      {Type: "float", DefaultValue: "0.50", Min: 0, Max: 1, Description: "Reject threshold (confidence below this from Tier 3+ → reject).", Panel: "control"},

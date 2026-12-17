@@ -25,7 +25,7 @@ type CredentialStore interface {
 	GetCredentialPathwayByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.CredentialPathway, error)
 	CreateCredentialPathwayIntel(ctx context.Context, arg gen.CreateCredentialPathwayIntelParams) (gen.CredentialPathway, error)
 	UpdateCredentialPathwayIntel(ctx context.Context, arg gen.UpdateCredentialPathwayIntelParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	GetCountrySpace(ctx context.Context, countryCode string) (pgtype.UUID, error)
 	GetCredentialProfessionBySlug(ctx context.Context, slug string) (gen.CredentialProfession, error)
@@ -36,7 +36,7 @@ type CredentialStore interface {
 // CredentialTxStore is the subset of CredentialStore needed inside a transaction.
 type CredentialTxStore interface {
 	CreateCredentialPathwayIntel(ctx context.Context, arg gen.CreateCredentialPathwayIntelParams) (gen.CredentialPathway, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	UpdateCredentialPathwayIntel(ctx context.Context, arg gen.UpdateCredentialPathwayIntelParams) error
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
@@ -116,10 +116,7 @@ func (p *CredentialPromoter) credentialCreatePath(ctx context.Context, record ge
 			return fmt.Errorf("promoter: create credential pathway: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

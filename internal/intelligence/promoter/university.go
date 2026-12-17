@@ -74,7 +74,7 @@ type UniversityStore interface {
 	GetCustomFieldGroupBySlug(ctx context.Context, slug string) (gen.CustomFieldGroup, error)
 	ListCustomFieldsByGroup(ctx context.Context, groupID pgtype.UUID) ([]gen.ListCustomFieldsByGroupRow, error)
 	ListCustomFieldValuesByEntity(ctx context.Context, arg gen.ListCustomFieldValuesByEntityParams) ([]gen.CustomFieldValue, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	WithTx(ctx context.Context, fn func(UniversityTxStore) error) error
 }
 
@@ -86,7 +86,7 @@ type UniversityTxStore interface {
 	UpsertCustomFieldValue(ctx context.Context, arg gen.UpsertCustomFieldValueParams) (gen.CustomFieldValue, error)
 	UpsertUniversityIntelLink(ctx context.Context, arg gen.UpsertUniversityIntelLinkParams) (gen.UniversityIntelLink, error)
 	AddUniversityIntelOverrides(ctx context.Context, arg gen.AddUniversityIntelOverridesParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
 
@@ -459,10 +459,7 @@ func (p *UniversityPromoter) universityCreatePath(ctx context.Context, record ge
 			return fmt.Errorf("promoter: link university intel record: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 
@@ -632,10 +629,7 @@ func (p *UniversityPromoter) universityAdoptPath(ctx context.Context, record gen
 			}
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

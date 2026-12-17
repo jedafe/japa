@@ -81,6 +81,8 @@ func TestIntelExtractExternal_Success(t *testing.T) {
 
 	writer := &stubExtractionWriter{returnRecord: updated}
 	deps := intelWriteDeps(record, writer)
+	enq := &stubTaskEnqueuer{}
+	deps.TaskEnqueuer = enq
 
 	handler := IntelExtractExternalHandler(deps)
 	actor := scanTestUUID(t, "22222222-2222-2222-2222-222222222222")
@@ -126,6 +128,10 @@ func TestIntelExtractExternal_Success(t *testing.T) {
 
 	if out["merged_fields"].(float64) != 2 {
 		t.Fatalf("merged_fields = %v, want 2", out["merged_fields"])
+	}
+
+	if !enq.called || enq.taskType != "intel:pipeline_outbox" {
+		t.Fatalf("enqueue called=%v type=%q, want intel:pipeline_outbox relay hint", enq.called, enq.taskType)
 	}
 }
 

@@ -32,17 +32,17 @@ func TestIntelCurateShouldAutoPublish(t *testing.T) {
 		entityType string
 		want       bool
 	}{
-		{"trusted news auto-publishes", 1, "news", true},
+		{"trusted news auto-publishes", 1, intelEntityNews, true},
 		{"trusted event auto-publishes", 1, "event", true},
 		{"trusted job auto-publishes", 1, "job", true},
 		{"trusted visa goes to review (ADR-088)", 1, "visa", false},
 		{"trusted credential_pathway goes to review", 1, "credential_pathway", false},
-		{"trusted remittance goes to review", 1, "remittance", false},
+		{"trusted remittance goes to review", 1, intelEntityRemittance, false},
 		{"trusted banking goes to review", 1, "banking", false},
 		{"trusted grants goes to review", 1, "grants", false},
 		{"trusted health_insurance goes to review", 1, "health_insurance", false},
 		{"trusted admission goes to review", 1, "admission", false},
-		{"aggregator news goes to gate (trust too low)", 3, "news", false},
+		{"aggregator news goes to gate (trust too low)", 3, intelEntityNews, false},
 		{"aggregator visa also goes to gate", 3, "visa", false},
 	}
 
@@ -93,7 +93,7 @@ func TestHandleIntelCurateChannel_HighStakesGate(t *testing.T) {
 		}
 
 		setIntelCurator(t, &fakeIntelCurator{recs: []IntelCuratedRecord{{
-			RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": name}),
+			RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: name}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "https://example.com/" + name,
 			EntityType:        entityType,
@@ -109,6 +109,8 @@ func TestHandleIntelCurateChannel_HighStakesGate(t *testing.T) {
 			t.Fatalf("HandleIntelCurateChannel %s: %v", name, err)
 		}
 
+		drainIntelPipelineOutbox(t)
+
 		var status string
 		if err := database.Writer.QueryRow(t.Context(),
 			`SELECT status FROM intel_records WHERE raw_document_id = $1`, rawDoc.ID).Scan(&status); err != nil {
@@ -119,7 +121,7 @@ func TestHandleIntelCurateChannel_HighStakesGate(t *testing.T) {
 	}
 
 	// High-stakes: trust-1 + visa → extracted + dedup, NOT auto_published.
-	if status := runCase("gate-visa", "visa"); status != "extracted" {
+	if status := runCase("gate-visa", "visa"); status != intelStatusExtracted {
 		t.Errorf("visa record status = %q, want extracted (dedup pending) — 'auto_published' would bypass the ADR-088 review gate", status)
 	}
 
@@ -132,7 +134,7 @@ func TestHandleIntelCurateChannel_HighStakesGate(t *testing.T) {
 	}
 
 	// Non-high-stakes control: trust-1 + news → auto_published + promote.
-	if status := runCase("gate-news", "news"); status != "auto_published" {
+	if status := runCase("gate-news", intelEntityNews); status != intelStatusAutoPublished {
 		t.Errorf("news record status = %q, want auto_published", status)
 	}
 

@@ -5,6 +5,7 @@
 package scholarships
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -119,5 +120,35 @@ func TestIsValidStatus(t *testing.T) {
 				t.Errorf("IsValidStatus(%q) = %v, want %v", tt.status, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMergeScholarshipAdminOverridesPreservesAndRecordsValues(t *testing.T) {
+	t.Parallel()
+
+	title := "Human title"
+	deadline := "2027-12-31"
+	body := &scholarshipBody{
+		Title:    &title,
+		Deadline: &deadline,
+	}
+
+	merged := mergeScholarshipAdminOverrides([]byte(`{"university":"Existing University"}`), body)
+
+	var decoded map[string]string
+	if err := json.Unmarshal(merged, &decoded); err != nil {
+		t.Fatalf("decode merged overrides: %v", err)
+	}
+
+	if decoded["university"] != "Existing University" {
+		t.Errorf("existing university override = %q", decoded["university"])
+	}
+
+	if decoded["title"] != title {
+		t.Errorf("title override = %q, want %q", decoded["title"], title)
+	}
+
+	if decoded["deadline"] != deadline {
+		t.Errorf("deadline override = %q, want %q", decoded["deadline"], deadline)
 	}
 }

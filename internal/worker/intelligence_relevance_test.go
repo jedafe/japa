@@ -128,27 +128,27 @@ func TestIntelItemFromExtraction(t *testing.T) {
 		{
 			name: "primary fields",
 			raw: enc(map[string]any{
-				"title":       map[string]any{"value": "Visa bulletin"},
-				"summary":     map[string]any{"value": "New rules"},
-				"article_url": map[string]any{"value": "https://x.example/1"},
+				intelExtractionKeyTitle:      map[string]any{intelExtractionKeyValue: intelTestVisaBulletinTitle},
+				intelExtractionKeySummary:    map[string]any{intelExtractionKeyValue: "New rules"},
+				intelExtractionKeyArticleURL: map[string]any{intelExtractionKeyValue: "https://x.example/1"},
 			}),
-			wantTitle: "Visa bulletin", wantSum: "New rules", wantURL: "https://x.example/1",
+			wantTitle: intelTestVisaBulletinTitle, wantSum: "New rules", wantURL: "https://x.example/1",
 		},
 		{
 			name: "fallback names",
 			raw: enc(map[string]any{
-				"name":        map[string]any{"value": "Grant fair"},
-				"description": map[string]any{"value": "desc"},
-				"url":         map[string]any{"value": "https://x.example/2"},
+				"name":        map[string]any{intelExtractionKeyValue: "Grant fair"},
+				"description": map[string]any{intelExtractionKeyValue: "desc"},
+				"url":         map[string]any{intelExtractionKeyValue: "https://x.example/2"},
 			}),
 			wantTitle: "Grant fair", wantSum: "desc", wantURL: "https://x.example/2",
 		},
 		{
 			name: "empty and non-string values skipped",
 			raw: enc(map[string]any{
-				"title":   map[string]any{"value": "  "},
-				"summary": map[string]any{"value": 42},
-				"name":    map[string]any{"value": "Fallback name"},
+				intelExtractionKeyTitle:   map[string]any{intelExtractionKeyValue: "  "},
+				intelExtractionKeySummary: map[string]any{intelExtractionKeyValue: 42},
+				"name":                    map[string]any{intelExtractionKeyValue: "Fallback name"},
 			}),
 			wantTitle: "Fallback name",
 		},
@@ -413,7 +413,7 @@ func TestHandleIntelCurateChannel_RelevanceGate(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "rss"
 		a.Pipeline = "curate"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 		a.RelevanceMode = "filtered"
 	})
 
@@ -433,21 +433,21 @@ func TestHandleIntelCurateChannel_RelevanceGate(t *testing.T) {
 	setIntelCurator(t, &fakeIntelCurator{recs: []IntelCuratedRecord{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":       "New student visa rules for diaspora applicants",
-				"article_url": "https://news.example.com/visa-1",
+				intelExtractionKeyTitle:      "New student visa rules for diaspora applicants",
+				intelExtractionKeyArticleURL: "https://news.example.com/visa-1",
 			}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "https://news.example.com/visa-1",
-			EntityType:        "news",
+			EntityType:        intelEntityNews,
 		},
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":       "Local football league results announced",
-				"article_url": "https://news.example.com/sport-9",
+				intelExtractionKeyTitle:      "Local football league results announced",
+				intelExtractionKeyArticleURL: "https://news.example.com/sport-9",
 			}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "https://news.example.com/sport-9",
-			EntityType:        "news",
+			EntityType:        intelEntityNews,
 		},
 	}})
 
@@ -461,6 +461,8 @@ func TestHandleIntelCurateChannel_RelevanceGate(t *testing.T) {
 	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	rows, err := database.Writer.Query(t.Context(),
 		`SELECT external_key, status FROM intel_records WHERE raw_document_id = $1 ORDER BY external_key`, rawDoc.ID)
@@ -480,11 +482,11 @@ func TestHandleIntelCurateChannel_RelevanceGate(t *testing.T) {
 		statuses[key] = status
 	}
 
-	if statuses["https://news.example.com/visa-1"] != "extracted" {
+	if statuses["https://news.example.com/visa-1"] != intelStatusExtracted {
 		t.Errorf("topical record status = %q, want extracted", statuses["https://news.example.com/visa-1"])
 	}
 
-	if statuses["https://news.example.com/sport-9"] != "off_topic" {
+	if statuses["https://news.example.com/sport-9"] != intelStatusOffTopic {
 		t.Errorf("off-topic record status = %q, want off_topic", statuses["https://news.example.com/sport-9"])
 	}
 
@@ -530,7 +532,7 @@ func TestHandleIntelExtract_RelevanceGate(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "static"
 		a.Pipeline = "extract"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -551,16 +553,16 @@ func TestHandleIntelExtract_RelevanceGate(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":       "Visa bulletin",
-				"article_url": "https://news.example.com/on",
+				intelExtractionKeyTitle:      intelTestVisaBulletinTitle,
+				intelExtractionKeyArticleURL: "https://news.example.com/on",
 			}),
 			ConfidenceOverall: 0.9,
 			ExternalKey:       "on-1",
 		},
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":       "Sports roundup",
-				"article_url": "https://news.example.com/off",
+				intelExtractionKeyTitle:      "Sports roundup",
+				intelExtractionKeyArticleURL: "https://news.example.com/off",
 			}),
 			ConfidenceOverall: 0.9,
 			ExternalKey:       "off-1",
@@ -582,6 +584,8 @@ func TestHandleIntelExtract_RelevanceGate(t *testing.T) {
 		t.Fatalf("HandleIntelExtract: %v", err)
 	}
 
+	drainIntelPipelineOutbox(t)
+
 	rows, err := database.Writer.Query(t.Context(),
 		`SELECT external_key, status FROM intel_records WHERE raw_document_id = $1 ORDER BY external_key`, rawDoc.ID)
 	if err != nil {
@@ -600,11 +604,11 @@ func TestHandleIntelExtract_RelevanceGate(t *testing.T) {
 		statuses[key] = status
 	}
 
-	if statuses["on-1"] != "extracted" {
+	if statuses["on-1"] != intelStatusExtracted {
 		t.Errorf("on-topic record status = %q, want extracted", statuses["on-1"])
 	}
 
-	if statuses["off-1"] != "off_topic" {
+	if statuses["off-1"] != intelStatusOffTopic {
 		t.Errorf("off-topic record status = %q, want off_topic", statuses["off-1"])
 	}
 
@@ -686,7 +690,7 @@ func TestHandleIntelExtract_ExtractionAssistReview(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title": "Example Scholarship",
+				intelExtractionKeyTitle: "Example Scholarship",
 			}),
 			ConfidenceOverall: 0.25,
 			ExternalKey:       "assist-review-1",
@@ -723,7 +727,7 @@ func TestHandleIntelExtract_ExtractionAssistReview(t *testing.T) {
 		t.Fatalf("load record: %v", err)
 	}
 
-	if status != "review_required" {
+	if status != intelStatusReviewRequired {
 		t.Errorf("status = %q, want review_required", status)
 	}
 
@@ -802,7 +806,7 @@ func TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title": "Example Scholarship",
+				intelExtractionKeyTitle: "Example Scholarship",
 			}),
 			ConfidenceOverall: 0.25,
 			ExternalKey:       "assist-offtopic-1",
@@ -828,6 +832,8 @@ func TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence(t *testing.T) {
 		t.Fatalf("HandleIntelExtract: %v", err)
 	}
 
+	drainIntelPipelineOutbox(t)
+
 	var status string
 	if err := database.Writer.QueryRow(t.Context(),
 		`SELECT status FROM intel_records WHERE raw_document_id = $1 AND external_key = $2`,
@@ -835,7 +841,7 @@ func TestHandleIntelExtract_ExtractionAssistOffTopicPrecedence(t *testing.T) {
 		t.Fatalf("load record: %v", err)
 	}
 
-	if status != "off_topic" {
+	if status != intelStatusOffTopic {
 		t.Errorf("status = %q, want off_topic", status)
 	}
 
@@ -869,7 +875,7 @@ func TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "static"
 		a.Pipeline = "extract"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -890,7 +896,7 @@ func TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow(t *testing.T) {
 	stranded, err := intelDocStore.CreateIntelRecord(t.Context(), gen.CreateIntelRecordParams{
 		SourceID:      src.ID,
 		RawDocumentID: rawDoc.ID,
-		EntityType:    "news",
+		EntityType:    intelEntityNews,
 		ExternalKey:   "recover-dedup-1",
 		Extracted:     []byte(`{"title":{"value":"Visa bulletin","confidence":0.9,"evidence":"Visa bulletin"}}`),
 		Confidence:    []byte(`{}`),
@@ -904,8 +910,8 @@ func TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":       "Visa bulletin",
-				"article_url": "https://news.example.com/recover",
+				intelExtractionKeyTitle:      intelTestVisaBulletinTitle,
+				intelExtractionKeyArticleURL: "https://news.example.com/recover",
 			}),
 			ConfidenceOverall: 0.9,
 			ExternalKey:       "recover-dedup-1",
@@ -928,6 +934,8 @@ func TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow(t *testing.T) {
 		t.Fatalf("HandleIntelExtract: %v", err)
 	}
 
+	drainIntelPipelineOutbox(t)
+
 	tasks := pendingTasks(t, inspector, TypeIntelDedup)
 	if len(tasks) != 1 {
 		t.Fatalf("dedup tasks = %d, want 1 recovery enqueue", len(tasks))
@@ -948,6 +956,8 @@ func TestHandleIntelExtract_RetryReenqueuesDedupForExtractedRow(t *testing.T) {
 	if err := HandleIntelExtract(t.Context(), task); err != nil {
 		t.Fatalf("HandleIntelExtract retry: %v", err)
 	}
+
+	drainIntelPipelineOutboxAllowingDuplicates(t)
 
 	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 1 {
 		t.Errorf("dedup tasks after retry = %d, want 1", n)
@@ -1031,7 +1041,7 @@ func TestHandleIntelExtract_ExtractionAssistCrossSourceWarning(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title": "Example Scholarship",
+				intelExtractionKeyTitle: "Example Scholarship",
 			}),
 			ConfidenceOverall: 0.25,
 			ExternalKey:       "shared-scholarship-key",
@@ -1057,6 +1067,8 @@ func TestHandleIntelExtract_ExtractionAssistCrossSourceWarning(t *testing.T) {
 		t.Fatalf("HandleIntelExtract: %v", err)
 	}
 
+	drainIntelPipelineOutbox(t)
+
 	var (
 		status     string
 		confidence []byte
@@ -1067,7 +1079,7 @@ func TestHandleIntelExtract_ExtractionAssistCrossSourceWarning(t *testing.T) {
 		t.Fatalf("load assisted record: %v", err)
 	}
 
-	if status != "review_required" {
+	if status != intelStatusReviewRequired {
 		t.Errorf("status = %q, want review_required", status)
 	}
 
@@ -1128,7 +1140,7 @@ func TestHandleIntelExtract_EnqueueFailureRetriesAndRecovers(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "static"
 		a.Pipeline = "extract"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -1147,8 +1159,8 @@ func TestHandleIntelExtract_EnqueueFailureRetriesAndRecovers(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":       "Visa bulletin",
-				"article_url": "https://news.example.com/enqueue-recovery",
+				intelExtractionKeyTitle:      intelTestVisaBulletinTitle,
+				intelExtractionKeyArticleURL: "https://news.example.com/enqueue-recovery",
 			}),
 			ConfidenceOverall: 0.9,
 			ExternalKey:       "enqueue-failure-1",
@@ -1170,39 +1182,57 @@ func TestHandleIntelExtract_EnqueueFailureRetriesAndRecovers(t *testing.T) {
 	task := asynq.NewTask(TypeIntelExtract, payload)
 
 	oldClient := intelAsynqClient
-	unreachableClient := asynq.NewClient(asynq.RedisClientOpt{Addr: "127.0.0.1:1"})
+	unreachableClient := asynq.NewClient(asynq.RedisClientOpt{Addr: intelTestUnreachableRedisAddr})
 	intelAsynqClient = unreachableClient
 
-	firstErr := HandleIntelExtract(t.Context(), task)
-	if firstErr == nil {
-		t.Fatal("first HandleIntelExtract succeeded despite unreachable Asynq client")
-	}
-
-	if !strings.Contains(firstErr.Error(), "enqueue dedup") {
-		t.Fatalf("first error = %v, want retryable dedup enqueue failure", firstErr)
+	if err := HandleIntelExtract(t.Context(), task); err != nil {
+		t.Fatalf("first HandleIntelExtract with unreachable relay hint: %v", err)
 	}
 
 	var recordID string
 	if err := database.Writer.QueryRow(t.Context(),
 		`SELECT id::text FROM intel_records WHERE source_id = $1 AND external_key = $2`,
 		src.ID, "enqueue-failure-1").Scan(&recordID); err != nil {
-		t.Fatalf("row should have committed before enqueue failure: %v", err)
+		t.Fatalf("row should have committed with its durable edge: %v", err)
+	}
+
+	var outboxRows int
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT count(*) FROM intel_pipeline_outbox WHERE task_type = $1 AND payload->>'record_id' = $2`,
+		TypeIntelDedup, recordID).Scan(&outboxRows); err != nil {
+		t.Fatalf("count dedup outbox rows: %v", err)
+	}
+
+	if outboxRows != 1 {
+		t.Fatalf("dedup outbox rows after queue outage = %d, want 1", outboxRows)
 	}
 
 	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 0 {
-		t.Fatalf("dedup tasks after failed enqueue = %d, want 0", n)
+		t.Fatalf("dedup tasks before relay drain = %d, want 0", n)
 	}
 
 	intelAsynqClient = oldClient
 	_ = unreachableClient.Close()
 
+	drainIntelPipelineOutbox(t)
+
+	tasks := pendingTasks(t, inspector, TypeIntelDedup)
+	if len(tasks) != 1 {
+		t.Fatalf("dedup tasks after relay drain = %d, want 1", len(tasks))
+	}
+
 	if err := HandleIntelExtract(t.Context(), task); err != nil {
 		t.Fatalf("retry HandleIntelExtract: %v", err)
 	}
 
-	tasks := pendingTasks(t, inspector, TypeIntelDedup)
+	// The retry re-crawl refreshes the durable edge. Draining it cannot create
+	// a second dedup task because the identical edge is still unique/pending;
+	// the row remains durable rather than treating the lease as proof of success.
+	drainIntelPipelineOutboxAllowingDuplicates(t)
+
+	tasks = pendingTasks(t, inspector, TypeIntelDedup)
 	if len(tasks) != 1 {
-		t.Fatalf("dedup tasks after retry = %d, want 1", len(tasks))
+		t.Fatalf("dedup tasks after extraction retry = %d, want 1", len(tasks))
 	}
 
 	var dedupPayload intelRecordPayload
@@ -1305,7 +1335,7 @@ func TestHandleIntelDedup_CrossSourceConflictExcludesCandidateSelfMatch(t *testi
 		t.Fatalf("load candidate status: %v", err)
 	}
 
-	if status != "review_required" {
+	if status != intelStatusReviewRequired {
 		t.Errorf("candidate status = %q, want review_required cross-source conflict", status)
 	}
 

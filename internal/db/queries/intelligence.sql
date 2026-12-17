@@ -225,10 +225,27 @@ UPDATE intel_records SET status = $2, last_verified_at = now() WHERE id = $1 AND
 UPDATE intel_records SET confidence = $2 WHERE id = $1;
 
 -- name: UpdateIntelRecordFreshness :exec
-UPDATE intel_records SET freshness_score = $2, status = CASE WHEN $2 <= 40 THEN 'stale' ELSE status END WHERE id = $1;
+UPDATE intel_records SET freshness_score = $2, status = CASE WHEN $2 <= 40 AND status = 'published' THEN 'stale' ELSE status END WHERE id = $1;
 
 -- name: UpdateIntelRecordPromoted :exec
 UPDATE intel_records SET promoted_record_id = $2, status = 'published' WHERE id = $1;
+
+-- name: TransitionIntelRecordPromoted :execrows
+-- Conditional promotion marker write: only applies while the record is still
+-- in the lifecycle state read by the promote delivery. A missed row means a
+-- racing human/ingestion transition won and the promoter transaction must
+-- roll back instead of clobbering it.
+UPDATE intel_records SET promoted_record_id = $2, status = 'published' WHERE id = $1 AND status = $3;
+
+-- PublishIntelRecord performs the terminal editorial-publication transition.
+-- Every non-terminal lifecycle state may converge here once the editorial
+-- surface has genuinely published; rejected/off_topic rows are deliberately
+-- excluded so a stale Studio or campaign delivery cannot revive a terminal
+-- moderation decision. Already-published rows remain idempotent successes.
+-- name: PublishIntelRecord :execrows
+UPDATE intel_records SET status = 'published', last_verified_at = now()
+WHERE id = @id
+  AND status IN ('extracted', 'deduped', 'auto_published', 'review_required', 'approved', 'published', 'stale');
 
 -- name: PurgeRejectedIntelRecords :execrows
 -- Retention sweep (intel:prune_rejected_records): permanently deletes
@@ -248,7 +265,14 @@ WHERE status = 'rejected' AND $1::int > 0
 -- the review-edit endpoint when the record has no domain projection row yet
 -- (projections are only created by intel:promote after approval), so edits
 -- must land on the intel_record itself for promotion to respect them.
-UPDATE intel_records SET extracted = $2, last_verified_at = now() WHERE id = $1;
+UPDATE intel_records
+SET extracted = $2,
+    pipeline_generation = CASE
+        WHEN extracted IS DISTINCT FROM $2::jsonb THEN pipeline_generation + 1
+        ELSE pipeline_generation
+    END,
+    last_verified_at = now()
+WHERE id = $1;
 
 -- name: UpdateIntelRecordExternalExtraction :exec
 -- External-extraction merge write (specs/2026-12-14-external-intel-extraction.md):
@@ -257,10 +281,86 @@ UPDATE intel_records SET extracted = $2, last_verified_at = now() WHERE id = $1;
 -- stub-advance path; unchanged otherwise) inside the extraction transaction.
 UPDATE intel_records
 SET extracted = $2,
+    pipeline_generation = CASE
+        WHEN extracted IS DISTINCT FROM $2::jsonb THEN pipeline_generation + 1
+        ELSE pipeline_generation
+    END,
     confidence_overall = $3,
     status = $4,
     last_verified_at = now()
 WHERE id = $1;
+
+-- name: UpdateIntelRecordRecrawl :exec
+-- Same-natural-key re-crawl write (specs/2026-12-17-intel-pipeline-lifecycle-outbox.md):
+-- refreshes provenance, extraction diagnostics, verification metadata, and
+-- freshness in one row write. extracted_at moves only when the payload itself
+-- changed; an identical payload is a verification event, not a new extraction.
+UPDATE intel_records
+SET raw_document_id = $2,
+    extracted = $3,
+    confidence = $4,
+    evidence = $5,
+    confidence_overall = $6,
+    status = $7,
+    pipeline_generation = CASE
+        WHEN extracted IS DISTINCT FROM $3::jsonb THEN pipeline_generation + 1
+        ELSE pipeline_generation
+    END,
+    freshness_score = 100,
+    extracted_at = CASE WHEN extracted IS DISTINCT FROM $3::jsonb THEN now() ELSE extracted_at END,
+    last_verified_at = now()
+WHERE id = $1;
+
+-- name: UpsertIntelPipelineOutbox :exec
+-- Insert or refresh a durable pipeline-edge intent. The stable dedup_key
+-- collapses duplicate producers while the edge is pending; once dispatched
+-- the relay deletes the row so a later crawl can create a fresh generation.
+INSERT INTO intel_pipeline_outbox (dedup_key, task_type, payload)
+VALUES ($1, $2, $3)
+ON CONFLICT (dedup_key) DO UPDATE SET
+    task_type = EXCLUDED.task_type,
+    payload = EXCLUDED.payload,
+    attempts = CASE WHEN intel_pipeline_outbox.payload IS DISTINCT FROM EXCLUDED.payload THEN 0 ELSE intel_pipeline_outbox.attempts END,
+    last_error = CASE WHEN intel_pipeline_outbox.payload IS DISTINCT FROM EXCLUDED.payload THEN NULL ELSE intel_pipeline_outbox.last_error END,
+    available_at = now(),
+    updated_at = now();
+
+-- name: ListDueIntelPipelineOutbox :many
+SELECT * FROM intel_pipeline_outbox
+WHERE available_at <= now()
+ORDER BY created_at
+LIMIT $1;
+
+-- name: DeleteIntelPipelineOutbox :exec
+-- Conditional on the exact payload generation the relay dispatched. A
+-- concurrent producer may upsert a newer payload after the enqueue but before
+-- this delete; deleting unconditionally would lose that newer edge intent.
+DELETE FROM intel_pipeline_outbox WHERE id = $1 AND payload = $2;
+
+-- name: MarkIntelPipelineOutboxRetry :exec
+-- The relay runs every minute, so availability naturally backs off to the
+-- next sweep without a hardcoded per-row delay. attempts/last_error are kept
+-- for operator diagnostics.
+UPDATE intel_pipeline_outbox
+SET attempts = attempts + 1,
+    last_error = $2,
+    available_at = now(),
+    updated_at = now()
+WHERE id = $1;
+
+-- name: UpsertIntelProjectionLink :exec
+-- Mark that an intel record has been projected at least once. This explicit
+-- link is the lifecycle marker; status='extracted' alone is ambiguous under
+-- ADR-076 Approach B.
+INSERT INTO intel_projection_links (intel_record_id, entity_type, domain_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (intel_record_id) DO UPDATE SET
+    entity_type = EXCLUDED.entity_type,
+    domain_id = EXCLUDED.domain_id,
+    updated_at = now();
+
+-- name: GetIntelProjectionLink :one
+SELECT * FROM intel_projection_links WHERE intel_record_id = $1;
 
 -- name: ListIntelRecordsFiltered :many
 -- Filtered intel records list for the admin review queue / records browser:
@@ -300,7 +400,19 @@ WHERE status = @status
        OR extracted::text ILIKE '%' || @search || '%');
 
 -- name: ListStaleIntelRecords :many
-SELECT * FROM intel_records WHERE freshness_score <= 40 AND status = 'published' LIMIT $1;
+SELECT ir.* FROM intel_records ir
+WHERE ir.freshness_score <= 40
+  AND (
+    ir.status IN ('published', 'stale')
+    OR (
+      ir.status = 'extracted'
+      AND EXISTS (
+        SELECT 1 FROM intel_projection_links l
+        WHERE l.intel_record_id = ir.id
+      )
+    )
+  )
+LIMIT $1;
 
 -- name: CountPromotedIntelRecordsBySource :one
 -- Returns the number of intel_records for a source that have been promoted

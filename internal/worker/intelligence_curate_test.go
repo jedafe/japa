@@ -5,14 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/fetcher"
+	"github.com/jedafe/japa/internal/intelligence/relevance"
 	"github.com/jedafe/japa/internal/intelligence/sources"
 )
+
+const intelCurateTestRelevanceFiltered = "filtered"
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -91,7 +96,7 @@ func marshalCuratedExtraction(t *testing.T, fields map[string]any) []byte {
 
 	ext := map[string]any{}
 	for k, v := range fields {
-		ext[k] = map[string]any{"value": v, "confidence": 1.0, "evidence": "fixture"}
+		ext[k] = map[string]any{intelExtractionKeyValue: v, "confidence": 1.0, "evidence": "fixture"}
 	}
 
 	b, err := json.Marshal(ext)
@@ -113,8 +118,8 @@ func marshalCuratedExtraction(t *testing.T, fields map[string]any) []byte {
 func TestIntelMissingRequiredFields(t *testing.T) {
 	t.Parallel()
 
-	jobWithTitle := marshalCuratedExtraction(t, map[string]any{"title": "Nurse"})
-	jobFull := marshalCuratedExtraction(t, map[string]any{"title": "Nurse", "country": []any{"GB"}})
+	jobWithTitle := marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Nurse"})
+	jobFull := marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Nurse", intelExtractionKeyCountry: []any{"GB"}})
 
 	tests := []struct {
 		name       string
@@ -124,10 +129,10 @@ func TestIntelMissingRequiredFields(t *testing.T) {
 	}{
 		{"job missing required country", jobWithTitle, "job", true},
 		{"job complete", jobFull, "job", false},
-		{"article missing required title", marshalCuratedExtraction(t, map[string]any{"summary": "x"}), "article", true},
+		{"article missing required title", marshalCuratedExtraction(t, map[string]any{intelExtractionKeySummary: "x"}), intelExtractionEntityArticle, true},
 		{"unregistered type unchecked", []byte(`{}`), "bogus_type", false},
 		{"malformed JSON unchecked", []byte(`{nope`), "job", false},
-		{"empty-string required value", marshalCuratedExtraction(t, map[string]any{"title": "  ", "country": []any{"GB"}}), "job", true},
+		{"empty-string required value", marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "  ", intelExtractionKeyCountry: []any{"GB"}}), "job", true},
 	}
 
 	for _, tt := range tests {
@@ -136,6 +141,19 @@ func TestIntelMissingRequiredFields(t *testing.T) {
 				t.Errorf("intelMissingRequiredFields(%s, %q) = %v, want %v", tt.raw, tt.entityType, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIntelRecrawlOwnershipSkipEntityTypeMismatch(t *testing.T) {
+	t.Parallel()
+
+	route, skip := intelRecrawlOwnershipSkip(gen.IntelRecord{EntityType: intelEntityNews}, intelPipelineTestEntityScholarship)
+	if !skip {
+		t.Fatal("entity-type mismatch skip = false, want true")
+	}
+
+	if route.SkipReason != "entity_type_mismatch" {
+		t.Fatalf("skip reason = %q, want entity_type_mismatch", route.SkipReason)
 	}
 }
 
@@ -285,7 +303,7 @@ func TestHandleIntelDetectChanges_PipelineRouting(t *testing.T) {
 				ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 					a.Pipeline = pipeline
 					if pipeline != "extract" {
-						a.EntityTypes = []string{"news"}
+						a.EntityTypes = []string{intelEntityNews}
 					}
 				})
 				chID = ch.ID.String()
@@ -375,7 +393,7 @@ func TestHandleIntelCurateChannel_LiveDB(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "rss"
 		a.Pipeline = "curate"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -393,16 +411,16 @@ func TestHandleIntelCurateChannel_LiveDB(t *testing.T) {
 
 	fake := &fakeIntelCurator{recs: []IntelCuratedRecord{
 		{
-			RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": "Item one", "article_url": "https://news.example.com/1"}),
+			RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Item one", intelExtractionKeyArticleURL: "https://news.example.com/1"}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "https://news.example.com/1",
-			EntityType:        "news",
+			EntityType:        intelEntityNews,
 		},
 		{
-			RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": "Item two", "article_url": "https://news.example.com/2"}),
+			RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Item two", intelExtractionKeyArticleURL: "https://news.example.com/2"}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "https://news.example.com/2",
-			EntityType:        "news",
+			EntityType:        intelEntityNews,
 		},
 	}}
 	setIntelCurator(t, fake)
@@ -417,6 +435,8 @@ func TestHandleIntelCurateChannel_LiveDB(t *testing.T) {
 	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	if fake.calls != 1 {
 		t.Fatalf("curator calls = %d, want 1", fake.calls)
@@ -445,7 +465,7 @@ func TestHandleIntelCurateChannel_LiveDB(t *testing.T) {
 			t.Fatalf("scan record: %v", err)
 		}
 
-		if et != "news" || status != "extracted" || conf != 1.0 {
+		if et != intelEntityNews || status != intelStatusExtracted || conf != 1.0 {
 			t.Errorf("record %s: entity_type=%q status=%q confidence=%v", key, et, status, conf)
 		}
 
@@ -483,7 +503,7 @@ func TestHandleIntelCurateChannel_LiveDB(t *testing.T) {
 }
 
 // jsonContains reports whether a JSON object document contains the given
-// "key":"value" pair.
+// "key":intelExtractionKeyValue pair.
 func jsonContains(doc []byte, pair string) bool {
 	var m map[string]any
 	if err := json.Unmarshal(doc, &m); err != nil {
@@ -514,7 +534,7 @@ func TestHandleIntelCurateChannel_NoCuratorFallsBack(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "api" // fetchable method with no registered curator
 		a.Pipeline = "curate"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -543,6 +563,8 @@ func TestHandleIntelCurateChannel_NoCuratorFallsBack(t *testing.T) {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
 
+	drainIntelPipelineOutbox(t)
+
 	infos := pendingTasks(t, inspector, TypeIntelExtract)
 	if len(infos) == 0 {
 		t.Fatal("no intel:extract fallback task enqueued")
@@ -570,7 +592,7 @@ func TestHandleIntelCurateChannel_SitemapManifestSkipsExtract(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "sitemap"
 		a.Pipeline = "curate"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -599,6 +621,8 @@ func TestHandleIntelCurateChannel_SitemapManifestSkipsExtract(t *testing.T) {
 	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	if n := len(pendingTasks(t, inspector, TypeIntelExtract)); n != 0 {
 		t.Errorf("sitemap manifest enqueued %d intel:extract tasks, want 0", n)
@@ -651,7 +675,7 @@ func TestHandleIntelCurateChannel_DerivedDocDispatchesEffectiveMethod(t *testing
 
 	fake := &fakeIntelCurator{recs: []IntelCuratedRecord{
 		{
-			RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": "Baker", "article_url": "https://example.com/jobs/1"}),
+			RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Baker", intelExtractionKeyArticleURL: "https://example.com/jobs/1"}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "https://example.com/jobs/1",
 			EntityType:        "job",
@@ -669,6 +693,8 @@ func TestHandleIntelCurateChannel_DerivedDocDispatchesEffectiveMethod(t *testing
 	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	if fake.calls != 1 {
 		t.Fatalf("curator calls = %d, want 1", fake.calls)
@@ -776,7 +802,7 @@ func TestHandleIntelDetectChanges_SitemapStopsChain(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "sitemap"
 		a.Pipeline = "curate"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -832,7 +858,7 @@ func TestHandleIntelCurateChannel_TrustAutoPublish(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "rss"
 		a.Pipeline = "curate"
-		a.EntityTypes = []string{"news"}
+		a.EntityTypes = []string{intelEntityNews}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -849,10 +875,10 @@ func TestHandleIntelCurateChannel_TrustAutoPublish(t *testing.T) {
 	}
 
 	setIntelCurator(t, &fakeIntelCurator{recs: []IntelCuratedRecord{{
-		RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": "Trusted item"}),
+		RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Trusted item"}),
 		ConfidenceOverall: 1.0,
 		ExternalKey:       "https://news.example.com/trusted-1",
-		EntityType:        "news",
+		EntityType:        intelEntityNews,
 	}}})
 
 	payload, _ := json.Marshal(intelCurateChannelPayload{
@@ -866,15 +892,36 @@ func TestHandleIntelCurateChannel_TrustAutoPublish(t *testing.T) {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
 
-	var status string
+	// The trusted-curate row, its auto_published state, and its promote edge
+	// commit as one lifecycle unit. The relay has not run yet, so the edge must
+	// still be visible only in the durable outbox.
+	var status, lifecycleRecordID string
+
+	var lifecycleEdges int
 	if err := database.Writer.QueryRow(t.Context(),
-		`SELECT status FROM intel_records WHERE raw_document_id = $1`, rawDoc.ID).Scan(&status); err != nil {
-		t.Fatalf("load record status: %v", err)
+		`SELECT status, id::text FROM intel_records WHERE raw_document_id = $1`, rawDoc.ID).Scan(&status, &lifecycleRecordID); err != nil {
+		t.Fatalf("load lifecycle record: %v", err)
 	}
 
-	if status != "auto_published" {
+	if status != intelStatusAutoPublished {
 		t.Errorf("record status = %q, want auto_published", status)
 	}
+
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT count(*) FROM intel_pipeline_outbox WHERE task_type = $1 AND payload->>'record_id' = $2`,
+		TypeIntelPromote, lifecycleRecordID).Scan(&lifecycleEdges); err != nil {
+		t.Fatalf("count trusted-curate promote edges: %v", err)
+	}
+
+	if lifecycleEdges != 1 {
+		t.Fatalf("trusted-curate promote outbox edges = %d, want 1", lifecycleEdges)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelPromote)); n != 0 {
+		t.Fatalf("promote tasks before relay drain = %d, want 0", n)
+	}
+
+	drainIntelPipelineOutbox(t)
 
 	// The promote enqueue carries everything the promoter needs: the
 	// persisted record id (loaded by HandleIntelPromote → GetIntelRecord)
@@ -924,10 +971,10 @@ func TestHandleIntelCurateChannel_TrustGateRouting(t *testing.T) {
 		wantTask    string
 		wantAbsent  string
 	}{
-		{"default ceiling publishes trust=1", 1, 0, false, "auto_published", TypeIntelPromote, TypeIntelDedup},
-		{"default ceiling routes trust=4 to dedup", 4, 0, false, "extracted", TypeIntelDedup, TypeIntelPromote},
-		{"override 0 disables the gate", 1, 0, true, "extracted", TypeIntelDedup, TypeIntelPromote},
-		{"override 4 publishes trust=4", 4, 4, true, "auto_published", TypeIntelPromote, TypeIntelDedup},
+		{"default ceiling publishes trust=1", 1, 0, false, intelStatusAutoPublished, TypeIntelPromote, TypeIntelDedup},
+		{"default ceiling routes trust=4 to dedup", 4, 0, false, intelStatusExtracted, TypeIntelDedup, TypeIntelPromote},
+		{"override 0 disables the gate", 1, 0, true, intelStatusExtracted, TypeIntelDedup, TypeIntelPromote},
+		{"override 4 publishes trust=4", 4, 4, true, intelStatusAutoPublished, TypeIntelPromote, TypeIntelDedup},
 	}
 
 	for i, tc := range cases {
@@ -950,7 +997,7 @@ func TestHandleIntelCurateChannel_TrustGateRouting(t *testing.T) {
 			ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 				a.CrawlMethod = "rss"
 				a.Pipeline = "curate"
-				a.EntityTypes = []string{"news"}
+				a.EntityTypes = []string{intelEntityNews}
 			})
 
 			rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -967,10 +1014,10 @@ func TestHandleIntelCurateChannel_TrustGateRouting(t *testing.T) {
 			}
 
 			setIntelCurator(t, &fakeIntelCurator{recs: []IntelCuratedRecord{{
-				RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": "Gate item", "article_url": "https://news.example.com/gate"}),
+				RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Gate item", intelExtractionKeyArticleURL: "https://news.example.com/gate"}),
 				ConfidenceOverall: 1.0,
 				ExternalKey:       fmt.Sprintf("https://news.example.com/gate-%d", i),
-				EntityType:        "news",
+				EntityType:        intelEntityNews,
 			}}})
 
 			payload, _ := json.Marshal(intelCurateChannelPayload{
@@ -983,6 +1030,8 @@ func TestHandleIntelCurateChannel_TrustGateRouting(t *testing.T) {
 			if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
 				t.Fatalf("HandleIntelCurateChannel: %v", err)
 			}
+
+			drainIntelPipelineOutbox(t)
 
 			var status, recordID string
 			if err := database.Writer.QueryRow(t.Context(),
@@ -1034,7 +1083,7 @@ func TestHandleIntelCurateChannel_Hybrid(t *testing.T) {
 	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
 		a.CrawlMethod = "jsonld"
 		a.Pipeline = "hybrid"
-		a.EntityTypes = []string{"job", "article"}
+		a.EntityTypes = []string{"job", intelExtractionEntityArticle}
 	})
 
 	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
@@ -1053,23 +1102,23 @@ func TestHandleIntelCurateChannel_Hybrid(t *testing.T) {
 	setIntelCurator(t, &fakeIntelCurator{recs: []IntelCuratedRecord{
 		{
 			// job requires title + country — missing country → extract fallback.
-			RawExtraction:     marshalCuratedExtraction(t, map[string]any{"title": "Incomplete job"}),
+			RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeyTitle: "Incomplete job"}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "job:incomplete-1",
 			EntityType:        "job",
 		},
 		{
 			// article requires title — missing → curate-only, review_required.
-			RawExtraction:     marshalCuratedExtraction(t, map[string]any{"summary": "no title"}),
+			RawExtraction:     marshalCuratedExtraction(t, map[string]any{intelExtractionKeySummary: "no title"}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "article:no-title-1",
-			EntityType:        "article",
+			EntityType:        intelExtractionEntityArticle,
 		},
 		{
 			// complete job record → normal dedup path.
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":   "Complete job",
-				"country": []any{"GB"},
+				intelExtractionKeyTitle:   "Complete job",
+				intelExtractionKeyCountry: []any{"GB"},
 			}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "job:complete-1",
@@ -1087,6 +1136,8 @@ func TestHandleIntelCurateChannel_Hybrid(t *testing.T) {
 	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	// The incomplete job routed the doc to extract exactly once.
 	if n := len(pendingTasks(t, inspector, TypeIntelExtract)); n != 1 {
@@ -1113,11 +1164,11 @@ func TestHandleIntelCurateChannel_Hybrid(t *testing.T) {
 		statuses[et] = st
 	}
 
-	if statuses["article"] != "review_required" {
-		t.Errorf("article record status = %q, want review_required", statuses["article"])
+	if statuses[intelExtractionEntityArticle] != intelStatusReviewRequired {
+		t.Errorf("article record status = %q, want review_required", statuses[intelExtractionEntityArticle])
 	}
 
-	if statuses["job"] != "extracted" {
+	if statuses["job"] != intelStatusExtracted {
 		t.Errorf("job record status = %q, want extracted", statuses["job"])
 	}
 
@@ -1175,8 +1226,8 @@ func TestHandleIntelCurateChannel_HybridExtractSkipSet(t *testing.T) {
 			// Missing required 'country' → routes the doc to extract; the
 			// record itself is NOT persisted or claimed.
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":           "Incomplete job",
-				"application_url": "https://jobs.example.com/incomplete",
+				intelExtractionKeyTitle:          "Incomplete job",
+				intelExtractionKeyApplicationURL: "https://jobs.example.com/incomplete",
 			}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "job:incomplete-1",
@@ -1185,9 +1236,9 @@ func TestHandleIntelCurateChannel_HybridExtractSkipSet(t *testing.T) {
 		{
 			// Complete → persisted under the curator key and claimed.
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":           "Complete job",
-				"country":         []any{"GB"},
-				"application_url": "https://jobs.example.com/complete",
+				intelExtractionKeyTitle:          "Complete job",
+				intelExtractionKeyCountry:        []any{"GB"},
+				intelExtractionKeyApplicationURL: "https://jobs.example.com/complete",
 			}),
 			ConfidenceOverall: 1.0,
 			ExternalKey:       "job:complete-1",
@@ -1204,6 +1255,8 @@ func TestHandleIntelCurateChannel_HybridExtractSkipSet(t *testing.T) {
 	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, curatePayload)); err != nil {
 		t.Fatalf("HandleIntelCurateChannel: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	// The extract fallback payload must claim the persisted item's
 	// canonical URL — and NOT the deficient item's (extract owns it).
@@ -1232,18 +1285,18 @@ func TestHandleIntelCurateChannel_HybridExtractSkipSet(t *testing.T) {
 	ext := &fakeIntelExtractor{results: []IntelExtractResult{
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":           "Complete job",
-				"country":         []any{"GB"},
-				"application_url": "https://jobs.example.com/complete/", // trailing-slash variant
+				intelExtractionKeyTitle:          "Complete job",
+				intelExtractionKeyCountry:        []any{"GB"},
+				intelExtractionKeyApplicationURL: "https://jobs.example.com/complete/", // trailing-slash variant
 			}),
 			ConfidenceOverall: 0.9,
 			ExternalKey:       "https://example.com/hybrid-skip-src|dup-1",
 		},
 		{
 			RawExtraction: marshalCuratedExtraction(t, map[string]any{
-				"title":           "Incomplete job",
-				"country":         []any{"GB"},
-				"application_url": "https://jobs.example.com/incomplete",
+				intelExtractionKeyTitle:          "Incomplete job",
+				intelExtractionKeyCountry:        []any{"GB"},
+				intelExtractionKeyApplicationURL: "https://jobs.example.com/incomplete",
 			}),
 			ConfidenceOverall: 0.9,
 			ExternalKey:       "https://example.com/hybrid-skip-src|recovered-1",
@@ -1257,6 +1310,8 @@ func TestHandleIntelCurateChannel_HybridExtractSkipSet(t *testing.T) {
 	if err := HandleIntelExtract(t.Context(), asynq.NewTask(TypeIntelExtract, extractInfos[0].Payload)); err != nil {
 		t.Fatalf("HandleIntelExtract: %v", err)
 	}
+
+	drainIntelPipelineOutbox(t)
 
 	// Exactly two records exist: the curated 'complete' row and the
 	// extracted 'recovered' row — the claimed item was NOT re-persisted
@@ -1286,5 +1341,194 @@ func TestHandleIntelCurateChannel_HybridExtractSkipSet(t *testing.T) {
 	// recovered item — nothing for the suppressed duplicate.
 	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 2 {
 		t.Errorf("dedup tasks = %d, want 2", n)
+	}
+}
+
+// TestHandleIntelCurateChannel_RecrawlOffTopicTransitionsMachineRow proves
+// the curate lane uses the same lifecycle classifier as extraction on a
+// same-key re-crawl: an unprojected machine row that was topical on the first
+// crawl is updated and terminally closed when the replacement item is
+// off-topic, rather than being skipped as a duplicate.
+func TestHandleIntelCurateChannel_RecrawlOffTopicTransitionsMachineRow(t *testing.T) {
+	database, srcStore, intelDocStore, inspector := wireIntelChannelDeps(t)
+
+	setRelevanceGate(t, func(_ context.Context, item relevance.ItemInput, _ sources.Channel, _ []string) (relevance.Verdict, error) {
+		if strings.Contains(item.Title, "football") {
+			return relevance.VerdictOffTopic, nil
+		}
+
+		return relevance.VerdictOnTopic, nil
+	})
+
+	oldSettings := appSettings
+	appSettings = fakeSettingsReader{ints: map[string]int{"intel.curate.auto_publish_trust_max": 0}}
+
+	t.Cleanup(func() { appSettings = oldSettings })
+
+	src := mkIntelTestSource(t, srcStore, "curate-recrawl-offtopic", nil)
+	ch := mkIntelTestChannel(t, srcStore, src, func(a *gen.CreateIntelSourceChannelParams) {
+		a.CrawlMethod = "rss"
+		a.Pipeline = "curate"
+		a.EntityTypes = []string{intelEntityNews}
+		a.RelevanceMode = intelCurateTestRelevanceFiltered
+	})
+
+	rawDoc, err := intelDocStore.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID:    src.ID,
+		ChannelID:   ch.ID,
+		Url:         ch.EntryUrl,
+		HttpStatus:  200,
+		HttpHeaders: []byte(`{}`),
+		Body:        []byte("<rss/>curate-recrawl-offtopic"),
+		ContentHash: "curate-recrawl-offtopic-hash",
+	})
+	if err != nil {
+		t.Fatalf("create raw doc: %v", err)
+	}
+
+	curator := &fakeIntelCurator{recs: []IntelCuratedRecord{{
+		RawExtraction: marshalCuratedExtraction(t, map[string]any{
+			intelExtractionKeyTitle:      "Student visa update for diaspora applicants",
+			intelExtractionKeyArticleURL: "https://news.example.com/item-1",
+		}),
+		ConfidenceOverall: 1,
+		ExternalKey:       "https://news.example.com/item-1",
+		EntityType:        intelEntityNews,
+	}}}
+	setIntelCurator(t, curator)
+
+	payload, _ := json.Marshal(intelCurateChannelPayload{
+		Version:   intelPayloadVersion,
+		SourceID:  src.ID.String(),
+		ChannelID: ch.ID.String(),
+		RawDocID:  rawDoc.ID.String(),
+	})
+
+	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
+		t.Fatalf("first HandleIntelCurateChannel: %v", err)
+	}
+
+	drainIntelPipelineOutbox(t)
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 1 {
+		t.Fatalf("dedup tasks after first crawl = %d, want 1", n)
+	}
+
+	curator.recs[0].RawExtraction = marshalCuratedExtraction(t, map[string]any{
+		intelExtractionKeyTitle:      "Local football league results announced",
+		intelExtractionKeyArticleURL: "https://news.example.com/item-1",
+	})
+
+	if err := HandleIntelCurateChannel(t.Context(), asynq.NewTask(TypeIntelCurateChannel, payload)); err != nil {
+		t.Fatalf("second HandleIntelCurateChannel: %v", err)
+	}
+
+	var status string
+
+	var extracted []byte
+	if err := database.Writer.QueryRow(t.Context(),
+		`SELECT status, extracted FROM intel_records WHERE source_id = $1 AND external_key = $2`,
+		src.ID, "https://news.example.com/item-1").Scan(&status, &extracted); err != nil {
+		t.Fatalf("load re-crawled record: %v", err)
+	}
+
+	if status != intelStatusOffTopic {
+		t.Errorf("status = %q, want off_topic", status)
+	}
+
+	if !strings.Contains(string(extracted), "football") {
+		t.Errorf("extracted = %s, want latest off-topic payload", extracted)
+	}
+
+	drainIntelPipelineOutbox(t)
+
+	if n := len(pendingTasks(t, inspector, TypeIntelDedup)); n != 1 {
+		t.Errorf("dedup tasks after off-topic re-crawl = %d, want still 1", n)
+	}
+}
+
+// TestIntelShouldEvaluateCurateRelevanceOwnership pins the cost guard that
+// keeps relevance classification off rows whose lifecycle owner makes the
+// verdict irrelevant: human-owned, terminal, projected, and entity-mismatched
+// rows. Only new rows and unprojected machine rows pay for a verdict.
+func TestIntelShouldEvaluateCurateRelevanceOwnership(t *testing.T) {
+	_, srcStore, intelDocStore, _ := wireIntelChannelDeps(t)
+
+	src, rawDoc := mkIntelExtractRawFixture(t, srcStore, intelDocStore, "curate-relevance-ownership")
+
+	cases := []struct {
+		name        string
+		status      string
+		projected   bool
+		entityType  string
+		queryEntity string
+		want        bool
+	}{
+		{name: "unprojected extracted", status: intelStatusExtracted, entityType: intelEntityNews, queryEntity: intelEntityNews, want: true},
+		{name: "unprojected deduped", status: intelStatusDeduped, entityType: intelEntityNews, queryEntity: intelEntityNews, want: true},
+		{name: "projected extracted", status: intelStatusExtracted, projected: true, entityType: intelEntityNews, queryEntity: intelEntityNews, want: false},
+		{name: "review required", status: intelStatusReviewRequired, entityType: intelEntityNews, queryEntity: intelEntityNews, want: false},
+		{name: "terminal off topic", status: intelStatusOffTopic, entityType: intelEntityNews, queryEntity: intelEntityNews, want: false},
+		{name: "legacy published", status: intelStatusPublished, entityType: intelEntityNews, queryEntity: intelEntityNews, want: false},
+		{name: "entity mismatch", status: intelStatusExtracted, entityType: intelEntityNews, queryEntity: intelPipelineTestEntityScholarship, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			externalKey := "curate-relevance-ownership-" + tc.name
+
+			record, err := intelDocStore.CreateIntelRecord(t.Context(), gen.CreateIntelRecordParams{
+				SourceID:      src.ID,
+				RawDocumentID: rawDoc.ID,
+				EntityType:    tc.entityType,
+				ExternalKey:   externalKey,
+				Extracted:     []byte(`{"title":{"value":"Ownership fixture","confidence":0.9,"evidence":"Ownership fixture"}}`),
+				Confidence:    []byte(`{}`),
+				Evidence:      []byte(`{}`),
+				GeoSpaceIds:   []pgtype.UUID{},
+			})
+			if err != nil {
+				t.Fatalf("create intel record: %v", err)
+			}
+
+			if tc.status != intelStatusExtracted {
+				if err := intelDocStore.UpdateIntelRecordStatus(t.Context(), gen.UpdateIntelRecordStatusParams{ID: record.ID, Status: tc.status}); err != nil {
+					t.Fatalf("set intel record status: %v", err)
+				}
+			}
+
+			if tc.projected {
+				domainID, err := scanUUID("00000000-0000-0000-0000-000000000001")
+				if err != nil {
+					t.Fatalf("scan domain id: %v", err)
+				}
+
+				if err := intelDocStore.UpsertIntelProjectionLink(t.Context(), gen.UpsertIntelProjectionLinkParams{
+					IntelRecordID: record.ID,
+					EntityType:    tc.entityType,
+					DomainID:      domainID,
+				}); err != nil {
+					t.Fatalf("upsert projection link: %v", err)
+				}
+			}
+
+			got, err := intelShouldEvaluateCurateRelevance(t.Context(), src.ID, externalKey, tc.queryEntity)
+			if err != nil {
+				t.Fatalf("intelShouldEvaluateCurateRelevance: %v", err)
+			}
+
+			if got != tc.want {
+				t.Errorf("intelShouldEvaluateCurateRelevance = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	got, err := intelShouldEvaluateCurateRelevance(t.Context(), src.ID, "curate-relevance-ownership-new-row", intelEntityNews)
+	if err != nil {
+		t.Fatalf("new-row intelShouldEvaluateCurateRelevance: %v", err)
+	}
+
+	if !got {
+		t.Error("new-row intelShouldEvaluateCurateRelevance = false, want true")
 	}
 }

@@ -33,7 +33,7 @@ type RemittanceStore interface {
 	GetRemittanceRateByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.RemittanceRate, error)
 	CreateRemittanceRateIntel(ctx context.Context, arg gen.CreateRemittanceRateIntelParams) (gen.RemittanceRate, error)
 	UpdateRemittanceRateIntel(ctx context.Context, arg gen.UpdateRemittanceRateIntelParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	WithTx(ctx context.Context, fn func(RemittanceTxStore) error) error
 }
@@ -45,7 +45,7 @@ type RemittanceStore interface {
 // test mock satisfies it directly.
 type RemittanceTxStore interface {
 	CreateRemittanceRateIntel(ctx context.Context, arg gen.CreateRemittanceRateIntelParams) (gen.RemittanceRate, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	UpdateRemittanceRateIntel(ctx context.Context, arg gen.UpdateRemittanceRateIntelParams) error
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
@@ -142,10 +142,7 @@ func (p *RemittancePromoter) remittanceCreatePath(ctx context.Context, record ge
 			return fmt.Errorf("promoter: create remittance rate: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

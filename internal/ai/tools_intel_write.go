@@ -29,6 +29,7 @@ import (
 
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
+	"github.com/jedafe/japa/internal/intelligence/pipeline"
 	intelstores "github.com/jedafe/japa/internal/intelligence/stores"
 )
 
@@ -120,6 +121,13 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResultWriteFree("extraction_write_failed", fmt.Sprintf("failed to apply extraction: %v", err)), nil
 		}
 
+		// Low-latency relay hint. The durable outbox row and minutely sweep are
+		// the correctness mechanism; failure here must not fail the already-
+		// committed extraction write.
+		if deps.TaskEnqueuer != nil {
+			_ = deps.TaskEnqueuer.Enqueue(pipeline.TaskPipelineOutbox, []byte(`{}`))
+		}
+
 		return successToolResult(map[string]any{
 			"id":                 uuidString(updated.ID),
 			"source_id":          uuidString(updated.SourceID),
@@ -133,7 +141,7 @@ func IntelExtractExternalHandler(deps *ToolDeps) ToolHandler {
 			"extracted_at":       tsOrNil(updated.ExtractedAt),
 			"last_verified_at":   tsOrNil(updated.LastVerifiedAt),
 			"merged_fields":      len(cleaned),
-			"review_note":        "extraction merged — the record remains in the review queue; approval is a human act in the control panel",
+			"review_note":        "extraction merged — records still in review require human approval; approval is never performed by this tool",
 		}), nil
 	}
 }

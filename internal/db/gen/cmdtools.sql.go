@@ -12,35 +12,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const approveQueueApproveRecord = `-- name: ApproveQueueApproveRecord :execrows
-UPDATE intel_records SET status = 'approved'
-WHERE id = $1 AND status = 'review_required'
-`
-
-func (q *Queries) ApproveQueueApproveRecord(ctx context.Context, id pgtype.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, approveQueueApproveRecord, id)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const approveQueueInsertReviewLog = `-- name: ApproveQueueInsertReviewLog :exec
-INSERT INTO intel_review_log (intel_record_id, actor_user_id, action, field_changes, note)
-VALUES ($1, $2::uuid, 'approve', '[]'::jsonb, $3)
-`
-
-type ApproveQueueInsertReviewLogParams struct {
-	IntelRecordID pgtype.UUID `json:"intel_record_id"`
-	ActorUserID   pgtype.UUID `json:"actor_user_id"`
-	Note          *string     `json:"note"`
-}
-
-func (q *Queries) ApproveQueueInsertReviewLog(ctx context.Context, arg ApproveQueueInsertReviewLogParams) error {
-	_, err := q.db.Exec(ctx, approveQueueInsertReviewLog, arg.IntelRecordID, arg.ActorUserID, arg.Note)
-	return err
-}
-
 const approveQueueListReviewRecords = `-- name: ApproveQueueListReviewRecords :many
 
 

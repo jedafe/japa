@@ -14,7 +14,6 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	slugpkg "github.com/jedafe/japa/internal/slug"
-	"github.com/jedafe/japa/internal/worker"
 )
 
 // WikiStore is the persistence surface the WikiPromoter needs.
@@ -32,7 +31,7 @@ type WikiStore interface {
 	GetWikiPageByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.WikiPage, error)
 	CreateWikiPageIntel(ctx context.Context, arg gen.CreateWikiPageIntelParams) (gen.WikiPage, error)
 	UpdateWikiPageIntel(ctx context.Context, arg gen.UpdateWikiPageIntelParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	// Space/category resolution for the managed-template model (§80 Intel
 	// ingestion → wiki_pages).
@@ -51,7 +50,7 @@ type WikiStore interface {
 // directly.
 type WikiTxStore interface {
 	CreateWikiPageIntel(ctx context.Context, arg gen.CreateWikiPageIntelParams) (gen.WikiPage, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	UpdateWikiPageIntel(ctx context.Context, arg gen.UpdateWikiPageIntelParams) error
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	WikiPageSlugExists(ctx context.Context, arg gen.WikiPageSlugExistsParams) (bool, error)
@@ -118,12 +117,6 @@ func (p *WikiPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Promote
 		createPath: p.wikiCreatePath,
 		updatePath: p.wikiUpdatePath,
 	})
-	if err == nil && result.DomainID != uuid.Nil {
-		// The promoter writes wiki_pages directly, bypassing the wiki service
-		// lifecycle hook; resync search after every successful create/update
-		// so title/category/is_active changes cannot leave a stale document.
-		worker.EnqueueSearchIndexSync(ctx, "wiki_page", uuidToPg(result.DomainID))
-	}
 	return result, err
 }
 
@@ -176,10 +169,7 @@ func (p *WikiPromoter) wikiCreatePath(ctx context.Context, record gen.IntelRecor
 			return fmt.Errorf("promoter: create wiki page: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

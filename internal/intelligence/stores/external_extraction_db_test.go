@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	gen "github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
 )
 
@@ -65,6 +66,7 @@ func extExtractFixture(t *testing.T, database *db.DB, status string, extracted j
 	}
 
 	t.Cleanup(func() {
+		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM intel_pipeline_outbox WHERE payload->>'record_id' = $1`, recordID.String())
 		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM intel_records WHERE id = $1`, recordID)
 		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM intel_raw_documents WHERE id = $1`, rawDocID)
 		_, _ = database.Writer.Exec(context.Background(), `DELETE FROM intel_sources WHERE id = $1`, sourceID)
@@ -95,6 +97,32 @@ func tripleVal(v any, confidence float64) extriple.Triple {
 	return extriple.Triple{Value: v, Confidence: confidence, Evidence: &evidence}
 }
 
+func countOutboxEdges(t *testing.T, database *db.DB, recordID pgtype.UUID, taskType string) int {
+	t.Helper()
+
+	var n int
+	if err := database.Writer.QueryRow(context.Background(), `
+		SELECT count(*) FROM intel_pipeline_outbox
+		WHERE task_type = $1 AND payload->>'record_id' = $2`, taskType, recordID.String()).Scan(&n); err != nil {
+		t.Fatalf("count outbox edges: %v", err)
+	}
+
+	return n
+}
+
+func outboxPayloadGeneration(t *testing.T, database *db.DB, recordID pgtype.UUID, taskType string) int64 {
+	t.Helper()
+
+	var generation int64
+	if err := database.Writer.QueryRow(context.Background(), `
+		SELECT coalesce((payload->>'generation')::bigint, 0) FROM intel_pipeline_outbox
+		WHERE task_type = $1 AND payload->>'record_id' = $2`, taskType, recordID.String()).Scan(&generation); err != nil {
+		t.Fatalf("read outbox payload generation: %v", err)
+	}
+
+	return generation
+}
+
 func TestApplyExternalExtraction_AdvancesEmptyStubWithRealData(t *testing.T) {
 	database, store := extExtractDB(t)
 	ctx := t.Context()
@@ -113,6 +141,18 @@ func TestApplyExternalExtraction_AdvancesEmptyStubWithRealData(t *testing.T) {
 	}
 	if rec.ConfidenceOverall < 0.89 || rec.ConfidenceOverall > 0.91 {
 		t.Fatalf("confidence_overall = %v, want ~0.9", rec.ConfidenceOverall)
+	}
+
+	if rec.PipelineGeneration != 2 {
+		t.Fatalf("pipeline generation = %d, want 2 after material extraction change", rec.PipelineGeneration)
+	}
+
+	if n := countOutboxEdges(t, database, recordID, "intel:dedup"); n != 1 {
+		t.Fatalf("dedup outbox edges = %d, want 1 committed with stub repair", n)
+	}
+
+	if generation := outboxPayloadGeneration(t, database, recordID, "intel:dedup"); generation != 2 {
+		t.Fatalf("dedup edge generation = %d, want 2", generation)
 	}
 }
 
@@ -133,6 +173,10 @@ func TestApplyExternalExtraction_AllNullStaysReviewRequired(t *testing.T) {
 	}
 	if rec.Status != "review_required" {
 		t.Fatalf("status = %q, want review_required (all-null is not data)", rec.Status)
+	}
+
+	if n := countOutboxEdges(t, database, recordID, "intel:dedup"); n != 0 {
+		t.Fatalf("dedup outbox edges = %d, want 0 for human-owned all-null review row", n)
 	}
 }
 
@@ -168,6 +212,10 @@ func TestApplyExternalExtraction_NonEmptyReviewRecordKeepsStatus(t *testing.T) {
 	if _, ok := merged["amount"]; !ok {
 		t.Fatalf("merged extraction lost pre-existing key: %s", rec.Extracted)
 	}
+
+	if n := countOutboxEdges(t, database, recordID, "intel:dedup"); n != 0 {
+		t.Fatalf("dedup outbox edges = %d, want 0 while human review owns the row", n)
+	}
 }
 
 func TestApplyExternalExtraction_MergeOverwritesSameKey(t *testing.T) {
@@ -194,6 +242,52 @@ func TestApplyExternalExtraction_MergeOverwritesSameKey(t *testing.T) {
 	}
 	if merged["amount"].Value != "10000" {
 		t.Fatalf("amount = %v, want 10000 (submitted overwrites)", merged["amount"].Value)
+	}
+
+	if rec.PipelineGeneration != 2 {
+		t.Fatalf("pipeline generation = %d, want 2 after overwrite", rec.PipelineGeneration)
+	}
+
+	if n := countOutboxEdges(t, database, recordID, "intel:dedup"); n != 1 {
+		t.Fatalf("dedup outbox edges = %d, want 1 for changed unprojected extraction", n)
+	}
+
+	if generation := outboxPayloadGeneration(t, database, recordID, "intel:dedup"); generation != 2 {
+		t.Fatalf("dedup edge generation = %d, want 2", generation)
+	}
+}
+
+func TestApplyExternalExtraction_ProjectedRecordHandsOffToPromote(t *testing.T) {
+	t.Parallel()
+
+	database, store := extExtractDB(t)
+	ctx := t.Context()
+
+	preExisting := json.RawMessage(`{"amount":{"value":"5000","confidence":0.7,"evidence":"prior"}}`)
+	recordID, actorID := extExtractFixture(t, database, "extracted", preExisting)
+
+	var domainID pgtype.UUID
+	if err := domainID.Scan("11111111-1111-4111-8111-111111111111"); err != nil {
+		t.Fatalf("scan domain id: %v", err)
+	}
+
+	if err := store.UpsertIntelProjectionLink(ctx, gen.UpsertIntelProjectionLinkParams{IntelRecordID: recordID, EntityType: "scholarship", DomainID: domainID}); err != nil {
+		t.Fatalf("upsert projection link: %v", err)
+	}
+
+	_, err := store.ApplyExternalExtraction(ctx, recordID, actorID, extriple.Extraction{
+		"amount": tripleVal("10000", 0.95),
+	}, "test-extractor")
+	if err != nil {
+		t.Fatalf("ApplyExternalExtraction: %v", err)
+	}
+
+	if n := countOutboxEdges(t, database, recordID, "intel:promote"); n != 1 {
+		t.Fatalf("promote outbox edges = %d, want 1 for changed projected extraction", n)
+	}
+
+	if n := countOutboxEdges(t, database, recordID, "intel:dedup"); n != 0 {
+		t.Fatalf("dedup outbox edges = %d, want 0 for projected extraction", n)
 	}
 }
 
@@ -279,5 +373,13 @@ func TestApplyExternalExtraction_ConvergentRemerge(t *testing.T) {
 	}
 	if string(first.Extracted) != string(second.Extracted) {
 		t.Fatalf("remerge diverged:\nfirst:  %s\nsecond: %s", first.Extracted, second.Extracted)
+	}
+
+	if first.PipelineGeneration != 2 || second.PipelineGeneration != 2 {
+		t.Fatalf("generations = %d then %d, want fixed point at 2", first.PipelineGeneration, second.PipelineGeneration)
+	}
+
+	if generation := outboxPayloadGeneration(t, database, recordID, "intel:dedup"); generation != 2 {
+		t.Fatalf("dedup edge generation after remerge = %d, want unchanged 2", generation)
 	}
 }

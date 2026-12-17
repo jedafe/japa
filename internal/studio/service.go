@@ -28,7 +28,7 @@ type TaskEnqueuer interface {
 // when a studio job is published (§75: "On successful publish the linked
 // intel_records row transitions to status='published'").
 type IntelRecordStatusUpdater interface {
-	UpdateIntelRecordStatus(ctx context.Context, id pgtype.UUID, status string) error
+	PublishIntelRecord(ctx context.Context, id pgtype.UUID) (bool, error)
 }
 
 // ContentPublisher publishes a content row (sets status='published'). Used
@@ -989,7 +989,13 @@ func (s *Service) transitionIntelRecordOnPublish(ctx context.Context, intelRecor
 		return
 	}
 
-	if err := s.intelUpdater.UpdateIntelRecordStatus(ctx, intelRecordID, "published"); err != nil {
+	moved, err := s.intelUpdater.PublishIntelRecord(ctx, intelRecordID)
+	if err != nil {
 		slog.Warn("studio: transition intel_record to published failed", "intel_record_id", intelRecordID, "error", err)
+		return
+	}
+
+	if !moved {
+		slog.Warn("studio: intel_record publication transition skipped; row missing or terminal", "intel_record_id", intelRecordID)
 	}
 }

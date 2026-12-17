@@ -16,7 +16,6 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 	"github.com/jedafe/japa/internal/visaroutes"
-	"github.com/jedafe/japa/internal/worker"
 )
 
 // VisaStore is the persistence surface the VisaPromoter needs.
@@ -35,7 +34,7 @@ type VisaStore interface {
 	GetVisaRouteByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.VisaRoute, error)
 	CreateVisaRouteIntel(ctx context.Context, arg gen.CreateVisaRouteIntelParams) (gen.VisaRoute, error)
 	UpdateVisaRouteIntel(ctx context.Context, arg gen.UpdateVisaRouteIntelParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	// GetCountrySpace resolves the destination country-level geo space (§05)
 	// id for an ISO-3 country code, so the promoter can stamp
@@ -52,7 +51,7 @@ type VisaStore interface {
 // interface (via WithTx's callback), and the test mock satisfies it directly.
 type VisaTxStore interface {
 	CreateVisaRouteIntel(ctx context.Context, arg gen.CreateVisaRouteIntelParams) (gen.VisaRoute, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	UpdateVisaRouteIntel(ctx context.Context, arg gen.UpdateVisaRouteIntelParams) error
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
@@ -115,11 +114,6 @@ func (p *VisaPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Promote
 		createPath: p.visaCreatePath,
 		updatePath: p.visaUpdatePath,
 	})
-	if err == nil && result.DomainID != uuid.Nil {
-		// visa_category feeds the discriminator-aware canonical wiki type,
-		// so every successful projection write must fan out to dependent wiki pages.
-		worker.EnqueueSearchIndexSync(ctx, "visa_route", uuidToPg(result.DomainID))
-	}
 	return result, err
 }
 
@@ -161,10 +155,7 @@ func (p *VisaPromoter) visaCreatePath(ctx context.Context, record gen.IntelRecor
 			return fmt.Errorf("promoter: create visa route: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

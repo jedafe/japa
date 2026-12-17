@@ -72,7 +72,12 @@ func (m *mockCourseStore) seedUniversity(t *testing.T, slug, name string, geo *s
 }
 
 func (m *mockCourseStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = statusExtracted
+	}
+
+	return record, nil
 }
 func (m *mockCourseStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
 	return m.source, nil
@@ -109,7 +114,14 @@ func (m *mockCourseStore) GetCourseOfferingByCourseUniversity(_ context.Context,
 
 func (m *mockCourseStore) UpdateIntelRecordStatus(_ context.Context, arg gen.UpdateIntelRecordStatusParams) error {
 	m.statusCalls = append(m.statusCalls, arg)
+
 	return nil
+}
+
+func (m *mockCourseStore) TransitionIntelRecordStatus(_ context.Context, id pgtype.UUID, _, to string) (bool, error) {
+	m.statusCalls = append(m.statusCalls, gen.UpdateIntelRecordStatusParams{ID: id, Status: to})
+
+	return true, nil
 }
 
 func (m *mockCourseStore) WithTx(_ context.Context, fn func(UniversityCourseTxStore) error) error {

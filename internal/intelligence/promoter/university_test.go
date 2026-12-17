@@ -90,7 +90,12 @@ func (m *mockUniversityStore) seedUniversityRecord(t *testing.T, fields map[stri
 }
 
 func (m *mockUniversityStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = statusExtracted
+	}
+
+	return record, nil
 }
 func (m *mockUniversityStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
 	return m.source, nil
@@ -169,7 +174,14 @@ func (m *mockUniversityStore) ListCustomFieldValuesByEntity(_ context.Context, a
 
 func (m *mockUniversityStore) UpdateIntelRecordStatus(_ context.Context, arg gen.UpdateIntelRecordStatusParams) error {
 	m.statusCalls = append(m.statusCalls, arg)
+
 	return nil
+}
+
+func (m *mockUniversityStore) TransitionIntelRecordStatus(_ context.Context, id pgtype.UUID, _, to string) (bool, error) {
+	m.statusCalls = append(m.statusCalls, gen.UpdateIntelRecordStatusParams{ID: id, Status: to})
+
+	return true, nil
 }
 
 func (m *mockUniversityStore) WithTx(_ context.Context, fn func(UniversityTxStore) error) error {

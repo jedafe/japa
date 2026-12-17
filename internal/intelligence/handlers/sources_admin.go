@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/follows"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/sources"
+	intelstores "github.com/jedafe/japa/internal/intelligence/stores"
 	slugpkg "github.com/jedafe/japa/internal/slug"
 	"github.com/jedafe/japa/internal/worker"
 )
@@ -763,109 +764,42 @@ func (h *Handlers) HandleReviewEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Merge the edited fields into the record's extracted payload so the
-	// change persists for records without a projection row and promotion
-	// (intel:promote) picks up the reviewer edits.
-	mergedExtracted := mergeEditorialOverrides(record.Extracted, body.Fields)
-
-	if err := h.intelStores.UpdateIntelRecordExtracted(r.Context(), gen.UpdateIntelRecordExtractedParams{
-		ID:        recordID,
-		Extracted: mergedExtracted,
-	}); err != nil {
-		slog.Error("intel: review edit apply failed", "record_id", recordID.String(), "error", err)
-		errpkg.WriteError(w, http.StatusInternalServerError, "edit_failed", "Failed to apply editorial edits")
-
-		return
-	}
-
-	// When a scholarship projection already exists for this record, mirror
-	// the edit into its editorial_overrides so the published projection is
-	// corrected too and re-crawl does not overwrite the edited fields.
-	var scholarshipID string
-
-	var overrideSource string
-
-	if record.EntityType == "scholarship" {
-		scholarship, err := h.intelStores.GetScholarshipByIntelRecord(r.Context(), recordID)
-		if err == nil {
-			merged := mergeEditorialOverrides(scholarship.EditorialOverrides, body.Fields)
-			if err := h.intelStores.UpdateScholarshipEditorialOverrides(r.Context(), scholarship.ID, merged); err != nil {
-				slog.Error("intel: review edit scholarship override apply failed", "scholarship_id", pgUUIDString(scholarship.ID), "error", err)
-				errpkg.WriteError(w, http.StatusInternalServerError, "edit_failed", "Failed to apply editorial edits")
-
-				return
-			}
-
-			scholarshipID = pgUUIDString(scholarship.ID)
-			// BUG-011: mirror the SQL CASE in UpdateScholarshipEditorialOverrides
-			// (scholarships_intel.sql) so the response reports the real
-			// override_source rather than a hardcoded "editorial".
-			overrideSource = "editorial"
-			if scholarship.OverrideSource == "editorial" || scholarship.OverrideSource == "mixed" {
-				overrideSource = "mixed"
-			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			slog.Error("intel: review edit scholarship lookup failed", "record_id", recordID.String(), "error", err)
-			errpkg.WriteError(w, http.StatusInternalServerError, "lookup_failed", "Failed to load scholarship")
-
-			return
-		}
-		// pgx.ErrNoRows → no projection yet; the extracted write above is
-		// sufficient and promotion will carry the edits into the projection.
-	}
-
-	// Write the audit entry to the review log.
+	// Apply the edit under the intel row lock. The store transaction merges
+	// against the latest extraction, mirrors an existing scholarship projection,
+	// writes the audit entry, and increments pipeline_generation only when the
+	// semantic extraction changed — so an in-flight promoter cannot unknowingly
+	// publish the pre-edit payload without recovery.
 	note := body.Note
 	if note == "" {
 		note = "editorial override applied by reviewer"
 	}
 
-	fieldChangesJSON, _ := json.Marshal(body.Fields)
-	// The extracted write already committed — a log failure must not 500 on
-	// a successful edit. Surface the gap as log_failed like approve/reject.
-	logFailed := false
+	editResult, err := h.intelStores.ApplyIntelReviewEdit(r.Context(), recordID, userID, body.Fields, note)
+	if err != nil {
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			errpkg.WriteError(w, http.StatusNotFound, "not_found", "Intel record not found")
+		case errors.Is(err, intelstores.ErrIntelReviewEditTerminal):
+			errpkg.WriteError(w, http.StatusConflict, "invalid_record_state", "Cannot edit a terminal record")
+		default:
+			slog.Error("intel: review edit transaction failed", "record_id", recordID.String(), "error", err)
+			errpkg.WriteError(w, http.StatusInternalServerError, "edit_failed", "Failed to apply editorial edits")
+		}
 
-	if err := h.intelStores.CreateIntelReviewLog(r.Context(), gen.CreateIntelReviewLogParams{
-		IntelRecordID: recordID,
-		ActorUserID:   userID,
-		Action:        "edit",
-		FieldChanges:  fieldChangesJSON,
-		Note:          &note,
-	}); err != nil {
-		slog.Error("intel: review edit log write failed", "record_id", recordID.String(), "error", err)
-		logFailed = true
+		return
 	}
+
+	h.triggerIntelPipelineOutbox(r.Context())
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]interface{}{
 		"data": map[string]interface{}{
 			"record_id":       recordID.String(),
-			"scholarship_id":  scholarshipID,
+			"scholarship_id":  pgUUIDString(editResult.ScholarshipID),
 			"edited_fields":   body.Fields,
-			"override_source": overrideSource,
-			"log_failed":      logFailed,
+			"override_source": editResult.OverrideSource,
+			"log_failed":      false,
 		},
 	})
-}
-
-// mergeEditorialOverrides merges the admin-edited fields into the existing
-// editorial_overrides JSONB. The existing overrides are a JSON object
-// (map[string]any); the new fields are merged in. Returns the merged JSON.
-func mergeEditorialOverrides(existing []byte, newFields map[string]json.RawMessage) []byte {
-	merged := make(map[string]json.RawMessage)
-	if len(existing) > 0 {
-		_ = json.Unmarshal(existing, &merged)
-	}
-
-	for k, v := range newFields {
-		merged[k] = v
-	}
-
-	out, err := json.Marshal(merged)
-	if err != nil {
-		return []byte(`{}`)
-	}
-
-	return out
 }
 
 // slugifySourceName converts a source name into the canonical public slug

@@ -1163,11 +1163,11 @@ func HandleMutualAidExpire(ctx context.Context, _ *asynq.Task) error {
 // queries — the spec tables they replace were compile-time constants, so the
 // unroll preserves behavior exactly.
 type linkCheckSpec struct {
-	selectLinks   func(ctx context.Context) ([]checkedLink, error)
-	markChecked   func(ctx context.Context) error
-	idLabel       string
-	urlColumn     string
-	noun          string
+	selectLinks func(ctx context.Context) ([]checkedLink, error)
+	markChecked func(ctx context.Context) error
+	idLabel     string
+	urlColumn   string
+	noun        string
 
 	// notifyPerm fans an in-app notification out to every holder of this
 	// permission node when a checked URL 404s (§90: "404 response → admin

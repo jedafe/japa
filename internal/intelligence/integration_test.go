@@ -81,7 +81,16 @@ type mockPromoterStore struct {
 }
 
 func (m *mockPromoterStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = "extracted"
+	}
+
+	return record, nil
+}
+
+func (m *mockPromoterStore) GetIntelRecordForUpdate(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error) {
+	return m.GetIntelRecord(ctx, id)
 }
 
 func (m *mockPromoterStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
@@ -169,14 +178,30 @@ func (m *mockPromoterStore) CreateIntelReviewLog(_ context.Context, arg gen.Crea
 	return nil
 }
 
+func (m *mockPromoterStore) ListIntelReviewLog(_ context.Context, _ pgtype.UUID) ([]gen.IntelReviewLog, error) {
+	return nil, nil
+}
+
 func (m *mockPromoterStore) UpdateIntelRecordPromoted(_ context.Context, arg gen.UpdateIntelRecordPromotedParams) error {
 	m.promotedCalls = append(m.promotedCalls, arg)
 	return nil
 }
 
+func (m *mockPromoterStore) TransitionIntelRecordPromoted(_ context.Context, id, promotedRecordID pgtype.UUID, _ string) (bool, error) {
+	m.promotedCalls = append(m.promotedCalls, gen.UpdateIntelRecordPromotedParams{ID: id, PromotedRecordID: promotedRecordID})
+
+	return true, nil
+}
+
 func (m *mockPromoterStore) UpdateIntelRecordStatus(_ context.Context, arg gen.UpdateIntelRecordStatusParams) error {
 	m.statusCalls = append(m.statusCalls, arg)
 	return nil
+}
+
+func (m *mockPromoterStore) TransitionIntelRecordStatus(_ context.Context, id pgtype.UUID, _, to string) (bool, error) {
+	m.statusCalls = append(m.statusCalls, gen.UpdateIntelRecordStatusParams{ID: id, Status: to})
+
+	return true, nil
 }
 
 // WithTx runs fn with the mock itself as the TxStore (passthrough — no real

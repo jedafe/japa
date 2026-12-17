@@ -7,6 +7,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -60,15 +61,12 @@ func RegisterSearchIndexer(ix SearchIndexer) {
 	searchIndexer = ix
 }
 
-// EnqueueSearchIndexSync enqueues a search:index_entity task so the entity's
-// search document is re-synced (upsert or delete, decided by the indexer
-// based on current row state). Mirrors EnqueueContentEmbedding — call it on
-// every lifecycle transition that changes indexability (publish, archive,
-// schedule, moderation hide) not just HTTP update routes. Fire-and-forget:
-// errors are logged but never propagated; a nil enqueuer is a no-op.
-func EnqueueSearchIndexSync(ctx context.Context, entityType string, entityID pgtype.UUID) {
+// EnqueueSearchIndexSyncE is the error-returning form of
+// EnqueueSearchIndexSync for pipeline edges whose retry semantics depend on
+// the fan-out enqueue actually being accepted.
+func EnqueueSearchIndexSyncE(ctx context.Context, entityType string, entityID pgtype.UUID) error {
 	if taskEnqueuer == nil {
-		return
+		return errors.New("search index enqueuer not wired")
 	}
 
 	payload, err := json.Marshal(map[string]string{
@@ -77,12 +75,20 @@ func EnqueueSearchIndexSync(ctx context.Context, entityType string, entityID pgt
 		"operation":   "index",
 	})
 	if err != nil {
-		slog.Warn("worker: search index enqueue marshal failed",
-			"entity_type", entityType, "entity_id", entityID.String(), "error", err)
-		return
+		return err
 	}
 
-	if err := taskEnqueuer.Enqueue(TypeSearchIndexSync, payload); err != nil {
+	return taskEnqueuer.EnqueueContext(ctx, TypeSearchIndexSync, payload)
+}
+
+// EnqueueSearchIndexSync enqueues a search:index_entity task so the entity's
+// search document is re-synced (upsert or delete, decided by the indexer
+// based on current row state). Mirrors EnqueueContentEmbedding — call it on
+// every lifecycle transition that changes indexability (publish, archive,
+// schedule, moderation hide) not just HTTP update routes. Fire-and-forget:
+// errors are logged but never propagated; a nil enqueuer is a no-op.
+func EnqueueSearchIndexSync(ctx context.Context, entityType string, entityID pgtype.UUID) {
+	if err := EnqueueSearchIndexSyncE(ctx, entityType, entityID); err != nil {
 		slog.Warn("worker: search index enqueue failed",
 			"entity_type", entityType, "entity_id", entityID.String(), "error", err)
 	}

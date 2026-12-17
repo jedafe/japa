@@ -32,7 +32,12 @@ type mockGuideStore struct {
 }
 
 func (m *mockGuideStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = statusExtracted
+	}
+
+	return record, nil
 }
 
 func (m *mockGuideStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
@@ -71,6 +76,16 @@ func (m *mockGuideStore) UpdateContent(_ context.Context, arg gen.UpdateContentP
 func (m *mockGuideStore) UpdateIntelRecordPromoted(_ context.Context, arg gen.UpdateIntelRecordPromotedParams) error {
 	m.promotedCalls = append(m.promotedCalls, arg)
 	return nil
+}
+
+func (m *mockGuideStore) TransitionIntelRecordPromoted(_ context.Context, id, promotedRecordID pgtype.UUID, _ string) (bool, error) {
+	m.promotedCalls = append(m.promotedCalls, gen.UpdateIntelRecordPromotedParams{ID: id, PromotedRecordID: promotedRecordID})
+
+	return true, nil
+}
+
+func (m *mockGuideStore) TransitionIntelRecordStatus(_ context.Context, _ pgtype.UUID, _, _ string) (bool, error) {
+	return true, nil
 }
 
 func (m *mockGuideStore) CreateIntelReviewLog(_ context.Context, arg gen.CreateIntelReviewLogParams) error {

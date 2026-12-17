@@ -40,7 +40,12 @@ type wikiMockStore struct {
 var errWikiNoRows = errors.New("pgx: no rows in result set")
 
 func (m *wikiMockStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = statusExtracted
+	}
+
+	return record, nil
 }
 
 func (m *wikiMockStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
@@ -121,6 +126,12 @@ func (m *wikiMockStore) UpdateIntelRecordStatus(_ context.Context, arg gen.Updat
 	m.statuses = append(m.statuses, arg)
 
 	return nil
+}
+
+func (m *wikiMockStore) TransitionIntelRecordStatus(_ context.Context, id pgtype.UUID, _, to string) (bool, error) {
+	m.statuses = append(m.statuses, gen.UpdateIntelRecordStatusParams{ID: id, Status: to})
+
+	return true, nil
 }
 
 func (m *wikiMockStore) CreateIntelReviewLog(_ context.Context, arg gen.CreateIntelReviewLogParams) error {

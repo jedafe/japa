@@ -281,8 +281,13 @@ func TestGuideKeyedSaveConvergesOnProjectionRow(t *testing.T) {
 
 // Regression coverage for editorial privacy: a draft contents row may already
 // be linked to a public projection, but tracker responses must not expose its
-// slug/metadata/field values or route users to an inaccessible guide. The
-// projection remains visible through Radar until the guide is published.
+// editorial slug/metadata/field values or route users to an inaccessible
+// guide. The projection remains visible through Radar until the guide is
+// published. The projection slug itself is NOT editorial data: since the
+// canonical /scholarship/[slug] pages (73a3ef46e) it is the public routing
+// key present on every projection row, and the detail endpoint serves
+// projection data with editorial fields guarded either way — suppressing it
+// here would not unpublish anything and would break canonical tracker links.
 func TestDraftGuideDoesNotLeakThroughSavedProjection(t *testing.T) {
 	d := projectionTestDB(t)
 	ctx := context.Background()
@@ -295,8 +300,8 @@ func TestDraftGuideDoesNotLeakThroughSavedProjection(t *testing.T) {
 		t.Fatalf("inserting user: %v", err)
 	}
 	if err := d.Writer.QueryRow(ctx,
-		`INSERT INTO contents (author_id, content_type, guide_category, title, slug, status, visibility, meta_description)
-		 VALUES ($1, 'guide', 'scholarship', $2, $3, 'draft', 'public', 'draft editorial summary') RETURNING id`,
+		`INSERT INTO contents (author_id, content_type, guide_category, title, slug, status, visibility, meta_description, field_values)
+		 VALUES ($1, 'guide', 'scholarship', $2, $3, 'draft', 'public', 'draft editorial summary', '{"editorial_secret":"draft-only"}'::jsonb) RETURNING id`,
 		userID, "Draft editorial scholarship "+suffix, "draft-editorial-"+suffix).Scan(&guideID); err != nil {
 		t.Fatalf("inserting draft guide: %v", err)
 	}
@@ -330,13 +335,21 @@ func TestDraftGuideDoesNotLeakThroughSavedProjection(t *testing.T) {
 		t.Fatalf("expected one saved row, total=%d len=%d", total, len(rows))
 	}
 	sch := rows[0].Scholarship
-	if sch.GuideID != "" || sch.Slug != "" {
+	if sch.GuideID != "" || sch.GuideSlug != "" {
 		t.Fatalf("draft guide linkage leaked through tracker: %#v", sch)
 	}
 	if sch.ID != scholarshipID.String() || sch.Title != "Public projection scholarship "+suffix {
 		t.Fatalf("projection identity/title incorrect: %#v", sch)
 	}
+
+	if sch.Slug != "draft-linked-"+suffix {
+		t.Fatalf("canonical projection slug missing from tracker row: %#v", sch)
+	}
 	if sch.Summary == "draft editorial summary" {
 		t.Fatalf("draft editorial metadata leaked through tracker: %#v", sch)
+	}
+
+	if _, leaked := sch.FieldValues["editorial_secret"]; leaked {
+		t.Fatalf("draft editorial field values leaked through tracker: %#v", sch)
 	}
 }

@@ -315,7 +315,7 @@ func (q *Queries) CreateIntelRawDocument(ctx context.Context, arg CreateIntelRaw
 const createIntelRecord = `-- name: CreateIntelRecord :one
 INSERT INTO intel_records (source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, geo_space_ids) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'extracted', $9)
 
-RETURNING id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id
+RETURNING id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation
 `
 
 type CreateIntelRecordParams struct {
@@ -359,6 +359,7 @@ func (q *Queries) CreateIntelRecord(ctx context.Context, arg CreateIntelRecordPa
 		&i.ExtractedAt,
 		&i.LastVerifiedAt,
 		&i.PromotedRecordID,
+		&i.PipelineGeneration,
 	)
 	return i, err
 }
@@ -548,6 +549,23 @@ func (q *Queries) DecrementSourcePostCount(ctx context.Context, id pgtype.UUID) 
 	return err
 }
 
+const deleteIntelPipelineOutbox = `-- name: DeleteIntelPipelineOutbox :exec
+DELETE FROM intel_pipeline_outbox WHERE id = $1 AND payload = $2
+`
+
+type DeleteIntelPipelineOutboxParams struct {
+	ID      pgtype.UUID     `json:"id"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// Conditional on the exact payload generation the relay dispatched. A
+// concurrent producer may upsert a newer payload after the enqueue but before
+// this delete; deleting unconditionally would lose that newer edge intent.
+func (q *Queries) DeleteIntelPipelineOutbox(ctx context.Context, arg DeleteIntelPipelineOutboxParams) error {
+	_, err := q.db.Exec(ctx, deleteIntelPipelineOutbox, arg.ID, arg.Payload)
+	return err
+}
+
 const deleteIntelReviewLogByActor = `-- name: DeleteIntelReviewLogByActor :exec
 DELETE FROM intel_review_log WHERE actor_user_id = $1
 `
@@ -594,6 +612,23 @@ func (q *Queries) GetIntelPersonaUserID(ctx context.Context, id pgtype.UUID) (pg
 	var user_id pgtype.UUID
 	err := row.Scan(&user_id)
 	return user_id, err
+}
+
+const getIntelProjectionLink = `-- name: GetIntelProjectionLink :one
+SELECT intel_record_id, entity_type, domain_id, created_at, updated_at FROM intel_projection_links WHERE intel_record_id = $1
+`
+
+func (q *Queries) GetIntelProjectionLink(ctx context.Context, intelRecordID pgtype.UUID) (IntelProjectionLink, error) {
+	row := q.db.QueryRow(ctx, getIntelProjectionLink, intelRecordID)
+	var i IntelProjectionLink
+	err := row.Scan(
+		&i.IntelRecordID,
+		&i.EntityType,
+		&i.DomainID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const getIntelRawDocIDByChannelURLHash = `-- name: GetIntelRawDocIDByChannelURLHash :one
@@ -644,7 +679,7 @@ func (q *Queries) GetIntelRawDocument(ctx context.Context, id pgtype.UUID) (Inte
 }
 
 const getIntelRecord = `-- name: GetIntelRecord :one
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE id = $1
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records WHERE id = $1
 `
 
 func (q *Queries) GetIntelRecord(ctx context.Context, id pgtype.UUID) (IntelRecord, error) {
@@ -666,12 +701,13 @@ func (q *Queries) GetIntelRecord(ctx context.Context, id pgtype.UUID) (IntelReco
 		&i.ExtractedAt,
 		&i.LastVerifiedAt,
 		&i.PromotedRecordID,
+		&i.PipelineGeneration,
 	)
 	return i, err
 }
 
 const getIntelRecordByExternalKey = `-- name: GetIntelRecordByExternalKey :one
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE source_id = $1 AND external_key = $2
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records WHERE source_id = $1 AND external_key = $2
 `
 
 type GetIntelRecordByExternalKeyParams struct {
@@ -698,12 +734,13 @@ func (q *Queries) GetIntelRecordByExternalKey(ctx context.Context, arg GetIntelR
 		&i.ExtractedAt,
 		&i.LastVerifiedAt,
 		&i.PromotedRecordID,
+		&i.PipelineGeneration,
 	)
 	return i, err
 }
 
 const getIntelRecordForUpdate = `-- name: GetIntelRecordForUpdate :one
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE id = $1 FOR UPDATE
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records WHERE id = $1 FOR UPDATE
 `
 
 // Row-locking read for the external-extraction write path
@@ -729,6 +766,7 @@ func (q *Queries) GetIntelRecordForUpdate(ctx context.Context, id pgtype.UUID) (
 		&i.ExtractedAt,
 		&i.LastVerifiedAt,
 		&i.PromotedRecordID,
+		&i.PipelineGeneration,
 	)
 	return i, err
 }
@@ -1250,6 +1288,43 @@ func (q *Queries) ListDistinctIntelRecordEntityTypesBySource(ctx context.Context
 	return items, nil
 }
 
+const listDueIntelPipelineOutbox = `-- name: ListDueIntelPipelineOutbox :many
+SELECT id, dedup_key, task_type, payload, attempts, last_error, available_at, created_at, updated_at FROM intel_pipeline_outbox
+WHERE available_at <= now()
+ORDER BY created_at
+LIMIT $1
+`
+
+func (q *Queries) ListDueIntelPipelineOutbox(ctx context.Context, limit int32) ([]IntelPipelineOutbox, error) {
+	rows, err := q.db.Query(ctx, listDueIntelPipelineOutbox, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []IntelPipelineOutbox
+	for rows.Next() {
+		var i IntelPipelineOutbox
+		if err := rows.Scan(
+			&i.ID,
+			&i.DedupKey,
+			&i.TaskType,
+			&i.Payload,
+			&i.Attempts,
+			&i.LastError,
+			&i.AvailableAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDueIntelSources = `-- name: ListDueIntelSources :many
 SELECT id, name, domain, source_url, category, source_type, trust_level, crawl_method, crawl_frequency, crawl_frequency_mins, robots_policy, source_license, attribution_required, usage_restriction, provider_config, enabled, last_crawled_at, last_success_at, last_error_at, last_error_message, last_changed_at, consecutive_failures, created_at, updated_at, persona_id, status, proposed_by, proposed_at, approved_by, approved_at, slug, description, logo_url, follower_count, post_count, source_kind, keywords, categories, probe_report, detected_methods, last_probed_at, rejected_by, rejected_at FROM intel_sources
 WHERE enabled = true
@@ -1329,7 +1404,7 @@ func (q *Queries) ListDueIntelSources(ctx context.Context, limit int32) ([]Intel
 }
 
 const listIntelRecordsByExternalKey = `-- name: ListIntelRecordsByExternalKey :many
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE external_key = $1 ORDER BY extracted_at DESC
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records WHERE external_key = $1 ORDER BY extracted_at DESC
 `
 
 func (q *Queries) ListIntelRecordsByExternalKey(ctx context.Context, externalKey string) ([]IntelRecord, error) {
@@ -1357,6 +1432,7 @@ func (q *Queries) ListIntelRecordsByExternalKey(ctx context.Context, externalKey
 			&i.ExtractedAt,
 			&i.LastVerifiedAt,
 			&i.PromotedRecordID,
+			&i.PipelineGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -1369,7 +1445,7 @@ func (q *Queries) ListIntelRecordsByExternalKey(ctx context.Context, externalKey
 }
 
 const listIntelRecordsBySource = `-- name: ListIntelRecordsBySource :many
-SELECT ir.id, ir.source_id, ir.raw_document_id, ir.entity_type, ir.external_key, ir.extracted, ir.confidence, ir.evidence, ir.confidence_overall, ir.status, ir.freshness_score, ir.geo_space_ids, ir.extracted_at, ir.last_verified_at, ir.promoted_record_id FROM intel_records ir
+SELECT ir.id, ir.source_id, ir.raw_document_id, ir.entity_type, ir.external_key, ir.extracted, ir.confidence, ir.evidence, ir.confidence_overall, ir.status, ir.freshness_score, ir.geo_space_ids, ir.extracted_at, ir.last_verified_at, ir.promoted_record_id, ir.pipeline_generation FROM intel_records ir
 LEFT JOIN contents c ON c.id = ir.promoted_record_id AND c.deleted_at IS NULL
 LEFT JOIN content_scores cs ON cs.content_id = c.id
 WHERE ir.source_id = $1
@@ -1438,6 +1514,7 @@ func (q *Queries) ListIntelRecordsBySource(ctx context.Context, arg ListIntelRec
 			&i.ExtractedAt,
 			&i.LastVerifiedAt,
 			&i.PromotedRecordID,
+			&i.PipelineGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -1450,7 +1527,7 @@ func (q *Queries) ListIntelRecordsBySource(ctx context.Context, arg ListIntelRec
 }
 
 const listIntelRecordsByStatus = `-- name: ListIntelRecordsByStatus :many
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE entity_type = $1 AND status = $2 ORDER BY extracted_at DESC LIMIT $3 OFFSET $4
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records WHERE entity_type = $1 AND status = $2 ORDER BY extracted_at DESC LIMIT $3 OFFSET $4
 `
 
 type ListIntelRecordsByStatusParams struct {
@@ -1490,6 +1567,7 @@ func (q *Queries) ListIntelRecordsByStatus(ctx context.Context, arg ListIntelRec
 			&i.ExtractedAt,
 			&i.LastVerifiedAt,
 			&i.PromotedRecordID,
+			&i.PipelineGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -1502,7 +1580,7 @@ func (q *Queries) ListIntelRecordsByStatus(ctx context.Context, arg ListIntelRec
 }
 
 const listIntelRecordsByStatusAll = `-- name: ListIntelRecordsByStatusAll :many
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE status = $1 ORDER BY extracted_at DESC LIMIT $2 OFFSET $3
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records WHERE status = $1 ORDER BY extracted_at DESC LIMIT $2 OFFSET $3
 `
 
 type ListIntelRecordsByStatusAllParams struct {
@@ -1540,6 +1618,7 @@ func (q *Queries) ListIntelRecordsByStatusAll(ctx context.Context, arg ListIntel
 			&i.ExtractedAt,
 			&i.LastVerifiedAt,
 			&i.PromotedRecordID,
+			&i.PipelineGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -1552,7 +1631,7 @@ func (q *Queries) ListIntelRecordsByStatusAll(ctx context.Context, arg ListIntel
 }
 
 const listIntelRecordsFiltered = `-- name: ListIntelRecordsFiltered :many
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records
+SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id, pipeline_generation FROM intel_records
 WHERE status = $1
   AND ($2::text = '' OR entity_type = $2)
   AND ($3::text = '' OR external_key ILIKE '%' || $3 || '%'
@@ -1624,6 +1703,7 @@ func (q *Queries) ListIntelRecordsFiltered(ctx context.Context, arg ListIntelRec
 			&i.ExtractedAt,
 			&i.LastVerifiedAt,
 			&i.PromotedRecordID,
+			&i.PipelineGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -2809,7 +2889,19 @@ func (q *Queries) ListSourcesByRecordIDs(ctx context.Context, dollar_1 []pgtype.
 }
 
 const listStaleIntelRecords = `-- name: ListStaleIntelRecords :many
-SELECT id, source_id, raw_document_id, entity_type, external_key, extracted, confidence, evidence, confidence_overall, status, freshness_score, geo_space_ids, extracted_at, last_verified_at, promoted_record_id FROM intel_records WHERE freshness_score <= 40 AND status = 'published' LIMIT $1
+SELECT ir.id, ir.source_id, ir.raw_document_id, ir.entity_type, ir.external_key, ir.extracted, ir.confidence, ir.evidence, ir.confidence_overall, ir.status, ir.freshness_score, ir.geo_space_ids, ir.extracted_at, ir.last_verified_at, ir.promoted_record_id, ir.pipeline_generation FROM intel_records ir
+WHERE ir.freshness_score <= 40
+  AND (
+    ir.status IN ('published', 'stale')
+    OR (
+      ir.status = 'extracted'
+      AND EXISTS (
+        SELECT 1 FROM intel_projection_links l
+        WHERE l.intel_record_id = ir.id
+      )
+    )
+  )
+LIMIT $1
 `
 
 func (q *Queries) ListStaleIntelRecords(ctx context.Context, limit int32) ([]IntelRecord, error) {
@@ -2837,6 +2929,7 @@ func (q *Queries) ListStaleIntelRecords(ctx context.Context, limit int32) ([]Int
 			&i.ExtractedAt,
 			&i.LastVerifiedAt,
 			&i.PromotedRecordID,
+			&i.PipelineGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -2929,6 +3022,47 @@ func (q *Queries) ListVideoChannelSourcesDue(ctx context.Context, arg ListVideoC
 		return nil, err
 	}
 	return items, nil
+}
+
+const markIntelPipelineOutboxRetry = `-- name: MarkIntelPipelineOutboxRetry :exec
+UPDATE intel_pipeline_outbox
+SET attempts = attempts + 1,
+    last_error = $2,
+    available_at = now(),
+    updated_at = now()
+WHERE id = $1
+`
+
+type MarkIntelPipelineOutboxRetryParams struct {
+	ID        pgtype.UUID `json:"id"`
+	LastError *string     `json:"last_error"`
+}
+
+// The relay runs every minute, so availability naturally backs off to the
+// next sweep without a hardcoded per-row delay. attempts/last_error are kept
+// for operator diagnostics.
+func (q *Queries) MarkIntelPipelineOutboxRetry(ctx context.Context, arg MarkIntelPipelineOutboxRetryParams) error {
+	_, err := q.db.Exec(ctx, markIntelPipelineOutboxRetry, arg.ID, arg.LastError)
+	return err
+}
+
+const publishIntelRecord = `-- name: PublishIntelRecord :execrows
+UPDATE intel_records SET status = 'published', last_verified_at = now()
+WHERE id = $1
+  AND status IN ('extracted', 'deduped', 'auto_published', 'review_required', 'approved', 'published', 'stale')
+`
+
+// PublishIntelRecord performs the terminal editorial-publication transition.
+// Every non-terminal lifecycle state may converge here once the editorial
+// surface has genuinely published; rejected/off_topic rows are deliberately
+// excluded so a stale Studio or campaign delivery cannot revive a terminal
+// moderation decision. Already-published rows remain idempotent successes.
+func (q *Queries) PublishIntelRecord(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, publishIntelRecord, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const purgeRejectedIntelRecords = `-- name: PurgeRejectedIntelRecords :execrows
@@ -3026,6 +3160,28 @@ func (q *Queries) RejectProposedIntelSource(ctx context.Context, arg RejectPropo
 	return i, err
 }
 
+const transitionIntelRecordPromoted = `-- name: TransitionIntelRecordPromoted :execrows
+UPDATE intel_records SET promoted_record_id = $2, status = 'published' WHERE id = $1 AND status = $3
+`
+
+type TransitionIntelRecordPromotedParams struct {
+	ID               pgtype.UUID `json:"id"`
+	PromotedRecordID pgtype.UUID `json:"promoted_record_id"`
+	Status           string      `json:"status"`
+}
+
+// Conditional promotion marker write: only applies while the record is still
+// in the lifecycle state read by the promote delivery. A missed row means a
+// racing human/ingestion transition won and the promoter transaction must
+// roll back instead of clobbering it.
+func (q *Queries) TransitionIntelRecordPromoted(ctx context.Context, arg TransitionIntelRecordPromotedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, transitionIntelRecordPromoted, arg.ID, arg.PromotedRecordID, arg.Status)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const transitionIntelRecordStatus = `-- name: TransitionIntelRecordStatus :execrows
 UPDATE intel_records SET status = $2, last_verified_at = now() WHERE id = $1 AND status = $3
 `
@@ -3068,6 +3224,10 @@ func (q *Queries) UpdateIntelRecordConfidence(ctx context.Context, arg UpdateInt
 const updateIntelRecordExternalExtraction = `-- name: UpdateIntelRecordExternalExtraction :exec
 UPDATE intel_records
 SET extracted = $2,
+    pipeline_generation = CASE
+        WHEN extracted IS DISTINCT FROM $2::jsonb THEN pipeline_generation + 1
+        ELSE pipeline_generation
+    END,
     confidence_overall = $3,
     status = $4,
     last_verified_at = now()
@@ -3096,7 +3256,14 @@ func (q *Queries) UpdateIntelRecordExternalExtraction(ctx context.Context, arg U
 }
 
 const updateIntelRecordExtracted = `-- name: UpdateIntelRecordExtracted :exec
-UPDATE intel_records SET extracted = $2, last_verified_at = now() WHERE id = $1
+UPDATE intel_records
+SET extracted = $2,
+    pipeline_generation = CASE
+        WHEN extracted IS DISTINCT FROM $2::jsonb THEN pipeline_generation + 1
+        ELSE pipeline_generation
+    END,
+    last_verified_at = now()
+WHERE id = $1
 `
 
 type UpdateIntelRecordExtractedParams struct {
@@ -3114,7 +3281,7 @@ func (q *Queries) UpdateIntelRecordExtracted(ctx context.Context, arg UpdateInte
 }
 
 const updateIntelRecordFreshness = `-- name: UpdateIntelRecordFreshness :exec
-UPDATE intel_records SET freshness_score = $2, status = CASE WHEN $2 <= 40 THEN 'stale' ELSE status END WHERE id = $1
+UPDATE intel_records SET freshness_score = $2, status = CASE WHEN $2 <= 40 AND status = 'published' THEN 'stale' ELSE status END WHERE id = $1
 `
 
 type UpdateIntelRecordFreshnessParams struct {
@@ -3138,6 +3305,51 @@ type UpdateIntelRecordPromotedParams struct {
 
 func (q *Queries) UpdateIntelRecordPromoted(ctx context.Context, arg UpdateIntelRecordPromotedParams) error {
 	_, err := q.db.Exec(ctx, updateIntelRecordPromoted, arg.ID, arg.PromotedRecordID)
+	return err
+}
+
+const updateIntelRecordRecrawl = `-- name: UpdateIntelRecordRecrawl :exec
+UPDATE intel_records
+SET raw_document_id = $2,
+    extracted = $3,
+    confidence = $4,
+    evidence = $5,
+    confidence_overall = $6,
+    status = $7,
+    pipeline_generation = CASE
+        WHEN extracted IS DISTINCT FROM $3::jsonb THEN pipeline_generation + 1
+        ELSE pipeline_generation
+    END,
+    freshness_score = 100,
+    extracted_at = CASE WHEN extracted IS DISTINCT FROM $3::jsonb THEN now() ELSE extracted_at END,
+    last_verified_at = now()
+WHERE id = $1
+`
+
+type UpdateIntelRecordRecrawlParams struct {
+	ID                pgtype.UUID     `json:"id"`
+	RawDocumentID     pgtype.UUID     `json:"raw_document_id"`
+	Extracted         json.RawMessage `json:"extracted"`
+	Confidence        json.RawMessage `json:"confidence"`
+	Evidence          json.RawMessage `json:"evidence"`
+	ConfidenceOverall float32         `json:"confidence_overall"`
+	Status            string          `json:"status"`
+}
+
+// Same-natural-key re-crawl write (specs/2026-12-17-intel-pipeline-lifecycle-outbox.md):
+// refreshes provenance, extraction diagnostics, verification metadata, and
+// freshness in one row write. extracted_at moves only when the payload itself
+// changed; an identical payload is a verification event, not a new extraction.
+func (q *Queries) UpdateIntelRecordRecrawl(ctx context.Context, arg UpdateIntelRecordRecrawlParams) error {
+	_, err := q.db.Exec(ctx, updateIntelRecordRecrawl,
+		arg.ID,
+		arg.RawDocumentID,
+		arg.Extracted,
+		arg.Confidence,
+		arg.Evidence,
+		arg.ConfidenceOverall,
+		arg.Status,
+	)
 	return err
 }
 
@@ -3448,4 +3660,53 @@ func (q *Queries) UpdateIntelSourceTrustLevel(ctx context.Context, arg UpdateInt
 		&i.RejectedAt,
 	)
 	return i, err
+}
+
+const upsertIntelPipelineOutbox = `-- name: UpsertIntelPipelineOutbox :exec
+INSERT INTO intel_pipeline_outbox (dedup_key, task_type, payload)
+VALUES ($1, $2, $3)
+ON CONFLICT (dedup_key) DO UPDATE SET
+    task_type = EXCLUDED.task_type,
+    payload = EXCLUDED.payload,
+    attempts = CASE WHEN intel_pipeline_outbox.payload IS DISTINCT FROM EXCLUDED.payload THEN 0 ELSE intel_pipeline_outbox.attempts END,
+    last_error = CASE WHEN intel_pipeline_outbox.payload IS DISTINCT FROM EXCLUDED.payload THEN NULL ELSE intel_pipeline_outbox.last_error END,
+    available_at = now(),
+    updated_at = now()
+`
+
+type UpsertIntelPipelineOutboxParams struct {
+	DedupKey string          `json:"dedup_key"`
+	TaskType string          `json:"task_type"`
+	Payload  json.RawMessage `json:"payload"`
+}
+
+// Insert or refresh a durable pipeline-edge intent. The stable dedup_key
+// collapses duplicate producers while the edge is pending; once dispatched
+// the relay deletes the row so a later crawl can create a fresh generation.
+func (q *Queries) UpsertIntelPipelineOutbox(ctx context.Context, arg UpsertIntelPipelineOutboxParams) error {
+	_, err := q.db.Exec(ctx, upsertIntelPipelineOutbox, arg.DedupKey, arg.TaskType, arg.Payload)
+	return err
+}
+
+const upsertIntelProjectionLink = `-- name: UpsertIntelProjectionLink :exec
+INSERT INTO intel_projection_links (intel_record_id, entity_type, domain_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (intel_record_id) DO UPDATE SET
+    entity_type = EXCLUDED.entity_type,
+    domain_id = EXCLUDED.domain_id,
+    updated_at = now()
+`
+
+type UpsertIntelProjectionLinkParams struct {
+	IntelRecordID pgtype.UUID `json:"intel_record_id"`
+	EntityType    string      `json:"entity_type"`
+	DomainID      pgtype.UUID `json:"domain_id"`
+}
+
+// Mark that an intel record has been projected at least once. This explicit
+// link is the lifecycle marker; status='extracted' alone is ambiguous under
+// ADR-076 Approach B.
+func (q *Queries) UpsertIntelProjectionLink(ctx context.Context, arg UpsertIntelProjectionLinkParams) error {
+	_, err := q.db.Exec(ctx, upsertIntelProjectionLink, arg.IntelRecordID, arg.EntityType, arg.DomainID)
+	return err
 }

@@ -55,24 +55,31 @@ func skipIfPermanent(err error) error {
 	return err
 }
 
-// EnqueueAtprotoPublishContent fires atproto:publish_record for a
-// contents-derived feed.post — the service resolves the author's repo
-// and builds the record from the canonical row at task time (freshness
-// + eligibility + account pairing at write, not enqueue). Fire-and-
-// forget (Rule 8); a nil enqueuer is a no-op.
-func EnqueueAtprotoPublishContent(ctx context.Context, contentID pgtype.UUID) {
+// EnqueueAtprotoPublishContentE is the error-returning form of
+// EnqueueAtprotoPublishContent for pipeline edges whose retry semantics depend
+// on the fan-out enqueue actually being accepted.
+func EnqueueAtprotoPublishContentE(ctx context.Context, contentID pgtype.UUID) error {
 	if taskEnqueuer == nil {
-		return
+		return errors.New("atproto publish enqueuer not wired")
 	}
 	payload, err := json.Marshal(map[string]string{
 		"collection": "app.bsky.feed.post",
 		"content_id": contentID.String(),
 	})
 	if err != nil {
-		slog.Warn("worker: atproto publish enqueue marshal failed", "content_id", contentID.String(), "error", err)
-		return
+		return err
 	}
-	if err := taskEnqueuer.Enqueue(TypeAtprotoPublishRecord, payload); err != nil {
+
+	return taskEnqueuer.EnqueueContext(ctx, TypeAtprotoPublishRecord, payload)
+}
+
+// EnqueueAtprotoPublishContent fires atproto:publish_record for a
+// contents-derived feed.post — the service resolves the author's repo
+// and builds the record from the canonical row at task time (freshness
+// + eligibility + account pairing at write, not enqueue). Fire-and-
+// forget (Rule 8); a nil enqueuer is a no-op.
+func EnqueueAtprotoPublishContent(ctx context.Context, contentID pgtype.UUID) {
+	if err := EnqueueAtprotoPublishContentE(ctx, contentID); err != nil {
 		slog.Warn("worker: atproto publish enqueue failed", "content_id", contentID.String(), "error", err)
 	}
 }

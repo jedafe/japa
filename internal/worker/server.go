@@ -482,7 +482,7 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// Ref: japaconnect-engineering/adr/ADR-063-japa-academy-creator-economy.md (§6)
 	schedule("0 0 1 * *", TypeAcademyCalculatePeriodPayouts, 24*time.Hour)
 
-	// Intelligence System (§INTEL, ADR-112) — two cron entry points.
+	// Intelligence System (§INTEL, ADR-112) — three cron entry points.
 	// schedule_crawls runs every 15 min on the critical queue: selects due
 	// intel_source_channels and enqueues intel:fetch_channel per channel
 	// (intel-channels Phase 1 moved the scheduling unit from source to
@@ -492,6 +492,12 @@ func NewScheduler(cfg *Config) *asynq.Scheduler {
 	// at 04:30 UTC (offset from other 04:00 tasks to spread load): decays
 	// freshness scores and re-enqueues fetch_source for stale sources.
 	// Ref: docs/superpowers/specs/2026-08-12-japa-intelligence-system-design.md §4
+	//
+	// Durable intelligence pipeline edge relay — every minute. Producers also
+	// enqueue it best-effort after commit; this sweep is the crash/queue-outage
+	// recovery guarantee.
+	schedule("* * * * *", TypeIntelPipelineOutbox, 1*time.Minute)
+
 	schedule("*/15 * * * *", TypeIntelScheduleCrawls, 15*time.Minute)
 	schedule("30 4 * * *", TypeIntelRefreshFreshness, 24*time.Hour)
 	// Daily inbound-event retention sweep at 04:45 UTC (offset from the

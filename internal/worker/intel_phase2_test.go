@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hibiken/asynq"
+
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/fetcher"
 )
@@ -25,7 +27,7 @@ func TestIntelExpandManifest_FansOut(t *testing.T) {
 		Label:                "sitemap",
 		EntryUrl:             "https://example.com/sitemap.xml",
 		CrawlMethod:          "sitemap",
-		EntityTypes:          []string{"news"},
+		EntityTypes:          []string{intelEntityNews},
 		Pipeline:             "curate",
 		ProviderConfig:       []byte(`{"max_urls":10}`),
 		CrawlFrequencyMins:   1440,
@@ -57,7 +59,9 @@ func TestIntelExpandManifest_FansOut(t *testing.T) {
 		t.Fatalf("create cur raw doc: %v", err)
 	}
 
-	intelExpandManifest(t.Context(), ch, curDoc)
+	if err := intelExpandManifest(t.Context(), ch, curDoc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	tasks, err := inspector.ListPendingTasks("default")
 	if err != nil {
@@ -113,7 +117,7 @@ func TestIntelExpandManifest_SitemapIndexChildren(t *testing.T) {
 		Label:                "sitemap-index",
 		EntryUrl:             "https://example.com/sitemap_index.xml",
 		CrawlMethod:          "sitemap",
-		EntityTypes:          []string{"news"},
+		EntityTypes:          []string{intelEntityNews},
 		Pipeline:             "curate",
 		ProviderConfig:       []byte(`{}`),
 		CrawlFrequencyMins:   1440,
@@ -138,7 +142,9 @@ func TestIntelExpandManifest_SitemapIndexChildren(t *testing.T) {
 		t.Fatalf("create raw doc: %v", err)
 	}
 
-	intelExpandManifest(t.Context(), ch, doc)
+	if err := intelExpandManifest(t.Context(), ch, doc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	tasks := pendingTasks(t, inspector, TypeIntelFetchChannel)
 	if len(tasks) != 1 {
@@ -173,7 +179,7 @@ func TestIntelExpandManifest_DerivedUsesURLScopedPrev(t *testing.T) {
 		Label:                "sitemap-index",
 		EntryUrl:             "https://example.com/sitemap_index.xml",
 		CrawlMethod:          "sitemap",
-		EntityTypes:          []string{"news"},
+		EntityTypes:          []string{intelEntityNews},
 		Pipeline:             "curate",
 		ProviderConfig:       []byte(`{}`),
 		CrawlFrequencyMins:   1440,
@@ -218,7 +224,9 @@ func TestIntelExpandManifest_DerivedUsesURLScopedPrev(t *testing.T) {
 		t.Fatalf("create cur child doc: %v", err)
 	}
 
-	intelExpandManifest(t.Context(), ch, curDoc)
+	if err := intelExpandManifest(t.Context(), ch, curDoc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	if n := len(pendingTasks(t, inspector, TypeIntelFetchChannel)); n != 0 {
 		t.Fatalf("unchanged derived manifest enqueued %d fetches, want 0 (URL-scoped prev)", n)
@@ -236,7 +244,7 @@ func TestIntelExpandManifest_Cap(t *testing.T) {
 		Label:                "sitemap",
 		EntryUrl:             "https://example.com/sitemap.xml",
 		CrawlMethod:          "sitemap",
-		EntityTypes:          []string{"news"},
+		EntityTypes:          []string{intelEntityNews},
 		Pipeline:             "curate",
 		ProviderConfig:       []byte(`{"max_urls":3}`),
 		CrawlFrequencyMins:   1440,
@@ -263,7 +271,9 @@ func TestIntelExpandManifest_Cap(t *testing.T) {
 		t.Fatalf("create raw doc: %v", err)
 	}
 
-	intelExpandManifest(t.Context(), ch, doc)
+	if err := intelExpandManifest(t.Context(), ch, doc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	tasks, err := inspector.ListPendingTasks("default")
 	if err != nil {
@@ -393,4 +403,75 @@ func TestIntelSniffProposalInput(t *testing.T) {
 			t.Fatal("GET proposal must not set provider_config.body")
 		}
 	})
+}
+
+// TestIntelExpandManifest_EnqueueFailureIsRetryable proves the manifest
+// fan-out edge cannot complete with a silently dropped child fetch: when the
+// queue is unreachable the expansion returns an error (so the idempotent
+// detect_changes edge retries), and the retried expansion dispatches the
+// full changed set.
+func TestIntelExpandManifest_EnqueueFailureIsRetryable(t *testing.T) {
+	_, srcStore, store, inspector := wireIntelChannelDeps(t)
+
+	src := mkIntelTestSource(t, srcStore, "manifest-retry-src", nil)
+
+	ch, err := srcStore.CreateChannel(t.Context(), gen.CreateIntelSourceChannelParams{
+		SourceID:             src.ID,
+		Label:                "sitemap",
+		EntryUrl:             "https://example.com/sitemap.xml",
+		CrawlMethod:          "sitemap",
+		EntityTypes:          []string{intelEntityNews},
+		Pipeline:             "curate",
+		ProviderConfig:       []byte(`{"max_urls":10}`),
+		CrawlFrequencyMins:   1440,
+		Enabled:              true,
+		Origin:               "probe",
+		RelevanceMode:        "filtered",
+		RelevanceTopics:      []string{},
+		RelevanceUrlPatterns: []string{},
+	})
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	prevBody := []byte("https://example.com/a\t2024-01-01\n")
+	curBody := []byte("https://example.com/a\t2024-01-01\nhttps://example.com/b\t2024-03-01\n")
+
+	if _, err := store.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID: src.ID, Url: ch.EntryUrl, HttpStatus: 200, HttpHeaders: []byte("{}"),
+		ContentType: strPtr(fetcher.ManifestContentType), Body: prevBody, ContentHash: "retry-hash-prev", ChannelID: ch.ID,
+	}); err != nil {
+		t.Fatalf("create prev raw doc: %v", err)
+	}
+
+	curDoc, err := store.CreateIntelRawDocument(t.Context(), gen.CreateIntelRawDocumentParams{
+		SourceID: src.ID, Url: ch.EntryUrl, HttpStatus: 200, HttpHeaders: []byte("{}"),
+		ContentType: strPtr(fetcher.ManifestContentType), Body: curBody, ContentHash: "retry-hash-cur", ChannelID: ch.ID,
+	})
+	if err != nil {
+		t.Fatalf("create cur raw doc: %v", err)
+	}
+
+	oldClient := intelAsynqClient
+	unreachableClient := asynq.NewClient(asynq.RedisClientOpt{Addr: intelTestUnreachableRedisAddr})
+	intelAsynqClient = unreachableClient
+
+	if err := intelExpandManifest(t.Context(), ch, curDoc); err == nil {
+		t.Fatal("expand manifest with unreachable queue = nil error, want retryable failure")
+	}
+
+	intelAsynqClient = oldClient
+	_ = unreachableClient.Close()
+
+	if n := len(pendingTasks(t, inspector, TypeIntelFetchChannel)); n != 0 {
+		t.Fatalf("child fetches after failed fan-out = %d, want 0", n)
+	}
+
+	if err := intelExpandManifest(t.Context(), ch, curDoc); err != nil {
+		t.Fatalf("retried expand manifest: %v", err)
+	}
+
+	if n := len(pendingTasks(t, inspector, TypeIntelFetchChannel)); n != 1 {
+		t.Fatalf("child fetches after retried fan-out = %d, want 1 (new /b)", n)
+	}
 }

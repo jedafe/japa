@@ -16,8 +16,12 @@ package promoter
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/db/gen"
 )
 
 // Promoter maps an intel_record to a domain-specific row.
@@ -68,9 +72,101 @@ var ErrRouteToReview = errors.New("route to review")
 
 // Lifecycle/status constants shared by the domain promoters.
 const (
+	statusExtracted         = "extracted"
+	statusDeduped           = "deduped"
+	statusAutoPublished     = "auto_published"
+	statusApproved          = "approved"
 	statusPublished         = "published"
+	statusStale             = "stale"
+	statusReviewRequired    = "review_required"
+	statusRejected          = "rejected"
+	statusOffTopic          = "off_topic"
 	overrideSourceEditorial = "editorial"
 	overrideSourceIngestion = "ingestion"
 	fieldTitle              = "title"
 	noteAutoRecrawl         = "automatic re-crawl update"
 )
+
+// ensurePromotableIntelRecord repeats the worker's lifecycle admission check
+// at the moment the promoter loads the row. The gap between those two reads
+// is small but real; without this check a concurrent review_required or
+// terminal transition could become the status snapshot used by the
+// conditional write below and be overwritten by a stale promote delivery.
+func ensurePromotableIntelRecord(record gen.IntelRecord) error {
+	switch record.Status {
+	case statusExtracted, statusDeduped, statusAutoPublished, statusApproved, statusPublished, statusStale:
+		return nil
+	default:
+		return fmt.Errorf("%w: status %q is not promotable", errIntelPromoteStateChanged, record.Status)
+	}
+}
+
+// intelPostProjectionStatus is the lifecycle status a projection-table
+// promoter may write after a successful projection. Machine input states move
+// to extracted — ADR-076's "projected, awaiting Studio editorial" state — but
+// an already published or freshness-decayed publication must never be dragged
+// backwards by automation. Stale verification converges back to published.
+func intelPostProjectionStatus(status string) string {
+	if status == statusPublished || status == statusStale {
+		return statusPublished
+	}
+
+	return statusExtracted
+}
+
+// intelStatusTransitioner is the conditional status-transition surface every
+// transactional promoter store must expose. It lets a promoter serialize its
+// final lifecycle write against the record snapshot that admitted the promote
+// task without depending on the concrete stores package.
+type intelStatusTransitioner interface {
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
+}
+
+// errIntelPromoteStateChanged means another lifecycle transition won while
+// the promoter was writing. Returning it inside the promoter transaction
+// rolls the projection write back rather than letting a stale delivery erase
+// human review or terminal routing.
+var errIntelPromoteStateChanged = errors.New("promoter: intel record state changed")
+
+// transitionIntelRecordForPromotion moves the record snapshot that admitted
+// this promote delivery into its post-projection status. A missed conditional
+// transition is an error, not a silent no-op, because the promoter transaction
+// must roll back rather than leave projection output coupled to a lifecycle
+// state the row no longer owns.
+func transitionIntelRecordForPromotion(ctx context.Context, tx intelStatusTransitioner, record gen.IntelRecord, target string) error {
+	transitioned, err := tx.TransitionIntelRecordStatus(ctx, record.ID, record.Status, target)
+	if err != nil {
+		return err
+	}
+
+	if !transitioned {
+		return fmt.Errorf("%w: status %q no longer %q", errIntelPromoteStateChanged, target, record.Status)
+	}
+
+	return nil
+}
+
+// intelPromotedTransitioner is the conditional promoted-marker surface used
+// by content-backed promoters. Like the status transition above, a missed
+// row must roll back the promoter transaction.
+type intelPromotedTransitioner interface {
+	TransitionIntelRecordPromoted(ctx context.Context, id, promotedRecordID pgtype.UUID, from string) (bool, error)
+}
+
+// transitionIntelRecordPromotedForPromotion atomically guards and writes the
+// published promotion marker against the record snapshot that admitted this
+// delivery. Unlike a guard followed by an unconditional write, the single
+// conditional UPDATE both owns the row lock and performs the final state
+// change, so no interleaving transition can be overwritten.
+func transitionIntelRecordPromotedForPromotion(ctx context.Context, tx intelPromotedTransitioner, record gen.IntelRecord, promotedRecordID pgtype.UUID) error {
+	transitioned, err := tx.TransitionIntelRecordPromoted(ctx, record.ID, promotedRecordID, record.Status)
+	if err != nil {
+		return err
+	}
+
+	if !transitioned {
+		return fmt.Errorf("%w: published no longer %q", errIntelPromoteStateChanged, record.Status)
+	}
+
+	return nil
+}

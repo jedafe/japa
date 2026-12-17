@@ -12,6 +12,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -44,26 +45,31 @@ func RegisterRAGIndexer(r RAGIndexer) {
 	ragIndexer = r
 }
 
-// EnqueueContentEmbedding enqueues the content:generate_embedding task so a
-// content row is (re-)embedded and its scope metadata refreshed — §69
-// scoped-retrieval amendment: every publish transition must re-index, not
-// just those that flow through the HTTP update handler. Fire-and-forget:
-// errors are logged but never propagated; a nil enqueuer is a no-op.
-func EnqueueContentEmbedding(ctx context.Context, contentID pgtype.UUID) {
+// EnqueueContentEmbeddingE is the error-returning form of
+// EnqueueContentEmbedding for pipeline edges whose retry semantics depend on
+// the fan-out enqueue actually being accepted.
+func EnqueueContentEmbeddingE(ctx context.Context, contentID pgtype.UUID) error {
 	if taskEnqueuer == nil {
-		return
+		return errors.New("content embedding enqueuer not wired")
 	}
 
 	payload, err := json.Marshal(map[string]string{
 		"content_id": contentID.String(),
 	})
 	if err != nil {
-		slog.Warn("worker: RAG enqueue marshal failed",
-			"content_id", contentID.String(), "error", err)
-		return
+		return err
 	}
 
-	if err := taskEnqueuer.Enqueue(TypeAIGenerateContentEmbedding, payload); err != nil {
+	return taskEnqueuer.EnqueueContext(ctx, TypeAIGenerateContentEmbedding, payload)
+}
+
+// EnqueueContentEmbedding enqueues the content:generate_embedding task so a
+// content row is (re-)embedded and its scope metadata refreshed — §69
+// scoped-retrieval amendment: every publish transition must re-index, not
+// just those that flow through the HTTP update handler. Fire-and-forget:
+// errors are logged but never propagated; a nil enqueuer is a no-op.
+func EnqueueContentEmbedding(ctx context.Context, contentID pgtype.UUID) {
+	if err := EnqueueContentEmbeddingE(ctx, contentID); err != nil {
 		slog.Warn("worker: RAG embed enqueue failed",
 			"content_id", contentID.String(), "error", err)
 	}

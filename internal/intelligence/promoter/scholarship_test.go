@@ -17,6 +17,24 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 )
 
+// Shared fixture literals for the scholarship promoter tests.
+const (
+	testEntityScholarship        = "scholarship"
+	testSourceTypeOfficial       = "official"
+	testSummaryFixture           = "A summary."
+	testDeadlineFixture          = "2027-06-15"
+	testDeadlineFixtureLate      = "2027-10-15"
+	testApplicationURLField      = "application_url"
+	testDescriptionSummaryField  = "description_summary"
+	testDeadlineField            = "deadline"
+	testCountryField             = "country"
+	testUniversityField          = "university"
+	testApplyURLFixture          = "https://example.org/apply"
+	testNewScholarshipTitle      = "New Scholarship"
+	testMEXTUpdatedTitle         = "MEXT Scholarship 2027 (Updated)"
+	testReviewedScholarshipTitle = "Reviewed Scholarship"
+)
+
 // mockStore is an in-memory implementation of the promoter Store interface.
 // It records every call so tests can assert on the exact write sequence.
 type mockStore struct {
@@ -27,6 +45,7 @@ type mockStore struct {
 	hasExisting    bool
 	countrySpaceID pgtype.UUID // BUG-005: country space id returned by GetCountrySpace
 	contentReturn  *gen.GetContentByIDRow
+	lockedRecord   *gen.IntelRecord
 
 	// failure injection
 	failCreateContent     bool
@@ -39,6 +58,7 @@ type mockStore struct {
 	createScholarshipCalls []gen.CreateScholarshipParams
 	updateScholarshipCalls []gen.UpdateScholarshipParams
 	reviewLogCalls         []gen.CreateIntelReviewLogParams
+	reviewLogs             []gen.IntelReviewLog
 	statusCalls            []gen.UpdateIntelRecordStatusParams
 	promotedCalls          []gen.UpdateIntelRecordPromotedParams
 	createContentCalls     []gen.CreateContentParams
@@ -50,7 +70,20 @@ type mockStore struct {
 }
 
 func (m *mockStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = statusExtracted
+	}
+
+	return record, nil
+}
+
+func (m *mockStore) GetIntelRecordForUpdate(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error) {
+	if m.lockedRecord != nil {
+		return *m.lockedRecord, nil
+	}
+
+	return m.GetIntelRecord(ctx, id)
 }
 
 func (m *mockStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
@@ -174,14 +207,31 @@ func (m *mockStore) CreateIntelReviewLog(_ context.Context, arg gen.CreateIntelR
 	return nil
 }
 
+func (m *mockStore) ListIntelReviewLog(_ context.Context, _ pgtype.UUID) ([]gen.IntelReviewLog, error) {
+	return m.reviewLogs, nil
+}
+
 func (m *mockStore) UpdateIntelRecordStatus(_ context.Context, arg gen.UpdateIntelRecordStatusParams) error {
 	m.statusCalls = append(m.statusCalls, arg)
+
 	return nil
+}
+
+func (m *mockStore) TransitionIntelRecordStatus(_ context.Context, id pgtype.UUID, _, to string) (bool, error) {
+	m.statusCalls = append(m.statusCalls, gen.UpdateIntelRecordStatusParams{ID: id, Status: to})
+
+	return true, nil
 }
 
 func (m *mockStore) UpdateIntelRecordPromoted(_ context.Context, arg gen.UpdateIntelRecordPromotedParams) error {
 	m.promotedCalls = append(m.promotedCalls, arg)
 	return nil
+}
+
+func (m *mockStore) TransitionIntelRecordPromoted(_ context.Context, id, promotedRecordID pgtype.UUID, _ string) (bool, error) {
+	m.promotedCalls = append(m.promotedCalls, gen.UpdateIntelRecordPromotedParams{ID: id, PromotedRecordID: promotedRecordID})
+
+	return true, nil
 }
 
 // WithTx runs fn with the mock itself as the TxStore. The mock has no real
@@ -218,6 +268,133 @@ func extractionJSON(t *testing.T, ext extractor.Extraction) []byte {
 // TestScholarshipPromoter_CreatePathAutoPublishesTrusted verifies that a
 // high-confidence, trusted scholarship creates a published contents guide and
 // links it through scholarships.guide_id.
+
+func TestEnsurePromotableIntelRecordRejectsHumanAndTerminalStates(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []string{statusExtracted, "deduped", "auto_published", "approved", "published", "stale"} {
+		if err := ensurePromotableIntelRecord(gen.IntelRecord{Status: status}); err != nil {
+			t.Errorf("status %q rejected: %v", status, err)
+		}
+	}
+
+	for _, status := range []string{statusReviewRequired, "rejected", "off_topic", ""} {
+		if err := ensurePromotableIntelRecord(gen.IntelRecord{Status: status}); err == nil {
+			t.Errorf("status %q accepted, want lifecycle refusal", status)
+		}
+	}
+}
+
+func TestIntelPostProjectionStatusPreservesEditorialPublication(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []string{statusExtracted, "deduped", "auto_published", "approved"} {
+		if got := intelPostProjectionStatus(status); got != statusExtracted {
+			t.Errorf("intelPostProjectionStatus(%q) = %q, want extracted", status, got)
+		}
+	}
+
+	for _, status := range []string{"published", "stale"} {
+		if got := intelPostProjectionStatus(status); got != statusPublished {
+			t.Errorf("intelPostProjectionStatus(%q) = %q, want published", status, got)
+		}
+	}
+}
+
+func TestScholarshipPromoter_ApprovedStatusPublishesWithoutReviewerPayload(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	ext := extractor.Extraction{
+		fieldTitle:                  {Value: "Approved Scholarship"},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testDeadlineField:           {Value: testDeadlineFixture},
+		testApplicationURLField:     {Value: testApplyURLFixture},
+	}
+
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        testEntityScholarship,
+			Status:            statusApproved,
+			ConfidenceOverall: 0.2, // below machine threshold; approval remains authoritative
+			Extracted:         extractionJSON(t, ext),
+		},
+		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/approved", SourceType: testSourceTypeOfficial, TrustLevel: 3},
+		hasExisting: false,
+	}
+
+	res, err := newTestPromoter(store).Promote(t.Context(), uuid.UUID(recordID.Bytes))
+	if err != nil {
+		t.Fatalf("Promote returned error: %v", err)
+	}
+
+	if res.ContentID == uuid.Nil {
+		t.Fatal("approved scholarship did not create a published guide")
+	}
+
+	if len(store.promotedCalls) != 1 {
+		t.Fatalf("promoted calls = %d, want 1", len(store.promotedCalls))
+	}
+
+	for _, call := range store.statusCalls {
+		if call.Status == statusReviewRequired {
+			t.Fatal("approved scholarship was pulled back into review_required")
+		}
+	}
+}
+
+func TestScholarshipPromoter_CreatePathSeedsOverridesFromReviewEdits(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        testEntityScholarship,
+			Status:            statusApproved,
+			ConfidenceOverall: 0.2,
+			Extracted: extractionJSON(t, extractor.Extraction{
+				fieldTitle:        {Value: "Approved Scholarship"},
+				testDeadlineField: {Value: testDeadlineFixtureLate},
+			}),
+		},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/approved", SourceType: testSourceTypeOfficial, TrustLevel: 3},
+		reviewLogs: []gen.IntelReviewLog{
+			{Action: "edit", FieldChanges: []byte(`{"deadline":"2027-12-31"}`)},
+		},
+		hasExisting: false,
+	}
+
+	if _, err := newTestPromoter(store).Promote(t.Context(), uuid.UUID(recordID.Bytes)); err != nil {
+		t.Fatalf("Promote returned error: %v", err)
+	}
+
+	if len(store.createScholarshipCalls) != 1 {
+		t.Fatalf("create scholarship calls = %d, want 1", len(store.createScholarshipCalls))
+	}
+
+	var overrides map[string]string
+	if err := json.Unmarshal(store.createScholarshipCalls[0].EditorialOverrides, &overrides); err != nil {
+		t.Fatalf("decode seeded editorial overrides: %v", err)
+	}
+
+	if overrides[testDeadlineField] != "2027-12-31" {
+		t.Fatalf("seeded deadline override = %q, want reviewer-corrected date", overrides[testDeadlineField])
+	}
+
+	createdDeadline := store.createScholarshipCalls[0].Deadline
+	if !createdDeadline.Valid || createdDeadline.Time.Format("2006-01-02") != "2027-12-31" {
+		t.Fatalf("created deadline = %v, want reviewer override 2027-12-31", createdDeadline.Time)
+	}
+}
+
 func TestScholarshipPromoter_CreatePathAutoPublishesTrusted(t *testing.T) {
 	t.Parallel()
 
@@ -225,26 +402,26 @@ func TestScholarshipPromoter_CreatePathAutoPublishesTrusted(t *testing.T) {
 	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":               {Value: "New Scholarship"},
-		"description_summary": {Value: "A summary."},
-		"country":             {Value: []any{"US"}},
-		"deadline":            {Value: "2027-06-15"},
-		"university":          {Value: "Top University"},
-		"degree_level":        {Value: "Bachelor"},
-		"funding":             {Value: map[string]any{"amount": "full"}},
-		"eligible_countries":  {Value: []any{"US", "CA"}},
-		"application_url":     {Value: "https://example.org/apply"},
+		fieldTitle:                  {Value: testNewScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: testDeadlineFixture},
+		testUniversityField:         {Value: "Top University"},
+		"degree_level":              {Value: "Bachelor"},
+		"funding":                   {Value: map[string]any{"amount": "full"}},
+		"eligible_countries":        {Value: []any{"US", "CA"}},
+		testApplicationURLField:     {Value: testApplyURLFixture},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted:         extractionJSON(t, ext),
 		},
-		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: "official", TrustLevel: 1},
+		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: testSourceTypeOfficial, TrustLevel: 1},
 		hasExisting: false,
 	}
 
@@ -272,7 +449,7 @@ func TestScholarshipPromoter_CreatePathAutoPublishesTrusted(t *testing.T) {
 		t.Errorf("content_type = %q, want %q", c.ContentType, "guide")
 	}
 
-	if c.GuideCategory == nil || *c.GuideCategory != "scholarship" {
+	if c.GuideCategory == nil || *c.GuideCategory != testEntityScholarship {
 		t.Errorf("guide_category = %v, want scholarship", c.GuideCategory)
 	}
 
@@ -333,21 +510,21 @@ func TestScholarshipPromoter_CreatePathRoutesToReview(t *testing.T) {
 	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":               {Value: "New Scholarship"},
-		"description_summary": {Value: "A summary."},
-		"country":             {Value: []any{"US"}},
-		"deadline":            {Value: "2027-06-15"},
+		fieldTitle:                  {Value: testNewScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: testDeadlineFixture},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.60,
 			Extracted:         extractionJSON(t, ext),
 		},
-		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: "official", TrustLevel: 2},
+		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: testSourceTypeOfficial, TrustLevel: 2},
 		hasExisting: false,
 	}
 
@@ -403,8 +580,8 @@ func TestScholarshipPromoter_CreatePathRoutesToReview(t *testing.T) {
 		t.Fatalf("expected 1 UpdateIntelRecordStatus call, got %d", len(store.statusCalls))
 	}
 
-	if store.statusCalls[0].Status != "review_required" {
-		t.Errorf("status = %q, want %q", store.statusCalls[0].Status, "review_required")
+	if store.statusCalls[0].Status != statusReviewRequired {
+		t.Errorf("status = %q, want %q", store.statusCalls[0].Status, statusReviewRequired)
 	}
 
 	if len(store.promotedCalls) != 0 {
@@ -422,21 +599,21 @@ func TestScholarshipPromoter_CreatePathRollsBackOnContentFailure(t *testing.T) {
 	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":               {Value: "New Scholarship"},
-		"description_summary": {Value: "A summary."},
-		"country":             {Value: []any{"US"}},
-		"deadline":            {Value: "2027-06-15"},
+		fieldTitle:                  {Value: testNewScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: testDeadlineFixture},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted:         extractionJSON(t, ext),
 		},
-		source:            gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: "official", TrustLevel: 1},
+		source:            gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: testSourceTypeOfficial, TrustLevel: 1},
 		hasExisting:       false,
 		failCreateContent: true,
 	}
@@ -463,7 +640,7 @@ func TestScholarshipPromoter_CreatePathRollsBackOnContentFailure(t *testing.T) {
 // TestScholarshipPromoter_UpdateRespectsEditorialOverrides is THE critical
 // regression guard for the editorial-override-respect invariant.
 //
-// Setup: an existing scholarship has editorial_overrides = {"deadline": ...}
+// Setup: an existing scholarship has editorial_overrides = {testDeadlineField: ...}
 // and a human-edited deadline of 2027-12-31. A re-crawl produces a new
 // extraction with deadline = 2027-10-15 and a changed title.
 //
@@ -481,28 +658,28 @@ func TestScholarshipPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 	// Human-edited deadline that must survive the re-crawl.
 	humanDeadline := mustDate(t, "2027-12-31")
 	// New deadline from the re-crawl that must be discarded.
-	newExtractionDeadline := "2027-10-15"
+	newExtractionDeadline := testDeadlineFixtureLate
 
 	// New extraction: deadline changed AND title changed.
 	newExt := extractor.Extraction{
-		"title":               {Value: "MEXT Scholarship 2027 (Updated)"},
-		"description_summary": {Value: "Updated summary."},
-		"country":             {Value: []any{"JP"}},
-		"deadline":            {Value: newExtractionDeadline},
+		fieldTitle:                  {Value: testMEXTUpdatedTitle},
+		testDescriptionSummaryField: {Value: "Updated summary."},
+		testCountryField:            {Value: []any{"JP"}},
+		testDeadlineField:           {Value: newExtractionDeadline},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted:         extractionJSON(t, newExt),
 		},
 		source: gen.IntelSource{
 			ID:         sourceID,
 			SourceUrl:  "https://example.org/mext-2027",
-			SourceType: "official",
+			SourceType: testSourceTypeOfficial,
 			TrustLevel: 5,
 		},
 		existing: gen.Scholarship{
@@ -561,7 +738,7 @@ func TestScholarshipPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 	}
 
 	// The title WAS updated because it is not under editorial override.
-	wantTitle := "MEXT Scholarship 2027 (Updated)"
+	wantTitle := testMEXTUpdatedTitle
 	if upd.Title != wantTitle {
 		t.Errorf("title after update = %q, want %q (non-overridden field should update)",
 			upd.Title, wantTitle)
@@ -587,13 +764,13 @@ func TestScholarshipPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 	}
 
 	// ChangedFields reports title but NOT deadline.
-	if !contains(res.ChangedFields, "title") {
-		t.Errorf("ChangedFields = %v, want to contain %q", res.ChangedFields, "title")
+	if !contains(res.ChangedFields, fieldTitle) {
+		t.Errorf("ChangedFields = %v, want to contain %q", res.ChangedFields, fieldTitle)
 	}
 
-	if contains(res.ChangedFields, "deadline") {
+	if contains(res.ChangedFields, testDeadlineField) {
 		t.Errorf("ChangedFields = %v, must NOT contain %q (deadline is overridden)",
-			res.ChangedFields, "deadline")
+			res.ChangedFields, testDeadlineField)
 	}
 
 	// Exactly one auto_update review log entry, and its field_changes must
@@ -613,7 +790,7 @@ func TestScholarshipPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 	}
 
 	for _, c := range changes {
-		if c.Field == "deadline" {
+		if c.Field == testDeadlineField {
 			t.Errorf("field_changes must not record deadline (it is overridden); got %+v", c)
 		}
 	}
@@ -621,7 +798,7 @@ func TestScholarshipPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 	foundTitle := false
 
 	for _, c := range changes {
-		if c.Field == "title" {
+		if c.Field == fieldTitle {
 			foundTitle = true
 		}
 	}
@@ -633,6 +810,109 @@ func TestScholarshipPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 	// No create-scholarship call on the update path.
 	if len(store.createScholarshipCalls) != 0 {
 		t.Errorf("update path must not create scholarships; got %d", len(store.createScholarshipCalls))
+	}
+}
+
+func TestScholarshipPromoter_UpdateAbortsWhenIngestionAdvances(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	scholarshipID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	record := gen.IntelRecord{
+		ID:                 recordID,
+		SourceID:           sourceID,
+		EntityType:         testEntityScholarship,
+		Status:             statusExtracted,
+		ConfidenceOverall:  0.92,
+		PipelineGeneration: 1,
+		Extracted: extractionJSON(t, extractor.Extraction{
+			fieldTitle: {Value: testMEXTUpdatedTitle},
+		}),
+	}
+	advanced := record
+	advanced.PipelineGeneration = 2
+
+	store := &mockStore{
+		record:       record,
+		lockedRecord: &advanced,
+		source:       gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/mext-2027", SourceType: testSourceTypeOfficial, TrustLevel: 1},
+		existing: gen.Scholarship{
+			ID:            scholarshipID,
+			IntelRecordID: recordID,
+			Title:         "MEXT Scholarship 2027",
+		},
+		hasExisting: true,
+	}
+
+	_, err := newTestPromoter(store).Promote(t.Context(), uuid.UUID(recordID.Bytes))
+	if !errors.Is(err, errIntelPromoteStateChanged) {
+		t.Fatalf("Promote error = %v, want errIntelPromoteStateChanged", err)
+	}
+
+	if len(store.updateScholarshipCalls) != 0 {
+		t.Fatalf("stale generation wrote scholarship updates: %d", len(store.updateScholarshipCalls))
+	}
+}
+
+// TestScholarshipPromoter_UpdateAppliesOverrideValueToStaleColumn pins the
+// post-review-edit correction contract: the value stored in
+// editorial_overrides is authoritative even when the projection column still
+// carries the older machine value. Merely skipping the re-crawled field would
+// preserve the stale column forever.
+func TestScholarshipPromoter_UpdateAppliesOverrideValueToStaleColumn(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	scholarshipID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	staleColumnDeadline := mustDate(t, "2027-11-01")
+	humanOverrideDeadline := mustDate(t, "2027-12-31")
+
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        testEntityScholarship,
+			ConfidenceOverall: 0.92,
+			Extracted: extractionJSON(t, extractor.Extraction{
+				fieldTitle:        {Value: "MEXT Scholarship 2027"},
+				testDeadlineField: {Value: testDeadlineFixtureLate},
+			}),
+		},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/mext-2027", SourceType: testSourceTypeOfficial, TrustLevel: 1},
+		existing: gen.Scholarship{
+			ID:                 scholarshipID,
+			IntelRecordID:      recordID,
+			Title:              "MEXT Scholarship 2027",
+			Deadline:           staleColumnDeadline,
+			EditorialOverrides: []byte(`{"deadline":"2027-12-31"}`),
+		},
+		hasExisting: true,
+	}
+
+	res, err := newTestPromoter(store).Promote(t.Context(), uuid.UUID(recordID.Bytes))
+	if err != nil {
+		t.Fatalf("Promote returned error: %v", err)
+	}
+
+	if res.Action != ActionUpdated {
+		t.Fatalf("Action = %q, want %q", res.Action, ActionUpdated)
+	}
+
+	if len(store.updateScholarshipCalls) != 1 {
+		t.Fatalf("expected 1 UpdateScholarship call, got %d", len(store.updateScholarshipCalls))
+	}
+
+	upd := store.updateScholarshipCalls[0]
+	if !upd.Deadline.Valid || !upd.Deadline.Time.Equal(humanOverrideDeadline.Time) {
+		t.Fatalf("deadline after update = %v, want editorial override %v", dateStr(upd.Deadline), dateStr(humanOverrideDeadline))
+	}
+
+	if !contains(res.ChangedFields, testDeadlineField) {
+		t.Errorf("ChangedFields = %v, want deadline", res.ChangedFields)
 	}
 }
 
@@ -649,24 +929,24 @@ func TestScholarshipPromoter_UpdatePreservesContentBodyOverride(t *testing.T) {
 
 	humanDescription := "Human-edited description."
 	newExt := extractor.Extraction{
-		"title":               {Value: "MEXT Scholarship 2027 (Updated)"},
-		"description_summary": {Value: "Crawled description."},
-		"country":             {Value: []any{"JP"}},
-		"deadline":            {Value: "2027-10-15"},
+		fieldTitle:                  {Value: testMEXTUpdatedTitle},
+		testDescriptionSummaryField: {Value: "Crawled description."},
+		testCountryField:            {Value: []any{"JP"}},
+		testDeadlineField:           {Value: testDeadlineFixtureLate},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted:         extractionJSON(t, newExt),
 		},
 		source: gen.IntelSource{
 			ID:         sourceID,
 			SourceUrl:  "https://example.org/mext-2027",
-			SourceType: "official",
+			SourceType: testSourceTypeOfficial,
 			TrustLevel: 1,
 		},
 		existing: gen.Scholarship{
@@ -676,7 +956,7 @@ func TestScholarshipPromoter_UpdatePreservesContentBodyOverride(t *testing.T) {
 			Title:              "MEXT Scholarship 2027",
 			Description:        &humanDescription,
 			Country:            "JP",
-			Deadline:           mustDate(t, "2027-10-15"),
+			Deadline:           mustDate(t, testDeadlineFixtureLate),
 			EditorialOverrides: []byte(`{"description":"Human-edited description."}`),
 			FreshnessScore:     40,
 			OverrideSource:     "editorial",
@@ -727,26 +1007,26 @@ func TestScholarshipPromoter_ApproveReviewPublishesStub(t *testing.T) {
 	stubID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":               {Value: "Reviewed Scholarship"},
-		"description_summary": {Value: "A summary."},
-		"country":             {Value: []any{"US"}},
-		"deadline":            {Value: "2027-08-01"},
+		fieldTitle:                  {Value: testReviewedScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: "2027-08-01"},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.40,
 			Extracted:         extractionJSON(t, ext),
 		},
-		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/review", SourceType: "official", TrustLevel: 2},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/review", SourceType: testSourceTypeOfficial, TrustLevel: 2},
 		existing: gen.Scholarship{
 			ID:                 scholarshipID,
 			IntelRecordID:      recordID,
 			GuideID:            stubID,
-			Title:              "Reviewed Scholarship",
+			Title:              testReviewedScholarshipTitle,
 			Country:            "US",
 			Deadline:           mustDate(t, "2027-08-01"),
 			VerificationStatus: "needs_review",
@@ -756,7 +1036,7 @@ func TestScholarshipPromoter_ApproveReviewPublishesStub(t *testing.T) {
 		contentReturn: &gen.GetContentByIDRow{
 			ID:         stubID,
 			AuthorID:   pgtype.UUID{Bytes: uuid.New(), Valid: true},
-			Title:      "Reviewed Scholarship",
+			Title:      testReviewedScholarshipTitle,
 			Slug:       "reviewed-scholarship",
 			Body:       "stub body",
 			Status:     "draft",
@@ -825,25 +1105,25 @@ func TestScholarshipPromoter_ApproveReviewCreatesContent(t *testing.T) {
 	scholarshipID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":               {Value: "Reviewed Scholarship"},
-		"description_summary": {Value: "A summary."},
-		"country":             {Value: []any{"US"}},
-		"deadline":            {Value: "2027-08-01"},
+		fieldTitle:                  {Value: testReviewedScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: "2027-08-01"},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.40,
 			Extracted:         extractionJSON(t, ext),
 		},
-		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/review", SourceType: "official", TrustLevel: 2},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/review", SourceType: testSourceTypeOfficial, TrustLevel: 2},
 		existing: gen.Scholarship{
 			ID:                 scholarshipID,
 			IntelRecordID:      recordID,
-			Title:              "Reviewed Scholarship",
+			Title:              testReviewedScholarshipTitle,
 			Country:            "US",
 			Deadline:           mustDate(t, "2027-08-01"),
 			VerificationStatus: "needs_review",
@@ -913,19 +1193,19 @@ func TestScholarshipPromoter_NoChangeBumpsFreshness(t *testing.T) {
 	scholarshipID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":    {Value: "Monbukagakusho Scholarship"},
-		"country":  {Value: []any{"JP"}},
-		"deadline": {Value: "2027-09-01"},
+		fieldTitle:        {Value: "Monbukagakusho Scholarship"},
+		testCountryField:  {Value: []any{"JP"}},
+		testDeadlineField: {Value: "2027-09-01"},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:         recordID,
 			SourceID:   sourceID,
-			EntityType: "scholarship",
+			EntityType: testEntityScholarship,
 			Extracted:  extractionJSON(t, ext),
 		},
-		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/m", SourceType: "official", TrustLevel: 4},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/m", SourceType: testSourceTypeOfficial, TrustLevel: 4},
 		existing: gen.Scholarship{
 			ID:                 scholarshipID,
 			IntelRecordID:      recordID,
@@ -978,16 +1258,16 @@ func TestScholarshipPromoter_RequiresThresholds(t *testing.T) {
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted: extractionJSON(t, extractor.Extraction{
-				"title": {Value: "Thriving Scholar"},
+				fieldTitle: {Value: "Thriving Scholar"},
 			}),
 		},
 		source: gen.IntelSource{
 			ID:         sourceID,
 			SourceUrl:  "https://example.org/r",
-			SourceType: "official",
+			SourceType: testSourceTypeOfficial,
 			TrustLevel: 1,
 		},
 		hasExisting: false,
@@ -1029,29 +1309,29 @@ func TestScholarshipPromoter_CreatePathGeneratesUniqueSlug(t *testing.T) {
 	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	ext := extractor.Extraction{
-		"title":               {Value: "New Scholarship"},
-		"description_summary": {Value: "A summary."},
-		"country":             {Value: []any{"US"}},
-		"deadline":            {Value: "2027-06-15"},
-		"university":          {Value: "Top University"},
-		"degree_level":        {Value: "Bachelor"},
-		"funding":             {Value: map[string]any{"amount": "full"}},
-		"eligible_countries":  {Value: []any{"US", "CA"}},
-		"application_url":     {Value: "https://example.org/apply"},
+		fieldTitle:                  {Value: testNewScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: testDeadlineFixture},
+		testUniversityField:         {Value: "Top University"},
+		"degree_level":              {Value: "Bachelor"},
+		"funding":                   {Value: map[string]any{"amount": "full"}},
+		"eligible_countries":        {Value: []any{"US", "CA"}},
+		testApplicationURLField:     {Value: testApplyURLFixture},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted:         extractionJSON(t, ext),
 		},
 		source: gen.IntelSource{
 			ID:         sourceID,
 			SourceUrl:  "https://example.org/r",
-			SourceType: "official",
+			SourceType: testSourceTypeOfficial,
 			TrustLevel: 2,
 		},
 		contentBySlug: map[string]gen.GetContentBySlugRow{
@@ -1091,7 +1371,7 @@ func TestScholarshipPromoter_UpdateDoesNotEraseMissingFields(t *testing.T) {
 	guideID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	existingDesc := "Original description"
-	existingURL := "https://example.org/apply"
+	existingURL := testApplyURLFixture
 	existing := gen.Scholarship{
 		ID:                 recordID,
 		IntelRecordID:      recordID,
@@ -1100,7 +1380,7 @@ func TestScholarshipPromoter_UpdateDoesNotEraseMissingFields(t *testing.T) {
 		Description:        &existingDesc,
 		University:         strPtr("Old University"),
 		Country:            "US",
-		Deadline:           mustDate(t, "2027-06-15"),
+		Deadline:           mustDate(t, testDeadlineFixture),
 		ApplicationUrl:     &existingURL,
 		TrustLevel:         2,
 		VerificationStatus: "verified",
@@ -1109,22 +1389,22 @@ func TestScholarshipPromoter_UpdateDoesNotEraseMissingFields(t *testing.T) {
 
 	// Re-crawl omits optional fields; only title and deadline changed.
 	ext := extractor.Extraction{
-		"title":    {Value: "Updated Scholarship"},
-		"deadline": {Value: "2027-07-15"},
+		fieldTitle:        {Value: "Updated Scholarship"},
+		testDeadlineField: {Value: "2027-07-15"},
 	}
 
 	store := &mockStore{
 		record: gen.IntelRecord{
 			ID:                recordID,
 			SourceID:          sourceID,
-			EntityType:        "scholarship",
+			EntityType:        testEntityScholarship,
 			ConfidenceOverall: 0.92,
 			Extracted:         extractionJSON(t, ext),
 		},
 		source: gen.IntelSource{
 			ID:         sourceID,
 			SourceUrl:  "https://example.org/r",
-			SourceType: "official",
+			SourceType: testSourceTypeOfficial,
 			TrustLevel: 2,
 		},
 		hasExisting: true,
@@ -1203,4 +1483,60 @@ func newTestPromoter(store Store, opts ...ScholarshipPromoterOption) *Scholarshi
 		pgtype.UUID{Bytes: uuid.New(), Valid: true},
 		append(defaults, opts...)...,
 	)
+}
+
+func TestEditorialOverridesFromReviewEditsIgnoresExternalExtraction(t *testing.T) {
+	t.Parallel()
+
+	note := "external extraction (fixture)"
+	logs := []gen.IntelReviewLog{
+		{Action: "edit", FieldChanges: []byte(`{"deadline":"2027-10-01"}`), Note: &note},
+		{Action: "edit", FieldChanges: []byte(`{"deadline":"2027-12-31"}`)},
+	}
+
+	var overrides map[string]string
+	if err := json.Unmarshal(editorialOverridesFromReviewEdits(logs), &overrides); err != nil {
+		t.Fatalf("decode review-edit overrides: %v", err)
+	}
+
+	if overrides[testDeadlineField] != "2027-12-31" {
+		t.Fatalf("deadline override = %q, want human edit only", overrides[testDeadlineField])
+	}
+}
+
+func TestScholarshipPromoter_PublishedStatusDoesNotDemoteMissingProjection(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        testEntityScholarship,
+			Status:            statusPublished,
+			ConfidenceOverall: 0.2,
+			Extracted: extractionJSON(t, extractor.Extraction{
+				fieldTitle: {Value: "Legacy Published Scholarship"},
+			}),
+		},
+		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/published", SourceType: testSourceTypeOfficial, TrustLevel: 3},
+		hasExisting: false,
+	}
+
+	res, err := newTestPromoter(store).Promote(t.Context(), uuid.UUID(recordID.Bytes))
+	if err != nil {
+		t.Fatalf("Promote returned error: %v", err)
+	}
+
+	if res.ContentID == uuid.Nil {
+		t.Fatal("published scholarship did not recreate its published guide")
+	}
+
+	for _, call := range store.statusCalls {
+		if call.Status == statusReviewRequired {
+			t.Fatal("published scholarship was pulled back into review_required")
+		}
+	}
 }

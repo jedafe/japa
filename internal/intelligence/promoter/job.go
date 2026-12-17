@@ -23,7 +23,7 @@ type JobStore interface {
 	GetIntelJobByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.IntelJob, error)
 	CreateIntelJob(ctx context.Context, arg gen.CreateIntelJobParams) (gen.IntelJob, error)
 	UpdateIntelJob(ctx context.Context, arg gen.UpdateIntelJobParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	GetCountrySpace(ctx context.Context, countryCode string) (pgtype.UUID, error)
 	WithTx(ctx context.Context, fn func(JobTxStore) error) error
@@ -32,7 +32,7 @@ type JobStore interface {
 // JobTxStore is the subset of JobStore needed inside a transaction.
 type JobTxStore interface {
 	CreateIntelJob(ctx context.Context, arg gen.CreateIntelJobParams) (gen.IntelJob, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	UpdateIntelJob(ctx context.Context, arg gen.UpdateIntelJobParams) error
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
@@ -121,10 +121,7 @@ func (p *JobPromoter) jobCreatePath(ctx context.Context, record gen.IntelRecord,
 			return fmt.Errorf("promoter: create job: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

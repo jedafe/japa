@@ -92,7 +92,9 @@ func TestIntelExpandManifest_SpiderFansOutNested(t *testing.T) {
 	doc := mkSpiderManifestDoc(t, store, src, ch,
 		"https://example.com/a\t2024-01-01\nhttps://example.com/b\t2024-01-01\n", 0)
 
-	intelExpandManifest(t.Context(), ch, doc)
+	if err := intelExpandManifest(t.Context(), ch, doc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	payloads := decodeSpiderPayloads(t, inspector)
 	if len(payloads) != 2 {
@@ -126,7 +128,9 @@ func TestIntelExpandManifest_SpiderCeiling(t *testing.T) {
 	doc := mkSpiderManifestDoc(t, store, src, ch,
 		"https://example.com/deep\t2024-01-01\n", 1)
 
-	intelExpandManifest(t.Context(), ch, doc)
+	if err := intelExpandManifest(t.Context(), ch, doc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	payloads := decodeSpiderPayloads(t, inspector)
 	if len(payloads) != 1 {
@@ -154,7 +158,9 @@ func TestIntelExpandManifest_SpiderCrossHost(t *testing.T) {
 	doc := mkSpiderManifestDoc(t, store, src, ch,
 		"https://example.com/ok\t2024-01-01\nhttps://evil.example.net/x\t2024-01-01\nhttps://127.0.0.1/y\t2024-01-01\n", 0)
 
-	intelExpandManifest(t.Context(), ch, doc)
+	if err := intelExpandManifest(t.Context(), ch, doc); err != nil {
+		t.Fatalf("expand manifest: %v", err)
+	}
 
 	payloads := decodeSpiderPayloads(t, inspector)
 	if len(payloads) != 1 {

@@ -1564,11 +1564,11 @@ func (a *agentUsersAdapter) UpdateProfile(ctx context.Context, userID pgtype.UUI
 // import internal/studio, internal/content, internal/ai, or internal/personas
 // (which would create cycles).
 // intelRecordLoader is the subset of the intelligence store needed to
-// load extraction context for Studio generation (Approach B) and to
-// transition linked intel_records to 'published' on successful publish (§75).
+// load extraction context for Studio generation (Approach B) and to perform
+// the bounded terminal publication transition on successful publish (§75).
 type intelRecordLoader interface {
 	GetIntelRecord(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	PublishIntelRecord(ctx context.Context, id pgtype.UUID) (bool, error)
 }
 
 // studioContentService is the subset of *content.Service the studio
@@ -2848,11 +2848,14 @@ func (a *studioDraftProcessorAdapter) transitionIntelRecordOnPublish(ctx context
 		return
 	}
 
-	if err := a.intelStore.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-		ID:     intelRecordID,
-		Status: "published",
-	}); err != nil {
+	moved, err := a.intelStore.PublishIntelRecord(ctx, intelRecordID)
+	if err != nil {
 		slog.Warn("studio: transition intel_record to published failed", "intel_record_id", intelRecordID, "error", err)
+		return
+	}
+
+	if !moved {
+		slog.Warn("studio: intel_record publication transition skipped; row missing or terminal", "intel_record_id", intelRecordID)
 	}
 }
 

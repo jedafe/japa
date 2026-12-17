@@ -584,7 +584,7 @@ func normalizeScholarshipSlices(body *scholarshipBody) (fieldsOfStudy, eligibleC
 		languageReqs = json.RawMessage("{}")
 	}
 
-	return
+	return fieldsOfStudy, eligibleCountries, requiredDocuments, funding, languageReqs
 }
 
 // strDeref returns the dereferenced string or the empty string.
@@ -668,6 +668,66 @@ func applyScholarshipUpdate(arg *gen.UpdateScholarshipParams, body *scholarshipB
 	if body.EligibleCountries != nil {
 		arg.EligibleCountries = body.EligibleCountries
 	}
+}
+
+// mergeScholarshipAdminOverrides records the sparse field/value pairs an
+// admin deliberately edited. Promoter re-crawls treat these values as
+// authoritative; without persisting the keys, the direct admin edit updated
+// the row once but remained vulnerable to the next intelligence refresh.
+func mergeScholarshipAdminOverrides(existing json.RawMessage, body *scholarshipBody) json.RawMessage {
+	merged := make(map[string]json.RawMessage)
+	if len(existing) > 0 {
+		_ = json.Unmarshal(existing, &merged)
+	}
+
+	add := func(key string, value any) {
+		raw, err := json.Marshal(value)
+		if err == nil {
+			merged[key] = raw
+		}
+	}
+
+	addStr := func(key string, value *string) {
+		if value != nil {
+			add(key, *value)
+		}
+	}
+
+	addSlice := func(key string, value []string) {
+		if value != nil {
+			add(key, value)
+		}
+	}
+
+	addRaw := func(key string, value json.RawMessage) {
+		if len(value) > 0 {
+			merged[key] = value
+		}
+	}
+
+	addStr("title", body.Title)
+	addStr("description", body.Description)
+	addStr("country", body.Country)
+	addStr("university", body.University)
+	addStr("degree_level", body.DegreeLevel)
+	addSlice("fields_of_study", body.FieldsOfStudy)
+	addSlice("eligible_countries", body.EligibleCountries)
+	addRaw("funding", body.Funding)
+	addStr("deadline", body.Deadline)
+	addStr("application_url", body.ApplicationURL)
+	addSlice("required_documents", body.RequiredDocuments)
+	addRaw("language_requirements", body.LanguageReqs)
+
+	if len(merged) == 0 {
+		return []byte(`{}`)
+	}
+
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return existing
+	}
+
+	return raw
 }
 
 // applyScholarshipUpdateDetails overlays the funding/deadline/document fields.
@@ -1018,7 +1078,7 @@ func (h *Handlers) HandleAdminUpdateScholarship(w http.ResponseWriter, r *http.R
 		VerificationStatus:   existing.VerificationStatus,
 		FreshnessScore:       existing.FreshnessScore,
 		OverrideSource:       "editorial",
-		EditorialOverrides:   existing.EditorialOverrides,
+		EditorialOverrides:   mergeScholarshipAdminOverrides(existing.EditorialOverrides, body),
 		SourceUrl:            existing.SourceUrl,
 		SourceType:           existing.SourceType,
 		TrustLevel:           existing.TrustLevel,

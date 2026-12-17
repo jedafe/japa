@@ -19,7 +19,6 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
-	"github.com/jedafe/japa/internal/worker"
 )
 
 // use content package to avoid unused import in the create path.
@@ -68,7 +67,7 @@ type GuideContentStore interface {
 	GetIntelRecord(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error)
 	GetIntelSource(ctx context.Context, id pgtype.UUID) (gen.IntelSource, error)
 	CreateContent(ctx context.Context, arg gen.CreateContentParams) (gen.CreateContentRow, error)
-	UpdateIntelRecordPromoted(ctx context.Context, arg gen.UpdateIntelRecordPromotedParams) error
+	TransitionIntelRecordPromoted(ctx context.Context, id, promotedRecordID pgtype.UUID, from string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	WithTx(ctx context.Context, fn func(GuideContentTxStore) error) error
 }
@@ -78,7 +77,7 @@ type GuideContentTxStore interface {
 	CreateContent(ctx context.Context, arg gen.CreateContentParams) (gen.CreateContentRow, error)
 	GetContentByID(ctx context.Context, id pgtype.UUID) (gen.GetContentByIDRow, error)
 	UpdateContent(ctx context.Context, arg gen.UpdateContentParams) (gen.UpdateContentRow, error)
-	UpdateIntelRecordPromoted(ctx context.Context, arg gen.UpdateIntelRecordPromotedParams) error
+	TransitionIntelRecordPromoted(ctx context.Context, id, promotedRecordID pgtype.UUID, from string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
 
@@ -184,6 +183,10 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		return PromoteResult{}, fmt.Errorf("promoter: load intel record: %w", err)
 	}
 
+	if err := ensurePromotableIntelRecord(record); err != nil {
+		return PromoteResult{}, err
+	}
+
 	if record.EntityType != p.entityType {
 		return PromoteResult{}, fmt.Errorf("promoter: intel record entity_type %q != %q", record.EntityType, p.entityType)
 	}
@@ -208,15 +211,6 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		result, err = p.guideCreatePath(ctx, record, source, ext)
 	}
 
-	// §127 A2: the guide contents row was written in the promoter's own
-	// tx (bypassing content.Service), so the repo projection emit happens
-	// here post-commit. The task re-checks eligibility and resolves the
-	// author's repo at write time — a system author without an active
-	// mini-PDS account is a permanent skip, free.
-	if err == nil && result.ContentID != uuid.Nil &&
-		(result.Action == ActionCreated || result.Action == ActionUpdated) {
-		worker.EnqueueAtprotoPublishContent(ctx, uuidToPg(result.ContentID))
-	}
 	return result, err
 }
 
@@ -236,10 +230,7 @@ func (p *GuideContentPromoter) guideCreatePath(ctx context.Context, record gen.I
 			return fmt.Errorf("promoter: sync media fields: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordPromoted(ctx, gen.UpdateIntelRecordPromotedParams{
-			ID:               record.ID,
-			PromotedRecordID: contentRow.ID,
-		}); err != nil {
+		if err := transitionIntelRecordPromotedForPromotion(ctx, tx, record, contentRow.ID); err != nil {
 			return fmt.Errorf("promoter: mark intel record promoted: %w", err)
 		}
 
@@ -342,10 +333,7 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 				return fmt.Errorf("promoter: sync media fields: %w", err)
 			}
 
-			if err := tx.UpdateIntelRecordPromoted(ctx, gen.UpdateIntelRecordPromotedParams{
-				ID:               record.ID,
-				PromotedRecordID: created.ID,
-			}); err != nil {
+			if err := transitionIntelRecordPromotedForPromotion(ctx, tx, record, created.ID); err != nil {
 				return fmt.Errorf("promoter: mark intel record promoted: %w", err)
 			}
 

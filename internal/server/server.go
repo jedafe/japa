@@ -12088,10 +12088,9 @@ func (d *personaActionDispatcher) SubmitForm(ctx context.Context, personaUserID,
 	return sub.ID, nil
 }
 
-// studioIntelStatusAdapter adapts the intelligence store's
-// UpdateIntelRecordStatus method to the studio.IntelRecordStatusUpdater
-// interface, so the studio service can transition linked intel_records to
-// 'published' when a studio job is published (§75).
+// studioIntelStatusAdapter adapts the intelligence store's bounded terminal
+// publication transition to the studio.IntelRecordStatusUpdater interface, so
+// publishing a Studio job cannot revive rejected/off-topic intelligence rows.
 type studioIntelStatusAdapter struct {
 	store intelRecordStatusStore
 }
@@ -12099,14 +12098,11 @@ type studioIntelStatusAdapter struct {
 // intelRecordStatusStore is the subset of *intel_stores.Store the adapter
 // needs. Defined here to avoid importing intel_stores in the studio package.
 type intelRecordStatusStore interface {
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	PublishIntelRecord(ctx context.Context, id pgtype.UUID) (bool, error)
 }
 
-func (a *studioIntelStatusAdapter) UpdateIntelRecordStatus(ctx context.Context, id pgtype.UUID, status string) error {
-	return a.store.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-		ID:     id,
-		Status: status,
-	})
+func (a *studioIntelStatusAdapter) PublishIntelRecord(ctx context.Context, id pgtype.UUID) (bool, error) {
+	return a.store.PublishIntelRecord(ctx, id)
 }
 
 // studioContentPublisherAdapter adapts content.Service.UpdateContentStatus

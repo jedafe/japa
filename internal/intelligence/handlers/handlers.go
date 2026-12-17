@@ -10,9 +10,9 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -28,6 +28,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/follows"
+	"github.com/jedafe/japa/internal/intelligence/pipeline"
 	"github.com/jedafe/japa/internal/intelligence/probe"
 	"github.com/jedafe/japa/internal/intelligence/sources"
 	"github.com/jedafe/japa/internal/intelligence/stores"
@@ -40,9 +41,7 @@ import (
 
 // TaskIntelPromote is the Asynq task name the review-approve handler
 // enqueues to promote an approved record (spec §647, route catalog §2237).
-// Mirrors worker.TypeIntelPromote without importing the worker package
-// (which would create a cycle).
-const TaskIntelPromote = "intel:promote"
+const TaskIntelPromote = worker.TypeIntelPromote
 
 // TaskIntelFetchSource is the Asynq task name the crawl-now handler
 // enqueues to trigger an immediate fetch of a source (INTEL-011 fix).
@@ -209,11 +208,6 @@ func NewHandlers(
 	}
 }
 
-// enqueueIntelPromote enqueues the intel:promote task for the given record
-// (fire-and-forget per Rule 8). BUG-003 fix: the spec §647 requires approve
-// to enqueue promotion; without it approved records are never published.
-// INTEL-026 fix: the reviewer user ID is passed in the payload so the
-// promoter can stamp hitl_reviewed_by on the contents row.
 // SetVideoStore links the source directory item feed to the video store so
 // linked video sources can be surfaced as source items (v2 Task 3).
 func (h *Handlers) SetVideoStore(v videoStore) { h.videos = v }
@@ -259,16 +253,35 @@ func (h *Handlers) notifyProposer(ctx context.Context, src sources.Source, appro
 	h.decisionNtf.NotifySourceDecision(ctx, src.ProposedBy, src.Name, slug, approved)
 }
 
-func (h *Handlers) enqueueIntelPromote(ctx context.Context, recordID, reviewerUserID pgtype.UUID) error {
+// triggerIntelPipelineOutbox gives a committed durable pipeline edge a
+// low-latency relay hint. The minutely sweep is the correctness backstop, so
+// a failed or duplicate trigger is intentionally non-fatal.
+func (h *Handlers) triggerIntelPipelineOutbox(ctx context.Context) {
+	if h.asynqClient == nil {
+		return
+	}
+
+	if _, err := h.asynqClient.EnqueueContext(ctx,
+		asynq.NewTask(worker.TypeIntelPipelineOutbox, []byte(`{}`)),
+		worker.TaskOpts(worker.TypeIntelPipelineOutbox)...,
+	); err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
+		slog.Warn("intel: pipeline outbox relay trigger failed", "error", err)
+	}
+}
+
+// enqueueIntelPromote directly enqueues intel:promote for the operator's
+// explicit requeue action. Approval itself uses the durable outbox edge. The
+// payload carries the ingestion generation read with the operator's row. If a
+// review edit wins the race afterwards, this direct delivery correctly becomes
+// a stale no-op and the edit transaction's durable replacement edge performs
+// the current-generation promotion. The reviewer user ID is passed so the
+// promoter can stamp hitl_reviewed_by on the contents row.
+func (h *Handlers) enqueueIntelPromote(ctx context.Context, recordID, reviewerUserID pgtype.UUID, generation int64) error {
 	if h.asynqClient == nil {
 		return errors.New("intel: asynq client not configured")
 	}
 
-	payload, err := json.Marshal(map[string]string{
-		"record_id": recordID.String(),
-
-		"reviewer_user_id": reviewerUserID.String(),
-	})
+	payload, err := pipeline.MarshalRecordPayload(recordID.String(), "", reviewerUserID.String(), generation)
 	if err != nil {
 		return fmt.Errorf("intel: marshal promote payload: %w", err)
 	}

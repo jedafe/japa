@@ -131,6 +131,10 @@ func promoteDomain[E any](ctx context.Context, store intelReader, recordID uuid.
 		return PromoteResult{}, fmt.Errorf("promoter: load intel record: %w", err)
 	}
 
+	if err := ensurePromotableIntelRecord(record); err != nil {
+		return PromoteResult{}, err
+	}
+
 	if record.EntityType != ops.entityType {
 		return PromoteResult{}, ops.notErr
 	}

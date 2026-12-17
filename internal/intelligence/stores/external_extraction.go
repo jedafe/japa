@@ -20,6 +20,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
+	"github.com/jedafe/japa/internal/intelligence/pipeline"
 )
 
 // ErrIntelRecordTerminal is returned when external extraction targets a
@@ -36,6 +37,59 @@ var externalExtractionTargetStatuses = map[string]bool{
 	"review_required": true,
 	"extracted":       true,
 	"deduped":         true,
+}
+
+// writeExternalExtractionPipelineEdgeTx commits the downstream edge for a
+// materially changed machine-owned external extraction. Unprojected rows
+// restart at dedup; projected rows re-enter the idempotent promoter. Rows
+// still owned by review receive no machine edge.
+func writeExternalExtractionPipelineEdgeTx(ctx context.Context, tx *Store, record gen.IntelRecord, merged []byte, status string) error {
+	materiallyChanged := !pipeline.JSONEqual(record.Extracted, merged)
+	if !materiallyChanged || status == "review_required" {
+		return nil
+	}
+
+	// The row is locked for the whole merge/write/edge transaction, so the
+	// generation written by UpdateIntelRecordExternalExtraction is exactly the
+	// locked generation plus one.
+	generation := record.PipelineGeneration + 1
+
+	projected := false
+	if _, err := tx.GetIntelProjectionLink(ctx, record.ID); err == nil {
+		projected = true
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("stores: check projection link: %w", err)
+	}
+
+	edgeTask := pipeline.TaskDedup
+	if projected {
+		edgeTask = pipeline.TaskPromote
+	}
+
+	rawDoc, err := tx.GetIntelRawDocument(ctx, record.RawDocumentID)
+	if err != nil {
+		return fmt.Errorf("stores: load raw document for pipeline handoff: %w", err)
+	}
+
+	channelID := ""
+	if rawDoc.ChannelID.Valid {
+		channelID = rawDoc.ChannelID.String()
+	}
+
+	payload, err := pipeline.MarshalRecordPayload(record.ID.String(), channelID, "", generation)
+	if err != nil {
+		return err
+	}
+
+	if err := tx.UpsertIntelPipelineOutbox(ctx, gen.UpsertIntelPipelineOutboxParams{
+		DedupKey: pipeline.RecordEdgeKey(edgeTask, record.ID.String()),
+		TaskType: edgeTask,
+		Payload:  payload,
+	}); err != nil {
+		return fmt.Errorf("stores: write pipeline handoff edge: %w", err)
+	}
+
+	return nil
 }
 
 // ApplyExternalExtraction merges externally produced extraction onto an
@@ -115,6 +169,10 @@ func (s *Store) ApplyExternalExtraction(ctx context.Context, recordID, actorUser
 			Note:          &note,
 		}); err != nil {
 			return fmt.Errorf("stores: write review log: %w", err)
+		}
+
+		if err := writeExternalExtractionPipelineEdgeTx(ctx, tx, record, merged, status); err != nil {
+			return err
 		}
 
 		updated, err = tx.queries.GetIntelRecord(ctx, recordID)

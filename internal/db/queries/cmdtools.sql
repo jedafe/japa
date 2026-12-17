@@ -8,14 +8,6 @@
 -- name: ApproveQueueListReviewRecords :many
 SELECT id, entity_type FROM intel_records WHERE status = 'review_required';
 
--- name: ApproveQueueApproveRecord :execrows
-UPDATE intel_records SET status = 'approved'
-WHERE id = @id AND status = 'review_required';
-
--- name: ApproveQueueInsertReviewLog :exec
-INSERT INTO intel_review_log (intel_record_id, actor_user_id, action, field_changes, note)
-VALUES (@intel_record_id, @actor_user_id::uuid, 'approve', '[]'::jsonb, @note);
-
 -- ─── cmd/backfill-feeds ─────────────────────────────────────────────────
 
 -- name: BackfillFeedsListPublishedContent :many

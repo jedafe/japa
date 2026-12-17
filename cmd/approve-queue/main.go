@@ -1,12 +1,12 @@
 // cmd/approve-queue — one-off dev tool: approves all review_required intel
-// records and enqueues intel:promote for each, replicating the review
-// approve flow (status transition + review log + asynq task) without
-// needing an authenticated admin session.
+// records through the same atomic approval boundary as the review API. The
+// durable pipeline outbox carries each promote edge; the tool then enqueues
+// the relay once as a low-latency hint instead of writing status, audit, and
+// queue state in separable steps.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 
@@ -14,7 +14,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	dbpkg "github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/pipeline"
+	"github.com/jedafe/japa/internal/intelligence/stores"
+	"github.com/jedafe/japa/internal/worker"
 )
 
 func main() {
@@ -36,6 +40,12 @@ func main() {
 	}
 	defer conn.Close(ctx)
 
+	database, err := dbpkg.New(ctx, dbURL)
+	if err != nil {
+		panic(err)
+	}
+	defer database.Close()
+
 	// Dev reviewer identity — the synthetic Deleted User sentinel.
 	reviewer := "ffffffff-0000-0000-0000-000000000001"
 
@@ -45,56 +55,52 @@ func main() {
 	}
 
 	q := gen.New(conn)
+	store := stores.NewStore(database)
 
 	rowList, err := q.ApproveQueueListReviewRecords(ctx)
 	if err != nil {
 		panic(err)
 	}
-	type rec struct {
-		id   pgtype.UUID
-		kind string
-	}
-	var recs []rec
-	for _, gr := range rowList {
-		recs = append(recs, rec{id: gr.ID, kind: gr.EntityType})
-	}
-	fmt.Printf("found %d records awaiting review\n", len(recs))
 
-	client := asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr})
-	defer client.Close()
+	fmt.Printf("found %d records awaiting review\n", len(rowList))
 
-	approved, enqueued := 0, 0
-	for _, r := range recs {
-		affected, err := q.ApproveQueueApproveRecord(ctx, r.id)
+	approved := 0
+
+	for _, row := range rowList {
+		record, err := store.GetIntelRecord(ctx, row.ID)
 		if err != nil {
-			fmt.Printf("  %s update failed: %v\n", r.id.String(), err)
+			fmt.Printf("  %s load failed: %v\n", row.ID.String(), err)
 			continue
 		}
-		if affected == 0 {
-			fmt.Printf("  %s skipped (no longer review_required)\n", r.id.String())
+
+		moved, err := store.ApproveIntelRecordForPromotion(ctx, row.ID, reviewerUUID, record.Extracted, "approved by reviewer (dev bulk-approve)")
+		if err != nil {
+			fmt.Printf("  %s approve transaction failed: %v\n", row.ID.String(), err)
 			continue
 		}
+
+		if !moved {
+			fmt.Printf("  %s skipped (state or extraction changed)\n", row.ID.String())
+			continue
+		}
+
 		approved++
 
-		note := "approved by reviewer (dev bulk-approve)"
-		if err := q.ApproveQueueInsertReviewLog(ctx, gen.ApproveQueueInsertReviewLogParams{
-			IntelRecordID: r.id,
-			ActorUserID:   reviewerUUID,
-			Note:          &note,
-		}); err != nil {
-			fmt.Printf("  %s review log failed: %v\n", r.id.String(), err)
-		}
-
-		payload, _ := json.Marshal(map[string]string{
-			"record_id":        r.id.String(),
-			"reviewer_user_id": reviewer,
-		})
-		if _, err := client.EnqueueContext(ctx, asynq.NewTask("intel:promote", payload)); err != nil {
-			fmt.Printf("  %s enqueue failed: %v\n", r.id.String(), err)
-			continue
-		}
-		enqueued++
-		fmt.Printf("  %s (%s) approved + promote queued\n", r.id.String(), r.kind)
+		fmt.Printf("  %s (%s) approved + durable promote edge committed\n", row.ID.String(), row.EntityType)
 	}
-	fmt.Printf("done: %d approved, %d promote tasks queued\n", approved, enqueued)
+
+	client := asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr})
+	defer func() { _ = client.Close() }()
+
+	relayQueued := false
+
+	if approved > 0 {
+		if _, err := client.EnqueueContext(ctx, asynq.NewTask(pipeline.TaskPipelineOutbox, []byte(`{}`)), worker.TaskOpts(pipeline.TaskPipelineOutbox)...); err != nil {
+			fmt.Printf("pipeline outbox relay enqueue failed; worker sweep will retry: %v\n", err)
+		} else {
+			relayQueued = true
+		}
+	}
+
+	fmt.Printf("done: %d approved, relay queued=%t\n", approved, relayQueued)
 }

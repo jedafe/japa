@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,49 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/sources"
 	"github.com/jedafe/japa/internal/intelligence/stores"
 )
+
+const (
+	intelTestUnreachableRedisAddr    = "127.0.0.1:1"
+	intelExtractionKeyTitle          = "title"
+	intelExtractionKeyCountry        = "country"
+	intelExtractionKeyArticleURL     = "article_url"
+	intelExtractionKeyApplicationURL = "application_url"
+	intelExtractionKeySummary        = "summary"
+	intelExtractionKeyValue          = "value"
+	intelExtractionEntityArticle     = "article"
+	intelTestSourceTypeAuto          = "auto"
+	intelTestVisaBulletinTitle       = "Visa bulletin"
+)
+
+// Live worker tests share one scratch database across package boundaries but
+// are sequential inside this package. Track the sources owned by the current
+// worker test so the outbox drain helper cannot consume rows being asserted
+// by concurrently running store-package tests.
+var intelTestFixtureSources = struct {
+	sync.RWMutex
+	ids map[pgtype.UUID]bool
+}{ids: make(map[pgtype.UUID]bool)}
+
+func resetIntelTestFixtureSources() {
+	intelTestFixtureSources.Lock()
+	defer intelTestFixtureSources.Unlock()
+
+	intelTestFixtureSources.ids = make(map[pgtype.UUID]bool)
+}
+
+func registerIntelTestFixtureSource(id pgtype.UUID) {
+	intelTestFixtureSources.Lock()
+	defer intelTestFixtureSources.Unlock()
+
+	intelTestFixtureSources.ids[id] = true
+}
+
+func isIntelTestFixtureSource(id pgtype.UUID) bool {
+	intelTestFixtureSources.RLock()
+	defer intelTestFixtureSources.RUnlock()
+
+	return intelTestFixtureSources.ids[id]
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -60,7 +104,7 @@ func TestResolveChannelEntityTypes(t *testing.T) {
 		{
 			name:           "all-invalid channel types fall back to source",
 			channelTypes:   []string{"bogus_domain"},
-			category:       "news",
+			category:       intelEntityNews,
 			providerConfig: `{"entity_types":["visa"]}`,
 			want:           []string{"visa"},
 		},
@@ -74,14 +118,14 @@ func TestResolveChannelEntityTypes(t *testing.T) {
 		{
 			name:           "nil channel array falls back to category",
 			channelTypes:   nil,
-			category:       "remittance",
+			category:       intelEntityRemittance,
 			providerConfig: `{}`,
-			want:           []string{"remittance"},
+			want:           []string{intelEntityRemittance},
 		},
 		{
 			name:           "channel types deduped",
 			channelTypes:   []string{"job", "job", "visa"},
-			category:       "news",
+			category:       intelEntityNews,
 			providerConfig: `{}`,
 			want:           []string{"job", "visa"},
 		},
@@ -182,6 +226,7 @@ func wireIntelChannelDeps(t *testing.T) (*db.DB, *sources.Store, *stores.Store, 
 	oldFetcher, oldStores, oldSrcStore := intelFetcher, intelStores, intelSourcesStore
 	oldSched, oldPreflight, oldClient := intelScheduler, intelPreflight, intelAsynqClient
 	oldRdb := rdb
+	oldTaskEnqueuer := taskEnqueuer
 
 	// The composite fetcher runs against httptest fixtures on 127.0.0.1, so
 	// it needs the AllowPrivate opt-out — production uses fetcher.NewComposite
@@ -195,15 +240,76 @@ func wireIntelChannelDeps(t *testing.T) (*db.DB, *sources.Store, *stores.Store, 
 	intelScheduler = scheduler.NewScheduler(srcStore, srcStore, adapter)
 	intelPreflight = fetcher.NewPreflightChecker(adapter, nil, nil)
 	intelAsynqClient = asynqClient
+	taskEnqueuer = NewEnqueuer(asynqClient)
 	rdb = adapter
 
 	t.Cleanup(func() {
 		intelFetcher, intelStores, intelSourcesStore = oldFetcher, oldStores, oldSrcStore
 		intelScheduler, intelPreflight, intelAsynqClient = oldSched, oldPreflight, oldClient
 		rdb = oldRdb
+		taskEnqueuer = oldTaskEnqueuer
 	})
 
+	resetIntelTestFixtureSources()
+
 	return database, srcStore, store, inspector
+}
+
+// drainIntelPipelineOutbox dispatches the durable intelligence edges whose
+// producers committed them in the current test. Production executes the same
+// row relay through the minutely intel:pipeline_outbox Asynq task. The test
+// helper filters rows by fixture source before relaying: live packages share
+// the scratch database and run concurrently, so draining every due row could
+// consume an edge that internal/intelligence/stores is concurrently asserting.
+func drainIntelPipelineOutbox(t *testing.T) {
+	t.Helper()
+	drainIntelPipelineOutboxMode(t, false)
+}
+
+// drainIntelPipelineOutboxAllowingDuplicates performs the same relay while
+// accepting ErrDuplicateTask as the production duplicate-delivery outcome.
+// Use it only after a test has intentionally left an identical task pending:
+// the durable row must remain for a later sweep rather than being deleted on
+// the mere presence of the uniqueness lease.
+func drainIntelPipelineOutboxAllowingDuplicates(t *testing.T) {
+	t.Helper()
+	drainIntelPipelineOutboxMode(t, true)
+}
+
+func drainIntelPipelineOutboxMode(t *testing.T, allowDuplicates bool) {
+	t.Helper()
+
+	rows, err := intelStores.ListDueIntelPipelineOutbox(t.Context(), 500)
+	if err != nil {
+		t.Fatalf("list intel pipeline outbox rows: %v", err)
+	}
+
+	for _, row := range rows {
+		var payload struct {
+			RecordID string `json:"record_id"`
+		}
+		if err := json.Unmarshal(row.Payload, &payload); err != nil {
+			continue
+		}
+
+		recordID, err := scanUUID(payload.RecordID)
+		if err != nil {
+			continue
+		}
+
+		record, err := intelStores.GetIntelRecord(t.Context(), recordID)
+		if err != nil || !isIntelTestFixtureSource(record.SourceID) {
+			continue
+		}
+
+		if err := intelRelayPipelineOutboxRow(t.Context(), row); err != nil {
+			if allowDuplicates && errors.Is(err, asynq.ErrDuplicateTask) {
+				continue
+			}
+
+			t.Fatalf("drain intel pipeline outbox row %s: %v", row.ID.String(), err)
+		}
+	}
 }
 
 // mkIntelTestSource inserts a crawlable intel_sources row and registers its
@@ -213,7 +319,7 @@ func mkIntelTestSource(t *testing.T, srcStore *sources.Store, name string, mutat
 
 	arg := gen.CreateIntelSourceParams{
 		Name: name, Domain: "example.com", SourceUrl: "https://example.com/" + name,
-		Category: "news", SourceType: "auto", SourceKind: "publisher",
+		Category: intelEntityNews, SourceType: intelTestSourceTypeAuto, SourceKind: "publisher",
 		TrustLevel: 1, CrawlMethod: "static", CrawlFrequency: "daily",
 		CrawlFrequencyMins: 1440,
 		RobotsPolicy:       []byte("{}"), ProviderConfig: []byte("{}"),
@@ -228,6 +334,7 @@ func mkIntelTestSource(t *testing.T, srcStore *sources.Store, name string, mutat
 		t.Fatalf("create source %s: %v", name, err)
 	}
 
+	registerIntelTestFixtureSource(src.ID)
 	t.Cleanup(func() { deleteIntelSource(srcStore, src.ID) })
 
 	return src
@@ -244,6 +351,7 @@ func deleteIntelSource(srcStore *sources.Store, id pgtype.UUID) {
 	ctx := context.Background()
 	pool := srcStore.DB().Writer
 	for _, q := range []string{
+		`DELETE FROM intel_pipeline_outbox WHERE payload->>'record_id' IN (SELECT id::text FROM intel_records WHERE source_id = $1)`,
 		`UPDATE comparison_data_sources SET source_id = NULL WHERE source_id = $1`,
 		`UPDATE contents SET intel_source_id = NULL WHERE intel_source_id = $1`,
 		`UPDATE organizations SET source_id = NULL WHERE source_id = $1`,

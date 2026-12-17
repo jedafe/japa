@@ -420,66 +420,37 @@ func (h *Handlers) HandleReviewApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Atomic transition: the UPDATE only applies while the record is still
-	// review_required, so a racing reviewer cannot both pass the state check
-	// and overwrite each other's decision. 0 rows → the other write won.
-	moved, err := h.intelStores.TransitionIntelRecordStatus(r.Context(), recordID, "review_required", "approved")
+	// Atomic approval boundary: the conditional transition, reviewer audit
+	// entry, and durable promote edge commit together. A crash after commit can
+	// delay the relay, but cannot strand the approved row without promotion
+	// intent; a failure before commit leaves the row in review for a clean retry.
+	note := body.Note
+	if note == "" {
+		note = "approved by reviewer"
+	}
+
+	moved, err := h.intelStores.ApproveIntelRecordForPromotion(r.Context(), recordID, userID, record.Extracted, note)
 	if err != nil {
-		slog.Error("intel: approve status update failed", "record_id", recordID.String(), "error", err)
+		slog.Error("intel: approve transaction failed", "record_id", recordID.String(), "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "approve_failed", "Failed to approve record")
 
 		return
 	}
 
 	if !moved {
-		errpkg.WriteError(w, http.StatusConflict, "invalid_record_state", "Record is no longer awaiting review — refresh to see its current state")
+		errpkg.WriteError(w, http.StatusConflict, "invalid_record_state", "Record changed or is no longer awaiting review — refresh to see its current state")
 
 		return
 	}
 
-	// Write the audit entry to the review log.
-	note := body.Note
-	if note == "" {
-		note = "approved by reviewer"
-	}
-
-	// The status transition already committed — a log write failure must not
-	// 500 (a retry would then 409 on a successful action). Surface the gap as
-	// log_failed so the client can flag a missing audit entry instead.
-	logFailed := false
-
-	if err := h.intelStores.CreateIntelReviewLog(r.Context(), gen.CreateIntelReviewLogParams{
-		IntelRecordID: recordID,
-		ActorUserID:   userID,
-		Action:        "approve",
-		FieldChanges:  []byte(`[]`),
-		Note:          &note,
-	}); err != nil {
-		slog.Error("intel: approve review log write failed", "record_id", recordID.String(), "error", err)
-		logFailed = true
-	}
-
-	// BUG-003 fix: enqueue intel:promote so the approved record is actually
-	// published to scholarships + contents (spec §647, route catalog §2237).
-	// Without this the approval is silently lost — re-crawl creates a NEW
-	// record rather than promoting the approved one. Fire-and-forget per
-	// Rule 8; an enqueue failure is logged but does not roll back the
-	// approval. promote_queued surfaces the failure so the reviewer knows
-	// to use the re-promote action instead of assuming it will publish.
-	promoteQueued := true
-
-	if err := h.enqueueIntelPromote(r.Context(), recordID, userID); err != nil {
-		slog.Error("intel: approve enqueue promote failed", "record_id", recordID.String(), "error", err)
-
-		promoteQueued = false
-	}
+	h.triggerIntelPipelineOutbox(r.Context())
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]interface{}{
 		"data": map[string]interface{}{
 			"record_id":      recordID.String(),
 			"status":         "approved",
-			"promote_queued": promoteQueued,
-			"log_failed":     logFailed,
+			"promote_queued": true,
+			"log_failed":     false,
 		},
 	})
 }
@@ -538,11 +509,17 @@ func (h *Handlers) HandleReviewReject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Atomic transition (same rationale as approve): a racing decision can
-	// no longer slip between the check and the write.
-	moved, err := h.intelStores.TransitionIntelRecordStatus(r.Context(), recordID, "review_required", "rejected")
+	// Atomic rejection boundary: the conditional transition and audit entry
+	// commit together. A failure before commit leaves the row in review for a
+	// clean retry rather than producing a terminal decision with missing audit.
+	note := body.Note
+	if note == "" {
+		note = "rejected by reviewer"
+	}
+
+	moved, err := h.intelStores.RejectIntelRecord(r.Context(), recordID, userID, note)
 	if err != nil {
-		slog.Error("intel: reject status update failed", "record_id", recordID.String(), "error", err)
+		slog.Error("intel: reject transaction failed", "record_id", recordID.String(), "error", err)
 		errpkg.WriteError(w, http.StatusInternalServerError, "reject_failed", "Failed to reject record")
 
 		return
@@ -554,41 +531,21 @@ func (h *Handlers) HandleReviewReject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Write the audit entry to the review log.
-	note := body.Note
-	if note == "" {
-		note = "rejected by reviewer"
-	}
-
-	// Same ordering rationale as approve — the transition already committed,
-	// so a log failure surfaces as a flag, not a 500 on a successful action.
-	logFailed := false
-
-	if err := h.intelStores.CreateIntelReviewLog(r.Context(), gen.CreateIntelReviewLogParams{
-		IntelRecordID: recordID,
-		ActorUserID:   userID,
-		Action:        "reject",
-		FieldChanges:  []byte(`[]`),
-		Note:          &note,
-	}); err != nil {
-		slog.Error("intel: reject review log write failed", "record_id", recordID.String(), "error", err)
-		logFailed = true
-	}
-
 	errpkg.WriteJSON(w, http.StatusOK, map[string]interface{}{
 		"data": map[string]interface{}{
 			"record_id":  recordID.String(),
 			"status":     "rejected",
-			"log_failed": logFailed,
+			"log_failed": false,
 		},
 	})
 }
 
 // HandleRequeuePromote re-enqueues intel:promote for a record stuck in
-// 'approved'. Approve enqueues promotion fire-and-forget, so a queue outage
-// leaves the record approved-but-never-published with no built-in recovery —
-// this endpoint is the operator-visible retry path. Records already
-// promoted (promoted_record_id set) or in any other status get 409.
+// 'approved'. Approval now writes a durable pipeline-outbox edge, so this is
+// primarily an operator recovery path for legacy rows or a delivery that
+// exhausted its retry budget rather than the normal crash recovery path.
+// Records already promoted (promoted_record_id set) or in any other status
+// get 409.
 // // POST /api/v1/intel/records/{id}/promote
 // // Requires: intel.review.approve.
 func (h *Handlers) HandleRequeuePromote(w http.ResponseWriter, r *http.Request) {
@@ -633,7 +590,7 @@ func (h *Handlers) HandleRequeuePromote(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := h.enqueueIntelPromote(r.Context(), recordID, userID); err != nil {
+	if err := h.enqueueIntelPromote(r.Context(), recordID, userID, record.PipelineGeneration); err != nil {
 		slog.Error("intel: re-promote enqueue failed", "record_id", recordID.String(), "error", err)
 		errpkg.WriteError(w, http.StatusServiceUnavailable, "promote_enqueue_failed", "Failed to queue promotion — try again later")
 

@@ -35,7 +35,7 @@ type CostOfLivingStore interface {
 	GetComparisonItemByIntelRecord(ctx context.Context, intelRecordID pgtype.UUID) (gen.ComparisonItem, error)
 	CreateComparisonItemIntel(ctx context.Context, arg gen.CreateComparisonItemIntelParams) (gen.ComparisonItem, error)
 	UpdateComparisonItemIntel(ctx context.Context, arg gen.UpdateComparisonItemIntelParams) error
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 	// GetCountrySpace resolves the country-level geo space (§05) id for an
 	// ISO-3 country code, so the promoter can stamp comparison_items.geo_space_id.
@@ -52,7 +52,7 @@ type CostOfLivingStore interface {
 // test mock satisfies it directly.
 type CostOfLivingTxStore interface {
 	CreateComparisonItemIntel(ctx context.Context, arg gen.CreateComparisonItemIntelParams) (gen.ComparisonItem, error)
-	UpdateIntelRecordStatus(ctx context.Context, arg gen.UpdateIntelRecordStatusParams) error
+	TransitionIntelRecordStatus(ctx context.Context, id pgtype.UUID, from, to string) (bool, error)
 	UpdateComparisonItemIntel(ctx context.Context, arg gen.UpdateComparisonItemIntelParams) error
 	CreateIntelReviewLog(ctx context.Context, arg gen.CreateIntelReviewLogParams) error
 }
@@ -156,10 +156,7 @@ func (p *CostOfLivingPromoter) costOfLivingCreatePath(ctx context.Context, recor
 			return fmt.Errorf("promoter: create comparison item: %w", err)
 		}
 
-		if err := tx.UpdateIntelRecordStatus(ctx, gen.UpdateIntelRecordStatusParams{
-			ID:     record.ID,
-			Status: "extracted",
-		}); err != nil {
+		if err := transitionIntelRecordForPromotion(ctx, tx, record, intelPostProjectionStatus(record.Status)); err != nil {
 			return fmt.Errorf("promoter: mark intel record extracted: %w", err)
 		}
 

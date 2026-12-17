@@ -30,7 +30,12 @@ type mockCredentialStore struct {
 }
 
 func (m *mockCredentialStore) GetIntelRecord(_ context.Context, _ pgtype.UUID) (gen.IntelRecord, error) {
-	return m.record, nil
+	record := m.record
+	if record.Status == "" {
+		record.Status = statusExtracted
+	}
+
+	return record, nil
 }
 
 func (m *mockCredentialStore) GetIntelSource(_ context.Context, _ pgtype.UUID) (gen.IntelSource, error) {
@@ -96,7 +101,14 @@ func (m *mockCredentialStore) UpdateCredentialPathwayIntel(_ context.Context, ar
 
 func (m *mockCredentialStore) UpdateIntelRecordStatus(_ context.Context, arg gen.UpdateIntelRecordStatusParams) error {
 	m.statusCalls = append(m.statusCalls, arg)
+
 	return nil
+}
+
+func (m *mockCredentialStore) TransitionIntelRecordStatus(_ context.Context, id pgtype.UUID, _, to string) (bool, error) {
+	m.statusCalls = append(m.statusCalls, gen.UpdateIntelRecordStatusParams{ID: id, Status: to})
+
+	return true, nil
 }
 
 func (m *mockCredentialStore) CreateIntelReviewLog(_ context.Context, arg gen.CreateIntelReviewLogParams) error {

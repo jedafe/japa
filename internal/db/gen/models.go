@@ -2743,6 +2743,26 @@ type IntelJob struct {
 	WorkSchedule         *string            `json:"work_schedule"`
 }
 
+type IntelPipelineOutbox struct {
+	ID          pgtype.UUID        `json:"id"`
+	DedupKey    string             `json:"dedup_key"`
+	TaskType    string             `json:"task_type"`
+	Payload     json.RawMessage    `json:"payload"`
+	Attempts    int32              `json:"attempts"`
+	LastError   *string            `json:"last_error"`
+	AvailableAt pgtype.Timestamptz `json:"available_at"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
+type IntelProjectionLink struct {
+	IntelRecordID pgtype.UUID        `json:"intel_record_id"`
+	EntityType    string             `json:"entity_type"`
+	DomainID      pgtype.UUID        `json:"domain_id"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+}
+
 type IntelRawDocument struct {
 	ID               pgtype.UUID        `json:"id"`
 	SourceID         pgtype.UUID        `json:"source_id"`
@@ -2773,6 +2793,8 @@ type IntelRecord struct {
 	ExtractedAt       pgtype.Timestamptz `json:"extracted_at"`
 	LastVerifiedAt    pgtype.Timestamptz `json:"last_verified_at"`
 	PromotedRecordID  pgtype.UUID        `json:"promoted_record_id"`
+	// Monotonic ingestion generation for stale pipeline-edge invalidation; increments when extracted payload material changes.
+	PipelineGeneration int64 `json:"pipeline_generation"`
 }
 
 type IntelReviewLog struct {
