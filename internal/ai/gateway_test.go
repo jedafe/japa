@@ -461,7 +461,7 @@ func TestDispatchSkipsTypedOnlyProvidersForGenerativeRequests(t *testing.T) {
 	defer server.Close()
 
 	d := NewDispatcher()
-	d.RegisterProvider(gatewayTestModerationCategory, NewTypeSafeProvider("typesafe", "ts-key", server.URL, ""))
+	d.RegisterProvider(gatewayTestModerationCategory, NewTypeSafeProvider(TypeSafeProviderType, "ts-key", server.URL, ""))
 
 	_, err := d.Dispatch(t.Context(), gatewayTestModerationCategory, Request{
 		Category: gatewayTestModerationCategory,
@@ -516,12 +516,12 @@ func TestProviderChainConfigVersionReflectsBehaviorRelevantConfig(t *testing.T) 
 	}
 
 	variants := map[string][]providerChainConfigEntry{
-		"provider_type":          {{ProviderType: "typesafe", Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 10}},
+		"provider_type":          {{ProviderType: TypeSafeProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 10}},
 		"name":                   {{ProviderType: gatewayTestOpenAIProviderType, Name: "renamed", BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 10}},
 		"base_url":               {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: "https://openrouter.ai/api/v1", Model: gatewayTestOpenAIModel, Priority: 10}},
 		typeSafeResponseKeyModel: {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: "gpt-4o", Priority: 10}},
 		"priority":               {{ProviderType: gatewayTestOpenAIProviderType, Name: gatewayTestPrimaryProviderName, BaseURL: gatewayTestOpenAIBaseURL, Model: gatewayTestOpenAIModel, Priority: 20}},
-		"composition":            append(append([]providerChainConfigEntry{}, baseEntries...), providerChainConfigEntry{ProviderType: "typesafe", Name: "typed", BaseURL: "https://api.typesafe.ai", Model: "jev-1.16.0", Priority: 20}),
+		"composition":            append(append([]providerChainConfigEntry{}, baseEntries...), providerChainConfigEntry{ProviderType: TypeSafeProviderType, Name: "typed", BaseURL: "https://api.typesafe.ai", Model: "jev-1.16.0", Priority: 20}),
 	}
 
 	for label, entries := range variants {

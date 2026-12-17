@@ -632,6 +632,11 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 
 		fieldValues["_ai_provenance"] = mergeCreateProvenance(fieldValues, buildProvenance(a.Provenance, userID))
 
+		// System One grounding verification (specs/2026-12-18): intel-grounded
+		// prose is fidelity-checked before the write so the verdict rides the
+		// same field_values write. Fail-open — never gates the write.
+		createGrounding := applyGroundingVerification(ctx, deps, fieldValues, a.Title, a.Body)
+
 		fvJSON, err := json.Marshal(fieldValues)
 		if err != nil {
 			return errorToolResultWriteFree("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
@@ -710,6 +715,10 @@ func ContentCreateHandler(deps *ToolDeps) ToolHandler {
 			if len(tagFailed) > 0 {
 				out["tags_failed"] = tagFailed
 			}
+		}
+
+		if createGrounding != nil {
+			out["grounding"] = groundingSummaryPayload(createGrounding)
 		}
 
 		res := successToolResult(out)
@@ -806,7 +815,7 @@ func buildProvenance(p *aiProvenanceArgs, userID pgtype.UUID) map[string]any {
 // workflow keys such as source/intel_record_id/previous_content_id survive
 // creation. Non-object caller provenance is replaced by the authoritative
 // object rather than preserved as an opaque scalar.
-func mergeCreateProvenance(fieldValues map[string]any, baseline map[string]any) map[string]any {
+func mergeCreateProvenance(fieldValues, baseline map[string]any) map[string]any {
 	merged := map[string]any{}
 
 	if fieldValues != nil {
@@ -1045,6 +1054,9 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 			OriginalPrompt: a.OriginalPrompt,
 		}, userID))
 
+		// System One grounding verification — same contract as content.create.
+		draftGrounding := applyGroundingVerification(ctx, deps, fieldValues, a.Title, a.Body)
+
 		fvJSON, err := json.Marshal(fieldValues)
 		if err != nil {
 			return errorToolResultWriteFree("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
@@ -1146,6 +1158,10 @@ func ContentCreateDraftHandler(deps *ToolDeps) ToolHandler {
 			if len(tagFailed) > 0 {
 				out["tags_failed"] = tagFailed
 			}
+		}
+
+		if draftGrounding != nil {
+			out["grounding"] = groundingSummaryPayload(draftGrounding)
 		}
 
 		res := successToolResult(out)
@@ -1257,8 +1273,24 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			authorID = &id
 		}
 
-		var fvJSON []byte
+		var (
+			fvJSON          []byte
+			updateGrounding *ContentGroundingVerdict
+		)
 		if a.FieldValues != nil {
+			// System One grounding verification (specs/2026-12-18): refresh writes
+			// carry the full provenance bag per the publishing contract, so the
+			// verdict rides the same bag. Body-only updates keep the prior
+			// verdict; its body hash marks staleness for consumers.
+			if a.Body != nil && *a.Body != "" {
+				updateTitle := ""
+				if a.Title != nil {
+					updateTitle = *a.Title
+				}
+
+				updateGrounding = applyGroundingVerification(ctx, deps, a.FieldValues, updateTitle, *a.Body)
+			}
+
 			fvJSON, err = json.Marshal(a.FieldValues)
 			if err != nil {
 				return errorToolResultWriteFree("field_values_error", fmt.Sprintf("failed to encode field values: %v", err)), nil
@@ -1307,13 +1339,18 @@ func ContentUpdateHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResultWriteFree("content_update_failed", err.Error()), nil
 		}
 
-		return successToolResult(map[string]any{
+		out := map[string]any{
 			"content_id": uuidString(row.ID),
 			"title":      row.Title,
 			"slug":       row.Slug,
 			"status":     row.Status,
 			"updated_at": timestampString(row.UpdatedAt),
-		}), nil
+		}
+		if updateGrounding != nil {
+			out["grounding"] = groundingSummaryPayload(updateGrounding)
+		}
+
+		return successToolResult(out), nil
 	}
 }
 
@@ -1828,4 +1865,90 @@ func ContentPublishPrivacyTarget(ctx context.Context, args json.RawMessage) (Pri
 	}
 
 	return PrivacyEntityContent, id, nil
+}
+
+// ---------------------------------------------------------------------------
+// Grounding verification helper (specs/2026-12-18-content-grounding-verification.md)
+// ---------------------------------------------------------------------------
+
+// applyGroundingVerification runs the System One fidelity verification for
+// one intel-grounded write and injects the verdict into fieldValues as the
+// _grounding system key, so it rides the same write as the prose — no second
+// write, no write amplification. The lane is fail-open: any verifier error,
+// a missing verifier, or an unverifiable input leaves fieldValues untouched
+// and the write proceeds unverified. Returns the verdict for response
+// enrichment, or nil when verification did not produce one.
+func applyGroundingVerification(ctx context.Context, deps *ToolDeps, fieldValues map[string]any, title, body string) *ContentGroundingVerdict {
+	if deps == nil || deps.ContentGroundingVerifier == nil || fieldValues == nil {
+		return nil
+	}
+
+	recordID := intelRecordIDFromProvenance(fieldValues)
+	if !recordID.Valid {
+		return nil
+	}
+
+	verdict, err := deps.ContentGroundingVerifier.VerifyContentGrounding(ctx, ContentGroundingInput{
+		IntelRecordID: recordID,
+		Title:         title,
+		Body:          body,
+	})
+	if err != nil {
+		slog.Warn("content grounding verification failed; proceeding unverified", "error", err)
+		return nil
+	}
+
+	if verdict == nil || !verdict.Verified || len(verdict.VerdictJSON) == 0 {
+		return nil
+	}
+
+	fieldValues["_grounding"] = verdict.VerdictJSON
+
+	return verdict
+}
+
+// intelRecordIDFromProvenance extracts the intel record linkage the
+// publishing workflow writes into _ai_provenance. Absent or malformed
+// linkage means the write is not verifiably intel-grounded.
+func intelRecordIDFromProvenance(fieldValues map[string]any) pgtype.UUID {
+	provenance, ok := fieldValues["_ai_provenance"].(map[string]any)
+	if !ok {
+		return pgtype.UUID{}
+	}
+
+	raw, ok := provenance["intel_record_id"].(string)
+	if !ok || raw == "" {
+		return pgtype.UUID{}
+	}
+
+	id, err := scanUUID(raw)
+	if err != nil {
+		return pgtype.UUID{}
+	}
+
+	return id
+}
+
+// groundingSummaryPayload is the agent-facing telemetry object in the tool
+// response — never a gate: approval remains exclusively human regardless of
+// what the agent does with the signals.
+func groundingSummaryPayload(verdict *ContentGroundingVerdict) map[string]any {
+	if verdict == nil || !verdict.Verified {
+		return map[string]any{"verified": false}
+	}
+
+	out := map[string]any{
+		"verified":                    true,
+		"severity":                    verdict.Severity,
+		"contradicted_fields":         verdict.ContradictedFields,
+		"cache_hit":                   verdict.CacheHit,
+		systemOneTelemetryKeyProvider: verdict.Provider,
+		typeSafeResponseKeyModel:      verdict.Model,
+	}
+
+	if verdict.FabricationProbability != nil {
+		out["fabrication_probability"] = *verdict.FabricationProbability
+	}
+
+	return out
 }

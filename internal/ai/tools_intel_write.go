@@ -213,12 +213,12 @@ func assistSummaryPayload(assessment *IntelExtractionAssessment) map[string]any 
 	}
 
 	return map[string]any{
-		"assessed":               true,
-		"requires_review":        assessment.RequiresReview,
-		"review_reasons":         reasons,
-		"cache_hit":              assessment.CacheHit,
-		"provider":               assessment.Provider,
-		typeSafeResponseKeyModel: assessment.Model,
+		"assessed":                    true,
+		"requires_review":             assessment.RequiresReview,
+		"review_reasons":              reasons,
+		"cache_hit":                   assessment.CacheHit,
+		systemOneTelemetryKeyProvider: assessment.Provider,
+		typeSafeResponseKeyModel:      assessment.Model,
 	}
 }
 

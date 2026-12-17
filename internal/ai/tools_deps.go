@@ -852,6 +852,10 @@ type ToolDeps struct {
 	// IntelExtractionAssessor runs the System One extraction-assist check on
 	// external submissions — nil skips assessment (baseline validated write).
 	IntelExtractionAssessor IntelExtractionAssessor
+	// ContentGroundingVerifier runs the System One fidelity verification of
+	// intel-grounded prose before the write — nil skips verification
+	// (baseline unverified write).
+	ContentGroundingVerifier ContentGroundingVerifier
 
 	// SearchWebFunc overrides SearchWeb for tests and custom search wiring.
 	// If nil, SourceDiscoverHandler calls SearchWeb directly.
@@ -1693,6 +1697,41 @@ type IntelExtractionAssessment struct {
 // returned as errors so the caller can apply the fail-open invariant.
 type IntelExtractionAssessor interface {
 	AssessExternalExtraction(ctx context.Context, schema schemas.EntitySchema, sourceURL, sourceText string, extraction extriple.Extraction) (*IntelExtractionAssessment, error)
+}
+
+// ContentGroundingInput is one prose-fidelity verification unit — everything
+// the write handler knows without loading intel data. The implementation
+// resolves the reference extraction server-side so the writing agent cannot
+// substitute its own view of the reference data.
+type ContentGroundingInput struct {
+	IntelRecordID pgtype.UUID
+	Title         string
+	Body          string
+}
+
+// ContentGroundingVerdict is the lane-neutral outcome of one verification.
+// VerdictJSON carries the full reviewer-facing payload destined for the
+// contents.field_values _grounding system key; it is nil when verification
+// did not run (rollout off, unverifiable input, unresolvable record). The
+// write path treats a nil verdict exactly like a disabled verifier — the
+// write proceeds unverified, never blocked.
+type ContentGroundingVerdict struct {
+	Verified               bool
+	Severity               string
+	ContradictedFields     []string
+	FabricationProbability *float64
+	CacheHit               bool
+	Provider               string
+	Model                  string
+	VerdictJSON            json.RawMessage
+}
+
+// ContentGroundingVerifier verifies intel-grounded prose fidelity before a
+// content write. Implementations must be fail-open: transport/parse failures
+// return an error so the caller can log and proceed with the baseline write;
+// verification must never block, rewrite, or gate content.
+type ContentGroundingVerifier interface {
+	VerifyContentGrounding(ctx context.Context, input ContentGroundingInput) (*ContentGroundingVerdict, error)
 }
 
 // IntelSourceManager creates and looks up sources for the source.discover

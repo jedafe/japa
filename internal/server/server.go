@@ -55,6 +55,7 @@ import (
 	"github.com/jedafe/japa/internal/comparison/resolver"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/content"
+	"github.com/jedafe/japa/internal/content/grounding"
 	"github.com/jedafe/japa/internal/contentimport"
 	"github.com/jedafe/japa/internal/control"
 	"github.com/jedafe/japa/internal/costofliving"
@@ -3422,6 +3423,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// shared pointer consumed at request time, so late field assignment is
 	// safe even though the deps block wires earlier in this function.
 	agentDeps.IntelExtractionAssessor = &intelExternalExtractionAssessor{assist: intelExtractionAssessor, usage: intelAIUsage}
+	// Content-grounding verification (specs/2026-12-18-content-grounding-verification.md):
+	// intel-grounded prose writes through the agent lane receive System One
+	// fidelity verification before the write commits. Same late-assignment
+	// safety as the extraction-assessor wiring above.
+	groundingVerifier := grounding.NewVerifier(aiDispatcher, settingsService, vkClient.Redis())
+	agentDeps.ContentGroundingVerifier = &contentGroundingVerifier{verifier: groundingVerifier, records: gen.New(database.Reader), usage: intelAIUsage}
 
 	// Resolve the fallback author ID for intelligence promoters. The
 	// intel.default_persona_id system setting points to an AI persona whose

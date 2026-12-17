@@ -447,7 +447,7 @@ func TestIntelExtractExternal_AssistVerdictReachesWriter(t *testing.T) {
 			ReviewReasons:  []string{"support_contradicted"},
 			ConfidenceBlob: json.RawMessage(`{"schema":"intel-extraction-assist/v1","fields":{"title":{"original":0.95,"adjusted":0.4}}}`),
 			EvidenceBlob:   json.RawMessage(`{"schema":"intel-extraction-assist/v1","fields":{"title":{}}}`),
-			Provider:       "typesafe",
+			Provider:       TypeSafeProviderType,
 			Model:          "jev-1.16.0",
 		},
 	}

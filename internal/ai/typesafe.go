@@ -36,6 +36,7 @@ const (
 
 	typeSafeResponseStatusSuccess = "success"
 	typeSafeResponseKeyModel      = "model"
+	systemOneTelemetryKeyProvider = "provider"
 	typeSafeResponseKeyUsage      = "usage"
 	typeSafeModelsOperation       = "models"
 )
