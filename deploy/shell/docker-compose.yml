@@ -7,23 +7,27 @@
 # /dashboard/access-gates when host access is needed (gate target
 # `terminal` below).
 #
-# GATING — identical to the SFTPGo mail/file gates:
+# GATING — three layers (§123):
 #
-#   shell.japa.to is DNS-ONLY (gray cloud — NOT Cloudflare-proxied), so
-#   browser traffic hits the host directly on :443, where the CFLOCK4 origin
-#   lockdown drops every non-Cloudflare source. The EXTRA4/EXTRA6 exception
-#   chains (gate-admin.japa.to DDNS + static CIDRs, refreshed every 2 min by
-#   cf-admin-allow.timer) admit only allow-listed operator IPs — the same
-#   allow-list, no new firewall work.
+#   Layer 1 is edge identity: shell.japa.to is Cloudflare-PROXIED behind a
+#   Cloudflare Access self-hosted app (operator-allow policy — one-time PIN
+#   to the operator email). Unauthenticated traffic never leaves the
+#   Cloudflare edge; CFLOCK4 already admits Cloudflare sources, so no
+#   EXTRA4/EXTRA6 per-IP firewall state is needed for this host. The DDNS
+#   exception chains remain only for mail.japa.to, which cannot be proxied
+#   (it is the MX target — see deploy/mail/admin-gate).
 #
 #   Layer 2 is route existence: this service registers as a §123 access-gate
 #   target, so Coolify start/stop makes the Traefik route appear/disappear.
 #
-# Traefik TLS-passthrough: HostSNI(`shell.japa.to`) on :443 forwards raw TCP
-# to caddy:8443, which terminates TLS with the Let's Encrypt cert issued by
-# the `acme` sidecar via DNS-01 + the Cloudflare API — required because
-# CFLOCK4 blocks inbound HTTP-01/TLS-ALPN-01 validation for non-proxied
-# hostnames.
+#   Layer 3 is the Terminu login itself (argon2id cookie auth).
+#
+# Traefik TLS-passthrough: Cloudflare terminates client TLS at the edge and
+# re-encrypts (Full strict) to the origin with SNI shell.japa.to; HostSNI
+# on :443 forwards raw TCP to caddy:8443, which terminates TLS with the
+# Let's Encrypt cert issued by the `acme` sidecar via DNS-01 + the
+# Cloudflare API — DNS-01 is still required because CFLOCK4 blocks inbound
+# HTTP-01/TLS-ALPN-01 validation from non-Cloudflare validators.
 #
 # BACKEND — Terminu (github.com/jedafe/terminu), replacing ttyd:
 # sessions are SERVER-OWNED PTYs — the browser attaches as a view over a
@@ -56,8 +60,8 @@
 # `systemctl restart terminu` — no container rebuild needed here.
 #
 # AUTH LAYER: Terminu cookie login (argon2id) — the only credential between
-# an allow-listed visitor and a root shell. Keep the gate off when not in
-# use.
+# an Access-authenticated operator and a root shell. Keep the gate off when
+# not in use.
 #
 # Coolify env to set before first start:
 #   CF_API_KEY + CF_EMAIL — Cloudflare Global API Key pair (the .env pair

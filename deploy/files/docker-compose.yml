@@ -8,23 +8,31 @@
 # Keep it STOPPED; toggle on from /dashboard/access-gates when file access
 # is needed (registered gate target `file_manager` below).
 #
-# GATING — same model as the Stalwart admin gate (deploy/mail/admin-gate):
+# GATING — three layers (§123):
 #
-#   files.japa.to is DNS-ONLY (gray cloud — NOT Cloudflare-proxied), so
-#   browser traffic hits the host directly on :443, where the CFLOCK4 origin
-#   lockdown drops every non-Cloudflare source. The EXTRA4/EXTRA6 exception
-#   chains (gate-admin.japa.to DDNS + static CIDRs, refreshed every 2 min by
-#   cf-admin-allow.timer) admit only allow-listed operator IPs — the same
-#   allow-list the mail admin uses, no new firewall work.
+#   Layer 1 is edge identity: files.japa.to is Cloudflare-PROXIED behind a
+#   Cloudflare Access self-hosted app (operator-allow policy — one-time PIN
+#   to the operator email). Unauthenticated traffic never leaves the
+#   Cloudflare edge; CFLOCK4 already admits Cloudflare sources, so no
+#   EXTRA4/EXTRA6 per-IP firewall state is needed for this host. The DDNS
+#   exception chains remain only for mail.japa.to, which cannot be proxied
+#   (it is the MX target — see deploy/mail/admin-gate).
 #
 #   Layer 2 is route existence: this service registers as a §123 access-gate
 #   target, so Coolify start/stop makes the Traefik route appear/disappear.
 #
-# Traefik TLS-passthrough: HostSNI(`files.japa.to`) on :443 forwards raw TCP
-# to sftpgo:8443, which terminates TLS itself with a Let's Encrypt cert
-# issued by the `acme` sidecar via DNS-01 + the Cloudflare API — required
-# because CFLOCK4 blocks inbound HTTP-01/TLS-ALPN-01 validation for
-# non-proxied hostnames (the same reason Stalwart uses DNS-01).
+#   Layer 3 is the SFTPGo web-admin login itself.
+#
+#   NOTE: Cloudflare caps proxied upload bodies (100 MB on the free plan) —
+#   bulk transfers belong on the loopback SFTP binding via SSH tunnel
+#   (below), not the web UI.
+#
+# Traefik TLS-passthrough: Cloudflare terminates client TLS at the edge and
+# re-encrypts (Full strict) to the origin with SNI files.japa.to; HostSNI
+# on :443 forwards raw TCP to sftpgo:8443, which terminates TLS itself with
+# a Let's Encrypt cert issued by the `acme` sidecar via DNS-01 + the
+# Cloudflare API — DNS-01 is still required because CFLOCK4 blocks inbound
+# HTTP-01/TLS-ALPN-01 validation from non-Cloudflare validators.
 #
 # Coolify env to set before first start:
 #   CF_API_KEY + CF_EMAIL — Cloudflare Global API Key pair (the .env pair
