@@ -11,6 +11,7 @@
 package worker
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +24,36 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/db/gen"
 )
+
+// directTestNotificationCreator implements the worker notification seam with
+// a plain database insert. These tests target booking audience/actor routing;
+// notification-preference, websocket, and push fan-out behavior belongs to the
+// notifications service's own integration tests.
+type directTestNotificationCreator struct {
+	database *db.DB
+}
+
+func (d *directTestNotificationCreator) CreateNotification(ctx context.Context, recipientID pgtype.UUID, nType, actorType string, actorID pgtype.UUID, subjectType string, subjectID pgtype.UUID, title, body, actionURL string) error {
+	_, err := gen.New(d.database.Writer).InsertNotification(ctx, gen.InsertNotificationParams{
+		RecipientID:      recipientID,
+		NotificationType: nType,
+		ActorType:        &actorType,
+		ActorID:          actorID,
+		SubjectType:      &subjectType,
+		SubjectID:        subjectID,
+		Title:            title,
+		Body:             &body,
+		ActionUrl:        &actionURL,
+	})
+
+	return err
+}
+
+func (d *directTestNotificationCreator) HasUnreadNotification(context.Context, pgtype.UUID, string, string, pgtype.UUID) (bool, error) {
+	return false, nil
+}
 
 // workerLiveDB returns a real Postgres-backed *db.DB registered as the
 // package pool, or skips when JC_DATABASE_URL is unset.
@@ -41,10 +71,13 @@ func workerLiveDB(t *testing.T) *db.DB {
 	}
 
 	prev := dbPool
+	prevNotificationCreator := notificationCreator
 
 	RegisterDBPool(database)
+	RegisterNotificationCreator(&directTestNotificationCreator{database: database})
 	t.Cleanup(func() {
 		dbPool = prev
+		notificationCreator = prevNotificationCreator
 
 		database.Writer.Close()
 		database.Reader.Close()
