@@ -23,6 +23,7 @@
 		author_id?: string;
 		created_at: string;
 		entity_ref?: string;
+		grounding_severity?: string;
 	};
 
 	const canModerate = $derived(hasPermission("admin.moderation"));
@@ -326,6 +327,23 @@
 				render: (v: string) => {
 					const colors = v === "pending" || v === "pending_review" ? "bg-warning/15 text-warning dark:text-warning" : v === "resolved" || v === "published" || v === "approved" ? "bg-success/15 text-success dark:text-success" : v === "dismissed" || v === "removed" || v === "rejected" ? "bg-danger/15 text-danger dark:text-danger" : v === "flagged" ? "bg-warning/15 text-warning dark:text-warning" : "bg-info/15 text-info dark:text-info";
 					return `<span class="inline-block rounded-full px-2 py-0.5 text-xs font-medium ${colors}">${v}</span>`;
+				}
+			},
+			{
+				key: "grounding_severity",
+				label: t("moderation.grounding_severity", "Fidelity"),
+				render: (v: string) => {
+					// System One grounding-verification severity (verified intel-grounded
+					// agent drafts). Fixed vocabulary — safe to interpolate. Empty means
+					// unverified; the badge is informational triage, never an action gate.
+					if (!v) return '<span style="color: var(--color-muted)">—</span>';
+					const colors =
+						v === "contradicted" || v === "fabrication_risk"
+							? "bg-danger/15 text-danger dark:text-danger"
+							: v === "uncertain"
+								? "bg-warning/15 text-warning dark:text-warning"
+								: "bg-success/15 text-success dark:text-success";
+					return `<span class="inline-block rounded-full px-2 py-0.5 text-xs font-medium ${colors}">${v.replace("_", " ")}</span>`;
 				}
 			},
 			{

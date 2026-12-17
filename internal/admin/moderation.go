@@ -38,6 +38,9 @@ type ModerationItem struct {
 	AuthorID  string `json:"author_id"` // content author
 	Created   string `json:"created_at"`
 	EntityRef string `json:"entity_ref"` // reference to the entity (e.g. "review:uuid")
+	// GroundingSeverity carries the System One fidelity verdict severity for
+	// verified intel-grounded agent drafts — empty for unverified rows.
+	GroundingSeverity string `json:"grounding_severity,omitempty"`
 }
 
 // ListModeration handles GET /api/v1/admin/moderation.
@@ -127,7 +130,7 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 			authorID = row.ReviewerUserID.String()
 		}
 
-		items = append(items, ModerationItem{
+		item := ModerationItem{
 			ID:        row.ID.String(),
 			Type:      row.EntityType,
 			Status:    row.Status,
@@ -136,7 +139,16 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 			AuthorID:  authorID,
 			Created:   row.CreatedAt.Time.Format(time.RFC3339),
 			EntityRef: row.QueueSource + ":" + row.ID.String(),
-		})
+		}
+
+		// Grounding-verification severity (specs/2026-12-18-agent-hitl-queue-surfacing.md):
+		// extracted in SQL from the authoritative ai_output payload — NULL for
+		// unverified rows, non-ai_hitl branches, and stale schema versions.
+		if row.GroundingSeverity != nil && *row.GroundingSeverity != "" {
+			item.GroundingSeverity = *row.GroundingSeverity
+		}
+
+		items = append(items, item)
 	}
 
 	errpkg.WriteJSON(w, http.StatusOK, map[string]any{
