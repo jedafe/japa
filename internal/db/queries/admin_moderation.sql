@@ -785,7 +785,7 @@ SELECT DISTINCT content_type FROM ai_hitl_reviews WHERE content_type <> '' AND s
 -- Unified moderation queue (§29 reviews + §76 persona actions + §75 studio
 -- HITL + §§107-110 tool entities). Empty-string filter params disable their
 -- predicate — the pre-sqlc positional-placeholder semantics preserved exactly.
-SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source, grounding_severity
+SELECT id, body, status, entity_type, created_at, reviewer_user_id, author_username, queue_source, grounding_severity, content_id
 FROM (
     SELECT r.id,
            r.body,
@@ -795,7 +795,8 @@ FROM (
            r.reviewer_user_id,
            COALESCE(u.username, 'unknown') AS author_username,
            'review' AS queue_source,
-           NULL::text AS grounding_severity
+           NULL::text AS grounding_severity,
+           NULL::uuid AS content_id
     FROM reviews r
     LEFT JOIN users u ON u.id = r.reviewer_user_id
     WHERE (@status_filter::text = '' OR r.status = @status_filter)
@@ -810,7 +811,8 @@ FROM (
            cr.reviewer_user_id,
            COALESCE(u.username, 'unknown') AS author_username,
            'content_review' AS queue_source,
-           NULL::text AS grounding_severity
+           NULL::text AS grounding_severity,
+           NULL::uuid AS content_id
     FROM content_reviews cr
     LEFT JOIN users u ON u.id = cr.reviewer_user_id
     WHERE cr.source = 'persona_action'
@@ -819,7 +821,11 @@ FROM (
       AND (@search_filter::text = '%' OR cr.feedback ILIKE @search_filter)
     UNION ALL
     SELECT ah.id,
-           COALESCE(ah.human_feedback::text, ah.ai_output::text) AS body,
+           COALESCE(ah.human_feedback::text,
+                    CASE WHEN c.id IS NOT NULL
+                         THEN c.title || E'\n\n' || CASE WHEN length(c.body) > 2000 THEN LEFT(c.body, 2000) || '…' ELSE c.body END
+                         ELSE NULL END,
+                    ah.ai_output::text) AS body,
            ah.status,
            ah.content_type AS entity_type,
            ah.created_at,
@@ -828,16 +834,18 @@ FROM (
            'ai_hitl' AS queue_source,
            CASE WHEN ah.ai_output -> '_grounding' ->> 'schema_version' = 'content.grounding_verification/v1'
                 THEN ah.ai_output -> '_grounding' ->> 'severity'
-                ELSE NULL END AS grounding_severity
+                ELSE NULL END AS grounding_severity,
+           ah.content_id
     FROM ai_hitl_reviews ah
     LEFT JOIN users u ON u.id = ah.reviewer_id
+    LEFT JOIN contents c ON c.id = ah.content_id
     WHERE ah.source IN ('studio', 'agent_draft_request')
       AND (@status_filter::text = '' OR ah.status = @status_filter)
       AND (@type_filter::text = '' OR ah.content_type = @type_filter)
       AND (@search_filter::text = '%' OR (ah.human_feedback::text ILIKE @search_filter OR ah.ai_output::text ILIKE @search_filter))
     UNION ALL
     SELECT cr.id, cr.version_label, cr.status, 'crs_ruleset', cr.created_at,
-           NULL::uuid, 'admin', 'tool', NULL::text
+           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
     FROM crs_rulesets cr
     WHERE cr.status IN ('draft','ai_draft','pending')
       AND (@status_filter::text = '' OR cr.status = @status_filter)
@@ -845,7 +853,7 @@ FROM (
       AND (@search_filter::text = '%' OR cr.version_label ILIKE @search_filter)
     UNION ALL
     SELECT p.id, p.program_label || ' (' || p.visa_type || ')', p.status, 'pof_requirement',
-           p.created_at, NULL::uuid, 'admin', 'tool', NULL::text
+           p.created_at, NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
     FROM pof_requirements p
     WHERE p.status IN ('draft','ai_draft','pending')
       AND (@status_filter::text = '' OR p.status = @status_filter)
@@ -853,7 +861,7 @@ FROM (
       AND (@search_filter::text = '%' OR (p.program_label ILIKE @search_filter OR p.visa_type ILIKE @search_filter))
     UNION ALL
     SELECT g.id, g.purpose || ' guide — ' || COALESCE(ep.name,''), g.status, 'eca_guide',
-           g.created_at, NULL::uuid, 'admin', 'tool', NULL::text
+           g.created_at, NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
     FROM eca_guides g
     LEFT JOIN eca_providers ep ON ep.id = g.provider_id
     WHERE g.status IN ('draft','ai_draft','pending')
@@ -862,7 +870,7 @@ FROM (
       AND (@search_filter::text = '%' OR g.purpose ILIKE @search_filter)
     UNION ALL
     SELECT cu.id, COALESCE(cu.note, cu.fee_estimate, ''), cu.status, 'eca_update',
-           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool', NULL::text
+           cu.created_at, cu.user_id, COALESCE(up.display_name, 'member'), 'tool', NULL::text, NULL::uuid
     FROM eca_community_updates cu
     LEFT JOIN user_profiles up ON up.user_id = cu.user_id
     WHERE cu.status = 'pending' AND cu.deleted_at IS NULL
@@ -871,7 +879,7 @@ FROM (
       AND (@search_filter::text = '%' OR COALESCE(cu.note,'') ILIKE @search_filter)
     UNION ALL
     SELECT st.id, st.title, st.status, 'sop_template', st.created_at,
-           NULL::uuid, 'admin', 'tool', NULL::text
+           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
     FROM sop_templates st
     WHERE st.status IN ('draft','ai_draft','pending')
       AND (@status_filter::text = '' OR st.status = @status_filter)
@@ -879,7 +887,7 @@ FROM (
       AND (@search_filter::text = '%' OR st.title ILIKE @search_filter)
     UNION ALL
     SELECT ss.id, ss.title, ss.status, 'sop_sample', ss.created_at,
-           NULL::uuid, 'admin', 'tool', NULL::text
+           NULL::uuid, 'admin', 'tool', NULL::text, NULL::uuid
     FROM sop_samples ss
     WHERE ss.status IN ('draft','ai_draft','pending')
       AND (@status_filter::text = '' OR ss.status = @status_filter)

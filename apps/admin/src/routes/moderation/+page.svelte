@@ -24,6 +24,7 @@
 		created_at: string;
 		entity_ref?: string;
 		grounding_severity?: string;
+		content_id?: string;
 	};
 
 	const canModerate = $derived(hasPermission("admin.moderation"));
@@ -476,6 +477,15 @@
 				<div class="col-span-2">
 					<p class="text-xs font-medium uppercase tracking-wider" style="color: var(--color-muted)">{t("moderationQueue.content_id", "Content ID")}</p>
 					<p class="mt-1 break-all text-sm font-mono" style="color: var(--color-foreground)">{row.entity_ref}</p>
+				</div>
+			{/if}
+			{#if row.content_id}
+				<div class="col-span-2">
+					<a
+						href="/content?view={row.content_id}"
+						class="text-sm font-medium underline"
+						style="color: var(--color-primary)"
+					>{t("moderationQueue.open_full_draft", "Open full draft in content admin")}</a>
 				</div>
 			{/if}
 			<div>

@@ -41,6 +41,9 @@ type ModerationItem struct {
 	// GroundingSeverity carries the System One fidelity verdict severity for
 	// verified intel-grounded agent drafts — empty for unverified rows.
 	GroundingSeverity string `json:"grounding_severity,omitempty"`
+	// ContentID links ai_hitl draft reviews to the backing contents row so
+	// reviewers can navigate to the full draft — empty for every other lane.
+	ContentID string `json:"content_id,omitempty"`
 }
 
 // ListModeration handles GET /api/v1/admin/moderation.
@@ -146,6 +149,10 @@ func (h *Handlers) ListModeration(w http.ResponseWriter, r *http.Request) {
 		// unverified rows, non-ai_hitl branches, and stale schema versions.
 		if row.GroundingSeverity != nil && *row.GroundingSeverity != "" {
 			item.GroundingSeverity = *row.GroundingSeverity
+		}
+
+		if row.ContentID.Valid {
+			item.ContentID = row.ContentID.String()
 		}
 
 		items = append(items, item)
