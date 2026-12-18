@@ -6,7 +6,10 @@ vi.mock('$app/env/private', () => ({
 	PRIVATE_API_BASE_URL: 'http://internal-api:8080',
 	PRIVATE_API_PUBLIC_ORIGIN: 'https://api.example.com'
 }));
-vi.mock('$app/env/public', () => ({ PUBLIC_JC_API_URL: 'https://api.example.com/api/v1' }));
+vi.mock('$app/env/public', () => ({
+	PUBLIC_JC_API_URL: 'https://api.example.com/api/v1',
+	PUBLIC_JC_COOKIE_PREFIX: 'jc'
+}));
 
 const { sanitizePostLoginTarget } = await import('./auth');
 
