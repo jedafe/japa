@@ -2,7 +2,8 @@
 	import '../app.css';
 	import interLatin400 from '@fontsource/inter/files/inter-latin-400-normal.woff2?url';
 	import interLatin700 from '@fontsource/inter/files/inter-latin-700-normal.woff2?url';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
+	import { browser } from '$app/env';
 	import { page } from '$app/state';
 	import { theme } from '#lib/stores/theme.svelte.js';
 	import { t, DEFAULT_SITE_NAME, isRtl } from '#lib/i18n/index.js';
@@ -57,9 +58,14 @@
 
 	// Seed the browser-side Bearer store for authed api calls; clear when the
 	// session is gone so stale tokens can't linger after logout.
-	$effect(() => {
-		if (data.accessToken) seedAccessToken(data.accessToken);
+	function syncAccessToken(accessToken: string | null) {
+		if (accessToken) seedAccessToken(accessToken);
 		else clearAccessToken();
+	}
+	const initialAccessToken = untrack(() => data.accessToken);
+	if (browser) syncAccessToken(initialAccessToken);
+	$effect(() => {
+		syncAccessToken(data.accessToken);
 	});
 
 	// The i18n locale is derived from `page.data.locale` (request-scoped during

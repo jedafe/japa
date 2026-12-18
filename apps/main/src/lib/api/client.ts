@@ -127,6 +127,39 @@ async function refreshSession(): Promise<boolean> {
 	return refreshPromise;
 }
 
+const ACCESS_TOKEN_REFRESH_WINDOW_MS = 60_000;
+
+function accessTokenExpiresAt(token: string): number | null {
+	try {
+		const payload = token.split('.')[1];
+		if (!payload) return null;
+		const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
+		const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+		const claims = JSON.parse(atob(padded)) as { exp?: unknown };
+		return typeof claims.exp === 'number' ? claims.exp * 1000 : null;
+	} catch {
+		return null;
+	}
+}
+
+export function accessTokenNeedsRefresh(token: string, now = Date.now()): boolean {
+	const expiresAt = accessTokenExpiresAt(token);
+	return expiresAt === null || expiresAt <= now + ACCESS_TOKEN_REFRESH_WINDOW_MS;
+}
+
+export function accessTokenExpired(token: string, now = Date.now()): boolean {
+	const expiresAt = accessTokenExpiresAt(token);
+	return expiresAt === null || expiresAt <= now;
+}
+
+export async function ensureAccessToken(): Promise<boolean> {
+	const token = untrack(getAccessToken);
+	if (token && !accessTokenNeedsRefresh(token)) return true;
+	await refreshSession();
+	const current = untrack(getAccessToken);
+	return current !== null && !accessTokenExpired(current);
+}
+
 function withCsrfHeader(method: string, headers: Record<string, string>): Record<string, string> {
 	// untrack: credential stores are $state, and a synchronous read inside a
 	// caller's $effect would subscribe the effect to token rotation — a
@@ -169,8 +202,8 @@ async function clientFetchRaw<T>(
 	};
 
 	// The Go API authenticates Authorization: Bearer only — the HttpOnly
-	// jc_token cookie never reaches api.<domain> and cannot be read by JS
-	// anyway. The in-memory token (seeded from SSR page data / refresh)
+	// jc_token cookie cannot be read by JS. The in-memory token (seeded
+	// from SSR page data / refresh)
 	// is the browser's credential. Bearer also makes the request CSRF-exempt
 	// (IsNonCookieAuthenticated) since cross-site callers can't forge headers.
 	// Computed inside doFetch so the post-refresh retry picks up the newly

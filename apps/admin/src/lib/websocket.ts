@@ -2,6 +2,7 @@ import { browser } from '$app/env';
 import { PUBLIC_JC_WS_URL, PUBLIC_JC_API_URL } from '$app/env/public';
 import { buildApiUrl } from '@japaconnect/api-url';
 import { getAccessToken } from '#lib/api/token.js';
+import { accessTokenExpired, accessTokenNeedsRefresh, refreshAccessToken } from '#lib/api/client.js';
 
 // PUBLIC_JC_WS_URL is the WS *origin* (e.g. ws://localhost:8080); the
 // WebSocket endpoint lives under the API version prefix, /api/v1/ws.
@@ -59,16 +60,35 @@ class AdminWebSocketClient {
 			// Use the token passed from server-side layout data, or the current
 			// in-memory access token. The fallback also fixes reconnects, which
 			// call connect() with no argument and previously stopped dead.
-			const bearer = token ?? getAccessToken();
+			let bearer = token ?? getAccessToken();
+			if (!bearer || accessTokenNeedsRefresh(bearer)) {
+				await refreshAccessToken();
+				const memoryBearer = getAccessToken();
+				if (
+					memoryBearer &&
+					(!bearer || !accessTokenExpired(memoryBearer) || accessTokenExpired(bearer))
+				) {
+					bearer = memoryBearer;
+				}
+				if (!bearer || accessTokenExpired(bearer)) {
+					this.setState('disconnected');
+					return;
+				}
+			}
 			if (!bearer) {
 				this.setState('disconnected');
 				return;
 			}
 
-			const ticketRes = await fetch(buildApiUrl('/auth/ws-ticket', PUBLIC_JC_API_URL), {
+			const mintTicket = (accessToken: string) => fetch(buildApiUrl('/auth/ws-ticket', PUBLIC_JC_API_URL), {
 				method: 'POST',
-				headers: { Authorization: `Bearer ${bearer}` }
+				headers: { Authorization: `Bearer ${accessToken}` }
 			});
+			let ticketRes = await mintTicket(bearer);
+			if (ticketRes.status === 401 && (await refreshAccessToken())) {
+				bearer = getAccessToken();
+				if (bearer) ticketRes = await mintTicket(bearer);
+			}
 			if (!ticketRes.ok) {
 				this.setState('disconnected');
 				return;

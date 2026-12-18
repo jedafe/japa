@@ -63,6 +63,31 @@ export async function refreshAccessToken(): Promise<boolean> {
 const REFRESH_OK_TTL_MS = 3_000;
 let lastRefreshOkAt = 0;
 
+const ACCESS_TOKEN_REFRESH_WINDOW_MS = 60_000;
+
+function accessTokenExpiresAt(token: string): number | null {
+	try {
+		const payload = token.split('.')[1];
+		if (!payload) return null;
+		const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
+		const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+		const claims = JSON.parse(atob(padded)) as { exp?: unknown };
+		return typeof claims.exp === 'number' ? claims.exp * 1000 : null;
+	} catch {
+		return null;
+	}
+}
+
+export function accessTokenNeedsRefresh(token: string, now = Date.now()): boolean {
+	const expiresAt = accessTokenExpiresAt(token);
+	return expiresAt === null || expiresAt <= now + ACCESS_TOKEN_REFRESH_WINDOW_MS;
+}
+
+export function accessTokenExpired(token: string, now = Date.now()): boolean {
+	const expiresAt = accessTokenExpiresAt(token);
+	return expiresAt === null || expiresAt <= now;
+}
+
 async function attemptRefresh(): Promise<boolean> {
 	if (refreshPromise) return refreshPromise;
 	if (Date.now() - lastRefreshOkAt < REFRESH_OK_TTL_MS) return true;
