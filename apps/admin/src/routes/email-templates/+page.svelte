@@ -41,9 +41,53 @@
 		ActionURL: 'https://japa.to/reset-password?token=abc123',
 		Expiry: '1 hour',
 		SupportURL: 'https://japa.to/contact',
-		LogoURL: 'https://japa.to/logos/homepage-logo-dark.png',
-		Title: 'New reply to your thread',
+		LogoURL: 'https://japa.to/logos/japa-logo-d.png',
+		LogoDarkURL: 'https://japa.to/logos/japa-logo-w.png',
+		Title: 'New booking: Relocation consultation',
 		Body: 'Someone replied to a thread you follow.',
+		TypeLabel: 'Notification',
+		CTALabel: 'View details',
+		DeviceInfo: 'Chrome on macOS',
+		IPAddress: '102.89.10.4',
+		Location: 'Lagos, Nigeria',
+		Timestamp: 'Jan 15, 2027 10:30 UTC',
+		NewEmail: 'new@example.com',
+		Amount: '25.00',
+		Currency: 'USD',
+		Description: 'Pro membership',
+		TransactionID: 'txn_sample_123',
+		PaymentMethod: 'Card ending 4242',
+		FailureReason: 'Card declined',
+		PlanName: 'Pro',
+		NextBillingDate: '2027-02-01',
+		ExpiryDate: '2027-02-01',
+		AccessUntil: '2027-02-01',
+		CourseName: 'Relocation Planning Essentials',
+		CertificateURL: 'https://japa.to/academy/certificates',
+		TicketID: 'JC-12345',
+		Subject: 'Sample subject line',
+		Message: 'This is a sample staff response.',
+		OldStatus: 'open',
+		NewStatus: 'in_progress',
+		NewUsername: 'new_handle',
+		ReporterUsername: 'john_doe',
+		EntityType: 'post',
+		Reason: 'Policy violation',
+		ReportID: 'rep_sample_123',
+		ContentURL: 'https://japa.to/studio/moderation',
+		AppellantUsername: 'jane_doe',
+		ActionType: 'content removal',
+		AppealID: 'apl_sample_123',
+		Outcome: 'approved',
+		SubjectLabel: 'Post removal',
+		ResolutionNote: 'The decision was reviewed and approved.',
+		OrgName: 'Sample Organization',
+		Role: 'Administrator',
+		Status: 'approved',
+		Note: 'All required documents were verified.',
+		SpaceName: 'Toronto Nigerians',
+		DigestContent: '<h3>Top conversations</h3><ul><li>Sample digest item</li></ul>',
+		Content: '<p>Sample newsletter content.</p>',
 	};
 
 	function renderPreview(html: string): string {
@@ -55,14 +99,25 @@
 		// OR the title renders, not both.
 		const truthy = (name: string) =>
 			name in templateSampleValues ? templateSampleValues[name] !== '' : true;
-		body = body.replace(
-			/\{\{\s*if\s+\.(\w+)\s*\}\}([\s\S]*?)\{\{\s*else\s*\}\}([\s\S]*?)\{\{\s*end\s*\}\}/g,
-			(_m, name: string, a: string, b: string) => (truthy(name) ? a : b)
-		);
-		body = body.replace(
-			/\{\{\s*if\s+\.(\w+)\s*\}\}([\s\S]*?)\{\{\s*end\s*\}\}/g,
-			(_m, name: string, inner: string) => (truthy(name) ? inner : '')
-		);
+		// The redesigned shell uses a compound condition only around the footer
+		// link separator. Both sides are populated in the sample data, so the
+		// first operand is enough for preview purposes.
+		body = body.replace(/\{\{\s*if\s+and\s+\.(\w+)\s+\.(\w+)\s*\}\}/g, '{{if .$1}}');
+		// Evaluate innermost conditionals first. The negative lookahead prevents
+		// a pattern from spanning a nested {{if}}, so outer guards become simple
+		// only after their inner guards have already been reduced.
+		for (let i = 0; i < 20; i++) {
+			const before = body;
+			body = body.replace(
+				/\{\{\s*if\s+\.(\w+)\s*\}\}((?:(?!\{\{\s*(?:if|else|end)\b)[\s\S])*?)\{\{\s*else\s*\}\}((?:(?!\{\{\s*(?:if|else|end)\b)[\s\S])*?)\{\{\s*end\s*\}\}/g,
+				(_m, name: string, a: string, b: string) => (truthy(name) ? a : b)
+			);
+			body = body.replace(
+				/\{\{\s*if\s+\.(\w+)\s*\}\}((?:(?!\{\{\s*(?:if|else|end)\b)[\s\S])*?)\{\{\s*end\s*\}\}/g,
+				(_m, name: string, inner: string) => (truthy(name) ? inner : '')
+			);
+			if (body === before) break;
+		}
 		for (const [variable, value] of Object.entries(templateSampleValues)) {
 			const pattern = new RegExp(`{{\\s*\\.${variable}\\s*}}`, 'g');
 			body = body.replace(pattern, value);

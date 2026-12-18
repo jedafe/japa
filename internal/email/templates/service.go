@@ -103,7 +103,7 @@ func (s *Service) ResetTemplate(ctx context.Context, id pgtype.UUID) error {
 // the template's declared variables — every declared var gets a realistic
 // sample so the delivered email renders instead of printing <no value>
 // placeholders. site_name and logo_url are left out: the worker resolves
-// both from platform settings on every templated send.
+// both from platform settings on every templated send (including logo_dark_url).
 func (s *Service) SampleTemplateData(ctx context.Context, variables []byte) map[string]any {
 	var declared []struct {
 		Name string `json:"name"`
@@ -115,7 +115,7 @@ func (s *Service) SampleTemplateData(ctx context.Context, variables []byte) map[
 	data := make(map[string]any, len(declared))
 	for _, v := range declared {
 		key := pascalToSnake(v.Name)
-		if key == "" || key == "site_name" || key == "logo_url" {
+		if key == "" || key == "site_name" || key == "logo_url" || key == "logo_dark_url" {
 			continue
 		}
 		data[key] = sampleTemplateVar(v.Name, base)
@@ -210,7 +210,19 @@ func sampleTemplateVar(name, siteBase string) string {
 		"Currency":          "USD",
 		"PaymentMethod":     "Card ending 4242",
 		"TransactionID":     "txn_sample_123",
-		"TicketID":          "TKT-12345",
+		"TicketID":          "JC-12345",
+		"IPAddress":         "102.89.10.4",
+		"EntityType":        "post",
+		"ReportID":          "rep_sample_123",
+		"AppealID":          "apl_sample_123",
+		"Outcome":           "approved",
+		"SubjectLabel":      "Post removal",
+		"ResolutionNote":    "The decision was reviewed and approved.",
+		"SpaceName":         "Toronto Nigerians",
+		"CertificateURL":    siteBase + "/academy/certificates",
+		"ContentURL":        siteBase + "/studio/moderation",
+		"TypeLabel":         "Notification",
+		"CTALabel":          "View details",
 		"Subject":           "Sample subject line",
 		"Title":             "New reply to your thread",
 		"Body":              "Someone replied to a thread you follow.",

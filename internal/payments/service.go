@@ -511,6 +511,7 @@ func (s *Service) emitPaymentStatusWebhook(ctx context.Context, payment gen.Paym
 		"transaction_id": payment.ID.String(),
 		"description":    payment.PurposeType,
 		"payment_method": payment.Provider,
+		"action_url":     s.subscriptionSettingsURL(),
 	}
 	if payment.Status == PaymentStatusFailed {
 		data["failure_reason"] = "The payment could not be completed."

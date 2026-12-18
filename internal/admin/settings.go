@@ -430,6 +430,8 @@ var defaultSettings = map[string]SettingCategory{
 			{Key: "border_radius", Label: "Border Radius", Type: "select", Options: []string{"0", "4", "8", "12", "16"}, Value: "8", Description: "Corner radius in px (cards derive +4)"},
 			{Key: "logo_url", Label: "Logo URL", Type: "media", Accept: "image/*"},
 			{Key: "logo_url_dark", Label: "Logo URL (Dark)", Type: "media", Accept: "image/*", Description: "Optional dark-theme logo; falls back to Logo URL"},
+			{Key: "email_logo_url", Label: "Email Logo URL", Type: "media", Accept: "image/*", Description: "Horizontal wordmark for white email headers; empty falls back to Logo URL"},
+			{Key: "email_logo_url_dark", Label: "Email Logo URL (Dark)", Type: "media", Accept: "image/*", Description: "White horizontal wordmark for dark email footer/hero surfaces"},
 			{Key: "favicon_url", Label: "Favicon URL", Type: "media", Accept: "image/*"},
 			{Key: "favicon_url_dark", Label: "Favicon URL (Dark)", Type: "media", Accept: "image/*", Description: "Optional dark-theme favicon; falls back to Favicon URL"},
 			{

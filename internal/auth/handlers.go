@@ -1573,13 +1573,16 @@ func (h *AuthHandlers) HandleForgotPassword(w http.ResponseWriter, r *http.Reque
 
 	actionURL := fmt.Sprintf("%s/auth/reset-password?token=%s", baseURL, token)
 
+	lightLogoURL, darkLogoURL := resolveEmailLogoURLs(r.Context(), h.Queries, baseURL)
 	htmlBody, err := email.RenderPasswordResetEmail(email.TemplateData{
-		SiteName:   siteName,
-		SiteURL:    baseURL,
-		UserName:   user.Username,
-		ActionURL:  actionURL,
-		Expiry:     "1 hour",
-		SupportURL: supportURL,
+		SiteName:    siteName,
+		SiteURL:     baseURL,
+		UserName:    user.Username,
+		ActionURL:   actionURL,
+		Expiry:      "1 hour",
+		SupportURL:  supportURL,
+		LogoURL:     lightLogoURL,
+		LogoDarkURL: darkLogoURL,
 	})
 	if err != nil {
 		slog.Error("forgot-password: failed to render email template", "error", err)
@@ -1960,13 +1963,16 @@ func (h *AuthHandlers) HandleResendVerification(w http.ResponseWriter, r *http.R
 
 	actionURL := fmt.Sprintf("%s/auth/verify-email?token=%s", baseURL, token)
 
+	lightLogoURL, darkLogoURL := resolveEmailLogoURLs(r.Context(), h.Queries, baseURL)
 	htmlBody, err := email.RenderEmailVerification(email.TemplateData{
-		SiteName:   siteName,
-		SiteURL:    baseURL,
-		UserName:   user.Username,
-		ActionURL:  actionURL,
-		Expiry:     "24 hours",
-		SupportURL: supportURL,
+		SiteName:    siteName,
+		SiteURL:     baseURL,
+		UserName:    user.Username,
+		ActionURL:   actionURL,
+		Expiry:      "24 hours",
+		SupportURL:  supportURL,
+		LogoURL:     lightLogoURL,
+		LogoDarkURL: darkLogoURL,
 	})
 	if err != nil {
 		slog.Error("resend-verification: failed to render email template", "error", err)

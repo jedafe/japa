@@ -2938,9 +2938,15 @@ func (s *Service) enqueueVerificationEmail(ctx context.Context, userID pgtype.UU
 	// can customize the badge emails; subject/body remain the caller-body
 	// fallback when the template row is missing/inactive. kind matches the
 	// seeded slug (verification_granted / verification_revoked).
-	supportURL := ""
+	supportURL, actionURL, userName := "", "", ""
 	if s.siteURL != "" {
 		supportURL = s.siteURL + "/contact"
+	}
+	if u, uerr := s.store.read.GetUserByID(ctx, userID); uerr == nil {
+		userName = u.Username
+		if s.siteURL != "" && u.Username != "" {
+			actionURL = s.siteURL + "/u/" + u.Username
+		}
 	}
 
 	payload, err := json.Marshal(map[string]any{
@@ -2950,6 +2956,8 @@ func (s *Service) enqueueVerificationEmail(ctx context.Context, userID pgtype.UU
 		"type":          kind,
 		"template_slug": kind,
 		"template_data": map[string]any{
+			"user_name":   userName,
+			"action_url":  actionURL,
 			"support_url": supportURL,
 		},
 	})

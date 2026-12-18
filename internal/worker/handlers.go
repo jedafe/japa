@@ -627,62 +627,39 @@ func newsletterAPIBase(siteBase string) string {
 	return strings.TrimRight(siteBase, "/") + "/api/v1"
 }
 
-// anchorEmailAssetURL makes a site-relative asset path absolute for email
-// rendering. /api/v1/* paths live on the API host — the site edge does not
-// proxy them, so anchoring media URLs on the site base produced broken
-// images in every email client. Frontend statics (e.g. /branding/…) anchor
-// on the site base as before.
-func anchorEmailAssetURL(rel, siteBase string) string {
-	if strings.HasPrefix(rel, "/api/") {
-		if apiPub := strings.TrimRight(os.Getenv("JC_API_PUBLIC_URL"), "/"); apiPub != "" {
-			return apiPub + rel
-		}
-	}
-	if siteBase == "" {
-		return ""
-	}
-
-	return strings.TrimRight(siteBase, "/") + rel
+// resolveEmailLogoURL resolves the absolute dark-on-light horizontal
+// wordmark rendered as {{.LogoURL}} in the white email header. Order:
+// appearance.email_logo_url, appearance.logo_url, then the bundled
+// /logos/japa-logo-d.png asset. Empty when no base URL can be resolved —
+// templates must guard with {{if .LogoURL}}.
+// // Ref: conventions/system-settings-catalog.md (appearance.email_logo_url*).
+func resolveEmailLogoURL(ctx context.Context, siteBase string) string {
+	return resolveEmailLogoVariant(ctx, siteBase,
+		[]string{"appearance.email_logo_url", "appearance.logo_url"},
+		"/logos/japa-logo-d.png")
 }
 
-// resolveEmailLogoURL resolves the absolute brand-logo URL rendered as
-// {{.LogoURL}} in email template headers. Order: appearance.logo_url_dark
-// (designed for the dark teal header), then appearance.logo_url, then the
-// bundled /logos/homepage-logo-dark.png wordmark on the site base — the
-// wordmark (not the square icon) since it replaces the title text. Empty
-// when no base URL can be resolved — templates must guard with
-// {{if .LogoURL}}.
-// // Ref: conventions/system-settings-catalog.md (appearance.logo_url*).
-func resolveEmailLogoURL(ctx context.Context, siteBase string) string {
+// resolveEmailLogoDarkURL resolves the white horizontal wordmark rendered
+// as {{.LogoDarkURL}} on dark email footer/hero surfaces. Order:
+// appearance.email_logo_url_dark, appearance.logo_url_dark, then the
+// bundled /logos/japa-logo-w.png asset.
+func resolveEmailLogoDarkURL(ctx context.Context, siteBase string) string {
+	return resolveEmailLogoVariant(ctx, siteBase,
+		[]string{"appearance.email_logo_url_dark", "appearance.logo_url_dark"},
+		"/logos/japa-logo-w.png")
+}
+
+func resolveEmailLogoVariant(ctx context.Context, siteBase string, keys []string, fallbackPath string) string {
 	if siteBase == "" {
 		siteBase = resolveBaseURL(ctx)
 	}
 
+	var lookup email.SettingLookupFunc
 	if dbPool != nil {
-		q := gen.New(dbPool.Reader)
-		for _, key := range []string{"appearance.logo_url_dark", "appearance.logo_url"} {
-			row, err := q.GetSettingValue(ctx, key)
-			if err != nil || len(row) == 0 {
-				continue
-			}
-			var s string
-			if json.Unmarshal(row, &s) != nil || s == "" {
-				continue
-			}
-			// A site-relative path can't resolve inside an email client —
-			// anchor it on the site base so the rendered <img> is absolute.
-			if strings.HasPrefix(s, "/") {
-				return anchorEmailAssetURL(s, siteBase)
-			}
-			return s
-		}
+		lookup = email.JSONSettingLookup(gen.New(dbPool.Reader).GetSettingValue)
 	}
 
-	if siteBase == "" {
-		return ""
-	}
-
-	return strings.TrimRight(siteBase, "/") + "/logos/homepage-logo-dark.png"
+	return email.ResolveLogoVariant(ctx, siteBase, keys, fallbackPath, lookup)
 }
 
 // newsletterGenerateUnsubscribeToken generates a 32-byte hex token for
@@ -1810,15 +1787,6 @@ func HandleEmailSend(ctx context.Context, t *asynq.Task) error {
 	body := payload.Body
 	isHTML := payload.HTML
 
-	// Brand logo is a platform value, not caller data — inject it so every
-	// templated email can render {{.LogoURL}} without each producer wiring it.
-	if payload.TemplateData == nil {
-		payload.TemplateData = map[string]any{}
-	}
-	if _, ok := payload.TemplateData["logo_url"]; !ok {
-		payload.TemplateData["logo_url"] = resolveEmailLogoURL(ctx, "")
-	}
-
 	// When a template_slug is provided, look up the DB-stored template and
 	// render it with html/template for XSS safety.
 	subject, body, isHTML = resolveEmailTemplate(ctx, payload, subject, body, isHTML)
@@ -1871,10 +1839,10 @@ func resolveEmailTemplate(ctx context.Context, payload emailSendPayload, subject
 		payload.TemplateSlug,
 	)
 	if err != nil {
-		return renderEmailTemplateRow(nil, err, payload, subject, body, isHTML)
+		return renderEmailTemplateRow(ctx, nil, err, payload, subject, body, isHTML)
 	}
 
-	return renderEmailTemplateRow(&tmpl, nil, payload, subject, body, isHTML)
+	return renderEmailTemplateRow(ctx, &tmpl, nil, payload, subject, body, isHTML)
 }
 
 // renderEmailTemplateRow renders a pre-fetched email_templates row (ADR-055).
@@ -1882,7 +1850,9 @@ func resolveEmailTemplate(ctx context.Context, payload emailSendPayload, subject
 // row once instead of re-querying per recipient (audit NL-16).
 // fetchErr/tmpl mirror the GetEmailTemplateBySlug result: a nil row or an
 // error takes the builtin/raw fallback chain unchanged.
-func renderEmailTemplateRow(tmpl *gen.GetEmailTemplateBySlugRow, fetchErr error, payload emailSendPayload, subject, body string, isHTML bool) (string, string, bool) {
+func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlugRow, fetchErr error, payload emailSendPayload, subject, body string, isHTML bool) (string, string, bool) {
+	ensureEmailTemplateDataDefaults(ctx, &payload)
+
 	if fetchErr != nil || tmpl == nil {
 		slog.Warn("task:email:send: template not found, falling back to builtin/raw body", "template_slug", payload.TemplateSlug, "error", fetchErr)
 
@@ -1945,6 +1915,32 @@ func renderEmailTemplateRow(tmpl *gen.GetEmailTemplateBySlugRow, fetchErr error,
 	return subject, body, isHTML
 }
 
+// ensureEmailTemplateDataDefaults injects platform-owned template values so
+// producers do not each need to wire site and brand URLs. Empty strings are
+// treated as missing: they are almost always an unresolved producer fallback,
+// while a hidden footer link is worse than the canonical default.
+func ensureEmailTemplateDataDefaults(ctx context.Context, payload *emailSendPayload) {
+	if payload.TemplateData == nil {
+		payload.TemplateData = map[string]any{}
+	}
+
+	base := resolveBaseURL(ctx)
+	setIfMissing := func(key, value string) {
+		if value == "" {
+			return
+		}
+		v, ok := payload.TemplateData[key]
+		if !ok || v == nil || v == "" {
+			payload.TemplateData[key] = value
+		}
+	}
+
+	setIfMissing("site_url", base)
+	setIfMissing("support_url", strings.TrimRight(base, "/")+"/contact")
+	setIfMissing("logo_url", resolveEmailLogoURL(ctx, base))
+	setIfMissing("logo_dark_url", resolveEmailLogoDarkURL(ctx, base))
+}
+
 // builtinEmailFallback renders the hardcoded Go email templates for the
 // slugs that have compiled constants (password_reset, email_verification,
 // welcome). It is the middle leg of the ADR-055 fallback chain: DB →
@@ -1964,13 +1960,14 @@ func builtinEmailFallback(payload emailSendPayload) (string, string, bool) {
 	}
 
 	td := email.TemplateData{
-		SiteName:   siteName,
-		SiteURL:    get("site_url"),
-		UserName:   get("user_name"),
-		ActionURL:  get("action_url"),
-		Expiry:     get("expiry"),
-		SupportURL: get("support_url"),
-		LogoURL:    get("logo_url"),
+		SiteName:    siteName,
+		SiteURL:     get("site_url"),
+		UserName:    get("user_name"),
+		ActionURL:   get("action_url"),
+		Expiry:      get("expiry"),
+		SupportURL:  get("support_url"),
+		LogoURL:     get("logo_url"),
+		LogoDarkURL: get("logo_dark_url"),
 	}
 
 	var (
@@ -2077,36 +2074,26 @@ func templateDataFromMap(siteName, slug string, m map[string]any) map[string]any
 	return data
 }
 
-// digestFallbackTmpl is the last-resort shell for per-user digest sends when
-// the daily/weekly email_templates row is absent or inactive — same branded
-// card layout as the seeds (logo header, white body card, footer) so even a
-// fallback mail stays on-brand.
-var digestFallbackTmpl = template.Must(template.New("digestFallback").Parse(`<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-<body style="margin:0;padding:0;background-color:#f4f4f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4f4f7;padding:32px 0;"><tr><td align="center">
-<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background-color:#ffffff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
-<tr><td style="background-color:#0f766e;padding:24px 32px;text-align:center;">{{if .LogoURL}}<img src="{{.LogoURL}}" alt="{{.SiteName}}" height="32" style="display:inline-block;height:32px;width:auto;">{{else}}<h1 style="margin:0;color:#ffffff;font-size:22px;font-weight:600;">{{.SiteName}}</h1>{{end}}</td></tr>
-<tr><td style="padding:32px;color:#333333;font-size:15px;line-height:1.6;">{{.Content}}</td></tr>
-<tr><td style="padding:16px 32px;text-align:center;color:#9ca3af;font-size:12px;border-top:1px solid #e5e7eb;"><a href="{{.SiteURL}}" style="color:#0f766e;text-decoration:none;">{{.SiteName}}</a></td></tr>
-</table></td></tr></table></body></html>`))
-
-// digestFallbackBody wraps the minimal digest items list in the branded
-// shell for the fallback leg. inner is system-generated markup from the
-// compiled item list — its titles are already escaped — so marking it
+// digestFallbackBody wraps the minimal digest items list in the shared
+// branded shell for the fallback leg. inner is system-generated markup from
+// the compiled item list — its titles are already escaped — so marking it
 // template.HTML is safe.
-func digestFallbackBody(inner, logoURL, siteURL, siteName string) string {
-	var b strings.Builder
-	if err := digestFallbackTmpl.Execute(&b, struct {
-		LogoURL  string
-		SiteName string
-		SiteURL  string
-		Content  template.HTML
-	}{logoURL, siteName, siteURL, template.HTML(inner)}); err != nil {
+func digestFallbackBody(inner, logoURL, logoDarkURL, siteURL, siteName string) string {
+	base := strings.TrimRight(siteURL, "/")
+	body, err := email.RenderBrandedShell(template.HTML(inner), email.ShellOptions{
+		SiteName:    siteName,
+		SiteURL:     siteURL,
+		SupportURL:  base + "/contact",
+		LogoURL:     logoURL,
+		LogoDarkURL: logoDarkURL,
+		Title:       "Your community digest",
+		Badge:       "Digest",
+	})
+	if err != nil {
 		return inner
 	}
 
-	return b.String()
+	return body
 }
 
 // trustedHTMLKeys returns the template_data keys that may carry pre-rendered
@@ -4188,8 +4175,9 @@ func HandleAcademyUpdateTrackCompletion(ctx context.Context, t *asynq.Task) erro
 			q := gen.New(dbPool.Reader)
 			if u, eerr := q.GetUserByID(ctx, uid); eerr == nil && u.Email != "" {
 				data := map[string]any{
-					"user_name": u.Username,
-					"site_url":  resolveBaseURL(ctx) + "/academy",
+					"user_name":  u.Username,
+					"site_url":   resolveBaseURL(ctx),
+					"action_url": resolveBaseURL(ctx) + "/academy",
 				}
 				if tid, terr := scanUUID(payload.TrackID); terr == nil {
 					if tr, gerr := q.GetAcademyTrackByID(ctx, tid); gerr == nil {
@@ -4452,6 +4440,24 @@ func HandleNewsletterSend(ctx context.Context, t *asynq.Task) error {
 	}
 
 	subject, htmlBody := campaign.Subject, campaign.Html
+	campaignBase := resolveBaseURL(ctx)
+
+	// The raw campaign body is sanitized editor content, not a complete
+	// document. Keep even the no-template fallback inside the shared branded
+	// shell so a missing/inactive newsletter row cannot degrade to unbranded
+	// fragments in subscribers' inboxes.
+	if fallback, ferr := email.RenderBrandedShell(template.HTML(campaign.Html), email.ShellOptions{
+		SiteName:    brand.Get(),
+		SiteURL:     campaignBase,
+		SupportURL:  strings.TrimRight(campaignBase, "/") + "/contact",
+		LogoURL:     resolveEmailLogoURL(ctx, campaignBase),
+		LogoDarkURL: resolveEmailLogoDarkURL(ctx, campaignBase),
+		Title:       campaign.Subject,
+		Preheader:   campaign.Subject,
+		Badge:       "Newsletter",
+	}); ferr == nil {
+		htmlBody = fallback
+	}
 
 	// ADR-055: render the campaign body inside the seeded `newsletter`
 	// email_templates row ({{.Subject}} + {{.Content}}) so the branded
@@ -4460,15 +4466,15 @@ func HandleNewsletterSend(ctx context.Context, t *asynq.Task) error {
 	// campaign.Html/subject remain the fallback when the row is missing,
 	// has no html_body, or fails to render.
 	if tmplRow, terr := gen.New(dbPool.Reader).GetEmailTemplateBySlug(ctx, "newsletter"); terr == nil && tmplRow.HtmlBody != "" {
-		campaignBase := resolveBaseURL(ctx)
 		tmplPayload := emailSendPayload{
 			TemplateSlug: "newsletter",
 			TemplateData: map[string]any{
-				"subject":     campaign.Subject,
-				"content":     campaign.Html,
-				"site_url":    campaignBase,
-				"support_url": strings.TrimRight(campaignBase, "/") + "/contact",
-				"logo_url":    resolveEmailLogoURL(ctx, campaignBase),
+				"subject":       campaign.Subject,
+				"content":       campaign.Html,
+				"site_url":      campaignBase,
+				"support_url":   strings.TrimRight(campaignBase, "/") + "/contact",
+				"logo_url":      resolveEmailLogoURL(ctx, campaignBase),
+				"logo_dark_url": resolveEmailLogoDarkURL(ctx, campaignBase),
 			},
 		}
 		if rendered, ok := renderEmailTemplate(tmplRow.HtmlBody, tmplPayload); ok {
@@ -4955,11 +4961,13 @@ func sendDigestToUser(ctx context.Context, r digestRecipient, period string, tmp
 		slug = "weekly_digest"
 	}
 
+	logoDarkURL := resolveEmailLogoDarkURL(ctx, siteBase)
 	templateVars := map[string]any{
 		"digest_content": body.String(),
 		"site_url":       siteBase,
 		"support_url":    strings.TrimRight(siteBase, "/") + "/contact",
 		"logo_url":       logoURL,
+		"logo_dark_url":  logoDarkURL,
 		"period":         period,
 	}
 	// The bulk path supplies the username from the recipients join; a
@@ -4972,10 +4980,10 @@ func sendDigestToUser(ctx context.Context, r digestRecipient, period string, tmp
 		}
 	}
 
-	subject, htmlBody, isHTML := renderEmailTemplateRow(tmpl, tmplErr, emailSendPayload{
+	subject, htmlBody, isHTML := renderEmailTemplateRow(ctx, tmpl, tmplErr, emailSendPayload{
 		TemplateSlug: slug,
 		TemplateData: templateVars,
-	}, fmt.Sprintf("Your %s Digest", cases.Title(language.English).String(period)), digestFallbackBody(body.String(), logoURL, siteBase, brand.Get()), true)
+	}, fmt.Sprintf("Your %s Digest", cases.Title(language.English).String(period)), digestFallbackBody(body.String(), logoURL, logoDarkURL, siteBase, brand.Get()), true)
 
 	// Bulk subscriber digest is marketing-category mail (ADR-015/ADR-080)
 	// and must carry List-Unsubscribe headers. The HTML <a> footer only
@@ -5970,6 +5978,7 @@ func HandleNewsletterDigest(ctx context.Context, t *asynq.Task) error {
 				"site_url":       digestBase,
 				"support_url":    strings.TrimRight(digestBase, "/") + "/contact",
 				"logo_url":       resolveEmailLogoURL(ctx, digestBase),
+				"logo_dark_url":  resolveEmailLogoDarkURL(ctx, digestBase),
 			},
 		}
 		if rendered, ok := renderEmailTemplate(tmplRow.HtmlBody, tmplPayload); ok {
@@ -6159,7 +6168,22 @@ func buildDigestBody(ctx context.Context, subject string, digestItems []gen.List
 		return ""
 	}
 
-	return body.String()
+	fragment := body.String()
+	branded, err := email.RenderBrandedShell(template.HTML(fragment), email.ShellOptions{
+		SiteName:    brand.Get(),
+		SiteURL:     base,
+		SupportURL:  strings.TrimRight(base, "/") + "/contact",
+		LogoURL:     resolveEmailLogoURL(ctx, base),
+		LogoDarkURL: resolveEmailLogoDarkURL(ctx, base),
+		Title:       subject,
+		Preheader:   subject,
+		Badge:       "Digest",
+	})
+	if err != nil {
+		return fragment
+	}
+
+	return branded
 }
 
 // ---------------------------------------------------------------------------
@@ -8277,8 +8301,13 @@ func enqueueBroadcastChannels(ctx context.Context, q *gen.Queries, recipients []
 				"subject":       title,
 				"body":          body,
 				"type":          "broadcast",
-				"template_slug": "notification",
-				"template_data": map[string]any{"title": title, "body": body},
+				"template_slug": "broadcast",
+				"template_data": map[string]any{
+					"title":      title,
+					"body":       body,
+					"type_label": "Announcement",
+					"cta_label":  "Read announcement",
+				},
 			})
 			if mErr == nil {
 				if err := taskEnqueuer.Enqueue(TypeEmailSend, payload); err != nil {

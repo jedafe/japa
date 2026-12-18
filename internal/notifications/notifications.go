@@ -455,6 +455,48 @@ func (s *Service) checkAndEnqueuePush(ctx context.Context, recipientID pgtype.UU
 	}
 }
 
+type notificationEmailStyle struct {
+	slug     string
+	label    string
+	accent   string
+	ctaLabel string
+}
+
+// notificationEmailTemplate maps notification types that benefit from a
+// contextual layout to their dedicated ADR-055 template slugs. Unmapped
+// types deliberately keep the generic `notification` shell.
+// Ref: sections/35-notification-system.md (notification-specific templates).
+func notificationEmailTemplate(nType string) notificationEmailStyle {
+	switch nType {
+	case "service_booking_new":
+		return notificationEmailStyle{"service_booking_new", "New booking", "#2563eb", "Review booking"}
+	case "service_booking_confirmed":
+		return notificationEmailStyle{"service_booking_confirmed", "Booking update", "#059669", "View booking"}
+	case "service_booking_declined":
+		return notificationEmailStyle{"service_booking_declined", "Booking update", "#dc2626", "View booking"}
+	case "service_booking_fulfilled":
+		return notificationEmailStyle{"service_booking_fulfilled", "Booking complete", "#059669", "View booking"}
+	case "service_booking_cancelled":
+		return notificationEmailStyle{"service_booking_cancelled", "Booking update", "#dc2626", "View booking"}
+	case "service_booking_disputed":
+		return notificationEmailStyle{"service_booking_disputed", "Dispute", "#d97706", "View dispute"}
+	case "service_booking_reminder":
+		return notificationEmailStyle{"service_booking_reminder", "Reminder", "#d97706", "Respond now"}
+	case "tip.received":
+		return notificationEmailStyle{"tip_received", "Support received", "#7c3aed", "View tip"}
+	case "academy_instructor_approved":
+		return notificationEmailStyle{"academy_instructor_approved", "Academy", "#059669", "Start teaching"}
+	case "academy_course_approved":
+		return notificationEmailStyle{"academy_course_approved", "Academy", "#059669", "View course"}
+	case "calendar_reminder":
+		return notificationEmailStyle{"calendar_reminder", "Reminder", "#2563eb", "View event"}
+	case "broadcast":
+		return notificationEmailStyle{"broadcast", "Announcement", "#4f46e5", "Read announcement"}
+	default:
+		return notificationEmailStyle{"notification", "Notification", "#0f766e", "View details"}
+	}
+}
+
 // enqueueEmailDelivery enqueues an email:send task for a notification.
 // BUG-003: previously email delivery was never dispatched even when the
 // user's preference had email=true. Ref: §35 L88.
@@ -480,17 +522,21 @@ func (s *Service) enqueueEmailDelivery(ctx context.Context, recipientID pgtype.U
 		body = strings.TrimSpace(body + "\n\nView: " + actionURL)
 	}
 
+	style := notificationEmailTemplate(nType)
 	payload, err := json.Marshal(EmailSendPayload{
 		To:           *email,
 		Subject:      title,
 		Body:         body,
 		Type:         nType,
 		ActionURL:    actionURL,
-		TemplateSlug: "notification",
+		TemplateSlug: style.slug,
 		TemplateData: map[string]any{
 			"title":      title,
 			"body":       cleanBody,
 			"action_url": actionURL,
+			"type_label": style.label,
+			"accent":     style.accent,
+			"cta_label":  style.ctaLabel,
 		},
 	})
 	if err != nil {

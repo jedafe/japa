@@ -1140,6 +1140,10 @@ func (s *Service) enqueueVerifyGrantEmail(ctx context.Context, org gen.Organizat
 			"org_id", org.ID.String(), "error", err)
 		return
 	}
+	ownerName := ""
+	if u, uerr := s.store.read.GetUserByID(ctx, org.OwnerUserID); uerr == nil {
+		ownerName = u.Username
+	}
 
 	// ADR-055: template_slug routes through the DB-template chain so admins
 	// can customize the badge-grant email; subject/body remain the
@@ -1160,6 +1164,7 @@ func (s *Service) enqueueVerifyGrantEmail(ctx context.Context, org gen.Organizat
 		"type":          "org_verification_granted",
 		"template_slug": "org_verification_granted",
 		"template_data": map[string]any{
+			"user_name":   ownerName,
 			"org_name":    org.Name,
 			"action_url":  orgURL,
 			"support_url": supportURL,

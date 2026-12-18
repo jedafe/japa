@@ -72,6 +72,15 @@ func (s *Service) SetTierManager(t TierManager) { s.tierManager = t }
 // success/cancel return URLs (JC_SITE_URL).
 func (s *Service) SetSiteURL(u string) { s.siteURL = u }
 
+// subscriptionSettingsURL is the canonical user-facing billing page used as
+// the CTA target for payment/subscription lifecycle email templates.
+func (s *Service) subscriptionSettingsURL() string {
+	if s.siteURL == "" {
+		return ""
+	}
+	return strings.TrimRight(s.siteURL, "/") + "/settings/subscription"
+}
+
 // planTier maps a subscription plan code to the tier it grants.
 func planTier(plan string) string {
 	if strings.HasPrefix(plan, "business_") {
@@ -367,7 +376,7 @@ func (s *Service) processStripeSubscriptionEvent(ctx context.Context, event Webh
 	case "invoice.paid":
 		return s.stripeInvoicePaid(ctx, obj)
 	case "invoice.payment_failed":
-		return s.markSubPastDueByRef(ctx, str(obj, "subscription"))
+		return s.markSubPastDueByRef(ctx, str(obj, "subscription"), int64From(obj, "amount_due"), str(obj, "currency"))
 	case "customer.subscription.updated":
 		return s.stripeSyncSubscription(ctx, obj)
 	case "customer.subscription.deleted":
@@ -539,8 +548,9 @@ func (s *Service) stripeSyncSubscription(ctx context.Context, obj map[string]int
 	// Only on the false→true transition so repeat syncs don't re-notify.
 	if cancelAtEnd && !sub.CancelAtPeriodEnd {
 		expiringData := map[string]any{
-			"plan_name": sub.Plan,
-			"site_url":  s.siteURL,
+			"plan_name":  sub.Plan,
+			"site_url":   s.siteURL,
+			"action_url": s.subscriptionSettingsURL(),
 		}
 		if !end.IsZero() {
 			expiringData["expiry_date"] = end.Format("2006-01-02")
@@ -572,8 +582,9 @@ func (s *Service) stripeCancelNow(ctx context.Context, obj map[string]interface{
 
 	// ADR-055: subscription_cancelled notification.
 	cancelledData := map[string]any{
-		"plan_name": sub.Plan,
-		"site_url":  s.siteURL,
+		"plan_name":  sub.Plan,
+		"site_url":   s.siteURL,
+		"action_url": s.subscriptionSettingsURL(),
 	}
 	if sub.CurrentPeriodEnd.Valid {
 		cancelledData["access_until"] = sub.CurrentPeriodEnd.Time.Format("2006-01-02")
@@ -607,7 +618,7 @@ func (s *Service) processPaystackSubscriptionEvent(ctx context.Context, event We
 	case "invoice.payment_failed", "invoice.create":
 		// invoice.create fires pre-charge; only payment_failed moves status.
 		if event.EventType == "invoice.payment_failed" {
-			return s.markSubPastDueByRef(ctx, str(data, "subscription_code"))
+			return s.markSubPastDueByRef(ctx, str(data, "subscription_code"), int64From(data, "amount"), str(data, "currency"))
 		}
 
 		return nil
@@ -710,6 +721,17 @@ func (s *Service) paystackRenewal(ctx context.Context, subCode string, data map[
 
 	s.recordRenewalPayment(ctx, sub, str(data, "reference"), int64From(data, "amount"), str(data, "currency"))
 
+	// ADR-055: subscription renewal charge succeeded → payment_receipt.
+	// Paystack parity with the stripeInvoicePaid notice above.
+	s.notifyPaymentEmail(ctx, sub.UserID, "payment_receipt", map[string]any{
+		"plan_name":      sub.Plan,
+		"amount":         fmt.Sprintf("%.2f", float64(int64From(data, "amount"))/100),
+		"currency":       strings.ToUpper(str(data, "currency")),
+		"transaction_id": str(data, "reference"),
+		"description":    "subscription_renewal",
+		"payment_method": "paystack",
+	})
+
 	return s.grantPlanTier(ctx, sub.UserID, sub.Plan)
 }
 
@@ -784,6 +806,7 @@ func (s *Service) upsertSubscriptionByRef(ctx context.Context, userID pgtype.UUI
 		"plan_name":         plan,
 		"next_billing_date": end.Format("2006-01-02"),
 		"site_url":          s.siteURL,
+		"action_url":        s.subscriptionSettingsURL(),
 	})
 
 	s.emitWebhook(ctx, "subscription.created", map[string]any{
@@ -869,7 +892,7 @@ func (s *Service) revokePlanTier(ctx context.Context, userID pgtype.UUID, plan s
 	return nil
 }
 
-func (s *Service) markSubPastDueByRef(ctx context.Context, subID string) error {
+func (s *Service) markSubPastDueByRef(ctx context.Context, subID string, amountMinor int64, currency string) error {
 	if subID == "" {
 		return nil
 	}
@@ -892,10 +915,19 @@ func (s *Service) markSubPastDueByRef(ctx context.Context, subID string) error {
 	}
 
 	// ADR-055: subscription renewal charge failed → payment_failed.
-	s.notifyPaymentEmail(ctx, sub.UserID, "payment_failed", map[string]any{
+	failedData := map[string]any{
 		"plan_name":      sub.Plan,
 		"failure_reason": "Subscription renewal charge failed",
-	})
+		"site_url":       s.siteURL,
+		"action_url":     s.subscriptionSettingsURL(),
+	}
+	if amountMinor > 0 {
+		failedData["amount"] = fmt.Sprintf("%.2f", float64(amountMinor)/100)
+	}
+	if currency != "" {
+		failedData["currency"] = strings.ToUpper(currency)
+	}
+	s.notifyPaymentEmail(ctx, sub.UserID, "payment_failed", failedData)
 
 	return nil
 }
@@ -922,8 +954,9 @@ func (s *Service) setSubCancelFlagByRef(ctx context.Context, subID string, flag 
 	// current period boundary instead of renewing.
 	if flag {
 		expiringData := map[string]any{
-			"plan_name": sub.Plan,
-			"site_url":  s.siteURL,
+			"plan_name":  sub.Plan,
+			"site_url":   s.siteURL,
+			"action_url": s.subscriptionSettingsURL(),
 		}
 		if sub.CurrentPeriodEnd.Valid {
 			expiringData["expiry_date"] = sub.CurrentPeriodEnd.Time.Format("2006-01-02")
@@ -977,8 +1010,9 @@ func (s *Service) CancelSubscription(ctx context.Context, id pgtype.UUID) (gen.S
 	// The provider webhook may never confirm, so the notice goes out on the
 	// local transition.
 	expiringData := map[string]any{
-		"plan_name": updated.Plan,
-		"site_url":  s.siteURL,
+		"plan_name":  updated.Plan,
+		"site_url":   s.siteURL,
+		"action_url": s.subscriptionSettingsURL(),
 	}
 	if updated.CurrentPeriodEnd.Valid {
 		expiringData["expiry_date"] = updated.CurrentPeriodEnd.Time.Format("2006-01-02")

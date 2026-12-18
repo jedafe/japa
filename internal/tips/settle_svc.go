@@ -301,7 +301,7 @@ func (s *Service) notifyClawback(ctx context.Context, tip gen.Tip, walletOwner p
 		return
 	}
 	if err := s.clawNotifier.CreateNotification(ctx, walletOwner,
-		"tip.received", "system", pgtype.UUID{},
+		"tip.refunded", "system", pgtype.UUID{},
 		"tip", tip.ID,
 		"Tip refunded",
 		"A tip you received was refunded and the credits were removed from your wallet.",

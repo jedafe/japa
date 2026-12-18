@@ -1,13 +1,13 @@
 package auth
 
 import (
-	authcookies "github.com/jedafe/japa/internal/cookies"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	authcookies "github.com/jedafe/japa/internal/cookies"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -42,7 +42,7 @@ type OAuthHandlers struct {
 	SiteName            string                // Brand name for email templates
 	FrontendBaseURL     string                // Public frontend base URL (JC_SITE_URL) for post-OAuth redirects
 	CookieDomain        string                // Cookie domain for cross-subdomain sharing (e.g. ".example.com"), empty = exact host
-	CookiePrefix          string             // §02 environment-scoped cookie names — empty resolves to the "jc" default
+	CookiePrefix        string                // §02 environment-scoped cookie names — empty resolves to the "jc" default
 	SecureCookies       bool                  // When true, session cookies are marked Secure (production / TLS)
 	DefaultFolderSetter DefaultFolderProvider // Optional — wired by server after bookmarkfolders.Service is constructed (§50)
 	TierManager         TierManager           // Optional — wired by server after tiers.Service is constructed (§unified-tiers)
@@ -1005,13 +1005,16 @@ func (h *OAuthHandlers) sendVerificationEmail(ctx context.Context, userID pgtype
 
 	actionURL := fmt.Sprintf("%s/auth/verify-email?token=%s", base, token)
 
+	lightLogoURL, darkLogoURL := resolveEmailLogoURLs(ctx, h.Queries, base)
 	htmlBody, err := email.RenderEmailVerification(email.TemplateData{
-		SiteName:   siteName,
-		SiteURL:    base,
-		UserName:   username,
-		ActionURL:  actionURL,
-		Expiry:     "24 hours",
-		SupportURL: base + "/contact",
+		SiteName:    siteName,
+		SiteURL:     base,
+		UserName:    username,
+		ActionURL:   actionURL,
+		Expiry:      "24 hours",
+		SupportURL:  base + "/contact",
+		LogoURL:     lightLogoURL,
+		LogoDarkURL: darkLogoURL,
 	})
 	if err != nil {
 		slog.Error("oauth register: failed to render verification email", "error", err)

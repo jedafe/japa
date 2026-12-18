@@ -9,6 +9,7 @@ func TestPascalToSnake(t *testing.T) {
 	cases := map[string]string{
 		"ActionURL":         "action_url",
 		"LogoURL":           "logo_url",
+		"LogoDarkURL":       "logo_dark_url",
 		"SiteURL":           "site_url",
 		"SiteName":          "site_name",
 		"UserName":          "user_name",
@@ -49,6 +50,9 @@ func TestSampleTemplateData(t *testing.T) {
 	}
 	if _, ok := data["logo_url"]; ok {
 		t.Error("logo_url must not be sampled — worker resolves it")
+	}
+	if _, ok := data["logo_dark_url"]; ok {
+		t.Error("logo_dark_url must not be sampled — worker resolves it")
 	}
 	if data["user_name"] != "Test User" {
 		t.Errorf("user_name = %v", data["user_name"])

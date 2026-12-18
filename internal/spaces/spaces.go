@@ -539,6 +539,10 @@ func (s *Service) enqueueVerifyEmail(ctx context.Context, spaceID pgtype.UUID, s
 			"space_id", spaceID.String(), "error", err)
 		return
 	}
+	ownerName := ""
+	if u, uerr := s.read.GetUserByID(ctx, ownerID); uerr == nil {
+		ownerName = u.Username
+	}
 
 	// ADR-055: template_slug routes through the DB-template chain; subject/
 	// body remain the caller-body fallback when the template row is
@@ -558,6 +562,7 @@ func (s *Service) enqueueVerifyEmail(ctx context.Context, spaceID pgtype.UUID, s
 		"type":          kind,
 		"template_slug": kind,
 		"template_data": map[string]any{
+			"user_name":   ownerName,
 			"space_name":  spaceName,
 			"action_url":  actionURL,
 			"support_url": supportURL,

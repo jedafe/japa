@@ -34,6 +34,34 @@ func TestNotificationTypeConstants(t *testing.T) {
 	}
 }
 
+func TestNotificationEmailTemplateMappings(t *testing.T) {
+	t.Parallel()
+
+	want := map[string]string{
+		"service_booking_new":         "service_booking_new",
+		"service_booking_confirmed":   "service_booking_confirmed",
+		"service_booking_declined":    "service_booking_declined",
+		"service_booking_fulfilled":   "service_booking_fulfilled",
+		"service_booking_cancelled":   "service_booking_cancelled",
+		"service_booking_disputed":    "service_booking_disputed",
+		"service_booking_reminder":    "service_booking_reminder",
+		"tip.received":                "tip_received",
+		"academy_instructor_approved": "academy_instructor_approved",
+		"academy_course_approved":     "academy_course_approved",
+		"calendar_reminder":           "calendar_reminder",
+		"broadcast":                   "broadcast",
+		"mention.content":             "notification",
+		"dm.message":                  "notification",
+		"unknown future notification": "notification",
+	}
+
+	for nType, slug := range want {
+		if got := notificationEmailTemplate(nType).slug; got != slug {
+			t.Errorf("notificationEmailTemplate(%q).slug = %q, want %q", nType, got, slug)
+		}
+	}
+}
+
 func TestActorTypeConstants(t *testing.T) {
 	t.Parallel()
 

@@ -931,37 +931,34 @@ func digestAPIBase(siteBase string) string {
 	return strings.TrimRight(siteBase, "/") + "/api/v1"
 }
 
-// resolveLogoURL resolves the absolute brand-logo URL rendered as
-// {{.LogoURL}} in the digest email header. Order: appearance.logo_url_dark
-// (designed for the dark teal header), then appearance.logo_url, then the
-// bundled /logos/homepage-logo-dark.png wordmark — the wordmark (not the
-// square icon) since it replaces the title text. Empty when no base URL
-// resolves — the shell guards with {{if .LogoURL}}.
-// // Ref: conventions/system-settings-catalog.md (appearance.logo_url*).
+// resolveLogoURL resolves the absolute dark-on-light horizontal wordmark
+// rendered as {{.LogoURL}} in the white digest email header. Empty when no
+// base URL resolves — the shell guards with {{if .LogoURL}}.
+// // Ref: conventions/system-settings-catalog.md (appearance.email_logo_url*).
 func (s *Service) resolveLogoURL(ctx context.Context, baseURL string) string {
+	return s.resolveLogoVariant(ctx, baseURL,
+		[]string{"appearance.email_logo_url", "appearance.logo_url"},
+		"/logos/japa-logo-d.png")
+}
+
+// resolveLogoDarkURL resolves the white horizontal wordmark rendered as
+// {{.LogoDarkURL}} on the digest email's dark footer surface.
+func (s *Service) resolveLogoDarkURL(ctx context.Context, baseURL string) string {
+	return s.resolveLogoVariant(ctx, baseURL,
+		[]string{"appearance.email_logo_url_dark", "appearance.logo_url_dark"},
+		"/logos/japa-logo-w.png")
+}
+
+func (s *Service) resolveLogoVariant(ctx context.Context, baseURL string, keys []string, fallbackPath string) string {
+	var lookup email.SettingLookupFunc
 	if s.settings != nil {
-		for _, key := range []string{"appearance.logo_url_dark", "appearance.logo_url"} {
+		lookup = func(ctx context.Context, key string) (string, bool) {
 			v := s.settings.GetStringOr(ctx, key, "")
-			if v == "" {
-				continue
-			}
-			// A site-relative path can't resolve inside an email client —
-			// anchor it on the site base so the rendered <img> is absolute.
-			if strings.HasPrefix(v, "/") {
-				if baseURL == "" {
-					return ""
-				}
-				return strings.TrimRight(baseURL, "/") + v
-			}
-			return v
+			return v, v != ""
 		}
 	}
 
-	if baseURL == "" {
-		return ""
-	}
-
-	return strings.TrimRight(baseURL, "/") + "/logos/homepage-logo-dark.png"
+	return email.ResolveLogoVariant(ctx, baseURL, keys, fallbackPath, lookup)
 }
 
 // renderEditionEmail renders the edition content into subject + body.
@@ -975,6 +972,7 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 	subject := s.emailSubject(ctx, cadence)
 	inner := renderDigestEmail(content, baseURL)
 	logoURL := s.resolveLogoURL(ctx, baseURL)
+	logoDarkURL := s.resolveLogoDarkURL(ctx, baseURL)
 
 	if tmpl, err := s.store.GetEmailTemplateBySlug(ctx, "community_digest"); err == nil && tmpl.HtmlBody != "" {
 		data := map[string]any{
@@ -983,6 +981,7 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 			"SiteURL":       baseURL,
 			"SupportURL":    strings.TrimRight(baseURL, "/") + "/contact",
 			"LogoURL":       logoURL,
+			"LogoDarkURL":   logoDarkURL,
 		}
 
 		if t, err := template.New("community_digest").Parse(tmpl.HtmlBody); err == nil {
@@ -1006,56 +1005,28 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 		slog.Warn("task:digest:send_email: community_digest template render failed — using inline shell")
 	}
 
-	return subject, digestEmailShell(inner, siteName, logoURL)
+	return subject, digestEmailShell(inner, siteName, logoURL, logoDarkURL, baseURL)
 }
 
 // digestEmailShell is the inline branded fallback shell for the community
-// digest email — the same table layout as the seeded community_digest
-// template so a missing/inactive row does not degrade branding.
-func digestEmailShell(innerHTML, siteName, logoURL string) string {
-	const tmpl = `<!DOCTYPE html>
-<html lang="en">
-<body style="margin: 0; padding: 0; background-color: #f4f4f7; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color: #f4f4f7; padding: 32px 0;">
-  <tr><td align="center">
-    <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width: 600px; width: 100%; background-color: #ffffff; border-radius: 8px; overflow: hidden;">
-      <tr>
-        <td style="background-color: #0f766e; padding: 24px 32px; text-align: center;">
-          {{if .LogoURL}}<img src="{{.LogoURL}}" alt="{{.SiteName}}" height="44" style="display: inline-block; max-height: 44px; margin: 0 auto; border: 0;" />{{else}}<h1 style="margin: 0; color: #ffffff; font-size: 22px; font-weight: 600;">{{.SiteName}}</h1>{{end}}
-        </td>
-      </tr>
-      <tr>
-        <td style="padding: 32px; color: #333333; font-size: 15px; line-height: 1.6;">
-          <h2 style="margin: 0 0 16px 0; font-size: 18px;">Weekly Community Digest</h2>
-          {{.DigestContent}}
-        </td>
-      </tr>
-      <tr>
-        <td style="padding: 24px 32px; text-align: center; font-size: 12px; color: #999999; border-top: 1px solid #eeeeee; background-color: #fafafa;">
-          <p style="margin: 0 0 8px 0;">&copy; {{.SiteName}} &mdash; Your journey, connected.</p>
-        </td>
-      </tr>
-    </table>
-  </td></tr>
-</table>
-</body>
-</html>`
-
-	t, err := template.New("digest_shell").Parse(tmpl)
+// digest email — the shared transactional shell so a missing/inactive row
+// does not degrade branding. innerHTML is system-generated and escaped by
+// renderDigestEmail before this point.
+func digestEmailShell(innerHTML, siteName, logoURL, logoDarkURL, baseURL string) string {
+	body, err := email.RenderBrandedShell(template.HTML(innerHTML), email.ShellOptions{
+		SiteName:    siteName,
+		SiteURL:     baseURL,
+		SupportURL:  strings.TrimRight(baseURL, "/") + "/contact",
+		LogoURL:     logoURL,
+		LogoDarkURL: logoDarkURL,
+		Title:       "Weekly Community Digest",
+		Badge:       "Digest",
+	})
 	if err != nil {
 		return innerHTML
 	}
 
-	var out strings.Builder
-	if err := t.Execute(&out, struct {
-		SiteName      string
-		LogoURL       string
-		DigestContent template.HTML
-	}{SiteName: siteName, LogoURL: logoURL, DigestContent: template.HTML(innerHTML)}); err != nil {
-		return innerHTML
-	}
-
-	return out.String()
+	return body
 }
 
 // renderDigestEmail renders the edition content JSON into an HTML email

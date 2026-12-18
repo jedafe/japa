@@ -595,6 +595,10 @@ func (s *Service) enqueueReviewEmail(ctx context.Context, row gen.GetVerificatio
 	if s.siteURL != "" {
 		supportURL = s.siteURL + "/contact"
 	}
+	userName := ""
+	if u, uerr := s.store.read.GetUserByID(ctx, row.RequesterUserID); uerr == nil {
+		userName = u.Username
+	}
 
 	// ADR-055: template_slug routes through the DB-template chain so admins
 	// can customize the review-outcome email; subject/body remain the
@@ -606,6 +610,7 @@ func (s *Service) enqueueReviewEmail(ctx context.Context, row gen.GetVerificatio
 		"type":          "verification_review",
 		"template_slug": "verification_review",
 		"template_data": map[string]any{
+			"user_name":   userName,
 			"status":      input.Status,
 			"note":        input.ResolutionNote,
 			"action_url":  link,
