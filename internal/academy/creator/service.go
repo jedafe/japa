@@ -939,7 +939,7 @@ func (s *Service) NotifyInstructorApprovedDispatch(ctx context.Context, instruct
 		"instructor",                  // subject type
 		instructorID,                  // subject ID
 		"Instructor Application Approved",
-		"Your instructor application has been approved. You can now publish tracks on Japa Academy.",
+		"Your instructor application has been approved. You can now publish courses on Japa Academy.",
 		"/dashboard/instructor",
 	)
 }
@@ -979,8 +979,8 @@ func (s *Service) NotifyCourseApprovedDispatch(ctx context.Context, trackID pgty
 		pgtype.UUID{},             // actor ID (system)
 		"track",                   // subject type
 		trackID,                   // subject ID
-		"Track Approved",
-		"Your track \""+track.Title+"\" has been approved and is now live on the Japa Academy marketplace.",
+		"\""+track.Title+"\" is now live",
+		"Your course \""+track.Title+"\" has been approved and is now live on the Japa Academy marketplace.",
 		"/tracks/"+track.Slug,
 	)
 }

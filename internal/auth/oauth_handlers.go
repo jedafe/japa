@@ -747,12 +747,13 @@ func (h *OAuthHandlers) issueSessionAndRedirect(w http.ResponseWriter, r *http.R
 			ip := clientIP(r)
 			enqueueTemplatedEmailTask(h.AsynqClient, u.Email, "login_alert", "", "",
 				map[string]any{
-					"user_name":   u.Username,
-					"device_info": deviceName(r),
-					"ip_address":  ip,
-					"location":    loginLocation(r, ip),
-					"timestamp":   time.Now().Format("Jan 2, 2006 15:04:05 MST"),
-					"support_url": strings.TrimRight(h.FrontendBaseURL, "/") + "/contact",
+					"user_name":              u.Username,
+					"device_info":            deviceName(r),
+					"ip_address":             ip,
+					"location":               loginLocation(r, ip),
+					"timestamp":              time.Now().Format("Jan 2, 2006 15:04:05 MST"),
+					"support_url":            strings.TrimRight(h.FrontendBaseURL, "/") + "/contact",
+					templateDataKeyActionURL: strings.TrimRight(h.FrontendBaseURL, "/") + "/settings/security",
 				}, h.SiteName)
 		}
 	}
@@ -952,9 +953,9 @@ func (h *OAuthHandlers) sendWelcomeEmail(to, username string) {
 		"to":            to,
 		"template_slug": "welcome",
 		"template_data": map[string]any{
-			"user_name":  username,
-			"action_url": strings.TrimRight(h.FrontendBaseURL, "/"),
-			"site_url":   strings.TrimRight(h.FrontendBaseURL, "/"),
+			"user_name":              username,
+			templateDataKeyActionURL: strings.TrimRight(h.FrontendBaseURL, "/"),
+			"site_url":               strings.TrimRight(h.FrontendBaseURL, "/"),
 		},
 		"template_site_name": h.SiteName,
 	})
@@ -1024,11 +1025,11 @@ func (h *OAuthHandlers) sendVerificationEmail(ctx context.Context, userID pgtype
 	// ADR-055: template_slug lets the DB template override this render.
 	enqueueTemplatedEmailTask(h.AsynqClient, to, "email_verification", "Verify Your Email", htmlBody,
 		map[string]any{
-			"user_name":   username,
-			"action_url":  actionURL,
-			"expiry":      "24 hours",
-			"support_url": base + "/contact",
-			"site_url":    base,
+			"user_name":              username,
+			templateDataKeyActionURL: actionURL,
+			"expiry":                 "24 hours",
+			"support_url":            base + "/contact",
+			"site_url":               base,
 		}, siteName)
 }
 

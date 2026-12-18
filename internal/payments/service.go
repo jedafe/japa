@@ -506,7 +506,7 @@ func (s *Service) emitPaymentStatusWebhook(ctx context.Context, payment gen.Paym
 	}
 
 	data := map[string]any{
-		"amount":         fmt.Sprintf("%.2f", float64(payment.Amount)/100),
+		"amount_minor":   payment.Amount,
 		"currency":       payment.Currency,
 		"transaction_id": payment.ID.String(),
 		"description":    payment.PurposeType,
@@ -533,6 +533,28 @@ func (s *Service) notifyPaymentEmail(ctx context.Context, userID pgtype.UUID, sl
 		return
 	}
 	data["user_name"] = u.Username
+
+	// Email presentation layer: templates must never render machine keys or
+	// unformatted money. Producers pass amount_minor in integer minor units;
+	// the display string is computed here so every payment email shares one
+	// formatting rule (email_display.go).
+	if minor, ok := data["amount_minor"].(int64); ok {
+		currency, _ := data["currency"].(string)
+		data["amount"] = formatEmailMoney(minor, currency)
+		delete(data, "amount_minor")
+	}
+
+	if plan, ok := data["plan_name"].(string); ok && plan != "" {
+		data["plan_name"] = humanizePlanName(plan)
+	}
+
+	if desc, ok := data["description"].(string); ok && desc != "" {
+		data["description"] = humanizePaymentDescription(desc)
+	}
+
+	if method, ok := data["payment_method"].(string); ok && method != "" {
+		data["payment_method"] = humanizePaymentMethod(method)
+	}
 
 	payload, _ := json.Marshal(map[string]any{
 		"to": u.Email, "template_slug": slug, "template_data": data,

@@ -1717,7 +1717,7 @@ func HandleTicketSendConfirmation(ctx context.Context, t *asynq.Task) error {
 	// ADR-055: resolve the tenant-customizable ticket_confirmation template;
 	// the inline body above is the hardcoded fallback when the DB template
 	// is absent/inactive.
-	subject, resolvedBody, isHTML := resolveEmailTemplate(ctx, emailSendPayload{
+	subject, resolvedBody, textBody, isHTML := resolveEmailTemplate(ctx, emailSendPayload{
 		TemplateSlug: "ticket_confirmation",
 		TemplateData: map[string]any{
 			"ticket_id": ticketRef,
@@ -1733,7 +1733,7 @@ func HandleTicketSendConfirmation(ctx context.Context, t *asynq.Task) error {
 		headers = map[string]string{"Reply-To": rt}
 	}
 
-	if err := sendEmailWithCategory(ctx, *ticket.SubmitterEmail, subject, resolvedBody, isHTML, "transactional", headers); err != nil {
+	if err := sendEmailWithCategory(ctx, *ticket.SubmitterEmail, subject, resolvedBody, textBody, isHTML, "transactional", headers); err != nil {
 		slog.Error("task:ticket:send_confirmation: email failed", "ticket_id", payload.TicketID, "error", err)
 		return err
 	}
@@ -1789,7 +1789,9 @@ func HandleEmailSend(ctx context.Context, t *asynq.Task) error {
 
 	// When a template_slug is provided, look up the DB-stored template and
 	// render it with html/template for XSS safety.
-	subject, body, isHTML = resolveEmailTemplate(ctx, payload, subject, body, isHTML)
+	var textBody string
+
+	subject, body, textBody, isHTML = resolveEmailTemplate(ctx, payload, subject, body, isHTML)
 
 	// §14: resolve {{...}} literals in the final subject/body — notification
 	// and digest emails embed entity titles that can carry placeholders.
@@ -1816,7 +1818,7 @@ func HandleEmailSend(ctx context.Context, t *asynq.Task) error {
 		headers = map[string]string{"Reply-To": replyTo}
 	}
 
-	if err := sendEmailWithCategory(ctx, payload.To, subject, body, isHTML, "transactional", headers); err != nil {
+	if err := sendEmailWithCategory(ctx, payload.To, subject, body, textBody, isHTML, "transactional", headers); err != nil {
 		slog.Error("task:email:send: failed", "to", payload.To, "type", payload.Type, "error", err)
 		return err
 	}
@@ -1830,9 +1832,9 @@ func HandleEmailSend(ctx context.Context, t *asynq.Task) error {
 // template when payload.TemplateSlug is set. It renders html_body with
 // html/template (auto-escaping values for XSS safety) and falls back to the
 // caller-supplied subject/body when no template matches or rendering fails.
-func resolveEmailTemplate(ctx context.Context, payload emailSendPayload, subject, body string, isHTML bool) (string, string, bool) {
+func resolveEmailTemplate(ctx context.Context, payload emailSendPayload, subject, body string, isHTML bool) (string, string, string, bool) {
 	if payload.TemplateSlug == "" || dbPool == nil {
-		return subject, body, isHTML
+		return subject, body, "", isHTML
 	}
 
 	tmpl, err := gen.New(dbPool.Reader).GetEmailTemplateBySlug(ctx,
@@ -1850,7 +1852,10 @@ func resolveEmailTemplate(ctx context.Context, payload emailSendPayload, subject
 // row once instead of re-querying per recipient (audit NL-16).
 // fetchErr/tmpl mirror the GetEmailTemplateBySlug result: a nil row or an
 // error takes the builtin/raw fallback chain unchanged.
-func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlugRow, fetchErr error, payload emailSendPayload, subject, body string, isHTML bool) (string, string, bool) {
+// The third return is the template's authored plain-text alternative when
+// the HTML body renders — empty when the template defines none (the send
+// path then derives text from HTML, see EmailRequest.TextAlternative).
+func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlugRow, fetchErr error, payload emailSendPayload, subject, body string, isHTML bool) (string, string, string, bool) {
 	ensureEmailTemplateDataDefaults(ctx, &payload)
 
 	if fetchErr != nil || tmpl == nil {
@@ -1865,10 +1870,10 @@ func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlu
 				subject = s
 			}
 
-			return subject, b, true
+			return subject, b, "", true
 		}
 
-		return subject, body, isHTML
+		return subject, body, "", isHTML
 	}
 
 	// The DB template's subject wins over the caller's — admin edits to
@@ -1887,10 +1892,10 @@ func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlu
 	// Render the template body with html/template (auto-escapes values).
 	if tmpl.HtmlBody != "" {
 		if rendered, ok := renderEmailTemplate(tmpl.HtmlBody, payload); ok {
-			return subject, rendered, true
+			return subject, rendered, renderAuthoredPlainText(tmpl, payload), true
 		}
 
-		return subject, body, isHTML
+		return subject, body, "", isHTML
 	}
 
 	if tmpl.PlainTextBody != "" {
@@ -1898,10 +1903,10 @@ func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlu
 		// raw return would ship literal {{.Var}} placeholders to the
 		// recipient.
 		if rendered, ok := renderSubjectTemplate(tmpl.PlainTextBody, payload); ok {
-			return subject, rendered, false
+			return subject, rendered, "", false
 		}
 
-		return subject, tmpl.PlainTextBody, false
+		return subject, tmpl.PlainTextBody, "", false
 	}
 
 	if s, b, ok := builtinEmailFallback(payload); ok {
@@ -1909,10 +1914,26 @@ func renderEmailTemplateRow(ctx context.Context, tmpl *gen.GetEmailTemplateBySlu
 			subject = s
 		}
 
-		return subject, b, true
+		return subject, b, "", true
 	}
 
-	return subject, body, isHTML
+	return subject, body, "", isHTML
+}
+
+// renderAuthoredPlainText renders the template's plain_text_body when
+// present — the authored copy is written for the medium, so it wins over
+// the HTML-derived alternative the message builder would produce. Empty
+// when the template defines no plain body or it fails to render.
+func renderAuthoredPlainText(tmpl *gen.GetEmailTemplateBySlugRow, payload emailSendPayload) string {
+	if tmpl.PlainTextBody == "" {
+		return ""
+	}
+
+	if rp, rok := renderSubjectTemplate(tmpl.PlainTextBody, payload); rok {
+		return rp
+	}
+
+	return ""
 }
 
 // ensureEmailTemplateDataDefaults injects platform-owned template values so
@@ -1939,6 +1960,24 @@ func ensureEmailTemplateDataDefaults(ctx context.Context, payload *emailSendPayl
 	setIfMissing("support_url", strings.TrimRight(base, "/")+"/contact")
 	setIfMissing("logo_url", resolveEmailLogoURL(ctx, base))
 	setIfMissing("logo_dark_url", resolveEmailLogoDarkURL(ctx, base))
+
+	// Producers pass in-app deep links ("/me/tips", "/tracks/{slug}") as
+	// link values — correct for the notification bell, but a relative href
+	// is a dead link inside an email client. Absolutize every *_url value
+	// against the site base so rendered CTAs always resolve.
+	if base != "" {
+		trimmed := strings.TrimRight(base, "/")
+
+		for k, v := range payload.TemplateData {
+			if !strings.HasSuffix(k, "_url") {
+				continue
+			}
+
+			if s, ok := v.(string); ok && strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") {
+				payload.TemplateData[k] = trimmed + s
+			}
+		}
+	}
 }
 
 // builtinEmailFallback renders the hardcoded Go email templates for the
@@ -4116,7 +4155,7 @@ func HandleTicketSendStatusUpdate(ctx context.Context, t *asynq.Task) error {
 		statusMessage = *ticket.ResolutionNote
 	}
 
-	subject, resolvedBody, isHTML := resolveEmailTemplate(ctx, emailSendPayload{
+	subject, resolvedBody, textBody, isHTML := resolveEmailTemplate(ctx, emailSendPayload{
 		TemplateSlug: "ticket_status_update",
 		TemplateData: map[string]any{
 			"ticket_id":  ticketRef,
@@ -4128,7 +4167,7 @@ func HandleTicketSendStatusUpdate(ctx context.Context, t *asynq.Task) error {
 		},
 	}, "Ticket Status Update - "+ticket.Subject, body, true)
 
-	if err := sendEmailWithContext(ctx, *ticket.SubmitterEmail, subject, resolvedBody, isHTML); err != nil {
+	if err := sendEmailWithContextText(ctx, *ticket.SubmitterEmail, subject, resolvedBody, textBody, isHTML); err != nil {
 		slog.Error("task:ticket:send_status_update: email failed", "ticket_id", payload.TicketID, "error", err)
 		return err
 	}
@@ -4465,6 +4504,7 @@ func HandleNewsletterSend(ctx context.Context, t *asynq.Task) error {
 	// and the template's own subject applies when present. The raw
 	// campaign.Html/subject remain the fallback when the row is missing,
 	// has no html_body, or fails to render.
+	var textBody string
 	if tmplRow, terr := gen.New(dbPool.Reader).GetEmailTemplateBySlug(ctx, "newsletter"); terr == nil && tmplRow.HtmlBody != "" {
 		tmplPayload := emailSendPayload{
 			TemplateSlug: "newsletter",
@@ -4479,6 +4519,12 @@ func HandleNewsletterSend(ctx context.Context, t *asynq.Task) error {
 		}
 		if rendered, ok := renderEmailTemplate(tmplRow.HtmlBody, tmplPayload); ok {
 			htmlBody = rendered
+
+			if tmplRow.PlainTextBody != "" {
+				if rp, rok := renderSubjectTemplate(tmplRow.PlainTextBody, tmplPayload); rok {
+					textBody = rp
+				}
+			}
 			if tmplRow.Subject != "" {
 				if rs, sok := renderSubjectTemplate(tmplRow.Subject, tmplPayload); sok && rs != "" {
 					subject = rs
@@ -4546,7 +4592,7 @@ func HandleNewsletterSend(ctx context.Context, t *asynq.Task) error {
 			break
 		}
 
-		s, f := sendNewsletterPage(ctx, writer, campaignID, subject, htmlBody, recipients)
+		s, f := sendNewsletterPage(ctx, writer, campaignID, subject, htmlBody, textBody, recipients)
 		sent += s
 		failed += f
 		total += len(recipients)
@@ -4668,7 +4714,7 @@ func HandleScholarshipBackfillGuideStubs(ctx context.Context, t *asynq.Task) err
 
 // sendNewsletterPage sends the campaign to one page of recipients, marking
 // each recipient sent/failed for resumability. Returns (sent, failed).
-func sendNewsletterPage(ctx context.Context, writer *gen.Queries, campaignID pgtype.UUID, subject, htmlBody string, recipients []string) (sent, failed int) {
+func sendNewsletterPage(ctx context.Context, writer *gen.Queries, campaignID pgtype.UUID, subject, htmlBody, textBody string, recipients []string) (sent, failed int) {
 	// Base URLs are page-invariant — resolving once avoids a
 	// system_settings read per recipient (500 rows/page).
 	base := resolveBaseURL(ctx)
@@ -4684,11 +4730,15 @@ func sendNewsletterPage(ctx context.Context, writer *gen.Queries, campaignID pgt
 		// tracker (a wrapped POST would miss the unsubscribe endpoint).
 		body := injectNewsletterTracking(apiBase, campaignID, r, htmlBody)
 
+		plain := textBody
 		if unsubURL != "" {
 			body = appendUnsubscribeLink(body, unsubURL)
+			if plain != "" {
+				plain += "\n\nUnsubscribe: " + unsubURL + "\n"
+			}
 		}
 
-		if err := sendMarketingEmail(ctx, r, subject, body, true, headers); err != nil {
+		if err := sendMarketingEmailText(ctx, r, subject, body, plain, true, headers); err != nil {
 			slog.Error("task:newsletter:send: email failed", "recipient", r, "error", err)
 			errMsg := err.Error()
 			_ = writer.MarkNewsletterRecipientFailed(ctx, gen.MarkNewsletterRecipientFailedParams{
@@ -4980,7 +5030,7 @@ func sendDigestToUser(ctx context.Context, r digestRecipient, period string, tmp
 		}
 	}
 
-	subject, htmlBody, isHTML := renderEmailTemplateRow(ctx, tmpl, tmplErr, emailSendPayload{
+	subject, htmlBody, textBody, isHTML := renderEmailTemplateRow(ctx, tmpl, tmplErr, emailSendPayload{
 		TemplateSlug: slug,
 		TemplateData: templateVars,
 	}, fmt.Sprintf("Your %s Digest", cases.Title(language.English).String(period)), digestFallbackBody(body.String(), logoURL, logoDarkURL, siteBase, brand.Get()), true)
@@ -4993,12 +5043,15 @@ func sendDigestToUser(ctx context.Context, r digestRecipient, period string, tmp
 	if unsubURL != "" {
 		if isHTML {
 			htmlBody = appendUnsubscribeLink(htmlBody, unsubURL)
+			if textBody != "" {
+				textBody += "\n\nUnsubscribe: " + unsubURL + "\n"
+			}
 		} else {
 			htmlBody += "\n\nUnsubscribe: " + unsubURL + "\n"
 		}
 	}
 
-	if err := sendMarketingEmail(ctx, email, subject, htmlBody, isHTML, unsubHeaders); err != nil {
+	if err := sendMarketingEmailText(ctx, email, subject, htmlBody, textBody, isHTML, unsubHeaders); err != nil {
 		return fmt.Errorf("sending email: %w", err)
 	}
 
@@ -5854,10 +5907,21 @@ func HandleAcademyIssueCertificate(ctx context.Context, t *asynq.Task) error {
 			// fail the certificate task.
 			if uid, uerr := scanUUID(p["user_id"]); uerr == nil && dbPool != nil {
 				if u, eerr := gen.New(dbPool.Reader).GetUserByID(ctx, uid); eerr == nil && u.Email != "" {
+					// Deep-link the issued certificate itself rather than
+					// the certificates index — the recipient's first click
+					// should land on their credential.
+					certURL := resolveBaseURL(ctx) + "/academy/certificates"
+					if tkid, terr := scanUUID(p["track_id"]); terr == nil {
+						if cert, cerr := gen.New(dbPool.Reader).GetAcademyCertificate(ctx, gen.GetAcademyCertificateParams{
+							UserID: uid, TrackID: tkid,
+						}); cerr == nil && cert.ID.Valid {
+							certURL = resolveBaseURL(ctx) + "/academy/certificates/" + cert.ID.String()
+						}
+					}
 					enqueueTemplatedEmail(u.Email, "certificate_issued", map[string]any{
 						"user_name":       u.Username,
 						"course_name":     p["course_name"],
-						"certificate_url": resolveBaseURL(ctx) + "/academy/certificates",
+						"certificate_url": certURL,
 					})
 				}
 			}
@@ -5970,6 +6034,9 @@ func HandleNewsletterDigest(ctx context.Context, t *asynq.Task) error {
 	// without a deploy. The inline body stays the fallback when the row
 	// is missing or fails to render.
 	digestBase := resolveBaseURL(ctx)
+
+	var digestTextBody string
+
 	if tmplRow, terr := gen.New(dbPool.Reader).GetEmailTemplateBySlug(ctx, "weekly_digest"); terr == nil && tmplRow.HtmlBody != "" {
 		tmplPayload := emailSendPayload{
 			TemplateSlug: "weekly_digest",
@@ -5983,6 +6050,12 @@ func HandleNewsletterDigest(ctx context.Context, t *asynq.Task) error {
 		}
 		if rendered, ok := renderEmailTemplate(tmplRow.HtmlBody, tmplPayload); ok {
 			body = rendered
+
+			if tmplRow.PlainTextBody != "" {
+				if rp, rok := renderSubjectTemplate(tmplRow.PlainTextBody, tmplPayload); rok {
+					digestTextBody = rp
+				}
+			}
 			if tmplRow.Subject != "" {
 				if rs, sok := renderSubjectTemplate(tmplRow.Subject, tmplPayload); sok && rs != "" {
 					subject = rs
@@ -6035,12 +6108,16 @@ func HandleNewsletterDigest(ctx context.Context, t *asynq.Task) error {
 			// marketing-category provider (ADR-015/ADR-080).
 			unsubURL, headers := newsletterUnsubscribeLink(ctx, digestBase, digestAPIBase, recipient)
 			htmlBody := body
+			plain := digestTextBody
 
 			if unsubURL != "" {
 				htmlBody = appendUnsubscribeLink(htmlBody, unsubURL)
+				if plain != "" {
+					plain += "\n\nUnsubscribe: " + unsubURL + "\n"
+				}
 			}
 
-			if err := sendMarketingEmail(ctx, recipient, subject, htmlBody, true, headers); err != nil {
+			if err := sendMarketingEmailText(ctx, recipient, subject, htmlBody, plain, true, headers); err != nil {
 				slog.Error("task:newsletter:digest: email failed", "recipient", recipient, "error", err)
 
 				failed++
@@ -6805,7 +6882,14 @@ func readSMTPConfig() *smtpConfig {
 // gateway dispatch path. The legacy SMTP fallback does not support context
 // cancellation (net/smtp has no context API).
 func sendEmailWithContext(ctx context.Context, to, subject, body string, isHTML bool) error {
-	return sendEmailWithCategory(ctx, to, subject, body, isHTML, "transactional", nil)
+	return sendEmailWithCategory(ctx, to, subject, body, "", isHTML, "transactional", nil)
+}
+
+// sendEmailWithContextText is sendEmailWithContext carrying the template's
+// authored plain-text alternative (ADR-055). An empty textBody falls back
+// to HTML-derived text in the message builder.
+func sendEmailWithContextText(ctx context.Context, to, subject, body, textBody string, isHTML bool) error {
+	return sendEmailWithCategory(ctx, to, subject, body, textBody, isHTML, "transactional", nil)
 }
 
 // sendMarketingEmail sends a marketing-category email (newsletter campaigns
@@ -6814,19 +6898,26 @@ func sendEmailWithContext(ctx context.Context, to, subject, body string, isHTML 
 // Ref: japaconnect-engineering/adr/ADR-015-multi-provider-email.md
 // //	japaconnect-engineering/adr/ADR-080-newsletter-digest.md.
 func sendMarketingEmail(ctx context.Context, to, subject, body string, isHTML bool, headers map[string]string) error {
-	return sendEmailWithCategory(ctx, to, subject, body, isHTML, "marketing", headers)
+	return sendEmailWithCategory(ctx, to, subject, body, "", isHTML, "marketing", headers)
+}
+
+// sendMarketingEmailText is sendMarketingEmail carrying the template's
+// authored plain-text alternative (ADR-055).
+func sendMarketingEmailText(ctx context.Context, to, subject, body, textBody string, isHTML bool, headers map[string]string) error {
+	return sendEmailWithCategory(ctx, to, subject, body, textBody, isHTML, "marketing", headers)
 }
 
 // sendEmailWithCategory is the shared dispatch path. category is
 // "transactional" or "marketing" (ADR-015). headers is an optional set of
 // extra SMTP headers merged into the message by providers that support them.
-func sendEmailWithCategory(ctx context.Context, to, subject, body string, isHTML bool, category string, headers map[string]string) error {
+func sendEmailWithCategory(ctx context.Context, to, subject, body, textBody string, isHTML bool, category string, headers map[string]string) error {
 	// If dispatcher is available, use it
 	if emailGateway != nil {
 		req := email.EmailRequest{
 			To:       to,
 			Subject:  subject,
 			Body:     body,
+			TextBody: textBody,
 			IsHTML:   isHTML,
 			Category: category,
 			Headers:  headers,
@@ -8307,6 +8398,10 @@ func enqueueBroadcastChannels(ctx context.Context, q *gen.Queries, recipients []
 					"body":       body,
 					"type_label": "Announcement",
 					"cta_label":  "Read announcement",
+					// Broadcasts have no canonical public URL — the CTA opens
+					// the recipient's notification inbox where the broadcast
+					// is pinned. Sent relative; the email pipeline absolutizes.
+					"action_url": "/notifications",
 				},
 			})
 			if mErr == nil {

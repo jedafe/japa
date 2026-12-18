@@ -503,7 +503,7 @@ func (s *Service) stripeInvoicePaid(ctx context.Context, obj map[string]interfac
 	// ADR-055: subscription renewal charge succeeded → payment_receipt.
 	s.notifyPaymentEmail(ctx, sub.UserID, "payment_receipt", map[string]any{
 		"plan_name":      sub.Plan,
-		"amount":         fmt.Sprintf("%.2f", float64(int64From(obj, "amount_paid"))/100),
+		"amount_minor":   int64From(obj, "amount_paid"),
 		"currency":       strings.ToUpper(str(obj, "currency")),
 		"transaction_id": str(obj, "id"),
 		"description":    "subscription_renewal",
@@ -553,7 +553,7 @@ func (s *Service) stripeSyncSubscription(ctx context.Context, obj map[string]int
 			"action_url": s.subscriptionSettingsURL(),
 		}
 		if !end.IsZero() {
-			expiringData["expiry_date"] = end.Format("2006-01-02")
+			expiringData["expiry_date"] = end.Format("Jan 2, 2006")
 		}
 		s.notifyPaymentEmail(ctx, sub.UserID, "subscription_expiring", expiringData)
 	}
@@ -587,7 +587,7 @@ func (s *Service) stripeCancelNow(ctx context.Context, obj map[string]interface{
 		"action_url": s.subscriptionSettingsURL(),
 	}
 	if sub.CurrentPeriodEnd.Valid {
-		cancelledData["access_until"] = sub.CurrentPeriodEnd.Time.Format("2006-01-02")
+		cancelledData["access_until"] = sub.CurrentPeriodEnd.Time.Format("Jan 2, 2006")
 	}
 	s.notifyPaymentEmail(ctx, sub.UserID, "subscription_cancelled", cancelledData)
 
@@ -725,7 +725,7 @@ func (s *Service) paystackRenewal(ctx context.Context, subCode string, data map[
 	// Paystack parity with the stripeInvoicePaid notice above.
 	s.notifyPaymentEmail(ctx, sub.UserID, "payment_receipt", map[string]any{
 		"plan_name":      sub.Plan,
-		"amount":         fmt.Sprintf("%.2f", float64(int64From(data, "amount"))/100),
+		"amount_minor":   int64From(data, "amount"),
 		"currency":       strings.ToUpper(str(data, "currency")),
 		"transaction_id": str(data, "reference"),
 		"description":    "subscription_renewal",
@@ -804,7 +804,7 @@ func (s *Service) upsertSubscriptionByRef(ctx context.Context, userID pgtype.UUI
 	// the update path above covers out-of-order lifecycle events).
 	s.notifyPaymentEmail(ctx, userID, "subscription_created", map[string]any{
 		"plan_name":         plan,
-		"next_billing_date": end.Format("2006-01-02"),
+		"next_billing_date": end.Format("Jan 2, 2006"),
 		"site_url":          s.siteURL,
 		"action_url":        s.subscriptionSettingsURL(),
 	})
@@ -922,7 +922,7 @@ func (s *Service) markSubPastDueByRef(ctx context.Context, subID string, amountM
 		"action_url":     s.subscriptionSettingsURL(),
 	}
 	if amountMinor > 0 {
-		failedData["amount"] = fmt.Sprintf("%.2f", float64(amountMinor)/100)
+		failedData["amount_minor"] = amountMinor
 	}
 	if currency != "" {
 		failedData["currency"] = strings.ToUpper(currency)
@@ -959,7 +959,7 @@ func (s *Service) setSubCancelFlagByRef(ctx context.Context, subID string, flag 
 			"action_url": s.subscriptionSettingsURL(),
 		}
 		if sub.CurrentPeriodEnd.Valid {
-			expiringData["expiry_date"] = sub.CurrentPeriodEnd.Time.Format("2006-01-02")
+			expiringData["expiry_date"] = sub.CurrentPeriodEnd.Time.Format("Jan 2, 2006")
 		}
 		s.notifyPaymentEmail(ctx, sub.UserID, "subscription_expiring", expiringData)
 	}
@@ -1015,7 +1015,7 @@ func (s *Service) CancelSubscription(ctx context.Context, id pgtype.UUID) (gen.S
 		"action_url": s.subscriptionSettingsURL(),
 	}
 	if updated.CurrentPeriodEnd.Valid {
-		expiringData["expiry_date"] = updated.CurrentPeriodEnd.Time.Format("2006-01-02")
+		expiringData["expiry_date"] = updated.CurrentPeriodEnd.Time.Format("Jan 2, 2006")
 	}
 	s.notifyPaymentEmail(ctx, updated.UserID, "subscription_expiring", expiringData)
 

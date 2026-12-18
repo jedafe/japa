@@ -711,10 +711,15 @@ func (s *Service) Resolve(ctx context.Context, appealID, reviewerID pgtype.UUID,
 	// the appellant actually needs. Fire-and-forget per Rule 8.
 	if s.enqueuer != nil {
 		if to, eerr := s.read.GetUserEmailByID(ctx, row.UserID); eerr == nil && to != "" {
+			appellantName := ""
+			if u, uerr := s.read.GetUserByID(ctx, row.UserID); uerr == nil {
+				appellantName = u.Username
+			}
 			payload, _ := json.Marshal(map[string]any{
 				"to":            to,
 				"template_slug": "appeal_resolved",
 				"template_data": map[string]any{
+					"user_name":       appellantName,
 					"subject_label":   appeal.Label,
 					"outcome":         status,
 					"resolution_note": notePtr,

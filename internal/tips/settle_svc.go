@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
@@ -416,20 +417,24 @@ func (s *Service) NotifyTipReceived(ctx context.Context, tipID pgtype.UUID, noti
 		sender = "A member"
 	}
 	title := fmt.Sprintf("%s tipped you %s", sender, amount)
-	var body string
+	// The body continues the title as a readable caption in both the bell
+	// and the email card: post context first, then the sender's note in
+	// quotes so it is clear whose words they are.
+	var bodyParts []string
 	// §125 payload — content title when the tip is content-anchored.
 	if tip.ContentID.Valid {
 		if ct, err := s.store.getContentTitle(ctx, tip.ContentID); err == nil && ct != "" {
-			body = "on " + ct
+			bodyParts = append(bodyParts, fmt.Sprintf("For your post %q", ct))
 		}
 	}
-	if tip.Message != nil {
-		if body != "" {
-			body += " — "
-		}
-		body += *tip.Message
+
+	if tip.Message != nil && *tip.Message != "" {
+		bodyParts = append(bodyParts, fmt.Sprintf("%q", *tip.Message))
 	}
+
+	body := strings.Join(bodyParts, " — ")
 	actionURL := "/me/tips"
+
 	// Anonymous tips keep the sender identity out of the notification actor —
 	// the actor field is exposed to notification renderers and would leak it.
 	var actorID pgtype.UUID

@@ -458,9 +458,12 @@ func (s *Service) checkAndEnqueuePush(ctx context.Context, recipientID pgtype.UU
 type notificationEmailStyle struct {
 	slug     string
 	label    string
-	accent   string
 	ctaLabel string
 }
+
+// ctaViewBooking labels the booking-notification deep link — shared across
+// the booking lifecycle templates.
+const ctaViewBooking = "View booking"
 
 // notificationEmailTemplate maps notification types that benefit from a
 // contextual layout to their dedicated ADR-055 template slugs. Unmapped
@@ -469,31 +472,31 @@ type notificationEmailStyle struct {
 func notificationEmailTemplate(nType string) notificationEmailStyle {
 	switch nType {
 	case "service_booking_new":
-		return notificationEmailStyle{"service_booking_new", "New booking", "#2563eb", "Review booking"}
+		return notificationEmailStyle{"service_booking_new", "New booking", "Review booking"}
 	case "service_booking_confirmed":
-		return notificationEmailStyle{"service_booking_confirmed", "Booking update", "#059669", "View booking"}
+		return notificationEmailStyle{"service_booking_confirmed", "Booking update", ctaViewBooking}
 	case "service_booking_declined":
-		return notificationEmailStyle{"service_booking_declined", "Booking update", "#dc2626", "View booking"}
+		return notificationEmailStyle{"service_booking_declined", "Booking update", ctaViewBooking}
 	case "service_booking_fulfilled":
-		return notificationEmailStyle{"service_booking_fulfilled", "Booking complete", "#059669", "View booking"}
+		return notificationEmailStyle{"service_booking_fulfilled", "Booking complete", ctaViewBooking}
 	case "service_booking_cancelled":
-		return notificationEmailStyle{"service_booking_cancelled", "Booking update", "#dc2626", "View booking"}
+		return notificationEmailStyle{"service_booking_cancelled", "Booking update", ctaViewBooking}
 	case "service_booking_disputed":
-		return notificationEmailStyle{"service_booking_disputed", "Dispute", "#d97706", "View dispute"}
+		return notificationEmailStyle{"service_booking_disputed", "Dispute", "View dispute"}
 	case "service_booking_reminder":
-		return notificationEmailStyle{"service_booking_reminder", "Reminder", "#d97706", "Respond now"}
+		return notificationEmailStyle{"service_booking_reminder", "Reminder", "Respond now"}
 	case "tip.received":
-		return notificationEmailStyle{"tip_received", "Support received", "#7c3aed", "View tip"}
+		return notificationEmailStyle{"tip_received", "Support received", "View tip"}
 	case "academy_instructor_approved":
-		return notificationEmailStyle{"academy_instructor_approved", "Academy", "#059669", "Start teaching"}
+		return notificationEmailStyle{"academy_instructor_approved", "Academy", "Start teaching"}
 	case "academy_course_approved":
-		return notificationEmailStyle{"academy_course_approved", "Academy", "#059669", "View course"}
+		return notificationEmailStyle{"academy_course_approved", "Academy", "View course"}
 	case "calendar_reminder":
-		return notificationEmailStyle{"calendar_reminder", "Reminder", "#2563eb", "View event"}
+		return notificationEmailStyle{"calendar_reminder", "Reminder", "View event"}
 	case "broadcast":
-		return notificationEmailStyle{"broadcast", "Announcement", "#4f46e5", "Read announcement"}
+		return notificationEmailStyle{"broadcast", "Announcement", "Read announcement"}
 	default:
-		return notificationEmailStyle{"notification", "Notification", "#0f766e", "View details"}
+		return notificationEmailStyle{"notification", "Notification", "View details"}
 	}
 }
 
@@ -535,7 +538,6 @@ func (s *Service) enqueueEmailDelivery(ctx context.Context, recipientID pgtype.U
 			"body":       cleanBody,
 			"action_url": actionURL,
 			"type_label": style.label,
-			"accent":     style.accent,
 			"cta_label":  style.ctaLabel,
 		},
 	})

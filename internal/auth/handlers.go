@@ -107,6 +107,10 @@ type AuthActivityEvent struct {
 }
 
 // SetActivityEmitter injects the wallet activity emitter (ADR-136).
+// templateDataKeyActionURL is the template_data key carrying the email CTA
+// deep link — shared across every auth email producer.
+const templateDataKeyActionURL = "action_url"
+
 func (h *AuthHandlers) SetActivityEmitter(e ActivityEmitter) { h.Activity = e }
 
 // emitDailyLogin records the daily.login points event — once per UTC day
@@ -467,9 +471,9 @@ func (h *AuthHandlers) Register(w http.ResponseWriter, r *http.Request) {
 			"template_slug": "welcome",
 
 			"template_data": map[string]any{
-				"user_name":  req.Username,
-				"action_url": h.baseURL(r),
-				"site_url":   h.baseURL(r),
+				"user_name":              req.Username,
+				templateDataKeyActionURL: h.baseURL(r),
+				"site_url":               h.baseURL(r),
 			},
 			"template_site_name": h.SiteName,
 		})
@@ -702,12 +706,13 @@ func (h *AuthHandlers) Login(w http.ResponseWriter, r *http.Request) {
 		}
 		enqueueTemplatedEmailTask(h.AsynqClient, user.Email, "login_alert", "", "",
 			map[string]any{
-				"user_name":   user.Username,
-				"device_info": sessionDeviceName(r),
-				"ip_address":  ip,
-				"location":    loginLocation(r, ip),
-				"timestamp":   time.Now().Format("Jan 2, 2006 15:04:05 MST"),
-				"support_url": supportURL,
+				"user_name":              user.Username,
+				"device_info":            sessionDeviceName(r),
+				"ip_address":             ip,
+				"location":               loginLocation(r, ip),
+				"timestamp":              time.Now().Format("Jan 2, 2006 15:04:05 MST"),
+				"support_url":            supportURL,
+				templateDataKeyActionURL: h.baseURL(r) + "/settings/security",
 			}, h.SiteName)
 	}
 
@@ -1594,11 +1599,11 @@ func (h *AuthHandlers) HandleForgotPassword(w http.ResponseWriter, r *http.Reque
 	// fallback. Best effort — failures are logged.
 	enqueueTemplatedEmailTask(h.AsynqClient, user.Email, "password_reset", "Reset Your Password", htmlBody,
 		map[string]any{
-			"user_name":   user.Username,
-			"action_url":  actionURL,
-			"expiry":      "1 hour",
-			"support_url": supportURL,
-			"site_url":    baseURL,
+			"user_name":              user.Username,
+			templateDataKeyActionURL: actionURL,
+			"expiry":                 "1 hour",
+			"support_url":            supportURL,
+			"site_url":               baseURL,
 		}, siteName)
 }
 
@@ -1982,11 +1987,11 @@ func (h *AuthHandlers) HandleResendVerification(w http.ResponseWriter, r *http.R
 	// ADR-055: template_slug lets the DB template override this render.
 	enqueueTemplatedEmailTask(h.AsynqClient, user.Email, "email_verification", "Verify Your Email", htmlBody,
 		map[string]any{
-			"user_name":   user.Username,
-			"action_url":  actionURL,
-			"expiry":      "24 hours",
-			"support_url": supportURL,
-			"site_url":    baseURL,
+			"user_name":              user.Username,
+			templateDataKeyActionURL: actionURL,
+			"expiry":                 "24 hours",
+			"support_url":            supportURL,
+			"site_url":               baseURL,
 		}, siteName)
 }
 

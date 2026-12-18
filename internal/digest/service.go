@@ -763,7 +763,7 @@ func (s *Service) SendEditionEmail(ctx context.Context, editionID pgtype.UUID) e
 	baseURL := s.resolveBaseURL(ctx)
 	// §14: resolve {{...}} placeholders before HTML render so outbound
 	// email never contains raw literals.
-	subject, htmlBody := s.renderEditionEmail(ctx, s.resolveContent(ctx, s.filterGatedContent(ctx, edition.Content)), baseURL, edition.Cadence)
+	subject, htmlBody, textBody := s.renderEditionEmail(ctx, s.resolveContent(ctx, s.filterGatedContent(ctx, edition.Content)), baseURL, edition.Cadence)
 
 	// Page recipients like newsletter:send (audit DG-11) — the full
 	// digest-enabled list is never materialized at once.
@@ -786,15 +786,20 @@ func (s *Service) SendEditionEmail(ctx context.Context, editionID pgtype.UUID) e
 		for _, recipient := range page {
 			unsubURL, headers := s.unsubscribeLink(ctx, recipient, baseURL)
 			body := htmlBody
+			plain := textBody
 
 			if unsubURL != "" {
 				body = appendUnsubscribeLinkToHTML(body, unsubURL)
+				if plain != "" {
+					plain += "\n\nUnsubscribe: " + unsubURL + "\n"
+				}
 			}
 
 			if _, err := s.emailDispatcher.Dispatch(ctx, email.EmailRequest{
 				To:       recipient,
 				Subject:  subject,
 				Body:     body,
+				TextBody: plain,
 				IsHTML:   true,
 				Category: "marketing",
 				Headers:  headers,
@@ -967,7 +972,7 @@ func (s *Service) resolveLogoVariant(ctx context.Context, baseURL string, keys [
 // header, footer — wraps it and admin body/subject edits take effect
 // without a deploy (ADR-055). The inline branded shell is the fallback
 // when the row is missing/inactive, has no html_body, or fails to render.
-func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseURL, cadence string) (string, string) {
+func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseURL, cadence string) (string, string, string) {
 	siteName := s.siteName(ctx)
 	subject := s.emailSubject(ctx, cadence)
 	inner := renderDigestEmail(content, baseURL)
@@ -975,6 +980,13 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 	logoDarkURL := s.resolveLogoDarkURL(ctx, baseURL)
 
 	if tmpl, err := s.store.GetEmailTemplateBySlug(ctx, "community_digest"); err == nil && tmpl.HtmlBody != "" {
+		// CadenceLabel feeds the seeded subject template so a monthly edition
+		// does not mail a "Weekly" subject line when the DB subject wins.
+		cadenceLabel := "Weekly"
+		if cadence == "monthly" {
+			cadenceLabel = "Monthly"
+		}
+
 		data := map[string]any{
 			"SiteName":      siteName,
 			"DigestContent": template.HTML(inner),
@@ -982,6 +994,7 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 			"SupportURL":    strings.TrimRight(baseURL, "/") + "/contact",
 			"LogoURL":       logoURL,
 			"LogoDarkURL":   logoDarkURL,
+			"CadenceLabel":  cadenceLabel,
 		}
 
 		if t, err := template.New("community_digest").Parse(tmpl.HtmlBody); err == nil {
@@ -998,14 +1011,28 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 						}
 					}
 				}
-				return subject, out.String()
+
+				// Prefer the template's authored plain-text alternative
+				// over the HTML-derived one (ADR-055).
+				plain := ""
+
+				if tmpl.PlainTextBody != "" {
+					if pt, perr := texttemplate.New("plain").Parse(tmpl.PlainTextBody); perr == nil {
+						var pb strings.Builder
+						if pt.Execute(&pb, data) == nil {
+							plain = pb.String()
+						}
+					}
+				}
+
+				return subject, out.String(), plain
 			}
 		}
 
 		slog.Warn("task:digest:send_email: community_digest template render failed — using inline shell")
 	}
 
-	return subject, digestEmailShell(inner, siteName, logoURL, logoDarkURL, baseURL)
+	return subject, digestEmailShell(inner, siteName, logoURL, logoDarkURL, baseURL), ""
 }
 
 // digestEmailShell is the inline branded fallback shell for the community
