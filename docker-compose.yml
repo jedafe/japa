@@ -265,6 +265,14 @@ services:
       JC_API_PUBLIC_URL: ${JC_API_PUBLIC_URL:-http://localhost:${JC_API_HOST_PORT:-8080}}
       JC_SITE_URL: ${JC_SITE_URL:-http://localhost:3000}
       JC_PORT: "8080"
+      # Dev email delivery — capture all outbound mail in the mailpit
+      # service (web UI on 127.0.0.1:8025) instead of a real SMTP relay.
+      # DB-backed rows in email_providers (control panel) take precedence
+      # per category when configured; this env fallback keeps a fresh dev
+      # checkout fully testable with zero setup.
+      JC_SMTP_HOST: mailpit
+      JC_SMTP_PORT: "1025"
+      JC_SMTP_FROM: "JapaConnect Dev <noreply@dev.japa.to>"
     ports:
       - "127.0.0.1:${JC_API_HOST_PORT:-8080}:8080"
     depends_on:
@@ -274,6 +282,8 @@ services:
         condition: service_healthy
       valkey:
         condition: service_healthy
+      mailpit:
+        condition: service_started
     restart: unless-stopped
 
   # One-shot migration runner — same image as go-api, exits after applying
