@@ -23,3 +23,7 @@ Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API targe
 - After every fix, implementation, or pass, agents must always commit their work to `main`.
 - Commit on `main` only; do not leave changes uncommitted or on feature branches.
 - Write concise commit messages matching the repo style (see recent `git log --oneline`).
+
+## VPS disk hygiene (shared dev VPS)
+
+The dev VPS disk filled to 100% once (2026-12-18) primarily from `~/.cache/go-build` (45GB). Remediation in place: a user-level Devin `SessionEnd` hook (`~/.config/devin/scripts/clean-go-cache.sh`) trims the cache when it exceeds 2GB, plus a pre-existing weekly cron (`crontab -l`) as a backstop. If disk pressure recurs, check `docker system df` and `du -sh ~/.cache/go-build` first; `go clean -cache` is always safe to run manually.
