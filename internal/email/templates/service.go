@@ -14,6 +14,7 @@ import (
 	"github.com/jedafe/japa/internal/brand"
 	"github.com/jedafe/japa/internal/db"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/email"
 )
 
 // Service is an exported type.
@@ -92,11 +93,27 @@ func (s *Service) UpdateTemplate(ctx context.Context, id pgtype.UUID, subject, h
 func (s *Service) ResetTemplate(ctx context.Context, id pgtype.UUID) error {
 	// The reset query is a bare UPDATE — verify the row exists first so a
 	// nonexistent id returns 404 instead of a silent 200 no-op.
-	if _, err := s.store.getTemplate(ctx, id); err != nil {
+	row, err := s.store.getTemplate(ctx, id)
+	if err != nil {
 		return err
 	}
 
-	return s.store.resetTemplate(ctx, id)
+	// ADR-055 (reset-semantics amendment): restore the embedded stock content
+	// for the row's slug — the original clears-html_body behavior only ever
+	// reset the three templates with compiled fallbacks and degraded every
+	// other template to the caller-body fallback. is_active is preserved:
+	// activation is an operator choice, not template content.
+	stock, ok := email.LookupStockTemplate(row.Slug)
+	if !ok {
+		return fmt.Errorf("%w: no embedded stock template for slug %q", ErrStockTemplateMissing, row.Slug)
+	}
+
+	return s.store.resetTemplateToStock(ctx, gen.ResetEmailTemplateToStockParams{
+		ID:            id,
+		Subject:       stock.Subject,
+		HtmlBody:      stock.HTMLBody,
+		PlainTextBody: stock.PlainTextBody,
+	})
 }
 
 // SampleTemplateData builds the template_data payload for a test send from

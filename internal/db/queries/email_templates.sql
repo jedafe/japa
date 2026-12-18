@@ -39,9 +39,14 @@ WHERE id = @id
 RETURNING id, type, name, slug, subject, html_body, plain_text_body,
  is_active, variables, created_at, updated_at;
 
--- name: ResetEmailTemplate :exec
+-- name: ResetEmailTemplateToStock :exec
+-- ADR-055 (reset-semantics amendment): restore the embedded stock content
+-- for the row's slug. is_active is deliberately untouched — activation is an
+-- operator choice, not template content.
 UPDATE email_templates
-SET html_body = '', updated_at = now()
+SET subject = @subject, html_body = @html_body,
+ plain_text_body = @plain_text_body,
+ updated_at = now()
 WHERE id = @id;
 
 -- name: GetEmailTemplateBySlug :one

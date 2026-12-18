@@ -223,14 +223,31 @@ func (q *Queries) ListEmailTemplates(ctx context.Context, arg ListEmailTemplates
 	return items, nil
 }
 
-const resetEmailTemplate = `-- name: ResetEmailTemplate :exec
+const resetEmailTemplateToStock = `-- name: ResetEmailTemplateToStock :exec
 UPDATE email_templates
-SET html_body = '', updated_at = now()
-WHERE id = $1
+SET subject = $1, html_body = $2,
+ plain_text_body = $3,
+ updated_at = now()
+WHERE id = $4
 `
 
-func (q *Queries) ResetEmailTemplate(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, resetEmailTemplate, id)
+type ResetEmailTemplateToStockParams struct {
+	Subject       string      `json:"subject"`
+	HtmlBody      string      `json:"html_body"`
+	PlainTextBody string      `json:"plain_text_body"`
+	ID            pgtype.UUID `json:"id"`
+}
+
+// ADR-055 (reset-semantics amendment): restore the embedded stock content
+// for the row's slug. is_active is deliberately untouched — activation is an
+// operator choice, not template content.
+func (q *Queries) ResetEmailTemplateToStock(ctx context.Context, arg ResetEmailTemplateToStockParams) error {
+	_, err := q.db.Exec(ctx, resetEmailTemplateToStock,
+		arg.Subject,
+		arg.HtmlBody,
+		arg.PlainTextBody,
+		arg.ID,
+	)
 	return err
 }
 

@@ -63,11 +63,9 @@ func (s *Store) updateTemplate(ctx context.Context, p gen.UpdateEmailTemplatePar
 	return row, nil
 }
 
-func (s *Store) resetTemplate(ctx context.Context, id pgtype.UUID) error {
-	if err := s.write.ResetEmailTemplate(ctx,
-		id,
-	); err != nil {
-		return fmt.Errorf("resetting email template: %w", err)
+func (s *Store) resetTemplateToStock(ctx context.Context, p gen.ResetEmailTemplateToStockParams) error {
+	if err := s.write.ResetEmailTemplateToStock(ctx, p); err != nil {
+		return fmt.Errorf("resetting email template to stock: %w", err)
 	}
 
 	return nil
