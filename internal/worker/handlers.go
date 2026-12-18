@@ -6956,8 +6956,10 @@ func sendEmailWithCategory(ctx context.Context, to, subject, body, textBody stri
 	// Build the message, merging any extra headers in a stable order.
 	var hdr strings.Builder
 
+	// Subject goes through the shared RFC 2047 encoder (email package) so
+	// non-ASCII subjects stay RFC 5322-legal on this legacy path too.
 	hdr.WriteString(fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: %s\r\n",
-		sanitize(cfg.From), sanitize(to), sanitize(subject), contentType))
+		sanitize(cfg.From), sanitize(to), email.EncodeSubjectHeader(subject), contentType))
 
 	if len(headers) > 0 {
 		keys := make([]string, 0, len(headers))

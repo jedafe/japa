@@ -5,6 +5,7 @@ package academy
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
@@ -88,9 +89,19 @@ func (a *ProcessorAdapter) IssueCertificate(ctx context.Context, userID, trackID
 		return nil
 	}
 
-	// Use hex-encoded UUID bytes (not raw) — raw bytes contain invalid UTF-8
-	// sequences that PostgreSQL's text column rejects (SQLSTATE 22021).
-	certNumber := fmt.Sprintf("JC-%d-%s", time.Now().Unix(), hex.EncodeToString(uid.Bytes[:8]))
+	// Generate the certificate number from crypto/rand, matching the HTTP
+	// issuance path (handlers.go maybeIssueCertificate): embedding user-ID
+	// bytes in a public verification artifact leaked identifier data and
+	// made numbers guessable. crypto/rand hex is unguessable and
+	// collision-resistant (the unique constraint on certificate_number
+	// backs it). Hex-encoded — PostgreSQL text columns reject invalid
+	// UTF-8 (SQLSTATE 22021).
+	var rb [8]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return fmt.Errorf("issue certificate: random generation failed: %w", err)
+	}
+
+	certNumber := fmt.Sprintf("JC-%d-%s", time.Now().Unix(), hex.EncodeToString(rb[:]))
 
 	if _, err := a.store.IssueCertificate(ctx, uid, tkid, certNumber); err != nil {
 		return fmt.Errorf("issue certificate: %w", err)
