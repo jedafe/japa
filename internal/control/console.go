@@ -399,8 +399,8 @@ func (h *Handlers) UpdateConsoleJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := gen.New(h.DB.Writer)
-
+	// Validation precedes resource construction: a bad request must never
+	// depend on the database being there to reject it.
 	if in.Kickoff != nil {
 		kickoff := singleLine(*in.Kickoff)
 		if kickoff == "" {
@@ -411,6 +411,7 @@ func (h *Handlers) UpdateConsoleJob(w http.ResponseWriter, r *http.Request) {
 			errpkg.WriteError(w, http.StatusUnprocessableEntity, "validation_error", "kickoff exceeds the terminal insertion budget")
 			return
 		}
+		q := gen.New(h.DB.Writer)
 		row, err := q.UpdateConsoleJobKickoff(r.Context(), gen.UpdateConsoleJobKickoffParams{ID: id, Kickoff: kickoff})
 		if err != nil {
 			writeConflictOrErr(w, err, "console_job_not_editable", "Only pending jobs can be edited", "control: edit console job kickoff")
@@ -426,6 +427,14 @@ func (h *Handlers) UpdateConsoleJob(w http.ResponseWriter, r *http.Request) {
 		sessionRef = &v
 	}
 
+	switch *in.Status {
+	case "dispatched", "delivery_failed", "cancelled":
+	default:
+		errpkg.WriteError(w, http.StatusUnprocessableEntity, "validation_error", "status must be one of dispatched, delivery_failed, cancelled")
+		return
+	}
+
+	q := gen.New(h.DB.Writer)
 	switch *in.Status {
 	case "dispatched":
 		row, err := q.MarkConsoleJobDispatched(r.Context(), gen.MarkConsoleJobDispatchedParams{ID: id, SessionRef: sessionRef})
@@ -453,8 +462,6 @@ func (h *Handlers) UpdateConsoleJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": consoleJobWire(row)})
-	default:
-		errpkg.WriteError(w, http.StatusUnprocessableEntity, "validation_error", "status must be one of dispatched, delivery_failed, cancelled")
 	}
 }
 
