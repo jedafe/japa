@@ -574,7 +574,7 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 	if p.kind == cliKindDevin && hasConv {
 		base := p.turnConfig(ctx, rt).workspaceDir
 		workDir = filepath.Join(base, "conversations", convUUID.String())
-		if err := os.MkdirAll(workDir, 0o755); err != nil {
+		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			return ChatWithToolsResponse{}, fmt.Errorf("ai: devin conversation workspace %q: %w", workDir, err)
 		}
 		// Devin turns cwd here rather than the workspace root — the

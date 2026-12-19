@@ -120,7 +120,7 @@ func SyncCliKnowledge(_ context.Context, srcDir, workspaceDir string) {
 			}
 			target := filepath.Join(dst, rel)
 			if d.IsDir() {
-				if err := os.MkdirAll(target, 0o755); err != nil {
+				if err := os.MkdirAll(target, 0o700); err != nil {
 					return nil
 				}
 				synced[target] = true
@@ -195,11 +195,11 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
 	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -265,7 +265,7 @@ func SeedCliWorkspaceOrientation(dir string) {
 		if existing, err := os.ReadFile(path); err == nil && string(existing) == cliWorkspaceOrientation {
 			continue
 		}
-		if err := os.WriteFile(path, []byte(cliWorkspaceOrientation), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(cliWorkspaceOrientation), 0o600); err != nil {
 			slog.Debug("ai: orientation seed failed", "path", path, "error", err)
 		}
 	}
