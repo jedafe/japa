@@ -93,3 +93,104 @@ func TestSeedCliWorkspaceOrientation(t *testing.T) {
 	// Idempotent — second call must not error or corrupt.
 	SeedCliWorkspaceOrientation(dir)
 }
+
+func TestSyncCliKnowledgeExclusions(t *testing.T) {
+	src := t.TempDir()
+	ws := t.TempDir()
+
+	files := map[string]string{
+		"internal/server/server.go":             "package server",
+		"internal/db/gen/models.go":             "package gen",
+		"internal/db/queries/users.sql":         "SELECT 1;",
+		"migrations/001_x.up.sql":               "CREATE TABLE x();",
+		"migrations/archive/000_old.up.sql":     "CREATE TABLE old();",
+		"apps/main/src/routes/+page.svelte":     "<h1>hi</h1>",
+		"apps/main/node_modules/dep/index.js":   "noise",
+		"apps/main/.svelte-kit/output/index.js": "noise",
+		"apps/main/build/index.js":              "noise",
+		"apps/main/.env":                        "SECRET=live",
+		"apps/main/.env.example":                "SECRET=",
+		"apps/main/.env.local":                  "SECRET=live",
+		"packages/shared/index.ts":              "export {}",
+	}
+	for path, content := range files {
+		full := filepath.Join(src, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	SyncCliKnowledge(context.Background(), src, ws)
+	knowledge := filepath.Join(ws, "knowledge")
+
+	mustExist := []string{
+		"internal/server/server.go",
+		"internal/db/queries/users.sql",
+		"migrations/001_x.up.sql",
+		"apps/main/src/routes/+page.svelte",
+		"packages/shared/index.ts",
+	}
+	for _, rel := range mustExist {
+		if _, err := os.Stat(filepath.Join(knowledge, rel)); err != nil {
+			t.Errorf("corpus file must sync: %s", rel)
+		}
+	}
+	mustNotExist := []string{
+		"internal/db/gen/models.go",
+		"migrations/archive/000_old.up.sql",
+		"apps/main/node_modules/dep/index.js",
+		"apps/main/.svelte-kit/output/index.js",
+		"apps/main/build/index.js",
+		"apps/main/.env",
+		"apps/main/.env.example",
+		"apps/main/.env.local",
+	}
+	for _, rel := range mustNotExist {
+		if _, err := os.Stat(filepath.Join(knowledge, rel)); !os.IsNotExist(err) {
+			t.Errorf("excluded noise must not sync: %s", rel)
+		}
+	}
+}
+
+func TestSyncCliKnowledgeIncrementalSkipsUnchanged(t *testing.T) {
+	src := t.TempDir()
+	ws := t.TempDir()
+	full := filepath.Join(src, "docs", "a.md")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	SyncCliKnowledge(context.Background(), src, ws)
+	target := filepath.Join(ws, "knowledge", "docs", "a.md")
+	st1, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Second sync: unchanged file must be skipped — inode/mtime untouched.
+	SyncCliKnowledge(context.Background(), src, ws)
+	st2, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st1.ModTime().Equal(st2.ModTime()) {
+		t.Error("unchanged file must not be rewritten on re-sync")
+	}
+
+	// Content change with same length: must re-sync (content compare path).
+	if err := os.WriteFile(full, []byte("CHANGE!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(full, st1.ModTime().AddDate(0, 0, 1), st1.ModTime().AddDate(0, 0, 1))
+	SyncCliKnowledge(context.Background(), src, ws)
+	b, err := os.ReadFile(target)
+	if err != nil || string(b) != "CHANGE!" {
+		t.Errorf("same-size content change must re-sync: %q err %v", b, err)
+	}
+}

@@ -16,13 +16,57 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+// knowledgeCorpusSpec describes one repo-relative tree synced into the
+// workspace knowledge root, with repo-relative prefix exclusions for
+// noise that harms grep-driven exploration (generated code, historical
+// archives, dependency trees).
+type knowledgeCorpusSpec struct {
+	src          string
+	skipPrefixes []string
+}
+
+// knowledgeGlobalSkipDirs are directory names pruned wherever they appear
+// in any corpus — dependency and build-output trees are pure noise to a
+// reading agent (and node_modules alone would dwarf the useful corpus).
+var knowledgeGlobalSkipDirs = map[string]bool{
+	"node_modules": true,
+	".git":         true,
+	".svelte-kit":  true,
+	"build":        true,
+	"dist":         true,
+	".turbo":       true,
+	"coverage":     true,
+}
+
+// knowledgeFileIsSecret reports filenames that must never cross into the
+// agent workspace regardless of where they appear. Per-app .env files live
+// INSIDE the synced trees (verified: apps/*/.env exist in the repo) — the
+// corpus curation is the only barrier between them and the agent's
+// reading tools. Examples are excluded too: marginal value, same shape.
+func knowledgeFileIsSecret(name string) bool {
+	return name == ".env" || strings.HasPrefix(name, ".env.")
+}
 
 // knowledgeCorpusDirs are the repo-relative trees synced into the workspace
 // knowledge root. The specs are the authoritative feature knowledge; the
-// docs are the operator-facing engineering reference. Both are small
-// (measured 7.8M + 5.1M) and text-only — agents read selectively.
-var knowledgeCorpusDirs = []string{".jeos", "docs"}
+// repo trees are the implementation ground truth that separates accurate
+// guides from plausible ones. Secrets never cross by construction: only
+// these named trees sync, and .env/photos/operator files live outside them.
+var knowledgeCorpusDirs = []knowledgeCorpusSpec{
+	{src: ".jeos"},
+	{src: "docs"},
+	// implementation ground truth — backend logic, schema, UI surfaces.
+	// db/gen is generated sqlc (the .sql sources carry the truth without
+	// the verbosity); migrations/archive is superseded history.
+	{src: "internal", skipPrefixes: []string{"db/gen"}},
+	{src: "cmd"},
+	{src: "migrations", skipPrefixes: []string{"archive"}},
+	{src: "apps"},
+	{src: "packages"},
+}
 
 // SyncCliKnowledge materializes the knowledge tree into
 // <workspace>/knowledge/. srcDir is the repo checkout the corpus is read
@@ -39,12 +83,12 @@ func SyncCliKnowledge(_ context.Context, srcDir, workspaceDir string) {
 	synced := map[string]bool{}
 	copied := 0
 	for _, corpus := range knowledgeCorpusDirs {
-		src := filepath.Join(srcDir, corpus)
+		src := filepath.Join(srcDir, corpus.src)
 		if st, err := os.Stat(src); err != nil || !st.IsDir() {
 			slog.Warn("ai: cli knowledge corpus missing — ungrounded slice", "src", src)
 			continue
 		}
-		dst := filepath.Join(knowledgeRoot, corpus)
+		dst := filepath.Join(knowledgeRoot, corpus.src)
 		err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
@@ -53,12 +97,25 @@ func SyncCliKnowledge(_ context.Context, srcDir, workspaceDir string) {
 			if err != nil || rel == "." {
 				return nil
 			}
-			// VCS metadata never crosses — the submodule .git pointer file
-			// and any nested .git trees are host-local noise to the agent.
-			if d.IsDir() && d.Name() == ".git" {
+			relSlash := filepath.ToSlash(rel)
+			for _, skip := range corpus.skipPrefixes {
+				if relSlash == skip || strings.HasPrefix(relSlash, skip+"/") {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
+			// Dependency/build trees and VCS metadata never cross — pure
+			// noise to a reading agent, and node_modules alone would dwarf
+			// the useful corpus.
+			if d.IsDir() && knowledgeGlobalSkipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			if d.Name() == ".git" {
+				return nil
+			}
+			if !d.IsDir() && knowledgeFileIsSecret(d.Name()) {
 				return nil
 			}
 			target := filepath.Join(dst, rel)
@@ -112,7 +169,27 @@ func SyncCliKnowledge(_ context.Context, srcDir, workspaceDir string) {
 
 // copyFileAtomic copies one file, writing through a temp sibling so a
 // crash mid-sync never leaves a truncated authoritative-looking file.
+// Incremental: unchanged files (size + mtime match, rsync semantics) skip
+// without any I/O beyond stat — at corpus scale this is what makes per-boot
+// re-syncs cheap; git checkouts rewrite mtimes on content change, so the
+// heuristic is sound for a repo-sourced corpus.
 func copyFileAtomic(src, dst string) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if dstInfo, err := os.Stat(dst); err == nil {
+		if dstInfo.Size() == srcInfo.Size() && dstInfo.ModTime().Equal(srcInfo.ModTime()) {
+			return nil
+		}
+		// Size equality with drifted mtime: content-compare before paying
+		// the write — same-size edits are common in spec files.
+		if dstInfo.Size() == srcInfo.Size() && sameFileContent(src, dst) {
+			_ = os.Chtimes(dst, dstInfo.ModTime(), srcInfo.ModTime())
+			return nil
+		}
+	}
+
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -135,13 +212,12 @@ func copyFileAtomic(src, dst string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	// Skip-no-op optimization: identical content keeps the existing file
-	// (mtime stability for any watcher-driven agent behavior).
-	if sameFileContent(src, dst) {
-		_ = os.Remove(tmp)
-		return nil
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
 	}
-	return os.Rename(tmp, dst)
+	// Preserve source mtime — the incremental skip depends on it.
+	_ = os.Chtimes(dst, srcInfo.ModTime(), srcInfo.ModTime())
+	return nil
 }
 
 func sameFileContent(a, b string) bool {
@@ -162,9 +238,15 @@ subscription-backed CLI provider. Ground yourself before writing:
 
 - ` + "`knowledge/.jeos/`" + ` — the authoritative engineering corpus: feature specs
   (sections/), architecture decisions (adr/), catalogs (conventions/),
-  operational rules (AGENTS.md inside it). Grep it; never write about
-  platform internals from memory.
+  operational rules (AGENTS.md inside it). The spec is the source of truth
+  for WHAT and WHY; grep it before writing about any platform feature.
 - ` + "`knowledge/docs/`" + ` — operator-facing engineering documentation.
+- ` + "`knowledge/internal/`" + `, ` + "`knowledge/apps/`" + `, ` + "`knowledge/cmd/`" + `,
+  ` + "`knowledge/migrations/`" + `, ` + "`knowledge/packages/`" + ` — the platform's actual
+  source code (implementation ground truth: backend logic, UI surfaces,
+  schema). Read it for HOW features actually behave — exact field names,
+  validation rules, UI flows. When spec and code disagree, the section
+  file wins but flag the discrepancy in your draft.
 - Live platform data (existing published content, reference data) comes
   through the japaconnect MCP tools — research what already exists before
   creating anything.

@@ -214,8 +214,17 @@ wrong. The platform syncs the authoritative corpus into the agent
 workspace at API startup: `.jeos/` + `docs/` → `<workspace>/knowledge/`,
 with orientation files (CLAUDE.md/AGENTS.md) teaching agents to grep it.
 
+The corpus: `.jeos/` + `docs/` (specs, authoritative) plus `internal/`,
+`cmd/`, `migrations/`, `apps/`, `packages/` (implementation truth) —
+~109MB, first sync seconds-scale, re-syncs near-instant (unchanged files
+skip on size+mtime). Dependency trees, build outputs, generated sqlc,
+migration archives, and `.env*` files are excluded — the last is
+load-bearing: per-app `.env` files exist inside the repo tree, and the
+filename exclusion is the only barrier keeping them out of the agent's
+reading tools. Never narrow it.
+
 Set `agent.cli.knowledge_source_dir` to the repo checkout path on the API
 host (dev VPS: `/home/japa/japaconnect`). Empty disables grounding —
 the correct state for container deployments without the repo mounted
 unless the image bakes or volume-mounts a checkout. Re-sync happens per
-API boot; spec changes land in the workspace on restart.
+API boot; spec and code changes land in the workspace on restart.
