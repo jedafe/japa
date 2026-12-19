@@ -138,6 +138,7 @@ type CliCliRuntime struct {
 		GetCliSessionLink(ctx context.Context, arg gen.GetCliSessionLinkParams) (gen.AiCliSessionLink, error)
 		UpsertCliSessionLink(ctx context.Context, arg gen.UpsertCliSessionLinkParams) (gen.AiCliSessionLink, error)
 		DeleteCliSessionLink(ctx context.Context, conversationID pgtype.UUID) error
+		ListCliSessionLinksByConversation(ctx context.Context, conversationID pgtype.UUID) ([]gen.AiCliSessionLink, error)
 	}
 	// Gauge is the valkey counter client for jc:clicli:running:{kind}. nil
 	// disables the cap (documented degradation, not a default).
@@ -210,12 +211,18 @@ func (a cliTurnLockAdapter) Release(ctx context.Context, key string) error {
 }
 
 // CleanupCliConversation removes every cli-artifact a conversation left
-// behind: all per-provider session-link rows and the devin per-conversation
-// workspace directory. Best-effort — callers log failures but never fail
-// the parent operation. Vendor-side session data (claude/codex user stores,
-// devin sessions) is out of scope by design: conversation deletion is a
-// soft delete under Rule 11, so vendor retention matches the platform's own
-// posture; operators can purge with `devin rm` per vendor tooling.
+// behind — the storage-pileup remediation: vendor-side session transcripts
+// are purged HARD (devin rm per chain id, claude/codex transcript files),
+// then the per-provider link rows and the devin per-conversation workspace.
+// Best-effort throughout — callers log failures but never fail the parent
+// operation, and every purge attempt is targeted by exact session id so
+// operator-owned interactive sessions sharing the same vendor account are
+// never touched. Rows are read BEFORE deletion because they carry the ids.
+//
+// Kind ambiguity: links do not record which vendor an id belongs to, so each
+// id is offered to every purge path — mismatched attempts no-op harmlessly
+// (devin rm errors fast, file globs miss silently). The "cwd-chain" sentinel
+// is not a vendor id and is skipped.
 func CleanupCliConversation(ctx context.Context, conversationID string) {
 	rt := getCliCliRuntime()
 	if rt == nil {
@@ -225,18 +232,116 @@ func CleanupCliConversation(ctx context.Context, conversationID string) {
 	if err := convUUID.Scan(conversationID); err != nil || !convUUID.Valid {
 		return
 	}
+
+	base := ""
+	if rt.Settings != nil {
+		base = rt.Settings.GetStringOr(ctx, "agent.cli.workspace_dir", "/var/lib/japaconnect/agent-workspace")
+	}
+	convDir := ""
+	if base != "" {
+		convDir = filepath.Join(base, "conversations", convUUID.String())
+	}
+
+	// --- vendor purge first, while rows and dirs still exist to inform it ---
+	if rt.Links != nil {
+		if links, err := rt.Links.ListCliSessionLinksByConversation(ctx, convUUID); err == nil {
+			for _, link := range links {
+				id := link.CliSessionID
+				if id == "" || id == "cwd-chain" {
+					continue
+				}
+				purgeDevinSession(ctx, rt, id, convDir, base)
+				purgeClaudeSessionFiles(id)
+				purgeCodexSessionFiles(id)
+			}
+		}
+	}
+
 	if rt.Links != nil {
 		if err := rt.Links.DeleteCliSessionLink(ctx, convUUID); err != nil {
 			slog.Warn("ai: cli session link cleanup failed", "conversation", conversationID, "error", err)
 		}
 	}
-	if rt.Settings != nil {
-		base := rt.Settings.GetStringOr(ctx, "agent.cli.workspace_dir", "/var/lib/japaconnect/agent-workspace")
-		dir := filepath.Join(base, "conversations", convUUID.String())
-		if err := os.RemoveAll(dir); err != nil {
-			slog.Warn("ai: cli conversation workspace cleanup failed", "dir", dir, "error", err)
+	if convDir != "" {
+		if err := os.RemoveAll(convDir); err != nil {
+			slog.Warn("ai: cli conversation workspace cleanup failed", "dir", convDir, "error", err)
 		}
 	}
+}
+
+// purgeDevinSession hard-deletes a devin chain via `devin rm <id> --force` —
+// verified live: permanent deletion, cwd-scoped listing. Runs in the
+// conversation dir when present (the chain's home), else the workspace root.
+func purgeDevinSession(ctx context.Context, rt *CliCliRuntime, sessionID, convDir, base string) {
+	if rt.Settings == nil {
+		return
+	}
+	bin := rt.Settings.GetStringOr(ctx, "agent.cli.devin_binary_path", "devin")
+	// The conversation dir only exists for conversations devin itself served
+	// — claude/codex-only threads never get one. cmd.Dir on a missing dir
+	// fails the spawn entirely, so fall back to the workspace root: `devin rm`
+	// is id-keyed, not cwd-dependent, for the deletion itself.
+	dir := convDir
+	if dir == "" {
+		dir = base
+	}
+	if dir == "" {
+		return
+	}
+	if st, statErr := os.Stat(dir); statErr != nil || !st.IsDir() {
+		dir = base
+		if st2, statErr2 := os.Stat(dir); statErr2 != nil || !st2.IsDir() {
+			return
+		}
+	}
+	rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(rmCtx, bin, "rm", sessionID, "--force")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		// Non-zero exits are expected for wrong-vendor ids (kind ambiguity) —
+		// debug-level, never warn-noise.
+		slog.Debug("ai: devin session purge skipped/failed", "session", sessionID, "error", err, "out", strings.TrimSpace(string(out)))
+	}
+}
+
+// purgeClaudeSessionFiles removes claude transcripts keyed by session id —
+// claude stores ~/.claude/projects/<cwd-slug>/<session-id>.jsonl. Best-effort
+// glob; the layout is unverified on hosts without a claude login (no session
+// files exist to inspect) — worst case a silent no-op, never a wrong delete.
+func purgeClaudeSessionFiles(sessionID string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
+	for _, m := range matches {
+		if err := os.Remove(m); err != nil {
+			slog.Debug("ai: claude transcript purge failed", "file", m, "error", err)
+		}
+	}
+}
+
+// purgeCodexSessionFiles removes codex rollout transcripts whose filenames
+// carry the thread id — codex stores rollout files under ~/.codex/sessions/
+// in date-sharded subdirectories. Same best-effort posture as claude's.
+func purgeCodexSessionFiles(sessionID string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	root := filepath.Join(home, ".codex", "sessions")
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.Contains(d.Name(), sessionID) {
+			if rmErr := os.Remove(path); rmErr != nil {
+				slog.Debug("ai: codex transcript purge failed", "file", path, "error", rmErr)
+			}
+		}
+		return nil
+	})
 }
 
 var (
@@ -505,6 +610,30 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		model:          p.modelForTurn(ctx, rt, req.Model),
 		sink:           sink,
 	})
+
+	// Vendor-session-gone fallback: purged or expired chains must not brick
+	// the conversation. When a RESUMED/CONTINUED turn fails with the
+	// session-missing shape, retry once as a fresh chain with the windowed
+	// history folded in — continuity degrades to the window instead of
+	// dying. Only the known missing-session shapes trigger this; quota,
+	// auth, and execution errors surface immediately.
+	if err != nil && (resumeID != "" || continueRecent) && cliSessionMissingErr(p.kind, err) {
+		slog.Warn("ai: cli vendor session missing — restarting chain fresh", "kind", p.kind, "error", err)
+		// prompt is still the bare user message here — the first attempt was
+		// a resume/continue, so no fold happened upstream.
+		if firstTurnPreamble != "" {
+			prompt = firstTurnPreamble + "\n\n" + prompt
+		}
+		resumeID = ""
+		continueRecent = false
+		res, err = p.runTurn(ctx, rt, cliTurnParams{
+			prompt:       prompt,
+			systemPrompt: system,
+			workDir:      workDir,
+			model:        p.modelForTurn(ctx, rt, req.Model),
+			sink:         sink,
+		})
+	}
 	if err != nil {
 		return ChatWithToolsResponse{}, err
 	}
@@ -864,6 +993,28 @@ func discoverDevinSessionID(ctx context.Context, binary, dir string) string {
 		return ""
 	}
 	return sessions[0].ID
+}
+
+// cliSessionMissingErr reports whether a turn failure is the
+// vendor-session-gone shape that justifies a fresh-chain retry. devin's
+// shape is verified live ("No sessions to continue in this directory" —
+// rc 1, `-c` in a purged dir); claude/codex shapes are best-effort matches
+// documented in their communities, widened deliberately no further than
+// session-identified phrasing so quota/auth/execution errors never match.
+func cliSessionMissingErr(kind cliKind, err error) bool {
+	msg := strings.ToLower(err.Error())
+	switch kind {
+	case cliKindDevin:
+		return strings.Contains(msg, "no sessions to continue")
+	case cliKindClaude:
+		return strings.Contains(msg, "no conversation found") ||
+			strings.Contains(msg, "session") && strings.Contains(msg, "not found")
+	case cliKindCodex:
+		return strings.Contains(msg, "thread") && strings.Contains(msg, "not found") ||
+			strings.Contains(msg, "no such session") ||
+			strings.Contains(msg, "session") && strings.Contains(msg, "not found")
+	}
+	return false
 }
 
 // promptForKind composes the effective prompt text per kind's context

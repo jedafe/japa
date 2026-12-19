@@ -19,3 +19,7 @@ RETURNING conversation_id, cli_session_id, provider_name, created_at, updated_at
 
 -- name: DeleteCliSessionLink :exec
 DELETE FROM ai_cli_session_links WHERE conversation_id = @conversation_id;
+
+-- name: ListCliSessionLinksByConversation :many
+SELECT conversation_id, cli_session_id, provider_name, created_at, updated_at
+FROM ai_cli_session_links WHERE conversation_id = @conversation_id;

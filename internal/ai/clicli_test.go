@@ -316,6 +316,16 @@ func (f *fakeLinks) UpsertCliSessionLink(_ context.Context, arg gen.UpsertCliSes
 	return link, nil
 }
 
+func (f *fakeLinks) ListCliSessionLinksByConversation(_ context.Context, id pgtype.UUID) ([]gen.AiCliSessionLink, error) {
+	var out []gen.AiCliSessionLink
+	for k, link := range f.store {
+		if strings.HasPrefix(k, id.String()+"|") {
+			out = append(out, link)
+		}
+	}
+	return out, nil
+}
+
 func (f *fakeLinks) DeleteCliSessionLink(_ context.Context, id pgtype.UUID) error {
 	for k := range f.store {
 		if strings.HasPrefix(k, id.String()+"|") {
@@ -1023,5 +1033,181 @@ func TestCleanupCliConversation(t *testing.T) {
 	}
 	if _, err := os.Stat(convDir); !os.IsNotExist(err) {
 		t.Errorf("conversation workspace must be removed, stat err: %v", err)
+	}
+}
+
+// Vendor-session-gone fallback: a continued turn that fails with the
+// missing-session shape must retry once as a fresh chain with the history
+// preamble folded — continuity degrades to the window instead of dying.
+func TestDevinCliSessionGoneFallback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+
+	// Fake devin: errors with the verified missing-session shape when -c is
+	// passed; succeeds fresh otherwise.
+	script := `#!/bin/bash
+if [ "$1" = "ls" ]; then
+  echo '[{"id":"fake-devin-session"}]'
+  exit 0
+fi
+PROMPT=""
+CONT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prompt-file" ]; then PROMPT=$(cat "$2"); shift 2; continue; fi
+  if [ "$1" = "-c" ]; then CONT=1; shift; continue; fi
+  shift
+done
+if [ -n "$CONT" ]; then
+  echo "Error: No sessions to continue in this directory." >&2
+  exit 1
+fi
+SNIP=$(echo "$PROMPT" | head -c 40 | tr -d '\n')
+echo "devin-ans:$SNIP"
+`
+	bin := filepath.Join(binDir, "devin")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	convUUID := pgtype.UUID{Bytes: [16]byte{0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88}, Valid: true}
+	convID := convUUID.String()
+
+	// Seed an established chain link — the vendor side of which has been
+	// purged out from under the platform.
+	if _, err := rt.Links.UpsertCliSessionLink(context.Background(), gen.UpsertCliSessionLinkParams{
+		ConversationID: convUUID, CliSessionID: "purged-session", ProviderName: "test-devin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
+		Messages: []ChatMessage{
+			{Role: "user", Content: "earlier question"},
+			{Role: "assistant", Content: "earlier answer"},
+			{Role: "user", Content: "are you still there"},
+		},
+		Model:          "devin-cli",
+		ConversationID: convID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("fallback must rescue the turn, got error: %v", err)
+	}
+	// The retry ran fresh — devin-ans prefix, not the -c error path — and
+	// folded the history preamble so continuity survives the chain loss.
+	if !strings.HasPrefix(resp.Content, "devin-ans:") {
+		t.Errorf("retry must run as a fresh chain: %q", resp.Content)
+	}
+	if !strings.Contains(resp.Content, "Earlier in this conversation") {
+		t.Errorf("fallback turn must fold the history preamble: %q", resp.Content)
+	}
+}
+
+// Vendor purge cascade: conversation deletion hard-deletes vendor-side
+// transcripts (devin rm per chain id, claude/codex transcript files) before
+// the link rows and workspace go — targeted by exact id only.
+func TestCleanupCliConversationVendorPurge(t *testing.T) {
+	ws := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	binDir := t.TempDir()
+	capture := filepath.Join(binDir, "rm-capture.txt")
+	// Fake devin: records rm invocations; exits non-zero for unknown ids the
+	// way the real binary does — the purge must tolerate that silently.
+	script := `#!/bin/bash
+if [ "$1" = "rm" ]; then
+  echo "rm $2" >> "` + capture + `"
+  exit 1
+fi
+echo unexpected >&2; exit 2
+`
+	bin := filepath.Join(binDir, "devin")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.workspace_dir":     ws,
+			"agent.cli.devin_binary_path": bin,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	convUUID := pgtype.UUID{Bytes: [16]byte{0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99}, Valid: true}
+	convID := convUUID.String()
+
+	devinID := "devin-chain-id-1"
+	claudeID := "claude-chain-id-2"
+	codexID := "codex-chain-id-3"
+	for i, id := range []string{devinID, claudeID, codexID, "cwd-chain"} {
+		if _, err := rt.Links.UpsertCliSessionLink(context.Background(), gen.UpsertCliSessionLinkParams{
+			ConversationID: convUUID, CliSessionID: id, ProviderName: string(rune('a' + i)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fake vendor transcript layouts in the fake HOME.
+	claudeFile := filepath.Join(home, ".claude", "projects", "-workspace", claudeID+".jsonl")
+	codexFile := filepath.Join(home, ".codex", "sessions", "2026", "12", "19", "rollout-"+codexID+".jsonl")
+	for _, f := range []string{claudeFile, codexFile} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("transcript"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An operator-interactive transcript that must survive — different id.
+	survivor := filepath.Join(home, ".claude", "projects", "-workspace", "operator-interactive.jsonl")
+	if err := os.WriteFile(survivor, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	CleanupCliConversation(context.Background(), convID)
+
+	// Vendor transcripts purged by exact id.
+	if _, err := os.Stat(claudeFile); !os.IsNotExist(err) {
+		t.Error("claude transcript must be purged")
+	}
+	if _, err := os.Stat(codexFile); !os.IsNotExist(err) {
+		t.Error("codex transcript must be purged")
+	}
+	// devin rm attempted for every non-sentinel id (kind ambiguity — the
+	// wrong-vendor attempts no-op harmlessly in production).
+	captureBytes, _ := os.ReadFile(capture)
+	for _, id := range []string{devinID, claudeID, codexID} {
+		if !strings.Contains(string(captureBytes), "rm "+id) {
+			t.Errorf("devin rm must be attempted for %q: capture %q", id, captureBytes)
+		}
+	}
+	if strings.Contains(string(captureBytes), "cwd-chain") {
+		t.Error("the sentinel id must never reach the vendor")
+	}
+	// Operator-interactive data untouched.
+	if _, err := os.Stat(survivor); err != nil {
+		t.Error("operator-interactive transcript must survive the purge")
+	}
+	// Link rows gone.
+	if links, _ := rt.Links.ListCliSessionLinksByConversation(context.Background(), convUUID); len(links) != 0 {
+		t.Errorf("all link rows must be deleted, %d remain", len(links))
 	}
 }

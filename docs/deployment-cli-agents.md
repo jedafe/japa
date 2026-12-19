@@ -177,3 +177,31 @@ All keys live in Control → Settings (catalog: `internal/control/settings_catal
 | `agent.cli.codex_network_access` | `true` | sandbox network for research |
 | `agent.cli.max_concurrent` | `2` | per kind |
 | `agent.cli.turn_timeout_seconds` | `1800` | hard ceiling per turn |
+
+## Storage hygiene
+
+CLI vendors persist full session transcripts (the agent's entire working
+process, not just the visible chat) in the service user's home. This is the
+dominant storage cost of the integration — measured on the dev VPS:
+`~/.local/share/devin` at 5GB after light use, of which 3.6GB is the
+session transcript database.
+
+**Conversation deletion purges.** Deleting a chat conversation hard-purges
+its vendor transcripts: `devin rm` per chain id, claude/codex transcript
+files by exact-id match — targeted strictly by the ids the platform itself
+created, so interactive sessions on the same vendor account are never
+touched. Purged chains degrade gracefully even if they disappear out from
+under a live link: the next turn restarts the chain fresh with the windowed
+history rather than erroring.
+
+**What the platform does not do:**
+
+- SQLite freelist reuse means devin's `sessions.db` caps its growth once
+  purging happens, but the file does not shrink without a VACUUM — that is
+  devin-tooling maintenance, deliberately not performed by the platform
+  against the operator's own database
+- `~/.local/share/devin/cli/_versions` accumulates superseded CLI binaries
+  (1.1GB observed) — devin updater hygiene, prune per vendor documentation
+- claude/codex file-based purge assumes their documented transcript layouts;
+  unverifiable before first login on a host — worst case a silent no-op,
+  never a wrong delete

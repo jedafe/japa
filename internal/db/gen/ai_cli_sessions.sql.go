@@ -50,6 +50,37 @@ func (q *Queries) GetCliSessionLink(ctx context.Context, arg GetCliSessionLinkPa
 	return i, err
 }
 
+const listCliSessionLinksByConversation = `-- name: ListCliSessionLinksByConversation :many
+SELECT conversation_id, cli_session_id, provider_name, created_at, updated_at
+FROM ai_cli_session_links WHERE conversation_id = $1
+`
+
+func (q *Queries) ListCliSessionLinksByConversation(ctx context.Context, conversationID pgtype.UUID) ([]AiCliSessionLink, error) {
+	rows, err := q.db.Query(ctx, listCliSessionLinksByConversation, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AiCliSessionLink
+	for rows.Next() {
+		var i AiCliSessionLink
+		if err := rows.Scan(
+			&i.ConversationID,
+			&i.CliSessionID,
+			&i.ProviderName,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertCliSessionLink = `-- name: UpsertCliSessionLink :one
 INSERT INTO ai_cli_session_links (conversation_id, cli_session_id, provider_name)
 VALUES ($1, $2, $3)
