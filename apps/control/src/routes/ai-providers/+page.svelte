@@ -89,6 +89,7 @@
 		cursor: { label: t('ai_providers.type_cursor', 'Cursor (Anysphere)'), baseUrlHint: 'https://api.cursor.com/v1 (Basic auth, key from Cursor Dashboard)', modelHint: 'composer-2.5, composer-2, auto-smart, grok-4.5' },
 		perplexity: { label: t('ai_providers.type_perplexity', 'Perplexity (Agent)'), baseUrlHint: 'https://api.perplexity.ai — use provider-prefixed models (perplexity/sonar, openai/gpt-5.6-sol) or presets (low, medium, high, fast, xhigh)', modelHint: 'perplexity/sonar, low, medium, high, openai/gpt-5.6-sol' },
 		typesafe: { label: t('ai_providers.type_typesafe', 'TypeSafe Jev (System One)'), baseUrlHint: 'https://api.typesafe.ai — typed judgments only; use classification/moderation categories', modelHint: 'jev-1.16.0' },
+		clicli: { label: t('ai_providers.type_clicli', 'Claude Code CLI (subscription)'), baseUrlHint: 'Leave empty — no endpoint, no API key: turns execute on the service user\'s claude.ai subscription login. Requires claude binary on the API host + agent.cli.* settings (spec 2026-12-21)', modelHint: 'claude-code, claude-code-sonnet, claude-code-opus, claude-code-haiku' },
 		custom: { label: t('ai_providers.type_custom', 'Custom'), baseUrlHint: 'Any OpenAI-compatible /v1 endpoint' }
 	};
 
@@ -548,7 +549,10 @@ const providerPresets: ProviderPreset[] = [
 	// cached in availableModels keyed by modelsCacheKey() so subsequent
 	// Autocomplete focus events skip the network call.
 	async function fetchModelsFromProvider(): Promise<{ id: string; label: string }[]> {
-		if (!form.api_key.trim() || !form.provider_type) {
+		// Keyless provider types serve model discovery without a key — the
+		// cli provider's catalog is local and static.
+		const keyless = form.provider_type === 'clicli';
+		if ((!form.api_key.trim() && !keyless) || !form.provider_type) {
 			return [];
 		}
 		const result = await api<{ id: string; label: string }[]>('/control/ai-providers/fetch-models', {

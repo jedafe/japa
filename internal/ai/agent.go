@@ -787,17 +787,19 @@ func (h *AgentHandler) runLoop(
 
 		if p.byok != nil {
 			resp, err = chatWithToolsStreamOn(loopCtx, p.byok, ChatWithToolsRequest{
-				Messages:    messages,
-				Tools:       toolDefs,
-				Model:       p.model,
-				Temperature: temperature,
+				Messages:       messages,
+				Tools:          toolDefs,
+				Model:          p.model,
+				Temperature:    temperature,
+				ConversationID: convID,
 			}, deltaSink)
 		} else {
 			resp, err = h.gateway.ChatWithToolsStream(loopCtx, h.llmCategory, ChatWithToolsRequest{
-				Messages:    messages,
-				Tools:       toolDefs,
-				Model:       p.model,
-				Temperature: temperature,
+				Messages:       messages,
+				Tools:          toolDefs,
+				Model:          p.model,
+				Temperature:    temperature,
+				ConversationID: convID,
 			}, deltaSink)
 		}
 		if err != nil {

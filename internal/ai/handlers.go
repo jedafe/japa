@@ -2469,6 +2469,30 @@ func (h *Handlers) HandleListModels(w http.ResponseWriter, r *http.Request) {
 			registered = h.Dispatcher.RegisteredModels()
 		}
 
+		// Fallback-isolated models (the cli provider) are operator-class:
+		// picking one without agent.cli.use fails at send time, so the picker
+		// must not offer them in the first place. Visibility filtering here
+		// mirrors the permission gate in HandleUnifiedChat.
+		if h.Perms != nil {
+			if user := auth.FromContext(r.Context()); user != nil && !h.Perms.HasPermission(r.Context(), user.UserID, "agent.cli.use") {
+				kept := registered[:0]
+				for _, m := range registered {
+					// The empty-category listing unions every category; the
+					// chat category is where cli models serve, so it is the
+					// right isolation probe either way.
+					probeCat := category
+					if probeCat == "" {
+						probeCat = "chat"
+					}
+					if h.Dispatcher.ModelServesIsolatedProvider(probeCat, m.ID) {
+						continue
+					}
+					kept = append(kept, m)
+				}
+				registered = kept
+			}
+		}
+
 		// ai.chat.allowed_models (csv) narrows the platform picker list —
 		// display-only; dispatch is unaffected. Empty = all registered.
 		// Chat-category only: other pickers (embedding, tts, …) share this

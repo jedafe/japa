@@ -219,6 +219,16 @@ func (h *AgentHandler) HandleUnifiedChat(ctx context.Context, userID pgtype.UUID
 		return nil, errInvalidModel
 	}
 
+	// --- CLI-provider gate (spec 2026-12-21): models resolving exclusively
+	// to a fallback-isolated provider execute on the operator's subscription
+	// and spawn agent subprocesses — member traffic must never reach them,
+	// even though model validation itself is permission-blind. ---
+	if effModel != "" && h.gateway != nil && h.gateway.ModelServesIsolatedProvider(h.llmCategory, effModel) {
+		if h.perms == nil || !h.perms.HasPermission(ctx, userID, "agent.cli.use") {
+			return nil, errAINoPermission
+		}
+	}
+
 	// --- §103 AI Projects: a project_id on the request stamps a NEW
 	// conversation into the project. On an existing owned conversation the
 	// field is ignored entirely — no validation, no 404 — so stale clients

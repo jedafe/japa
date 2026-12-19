@@ -302,21 +302,66 @@ func (d *Dispatcher) RegisteredCategories() []string {
 	return categories
 }
 
+// FallbackIsolator marks providers that must never participate in fallback
+// chains — in either direction. The cli provider is the canonical case:
+//
+//   - When its model is explicitly requested, it is the ONLY provider tried —
+//     a failing subscription turn must never cascade into silent metered spend
+//     the operator explicitly opted out of.
+//   - It is never included in the fallback chain for other models — a failing
+//     metered provider must never cascade into an agent subprocess with
+//     filesystem access executing a member's request.
+//
+// Ref: .jeos/specs/2026-12-21-cli-agent-provider.md §6.
+type FallbackIsolator interface {
+	FallbackIsolated() bool
+}
+
+func isFallbackIsolated(p Provider) bool {
+	fi, ok := p.(FallbackIsolator)
+	return ok && fi.FallbackIsolated()
+}
+
 // providersForModel returns the providers for a category, reordered so providers
 // that advertise the requested model are tried first. If no model is requested
 // or no provider advertises it, the configured priority order is preserved.
+// Fallback-isolated providers are excluded unless the requested model is
+// theirs — and when it is, they are the only provider returned.
 func (d *Dispatcher) providersForModel(category, model string) []Provider {
 	d.mu.RLock()
 	providers := d.providersByCategory[category]
 	d.mu.RUnlock()
 
-	if model == "" || len(providers) == 0 {
+	if len(providers) == 0 {
 		return providers
+	}
+
+	// Isolation pass: drop isolated providers from generic chains; an exact
+	// isolated match short-circuits to that provider alone.
+	var isolatedMatch Provider
+	eligible := make([]Provider, 0, len(providers))
+
+	for _, p := range providers {
+		if isFallbackIsolated(p) {
+			if model != "" && providerHasModel(p, model) {
+				isolatedMatch = p
+			}
+			continue
+		}
+		eligible = append(eligible, p)
+	}
+
+	if isolatedMatch != nil {
+		return []Provider{isolatedMatch}
+	}
+
+	if model == "" || len(eligible) == 0 {
+		return eligible
 	}
 
 	var matched, others []Provider
 
-	for _, p := range providers {
+	for _, p := range eligible {
 		if providerHasModel(p, model) {
 			matched = append(matched, p)
 		} else {
@@ -325,10 +370,32 @@ func (d *Dispatcher) providersForModel(category, model string) []Provider {
 	}
 
 	if len(matched) == 0 {
-		return providers
+		return eligible
 	}
 
 	return append(matched, others...)
+}
+
+// ModelServesIsolatedProvider reports whether the given model in the category
+// resolves exclusively to a fallback-isolated provider — the unified chat
+// permission gate uses it to require agent.cli.use without knowing provider
+// internals.
+func (d *Dispatcher) ModelServesIsolatedProvider(category, model string) bool {
+	if model == "" {
+		return false
+	}
+
+	d.mu.RLock()
+	providers := d.providersByCategory[category]
+	d.mu.RUnlock()
+
+	for _, p := range providers {
+		if isFallbackIsolated(p) && providerHasModel(p, model) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func providerHasModel(p Provider, model string) bool {

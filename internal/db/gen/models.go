@@ -516,6 +516,14 @@ type AiByokProvider struct {
 	SignupLabel    string             `json:"signup_label"`
 }
 
+type AiCliSessionLink struct {
+	ConversationID pgtype.UUID        `json:"conversation_id"`
+	CliSessionID   string             `json:"cli_session_id"`
+	ProviderName   string             `json:"provider_name"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AiConversation struct {
 	ID        pgtype.UUID        `json:"id"`
 	UserID    pgtype.UUID        `json:"user_id"`

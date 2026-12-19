@@ -118,6 +118,11 @@ type ChatWithToolsRequest struct {
 	Model       string              `json:"model,omitempty"`
 	Temperature float64             `json:"temperature,omitempty"`
 	MaxTokens   int                 `json:"max_tokens,omitempty"`
+	// ConversationID is the ADR-130 transcript thread this turn belongs to
+	// (empty on legacy single-turn paths). Session-resuming providers — the
+	// cli provider — use it to chain continuity; every other provider
+	// ignores it.
+	ConversationID string `json:"conversation_id,omitempty"`
 }
 
 // ChatWithToolsResponse is the result of a function-calling chat completion.

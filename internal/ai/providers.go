@@ -459,6 +459,13 @@ func NewProviderFromConfig(cfg ProviderConfig, apiKey string) (Provider, error) 
 		p := NewAnthropicProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
 
 		return p, nil
+	case CliCliProviderType:
+		// CLI-agent provider — local Claude Code subprocess execution on the
+		// service user's subscription login. No API key, no endpoint: the
+		// process-wide CliCliRuntime supplies settings/links/gauge.
+		p := NewCliCliProvider(cfg.Name)
+
+		return p, nil
 	case "devin":
 		// Devin agent API — async session-based, wraps create+poll into Send().
 		// Base URL must include the org path:
@@ -570,8 +577,11 @@ func LoadAndRegisterProviders(ctx context.Context, store *ProviderStore, dispatc
 			continue
 		}
 		// If no DB-stored key, skip — the env-var provider is already
-		// registered from startup and will serve as fallback.
-		if apiKey == "" {
+		// registered from startup and will serve as fallback. Keyless provider
+		// types are exempt: the cli provider authenticates as the service
+		// user's own subscription login inside the subprocess, and there is
+		// no env-var fallback chain for it.
+		if apiKey == "" && pc.ProviderType != CliCliProviderType {
 			continue
 		}
 
@@ -725,8 +735,10 @@ func ValidateProviderConfig(cfg ProviderConfig, apiKey string) error {
 	}
 
 	// An empty key loads as a dead provider — LoadAndRegisterProviders
-	// skips apiKey=="" rows and the env chain silently takes over.
-	if apiKey == "" {
+	// skips apiKey=="" rows and the env chain silently takes over. Keyless
+	// types are exempt: the cli provider authenticates as the service
+	// user's own subscription login inside the subprocess.
+	if apiKey == "" && cfg.ProviderType != CliCliProviderType {
 		return fmt.Errorf("api_key is required for provider_type %q", cfg.ProviderType)
 	}
 
@@ -747,6 +759,7 @@ func SupportedProviderTypes() []string {
 		"cursor",
 		"perplexity",
 		"custom",
+		CliCliProviderType,
 		TypeSafeProviderType,
 	}
 }

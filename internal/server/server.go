@@ -4147,6 +4147,16 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	aiFallbackChains := aiDispatcher.SnapshotProviders()
 	controlHandlers.SetAIFallbackChains(aiFallbackChains)
 
+	// CLI-agent provider runtime (spec 2026-12-21): process-wide dependencies
+	// the provider factory cannot thread through NewProviderFromConfig.
+	// Registered before the first loadAIProviders so a clicli row constructs
+	// with live deps on startup and every hot-reload thereafter.
+	ai.SetCliCliRuntime(&ai.CliCliRuntime{
+		Settings: settingsService,
+		Links:    gen.New(database.Writer),
+		Gauge:    ai.NewCliGaugeAdapter(vkClient.Redis()),
+	})
+
 	// emailFallback bridges the concrete *SMTPProvider and the EmailProvider
 	// interface the loader/setter take: a typed-nil *SMTPProvider inside an
 	// interface is non-nil, which would register a nil-receiver provider and
