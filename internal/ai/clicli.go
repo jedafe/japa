@@ -11,11 +11,13 @@
 // inside the subprocess through the japa-publisher MCP tools, which all
 // three CLIs can consume over HTTP.
 //
-// Continuity is native where the CLI exposes session ids (claude, codex):
-// platform conversations map to CLI session ids (ai_cli_session_links) and
-// turns chain by resume. Devin's print mode exposes no id at creation time —
-// its turns run stateless with the windowed history rendered into the prompt
-// (honest degradation, upgrade path documented in the multi spec).
+// Continuity is native across all three kinds, by two mechanisms:
+// claude/codex resume by vendor session id (discovered from the turn
+// stream); devin continues by per-conversation working directory — turns
+// run in <workspace>/conversations/<uuid>/ and `-c` extends the chain
+// (cwd-scoped, correct by construction). Both map through
+// ai_cli_session_links; first turns and foreign/lost links fold the
+// windowed history preamble so context never silently drops.
 //
 // Cost safety: every kind is fallback-isolated in both directions — a
 // failing subscription turn never cascades into silent metered spend, and a
@@ -32,6 +34,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -355,10 +358,9 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		return ChatWithToolsResponse{}, errors.New("ai: cli turn has no user message")
 	}
 
-	// --- Session continuity: resolve the conversation→session link. Kinds
-	// without id discovery (devin) never resume — the preamble path below
-	// carries continuity instead. ---
+	// --- Session continuity: resolve the conversation→session link. ---
 	var resumeID string
+	continueRecent := false
 	var convUUID pgtype.UUID
 	hasConv := false
 	if req.ConversationID != "" {
@@ -366,30 +368,55 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 			hasConv = true
 		}
 	}
-	if hasConv && rt.Links != nil && p.kindSupportsResume() {
+	if hasConv && rt.Links != nil {
 		// The link is only honored for the SAME provider row — a link written
 		// by a different row can name another vendor's session (kind switch
 		// mid-conversation), and feeding claude's session id to codex errors
 		// the turn. Mismatch degrades to the preamble path instead: fresh
 		// session, continuity carried by the folded history.
+		// claude/codex resume by vendor session id; devin continues by
+		// per-conversation working directory — the link's presence is the
+		// continuation signal, its stored id observability-only.
 		if link, err := rt.Links.GetCliSessionLink(ctx, convUUID); err == nil && link.CliSessionID != "" && link.ProviderName == p.name {
-			resumeID = link.CliSessionID
+			if p.kind == cliKindDevin {
+				continueRecent = true
+			} else {
+				resumeID = link.CliSessionID
+			}
 		}
 	}
 
-	// No resumable session (first turn, lost link, or stateless kind): fold
+	// No resumable session (first turn, lost link, or foreign link): fold
 	// the earlier windowed history into the prompt — the CLI has never seen
-	// it. For devin this is EVERY turn by design.
-	if resumeID == "" && firstTurnPreamble != "" {
+	// it. For devin this is exactly the FIRST turn of a chain; the migration
+	// path means pre-upgrade conversations seed their new chain with the
+	// full windowed context rather than losing it.
+	if resumeID == "" && !continueRecent && firstTurnPreamble != "" {
 		prompt = firstTurnPreamble + "\n\n" + prompt
 	}
 
+	// Devin conversation turns run in the conversation's own directory under
+	// the workspace root — `-c` continuation is cwd-scoped, so the dir is
+	// what makes "most recent conversation" mean "this conversation's
+	// chain". Creation failure is a workspace-level misconfiguration and
+	// fails the turn honestly.
+	workDir := ""
+	if p.kind == cliKindDevin && hasConv {
+		base := p.turnConfig(ctx, rt).workspaceDir
+		workDir = filepath.Join(base, "conversations", convUUID.String())
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			return ChatWithToolsResponse{}, fmt.Errorf("ai: devin conversation workspace %q: %w", workDir, err)
+		}
+	}
+
 	res, err := p.runTurn(ctx, rt, cliTurnParams{
-		prompt:       prompt,
-		systemPrompt: system,
-		resumeID:     resumeID,
-		model:        p.modelForTurn(ctx, rt, req.Model),
-		sink:         sink,
+		prompt:         prompt,
+		systemPrompt:   system,
+		resumeID:       resumeID,
+		continueRecent: continueRecent,
+		workDir:        workDir,
+		model:          p.modelForTurn(ctx, rt, req.Model),
+		sink:           sink,
 	})
 	if err != nil {
 		return ChatWithToolsResponse{}, err
@@ -398,16 +425,29 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		return ChatWithToolsResponse{}, fmt.Errorf("ai: %s cli turn failed: %s", p.kind, res.errText)
 	}
 
-	// Persist the session link for the next turn — kinds with id discovery
-	// only. Write-pool read-after-write keeps this consistent even on
+	// Persist the session link for the next turn. claude/codex store the
+	// vendor id their streams discovered; devin discovers the chain tip
+	// post-turn via `devin ls` (observability — the operator can then open
+	// the exact session interactively) with a sentinel fallback, because
+	// the row's existence is the continuation signal regardless.
+	// Write-pool read-after-write keeps this consistent even on
 	// replica-lagged readers.
-	if hasConv && rt.Links != nil && p.kindSupportsResume() && res.sessionID != "" {
-		if _, err := rt.Links.UpsertCliSessionLink(ctx, gen.UpsertCliSessionLinkParams{
-			ConversationID: convUUID,
-			CliSessionID:   res.sessionID,
-			ProviderName:   p.name,
-		}); err != nil {
-			slog.Warn("ai: cli session link persist failed — next turn starts fresh", "error", err)
+	if hasConv && rt.Links != nil {
+		linkID := res.sessionID
+		if p.kind == cliKindDevin {
+			linkID = discoverDevinSessionID(ctx, p.turnConfig(ctx, rt).binaryPath, workDir)
+			if linkID == "" {
+				linkID = "cwd-chain"
+			}
+		}
+		if linkID != "" {
+			if _, err := rt.Links.UpsertCliSessionLink(ctx, gen.UpsertCliSessionLinkParams{
+				ConversationID: convUUID,
+				CliSessionID:   linkID,
+				ProviderName:   p.name,
+			}); err != nil {
+				slog.Warn("ai: cli session link persist failed — next turn starts fresh", "error", err)
+			}
 		}
 	}
 
@@ -417,10 +457,6 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		Model:        req.Model,
 		Usage:        res.usage,
 	}, nil
-}
-
-func (p *CliCliProvider) kindSupportsResume() bool {
-	return p.kind == cliKindClaude || p.kind == cliKindCodex
 }
 
 // modelForTurn resolves the effective --model: claude maps pseudo-model
@@ -446,7 +482,15 @@ type cliTurnParams struct {
 	resumeID      string
 	model         string
 	noPersistence bool
-	sink          DeltaSink
+	// continueRecent carries devin's `-c` continuation: unlike claude/codex,
+	// devin resumes by working directory rather than by session id — the
+	// per-conversation dir makes "most recent conversation" unambiguous.
+	continueRecent bool
+	// workDir overrides the shared workspace root for this turn — devin
+	// conversation turns run in their per-conversation directory so `-c`
+	// continuation is scoped exactly to that conversation's chain.
+	workDir string
+	sink    DeltaSink
 }
 
 // runTurn spawns the subprocess, streams parsed events, and returns the
@@ -475,6 +519,13 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 		}
 		// Gauge failure degrades open — the platform turn locks still bound
 		// concurrency; the cap is defense-in-depth, not a hard dependency.
+	}
+
+	// Per-conversation working directory (devin continuity): the override
+	// scopes both the subprocess cwd and the prompt-file location — the dir
+	// is the conversation's chain home.
+	if params.workDir != "" {
+		cfg.workspaceDir = params.workDir
 	}
 
 	argv, promptFileCleanup, err := p.buildArgv(cfg, params)
@@ -674,6 +725,15 @@ func (p *CliCliProvider) buildDevinArgv(cfg cliConfig, params cliTurnParams) ([]
 	cleanup := func() {}
 	argv := []string{"-p", "--permission-mode", "accept-edits", "--respect-workspace-trust", "false"}
 
+	// `-c` continues the most recent conversation in the working directory.
+	// Correct by construction: conversation turns run in per-conversation
+	// dirs, so "most recent" is always this conversation's own chain —
+	// empirically verified 2026-12-19 (turn 2 recalled turn-1 context with
+	// zero re-feeding; the chain extends one session in place).
+	if params.continueRecent {
+		argv = append(argv, "-c")
+	}
+
 	if params.model != "" {
 		argv = append(argv, "--model", params.model)
 	}
@@ -688,6 +748,35 @@ func (p *CliCliProvider) buildDevinArgv(cfg cliConfig, params cliTurnParams) ([]
 	cleanup = func() { _ = os.Remove(path) }
 
 	return argv, cleanup, nil
+}
+
+// discoverDevinSessionID reads the chain tip of a conversation directory via
+// `devin ls --format json` — a fast local query, no model usage. Devin
+// sessions are cwd-scoped and the dir holds exactly one conversation's
+// chain, so the first (most recent) entry is that chain. Purely
+// observability: `-c` continuation does not need the id, but storing it
+// lets the operator open the exact session interactively. Every failure
+// mode degrades to "" — the caller falls back to a sentinel because the
+// link row's existence is the real continuation signal.
+func discoverDevinSessionID(ctx context.Context, binary, dir string) string {
+	if binary == "" || dir == "" {
+		return ""
+	}
+	lsCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(lsCtx, binary, "ls", "--format", "json")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	var sessions []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out, &sessions); err != nil || len(sessions) == 0 {
+		return ""
+	}
+	return sessions[0].ID
 }
 
 // promptForKind composes the effective prompt text per kind's context

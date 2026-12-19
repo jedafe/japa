@@ -644,13 +644,22 @@ func writeFakeDevin(t *testing.T, dir string) string {
 	t.Helper()
 	script := `#!/bin/bash
 # Fake devin binary — reads --prompt-file, prints plain-text answer.
+# Emulates the two surface areas the continuity upgrade depends on:
+#   - argv containing "-c" flips the answer prefix to devin-cont:
+#   - the "ls --format json" subcommand emits a canned session listing
+if [ "$1" = "ls" ]; then
+  echo '[{"id":"fake-devin-session","working_directory":"."}]'
+  exit 0
+fi
 PROMPT=""
+CONT=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--prompt-file" ]; then PROMPT=$(cat "$2"); shift 2; continue; fi
+  if [ "$1" = "-c" ]; then CONT=1; shift; continue; fi
   shift
 done
 SNIP=$(echo "$PROMPT" | head -c 40 | tr -d '\n')
-echo "devin-ans:$SNIP"
+if [ -n "$CONT" ]; then echo "devin-cont:$SNIP"; else echo "devin-ans:$SNIP"; fi
 `
 	path := filepath.Join(dir, "devin")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
@@ -732,7 +741,10 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 
 	p := NewCliCliProvider("test-devin", cliKindDevin)
 	convID := "33333333-3333-3333-3333-333333333333"
+	convUUID := pgtype.UUID{Bytes: [16]byte{0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33}, Valid: true}
 
+	// --- Turn 1: no link yet — fresh chain, preamble folds the windowed
+	// history into the first turn so the new chain starts with context. ---
 	resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
 		Messages: []ChatMessage{
 			{Role: "user", Content: "first"},
@@ -743,21 +755,57 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 		ConversationID: convID,
 	}, nil)
 	if err != nil {
-		t.Fatalf("devin turn: %v", err)
+		t.Fatalf("devin turn 1: %v", err)
 	}
 	if !strings.HasPrefix(resp.Content, "devin-ans:") {
-		t.Errorf("content = %q", resp.Content)
+		t.Errorf("turn 1 must be a fresh chain (no -c): %q", resp.Content)
 	}
-	// Stateless by design: the preamble folds EVERY turn — the echoed prompt
-	// carries the history marker rather than the bare latest message.
 	if !strings.Contains(resp.Content, "Earlier in this conversation") {
-		t.Errorf("devin turns must always fold the history preamble: %q", resp.Content)
+		t.Errorf("first turn must fold the history preamble: %q", resp.Content)
 	}
 
-	// No session link — devin has no id discovery in v1.
-	link, err := rt.Links.GetCliSessionLink(context.Background(), pgtype.UUID{Bytes: [16]byte{0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33}, Valid: true})
-	if err == nil && link.CliSessionID != "" {
-		t.Errorf("devin must not persist a session link in v1: %q", link.CliSessionID)
+	// Per-conversation directory created under the workspace root.
+	convDir := filepath.Join(ws, "conversations", convID)
+	if st, err := os.Stat(convDir); err != nil || !st.IsDir() {
+		t.Errorf("conversation workspace must exist at %q: %v", convDir, err)
+	}
+	// The prompt file must have been cleaned up after the turn.
+	if entries, _ := os.ReadDir(convDir); len(entries) != 0 {
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("prompt file must be cleaned up — conv dir holds %v", names)
+	}
+
+	// Link persisted — discovered session id from the fake ls listing.
+	link, err := rt.Links.GetCliSessionLink(context.Background(), convUUID)
+	if err != nil || link.CliSessionID == "" {
+		t.Fatalf("devin chain link must persist after turn 1: %v %q", err, link.CliSessionID)
+	}
+	if link.CliSessionID != "fake-devin-session" {
+		t.Errorf("link id = %q, want the discovered ls id", link.CliSessionID)
+	}
+
+	// --- Turn 2: link present — `-c` continuation, NO preamble fold: the
+	// chain itself carries the memory now. ---
+	resp2, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
+		Messages: []ChatMessage{
+			{Role: "user", Content: "first"},
+			{Role: "assistant", Content: "ans:first"},
+			{Role: "user", Content: "follow up now"},
+		},
+		Model:          "devin-cli",
+		ConversationID: convID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("devin turn 2: %v", err)
+	}
+	if !strings.HasPrefix(resp2.Content, "devin-cont:") {
+		t.Errorf("turn 2 must continue the chain (-c): %q", resp2.Content)
+	}
+	if strings.Contains(resp2.Content, "Earlier in this conversation") {
+		t.Errorf("continued turn must not fold the preamble — the chain has the memory: %q", resp2.Content)
 	}
 }
 
