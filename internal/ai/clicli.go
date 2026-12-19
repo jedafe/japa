@@ -128,11 +128,16 @@ func claudeModelFlag(id string) string {
 // process, so reloads pick it up automatically.
 type CliCliRuntime struct {
 	Settings SettingsReader
+	// TurnLock serializes turns within a conversation (chain protection).
+	// nil degrades open — defense-in-depth, not a hard dependency.
+	TurnLock CliTurnLock
+
 	// Links reads/writes ai_cli_session_links via the write pool (turn-end
 	// reads observe the turn's own writes).
 	Links interface {
-		GetCliSessionLink(ctx context.Context, conversationID pgtype.UUID) (gen.AiCliSessionLink, error)
+		GetCliSessionLink(ctx context.Context, arg gen.GetCliSessionLinkParams) (gen.AiCliSessionLink, error)
 		UpsertCliSessionLink(ctx context.Context, arg gen.UpsertCliSessionLinkParams) (gen.AiCliSessionLink, error)
+		DeleteCliSessionLink(ctx context.Context, conversationID pgtype.UUID) error
 	}
 	// Gauge is the valkey counter client for jc:clicli:running:{kind}. nil
 	// disables the cap (documented degradation, not a default).
@@ -172,6 +177,66 @@ func (a cliGaugeAdapter) Decr(ctx context.Context, key string) (int64, error) {
 func (a cliGaugeAdapter) Expire(ctx context.Context, key string, ttl time.Duration) error {
 	_, err := a.c.Expire(ctx, key, ttl).Result()
 	return err
+}
+
+// CliTurnLock is the mutual-exclusion primitive serializing turns within a
+// conversation — cli chains are shared vendor-side state, and concurrent
+// turns of one conversation would branch the chain. Correctness by
+// construction: callers set the lock TTL beyond the turn timeout, so the
+// owning turn always releases its own live lock — no token checking needed.
+type CliTurnLock interface {
+	Acquire(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	Release(ctx context.Context, key string) error
+}
+
+// cliTurnLockAdapter bridges the valkey compat client onto CliTurnLock.
+type cliTurnLockAdapter struct{ c valkeycompat.Cmdable }
+
+// NewCliTurnLockAdapter bridges a valkeycompat.Cmdable onto the CliTurnLock
+// interface conversation serialization consumes. nil in, nil out.
+func NewCliTurnLockAdapter(c valkeycompat.Cmdable) CliTurnLock {
+	if c == nil {
+		return nil
+	}
+	return cliTurnLockAdapter{c: c}
+}
+
+func (a cliTurnLockAdapter) Acquire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	return a.c.SetNX(ctx, key, 1, ttl).Result()
+}
+
+func (a cliTurnLockAdapter) Release(ctx context.Context, key string) error {
+	return a.c.Del(ctx, key).Err()
+}
+
+// CleanupCliConversation removes every cli-artifact a conversation left
+// behind: all per-provider session-link rows and the devin per-conversation
+// workspace directory. Best-effort — callers log failures but never fail
+// the parent operation. Vendor-side session data (claude/codex user stores,
+// devin sessions) is out of scope by design: conversation deletion is a
+// soft delete under Rule 11, so vendor retention matches the platform's own
+// posture; operators can purge with `devin rm` per vendor tooling.
+func CleanupCliConversation(ctx context.Context, conversationID string) {
+	rt := getCliCliRuntime()
+	if rt == nil {
+		return
+	}
+	var convUUID pgtype.UUID
+	if err := convUUID.Scan(conversationID); err != nil || !convUUID.Valid {
+		return
+	}
+	if rt.Links != nil {
+		if err := rt.Links.DeleteCliSessionLink(ctx, convUUID); err != nil {
+			slog.Warn("ai: cli session link cleanup failed", "conversation", conversationID, "error", err)
+		}
+	}
+	if rt.Settings != nil {
+		base := rt.Settings.GetStringOr(ctx, "agent.cli.workspace_dir", "/var/lib/japaconnect/agent-workspace")
+		dir := filepath.Join(base, "conversations", convUUID.String())
+		if err := os.RemoveAll(dir); err != nil {
+			slog.Warn("ai: cli conversation workspace cleanup failed", "dir", dir, "error", err)
+		}
+	}
 }
 
 var (
@@ -369,15 +434,15 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		}
 	}
 	if hasConv && rt.Links != nil {
-		// The link is only honored for the SAME provider row — a link written
-		// by a different row can name another vendor's session (kind switch
-		// mid-conversation), and feeding claude's session id to codex errors
-		// the turn. Mismatch degrades to the preamble path instead: fresh
-		// session, continuity carried by the folded history.
+		// Links are keyed per (conversation, provider row) — a kind switch
+		// writes a parallel row rather than overwriting, so foreign sessions
+		// can never be fed across vendors structurally, and switching BACK
+		// resumes the original chain. No row for this provider means first
+		// turn: the preamble path carries continuity instead.
 		// claude/codex resume by vendor session id; devin continues by
 		// per-conversation working directory — the link's presence is the
 		// continuation signal, its stored id observability-only.
-		if link, err := rt.Links.GetCliSessionLink(ctx, convUUID); err == nil && link.CliSessionID != "" && link.ProviderName == p.name {
+		if link, err := rt.Links.GetCliSessionLink(ctx, gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: p.name}); err == nil && link.CliSessionID != "" {
 			if p.kind == cliKindDevin {
 				continueRecent = true
 			} else {
@@ -406,6 +471,28 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		workDir = filepath.Join(base, "conversations", convUUID.String())
 		if err := os.MkdirAll(workDir, 0o755); err != nil {
 			return ChatWithToolsResponse{}, fmt.Errorf("ai: devin conversation workspace %q: %w", workDir, err)
+		}
+	}
+
+	// --- Conversation turn serialization: cli chains are shared vendor-side
+	// state — two overlapping turns of one conversation would both continue
+	// the same tip and branch the chain. Fail fast honestly rather than
+	// queue: the operator sees the working turn in the UI and retries. The
+	// TTL outlives the turn ceiling by a minute, so the owning turn always
+	// releases its own live lock — correct without token checking. Backend
+	// failure degrades open, same posture as the concurrency gauge. ---
+	if hasConv && rt.TurnLock != nil {
+		timeoutSeconds := p.turnConfig(ctx, rt).turnTimeoutSeconds
+		if timeoutSeconds <= 0 {
+			timeoutSeconds = 1800
+		}
+		lockKey := "jc:clicli:convturn:" + convUUID.String()
+		acquired, lockErr := rt.TurnLock.Acquire(ctx, lockKey, time.Duration(timeoutSeconds+60)*time.Second)
+		if lockErr == nil && !acquired {
+			return ChatWithToolsResponse{}, fmt.Errorf("ai: this conversation's %s agent turn is still running — wait for it to finish before sending again", p.kind)
+		}
+		if lockErr == nil {
+			defer func() { _ = rt.TurnLock.Release(context.WithoutCancel(ctx), lockKey) }()
 		}
 	}
 

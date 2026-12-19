@@ -292,11 +292,11 @@ type fakeLinks struct {
 	store map[string]gen.AiCliSessionLink
 }
 
-func (f *fakeLinks) GetCliSessionLink(_ context.Context, id pgtype.UUID) (gen.AiCliSessionLink, error) {
+func (f *fakeLinks) GetCliSessionLink(_ context.Context, arg gen.GetCliSessionLinkParams) (gen.AiCliSessionLink, error) {
 	if f.store == nil {
 		return gen.AiCliSessionLink{}, fmt.Errorf("not found")
 	}
-	link, ok := f.store[id.String()]
+	link, ok := f.store[arg.ConversationID.String()+"|"+arg.ProviderName]
 	if !ok {
 		return gen.AiCliSessionLink{}, fmt.Errorf("not found")
 	}
@@ -312,8 +312,17 @@ func (f *fakeLinks) UpsertCliSessionLink(_ context.Context, arg gen.UpsertCliSes
 		CliSessionID:   arg.CliSessionID,
 		ProviderName:   arg.ProviderName,
 	}
-	f.store[arg.ConversationID.String()] = link
+	f.store[arg.ConversationID.String()+"|"+arg.ProviderName] = link
 	return link, nil
+}
+
+func (f *fakeLinks) DeleteCliSessionLink(_ context.Context, id pgtype.UUID) error {
+	for k := range f.store {
+		if strings.HasPrefix(k, id.String()+"|") {
+			delete(f.store, k)
+		}
+	}
+	return nil
 }
 
 func TestCliCliEndToEndFakeBinary(t *testing.T) {
@@ -361,7 +370,7 @@ func TestCliCliEndToEndFakeBinary(t *testing.T) {
 		t.Errorf("usage = %+v, want 15 total", resp.Usage)
 	}
 
-	link, err := rt.Links.GetCliSessionLink(context.Background(), pgtype.UUID{Bytes: [16]byte{0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11}, Valid: true})
+	link, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: pgtype.UUID{Bytes: [16]byte{0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11}, Valid: true}, ProviderName: "test-cli"})
 	if err != nil || link.CliSessionID == "" {
 		t.Fatalf("session link must persist after turn 1: %v %q", err, link.CliSessionID)
 	}
@@ -714,7 +723,7 @@ func TestCodexCliEndToEndFakeBinary(t *testing.T) {
 	}
 
 	// Thread id must persist for the next turn.
-	link, err := rt.Links.GetCliSessionLink(context.Background(), pgtype.UUID{Bytes: [16]byte{0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22}, Valid: true})
+	link, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: pgtype.UUID{Bytes: [16]byte{0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22}, Valid: true}, ProviderName: "test-codex"})
 	if err != nil || !strings.HasPrefix(link.CliSessionID, "fake-thread-") {
 		t.Fatalf("codex thread link must persist: %v %q", err, link.CliSessionID)
 	}
@@ -779,7 +788,7 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 	}
 
 	// Link persisted — discovered session id from the fake ls listing.
-	link, err := rt.Links.GetCliSessionLink(context.Background(), convUUID)
+	link, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: "test-devin"})
 	if err != nil || link.CliSessionID == "" {
 		t.Fatalf("devin chain link must persist after turn 1: %v %q", err, link.CliSessionID)
 	}
@@ -809,11 +818,11 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 	}
 }
 
-// Regression: a session link written by a DIFFERENT provider row must not be
-// resumed — cross-kind switches mid-conversation would feed one vendor's
-// session id to another and error the turn. Mismatch degrades to the
-// preamble path: fresh session, continuity carried by folded history.
-func TestCliCliSessionLinkProviderMismatch(t *testing.T) {
+// Round-trip restoration: links are per (conversation, provider row), so
+// switching kinds mid-conversation writes a PARALLEL row rather than
+// destroying the first chain — switching back resumes the original vendor
+// session. Regression cover for migration 001360 semantics.
+func TestCliCliSessionLinkRoundTripRestore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
@@ -833,50 +842,186 @@ func TestCliCliSessionLinkProviderMismatch(t *testing.T) {
 	SetCliCliRuntime(rt)
 	defer SetCliCliRuntime(nil)
 
-	p := NewCliCliProvider("test-cli", cliKindClaude)
-	convUUID := pgtype.UUID{Bytes: [16]byte{0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44}, Valid: true}
+	// Two provider rows of the same kind stand in for the kind-switch shape —
+	// the per-row keying is what matters, and same-kind rows exercise it
+	// without needing a second fake binary flavor.
+	rowA := NewCliCliProvider("row-a", cliKindClaude)
+	rowB := NewCliCliProvider("row-b", cliKindClaude)
+	convID := "55555555-5555-5555-5555-555555555555"
+	convUUID := pgtype.UUID{Bytes: [16]byte{0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55}, Valid: true}
 
-	// Pre-seed a link as if written by another provider row (the kind the
-	// operator switched away from). The session id itself is well-formed —
-	// the mismatch is purely provider identity.
-	if _, err := rt.Links.UpsertCliSessionLink(context.Background(), gen.UpsertCliSessionLinkParams{
-		ConversationID: convUUID,
-		CliSessionID:   "foreign-vendor-session-id",
-		ProviderName:   "other-cli-row",
-	}); err != nil {
+	turn := func(p *CliCliProvider) string {
+		t.Helper()
+		resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
+			Messages: []ChatMessage{
+				{Role: "user", Content: "earlier"},
+				{Role: "assistant", Content: "ans:earlier"},
+				{Role: "user", Content: "latest message here"},
+			},
+			Model:          "claude-code",
+			ConversationID: convID,
+		}, nil)
+		if err != nil {
+			t.Fatalf("turn: %v", err)
+		}
+		return resp.Content
+	}
+
+	// Turn 1 on row A: fresh chain (bare message echo, preamble folded).
+	c1 := turn(rowA)
+	linkA1, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: "row-a"})
+	if err != nil || !strings.HasPrefix(linkA1.CliSessionID, "fake-session-") {
+		t.Fatalf("row A chain must persist: %v %q", err, linkA1.CliSessionID)
+	}
+	sessionA := linkA1.CliSessionID
+
+	// Turn 2 on row B: its own fresh chain — row A's link untouched.
+	_ = turn(rowB)
+	linkA2, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: "row-a"})
+	if err != nil {
+		t.Fatalf("row A link must survive row B's turn: %v", err)
+	}
+	if linkA2.CliSessionID != sessionA {
+		t.Errorf("row B's turn must not overwrite row A's chain: %q vs %q", linkA2.CliSessionID, sessionA)
+	}
+	linkB, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: "row-b"})
+	if err != nil || !strings.HasPrefix(linkB.CliSessionID, "fake-session-") {
+		t.Fatalf("row B chain must persist in parallel: %v %q", err, linkB.CliSessionID)
+	}
+
+	// Turn 3 back on row A: resumes A's ORIGINAL session — the round-trip
+	// restoration. The fake binary emits a fresh fake-session-$$ per spawn;
+	// resume shape is proven by the absence of the preamble fold: the prompt
+	// reaching the subprocess is the bare latest message, not history.
+	c3 := turn(rowA)
+	if strings.Contains(c3, "Earlier in this conversation") {
+		t.Errorf("round-trip turn must resume, not fold preamble: %q", c3)
+	}
+	linkA3, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: "row-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The link still names a session in row A's chain — continuity survived
+	// the round trip structurally.
+	if !strings.HasPrefix(linkA3.CliSessionID, "fake-session-") {
+		t.Errorf("row A chain link after round trip: %q", linkA3.CliSessionID)
+	}
+	_ = c1
+}
+
+// --- conversation turn lock + cleanup ---
+
+type fakeTurnLock struct {
+	held map[string]bool
+}
+
+func (f *fakeTurnLock) Acquire(_ context.Context, key string, _ time.Duration) (bool, error) {
+	if f.held == nil {
+		f.held = map[string]bool{}
+	}
+	if f.held[key] {
+		return false, nil
+	}
+	f.held[key] = true
+	return true, nil
+}
+
+func (f *fakeTurnLock) Release(_ context.Context, key string) error {
+	delete(f.held, key)
+	return nil
+}
+
+// Concurrent turns of one conversation must not both run: the second fails
+// fast with an honest error rather than branching the vendor-side chain.
+func TestCliCliTurnLockContention(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeClaude(t, binDir)
+
+	lock := &fakeTurnLock{}
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.claude_binary_path": bin,
+			"agent.cli.workspace_dir":      ws,
+			"agent.cli.permission_mode":    "acceptEdits",
+		}},
+		Links:    &fakeLinks{},
+		TurnLock: lock,
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-cli", cliKindClaude)
+	convID := "66666666-6666-6666-6666-666666666666"
+	lockKey := "jc:clicli:convturn:" + convID
+
+	req := ChatWithToolsRequest{
+		Messages:       []ChatMessage{{Role: "user", Content: "hello"}},
+		Model:          "claude-code",
+		ConversationID: convID,
+	}
+
+	// Simulate an in-flight turn holding the lock.
+	if ok, _ := lock.Acquire(context.Background(), lockKey, time.Minute); !ok {
+		t.Fatal("pre-acquire must succeed")
+	}
+	if _, err := p.ChatStream(context.Background(), req, nil); err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Errorf("contended turn must fail fast honestly, got: %v", err)
+	}
+
+	// Lock released → the turn runs; and after it completes the lock is free
+	// again (release happened even on the success path).
+	lock.Release(context.Background(), lockKey)
+	if _, err := p.ChatStream(context.Background(), req, nil); err != nil {
+		t.Fatalf("uncontended turn: %v", err)
+	}
+	if lock.held[lockKey] {
+		t.Error("turn completion must release the conversation lock")
+	}
+}
+
+// Conversation deletion cascade: link rows and the devin workspace dir go
+// with the conversation.
+func TestCleanupCliConversation(t *testing.T) {
+	ws := t.TempDir()
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.workspace_dir": ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	convUUID := pgtype.UUID{Bytes: [16]byte{0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77}, Valid: true}
+	convID := convUUID.String()
+
+	// Seed: parallel per-provider links + a devin conversation workspace.
+	for _, row := range []string{"row-a", "row-b"} {
+		if _, err := rt.Links.UpsertCliSessionLink(context.Background(), gen.UpsertCliSessionLinkParams{
+			ConversationID: convUUID, CliSessionID: "sess", ProviderName: row,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	convDir := filepath.Join(ws, "conversations", convID)
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
-		Messages: []ChatMessage{
-			{Role: "user", Content: "earlier question"},
-			{Role: "assistant", Content: "earlier answer"},
-			{Role: "user", Content: "latest message here"},
-		},
-		Model:          "claude-code",
-		ConversationID: convUUID.String(),
-	}, nil)
-	if err != nil {
-		t.Fatalf("turn: %v", err)
-	}
-	// No resume → the preamble fold-in path ran → the subprocess received
-	// history text inside the prompt, echoed back by the fake binary. The
-	// first 40 chars of the prompt are the preamble header, not the bare
-	// user message.
-	if strings.HasPrefix(resp.Content, "ans:latest message here") {
-		t.Errorf("foreign session link must not be resumed — prompt should carry the preamble, got bare message echo: %q", resp.Content)
-	}
+	CleanupCliConversation(context.Background(), convID)
 
-	// And the mismatched link must be REPLACED by this row's own fresh
-	// session — the next turn resumes correctly within the new chain.
-	link, err := rt.Links.GetCliSessionLink(context.Background(), convUUID)
-	if err != nil {
-		t.Fatalf("link readback: %v", err)
+	for _, row := range []string{"row-a", "row-b"} {
+		if _, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: row}); err == nil {
+			t.Errorf("link for %q must be deleted", row)
+		}
 	}
-	if link.ProviderName != "test-cli" {
-		t.Errorf("link must now belong to the serving row, got %q", link.ProviderName)
-	}
-	if !strings.HasPrefix(link.CliSessionID, "fake-session-") {
-		t.Errorf("fresh session id must replace the foreign one, got %q", link.CliSessionID)
+	if _, err := os.Stat(convDir); !os.IsNotExist(err) {
+		t.Errorf("conversation workspace must be removed, stat err: %v", err)
 	}
 }

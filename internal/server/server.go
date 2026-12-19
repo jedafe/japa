@@ -4162,6 +4162,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		Settings: settingsService,
 		Links:    gen.New(database.Writer),
 		Gauge:    ai.NewCliGaugeAdapter(vkClient.Redis()),
+		TurnLock: ai.NewCliTurnLockAdapter(vkClient.Redis()),
 	})
 
 	// emailFallback bridges the concrete *SMTPProvider and the EmailProvider

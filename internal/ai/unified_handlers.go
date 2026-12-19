@@ -639,6 +639,10 @@ func (h *Handlers) HandleDeleteConversation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// CLI-agent artifacts ride along: session-link rows and the devin
+	// per-conversation workspace. Best-effort — deletion already succeeded.
+	CleanupCliConversation(r.Context(), convID.String())
+
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -22,13 +22,23 @@ func (q *Queries) DeleteCliSessionLink(ctx context.Context, conversationID pgtyp
 
 const getCliSessionLink = `-- name: GetCliSessionLink :one
 
+
 SELECT conversation_id, cli_session_id, provider_name, created_at, updated_at
-FROM ai_cli_session_links WHERE conversation_id = $1
+FROM ai_cli_session_links
+WHERE conversation_id = $1 AND provider_name = $2
 `
 
+type GetCliSessionLinkParams struct {
+	ConversationID pgtype.UUID `json:"conversation_id"`
+	ProviderName   string      `json:"provider_name"`
+}
+
 // CLI-agent provider conversation→session links (specs/2026-12-21-cli-agent-provider.md)
-func (q *Queries) GetCliSessionLink(ctx context.Context, conversationID pgtype.UUID) (AiCliSessionLink, error) {
-	row := q.db.QueryRow(ctx, getCliSessionLink, conversationID)
+// Links are per (conversation, provider row): kind switches write parallel
+// rows rather than destroying each other's chains — switching back resumes
+// the original vendor session (migration 001360).
+func (q *Queries) GetCliSessionLink(ctx context.Context, arg GetCliSessionLinkParams) (AiCliSessionLink, error) {
+	row := q.db.QueryRow(ctx, getCliSessionLink, arg.ConversationID, arg.ProviderName)
 	var i AiCliSessionLink
 	err := row.Scan(
 		&i.ConversationID,
@@ -43,9 +53,8 @@ func (q *Queries) GetCliSessionLink(ctx context.Context, conversationID pgtype.U
 const upsertCliSessionLink = `-- name: UpsertCliSessionLink :one
 INSERT INTO ai_cli_session_links (conversation_id, cli_session_id, provider_name)
 VALUES ($1, $2, $3)
-ON CONFLICT (conversation_id) DO UPDATE
+ON CONFLICT (conversation_id, provider_name) DO UPDATE
 SET cli_session_id = EXCLUDED.cli_session_id,
-    provider_name = EXCLUDED.provider_name,
     updated_at = now()
 RETURNING conversation_id, cli_session_id, provider_name, created_at, updated_at
 `
