@@ -3407,10 +3407,17 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		costs: ai.NewCostEstimator(settingsService),
 	}
 
+	intelExtractionTimeout := time.Duration(settingsService.GetIntOr(context.Background(), "intel.extraction_timeout_seconds", 60)) * time.Second
+
 	intelExtractor := extractor.NewExtractor(
 		&intelMeteredAIGateway{inner: aiDispatcher, usage: intelAIUsage},
 		extractor.WithModel(intelExtractionModel),
 		extractor.WithMaxRetries(intelExtractionMaxRetries),
+		// Per-call ceiling. Metered extraction fails fast inside 60s; a
+		// cli-agent provider pinned via intel.extraction_model needs
+		// minutes — raise intel.extraction_timeout_seconds (spec
+		// 2026-12-21-multi) or every turn dies at the deadline mid-flight.
+		extractor.WithTimeout(intelExtractionTimeout),
 		// BUG-18/audit BUG-003: wire the Valkey extraction cache — identical
 		// source content skips the LLM call (24hr TTL, cataloged key).
 		extractor.WithCache(vkClient.Redis()),
