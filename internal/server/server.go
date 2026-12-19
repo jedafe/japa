@@ -4173,10 +4173,26 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	{
 		wsDir := settingsService.GetStringOr(context.Background(), "agent.cli.workspace_dir", "/var/lib/japaconnect/agent-workspace")
 		srcDir := settingsService.GetStringOr(context.Background(), "agent.cli.knowledge_source_dir", "")
+		knowledgeDir := settingsService.GetStringOr(context.Background(), "agent.cli.knowledge_dir", "/var/lib/japaconnect/agent-knowledge")
 		if srcDir != "" {
-			go ai.SyncCliKnowledge(context.Background(), srcDir, wsDir)
+			// Boot sync in the background, then hourly re-syncs: the corpus
+			// is incremental (size+mtime skips) so ticks are cheap, and the
+			// cadence both heals any tampering of the read-only tree and
+			// picks up mid-day code/spec changes without waiting for a
+			// restart.
+			go func() {
+				ai.SyncCliKnowledge(context.Background(), srcDir, knowledgeDir)
+				ticker := time.NewTicker(time.Hour)
+				defer ticker.Stop()
+				for range ticker.C {
+					ai.SyncCliKnowledge(context.Background(), srcDir, knowledgeDir)
+				}
+			}()
 		}
 		ai.SeedCliWorkspaceOrientation(wsDir)
+		// claude/codex cwd is the workspace root — their knowledge/ access
+		// rides the same symlink contract as the devin conv dirs.
+		ai.EnsureKnowledgeLink(wsDir, knowledgeDir)
 		// Crash-leaked one-shot scratch dirs are definitionally dead at
 		// boot — purge their vendor sessions and remove them.
 		ai.SweepCliScratchDirs(context.Background())

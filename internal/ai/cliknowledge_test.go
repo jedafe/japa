@@ -8,9 +8,25 @@ import (
 	"testing"
 )
 
+// knowledgeCleanup lifts the read-only protection at test end so
+// t.TempDir removal can delete the tree — the sync leaves it a-w by design.
+func knowledgeCleanup(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			_ = os.Chmod(path, 0o700)
+			return nil
+		})
+	})
+}
+
 func TestSyncCliKnowledgeCopiesAndPrunes(t *testing.T) {
 	src := t.TempDir()
 	ws := t.TempDir()
+	knowledgeCleanup(t, filepath.Join(ws, "knowledge"))
 
 	// Corpus fixture: a spec file, a docs file, VCS noise that must not cross.
 	for path, content := range map[string]string{
@@ -32,7 +48,7 @@ func TestSyncCliKnowledgeCopiesAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	SyncCliKnowledge(context.Background(), src, ws)
+	SyncCliKnowledge(context.Background(), src, filepath.Join(ws, "knowledge"))
 
 	knowledge := filepath.Join(ws, "knowledge")
 	for rel, want := range map[string]string{
@@ -54,11 +70,25 @@ func TestSyncCliKnowledgeCopiesAndPrunes(t *testing.T) {
 	if err := os.Remove(filepath.Join(src, "docs", "deployment.md")); err != nil {
 		t.Fatal(err)
 	}
+	// Write-protection: the synced tree must be read-only between syncs.
+	for _, probe := range []string{filepath.Join(knowledge, ".jeos", "conventions", "valkey-keys.md"), filepath.Join(knowledge, "docs")} {
+		st, statErr := os.Stat(probe)
+		if statErr != nil {
+			continue
+		}
+		if st.Mode().Perm()&0o200 != 0 {
+			t.Errorf("%s must be read-only between syncs, mode %v", probe, st.Mode().Perm())
+		}
+	}
+
+	// The tree is read-only between syncs — lift the bit to plant the
+	// stale fixture, exactly as the sync itself does for its writes.
+	_ = os.Chmod(filepath.Join(knowledge, "docs"), 0o700)
 	stale := filepath.Join(knowledge, "docs", "stale.md")
 	if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	SyncCliKnowledge(context.Background(), src, ws)
+	SyncCliKnowledge(context.Background(), src, filepath.Join(ws, "knowledge"))
 	if _, err := os.Stat(filepath.Join(knowledge, "docs", "deployment.md")); !os.IsNotExist(err) {
 		t.Error("deleted source file must prune from knowledge")
 	}
@@ -69,7 +99,8 @@ func TestSyncCliKnowledgeCopiesAndPrunes(t *testing.T) {
 
 func TestSyncCliKnowledgeEmptySourceDisabled(t *testing.T) {
 	ws := t.TempDir()
-	SyncCliKnowledge(context.Background(), "", ws)
+	knowledgeCleanup(t, filepath.Join(ws, "knowledge"))
+	SyncCliKnowledge(context.Background(), "", filepath.Join(ws, "knowledge"))
 	if _, err := os.Stat(filepath.Join(ws, "knowledge")); !os.IsNotExist(err) {
 		t.Error("empty source must disable the sync entirely")
 	}
@@ -97,6 +128,7 @@ func TestSeedCliWorkspaceOrientation(t *testing.T) {
 func TestSyncCliKnowledgeExclusions(t *testing.T) {
 	src := t.TempDir()
 	ws := t.TempDir()
+	knowledgeCleanup(t, filepath.Join(ws, "knowledge"))
 
 	files := map[string]string{
 		"internal/server/server.go":             "package server",
@@ -123,7 +155,7 @@ func TestSyncCliKnowledgeExclusions(t *testing.T) {
 		}
 	}
 
-	SyncCliKnowledge(context.Background(), src, ws)
+	SyncCliKnowledge(context.Background(), src, filepath.Join(ws, "knowledge"))
 	knowledge := filepath.Join(ws, "knowledge")
 
 	mustExist := []string{
@@ -158,6 +190,7 @@ func TestSyncCliKnowledgeExclusions(t *testing.T) {
 func TestSyncCliKnowledgeIncrementalSkipsUnchanged(t *testing.T) {
 	src := t.TempDir()
 	ws := t.TempDir()
+	knowledgeCleanup(t, filepath.Join(ws, "knowledge"))
 	full := filepath.Join(src, "docs", "a.md")
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		t.Fatal(err)
@@ -166,7 +199,7 @@ func TestSyncCliKnowledgeIncrementalSkipsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	SyncCliKnowledge(context.Background(), src, ws)
+	SyncCliKnowledge(context.Background(), src, filepath.Join(ws, "knowledge"))
 	target := filepath.Join(ws, "knowledge", "docs", "a.md")
 	st1, err := os.Stat(target)
 	if err != nil {
@@ -174,7 +207,7 @@ func TestSyncCliKnowledgeIncrementalSkipsUnchanged(t *testing.T) {
 	}
 
 	// Second sync: unchanged file must be skipped — inode/mtime untouched.
-	SyncCliKnowledge(context.Background(), src, ws)
+	SyncCliKnowledge(context.Background(), src, filepath.Join(ws, "knowledge"))
 	st2, err := os.Stat(target)
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +221,7 @@ func TestSyncCliKnowledgeIncrementalSkipsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Chtimes(full, st1.ModTime().AddDate(0, 0, 1), st1.ModTime().AddDate(0, 0, 1))
-	SyncCliKnowledge(context.Background(), src, ws)
+	SyncCliKnowledge(context.Background(), src, filepath.Join(ws, "knowledge"))
 	b, err := os.ReadFile(target)
 	if err != nil || string(b) != "CHANGE!" {
 		t.Errorf("same-size content change must re-sync: %q err %v", b, err)

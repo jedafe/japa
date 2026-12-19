@@ -177,6 +177,7 @@ All keys live in Control → Settings (catalog: `internal/control/settings_catal
 | `agent.cli.codex_network_access` | `true` | sandbox network for research |
 | `agent.cli.max_concurrent` | `2` | per kind |
 | `agent.cli.turn_timeout_seconds` | `1800` | hard ceiling per turn |
+| `agent.cli.knowledge_dir` | `/var/lib/japaconnect/agent-knowledge` | corpus location — deliberately outside the workspace (write-scope isolation); read-only between syncs |
 
 ## Storage hygiene
 
@@ -222,9 +223,24 @@ accumulate ~1,400 vendor sessions per day.
 
 The cli agents arrive with zero japa.to internals knowledge — left
 ungrounded, feature guides come out plausible-sounding but shallow or
-wrong. The platform syncs the authoritative corpus into the agent
-workspace at API startup: `.jeos/` + `docs/` → `<workspace>/knowledge/`,
-with orientation files (CLAUDE.md/AGENTS.md) teaching agents to grep it.
+wrong. The platform syncs the authoritative corpus at API startup (and
+hourly thereafter) into `agent.cli.knowledge_dir` — default
+`/var/lib/japaconnect/agent-knowledge`, deliberately OUTSIDE the agent
+workspace — with orientation files (CLAUDE.md/AGENTS.md) teaching agents
+to grep it. Agents reach it through `knowledge` symlinks in their working
+directories.
+
+Why outside the workspace: the workspace is the agents' writable
+scratchpad and codex's workspace-write sandbox is cwd-scoped — a corpus
+inside it is inside the agents' write scope; outside it is not. A
+prompt-injected turn (e.g. through malicious content fetched during
+research) therefore cannot poison the specs future turns read through
+the sandboxed write paths. Layered on top: the tree is read-only (a-w)
+between syncs, the hourly re-sync heals any tampering (and picks up
+mid-day spec/code changes), and the orientation forbids writes. The
+read-only bits are a speed bump, not a boundary — same-uid processes can
+chmod them back; a true boundary would require running agents under a
+separate uid.
 
 The corpus: `.jeos/` + `docs/` (specs, authoritative) plus `internal/`,
 `cmd/`, `migrations/`, `apps/`, `packages/` (implementation truth) —
@@ -238,5 +254,5 @@ reading tools. Never narrow it.
 Set `agent.cli.knowledge_source_dir` to the repo checkout path on the API
 host (dev VPS: `/home/japa/japaconnect`). Empty disables grounding —
 the correct state for container deployments without the repo mounted
-unless the image bakes or volume-mounts a checkout. Re-sync happens per
-API boot; spec and code changes land in the workspace on restart.
+unless the image bakes or volume-mounts a checkout. Re-syncs are hourly;
+spec and code changes reach agents within the hour without a restart.

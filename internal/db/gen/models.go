@@ -519,9 +519,9 @@ type AiByokProvider struct {
 type AiCliSessionLink struct {
 	ConversationID pgtype.UUID        `json:"conversation_id"`
 	CliSessionID   string             `json:"cli_session_id"`
-	ProviderName   string             `json:"provider_name"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	ProviderID     pgtype.UUID        `json:"provider_id"`
 }
 
 type AiConversation struct {

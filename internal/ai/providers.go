@@ -466,6 +466,7 @@ func NewProviderFromConfig(cfg ProviderConfig, apiKey string) (Provider, error) 
 		// settings/links/gauge.
 		kind, _ := cliKindForProviderType(cfg.ProviderType)
 		p := NewCliCliProvider(cfg.Name, kind)
+		p.rowID = cfg.ID
 
 		return p, nil
 	case "devin":

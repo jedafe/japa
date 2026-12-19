@@ -23,27 +23,37 @@ func (q *Queries) DeleteCliSessionLink(ctx context.Context, conversationID pgtyp
 const getCliSessionLink = `-- name: GetCliSessionLink :one
 
 
-SELECT conversation_id, cli_session_id, provider_name, created_at, updated_at
+SELECT conversation_id, cli_session_id, provider_id, created_at, updated_at
 FROM ai_cli_session_links
-WHERE conversation_id = $1 AND provider_name = $2
+WHERE conversation_id = $1 AND provider_id = $2
 `
 
 type GetCliSessionLinkParams struct {
 	ConversationID pgtype.UUID `json:"conversation_id"`
-	ProviderName   string      `json:"provider_name"`
+	ProviderID     pgtype.UUID `json:"provider_id"`
+}
+
+type GetCliSessionLinkRow struct {
+	ConversationID pgtype.UUID        `json:"conversation_id"`
+	CliSessionID   string             `json:"cli_session_id"`
+	ProviderID     pgtype.UUID        `json:"provider_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 }
 
 // CLI-agent provider conversation→session links (specs/2026-12-21-cli-agent-provider.md)
-// Links are per (conversation, provider row): kind switches write parallel
+// Links are per (conversation, provider row id): kind switches write parallel
 // rows rather than destroying each other's chains — switching back resumes
-// the original vendor session (migration 001360).
-func (q *Queries) GetCliSessionLink(ctx context.Context, arg GetCliSessionLinkParams) (AiCliSessionLink, error) {
-	row := q.db.QueryRow(ctx, getCliSessionLink, arg.ConversationID, arg.ProviderName)
-	var i AiCliSessionLink
+// the original vendor session (migration 001360). Keyed by the row ID, not
+// the display name — names are operator-editable and a rename must not
+// re-key continuity (migration 001361).
+func (q *Queries) GetCliSessionLink(ctx context.Context, arg GetCliSessionLinkParams) (GetCliSessionLinkRow, error) {
+	row := q.db.QueryRow(ctx, getCliSessionLink, arg.ConversationID, arg.ProviderID)
+	var i GetCliSessionLinkRow
 	err := row.Scan(
 		&i.ConversationID,
 		&i.CliSessionID,
-		&i.ProviderName,
+		&i.ProviderID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -51,23 +61,31 @@ func (q *Queries) GetCliSessionLink(ctx context.Context, arg GetCliSessionLinkPa
 }
 
 const listCliSessionLinksByConversation = `-- name: ListCliSessionLinksByConversation :many
-SELECT conversation_id, cli_session_id, provider_name, created_at, updated_at
+SELECT conversation_id, cli_session_id, provider_id, created_at, updated_at
 FROM ai_cli_session_links WHERE conversation_id = $1
 `
 
-func (q *Queries) ListCliSessionLinksByConversation(ctx context.Context, conversationID pgtype.UUID) ([]AiCliSessionLink, error) {
+type ListCliSessionLinksByConversationRow struct {
+	ConversationID pgtype.UUID        `json:"conversation_id"`
+	CliSessionID   string             `json:"cli_session_id"`
+	ProviderID     pgtype.UUID        `json:"provider_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListCliSessionLinksByConversation(ctx context.Context, conversationID pgtype.UUID) ([]ListCliSessionLinksByConversationRow, error) {
 	rows, err := q.db.Query(ctx, listCliSessionLinksByConversation, conversationID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []AiCliSessionLink
+	var items []ListCliSessionLinksByConversationRow
 	for rows.Next() {
-		var i AiCliSessionLink
+		var i ListCliSessionLinksByConversationRow
 		if err := rows.Scan(
 			&i.ConversationID,
 			&i.CliSessionID,
-			&i.ProviderName,
+			&i.ProviderID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -82,27 +100,35 @@ func (q *Queries) ListCliSessionLinksByConversation(ctx context.Context, convers
 }
 
 const upsertCliSessionLink = `-- name: UpsertCliSessionLink :one
-INSERT INTO ai_cli_session_links (conversation_id, cli_session_id, provider_name)
+INSERT INTO ai_cli_session_links (conversation_id, cli_session_id, provider_id)
 VALUES ($1, $2, $3)
-ON CONFLICT (conversation_id, provider_name) DO UPDATE
+ON CONFLICT (conversation_id, provider_id) DO UPDATE
 SET cli_session_id = EXCLUDED.cli_session_id,
     updated_at = now()
-RETURNING conversation_id, cli_session_id, provider_name, created_at, updated_at
+RETURNING conversation_id, cli_session_id, provider_id, created_at, updated_at
 `
 
 type UpsertCliSessionLinkParams struct {
 	ConversationID pgtype.UUID `json:"conversation_id"`
 	CliSessionID   string      `json:"cli_session_id"`
-	ProviderName   string      `json:"provider_name"`
+	ProviderID     pgtype.UUID `json:"provider_id"`
 }
 
-func (q *Queries) UpsertCliSessionLink(ctx context.Context, arg UpsertCliSessionLinkParams) (AiCliSessionLink, error) {
-	row := q.db.QueryRow(ctx, upsertCliSessionLink, arg.ConversationID, arg.CliSessionID, arg.ProviderName)
-	var i AiCliSessionLink
+type UpsertCliSessionLinkRow struct {
+	ConversationID pgtype.UUID        `json:"conversation_id"`
+	CliSessionID   string             `json:"cli_session_id"`
+	ProviderID     pgtype.UUID        `json:"provider_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) UpsertCliSessionLink(ctx context.Context, arg UpsertCliSessionLinkParams) (UpsertCliSessionLinkRow, error) {
+	row := q.db.QueryRow(ctx, upsertCliSessionLink, arg.ConversationID, arg.CliSessionID, arg.ProviderID)
+	var i UpsertCliSessionLinkRow
 	err := row.Scan(
 		&i.ConversationID,
 		&i.CliSessionID,
-		&i.ProviderName,
+		&i.ProviderID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

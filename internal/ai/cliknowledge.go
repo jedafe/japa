@@ -68,17 +68,54 @@ var knowledgeCorpusDirs = []knowledgeCorpusSpec{
 	{src: "packages"},
 }
 
-// SyncCliKnowledge materializes the knowledge tree into
-// <workspace>/knowledge/. srcDir is the repo checkout the corpus is read
-// from; empty srcDir disables the sync honestly (container deployments
-// without the repo mounted run ungrounded by explicit operator choice).
-// Stale files under knowledge/ are pruned so spec deletions propagate.
-// Best-effort per file — a partial tree still grounds; failures are logged.
-func SyncCliKnowledge(_ context.Context, srcDir, workspaceDir string) {
-	if srcDir == "" || workspaceDir == "" {
+// SyncCliKnowledge materializes the knowledge tree into knowledgeRoot.
+// The root deliberately lives OUTSIDE the agent workspace: the workspace
+// is the agents' writable scratchpad (codex's workspace-write sandbox is
+// cwd-scoped, claude's acceptEdits is cwd-oriented), so a corpus inside it
+// is inside the agents' write scope while a corpus outside is not — a
+// prompt-injected turn cannot poison the specs future turns read, at least
+// not through the sandboxed write paths. srcDir is the repo checkout the
+// corpus is read from; empty srcDir disables the sync honestly (container
+// deployments without the repo mounted run ungrounded by explicit operator
+// choice). Stale files under knowledgeRoot are pruned so spec deletions
+// propagate. Best-effort per file — a partial tree still grounds.
+//
+// Write-protection layering: the tree is read-only (a-w) between syncs.
+// Not a boundary — the agents run as the same uid and could chmod it back
+// — but a real speed bump: direct writes fail, and injection payloads
+// virtually never think to chmod first. The sync itself lifts and
+// restores the bits around its writes.
+func SyncCliKnowledge(_ context.Context, srcDir, knowledgeRoot string) {
+	if srcDir == "" || knowledgeRoot == "" {
 		return
 	}
-	knowledgeRoot := filepath.Join(workspaceDir, "knowledge")
+
+	// Lift the write-protection for the sync's own writes.
+	_ = filepath.WalkDir(knowledgeRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else {
+			_ = os.Chmod(path, 0o600)
+		}
+		return nil
+	})
+	// Re-apply on exit however the sync ends.
+	defer func() {
+		_ = filepath.WalkDir(knowledgeRoot, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				_ = os.Chmod(path, 0o500)
+			} else {
+				_ = os.Chmod(path, 0o400)
+			}
+			return nil
+		})
+	}()
 
 	synced := map[string]bool{}
 	copied := 0
@@ -251,10 +288,53 @@ subscription-backed CLI provider. Ground yourself before writing:
   through the japaconnect MCP tools — research what already exists before
   creating anything.
 
+The knowledge tree is READ-ONLY reference material: never write, modify,
+move, or delete anything under knowledge/ — it is the shared authoritative
+corpus every conversation depends on, and it is re-synced from the
+platform's own checkout, so edits there are both destructive and futile.
+
 Editorial truthfulness rules from the publishing plugin apply to everything
 you draft: high-stakes content must be grounded in these materials or
 sources you fetch — never in training-data memory.
 `
+
+// CliKnowledgeRoot resolves the corpus location: outside the agent
+// workspace by default so the tree sits outside the agents' sandboxed
+// write scope. Configurable for deployments with different volume layouts.
+func CliKnowledgeRoot(ctx context.Context, settings interface {
+	GetStringOr(context.Context, string, string) string
+}) string {
+	if settings == nil {
+		return "/var/lib/japaconnect/agent-knowledge"
+	}
+	return settings.GetStringOr(ctx, "agent.cli.knowledge_dir", "/var/lib/japaconnect/agent-knowledge")
+}
+
+// EnsureKnowledgeLink makes <dir>/knowledge a symlink to knowledgeRoot,
+// healing stale targets (pre-relocation links, moved deployments). A real
+// directory at the link path is left untouched — never auto-delete what
+// might be someone's data; a stale one is bounded-harmless because
+// corpus content only ever improves forward.
+func EnsureKnowledgeLink(dir, knowledgeRoot string) {
+	if dir == "" || knowledgeRoot == "" {
+		return
+	}
+	link := filepath.Join(dir, "knowledge")
+	if target, err := os.Readlink(link); err == nil {
+		if target == knowledgeRoot {
+			return
+		}
+		// Stale symlink — retarget.
+		_ = os.Remove(link)
+	} else {
+		// Not a symlink: missing entirely (create) or a real file/dir
+		// (leave untouched — see above).
+		if _, lerr := os.Lstat(link); lerr == nil {
+			return
+		}
+	}
+	_ = os.Symlink(knowledgeRoot, link)
+}
 
 // SeedCliWorkspaceOrientation writes the orientation files into dir —
 // idempotent, cheap (they rarely change), and the only reliable channel for

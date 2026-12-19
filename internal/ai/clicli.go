@@ -135,10 +135,10 @@ type CliCliRuntime struct {
 	// Links reads/writes ai_cli_session_links via the write pool (turn-end
 	// reads observe the turn's own writes).
 	Links interface {
-		GetCliSessionLink(ctx context.Context, arg gen.GetCliSessionLinkParams) (gen.AiCliSessionLink, error)
-		UpsertCliSessionLink(ctx context.Context, arg gen.UpsertCliSessionLinkParams) (gen.AiCliSessionLink, error)
+		GetCliSessionLink(ctx context.Context, arg gen.GetCliSessionLinkParams) (gen.GetCliSessionLinkRow, error)
+		UpsertCliSessionLink(ctx context.Context, arg gen.UpsertCliSessionLinkParams) (gen.UpsertCliSessionLinkRow, error)
 		DeleteCliSessionLink(ctx context.Context, conversationID pgtype.UUID) error
-		ListCliSessionLinksByConversation(ctx context.Context, conversationID pgtype.UUID) ([]gen.AiCliSessionLink, error)
+		ListCliSessionLinksByConversation(ctx context.Context, conversationID pgtype.UUID) ([]gen.ListCliSessionLinksByConversationRow, error)
 	}
 	// Gauge is the valkey counter client for jc:clicli:running:{kind}. nil
 	// disables the cap (documented degradation, not a default).
@@ -249,16 +249,23 @@ func CleanupCliConversation(ctx context.Context, conversationID string) {
 
 	// --- vendor purge first, while rows and dirs still exist to inform it ---
 
-	// Devin chains are cwd-scoped to the conversation dir — enumerating the
-	// dir captures EVERY chain this conversation ever created, including
-	// orphans from turns that crashed before their link row was written
-	// (the link-driven purge below can only reach chains the platform
-	// knows about). Correct by construction: nothing but this
-	// conversation's chains can ever appear in its dir.
+	// Devin chains are cwd-scoped — enumerating the dirs captures EVERY
+	// chain this conversation ever created, including orphans from turns
+	// that crashed before their link row was written (the link-driven
+	// purge below can only reach chains the platform knows about).
+	// Correct by construction: nothing but this conversation's chains can
+	// ever appear in its dirs. Chains live in per-provider subdirs
+	// (migration 001361 era); the conv root itself is also enumerated for
+	// the pre-subdir dev layout.
 	if convDir != "" && rt.Settings != nil {
-		if st, statErr := os.Stat(convDir); statErr == nil && st.IsDir() {
-			bin := rt.Settings.GetStringOr(ctx, "agent.cli.devin_binary_path", "devin")
-			purgeDevinSessionsInDir(ctx, bin, convDir)
+		bin := rt.Settings.GetStringOr(ctx, "agent.cli.devin_binary_path", "devin")
+		purgeDevinSessionsInDir(ctx, bin, convDir)
+		if entries, readErr := os.ReadDir(convDir); readErr == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					purgeDevinSessionsInDir(ctx, bin, filepath.Join(convDir, e.Name()))
+				}
+			}
 		}
 	}
 
@@ -471,6 +478,29 @@ func cliGaugeKey(kind cliKind) string {
 type CliCliProvider struct {
 	name string
 	kind cliKind
+	// rowID is the ai_providers row's stable identity — session links and
+	// devin's per-conversation chain dirs key on it rather than the display
+	// name, which is operator-editable: a rename must never re-key
+	// continuity (migration 001361). Invalid only in tests constructing
+	// providers directly; continuity features degrade honestly then.
+	rowID pgtype.UUID
+}
+
+// linkKey is the identity under which this provider's session links and
+// devin chain dirs are keyed: the row id when wired, a clearly-marked
+// name fallback otherwise.
+func (p *CliCliProvider) linkKey() string {
+	if p.rowID.Valid {
+		return p.rowID.String()
+	}
+	return "unkeyed-" + p.name
+}
+
+// linkLookupID is the provider_id value used in link rows. Invalid rowID
+// (tests, unwired construction) yields an invalid uuid — lookups miss and
+// upserts are skipped, which is exactly the honest degradation.
+func (p *CliCliProvider) linkLookupID() pgtype.UUID {
+	return p.rowID
 }
 
 // NewCliCliProvider constructs the provider for a kind. No API key is
@@ -641,7 +671,7 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		// claude/codex resume by vendor session id; devin continues by
 		// per-conversation working directory — the link's presence is the
 		// continuation signal, its stored id observability-only.
-		if link, err := rt.Links.GetCliSessionLink(ctx, gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderName: p.name}); err == nil && link.CliSessionID != "" {
+		if link, err := rt.Links.GetCliSessionLink(ctx, gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderID: p.linkLookupID()}); err == nil && link.CliSessionID != "" {
 			if p.kind == cliKindDevin {
 				continueRecent = true
 			} else {
@@ -667,7 +697,12 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 	workDir := ""
 	if p.kind == cliKindDevin && hasConv {
 		base := p.turnConfig(ctx, rt).workspaceDir
-		workDir = filepath.Join(base, "conversations", convUUID.String())
+		// Per-provider segment: two rows of the same kind (parallel
+		// configurations) share the vendor account but must never share a
+		// chain — devin continuation is cwd-scoped, so separate dirs are
+		// the only correct shape. Also makes kind-switch round-trips
+		// resume each provider's original chain in place.
+		workDir = filepath.Join(base, "conversations", convUUID.String(), p.linkKey())
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			return ChatWithToolsResponse{}, fmt.Errorf("ai: devin conversation workspace %q: %w", workDir, err)
 		}
@@ -678,10 +713,7 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		// dangling symlink (sync disabled) is harmless — reads fail and
 		// the agent degrades to the ungrounded posture honestly.
 		SeedCliWorkspaceOrientation(workDir)
-		knowledgeLink := filepath.Join(workDir, "knowledge")
-		if _, err := os.Lstat(knowledgeLink); os.IsNotExist(err) {
-			_ = os.Symlink(filepath.Join(base, "knowledge"), knowledgeLink)
-		}
+		EnsureKnowledgeLink(workDir, cliKnowledgeRootFor(ctx, rt))
 	}
 
 	// --- Conversation turn serialization: cli chains are shared vendor-side
@@ -761,11 +793,11 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 				linkID = "cwd-chain"
 			}
 		}
-		if linkID != "" {
+		if linkID != "" && p.linkLookupID().Valid {
 			if _, err := rt.Links.UpsertCliSessionLink(ctx, gen.UpsertCliSessionLinkParams{
 				ConversationID: convUUID,
 				CliSessionID:   linkID,
-				ProviderName:   p.name,
+				ProviderID:     p.linkLookupID(),
 			}); err != nil {
 				slog.Warn("ai: cli session link persist failed — next turn starts fresh", "error", err)
 			}
@@ -778,6 +810,14 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		Model:        req.Model,
 		Usage:        res.usage,
 	}, nil
+}
+
+// cliKnowledgeRootFor resolves the corpus root through the runtime settings.
+func cliKnowledgeRootFor(ctx context.Context, rt *CliCliRuntime) string {
+	if rt == nil {
+		return ""
+	}
+	return CliKnowledgeRoot(ctx, rt.Settings)
 }
 
 // modelForTurn resolves the effective --model: claude maps pseudo-model
@@ -870,10 +910,7 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	if params.noPersistence && p.kind == cliKindDevin && params.workDir == "" {
 		if scratch, serr := os.MkdirTemp(cfg.workspaceDir, "scratch-"); serr == nil {
 			SeedCliWorkspaceOrientation(scratch)
-			knowledgeLink := filepath.Join(scratch, "knowledge")
-			if _, lerr := os.Lstat(knowledgeLink); os.IsNotExist(lerr) {
-				_ = os.Symlink(filepath.Join(cfg.workspaceDir, "knowledge"), knowledgeLink)
-			}
+			EnsureKnowledgeLink(scratch, cliKnowledgeRootFor(ctx, rt))
 			params.workDir = scratch
 			defer func() {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
@@ -932,7 +969,18 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	res := p.parseOutput(stdout, params.sink)
 
 	waitErr := cmd.Wait()
-	if waitErr != nil && res.text == "" && !res.isError {
+	// Exit-code strictness is kind-dependent because the output channels
+	// differ. devin's print mode has no structured error events — but its
+	// failure shape is verified empirically clean: runtime errors exit
+	// non-zero with EMPTY stdout and the error text on stderr. A non-zero
+	// exit therefore ALWAYS means failure for devin; partial stdout in a
+	// dead turn is never a presentable answer. claude/codex carry
+	// structured error events in-stream, so their parsers own failure
+	// detection and the exit code is only consulted when the stream was
+	// silent.
+	devinFailed := p.kind == cliKindDevin && waitErr != nil
+	streamSilent := waitErr != nil && res.text == "" && !res.isError
+	if devinFailed || streamSilent {
 		errDetail := strings.TrimSpace(stderr.String())
 		if errDetail == "" {
 			errDetail = waitErr.Error()
@@ -941,6 +989,14 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 			return cliRunResult{}, fmt.Errorf("ai: %s cli turn exceeded the %ds turn ceiling", p.kind, cfg.turnTimeoutSeconds)
 		}
 		return cliRunResult{}, fmt.Errorf("ai: %s cli agent exited: %s", p.kind, errDetail)
+	}
+	// devin exit-0 with stderr content: the turn answered but the vendor
+	// reported something (deprecations, degraded tooling) — operator
+	// visibility without failing the turn.
+	if p.kind == cliKindDevin {
+		if noise := strings.TrimSpace(stderr.String()); noise != "" {
+			slog.Warn("ai: devin turn completed with stderr output", "stderr", noise)
+		}
 	}
 
 	return res, nil
@@ -1067,7 +1123,12 @@ func (p *CliCliProvider) buildCodexArgv(cfg cliConfig, params cliTurnParams) ([]
 		argv = append(argv, "resume", params.resumeID)
 	}
 
-	argv = append(argv, "--json", "--sandbox", "workspace-write")
+	// --skip-git-repo-check is required, not optional: the agent workspace
+	// is deliberately NOT a git repository, and codex refuses to run in
+	// one it cannot use for change tracking without the flag — verified
+	// live (the turn dies before even reaching auth). The workspace is a
+	// scratchpad; codex's git-based rollback has nothing to protect there.
+	argv = append(argv, "--json", "--sandbox", "workspace-write", "--skip-git-repo-check")
 	if cfg.codexNetworkAccess {
 		argv = append(argv, "--config", "sandbox_workspace_write.network_access=true")
 	}
