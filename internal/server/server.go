@@ -10682,6 +10682,27 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			r.With(rbac.RequirePermission(rbacResolver, "platform.queue.manage")).
 				Post("/queue/dlq/discard-all", controlHandlers.DiscardAllDLQ)
 
+			// Agent Console (specs/2026-12-19) — operator CLI-session console.
+			// Granular RBAC (control.console.*); the group gate remains
+			// control.panel.access. POST /console-jobs/clear is registered
+			// before /console-jobs/{id} so chi never binds "clear" as an id.
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.view")).
+				Get("/console-workflows", controlHandlers.ListConsoleWorkflows)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.view")).
+				Get("/console-config", controlHandlers.GetConsoleConfig)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.delete")).
+				Post("/console-jobs/clear", controlHandlers.ClearConsoleJobs)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.view")).
+				Get("/console-jobs", controlHandlers.ListConsoleJobs)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.view")).
+				Get("/console-jobs/{id}", controlHandlers.GetConsoleJob)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.create")).
+				Post("/console-jobs", controlHandlers.CreateConsoleJob)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.edit")).
+				Patch("/console-jobs/{id}", controlHandlers.UpdateConsoleJob)
+			r.With(rbac.RequirePermission(rbacResolver, "control.console.delete")).
+				Delete("/console-jobs/{id}", controlHandlers.DeleteConsoleJob)
+
 			// Cron / Scheduler jobs (audit C3) — granular RBAC (platform.cron.*).
 			r.With(rbac.RequirePermission(rbacResolver, "platform.cron.view")).
 				Get("/cron/jobs", controlHandlers.ListCronJobs)

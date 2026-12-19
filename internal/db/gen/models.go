@@ -1401,6 +1401,22 @@ type ConsentRecord struct {
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 
+type ConsoleJob struct {
+	ID                pgtype.UUID        `json:"id"`
+	Workflow          string             `json:"workflow"`
+	Goal              string             `json:"goal"`
+	Params            json.RawMessage    `json:"params"`
+	Kickoff           string             `json:"kickoff"`
+	ClientOperationID pgtype.UUID        `json:"client_operation_id"`
+	Status            string             `json:"status"`
+	SessionRef        *string            `json:"session_ref"`
+	Error             *string            `json:"error"`
+	CreatedBy         pgtype.UUID        `json:"created_by"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	DispatchedAt      pgtype.Timestamptz `json:"dispatched_at"`
+}
+
 type Content struct {
 	ID              pgtype.UUID        `json:"id"`
 	AuthorID        pgtype.UUID        `json:"author_id"`
