@@ -1341,5 +1341,7 @@
 	"webhooks.update_error": "Failed to update webhook.",
 	"webhooks.update_success": "Webhook updated successfully.",
 	"webhooks.url": "URL",
-	"webhooks.url_hint": "The endpoint URL that will receive webhook deliveries"
+	"webhooks.url_hint": "The endpoint URL that will receive webhook deliveries",
+	"nav.agent_console": "Agent Console",
+	"nav.agent_console_tooltip": "CLI-agent publishing session & state-first dispatch"
 }

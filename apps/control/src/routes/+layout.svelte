@@ -56,6 +56,7 @@
 		BarChart3,
 		Compass,
 		Network,
+		SquareTerminal,
 	} from 'lucide-svelte';
 	type LucideIcon = typeof LayoutDashboard;
 
@@ -250,7 +251,8 @@
 		{ href: '/deployments', icon: Rocket },
 		{ href: '/atproto', icon: Network },
 		{ href: '/currencies', icon: Coins },
-		{ href: '/intelligence', icon: BrainCircuit }
+		{ href: '/intelligence', icon: BrainCircuit },
+		{ href: '/agent-console', icon: SquareTerminal }
 	];
 
 	const navKeyMap: Record<string, { label: string; tooltip: string; defaultLabel: string; defaultTooltip: string }> = {
@@ -279,6 +281,7 @@
 		'/next-actions': { label: 'nav.next_actions', tooltip: 'nav.next_actions_tooltip', defaultLabel: 'Next Actions', defaultTooltip: 'Next-action suggestion rules (§122)' },
 		'/currencies': { label: 'nav.currencies', tooltip: 'nav.currencies_tooltip', defaultLabel: 'Currencies', defaultTooltip: 'Credit currency exchange rates' },
 		'/intelligence': { label: 'nav.intelligence', tooltip: 'nav.intelligence_tooltip', defaultLabel: 'Intelligence', defaultTooltip: 'Data intelligence pipeline & review' },
+		'/agent-console': { label: 'nav.agent_console', tooltip: 'nav.agent_console_tooltip', defaultLabel: 'Agent Console', defaultTooltip: 'CLI-agent publishing session & state-first dispatch' },
 	};
 
 	const nav = $derived.by(() => {
