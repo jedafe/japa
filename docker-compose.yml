@@ -262,6 +262,12 @@ services:
       # absolute URLs, so they cannot fall back to container-internal or
       # relative values (§126/§127).
       JC_MCP_PUBLIC_URL: ${JC_MCP_PUBLIC_URL:-http://localhost:${JC_API_HOST_PORT:-8080}}
+      # CLI-agent provider turns (claudecli/codexcli/devincli — spec
+      # 2026-12-21-multi) spawn subprocesses whose MCP configs reference
+      # this key by env interpolation; it must exist in the API process
+      # environment to be inherited. Note the binaries themselves are not
+      # in the stock image — see docs/deployment for the cli-agent topology.
+      JC_MCP_API_KEY: ${JC_MCP_API_KEY:-}
       JC_API_PUBLIC_URL: ${JC_API_PUBLIC_URL:-http://localhost:${JC_API_HOST_PORT:-8080}}
       JC_SITE_URL: ${JC_SITE_URL:-http://localhost:3000}
       JC_PORT: "8080"
