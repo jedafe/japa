@@ -21,6 +21,7 @@
 		spawnTerminuShell,
 		terminuSessionWSURL
 	} from '#lib/terminu/api.js';
+	import { isTerminuSessionLive } from '#lib/terminu/types.js';
 	import type { TerminuSession, TerminuProfile } from '#lib/terminu/types.js';
 	import { Terminal, RefreshCw, Play, ExternalLink, CircleAlert, BellRing } from 'lucide-svelte';
 
@@ -55,7 +56,7 @@
 	let inReviewCount = $state<number | null>(null);
 	let studioActive = $state<number | null>(null);
 
-	const liveSessions = $derived(sessions.filter((s) => s.state === 'live' || s.state === 'detached' || s.state === 'spawning'));
+	const liveSessions = $derived(sessions.filter((s) => isTerminuSessionLive(s)));
 	const selectedSession = $derived(sessions.find((s) => s.id === selectedSessionId) ?? null);
 	const wsUrl = $derived(
 		terminuOrigin && selectedSessionId ? terminuSessionWSURL(terminuOrigin, selectedSessionId) : ''
@@ -108,10 +109,10 @@
 			// Session selection: configured name first, then the operator's
 			// last pick, then the first live session. Persisted choice wins
 			// only when the session is still alive.
-			if (!sessions.some((s) => s.id === selectedSessionId && s.state !== 'ended')) {
+			if (!sessions.some((s) => s.id === selectedSessionId && isTerminuSessionLive(s))) {
 				const remembered = typeof localStorage !== 'undefined' ? localStorage.getItem('console.session_id') : null;
-				const named = sessions.find((s) => s.name === sessionName && s.state !== 'ended');
-				const rememberedLive = remembered ? sessions.find((s) => s.id === remembered && s.state !== 'ended') : null;
+				const named = sessions.find((s) => s.name === sessionName && isTerminuSessionLive(s));
+				const rememberedLive = remembered ? sessions.find((s) => s.id === remembered && isTerminuSessionLive(s)) : null;
 				const firstLive = liveSessions[0] ?? null;
 				selectedSessionId = (named ?? rememberedLive ?? firstLive)?.id ?? '';
 			}
@@ -136,9 +137,10 @@
 			const res = useProfile && publisherProfile
 				? await launchTerminuProfile(terminuOrigin, publisherProfile.id, { resume: true, name: sessionName })
 				: await spawnTerminuShell(terminuOrigin, sessionName);
-			if (res.ok && res.data?.id) {
+			const spawned = res.ok ? ((res.data as { session?: TerminuSession })?.session ?? (res.data as unknown as TerminuSession)) : null;
+			if (spawned?.id) {
 				await loadTerminuState(true);
-				selectSession(res.data.id);
+				selectSession(spawned.id);
 			} else if (!res.ok) {
 				terminuUnreachable = res.error;
 			}

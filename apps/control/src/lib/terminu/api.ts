@@ -68,9 +68,10 @@ export interface LaunchOptions {
 
 // launchTerminuProfile spawns a session from a launch profile — the only
 // argv/env-carrying spawn path Terminu exposes; POST /api/sessions refuses
-// argv/env by design so the console never attempts it.
+// argv/env by design so the console never attempts it. The response wraps
+// the session record: {session, profile_id, argv}.
 export function launchTerminuProfile(origin: string, profileId: number, opts: LaunchOptions = {}) {
-	return terminuFetch<TerminuSession>(origin, '/api/agents/launch', {
+	return terminuFetch<{ session: TerminuSession; profile_id: number; argv: string[] }>(origin, '/api/agents/launch', {
 		method: 'POST',
 		body: { profile_id: profileId, resume: opts.resume ?? true, name: opts.name, cwd: opts.cwd, cols: opts.cols, rows: opts.rows }
 	});

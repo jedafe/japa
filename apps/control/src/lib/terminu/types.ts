@@ -9,7 +9,10 @@ export interface TerminuSession {
 	target: string;
 	cwd: string;
 	shell: string;
-	state: 'spawning' | 'live' | 'detached' | 'ended';
+	// Terminu's attention-state vocabulary (.teos session-state catalog) —
+	// NOT a lifecycle enum: starting/working/waiting-for-input/undetectable/
+	// detached are live; done/error are terminal.
+	state: 'starting' | 'working' | 'waiting-for-input' | 'undetectable' | 'detached' | 'done' | 'error';
 	exit_code?: number | null;
 	cols: number;
 	rows: number;
@@ -29,7 +32,7 @@ export interface TerminuProfile {
 	cwd: string;
 	shell: string;
 	resume_cmd?: string[];
-	variants?: Record<string, { argv: string[] }>;
+	variants?: { name: string; argv: string[] }[];
 }
 
 export type InsertOutcome =
@@ -69,4 +72,12 @@ export function insertDenialText(reason: string): string {
 		default:
 			return 'insertion denied';
 	}
+}
+
+// LIVE_STATES mirrors Terminu's own web client exactly — the two must
+// never drift or the console's attach/respawn decisions lie.
+export const TERMINU_LIVE_STATES = new Set(['starting', 'working', 'waiting-for-input', 'undetectable', 'detached']);
+
+export function isTerminuSessionLive(s: TerminuSession): boolean {
+	return TERMINU_LIVE_STATES.has(s.state);
 }
