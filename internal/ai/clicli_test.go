@@ -760,3 +760,75 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 		t.Errorf("devin must not persist a session link in v1: %q", link.CliSessionID)
 	}
 }
+
+// Regression: a session link written by a DIFFERENT provider row must not be
+// resumed — cross-kind switches mid-conversation would feed one vendor's
+// session id to another and error the turn. Mismatch degrades to the
+// preamble path: fresh session, continuity carried by folded history.
+func TestCliCliSessionLinkProviderMismatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeClaude(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.claude_binary_path": bin,
+			"agent.cli.workspace_dir":      ws,
+			"agent.cli.permission_mode":    "acceptEdits",
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-cli", cliKindClaude)
+	convUUID := pgtype.UUID{Bytes: [16]byte{0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44}, Valid: true}
+
+	// Pre-seed a link as if written by another provider row (the kind the
+	// operator switched away from). The session id itself is well-formed —
+	// the mismatch is purely provider identity.
+	if _, err := rt.Links.UpsertCliSessionLink(context.Background(), gen.UpsertCliSessionLinkParams{
+		ConversationID: convUUID,
+		CliSessionID:   "foreign-vendor-session-id",
+		ProviderName:   "other-cli-row",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
+		Messages: []ChatMessage{
+			{Role: "user", Content: "earlier question"},
+			{Role: "assistant", Content: "earlier answer"},
+			{Role: "user", Content: "latest message here"},
+		},
+		Model:          "claude-code",
+		ConversationID: convUUID.String(),
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	// No resume → the preamble fold-in path ran → the subprocess received
+	// history text inside the prompt, echoed back by the fake binary. The
+	// first 40 chars of the prompt are the preamble header, not the bare
+	// user message.
+	if strings.HasPrefix(resp.Content, "ans:latest message here") {
+		t.Errorf("foreign session link must not be resumed — prompt should carry the preamble, got bare message echo: %q", resp.Content)
+	}
+
+	// And the mismatched link must be REPLACED by this row's own fresh
+	// session — the next turn resumes correctly within the new chain.
+	link, err := rt.Links.GetCliSessionLink(context.Background(), convUUID)
+	if err != nil {
+		t.Fatalf("link readback: %v", err)
+	}
+	if link.ProviderName != "test-cli" {
+		t.Errorf("link must now belong to the serving row, got %q", link.ProviderName)
+	}
+	if !strings.HasPrefix(link.CliSessionID, "fake-session-") {
+		t.Errorf("fresh session id must replace the foreign one, got %q", link.CliSessionID)
+	}
+}

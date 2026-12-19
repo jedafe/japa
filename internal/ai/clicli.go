@@ -367,7 +367,12 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		}
 	}
 	if hasConv && rt.Links != nil && p.kindSupportsResume() {
-		if link, err := rt.Links.GetCliSessionLink(ctx, convUUID); err == nil && link.CliSessionID != "" {
+		// The link is only honored for the SAME provider row — a link written
+		// by a different row can name another vendor's session (kind switch
+		// mid-conversation), and feeding claude's session id to codex errors
+		// the turn. Mismatch degrades to the preamble path instead: fresh
+		// session, continuity carried by the folded history.
+		if link, err := rt.Links.GetCliSessionLink(ctx, convUUID); err == nil && link.CliSessionID != "" && link.ProviderName == p.name {
 			resumeID = link.CliSessionID
 		}
 	}
