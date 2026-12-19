@@ -3559,6 +3559,8 @@
 	"newsletter.unsubscribe_title": "Désabonnement — {site}",
 	"newsletter.unsubscribed": "Vous avez été désabonné",
 	"newsletter.unsubscribed_body": "Vous ne recevrez plus d'e-mails de notre part. Vous pouvez vous réabonner à tout moment.",
+	"newsletter.unsubscribed_digest_body": "Vous ne recevrez plus le résumé hebdomadaire. Vous restez abonné aux campagnes de la newsletter — gérez cela à tout moment dans vos préférences e-mail.",
+	"newsletter.unsubscribed_campaign_body": "Vous ne recevrez plus les campagnes de la newsletter. Vous restez abonné au résumé hebdomadaire — gérez cela à tout moment dans vos préférences e-mail.",
 	"nextaction.dismiss": "Ignorer",
 	"nextaction.dismiss_suggestion": "Ignorer la suggestion",
 	"nextaction.later": "Plus tard",

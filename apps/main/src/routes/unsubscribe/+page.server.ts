@@ -27,8 +27,14 @@ export const actions: Actions = {
 		else return { error: 'missing_param' };
 
 		try {
-			await apiDelete(ctx, `/newsletter/unsubscribe?${params.toString()}`);
-			return { ok: true };
+			// Scope-aware redemption (migration 001356): the API reports which
+			// stream actually stopped so the confirmation copy is truthful —
+			// a digest one-click must not claim all email stopped.
+			const result = await apiDelete<{ scope?: string; fully_unsubscribed?: boolean }>(
+				ctx,
+				`/newsletter/unsubscribe?${params.toString()}`
+			);
+			return { ok: true, scope: result?.scope ?? 'all', fullyUnsubscribed: result?.fully_unsubscribed ?? true };
 		} catch (err) {
 			if (err instanceof ApiError) {
 				return { error: err.code };

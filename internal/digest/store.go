@@ -762,9 +762,13 @@ func (s *Store) CreateUnsubscribeTokenForEmail(ctx context.Context, emailAddr st
 		return "", fmt.Errorf("digest: generate token: %w", err)
 	}
 
+	// Community digest editions are the digest stream — the token scope
+	// stamps 'digest' so one-click redemption flips only digest_enabled
+	// instead of the global subscription (migration 001356, §62).
 	if _, err := q.CreateUnsubscribeToken(ctx, gen.CreateUnsubscribeTokenParams{
 		Token:        token,
 		SubscriberID: sub.ID,
+		Scope:        "digest",
 	}); err != nil {
 		return "", fmt.Errorf("digest: persist token: %w", err)
 	}

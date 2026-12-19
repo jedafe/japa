@@ -44,7 +44,11 @@ SELECT id FROM ai_personas WHERE status = 'active';
 -- Lives here rather than in the personas store so participation does not
 -- import the personas package (dependency-cycle guard — gen is a leaf).
 SELECT ap.id, ap.user_id, ap.profile_id, ap.disclosure_mode,
-       ap.autonomy_mode, COALESCE(ap.voice_prompt, pv.voice_prompt) AS voice_prompt,
+       -- Three-operand COALESCE: both sources are nullable and the scan
+       -- target is a plain string — without the '' leg a voiceless persona
+       -- scans NULL and the task dies before the Go-side empty-means-unset
+       -- handling ever runs (staging/prod persona:run_activity failures).
+       ap.autonomy_mode, COALESCE(ap.voice_prompt, pv.voice_prompt, '') AS voice_prompt,
        ap.activity_policy, ap.status, ap.created_by, ap.created_at, ap.updated_at,
        COALESCE(up.display_name, u.username) AS profile_name
 FROM ai_personas ap

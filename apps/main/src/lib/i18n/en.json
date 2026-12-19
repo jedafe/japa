@@ -3621,6 +3621,8 @@
 	"newsletter.unsubscribe_title": "Unsubscribe — {site}",
 	"newsletter.unsubscribed": "You have been unsubscribed",
 	"newsletter.unsubscribed_body": "You will no longer receive emails from us. You can resubscribe at any time.",
+	"newsletter.unsubscribed_digest_body": "You will no longer receive the weekly digest. You are still subscribed to newsletter campaigns — manage this anytime in your email preferences.",
+	"newsletter.unsubscribed_campaign_body": "You will no longer receive newsletter campaigns. You are still subscribed to the weekly digest — manage this anytime in your email preferences.",
 	"nextaction.dismiss": "Dismiss",
 	"nextaction.dismiss_suggestion": "Dismiss suggestion",
 	"nextaction.later": "Later",

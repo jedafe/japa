@@ -437,6 +437,7 @@ var settingsCatalog = map[string]settingMeta{
 	"appearance.logo_dark_height":    {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic height (px) of the dark-theme logo.", Public: true, Panel: "admin"},
 	"appearance.email_logo_url":      {Type: "string", DefaultValue: "/logos/japa-logo-d.png", Description: "Dark-on-light horizontal wordmark used in email headers.", Panel: "admin"},
 	"appearance.email_logo_url_dark": {Type: "string", DefaultValue: "/logos/japa-logo-w.png", Description: "White horizontal wordmark used on dark email footer/hero surfaces.", Panel: "admin"},
+	"appearance.email_postal_address": {Type: "string", DefaultValue: "", Description: "Sender postal address rendered in commercial email footers (CAN-SPAM/CASL). Empty = omitted.", Panel: "admin"},
 	"appearance.favicon_url":         {Type: "string", DefaultValue: "", Description: "URL to the platform favicon image; empty = use default favicon.svg.", Public: true, Panel: "admin"},
 	"appearance.favicon_url_dark":    {Type: "string", DefaultValue: "", Description: "URL to the platform favicon image for dark theme; falls back to favicon_url.", Public: true, Panel: "admin"},
 	// appearance.favicon_url_light removed (redundant): the base favicon_url

@@ -286,7 +286,7 @@ func (q *Queries) CreateCampaign(ctx context.Context, arg CreateCampaignParams) 
 const createConfirmToken = `-- name: CreateConfirmToken :one
 INSERT INTO newsletter_unsubscribe_tokens (token, subscriber_id, purpose) VALUES ($1, $2, 'confirm')
 
-RETURNING token, subscriber_id, created_at, purpose
+RETURNING token, subscriber_id, created_at, purpose, scope
 `
 
 type CreateConfirmTokenParams struct {
@@ -305,33 +305,36 @@ func (q *Queries) CreateConfirmToken(ctx context.Context, arg CreateConfirmToken
 		&i.SubscriberID,
 		&i.CreatedAt,
 		&i.Purpose,
+		&i.Scope,
 	)
 	return i, err
 }
 
 const createUnsubscribeToken = `-- name: CreateUnsubscribeToken :one
 
-INSERT INTO newsletter_unsubscribe_tokens (token, subscriber_id, purpose) VALUES ($1, $2, 'unsubscribe')
+INSERT INTO newsletter_unsubscribe_tokens (token, subscriber_id, purpose, scope) VALUES ($1, $2, 'unsubscribe', $3)
 
-RETURNING token, subscriber_id, created_at, purpose
+RETURNING token, subscriber_id, created_at, purpose, scope
 `
 
 type CreateUnsubscribeTokenParams struct {
 	Token        string      `json:"token"`
 	SubscriberID pgtype.UUID `json:"subscriber_id"`
+	Scope        string      `json:"scope"`
 }
 
 // =====================================================================
 // Unsubscribe tokens
 // =====================================================================
 func (q *Queries) CreateUnsubscribeToken(ctx context.Context, arg CreateUnsubscribeTokenParams) (NewsletterUnsubscribeToken, error) {
-	row := q.db.QueryRow(ctx, createUnsubscribeToken, arg.Token, arg.SubscriberID)
+	row := q.db.QueryRow(ctx, createUnsubscribeToken, arg.Token, arg.SubscriberID, arg.Scope)
 	var i NewsletterUnsubscribeToken
 	err := row.Scan(
 		&i.Token,
 		&i.SubscriberID,
 		&i.CreatedAt,
 		&i.Purpose,
+		&i.Scope,
 	)
 	return i, err
 }
@@ -372,7 +375,7 @@ func (q *Queries) DeleteUnsubscribeToken(ctx context.Context, token string) erro
 }
 
 const getConfirmToken = `-- name: GetConfirmToken :one
-SELECT token, subscriber_id, created_at, purpose FROM newsletter_unsubscribe_tokens
+SELECT token, subscriber_id, created_at, purpose, scope FROM newsletter_unsubscribe_tokens
 WHERE token = $1 AND purpose = 'confirm'
  AND created_at >= now() - interval '7 days'
 `
@@ -390,6 +393,7 @@ func (q *Queries) GetConfirmToken(ctx context.Context, token string) (Newsletter
 		&i.SubscriberID,
 		&i.CreatedAt,
 		&i.Purpose,
+		&i.Scope,
 	)
 	return i, err
 }
@@ -560,7 +564,7 @@ func (q *Queries) GetSubscriberByUserID(ctx context.Context, userID pgtype.UUID)
 }
 
 const getUnsubscribeToken = `-- name: GetUnsubscribeToken :one
-SELECT token, subscriber_id, created_at, purpose FROM newsletter_unsubscribe_tokens
+SELECT token, subscriber_id, created_at, purpose, scope FROM newsletter_unsubscribe_tokens
 WHERE token = $1 AND purpose = 'unsubscribe'
 `
 
@@ -572,6 +576,7 @@ func (q *Queries) GetUnsubscribeToken(ctx context.Context, token string) (Newsle
 		&i.SubscriberID,
 		&i.CreatedAt,
 		&i.Purpose,
+		&i.Scope,
 	)
 	return i, err
 }
@@ -652,7 +657,15 @@ ON CONFLICT (email) DO UPDATE SET
                THEN newsletter_subscribers.status ELSE 'subscribed' END,
  unsubscribed_at = CASE WHEN newsletter_subscribers.status IN ('bounced', 'complained')
                         THEN newsletter_subscribers.unsubscribed_at ELSE NULL END,
- subscribed_at = now()
+ subscribed_at = now(),
+ -- Scoped one-click unsubscribes (migration 001356) can silently turn both
+ -- stream flags off; a fresh explicit signup with zero enabled streams is
+ -- never the intent, so a both-off row resets to the full subscription.
+ -- Deliberate single-stream opt-outs (exactly one flag false) survive.
+ digest_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.digest_enabled END,
+ campaign_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.campaign_enabled END
 RETURNING id, email, user_id, status, created_at, digest_enabled, campaign_enabled, subscribed_at, unsubscribed_at, source
 `
 
@@ -692,7 +705,12 @@ ON CONFLICT (email) DO UPDATE SET
  unsubscribed_at = CASE WHEN newsletter_subscribers.status IN ('bounced', 'complained', 'subscribed')
                         THEN newsletter_subscribers.unsubscribed_at ELSE NULL END,
  subscribed_at = CASE WHEN newsletter_subscribers.status IN ('bounced', 'complained', 'subscribed')
-                      THEN newsletter_subscribers.subscribed_at ELSE now() END
+                      THEN newsletter_subscribers.subscribed_at ELSE now() END,
+ -- Same both-off reset as Subscribe (migration 001356).
+ digest_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.digest_enabled END,
+ campaign_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.campaign_enabled END
 RETURNING id, email, user_id, status, created_at, digest_enabled, campaign_enabled, subscribed_at, unsubscribed_at, source
 `
 
@@ -745,6 +763,53 @@ RETURNING id, email, user_id, status, created_at, digest_enabled, campaign_enabl
 
 func (q *Queries) UnsubscribeByID(ctx context.Context, id pgtype.UUID) (NewsletterSubscriber, error) {
 	row := q.db.QueryRow(ctx, unsubscribeByID, id)
+	var i NewsletterSubscriber
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.UserID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.DigestEnabled,
+		&i.CampaignEnabled,
+		&i.SubscribedAt,
+		&i.UnsubscribedAt,
+		&i.Source,
+	)
+	return i, err
+}
+
+const unsubscribeScopedByID = `-- name: UnsubscribeScopedByID :one
+UPDATE newsletter_subscribers
+SET digest_enabled = digest_enabled AND $1 <> 'digest',
+    campaign_enabled = campaign_enabled AND $1 <> 'campaign',
+    status = CASE
+      WHEN $1 = 'all' THEN 'unsubscribed'
+      WHEN NOT (digest_enabled AND $1 <> 'digest')
+       AND NOT (campaign_enabled AND $1 <> 'campaign') THEN 'unsubscribed'
+      ELSE status END,
+    unsubscribed_at = CASE
+      WHEN $1 = 'all' THEN now()
+      WHEN NOT (digest_enabled AND $1 <> 'digest')
+       AND NOT (campaign_enabled AND $1 <> 'campaign') THEN now()
+      ELSE unsubscribed_at END
+WHERE id = $2
+RETURNING id, email, user_id, status, created_at, digest_enabled, campaign_enabled, subscribed_at, unsubscribed_at, source
+`
+
+type UnsubscribeScopedByIDParams struct {
+	Scope interface{} `json:"scope"`
+	ID    pgtype.UUID `json:"id"`
+}
+
+// Scoped one-click redemption (migration 001356, §62): flips only the
+// token's stream flag instead of the global status. scope='all' is the
+// legacy global semantic (status flip, flags untouched). When a scoped
+// redemption leaves both flags false there is nothing left to receive, so
+// status flips to 'unsubscribed' as honest bookkeeping. All SET expressions
+// evaluate against the pre-update row, keeping the flag math consistent.
+func (q *Queries) UnsubscribeScopedByID(ctx context.Context, arg UnsubscribeScopedByIDParams) (NewsletterSubscriber, error) {
+	row := q.db.QueryRow(ctx, unsubscribeScopedByID, arg.Scope, arg.ID)
 	var i NewsletterSubscriber
 	err := row.Scan(
 		&i.ID,

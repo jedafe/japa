@@ -966,6 +966,18 @@ func (s *Service) resolveLogoVariant(ctx context.Context, baseURL string, keys [
 	return email.ResolveLogoVariant(ctx, baseURL, keys, fallbackPath, lookup)
 }
 
+// resolvePostalAddress reads the operator-configured sender postal
+// address rendered as {{.PostalAddress}} in the edition footer
+// (CAN-SPAM/CASL commercial-mail requirement). Empty when unset — the
+// template guards with {{if .PostalAddress}}.
+func (s *Service) resolvePostalAddress(ctx context.Context) string {
+	if s.settings == nil {
+		return ""
+	}
+
+	return s.settings.GetStringOr(ctx, "appearance.email_postal_address", "")
+}
+
 // renderEditionEmail renders the edition content into subject + body.
 // The §84 section HTML goes through the seeded `community_digest`
 // email_templates row ({{.DigestContent}}) so the branded shell — logo
@@ -995,6 +1007,7 @@ func (s *Service) renderEditionEmail(ctx context.Context, content []byte, baseUR
 			"LogoURL":       logoURL,
 			"LogoDarkURL":   logoDarkURL,
 			"CadenceLabel":  cadenceLabel,
+			"PostalAddress": s.resolvePostalAddress(ctx),
 		}
 
 		if t, err := template.New("community_digest").Parse(tmpl.HtmlBody); err == nil {

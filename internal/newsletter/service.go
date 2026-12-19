@@ -718,34 +718,52 @@ func (s *Service) Unsubscribe(ctx context.Context, email string) error {
 	)
 }
 
-// UnsubscribeByToken unsubscribes a subscriber via a one-click unsubscribe
-// token. The token is single-use: it is deleted after a successful
-// unsubscribe. The UnsubscribeByID query is a :one returning the updated
-// row, so a platform mismatch (token belongs to a different platform's
-// subscriber) yields a "no rows" error rather than a silent no-op (§62).
-func (s *Service) UnsubscribeByToken(ctx context.Context, token string) error {
+// UnsubscribeResult reports what a one-click redemption actually changed so
+// the API response (and the confirmation page) can tell the subscriber the
+// truth: a scoped click stops one stream, not the whole newsletter (§62).
+type UnsubscribeResult struct {
+	// Scope is the token's stream scope: 'digest', 'campaign', or 'all'.
+	Scope string
+	// FullyUnsubscribed is true when the master status flipped to
+	// 'unsubscribed' — either a scope='all' redemption or a scoped one that
+	// left both stream flags false (nothing left to receive).
+	FullyUnsubscribed bool
+}
+
+// UnsubscribeByToken redeems a one-click unsubscribe token. The token is
+// single-use: it is deleted after a successful redemption. Redemption is
+// scope-aware (migration 001356): tokens minted by digest sends flip only
+// digest_enabled, campaign tokens flip only campaign_enabled, and the
+// legacy 'all' scope keeps the pre-change global status flip. When a scoped
+// redemption leaves both stream flags false the query flips status to
+// 'unsubscribed' as honest bookkeeping — there is nothing left to receive.
+func (s *Service) UnsubscribeByToken(ctx context.Context, token string) (UnsubscribeResult, error) {
 	// Writer-pool read — a token minted seconds ago (send → immediate
 	// click) must not 404 under replica lag.
 	tokenRow, err := s.writeQueries.GetUnsubscribeToken(ctx, token)
 	if err != nil {
-		return fmt.Errorf("newsletter: get unsubscribe token: %w", err)
+		return UnsubscribeResult{}, fmt.Errorf("newsletter: get unsubscribe token: %w", err)
 	}
 
-	if _, err := s.writeQueries.UnsubscribeByID(ctx,
-
-		tokenRow.SubscriberID,
-	); err != nil {
-		return fmt.Errorf("newsletter: unsubscribe by id (platform mismatch or not found): %w", err)
+	updated, err := s.writeQueries.UnsubscribeScopedByID(ctx, gen.UnsubscribeScopedByIDParams{
+		Scope: tokenRow.Scope,
+		ID:    tokenRow.SubscriberID,
+	})
+	if err != nil {
+		return UnsubscribeResult{}, fmt.Errorf("newsletter: scoped unsubscribe by id (platform mismatch or not found): %w", err)
 	}
 
 	// Delete the token to enforce single-use semantics. A failure here means
 	// the token could be reused — return the error so the caller can retry
 	// or alert, rather than silently leaving the token valid.
 	if err := s.writeQueries.DeleteUnsubscribeToken(ctx, token); err != nil {
-		return fmt.Errorf("newsletter: delete unsubscribe token (single-use): %w", err)
+		return UnsubscribeResult{}, fmt.Errorf("newsletter: delete unsubscribe token (single-use): %w", err)
 	}
 
-	return nil
+	return UnsubscribeResult{
+		Scope:             tokenRow.Scope,
+		FullyUnsubscribed: updated.Status == StatusUnsubscribed,
+	}, nil
 }
 
 // GetPreferences returns a subscriber's preferences.
@@ -835,8 +853,10 @@ func GenerateUnsubscribeToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// CreateUnsubscribeToken creates a one-click unsubscribe token for a subscriber.
-func (s *Service) CreateUnsubscribeToken(ctx context.Context, subscriberID pgtype.UUID) (string, error) {
+// CreateUnsubscribeToken creates a one-click unsubscribe token for a subscriber,
+// stamped with the mailing stream's scope ('digest', 'campaign', or 'all') so
+// redemption flips only that stream's flag (migration 001356, §62).
+func (s *Service) CreateUnsubscribeToken(ctx context.Context, subscriberID pgtype.UUID, scope string) (string, error) {
 	token, err := GenerateUnsubscribeToken()
 	if err != nil {
 		return "", err
@@ -845,6 +865,7 @@ func (s *Service) CreateUnsubscribeToken(ctx context.Context, subscriberID pgtyp
 	_, err = s.writeQueries.CreateUnsubscribeToken(ctx, gen.CreateUnsubscribeTokenParams{
 		Token:        token,
 		SubscriberID: subscriberID,
+		Scope:        scope,
 	})
 	if err != nil {
 		return "", fmt.Errorf("newsletter: create unsubscribe token: %w", err)

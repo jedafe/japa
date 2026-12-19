@@ -30,7 +30,15 @@ ON CONFLICT (email) DO UPDATE SET
                THEN newsletter_subscribers.status ELSE 'subscribed' END,
  unsubscribed_at = CASE WHEN newsletter_subscribers.status IN ('bounced', 'complained')
                         THEN newsletter_subscribers.unsubscribed_at ELSE NULL END,
- subscribed_at = now()
+ subscribed_at = now(),
+ -- Scoped one-click unsubscribes (migration 001356) can silently turn both
+ -- stream flags off; a fresh explicit signup with zero enabled streams is
+ -- never the intent, so a both-off row resets to the full subscription.
+ -- Deliberate single-stream opt-outs (exactly one flag false) survive.
+ digest_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.digest_enabled END,
+ campaign_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.campaign_enabled END
 RETURNING *;
 
 -- Double opt-in variant (newsletter.double_opt_in, migration 001170): new
@@ -47,7 +55,12 @@ ON CONFLICT (email) DO UPDATE SET
  unsubscribed_at = CASE WHEN newsletter_subscribers.status IN ('bounced', 'complained', 'subscribed')
                         THEN newsletter_subscribers.unsubscribed_at ELSE NULL END,
  subscribed_at = CASE WHEN newsletter_subscribers.status IN ('bounced', 'complained', 'subscribed')
-                      THEN newsletter_subscribers.subscribed_at ELSE now() END
+                      THEN newsletter_subscribers.subscribed_at ELSE now() END,
+ -- Same both-off reset as Subscribe (migration 001356).
+ digest_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.digest_enabled END,
+ campaign_enabled = CASE WHEN NOT newsletter_subscribers.digest_enabled AND NOT newsletter_subscribers.campaign_enabled
+                       THEN TRUE ELSE newsletter_subscribers.campaign_enabled END
 RETURNING *;
 
 -- name: ConfirmSubscriber :one
@@ -64,6 +77,29 @@ WHERE lower(email) = lower(@email);
 -- name: UnsubscribeByID :one
 UPDATE newsletter_subscribers
 SET status = 'unsubscribed', unsubscribed_at = now()
+WHERE id = @id
+RETURNING *;
+
+-- Scoped one-click redemption (migration 001356, §62): flips only the
+-- token's stream flag instead of the global status. scope='all' is the
+-- legacy global semantic (status flip, flags untouched). When a scoped
+-- redemption leaves both flags false there is nothing left to receive, so
+-- status flips to 'unsubscribed' as honest bookkeeping. All SET expressions
+-- evaluate against the pre-update row, keeping the flag math consistent.
+-- name: UnsubscribeScopedByID :one
+UPDATE newsletter_subscribers
+SET digest_enabled = digest_enabled AND @scope <> 'digest',
+    campaign_enabled = campaign_enabled AND @scope <> 'campaign',
+    status = CASE
+      WHEN @scope = 'all' THEN 'unsubscribed'
+      WHEN NOT (digest_enabled AND @scope <> 'digest')
+       AND NOT (campaign_enabled AND @scope <> 'campaign') THEN 'unsubscribed'
+      ELSE status END,
+    unsubscribed_at = CASE
+      WHEN @scope = 'all' THEN now()
+      WHEN NOT (digest_enabled AND @scope <> 'digest')
+       AND NOT (campaign_enabled AND @scope <> 'campaign') THEN now()
+      ELSE unsubscribed_at END
 WHERE id = @id
 RETURNING *;
 
@@ -90,7 +126,7 @@ WHERE lower(email) = lower(@email);
 -- =====================================================================
 
 -- name: CreateUnsubscribeToken :one
-INSERT INTO newsletter_unsubscribe_tokens (token, subscriber_id, purpose) VALUES (@token, @subscriber_id, 'unsubscribe')
+INSERT INTO newsletter_unsubscribe_tokens (token, subscriber_id, purpose, scope) VALUES (@token, @subscriber_id, 'unsubscribe', @scope)
 
 RETURNING *;
 

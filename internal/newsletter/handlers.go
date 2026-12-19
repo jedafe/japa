@@ -986,7 +986,8 @@ func (h *Handlers) HandleUnsubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if token != "" {
-		if err := h.Service.UnsubscribeByToken(r.Context(), token); err != nil {
+		result, err := h.Service.UnsubscribeByToken(r.Context(), token)
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				errpkg.WriteError(w, http.StatusNotFound, "invalid_token", "Invalid or already-used unsubscribe token")
 				return
@@ -996,7 +997,14 @@ func (h *Handlers) HandleUnsubscribe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]bool{"unsubscribed": true}})
+		// Scope-aware redemption (migration 001356): report what actually
+		// changed so clients render truthful confirmation copy — a digest
+		// one-click must not claim the subscriber stopped all email.
+		errpkg.WriteJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+			"unsubscribed":       true,
+			"scope":              result.Scope,
+			"fully_unsubscribed": result.FullyUnsubscribed,
+		}})
 
 		return
 	}

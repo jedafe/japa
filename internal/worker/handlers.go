@@ -548,7 +548,10 @@ func resolveBaseURL(ctx context.Context) string {
 // rather than dropped, but the failure is visible in logs.
 // // Ref: japaconnect-engineering/sections/62-newsletter-digest.md
 // //	japaconnect-engineering/adr/ADR-080-newsletter-digest.md.
-func newsletterUnsubscribeLink(ctx context.Context, base, apiBase, recipient string) (string, map[string]string) {
+// scope stamps the token with the stream that is mailing the recipient
+// ('campaign' or 'digest') so one-click redemption flips only that stream's
+// flag instead of the global subscription (migration 001356, §62).
+func newsletterUnsubscribeLink(ctx context.Context, base, apiBase, recipient, scope string) (string, map[string]string) {
 	if dbPool == nil {
 		return "", nil
 	}
@@ -584,6 +587,7 @@ func newsletterUnsubscribeLink(ctx context.Context, base, apiBase, recipient str
 	if _, err := q.CreateUnsubscribeToken(ctx, gen.CreateUnsubscribeTokenParams{
 		Token:        token,
 		SubscriberID: sub.ID,
+		Scope:        scope,
 	}); err != nil {
 		slog.Warn("newsletter: persist unsubscribe token failed", "error", err)
 		return "", nil
@@ -660,6 +664,25 @@ func resolveEmailLogoVariant(ctx context.Context, siteBase string, keys []string
 	}
 
 	return email.ResolveLogoVariant(ctx, siteBase, keys, fallbackPath, lookup)
+}
+
+// resolveEmailPostalAddress reads the operator-configured sender postal
+// address rendered in commercial email footers as {{.PostalAddress}}
+// (CAN-SPAM/CASL require a physical postal address on commercial mail).
+// Empty when unset — templates guard with {{if .PostalAddress}} so the
+// footer omits the line entirely rather than rendering a dangling label.
+// // Ref: conventions/system-settings-catalog.md (appearance.email_postal_address).
+func resolveEmailPostalAddress(ctx context.Context) string {
+	if dbPool == nil {
+		return ""
+	}
+
+	value, ok := email.JSONSettingLookup(gen.New(dbPool.Reader).GetSettingValue)(ctx, "appearance.email_postal_address")
+	if !ok {
+		return ""
+	}
+
+	return value
 }
 
 // newsletterGenerateUnsubscribeToken generates a 32-byte hex token for
@@ -1960,6 +1983,9 @@ func ensureEmailTemplateDataDefaults(ctx context.Context, payload *emailSendPayl
 	setIfMissing("support_url", strings.TrimRight(base, "/")+"/contact")
 	setIfMissing("logo_url", resolveEmailLogoURL(ctx, base))
 	setIfMissing("logo_dark_url", resolveEmailLogoDarkURL(ctx, base))
+	// Empty setting → key never injected → {{if .PostalAddress}} drops the
+	// line entirely (setIfMissing skips empty values).
+	setIfMissing("postal_address", resolveEmailPostalAddress(ctx))
 
 	// Producers pass in-app deep links ("/me/tips", "/tracks/{slug}") as
 	// link values — correct for the notification bell, but a relative href
@@ -4722,7 +4748,7 @@ func sendNewsletterPage(ctx context.Context, writer *gen.Queries, campaignID pgt
 
 	for _, r := range recipients {
 		// Generate a per-recipient one-click unsubscribe token + headers.
-		unsubURL, headers := newsletterUnsubscribeLink(ctx, base, apiBase, r)
+		unsubURL, headers := newsletterUnsubscribeLink(ctx, base, apiBase, r, "campaign")
 
 		// Native open/click tracking for self-hosted MTA transport
 		// (§62) — injected BEFORE the unsubscribe footer so the
@@ -5039,7 +5065,7 @@ func sendDigestToUser(ctx context.Context, r digestRecipient, period string, tmp
 	// and must carry List-Unsubscribe headers. The HTML <a> footer only
 	// applies to HTML bodies; a plain-text template override gets a bare
 	// URL line instead.
-	unsubURL, unsubHeaders := newsletterUnsubscribeLink(ctx, siteBase, newsletterAPIBase(siteBase), email)
+	unsubURL, unsubHeaders := newsletterUnsubscribeLink(ctx, siteBase, newsletterAPIBase(siteBase), email, "digest")
 	if unsubURL != "" {
 		if isHTML {
 			htmlBody = appendUnsubscribeLink(htmlBody, unsubURL)
@@ -6106,7 +6132,7 @@ func HandleNewsletterDigest(ctx context.Context, t *asynq.Task) error {
 			// Generate a per-recipient one-click unsubscribe token +
 			// headers (§62 Compliance, ADR-080 §4) and send via the
 			// marketing-category provider (ADR-015/ADR-080).
-			unsubURL, headers := newsletterUnsubscribeLink(ctx, digestBase, digestAPIBase, recipient)
+			unsubURL, headers := newsletterUnsubscribeLink(ctx, digestBase, digestAPIBase, recipient, "digest")
 			htmlBody := body
 			plain := digestTextBody
 

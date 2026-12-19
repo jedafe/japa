@@ -8,7 +8,7 @@
 
 	let { data }: { data: PageData } = $props();
 
-	let unsubResult = $state<{ ok?: boolean; error?: string } | null>(null);
+	let unsubResult = $state<{ ok?: boolean; error?: string; scope?: string; fullyUnsubscribed?: boolean } | null>(null);
 	let submitting = $state(false);
 
 	// Auto-submit if token is present in the URL (one-click unsubscribe).
@@ -25,7 +25,13 @@
 				{t('newsletter.unsubscribed', 'You have been unsubscribed')}
 			</h1>
 			<p class="mt-2 text-sm text-[var(--color-muted)]">
-				{t('newsletter.unsubscribed_body', 'You will no longer receive emails from us. You can resubscribe at any time.')}
+				{#if unsubResult.fullyUnsubscribed === false && unsubResult.scope === 'digest'}
+					{t('newsletter.unsubscribed_digest_body', 'You will no longer receive the weekly digest. You are still subscribed to newsletter campaigns — manage this anytime in your email preferences.')}
+				{:else if unsubResult.fullyUnsubscribed === false && unsubResult.scope === 'campaign'}
+					{t('newsletter.unsubscribed_campaign_body', 'You will no longer receive newsletter campaigns. You are still subscribed to the weekly digest — manage this anytime in your email preferences.')}
+				{:else}
+					{t('newsletter.unsubscribed_body', 'You will no longer receive emails from us. You can resubscribe at any time.')}
+				{/if}
 			</p>
 			<a href="/" class="mt-4 inline-block text-sm text-[var(--color-primary-text)] hover:underline">
 				{t('common.back_home', 'Back to home')}

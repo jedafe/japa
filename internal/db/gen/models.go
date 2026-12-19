@@ -3301,6 +3301,7 @@ type NewsletterUnsubscribeToken struct {
 	SubscriberID pgtype.UUID        `json:"subscriber_id"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	Purpose      string             `json:"purpose"`
+	Scope        string             `json:"scope"`
 }
 
 type NextActionRule struct {
