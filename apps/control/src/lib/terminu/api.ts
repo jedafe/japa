@@ -36,7 +36,11 @@ async function terminuFetch<T>(
 			return { ok: false, status: res.status, error: message };
 		}
 		if (res.status === 204) return { ok: true, data: undefined as T };
-		return { ok: true, data: (await res.json()) as T };
+		// Terminu envelopes every success response uniformly: {"data": ...}
+		// — unwrap here so callers see the payload, never the envelope.
+		const body = await res.json();
+		const payload = body && typeof body === 'object' && 'data' in body ? (body as { data: T }).data : (body as T);
+		return { ok: true, data: payload };
 	} catch (e) {
 		return {
 			ok: false,
