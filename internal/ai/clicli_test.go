@@ -788,13 +788,28 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 	if st, err := os.Stat(convDir); err != nil || !st.IsDir() {
 		t.Errorf("conversation workspace must exist at %q: %v", convDir, err)
 	}
-	// The prompt file must have been cleaned up after the turn.
+	// Prompt files must be cleaned up after the turn — the dir may hold only
+	// the seeded orientation files and the knowledge symlink.
 	if entries, _ := os.ReadDir(convDir); len(entries) != 0 {
-		names := []string{}
+		allowed := map[string]bool{"CLAUDE.md": true, "AGENTS.md": true, "knowledge": true}
 		for _, e := range entries {
-			names = append(names, e.Name())
+			if !allowed[e.Name()] {
+				t.Errorf("unexpected artifact in conv dir: %q — prompt files must be cleaned up", e.Name())
+			}
 		}
-		t.Errorf("prompt file must be cleaned up — conv dir holds %v", names)
+	}
+	// Grounding artifacts: orientation files + knowledge symlink.
+	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
+		if _, err := os.Stat(filepath.Join(convDir, name)); err != nil {
+			t.Errorf("orientation %s must seed the conv dir: %v", name, err)
+		}
+	}
+	knowledgeLink := filepath.Join(convDir, "knowledge")
+	linkTarget, err := os.Readlink(knowledgeLink)
+	if err != nil {
+		t.Errorf("knowledge symlink must exist in conv dir: %v", err)
+	} else if linkTarget != filepath.Join(ws, "knowledge") {
+		t.Errorf("knowledge symlink target = %q, want workspace knowledge root", linkTarget)
 	}
 
 	// Link persisted — discovered session id from the fake ls listing.

@@ -577,6 +577,17 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		if err := os.MkdirAll(workDir, 0o755); err != nil {
 			return ChatWithToolsResponse{}, fmt.Errorf("ai: devin conversation workspace %q: %w", workDir, err)
 		}
+		// Devin turns cwd here rather than the workspace root — the
+		// orientation files are the only reliable grounding channel, and
+		// the knowledge symlink makes their relative `knowledge/` paths
+		// resolve identically in every cwd (root or conv subdir). A
+		// dangling symlink (sync disabled) is harmless — reads fail and
+		// the agent degrades to the ungrounded posture honestly.
+		SeedCliWorkspaceOrientation(workDir)
+		knowledgeLink := filepath.Join(workDir, "knowledge")
+		if _, err := os.Lstat(knowledgeLink); os.IsNotExist(err) {
+			_ = os.Symlink(filepath.Join(base, "knowledge"), knowledgeLink)
+		}
 	}
 
 	// --- Conversation turn serialization: cli chains are shared vendor-side

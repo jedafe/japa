@@ -1,0 +1,190 @@
+package ai
+
+// CLI-agent workspace knowledge grounding (spec 2026-12-21-multi §10): the
+// subscription agents are excellent grep-driven readers but arrive knowing
+// nothing about japa.to internals — the workspace is the controlled root
+// they all share, so the platform materializes a curated knowledge tree
+// into it: the JEOS spec corpus + engineering docs, plus orientation files
+// teaching the agent how to navigate them. Without this the agent writes
+// plausible-sounding but shallow-or-wrong internals content; with it the
+// authoritative specs are one grep away inside the sandboxed workspace.
+
+import (
+	"context"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+)
+
+// knowledgeCorpusDirs are the repo-relative trees synced into the workspace
+// knowledge root. The specs are the authoritative feature knowledge; the
+// docs are the operator-facing engineering reference. Both are small
+// (measured 7.8M + 5.1M) and text-only — agents read selectively.
+var knowledgeCorpusDirs = []string{".jeos", "docs"}
+
+// SyncCliKnowledge materializes the knowledge tree into
+// <workspace>/knowledge/. srcDir is the repo checkout the corpus is read
+// from; empty srcDir disables the sync honestly (container deployments
+// without the repo mounted run ungrounded by explicit operator choice).
+// Stale files under knowledge/ are pruned so spec deletions propagate.
+// Best-effort per file — a partial tree still grounds; failures are logged.
+func SyncCliKnowledge(_ context.Context, srcDir, workspaceDir string) {
+	if srcDir == "" || workspaceDir == "" {
+		return
+	}
+	knowledgeRoot := filepath.Join(workspaceDir, "knowledge")
+
+	synced := map[string]bool{}
+	copied := 0
+	for _, corpus := range knowledgeCorpusDirs {
+		src := filepath.Join(srcDir, corpus)
+		if st, err := os.Stat(src); err != nil || !st.IsDir() {
+			slog.Warn("ai: cli knowledge corpus missing — ungrounded slice", "src", src)
+			continue
+		}
+		dst := filepath.Join(knowledgeRoot, corpus)
+		err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			rel, err := filepath.Rel(src, path)
+			if err != nil || rel == "." {
+				return nil
+			}
+			// VCS metadata never crosses — the submodule .git pointer file
+			// and any nested .git trees are host-local noise to the agent.
+			if d.IsDir() && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			if d.Name() == ".git" {
+				return nil
+			}
+			target := filepath.Join(dst, rel)
+			if d.IsDir() {
+				if err := os.MkdirAll(target, 0o755); err != nil {
+					return nil
+				}
+				synced[target] = true
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if copyFileAtomic(path, target) == nil {
+				copied++
+			}
+			synced[target] = true
+			return nil
+		})
+		if err != nil {
+			slog.Warn("ai: cli knowledge sync walk failed", "corpus", corpus, "error", err)
+		}
+	}
+
+	// Prune anything under knowledge/ the sync no longer owns — spec
+	// reorganizations must not leave stale authoritative-looking files.
+	_ = filepath.WalkDir(knowledgeRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == knowledgeRoot {
+			return nil
+		}
+		if !synced[path] && !d.IsDir() {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+	// Empty pruned directories collapse bottom-up.
+	_ = filepath.WalkDir(knowledgeRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || path == knowledgeRoot {
+			return nil
+		}
+		if entries, _ := os.ReadDir(path); len(entries) == 0 {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+
+	if copied > 0 {
+		slog.Info("ai: cli workspace knowledge synced", "files", copied, "root", knowledgeRoot)
+	}
+}
+
+// copyFileAtomic copies one file, writing through a temp sibling so a
+// crash mid-sync never leaves a truncated authoritative-looking file.
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Skip-no-op optimization: identical content keeps the existing file
+	// (mtime stability for any watcher-driven agent behavior).
+	if sameFileContent(src, dst) {
+		_ = os.Remove(tmp)
+		return nil
+	}
+	return os.Rename(tmp, dst)
+}
+
+func sameFileContent(a, b string) bool {
+	ba, err1 := os.ReadFile(a)
+	bb, err2 := os.ReadFile(b)
+	return err1 == nil && err2 == nil && len(ba) == len(bb) && string(ba) == string(bb)
+}
+
+// cliWorkspaceOrientation is the CLAUDE.md/AGENTS.md content seeded into
+// the workspace root (auto-read by claude/codex, whose cwd is the root)
+// and into each devin per-conversation dir at creation. It is the map, not
+// the territory: agents grep the corpus on demand rather than holding it
+// in context. Kept deliberately compact — it is auto-context on every turn.
+const cliWorkspaceOrientation = `# JapaConnect agent workspace
+
+You are the JapaConnect platform's publishing agent, running headless as a
+subscription-backed CLI provider. Ground yourself before writing:
+
+- ` + "`knowledge/.jeos/`" + ` — the authoritative engineering corpus: feature specs
+  (sections/), architecture decisions (adr/), catalogs (conventions/),
+  operational rules (AGENTS.md inside it). Grep it; never write about
+  platform internals from memory.
+- ` + "`knowledge/docs/`" + ` — operator-facing engineering documentation.
+- Live platform data (existing published content, reference data) comes
+  through the japaconnect MCP tools — research what already exists before
+  creating anything.
+
+Editorial truthfulness rules from the publishing plugin apply to everything
+you draft: high-stakes content must be grounded in these materials or
+sources you fetch — never in training-data memory.
+`
+
+// SeedCliWorkspaceOrientation writes the orientation files into dir —
+// idempotent, cheap (they rarely change), and the only reliable channel for
+// devin conversation turns whose cwd is the per-conversation subdir.
+func SeedCliWorkspaceOrientation(dir string) {
+	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
+		path := filepath.Join(dir, name)
+		if existing, err := os.ReadFile(path); err == nil && string(existing) == cliWorkspaceOrientation {
+			continue
+		}
+		if err := os.WriteFile(path, []byte(cliWorkspaceOrientation), 0o644); err != nil {
+			slog.Debug("ai: orientation seed failed", "path", path, "error", err)
+		}
+	}
+}

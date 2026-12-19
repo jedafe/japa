@@ -205,3 +205,17 @@ history rather than erroring.
 - claude/codex file-based purge assumes their documented transcript layouts;
   unverifiable before first login on a host — worst case a silent no-op,
   never a wrong delete
+
+## Workspace knowledge grounding
+
+The cli agents arrive with zero japa.to internals knowledge — left
+ungrounded, feature guides come out plausible-sounding but shallow or
+wrong. The platform syncs the authoritative corpus into the agent
+workspace at API startup: `.jeos/` + `docs/` → `<workspace>/knowledge/`,
+with orientation files (CLAUDE.md/AGENTS.md) teaching agents to grep it.
+
+Set `agent.cli.knowledge_source_dir` to the repo checkout path on the API
+host (dev VPS: `/home/japa/japaconnect`). Empty disables grounding —
+the correct state for container deployments without the repo mounted
+unless the image bakes or volume-mounts a checkout. Re-sync happens per
+API boot; spec changes land in the workspace on restart.

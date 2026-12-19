@@ -4165,6 +4165,20 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		TurnLock: ai.NewCliTurnLockAdapter(vkClient.Redis()),
 	})
 
+	// Workspace knowledge grounding: sync the spec corpus + docs into the
+	// agent workspace and seed the orientation files. Background — boot
+	// never blocks on corpus size; the first turn after startup may race a
+	// large initial sync, which degrades to the pre-grounding posture
+	// honestly rather than failing.
+	{
+		wsDir := settingsService.GetStringOr(context.Background(), "agent.cli.workspace_dir", "/var/lib/japaconnect/agent-workspace")
+		srcDir := settingsService.GetStringOr(context.Background(), "agent.cli.knowledge_source_dir", "")
+		if srcDir != "" {
+			go ai.SyncCliKnowledge(context.Background(), srcDir, wsDir)
+		}
+		ai.SeedCliWorkspaceOrientation(wsDir)
+	}
+
 	// emailFallback bridges the concrete *SMTPProvider and the EmailProvider
 	// interface the loader/setter take: a typed-nil *SMTPProvider inside an
 	// interface is non-nil, which would register a nil-receiver provider and
