@@ -4177,6 +4177,9 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			go ai.SyncCliKnowledge(context.Background(), srcDir, wsDir)
 		}
 		ai.SeedCliWorkspaceOrientation(wsDir)
+		// Crash-leaked one-shot scratch dirs are definitionally dead at
+		// boot — purge their vendor sessions and remove them.
+		ai.SweepCliScratchDirs(context.Background())
 	}
 
 	// emailFallback bridges the concrete *SMTPProvider and the EmailProvider

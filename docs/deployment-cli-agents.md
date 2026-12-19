@@ -190,9 +190,21 @@ session transcript database.
 its vendor transcripts: `devin rm` per chain id, claude/codex transcript
 files by exact-id match — targeted strictly by the ids the platform itself
 created, so interactive sessions on the same vendor account are never
-touched. Purged chains degrade gracefully even if they disappear out from
-under a live link: the next turn restarts the chain fresh with the windowed
-history rather than erroring.
+touched. For devin the purge is enumeration-complete: cwd-scoping makes
+`devin ls` in the conversation dir the authoritative set of chains,
+catching even orphans whose link rows were never written. Purged chains
+degrade gracefully even if they disappear out from under a live link: the
+next turn restarts the chain fresh with the windowed history rather than
+erroring.
+
+**One-shot turns self-purge.** Generation and extraction turns have no
+conversation, so conversation deletion could never reach them — and devin
+print mode creates a durable vendor session for every turn, ephemeral
+flags being claude/codex-only. Each devin one-shot therefore runs in a
+per-turn scratch dir; when the turn ends its session is hard-purged and
+the dir removed. Boot-time sweeping removes scratch leftovers from
+process crashes. Without this, continuous intel extraction alone would
+accumulate ~1,400 vendor sessions per day.
 
 **What the platform does not do:**
 

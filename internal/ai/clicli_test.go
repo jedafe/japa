@@ -666,6 +666,11 @@ func writeFakeDevin(t *testing.T, dir string) string {
 # Emulates the two surface areas the continuity upgrade depends on:
 #   - argv containing "-c" flips the answer prefix to devin-cont:
 #   - the "ls --format json" subcommand emits a canned session listing
+# rm invocations are logged for purge assertions.
+if [ "$1" = "rm" ]; then
+  echo "rm $2" >> "` + dir + `/devin-rm.log"
+  exit 0
+fi
 if [ "$1" = "ls" ]; then
   echo '[{"id":"fake-devin-session","working_directory":"."}]'
   exit 0
@@ -685,6 +690,106 @@ if [ -n "$CONT" ]; then echo "devin-cont:$SNIP"; else echo "devin-ans:$SNIP"; fi
 		t.Fatal(err)
 	}
 	return path
+}
+
+// One-shot devin turns (generation/extraction) must not pile up vendor
+// sessions: the turn runs in a scratch dir, the session is purged, and the
+// dir is removed when the turn ends.
+func TestDevinOneShotScratchIsolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	resp, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload:  map[string]any{"prompt": "write a guide intro"},
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	text, _ := resp.Raw["text"].(string)
+	if !strings.HasPrefix(text, "devin-ans:") {
+		t.Errorf("one-shot text = %q", text)
+	}
+
+	// No scratch dir may survive the turn.
+	scratchLeftovers, _ := filepath.Glob(filepath.Join(ws, "scratch-*"))
+	if len(scratchLeftovers) != 0 {
+		t.Errorf("scratch dirs must be removed after the turn: %v", scratchLeftovers)
+	}
+	// The turn's session must have been purged vendor-side.
+	rmLog, _ := os.ReadFile(filepath.Join(binDir, "devin-rm.log"))
+	if !strings.Contains(string(rmLog), "rm fake-devin-session") {
+		t.Errorf("one-shot session must be purged post-turn — rm log: %q", rmLog)
+	}
+	// And no session link row may exist — one-shots have no conversation.
+	if links, _ := rt.Links.ListCliSessionLinksByConversation(context.Background(), pgtype.UUID{}); len(links) != 0 {
+		t.Errorf("one-shot turns must never write links: %d found", len(links))
+	}
+}
+
+// The concurrency gauge expire must outlive the turn ceiling — a fixed
+// short TTL kills the key mid-turn and silently undercounts the cap.
+func TestCliGaugeExpireOutlivesTurnCeiling(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	gauge := &spyGauge{}
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+		Gauge: gauge,
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	if _, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload:  map[string]any{"prompt": "hi"},
+	}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	// Default ceiling is 1800s; the expire must be ceiling + margin, not
+	// the historical fixed 10 minutes that died mid-turn.
+	if gauge.lastTTL < 1800*time.Second {
+		t.Errorf("gauge expire ttl = %v — must outlive the 1800s turn ceiling", gauge.lastTTL)
+	}
+}
+
+type spyGauge struct {
+	lastTTL time.Duration
+}
+
+func (g *spyGauge) Incr(_ context.Context, _ string) (int64, error) { return 1, nil }
+func (g *spyGauge) Decr(_ context.Context, _ string) (int64, error) { return 0, nil }
+func (g *spyGauge) Expire(_ context.Context, _ string, ttl time.Duration) error {
+	g.lastTTL = ttl
+	return nil
 }
 
 func TestCodexCliEndToEndFakeBinary(t *testing.T) {
@@ -1016,7 +1121,8 @@ func TestCleanupCliConversation(t *testing.T) {
 
 	rt := &CliCliRuntime{
 		Settings: &mapSettings{vals: map[string]string{
-			"agent.cli.workspace_dir": ws,
+			"agent.cli.workspace_dir":     ws,
+			"agent.cli.devin_binary_path": "/nonexistent-devin",
 		}},
 		Links: &fakeLinks{},
 	}
@@ -1144,10 +1250,16 @@ func TestCleanupCliConversationVendorPurge(t *testing.T) {
 	capture := filepath.Join(binDir, "rm-capture.txt")
 	// Fake devin: records rm invocations; exits non-zero for unknown ids the
 	// way the real binary does — the purge must tolerate that silently.
+	// ls emits an ORPHAN chain the platform never linked — the enumeration
+	// purge must reach it because cwd-scoping makes the dir authoritative.
 	script := `#!/bin/bash
 if [ "$1" = "rm" ]; then
   echo "rm $2" >> "` + capture + `"
   exit 1
+fi
+if [ "$1" = "ls" ]; then
+  echo '[{"id":"orphan-chain-never-linked"},{"id":"devin-chain-id-1"}]'
+  exit 0
 fi
 echo unexpected >&2; exit 2
 `
@@ -1181,6 +1293,12 @@ echo unexpected >&2; exit 2
 	}
 
 	// Fake vendor transcript layouts in the fake HOME.
+	// The devin conversation workspace must exist for enumeration purging.
+	convDir := filepath.Join(ws, "conversations", convID)
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	claudeFile := filepath.Join(home, ".claude", "projects", "-workspace", claudeID+".jsonl")
 	codexFile := filepath.Join(home, ".codex", "sessions", "2026", "12", "19", "rollout-"+codexID+".jsonl")
 	for _, f := range []string{claudeFile, codexFile} {
@@ -1216,6 +1334,12 @@ echo unexpected >&2; exit 2
 	}
 	if strings.Contains(string(captureBytes), "cwd-chain") {
 		t.Error("the sentinel id must never reach the vendor")
+	}
+	// Orphan chains — created by turns that crashed before their link row
+	// was written — must be purged via the cwd enumeration even though no
+	// link row ever referenced them.
+	if !strings.Contains(string(captureBytes), "rm orphan-chain-never-linked") {
+		t.Errorf("orphan chain must be purged via dir enumeration: capture %q", captureBytes)
 	}
 	// Operator-interactive data untouched.
 	if _, err := os.Stat(survivor); err != nil {

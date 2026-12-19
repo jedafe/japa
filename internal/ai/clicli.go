@@ -224,6 +224,11 @@ func (a cliTurnLockAdapter) Release(ctx context.Context, key string) error {
 // (devin rm errors fast, file globs miss silently). The "cwd-chain" sentinel
 // is not a vendor id and is skipped.
 func CleanupCliConversation(ctx context.Context, conversationID string) {
+	// The cascade typically runs inside the HTTP delete handler — a client
+	// disconnecting right after their delete must not abort the purge
+	// mid-flight and leave vendor transcripts half-cleaned.
+	ctx = context.WithoutCancel(ctx)
+
 	rt := getCliCliRuntime()
 	if rt == nil {
 		return
@@ -243,6 +248,20 @@ func CleanupCliConversation(ctx context.Context, conversationID string) {
 	}
 
 	// --- vendor purge first, while rows and dirs still exist to inform it ---
+
+	// Devin chains are cwd-scoped to the conversation dir — enumerating the
+	// dir captures EVERY chain this conversation ever created, including
+	// orphans from turns that crashed before their link row was written
+	// (the link-driven purge below can only reach chains the platform
+	// knows about). Correct by construction: nothing but this
+	// conversation's chains can ever appear in its dir.
+	if convDir != "" && rt.Settings != nil {
+		if st, statErr := os.Stat(convDir); statErr == nil && st.IsDir() {
+			bin := rt.Settings.GetStringOr(ctx, "agent.cli.devin_binary_path", "devin")
+			purgeDevinSessionsInDir(ctx, bin, convDir)
+		}
+	}
+
 	if rt.Links != nil {
 		if links, err := rt.Links.ListCliSessionLinksByConversation(ctx, convUUID); err == nil {
 			for _, link := range links {
@@ -294,15 +313,90 @@ func purgeDevinSession(ctx context.Context, rt *CliCliRuntime, sessionID, convDi
 			return
 		}
 	}
+	devinRM(ctx, bin, dir, sessionID)
+}
+
+// devinRM hard-deletes one devin session by id — verified live: permanent,
+// id-keyed (cwd-independent), transcript rows cascade. Non-zero exits are
+// expected for wrong-vendor ids (kind ambiguity) — debug-level, never
+// warn-noise.
+func devinRM(ctx context.Context, bin, dir, sessionID string) {
 	rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(rmCtx, bin, "rm", sessionID, "--force")
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
-		// Non-zero exits are expected for wrong-vendor ids (kind ambiguity) —
-		// debug-level, never warn-noise.
 		slog.Debug("ai: devin session purge skipped/failed", "session", sessionID, "error", err, "out", strings.TrimSpace(string(out)))
 	}
+}
+
+// SweepCliScratchDirs removes scratch dirs leaked by one-shot devin turns
+// whose process died mid-turn (the post-turn purge never ran). Boot-time
+// only by contract: at startup no turn can be mid-flight, so a leftover
+// scratch dir is definitionally dead — its vendor sessions are purged
+// before the dir goes. Never call this once the server is serving.
+func SweepCliScratchDirs(ctx context.Context) {
+	rt := getCliCliRuntime()
+	if rt == nil || rt.Settings == nil {
+		return
+	}
+	base := rt.Settings.GetStringOr(ctx, "agent.cli.workspace_dir", "/var/lib/japaconnect/agent-workspace")
+	bin := rt.Settings.GetStringOr(ctx, "agent.cli.devin_binary_path", "devin")
+	matches, err := filepath.Glob(filepath.Join(base, "scratch-*"))
+	if err != nil {
+		return
+	}
+	for _, dir := range matches {
+		if st, statErr := os.Stat(dir); statErr != nil || !st.IsDir() {
+			continue
+		}
+		purgeDevinSessionsInDir(ctx, bin, dir)
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			slog.Warn("ai: cli scratch sweep failed", "dir", dir, "error", rmErr)
+			continue
+		}
+		slog.Info("ai: cli scratch dir swept", "dir", dir)
+	}
+}
+
+// purgeDevinSessionsInDir hard-deletes every devin session scoped to dir —
+// the complete-cleanup primitive: cwd-scoping means a directory's listing
+// is exactly the set of chains ever created in it, including orphans the
+// platform never learned the ids of.
+func purgeDevinSessionsInDir(ctx context.Context, binary, dir string) {
+	for _, id := range listDevinSessionIDs(ctx, binary, dir) {
+		devinRM(ctx, binary, dir, id)
+	}
+}
+
+// listDevinSessionIDs enumerates the chain ids scoped to dir via
+// `devin ls --format json` — a fast local query, no model usage. Every
+// failure mode degrades to nil.
+func listDevinSessionIDs(ctx context.Context, binary, dir string) []string {
+	if binary == "" || dir == "" {
+		return nil
+	}
+	lsCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(lsCtx, binary, "ls", "--format", "json")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var sessions []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out, &sessions); err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess.ID != "" {
+			ids = append(ids, sess.ID)
+		}
+	}
+	return ids
 }
 
 // purgeClaudeSessionFiles removes claude transcripts keyed by session id —
@@ -732,12 +826,21 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	params.prompt = promptForKind(p.kind, params.systemPrompt, params.prompt)
 
 	// --- Concurrency gauge: over-cap turns fail fast honestly. Per-kind
-	// because the subscriptions are independent usage windows. ---
+	// because the subscriptions are independent usage windows. The expire
+	// must OUTLIVE the turn ceiling: a fixed short TTL lets the key die
+	// mid-turn, silently undercounting concurrent load exactly when the
+	// cap matters most. turn ceiling + margin, same correct-by-construction
+	// discipline as the conversation lock; crash leaks self-heal within
+	// the same bound. ---
 	if rt.Gauge != nil && cfg.maxConcurrent > 0 {
+		timeoutSeconds := cfg.turnTimeoutSeconds
+		if timeoutSeconds <= 0 {
+			timeoutSeconds = 1800
+		}
 		key := cliGaugeKey(p.kind)
 		n, err := rt.Gauge.Incr(ctx, key)
 		if err == nil {
-			_ = rt.Gauge.Expire(ctx, key, 10*time.Minute)
+			_ = rt.Gauge.Expire(ctx, key, time.Duration(timeoutSeconds+60)*time.Second)
 			if n > int64(cfg.maxConcurrent) {
 				_, _ = rt.Gauge.Decr(ctx, key)
 				return cliRunResult{}, fmt.Errorf("ai: %s cli agent busy — %d turns already running (cap %d); retry shortly", p.kind, n-1, cfg.maxConcurrent)
@@ -746,6 +849,41 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 		}
 		// Gauge failure degrades open — the platform turn locks still bound
 		// concurrency; the cap is defense-in-depth, not a hard dependency.
+	}
+
+	// The workspace root's existence is accidental upstream (knowledge sync
+	// is optional, orientation seeding tolerates missing dirs) — guarantee
+	// it here because spawn chdir fails hard on a missing cwd.
+	if err := os.MkdirAll(cfg.workspaceDir, 0o700); err != nil {
+		return cliRunResult{}, fmt.Errorf("ai: cli workspace %q: %w", cfg.workspaceDir, err)
+	}
+
+	// Devin one-shot turns (generation/extraction): print mode creates a
+	// durable cwd-scoped session for EVERY turn — including these — and no
+	// conversation cleanup will ever reach them (they have no conversation).
+	// Left alone they accumulate without bound in the vendor store: exactly
+	// the storage pileup the hard-purge design exists to prevent. Isolate
+	// each turn in a scratch dir, then purge the session and remove the
+	// dir when the turn ends — claude/codex don't need this because their
+	// ephemeral flags are native. Concurrent turns get unique dirs, so the
+	// post-turn enumeration captures exactly this turn's session.
+	if params.noPersistence && p.kind == cliKindDevin && params.workDir == "" {
+		if scratch, serr := os.MkdirTemp(cfg.workspaceDir, "scratch-"); serr == nil {
+			SeedCliWorkspaceOrientation(scratch)
+			knowledgeLink := filepath.Join(scratch, "knowledge")
+			if _, lerr := os.Lstat(knowledgeLink); os.IsNotExist(lerr) {
+				_ = os.Symlink(filepath.Join(cfg.workspaceDir, "knowledge"), knowledgeLink)
+			}
+			params.workDir = scratch
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+				defer cancel()
+				purgeDevinSessionsInDir(cleanupCtx, cfg.binaryPath, scratch)
+				_ = os.RemoveAll(scratch)
+			}()
+		} else {
+			slog.Warn("ai: devin scratch dir creation failed — one-shot session will accumulate vendor-side", "error", serr)
+		}
 	}
 
 	// Per-conversation working directory (devin continuity): the override
@@ -986,24 +1124,11 @@ func (p *CliCliProvider) buildDevinArgv(cfg cliConfig, params cliTurnParams) ([]
 // mode degrades to "" — the caller falls back to a sentinel because the
 // link row's existence is the real continuation signal.
 func discoverDevinSessionID(ctx context.Context, binary, dir string) string {
-	if binary == "" || dir == "" {
+	ids := listDevinSessionIDs(ctx, binary, dir)
+	if len(ids) == 0 {
 		return ""
 	}
-	lsCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(lsCtx, binary, "ls", "--format", "json")
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	var sessions []struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(out, &sessions); err != nil || len(sessions) == 0 {
-		return ""
-	}
-	return sessions[0].ID
+	return ids[0]
 }
 
 // cliSessionMissingErr reports whether a turn failure is the
