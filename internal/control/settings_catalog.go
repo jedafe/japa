@@ -218,7 +218,9 @@ var settingsCatalog = map[string]settingMeta{
 	// CORS
 	"cors.allowed_origins": {Type: "csv", DefaultValue: "*", Description: "Comma-separated list of allowed CORS origins.", Panel: "control"},
 	// Control panel ops
-	"control.seed_ops": {Type: "json", DefaultValue: seedOpsDefaultJSON, Description: `JSON array of seed/enrichment ops shown on Control → Seeds; replaces the built-in catalog when non-empty. Entries: {kind,title,description,enqueueable,task_type?,command?,static?,params[]}; task_type must be in the seed-task allowlist (non-allowlisted ops are served enqueueable:false). Param types: text|number|checkbox|select (select uses options[]).`, Panel: "control"},
+	"control.seed_ops":               {Type: "json", DefaultValue: seedOpsDefaultJSON, Description: `JSON array of seed/enrichment ops shown on Control → Seeds; replaces the built-in catalog when non-empty. Entries: {kind,title,description,enqueueable,task_type?,command?,static?,params[]}; task_type must be in the seed-task allowlist (non-allowlisted ops are served enqueueable:false). Param types: text|number|checkbox|select (select uses options[]).`, Panel: "control"},
+	"control.console.terminu_origin": {Type: "string", DefaultValue: "https://shell.japa.to", Description: "Base origin of the Terminu deployment the agent console (specs/2026-12-19) talks to browser-direct for session REST + the terminal websocket. The Terminu TU_ALLOWED_ORIGINS must exact-match the control panel origin.", Panel: "control"},
+	"control.console.session_name":   {Type: "string", DefaultValue: "publisher", Description: "Name of the dedicated long-lived CLI-agent session the agent console attaches to or respawns on the Terminu host.", Panel: "control"},
 	// Federation
 	"federation.auto_optin":                  {Type: "bool", DefaultValue: "true", Description: "Auto-provision a federated identity for every new member at registration (AP actor under feature.federation; atproto account under feature.atproto). False = explicit member opt-in only. New signups only — never backfills or resurrects an opt-out.", Panel: "control"},
 	"federation.outbox_page_size":            {Type: "int", DefaultValue: "20", Description: "Items per OrderedCollectionPage on actor outbox/followers/following collections (§126). Hot-reloadable.", Panel: "control"},
@@ -427,19 +429,19 @@ var settingsCatalog = map[string]settingMeta{
 	"landing.top_destinations":       {Type: "json", DefaultValue: landingTopDestinationsDefault, Description: "Public guest-homepage top-destinations card (array of {id, slug, name, icon_url?}).", Public: true, Panel: "admin"},
 	// Appearance / branding — public so the main site can apply primary color
 	// and render the logo from the control panel settings.
-	"appearance.dark_mode_default":   {Type: "bool", DefaultValue: "false", Description: "Default theme for new visitors (false = light).", Public: true, Panel: "admin"},
-	"appearance.default_editor":      {Type: "string", DefaultValue: "block", Description: "Default editor mode for the post composer: block | wysiwyg | markdown.", Options: `[{"value":"block","label":"Block"},{"value":"wysiwyg","label":"Rich text"},{"value":"markdown","label":"Markdown"}]`, Public: true, Panel: "admin"},
-	"appearance.logo_url":            {Type: "string", DefaultValue: "", Description: "URL to the platform logo image for light theme.", Public: true, Panel: "admin"},
-	"appearance.logo_url_dark":       {Type: "string", DefaultValue: "", Description: "URL to the platform logo image for dark theme; falls back to logo_url.", Public: true, Panel: "admin"},
-	"appearance.logo_width":          {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic width (px) of the light-theme logo — emitted as the width attr for CLS.", Public: true, Panel: "admin"},
-	"appearance.logo_height":         {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic height (px) of the light-theme logo — emitted as the height attr for CLS.", Public: true, Panel: "admin"},
-	"appearance.logo_dark_width":     {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic width (px) of the dark-theme logo.", Public: true, Panel: "admin"},
-	"appearance.logo_dark_height":    {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic height (px) of the dark-theme logo.", Public: true, Panel: "admin"},
-	"appearance.email_logo_url":      {Type: "string", DefaultValue: "/logos/japa-logo-d.png", Description: "Dark-on-light horizontal wordmark used in email headers.", Panel: "admin"},
-	"appearance.email_logo_url_dark": {Type: "string", DefaultValue: "/logos/japa-logo-w.png", Description: "White horizontal wordmark used on dark email footer/hero surfaces.", Panel: "admin"},
+	"appearance.dark_mode_default":    {Type: "bool", DefaultValue: "false", Description: "Default theme for new visitors (false = light).", Public: true, Panel: "admin"},
+	"appearance.default_editor":       {Type: "string", DefaultValue: "block", Description: "Default editor mode for the post composer: block | wysiwyg | markdown.", Options: `[{"value":"block","label":"Block"},{"value":"wysiwyg","label":"Rich text"},{"value":"markdown","label":"Markdown"}]`, Public: true, Panel: "admin"},
+	"appearance.logo_url":             {Type: "string", DefaultValue: "", Description: "URL to the platform logo image for light theme.", Public: true, Panel: "admin"},
+	"appearance.logo_url_dark":        {Type: "string", DefaultValue: "", Description: "URL to the platform logo image for dark theme; falls back to logo_url.", Public: true, Panel: "admin"},
+	"appearance.logo_width":           {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic width (px) of the light-theme logo — emitted as the width attr for CLS.", Public: true, Panel: "admin"},
+	"appearance.logo_height":          {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic height (px) of the light-theme logo — emitted as the height attr for CLS.", Public: true, Panel: "admin"},
+	"appearance.logo_dark_width":      {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic width (px) of the dark-theme logo.", Public: true, Panel: "admin"},
+	"appearance.logo_dark_height":     {Type: "int", DefaultValue: "0", Min: 0, Description: "Intrinsic height (px) of the dark-theme logo.", Public: true, Panel: "admin"},
+	"appearance.email_logo_url":       {Type: "string", DefaultValue: "/logos/japa-logo-d.png", Description: "Dark-on-light horizontal wordmark used in email headers.", Panel: "admin"},
+	"appearance.email_logo_url_dark":  {Type: "string", DefaultValue: "/logos/japa-logo-w.png", Description: "White horizontal wordmark used on dark email footer/hero surfaces.", Panel: "admin"},
 	"appearance.email_postal_address": {Type: "string", DefaultValue: "", Description: "Sender postal address rendered in commercial email footers (CAN-SPAM/CASL). Empty = omitted.", Panel: "admin"},
-	"appearance.favicon_url":         {Type: "string", DefaultValue: "", Description: "URL to the platform favicon image; empty = use default favicon.svg.", Public: true, Panel: "admin"},
-	"appearance.favicon_url_dark":    {Type: "string", DefaultValue: "", Description: "URL to the platform favicon image for dark theme; falls back to favicon_url.", Public: true, Panel: "admin"},
+	"appearance.favicon_url":          {Type: "string", DefaultValue: "", Description: "URL to the platform favicon image; empty = use default favicon.svg.", Public: true, Panel: "admin"},
+	"appearance.favicon_url_dark":     {Type: "string", DefaultValue: "", Description: "URL to the platform favicon image for dark theme; falls back to favicon_url.", Public: true, Panel: "admin"},
 	// appearance.favicon_url_light removed (redundant): the base favicon_url
 	// already serves as the light-theme default — a light override could
 	// never take effect with only two themes. Mirrors logo_url, which has
