@@ -409,6 +409,13 @@ func (h *Handlers) UpdateConsoleJob(w http.ResponseWriter, r *http.Request) {
 		errpkg.WriteError(w, http.StatusUnprocessableEntity, "validation_error", "nothing to update")
 		return
 	}
+	// Kickoff edits and outcome transitions are disjoint operations — a
+	// request carrying both is ambiguous, and silently dropping one side
+	// would hide a client bug. Reject it.
+	if in.Kickoff != nil && in.Status != nil {
+		errpkg.WriteError(w, http.StatusUnprocessableEntity, "validation_error", "kickoff and status cannot be patched together")
+		return
+	}
 
 	// Validation precedes resource construction: a bad request must never
 	// depend on the database being there to reject it.

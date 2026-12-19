@@ -225,4 +225,7 @@ func TestUpdateConsoleJobValidation(t *testing.T) {
 	if rec := call("/control/console-jobs/"+validID, `{"kickoff":"`+longKickoff+`"}`); rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("overlong kickoff: status = %d, want 422 — %s", rec.Code, rec.Body.String())
 	}
+	if rec := call("/control/console-jobs/"+validID, `{"kickoff":"run it","status":"dispatched"}`); rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("kickoff+status together: status = %d, want 422 — %s", rec.Code, rec.Body.String())
+	}
 }
