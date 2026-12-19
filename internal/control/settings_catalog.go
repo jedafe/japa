@@ -223,7 +223,12 @@ var settingsCatalog = map[string]settingMeta{
 	"control.console.session_name":   {Type: "string", DefaultValue: "publisher", Description: "Name of the dedicated long-lived CLI-agent session the agent console attaches to or respawns on the Terminu host.", Panel: "control"},
 	// CLI-agent provider (spec 2026-12-21) — deployment-shaped knobs for the
 	// subscription-backed subprocess provider.
-	"agent.cli.binary_path":          {Type: "string", DefaultValue: "claude", Description: "Path to the Claude Code binary for CLI-backed agent turns — bare name resolves on the service user's PATH, absolute path used verbatim.", Panel: "control"},
+	"agent.cli.claude_binary_path":   {Type: "string", DefaultValue: "claude", Description: "Path to the Claude Code binary for claudecli turns — bare name resolves on the service user's PATH, absolute path used verbatim.", Panel: "control"},
+	"agent.cli.codex_binary_path":    {Type: "string", DefaultValue: "codex", Description: "Path to the Codex CLI binary for codexcli turns.", Panel: "control"},
+	"agent.cli.devin_binary_path":    {Type: "string", DefaultValue: "devin", Description: "Path to the Devin CLI binary for devincli turns.", Panel: "control"},
+	"agent.cli.codex_model":          {Type: "string", DefaultValue: "", Description: "--model override for codex turns; empty uses the ChatGPT account default.", Panel: "control"},
+	"agent.cli.devin_model":          {Type: "string", DefaultValue: "", Description: "--model override for devin turns; empty uses the Devin account default.", Panel: "control"},
+	"agent.cli.codex_network_access": {Type: "bool", DefaultValue: "true", Description: "sandbox_workspace_write.network_access for codex turns — web research needs it; MCP tool calls are not sandbox-filtered either way.", Panel: "control"},
 	"agent.cli.workspace_dir":        {Type: "string", DefaultValue: "/var/lib/japaconnect/agent-workspace", Description: "Subprocess working directory for CLI-agent turns — the controlled root Claude Code auto-discovery reads hooks/MCP/CLAUDE.md from. Must be writable by the API service user.", Panel: "control"},
 	"agent.cli.plugin_dir":           {Type: "string", DefaultValue: "", Description: "--plugin-dir path for the japa-publisher plugin on CLI-agent turns. Empty relies on the service user's own plugin installation.", Panel: "control"},
 	"agent.cli.allowed_tools":        {Type: "string", DefaultValue: "mcp__japaconnect", Description: "Comma-separated --allowedTools entries auto-approved on headless CLI turns. Bash is deliberately absent from the default — widening is an explicit operator act.", Panel: "control"},

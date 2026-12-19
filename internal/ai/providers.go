@@ -459,11 +459,13 @@ func NewProviderFromConfig(cfg ProviderConfig, apiKey string) (Provider, error) 
 		p := NewAnthropicProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
 
 		return p, nil
-	case CliCliProviderType:
-		// CLI-agent provider — local Claude Code subprocess execution on the
-		// service user's subscription login. No API key, no endpoint: the
-		// process-wide CliCliRuntime supplies settings/links/gauge.
-		p := NewCliCliProvider(cfg.Name)
+	case ClaudeCliProviderType, CodexCliProviderType, DevinCliProviderType:
+		// CLI-agent providers — local subscription-backed subprocess execution
+		// on the service user's own CLI login (claude/codex/devin). No API
+		// key, no endpoint: the process-wide CliCliRuntime supplies
+		// settings/links/gauge.
+		kind, _ := cliKindForProviderType(cfg.ProviderType)
+		p := NewCliCliProvider(cfg.Name, kind)
 
 		return p, nil
 	case "devin":
@@ -581,7 +583,7 @@ func LoadAndRegisterProviders(ctx context.Context, store *ProviderStore, dispatc
 		// types are exempt: the cli provider authenticates as the service
 		// user's own subscription login inside the subprocess, and there is
 		// no env-var fallback chain for it.
-		if apiKey == "" && pc.ProviderType != CliCliProviderType {
+		if apiKey == "" && !IsCliProviderType(pc.ProviderType) {
 			continue
 		}
 
@@ -738,7 +740,7 @@ func ValidateProviderConfig(cfg ProviderConfig, apiKey string) error {
 	// skips apiKey=="" rows and the env chain silently takes over. Keyless
 	// types are exempt: the cli provider authenticates as the service
 	// user's own subscription login inside the subprocess.
-	if apiKey == "" && cfg.ProviderType != CliCliProviderType {
+	if apiKey == "" && !IsCliProviderType(cfg.ProviderType) {
 		return fmt.Errorf("api_key is required for provider_type %q", cfg.ProviderType)
 	}
 
@@ -759,7 +761,9 @@ func SupportedProviderTypes() []string {
 		"cursor",
 		"perplexity",
 		"custom",
-		CliCliProviderType,
+		ClaudeCliProviderType,
+		CodexCliProviderType,
+		DevinCliProviderType,
 		TypeSafeProviderType,
 	}
 }

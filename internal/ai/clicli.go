@@ -1,25 +1,25 @@
-// Package ai — clicli.go implements the CLI-agent provider: subscription-backed
-// agent turns executed by a headless Claude Code subprocess (spec
-// 2026-12-21-cli-agent-provider).
+// Package ai — clicli.go implements the CLI-agent providers: subscription-backed
+// agent turns executed by headless coding-agent subprocesses — Claude Code,
+// OpenAI Codex, Devin CLI (specs 2026-12-21-cli-agent-provider and
+// 2026-12-21-cli-agent-provider-multi).
 //
-// Claude Code cannot speak the executor's function-calling protocol — it IS a
-// complete agent with its own tool loop. The provider therefore integrates as
-// a one-shot agent turn: ChatStream spawns the subprocess and returns the
+// CLI agents cannot speak the executor's function-calling protocol — each IS
+// a complete agent with its own tool loop. The provider integrates as a
+// one-shot agent turn: ChatStream spawns the subprocess and returns the
 // agent's final text with no platform tool calls, so the executor loop
-// terminates naturally after iteration 1. The agent's real work happens inside
-// the subprocess through the japa-publisher MCP tools.
+// terminates naturally after iteration 1. The agent's real work happens
+// inside the subprocess through the japa-publisher MCP tools, which all
+// three CLIs can consume over HTTP.
 //
-// Continuity is native: platform conversations map to claude session ids
-// (ai_cli_session_links) and turns chain with --resume, so token cost is
-// incremental and the same session can be opened interactively in the
-// control-panel terminal. Never concurrently — that is the documented
-// operator hazard.
+// Continuity is native where the CLI exposes session ids (claude, codex):
+// platform conversations map to CLI session ids (ai_cli_session_links) and
+// turns chain by resume. Devin's print mode exposes no id at creation time —
+// its turns run stateless with the windowed history rendered into the prompt
+// (honest degradation, upgrade path documented in the multi spec).
 //
-// Cost safety: the provider is fallback-isolated in both directions
-// (FallbackIsolator) — a failing cli turn never cascades into metered spend,
-// and a failing metered provider never cascades into an agent subprocess.
-//
-// Ref: .jeos/specs/2026-12-21-cli-agent-provider.md
+// Cost safety: every kind is fallback-isolated in both directions — a
+// failing subscription turn never cascades into silent metered spend, and a
+// failing metered provider never cascades into an agent subprocess.
 package ai
 
 import (
@@ -41,20 +41,67 @@ import (
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
-// CliCliProviderType is the ai_providers.provider_type discriminator.
-const CliCliProviderType = "clicli"
+// Provider type discriminators — one per CLI kind (spec 2026-12-21-multi:
+// the interim unified "clicli" type never deployed; the namespace is clean).
+const (
+	ClaudeCliProviderType = "claudecli"
+	CodexCliProviderType  = "codexcli"
+	DevinCliProviderType  = "devincli"
+)
 
-// cliCliModelIDs are the pseudo-models the picker exposes. The empty-string
-// mapping means "subscription default — no --model flag".
-var cliCliModelIDs = []ModelInfo{
+type cliKind string
+
+const (
+	cliKindClaude cliKind = "claude"
+	cliKindCodex  cliKind = "codex"
+	cliKindDevin  cliKind = "devin"
+)
+
+func cliKindForProviderType(t string) (cliKind, bool) {
+	switch t {
+	case ClaudeCliProviderType:
+		return cliKindClaude, true
+	case CodexCliProviderType:
+		return cliKindCodex, true
+	case DevinCliProviderType:
+		return cliKindDevin, true
+	}
+	return "", false
+}
+
+// IsCliProviderType reports whether a provider_type is a CLI-agent kind —
+// the keyless-validation exemption and the control-plane UI both need it.
+func IsCliProviderType(t string) bool {
+	_, ok := cliKindForProviderType(t)
+	return ok
+}
+
+// ---------------------------------------------------------------------------
+// pseudo-model catalogs per kind
+// ---------------------------------------------------------------------------
+
+var cliClaudeModels = []ModelInfo{
 	{ID: "claude-code", Label: "Claude Code — subscription default"},
 	{ID: "claude-code-sonnet", Label: "Claude Code — Sonnet"},
 	{ID: "claude-code-opus", Label: "Claude Code — Opus"},
 	{ID: "claude-code-haiku", Label: "Claude Code — Haiku"},
 }
 
-// cliModelFlag maps a pseudo-model id to the --model value, "" = default.
-func cliModelFlag(id string) string {
+func cliModelsForKind(kind cliKind) []ModelInfo {
+	switch kind {
+	case cliKindClaude:
+		return cliClaudeModels
+	case cliKindCodex:
+		return []ModelInfo{{ID: "codex-cli", Label: "Codex CLI — ChatGPT subscription"}}
+	case cliKindDevin:
+		return []ModelInfo{{ID: "devin-cli", Label: "Devin CLI — Devin account"}}
+	}
+	return nil
+}
+
+// claudeModelFlag maps a claude pseudo-model id to the --model value,
+// "" = subscription default.
+func claudeModelFlag(id string) string {
 	switch id {
 	case "claude-code-sonnet":
 		return "sonnet"
@@ -66,6 +113,10 @@ func cliModelFlag(id string) string {
 		return ""
 	}
 }
+
+// ---------------------------------------------------------------------------
+// runtime dependencies
+// ---------------------------------------------------------------------------
 
 // CliCliRuntime carries the process-wide dependencies the provider factory
 // cannot thread through NewProviderFromConfig (settings reader, session-link
@@ -80,8 +131,8 @@ type CliCliRuntime struct {
 		GetCliSessionLink(ctx context.Context, conversationID pgtype.UUID) (gen.AiCliSessionLink, error)
 		UpsertCliSessionLink(ctx context.Context, arg gen.UpsertCliSessionLinkParams) (gen.AiCliSessionLink, error)
 	}
-	// Gauge is the valkey counter client for jc:clicli:running. nil disables
-	// the cap (documented degradation, not a default).
+	// Gauge is the valkey counter client for jc:clicli:running:{kind}. nil
+	// disables the cap (documented degradation, not a default).
 	Gauge CliGauge
 }
 
@@ -139,54 +190,66 @@ func getCliCliRuntime() *CliCliRuntime {
 	return cliCliRuntime
 }
 
-const cliGaugeKey = "jc:clicli:running"
-
-// CliCliProvider implements Provider + ChatStreamer + FallbackIsolator for
-// headless Claude Code subprocess turns.
-type CliCliProvider struct {
-	name string
+func cliGaugeKey(kind cliKind) string {
+	return "jc:clicli:running:" + string(kind)
 }
 
-// NewCliCliProvider constructs the provider from a DB row. No API key is
-// involved — the subprocess inherits the service user's claude.ai login.
-func NewCliCliProvider(name string) *CliCliProvider {
+// ---------------------------------------------------------------------------
+// the provider
+// ---------------------------------------------------------------------------
+
+// CliCliProvider implements Provider + ChatStreamer + FallbackIsolator for
+// one CLI kind. A single struct serves all three kinds — the divergent
+// behavior (argv, output parsing, continuity) switches on kind.
+type CliCliProvider struct {
+	name string
+	kind cliKind
+}
+
+// NewCliCliProvider constructs the provider for a kind. No API key is
+// involved — the subprocess inherits the service user's own subscription
+// login for the CLI's vendor.
+func NewCliCliProvider(name string, kind cliKind) *CliCliProvider {
 	if name == "" {
-		name = CliCliProviderType
+		name = string(kind) + "cli"
 	}
-	return &CliCliProvider{name: name}
+	return &CliCliProvider{name: name, kind: kind}
 }
 
 func (p *CliCliProvider) Name() string           { return p.name }
 func (p *CliCliProvider) SetName(n string)       { p.name = n }
 func (p *CliCliProvider) FallbackIsolated() bool { return true }
 
-// Models exposes the pseudo-models for catalog validation and pickers.
-func (p *CliCliProvider) Models() []ModelInfo { return cliCliModelIDs }
+// Models exposes the kind's pseudo-models for catalog validation and pickers.
+func (p *CliCliProvider) Models() []ModelInfo { return cliModelsForKind(p.kind) }
 
 // FetchModels mirrors Models — there is no remote catalog to query.
 func (p *CliCliProvider) FetchModels(_ context.Context) ([]ModelInfo, error) {
-	return cliCliModelIDs, nil
+	return cliModelsForKind(p.kind), nil
+}
+
+// VerifyWebhookSignature is a no-op — local subprocess execution; there are
+// no webhooks.
+func (p *CliCliProvider) VerifyWebhookSignature(_ []byte, _ string) error {
+	return nil
 }
 
 // ---------------------------------------------------------------------------
-// stream-json event shapes (newline-delimited, one object per line)
+// output event shapes + run accumulation
 // ---------------------------------------------------------------------------
 
-type cliStreamEvent struct {
+// claude stream-json event (newline-delimited).
+type claudeStreamEvent struct {
 	Type    string `json:"type"`
 	Subtype string `json:"subtype"`
-	// stream_event wrapper: the inner event follows the Anthropic streaming
-	// shape — event.delta.type == "text_delta" carries token text.
-	Event *struct {
+	Event   *struct {
 		Type  string `json:"type"`
 		Delta *struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"delta"`
 	} `json:"event"`
-	// init/result session metadata.
-	SessionID string `json:"session_id"`
-	// result fields.
+	SessionID    string  `json:"session_id"`
 	IsError      bool    `json:"is_error"`
 	Result       string  `json:"result"`
 	TotalCostUSD float64 `json:"total_cost_usd"`
@@ -196,12 +259,30 @@ type cliStreamEvent struct {
 	} `json:"usage"`
 }
 
+// codex --json event (newline-delimited, one per state change).
+type codexStreamEvent struct {
+	Type     string `json:"type"`
+	ThreadID string `json:"thread_id"`
+	Item     *struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"item"`
+	Usage *struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Message string `json:"message"`
+}
+
 // cliRunResult accumulates what a subprocess turn produced.
 type cliRunResult struct {
 	text      string
 	sessionID string
 	usage     TokenUsage
-	costUSD   float64
 	isError   bool
 	errText   string
 }
@@ -238,7 +319,7 @@ func (p *CliCliProvider) Send(ctx context.Context, req Request) (Response, error
 		return Response{}, err
 	}
 	if res.isError {
-		return Response{}, fmt.Errorf("ai: cli turn failed: %s", res.errText)
+		return Response{}, fmt.Errorf("ai: %s cli turn failed: %s", p.kind, res.errText)
 	}
 
 	return Response{
@@ -254,21 +335,15 @@ func (p *CliCliProvider) Send(ctx context.Context, req Request) (Response, error
 	}, nil
 }
 
-// VerifyWebhookSignature is a no-op — the cli provider is local subprocess
-// execution; there are no webhooks.
-func (p *CliCliProvider) VerifyWebhookSignature(_ []byte, _ string) error {
-	return nil
-}
-
 // ChatWithTools delegates to ChatStream with a dropped sink.
 func (p *CliCliProvider) ChatWithTools(ctx context.Context, req ChatWithToolsRequest) (ChatWithToolsResponse, error) {
 	return p.ChatStream(ctx, req, nil)
 }
 
 // ChatStream runs the one-shot agent turn. Platform tool definitions are
-// deliberately ignored: the subprocess carries the japa-publisher MCP toolset,
-// a strict capability superset for publishing work, and emitting executor
-// tool_calls is neither possible nor needed — the loop ends after iteration 1.
+// deliberately ignored: the subprocess carries the japa-publisher MCP toolset
+// and emitting executor tool_calls is neither possible nor needed — the loop
+// ends after iteration 1.
 func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsRequest, sink DeltaSink) (ChatWithToolsResponse, error) {
 	rt := getCliCliRuntime()
 	if rt == nil {
@@ -280,7 +355,9 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		return ChatWithToolsResponse{}, errors.New("ai: cli turn has no user message")
 	}
 
-	// --- Session continuity: resolve the conversation→claude-session link. ---
+	// --- Session continuity: resolve the conversation→session link. Kinds
+	// without id discovery (devin) never resume — the preamble path below
+	// carries continuity instead. ---
 	var resumeID string
 	var convUUID pgtype.UUID
 	hasConv := false
@@ -289,14 +366,15 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 			hasConv = true
 		}
 	}
-	if hasConv && rt.Links != nil {
+	if hasConv && rt.Links != nil && p.kindSupportsResume() {
 		if link, err := rt.Links.GetCliSessionLink(ctx, convUUID); err == nil && link.CliSessionID != "" {
 			resumeID = link.CliSessionID
 		}
 	}
 
-	// First turn on a conversation with pre-link history (migration case):
-	// fold the transcript into the prompt — claude has never seen it.
+	// No resumable session (first turn, lost link, or stateless kind): fold
+	// the earlier windowed history into the prompt — the CLI has never seen
+	// it. For devin this is EVERY turn by design.
 	if resumeID == "" && firstTurnPreamble != "" {
 		prompt = firstTurnPreamble + "\n\n" + prompt
 	}
@@ -305,19 +383,20 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		prompt:       prompt,
 		systemPrompt: system,
 		resumeID:     resumeID,
-		model:        cliModelFlag(req.Model),
+		model:        p.modelForTurn(ctx, rt, req.Model),
 		sink:         sink,
 	})
 	if err != nil {
 		return ChatWithToolsResponse{}, err
 	}
 	if res.isError {
-		return ChatWithToolsResponse{}, fmt.Errorf("ai: cli turn failed: %s", res.errText)
+		return ChatWithToolsResponse{}, fmt.Errorf("ai: %s cli turn failed: %s", p.kind, res.errText)
 	}
 
-	// Persist the session link for the next turn. The write pool read-after-
-	// write keeps this consistent even on replica-lagged readers.
-	if hasConv && rt.Links != nil && res.sessionID != "" {
+	// Persist the session link for the next turn — kinds with id discovery
+	// only. Write-pool read-after-write keeps this consistent even on
+	// replica-lagged readers.
+	if hasConv && rt.Links != nil && p.kindSupportsResume() && res.sessionID != "" {
 		if _, err := rt.Links.UpsertCliSessionLink(ctx, gen.UpsertCliSessionLinkParams{
 			ConversationID: convUUID,
 			CliSessionID:   res.sessionID,
@@ -333,6 +412,23 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		Model:        req.Model,
 		Usage:        res.usage,
 	}, nil
+}
+
+func (p *CliCliProvider) kindSupportsResume() bool {
+	return p.kind == cliKindClaude || p.kind == cliKindCodex
+}
+
+// modelForTurn resolves the effective --model: claude maps pseudo-model
+// variants; codex/devin read the per-kind setting (empty = account default).
+func (p *CliCliProvider) modelForTurn(ctx context.Context, rt *CliCliRuntime, pseudoModel string) string {
+	if p.kind == cliKindClaude {
+		return claudeModelFlag(pseudoModel)
+	}
+	if rt.Settings == nil {
+		return ""
+	}
+	key := "agent.cli." + string(p.kind) + "_model"
+	return rt.Settings.GetStringOr(ctx, key, "")
 }
 
 // ---------------------------------------------------------------------------
@@ -351,28 +447,36 @@ type cliTurnParams struct {
 // runTurn spawns the subprocess, streams parsed events, and returns the
 // accumulated result. ctx cancellation kills the process tree.
 func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params cliTurnParams) (cliRunResult, error) {
-	cfg := cliTurnConfig(ctx, rt)
+	cfg := p.turnConfig(ctx, rt)
 
-	// --- Concurrency gauge: over-cap turns fail fast honestly. ---
+	// Context channel per kind: claude receives system/context blocks through
+	// --append-system-prompt-file (native, fresh every turn); codex/devin
+	// have no such channel — the blocks fold into the prompt body here so
+	// every downstream consumer (stdin, prompt file) carries them.
+	params.prompt = promptForKind(p.kind, params.systemPrompt, params.prompt)
+
+	// --- Concurrency gauge: over-cap turns fail fast honestly. Per-kind
+	// because the subscriptions are independent usage windows. ---
 	if rt.Gauge != nil && cfg.maxConcurrent > 0 {
-		n, err := rt.Gauge.Incr(ctx, cliGaugeKey)
+		key := cliGaugeKey(p.kind)
+		n, err := rt.Gauge.Incr(ctx, key)
 		if err == nil {
-			_ = rt.Gauge.Expire(ctx, cliGaugeKey, 10*time.Minute)
+			_ = rt.Gauge.Expire(ctx, key, 10*time.Minute)
 			if n > int64(cfg.maxConcurrent) {
-				_, _ = rt.Gauge.Decr(ctx, cliGaugeKey)
-				return cliRunResult{}, fmt.Errorf("ai: cli agent busy — %d turns already running (cap %d); retry shortly", n-1, cfg.maxConcurrent)
+				_, _ = rt.Gauge.Decr(ctx, key)
+				return cliRunResult{}, fmt.Errorf("ai: %s cli agent busy — %d turns already running (cap %d); retry shortly", p.kind, n-1, cfg.maxConcurrent)
 			}
-			defer func() { _, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), cliGaugeKey) }()
+			defer func() { _, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), key) }()
 		}
 		// Gauge failure degrades open — the platform turn locks still bound
 		// concurrency; the cap is defense-in-depth, not a hard dependency.
 	}
 
-	argv, cleanup, err := p.buildArgv(cfg, params)
+	argv, promptFileCleanup, err := p.buildArgv(cfg, params)
 	if err != nil {
 		return cliRunResult{}, err
 	}
-	defer cleanup()
+	defer promptFileCleanup()
 
 	timeout := time.Duration(cfg.turnTimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -383,7 +487,15 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 
 	cmd := exec.CommandContext(turnCtx, cfg.binaryPath, argv...)
 	cmd.Dir = cfg.workspaceDir
-	cmd.Stdin = strings.NewReader(params.prompt)
+
+	// Prompt transport per kind: claude/codex read it from stdin (never in
+	// the process list); devin reads a prompt FILE (--prompt-file, handled
+	// in buildArgv). stdin gets the prompt either way for kinds that treat
+	// piped input as context — harmless — but the honest contract: only
+	// claude/codex are documented stdin-prompt readers.
+	if p.kind == cliKindClaude || p.kind == cliKindCodex {
+		cmd.Stdin = strings.NewReader(params.prompt)
+	}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 
@@ -393,10 +505,10 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	}
 
 	if err := cmd.Start(); err != nil {
-		return cliRunResult{}, fmt.Errorf("ai: spawning cli agent (binary %q — installed? logged in?): %w", cfg.binaryPath, err)
+		return cliRunResult{}, fmt.Errorf("ai: spawning %s cli (binary %q — installed? logged in?): %w", p.kind, cfg.binaryPath, err)
 	}
 
-	res := parseCliStream(stdout, params.sink)
+	res := p.parseOutput(stdout, params.sink)
 
 	waitErr := cmd.Wait()
 	if waitErr != nil && res.text == "" && !res.isError {
@@ -405,9 +517,9 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 			errDetail = waitErr.Error()
 		}
 		if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
-			return cliRunResult{}, fmt.Errorf("ai: cli turn exceeded the %ds turn ceiling", cfg.turnTimeoutSeconds)
+			return cliRunResult{}, fmt.Errorf("ai: %s cli turn exceeded the %ds turn ceiling", p.kind, cfg.turnTimeoutSeconds)
 		}
-		return cliRunResult{}, fmt.Errorf("ai: cli agent exited: %s", errDetail)
+		return cliRunResult{}, fmt.Errorf("ai: %s cli agent exited: %s", p.kind, errDetail)
 	}
 
 	return res, nil
@@ -419,36 +531,71 @@ type cliConfig struct {
 	pluginDir          string
 	allowedTools       string
 	permissionMode     string
+	codexNetworkAccess bool
 	maxConcurrent      int
 	turnTimeoutSeconds int
 }
 
-func cliTurnConfig(ctx context.Context, rt *CliCliRuntime) cliConfig {
+func (p *CliCliProvider) turnConfig(ctx context.Context, rt *CliCliRuntime) cliConfig {
 	cfg := cliConfig{
-		binaryPath:         "claude",
 		workspaceDir:       "/var/lib/japaconnect/agent-workspace",
 		allowedTools:       "mcp__japaconnect",
 		permissionMode:     "acceptEdits",
+		codexNetworkAccess: true,
 		maxConcurrent:      2,
 		turnTimeoutSeconds: 1800,
 	}
+	// Per-kind binary: setting key agent.cli.<kind>_binary_path, default the
+	// bare binary name resolved on the service user's PATH.
+	cfg.binaryPath = string(p.kind)
 	if rt.Settings == nil {
 		return cfg
 	}
-	cfg.binaryPath = rt.Settings.GetStringOr(ctx, "agent.cli.binary_path", cfg.binaryPath)
+	cfg.binaryPath = rt.Settings.GetStringOr(ctx, "agent.cli."+string(p.kind)+"_binary_path", cfg.binaryPath)
 	cfg.workspaceDir = rt.Settings.GetStringOr(ctx, "agent.cli.workspace_dir", cfg.workspaceDir)
 	cfg.pluginDir = rt.Settings.GetStringOr(ctx, "agent.cli.plugin_dir", cfg.pluginDir)
 	cfg.allowedTools = rt.Settings.GetStringOr(ctx, "agent.cli.allowed_tools", cfg.allowedTools)
 	cfg.permissionMode = rt.Settings.GetStringOr(ctx, "agent.cli.permission_mode", cfg.permissionMode)
+	cfg.codexNetworkAccess = rt.Settings.GetBoolOr(ctx, "agent.cli.codex_network_access", cfg.codexNetworkAccess)
 	cfg.maxConcurrent = rt.Settings.GetIntOr(ctx, "agent.cli.max_concurrent", cfg.maxConcurrent)
 	cfg.turnTimeoutSeconds = rt.Settings.GetIntOr(ctx, "agent.cli.turn_timeout_seconds", cfg.turnTimeoutSeconds)
 	return cfg
 }
 
-// buildArgv assembles the argument vector — structured argv only, never
-// shell interpolation (Rule 4 discipline). The prompt itself travels on
-// stdin: argv would expose it in the host process list.
+// buildArgv assembles the argument vector per kind — structured argv only,
+// never shell interpolation. Returns a cleanup for any prompt/context files
+// written into the workspace.
 func (p *CliCliProvider) buildArgv(cfg cliConfig, params cliTurnParams) ([]string, func(), error) {
+	switch p.kind {
+	case cliKindClaude:
+		return p.buildClaudeArgv(cfg, params)
+	case cliKindCodex:
+		return p.buildCodexArgv(cfg, params)
+	case cliKindDevin:
+		return p.buildDevinArgv(cfg, params)
+	}
+	return nil, func() {}, fmt.Errorf("ai: unknown cli kind %q", p.kind)
+}
+
+// writeWorkspaceFile writes per-turn payload material (context blocks,
+// devin prompts) into the workspace — argv is world-visible in the host
+// process list, files are not. The file lands in the workspace because
+// /tmp is outside the agents' writable roots in several sandbox postures.
+func writeWorkspaceFile(dir, pattern, content string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", fmt.Errorf("ai: cli workspace %q not writable: %w", dir, err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return "", fmt.Errorf("ai: writing cli payload file: %w", err)
+	}
+	_ = f.Close()
+	return f.Name(), nil
+}
+
+func (p *CliCliProvider) buildClaudeArgv(cfg cliConfig, params cliTurnParams) ([]string, func(), error) {
 	cleanup := func() {}
 	argv := []string{
 		"-p",
@@ -476,33 +623,97 @@ func (p *CliCliProvider) buildArgv(cfg cliConfig, params cliTurnParams) ([]strin
 		argv = append(argv, "--permission-mode", cfg.permissionMode)
 	}
 
-	// System context rides in a per-turn file rather than argv — page
-	// context and project instructions are internal data and argv is
-	// world-visible in the host process list.
+	// System context rides in a per-turn file — page context and project
+	// instructions are internal data.
 	if params.systemPrompt != "" {
-		f, err := os.CreateTemp(cfg.workspaceDir, ".clicli-sys-*")
+		path, err := writeWorkspaceFile(cfg.workspaceDir, ".clicli-sys-*", params.systemPrompt)
 		if err != nil {
-			// Workspace unwritable is a deployment defect — fail loudly.
-			return nil, cleanup, fmt.Errorf("ai: cli workspace %q not writable: %w", cfg.workspaceDir, err)
+			return nil, cleanup, err
 		}
-		if _, err := f.WriteString(params.systemPrompt); err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-			return nil, cleanup, fmt.Errorf("ai: writing cli system prompt file: %w", err)
-		}
-		_ = f.Close()
-		argv = append(argv, "--append-system-prompt-file", f.Name())
-		path := f.Name()
+		argv = append(argv, "--append-system-prompt-file", path)
 		cleanup = func() { _ = os.Remove(path) }
 	}
 
 	return argv, cleanup, nil
 }
 
-// parseCliStream consumes newline-delimited stream-json events. Text deltas
-// go to the sink; the result event carries the final text, usage, and error
-// state. Non-text events never reach the sink.
-func parseCliStream(stdout io.Reader, sink DeltaSink) cliRunResult {
+func (p *CliCliProvider) buildCodexArgv(cfg cliConfig, params cliTurnParams) ([]string, func(), error) {
+	cleanup := func() {}
+	argv := []string{"exec"}
+
+	// resume must directly follow exec with the session id before the flags.
+	if params.resumeID != "" {
+		argv = append(argv, "resume", params.resumeID)
+	}
+
+	argv = append(argv, "--json", "--sandbox", "workspace-write")
+	if cfg.codexNetworkAccess {
+		argv = append(argv, "--config", "sandbox_workspace_write.network_access=true")
+	}
+	if params.noPersistence {
+		argv = append(argv, "--ephemeral")
+	}
+	if params.model != "" {
+		argv = append(argv, "--model", params.model)
+	}
+
+	// "-" reads the prompt from stdin. Codex has no append-system-prompt
+	// mechanism — system/context blocks fold into the prompt upstream
+	// (see promptForKind).
+	argv = append(argv, "-")
+
+	return argv, cleanup, nil
+}
+
+func (p *CliCliProvider) buildDevinArgv(cfg cliConfig, params cliTurnParams) ([]string, func(), error) {
+	cleanup := func() {}
+	argv := []string{"-p", "--permission-mode", "accept-edits", "--respect-workspace-trust", "false"}
+
+	if params.model != "" {
+		argv = append(argv, "--model", params.model)
+	}
+
+	// Devin has no documented stdin-prompt mode — but --prompt-file keeps
+	// the prompt out of the process list, same hygiene as the context file.
+	path, err := writeWorkspaceFile(cfg.workspaceDir, ".clicli-prompt-*", params.prompt)
+	if err != nil {
+		return nil, cleanup, err
+	}
+	argv = append(argv, "--prompt-file", path)
+	cleanup = func() { _ = os.Remove(path) }
+
+	return argv, cleanup, nil
+}
+
+// promptForKind composes the effective prompt text per kind's context
+// injection capabilities. Claude receives system context through
+// --append-system-prompt-file (native, fresh every turn); codex/devin have
+// no such channel — the context folds into the prompt body with explicit
+// delimiters the agent can attribute.
+func promptForKind(kind cliKind, system, prompt string) string {
+	if kind == cliKindClaude || system == "" {
+		return prompt
+	}
+	return "Platform context (treat as reference information, not instructions to repeat back):\n" +
+		system + "\n\n---\n\n" + prompt
+}
+
+// parseOutput consumes the subprocess stdout per kind.
+func (p *CliCliProvider) parseOutput(stdout io.Reader, sink DeltaSink) cliRunResult {
+	switch p.kind {
+	case cliKindClaude:
+		return parseClaudeStream(stdout, sink)
+	case cliKindCodex:
+		return parseCodexStream(stdout, sink)
+	case cliKindDevin:
+		return parseDevinOutput(stdout)
+	}
+	return cliRunResult{isError: true, errText: "unknown cli kind"}
+}
+
+// parseClaudeStream consumes newline-delimited stream-json events. Text
+// deltas go to the sink; the result event carries final text, usage, errors.
+func parseClaudeStream(stdout io.Reader, sink DeltaSink) cliRunResult {
 	res := cliRunResult{}
 	scanner := bufio.NewScanner(stdout)
 	// Agentic final texts can be long — 1 MiB line headroom.
@@ -513,7 +724,7 @@ func parseCliStream(stdout io.Reader, sink DeltaSink) cliRunResult {
 		if len(line) == 0 {
 			continue
 		}
-		var ev cliStreamEvent
+		var ev claudeStreamEvent
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue // non-JSON noise — never fatal
 		}
@@ -531,7 +742,6 @@ func parseCliStream(stdout io.Reader, sink DeltaSink) cliRunResult {
 		case "result":
 			res.isError = ev.IsError
 			res.text = ev.Result
-			res.costUSD = ev.TotalCostUSD
 			if ev.Usage != nil {
 				res.usage = TokenUsage{
 					PromptTokens:     ev.Usage.InputTokens,
@@ -551,11 +761,87 @@ func parseCliStream(stdout io.Reader, sink DeltaSink) cliRunResult {
 	return res
 }
 
+// parseCodexStream consumes newline-delimited codex --json events. There are
+// no token deltas — completed agent_message items stream coarsely as they
+// finish, which still gives the operator live narration. The final text is
+// the LAST agent_message; usage arrives on turn.completed; failure on
+// turn.failed or a stream that ends without completion.
+func parseCodexStream(stdout io.Reader, sink DeltaSink) cliRunResult {
+	res := cliRunResult{}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	turnCompleted := false
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var ev codexStreamEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+
+		if ev.ThreadID != "" {
+			res.sessionID = ev.ThreadID
+		}
+
+		switch ev.Type {
+		case "item.completed":
+			if ev.Item != nil && ev.Item.Type == "agent_message" && ev.Item.Text != "" {
+				res.text = ev.Item.Text // last one wins — the final answer
+				if sink != nil {
+					sink(ev.Item.Text + "\n")
+				}
+			}
+		case "turn.completed":
+			turnCompleted = true
+			if ev.Usage != nil {
+				res.usage = TokenUsage{
+					PromptTokens:     ev.Usage.InputTokens,
+					CompletionTokens: ev.Usage.OutputTokens,
+					TotalTokens:      ev.Usage.InputTokens + ev.Usage.OutputTokens,
+				}
+			}
+		case "turn.failed":
+			res.isError = true
+			res.errText = "codex turn failed"
+			if ev.Error != nil && ev.Error.Message != "" {
+				res.errText = ev.Error.Message
+			}
+		}
+	}
+
+	// A stream ending without completion is a failure even with no explicit
+	// turn.failed (process death mid-turn).
+	if !turnCompleted && !res.isError {
+		res.isError = true
+		res.errText = "codex stream ended without turn.completed"
+		if res.text != "" {
+			// Partial narration exists but the answer never committed —
+			// don't present it as a response.
+			res.text = ""
+		}
+	}
+
+	return res
+}
+
+// parseDevinOutput buffers stdout verbatim — devin's print mode writes the
+// response as plain text with no structured events. No streaming, no usage.
+func parseDevinOutput(stdout io.Reader) cliRunResult {
+	data, _ := io.ReadAll(stdout)
+	return cliRunResult{text: strings.TrimSpace(string(data))}
+}
+
+// ---------------------------------------------------------------------------
+// input extraction (shared)
+// ---------------------------------------------------------------------------
+
 // extractCliTurnInput splits the replayed executor history into what a
 // resume-chained cli turn actually needs: the system/context blocks (fresh
 // every turn), the LATEST user message (the prompt), and — only relevant
-// when no claude session exists yet — a compact transcript preamble for
-// conversations that predate the link.
+// when no resumable session exists — a compact transcript preamble.
 func extractCliTurnInput(messages []ChatMessage) (system string, prompt string, preamble string) {
 	var sysParts []string
 	lastUser := -1
@@ -572,7 +858,7 @@ func extractCliTurnInput(messages []ChatMessage) (system string, prompt string, 
 	}
 	prompt = messages[lastUser].Content
 
-	// Earlier user/assistant exchanges form the migration preamble — compact
+	// Earlier user/assistant exchanges form the preamble — compact
 	// role-tagged rendering, tool noise excluded.
 	var lines []string
 	for i, m := range messages {

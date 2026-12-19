@@ -51,7 +51,7 @@ func TestExtractCliTurnInput(t *testing.T) {
 
 // --- stream parsing ---
 
-func TestParseCliStream(t *testing.T) {
+func TestParseClaudeStream(t *testing.T) {
 	t.Parallel()
 
 	stream := `{"type":"system","subtype":"init","session_id":"sess-abc-123"}
@@ -61,7 +61,7 @@ func TestParseCliStream(t *testing.T) {
 {"type":"result","subtype":"success","is_error":false,"result":"Hello world","session_id":"sess-abc-123","total_cost_usd":0.0,"usage":{"input_tokens":120,"output_tokens":8}}
 `
 	var deltas []string
-	res := parseCliStream(strings.NewReader(stream), func(d string) { deltas = append(deltas, d) })
+	res := parseClaudeStream(strings.NewReader(stream), func(d string) { deltas = append(deltas, d) })
 
 	if strings.Join(deltas, "") != "Hello world" {
 		t.Errorf("deltas = %q, want token streaming in order", strings.Join(deltas, ""))
@@ -80,12 +80,12 @@ func TestParseCliStream(t *testing.T) {
 	}
 }
 
-func TestParseCliStreamErrorResult(t *testing.T) {
+func TestParseClaudeStreamErrorResult(t *testing.T) {
 	t.Parallel()
 
 	stream := `{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit — resets at 14:00 UTC","session_id":"s1"}
 `
-	res := parseCliStream(strings.NewReader(stream), nil)
+	res := parseClaudeStream(strings.NewReader(stream), nil)
 	if !res.isError {
 		t.Fatal("is_error result must surface")
 	}
@@ -94,14 +94,14 @@ func TestParseCliStreamErrorResult(t *testing.T) {
 	}
 }
 
-func TestParseCliStreamNoiseTolerance(t *testing.T) {
+func TestParseClaudeStreamNoiseTolerance(t *testing.T) {
 	t.Parallel()
 
 	// Non-JSON lines (stderr leakage, plugin noise) must never be fatal.
 	stream := `not json at all
 {"type":"result","is_error":false,"result":"done","session_id":"s2"}
 `
-	res := parseCliStream(strings.NewReader(stream), nil)
+	res := parseClaudeStream(strings.NewReader(stream), nil)
 	if res.text != "done" {
 		t.Errorf("text = %q after noise", res.text)
 	}
@@ -113,7 +113,7 @@ func TestBuildArgvShape(t *testing.T) {
 	t.Parallel()
 
 	ws := t.TempDir()
-	p := NewCliCliProvider("test")
+	p := NewCliCliProvider("test", cliKindClaude)
 	cfg := cliConfig{
 		binaryPath:     "claude",
 		workspaceDir:   ws,
@@ -172,7 +172,7 @@ func TestBuildArgvShape(t *testing.T) {
 func TestBuildArgvNoPersistence(t *testing.T) {
 	t.Parallel()
 
-	p := NewCliCliProvider("test")
+	p := NewCliCliProvider("test", cliKindClaude)
 	argv, cleanup, err := p.buildArgv(cliConfig{workspaceDir: t.TempDir()}, cliTurnParams{prompt: "x", noPersistence: true})
 	if err != nil {
 		t.Fatalf("buildArgv: %v", err)
@@ -327,16 +327,16 @@ func TestCliCliEndToEndFakeBinary(t *testing.T) {
 
 	rt := &CliCliRuntime{
 		Settings: &mapSettings{vals: map[string]string{
-			"agent.cli.binary_path":     bin,
-			"agent.cli.workspace_dir":   ws,
-			"agent.cli.permission_mode": "acceptEdits",
+			"agent.cli.claude_binary_path": bin,
+			"agent.cli.workspace_dir":      ws,
+			"agent.cli.permission_mode":    "acceptEdits",
 		}},
 		Links: &fakeLinks{},
 	}
 	SetCliCliRuntime(rt)
 	defer SetCliCliRuntime(nil)
 
-	p := NewCliCliProvider("test-cli")
+	p := NewCliCliProvider("test-cli", cliKindClaude)
 	convID := "11111111-1111-1111-1111-111111111111"
 
 	// --- Turn 1: fresh session, deltas stream, link persisted. ---
@@ -421,3 +421,342 @@ func (m *mapSettings) GetBoolOr(_ context.Context, key string, fallback bool) bo
 }
 
 var _ = time.Now // keep time import if unused in future edits
+
+// ---------------------------------------------------------------------------
+// codex stream parsing
+// ---------------------------------------------------------------------------
+
+func TestParseCodexStream(t *testing.T) {
+	stream := `{"type":"thread.started","thread_id":"thread-abc"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Checking the wiki structure now."}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Done — the guide is drafted."}}
+{"type":"turn.completed","usage":{"input_tokens":24763,"output_tokens":122}}
+`
+	var deltas []string
+	res := parseCodexStream(strings.NewReader(stream), func(d string) { deltas = append(deltas, d) })
+
+	if res.isError {
+		t.Fatalf("clean stream must not error: %q", res.errText)
+	}
+	if res.sessionID != "thread-abc" {
+		t.Errorf("session = %q, want thread-abc", res.sessionID)
+	}
+	// Final text is the LAST agent_message — the answer, not the narration.
+	if res.text != "Done — the guide is drafted." {
+		t.Errorf("final text = %q", res.text)
+	}
+	if len(deltas) != 2 {
+		t.Errorf("coarse deltas = %d, want 2 (one per completed agent_message)", len(deltas))
+	}
+	if res.usage.TotalTokens != 24885 {
+		t.Errorf("usage = %+v", res.usage)
+	}
+}
+
+func TestParseCodexStreamFailure(t *testing.T) {
+	// Documented failure shape: repeated error events then turn.failed.
+	stream := `{"type":"thread.started","thread_id":"t-1"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 2/5"}
+{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}
+`
+	res := parseCodexStream(strings.NewReader(stream), nil)
+	if !res.isError {
+		t.Fatal("turn.failed must surface as error")
+	}
+	if !strings.Contains(res.errText, "401") {
+		t.Errorf("errText = %q", res.errText)
+	}
+}
+
+func TestParseCodexStreamIncompleteIsError(t *testing.T) {
+	// Stream dying mid-turn (no turn.completed) is a failure even with
+	// partial narration — the answer never committed.
+	stream := `{"type":"thread.started","thread_id":"t-2"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"partial narration"}}
+`
+	res := parseCodexStream(strings.NewReader(stream), nil)
+	if !res.isError {
+		t.Fatal("incomplete stream must error")
+	}
+	if res.text != "" {
+		t.Errorf("partial narration must not become the response: %q", res.text)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// devin output parsing — plain text passthrough
+// ---------------------------------------------------------------------------
+
+func TestParseDevinOutput(t *testing.T) {
+	res := parseDevinOutput(strings.NewReader("  The wiki entry is updated.\n"))
+	if res.text != "The wiki entry is updated." {
+		t.Errorf("text = %q", res.text)
+	}
+	if res.isError {
+		t.Error("plain output must not error")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// per-kind argv shapes
+// ---------------------------------------------------------------------------
+
+func TestBuildCodexArgv(t *testing.T) {
+	p := NewCliCliProvider("test", cliKindCodex)
+	argv, cleanup, err := p.buildArgv(cliConfig{workspaceDir: t.TempDir(), codexNetworkAccess: true}, cliTurnParams{
+		prompt: "x", resumeID: "thread-9", model: "gpt-5",
+	})
+	defer cleanup()
+	if err != nil {
+		t.Fatalf("buildArgv: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{
+		"exec", "resume thread-9", "--json", "--sandbox workspace-write",
+		"sandbox_workspace_write.network_access=true", "--model gpt-5",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("codex argv missing %q: %v", want, argv)
+		}
+	}
+	// Prompt rides stdin — "-" must be the final positional.
+	if argv[len(argv)-1] != "-" {
+		t.Errorf("final positional must be stdin marker: %v", argv)
+	}
+}
+
+func TestBuildCodexArgvEphemeral(t *testing.T) {
+	p := NewCliCliProvider("test", cliKindCodex)
+	argv, cleanup, err := p.buildArgv(cliConfig{workspaceDir: t.TempDir()}, cliTurnParams{
+		prompt: "x", noPersistence: true,
+	})
+	defer cleanup()
+	if err != nil {
+		t.Fatalf("buildArgv: %v", err)
+	}
+	found := false
+	for _, a := range argv {
+		if a == "--ephemeral" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("one-shot turns must pass --ephemeral: %v", argv)
+	}
+	// No resume on a fresh turn.
+	for i, a := range argv {
+		if a == "resume" && i > 0 {
+			t.Errorf("fresh turn must not resume: %v", argv)
+		}
+	}
+}
+
+func TestBuildDevinArgv(t *testing.T) {
+	p := NewCliCliProvider("test", cliKindDevin)
+	ws := t.TempDir()
+	argv, cleanup, err := p.buildArgv(cliConfig{workspaceDir: ws}, cliTurnParams{
+		prompt: "publish the draft", model: "opus",
+	})
+	defer cleanup()
+	if err != nil {
+		t.Fatalf("buildArgv: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{"-p", "--permission-mode accept-edits", "--respect-workspace-trust false", "--model opus", "--prompt-file"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("devin argv missing %q: %v", want, argv)
+		}
+	}
+	// The prompt file must exist in the workspace and contain the prompt.
+	for i, a := range argv {
+		if a == "--prompt-file" && i+1 < len(argv) {
+			data, err := os.ReadFile(argv[i+1])
+			if err != nil {
+				t.Fatalf("prompt file unreadable: %v", err)
+			}
+			if string(data) != "publish the draft" {
+				t.Errorf("prompt file content = %q", data)
+			}
+			if !strings.HasPrefix(argv[i+1], ws) {
+				t.Errorf("prompt file must live in the workspace: %q", argv[i+1])
+			}
+		}
+	}
+	// The raw prompt must never appear in argv itself — ps hygiene.
+	for _, a := range argv {
+		if a == "publish the draft" {
+			t.Error("prompt leaked into argv")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// promptForKind — context folding for kinds without a system channel
+// ---------------------------------------------------------------------------
+
+func TestPromptForKind(t *testing.T) {
+	// Claude keeps prompt and system channels separate.
+	if got := promptForKind(cliKindClaude, "sys", "hi"); got != "hi" {
+		t.Errorf("claude prompt must stay pure: %q", got)
+	}
+	// Codex folds system context into the body with attribution delimiters.
+	got := promptForKind(cliKindCodex, "page: /studio/1", "publish this")
+	if !strings.Contains(got, "page: /studio/1") || !strings.Contains(got, "publish this") {
+		t.Errorf("codex fold incomplete: %q", got)
+	}
+	if !strings.Contains(got, "Platform context") {
+		t.Errorf("fold must carry attribution framing: %q", got)
+	}
+	// Empty system is a no-op for every kind.
+	if got := promptForKind(cliKindDevin, "", "hi"); got != "hi" {
+		t.Errorf("empty system must not decorate: %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// fake binaries + end-to-end per kind
+// ---------------------------------------------------------------------------
+
+func writeFakeCodex(t *testing.T, dir string) string {
+	t.Helper()
+	script := `#!/bin/bash
+# Fake codex binary — canned --json event stream, echoes stdin.
+PROMPT=$(cat)
+TID="fake-thread-$$"
+echo "{\"type\":\"thread.started\",\"thread_id\":\"$TID\"}"
+echo '{"type":"turn.started"}'
+SNIP=$(echo "$PROMPT" | head -c 40 | tr -d '\n' | sed 's/"/\\"/g')
+echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"codex-ans:$SNIP\"}}"
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}'
+`
+	path := filepath.Join(dir, "codex")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeFakeDevin(t *testing.T, dir string) string {
+	t.Helper()
+	script := `#!/bin/bash
+# Fake devin binary — reads --prompt-file, prints plain-text answer.
+PROMPT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prompt-file" ]; then PROMPT=$(cat "$2"); shift 2; continue; fi
+  shift
+done
+SNIP=$(echo "$PROMPT" | head -c 40 | tr -d '\n')
+echo "devin-ans:$SNIP"
+`
+	path := filepath.Join(dir, "devin")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCodexCliEndToEndFakeBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeCodex(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.codex_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-codex", cliKindCodex)
+	convID := "22222222-2222-2222-2222-222222222222"
+
+	resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
+		Messages: []ChatMessage{
+			{Role: "system", Content: "page context here"},
+			{Role: "user", Content: "hello codex"},
+		},
+		Model:          "codex-cli",
+		ConversationID: convID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("codex turn: %v", err)
+	}
+	if !strings.HasPrefix(resp.Content, "codex-ans:") {
+		t.Errorf("content = %q", resp.Content)
+	}
+	// System context must have folded INTO the stdin prompt (visible in the
+	// echoed answer snippet) — codex has no separate channel.
+	if !strings.Contains(resp.Content, "Platform context") && !strings.Contains(resp.Content, "page context") {
+		t.Errorf("context fold missing from codex prompt: %q", resp.Content)
+	}
+	if resp.Usage.TotalTokens != 120 {
+		t.Errorf("usage = %+v, want 120", resp.Usage)
+	}
+
+	// Thread id must persist for the next turn.
+	link, err := rt.Links.GetCliSessionLink(context.Background(), pgtype.UUID{Bytes: [16]byte{0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22}, Valid: true})
+	if err != nil || !strings.HasPrefix(link.CliSessionID, "fake-thread-") {
+		t.Fatalf("codex thread link must persist: %v %q", err, link.CliSessionID)
+	}
+}
+
+func TestDevinCliEndToEndFakeBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	convID := "33333333-3333-3333-3333-333333333333"
+
+	resp, err := p.ChatStream(context.Background(), ChatWithToolsRequest{
+		Messages: []ChatMessage{
+			{Role: "user", Content: "first"},
+			{Role: "assistant", Content: "ans:first"},
+			{Role: "user", Content: "publish the guide"},
+		},
+		Model:          "devin-cli",
+		ConversationID: convID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("devin turn: %v", err)
+	}
+	if !strings.HasPrefix(resp.Content, "devin-ans:") {
+		t.Errorf("content = %q", resp.Content)
+	}
+	// Stateless by design: the preamble folds EVERY turn — the echoed prompt
+	// carries the history marker rather than the bare latest message.
+	if !strings.Contains(resp.Content, "Earlier in this conversation") {
+		t.Errorf("devin turns must always fold the history preamble: %q", resp.Content)
+	}
+
+	// No session link — devin has no id discovery in v1.
+	link, err := rt.Links.GetCliSessionLink(context.Background(), pgtype.UUID{Bytes: [16]byte{0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33}, Valid: true})
+	if err == nil && link.CliSessionID != "" {
+		t.Errorf("devin must not persist a session link in v1: %q", link.CliSessionID)
+	}
+}
