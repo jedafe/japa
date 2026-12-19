@@ -174,8 +174,17 @@
 				if (r.ok) inReviewCount = (r.meta?.total as number) ?? (Array.isArray(r.data) ? r.data.length : 0);
 			} catch { /* informational */ }
 			try {
-				const r = await apiList<unknown[]>('/admin/studio/jobs?status=running&page=1&limit=1');
-				if (r.ok) studioActive = (r.meta?.total as number) ?? (Array.isArray(r.data) ? r.data.length : 0);
+				// Studio job statuses are queued|generating|draft_ready|… — there
+				// is no "running". Active work = queued + generating.
+				const [qr, gr] = await Promise.all([
+					apiList<unknown[]>('/admin/studio/jobs?status=queued&page=1&limit=1'),
+					apiList<unknown[]>('/admin/studio/jobs?status=generating&page=1&limit=1')
+				]);
+				if (qr.ok || gr.ok) {
+					const total = (r: { ok: boolean; meta?: Record<string, unknown>; data?: unknown[] }) =>
+						r.ok ? ((r.meta?.total as number) ?? (Array.isArray(r.data) ? r.data.length : 0)) : 0;
+					studioActive = total(qr) + total(gr);
+				}
 			} catch { /* informational */ }
 		};
 		tick();
@@ -275,7 +284,7 @@
 					<span class="pulse-count">{hitlPending ?? '—'}</span>
 					<span class="pulse-label">HITL pending</span>
 				</a>
-				<a class="pulse-item" href={adminUrl ? `${adminUrl}/contents` : undefined} target="_blank" rel="noopener">
+				<a class="pulse-item" href={adminUrl ? `${adminUrl}/content` : undefined} target="_blank" rel="noopener">
 					<span class="pulse-count">{inReviewCount ?? '—'}</span>
 					<span class="pulse-label">in review</span>
 				</a>

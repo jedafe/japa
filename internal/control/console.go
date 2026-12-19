@@ -170,12 +170,20 @@ func workflowByKey(key string) *consoleWorkflow {
 	return nil
 }
 
-// singleLine strips CR/LF — every substitution input is flattened so the
-// rendered kickoff satisfies the row's single-line CHECK by construction.
+// singleLine strips control bytes and collapses whitespace — every
+// substitution input is flattened so the rendered kickoff satisfies the
+// row's single-line CHECK by construction AND passes the Terminu insert
+// path's no-control-bytes payload rule.
 func singleLine(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1 // drop C0/C1 control bytes the insert path rejects
+		}
+		return r
+	}, s)
 	return strings.Join(strings.Fields(s), " ")
 }
 
@@ -185,8 +193,11 @@ func singleLine(s string) string {
 // text, so a missed substitution is visible rather than silently wrong.
 func renderKickoff(wf *consoleWorkflow, goal string, params map[string]string, opid string) string {
 	out := wf.Template
-	out = strings.ReplaceAll(out, "{goal}", singleLine(goal))
+	// opid before goal: a goal containing the literal text "{opid}" must
+	// stay literal — substituting the key first means the operator's text
+	// can never be mistaken for the template's own placeholder.
 	out = strings.ReplaceAll(out, "{opid}", opid)
+	out = strings.ReplaceAll(out, "{goal}", singleLine(goal))
 	for _, f := range wf.Fields {
 		frag := ""
 		if v := singleLine(params[f.Key]); v != "" {

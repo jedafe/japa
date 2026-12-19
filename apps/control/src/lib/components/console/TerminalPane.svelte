@@ -61,6 +61,10 @@
 
 		const c = new TerminuSessionClient(wsUrl, {
 			data: (payload) => {
+				// Generation-guarded like every other event: frames already
+				// queued in the event loop still fire after a detach, and a
+				// stale generation's bytes must never reach the fresh screen.
+				if (mySeq !== attachSeq) return;
 				term?.write(payload);
 			},
 			open: () => {
@@ -83,8 +87,14 @@
 				if (mySeq !== attachSeq) return;
 				if (code !== 'resync_overflow') attachError = message || code;
 			},
-			prompt: (p) => onprompt?.({ kind: p.kind, title: p.title }),
-			promptClear: () => onprompt?.(null)
+			prompt: (p) => {
+				if (mySeq !== attachSeq) return;
+				onprompt?.({ kind: p.kind, title: p.title });
+			},
+			promptClear: () => {
+				if (mySeq !== attachSeq) return;
+				onprompt?.(null);
+			}
 		});
 		client = c;
 		c.connect();
