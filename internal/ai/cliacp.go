@@ -78,13 +78,33 @@ type acpConn struct {
 }
 
 type acpInbound struct {
-	raw    []byte
+	raw []byte
+	// idRaw is the exact wire bytes of the frame's id — string or number.
+	// JSON-RPC ids are type-exact: a request carrying "id":"req-abc" must be
+	// answered with that same string, never an intification of it, or the
+	// agent never correlates the response and waits forever. The 2026-12-20
+	// generation-turn stall matched this failure shape exactly: permission
+	// requests left the agent (cli log: "prompting user") but no decision
+	// ever logged platform-side and no tool response reached the transcript —
+	// the *int parse silently dropping non-numeric-id frames is the only
+	// drop path consistent with that evidence.
+	idRaw  json.RawMessage
 	id     int
 	hasID  bool
 	method string
 	params json.RawMessage
 	result json.RawMessage
 	err    *acpError
+}
+
+// idForEcho returns the id exactly as it arrived on the wire, for embedding
+// in response frames. json.RawMessage marshals verbatim, preserving the
+// type the sender chose.
+func (in acpInbound) idForEcho() any {
+	if len(in.idRaw) == 0 {
+		return nil
+	}
+	return in.idRaw
 }
 
 type acpError struct {
@@ -134,13 +154,17 @@ func (c *acpConn) readLoop(stdout io.Reader) {
 			continue
 		}
 		var envelope struct {
-			ID     *int            `json:"id"`
+			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params json.RawMessage `json:"params"`
 			Result json.RawMessage `json:"result"`
 			Error  *acpError       `json:"error"`
 		}
-		if json.Unmarshal(line, &envelope) != nil {
+		if err := json.Unmarshal(line, &envelope); err != nil {
+			// A frame that cannot be parsed at all is never recoverable by
+			// the sender — log it, because a silent drop here is how a
+			// permission request becomes a hung turn.
+			slog.Warn("ai: devin acp frame dropped: unparseable", "error", err, "sample", truncateRunes(string(line), 200))
 			continue
 		}
 		in := acpInbound{
@@ -150,9 +174,12 @@ func (c *acpConn) readLoop(stdout io.Reader) {
 			result: envelope.Result,
 			err:    envelope.Error,
 		}
-		if envelope.ID != nil {
-			in.id = *envelope.ID
+		if len(envelope.ID) > 0 && string(envelope.ID) != "null" {
+			in.idRaw = append(json.RawMessage(nil), envelope.ID...)
 			in.hasID = true
+			// Numeric ids (the platform's own outbound correlation form)
+			// are parsed for waitResponse matching; string ids stay raw.
+			_ = json.Unmarshal(envelope.ID, &in.id)
 		}
 		if in.method != "" && in.hasID {
 			// Agent -> client REQUEST (permission, fs, terminal). Handled
@@ -210,34 +237,34 @@ func (c *acpConn) answerClientRequest(in acpInbound) {
 			Path string `json:"path"`
 		}
 		if json.Unmarshal(in.params, &p) != nil || p.Path == "" {
-			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "error": map[string]any{"code": -32602, "message": "invalid read params"}})
+			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "error": map[string]any{"code": -32602, "message": "invalid read params"}})
 			return
 		}
 		data, err := os.ReadFile(p.Path)
 		if err != nil {
-			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "error": map[string]any{"code": -32603, "message": err.Error()}})
+			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "error": map[string]any{"code": -32603, "message": err.Error()}})
 			return
 		}
-		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "result": map[string]any{"content": string(data)}})
+		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "result": map[string]any{"content": string(data)}})
 	case "fs/write_text_file":
 		var p struct {
 			Path    string `json:"path"`
 			Content string `json:"content"`
 		}
 		if json.Unmarshal(in.params, &p) != nil || p.Path == "" {
-			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "error": map[string]any{"code": -32602, "message": "invalid write params"}})
+			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "error": map[string]any{"code": -32602, "message": "invalid write params"}})
 			return
 		}
 		if err := os.WriteFile(p.Path, []byte(p.Content), 0o600); err != nil {
-			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "error": map[string]any{"code": -32603, "message": err.Error()}})
+			c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "error": map[string]any{"code": -32603, "message": err.Error()}})
 			return
 		}
-		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "result": map[string]any{}})
+		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "result": map[string]any{}})
 	default:
 		// terminal/* and anything unimplemented: refuse honestly. The agent
 		// treats method-not-found as incapability, same as a client that
 		// never advertised the capability.
-		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "error": map[string]any{"code": -32601, "message": "method not implemented by platform client"}})
+		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "error": map[string]any{"code": -32601, "message": "method not implemented by platform client"}})
 	}
 }
 
@@ -289,7 +316,7 @@ func (c *acpConn) answerPermission(in acpInbound) {
 			}
 		}
 		slog.Info("ai: devin acp permission decision", "decision", "reject", "shell", true, "rule", rule)
-		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "result": map[string]any{
+		c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "result": map[string]any{
 			"outcome": map[string]any{"outcome": "selected", "optionId": oid},
 		}})
 		return
@@ -303,7 +330,7 @@ func (c *acpConn) answerPermission(in acpInbound) {
 		}
 	}
 	slog.Info("ai: devin acp permission decision", "decision", "allow_once", "shell", false, "rule", rule)
-	c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.id, "result": map[string]any{
+	c.writeRaw(map[string]any{"jsonrpc": "2.0", "id": in.idForEcho(), "result": map[string]any{
 		"outcome": map[string]any{"outcome": "selected", "optionId": oid},
 	}})
 }
