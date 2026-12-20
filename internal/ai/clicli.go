@@ -636,6 +636,14 @@ func (p *CliCliProvider) Send(ctx context.Context, req Request) (Response, error
 		prompt = c + "\n\n" + prompt
 	}
 
+	// Shared persona voice prompt (ADR-114): the metered providers inject
+	// voice_prompt as the outer system context; the cli path composes it
+	// ahead of the prompt the same way so persona voice survives the
+	// cli-as-backbone routing.
+	if voice, ok := req.Payload["voice_prompt"].(string); ok && voice != "" {
+		prompt = voice + "\n\n" + prompt
+	}
+
 	res, err := p.runTurn(ctx, rt, cliTurnParams{
 		prompt:        prompt,
 		noPersistence: true,

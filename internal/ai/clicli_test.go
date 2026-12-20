@@ -450,6 +450,23 @@ func TestCliCliEndToEndFakeBinary(t *testing.T) {
 	if !strings.HasPrefix(text, "ans:") {
 		t.Errorf("send raw text = %q", text)
 	}
+
+	// --- Send with voice_prompt: the persona voice composes ahead of the
+	// prompt exactly as the metered providers inject it (ADR-114 parity).
+	voiceResp, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload: map[string]any{
+			"prompt":       "write a guide intro",
+			"voice_prompt": "voicepersona-of-test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("send with voice: %v", err)
+	}
+	voiceText, _ := voiceResp.Raw["text"].(string)
+	if !strings.HasPrefix(voiceText, "ans:voicepersona-of-test") {
+		t.Errorf("voice prompt must compose ahead of the user prompt — raw text = %q", voiceText)
+	}
 }
 
 type mapSettings struct {
