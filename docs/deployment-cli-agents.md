@@ -131,12 +131,48 @@ The image must gain: a node-compatible runtime, the three CLI binaries,
 and volume-mounted persistent state — vendor login credentials
 (`~/.claude`, `~/.codex`, `~/.config/devin`), the MCP configs, and the
 workspace dir. Login state is interactive and per-identity; it cannot be
-baked into the image, hence volumes. This topology is deliberately not yet
-implemented in the stock `Dockerfile` — it is a conscious deployment
-decision (image weight, credential-volume operations) to make after the
-host-run path has proven operational value. A third shape — a small
-host-side executor service the API delegates spawning to — is the likely
-long-term prod answer but is undesigned as of this writing.
+baked into the image, hence volumes.
+
+### C. Host-mounted binaries into the stock container — the production shape (live since 2026-12-20)
+
+The deployed production topology. The stock image stays untouched; the
+devin CLI is a **static self-contained ELF binary** (no node runtime
+needed), so everything arrives as host bind mounts attached through
+Coolify *file storages* (`type=file`, `is_directory=true`) on the
+`japa-api` application:
+
+| Host path | Container path | Purpose |
+|---|---|---|
+| `~/.local/share/devin/cli/_versions` | `/opt/devin-versions` | versioned devin binaries (read-only usage) |
+| `/var/lib/japaconnect/prod-devin-share` | `/home/japa/.local/share/devin` | credentials + writable cli data dir |
+| `/var/lib/japaconnect/prod-devin-config-cli` | `/home/japa/.config/devin` | cli config dir |
+| `/var/lib/japaconnect/prod-agent-workspace` | `/var/lib/japaconnect/agent-workspace` | turn workspace (default setting path — no override) |
+| `/var/lib/japaconnect/prod-agent-knowledge` | `/var/lib/japaconnect/agent-knowledge` | pre-synced corpus copy (default setting path) |
+
+Operational facts proven during provisioning (2026-12-20):
+
+- The api container runs as **uid 100 (japa) / gid 101**, HOME=`/home/japa`.
+  Every writable host dir must be owned `100:100` — on a host without a
+  matching uid, recursive chown is a one-liner through a throwaway root
+  container: `docker run --rm -v /var/lib/japaconnect:/x alpine chown -R 100:100 /x/<dir>`
+- The vendor login is **copied, not shared**: `credentials.toml` (mode
+  0600) lives in `prod-devin-share`, keeping the host login independent.
+- The production corpus is a **copy** of the dev-synced corpus, chowned
+  to uid 100. Refreshing it is a deliberate re-sync act, not automatic —
+  the prod container runs with `agent.cli.knowledge_source_dir` empty
+  (sync disabled) by design, since mounting the live repo checkout would
+  expose `.env`-shaped files to agent-readable paths.
+- `agent.cli.devin_binary_path` must be set to
+  `/opt/devin-versions/current/bin/devin` (system settings) — the stock
+  image has no `devin` on PATH.
+- The whole shape was verified before first deploy by running a real ACP
+  turn inside a scratch container with exactly these mounts as uid 100:
+  session lifecycle, usage telemetry, and native delete all clean.
+- claude/codex are bun/node-shaped installs — heavier to mount; devin is
+  the first production kind deliberately. Adding them later follows the
+  same pattern (mount the install tree + login state dirs).
+- Coolify file storages attach at container creation — they take effect
+  on the next redeploy, no restart of the running container needed.
 
 ## Production rollout checklist
 
@@ -183,7 +219,11 @@ work. Execute in order; every step is verifiable before moving on.
       link row carries the vendor session id)
 - [ ] Confirm refusal in non-production: any staging/dev deployment
       answering cli turns means `JC_ENV` is wrong or the escape hatch is
-      on — both are misconfigurations
+      on — both are misconfigurations. Note the gate keys on the exact
+      string `production`: a staging deployment whose `JC_ENV` is set to
+      `production` for config-parity reasons *passes* the gate — keep
+      staging unprovisioned (no binary mounts, no provider rows) or give
+      it a distinct `JC_ENV` if the hard invariant is wanted there
 
 **4. Operational readiness**
 
