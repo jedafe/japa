@@ -38,7 +38,7 @@ const (
 	StatusValidateFailed = "validate-failed"
 	StatusUpdateFailed   = "update-failed"
 	StatusDryRun         = "dry-run"
-	StatusAmbiguous      = "ambiguous" // multi-record page, no unique identity match
+	StatusAmbiguous      = "ambiguous"      // multi-record page, no unique identity match
 	StatusTitleMismatch  = "title-mismatch" // extraction proved nothing about THIS row
 )
 

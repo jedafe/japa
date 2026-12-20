@@ -372,7 +372,7 @@ func TestMultiRecordNoMatchIsAmbiguous(t *testing.T) {
 // overwrite, since candidate rows always carry it).
 func TestVisaGovSourceURLNeverOverwritten(t *testing.T) {
 	ext := extractor.Extraction{
-		"name":            triple("Test Visa"),
+		"name":           triple("Test Visa"),
 		"gov_source_url": triple("https://evil.example.com/fake"),
 		"path_to_pr":     triple("Yes — express entry"),
 	}
@@ -435,7 +435,10 @@ func TestSingleRecordIncompatibleTitleSkips(t *testing.T) {
 // Containment absorbs the canonical-page shapes: ornamental suffixes on
 // page titles and year cycles on row labels.
 func TestTitleCompatibilityContaintmentShapes(t *testing.T) {
-	cases := []struct{ extracted, row string; want bool }{
+	cases := []struct {
+		extracted, row string
+		want           bool
+	}{
 		{"Chevening Scholarships", "Chevening Scholarships 2026-2027", true},
 		{"Chevening Scholarships | Study in the UK", "Chevening Scholarships", true},
 		{"test scholarship", "Test Scholarship", true}, // case-folding
