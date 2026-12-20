@@ -158,6 +158,17 @@ long-term prod answer but is undesigned as of this writing.
   use a lane-scoped review-preserving identity (see
   `docs/mcp-agent-setup.md`).
 
+## Subprocess environment isolation
+
+Agent subprocesses do NOT inherit the API process's environment. The
+platform passes an explicit allowlist: system basics (PATH/HOME/locale/
+proxy/TLS), the deliberate `JC_MCP_API_KEY` credential, and vendor CLI
+configuration namespaces (`CLAUDE*`/`CODEX*`/`DEVIN*`/`ANTHROPIC*`/
+`OPENAI*` — the operator's own CLI configuration surface). Everything
+else — database URLs, encryption keys, payment credentials, anything a
+deployment injects — never crosses into the agent's hands, closing the
+prompt-injection → secret-exfiltration channel at the environment level.
+
 ## Settings reference
 
 All keys live in Control → Settings (catalog: `internal/control/settings_catalog.go`,
@@ -175,7 +186,7 @@ All keys live in Control → Settings (catalog: `internal/control/settings_catal
 | `agent.cli.codex_model` | empty | `--model` override; empty = account default |
 | `agent.cli.devin_model` | empty | same |
 | `agent.cli.codex_network_access` | `true` | sandbox network for research |
-| `agent.cli.max_concurrent` | `2` | per kind |
+| `agent.cli.max_concurrent` | `2` | per kind. Interactive reservation: one-shot turns (extraction/generation) may use at most cap−1 slots, so continuous background load can never starve chat of the last slot. Raise to 3+ if extraction throughput matters more |
 | `agent.cli.turn_timeout_seconds` | `1800` | hard ceiling per turn |
 | `agent.cli.knowledge_dir` | `/var/lib/japaconnect/agent-knowledge` | corpus location — deliberately outside the workspace (write-scope isolation); read-only between syncs |
 

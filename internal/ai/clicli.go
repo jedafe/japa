@@ -332,6 +332,7 @@ func devinRM(ctx context.Context, bin, dir, sessionID string) {
 	defer cancel()
 	cmd := exec.CommandContext(rmCtx, bin, "rm", sessionID, "--force")
 	cmd.Dir = dir
+	cmd.Env = cliSubprocessEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		slog.Debug("ai: devin session purge skipped/failed", "session", sessionID, "error", err, "out", strings.TrimSpace(string(out)))
 	}
@@ -364,6 +365,23 @@ func SweepCliScratchDirs(ctx context.Context) {
 		}
 		slog.Info("ai: cli scratch dir swept", "dir", dir)
 	}
+
+	// Crash-leaked payload files (.clicli-prompt-*, .clicli-sys-*): turns
+	// are ceiling-bounded, so anything older than an hour is definitionally
+	// dead — these files carry conversation content and must not linger.
+	staleBefore := time.Now().Add(-time.Hour)
+	for _, pattern := range []string{
+		filepath.Join(base, ".clicli-*"),
+		filepath.Join(base, "conversations", "*", ".clicli-*"),
+		filepath.Join(base, "conversations", "*", "*", ".clicli-*"),
+	} {
+		leaks, _ := filepath.Glob(pattern)
+		for _, leak := range leaks {
+			if st, statErr := os.Stat(leak); statErr == nil && st.ModTime().Before(staleBefore) {
+				_ = os.Remove(leak)
+			}
+		}
+	}
 }
 
 // purgeDevinSessionsInDir hard-deletes every devin session scoped to dir —
@@ -387,6 +405,7 @@ func listDevinSessionIDs(ctx context.Context, binary, dir string) []string {
 	defer cancel()
 	cmd := exec.CommandContext(lsCtx, binary, "ls", "--format", "json")
 	cmd.Dir = dir
+	cmd.Env = cliSubprocessEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -854,6 +873,55 @@ type cliTurnParams struct {
 	sink    DeltaSink
 }
 
+// cliSubprocessEnv builds the environment every cli subprocess runs with.
+// The default Go behavior — inheriting the API process's whole environment
+// — would hand every agent turn (and anything prompt-injected inside it)
+// the platform's entire secret surface: database URLs, encryption keys,
+// payment credentials, whatever the deployment injects. The allowlist
+// passes exactly what the turns legitimately need:
+//
+//   - system basics: PATH/HOME/TMPDIR/locale/proxy/TLS — the CLI binaries
+//     resolve logins and config under HOME and cannot function without them
+//   - JC_MCP_API_KEY: the deliberate credential — the MCP server config
+//     references it by name; the agent's platform access is scoped by it
+//   - vendor CLI namespaces (CLAUDE*/CODEX*/DEVIN*/ANTHROPIC*/OPENAI*):
+//     these are the operator's own configuration surface for the CLIs
+//     themselves — auth, home overrides, feature flags. NOT platform
+//     secrets; a deployment that needs them stripped would have no working
+//     CLI at all.
+//
+// Everything else — DATABASE_URL, VALKEY, JWT, SMTP, payment and
+// encryption keys, anything a future deployment adds — never crosses.
+func cliSubprocessEnv() []string {
+	exact := map[string]bool{
+		"PATH": true, "HOME": true, "USER": true, "LOGNAME": true,
+		"LANG": true, "LC_ALL": true, "TZ": true, "TMPDIR": true,
+		"TERM": true, "SHELL": true,
+		"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_CACHE_HOME": true,
+		"XDG_RUNTIME_DIR": true, "XDG_CONFIG_DIRS": true, "XDG_DATA_DIRS": true,
+		"JC_MCP_API_KEY": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+		"http_proxy": true, "https_proxy": true, "no_proxy": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+	}
+	prefixes := []string{"LC_", "CLAUDE", "CODEX", "DEVIN", "ANTHROPIC", "OPENAI"}
+	var out []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if exact[name] {
+			out = append(out, kv)
+			continue
+		}
+		for _, pre := range prefixes {
+			if strings.HasPrefix(name, pre) {
+				out = append(out, kv)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // runTurn spawns the subprocess, streams parsed events, and returns the
 // accumulated result. ctx cancellation kills the process tree.
 func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params cliTurnParams) (cliRunResult, error) {
@@ -881,9 +949,19 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 		n, err := rt.Gauge.Incr(ctx, key)
 		if err == nil {
 			_ = rt.Gauge.Expire(ctx, key, time.Duration(timeoutSeconds+60)*time.Second)
-			if n > int64(cfg.maxConcurrent) {
+			// Interactive reservation: one-shot turns (extraction and
+			// generation are CONTINUOUS background load) may not consume
+			// the final slot — an operator mid-conversation must never
+			// find chat permanently busy because the pipeline is
+			// saturating the subscription windows. cap-1 for one-shots,
+			// floor of 1 so a cap-1 deployment still functions.
+			effectiveCap := cfg.maxConcurrent
+			if params.noPersistence && cfg.maxConcurrent > 1 {
+				effectiveCap = cfg.maxConcurrent - 1
+			}
+			if n > int64(effectiveCap) {
 				_, _ = rt.Gauge.Decr(ctx, key)
-				return cliRunResult{}, fmt.Errorf("ai: %s cli agent busy — %d turns already running (cap %d); retry shortly", p.kind, n-1, cfg.maxConcurrent)
+				return cliRunResult{}, fmt.Errorf("ai: %s cli agent busy — %d turns already running (cap %d); retry shortly", p.kind, n-1, effectiveCap)
 			}
 			defer func() { _, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), key) }()
 		}
@@ -945,6 +1023,7 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 
 	cmd := exec.CommandContext(turnCtx, cfg.binaryPath, argv...)
 	cmd.Dir = cfg.workspaceDir
+	cmd.Env = cliSubprocessEnv()
 
 	// Prompt transport per kind: claude/codex read it from stdin (never in
 	// the process list); devin reads a prompt FILE (--prompt-file, handled

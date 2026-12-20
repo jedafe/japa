@@ -802,6 +802,31 @@ func TestCliGaugeExpireOutlivesTurnCeiling(t *testing.T) {
 	}
 }
 
+// Subprocess environment hygiene: the agent turn must NOT inherit the API
+// process's secret surface — only the allowlisted basics, the deliberate
+// MCP credential, and vendor CLI namespaces cross.
+func TestCliSubprocessEnvSanitized(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://secret")
+	t.Setenv("JWT_SECRET", "secret")
+	t.Setenv("SMTP_PASSWORD", "secret")
+	t.Setenv("JC_MCP_API_KEY", "jc_test_deliberate")
+	t.Setenv("DEVIN_AUTH_TOKEN", "vendor-cli-config")
+	t.Setenv("PATH", "/usr/bin")
+
+	env := cliSubprocessEnv()
+	joined := strings.Join(env, "\n")
+	for _, banned := range []string{"DATABASE_URL", "JWT_SECRET", "SMTP_PASSWORD"} {
+		if strings.Contains(joined, banned) {
+			t.Errorf("%s must never cross into agent subprocesses", banned)
+		}
+	}
+	for _, wanted := range []string{"JC_MCP_API_KEY", "DEVIN_AUTH_TOKEN", "PATH"} {
+		if !strings.Contains(joined, wanted) {
+			t.Errorf("%s is legitimately needed and must survive the allowlist", wanted)
+		}
+	}
+}
+
 // Strict exit handling: a devin turn that writes partial stdout and then
 // dies non-zero must FAIL — the partial text is never a presentable
 // answer. Verified vendor shape: runtime errors exit non-zero with empty
