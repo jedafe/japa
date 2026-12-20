@@ -545,6 +545,13 @@ func scoreItem(item ItemInput, topics []string) (score float64, scorable bool) {
 // survive, everything else is a separator) so phrase matching is
 // word-boundary aware — topic "visa" does not match inside "advisory"
 // tokens. Unicode letters are kept so accented vocabulary still matches.
+// Tokens pass through foldPlural so simple English plurals match their
+// singular topic vocabulary — the category map declares "scholarship" and
+// real-world titles say "Scholarships"; exact-token equality otherwise
+// scored canonical content like "Chevening Scholarships" at zero and the
+// gate hard-filtered it. This is a light plural fold, not a stemmer —
+// both sides of the comparison normalize identically, so word-boundary
+// semantics are preserved and false positives cannot widen.
 func tokenize(s string) []string {
 	var out []string
 
@@ -552,23 +559,45 @@ func tokenize(s string) []string {
 
 	b.Grow(len(s))
 
+	flush := func() {
+		if b.Len() > 0 {
+			out = append(out, foldPlural(b.String()))
+			b.Reset()
+		}
+	}
+
 	for _, r := range strings.ToLower(s) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
 			continue
 		}
 
-		if b.Len() > 0 {
-			out = append(out, b.String())
-			b.Reset()
+		flush()
+	}
+
+	flush()
+
+	return out
+}
+
+// foldPlural strips a single trailing 's' from tokens longer than three
+// characters, exempting endings where the 's' is part of the stem
+// ("ss", "us", "is"). Deliberately minimal: "-es" and "-ies" plurals do
+// not fold to their singulars, which costs recall exactly as before but
+// never invents matches. Consistency matters more than completeness here —
+// topic vocabulary and content fold identically.
+func foldPlural(tok string) string {
+	if len(tok) <= 3 || !strings.HasSuffix(tok, "s") {
+		return tok
+	}
+
+	for _, exempt := range []string{"ss", "us", "is"} {
+		if strings.HasSuffix(tok, exempt) {
+			return tok
 		}
 	}
 
-	if b.Len() > 0 {
-		out = append(out, b.String())
-	}
-
-	return out
+	return tok[:len(tok)-1]
 }
 
 // containsPhrase reports whether needle appears as a contiguous token run

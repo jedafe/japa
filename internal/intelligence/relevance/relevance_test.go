@@ -801,3 +801,72 @@ func TestVerdictCacheKeyIncludesBackendTopicsAndSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluate_PluralFolding(t *testing.T) {
+	t.Parallel()
+
+	// Production 2026-12-20: the first live extraction wave produced
+	// canonical records — "Chevening Scholarships", "Commonwealth
+	// Fellowships" — which the gate hard-filtered as off_topic because the
+	// category vocabulary declares singulars ("scholarship", "fellowship")
+	// and exact-token matching never met the plural titles. Zero score is
+	// below the 0.03 off-topic cutoff, so not even the borderline
+	// classifier saw them.
+	topics := []string{"scholarship", "fellowship", "grant"}
+	ch := filteredChannel(topics, nil)
+
+	t.Run("plural title matches singular topic", func(t *testing.T) {
+		item := ItemInput{
+			Title: "Chevening Scholarships",
+			URL:   "https://www.chevening.org/scholarships/",
+		}
+		v, err := Evaluate(t.Context(), item, ch, nil)
+		if err != nil || v != VerdictOnTopic {
+			t.Fatalf("verdict = %v, %v; want on_topic", v, err)
+		}
+	})
+
+	t.Run("fellowships matches fellowship", func(t *testing.T) {
+		item := ItemInput{Title: "Commonwealth Fellowships", URL: "https://example.org/fellowships"}
+		v, err := Evaluate(t.Context(), item, ch, nil)
+		if err != nil || v != VerdictOnTopic {
+			t.Fatalf("verdict = %v, %v; want on_topic", v, err)
+		}
+	})
+
+	t.Run("word boundary protection preserved", func(t *testing.T) {
+		// "visage" must still not match topic "visa" — folding strips only
+		// a single trailing 's' from long tokens, and both sides fold
+		// identically so no match can be invented mid-token.
+		visaCh := filteredChannel([]string{"visa"}, nil)
+		item := ItemInput{Title: "Travel advisory issued for visage artists"}
+		v, err := Evaluate(t.Context(), item, visaCh, nil)
+		if err != nil || v != VerdictOffTopic {
+			t.Fatalf("verdict = %v, %v; want off_topic", v, err)
+		}
+	})
+}
+
+func TestFoldPlural(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"scholarships": "scholarship",
+		"scholarship":  "scholarship",
+		"visas":        "visa",
+		"visa":         "visa",
+		"fellowships":  "fellowship",
+		"this":         "this",   // "is" exempt — stem ends in s
+		"news":         "new",    // consistent both sides — matching unaffected
+		"glass":        "glass",  // "ss" exempt
+		"status":       "status", // "us" exempt
+		"is":           "is",     // too short
+		"s":            "s",
+		"grants":       "grant",
+	}
+	for in, want := range cases {
+		if got := foldPlural(in); got != want {
+			t.Errorf("foldPlural(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
