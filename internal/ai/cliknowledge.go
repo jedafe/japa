@@ -340,12 +340,56 @@ func EnsureKnowledgeLink(dir, knowledgeRoot string) {
 // idempotent, cheap (they rarely change), and the only reliable channel for
 // devin conversation turns whose cwd is the per-conversation subdir.
 func SeedCliWorkspaceOrientation(dir string) {
+	seedOrientationFiles(dir, cliWorkspaceOrientation)
+}
+
+// cliOneShotOrientation is the one-shot variant seeded into per-turn scratch
+// dirs. The difference is load-bearing: one-shot turns carry no MCP server
+// and shell is always rejected, so the interactive orientation's research
+// invitation ("research what already exists through the japaconnect MCP
+// tools") sends the agent down paths that cannot succeed — observed in
+// production 2026-12-20 as generation turns burning their whole window on
+// impossible research instead of writing. This variant states the contract
+// honestly: the prompt is self-contained, write directly, corpus grounding
+// is optional and rides the read/search tools only.
+const cliOneShotOrientation = `# JapaConnect one-shot agent workspace
+
+You are the JapaConnect platform's writing agent, running one headless
+one-shot turn. The prompt is self-contained: everything the task requires
+— target content, retrieved passages, output contract — rides inside it.
+
+- Write directly from the prompt. Do not research the platform, do not
+  look for existing content, do not verify against live data — the prompt
+  already carries what the platform chose to give you.
+- No platform MCP tools exist in this context. Do not probe for them.
+- Shell commands are always rejected here. If grounding genuinely helps,
+  the read and search tools can browse ` + "`knowledge/`" + ` (the platform
+  corpus: specs in ` + "`knowledge/.jeos/`" + `, docs in ` + "`knowledge/docs/`" + `, source
+  truth in ` + "`knowledge/internal/`" + `) — but only reach for it when the
+  prompt's own material is insufficient for accurate writing.
+- The knowledge tree is READ-ONLY: never write, modify, move, or delete
+  anything under knowledge/.
+- Output exactly what the prompt's contract asks for — no preamble, no
+  explanation of process, no tool-use narration.
+
+Editorial truthfulness rules apply to everything you draft: high-stakes
+content must be grounded in the prompt's material or the corpus — never in
+training-data memory.
+`
+
+// SeedCliOneShotOrientation writes the one-shot variant — used for scratch
+// dirs of generation/extraction turns, which run MCP-less by design.
+func SeedCliOneShotOrientation(dir string) {
+	seedOrientationFiles(dir, cliOneShotOrientation)
+}
+
+func seedOrientationFiles(dir, content string) {
 	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
 		path := filepath.Join(dir, name)
-		if existing, err := os.ReadFile(path); err == nil && string(existing) == cliWorkspaceOrientation {
+		if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
 			continue
 		}
-		if err := os.WriteFile(path, []byte(cliWorkspaceOrientation), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			slog.Debug("ai: orientation seed failed", "path", path, "error", err)
 		}
 	}

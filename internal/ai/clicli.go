@@ -1019,7 +1019,7 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	// post-turn enumeration captures exactly this turn's session.
 	if params.noPersistence && p.kind == cliKindDevin && params.workDir == "" {
 		if scratch, serr := os.MkdirTemp(cfg.workspaceDir, "scratch-"); serr == nil {
-			SeedCliWorkspaceOrientation(scratch)
+			SeedCliOneShotOrientation(scratch)
 			EnsureKnowledgeLink(scratch, cliKnowledgeRootFor(ctx, rt))
 			params.workDir = scratch
 			defer func() {
