@@ -288,6 +288,14 @@ echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
 	return path
 }
 
+// cliTestProduction marks the test environment as a production deployment —
+// cli turns are production-only by operator invariant, so spawn tests must
+// opt in explicitly (which also keeps the gate itself exercised everywhere).
+func cliTestProduction(t *testing.T) {
+	t.Helper()
+	t.Setenv("JC_ENV", "production")
+}
+
 // testProviderRowID mints a deterministic valid uuid for wiring provider
 // row identity into continuity tests.
 func testProviderRowID(b byte) pgtype.UUID {
@@ -358,6 +366,8 @@ func TestCliCliEndToEndFakeBinary(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
+
+	cliTestProduction(t)
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
@@ -721,6 +731,8 @@ func TestDevinOneShotScratchIsolation(t *testing.T) {
 		t.Skip("spawns subprocesses")
 	}
 
+	cliTestProduction(t)
+
 	binDir := t.TempDir()
 	ws := t.TempDir()
 	bin := writeFakeDevin(t, binDir)
@@ -771,6 +783,8 @@ func TestCliGaugeExpireOutlivesTurnCeiling(t *testing.T) {
 		t.Skip("spawns subprocesses")
 	}
 
+	cliTestProduction(t)
+
 	binDir := t.TempDir()
 	ws := t.TempDir()
 	bin := writeFakeDevin(t, binDir)
@@ -799,6 +813,56 @@ func TestCliGaugeExpireOutlivesTurnCeiling(t *testing.T) {
 	// the historical fixed 10 minutes that died mid-turn.
 	if gauge.lastTTL < 1800*time.Second {
 		t.Errorf("gauge expire ttl = %v — must outlive the 1800s turn ceiling", gauge.lastTTL)
+	}
+}
+
+// Production-only invariant: cli turns refuse to execute outside
+// JC_ENV=production — dev/staging must never burn subscription windows or
+// read the private corpus. The escape hatch is operator-explicit.
+func TestCliProductionOnlyGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	send := func() error {
+		_, err := p.Send(context.Background(), Request{
+			Category: "content_generation",
+			Payload:  map[string]any{"prompt": "hi"},
+		})
+		return err
+	}
+
+	// Unset JC_ENV fails closed — an unconfigured deployment is not production.
+	t.Setenv("JC_ENV", "")
+	if err := send(); err == nil || !strings.Contains(err.Error(), "production-only") {
+		t.Errorf("unset JC_ENV must refuse cli execution: %v", err)
+	}
+	t.Setenv("JC_ENV", "development")
+	if err := send(); err == nil || !strings.Contains(err.Error(), "production-only") {
+		t.Errorf("development must refuse cli execution: %v", err)
+	}
+	t.Setenv("JC_ENV", "staging")
+	if err := send(); err == nil {
+		t.Errorf("staging must refuse cli execution: %v", err)
+	}
+	t.Setenv("JC_ENV", "production")
+	if err := send(); err != nil {
+		t.Errorf("production must execute: %v", err)
 	}
 }
 
@@ -835,6 +899,8 @@ func TestDevinStrictExitPartialOutput(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
+
+	cliTestProduction(t)
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
@@ -886,6 +952,8 @@ func TestCodexCliEndToEndFakeBinary(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
+
+	cliTestProduction(t)
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
@@ -939,6 +1007,8 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
+
+	cliTestProduction(t)
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
@@ -1050,6 +1120,8 @@ func TestCliCliSessionLinkRoundTripRestore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
+
+	cliTestProduction(t)
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
@@ -1164,6 +1236,8 @@ func TestCliCliTurnLockContention(t *testing.T) {
 		t.Skip("spawns subprocesses")
 	}
 
+	cliTestProduction(t)
+
 	binDir := t.TempDir()
 	ws := t.TempDir()
 	bin := writeFakeClaude(t, binDir)
@@ -1260,6 +1334,8 @@ func TestDevinCliSessionGoneFallback(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
+
+	cliTestProduction(t)
 
 	binDir := t.TempDir()
 	ws := t.TempDir()

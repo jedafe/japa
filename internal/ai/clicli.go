@@ -925,6 +925,26 @@ func cliSubprocessEnv() []string {
 // runTurn spawns the subprocess, streams parsed events, and returns the
 // accumulated result. ctx cancellation kills the process tree.
 func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params cliTurnParams) (cliRunResult, error) {
+	// Production-only execution (operator invariant 2026-12-19): cli agents
+	// consume the operator's personal subscription windows and read the
+	// platform's private engineering corpus — neither belongs to dev or
+	// staging. The gate is strict (JC_ENV must be exactly "production" —
+	// unset does not pass) because failing open would silently violate the
+	// invariant everywhere the variable is forgotten, while failing closed
+	// surfaces as an immediate, diagnosable error. The escape hatch is the
+	// explicit operator setting agent.cli.allow_nonproduction — deliberately
+	// a setting rather than an env var so enabling it is a visible control-
+	// plane act, not an invisible deployment detail.
+	if os.Getenv("JC_ENV") != "production" {
+		allowed := false
+		if rt != nil && rt.Settings != nil {
+			allowed = rt.Settings.GetBoolOr(ctx, "agent.cli.allow_nonproduction", false)
+		}
+		if !allowed {
+			return cliRunResult{}, fmt.Errorf("ai: %s cli agents are production-only (JC_ENV=%q) — chat and generation on this deployment must use metered providers", p.kind, os.Getenv("JC_ENV"))
+		}
+	}
+
 	cfg := p.turnConfig(ctx, rt)
 
 	// Context channel per kind: claude receives system/context blocks through
