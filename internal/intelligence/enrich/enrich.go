@@ -39,6 +39,7 @@ const (
 	StatusUpdateFailed   = "update-failed"
 	StatusDryRun         = "dry-run"
 	StatusAmbiguous      = "ambiguous" // multi-record page, no unique identity match
+	StatusTitleMismatch  = "title-mismatch" // extraction proved nothing about THIS row
 )
 
 // RowOutcome is one row's audit line in the run report.
@@ -159,15 +160,17 @@ func (e *Enricher) extract(ctx context.Context, entityType, sourceURL, sourceTex
 	for _, ve := range res.Errors {
 		warnings = append(warnings, ve.Field+": "+ve.Message)
 	}
+	titleKey := titleKeys[entityType]
 	if len(res.Records) <= 1 {
+		if hasAnyValue(res.Extraction) && !titlesCompatible(recordTitle(res.Extraction, titleKey), matchLabel) {
+			return nil, warnings, StatusTitleMismatch, fmt.Errorf("extracted title %q is not compatible with row %q — the page is not provably about this row", recordTitle(res.Extraction, titleKey), matchLabel)
+		}
 		return res.Extraction, warnings, "", nil
 	}
-	titleKey := titleKeys[entityType]
-	want := normalizeLabel(matchLabel)
 	var match extractor.Extraction
 	matches := 0
 	for _, rec := range res.Records {
-		if normalizeLabel(recordTitle(rec, titleKey)) == want && want != "" {
+		if titlesCompatible(recordTitle(rec, titleKey), matchLabel) {
 			match = rec
 			matches++
 		}
@@ -176,6 +179,36 @@ func (e *Enricher) extract(ctx context.Context, entityType, sourceURL, sourceTex
 		return nil, warnings, StatusAmbiguous, fmt.Errorf("%d records on page, %d title matches — refusing to guess", len(res.Records), matches)
 	}
 	return match, warnings, "", nil
+}
+
+// hasAnyValue reports whether the extraction carries at least one non-null
+// field value — the difference between a noop-in-waiting and a write
+// candidate the identity proof must gate.
+func hasAnyValue(rec extractor.Extraction) bool {
+	for name, f := range rec {
+		if name == "records" {
+			continue
+		}
+		if f.Value != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// titlesCompatible is the identity proof: normalized containment in either
+// direction. Canonical pages carry the program name plus ornamental cruft
+// ("Chevening Scholarships | Study in the UK"), rows often carry cycles
+// ("Chevening Scholarships 2026-2027") — containment absorbs both shapes.
+// A null/empty extracted title proves nothing and fails strict: a canonical
+// page virtually always yields the program name. False negatives skip the
+// row (safe, visible in the report); false positives write wrong data.
+func titlesCompatible(extracted, rowLabel string) bool {
+	ex, want := normalizeLabel(extracted), normalizeLabel(rowLabel)
+	if ex == "" || want == "" {
+		return false
+	}
+	return strings.Contains(ex, want) || strings.Contains(want, ex)
 }
 
 // recordTitle reads the record's display-name field as a string.
@@ -190,7 +223,7 @@ func recordTitle(rec extractor.Extraction, key string) string {
 
 // normalizeLabel canonicalizes for identity comparison.
 func normalizeLabel(s string) string {
-	return strings.ToLower(strings.TrimSpace(s))
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
 // logline emits one structured run-report line.

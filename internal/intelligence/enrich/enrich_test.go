@@ -120,6 +120,7 @@ func scholarshipRow(mut func(*gen.Scholarship)) gen.Scholarship {
 // one. Fill-empty-only is the whole point of the backfill.
 func TestEnrichScholarshipNeverOverwritesFilledColumns(t *testing.T) {
 	ext := extractor.Extraction{
+		"title":        triple("Test Scholarship"),
 		"university":   triple("Harvard University"),
 		"degree_level": triple("Masters"),
 	}
@@ -157,6 +158,7 @@ func TestEnrichScholarshipNeverOverwritesFilledColumns(t *testing.T) {
 // Editorial pins are absolute: an empty but overridden column stays empty.
 func TestEnrichScholarshipRespectsEditorialOverridesOnEmptyColumns(t *testing.T) {
 	ext := extractor.Extraction{
+		"title":        triple("Test Scholarship"),
 		"degree_level": triple("PhD"),
 	}
 	fx := &fakeExtractor{ext: ext}
@@ -179,7 +181,7 @@ func TestEnrichScholarshipRespectsEditorialOverridesOnEmptyColumns(t *testing.T)
 }
 
 func TestEnrichScholarshipDryRunWritesNothing(t *testing.T) {
-	fx := &fakeExtractor{ext: extractor.Extraction{"degree_level": triple("Masters")}}
+	fx := &fakeExtractor{ext: extractor.Extraction{"title": triple("Test Scholarship"), "degree_level": triple("Masters")}}
 	store := &fakeScholarshipStore{}
 	e := newForTest(fx, &fakeHTTP{})
 
@@ -197,7 +199,7 @@ func TestEnrichScholarshipDryRunWritesNothing(t *testing.T) {
 }
 
 func TestEnrichScholarshipFetchFailureIsolatesRow(t *testing.T) {
-	fx := &fakeExtractor{ext: extractor.Extraction{"degree_level": triple("Masters")}}
+	fx := &fakeExtractor{ext: extractor.Extraction{"title": triple("Test Scholarship"), "degree_level": triple("Masters")}}
 	store := &fakeScholarshipStore{}
 	e := newForTest(fx, &fakeHTTP{err: errors.New("connection refused")})
 
@@ -292,6 +294,7 @@ func TestScholarshipFilledKeysTypes(t *testing.T) {
 // making the tool nearly useless in practice).
 func TestValidationWarningsDoNotBlockEnrichment(t *testing.T) {
 	ext := extractor.Extraction{
+		"title":      triple("Test Scholarship"),
 		"university": triple("Harvard University"),
 	}
 	fx := &fakeExtractor{
@@ -369,6 +372,7 @@ func TestMultiRecordNoMatchIsAmbiguous(t *testing.T) {
 // overwrite, since candidate rows always carry it).
 func TestVisaGovSourceURLNeverOverwritten(t *testing.T) {
 	ext := extractor.Extraction{
+		"name":            triple("Test Visa"),
 		"gov_source_url": triple("https://evil.example.com/fake"),
 		"path_to_pr":     triple("Yes — express entry"),
 	}
@@ -399,5 +403,66 @@ func TestVisaGovSourceURLNeverOverwritten(t *testing.T) {
 	}
 	if store.calls[0].PathToPr == nil || *store.calls[0].PathToPr != "Yes — express entry" {
 		t.Error("legitimate empty fields should still fill")
+	}
+}
+
+// The Georgian Government Scholarship lesson (production, 2026-12-20): a
+// homepage-shaped source URL yields evidence-valid extraction that is
+// semantically wrong — the ministry homepage mentioned HKU in passing and
+// the write attributed it to the row. Identity proof is mandatory: the
+// extraction must produce a title compatible with the row's own label.
+func TestSingleRecordIncompatibleTitleSkips(t *testing.T) {
+	// Simulates the ministry-homepage failure: real values with real
+	// evidence, but the page is about something else entirely.
+	ext := extractor.Extraction{
+		"title":      triple("Ministry announces HKU partnership"),
+		"university": triple("University of Hong Kong (HKU)"),
+	}
+	fx := &fakeExtractor{ext: ext}
+	store := &fakeScholarshipStore{}
+	e := newForTest(fx, &fakeHTTP{})
+
+	out := e.EnrichScholarship(context.Background(), store, scholarshipRow(nil), false)
+
+	if out.Status != StatusTitleMismatch {
+		t.Fatalf("status = %q, want title-mismatch", out.Status)
+	}
+	if len(store.calls) != 0 {
+		t.Error("title-mismatched rows must never write — this is the misattribution guard")
+	}
+}
+
+// Containment absorbs the canonical-page shapes: ornamental suffixes on
+// page titles and year cycles on row labels.
+func TestTitleCompatibilityContaintmentShapes(t *testing.T) {
+	cases := []struct{ extracted, row string; want bool }{
+		{"Chevening Scholarships", "Chevening Scholarships 2026-2027", true},
+		{"Chevening Scholarships | Study in the UK", "Chevening Scholarships", true},
+		{"test scholarship", "Test Scholarship", true}, // case-folding
+		{"DAAD EPOS Scholarship", "Chevening", false},
+		{"", "Test Scholarship", false}, // null title proves nothing — strict
+		{"Some Program", "", false},
+	}
+	for _, c := range cases {
+		if got := titlesCompatible(c.extracted, c.row); got != c.want {
+			t.Errorf("titlesCompatible(%q, %q) = %v, want %v", c.extracted, c.row, got, c.want)
+		}
+	}
+}
+
+// A valueless extraction is a noop-in-waiting, not a title-mismatch — the
+// guard exists to prevent wrong writes and there is nothing to write.
+func TestEmptyExtractionIsNoopNotMismatch(t *testing.T) {
+	fx := &fakeExtractor{ext: extractor.Extraction{}}
+	store := &fakeScholarshipStore{}
+	e := newForTest(fx, &fakeHTTP{})
+
+	out := e.EnrichScholarship(context.Background(), store, scholarshipRow(nil), false)
+
+	if out.Status != StatusNoop {
+		t.Fatalf("status = %q, want noop", out.Status)
+	}
+	if len(store.calls) != 0 {
+		t.Error("noop rows must never write")
 	}
 }

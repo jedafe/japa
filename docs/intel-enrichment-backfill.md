@@ -50,6 +50,45 @@ non-zero if any write failed, so scripted runs can alarm.
   another entity's data into a live row.
 - **`gov_source_url` is never written** on visa routes — it is the source,
   not a fill target.
+- **Identity proof is mandatory (`title-mismatch`).** Evidence-valid
+  extraction can still be semantically wrong: a ministry homepage mentions
+  dozens of programs, so verbatim evidence about one of them is not
+  evidence about THIS row (observed in production 2026-12-20 — a Georgian
+  ministry homepage "enriched" a row with a passing HKU mention; reverted).
+  Every value-bearing extraction must therefore produce a title compatible
+  with the row's own label (normalized containment either way, absorbing
+  ornamental page-title cruft and year-cycle suffixes). Incompatible or
+  absent titles skip the row as `title-mismatch`. Valueless extractions
+  bypass the check — nothing to write means nothing to protect, they land
+  as plain `noop`.
+
+## Measured production economics (2026-12-20)
+
+One scholarship row, real government source page, devin-cli extraction:
+
+- **~83s per row** wall clock (fetch + cold-session agent turn + merge)
+- **~24k tokens per extraction** (~20k prompt incl. cold-session
+  orientation, ~4k completion — evidence strings are verbatim quotes)
+- JSON conformance on attempt 1 — the agent honors the extraction
+  contract, no retries needed
+- **dry-run → live-run within the 24h cache window costs zero extraction**
+  — the live verification ran in 958ms with no LLM turn at all
+
+Scale arithmetic for the full scholarship batch at these numbers: ~94
+minutes and ~1.6M tokens for 68 rows — but see the data-quality caveat.
+
+## Production data-quality reality (2026-12-20)
+
+- **65 of 68 scholarship rows have homepage-only source URLs** — domain
+  roots, not canonical entity pages. The identity guard skips most of
+  them as `title-mismatch` (correctly): extraction cannot fix a
+  wrong-granularity source. Enriching those rows requires sourcing
+  canonical URLs first — a research task, not an extraction task.
+- **All 30 visa route rows use placeholder domains** (`example.gov` /
+  `example.com`). Extraction on them is meaningless until real government
+  URLs replace the placeholders.
+- Net effect: the tool is production-proven and safe, but the batch that
+  benefits today is the small set of rows with canonical deep-path URLs.
 - **Candidates are strictly lineage-less** (`intel_record_id IS NULL`).
   Pipeline-owned rows belong to the promoter, which additionally syncs
   linked guide pages around its updates — the backfill deliberately does
