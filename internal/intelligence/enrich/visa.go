@@ -22,6 +22,13 @@ func visaRouteFilledKeys(row gen.VisaRoute) map[string]struct{} {
 	}
 	strPtr := func(p *string) bool { return p != nil && *p != "" }
 
+	// gov_source_url is protected unconditionally: it IS the extraction
+	// source, never a fill target — and since candidate rows always carry
+	// it, any write would be an overwrite, never a fill. Without this the
+	// extracted value (e.g. a canonical/redirect URL the page references)
+	// could silently repoint the row's source and drift future reruns.
+	filled["gov_source_url"] = struct{}{}
+
 	mark("name", row.Name != "")
 	mark("visa_category", row.VisaCategory != "")
 	mark("eligibility_summary", strPtr(row.EligibilitySummary))
@@ -60,12 +67,14 @@ func (e *Enricher) EnrichVisaRoute(ctx context.Context, store VisaRouteStore, ro
 		return finish()
 	}
 
-	ext, status, err := e.extract(ctx, schemas.EntityTypeVisa, row.GovSourceUrl, text)
+	ext, warnings, status, err := e.extract(ctx, schemas.EntityTypeVisa, row.GovSourceUrl, text, row.Name)
 	if err != nil {
 		out.Status = status
 		out.Error = err.Error()
+		out.Warnings = warnings
 		return finish()
 	}
+	out.Warnings = warnings
 
 	skip := visaRouteFilledKeys(row)
 	overrideKeys, err := promoter.ParseOverrideKeys(row.EditorialOverrides)

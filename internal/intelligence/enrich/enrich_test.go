@@ -19,8 +19,10 @@ import (
 // --- fakes ---
 
 type fakeExtractor struct {
-	ext extractor.Extraction
-	err error
+	ext     extractor.Extraction
+	err     error
+	verrs   []extractor.ValidationError
+	records []extractor.Extraction
 
 	gotSchema    schemas.EntitySchema
 	gotSourceURL string
@@ -34,7 +36,12 @@ func (f *fakeExtractor) Extract(_ context.Context, schema schemas.EntitySchema, 
 	if f.err != nil {
 		return extractor.ExtractResult{}, f.err
 	}
-	return extractor.ExtractResult{Extraction: f.ext}, nil
+	res := extractor.ExtractResult{Extraction: f.ext, Errors: f.verrs}
+	if len(f.records) > 0 {
+		res.Records = f.records
+		res.Extraction = f.records[0]
+	}
+	return res, nil
 }
 
 type fakeHTTP struct {
@@ -68,6 +75,19 @@ type fakeScholarshipStore struct {
 }
 
 func (f *fakeScholarshipStore) UpdateScholarship(_ context.Context, arg gen.UpdateScholarshipParams) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.calls = append(f.calls, arg)
+	return nil
+}
+
+type fakeVisaStore struct {
+	calls []gen.UpdateVisaRouteIntelParams
+	err   error
+}
+
+func (f *fakeVisaStore) UpdateVisaRouteIntel(_ context.Context, arg gen.UpdateVisaRouteIntelParams) error {
 	if f.err != nil {
 		return f.err
 	}
@@ -262,5 +282,122 @@ func TestScholarshipFilledKeysTypes(t *testing.T) {
 		if _, ok := filled[key]; ok {
 			t.Errorf("empty key %q marked filled — would block legitimate enrichment", key)
 		}
+	}
+}
+
+// Validation errors are per-field telemetry, not batch failure — the
+// extractor's cleaned output already nulls the offending fields. A batch
+// with warnings must still fill the good fields (regression: the first
+// implementation discarded the entire extraction if any warning existed,
+// making the tool nearly useless in practice).
+func TestValidationWarningsDoNotBlockEnrichment(t *testing.T) {
+	ext := extractor.Extraction{
+		"university": triple("Harvard University"),
+	}
+	fx := &fakeExtractor{
+		ext:   ext,
+		verrs: []extractor.ValidationError{{Field: "minimum_gpa", Message: "coerce: not a number"}},
+	}
+	store := &fakeScholarshipStore{}
+	e := newForTest(fx, &fakeHTTP{})
+
+	row := scholarshipRow(nil)
+	out := e.EnrichScholarship(context.Background(), store, row, false)
+
+	if out.Status != StatusEnriched {
+		t.Fatalf("status = %q, want enriched despite warnings (err %s)", out.Status, out.Error)
+	}
+	if len(out.Warnings) == 0 {
+		t.Error("expected warnings to surface in the outcome")
+	}
+	if len(store.calls) != 1 || store.calls[0].University == nil || *store.calls[0].University != "Harvard University" {
+		t.Errorf("good fields must still fill: %+v", store.calls)
+	}
+}
+
+// Multi-record pages: a listing page returns several records — filling from
+// records[0] blindly writes another entity's data into this row. The unique
+// title match must be selected instead.
+func TestMultiRecordSelectsUniqueTitleMatch(t *testing.T) {
+	other := extractor.Extraction{
+		"title":      triple("Different Award"),
+		"university": triple("Wrong University"),
+	}
+	mine := extractor.Extraction{
+		"title":      triple("Test Scholarship"),
+		"university": triple("Right University"),
+	}
+	fx := &fakeExtractor{records: []extractor.Extraction{other, mine}}
+	store := &fakeScholarshipStore{}
+	e := newForTest(fx, &fakeHTTP{})
+
+	row := scholarshipRow(nil) // Title: "Test Scholarship"
+	out := e.EnrichScholarship(context.Background(), store, row, false)
+
+	if out.Status != StatusEnriched {
+		t.Fatalf("status = %q, want enriched (err %s)", out.Status, out.Error)
+	}
+	if len(store.calls) != 1 || store.calls[0].University == nil || *store.calls[0].University != "Right University" {
+		t.Errorf("must fill from the matching record, got %+v", store.calls)
+	}
+}
+
+// No unique identity match on a multi-record page → ambiguous, nothing
+// written. Cross-contamination of a live row is worse than a skipped row.
+func TestMultiRecordNoMatchIsAmbiguous(t *testing.T) {
+	rec := extractor.Extraction{
+		"title":      triple("Someone Elses Award"),
+		"university": triple("Wrong University"),
+	}
+	fx := &fakeExtractor{records: []extractor.Extraction{rec, rec}}
+	store := &fakeScholarshipStore{}
+	e := newForTest(fx, &fakeHTTP{})
+
+	out := e.EnrichScholarship(context.Background(), store, scholarshipRow(nil), false)
+
+	if out.Status != StatusAmbiguous {
+		t.Fatalf("status = %q, want ambiguous", out.Status)
+	}
+	if len(store.calls) != 0 {
+		t.Error("ambiguous rows must never write")
+	}
+}
+
+// gov_source_url is the visa row's extraction source — never a fill target.
+// Regression: the first implementation left it unprotected, so extraction
+// could silently repoint the row's source (never a fill — always an
+// overwrite, since candidate rows always carry it).
+func TestVisaGovSourceURLNeverOverwritten(t *testing.T) {
+	ext := extractor.Extraction{
+		"gov_source_url": triple("https://evil.example.com/fake"),
+		"path_to_pr":     triple("Yes — express entry"),
+	}
+	fx := &fakeExtractor{ext: ext}
+	store := &fakeVisaStore{}
+	e := newForTest(fx, &fakeHTTP{})
+
+	row := gen.VisaRoute{
+		Name:         "Test Visa",
+		VisaCategory: "work",
+		GovSourceUrl: "https://canada.ca/real-page",
+	}
+	out := e.EnrichVisaRoute(context.Background(), store, row, false)
+
+	if out.Status != StatusEnriched {
+		t.Fatalf("status = %q, want enriched (err %s)", out.Status, out.Error)
+	}
+	if len(store.calls) != 1 {
+		t.Fatalf("expected 1 write, got %d", len(store.calls))
+	}
+	if got := store.calls[0].GovSourceUrl; got != "https://canada.ca/real-page" {
+		t.Errorf("gov_source_url = %q — source pointer overwritten!", got)
+	}
+	for _, f := range out.Filled {
+		if f == "gov_source_url" {
+			t.Error("gov_source_url must never appear in filled fields")
+		}
+	}
+	if store.calls[0].PathToPr == nil || *store.calls[0].PathToPr != "Yes — express entry" {
+		t.Error("legitimate empty fields should still fill")
 	}
 }

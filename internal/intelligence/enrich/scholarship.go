@@ -78,12 +78,14 @@ func (e *Enricher) EnrichScholarship(ctx context.Context, store ScholarshipStore
 		return finish()
 	}
 
-	ext, status, err := e.extract(ctx, schemas.EntityTypeScholarship, row.SourceUrl, text)
+	ext, warnings, status, err := e.extract(ctx, schemas.EntityTypeScholarship, row.SourceUrl, text, row.Title)
 	if err != nil {
 		out.Status = status
 		out.Error = err.Error()
+		out.Warnings = warnings
 		return finish()
 	}
+	out.Warnings = warnings
 
 	// Fill-empty-only: already-filled columns and editorial pins both join
 	// the applicator skip-list. The applicators treat them identically —

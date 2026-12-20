@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jedafe/japa/internal/intelligence/extractor"
@@ -37,6 +38,7 @@ const (
 	StatusValidateFailed = "validate-failed"
 	StatusUpdateFailed   = "update-failed"
 	StatusDryRun         = "dry-run"
+	StatusAmbiguous      = "ambiguous" // multi-record page, no unique identity match
 )
 
 // RowOutcome is one row's audit line in the run report.
@@ -48,6 +50,7 @@ type RowOutcome struct {
 	Status     string   `json:"status"`
 	Filled     []string `json:"filled,omitempty"`
 	WouldFill  []string `json:"would_fill,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 	Error      string   `json:"error,omitempty"`
 	DurationMs int64    `json:"duration_ms"`
 }
@@ -129,20 +132,65 @@ func (e *Enricher) fetchSource(ctx context.Context, url string) (string, string,
 	return textprep.SourceText(raw, contentType, e.maxChars), "", nil
 }
 
-// extract runs the extraction dependency for the entity type.
-func (e *Enricher) extract(ctx context.Context, entityType, sourceURL, sourceText string) (extractor.Extraction, string, error) {
+// titleKeys maps entity type to the extraction field carrying the record's
+// display name — the identity anchor for multi-record disambiguation.
+var titleKeys = map[string]string{
+	schemas.EntityTypeScholarship: "title",
+	schemas.EntityTypeVisa:        "name",
+}
+
+// extract runs the extraction dependency for the entity type and selects the
+// record matching this row. Validation errors do not fail the batch: the
+// extractor's cleaned output already nulls hallucinated/invalid fields (the
+// errors are per-field corrections, i.e. telemetry) — they surface here as
+// warnings. Multi-record pages require a unique identity match against the
+// row's own label; anything else is ambiguous and skipped, because filling
+// from the wrong record writes another entity's data into a live row.
+func (e *Enricher) extract(ctx context.Context, entityType, sourceURL, sourceText, matchLabel string) (extractor.Extraction, []string, string, error) {
 	schema, ok := schemas.ForEntityType(entityType)
 	if !ok {
-		return nil, StatusExtractFailed, fmt.Errorf("no schema registered for entity type %q", entityType)
+		return nil, nil, StatusExtractFailed, fmt.Errorf("no schema registered for entity type %q", entityType)
 	}
 	res, err := e.extractor.Extract(ctx, schema, sourceURL, "static_html", sourceText)
 	if err != nil {
-		return nil, StatusExtractFailed, err
+		return nil, nil, StatusExtractFailed, err
 	}
-	if len(res.Errors) > 0 {
-		return res.Extraction, StatusValidateFailed, fmt.Errorf("validation: %v", res.Errors)
+	var warnings []string
+	for _, ve := range res.Errors {
+		warnings = append(warnings, ve.Field+": "+ve.Message)
 	}
-	return res.Extraction, "", nil
+	if len(res.Records) <= 1 {
+		return res.Extraction, warnings, "", nil
+	}
+	titleKey := titleKeys[entityType]
+	want := normalizeLabel(matchLabel)
+	var match extractor.Extraction
+	matches := 0
+	for _, rec := range res.Records {
+		if normalizeLabel(recordTitle(rec, titleKey)) == want && want != "" {
+			match = rec
+			matches++
+		}
+	}
+	if matches != 1 {
+		return nil, warnings, StatusAmbiguous, fmt.Errorf("%d records on page, %d title matches — refusing to guess", len(res.Records), matches)
+	}
+	return match, warnings, "", nil
+}
+
+// recordTitle reads the record's display-name field as a string.
+func recordTitle(rec extractor.Extraction, key string) string {
+	f, ok := rec[key]
+	if !ok {
+		return ""
+	}
+	s, _ := f.Value.(string)
+	return s
+}
+
+// normalizeLabel canonicalizes for identity comparison.
+func normalizeLabel(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 // logline emits one structured run-report line.
@@ -155,6 +203,9 @@ func logline(o RowOutcome) {
 	}
 	if len(o.WouldFill) > 0 {
 		args = append(args, "would_fill", o.WouldFill)
+	}
+	if len(o.Warnings) > 0 {
+		args = append(args, "warnings", o.Warnings)
 	}
 	if o.Error != "" {
 		args = append(args, "error", o.Error)
