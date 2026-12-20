@@ -194,7 +194,14 @@ work. Execute in order; every step is verifiable before moving on.
       on exactly this string; staging-shaped values refuse
 - [ ] `JC_MCP_API_KEY` exported (lane-scoped key per
       `docs/mcp-agent-setup.md`) — the ACP transport hands it to sessions
-      explicitly; no key means corpus-only agents
+      explicitly; no key means corpus-only agents. **Verify the key itself,
+      not just its presence** — a `jc_live_*` value whose row is missing or
+      revoked in `api_keys` fails silently at session time:
+      `curl -i -X POST https://api.japa.to/api/v1/mcp -H "X-API-Key: $JC_MCP_API_KEY"
+      -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream"
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'`
+      must not return 401 (the 2026-12-20 production bring-up found exactly
+      this stale-key defect — env var present, row absent)
 - [ ] `agent.cli.mcp_url` set if production's MCP endpoint differs from
       `https://api.japa.to/api/v1/mcp`
 
