@@ -673,7 +673,6 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 
 	// --- Session continuity: resolve the conversation→session link. ---
 	var resumeID string
-	continueRecent := false
 	var convUUID pgtype.UUID
 	hasConv := false
 	if req.ConversationID != "" {
@@ -691,9 +690,14 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		// per-conversation working directory — the link's presence is the
 		// continuation signal, its stored id observability-only.
 		if link, err := rt.Links.GetCliSessionLink(ctx, gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderID: p.linkLookupID()}); err == nil && link.CliSessionID != "" {
-			if p.kind == cliKindDevin {
-				continueRecent = true
-			} else {
+			// All three kinds resume by explicit vendor session id. For
+			// devin this is the ACP migration's upgrade: session/load(id)
+			// replaces cwd-scoped `-c` inference — verified cross-process
+			// 2026-12-20 (a fresh process recalled prior-turn content
+			// verbatim). Legacy print-era "cwd-chain" sentinel links
+			// carry no real id — they fall through to the preamble fold
+			// exactly like a missing row.
+			if link.CliSessionID != "cwd-chain" {
 				resumeID = link.CliSessionID
 			}
 		}
@@ -704,7 +708,7 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 	// it. For devin this is exactly the FIRST turn of a chain; the migration
 	// path means pre-upgrade conversations seed their new chain with the
 	// full windowed context rather than losing it.
-	if resumeID == "" && !continueRecent && firstTurnPreamble != "" {
+	if resumeID == "" && firstTurnPreamble != "" {
 		prompt = firstTurnPreamble + "\n\n" + prompt
 	}
 
@@ -758,13 +762,12 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 	}
 
 	res, err := p.runTurn(ctx, rt, cliTurnParams{
-		prompt:         prompt,
-		systemPrompt:   system,
-		resumeID:       resumeID,
-		continueRecent: continueRecent,
-		workDir:        workDir,
-		model:          p.modelForTurn(ctx, rt, req.Model),
-		sink:           sink,
+		prompt:       prompt,
+		systemPrompt: system,
+		resumeID:     resumeID,
+		workDir:      workDir,
+		model:        p.modelForTurn(ctx, rt, req.Model),
+		sink:         sink,
 	})
 
 	// Vendor-session-gone fallback: purged or expired chains must not brick
@@ -773,7 +776,7 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 	// history folded in — continuity degrades to the window instead of
 	// dying. Only the known missing-session shapes trigger this; quota,
 	// auth, and execution errors surface immediately.
-	if err != nil && (resumeID != "" || continueRecent) && cliSessionMissingErr(p.kind, err) {
+	if err != nil && resumeID != "" && cliSessionMissingErr(p.kind, err) {
 		slog.Warn("ai: cli vendor session missing — restarting chain fresh", "kind", p.kind, "error", err)
 		// prompt is still the bare user message here — the first attempt was
 		// a resume/continue, so no fold happened upstream.
@@ -781,7 +784,6 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 			prompt = firstTurnPreamble + "\n\n" + prompt
 		}
 		resumeID = ""
-		continueRecent = false
 		res, err = p.runTurn(ctx, rt, cliTurnParams{
 			prompt:       prompt,
 			systemPrompt: system,
@@ -797,21 +799,15 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		return ChatWithToolsResponse{}, fmt.Errorf("ai: %s cli turn failed: %s", p.kind, res.errText)
 	}
 
-	// Persist the session link for the next turn. claude/codex store the
-	// vendor id their streams discovered; devin discovers the chain tip
-	// post-turn via `devin ls` (observability — the operator can then open
-	// the exact session interactively) with a sentinel fallback, because
-	// the row's existence is the continuation signal regardless.
+	// Persist the session link for the next turn. All kinds store the
+	// vendor session id the turn itself reported — for devin the ACP
+	// session/new response is authoritative at turn time, retiring the
+	// print-era post-turn `devin ls` discovery and its "cwd-chain"
+	// sentinel entirely.
 	// Write-pool read-after-write keeps this consistent even on
 	// replica-lagged readers.
 	if hasConv && rt.Links != nil {
 		linkID := res.sessionID
-		if p.kind == cliKindDevin {
-			linkID = discoverDevinSessionID(ctx, p.turnConfig(ctx, rt).binaryPath, workDir)
-			if linkID == "" {
-				linkID = "cwd-chain"
-			}
-		}
 		if linkID != "" && p.linkLookupID().Valid {
 			if _, err := rt.Links.UpsertCliSessionLink(ctx, gen.UpsertCliSessionLinkParams{
 				ConversationID: convUUID,
@@ -862,13 +858,10 @@ type cliTurnParams struct {
 	resumeID      string
 	model         string
 	noPersistence bool
-	// continueRecent carries devin's `-c` continuation: unlike claude/codex,
-	// devin resumes by working directory rather than by session id — the
-	// per-conversation dir makes "most recent conversation" unambiguous.
-	continueRecent bool
 	// workDir overrides the shared workspace root for this turn — devin
-	// conversation turns run in their per-conversation directory so `-c`
-	// continuation is scoped exactly to that conversation's chain.
+	// conversation turns run in their per-conversation directory: session
+	// continuity itself is explicit by id since the ACP migration, but the
+	// dir remains the turn's scratch context (orientation + knowledge link).
 	workDir string
 	sink    DeltaSink
 }
@@ -900,7 +893,7 @@ func cliSubprocessEnv() []string {
 		"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_CACHE_HOME": true,
 		"XDG_RUNTIME_DIR": true, "XDG_CONFIG_DIRS": true, "XDG_DATA_DIRS": true,
 		"JC_MCP_API_KEY": true,
-		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+		"HTTP_PROXY":     true, "HTTPS_PROXY": true, "NO_PROXY": true,
 		"http_proxy": true, "https_proxy": true, "no_proxy": true,
 		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
 	}
@@ -1028,18 +1021,27 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 		cfg.workspaceDir = params.workDir
 	}
 
-	argv, promptFileCleanup, err := p.buildArgv(cfg, params)
-	if err != nil {
-		return cliRunResult{}, err
-	}
-	defer promptFileCleanup()
-
 	timeout := time.Duration(cfg.turnTimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
 	}
 	turnCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// devin runs the ACP transport — a per-turn `devin acp` process
+	// speaking JSON-RPC: structured errors, authoritative usage, explicit
+	// session continuity, native deletion. Print mode is retired (see
+	// cliacp.go header for the verified capability inventory). The prompt
+	// rides inside the protocol — no payload file, no argv assembly.
+	if p.kind == cliKindDevin {
+		return p.runDevinACPTurn(turnCtx, cfg, params)
+	}
+
+	argv, promptFileCleanup, err := p.buildArgv(cfg, params)
+	if err != nil {
+		return cliRunResult{}, err
+	}
+	defer promptFileCleanup()
 
 	cmd := exec.CommandContext(turnCtx, cfg.binaryPath, argv...)
 	cmd.Dir = cfg.workspaceDir
@@ -1068,18 +1070,12 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	res := p.parseOutput(stdout, params.sink)
 
 	waitErr := cmd.Wait()
-	// Exit-code strictness is kind-dependent because the output channels
-	// differ. devin's print mode has no structured error events — but its
-	// failure shape is verified empirically clean: runtime errors exit
-	// non-zero with EMPTY stdout and the error text on stderr. A non-zero
-	// exit therefore ALWAYS means failure for devin; partial stdout in a
-	// dead turn is never a presentable answer. claude/codex carry
-	// structured error events in-stream, so their parsers own failure
-	// detection and the exit code is only consulted when the stream was
-	// silent.
-	devinFailed := p.kind == cliKindDevin && waitErr != nil
+	// claude/codex carry structured error events in-stream, so their
+	// parsers own failure detection and the exit code is only consulted
+	// when the stream was silent. (devin's exit strictness moved into the
+	// ACP transport with print mode's retirement.)
 	streamSilent := waitErr != nil && res.text == "" && !res.isError
-	if devinFailed || streamSilent {
+	if streamSilent {
 		errDetail := strings.TrimSpace(stderr.String())
 		if errDetail == "" {
 			errDetail = waitErr.Error()
@@ -1089,15 +1085,6 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 		}
 		return cliRunResult{}, fmt.Errorf("ai: %s cli agent exited: %s", p.kind, errDetail)
 	}
-	// devin exit-0 with stderr content: the turn answered but the vendor
-	// reported something (deprecations, degraded tooling) — operator
-	// visibility without failing the turn.
-	if p.kind == cliKindDevin {
-		if noise := strings.TrimSpace(stderr.String()); noise != "" {
-			slog.Warn("ai: devin turn completed with stderr output", "stderr", noise)
-		}
-	}
-
 	return res, nil
 }
 
@@ -1110,6 +1097,7 @@ type cliConfig struct {
 	codexNetworkAccess bool
 	maxConcurrent      int
 	turnTimeoutSeconds int
+	mcpURL             string
 }
 
 func (p *CliCliProvider) turnConfig(ctx context.Context, rt *CliCliRuntime) cliConfig {
@@ -1135,6 +1123,7 @@ func (p *CliCliProvider) turnConfig(ctx context.Context, rt *CliCliRuntime) cliC
 	cfg.codexNetworkAccess = rt.Settings.GetBoolOr(ctx, "agent.cli.codex_network_access", cfg.codexNetworkAccess)
 	cfg.maxConcurrent = rt.Settings.GetIntOr(ctx, "agent.cli.max_concurrent", cfg.maxConcurrent)
 	cfg.turnTimeoutSeconds = rt.Settings.GetIntOr(ctx, "agent.cli.turn_timeout_seconds", cfg.turnTimeoutSeconds)
+	cfg.mcpURL = rt.Settings.GetStringOr(ctx, "agent.cli.mcp_url", cfg.mcpURL)
 	return cfg
 }
 
@@ -1147,9 +1136,9 @@ func (p *CliCliProvider) buildArgv(cfg cliConfig, params cliTurnParams) ([]strin
 		return p.buildClaudeArgv(cfg, params)
 	case cliKindCodex:
 		return p.buildCodexArgv(cfg, params)
-	case cliKindDevin:
-		return p.buildDevinArgv(cfg, params)
 	}
+	// devin never reaches argv assembly — it branches to the ACP transport
+	// in runTurn before this point (print mode retired 2026-12-20).
 	return nil, func() {}, fmt.Errorf("ai: unknown cli kind %q", p.kind)
 }
 
@@ -1246,62 +1235,18 @@ func (p *CliCliProvider) buildCodexArgv(cfg cliConfig, params cliTurnParams) ([]
 	return argv, cleanup, nil
 }
 
-func (p *CliCliProvider) buildDevinArgv(cfg cliConfig, params cliTurnParams) ([]string, func(), error) {
-	cleanup := func() {}
-	argv := []string{"-p", "--permission-mode", "accept-edits", "--respect-workspace-trust", "false"}
-
-	// `-c` continues the most recent conversation in the working directory.
-	// Correct by construction: conversation turns run in per-conversation
-	// dirs, so "most recent" is always this conversation's own chain —
-	// empirically verified 2026-12-19 (turn 2 recalled turn-1 context with
-	// zero re-feeding; the chain extends one session in place).
-	if params.continueRecent {
-		argv = append(argv, "-c")
-	}
-
-	if params.model != "" {
-		argv = append(argv, "--model", params.model)
-	}
-
-	// Devin has no documented stdin-prompt mode — but --prompt-file keeps
-	// the prompt out of the process list, same hygiene as the context file.
-	path, err := writeWorkspaceFile(cfg.workspaceDir, ".clicli-prompt-*", params.prompt)
-	if err != nil {
-		return nil, cleanup, err
-	}
-	argv = append(argv, "--prompt-file", path)
-	cleanup = func() { _ = os.Remove(path) }
-
-	return argv, cleanup, nil
-}
-
-// discoverDevinSessionID reads the chain tip of a conversation directory via
-// `devin ls --format json` — a fast local query, no model usage. Devin
-// sessions are cwd-scoped and the dir holds exactly one conversation's
-// chain, so the first (most recent) entry is that chain. Purely
-// observability: `-c` continuation does not need the id, but storing it
-// lets the operator open the exact session interactively. Every failure
-// mode degrades to "" — the caller falls back to a sentinel because the
-// link row's existence is the real continuation signal.
-func discoverDevinSessionID(ctx context.Context, binary, dir string) string {
-	ids := listDevinSessionIDs(ctx, binary, dir)
-	if len(ids) == 0 {
-		return ""
-	}
-	return ids[0]
-}
-
 // cliSessionMissingErr reports whether a turn failure is the
 // vendor-session-gone shape that justifies a fresh-chain retry. devin's
-// shape is verified live ("No sessions to continue in this directory" —
-// rc 1, `-c` in a purged dir); claude/codex shapes are best-effort matches
-// documented in their communities, widened deliberately no further than
-// session-identified phrasing so quota/auth/execution errors never match.
+// shape is the verified ACP structured error (code -32016, kind
+// session_not_found — surfaced through the transport as "session not
+// found"); claude/codex shapes are best-effort matches documented in their
+// communities, widened deliberately no further than session-identified
+// phrasing so quota/auth/execution errors never match.
 func cliSessionMissingErr(kind cliKind, err error) bool {
 	msg := strings.ToLower(err.Error())
 	switch kind {
 	case cliKindDevin:
-		return strings.Contains(msg, "no sessions to continue")
+		return strings.Contains(msg, "session not found")
 	case cliKindClaude:
 		return strings.Contains(msg, "no conversation found") ||
 			strings.Contains(msg, "session") && strings.Contains(msg, "not found")
@@ -1333,9 +1278,8 @@ func (p *CliCliProvider) parseOutput(stdout io.Reader, sink DeltaSink) cliRunRes
 		return parseClaudeStream(stdout, sink)
 	case cliKindCodex:
 		return parseCodexStream(stdout, sink)
-	case cliKindDevin:
-		return parseDevinOutput(stdout)
 	}
+	// devin output parses inside the ACP transport — never here.
 	return cliRunResult{isError: true, errText: "unknown cli kind"}
 }
 
@@ -1453,13 +1397,6 @@ func parseCodexStream(stdout io.Reader, sink DeltaSink) cliRunResult {
 	}
 
 	return res
-}
-
-// parseDevinOutput buffers stdout verbatim — devin's print mode writes the
-// response as plain text with no structured events. No streaming, no usage.
-func parseDevinOutput(stdout io.Reader) cliRunResult {
-	data, _ := io.ReadAll(stdout)
-	return cliRunResult{text: strings.TrimSpace(string(data))}
 }
 
 // ---------------------------------------------------------------------------

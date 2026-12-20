@@ -540,16 +540,6 @@ func TestParseCodexStreamIncompleteIsError(t *testing.T) {
 // devin output parsing — plain text passthrough
 // ---------------------------------------------------------------------------
 
-func TestParseDevinOutput(t *testing.T) {
-	res := parseDevinOutput(strings.NewReader("  The wiki entry is updated.\n"))
-	if res.text != "The wiki entry is updated." {
-		t.Errorf("text = %q", res.text)
-	}
-	if res.isError {
-		t.Error("plain output must not error")
-	}
-}
-
 // ---------------------------------------------------------------------------
 // per-kind argv shapes
 // ---------------------------------------------------------------------------
@@ -605,45 +595,6 @@ func TestBuildCodexArgvEphemeral(t *testing.T) {
 	}
 }
 
-func TestBuildDevinArgv(t *testing.T) {
-	p := NewCliCliProvider("test", cliKindDevin)
-	ws := t.TempDir()
-	argv, cleanup, err := p.buildArgv(cliConfig{workspaceDir: ws}, cliTurnParams{
-		prompt: "publish the draft", model: "opus",
-	})
-	defer cleanup()
-	if err != nil {
-		t.Fatalf("buildArgv: %v", err)
-	}
-	joined := strings.Join(argv, " ")
-	for _, want := range []string{"-p", "--permission-mode accept-edits", "--respect-workspace-trust false", "--model opus", "--prompt-file"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("devin argv missing %q: %v", want, argv)
-		}
-	}
-	// The prompt file must exist in the workspace and contain the prompt.
-	for i, a := range argv {
-		if a == "--prompt-file" && i+1 < len(argv) {
-			data, err := os.ReadFile(argv[i+1])
-			if err != nil {
-				t.Fatalf("prompt file unreadable: %v", err)
-			}
-			if string(data) != "publish the draft" {
-				t.Errorf("prompt file content = %q", data)
-			}
-			if !strings.HasPrefix(argv[i+1], ws) {
-				t.Errorf("prompt file must live in the workspace: %q", argv[i+1])
-			}
-		}
-	}
-	// The raw prompt must never appear in argv itself — ps hygiene.
-	for _, a := range argv {
-		if a == "publish the draft" {
-			t.Error("prompt leaked into argv")
-		}
-	}
-}
-
 // ---------------------------------------------------------------------------
 // promptForKind — context folding for kinds without a system channel
 // ---------------------------------------------------------------------------
@@ -693,11 +644,16 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}'
 func writeFakeDevin(t *testing.T, dir string) string {
 	t.Helper()
 	script := `#!/bin/bash
-# Fake devin binary — reads --prompt-file, prints plain-text answer.
-# Emulates the two surface areas the continuity upgrade depends on:
-#   - argv containing "-c" flips the answer prefix to devin-cont:
-#   - the "ls --format json" subcommand emits a canned session listing
-# rm invocations are logged for purge assertions.
+# Fake devin binary — ACP-speaking (JSON-RPC over stdio) since the print-mode
+# retirement. Emulates three surface areas:
+#   - legacy maintenance commands: "ls --format json" / "rm" (purge paths)
+#   - the ACP session lifecycle: initialize / session/new / session/load /
+#     session/prompt / session/delete
+#   - every inbound request line is appended to acp-requests.jsonl in the
+#     binary's dir so tests assert protocol shape precisely (which session
+#     id was loaded, whether delete ran) rather than parsing answer text.
+# Behavior keys off prompt content for failure shaping:
+#   "TRIGGER-NOOUTPUT" → prompt resolves with usage but zero chunks.
 if [ "$1" = "rm" ]; then
   echo "rm $2" >> "` + dir + `/devin-rm.log"
   exit 0
@@ -706,15 +662,49 @@ if [ "$1" = "ls" ]; then
   echo '[{"id":"fake-devin-session","working_directory":"."}]'
   exit 0
 fi
-PROMPT=""
-CONT=""
-while [ $# -gt 0 ]; do
-  if [ "$1" = "--prompt-file" ]; then PROMPT=$(cat "$2"); shift 2; continue; fi
-  if [ "$1" = "-c" ]; then CONT=1; shift; continue; fi
-  shift
+while IFS= read -r line; do
+  case "$line" in *'"method"'*) echo "$line" >> "` + dir + `/acp-requests.jsonl";; esac
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | head -1)
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p' | head -1)
+  [ -z "$id" ] && continue
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-acp-session"}}\n' "$id"
+      ;;
+    session/load)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' | head -1)
+      if [ "$sid" = "sess-gone" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32016,"message":"Session not found","data":{"cognition.ai/errorKind":"session_not_found","cognition.ai/retryable":false}}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      fi
+      ;;
+    session/prompt)
+      snip=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]\{1,60\}\).*/\1/p' | head -1)
+      case "$snip" in
+        TRIGGER-NOOUTPUT*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"totalTokens":10,"inputTokens":9,"outputTokens":1}}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-acp-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"devin-ans:"}}}}\n'
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-acp-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$snip"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"totalTokens":120,"inputTokens":100,"outputTokens":20}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    session/delete)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' | head -1)
+      echo "delete $sid" >> "` + dir + `/devin-delete.log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"
+      ;;
+  esac
 done
-SNIP=$(echo "$PROMPT" | head -c 40 | tr -d '\n')
-if [ -n "$CONT" ]; then echo "devin-cont:$SNIP"; else echo "devin-ans:$SNIP"; fi
 `
 	path := filepath.Join(dir, "devin")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
@@ -765,10 +755,11 @@ func TestDevinOneShotScratchIsolation(t *testing.T) {
 	if len(scratchLeftovers) != 0 {
 		t.Errorf("scratch dirs must be removed after the turn: %v", scratchLeftovers)
 	}
-	// The turn's session must have been purged vendor-side.
-	rmLog, _ := os.ReadFile(filepath.Join(binDir, "devin-rm.log"))
-	if !strings.Contains(string(rmLog), "rm fake-devin-session") {
-		t.Errorf("one-shot session must be purged post-turn — rm log: %q", rmLog)
+	// The turn's session must have been deleted natively in-turn — the ACP
+	// transport knows the id explicitly, no enumeration needed.
+	delLog, _ := os.ReadFile(filepath.Join(binDir, "devin-delete.log"))
+	if !strings.Contains(string(delLog), "delete fake-acp-session") {
+		t.Errorf("one-shot session must be deleted in-turn — delete log: %q", delLog)
 	}
 	// And no session link row may exist — one-shots have no conversation.
 	if links, _ := rt.Links.ListCliSessionLinksByConversation(context.Background(), pgtype.UUID{}); len(links) != 0 {
@@ -895,7 +886,7 @@ func TestCliSubprocessEnvSanitized(t *testing.T) {
 // dies non-zero must FAIL — the partial text is never a presentable
 // answer. Verified vendor shape: runtime errors exit non-zero with empty
 // stdout; partial output means a dead mid-flight turn.
-func TestDevinStrictExitPartialOutput(t *testing.T) {
+func TestDevinACPProcessDeathMidTurn(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns subprocesses")
 	}
@@ -904,8 +895,10 @@ func TestDevinStrictExitPartialOutput(t *testing.T) {
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
+	// A binary that dies instantly without answering anything: the ACP
+	// transport must surface process death as a turn error, never as a
+	// silent empty answer.
 	script := `#!/bin/bash
-printf 'partial answer fragment'
 echo 'Error: died mid-turn' >&2
 exit 1
 `
@@ -930,10 +923,43 @@ exit 1
 		Payload:  map[string]any{"prompt": "hi"},
 	})
 	if err == nil {
-		t.Fatal("a non-zero-exit devin turn must fail even when stdout holds partial text")
+		t.Fatal("a dead-before-answer devin acp process must fail the turn")
 	}
-	if !strings.Contains(err.Error(), "died mid-turn") {
-		t.Errorf("error must surface the stderr detail: %v", err)
+}
+
+// A prompt resolving with usage but zero content chunks is never a
+// presentable answer — the transport fails it honestly.
+func TestDevinACPSilentTurnIsError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	cliTestProduction(t)
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	_, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload:  map[string]any{"prompt": "TRIGGER-NOOUTPUT silently"},
+	})
+	if err == nil {
+		t.Fatal("a usage-bearing but contentless turn must fail")
+	}
+	if !strings.Contains(err.Error(), "no output") {
+		t.Errorf("error must name the silence: %v", err)
 	}
 }
 
@@ -1046,10 +1072,15 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 		t.Fatalf("devin turn 1: %v", err)
 	}
 	if !strings.HasPrefix(resp.Content, "devin-ans:") {
-		t.Errorf("turn 1 must be a fresh chain (no -c): %q", resp.Content)
+		t.Errorf("turn 1 answer malformed: %q", resp.Content)
 	}
 	if !strings.Contains(resp.Content, "Earlier in this conversation") {
 		t.Errorf("first turn must fold the history preamble: %q", resp.Content)
+	}
+	// The ACP prompt response carries authoritative usage — the print-era
+	// blindness is over. The fake reports 100/20/120.
+	if resp.Usage.TotalTokens != 120 || resp.Usage.PromptTokens != 100 || resp.Usage.CompletionTokens != 20 {
+		t.Errorf("usage must flow from the acp prompt response: %+v", resp.Usage)
 	}
 
 	// Per-conversation directory created under the workspace root.
@@ -1081,13 +1112,23 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 		t.Errorf("knowledge symlink target = %q, want the corpus root OUTSIDE the workspace", linkTarget)
 	}
 
-	// Link persisted — discovered session id from the fake ls listing.
+	// Link persisted — the session id the ACP session/new response itself
+	// returned, no post-turn discovery involved.
 	link, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderID: testProviderRowID(0xcc)})
 	if err != nil || link.CliSessionID == "" {
 		t.Fatalf("devin chain link must persist after turn 1: %v %q", err, link.CliSessionID)
 	}
-	if link.CliSessionID != "fake-devin-session" {
-		t.Errorf("link id = %q, want the discovered ls id", link.CliSessionID)
+	if link.CliSessionID != "fake-acp-session" {
+		t.Errorf("link id = %q, want the session/new id", link.CliSessionID)
+	}
+	// Protocol shape so far: exactly one session/new, zero session/load —
+	// a fresh chain by explicit construction, not cwd inference.
+	log1, _ := os.ReadFile(filepath.Join(binDir, "acp-requests.jsonl"))
+	if !strings.Contains(string(log1), `"method":"session/new"`) {
+		t.Errorf("turn 1 must create a new session — log: %q", log1)
+	}
+	if strings.Contains(string(log1), `"method":"session/load"`) {
+		t.Errorf("turn 1 must never load — no chain exists yet — log: %q", log1)
 	}
 
 	// --- Turn 2: link present — `-c` continuation, NO preamble fold: the
@@ -1104,11 +1145,17 @@ func TestDevinCliEndToEndFakeBinary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("devin turn 2: %v", err)
 	}
-	if !strings.HasPrefix(resp2.Content, "devin-cont:") {
-		t.Errorf("turn 2 must continue the chain (-c): %q", resp2.Content)
+	if !strings.HasPrefix(resp2.Content, "devin-ans:") {
+		t.Errorf("turn 2 answer malformed: %q", resp2.Content)
 	}
 	if strings.Contains(resp2.Content, "Earlier in this conversation") {
 		t.Errorf("continued turn must not fold the preamble — the chain has the memory: %q", resp2.Content)
+	}
+	// Continuity is now EXPLICIT: turn 2 must session/load the exact id
+	// turn 1 stored — the ACP migration's core upgrade over cwd inference.
+	log2, _ := os.ReadFile(filepath.Join(binDir, "acp-requests.jsonl"))
+	if !strings.Contains(string(log2), `"method":"session/load"`) || !strings.Contains(string(log2), "fake-acp-session") {
+		t.Errorf("turn 2 must session/load the stored chain id — log: %q", log2)
 	}
 }
 
@@ -1339,32 +1386,7 @@ func TestDevinCliSessionGoneFallback(t *testing.T) {
 
 	binDir := t.TempDir()
 	ws := t.TempDir()
-
-	// Fake devin: errors with the verified missing-session shape when -c is
-	// passed; succeeds fresh otherwise.
-	script := `#!/bin/bash
-if [ "$1" = "ls" ]; then
-  echo '[{"id":"fake-devin-session"}]'
-  exit 0
-fi
-PROMPT=""
-CONT=""
-while [ $# -gt 0 ]; do
-  if [ "$1" = "--prompt-file" ]; then PROMPT=$(cat "$2"); shift 2; continue; fi
-  if [ "$1" = "-c" ]; then CONT=1; shift; continue; fi
-  shift
-done
-if [ -n "$CONT" ]; then
-  echo "Error: No sessions to continue in this directory." >&2
-  exit 1
-fi
-SNIP=$(echo "$PROMPT" | head -c 40 | tr -d '\n')
-echo "devin-ans:$SNIP"
-`
-	bin := filepath.Join(binDir, "devin")
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	bin := writeFakeDevin(t, binDir)
 
 	rt := &CliCliRuntime{
 		Settings: &mapSettings{vals: map[string]string{
@@ -1381,10 +1403,11 @@ echo "devin-ans:$SNIP"
 	convUUID := pgtype.UUID{Bytes: [16]byte{0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88}, Valid: true}
 	convID := convUUID.String()
 
-	// Seed an established chain link — the vendor side of which has been
-	// purged out from under the platform.
+	// Seed an established chain link whose vendor side has been purged —
+	// the fake answers session/load("sess-gone") with the verified
+	// structured not-found shape (code -32016, kind session_not_found).
 	if _, err := rt.Links.UpsertCliSessionLink(context.Background(), gen.UpsertCliSessionLinkParams{
-		ConversationID: convUUID, CliSessionID: "purged-session", ProviderID: testProviderRowID(0xdd),
+		ConversationID: convUUID, CliSessionID: "sess-gone", ProviderID: testProviderRowID(0xdd),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1401,13 +1424,34 @@ echo "devin-ans:$SNIP"
 	if err != nil {
 		t.Fatalf("fallback must rescue the turn, got error: %v", err)
 	}
-	// The retry ran fresh — devin-ans prefix, not the -c error path — and
-	// folded the history preamble so continuity survives the chain loss.
-	if !strings.HasPrefix(resp.Content, "devin-ans:") {
-		t.Errorf("retry must run as a fresh chain: %q", resp.Content)
-	}
 	if !strings.Contains(resp.Content, "Earlier in this conversation") {
 		t.Errorf("fallback turn must fold the history preamble: %q", resp.Content)
+	}
+
+	// Protocol shape: the first process attempted session/load(sess-gone);
+	// the retry created a fresh session instead.
+	log, _ := os.ReadFile(filepath.Join(binDir, "acp-requests.jsonl"))
+	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+	sawLoadGone, sawNew := false, false
+	for _, l := range lines {
+		if strings.Contains(l, `"method":"session/load"`) && strings.Contains(l, "sess-gone") {
+			sawLoadGone = true
+		}
+		if strings.Contains(l, `"method":"session/new"`) {
+			sawNew = true
+		}
+	}
+	if !sawLoadGone {
+		t.Errorf("first attempt must session/load the stored id — log: %q", log)
+	}
+	if !sawNew {
+		t.Errorf("retry must session/new a fresh chain — log: %q", log)
+	}
+
+	// The link must now point at the fresh chain, not the dead one.
+	link, err := rt.Links.GetCliSessionLink(context.Background(), gen.GetCliSessionLinkParams{ConversationID: convUUID, ProviderID: testProviderRowID(0xdd)})
+	if err != nil || link.CliSessionID != "fake-acp-session" {
+		t.Errorf("link must re-point at the fresh session: %v %q", err, link.CliSessionID)
 	}
 }
 

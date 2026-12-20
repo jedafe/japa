@@ -14,6 +14,25 @@ japaconnect MCP server (`/api/v1/mcp`); the provider only ferry carries the
 prompt in and the final text out. This page is the deployment topology
 reference: what must exist on the host that runs the API process, and why.
 
+## The production-only invariant
+
+**CLI sessions execute only when `JC_ENV=production` — never in dev or
+staging** (operator invariant, 2026-12-19). The gate fails closed: an
+unset or unrecognized `JC_ENV` refuses too, because failing open would
+silently violate the invariant on every unconfigured deployment while
+failing closed surfaces as an immediate, diagnosable error. The reasons
+are the two things cli turns consume: the operator's personal subscription
+windows, and read access to the platform's private engineering corpus —
+neither belongs to non-production traffic.
+
+The escape hatch is `agent.cli.allow_nonproduction` (default `false`) —
+deliberately a control-plane setting rather than an env var so enabling it
+is a visible operator act. It exists for exactly one purpose: deliberate
+end-to-end verification of the integration on a dev host. Dev and staging
+deployments should otherwise serve chat and generation through metered
+providers; anything cli-shaped there fails fast with an honest error
+naming the invariant.
+
 ## What the API process needs at runtime
 
 When a turn executes, `internal/ai/clicli.go` spawns
@@ -59,15 +78,15 @@ the variable exported (e.g. `set -a; . ./.env; set +a`).
 { "permissions": { "allow": ["mcp__japaconnect__*"] } }
 ```
 
-The permissions rule is not optional hardening — it is load-bearing.
-Devin's `accept-edits` mode auto-approves workspace file edits but
-**rejects MCP tool calls in non-interactive mode** (verified by live smoke
-test 2026-12-21: `rejected a tool call that requires confirmation`).
-With the rule, the posture matches the other two adapters exactly:
-platform MCP tools auto-run, workspace edits auto-approve, Bash prompts —
-which non-interactive mode rejects — so shell execution stays effectively
-denied. **Never use `--permission-mode dangerous` to work around the
-rejection**: it auto-approves Bash too, far past the publishing posture.
+Post-ACP, permission enforcement lives in the platform's client
+implementation (see the transport section) — shell rejected, edits and
+MCP approved once. These user-level config blocks remain worthwhile:
+the MCP registration is redundant-but-harmless belt-and-suspenders (ACP
+sessions receive the server explicitly), and the permissions rule covers
+any interactive `devin` use the operator does on the same host. Do not
+rely on them for the platform posture, and **never use a dangerous/bypass
+permission mode anywhere in user-level config**: it would weaken
+interactive use far past the publishing posture.
 
 ### Codex config block (verbatim)
 
@@ -119,6 +138,65 @@ host-run path has proven operational value. A third shape — a small
 host-side executor service the API delegates spawning to — is the likely
 long-term prod answer but is undesigned as of this writing.
 
+## Production rollout checklist
+
+The integration was built and verified on the dev host, but cli sessions
+are production-only by invariant — production is where they must actually
+work. Execute in order; every step is verifiable before moving on.
+
+**1. Host prerequisites (the API process's own host or container image)**
+
+- [ ] `devin` binary installed and `devin acp` present (`devin acp --help`
+      mentions `--process-model`) — print mode is gone; no acp, no turns
+- [ ] `claude` / `codex` binaries if those kinds are wanted (codex needs
+      `node` — a bun symlink works)
+- [ ] Interactive logins completed as the service user — `devin` was the
+      only verified login at build time; run one live trivial turn per
+      kind after login before trusting it (`claude` and `codex` stream/
+      resume shapes are verify-after-login by design)
+- [ ] `JC_ENV=production` in the API process environment — the gate keys
+      on exactly this string; staging-shaped values refuse
+- [ ] `JC_MCP_API_KEY` exported (lane-scoped key per
+      `docs/mcp-agent-setup.md`) — the ACP transport hands it to sessions
+      explicitly; no key means corpus-only agents
+- [ ] `agent.cli.mcp_url` set if production's MCP endpoint differs from
+      `https://api.japa.to/api/v1/mcp`
+
+**2. Filesystem provisioning**
+
+- [ ] `agent.cli.workspace_dir` (default `/var/lib/japaconnect/agent-workspace`)
+      exists, owner-only (0700), writable by the API process user
+- [ ] `agent.cli.knowledge_dir` (default `/var/lib/japaconnect/agent-knowledge`)
+      exists — the sync creates/refreshes it; corpus source available per
+      the knowledge-grounding section (a git checkout or mounted copy of
+      the repo for `.jeos`/`docs`/`internal`/`apps`/`migrations`)
+- [ ] `agent.cli.knowledge_source_dir` pointed at the checkout — the
+      hourly healing sync keeps the corpus within an hour of shipped code
+
+**3. Verification (before routing any real traffic)**
+
+- [ ] One chat turn per enabled kind in an operator conversation — expect
+      minutes, not seconds; confirm the answer arrives and
+      `ai_usage` shows non-zero tokens for it
+- [ ] A continuity check: follow up in the same conversation and confirm
+      the agent recalls turn one (devin: explicit `session/load`; the
+      link row carries the vendor session id)
+- [ ] Confirm refusal in non-production: any staging/dev deployment
+      answering cli turns means `JC_ENV` is wrong or the escape hatch is
+      on — both are misconfigurations
+
+**4. Operational readiness**
+
+- [ ] `agent.cli.max_concurrent` reviewed against subscription windows
+      (default 2/kind; interactive chat can never be starved below one
+      slot by background load)
+- [ ] Extraction/generation pipelines pointed at cli models only after
+      step 3 passes — they run continuously and will consume windows
+      at pipeline pace
+- [ ] Storage hygiene understood (vendor transcripts section below): the
+      platform purges on conversation deletion and deletes one-shot
+      sessions in-turn; crash residue is boot-swept
+
 ## Platform-side setup (once the host is ready)
 
 1. Control → AI Providers → create a row per CLI: type **Claude Code CLI**,
@@ -133,15 +211,56 @@ long-term prod answer but is undesigned as of this writing.
 4. Pseudo-model ids: `claude-code` (+ `-sonnet`/`-opus`/`-haiku`),
    `codex-cli`, `devin-cli`.
 
+## The devin ACP transport (post-print-mode)
+
+devin turns no longer use print mode at all (retired 2026-12-20). Each
+turn spawns `devin acp --process-model in-process` and speaks the Agent
+Client Protocol (JSON-RPC over stdio). What the migration bought, all
+verified empirically against the shipped binary:
+
+- **Structured usage** — the `session/prompt` response carries
+  `usage{inputTokens,outputTokens,totalTokens,cachedReadTokens}`; the
+  platform records real per-turn consumption instead of zeros
+- **Explicit continuity** — `session/load(sessionId)` resumes any session
+  across processes with full memory (the id lives in
+  `ai_cli_session_links` exactly like claude/codex); the cwd-scoped `-c`
+  inference and post-turn `devin ls` discovery are gone
+- **Structured errors** — failures are JSON-RPC error objects with
+  machine-readable kinds (`session_not_found` = code −32016 drives the
+  fresh-chain retry); partial output can never masquerade as an answer
+- **Native deletion** — one-shot turns end with `session/delete(id)`;
+  no enumeration reverse-engineering in the hot path
+- **Explicit MCP wiring** — the platform passes the japaconnect MCP
+  server (endpoint + credential) per-session in `session/new` instead of
+  relying on user-level config files
+
+**Permission posture — print parity, enforced client-side.** In ACP the
+agent asks the client for permission decisions; there is no human to ask,
+so the platform answers deterministically: requests carrying a shell
+command (`cognition.ai/editableCommand`) are **rejected** — exactly what
+print mode's non-interactive rejection did — everything else (edit-tool
+writes, MCP calls) is approved once. Shell writes fall back to the agent's
+edit tool: observable, workspace-scoped. Every decision logs its rule.
+Never widen this to blanket approval: shell is the exfiltration primitive,
+and the agent reads arbitrary web content mid-turn. The real boundaries
+remain env isolation, the corpus read-only bits, and workspace scoping —
+this layer is defense-in-depth.
+
+The minimum devin CLI version is whatever ships `devin acp` with
+`session/load` support — verified on the dev host 2026-12-20
+(`loadSession: true` in the initialize capabilities).
+
 ## Operational truths to know before relying on it
 
 - **Latency is minutes, not seconds.** Agentic subprocess turns are not
   interactive-chat-shaped. Keep a metered or BYOK model for quick Q&A;
   cli models are for real work.
-- **Session continuity differs by kind.** claude/codex chain turns natively
+- **Session continuity chains natively for all three kinds**
   (`ai_cli_session_links`, one CLI session per platform conversation).
-  devin is stateless in v1: every turn re-feeds the windowed history —
-  the multi spec documents the upgrade path.
+  devin continuity is explicit by session id since the ACP migration
+  (2026-12-20): `session/load(id)` resumes the exact vendor session in a
+  fresh process — verified live end-to-end (a fresh turn recalled a
+  codeword planted two processes earlier).
 - **Concurrency cap.** `agent.cli.max_concurrent` (default 2) per kind via
   the `jc:clicli:running:<kind>` Valkey gauge (catalog-ref:
   `conventions/valkey-keys-catalog.md`). Over-cap turns fail fast honestly
@@ -149,6 +268,11 @@ long-term prod answer but is undesigned as of this writing.
 - **Usage windows are the vendor's.** Heavy batches hit the
   subscription's own rate windows (claude: 5-hour/7-day; codex/devin:
   plan-dependent). Errors surface honestly in chat.
+- **Usage telemetry is real for all three kinds.** devin's ACP prompt
+  response carries authoritative per-turn input/output/total tokens
+  (plus cached-read tokens in the vendor meta) — the print-era blindness
+  is over; consumption against subscription windows is visible in the
+  platform's normal usage accounting.
 - **Fallback isolation is invariant.** A failing cli turn never cascades
   into metered spend, and vice versa — enforced in the gateway, test-proven
   in both directions (`internal/ai/clicli_test.go`).
@@ -189,6 +313,8 @@ All keys live in Control → Settings (catalog: `internal/control/settings_catal
 | `agent.cli.max_concurrent` | `2` | per kind. Interactive reservation: one-shot turns (extraction/generation) may use at most cap−1 slots, so continuous background load can never starve chat of the last slot. Raise to 3+ if extraction throughput matters more |
 | `agent.cli.turn_timeout_seconds` | `1800` | hard ceiling per turn |
 | `agent.cli.knowledge_dir` | `/var/lib/japaconnect/agent-knowledge` | corpus location — deliberately outside the workspace (write-scope isolation); read-only between syncs |
+| `agent.cli.allow_nonproduction` | `false` | escape hatch for the production-only invariant — see below. Enable ONLY for deliberate dev verification |
+| `agent.cli.mcp_url` | empty (= `https://api.japa.to/api/v1/mcp`) | MCP endpoint the devin ACP transport hands each session explicitly; credential is `JC_MCP_API_KEY` |
 
 ## Storage hygiene
 
