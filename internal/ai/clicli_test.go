@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1566,4 +1567,67 @@ echo unexpected >&2; exit 2
 	if links, _ := rt.Links.ListCliSessionLinksByConversation(context.Background(), convUUID); len(links) != 0 {
 		t.Errorf("all link rows must be deleted, %d remain", len(links))
 	}
+}
+
+// countGauge reports a fixed post-incr count so tests can simulate gauge
+// saturation precisely.
+type countGauge struct {
+	incr int64
+}
+
+func (g *countGauge) Incr(_ context.Context, _ string) (int64, error)           { return g.incr, nil }
+func (g *countGauge) Decr(_ context.Context, _ string) (int64, error)           { return g.incr - 1, nil }
+func (g *countGauge) Expire(_ context.Context, _ string, _ time.Duration) error { return nil }
+
+func TestCliOneShotInteractiveReservation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+	cliTestProduction(t)
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	// One turn already running (incr reports 2) against the default cap of
+	// 2: a conversational turn fits exactly in the final slot, but a
+	// one-shot background turn must be refused — the reservation exists so
+	// pipeline waves can never starve a concurrent operator conversation.
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+		Gauge: &countGauge{incr: 2},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	p.rowID = testProviderRowID(0xab)
+
+	t.Run("one-shot refused at cap-1", func(t *testing.T) {
+		_, err := p.ChatWithTools(context.Background(), ChatWithToolsRequest{
+			Messages: []ChatMessage{{Role: "user", Content: "extract this"}},
+			Model:    "devin-cli",
+			OneShot:  true,
+		})
+		if err == nil {
+			t.Fatal("expected busy error for one-shot at cap-1")
+		}
+		if !errors.Is(err, ErrCliBusy) {
+			t.Fatalf("expected ErrCliBusy, got %v", err)
+		}
+	})
+
+	t.Run("conversational allowed in final slot", func(t *testing.T) {
+		_, err := p.ChatWithTools(context.Background(), ChatWithToolsRequest{
+			Messages: []ChatMessage{{Role: "user", Content: "hello operator"}},
+			Model:    "devin-cli",
+		})
+		if err != nil {
+			t.Fatalf("conversational turn must fit the final slot: %v", err)
+		}
+	})
 }

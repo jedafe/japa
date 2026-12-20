@@ -123,6 +123,15 @@ type ChatWithToolsRequest struct {
 	// cli provider — use it to chain continuity; every other provider
 	// ignores it.
 	ConversationID string `json:"conversation_id,omitempty"`
+	// OneShot marks independent non-conversational background turns —
+	// extraction, classification, generation — that carry their full
+	// context in the prompt and never chain continuity. Session-resuming
+	// providers treat them as ephemeral (no transcript accumulation) and,
+	// critically, as background load for concurrency accounting: one-shot
+	// turns may not consume the final interactive gauge slot, so pipeline
+	// waves can never starve a concurrent operator conversation. Every
+	// other provider ignores it.
+	OneShot bool `json:"one_shot,omitempty"`
 }
 
 // ChatWithToolsResponse is the result of a function-calling chat completion.

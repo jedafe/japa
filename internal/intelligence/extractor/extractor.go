@@ -149,6 +149,11 @@ func (e *Extractor) Extract(ctx context.Context, schema schemas.EntitySchema, so
 			Model:       e.model, // empty = use provider's configured default
 			Temperature: e.temperature,
 			MaxTokens:   e.maxTokens,
+			// Extraction turns are independent background work — no
+			// continuity, and they must not consume the final interactive
+			// cli gauge slot, so pipeline waves can never starve a
+			// concurrent operator conversation.
+			OneShot: true,
 		})
 
 		cancel()

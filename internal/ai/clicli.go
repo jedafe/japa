@@ -771,12 +771,13 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 	}
 
 	res, err := p.runTurn(ctx, rt, cliTurnParams{
-		prompt:       prompt,
-		systemPrompt: system,
-		resumeID:     resumeID,
-		workDir:      workDir,
-		model:        p.modelForTurn(ctx, rt, req.Model),
-		sink:         sink,
+		prompt:        prompt,
+		systemPrompt:  system,
+		resumeID:      resumeID,
+		workDir:       workDir,
+		model:         p.modelForTurn(ctx, rt, req.Model),
+		sink:          sink,
+		noPersistence: req.OneShot,
 	})
 
 	// Vendor-session-gone fallback: purged or expired chains must not brick
@@ -794,11 +795,12 @@ func (p *CliCliProvider) ChatStream(ctx context.Context, req ChatWithToolsReques
 		}
 		resumeID = ""
 		res, err = p.runTurn(ctx, rt, cliTurnParams{
-			prompt:       prompt,
-			systemPrompt: system,
-			workDir:      workDir,
-			model:        p.modelForTurn(ctx, rt, req.Model),
-			sink:         sink,
+			prompt:        prompt,
+			systemPrompt:  system,
+			workDir:       workDir,
+			model:         p.modelForTurn(ctx, rt, req.Model),
+			sink:          sink,
+			noPersistence: req.OneShot,
 		})
 	}
 	if err != nil {
