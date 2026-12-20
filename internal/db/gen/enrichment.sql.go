@@ -13,13 +13,15 @@ const listScholarshipsForEnrichment = `-- name: ListScholarshipsForEnrichment :m
 
 SELECT id, intel_record_id, guide_id, source_url, source_type, trust_level, title, description, country, country_space_id, university, degree_level, fields_of_study, eligible_countries, funding, deadline, application_url, required_documents, minimum_gpa, language_requirements, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, last_verified_at, created_at, updated_at, slug, scholarship_type, study_mode, number_of_awards, application_fee, renewable, duration_years, start_date, open_to_international_students, contact_email FROM scholarships
 WHERE source_url IS NOT NULL AND source_url <> ''
-ORDER BY (intel_record_id IS NULL) DESC, created_at ASC
+  AND intel_record_id IS NULL
+ORDER BY created_at ASC
 `
 
 // Enrichment backfill queries (spec 2026-12-20-intel-enrichment-backfill).
-// Row-scan shapes for the reverse-enrichment of lineage-less domain rows:
-// lineage-less first (the backfill's raison d'être), then everything with a
-// resolvable source URL so reruns converge naturally.
+// Candidates are strictly lineage-less rows: rows WITH intel lineage are
+// the promoter's responsibility, and enriching them here would fill their
+// structured columns without the guide-sync the promoter performs around
+// its own updates — leaving linked guide pages inconsistent.
 func (q *Queries) ListScholarshipsForEnrichment(ctx context.Context) ([]Scholarship, error) {
 	rows, err := q.db.Query(ctx, listScholarshipsForEnrichment)
 	if err != nil {
@@ -82,7 +84,8 @@ func (q *Queries) ListScholarshipsForEnrichment(ctx context.Context) ([]Scholars
 const listVisaRoutesForEnrichment = `-- name: ListVisaRoutesForEnrichment :many
 SELECT id, destination_space_id, visa_category, name, slug, eligibility_summary, requirements_json, typical_fee_usd, path_to_pr, renewal_terms, restrictions, gov_source_url, source_url_last_checked, status, is_active, ai_generated, ai_model, ai_prompt_hash, hitl_reviewed_by, hitl_reviewed_at, hitl_review_notes, created_at, updated_at, is_japabot_indexed, intel_record_id, confidence_overall, verification_status, freshness_score, override_source, editorial_overrides, guide_id FROM visa_routes
 WHERE gov_source_url IS NOT NULL AND gov_source_url <> ''
-ORDER BY (intel_record_id IS NULL) DESC, created_at ASC
+  AND intel_record_id IS NULL
+ORDER BY created_at ASC
 `
 
 func (q *Queries) ListVisaRoutesForEnrichment(ctx context.Context) ([]VisaRoute, error) {
