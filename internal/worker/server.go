@@ -31,6 +31,17 @@ func retryDelay(n int, e error, t *asynq.Task) time.Duration {
 		return 10 * time.Minute
 	}
 
+	// Cli-agent saturation: extraction/generation turns are minute-scale,
+	// so the default seconds-scale backoff guarantees the retry collides
+	// with the still-running turns and burns retry budget re-failing.
+	// Two minutes approximates one turn slot freeing. errors.Is cannot
+	// reach ai.ErrCliBusy from this package (internal/ai imports worker —
+	// the reverse would cycle), so the stable message substring is
+	// matched — the same pattern permanentTaskError uses for ErrNoProviders.
+	if strings.Contains(e.Error(), "cli agent busy") {
+		return 2 * time.Minute
+	}
+
 	return asynq.DefaultRetryDelayFunc(n, e, t)
 }
 

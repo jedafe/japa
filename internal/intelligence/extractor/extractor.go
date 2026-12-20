@@ -154,6 +154,17 @@ func (e *Extractor) Extract(ctx context.Context, schema schemas.EntitySchema, so
 		cancel()
 
 		if err != nil {
+			// Cli-agent saturation is a scheduling condition, not an
+			// extraction-quality failure: the gauge slots are held by
+			// minute-scale turns, so immediate in-loop retries burn the
+			// whole retry budget in milliseconds and the worker misreads
+			// the outcome as quality exhaustion, routing the document to
+			// review. Propagate promptly instead — the worker fails the
+			// task and asynq's backoff retry runs when capacity exists.
+			if errors.Is(err, ai.ErrCliBusy) {
+				return ExtractResult{}, err
+			}
+
 			lastErr = err
 
 			if terminalGatewayError(err) {

@@ -3,6 +3,7 @@ package extractor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jedafe/japa/internal/ai"
@@ -265,4 +266,36 @@ func indexOf(s, sub string) int {
 	}
 
 	return -1
+}
+
+func TestExtract_CliBusyPropagatesPromptly(t *testing.T) {
+	t.Parallel()
+
+	// Gauge saturation is a scheduling condition, not an extraction-quality
+	// failure. The extractor must not consume its internal retry budget on
+	// it — immediate in-loop retries burn the budget in milliseconds while
+	// minute-scale turns hold the slots, and the exhaustion wrap would send
+	// the worker down the review-routing path. The busy error must surface
+	// promptly and unexhausted so the worker fails the task and asynq's
+	// backoff retry runs when capacity exists.
+	busy := fmt.Errorf("ai: all providers for category %q failed: %w", "extraction", ai.ErrCliBusy)
+	gw := &mockGateway{err: busy}
+	ex := NewExtractor(gw, WithMaxRetries(3))
+
+	_, err := ex.Extract(t.Context(), schemas.Scholarship, "https://example.com", "html", "text")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+
+	if !errors.Is(err, ai.ErrCliBusy) {
+		t.Errorf("expected ErrCliBusy, got %v", err)
+	}
+
+	if errors.Is(err, ErrExtractionRetriesExhausted) {
+		t.Error("busy must not be wrapped as retries-exhausted — that routes the document to review")
+	}
+
+	if gw.calls != 1 {
+		t.Errorf("expected exactly 1 gateway call (no internal retry on busy), got %d", gw.calls)
+	}
 }

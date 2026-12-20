@@ -483,6 +483,15 @@ func getCliCliRuntime() *CliCliRuntime {
 	return cliCliRuntime
 }
 
+// ErrCliBusy marks transient cli-agent saturation: the concurrency gauge is
+// full because other turns hold every available slot. It is a scheduling
+// condition, not a generation failure — retrying within milliseconds can
+// never succeed while minute-scale turns hold the slots, so callers with
+// retry machinery (the extractor, the worker) must surface it for
+// backoff-based retry instead of treating it as quality exhaustion or a
+// terminal error.
+var ErrCliBusy = errors.New("ai: cli agent busy")
+
 func cliGaugeKey(kind cliKind) string {
 	return "jc:clicli:running:" + string(kind)
 }
@@ -974,7 +983,7 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 			}
 			if n > int64(effectiveCap) {
 				_, _ = rt.Gauge.Decr(ctx, key)
-				return cliRunResult{}, fmt.Errorf("ai: %s cli agent busy — %d turns already running (cap %d); retry shortly", p.kind, n-1, effectiveCap)
+				return cliRunResult{}, fmt.Errorf("%w: %s — %d turns already running (cap %d); retry shortly", ErrCliBusy, p.kind, n-1, effectiveCap)
 			}
 			defer func() { _, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), key) }()
 		}
