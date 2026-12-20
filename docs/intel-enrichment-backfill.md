@@ -89,6 +89,20 @@ minutes and ~1.6M tokens for 68 rows — but see the data-quality caveat.
   URLs replace the placeholders.
 - Net effect: the tool is production-proven and safe, but the batch that
   benefits today is the small set of rows with canonical deep-path URLs.
+- **Fetch-layer reality is harsher still** (measured 2026-12-20, first
+  batch rows): government sources present broken TLS configurations
+  (x509 misconfigured certs), bot-protection walls (403s), and dead
+  domains outright (NXDOMAIN on seed URLs). Fetches fail closed and
+  per-row — zero extraction cost, but zero enrichment either. The honest
+  summary: enrichment of this corpus is bounded by source data quality at
+  every layer — wrong granularity (homepages), wrong existence (dead
+  domains), wrong reachability (TLS/bot walls) — before extraction
+  quality even enters the picture. Sourcing canonical, reachable URLs is
+  the real upstream work.
+- Batch ordering note: candidate ordering is `created_at ASC` without a
+  tiebreaker — same-timestamp rows order nondeterministically across
+  runs. Harmless (reruns converge) but batch composition varies between
+  small `-limit` runs.
 - **Candidates are strictly lineage-less** (`intel_record_id IS NULL`).
   Pipeline-owned rows belong to the promoter, which additionally syncs
   linked guide pages around its updates — the backfill deliberately does
