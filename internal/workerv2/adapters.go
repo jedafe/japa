@@ -619,10 +619,10 @@ func (a *PushAdapter) SendPush(ctx context.Context, notificationID, deviceTokenI
 // ---------------------------------------------------------------------------
 // RegisterV2Processors wires all implemented v2 service adapters to the
 // worker's processor slots. Call once at startup before the worker serves.
-// PersonaProcessor and StudioProcessor are NOT registered here because their
-// implementation packages (§76 Participation Orchestration, §75 AI Content
-// Studio) are not yet implemented — their task handlers will log "no processor
-// registered, skipping" and return nil until those packages are built.
+// PersonaProcessor (§76 Participation Orchestration) and StudioProcessor
+// (§75 AI Content Studio) are registered separately in server.go where their
+// AI-gateway dependencies exist — do not read their absence here as
+// unimplemented.
 // ---------------------------------------------------------------------------
 
 // RegisterV2Processors wires all available v2 adapters to the worker.
@@ -653,5 +653,5 @@ func RegisterV2Processors(
 	worker.RegisterAdsSelfServeProcessor(NewAdsSelfServeAdapter(adsSvc, database))
 	worker.RegisterPushProcessor(NewPushAdapter(devSvc, database))
 
-	slog.Info("v2 processors registered", "jobs", true, "gamification", true, "import", true, "assessment", true, "scholarship", true, "remittance", true, "fx", true, "referral", true, "ads_self_serve", true, "push", true, "persona", false, "studio", false)
+	slog.Info("v2 processors registered", "jobs", true, "gamification", true, "import", true, "assessment", true, "scholarship", true, "remittance", true, "fx", true, "referral", true, "ads_self_serve", true, "push", true)
 }
