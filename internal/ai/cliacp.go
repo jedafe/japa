@@ -405,7 +405,17 @@ func (p *CliCliProvider) acpTurnFlow(ctx context.Context, conn *acpConn, cfg cli
 	// replays history as notifications BEFORE its response (verified), so
 	// everything arriving during this wait is transcript replay and must
 	// be discarded, never presented — the nil accumulator does exactly that.
-	mcpServers := acpMCPServers(cfg.mcpURL)
+	//
+	// One-shot turns (extraction/generation) get NO MCP server: their
+	// prompts are self-contained by design — target content and retrieved
+	// passages ride inline — so platform tools are pure cost. Worse, a
+	// research-inviting prompt plus a failing MCP credential traps the
+	// agent in an auth retry loop that burns the whole turn window
+	// without producing output (observed in production 2026-12-20: form
+	// turns that never attempt tools finish in seconds; comment turns
+	// looped on the dead MCP until the task timeout). Interactive turns
+	// keep the toolset — it is the point of the operator console.
+	mcpServers := acpMCPServers(cfg.mcpURL, params.noPersistence)
 	var sessID int
 	isResume := params.resumeID != ""
 	if isResume {
@@ -555,7 +565,14 @@ func acpErrDetail(e *acpError) string {
 // is the same deliberate JC_MCP_API_KEY credential the subprocess env
 // already carries; the endpoint is the cataloged agent.cli.mcp_url setting
 // (empty disables — the agent degrades to corpus-only honestly).
-func acpMCPServers(endpoint string) []map[string]any {
+func acpMCPServers(endpoint string, oneShot bool) []map[string]any {
+	if oneShot {
+		// One-shot prompts are self-contained by design — inline target
+		// material, no follow-up — so platform tools are pure cost, and a
+		// failing MCP credential traps research-inviting turns in an auth
+		// retry loop that burns the window without producing output.
+		return nil
+	}
 	key := os.Getenv("JC_MCP_API_KEY")
 	url := endpoint
 	if url == "" {
