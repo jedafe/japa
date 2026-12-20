@@ -38,6 +38,26 @@ Every row logs one structured outcome line (`enrich: row` with status,
 filled/would-fill fields, ms); the run ends with a tally. Exit code is
 non-zero if any write failed, so scripted runs can alarm.
 
+## Behavioral semantics (post-review, authoritative)
+
+- **Validation errors are warnings, not failure.** The extractor's cleaned
+  output already nulls hallucinated/malformed fields — one imperfect field
+  never discards the good ones. Warnings surface per row in the run log.
+- **Multi-record pages are identity-matched.** If extraction yields several
+  records (a listing-style page), the row fills only from the record whose
+  title/name uniquely matches the row's own label. Anything else is
+  `ambiguous` and skipped — filling from the wrong record would write
+  another entity's data into a live row.
+- **`gov_source_url` is never written** on visa routes — it is the source,
+  not a fill target.
+- **Candidates are strictly lineage-less** (`intel_record_id IS NULL`).
+  Pipeline-owned rows belong to the promoter, which additionally syncs
+  linked guide pages around its updates — the backfill deliberately does
+  not race it.
+- **Extraction usage is observable**: every LLM call logs provider +
+  token counts (`extractor: llm call`), so subscription-window cost per
+  row is measurable directly from the run output.
+
 ## Prerequisites and caveats
 
 - **Extraction must have a dispatch target.** Either metered providers in

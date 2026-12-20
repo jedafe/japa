@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -161,6 +162,19 @@ func (e *Extractor) Extract(ctx context.Context, schema schemas.EntitySchema, so
 
 			continue
 		}
+
+		// Usage observability — the cli-provider economics question (how much
+		// of the subscription window one extraction consumes) is unanswerable
+		// without per-call telemetry, and the metered lane's ai_usage rows
+		// don't exist for bare-dispatcher callers like the enrichment
+		// backfill. One line per call at minute-scale cadence.
+		slog.Info("extractor: llm call",
+			"entity_type", schema.EntityType,
+			"provider", resp.ProviderName,
+			"prompt_tokens", resp.Usage.PromptTokens,
+			"completion_tokens", resp.Usage.CompletionTokens,
+			"total_tokens", resp.Usage.TotalTokens,
+			"attempt", attempt+1)
 
 		raw := stripFences(resp.Content)
 
