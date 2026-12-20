@@ -43,7 +43,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-migrat
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-bulk-enqueue ./cmd/bulk-enqueue/ && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-reindex ./cmd/reindex/ && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-jeos-indexer ./cmd/jeos-indexer/ && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-rag-space-backfill ./cmd/rag-space-backfill/
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-rag-space-backfill ./cmd/rag-space-backfill/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-redrive-intel-extract ./cmd/redrive-intel-extract/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-intel-enrich-backfill ./cmd/intel-enrich-backfill/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-backfill-feeds ./cmd/backfill-feeds/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-backfill-source-metadata ./cmd/backfill-source-metadata/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-backfill-university-geo ./cmd/backfill-university-geo/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-backfill-university-initials ./cmd/backfill-university-initials/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-export-traindata ./cmd/export-traindata/ && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /japa-atproto-conformance ./cmd/atproto-conformance/
 
 # Package the vendored engineering spec corpus for the §121 spec-doc
 # indexer. CI may not always have submodule credentials; create the package
@@ -75,6 +83,14 @@ COPY --from=builder /japa-bulk-enqueue /app/japa-bulk-enqueue
 COPY --from=builder /japa-reindex /app/japa-reindex
 COPY --from=builder /japa-jeos-indexer /app/japa-jeos-indexer
 COPY --from=builder /japa-rag-space-backfill /app/japa-rag-space-backfill
+COPY --from=builder /japa-redrive-intel-extract /app/japa-redrive-intel-extract
+COPY --from=builder /japa-intel-enrich-backfill /app/japa-intel-enrich-backfill
+COPY --from=builder /japa-backfill-feeds /app/japa-backfill-feeds
+COPY --from=builder /japa-backfill-source-metadata /app/japa-backfill-source-metadata
+COPY --from=builder /japa-backfill-university-geo /app/japa-backfill-university-geo
+COPY --from=builder /japa-backfill-university-initials /app/japa-backfill-university-initials
+COPY --from=builder /japa-export-traindata /app/japa-export-traindata
+COPY --from=builder /japa-atproto-conformance /app/japa-atproto-conformance
 COPY --from=builder /jeos-package/ /app/.jeos/
 
 # Migration files (FindMigrationsDir resolves ./migrations under WORKDIR)
