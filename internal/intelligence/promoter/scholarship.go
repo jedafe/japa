@@ -579,13 +579,18 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 	//   - approval: the publication moment — readers are about to see this
 	//   - extraction fields changed: the body must reflect the new state
 	//   - the body still equals the deterministic stub: never composed
+	//   - the extraction lacks the composition marker: this extraction
+	//     snapshot never passed through composition (legacy rows composed
+	//     before the write-back contract, or enrichment that failed to
+	//     persist) — one recompose heals them, and the marker then skips
+	//     every unchanged re-crawl forever after
 	// Editor-locked rows never compose — the lock is the human-ownership
 	// marker and machine regeneration would overwrite human work.
 	composedBody := ""
 	if p.composer != nil && existing.GuideID.Valid && !contentRow.IsLocked {
 		stubOfCurrentState := buildScholarshipBody(bodyExtractionFrom(existing, effectiveExt, effectiveOverrides))
 		stillStub := contentRow.Body == stubOfCurrentState
-		if approving || len(changed) > 0 || stillStub {
+		if approving || len(changed) > 0 || stillStub || !hasCompositionMarker(effectiveExt) {
 			var enriched extractor.Extraction
 			var composeErr error
 			composedBody, enriched, composeErr = p.composeBodyAndEnrich(ctx, source, effectiveExt)
