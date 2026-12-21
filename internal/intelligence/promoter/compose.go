@@ -114,7 +114,7 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 
 	var passages []composePassage
 	if c.contexts != nil {
-		passages = c.contexts.build(ctx, in.SourceURL)
+		passages = c.contexts.build(ctx, in.SourceURL, in.Title)
 	}
 
 	prompt := buildComposePrompt(in, passages)

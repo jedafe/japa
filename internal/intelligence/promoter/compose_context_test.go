@@ -27,7 +27,7 @@ func TestSelectDetailLinksRanksApplyFirst(t *testing.T) {
 	}
 	base, _ := url.Parse("https://www.chevening.org/scholarships/")
 
-	links := selectDetailLinks(doc, base, 4)
+	links := selectDetailLinks(doc, base, 4, "Chevening Scholarships")
 
 	if len(links) == 0 {
 		t.Fatal("no detail links selected")
@@ -52,7 +52,7 @@ func TestSelectDetailLinksRanksApplyFirst(t *testing.T) {
 
 func TestSelectDetailLinksEmptyDoc(t *testing.T) {
 	base, _ := url.Parse("https://example.org/")
-	if got := selectDetailLinks(nil, base, 4); got != nil {
+	if got := selectDetailLinks(nil, base, 4, ""); got != nil {
 		t.Error("nil doc must yield no links")
 	}
 }

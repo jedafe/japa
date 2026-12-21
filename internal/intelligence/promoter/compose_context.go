@@ -81,11 +81,16 @@ func newComposeContextBuilder() *composeContextBuilder {
 }
 
 // build fetches the landing page and the best same-host detail pages,
-// returning visible-text passages in priority order. Failures are per-page
-// graceful: a walled or missing detail page drops out, and even a total
-// failure returns an empty slice rather than an error — the composer then
-// writes from the extraction alone, which the truthfulness contract bounds.
-func (b *composeContextBuilder) build(ctx context.Context, sourceURL string) []composePassage {
+// returning visible-text passages in priority order. title tokens boost
+// detail links that name this specific offer — critical when several
+// records share one program-listing source page (four Commonwealth
+// variants on the CSCUK hub): the generic keyword ranking alone surfaces
+// sibling-program pages instead of this record's own detail page.
+// Failures are per-page graceful: a walled or missing detail page drops
+// out, and even a total failure returns an empty slice rather than an
+// error — the composer then writes from the extraction alone, which the
+// truthfulness contract bounds.
+func (b *composeContextBuilder) build(ctx context.Context, sourceURL, title string) []composePassage {
 	if sourceURL == "" || b == nil {
 		return nil
 	}
@@ -107,7 +112,7 @@ func (b *composeContextBuilder) build(ctx context.Context, sourceURL string) []c
 		return passages
 	}
 
-	for _, link := range selectDetailLinks(landingDoc, base, composeMaxDetailPages) {
+	for _, link := range selectDetailLinks(landingDoc, base, composeMaxDetailPages, title) {
 		select {
 		case <-ctx.Done():
 			return passages
@@ -165,10 +170,35 @@ func (b *composeContextBuilder) fetchPage(ctx context.Context, pageURL string) (
 	return body, contentType, doc, nil
 }
 
+// genericTitleTokens never boost a link — they appear on every page of a
+// program site and carry no per-record signal.
+var genericTitleTokens = map[string]bool{
+	"scholarship": true, "scholarships": true, "fellowship": true, "fellowships": true,
+	"program": true, "programme": true, "grant": true, "grants": true, "award": true,
+	"the": true, "for": true, "and": true, "joint": true, "student": true,
+}
+
+// titleBoostTokens extracts the distinctive lowercase tokens (>=3 chars) of
+// an offer title — "phd", "masters", "startup", "shared" — so detail links
+// naming this specific offer outrank sibling-program pages.
+func titleBoostTokens(title string) []string {
+	var out []string
+	for _, tok := range strings.FieldsFunc(strings.ToLower(title), func(r rune) bool {
+		return r < 'a' || r > 'z'
+	}) {
+		if len(tok) >= 3 && !genericTitleTokens[tok] {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
 // selectDetailLinks ranks same-host anchors by the keyword list and returns
 // the top n distinct normalized URLs, excluding the landing page itself and
-// non-content links (login, media files, API endpoints).
-func selectDetailLinks(doc *goquery.Document, base *url.URL, n int) []string {
+// non-content links (login, media files, API endpoints). Links whose paths
+// carry distinctive title tokens outrank keyword-only matches — the offer's
+// own detail page beats the generic application page.
+func selectDetailLinks(doc *goquery.Document, base *url.URL, n int, title string) []string {
 	if doc == nil {
 		return nil
 	}
@@ -178,6 +208,7 @@ func selectDetailLinks(doc *goquery.Document, base *url.URL, n int) []string {
 		score int
 	}
 
+	titleTokens := titleBoostTokens(title)
 	seen := map[string]bool{normalizeLink(base): true}
 	var candidates []scored
 
@@ -202,6 +233,13 @@ func selectDetailLinks(doc *goquery.Document, base *url.URL, n int) []string {
 				// Earlier keywords score higher; first match wins.
 				score = len(detailLinkKeywords) - i
 				break
+			}
+		}
+		// Distinctive title tokens dominate the generic keyword ranking:
+		// each match is worth more than any keyword score.
+		for _, tok := range titleTokens {
+			if strings.Contains(probe, tok) {
+				score += 100
 			}
 		}
 		if score == 0 {
